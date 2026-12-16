@@ -110,7 +110,8 @@ impl PerCpu {
     }
 
     /// Records the top of the running thread's kernel stack (the scheduler, on every switch).
-    pub fn set_kernel_rsp(&self, top: u64) {
+    pub fn set_kernel_stack(&self, top: u64) {
+        super::gdt::set_kernel_stack(top);
         self.kernel_rsp.store(top, Ordering::Relaxed);
     }
 

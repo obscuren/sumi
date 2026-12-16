@@ -74,7 +74,7 @@ use core::ptr;
 
 use super::deferred::DEFERRED_BATCH;
 use super::thread::Thread;
-use crate::arch::x86_64::percpu;
+use crate::arch::percpu;
 use crate::object::timer::{self, Timer};
 
 /// What a node's deadline is for.
@@ -637,10 +637,10 @@ mod tests {
     use core::ptr;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-    use x86_64::instructions::interrupts;
+    use crate::arch::interrupts;
 
     use super::{DEFERRED_BATCH, TimerNode, TimerQueue, less};
-    use crate::arch::x86_64::percpu;
+    use crate::arch::percpu;
     use crate::klog::kinfo;
     use crate::ktest::ktest;
     use crate::object::wait::WaiterList;

@@ -1,13 +1,13 @@
-//! The boot modules in place (phase 7.8 Task 1; invariants B2, M5, M6, M12, J13): the
-//! memory objects of the ramdisk and the system image are the modules' own frames, charged to
-//! no job, freed by nobody, and frozen from birth: every write, writable mapping and DMA pin
-//! is refused by the object itself, from the kernel side and through the system calls
-//! (`frozen_rules`, in ring 3).
+//! The boot module in place (phase 7.8 Task 1; invariants B2, M5, M6, M12, J13): the memory
+//! object of the ramdisk, the one module since the system image retired (phase 10 stage 4,
+//! Task 10), is the module's own frames, charged to no job, freed by nobody, and frozen from
+//! birth: every write, writable mapping and DMA pin is refused by the object itself, from the
+//! kernel side and through the system calls (`frozen_rules`, in ring 3).
 
+use crate::arch::vm::PhysAddr;
 use alloc::sync::Arc;
 
-use sumi_abi::{DMA_RIGHTS, Error, SYSIMAGE_RIGHTS, rights};
-use x86_64::PhysAddr;
+use sumi_abi::{DMA_RIGHTS, Error, VMO_FROZEN_RIGHTS, rights};
 
 use super::{Exited, child_job, ended_within, start_with};
 use crate::boot;
@@ -19,25 +19,17 @@ use crate::object::dma::tests::ABSENT;
 use crate::object::job::Job;
 use crate::object::memory::MemoryObject;
 use crate::object::{DEBUG_LOG_RIGHTS, Object};
-use crate::user::{TEST_FROZEN_RULES_ELF, initrd, initrd_module, sysimage, sysimage_module};
+use crate::user::{TEST_FROZEN_RULES_ELF, initrd, initrd_module};
 
 const PAGE: u64 = 4096;
 
-/// Both modules' objects, each with the module's bytes: the system image's, then the
-/// ramdisk's.
-fn both() -> [(Arc<MemoryObject>, &'static [u8], &'static str); 2] {
-    [
-        (
-            sysimage(),
-            sysimage_module().expect("the system image module is loaded"),
-            "the system image",
-        ),
-        (
-            initrd().0,
-            initrd_module().expect("the ramdisk module is loaded"),
-            "the ramdisk",
-        ),
-    ]
+/// The module's object, with the module's bytes: the ramdisk's.
+fn modules() -> [(Arc<MemoryObject>, &'static [u8], &'static str); 1] {
+    [(
+        initrd().0,
+        initrd_module().expect("the ramdisk module is loaded"),
+        "the ramdisk",
+    )]
 }
 
 /// The physical address of `bytes[at]`, a byte of memory the HHDM maps.
@@ -57,10 +49,10 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 ktest!(module_object_pages_are_the_modules, {
-    // Each object's pages are the module's frames, in order, not copies: the first, a middle
+    // The object's pages are the module's frames, in order, not copies: the first, a middle
     // and the last page; and what the kernel reads through the object, at an odd offset, is
     // the module's bytes.
-    for (object, module, what) in both() {
+    for (object, module, what) in modules() {
         let pages = (module.len() as u64).div_ceil(PAGE);
         assert_eq!(object.page_count(), pages, "{what}");
         assert!(object.has_all_frames() && !object.is_slice(), "{what}");
@@ -79,16 +71,16 @@ ktest!(module_object_pages_are_the_modules, {
 });
 
 ktest!(module_objects_charge_no_frames, {
-    // Making both objects once more charges no job a frame and takes none from the
-    // allocator: their pages are the modules' memory, which the allocator never had. Only
-    // their records are the root job's (kernel bytes).
+    // Making the object once more charges no job a frame and takes none from the
+    // allocator: its pages are the module's memory, which the allocator never had. Only its
+    // record is the root job's (kernel bytes).
     let root = Job::root();
     let (charged, free) = (root.usage().frames, pmm::free_frames());
-    let objects = both();
+    let objects = modules();
     assert_eq!(
         (root.usage().frames, pmm::free_frames()),
         (charged, free),
-        "frames charged to the root job, and free frames, with both objects made"
+        "frames charged to the root job, and free frames, with the object made"
     );
     drop(objects);
     heap::settle_releases();
@@ -101,7 +93,7 @@ ktest!(dropping_a_module_object_frees_nothing, {
     // holds the same bytes.
     let job = child_job();
     let free = pmm::free_frames();
-    for (object, module, what) in both() {
+    for (object, module, what) in modules() {
         let before = checksum(module);
         let mapping = object.mapped(Access::Read).expect("read-only is fine");
         let slice = object.slice(&job, 0, PAGE).expect("room for a slice");
@@ -120,7 +112,7 @@ ktest!(module_objects_are_frozen, {
     // and a DMA pin, whatever a handle says; so does a slice of it, which answers for its
     // parent. Reading and an executable mapping work as on any object.
     let job = child_job();
-    for (object, module, what) in both() {
+    for (object, module, what) in modules() {
         assert!(object.is_frozen(), "{what}");
         assert_eq!(object.writer().err(), Some(Error::Invalid), "{what}");
         assert_eq!(object.write(0, b"x"), Err(Error::Invalid), "{what}");
@@ -148,9 +140,9 @@ ktest!(module_objects_are_frozen, {
         drop((executable, slice));
     }
 
-    // From ring 3, with a handle to the image that has WRITE as well (only a test can make
-    // one) and a DMA object.
-    let image = sysimage();
+    // From ring 3, with a handle to the ramdisk's object that has a frozen object's rights and
+    // WRITE as well (only a test can make one) and a DMA object.
+    let image = initrd().0;
     let dma = Dma::create(&job, ABSENT).expect("the function is free");
     let mut result = None;
     let log = crate::klog::capture(|| {
@@ -162,7 +154,7 @@ ktest!(module_objects_are_frozen, {
                 (Object::DebugLog, DEBUG_LOG_RIGHTS),
                 (
                     Object::Memory(image.clone()),
-                    SYSIMAGE_RIGHTS | rights::WRITE
+                    VMO_FROZEN_RIGHTS | rights::WRITE
                 ),
                 (Object::Dma(dma.clone()), DMA_RIGHTS),
             ],
@@ -175,13 +167,13 @@ ktest!(module_objects_are_frozen, {
         Some(Some(Exited(0))),
         "number of the first check that failed (or it did not end); log:\n{log}"
     );
-    // Nothing is pinned, mapped or counted as written, and the image is what it was.
+    // Nothing is pinned, mapped or counted as written, and the module is what it was.
     assert_eq!(dma.pin_count(), 0);
     assert_eq!(
         (image.mappings(), image.writable(), image.pins()),
         (0, 0, 0)
     );
-    let module = sysimage_module().expect("the system image module is loaded");
+    let module = initrd_module().expect("the ramdisk module is loaded");
     let mut first = [0u8; 64];
     image.read(0, &mut first).expect("in range");
     assert_eq!(first[..], module[..64]);

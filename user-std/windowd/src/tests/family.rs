@@ -1,0 +1,265 @@
+use super::*;
+use crate::{
+    family::*,
+    state::{Geometry, Image},
+};
+use sumi_proto::window::*;
+#[test]
+fn only_the_panel_may_anchor_a_bounded_popup_above_its_own_edge() {
+    use crate::budget;
+    use sumi_proto::window::admission::Component;
+    let out = (1280, 800);
+    let g = budget::initial(Component::Panel, out, (160, 30)).unwrap();
+    let mut c = child(POPUP);
+    c.x = 4;
+    c.y = 0;
+    let (_, menu) = attach(9, g, 1, &c, out).unwrap();
+    assert_eq!((menu.content.x, menu.content.y + menu.content.h), (4, 770));
+    c.role = DIALOG;
+    assert!(attach(9, g, 1, &c, out).is_err());
+    c.role = POPUP;
+    c.width = 480;
+    c.height = 300;
+    assert!(attach(9, g, 1, &c, out).is_err());
+    let tray = budget::initial(Component::Tray, out, (160, 30)).unwrap();
+    assert!(attach(9, tray, 1, &child(POPUP), out).is_err());
+}
+
+fn child(role: u8) -> CreateChild {
+    CreateChild {
+        parent: 9,
+        role,
+        modal: false,
+        x: 430,
+        y: 70,
+        width: 240,
+        height: 160,
+        title: "test".into(),
+    }
+}
+#[test]
+fn reservations_reject_forged_or_recursive_parents_and_stale_sequence() {
+    let parent = Geometry::new((1024, 690), 480, 300).unwrap();
+    let mut c = child(HELPER);
+    assert!(attach(9, parent, 1, &c, (1024, 690)).is_ok());
+    assert!(attach(9, parent, 0, &c, (1024, 690)).is_err());
+    assert!(attach(9, parent, 65536, &c, (1024, 690)).is_err());
+    assert!(attach(8, parent, 1, &c, (1024, 690)).is_err());
+    let (id, inspector) = attach(9, parent, 2, &c, (1024, 690)).unwrap();
+    assert_ne!(id, 9);
+    assert_ne!(id, attach(9, parent, 1, &c, (1024, 690)).unwrap().0);
+    c.parent = id;
+    assert!(attach(id, inspector, 1, &c, (1024, 690)).is_err());
+}
+#[test]
+fn popup_anchor_is_clipped_and_tooltip_does_not_take_keys() {
+    let (mut d, l) = super::interaction::mapped();
+    let mut req = child(TOOLTIP);
+    req.x = u32::MAX;
+    req.y = u32::MAX;
+    let g = d.scene.unwrap().layers.top().unwrap().image.geometry;
+    let (surface, geometry) = attach(9, g, 1, &req, (l.width, l.height)).unwrap();
+    let r = geometry.outer();
+    assert_eq!((r.x + r.w, r.y + r.h), (l.width, l.height));
+    d.publish(
+        &l,
+        Image {
+            surface,
+            commit: 1,
+            geometry,
+        },
+        "tip",
+        vec![0; 240 * 160],
+    )
+    .unwrap();
+    assert!(d.focused(9));
+    assert!(d.visible(surface));
+    d.remove_surface(9);
+    assert!(d.store.is_empty());
+    assert!(d.front().is_none());
+}
+#[test]
+fn modal_dialog_blocks_its_own_parent_and_helper_can_yield_keys() {
+    for (role, blocked) in [(DIALOG, true), (HELPER, false)] {
+        let (mut d, l) = super::interaction::mapped();
+        let mut req = child(role);
+        req.modal = blocked;
+        let g = d.scene.unwrap().layers.top().unwrap().image.geometry;
+        let (surface, geometry) = attach(9, g, 1, &req, (l.width, l.height)).unwrap();
+        d.publish(
+            &l,
+            Image {
+                surface,
+                commit: 1,
+                geometry,
+            },
+            "aux",
+            vec![0; 240 * 160],
+        )
+        .unwrap();
+        assert!(d.focused(surface));
+        assert!(d.activate_family(9, surface).is_err());
+        assert!(d.activate_family(surface, 888).is_err());
+        assert_eq!(d.activate_family(surface, 9).is_err(), blocked);
+        if !blocked {
+            d.activate_family(9, surface).unwrap();
+        }
+        d.input(
+            &l,
+            &batch(1, &[(REL, 1, 65), (sumi_proto::input::BUTTON, 1, 1)]),
+        );
+        assert_eq!(d.focused(9), !blocked);
+        assert_eq!(
+            d.scene
+                .unwrap()
+                .layers
+                .iter()
+                .next_back()
+                .unwrap()
+                .image
+                .surface,
+            surface
+        );
+    }
+}
+
+#[test]
+fn hiding_and_removing_a_family_drops_both_surfaces_even_from_another_desktop() {
+    let (mut d, l) = super::interaction::mapped();
+    let g = d.scene.unwrap().layers.top().unwrap().image.geometry;
+    let (surface, geometry) = attach(9, g, 1, &child(HELPER), (l.width, l.height)).unwrap();
+    d.publish(
+        &l,
+        Image {
+            surface,
+            commit: 1,
+            geometry,
+        },
+        "aux",
+        vec![0; 240 * 160],
+    )
+    .unwrap();
+    let mut b = batch(1, &[(sumi_proto::input::KEY, 0x1f, 1)]);
+    b.input.events[0].mods = sumi_proto::screen::mods::SUPER | sumi_proto::screen::mods::SHIFT;
+    d.input(&l, &b);
+    assert_eq!(d.front(), None);
+    assert!(!d.visible(surface) && !d.visible(9));
+    assert_eq!(d.store.len(), 2);
+    d.remove_surface(9);
+    assert!(d.store.is_empty());
+    d.set_desktops(1).unwrap();
+    assert!(d.front().is_none());
+}
+#[test]
+fn a_second_child_cannot_replace_the_first_or_a_foreign_window() {
+    let (mut d, l) = super::interaction::mapped();
+    let g = d.scene.unwrap().layers.top().unwrap().image.geometry;
+    for seq in 1..=2 {
+        let (surface, geometry) = attach(9, g, seq, &child(HELPER), (l.width, l.height)).unwrap();
+        let result = d.publish(
+            &l,
+            Image {
+                surface,
+                commit: 1,
+                geometry,
+            },
+            "aux",
+            vec![0; 240 * 160],
+        );
+        if seq == 1 {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result, Err(BAD_MESSAGE));
+        }
+    }
+    assert_eq!(d.store.len(), 2);
+}
+
+#[test]
+fn masked_pixels_still_draw_and_only_inside_clipped_regions_hit() {
+    use crate::state::Hit;
+    let mut g = Geometry::new((1024, 690), 480, 300).unwrap();
+    let mut q = SetShape {
+        bare: true,
+        whole: false,
+        regions: vec![sumi_proto::screen::Rect {
+            x: 20,
+            y: 10,
+            w: 900,
+            h: 30,
+        }],
+    };
+    g.shape(&q, (1024, 690)).unwrap();
+    assert_eq!(g.hit(110, 123), Hit::Content);
+    assert_eq!(g.pick(110, 123, false), Hit::Desk);
+    assert_eq!(g.pick(110, 123, true), Hit::Content);
+    assert_eq!(g.pick(120, 118, false), Hit::Content);
+    assert_eq!(g.pick(120, 148, false), Hit::Desk);
+    assert_eq!(g.pick(581, 118, false), Hit::Desk);
+    q.regions.clear();
+    g.shape(&q, (1024, 690)).unwrap();
+    assert_eq!(g.pick(120, 118, false), Hit::Desk);
+}
+
+#[test]
+fn keyboard_menu_is_drawn_by_server_and_detach_is_distinct_from_close() {
+    use sumi_proto::{input::KEY, screen::mods};
+    let (mut d, l) = super::interaction::mapped();
+    let mut px = vec![0; (l.stride * l.height) as usize];
+    let f = d.paint(&l, &mut px).unwrap().unwrap();
+    ack(&mut d, f, true);
+    let base = px.clone();
+    for (key, detach) in [(6, false), (0x1b, true)] {
+        let mut b = batch(1, &[(KEY, 0x29, 1), (KEY, 0x29, 0)]);
+        b.input.events[0].mods = mods::SUPER;
+        assert!(d.input(&l, &b).is_empty());
+        let f = d.paint(&l, &mut px).unwrap().unwrap();
+        ack(&mut d, f, true);
+        assert_ne!(px, base);
+        let actions: Vec<_> = d
+            .input(&l, &batch(1, &[(KEY, key, 1), (KEY, key, 0)]))
+            .into_iter()
+            .flat_map(|(_, r)| r.actions)
+            .collect();
+        assert_eq!(actions.len(), 1);
+        assert!(if detach {
+            matches!(actions[0], Action::Dismiss)
+        } else {
+            matches!(actions[0], Action::Close)
+        });
+        let f = d.paint(&l, &mut px).unwrap().unwrap();
+        ack(&mut d, f, true);
+        assert_eq!(px, base);
+    }
+}
+#[test]
+fn shaped_window_passes_content_press_to_lower_layer_without_using_alpha() {
+    let (mut d, l) = super::interaction::mapped();
+    let mut geometry = d.scene.unwrap().layers.top().unwrap().image.geometry;
+    geometry
+        .shape(
+            &SetShape {
+                bare: true,
+                whole: false,
+                regions: vec![],
+            },
+            (l.width, l.height),
+        )
+        .unwrap();
+    d.publish(
+        &l,
+        Image {
+            surface: 11,
+            commit: 1,
+            geometry,
+        },
+        "shape",
+        vec![0; 480 * 300],
+    )
+    .unwrap();
+    d.input(
+        &l,
+        &batch(1, &[(REL, 1, 80), (sumi_proto::input::BUTTON, 1, 1)]),
+    );
+    assert!(d.focused(9));
+}

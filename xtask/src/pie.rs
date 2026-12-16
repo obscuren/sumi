@@ -17,7 +17,7 @@
 //! program and the static C programs, laid out by a script), a **dynamic** C program
 //! ([`check_layout_dynamic`]: it names the one run-time linker Sumi has, and is laid out by
 //! the linker's own rules), and that **run-time linker** itself, `libc.so`
-//! ([`check_layout_linker`]). [`dynamic_table`] reads a file's dynamic section, for the
+//! (the linker layout check). [`dynamic_table`] reads a file's dynamic section, for the
 //! check of what `libc.so` leaves to be bound at run time (`musl::libc_so_binds_inside`).
 
 /// The one path a dynamic program may name as its run-time linker (`PT_INTERP`): the
@@ -62,6 +62,7 @@ pub fn check_layout(elf: &[u8]) -> Result<(), String> {
 /// - its RELRO run starts its writable segment but may start inside a page (the linker's
 ///   own layout; no two segments share a page, so the page's start is the segment's own):
 ///   musl's linker rounds the start down. It still ends on a page boundary.
+#[cfg(test)]
 pub fn check_layout_dynamic(elf: &[u8]) -> Result<(), String> {
     layout::check(elf, Kind::Dynamic, INTERP_PATH)
 }
@@ -73,18 +74,9 @@ pub fn check_layout_dynamic_naming(elf: &[u8], interp: &str) -> Result<(), Strin
     layout::check(elf, Kind::Dynamic, interp)
 }
 
-/// Checks that `elf` is a run-time linker the kernel's loader accepts beside a program
-/// (`libc.so`; phase 7.7 Task 6). As [`check_layout_dynamic`], but it names no run-time
-/// linker itself (the loader's `LinkerNotPlain`), needs no `PT_PHDR`, and its first
-/// `PT_LOAD` is at address 0: its start code takes the address of the ELF header
-/// (`__ehdr_start`) for the base its addresses count from.
-pub fn check_layout_linker(elf: &[u8]) -> Result<(), String> {
-    layout::check(elf, Kind::Linker, INTERP_PATH)
-}
-
 /// Checks that `elf` is a shared library as musl's run-time linker and Sumi's memory rules
 /// need it (phase 7.7 Task 7). A library has the shape of the run-time linker's own file
-/// ([`check_layout_linker`]): position-independent from address 0, naming no run-time
+/// (the linker layout check): position-independent from address 0, naming no run-time
 /// linker, a dynamic section and a RELRO run in a writable segment, the run ending on a
 /// page boundary (musl's linker makes its whole pages read-only: `mprotect`, which is the
 /// kernel's `vm_protect`), no two segments on one page (each is mapped by whole pages:
@@ -100,12 +92,13 @@ pub fn check_layout_library(elf: &[u8]) -> Result<(), String> {
 /// program headers, no two segments on a page and none writable and executable, a RELRO run
 /// that starts its writable segment and ends on a page boundary, and a `PT_GNU_STACK` header.
 /// `tcc::check` runs it on what the Mac's TCC writes with `-static` (phase 7.8 Task 11).
+#[cfg(test)]
 pub fn check_layout_fixed(elf: &[u8]) -> Result<(), String> {
     layout::check(elf, Kind::Fixed, INTERP_PATH)
 }
 
 /// Checks every program of a ramdisk or of a system image (`programs`: `(path in it, built
-/// file)`, as `image::ramdisk` and `image::sysimage` take them, each calling this for its own
+/// file)`, as `image::ramdisk` and `image::sys_files` take them, each calling this for its own
 /// list: phase 7.7 Task 4) that lies in `bin/`: each is position-independent and laid out
 /// as its kind must be. A file that names a run-time linker (`PT_INTERP`) is checked as a
 /// dynamic program ([`check_layout_dynamic`]: it must name the one path), every other as a
@@ -142,6 +135,13 @@ pub struct ImageChecked {
 /// `programs` is not empty and none of them is in `bin/`: the checks would pass having
 /// looked at nothing.
 pub fn check_image(programs: &[(&str, std::path::PathBuf)]) -> Result<ImageChecked, String> {
+    check_image_for(crate::guest::Guest::X86, programs)
+}
+
+pub fn check_image_for(
+    guest: crate::guest::Guest,
+    programs: &[(&str, std::path::PathBuf)],
+) -> Result<ImageChecked, String> {
     let mut files = Vec::new();
     for (path, src) in programs.iter().filter(|(path, _)| is_in_bin(path)) {
         let elf = std::fs::read(src)
@@ -149,7 +149,7 @@ pub fn check_image(programs: &[(&str, std::path::PathBuf)]) -> Result<ImageCheck
         files.push((*path, elf));
     }
     let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
-    let checked = check_image_bin(&refs)?;
+    let checked = check_image_bin_for(guest, &refs)?;
     // Every image a build makes holds programs in `bin/` (the tools, at least); one that
     // was given files and none of them there was not looked at (the 7.7 fix wave).
     if checked.files == 0 && !programs.is_empty() {
@@ -180,7 +180,15 @@ fn is_in_bin(path: &str) -> bool {
 ///
 /// then the layout of its kind ([`check_layout_dynamic`], else [`check_layout`], pre-flight
 /// A7). The first file to fail is the error, with the check's name and the file's.
+#[cfg(test)]
 pub fn check_image_bin(files: &[(&str, &[u8])]) -> Result<ImageChecked, String> {
+    check_image_bin_for(crate::guest::Guest::X86, files)
+}
+
+fn check_image_bin_for(
+    guest: crate::guest::Guest,
+    files: &[(&str, &[u8])],
+) -> Result<ImageChecked, String> {
     let mut checked = ImageChecked {
         files: 0,
         dynamic: 0,
@@ -191,7 +199,7 @@ pub fn check_image_bin(files: &[(&str, &[u8])]) -> Result<ImageChecked, String> 
             kind: e_type,
             phdrs,
             table_end,
-        } = headers(elf).map_err(|e| format!("{path} {e}"))?;
+        } = layout::headers_for(elf, guest.elf()).map_err(|e| format!("{path} {e}"))?;
         if e_type != ET_DYN {
             return Err(fail(
                 IMAGE_CHECKS[0],
@@ -200,11 +208,12 @@ pub fn check_image_bin(files: &[(&str, &[u8])]) -> Result<ImageChecked, String> 
         }
         let interp = interpreter(elf, &phdrs).map_err(|e| fail(IMAGE_CHECKS[1], e))?;
         if let Some(name) = &interp {
-            if name != INTERP_PATH {
+            if name != guest.interpreter() {
                 return Err(fail(
                     IMAGE_CHECKS[1],
                     format!(
-                        "names the interpreter {name:?} (PT_INTERP): Sumi has only {INTERP_PATH}"
+                        "names the interpreter {name:?} (PT_INTERP): Sumi has only {}",
+                        guest.interpreter()
                     ),
                 ));
             }
@@ -221,7 +230,7 @@ pub fn check_image_bin(files: &[(&str, &[u8])]) -> Result<ImageChecked, String> 
         } else {
             Kind::Static
         };
-        layout::check(elf, kind, INTERP_PATH).map_err(|e| format!("{path} {e}"))?;
+        guest.layout(elf, kind).map_err(|e| format!("{path} {e}"))?;
         checked.files += 1;
         checked.dynamic += usize::from(interp.is_some());
     }
@@ -251,9 +260,6 @@ pub struct DynamicTable {
     pub symbolic: Vec<(u32, String)>,
 }
 
-/// `R_X86_64_RELATIVE`.
-const R_RELATIVE: u32 = 8;
-
 /// The name of the x86_64 relocation type `kind`, for a message.
 pub fn relocation_name(kind: u32) -> String {
     match kind {
@@ -276,8 +282,13 @@ pub fn relocation_name(kind: u32) -> String {
 /// (`DT_RELA` and `DT_JMPREL`, each entry against the dynamic symbol table and its strings).
 /// Addresses are turned into file offsets through the `PT_LOAD` headers. An error, never a
 /// panic, for a file without a dynamic section or with a table that points outside it.
+#[cfg(test)]
 pub fn dynamic_table(elf: &[u8]) -> Result<DynamicTable, String> {
-    let phdrs = headers(elf)?.phdrs;
+    dynamic_table_for(crate::guest::Guest::X86, elf)
+}
+
+pub fn dynamic_table_for(guest: crate::guest::Guest, elf: &[u8]) -> Result<DynamicTable, String> {
+    let phdrs = layout::headers_for(elf, guest.elf())?.phdrs;
     let bad = |what: &str| format!("has a dynamic section whose {what} lies outside the file");
     let u32_at = |at: u64| {
         usize::try_from(at)
@@ -372,7 +383,7 @@ pub fn dynamic_table(elf: &[u8]) -> Result<DynamicTable, String> {
                 .ok_or_else(|| bad("relocation table"))?;
             let info = u64_at(at).ok_or_else(|| bad("relocation table"))?;
             let (kind, symbol) = (info as u32, info >> 32);
-            if kind == R_RELATIVE {
+            if kind == guest.elf().relative() {
                 table.relative += 1;
                 continue;
             }

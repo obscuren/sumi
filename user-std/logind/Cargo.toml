@@ -20,6 +20,7 @@ test = false
 bench = false
 
 [dependencies]
+sumi-exchange = { path = "../sumi-exchange" }
 sumi-abi = { path = "../../crates/sumi-abi" }
 # Account names (`valid_name`) and the buffers that held a password (`Zeroizing`).
 sumi-accounts = { path = "../../crates/sumi-accounts" }

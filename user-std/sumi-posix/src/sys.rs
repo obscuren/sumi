@@ -70,6 +70,12 @@ pub(crate) fn install(posix: Posix<Sumi>, tty: Option<Handle>) {
 #[unsafe(no_mangle)]
 pub extern "C" fn __sumi_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
     let args = [a, b, c, d, e, f].map(|x| x as u64);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: this is musl's entry point with the original user arguments.
+    let (n, args) = match unsafe { crate::calls::arm64::decode(n, args) } {
+        Ok(call) => call,
+        Err(errno) => return -i64::from(errno),
+    };
     match POSIX.lock().as_mut() {
         Some(posix) => posix.syscall(n, args),
         None => -i64::from(crate::errno::ENOSYS),

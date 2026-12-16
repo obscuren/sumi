@@ -22,12 +22,23 @@ use sumi_proto::file::{
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{BAD_MESSAGE, OK, Status, from_error};
 
-use crate::call::{send, wait_reply};
+use crate::call::{send, wait_reply_with};
 use crate::serve::Reply;
 use crate::{
-    Error, Handle, handle_close, handle_duplicate, random_u64, vmo_create_charged, vmo_freeze,
-    vmo_write,
+    Error, Handle, SIG_PEER_CLOSED, SIG_READABLE, handle_close, handle_duplicate, random_u64,
+    vmo_create_charged, vmo_freeze, vmo_write, wait_one,
 };
+
+/// How a request waits for its reply ([`crate::call`]'s `wait_reply_with`): until the channel
+/// end is readable or its peer closed, or until the deadline. The plain functions wait with
+/// `wait_one` ([`plain_wait`]); a supervisor that serves something itself while it waits
+/// (`supervise::Ctx::wait`) passes its own to the `_with` forms.
+pub(crate) type Wait<'a> = &'a dyn Fn(Handle, u64) -> Result<(), Error>;
+
+/// The plain functions' [`Wait`].
+fn plain_wait(h: Handle, deadline_ns: u64) -> Result<(), Error> {
+    wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns).map(drop)
+}
 
 fn close(handles: &[Handle]) {
     for &h in handles {
@@ -43,6 +54,18 @@ fn request(
     handles: &[Handle],
     reply_len: usize,
     deadline_ns: u64,
+) -> Result<(Vec<u8>, Vec<Handle>), Status> {
+    request_with(conn, encode, handles, reply_len, deadline_ns, &plain_wait)
+}
+
+/// [`request`], each wait for the reply `wait`'s.
+fn request_with(
+    conn: Handle,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+    handles: &[Handle],
+    reply_len: usize,
+    deadline_ns: u64,
+    wait: Wait<'_>,
 ) -> Result<(Vec<u8>, Vec<Handle>), Status> {
     let mut msg = [0u8; HEADER_LEN + 16];
     let n = match encode(&mut msg) {
@@ -62,8 +85,15 @@ fn request(
     };
     let mut reply = vec![0u8; reply_len];
     let mut reply_handles = [Handle(0); MSG_MAX_HANDLES];
-    let info =
-        wait_reply(conn, txid, &mut reply, &mut reply_handles, deadline_ns).map_err(from_error)?;
+    let info = wait_reply_with(
+        conn,
+        txid,
+        &mut reply,
+        &mut reply_handles,
+        deadline_ns,
+        wait,
+    )
+    .map_err(from_error)?;
     let got = &reply_handles[..(info.handles as usize).min(MSG_MAX_HANDLES)];
     reply.truncate((info.bytes as usize).min(reply_len));
     let header = match Header::decode(&reply) {
@@ -90,7 +120,19 @@ pub fn stat(conn: Handle, deadline_ns: u64) -> Result<u64, Status> {
 /// connections reach one file exactly when both are the same; zeros from a server that
 /// names no files).
 pub fn stat_full(conn: Handle, deadline_ns: u64) -> Result<StatReply, Status> {
-    let (reply, handles) = request(conn, |b| Stat.encode(b), &[], StatReply::LEN, deadline_ns)?;
+    stat_full_with(conn, deadline_ns, &plain_wait)
+}
+
+/// [`stat_full`], each wait `wait`'s.
+fn stat_full_with(conn: Handle, deadline_ns: u64, wait: Wait<'_>) -> Result<StatReply, Status> {
+    let (reply, handles) = request_with(
+        conn,
+        |b| Stat.encode(b),
+        &[],
+        StatReply::LEN,
+        deadline_ns,
+        wait,
+    )?;
     close(&handles);
     StatReply::decode(&reply)
 }
@@ -98,17 +140,29 @@ pub fn stat_full(conn: Handle, deadline_ns: u64) -> Result<StatReply, Status> {
 /// Up to `buf.len()` bytes (at most 32 KiB) at `offset` into the start of `buf`; how many
 /// there were (fewer at the end of the file, 0 past it).
 pub fn read(conn: Handle, offset: u64, buf: &mut [u8], deadline_ns: u64) -> Result<usize, Status> {
+    read_with(conn, offset, buf, deadline_ns, &plain_wait)
+}
+
+/// [`read`], each wait `wait`'s.
+fn read_with(
+    conn: Handle,
+    offset: u64,
+    buf: &mut [u8],
+    deadline_ns: u64,
+    wait: Wait<'_>,
+) -> Result<usize, Status> {
     let len = buf.len().min(READ_MAX);
     let request_read = Read {
         offset,
         len: len as u32,
     };
-    let (reply, handles) = request(
+    let (reply, handles) = request_with(
         conn,
         |b| request_read.encode(b),
         &[],
         HEADER_LEN + 4 + READ_MAX,
         deadline_ns,
+        wait,
     )?;
     close(&handles);
     let bytes = ReadReply::decode(&reply)?.bytes;
@@ -121,7 +175,17 @@ pub fn read(conn: Handle, offset: u64, buf: &mut [u8], deadline_ns: u64) -> Resu
 
 /// The whole file, read with [`read`]; `NoMemory`'s status if it is larger than `max` bytes.
 pub fn read_all(conn: Handle, max: usize, deadline_ns: u64) -> Result<Vec<u8>, Status> {
-    let size = stat(conn, deadline_ns)?;
+    read_all_with(conn, max, deadline_ns, &plain_wait)
+}
+
+/// [`read_all`], each wait `wait`'s.
+pub(crate) fn read_all_with(
+    conn: Handle,
+    max: usize,
+    deadline_ns: u64,
+    wait: Wait<'_>,
+) -> Result<Vec<u8>, Status> {
+    let size = stat_full_with(conn, deadline_ns, wait)?.size;
     let size = usize::try_from(size)
         .ok()
         .filter(|&s| s <= max)
@@ -130,7 +194,7 @@ pub fn read_all(conn: Handle, max: usize, deadline_ns: u64) -> Result<Vec<u8>, S
     let mut at = 0;
     // Each round reads at least one byte or stops.
     while at < size {
-        let n = read(conn, at as u64, &mut out[at..], deadline_ns)?;
+        let n = read_with(conn, at as u64, &mut out[at..], deadline_ns, wait)?;
         if n == 0 {
             // Shorter than it said.
             out.truncate(at);
@@ -168,17 +232,27 @@ pub fn get_vmo(conn: Handle, quota: Handle, deadline_ns: u64) -> Result<(Handle,
 }
 
 /// The object behind the file and the file's size in bytes, from a server that shares its
-/// files (`sysfsd`: a slice of the system image, a whole number of pages, with read, map,
-/// execute, duplicate and transfer and never write). Nothing is copied and no quota is
+/// files (`kurafsd` on `sys`: a frozen version of the file, a whole number of pages, with
+/// read, map, execute, duplicate and transfer and never write). Nothing is copied and no quota is
 /// needed. An empty file has no object: `(None, 0)`. A server that does not share (`/boot`,
 /// `ramfsd`) answers `UNSUPPORTED`: take a copy with [`get_vmo`] then.
 pub fn get_slice(conn: Handle, deadline_ns: u64) -> Result<(Option<Handle>, u64), Status> {
-    let (reply, handles) = request(
+    get_slice_with(conn, deadline_ns, &plain_wait)
+}
+
+/// [`get_slice`], each wait `wait`'s.
+pub(crate) fn get_slice_with(
+    conn: Handle,
+    deadline_ns: u64,
+    wait: Wait<'_>,
+) -> Result<(Option<Handle>, u64), Status> {
+    let (reply, handles) = request_with(
         conn,
         |b| GetSlice.encode(b),
         &[],
         HEADER_LEN + 8,
         deadline_ns,
+        wait,
     )?;
     let size = match GetSliceReply::decode(&reply) {
         Ok(r) => r.size,
@@ -204,7 +278,7 @@ pub fn get_slice(conn: Handle, deadline_ns: u64) -> Result<(Option<Handle>, u64)
 /// mapped executable and shared, and nobody writes it again. An empty file has no object:
 /// `(None, 0)`. `ACCESS_DENIED` if this connection's identity may not execute the file (its
 /// mode's `x` bit) or the connection may not read it; `UNSUPPORTED` from a server that makes
-/// no snapshots (`/boot`, `sysfsd`, or `ramfsd` without the code authority).
+/// no snapshots (`/boot`, or `ramfsd` without the code authority).
 pub fn get_snapshot(
     conn: Handle,
     quota: Handle,

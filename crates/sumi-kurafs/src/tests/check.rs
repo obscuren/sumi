@@ -796,7 +796,7 @@ fn a_refused_rebuild_never_shortens_the_keep() {
     let mut made = 0u64;
     loop {
         let (room, margin) = p.store.space().room();
-        if room.unwrap().meta < call.meta + margin {
+        if room.unwrap().meta < call.meta + margin + p.store.space().system_blocks().div_ceil(2) {
             break;
         }
         made += 1;
@@ -855,7 +855,12 @@ fn a_refused_rebuild_never_shortens_the_keep() {
         "{events:?}"
     );
 
-    // Open's rebuild reservation that does not fit: rebuilt anyway, no pressure.
+    // The single-page repair can fit even when the full rebuild cannot.
+    // Reinject the fault on the current page before testing open.
+    let page = data_bitmap_page(&mut p, v, files[1].1);
+    for at in copies(&p, &page) {
+        smash(&mut p, at);
+    }
     let mut p = reopen(p, Mode::ReadWrite);
     assert!(p.take_events().contains(&Event::SpaceRebuilt));
     assert_eq!(p.store.space().pressure(), Kinds::default(), "open");
@@ -886,7 +891,7 @@ fn open_rebuild_reserves_after_the_release() {
     let mut made = 0u64;
     loop {
         let (room, margin) = p.store.space().room();
-        if room.unwrap().meta < call.meta + margin {
+        if room.unwrap().meta < call.meta + margin + p.store.space().system_blocks().div_ceil(2) {
             break;
         }
         made += 1;
@@ -1237,8 +1242,8 @@ fn an_unreadable_leaf_never_frees_what_is_below_it() {
 
 /// R25: what the disk cannot read is not known to be free. A rebuild on demand that meets a node
 /// it cannot read (every copy `Io`) refuses with `Disk(Io)`, nothing changed; once the disk
-/// reads again it rebuilds. A node that reads wrong in every copy (`Checksum`) is damage: the
-/// rebuild goes on, holding what is below it free (R22).
+/// reads again it rebuilds. Neither checksum failure nor I/O failure proves
+/// the blocks below the missing node are free (Stage 5 B, superseding R22).
 #[test]
 fn a_rebuild_refuses_what_it_cannot_read() {
     let (mut p, v, _) = populated();
@@ -1261,12 +1266,14 @@ fn a_rebuild_refuses_what_it_cannot_read() {
     let mut p = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadWrite).unwrap();
     p.rebuild_space().unwrap();
     clean(&mut p, "rebuilt, the disk reading again");
-    // Both copies smashed: damage, and the rebuild goes on.
+    // Both copies smashed. Preserve every allocation and reservation.
     let mut p = Pool::open(SimDisk::from_image(image), Mode::ReadWrite).unwrap();
     for &a in &at {
         smash(&mut p, a);
     }
-    p.rebuild_space().unwrap();
+    let before = space_state(&p);
+    assert!(matches!(p.rebuild_space(), Err(Error::Damaged(_))));
+    assert_eq!(space_state(&p), before);
 }
 
 /// R25: a kept root whose slot the disk cannot read (both ring copies `Io`) is `Unreadable`, not

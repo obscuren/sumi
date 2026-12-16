@@ -72,6 +72,11 @@ use crate::time;
 
 /// "Look at your run queue now."
 pub const VECTOR_RESCHEDULE: u8 = 0xF0;
+
+/// Ask a remote processor to check its run queue.
+pub fn request_reschedule(cpu: &percpu::PerCpu) {
+    apic::send_ipi(cpu.apic_id(), VECTOR_RESCHEDULE);
+}
 /// "Run the function in your mailbox" ([`call_on`]).
 pub const VECTOR_CALL: u8 = 0xF2;
 /// "Stop for good."
@@ -164,20 +169,7 @@ pub fn cores() -> u32 {
     CORES.load(Ordering::Acquire)
 }
 
-/// A set of core indices, displayed as `1 2 3`.
-#[derive(Clone, Copy)]
-struct CoreSet(u64);
-
-impl fmt::Display for CoreSet {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut sep = "";
-        for index in (0..MAX_CPUS).filter(|&i| self.0 & (1 << i) != 0) {
-            write!(f, "{sep}{index}")?;
-            sep = " ";
-        }
-        Ok(())
-    }
-}
+include!("../core_set.rs");
 
 /// The kernel command-line word that makes [`start_aps`] fail its first two starts (ktest
 /// builds): core 0 gives up on the first AP before it even starts it (as if it had timed out),
@@ -535,125 +527,14 @@ fn reschedule_interrupt(_frame: &mut TrapFrame) {
     sched::reschedule_interrupt();
 }
 
-/// A core's mailbox for [`call_on`]: one call at a time, from its posting until the target's
-/// handler has taken it (the result goes to the caller's own [`Reply`]).
-struct Mailbox {
-    /// Claimed by a caller, with interrupts off until it has posted and sent the IPI; freed by
-    /// the target's handler once it has taken the call.
-    busy: AtomicBool,
-    /// The posted `fn(usize) -> usize`, as an address.
-    func: AtomicUsize,
-    arg: AtomicUsize,
-    /// The caller's [`Reply`]; set last, so non-null means "posted". The handler takes it.
-    reply: AtomicPtr<Reply>,
-}
+include!("../calls.rs");
 
-/// Where a call's result goes: a local of the [`call_on`] that waits for it.
-struct Reply {
-    result: AtomicUsize,
-    /// The call has run and `result` holds its result.
-    done: AtomicBool,
-}
-
-static MAILBOXES: [Mailbox; MAX_CPUS] = [const {
-    Mailbox {
-        busy: AtomicBool::new(false),
-        func: AtomicUsize::new(0),
-        arg: AtomicUsize::new(0),
-        reply: AtomicPtr::new(core::ptr::null_mut()),
-    }
-}; MAX_CPUS];
-
-/// Runs `f(arg)` on core `cpu`, with interrupts off there (in its [`VECTOR_CALL`] handler),
-/// and returns its result. The caller waits with interrupts on, so it still serves calls and
-/// IPIs aimed at its own core meanwhile; it runs `f` itself, with interrupts off, if `cpu` is
-/// its own core. `f` must be short and must not block. Panics if `cpu` is not up, or does not
-/// run `f` within [`CALL_TIMEOUT_NS`].
-///
-/// A caller holds `cpu`'s mailbox only with interrupts off, from claiming it to sending the
-/// IPI; the target frees it when its handler takes the call. So no preempted caller can keep
-/// the mailbox from a higher-priority thread on its core that spins for it.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later shootdowns)
-pub fn call_on(cpu: u32, f: fn(usize) -> usize, arg: usize) -> usize {
-    assert!(
-        interrupts::are_enabled(),
-        "smp::call_on with interrupts off"
-    );
-    let target = percpu::get(cpu).unwrap_or_else(|| panic!("smp::call_on: core {cpu} is not up"));
-    let mailbox = &MAILBOXES[cpu as usize];
-    // Alive until `done` is seen set below, which is the handler's last touch of it.
-    let reply = Reply {
-        result: AtomicUsize::new(0),
-        done: AtomicBool::new(false),
-    };
-    let begin = time::nanos_since_boot();
-    loop {
-        {
-            let _irq = IrqOff::new();
-            if percpu::index() == cpu {
-                return f(arg);
-            }
-            // Acquire: pairs with the handler's Release when it freed the mailbox, so its
-            // reads of the previous call happen before the writes below.
-            if mailbox
-                .busy
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                mailbox.func.store(f as usize, Ordering::Relaxed);
-                mailbox.arg.store(arg, Ordering::Relaxed);
-                // Release: the handler (Acquire) sees `func` and `arg`. The IPI is sent after
-                // this store (the APIC register write is an uncached store, which x86 does not
-                // reorder with older stores), so the handler finds the call posted.
-                mailbox
-                    .reply
-                    .store(core::ptr::from_ref(&reply).cast_mut(), Ordering::Release);
-                apic::send_ipi(target.apic_id(), VECTOR_CALL);
-                break;
-            }
-        }
-        // Another caller's call is in the mailbox: wait (interrupts on) for its handler.
-        assert!(
-            since(begin) < CALL_TIMEOUT_NS,
-            "smp::call_on: core {cpu}'s mailbox stayed busy for {} s",
-            CALL_TIMEOUT_NS / 1_000_000_000
-        );
-        core::hint::spin_loop();
-    }
-    // The thread may move to `cpu` from here on: the IPI then interrupts its own core, which
-    // serves it as soon as the thread waits below with interrupts on.
-    let begin = time::nanos_since_boot();
-    // Acquire: pairs with the handler's Release, so `result` is the call's.
-    while !reply.done.load(Ordering::Acquire) {
-        assert!(
-            since(begin) < CALL_TIMEOUT_NS,
-            "smp::call_on: core {cpu} did not run the call within {} s",
-            CALL_TIMEOUT_NS / 1_000_000_000
-        );
-        core::hint::spin_loop();
-    }
-    reply.result.load(Ordering::Relaxed)
+fn send_call(target: &percpu::PerCpu) {
+    apic::send_ipi(target.apic_id(), VECTOR_CALL);
 }
 
 fn call_interrupt(_frame: &mut TrapFrame) {
-    let mailbox = &MAILBOXES[percpu::index() as usize];
-    // Acquire: pairs with the caller's Release, so `func` and `arg` are the call's.
-    let reply = mailbox.reply.swap(core::ptr::null_mut(), Ordering::Acquire);
-    if !reply.is_null() {
-        let f = mailbox.func.load(Ordering::Relaxed);
-        let arg = mailbox.arg.load(Ordering::Relaxed);
-        // Release: the reads above happen before the next caller's writes.
-        mailbox.busy.store(false, Ordering::Release);
-        // SAFETY: `call_on` stores only `fn(usize) -> usize` pointers, as addresses.
-        let f = unsafe { core::mem::transmute::<usize, fn(usize) -> usize>(f) };
-        let result = f(arg);
-        // SAFETY: the caller waits until `done` is set, so its `Reply` is alive until the
-        // store below, the last touch of it here.
-        let reply = unsafe { &*reply };
-        reply.result.store(result, Ordering::Relaxed);
-        // Release: the caller (Acquire) sees `result`.
-        reply.done.store(true, Ordering::Release);
-    }
+    take_call();
     apic::eoi();
 }
 
@@ -776,11 +657,6 @@ pub fn test_report_late_core() {
     crate::arch::x86_64::serial::serial_println!("smp: the late core {outcome}");
 }
 
-/// Displays a set of core indices (a mask), as `1 2 3`.
-pub fn display_cores(mask: u64) -> impl fmt::Display {
-    CoreSet(mask)
-}
-
 #[cfg(feature = "ktest")]
 mod tests {
     use alloc::sync::Arc;
@@ -820,43 +696,8 @@ mod tests {
         assert_eq!(indices, 0b1111, "core indices are dense from 0");
     });
 
-    ktest!(core_sets_display_as_lists, {
-        assert_eq!(alloc::format!("{}", CoreSet(0b1110)), "1 2 3");
-        assert_eq!(alloc::format!("{}", CoreSet(1 << 63 | 1)), "0 63");
-        assert_eq!(alloc::format!("{}", CoreSet(0)), "");
-    });
-
-    fn whoami(_: usize) -> usize {
-        // Runs with interrupts off (in the call handler, or inline under the caller's guard).
-        assert!(!interrupts::are_enabled(), "call_on ran with interrupts on");
-        percpu::index() as usize
-    }
-
-    ktest!(call_on_runs_there, {
-        assert_eq!(cores(), 4);
-        for c in 0..cores() {
-            assert_eq!(call_on(c, whoami, 0), c as usize, "call_on({c})");
-        }
-        // The argument and result pass through.
-        assert_eq!(call_on(1, |x| x * 3, 14), 42);
-    });
-
-    fn ticks_here(_: usize) -> usize {
-        percpu::current().ticks() as usize
-    }
-
-    ktest!(aps_tick, {
-        assert_eq!(cores(), 4);
-        let before: [usize; 4] = core::array::from_fn(|c| call_on(c as u32, ticks_here, 0));
-        let start = time::nanos_since_boot();
-        while since(start) < 100_000_000 {
-            core::hint::spin_loop();
-        }
-        for c in 1..4 {
-            let n = call_on(c, ticks_here, 0) - before[c as usize];
-            assert!(n >= 5, "core {c}: only {n} timer ticks in 100 ms");
-        }
-    });
+    include!("../smp_tests.rs");
+    include!("../call_tests.rs");
 
     ktest!(reschedule_ipi_reaches_every_other_core, {
         assert_eq!(cores(), 4);
@@ -889,39 +730,6 @@ mod tests {
             );
             core::hint::spin_loop();
         }
-    });
-
-    /// The core [`record_core`] ran on (`u64::MAX` before it ran).
-    static RAN_ON: AtomicU64 = AtomicU64::new(u64::MAX);
-
-    fn record_core() {
-        RAN_ON.store(
-            u64::from(interrupts::without_interrupts(percpu::index)),
-            Ordering::SeqCst,
-        );
-    }
-
-    ktest!(kernel_thread_spawned_on_a_core_runs_there, {
-        assert_eq!(cores(), 4);
-        RAN_ON.store(u64::MAX, Ordering::SeqCst);
-        // Another core than this thread's.
-        let target = (sched::this_core() + 1) % cores();
-        // Queued on the target core, whose idle loop runs it (an idle core's queue is never
-        // stolen from). This thread spins meanwhile, so its own core is not idle either.
-        let id = sched::spawn_kernel_on(target, record_core, "recorder").expect("a thread");
-        let start = time::nanos_since_boot();
-        while RAN_ON.load(Ordering::SeqCst) == u64::MAX {
-            assert!(
-                since(start) < 10_000_000_000,
-                "the thread spawned on core {target} did not run"
-            );
-            core::hint::spin_loop();
-        }
-        assert_eq!(
-            sched::join_within(id, 10_000_000_000),
-            ExitStatus::Exited(0)
-        );
-        assert_eq!(RAN_ON.load(Ordering::SeqCst), u64::from(target));
     });
 
     /// Whether this boot fails the first two AP starts on purpose.
@@ -997,36 +805,6 @@ mod tests {
         }
         assert_eq!(failing.starts, MAX_AP_STARTS);
         assert_eq!(failing.up().0, 0);
-    });
-
-    ktest!(smp1_smoke, {
-        // Run on its own at -smp 1 (xtask), and with every other test at -smp 4.
-        assert_eq!(
-            process::run_program(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero"),
-            ExitStatus::Exited(0)
-        );
-        // One channel round trip: a ping one way, a pong back.
-        let job =
-            Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job");
-        let mut table = HandleTable::new(&job);
-        let (a, b) = channel::create(&job).expect("room for a channel");
-        let send = |from: &Arc<channel::End>, table: &mut HandleTable, bytes: &[u8]| {
-            let mut m =
-                Message::new(from, Identity::ROOT.stamp(1, 1), bytes.len(), 0).expect("room");
-            m.bytes_mut().copy_from_slice(bytes);
-            from.write(m, table, &[]).expect("the peer is open");
-        };
-        let receive = |at: &Arc<channel::End>, table: &mut HandleTable| {
-            let got = at
-                .read(table, MSG_MAX_BYTES, MSG_MAX_HANDLES)
-                .map_err(|(e, _)| e)
-                .expect("a message is queued");
-            alloc::vec::Vec::from(got.bytes())
-        };
-        send(&a, &mut table, b"ping");
-        assert_eq!(receive(&b, &mut table), b"ping");
-        send(&b, &mut table, b"pong");
-        assert_eq!(receive(&a, &mut table), b"pong");
     });
 
     /// Set by [`spam`] once it runs on core 2.

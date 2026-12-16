@@ -1,41 +1,55 @@
 //! `kurafsd`, the Kura Filesystem service (phase 10 stage 3; KuraFS spec §5, §6, §7): `/home`,
-//! `/etc` and `/var` from the Kura pool on `/dev/blk0`. The tree, the rule F1, homes and the
-//! commit policy are `sumi-kurafs-serve`'s (host-tested); this binary holds the wire
-//! (`conn.rs`, with its open path in `open.rs`), the block adapter (`blk.rs`), the memory disk
-//! (`mem.rs`), the clock and the commit timer.
+//! `/etc` and `/var`, and since stage 4 `/usr`, `/applications`, and `/sys` and `/bin` (the
+//! sealed volume `sys`, Task 7), from the Kura pool on `/dev/blk0`. The tree, the rule F1,
+//! homes and the commit policy are `sumi-kurafs-serve`'s (host-tested); this binary holds the
+//! wire (`conn.rs`, with its open path in `open.rs`), the shared versions (`versions.rs`), the
+//! block adapter (`blk.rs`), the clock and the commit timer.
 //!
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
 //!    `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
-//!    its last commit: `pool on blk0 at commit {n}`. Only without a Kura disk (rulings R49,
-//!    R64, R73; `decide::falls_back`): no `/dev/blk0` within the wait, a blank disk (no
-//!    partition table), no Kura partition, no Kura pool or one of another version, it formats
-//!    a pool of `RAM_POOL_BYTES` on a `MemDisk` with the system volumes and serves that
-//!    instead: `no pool on blk0 ({why}); serving a pool in RAM, lost at every start`. Any
-//!    other failure (a busy or refused `/dev/blk0`, a damaged partition table, a disk error,
-//!    a damaged pool) may hide a pool that is there: it is logged and it exits with 5, and its
-//!    restart tries again.
+//!    its last commit: `pool on blk0 at commit {n}`. Only without a Kura disk (rulings R73,
+//!    R96; `decide::no_pool`): no `/dev/blk0` within the wait, a blank disk (no partition
+//!    table), no Kura partition, no Kura pool or one of another version, there is no pool in
+//!    RAM: it logs `no Kura pool on blk0 ({why}); nothing to log in to until the rescue
+//!    console`, stays up and answers every open below its nodes and every request `IO`
+//!    (`conn::NoPool`; its supervisor's publish opens are accepted, so every mount stays bound
+//!    and nothing hangs: `init` finds no second stage at once and starts nothing more, and the
+//!    log screen, in front, shows the line). Any other failure (a busy or refused `/dev/blk0`,
+//!    a damaged partition table, a disk error, a damaged pool) may hide a pool that is there:
+//!    it is logged and it exits with 5, and its restart tries again.
 //! 2. **Homes at start.** Every missing home of root and of each person in the `etc`
 //!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
 //!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made
 //!    any, nothing when every home is there.
-//! 3. **Serving.** Its supervisor publishes the nodes `home`, `etc`, `var` (the tree),
-//!    `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s: phase 7.6) and
-//!    `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on it, `init` sends
-//!    `OpenStorage { name }` with the server end of a new channel for each service with
-//!    `storage = own`; `kurafsd` makes the `Service` volume `service/NAME` (`0/0/0o700`) if it
-//!    is missing and serves the end as a node connection on that volume's root
+//! 3. **Serving.** Its supervisor publishes the nodes `sys`, `bin`, `usr`, `applications`,
+//!    `home`, `etc`, `var` (the tree; each but `home` and `bin` a volume's root, `bin` the
+//!    directory `bin` of `sys`, so `/bin/x` and `/sys/bin/x` are one file; without that
+//!    directory, as in a pool with an empty `sys`, the node's open is refused with `NOT_FOUND`
+//!    and the rest is served), `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s:
+//!    phase 7.6) and `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on
+//!    it, `init` sends `OpenStorage { name }` with the server end of a new channel for each
+//!    service with `storage = own`; `kurafsd` makes the `Service` volume `service/NAME`
+//!    (`0/0/0o700`) if it is missing and serves the end as a node connection on that volume's
+//!    root
 //!    (`Server::adopt_node`, trusted as `home` is: `init` gives the client end to `nsd` as an
 //!    add of the service's view, at `/var/private/NAME`): `storage for {name} opened`. The
 //!    identity of each connection is `ramfsd`'s rule (`Who::for_open`): the trusted stamp of
 //!    an open on a node connection, else the held connection's own. Root is not special: every
 //!    check is F1's (`sumi_ramfs::check_mode`). A connection reads or writes a file only if it
-//!    was opened by someone who might (`Opened.read`, `Opened.write`). Every changing call
-//!    goes through `Fs::with_room` (items 55 and 58). The memory rule: before each open and
+//!    was opened by someone who might (`Opened.read`, `Opened.write`). Ordinary mutations
+//!    go through `Fs::with_room` (items 55 and 58). Private clone batches reserve
+//!    space before mutation and commit individually. The memory rule: before each open and
 //!    each request `sumi_ramfs::needs_heap_room` names, the heap's room is probed
-//!    (`NO_SPACE` rather than an abort). `GET_SNAPSHOT` is `ramfsd`'s (code authority, execute
-//!    permission, a frozen copy the asker's quota pays for; nothing is charged to the file's
-//!    owner: Kura has no per-user quota yet). `GET_VMO` and `GET_SLICE` are `UNSUPPORTED`.
+//!    (`NO_SPACE` rather than an abort; also before a `GET_SLICE`). **Versions** (stage 4,
+//!    `versions.rs`; R88, R89): `GET_SNAPSHOT` (execute permission) answers the file's shared
+//!    frozen version, one memory object per version of a file, made at its first ask and
+//!    charged to one of two quotas `kurafsd` makes on its own job at start (`sys`'s and every
+//!    other volume's), never to the asker; when that budget has no room it is `ramfsd`'s copy
+//!    on the asker's quota (R59), so a start never fails for lack of it. `GET_SLICE` answers
+//!    the shared version of a file of `sys` the asker may read, and `UNSUPPORTED` off `sys` or
+//!    without budget room. Both need the code authority. These memory charges
+//!    are independent of Kura's persistent home limits. `GET_VMO` is `UNSUPPORTED`.
 //!    Each client app may hold `OPENS_PER_APP` (256) connections, `ramfsd`'s 64 four times
 //!    over: one costs at most `CONN_COST_MAX` bytes of heap, measured on the host (`open.rs`,
 //!    item 7); the 257th open is refused with the allowance's `NoMemory`.
@@ -50,23 +64,39 @@
 //!    a disk error or `Gone` in any call: library rule) is logged; the replies already made are
 //!    sent, and it exits with 5. `restart = always` reopens the pool at its last commit;
 //!    clients' connections die with the process (`PEER_CLOSED`).
+//! 6. **`STOP`** (shutdown spec §6.5, on its `lifecycle`, watched under `KEY_LIFECYCLE`): it
+//!    reads no packet after it (the requests still queued on connections are never read; their
+//!    clients see `PEER_CLOSED`). Every request read before it was applied whole and answered
+//!    when it was read, so each write a client saw answered is in the pool's changes. Then the
+//!    last commit (`Fs::close`: only if anything changed, and like every commit it ends with
+//!    the disk's `FLUSH`); the `SYNC`s of that drain are answered with its result; then
+//!    `pool closed clean at commit {n}` (the pool's commit after it, the one it had if nothing
+//!    changed) and exit 0, or `closing the pool failed: {error}` and exit 5 (no retry: the pool
+//!    opens at its last good commit next time). A pool in RAM is not committed: `pool in RAM
+//!    dropped`, exit 0.
 //!
-//! **The test argument** `exit_after_commit N` (ruling R62; the `kura` boot only): it exits
-//! with 0 right after its own N-th commit (`stopping after commit {n} (test)`), armed only when
-//! the start made no home and the marker file `var/state/kurafsd/test-exit` is absent; it
-//! makes that marker in the change set of that N-th commit, so a restarted instance never
-//! stops again.
+//! **The test arguments** (`decide::test_args`, each at most once, in any order):
+//! - `exit_after_commit N` (ruling R62; the `kura` boot only): it exits with 0 right after its
+//!   N-th client sync commit (`stopping after commit {n} (test)`), armed only when the start made no
+//!   home and the marker file `var/state/kurafsd/test-exit` is absent; it makes that marker in
+//!   the change set of that N-th commit, so a restarted instance never stops again.
+//! - `commit_interval_s N` (shutdown Task 7; the shutdown boots): changes are committed N
+//!   seconds old instead of `COMMIT_INTERVAL_NS`'s 5 (`Fs::set_commit_interval`), so only the
+//!   last commit on `STOP` writes what the boot wrote.
 //!
-//! Exit codes: 0 the test argument's stop; 1 a bootstrap handle is missing; 2 a bad argument;
-//! 3 no port, timer or server; 4 the port failed; 5 the pool failed or did not open.
+//! Exit codes: 0 the test argument's stop, or a `STOP`; 1 a bootstrap handle is missing; 2 a
+//! bad argument; 3 no port, timer or server; 4 the port failed; 5 the pool failed or did not
+//! open, or the last commit failed.
 
 mod blk;
+mod cloning;
 #[cfg(target_os = "sumi")]
 mod conn;
 mod decide;
 #[cfg(target_os = "sumi")]
-mod mem;
+mod device;
 mod open;
+mod versions;
 
 #[cfg(target_os = "sumi")]
 mod program {
@@ -75,32 +105,28 @@ mod program {
     use std::time::SystemTime;
 
     use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
-    use sumi_kurafs::{
-        Disk, DiskError, FormatOptions, Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ, VolumeKind,
-    };
+    use sumi_kurafs::{Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ};
     use sumi_kurafs_serve::{Fs, SkelEntry};
     use sumi_proto::Status;
     use sumi_rt::serve::{Reply, Server};
     use sumi_rt::supervise::StatusName;
     use sumi_rt::{
         Handle, Packet, SIG_SIGNALED, WAIT_FOREVER, bootstrap, clock_get, deadline_after,
-        debug_format, debug_write, handle_close, ns, port_create, port_wait, random_get,
-        timer_create, timer_set, wait_async,
+        debug_format, debug_write, handle_close, ns, port_create, port_wait, timer_create,
+        timer_set, wait_async,
     };
 
-    use crate::blk::{BlkDisk, Channel, open_blk0};
-    use crate::conn::Kurafsd;
-    use crate::decide::{NoPool, falls_back, sync_status};
-    use crate::mem::MemDisk;
+    use crate::blk::{BlkDisk, open_blk0};
+    use crate::conn::{self, Kurafsd};
+    use crate::decide::{NoPool, TestArgs, no_pool, sync_status, test_args};
     use crate::open::OPENS_PER_APP;
+    use crate::versions::VersionStore;
 
     const SECOND: u64 = 1_000_000_000;
     /// How long `/dev/blk0` may take to appear.
     const BLK_WAIT_NS: u64 = 5 * SECOND;
     /// How long the wall clock may take to appear (as `ramfsd`).
     const RTC_WAIT_NS: u64 = 2 * SECOND;
-    /// The size of the pool in RAM (the fallback).
-    const RAM_POOL_BYTES: u64 = 64 << 20;
     /// The accounts on `/boot`, read when the `etc` volume holds no `passwd`.
     const BOOT_PASSWD: &str = "/boot/etc/passwd";
     /// Where a new home's start files come from, and the ones it copies.
@@ -112,16 +138,8 @@ mod program {
     const DRAIN: usize = 64;
     /// The timer's port key (below the server's keys).
     const KEY_TIMER: u64 = 1;
-    /// The system volumes of a new pool (xtask's `kura::make_image`), each `0/0/0o755`, and the
-    /// directories of `var`.
-    const SYSTEM_VOLUMES: [(&str, VolumeKind); 5] = [
-        ("sys", VolumeKind::Sealed),
-        ("usr", VolumeKind::File),
-        ("applications", VolumeKind::File),
-        ("etc", VolumeKind::File),
-        ("var", VolumeKind::File),
-    ];
-    const VAR_DIRS: [&str; 3] = ["log", "state", "private"];
+    const KEY_LIFECYCLE: u64 = 2;
+    /// The owner of what `kurafsd` makes itself (the test argument's marker's directories).
     const SYSTEM_OWNER: Owner = Owner {
         uid: 0,
         gid: 0,
@@ -130,41 +148,8 @@ mod program {
     /// The test argument's marker file (ruling R62), below the volume `var`.
     const TEST_MARKER: [&str; 3] = ["state", "kurafsd", "test-exit"];
 
-    /// The disk the pool is on: the Kura partition of `/dev/blk0`, or memory.
-    pub enum PoolDisk {
-        Blk(Partition<BlkDisk<Channel>>),
-        Mem(MemDisk),
-    }
-
-    impl Disk for PoolDisk {
-        fn size(&self) -> u64 {
-            match self {
-                PoolDisk::Blk(d) => d.size(),
-                PoolDisk::Mem(d) => d.size(),
-            }
-        }
-
-        fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-            match self {
-                PoolDisk::Blk(d) => d.read(off, buf),
-                PoolDisk::Mem(d) => d.read(off, buf),
-            }
-        }
-
-        fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
-            match self {
-                PoolDisk::Blk(d) => d.write(off, buf),
-                PoolDisk::Mem(d) => d.write(off, buf),
-            }
-        }
-
-        fn flush(&mut self) -> Result<(), DiskError> {
-            match self {
-                PoolDisk::Blk(d) => d.flush(),
-                PoolDisk::Mem(d) => d.flush(),
-            }
-        }
-    }
+    /// The disk the pool is on: the Kura partition of `/dev/blk0`.
+    pub type PoolDisk = crate::device::Device;
 
     /// Nanoseconds since 1970 now (since boot if the wall clock was not read).
     pub fn now() -> u64 {
@@ -191,21 +176,8 @@ mod program {
         let _ = SystemTime::now();
     }
 
-    /// The test argument, `exit_after_commit N` (N at least 1), if given; any other
-    /// argument is refused with why.
-    fn exit_after(args: &[String]) -> Result<Option<u64>, String> {
-        match args {
-            [] => Ok(None),
-            [key, n] if key == "exit_after_commit" => match n.parse::<u64>() {
-                Ok(n) if n > 0 => Ok(Some(n)),
-                _ => Err(format!("exit_after_commit {n}: not a count")),
-            },
-            _ => Err(format!("unknown arguments {args:?}")),
-        }
-    }
-
     /// The pool on `/dev/blk0`'s Kura partition, read-write; else why not, with words for
-    /// the log ([`falls_back`] decides what that means).
+    /// the log ([`no_pool`] decides what that means).
     fn open_disk_pool() -> Result<Pool<PoolDisk>, (NoPool, String)> {
         let channel = open_blk0(BLK_WAIT_NS)
             .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
@@ -218,49 +190,22 @@ mod program {
             }
             Err(e) => return Err((NoPool::Gpt(e), format!("partition table: {e:?}"))),
         };
-        let part = Partition::new(disk, start, len)
+        let mut part = Partition::new(disk, start, len)
             .map_err(|e| (NoPool::Partition, format!("Kura partition: {e:?}")))?;
-        Pool::open(PoolDisk::Blk(part), Mode::ReadWrite)
+        // A malformed maintenance sector must keep the original open error
+        // and its address. Never continue a failed recovery via a normal open.
+        if let Err(e) = sumi_kurafs::purge::resume(&mut part) {
+            let why = Pool::open(&mut part, Mode::ReadOnly).err();
+            if let Some(why) = why {
+                return Err((NoPool::Open(why), format!("pool: {why:?}")));
+            }
+            return Err((
+                NoPool::Disk,
+                format!("pool: maintenance recovery refused: {e:?}"),
+            ));
+        }
+        Pool::open(PoolDisk::new(part), Mode::ReadWrite)
             .map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
-    }
-
-    /// The pool in RAM (the fallback): formatted with the system volumes, committed.
-    fn ram_pool(now: u64) -> Result<Pool<PoolDisk>, String> {
-        let mut uuids = [[0u8; 16]; 7];
-        for u in &mut uuids {
-            random_get(u).map_err(|e| format!("random: {e:?}"))?;
-        }
-        let disk = MemDisk::new(RAM_POOL_BYTES)
-            .map_err(|s| format!("no memory disk: {}", StatusName(s)))?;
-        let opts = FormatOptions {
-            pool_uuid: uuids[0],
-            device_uuid: uuids[1],
-            now_ns: now,
-        };
-        let mut pool =
-            Pool::format(PoolDisk::Mem(disk), &opts).map_err(|e| format!("format: {e:?}"))?;
-        for ((name, kind), uuid) in SYSTEM_VOLUMES.into_iter().zip(&uuids[2..]) {
-            pool.create_volume(name, *uuid, kind, SYSTEM_OWNER, now)
-                .map_err(|e| format!("volume {name}: {e:?}"))?;
-        }
-        let var = pool
-            .volume("var")
-            .ok()
-            .flatten()
-            .ok_or_else(|| "volume var".to_string())?;
-        for name in VAR_DIRS {
-            pool.create(
-                var,
-                ROOT_OBJ,
-                name.as_bytes(),
-                ObjKind::Dir,
-                SYSTEM_OWNER,
-                now,
-            )
-            .map_err(|e| format!("var/{name}: {e:?}"))?;
-        }
-        pool.commit(now).map_err(|e| format!("commit: {e:?}"))?;
-        Ok(pool)
     }
 
     /// The file at `path` below the root of volume `vol` of `fs`'s pool, if it is there (at
@@ -339,20 +284,36 @@ mod program {
         timer: Handle,
         /// The monotonic deadline the timer is armed for, and whether a wait on it is queued.
         armed: Option<u64>,
+        next_history: u64,
         watched: bool,
-        /// The test argument's count, if armed, and the commits made by this instance.
+        /// Only syncs that commit changes count for the test. A recovery commit can
+        /// happen before init even opens storage for the test client.
         exit_after: Option<u64>,
         commits: u64,
     }
 
     impl Cadence {
-        /// Arms the timer for when the oldest change is `COMMIT_INTERVAL_NS` old (`at`, wall
-        /// time), on the monotonic clock.
+        /// Wake for the next commit (wall time) or clone expiry (monotonic).
         fn arm(&mut self, k: &Kurafsd, at: Option<u64>) {
-            let Some(at) = at else {
+            let commit = at.map(|t| clock_get().saturating_add(t.saturating_sub(now())));
+            let Some(deadline) = commit
+                .into_iter()
+                .chain(k.copies.deadline())
+                .chain(k.conns.values().filter_map(|c| {
+                    c.pending
+                        .as_ref()
+                        .map(|(_, t)| t.saturating_add(120_000_000_000))
+                }))
+                .chain(k.conns.values().filter_map(|c| {
+                    c.recovery
+                        .as_ref()
+                        .map(|s| s.touched.saturating_add(300_000_000_000))
+                }))
+                .chain(Some(self.next_history))
+                .min()
+            else {
                 return;
             };
-            let deadline = clock_get().saturating_add(at.saturating_sub(now()));
             if self.watched && self.armed.is_some_and(|a| a <= deadline) {
                 return;
             }
@@ -373,16 +334,16 @@ mod program {
 
         /// One commit (with the marker first, if it is the test argument's): `Some(n)` if
         /// that was the commit the test argument stops after.
-        fn commit(&mut self, k: &mut Kurafsd) -> Result<Option<u64>, Status> {
+        fn commit(&mut self, k: &mut Kurafsd, client_sync: bool) -> Result<Option<u64>, Status> {
             let t = now();
-            let stops = self.exit_after == Some(self.commits + 1);
+            let stops = client_sync && self.exit_after == Some(self.commits + 1);
             if stops && let Err(why) = make_marker(&mut k.fs, t) {
                 let _ = debug_format(k.log, format_args!("test marker: {why}"));
             }
             let n = k.fs.pool().last_commit() + 1;
             match k.fs.commit(t) {
                 Ok(n) => {
-                    self.commits += 1;
+                    self.commits += u64::from(client_sync);
                     Ok(stops.then_some(n))
                 }
                 Err(s) => {
@@ -394,8 +355,50 @@ mod program {
         }
     }
 
+    /// Whether `packet` is the lifecycle channel's and carries a `STOP` (shutdown spec §6.5;
+    /// else it is watched again).
+    fn stop_asked(own: Option<Handle>, port: Handle, packet: &Packet) -> bool {
+        match own {
+            Some(own) if packet.key == KEY_LIFECYCLE => {
+                sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// After a `STOP` (module docs, 6): the last commit, unless the pool is in RAM; the
+    /// drain's `SYNC`s answered with it; the line; the exit code.
+    fn close(k: &mut Kurafsd, server: &mut Server) -> ExitCode {
+        let closed = k.fs.close(now());
+        let answer = sync_status(closed.map(|_| ()), k.fs.pool().is_failed());
+        for (conn, header) in std::mem::take(&mut k.syncs) {
+            let reply = Reply::status(&header, answer);
+            server.send_reply(conn, reply, k);
+        }
+        match closed {
+            Ok(n) => {
+                let _ = debug_format(k.log, format_args!("pool closed clean at commit {n}"));
+                ExitCode::SUCCESS
+            }
+            Err(s) => {
+                let _ = debug_format(
+                    k.log,
+                    format_args!("closing the pool failed: {}", StatusName(s)),
+                );
+                ExitCode::from(5)
+            }
+        }
+    }
+
     /// One packet: the server's, or the timer's.
-    fn handle(k: &mut Kurafsd, server: &mut Server, cadence: &mut Cadence, packet: &Packet) {
+    fn handle(
+        k: &mut Kurafsd,
+        server: &mut Server,
+        cadence: &mut Cadence,
+        packet: &Packet,
+        own: Option<Handle>,
+    ) -> bool {
+        let mut stopping = false;
         match packet.key {
             KEY_TIMER => {
                 cadence.watched = false;
@@ -405,8 +408,64 @@ mod program {
                 server.dispatch(packet, k);
                 // Storage ends its request opened, served before any other packet.
                 k.adopt_storage(server);
+                if let Some(task) = k.recovery_task.take() {
+                    // A publication joins before a timer commit, STOP, or another
+                    // writer. Keep consuming normal read requests in the meantime.
+                    let port = cadence.port;
+                    k.run_recovery(task, server, |srv, reader| {
+                        match port_wait(port, deadline_after(1_000_000)) {
+                            Ok(p) if stop_asked(own, port, &p) => {
+                                stopping = true;
+                                return false;
+                            }
+                            Ok(p) if p.key == KEY_TIMER => {
+                                cadence.watched = false;
+                                cadence.armed = None;
+                            }
+                            Ok(p) if srv.owns(p.key) => srv.dispatch(&p, reader),
+                            Err(sumi_rt::Error::TimedOut) | Ok(_) => {}
+                            Err(_) => return false,
+                        }
+                        true
+                    });
+                }
+                k.wake_watches(server);
             }
+            // The lifecycle channel's without a `STOP` (`stop_asked` watched it again).
             _ => {}
+        }
+        stopping
+    }
+
+    /// The no-pool state (R96): serves its nodes with `conn::NoPool` until the port fails
+    /// (every request `IO`; its supervisor's publish opens accepted, so nothing hangs).
+    fn serve_no_pool(log: Handle, outgoing: Handle) -> ExitCode {
+        let Ok(port) = port_create() else {
+            let _ = debug_write(log, "no port");
+            return ExitCode::from(3);
+        };
+        let Ok(mut server) = Server::with_allowance(port, outgoing, OPENS_PER_APP) else {
+            let _ = debug_write(log, "cannot answer on the nodes");
+            return ExitCode::from(3);
+        };
+        server.set_log(log);
+        let mut handler = conn::NoPool;
+        let own = sumi_rt::lifecycle::take();
+        if let Some(h) = own
+            && sumi_rt::lifecycle::watch(h, port, KEY_LIFECYCLE).is_err()
+        {
+            return ExitCode::from(3);
+        }
+        loop {
+            match port_wait(port, WAIT_FOREVER) {
+                Ok(packet) if stop_asked(own, port, &packet) => return ExitCode::SUCCESS,
+                Ok(packet) if server.owns(packet.key) => server.dispatch(&packet, &mut handler),
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = debug_format(log, format_args!("port failed: {e:?}"));
+                    return ExitCode::from(4);
+                }
+            }
         }
     }
 
@@ -421,8 +480,11 @@ mod program {
         };
         let code = boot.take("code_authority");
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let exit_after = match exit_after(&args) {
-            Ok(n) => n,
+        let TestArgs {
+            exit_after_commit: exit_after,
+            commit_interval_ns,
+        } = match test_args(&args) {
+            Ok(a) => a,
             Err(why) => {
                 let _ = debug_format(log, format_args!("{why}; not starting"));
                 return ExitCode::from(2);
@@ -435,21 +497,15 @@ mod program {
                 let _ = debug_format(log, format_args!("pool on blk0 at commit {n}"));
                 pool
             }
-            Err((no, why)) if falls_back(no) => match ram_pool(now()) {
-                Ok(pool) => {
-                    let _ = debug_format(
-                        log,
-                        format_args!(
-                            "no pool on blk0 ({why}); serving a pool in RAM, lost at every start"
-                        ),
-                    );
-                    pool
-                }
-                Err(e) => {
-                    let _ = debug_format(log, format_args!("no pool on blk0 ({why}); {e}"));
-                    return ExitCode::from(5);
-                }
-            },
+            Err((no, why)) if no_pool(no) => {
+                let _ = debug_format(
+                    log,
+                    format_args!(
+                        "no Kura pool on blk0 ({why}); nothing to log in to until the rescue console"
+                    ),
+                );
+                return serve_no_pool(log, outgoing);
+            }
             Err((_, why)) => {
                 let _ = debug_format(
                     log,
@@ -459,13 +515,24 @@ mod program {
             }
         };
         let uuid = pool.uuid();
-        let mut fs = Fs::new(pool, uuid);
+        let mut fs = Fs::new(pool, uuid, || {
+            let mut id = [0; 16];
+            sumi_rt::random_get(&mut id).map_err(sumi_proto::from_error)?;
+            Ok(id)
+        });
+        if let Some(ns) = commit_interval_ns {
+            fs.set_commit_interval(ns);
+        }
         let skel = skel_files();
-        let passwd = pool_file(&mut fs, "etc", &["passwd"])
-            .or_else(|| std::fs::read(BOOT_PASSWD).ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-        let made = match fs.homes_from(&passwd, &skel, now()) {
+        let passwd = fs.reconcile_homes(now()).map(|r| {
+            r.unwrap_or_else(|| {
+                pool_file(&mut fs, "etc", &["passwd"])
+                    .or_else(|| std::fs::read(BOOT_PASSWD).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default()
+            })
+        });
+        let made = match passwd.and_then(|passwd| fs.homes_from(&passwd, &skel, now())) {
             Ok((_, made)) => {
                 // Quiet when every home is there: a line only for a start that made some.
                 if made > 0 {
@@ -493,23 +560,52 @@ mod program {
             return ExitCode::from(3);
         };
         server.set_log(log);
+        let _ = debug_write(log, "serving /sys /bin /usr /applications");
+        // The shared versions' two quotas (R88); without them every start pays for its copy.
+        let versions = code.and_then(|code| match VersionStore::new(code) {
+            Ok(store) => Some(store),
+            Err(s) => {
+                let _ = debug_format(
+                    log,
+                    format_args!(
+                        "no quota for shared versions ({}); every start pays for its own copy",
+                        StatusName(s)
+                    ),
+                );
+                None
+            }
+        });
+        let own = sumi_rt::lifecycle::take();
+        if let Some(own) = own
+            && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+        {
+            let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+        }
         let mut k = Kurafsd {
+            recovery_task: None,
             log,
             fs,
             skel,
             conns: BTreeMap::new(),
             code,
+            versions,
+            waiting: BTreeMap::new(),
+            home_created: false,
             syncs: Vec::new(),
+            stages: BTreeMap::new(),
+            copies: Default::default(),
             adopting: Vec::new(),
         };
         let mut cadence = Cadence {
             port,
             timer,
             armed: None,
+            next_history: clock_get(),
             watched: false,
             exit_after,
             commits: 0,
         };
+        let mut history = sumi_kurafs::Cadence::default();
         loop {
             cadence.arm(&k, k.fs.next_commit_at());
             let packet = match port_wait(port, WAIT_FOREVER) {
@@ -519,12 +615,31 @@ mod program {
                     return ExitCode::from(4);
                 }
             };
-            handle(&mut k, &mut server, &mut cadence, &packet);
-            for _ in 0..DRAIN {
-                match port_wait(port, 0) {
-                    Ok(p) => handle(&mut k, &mut server, &mut cadence, &p),
-                    Err(_) => break,
+            // A `STOP` ends the drain: nothing after it is read (module docs, 6).
+            let mut stopping = stop_asked(own, port, &packet);
+            if !stopping {
+                stopping = handle(&mut k, &mut server, &mut cadence, &packet, own);
+                for _ in 0..DRAIN {
+                    if stopping || k.fs.pool().is_failed() {
+                        break;
+                    }
+                    match port_wait(port, 0) {
+                        Ok(p) if stop_asked(own, port, &p) => {
+                            stopping = true;
+                            break;
+                        }
+                        Ok(p) => stopping = handle(&mut k, &mut server, &mut cadence, &p, own),
+                        Err(_) => break,
+                    }
                 }
+            }
+            if stopping {
+                return close(&mut k, &mut server);
+            }
+            let now_mono = clock_get();
+            k.copies.expire(now_mono);
+            for c in k.conns.values_mut() {
+                c.expire_recovery(now_mono);
             }
             // The drain's commit: due by the policy, or asked for by a `SYNC` (which needs one
             // only if anything changed), shared by every `SYNC` drained.
@@ -535,7 +650,9 @@ mod program {
             if !k.fs.pool().is_failed()
                 && (k.fs.commit_due(now()) || (!syncs.is_empty() && changed))
             {
-                result = cadence.commit(&mut k).map(|s| stop = s);
+                result = cadence
+                    .commit(&mut k, !syncs.is_empty() && changed)
+                    .map(|s| stop = s);
             }
             // A pool that failed (before the commit or in it) may have lost what was written.
             let answer = sync_status(result, k.fs.pool().is_failed());
@@ -546,6 +663,18 @@ mod program {
             if k.fs.pool().is_failed() {
                 let _ = debug_write(log, "the pool failed; stopping (a restart reopens it)");
                 return ExitCode::from(5);
+            }
+            let mono = clock_get();
+            // Re-evaluate the ordinary UTC policy on provisioning, even if the
+            // initial scan has finished. Dirty state still defers the cut.
+            if stop.is_none()
+                && (std::mem::take(&mut k.home_created) || mono >= cadence.next_history)
+            {
+                let t = now();
+                let more = k.fs.history_tick(&mut history, t, mono).unwrap_or(false);
+                // Yield between decisions. Slow down on refusal and idle.
+                cadence.next_history =
+                    mono.saturating_add(if more { 250_000_000 } else { 60_000_000_000 });
             }
             if let Some(n) = stop {
                 let _ = debug_format(log, format_args!("stopping after commit {n} (test)"));

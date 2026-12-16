@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::runqueue::Link;
 use super::timer::TimerRef;
-use crate::arch::x86_64::context::{self, UserContext};
+use crate::arch::context::{self, UserContext};
 use crate::mm::heap::ChargeContext;
 use crate::mm::kstack::{self, KernelStack};
 use crate::object::job::Charge;
@@ -399,7 +399,7 @@ impl Thread {
         // SAFETY: nothing else touches the cells any more (the caller's contract): no core
         // runs the thread, saves or restores its context, or switches to it.
         let (stack, user) = unsafe { (&mut *self.stack.get(), &mut *self.user.get()) };
-        drop(user.take());
+        *user = None;
         let kstack = stack
             .kstack
             .take()

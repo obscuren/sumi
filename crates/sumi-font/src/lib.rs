@@ -6,6 +6,11 @@ extern crate std;
 
 include!(concat!(env!("OUT_DIR"), "/glyphs.rs"));
 
+/// Coverage masks shared by early boot and the trusted display service.
+pub static ENSO: &[u8; 110 * 110] = include_bytes!(concat!(env!("OUT_DIR"), "/enso.mask"));
+pub static WORD: &[u8; 128 * 32] = include_bytes!(concat!(env!("OUT_DIR"), "/word.mask"));
+pub static HINT: &[u8; 170 * 20] = include_bytes!(concat!(env!("OUT_DIR"), "/hint.mask"));
+
 /// Number of printable ASCII glyphs (U+0020..=U+007E) at the start of the atlas.
 const ASCII_COUNT: usize = 0x7F - 0x20;
 
@@ -25,6 +30,13 @@ pub fn glyph(c: char) -> &'static [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enso_has_a_brush_and_a_clear_centre() {
+        let ink = ENSO.iter().filter(|&&c| c >= 128).count();
+        assert!((1000..4200).contains(&ink), "{ink}");
+        assert_eq!(ENSO[55 * 110 + 55], 0);
+    }
 
     #[test]
     fn space_is_blank() {

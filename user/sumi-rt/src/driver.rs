@@ -21,10 +21,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use sumi_abi::MSG_MAX_HANDLES;
-use sumi_input::{Dropping, Nodes};
+use sumi_input::{Batch, Dropping, Nodes};
 use sumi_proto::device::{DEVICE_INFO_MAX, DeviceInfo};
 use sumi_proto::header::{HEADER_LEN, Header};
-use sumi_proto::input::{Events, InputEvent, MAX_EVENTS};
+use sumi_proto::input::{Events, InputEvent, InputReset, MAX_EVENTS};
 use sumi_proto::{Status, UNSUPPORTED};
 
 use crate::serve::{Handler, OpenRequest, Reply, Server};
@@ -464,15 +464,24 @@ impl InputServer {
         }
     }
 
+    /// Service this deadline even when no hardware interrupt arrives.
+    pub fn retry_at(&self) -> Option<u64> {
+        self.input.nodes.retry_at()
+    }
+
     /// Writes every queued event to its reader, in messages of up to 64.
     pub fn flush(&mut self) {
         let (server, buf, log) = (&self.server, &mut self.buf, self.input.log);
         self.input.nodes.flush(
-            |reader, events| {
-                let n = Events {
-                    events: events.to_vec(),
+            crate::clock_get(),
+            |reader, batch| {
+                let n = match batch {
+                    Batch::Events(events) => Events {
+                        events: events.to_vec(),
+                    }
+                    .encode(buf),
+                    Batch::Reset(generation) => InputReset { generation }.encode(buf),
                 }
-                .encode(buf)
                 .map_err(|_| Error::Invalid)?;
                 server.send_event(reader, &buf[..n])
             },

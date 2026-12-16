@@ -186,6 +186,7 @@
 //! takes the PCI configuration lock and releases memory objects. Ports, timers and interrupt
 //! objects assert it in their `Drop` (interrupts are on).
 
+use crate::arch::interrupts;
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use core::cell::UnsafeCell;
@@ -196,7 +197,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use sumi_abi::{
     Error, Handle, OBSERVERS_PER_OBJECT, PACKET_SIGNAL, Packet, SIG_EXITED, WAIT_FOREVER,
 };
-use x86_64::instructions::interrupts;
 
 use super::Object;
 use super::channel::{End, EndWatch};
@@ -742,6 +742,7 @@ impl Waitable {
             | Object::Dma(_)
             | Object::HardwareAuthority(_)
             | Object::CodeAuthority(_)
+            | Object::PowerAuthority(_)
             | Object::Memory(_)
             | Object::Quota(_)
             | Object::Job(_)
@@ -853,6 +854,7 @@ pub fn wake_waiters_of(object: &Object) {
         | Object::Dma(_)
         | Object::HardwareAuthority(_)
         | Object::CodeAuthority(_)
+        | Object::PowerAuthority(_)
         | Object::Memory(_)
         | Object::Quota(_)
         | Object::Job(_)
@@ -915,6 +917,7 @@ pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
         | Object::Dma(_)
         | Object::HardwareAuthority(_)
         | Object::CodeAuthority(_)
+        | Object::PowerAuthority(_)
         | Object::DebugLog
         | Object::Memory(_)
         | Object::Quota(_)
@@ -943,6 +946,7 @@ fn signals_of(object: &Object) -> u32 {
         | Object::Dma(_)
         | Object::HardwareAuthority(_)
         | Object::CodeAuthority(_)
+        | Object::PowerAuthority(_)
         | Object::Memory(_)
         | Object::Quota(_)
         | Object::Job(_)
@@ -1597,7 +1601,7 @@ pub(crate) mod tests {
     };
 
     use super::*;
-    use crate::arch::x86_64::percpu::{self, MAX_CPUS};
+    use crate::arch::percpu::{self, MAX_CPUS};
     use crate::ktest::ktest;
     use crate::mm::vmm::AddressSpace;
     use crate::object::channel::{self, END_RIGHTS, End, Message};

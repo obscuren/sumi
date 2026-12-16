@@ -53,6 +53,7 @@
 //! only handle is `Handle(1)`, the reading end of its bootstrap channel, whose one message
 //! holds the handles it was given and their names.
 
+use crate::arch::interrupts;
 use alloc::collections::LinkedList;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -67,7 +68,6 @@ use sumi_abi::{
     SPAWN_NAME_MAX, Stamp, THREAD_RIGHTS, rights,
 };
 use sumi_elf::ElfError;
-use x86_64::instructions::interrupts;
 
 use super::identity::Identity;
 use super::loader::{self, ElfSource, LoadError, Loaded};
@@ -1053,12 +1053,12 @@ mod tests {
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
-    use x86_64::instructions::interrupts;
+    use crate::arch::interrupts;
 
     use sumi_abi::{JobLimits, KILL_BY_MANAGE, SIG_PEER_CLOSED, SIG_READABLE, VMO_FROZEN_RIGHTS};
 
     use super::*;
-    use crate::arch::x86_64::{cpu, percpu, smp};
+    use crate::arch::{percpu, smp};
     use crate::klog::{self, kinfo};
     use crate::ktest::ktest;
     use crate::mm::pmm;
@@ -1258,7 +1258,7 @@ mod tests {
         // Final review item 11 (Task 3b M3): device memory is never read by the kernel, so a
         // process is never made from it (`SYS_SPAWN` refuses it first; the loader's read is
         // refused too), and nothing is left charged.
-        use crate::arch::x86_64::pci;
+        use crate::arch::pci;
         use crate::object::dma::tests::DISK;
 
         // The virtio disk's BAR 4, as `memory`'s physical-object test: no live object holds it.
@@ -1682,7 +1682,7 @@ mod tests {
             .expect("pingpong loads")
             .1
         });
-        let tick = 1_000_000_000 / u64::from(crate::arch::x86_64::apic::TIMER_HZ);
+        let tick = 1_000_000_000 / u64::from(crate::time::TIMER_HZ);
         let start = time::nanos_since_boot();
         while bouncers.iter().any(|p| p.status().is_none()) {
             assert!(
@@ -1757,7 +1757,7 @@ mod tests {
         let field =
             |i: usize| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().expect("16 bytes"));
         let (deadline, woke) = (field(0), field(1));
-        let tick = 1_000_000_000 / u64::from(crate::arch::x86_64::apic::TIMER_HZ);
+        let tick = 1_000_000_000 / u64::from(crate::time::TIMER_HZ);
         let late = woke.saturating_sub(deadline);
         kinfo!(tag: "sched", "the blocker at 24 woke {late} ns after its deadline");
         assert!(
@@ -1901,7 +1901,7 @@ mod tests {
         // the steal assertion, and one that steals late fails all three. A run whose setup
         // did not hold (`None`: H lost C before the wake-up) is one of the three and shows
         // nothing: the test still needs one run that held and was in time.
-        let tick = 1_000_000_000 / u64::from(crate::arch::x86_64::apic::TIMER_HZ);
+        let tick = 1_000_000_000 / u64::from(crate::time::TIMER_HZ);
         let mut waits = [None; 3];
         for (run, wait) in waits.iter_mut().enumerate() {
             *wait = tick_check_once();
@@ -1934,7 +1934,7 @@ mod tests {
         });
         let on = on.expect("the spinner's core");
         let ipis = sched::RESCHEDULE_IPIS[on as usize].load(Ordering::Relaxed);
-        let tick = 1_000_000_000 / u64::from(crate::arch::x86_64::apic::TIMER_HZ);
+        let tick = 1_000_000_000 / u64::from(crate::time::TIMER_HZ);
         let start = time::nanos_since_boot();
         spinner.kill();
         let ended = wait_ended_within(spinner, 3 * tick);
@@ -2318,7 +2318,14 @@ mod tests {
             b"debug_log\0x87\0",
         )
         .expect("loads");
-        let sse_expected = if cpu::under_tcg() {
+        #[cfg(target_arch = "aarch64")]
+        let sse_expected = if crate::arch::context::traps_divide_by_zero() {
+            Killed { vector: 19 }
+        } else {
+            Exited(2)
+        };
+        #[cfg(target_arch = "x86_64")]
+        let sse_expected = if crate::arch::cpu::under_tcg() {
             kinfo!(tag: "user", "under QEMU TCG, which never raises #XM: the SSE case only sets ZE");
             Exited(2)
         } else {
@@ -2327,7 +2334,11 @@ mod tests {
         assert_eq!(wait_ended_within(&sse, 10_000_000_000), Some(sse_expected));
         assert_eq!(
             wait_ended_within(&x87, 10_000_000_000),
-            Some(Killed { vector: 16 })
+            Some(if cfg!(target_arch = "aarch64") {
+                sse_expected
+            } else {
+                Killed { vector: 16 }
+            })
         );
         fpu_tls_cores(&bystander, &ours);
         drop((bystander, ours, sse, x87));

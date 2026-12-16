@@ -46,11 +46,22 @@ mod allocator;
 mod btree;
 mod check;
 mod chunks;
+mod clone;
+pub use clone::{CloneBudget, CloneSession};
 mod data;
 mod dir;
+mod identity;
 mod object;
+pub use identity::{history_cookie, version_cursor, version_identity};
+mod owners;
+mod removal;
+pub use removal::PendingHome;
 mod pool;
+pub mod purge;
+pub mod quota;
+pub mod recovery;
 mod ring;
+mod snapshot;
 mod space;
 mod store;
 mod volume;
@@ -61,8 +72,14 @@ mod tests;
 pub use check::{CheckReport, DamagedItem};
 pub use dir::{DirEntry, DirPage};
 pub use disk::{Disk, DiskError, Partition};
+pub use format::history::{Guid, Kind as SnapshotKind};
 pub use object::Stat;
 pub use pool::{FormatOptions, Pool, RootInfo, Usage};
+pub use snapshot::timing::{Audit, Cadence, Reason};
+pub use snapshot::{
+    CleanEntry, CleanPlan, Edit, HoldToken, Outcome, Removal, Retention, SavedSet, SnapshotId,
+    SnapshotInfo, SnapshotReader, SnapshotRequest,
+};
 pub use volume::VolumeInfo;
 
 /// The size of a block, the unit the pool is laid out and checksummed in.
@@ -151,6 +168,8 @@ pub enum Error {
     NotDir,
     IsDir,
     NotEmpty,
+    /// A hold, reader or unfinished ownership transfer conflicts with this operation.
+    Busy,
     InvalidName,
     Invalid,
     NoSpace,
@@ -212,6 +231,8 @@ pub enum Event {
     /// succeeding. If the block was the volume's it leaks, and the check reports it (R27, R33).
     /// `addr` is its first logical block.
     DeadSkipped { addr: u64 },
+    /// A background transfer could not obtain one step's metadata credits.
+    WorkDeferred { volume: VolId, metadata: u64 },
     /// A file's data extent `addr` (its first logical block) was let go but not released: the
     /// allocator does not hold it as allocated, not pending, in a DATA chunk. It leaks, and the
     /// check reports it; the commit goes on (R26).

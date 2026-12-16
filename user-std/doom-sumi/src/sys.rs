@@ -327,6 +327,9 @@ fn close_all(handles: &[Handle], info: &MsgInfo) {
 fn crash() -> ! {
     // SAFETY: none: this faults, on purpose; the kernel ends the process.
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("str wzr, [{p}]", p = in(reg) 0usize, options(nostack));
+        #[cfg(target_arch = "x86_64")]
         core::arch::asm!("mov dword ptr [{p}], 0", p = in(reg) 0usize, options(nostack));
     }
     unreachable!("a write to address 0 faults")
@@ -353,7 +356,28 @@ fn mark(path: &[u8]) {
 /// `exit` (Quit, an error, or a borrow channel closing).
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
-    // SAFETY: `argc` and `argv` are the C program's, as `__libc_start_main` passed them.
+    // Only the no-argument invocation needs the configured default. Keep the
+    // writable C strings and pointer array alive for the entire game loop.
+    let mut option = *b"-iwad\0";
+    let mut path = Vec::new();
+    let mut args;
+    let (argc, argv) = if argc == 1
+        && let Some(iwad) = option_env!("SUMI_IMAGE_IWAD")
+    {
+        path.extend_from_slice(iwad.as_bytes());
+        path.push(0);
+        // SAFETY: argc == 1 guarantees the program name at argv[0].
+        args = [
+            unsafe { *argv },
+            option.as_mut_ptr().cast(),
+            path.as_mut_ptr().cast(),
+            core::ptr::null_mut(),
+        ];
+        (3, args.as_mut_ptr())
+    } else {
+        (argc, argv)
+    };
+    // SAFETY: both vectors provide argc C strings followed by a null pointer.
     unsafe { doomgeneric_Create(argc, argv) };
     loop {
         // SAFETY: doomgeneric's own loop, after `doomgeneric_Create`.

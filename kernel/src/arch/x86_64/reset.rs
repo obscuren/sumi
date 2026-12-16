@@ -1,11 +1,13 @@
-//! Restarting the machine, for the panic page (consoles spec §8.2): the first way that works of
-//! the FADT's reset register, port 0xCF9, the keyboard controller and a triple fault.
+//! Restarting the machine, for the panic page (consoles spec §8.2) and for `system_power`
+//! (shutdown spec §7.2): the first way that works of the FADT's reset register, port 0xCF9, the
+//! keyboard controller and a triple fault.
 //!
-//! Runs in the panic path with interrupts off and every other core halted: it takes no lock,
-//! maps nothing and allocates nothing (the ACPI reset register was found, and mapped if it is
-//! in memory, at boot: `acpi::reset_register`). Each way gets [`SETTLE_NS`] to take effect
-//! before the next is tried, and says on serial which it tries, as a log line:
-//! `panic  restarting through <acpi reset register|0xcf9|keyboard controller|triple fault>`.
+//! Runs with interrupts off and every other core halted (the panic path, or `system_power`
+//! after it stopped them): it takes no lock, maps nothing and allocates nothing (the ACPI reset
+//! register was found, and mapped if it is in memory, at boot: `acpi::reset_register`). Each
+//! way gets [`SETTLE_NS`] to take effect before the next is tried, and says on serial which it
+//! tries, as a log line tagged by its caller: `panic  restarting through <acpi reset
+//! register|0xcf9|keyboard controller|triple fault>` (`power  …` from `system_power`).
 
 use x86_64::VirtAddr;
 use x86_64::instructions::port::Port;
@@ -41,13 +43,16 @@ fn pause(ns: u64) {
     }
 }
 
-fn say(way: &str) {
-    klog::panic_line("panic", format_args!("restarting through {way}"));
+/// Restarts the machine, its lines tagged `panic` (the panic path's). Never returns.
+pub fn restart() -> ! {
+    restart_tagged("panic")
 }
 
-/// Restarts the machine. Never returns: if no way works, the triple fault does (a CPU that
-/// survives one would only halt).
-pub fn restart() -> ! {
+/// Restarts the machine, saying which way it tries in lines tagged `tag` (`panic` or
+/// `power`). Never returns: if no way works, the triple fault does (a CPU that survives one
+/// would only halt).
+pub fn restart_tagged(tag: &str) -> ! {
+    let say = |way: &str| klog::panic_line(tag, format_args!("restarting through {way}"));
     x86_64::instructions::interrupts::disable();
     if let Some(reg) = acpi::reset_register() {
         say("acpi reset register");

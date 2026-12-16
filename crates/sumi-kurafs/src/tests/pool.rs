@@ -63,13 +63,66 @@ pub(super) fn copies<D: Disk>(p: &Pool<D>, ptr: &BlockPtr) -> Vec<u64> {
 /// copies, against the checksum in its parent (Task 9's check takes this over). Returns the pool
 /// blocks the kept roots reach.
 pub(super) fn verify_kept_roots<D: Disk>(disk: &mut D) -> BTreeSet<u64> {
+    verify_roots(disk, false)
+}
+
+/// Include roots owned only by history. Stage B fixtures intentionally
+/// use the ordinary walk above and add their known allocations by hand.
+pub(super) fn verify_with_history<D: Disk>(disk: &mut D) -> BTreeSet<u64> {
+    verify_roots(disk, true)
+}
+
+fn history_blocks<D: Disk>(p: &mut Pool<D>, out: &mut Vec<BlockPtr>) {
+    use crate::{
+        btree::Tree,
+        data::leaf_extents,
+        format::{
+            Node,
+            history::{DEAD_TREE, Retained},
+        },
+        volume::tree_id,
+    };
+    for (&(id, _), point) in &p.history.catalogue.rows {
+        if point.drain.is_none() {
+            Tree::open(tree_id(id).unwrap(), point.root)
+                .walk(&mut p.cache, &mut p.store, &mut |ptr, node| {
+                    out.push(*ptr);
+                    out.extend(leaf_extents(node.ok_or(Error::Invalid)?));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        if !point.list.is_null() {
+            Tree::open(DEAD_TREE, point.list)
+                .walk(&mut p.cache, &mut p.store, &mut |ptr, node| {
+                    out.push(*ptr);
+                    // Active data must be reached through the actual saved tree.
+                    // A tombstone keeps the remaining entries, never their children.
+                    if let Node::Leaf { items, .. } = node.ok_or(Error::Invalid)?
+                        && point.drain.is_some()
+                    {
+                        for (k, v) in items {
+                            out.push(Retained::decode(*k, v).unwrap().ptr);
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+}
+
+fn verify_roots<D: Disk>(disk: &mut D, history: bool) -> BTreeSet<u64> {
     let kept =
         commits(&Pool::open(&mut *disk, Mode::ReadOnly).unwrap_or_else(|e| panic!("open: {e:?}")));
     let mut reached = BTreeSet::new();
     for c in kept {
         let mut p = Pool::open_at(&mut *disk, c, Mode::ReadOnly)
             .unwrap_or_else(|e| panic!("root {c}: {e:?}"));
-        let ptrs = p.reachable().unwrap_or_else(|e| panic!("root {c}: {e:?}"));
+        let mut ptrs = p.reachable().unwrap_or_else(|e| panic!("root {c}: {e:?}"));
+        if history {
+            history_blocks(&mut p, &mut ptrs);
+        }
         for ptr in ptrs {
             for at in copies(&p, &ptr) {
                 let mut buf = vec![0u8; usize::from(ptr.blocks) * BLOCK];
@@ -1618,4 +1671,80 @@ fn a_rewind_whose_supersede_is_refused_changes_nothing() {
     assert_eq!(slot_commit(q.disk_mut(), 0, t), Some(11));
     assert_eq!(slot_commit(q.disk_mut(), 1, t), Some(71));
     clean(&mut q, "the rewind refused");
+}
+
+/// One valid but conflicting copy cannot be discarded just because the other
+/// was read first. A disk that grew still has its second label at the old end.
+#[test]
+fn conflicting_labels_stop_open_before_writing() {
+    use crate::format::Label;
+    let p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut image = p.into_disk().image().to_vec();
+    let first = Label::decode(image[..BLOCK].try_into().unwrap()).unwrap();
+    image.resize(image.len() + BLOCK, 0);
+    for block in [0, POOL_BLOCKS - 1] {
+        for revision in [false, true] {
+            let mut label = first;
+            if revision {
+                label.version += 1;
+            } else {
+                label.pool_uuid[0] ^= 1;
+            }
+            let mut disk = SimDisk::from_image(image.clone());
+            disk.write(block * BLOCK as u64, &label.encode()).unwrap();
+            disk.flush().unwrap();
+            let writes = disk.writes();
+            for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+                let err = Pool::open(&mut disk, mode).err();
+                if revision {
+                    assert_eq!(err, Some(OpenError::Unsupported));
+                } else {
+                    assert!(matches!(err, Some(OpenError::Damaged(_))), "{err:?}");
+                }
+                assert_eq!(disk.writes(), writes);
+            }
+        }
+    }
+}
+
+#[test]
+fn opening_or_rewinding_checks_all_counting_slot_copies() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    p.test_put(tkey(1), b"keep").unwrap();
+    assert_eq!(p.commit(S), Ok(1));
+    let image = p.into_disk().image().to_vec();
+    // Only the second copy of one root carries the unknown requirement.
+    // In particular a rewind to 0 must not erase a newer unsupported 1.
+    for commit in [0, 1] {
+        for incompatible in [false, true] {
+            let mut disk = SimDisk::from_image(image.clone());
+            let pos = recent_pos(commit);
+            let mut slot = read_slot(&mut disk, POOL_BLOCKS, 1, pos).unwrap();
+            if incompatible {
+                slot.incompat |= 1 << 40;
+            } else {
+                slot.ro_compat |= 1 << 40;
+            }
+            disk.write(
+                slot_block(POOL_BLOCKS, 1, pos) * BLOCK as u64,
+                &slot.encode().unwrap(),
+            )
+            .unwrap();
+            disk.flush().unwrap();
+            let writes = disk.writes();
+            assert_eq!(
+                Pool::open_at(&mut disk, 0, Mode::ReadWrite).err(),
+                Some(OpenError::Unsupported)
+            );
+            assert_eq!(
+                Pool::open(&mut disk, Mode::ReadWrite).err(),
+                Some(OpenError::Unsupported)
+            );
+            assert_eq!(
+                Pool::open(&mut disk, Mode::ReadOnly).err(),
+                incompatible.then_some(OpenError::Unsupported)
+            );
+            assert_eq!(disk.writes(), writes);
+        }
+    }
 }

@@ -99,9 +99,35 @@ impl Row {
 /// The row for `state`, the host name and the clock text ([`clock`]).
 pub fn row(state: &State, hostname: &str, clock: &str) -> Row {
     let front = state.front();
+    if front == crate::state::DESKTOP
+        && !state.reviewing()
+        && state.desktop_state().is_some_and(|s| s.enabled)
+    {
+        if let Some(w) = state.watch() {
+            let operation = if w.operation == sumi_proto::window::watch::CAPTURE {
+                "Capture"
+            } else {
+                "Automation"
+            };
+            return Row {
+                left: vec![
+                    Span::front("Ctrl+Alt+Esc to stop"),
+                    Span::plain(format!(" {operation}   {} -> {}", w.owner, w.target), SEAL),
+                ],
+                right: vec![],
+            };
+        }
+        if state.stopping() {
+            return Row {
+                left: vec![Span::front("Stopping sensitive access")],
+                right: vec![],
+            };
+        }
+    }
     let mut left = vec![Span::plain("■", SEAL)];
     left.push(Span::plain(
         match state.mark(front) {
+            Mark::None if state.reviewing() => " app permissions".to_string(),
             Mark::None => format!(" Sumi · {hostname}"),
             Mark::Login => " login".to_string(),
             Mark::Admin => " admin".to_string(),
@@ -121,7 +147,13 @@ pub fn row(state: &State, hostname: &str, clock: &str) -> Row {
         });
     }
     left.push(Span::plain(" │ ", INK));
-    left.push(Span::plain("6 —", INK));
+    left.push(if front == crate::state::DESKTOP {
+        Span::front("6 desktop")
+    } else if state.has_desktop() {
+        Span::plain("6 desktop", INK)
+    } else {
+        Span::plain("6 —", INK)
+    });
     left.push(Span::plain("   ", INK));
     left.push(if front == LOG_SCREEN {
         Span::front("12 log")
@@ -204,30 +236,154 @@ pub fn clock(unix_seconds: i64, zone: &sumi_tz::Rule) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let t = unix_seconds.saturating_add(i64::from(zone.local(unix_seconds).offset_seconds));
-    let days = t.div_euclid(86_400);
-    let secs = t.rem_euclid(86_400);
-    // 1970-01-01 was a Thursday.
-    let weekday = (days.rem_euclid(7) + 4) % 7;
-    // Days to the civil date (Howard Hinnant's `civil_from_days`), from 0000-03-01 in eras of
-    // 400 years; the year itself is not shown, so it is never formed (no overflow).
-    let z = days + 719_468;
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let t = zone.calendar(unix_seconds);
     format!(
         "{} {} {} {:02}:{:02}",
-        DAYS[weekday as usize],
-        day,
-        MONTHS[(month - 1) as usize],
-        secs / 3600,
-        secs % 3600 / 60
+        DAYS[usize::from(t.weekday)],
+        t.day,
+        MONTHS[usize::from(t.month) - 1],
+        t.hour,
+        t.minute
     )
 }
 
+#[derive(Clone, Copy)]
+pub struct Countdown {
+    pub reboot: bool,
+    pub deadline: u64,
+}
+impl Countdown {
+    fn remaining(self, now: u64) -> u64 {
+        self.deadline.saturating_sub(now).div_ceil(1_000_000_000)
+    }
+    pub fn add(self, row: &mut Row, now: u64, wall: i64, zone: &sumi_tz::Rule) {
+        // Leave consent, credential and automation indicators in control of their space.
+        if row.right.is_empty() {
+            return;
+        }
+        let left = self.remaining(now);
+        let t = zone.calendar(wall.saturating_add(left as i64));
+        let when = if left >= 3600 {
+            format!("{}:{:02} h", left / 3600, left / 60 % 60)
+        } else {
+            format!("{}:{:02}", left / 60, left % 60)
+        };
+        let action = if self.reboot { "↻ reboot" } else { "⏻ off" };
+        row.right.insert(
+            0,
+            Span::plain(
+                format!("{action} {:02}:{:02} · {when}   ", t.hour, t.minute),
+                if left <= 60 { STATUS_WARN } else { INK },
+            ),
+        );
+    }
+}
+pub struct Announcement {
+    pub countdown: Option<Countdown>,
+    pub going_down: bool,
+    pub text: String,
+    pub summary: String,
+}
+pub fn announce(
+    n: sumi_proto::screen::Notice<'_>,
+    now: u64,
+    wall: i64,
+    zone: &sumi_tz::Rule,
+) -> Announcement {
+    use sumi_proto::screen::*;
+    let reboot = n.action == sumi_proto::power::ACTION_REBOOT;
+    let c = Countdown {
+        reboot,
+        deadline: n.deadline_ns,
+    };
+    let left = c.remaining(now);
+    let end = wall.saturating_add(left as i64);
+    let t = zone.calendar(end);
+    let at = format!("{:02}:{:02}", t.hour, t.minute);
+    let action = if reboot { "reboot" } else { "power off" };
+    let (kind, body) = match n.kind {
+        NOTICE_CANCELLED => (
+            "cancelled",
+            format!(
+                "The system {} has been cancelled.",
+                if reboot { "reboot" } else { "power-off" }
+            ),
+        ),
+        NOTICE_GOING_DOWN => (
+            "going down",
+            format!(
+                "The system is {} now.",
+                if reboot { "rebooting" } else { "powering off" }
+            ),
+        ),
+        _ => {
+            let (count, unit) = if left < 60 {
+                (left, "second")
+            } else {
+                (left.div_ceil(60), "minute")
+            };
+            (
+                if n.kind == NOTICE_REMINDER {
+                    "reminder"
+                } else {
+                    "scheduled"
+                },
+                format!(
+                    "The system will {action} at {at} {} (in {count} {unit}{}).",
+                    zone.local(end).abbreviation,
+                    if count == 1 { "" } else { "s" }
+                ),
+            )
+        }
+    };
+    let mut text = format!(
+        "Broadcast message ({} {}): {body}",
+        clock(wall, zone),
+        zone.local(wall).abbreviation
+    );
+    // Never feed terminal controls from an administrator's supplied message.
+    let message: String = n.message.chars().filter(|ch| !ch.is_control()).collect();
+    if !message.is_empty() {
+        text.push(' ');
+        text.push_str(&message)
+    }
+    Announcement {
+        countdown: matches!(n.kind, NOTICE_SCHEDULED | NOTICE_REMINDER).then_some(c),
+        going_down: n.kind == NOTICE_GOING_DOWN,
+        text,
+        summary: format!("{kind} {action} at {at}"),
+    }
+}
+#[test]
+fn shutdown_messages_and_countdown() {
+    use sumi_proto::{power::*, screen::*};
+    let zone = sumi_tz::Rule::parse("CET-1").unwrap();
+    let mut n = Notice {
+        kind: NOTICE_SCHEDULED,
+        action: ACTION_POWER_OFF,
+        deadline_ns: 300_000_000_000,
+        message: "Save\x1b now",
+    };
+    let a = announce(n, 0, 46800, &zone);
+    assert_eq!(
+        a.text,
+        "Broadcast message (Thu 1 Jan 14:00 CET): The system will power off at 14:05 CET (in 5 minutes). Save now"
+    );
+    let mut row = Row {
+        right: vec![Span::plain("clock", INK)],
+        ..Default::default()
+    };
+    a.countdown
+        .unwrap()
+        .add(&mut row, 240_000_000_000, 47040, &zone);
+    assert_eq!(row.right_text(), "⏻ off 14:05 · 1:00   clock");
+    assert_eq!(row.right[0].fg, STATUS_WARN);
+    n.kind = NOTICE_CANCELLED;
+    assert!(announce(n, 0, 0, &zone).countdown.is_none());
+    n.action = ACTION_REBOOT;
+    n.kind = NOTICE_GOING_DOWN;
+    assert!(announce(n, 0, 0, &zone).text.contains("rebooting now."));
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +431,23 @@ mod tests {
     /// with 3 unseen, `12 log` in the warning colour; with the login mark on 2, `■ login` on
     /// the left.
     #[test]
+    fn desktop_label_follows_registration_and_focus() {
+        let mut s = state();
+        s.register_desktop().unwrap();
+        assert!(!span(&row(&s, "sumi", ""), "6 desktop").boxed);
+        for code in [0xe3, 0x3f] {
+            s.input(&InputEvent {
+                time_ns: 1,
+                kind: KEY,
+                code,
+                value: 1,
+            });
+        }
+        assert!(span(&row(&s, "sumi", ""), "6 desktop").boxed);
+        s.retire_desktop();
+        assert!(row(&s, "sumi", "").left_text().contains("6 —"));
+    }
+    #[test]
     fn status_row_text() {
         let mut s = state();
         let clock = "Sun 7 Dec 14:03";
@@ -315,7 +488,8 @@ mod tests {
                 .left_text()
                 .starts_with("■ Sumi · sumi")
         );
-        // No user: the time alone; another host name.
+        // No user: the time alone; another host name. Nothing attached: the log screen in
+        // front (R97).
         let fresh = State::new(Config {
             width: 1920,
             height: 1170,
@@ -326,7 +500,7 @@ mod tests {
         let r = row(&fresh, "nostromo", clock);
         assert_eq!(
             r.left_text(),
-            "■ Sumi · nostromo    [1] 2 3 4 5 │ 6 —   12 log"
+            "■ Sumi · nostromo    1 2 3 4 5 │ 6 —   [12 log]"
         );
         assert_eq!(r.right_text(), clock);
         let _ = &mut three;
@@ -390,7 +564,10 @@ mod tests {
         assert_eq!(clock(1_796_652_180 + 59, &utc), "Mon 7 Dec 14:03");
         assert_eq!(clock(1_796_738_580, &utc), "Tue 8 Dec 14:03");
         // An offset that crosses midnight: 23:30 UTC on 7 Dec at +05:30 is 05:00 on 8 Dec.
-        assert_eq!(clock(1_796_686_200, &zone("<+0530>-5:30")), "Tue 8 Dec 05:00");
+        assert_eq!(
+            clock(1_796_686_200, &zone("<+0530>-5:30")),
+            "Tue 8 Dec 05:00"
+        );
         assert_eq!(clock(1_796_686_200, &zone("<-12>12")), "Mon 7 Dec 11:30");
         assert_eq!(clock(0, &utc), "Thu 1 Jan 00:00");
         assert_eq!(clock(-1, &utc), "Wed 31 Dec 23:59");

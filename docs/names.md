@@ -16,11 +16,14 @@ Why: the owner found ink names for services "vague and arbitrary" ("Gaku has cra
 | Product | Name | Meaning | Shown in menus as |
 |---|---|---|---|
 | Shell | **Fude** (筆), command `fude` | brush | Fude |
-| Windowing system | **Kami** (紙) | paper | (not in menus) |
 | File system | **Kura Filesystem**, KuraFS (蔵): crate `sumi-kurafs`, service `kurafsd`, tool `kura` (owner, 2026-12-11) | storehouse | (not in menus) |
 | Terminal app | **Suzuri** (硯) | inkstone | Terminal |
 
-Owner-approved on 2026-12-06; narrowed to these four on 2026-12-07. Tana (file explorer) and Hanko (keyring and identity) were dropped: the file explorer is **Files**, the keyring will be **`keyringd`**.
+Phase 9 uses the descriptive name `windowd` for the window server.
+The application format is **Sumi App Bundle** (SAB). Its directory
+ends in `.app`, as in `Suzuri.app`. See [the desktop guide](desktop.md).
+
+The original product names were approved on 2026-12-06 and revised on 2026-12-07. Tana (file explorer) and Hanko (keyring and identity) were dropped: the file explorer is **Files**, the keyring will be **`keyringd`**.
 
 ## System services and commands
 
@@ -31,6 +34,8 @@ Owner-approved on 2026-12-06; narrowed to these four on 2026-12-07. Tana (file e
 | Namespace service | `nsd` (was `ma`) | phase 6, renamed in phase 7 |
 | Device manager | `devd` (was `fudebako`) | phase 6, renamed in phase 7 |
 | Display manager | `dispd` | phase 7 |
+| Window server and compositor | `windowd` | phase 9 |
+| Application broker for a desktop session | `appd` | phase 9 |
 | Console (one per screen; also the F12 log screen) | `consoled` | phase 7 |
 | Accounts service | `accountd` | phase 7 |
 | Session service (login) | `logind` | phase 7 |

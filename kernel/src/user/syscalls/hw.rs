@@ -55,6 +55,13 @@ pub(crate) fn irq_create_in(
             let line = u8::try_from(number).map_err(|_| Error::Invalid)?;
             authority.irq_isa(&process.job, line)?
         }
+        #[cfg(target_arch = "aarch64")]
+        sumi_abi::IRQ_PCI_MSI => {
+            let bdf = u16::try_from(number).map_err(|_| Error::Invalid)?;
+            let irq = authority.irq_pci(&process.job, bdf)?;
+            copy_to_user(out_msi, &irq.msi_info().to_bytes())?;
+            irq
+        }
         IRQ_MSI => {
             if number != 0 {
                 return Err(Error::Invalid);
@@ -153,17 +160,24 @@ pub(super) fn mmio_create(hw: u64, phys: u64, size: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let authority = authority_of(&process.handles.lock(), h)?;
     let vmo = authority.mmio(&process.job, phys, size)?;
+    let permissions = MMIO_RIGHTS;
+    #[cfg(target_arch = "aarch64")]
+    let permissions = if crate::arch::clock::rtc_page(phys, size) {
+        permissions & !rights::WRITE
+    } else {
+        permissions
+    };
     // The table gets a clone, so a failed insert frees nothing under the lock.
     let h = process
         .handles
         .lock()
-        .insert(Object::Memory(vmo.clone()), MMIO_RIGHTS);
+        .insert(Object::Memory(vmo.clone()), permissions);
     drop(vmo);
     Ok(h?.0)
 }
 
 /// `pci_config_read(hw, bdf, offset, width)`: reads PCI configuration space
-/// ([`pci::config_read`](crate::arch::x86_64::pci::config_read)).
+/// ([`pci::config_read`](crate::arch::pci::config_read)).
 pub(super) fn pci_config_read(hw: u64, bdf: u64, offset: u64, width: u64) -> Result<u64, Error> {
     let h = handle_arg(hw)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
@@ -172,7 +186,7 @@ pub(super) fn pci_config_read(hw: u64, bdf: u64, offset: u64, width: u64) -> Res
 }
 
 /// `pci_config_write(hw, bdf, offset, width, value)`: writes PCI configuration space
-/// ([`pci::config_write`](crate::arch::x86_64::pci::config_write)). Returns 0.
+/// ([`pci::config_write`](crate::arch::pci::config_write)). Returns 0.
 pub(super) fn pci_config_write(
     hw: u64,
     bdf: u64,

@@ -1,0 +1,390 @@
+//! An instance owns one killable job and a fresh channel. All partial
+//! spawn paths tear down the job. No program search occurs after review.
+pub(crate) use appd::admission::Lease;
+use appd::{Owner, Session, Ticket};
+use std::os::sumi::{
+    handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
+    process::{ChildExt, CommandExt},
+};
+use std::process::{Child, Command, Stdio};
+use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, PROCESS_RUNNING};
+use sumi_bundle::guest::Program;
+use sumi_proto::app::{Instance, Packet, SIZE};
+use sumi_rt::{
+    Error, Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, channel_create,
+    channel_read, channel_write, clock_get, handle_duplicate, job_create, job_kill, job_list,
+    process_info, wait_async, wait_one,
+};
+#[cfg(feature = "desktop-tests")]
+use sumi_rt::{job_usage, port_create, port_wait};
+pub fn own(h: Handle) -> OwnedHandle {
+    // SAFETY: only called on a fresh handle from a successful syscall.
+    unsafe { OwnedHandle::from_raw_handle(h.0) }
+}
+pub fn raw(h: &OwnedHandle) -> Handle {
+    Handle(h.as_raw_handle())
+}
+struct Job(OwnedHandle);
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = job_kill(raw(&self.0));
+    }
+}
+pub type Broker = Session<Option<OwnedHandle>>;
+use sumi_proto::app::action;
+pub enum Incoming {
+    Vote(sumi_proto::Stamp, sumi_proto::app::termination::Message),
+    Lifecycle,
+    Notice(sumi_exchange::notice::Message, OwnedHandle),
+    Tray(sumi_exchange::tray::Message, OwnedHandle),
+    Optional(sumi_proto::app::permissions::Request, OwnedHandle),
+    Action(sumi_proto::Stamp, action::Message, Option<OwnedHandle>),
+}
+pub struct ChildJob {
+    _lease: Option<Lease>,
+    _job: Job,
+    child: Child,
+    channel: OwnedHandle,
+    pub instance: Instance,
+    pub owner: Owner,
+    pub scratch: Option<crate::files::Scratch>,
+}
+/// Only a verified system terminal receives a private shell subtree.
+/// The program name and the manifest alone never select this profile.
+pub struct Terminal {
+    pub shortcut: Option<&'static str>,
+    pub commands: Option<OwnedHandle>,
+    pub placement: Option<appd::checkpoint::Placement>,
+    pub draft: Option<OwnedHandle>,
+    pub direct: Option<OwnedHandle>,
+    pub exchange: OwnedHandle,
+    pub user: String,
+    pub home: String,
+    pub zone: String,
+}
+impl ChildJob {
+    pub fn start(
+        parent: Handle,
+        program: Program,
+        name: &str,
+        view: OwnedHandle,
+        window_view: Option<(Handle, u16)>,
+        ticket: Ticket,
+        broker: &mut Broker,
+    ) -> Result<Self, Error> {
+        Self::spawn(
+            parent,
+            program,
+            name,
+            view,
+            window_view,
+            ticket,
+            broker,
+            None,
+        )
+    }
+    pub fn placement(&self, until: u64) -> Result<appd::checkpoint::Placement, Error> {
+        self._lease
+            .as_ref()
+            .ok_or(Error::AccessDenied)?
+            .placement(until)
+    }
+    pub fn launch_id(&self) -> Option<u64> {
+        self._lease.as_ref().map(|l| l.identity().1)
+    }
+    pub fn exchange(
+        &self,
+        q: sumi_proto::window::admission::Evidence,
+        until: u64,
+    ) -> Result<(), Error> {
+        self._lease
+            .as_ref()
+            .ok_or(Error::AccessDenied)?
+            .exchange(q, until)
+    }
+    pub fn spawn(
+        parent: Handle,
+        program: Program,
+        name: &str,
+        view: OwnedHandle,
+        window_view: Option<(Handle, u16)>,
+        ticket: Ticket,
+        broker: &mut Broker,
+        terminal: Option<Terminal>,
+    ) -> Result<Self, Error> {
+        let context = ticket.startup.ok_or(Error::Invalid)?;
+        let until = sumi_rt::deadline_after(appd::STARTUP);
+        let (mut lease, window) = match window_view {
+            Some((view, _)) => {
+                let (lease, endpoint) = Lease::reserve(view, until)?;
+                (Some(lease), Some(endpoint))
+            }
+            None => (None, None),
+        };
+        let limits = JobLimits {
+            frames: if window.is_some() { 5632 } else { 768 },
+            kernel_bytes: if terminal.is_some() {
+                12 << 20
+            } else {
+                4 << 20
+            },
+            processes: if terminal.is_some() { 7 } else { 1 },
+            threads: if terminal.is_some() { 18 } else { 2 },
+            max_priority: 16,
+            ..JobLimits::UNLIMITED
+        };
+        let job = Job(own(job_create(parent, &limits, JOB_NEW_APP)?));
+        let j = raw(&job.0);
+        let (local, remote) = channel_create()?;
+        let (channel, peer) = (own(local), own(remote));
+        let (image, len) = program.into_parts();
+        let mut cmd = Command::new(name);
+        cmd.frozen_program(image, len)
+            .current_dir("/")
+            .env_clear()
+            .session(None)
+            .terminal(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .handle("ns", view)
+            .handle("application", peer)
+            .job(own(handle_duplicate(j, JOB_RIGHTS)?));
+        if let Some(w) = window {
+            cmd.handle("window", w);
+        }
+        let placement = terminal.as_ref().and_then(|t| t.placement);
+        if let Some(t) = terminal {
+            if let Some(program) = t.shortcut {
+                cmd.env("SUMI_TERMINAL_PROGRAM", program);
+            }
+            if let Some(issuer) = t.direct {
+                cmd.handle("direct-issuer", issuer);
+            }
+            if let Some(commands) = t.commands {
+                cmd.handle("app-issuer", commands);
+            }
+            if let Some(line) = t.draft {
+                cmd.handle("editor-draft", line);
+            }
+            let shell = own(job_create(
+                j,
+                &JobLimits {
+                    // Fude stays resident while a foreground program runs.
+                    // Give the shell subtree 16 MiB within the terminal's
+                    // 22 MiB cap, leaving 6 MiB for Suzuri at full usage.
+                    frames: 4096,
+                    kernel_bytes: 8 << 20,
+                    processes: 6,
+                    threads: 16,
+                    max_priority: 16,
+                    ..JobLimits::UNLIMITED
+                },
+                0,
+            )?);
+            // Strip APP even when the creator has it. Fude never gets the job
+            // containing Suzuri or any other window.
+            cmd.env("HOME", t.home)
+                .env("USER", &t.user)
+                .env("LOGNAME", &t.user)
+                .env("TZ", t.zone)
+                .handle("shell-job", own(handle_duplicate(raw(&shell), JOB_RIGHTS)?))
+                .handle("exchange", t.exchange);
+        }
+        let child = cmd.spawn().map_err(|_| Error::Invalid)?;
+        let proc = Handle(child.process());
+        let mut pids = [0; 2];
+        if job_list(j, &mut pids)? != 1 {
+            return Err(Error::Invalid);
+        }
+        let p = process_info(j, pids[0])?;
+        if p.pid != pids[0]
+            || p.state != PROCESS_RUNNING
+            || !matches!(wait_one(proc, SIG_EXITED, 0), Err(Error::TimedOut))
+        {
+            return Err(Error::Invalid);
+        }
+        let owner = Owner {
+            pid: p.pid,
+            app: p.app,
+            uid: p.uid,
+        };
+        if let Some(l) = &mut lease {
+            l.bind(owner, until)?;
+            l.scope(window_view.ok_or(Error::Invalid)?.1, until)?;
+            if let Some(p) = placement {
+                l.restore(p, until)?
+            }
+        }
+        let this = Self {
+            _lease: lease,
+            _job: job,
+            child,
+            channel,
+            instance: ticket.instance,
+            owner,
+            scratch: None,
+        };
+        broker
+            .bind(ticket.instance, owner)
+            .map_err(|_| Error::AccessDenied)?;
+        this.send(context, None)?;
+        Ok(this)
+    }
+    fn send(&self, p: Packet, transfer: Option<OwnedHandle>) -> Result<(), Error> {
+        let mut bytes = [0; SIZE];
+        p.encode(&mut bytes).map_err(|_| Error::Invalid)?;
+        if p.handles() != usize::from(transfer.is_some()) {
+            return Err(Error::Invalid);
+        }
+        let h = raw(&self.channel);
+        if let Some(t) = transfer {
+            channel_write(h, &bytes, &[raw(&t)])?;
+            let _ = t.into_raw_handle();
+            Ok(())
+        } else {
+            channel_write(h, &bytes, &[])
+        }
+    }
+    pub fn end_message(&self, q: sumi_proto::app::termination::Message) -> Result<(), Error> {
+        if self.instance != q.instance {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = [0; SIZE];
+        let n = q.encode(&mut bytes).map_err(|_| Error::Invalid)?;
+        channel_write(raw(&self.channel), &bytes[..n], &[])
+    }
+    pub fn revoke(&mut self) {
+        self._lease = None
+    }
+    pub fn wait_end(&self, until: u64) {
+        let _ = wait_one(Handle(self.child.process()), SIG_EXITED, until);
+    }
+    pub fn deliver(&self, broker: &mut Broker) -> Result<bool, Error> {
+        if let Some(q) = broker.prepare_message(self.instance) {
+            self.end_message(q)?;
+            return Ok(true);
+        }
+        if let Some((p, t)) = broker.next(self.instance, clock_get()) {
+            self.send(p, t)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    pub fn optional(&self, op: u32, q: sumi_proto::app::permissions::Request) -> Result<(), Error> {
+        self._lease
+            .as_ref()
+            .ok_or(Error::AccessDenied)?
+            .optional(op, q)
+    }
+    pub fn restrict(&self, mask: u16) -> Result<(), Error> {
+        self._lease
+            .as_ref()
+            .ok_or(Error::AccessDenied)?
+            .scope(mask, sumi_rt::deadline_after(appd::STARTUP))
+    }
+    pub fn watch(&self, port: Handle, first: bool) -> Result<(), Error> {
+        let key = self.instance.serial.checked_mul(2).ok_or(Error::Invalid)?;
+        if first {
+            wait_async(Handle(self.child.process()), SIG_EXITED, port, key | 1)?;
+        }
+        wait_async(
+            raw(&self.channel),
+            SIG_READABLE | SIG_PEER_CLOSED,
+            port,
+            key,
+        )
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn receive(&self, broker: &mut Broker, until: u64) -> Result<(), Error> {
+        let h = raw(&self.channel);
+        let wait = own(port_create()?);
+        let port = raw(&wait);
+        wait_async(Handle(self.child.process()), SIG_EXITED, port, 1)?;
+        wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, 2)?;
+        // A reply already queued when the process exits is still authoritative.
+        let _ = port_wait(port, until)?;
+        self.read_reply(broker).and_then(|q| {
+            if matches!(q, Incoming::Lifecycle) {
+                Ok(())
+            } else {
+                Err(Error::Invalid)
+            }
+        })
+    }
+    pub fn read_reply(&self, broker: &mut Broker) -> Result<Incoming, Error> {
+        let h = raw(&self.channel);
+        let mut b = vec![0; action::MAX];
+        let mut info = MsgInfo::default();
+        let mut handles = [Handle(0)];
+        channel_read(h, &mut b, &mut handles, &mut info)?;
+        let doc = (info.handles == 1).then(|| own(handles[0]));
+        if Owner::from(&info.stamp) != self.owner {
+            return Err(Error::AccessDenied);
+        }
+        let bytes = &b[..info.bytes as usize];
+        if sumi_proto::Header::decode(bytes)
+            .is_ok_and(|h| h.ordinal == sumi_proto::app::termination::TERMINATION)
+        {
+            let m = sumi_proto::app::termination::Message::decode(bytes, info.handles as usize)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Vote(info.stamp, m));
+        }
+        if bytes.starts_with(b"SN01") {
+            let m = sumi_exchange::notice::Message::decode(bytes).map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Notice(m, doc.ok_or(Error::Invalid)?));
+        }
+        if bytes.starts_with(b"ST02") {
+            let m = sumi_exchange::tray::Message::decode(bytes).map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Tray(m, doc.ok_or(Error::Invalid)?));
+        }
+        if sumi_proto::Header::decode(bytes)
+            .map_err(|_| Error::Invalid)?
+            .ordinal
+            == action::ACTION
+        {
+            let m = action::Message::decode(bytes, info.handles as usize)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Action(info.stamp, m, doc));
+        }
+        if let Some(reply) = doc {
+            let request =
+                sumi_proto::app::permissions::Request::decode(&b[..info.bytes as usize], 1)
+                    .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Optional(request, reply));
+        }
+        let p = Packet::decode(&b[..info.bytes as usize], 0).map_err(|_| Error::Invalid)?;
+        broker
+            .receive(self.instance, &info.stamp, p, clock_get())
+            .map_err(|_| Error::AccessDenied)?;
+        Ok(Incoming::Lifecycle)
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn frames(&self) -> Result<u64, Error> {
+        Ok(job_usage(raw(&self._job.0))?.frames)
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn finish(mut self, broker: &mut Broker, until: u64) -> Result<(), Error> {
+        broker.retire(self.instance);
+        wait_one(Handle(self.child.process()), SIG_EXITED, until)?;
+        if !self.child.wait().map_err(|_| Error::Invalid)?.success() {
+            return Err(Error::Invalid);
+        }
+        if let Some(l) = self._lease.take() {
+            l.release(until)?;
+        }
+        drop(self.child);
+        drop(self.channel);
+        loop {
+            let u = job_usage(raw(&self._job.0))?;
+            if u.frames == 0 && u.kernel_bytes == 0 && u.threads == 0 && u.processes == 0 {
+                return Ok(());
+            }
+            if clock_get() >= until {
+                return Err(Error::TimedOut);
+            }
+            std::thread::yield_now();
+        }
+    }
+}

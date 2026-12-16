@@ -328,3 +328,131 @@ fn a_serving_wait_ends_at_its_deadline() {
         .count();
     assert_eq!(served as u64, deadline / MS);
 }
+
+/// A fake namespace for [`missing_keeps`]: each readable directory and what it lists.
+fn listing<'a>(dirs: &'a [(&'a str, &'a [&'a str])]) -> impl Fn(&str, &str) -> Option<bool> + 'a {
+    move |dir, name| {
+        dirs.iter()
+            .find(|(d, _)| *d == dir)
+            .map(|(_, names)| names.contains(&name))
+    }
+}
+
+/// R85: `dispd` keeps `/dev/kbd0` while `devd` has bound only the clock: the keyboard is
+/// missing (and `/boot` is not).
+#[test]
+fn keep_wait_finds_a_missing_node() {
+    let dirs: &[(&str, &[&str])] = &[("/", &["boot", "dev"]), ("/dev", &["rtc0"])];
+    assert_eq!(
+        missing_keeps(&["/boot", "/dev/kbd0"], listing(dirs)),
+        Some("/dev/kbd0".into())
+    );
+    // The first missing one, in keep order.
+    assert_eq!(
+        missing_keeps(&["/dev/mouse0", "/svc/x", "/dev/kbd0"], listing(dirs)),
+        Some("/dev/mouse0".into())
+    );
+}
+
+/// Everything bound: nothing to wait for. `/` has no parent and is always there; no keeps, no
+/// wait.
+#[test]
+fn keep_wait_all_present() {
+    let dirs: &[(&str, &[&str])] = &[
+        ("/", &["boot", "dev", "admin"]),
+        ("/dev", &["rtc0", "kbd0", "mouse0"]),
+        ("/admin/accounts", &["verify"]),
+    ];
+    let keeps = [
+        "/boot",
+        "/dev/kbd0",
+        "/dev/mouse0",
+        "/dev/rtc0",
+        "/admin/accounts/verify",
+    ];
+    assert_eq!(missing_keeps(&keeps, listing(dirs)), None);
+    assert_eq!(missing_keeps(&["/"], listing(&[])), None);
+    assert_eq!(missing_keeps(&[], listing(&[])), None);
+}
+
+/// A parent that cannot be listed yet (`/dev` before `devd` binds anything) counts as missing.
+#[test]
+fn keep_wait_unreadable_parent() {
+    let dirs: &[(&str, &[&str])] = &[("/", &["boot"])];
+    assert_eq!(
+        missing_keeps(&["/boot", "/dev/rtc0"], listing(dirs)),
+        Some("/dev/rtc0".into())
+    );
+    assert_eq!(
+        missing_keeps(&["/admin/accounts/verify"], listing(dirs)),
+        Some("/admin/accounts/verify".into())
+    );
+}
+
+/// `stop_all` (shutdown spec §6.4): the running children, last first; nothing restarts.
+#[test]
+fn stop_all_reverse() {
+    let mut s = supervisor(&[Restart::Always; 3], false);
+    assert_eq!(s.stop_all(), [2, 1, 0]);
+    for i in 0..3 {
+        assert_eq!(s.state(i), Stopped);
+    }
+    assert_eq!(s.next_deadline(), None);
+}
+
+/// A child waiting for its restart is not listed (nothing runs to stop), is dropped, and the
+/// next `tick` starts nothing.
+#[test]
+fn stop_all_skips_waiting() {
+    let mut s = supervisor(&[Restart::Always; 3], false);
+    assert_eq!(s.exited(1, Ended::Crash, 0), []);
+    assert_eq!(s.state(1), Waiting { until: 100 * MS });
+    assert_eq!(s.stop_all(), [2, 0]);
+    assert_eq!(s.state(1), Stopped);
+    assert_eq!(s.next_deadline(), None);
+    assert_eq!(s.tick(S), []);
+    assert_eq!(s.tick(1000 * S), []);
+}
+
+/// The end of a child that `stop_all` listed is expected: no restart, no give-up, and the
+/// state stays `Stopped`; a second `stop_all` finds nothing.
+#[test]
+fn stop_all_then_exit_is_quiet() {
+    let mut s = supervisor(&[Restart::Always, Restart::OnCrash], true);
+    assert_eq!(s.stop_all(), [1, 0]);
+    assert_eq!(s.exited(0, Ended::Crash, S), []);
+    assert_eq!(s.state(0), Stopped);
+    assert_eq!(s.exited(1, Ended::Clean, S), []);
+    assert_eq!(s.state(1), Stopped);
+    assert_eq!(s.tick(100 * S), []);
+    assert_eq!(s.restarts(0), 0);
+    assert_eq!(s.stop_all(), []);
+}
+
+/// After an escalation every other child is already stopped: `stop_all` has nothing left but
+/// the child that gave up, which is not running either.
+#[test]
+fn stop_all_after_escalation() {
+    let mut s = supervisor(&[Restart::Always; 3], true);
+    let mut now = 0;
+    for _ in 0..5 {
+        assert_eq!(s.exited(1, Ended::Crash, now), []);
+        now += 10 * S;
+        assert_eq!(s.tick(now), [Start(1)]);
+    }
+    assert_eq!(s.exited(1, Ended::Crash, now), [Stop(2), Stop(0), Escalate]);
+    assert_eq!(s.stop_all(), []);
+    assert_eq!(s.stop_all(), []);
+}
+
+/// A stop that comes before the start (task 4 review m17): `start` then starts nothing, and
+/// every child stays `Stopped`.
+#[test]
+fn start_after_stop_all_starts_nothing() {
+    let mut s = Supervisor::new(vec![child(Restart::Always); 2], false);
+    assert_eq!(s.stop_all(), []);
+    assert_eq!(s.start(0), []);
+    assert_eq!(s.state(0), Stopped);
+    assert_eq!(s.state(1), Stopped);
+    assert_eq!(s.tick(100 * S), []);
+}

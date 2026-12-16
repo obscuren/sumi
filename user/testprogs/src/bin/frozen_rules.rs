@@ -1,9 +1,10 @@
-//! Checks through the system calls that the system image's memory object is frozen (phase 7.8
+//! Checks through the system calls that a boot module's memory object is frozen (phase 7.8
 //! Task 1; invariants B2, M6): it refuses every write, a writable mapping by either call and a
 //! DMA pin, whatever rights a handle to it has, while reading it and mapping it executable
 //! still work. Exits with 0 if every rule held, otherwise with the number of the first check
-//! that failed. Its bootstrap: `image` (a handle to the image that the test forged with
-//! `SYSIMAGE_RIGHTS | WRITE`, which no system call makes) and `dma` (a DMA object).
+//! that failed. Its bootstrap: `image` (a handle to the module's object, the ramdisk's since
+//! phase 10 stage 4, that the test forged with `VMO_FROZEN_RIGHTS | WRITE`, which no system
+//! call makes) and `dma` (a DMA object).
 #![no_std]
 #![no_main]
 

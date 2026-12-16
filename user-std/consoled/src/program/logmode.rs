@@ -173,7 +173,7 @@ impl Console {
 
     /// Watches the reader.
     pub(super) fn log_watch(&mut self) {
-        let port = self.port;
+        let port = self.tty.port;
         let Some(lm) = self.logmode.as_mut() else {
             return;
         };
@@ -182,7 +182,7 @@ impl Console {
         }
         if let Err(e) = wait_async(lm.reader, SIG_READABLE, port, KEY_LOG) {
             lm.broken = true;
-            self.say(format_args!("cannot watch the log: {e:?}"));
+            self.tty.say(format_args!("cannot watch the log: {e:?}"));
         }
     }
 
@@ -204,7 +204,7 @@ impl Console {
             }
         }
         if !shown.is_empty() {
-            self.term.feed(shown.as_bytes());
+            self.tty.term.feed(shown.as_bytes());
         }
         match failed {
             None => self.log_watch(),
@@ -212,7 +212,7 @@ impl Console {
                 if let Some(lm) = self.lm() {
                     lm.broken = true;
                 }
-                self.say(format_args!("cannot read the log: {e:?}"));
+                self.tty.say(format_args!("cannot read the log: {e:?}"));
             }
         }
         self.log_tell();
@@ -220,7 +220,7 @@ impl Console {
 
     /// Tells `dispd` the count of unseen warnings if it is not what it was last told.
     pub(super) fn log_tell(&mut self) {
-        let Some(conn) = self.display else { return };
+        let Some(conn) = self.tty.display else { return };
         let Some(lm) = self.logmode.as_mut() else {
             return;
         };
@@ -239,7 +239,7 @@ impl Console {
             // wake), or the next attach. A full channel is tried again then; a closed
             // connection is found when its `PEER_CLOSED` is read.
             Err(Error::PeerClosed | Error::ShouldWait) => {}
-            Err(e) => self.say(format_args!("Unseen: {e:?}")),
+            Err(e) => self.tty.say(format_args!("Unseen: {e:?}")),
         }
     }
 
@@ -267,10 +267,10 @@ impl Console {
     pub(super) fn log_key(&mut self, code: u16, mods: Mods) {
         match logview::key(code, mods) {
             Some(Key::Scroll(pages)) => {
-                let page = self.term.rows().saturating_sub(1).max(1) as i32;
-                self.term.scroll_display(pages * page);
+                let page = self.tty.term.rows().saturating_sub(1).max(1) as i32;
+                self.tty.term.scroll_display(pages * page);
             }
-            Some(Key::Latest) => self.term.reset_display_offset(),
+            Some(Key::Latest) => self.tty.term.reset_display_offset(),
             Some(Key::Filter) => {
                 if let Some(lm) = self.lm() {
                     lm.view.cycle_filter();
@@ -284,13 +284,13 @@ impl Console {
     /// Clears the terminal and draws what is kept under the filter, with the footer on the
     /// last row ([`LogView::screen_text`]).
     pub(super) fn log_rebuild(&mut self) {
-        let rows = self.term.rows();
+        let rows = self.tty.term.rows();
         let Some(lm) = self.logmode.as_ref() else {
             return;
         };
         let text = lm.view.screen_text(rows);
-        self.term.reset();
-        self.term.feed(text.as_bytes());
+        self.tty.term.reset();
+        self.tty.term.feed(text.as_bytes());
     }
 }
 

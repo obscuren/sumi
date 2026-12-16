@@ -34,6 +34,7 @@ pub const LS: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -43,6 +44,7 @@ pub const CAT: sumi_args::Spec = sumi_args::Spec {
     about: "Write each FILE (standard input for none or -) to standard output.",
     flags: &[],
     operands: "[FILE]...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -65,6 +67,7 @@ pub const HEAD: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    commands: &[],
     number_flag: Some("lines"),
 };
 
@@ -87,6 +90,7 @@ pub const TAIL: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    commands: &[],
     number_flag: Some("lines"),
 };
 
@@ -115,6 +119,7 @@ pub const WC: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -173,6 +178,7 @@ pub const GREP: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "PATTERN [FILE]...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -207,6 +213,7 @@ pub const SORT: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -229,6 +236,7 @@ pub const UNIQ: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[INPUT [OUTPUT]]",
+    commands: &[],
     number_flag: None,
 };
 
@@ -257,6 +265,7 @@ pub const CUT: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -279,6 +288,7 @@ pub const TR: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "SET1 [SET2]",
+    commands: &[],
     number_flag: None,
 };
 
@@ -293,6 +303,7 @@ pub const TEE: sumi_args::Spec = sumi_args::Spec {
         about: "add to the FILEs, do not replace them",
     }],
     operands: "[FILE]...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -315,6 +326,7 @@ pub const MKDIR: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "DIR...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -337,6 +349,7 @@ pub const RM: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "FILE...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -351,6 +364,7 @@ pub const CP: sumi_args::Spec = sumi_args::Spec {
         about: "copy folders and everything in them",
     }],
     operands: "SOURCE... DEST",
+    commands: &[],
     number_flag: None,
 };
 
@@ -360,6 +374,7 @@ pub const MV: sumi_args::Spec = sumi_args::Spec {
     about: "Move SOURCE to DEST, or each SOURCE into the folder DEST.",
     flags: &[],
     operands: "SOURCE... DEST",
+    commands: &[],
     number_flag: None,
 };
 
@@ -374,6 +389,7 @@ pub const TOUCH: sumi_args::Spec = sumi_args::Spec {
         about: "set the time to SECONDS since 1970 (the owner's to set)",
     }],
     operands: "FILE...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -383,6 +399,7 @@ pub const CHMOD: sumi_args::Spec = sumi_args::Spec {
     about: "Set each FILE's mode: octal (755), or [ugoa][+-=][rwx] clauses joined by commas (+x, go-w).",
     flags: &[],
     operands: "MODE FILE...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -405,6 +422,7 @@ pub const ENV: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[NAME=VALUE]... [COMMAND [ARG]...]",
+    commands: &[],
     number_flag: None,
 };
 
@@ -414,6 +432,7 @@ pub const SLEEP: sumi_args::Spec = sumi_args::Spec {
     about: "Wait for the sum of the times: seconds, or with s, m or h after the number.",
     flags: &[],
     operands: "NUMBER[s|m|h]...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -423,6 +442,7 @@ pub const ID: sumi_args::Spec = sumi_args::Spec {
     about: "Print your user and groups, with their numbers.",
     flags: &[],
     operands: "",
+    commands: &[],
     number_flag: None,
 };
 
@@ -432,6 +452,7 @@ pub const WHOAMI: sumi_args::Spec = sumi_args::Spec {
     about: "Print your user name.",
     flags: &[],
     operands: "",
+    commands: &[],
     number_flag: None,
 };
 
@@ -441,6 +462,7 @@ pub const UPTIME: sumi_args::Spec = sumi_args::Spec {
     about: "Print the time (in the TZ zone) and how long since the machine started.",
     flags: &[],
     operands: "",
+    commands: &[],
     number_flag: None,
 };
 
@@ -463,6 +485,7 @@ pub const DATE: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "",
+    commands: &[],
     number_flag: None,
 };
 
@@ -472,6 +495,7 @@ pub const CLEAR: sumi_args::Spec = sumi_args::Spec {
     about: "Clear the terminal and its scrollback.",
     flags: &[],
     operands: "",
+    commands: &[],
     number_flag: None,
 };
 
@@ -481,6 +505,7 @@ pub const RESET: sumi_args::Spec = sumi_args::Spec {
     about: "Reset the terminal, and its input to lines with echo.",
     flags: &[],
     operands: "",
+    commands: &[],
     number_flag: None,
 };
 
@@ -509,15 +534,20 @@ pub const BOOTLOG: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "",
+    commands: &[],
     number_flag: None,
 };
 
 /// `devctl`.
 pub const DEVCTL: sumi_args::Spec = sumi_args::Spec {
     name: "devctl",
-    about: "List the drivers, or restart one (privd asks for your password).",
+    about: "Manage device drivers.",
     flags: &[],
-    operands: "list | restart NAME",
+    operands: "COMMAND [ARG]...",
+    commands: &[
+        ("list", "List device drivers."),
+        ("restart NAME", "Restart a driver after password approval."),
+    ],
     number_flag: None,
 };
 
@@ -527,6 +557,74 @@ pub const PASSWD: sumi_args::Spec = sumi_args::Spec {
     about: "Change your password, or USER's (privd asks for your password).",
     flags: &[],
     operands: "[USER]",
+    commands: &[],
+    number_flag: None,
+};
+
+pub const KURA: sumi_args::Spec = sumi_args::Spec {
+    name: "kura",
+    about: "Manage KuraFS storage and snapshots. Use bytes or KiB, MiB, GiB, TiB for sizes.",
+    commands: &[
+        ("usage [VOLUME]", "Show space usage and limits."),
+        ("snap [VOLUME] [NAME]", "Save a snapshot. Defaults to your home."),
+        ("versions PATH", "List saved versions of a file or directory."),
+        ("quota USER SIZE", "Set a home limit. Zero clears it."),
+        ("volume list", "List visible volumes."),
+        ("volume create NAME", "Create a data volume."),
+        ("volume limit NAME SIZE", "Set or clear a data volume limit."),
+        ("volume reserve NAME SIZE", "Reserve space for a data volume."),
+        ("volume remove NAME", "Remove an empty data volume."),
+        ("restore PATH", "Browse and recover. See kura restore --help."),
+        ("restore PATH --list", "Show saved IDs. Add --json for scripts."),
+        ("restore PATH --from ID", "Preview, diff, copy, replace or merge."),
+        ("restore PATH --result OP", "Check an earlier recovery operation."),
+        ("purge --list DIR", "List readable saved names in a directory."),
+        ("purge [-f] PATH", "Erase exclusive copies. Drop all pool rewinds."),
+        ("clean PATH...", "Approve each file or tree. Keep snapshots."),
+        ("clean --snapshots home/USER", "Remove eligible automatic snapshots."),
+    ],
+    flags: &[
+        sumi_args::Flag { short: Some('f'), long: "force", value: None, about: "purge: skip local confirmation. Admin approval still required" },
+        sumi_args::Flag { short: None, long: "list", value: None, about: "snap: list snapshots. purge: list saved names" },
+        sumi_args::Flag { short: None, long: "info", value: Some("ID"), about: "snap: show snapshot details" },
+        sumi_args::Flag { short: None, long: "remove", value: Some("ID"), about: "snap: remove an unheld snapshot" },
+        sumi_args::Flag { short: None, long: "warn", value: Some("SIZE"), about: "quota: warn at this usage" },
+        sumi_args::Flag { short: None, long: "snapshots", value: None, about: "clean: target automatic snapshots only" },
+        sumi_args::Flag { short: None, long: "before", value: Some("YYYY-MM-DD"), about: "clean --snapshots: strictly before midnight UTC" },
+    ],
+    operands: "COMMAND [OPTIONS] [ARG]...",
+    number_flag: None,
+};
+
+pub const SHUTDOWN: sumi_args::Spec = sumi_args::Spec {
+    name: "shutdown",
+    about: "Schedule power-off or restart. TIME is now, +MINUTES or HH:MM (default +1).",
+    flags: &[
+        sumi_args::Flag { short: Some('P'), long: "poweroff", value: None, about: "power off" },
+        sumi_args::Flag { short: Some('h'), long: "halt", value: None, about: "power off" },
+        sumi_args::Flag { short: Some('r'), long: "reboot", value: None, about: "restart" },
+        sumi_args::Flag { short: Some('c'), long: "cancel", value: None, about: "cancel a pending shutdown" },
+    ],
+    operands: "[TIME] [MESSAGE]...",
+    commands: &[],
+    number_flag: None,
+};
+
+pub const POWEROFF: sumi_args::Spec = sumi_args::Spec {
+    name: "poweroff",
+    about: "Power off now.",
+    flags: &[],
+    operands: "",
+    commands: &[],
+    number_flag: None,
+};
+
+pub const REBOOT: sumi_args::Spec = sumi_args::Spec {
+    name: "reboot",
+    about: "Restart now.",
+    flags: &[],
+    operands: "",
+    commands: &[],
     number_flag: None,
 };
 
@@ -536,6 +634,7 @@ pub const SUDO: sumi_args::Spec = sumi_args::Spec {
     about: "Run PROGRAM as root (privd asks for your password).",
     flags: &[],
     operands: "PROGRAM [ARG]...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -551,6 +650,7 @@ pub const USERADD: sumi_args::Spec = sumi_args::Spec {
         about: "the user's full name",
     }],
     operands: "NAME",
+    commands: &[],
     number_flag: None,
 };
 
@@ -566,6 +666,7 @@ pub const USERDEL: sumi_args::Spec = sumi_args::Spec {
         about: "remove the home and its files too",
     }],
     operands: "NAME",
+    commands: &[],
     number_flag: None,
 };
 
@@ -590,6 +691,7 @@ pub const USERMOD: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "NAME",
+    commands: &[],
     number_flag: None,
 };
 
@@ -604,6 +706,7 @@ pub const PS: sumi_args::Spec = sumi_args::Spec {
         about: "every process on the system, with its user (asks privd: the admin box)",
     }],
     operands: "",
+    commands: &[],
     number_flag: None,
 };
 
@@ -611,5 +714,5 @@ pub const PS: sumi_args::Spec = sumi_args::Spec {
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
-    &PASSWD, &SUDO, &USERADD, &USERDEL, &USERMOD, &PS,
+    &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
 ];

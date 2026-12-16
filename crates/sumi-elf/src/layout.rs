@@ -58,6 +58,10 @@ pub fn bytes<const N: usize>(elf: &[u8], at: usize) -> Option<[u8; N]> {
 /// The file's type (`e_type`) and its program headers; an error if `elf` is no 64-bit
 /// little-endian x86_64 ELF file or its header table lies outside it.
 pub fn headers(elf: &[u8]) -> Result<Elf, String> {
+    headers_for(elf, crate::Machine::TARGET)
+}
+
+pub fn headers_for(elf: &[u8], machine: crate::Machine) -> Result<Elf, String> {
     let u16_at = |at: usize| bytes(elf, at).map(u16::from_le_bytes);
     let u32_at = |at: usize| bytes(elf, at).map(u32::from_le_bytes);
     let u64_at = |at: usize| bytes(elf, at).map(u64::from_le_bytes);
@@ -65,8 +69,12 @@ pub fn headers(elf: &[u8]) -> Result<Elf, String> {
     if elf.get(..4) != Some(b"\x7fELF") || elf.get(4..6) != Some(&[2, 1]) {
         return Err("is no 64-bit little-endian ELF file".into());
     }
-    if u16_at(18) != Some(62) {
-        return Err("is not built for x86_64".into());
+    if u16_at(18) != Some(machine as u16) {
+        return Err(match machine {
+            crate::Machine::X86_64 => "is not built for x86_64",
+            crate::Machine::Aarch64 => "is not built for aarch64",
+        }
+        .into());
     }
     let e_type = u16_at(16).ok_or_else(short)?;
     let phoff = usize::try_from(u64_at(32).ok_or_else(short)?).map_err(|_| short())?;
@@ -164,11 +172,21 @@ pub fn interpreter(elf: &[u8], phdrs: &[Phdr]) -> Result<Option<String>, String>
 ///   holds the program headers (the static start reads them at `__ehdr_start`); it has a
 ///   RELRO run, which may start inside a page as a dynamic file's does.
 pub fn check(elf: &[u8], kind: Kind, interp: &str) -> Result<(), String> {
+    check_for(elf, kind, interp, crate::Machine::TARGET)
+}
+
+/// Check a foreign guest image without relaxing the machine check.
+pub fn check_for(
+    elf: &[u8],
+    kind: Kind,
+    interp: &str,
+    machine: crate::Machine,
+) -> Result<(), String> {
     let Elf {
         kind: e_type,
         phdrs,
         table_end,
-    } = headers(elf)?;
+    } = headers_for(elf, machine)?;
     if kind == Kind::Fixed {
         if e_type != ET_EXEC {
             return Err(format!(
@@ -176,7 +194,7 @@ pub fn check(elf: &[u8], kind: Kind, interp: &str) -> Result<(), String> {
             ));
         }
         // What the loader says of the file, word for word.
-        match crate::parse(elf) {
+        match crate::parse_headers_for(elf, elf.len() as u64, machine) {
             Ok(image) if image.kind == crate::ElfKind::Exec => {}
             Ok(_) => return Err("is not a fixed-address file".into()),
             Err(e) => return Err(e.to_string()),

@@ -18,7 +18,7 @@ use crate::sync::IrqOff;
 use crate::time;
 
 /// Timer interrupt rate.
-pub const TIMER_HZ: u32 = 250;
+pub use crate::time::TIMER_HZ;
 pub const TIMER_VECTOR: u8 = 0x20;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 

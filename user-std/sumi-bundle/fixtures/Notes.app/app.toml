@@ -1,0 +1,21 @@
+[application]
+id = "org.sumi.notes"
+name = "Notes"
+version = "1.0"
+executable = "bin/notes"
+icon = "icon.svg"
+category = "Office"
+
+[lifecycle]
+single_instance = true
+background = false
+
+[files]
+accepts = ["text/plain", "text/markdown"]
+
+[permissions.optional]
+hotkey = "Create a note from another application"
+
+[actions.new-document]
+description = "Create a new document"
+arguments = []

@@ -77,17 +77,17 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::arch::vm::PageTableFlags;
+use crate::arch::vm::{PhysAddr, VirtAddr};
 use sumi_abi::{Error, layout};
 use sumi_elf::{EHDR_SIZE, ElfError, ElfImage, ElfKind, Segment};
-use x86_64::structures::paging::PageTableFlags;
-use x86_64::{PhysAddr, VirtAddr};
 
 use crate::boot;
 use crate::mm::heap;
 use crate::mm::vmm::{Access, AddressSpace, MapError};
 use crate::object::job::Job;
 use crate::object::memory::MemoryObject;
-use crate::random;
+use crate::placement;
 
 const PAGE_SIZE: u64 = 4096;
 
@@ -236,21 +236,7 @@ pub fn load_linked<S: ElfSource + ?Sized>(
     interp: Option<&dyn ElfSource>,
 ) -> Result<Loaded, LoadError> {
     let image = read_headers(job, elf)?;
-    let limit = match image.kind {
-        ElfKind::Exec => layout::EXEC_END,
-        ElfKind::Dyn => layout::IMAGE_SPAN_MAX,
-    };
-    if span(&image) > limit {
-        return Err(LoadError::Elf(ElfError::SegmentNotUser));
-    }
-    // A fixed-address file names its own addresses: none in the first page, so that address 0
-    // is mapped in no program and a null pointer faults (a position-independent file lies at
-    // its base, far above).
-    let low = image.segments.iter().map(|s| s.vaddr).min().unwrap_or(0);
-    if matches!(image.kind, ElfKind::Exec) && !image.segments.is_empty() && low < layout::EXEC_START
-    {
-        return Err(LoadError::Elf(ElfError::SegmentNotUser));
-    }
+    placement::validate(&image).map_err(LoadError::Elf)?;
     // The run-time linker of a file that names one: its headers, and where in the program
     // (as the file counts addresses) the program's own headers are.
     let linker = match (image.interp, interp) {
@@ -265,7 +251,7 @@ pub fn load_linked<S: ElfSource + ?Sized>(
             })?;
             if linker.kind != ElfKind::Dyn
                 || linker.interp
-                || span(&linker) > layout::INTERP_SPAN_MAX
+                || placement::span(&linker) > layout::INTERP_SPAN_MAX
             {
                 return Err(not_plain);
             }
@@ -275,16 +261,12 @@ pub fn load_linked<S: ElfSource + ?Sized>(
             Some((source, linker, headers))
         }
     };
-    let [r_image, r_stack, r_linker] = random_numbers();
-    let base = match image.kind {
-        ElfKind::Exec => 0,
-        // The highest base plus the largest span ends below the linker's zone
-        // (`zones_do_not_overlap`).
-        ElfKind::Dyn => layout::random_start(layout::IMAGE_BASE, r_image),
-    };
-    // The program's own, whatever its linker's file asks for.
-    let stack_size = sumi_elf::main_stack_size(&image);
-    let stack_top = layout::stack_top(r_stack);
+    let placement::Placement {
+        base,
+        stack_size,
+        stack_top,
+        interpreter_base,
+    } = placement::choose(&image);
     // Dropping `space` on an early return frees whatever was mapped so far.
     let mut space = AddressSpace::new_user(job).ok_or(LoadError::OutOfMemory)?;
     for seg in &image.segments {
@@ -295,7 +277,7 @@ pub fn load_linked<S: ElfSource + ?Sized>(
         Some((source, linker, headers)) => {
             // In a zone of its own: the highest base plus the largest span ends below the
             // heap's zone, and no image reaches up to it (`zones_do_not_overlap`).
-            let linker_base = layout::random_start(layout::INTERP_BASE, r_linker);
+            let linker_base = interpreter_base;
             for seg in &linker.segments {
                 load_segment(&mut space, source, seg, linker_base)?;
             }
@@ -330,30 +312,6 @@ pub fn load_linked<S: ElfSource + ?Sized>(
         linker_base,
         stack_top,
     })
-}
-
-/// How much address space `image` spans from address 0 (its load base, for a
-/// position-independent file) to the end of its last segment.
-fn span(image: &ElfImage) -> u64 {
-    // `parse_headers` guarantees vaddr + memsz <= USER_TOP for every segment, so no sum
-    // overflows.
-    let end = image.segments.iter().map(|s| s.vaddr + s.memsz).max();
-    end.unwrap_or(0)
-}
-
-/// Three random numbers from the kernel's generator: one for the image's base, one for the
-/// main stack's top, one for the run-time linker's base (drawn for every load, used only
-/// for a program that has a linker). The bytes are wiped once read: where a program lies is
-/// its secret.
-fn random_numbers() -> [u64; 3] {
-    let mut bytes = [0u8; 24];
-    random::fill(&mut bytes);
-    let mut numbers = [0u64; 3];
-    for (n, b) in numbers.iter_mut().zip(bytes.as_chunks::<8>().0) {
-        *n = u64::from_le_bytes(*b);
-    }
-    random::wipe(&mut bytes);
-    numbers
 }
 
 /// Reads and checks the headers of the image `elf` holds: its ELF header, then as many bytes
@@ -491,6 +449,10 @@ fn copy_segment<S: ElfSource + ?Sized>(
             let dst = unsafe { core::slice::from_raw_parts_mut(at, (hi - lo) as usize) };
             // On error `load` drops `space`, which frees every frame mapped so far.
             elf.read(seg.file_offset + (lo - vaddr), dst)?;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if seg.executable {
+            crate::arch::vm::sync_code(frame);
         }
     }
     Ok(())
@@ -707,7 +669,7 @@ mod tests {
         b[0..4].copy_from_slice(b"\x7fELF");
         (b[4], b[5], b[6]) = (2, 1, 1);
         b[16..18].copy_from_slice(&e_type.to_le_bytes());
-        b[18..20].copy_from_slice(&62u16.to_le_bytes());
+        b[18..20].copy_from_slice(&(sumi_elf::Machine::TARGET as u16).to_le_bytes());
         b[24..32].copy_from_slice(&vaddr.to_le_bytes());
         b[32..40].copy_from_slice(&64u64.to_le_bytes());
         b[54..56].copy_from_slice(&56u16.to_le_bytes());
@@ -1271,7 +1233,7 @@ mod tests {
         // two more records seldom show).
         assert!(kernel_s >= job_c.usage().kernel_bytes);
         assert_eq!(holder.usage(), held);
-        crate::arch::x86_64::serial::serial_println!(
+        crate::arch::serial::serial_println!(
             "executable_object_is_shared: {all_pages} pages, {shared_pages} shared ({text_pages} \
              of code) in {records} records; {frames_c} frames copied, {frames_s} shared; \
              {} and {kernel_s} kernel bytes",
@@ -1375,7 +1337,7 @@ mod tests {
         b[0..4].copy_from_slice(b"\x7fELF");
         (b[4], b[5], b[6]) = (2, 1, 1);
         b[16..18].copy_from_slice(&3u16.to_le_bytes());
-        b[18..20].copy_from_slice(&62u16.to_le_bytes());
+        b[18..20].copy_from_slice(&(sumi_elf::Machine::TARGET as u16).to_le_bytes());
         b[24..32].copy_from_slice(&0x100u64.to_le_bytes());
         b[32..40].copy_from_slice(&64u64.to_le_bytes());
         b[54..56].copy_from_slice(&56u16.to_le_bytes());
@@ -1393,12 +1355,31 @@ mod tests {
         header(120, flags, offset, vaddr, filesz, memsz);
         // lea rsi, [rip + 0x1ef9] (0x2000); movzx edi, byte [rsi]; movzx eax, byte
         // [rsi + 0x20]; shl eax, 8; or edi, eax; mov eax, 2 (exit); syscall; ud2.
+        #[cfg(target_arch = "x86_64")]
         const CODE: [u8; 28] = [
             0x48, 0x8d, 0x35, 0xf9, 0x1e, 0x00, 0x00, 0x0f, 0xb6, 0x3e, 0x0f, 0xb6, 0x46, 0x20,
             0xc1, 0xe0, 0x08, 0x09, 0xc7, 0xb8, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b,
         ];
         assert_eq!(sumi_abi::SYS_EXIT, 2);
+        #[cfg(target_arch = "x86_64")]
         b[0x100..0x100 + CODE.len()].copy_from_slice(&CODE);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // adr x1,.+0x1f00, ldrb w0,[x1], ldrb w2,[x1,#32],
+            // orr w0,w0,w2,lsl #8, mov x8,#2, svc #0, brk #0.
+            let words = [
+                0x1000f801u32,
+                0x39400020,
+                0x39408022,
+                0x2a022000,
+                0xd2800048,
+                0xd4000001,
+                0xd4200000,
+            ];
+            for (dst, word) in b[0x100..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+        }
         b[offset as usize] = 0x5a;
         b
     }
@@ -1567,10 +1548,11 @@ mod tests {
 
     ktest!(bad_relocations_exit_103, {
         // Invariant P6: a program whose relocation tables its start code cannot apply ends
-        // with 103 before `main`, relocating nothing. The file: `exit_zero` with the entry
+        // with 103 before `main`, relocating nothing. The file: `relro_write` with the entry
         // size of its packed relocation table (`DT_RELRENT`, 8) changed in its dynamic
         // section, which the kernel does not read: it loads as any file.
-        let mut elf = TEST_EXIT_ZERO_ELF.to_vec();
+        // Use a program with a real function table. LTO can remove all relocations from exit_zero.
+        let mut elf = TEST_RELRO_WRITE_ELF.to_vec();
         let u64_at =
             |elf: &[u8], at: usize| u64::from_le_bytes(elf[at..at + 8].try_into().unwrap());
         let phoff = u64_at(&elf, 32) as usize;
@@ -1593,7 +1575,7 @@ mod tests {
         let job = job_of_frames(1024);
         let mut status = None;
         let log = crate::klog::capture(|| {
-            status = Some(run_program(&job, &elf, "exit_zero"));
+            status = Some(run_program(&job, &elf, "relro_write"));
         });
         let code = sumi_elf::reloc::EXIT_BAD_RELOCATION;
         assert_eq!(code, 103);
@@ -2000,7 +1982,7 @@ mod tests {
             || load_linked(&job, &copied, None),
             |_| assert_eq!(file.mappings(), 0),
         );
-        crate::arch::x86_64::serial::serial_println!(
+        crate::arch::serial::serial_println!(
             "shared_load_out_of_memory_sweep: {given} frames shared ({} records), {all} copied",
             records(elf)
         );
@@ -2069,7 +2051,7 @@ mod tests {
                 assert_segments(&loaded.space, TEST_INTERP_STUB_ELF, linker_base);
             },
         );
-        crate::arch::x86_64::serial::serial_println!(
+        crate::arch::serial::serial_println!(
             "linked_load_out_of_memory_sweep: {given} frames with the linker, {alone} without"
         );
         // The linker's load takes frames of its own (its page tables, its copied pages), and

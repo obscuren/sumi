@@ -30,22 +30,28 @@ use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[cfg(target_arch = "x86_64")]
 use sumi_proto::device::Bus;
 use sumi_proto::dir;
 use sumi_proto::from_error;
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::rtc::{GET_TIME, GetTime, Time};
 use sumi_proto::{BAD_MESSAGE, IO, NOT_FOUND, Status, UNAVAILABLE, UNSUPPORTED, kind};
-use sumi_rt::driver::{IoPorts, holds_no_namespace, take_device};
+use sumi_rt::driver::holds_no_namespace;
+#[cfg(target_arch = "x86_64")]
+use sumi_rt::driver::{IoPorts, take_device};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
-    Error, Handle, MsgInfo, bootstrap, debug_format, debug_write, handle_close, port_create,
+    Error, Handle, MsgInfo, bootstrap, debug_format, debug_write, handle_close, lifecycle,
+    port_create,
 };
 
 /// The node `devd` binds at `/dev/rtc0` (`publish = rtc:/dev/rtc0`).
 const NODE: &str = "rtc";
 /// The CMOS index port (bit 7 is the NMI mask: kept clear) and its data port.
+#[cfg(target_arch = "x86_64")]
 const INDEX: u16 = 0x70;
+#[cfg(target_arch = "x86_64")]
 const DATA: u16 = 0x71;
 
 /// What a connection is.
@@ -57,13 +63,34 @@ enum Conn {
     Client,
 }
 
+#[cfg(target_arch = "aarch64")]
+enum Clock {
+    Pl031(u64),
+    Firmware(i64),
+}
+
 struct Rtc {
+    #[cfg(target_arch = "aarch64")]
+    clock: Clock,
+    #[cfg(target_arch = "x86_64")]
     ports: IoPorts,
     conns: BTreeMap<u64, Conn>,
 }
 
 impl Rtc {
     /// The clock now, in Unix seconds; `IO` if a port failed or the registers hold no time.
+    #[cfg(target_arch = "aarch64")]
+    fn now(&self) -> Result<i64, Status> {
+        match self.clock {
+            // SAFETY: devd supplied a read-only PL031 page, mapped until exit.
+            // RTCDR at offset zero counts seconds since the Unix epoch.
+            Clock::Pl031(base) => Ok(i64::from(unsafe { (base as *const u32).read_volatile() })),
+            Clock::Firmware(epoch) => epoch
+                .checked_add((sumi_rt::clock_get() / 1_000_000_000) as i64)
+                .ok_or(IO),
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
     fn now(&self) -> Result<i64, Status> {
         let mut failed = false;
         let cmos = sumi_rtc::read_stable(|reg| {
@@ -163,22 +190,45 @@ fn main() -> i64 {
         let _ = debug_write(log, "missing outgoing");
         return 1;
     };
-    let (info, handles) = match take_device(&mut boot) {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = debug_format(log, format_args!("no device: {e:?}"));
+    #[cfg(target_arch = "aarch64")]
+    let clock = if let Some(page) = boot.take("pl031") {
+        let Ok(base) = sumi_rt::vm::map_anywhere(page, 4096, 0) else {
+            return 1;
+        };
+        let _ = handle_close(page);
+        Clock::Pl031(base)
+    } else {
+        let Some(time) = boot.take("boot_time") else {
+            return 1;
+        };
+        let mut bytes = [0; 8];
+        if sumi_rt::vmo_read(time, 0, &mut bytes).is_err() {
             return 1;
         }
+        let _ = handle_close(time);
+        Clock::Firmware(i64::from_le_bytes(bytes))
     };
-    if !matches!(info.bus, Bus::Isa { name } if name.as_str() == "rtc") {
-        let _ = debug_write(log, "not the CMOS clock");
-        return 1;
-    }
-    let mut io = handles.io.into_iter();
-    let (Some(ports), None) = (io.next(), io.next()) else {
-        let _ = debug_write(log, "not one I/O port object");
-        return 1;
+    #[cfg(target_arch = "x86_64")]
+    let ports = {
+        let (info, handles) = match take_device(&mut boot) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = debug_format(log, format_args!("no device: {e:?}"));
+                return 1;
+            }
+        };
+        if !matches!(info.bus, Bus::Isa { name } if name.as_str() == "rtc") {
+            let _ = debug_write(log, "not the CMOS clock");
+            return 1;
+        }
+        let mut io = handles.io.into_iter();
+        let (Some(ports), None) = (io.next(), io.next()) else {
+            let _ = debug_write(log, "not one I/O port object");
+            return 1;
+        };
+        ports
     };
+    let own = lifecycle::take();
     let Ok(port) = port_create() else {
         return 2;
     };
@@ -187,10 +237,18 @@ fn main() -> i64 {
     };
     server.set_log(log);
     let mut rtc = Rtc {
+        #[cfg(target_arch = "x86_64")]
         ports,
+        #[cfg(target_arch = "aarch64")]
+        clock,
         conns: BTreeMap::new(),
     };
-    let error = server.run(&mut rtc);
-    let _ = debug_format(log, format_args!("port failed: {error:?}"));
-    3
+    // A `STOP` on its `lifecycle` (shutdown spec §6.5): nothing to save; it exits at once.
+    match server.run_until_stop(&mut rtc, own) {
+        Ok(_) => 0,
+        Err(error) => {
+            let _ = debug_format(log, format_args!("port failed: {error:?}"));
+            3
+        }
+    }
 }

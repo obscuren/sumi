@@ -4,9 +4,10 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU32, Ordering};
 
-use x86_64::instructions::interrupts;
+use crate::arch::interrupts;
 
 use crate::object::wait::WaiterList;
 use crate::sched::{self, Wake};
@@ -19,15 +20,38 @@ use crate::sched::{self, Wake};
 /// created it.
 pub struct IrqOff {
     was_enabled: bool,
+    #[cfg(target_arch = "aarch64")]
+    priority_mask: bool,
     _not_send: PhantomData<*mut ()>,
 }
 
 impl IrqOff {
+    fn for_lock() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let enabled = interrupts::are_enabled();
+            if enabled {
+                interrupts::mask_for_lock();
+            }
+            Self {
+                was_enabled: enabled,
+                priority_mask: enabled,
+                _not_send: PhantomData,
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Self::new()
+    }
+
     pub fn new() -> Self {
         let was_enabled = interrupts::are_enabled();
-        interrupts::disable();
+        if was_enabled {
+            interrupts::disable();
+        }
         IrqOff {
             was_enabled,
+            #[cfg(target_arch = "aarch64")]
+            priority_mask: false,
             _not_send: PhantomData,
         }
     }
@@ -35,6 +59,11 @@ impl IrqOff {
 
 impl Drop for IrqOff {
     fn drop(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        if self.priority_mask {
+            interrupts::restore_after_lock();
+            return;
+        }
         if self.was_enabled {
             interrupts::enable();
         }
@@ -122,7 +151,7 @@ impl<T> IrqSpinLock<T> {
 
     /// Takes the lock, in turn (see the type's docs), spinning with interrupts off until then.
     pub fn lock(&self) -> IrqSpinGuard<'_, T> {
-        let irq = IrqOff::new();
+        let irq = IrqOff::for_lock();
         // Relaxed: only the ticket's uniqueness matters here; what the holder wrote is ordered
         // by `serving`. Tickets wrap, and are only ever compared for equality: fewer than 2^32
         // can be outstanding (one per core).
@@ -138,7 +167,7 @@ impl<T> IrqSpinLock<T> {
     /// it spins; returns the guard and how many times it spun (ktest builds).
     #[cfg(feature = "ktest")]
     pub fn lock_counting(&self, queued: impl FnOnce()) -> (IrqSpinGuard<'_, T>, u64) {
-        let irq = IrqOff::new();
+        let irq = IrqOff::for_lock();
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
         queued();
         let mut spins = 0;
@@ -165,7 +194,7 @@ impl<T> IrqSpinLock<T> {
     /// core must be halted, so none can take the lock meanwhile, and no waiter skipped ever
     /// runs again.
     pub unsafe fn steal(&self) -> IrqSpinGuard<'_, T> {
-        let irq = IrqOff::new();
+        let irq = IrqOff::for_lock();
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
         // By the caller's contract the holder (if any) never uses its guard again and no
         // skipped waiter runs again, so serving this ticket leaves no other live access to the
@@ -183,7 +212,7 @@ impl<T> IrqSpinLock<T> {
     /// waits for it. Takes a ticket only if it is served at once, so a failed try leaves none
     /// behind.
     pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
-        let irq = IrqOff::new();
+        let irq = IrqOff::for_lock();
         // Acquire, paired with the Release in `Held::drop`. If `next` still equals the
         // `serving` read here, nobody holds the lock or waits, and `serving` cannot have moved
         // since (it moves only past a ticket handed out), so the ticket taken is served.
@@ -430,7 +459,7 @@ mod tests {
     }
 
     ktest!(mutex_across_cores, {
-        use crate::arch::x86_64::smp;
+        use crate::arch::smp;
 
         let cores = smp::cores();
         assert!(cores >= 2, "needs two cores");
@@ -481,7 +510,7 @@ mod tests {
         // begin at most one more hold before it: otherwise the second spins, interrupts off,
         // for as many holds as the first cares to take (invariant L7). Counted in holds, not
         // time.
-        use crate::arch::x86_64::{percpu, smp};
+        use crate::arch::{percpu, smp};
         assert!(smp::cores() >= 2, "needs two cores");
         HOG_STOP.store(false, Ordering::SeqCst);
         HOG_HOLDS.store(0, Ordering::SeqCst);
@@ -559,7 +588,7 @@ mod tests {
     });
 
     ktest!(irq_lock_restores_state, {
-        use x86_64::instructions::interrupts;
+        use crate::arch::interrupts;
         let lock = IrqSpinLock::new(5u32);
         let before = interrupts::are_enabled();
         {
@@ -595,7 +624,7 @@ mod tests {
     });
 
     ktest!(irq_lock_restores_enabled_state, {
-        use x86_64::instructions::interrupts;
+        use crate::arch::interrupts;
         let was_enabled = interrupts::are_enabled();
         interrupts::enable();
         let lock = IrqSpinLock::new(0u32);

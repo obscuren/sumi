@@ -37,7 +37,7 @@ use sumi_ps2::{KeyDecoder, MouseDecoder, MousePacket};
 use sumi_rt::driver::{InputServer, IoPorts, Irq, holds_no_namespace, raise_priority, take_device};
 use sumi_rt::{
     Handle, PACKET_USER, Packet, WAIT_FOREVER, bootstrap, clock_get, debug_format, debug_write,
-    port_create, port_queue, port_wait,
+    exit, lifecycle, port_create, port_queue, port_wait,
 };
 
 const MS: u64 = 1_000_000;
@@ -87,6 +87,8 @@ const WHEEL_ID: u8 = 3;
 const KEY_KEYBOARD: u64 = 1;
 const KEY_MOUSE: u64 = 12;
 const KEY_MORE: u64 = 2;
+/// Its lifecycle channel's key (shutdown spec §6.5): above the lines', below the server's.
+const KEY_LIFECYCLE: u64 = 1 << 61;
 /// The most bytes one drain reads before it lets the loop serve opens (and queues
 /// [`KEY_MORE`] to come back).
 const DRAIN_MAX: usize = 512;
@@ -424,6 +426,7 @@ fn main() -> i64 {
         let _ = debug_format(log, format_args!("cannot raise priority: {e:?}"));
     }
 
+    let own = lifecycle::take();
     let Ok(port) = port_create() else {
         let _ = debug_write(log, "no port");
         return 3;
@@ -456,8 +459,21 @@ fn main() -> i64 {
             &mouse_irq
         }
     };
+    // A `STOP` on its `lifecycle` (shutdown spec §6.5): it exits at once (a failed watch
+    // leaves it to be killed at its deadline).
+    if let Some(own) = own
+        && let Err(e) = lifecycle::watch(own, port, KEY_LIFECYCLE)
+    {
+        let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+    }
     loop {
-        let packet = match port_wait(port, WAIT_FOREVER) {
+        let deadline = driver.server.retry_at().unwrap_or(WAIT_FOREVER);
+        if deadline != WAIT_FOREVER && clock_get() >= deadline {
+            driver.server.flush();
+            continue;
+        }
+        let packet = match port_wait(port, deadline) {
+            Err(sumi_rt::Error::TimedOut) => continue,
             Ok(p) => p,
             Err(e) => {
                 let _ = debug_format(log, format_args!("port_wait failed: {e:?}"));
@@ -475,6 +491,15 @@ fn main() -> i64 {
                 }
             }
             KEY_MORE => driver.drain(),
+            KEY_LIFECYCLE => {
+                if let Some(own) = own {
+                    if lifecycle::read_stop(own).is_some() {
+                        exit(0);
+                    }
+                    // Not a `STOP`: dropped; watch for the next message.
+                    let _ = lifecycle::watch(own, port, KEY_LIFECYCLE);
+                }
+            }
             key if driver.server.owns(key) => driver.server.dispatch(&packet),
             _ => {}
         }

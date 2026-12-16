@@ -1,0 +1,202 @@
+# Running the Sumi desktop
+
+## Start a session
+
+Run `cargo xtask` or `cargo xtask run` with the project toolchain and QEMU
+installed. Both open graphical login on the native architecture. Use
+`cargo xtask run --console` for text login on the same guest disk. Choose
+the other guest with `--arch x86_64` or `--arch aarch64`. Each worktree
+keeps separate persistent disks in `run/disk.img` for x86 and
+`run/aarch64/disk.img` for ARM. See [running ARM](arm64.md) for firmware,
+acceleration and isolated tests.
+
+Provide at least one account in the [normal account format](../xtask/src/accounts.rs)
+in this worktree's Git-ignored `conf/accounts.local`. Graphical startup
+on ARM uses disposable test accounts for headless checks and requires the owner file for interactive login. A new disk takes its initial
+accounts from the seed. Editing the host file does not reset accounts or
+passwords already stored on Kura. Use the guest's account tools for changes.
+
+See the [KuraFS operator guide](kura.md) for `kura --help`, space usage,
+saved versions, quotas and cleanup in Fude.
+
+**Kura Stage 5 B requires a new development disk.** The layout changed
+to `0x0001_0005`. An earlier disk will return `Unsupported`. Use the
+matching older build to access its contents. There is no migration tool.
+
+If the disk has a Kura partition but this build cannot open it, `run` stops
+and leaves it in place. With QEMU stopped, use `cargo xtask kura-check
+run/disk.img` on x86 or `cargo xtask kura-check run/aarch64/disk.img` on ARM for a read-only check. For a fresh development pool, move
+the original disk to a safe location first. The next run seeds a new one.
+
+For a fresh, disposable disk with your local accounts, use
+`cargo xtask desktop --login`. This rereads the seed on each launch.
+Add `--large` for 1920×1200 instead of 1280×800. The scripted
+`desktop --login --headless` profile uses test accounts.
+
+The graphical login and the five console logins share the same account
+service. Enter your username, press Enter, type the password and press
+Enter again. The greeter uses the US keyboard layout and accepts Tab
+and pointer clicks.
+
+The greeter owns the display until login completes. Ctrl+Alt+F1 through
+F5 switch to text consoles. Ctrl+Alt+F6 returns to the graphical session.
+Ctrl+Alt+F12 shows the system log. Escape during startup also selects
+the log. Switch back to F6 to continue.
+
+| Action | Keys or control |
+|---|---|
+| Open a new Suzuri terminal | Super+Enter, the Sumi menu or Programs |
+| Search installed entries | Super+Space, type a name, Enter |
+| Review a shell command | Super+Space, Tab, type a draft, Enter. Fude waits for a separate Enter to run it. |
+| Switch windows | Hold Super, press Tab and release Super |
+| Go to a workspace | Super+1 through Super+4 |
+| Send a window to a workspace | Super+Shift+1 through Super+Shift+4 |
+| Snap, maximise or restore | Super with an arrow key |
+| Toggle fullscreen | Super+Shift+F |
+| Minimise | Super+M |
+| Close a window | Super+Esc then C |
+| Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. |
+| Copy or paste a terminal selection | Super+C or Super+V |
+| Interrupt a command | Ctrl+C |
+| Reclaim the terminal from a pixel borrower | Super+Backspace |
+| Link a text console to this desktop | Ctrl+Alt+G, then 1 through 5. Choose 0 to revoke or Escape to cancel. |
+| Lock the desktop | Sumi → Lock Screen or Ctrl+Alt+L |
+| End the desktop session | Sumi → Log Out… or Ctrl+Alt+Q, then Enter. Escape cancels. |
+
+One linked console can launch windows on this desktop. Both logins
+must be yours. Lock and logout revoke the link. Ordinary commands do
+not require a link. If logout is waiting for an application, return
+to the session to save work or explicitly confirm force quit. A timeout
+cannot make that decision for you.
+
+## Shut down or restart
+
+Choose **Sumi → Shut Down…** or **Sumi → Restart…**. Check the action
+in the protected password box and enter your password to confirm. Escape
+cancels the request. Both actions use the same policy as `sudo`.
+The login screen has no power controls.
+
+From Fude in Suzuri or on a text console, use any of these commands.
+
+| Command | Result |
+|---|---|
+| `sudo shutdown now` or `sudo poweroff` | Shut down immediately |
+| `sudo reboot` or `sudo shutdown -r now` | Restart the same VM and disk |
+| `sudo shutdown +5 Save your work` | Schedule power-off in five minutes and announce it on the text consoles |
+| `sudo shutdown -r 22:30` | Restart at the next local 22:30 |
+| `sudo shutdown -c` | Cancel a pending schedule |
+
+With no time, `shutdown` defaults to one minute. A new schedule replaces
+the previous one. The desktop clock and text console status row show the
+countdown. The schedule belongs to the machine and survives logout.
+
+At the deadline, an open desktop gives apps a chance to save. If the
+protected dialog lists blockers, Escape returns you to the session. F
+followed by Enter explicitly forces the exit and can lose unsaved work.
+A locked or busy desktop can decline shutdown. Unlock it and try again.
+Once the service stop begins, the log screen shows progress. Let Sumi
+close Kura and power off. Closing the QEMU window yourself cuts power.
+
+## Try an application
+
+Suzuri is an ordinary Rust application in a **Sumi App Bundle**.
+The broker opens `/boot/applications/Suzuri.app` in its private view.
+Fude in a terminal cannot browse `/boot`. Use the `app` commands below.
+The system-wide [bundle directory](hierarchy.md) `/applications` is mounted.
+The broker still pins the boot copy of Suzuri until installation support lands.
+See [its manifest](../user-std/suzuri/Suzuri.app/app.toml),
+[the event loop](../user-std/suzuri/src/client.rs) and
+[the delegate client](../user-std/windowtest/src/application.rs).
+The latter is an acceptance fixture. New applications can use a
+delegate or drive the same dispatcher with an explicit loop.
+
+From Fude in Suzuri, list the running app and inspect its grants.
+
+```sh
+app list --running
+app permissions
+app run Suzuri
+```
+
+The desktop currently admits **two ordinary top-level window families**
+alongside the four shell roles. The last command opens a second
+terminal. Type `exit` there to return
+to the first one. To compile and run a standalone graphical executable,
+use the [C Hello source](../user/c/window/hello.c) included in the
+acceptance image.
+
+```sh
+tcc -o hello /sys/share/examples/hello.c
+./hello
+```
+
+The new window belongs to the actual child process. Direct execution
+does not install the application or give it an installation identity.
+A game can request fullscreen using
+[`Window::request_fullscreen`](../user-std/sumi-window/src/transport.rs).
+The compositor decides whether to grant it. Draw for the confirmed
+configuration and respect the user's fullscreen override.
+
+## Play Doom
+
+Press **Super+Enter** to open Suzuri and type `doom` at the Fude prompt,
+just as on a text console. The game borrows the terminal's pixel surface.
+Quit with Esc, Up, Enter, Y to return to the same shell.
+
+**Sumi → Doom** runs the same executable in a dedicated Suzuri window.
+That window closes when the game exits. Session restore never relaunches
+the game.
+
+On a new checkout run `cargo xtask fetch-doom` for the pinned engine and
+put a line such as `wad = /path/to/doom1.wad` in `conf/doom.local`, pointing
+to your own WAD. Restart the guest with `cargo xtask run` to update the
+sealed system. Interactive `desktop --login` includes the same game.
+The engine checkout, WAD and local configuration stay outside Git.
+When either input is absent, xtask reports the skip and the menu omits Doom.
+
+The guest runs `/bin/doom` with the configured file under `/sys/share/doom`
+by default. Explicit arguments such as `doom -iwad /path/to/game.wad`
+are passed through. With Doom configured, `cargo xtask test` also runs
+both Doom boots. Use `SUMI_DOOM_CONF=none` to omit them.
+
+## Preferences
+
+The optional home file `~/.sumi-desktop` accepts these independent
+settings. Both default to off.
+
+```ini
+primary=on
+reopen=on
+```
+
+Primary selection permits middle-click paste between terminals.
+Reopen restores up to two verified terminal placements at the next
+login after normal logout. Shell commands, scrollback and existing
+processes are never restored. The optional `~/.sumi-appearance`
+file uses [the drawing library's parser](../user-std/sumi-gfx/src/appearance.rs).
+For example, `seal=972921` changes the shell accent on the next login.
+Malformed files use defaults. Protected forms retain their system style.
+
+## Repeat the checks
+
+The scripted `--login --headless` and `cargo xtask test` graphical boots
+use only `shelltest` and `guest` from [the test account file](../user/testconf/accounts).
+They use separate disks and never load `conf/accounts.local`.
+
+| Command | Scope |
+|---|---|
+| `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
+| `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |
+| `cargo xtask desktop --headless` | Window server, isolated apps, widgets, optional permissions and shell replacement |
+| `cargo xtask desktop --faults --headless` | Supervision, stalled services, loss of display and console recovery |
+| `cargo xtask desktop --control --headless` | Console-only comparison |
+| `cargo xtask doom-boot` | Fude in Suzuri, the menu shortcut and the text console with test accounts |
+| `cargo xtask shutdown-boot` | Refusal, cancellation, reboot and an unsynced file read back after power-off |
+| `cargo xtask desktop-power` | Session menu, Fude countdown, warm restart, second login and power-off |
+| `cargo xtask test --jobs 4` | Full project regression |
+
+The default desktop command without `--login` exercises the isolated
+window tests. The editor, gallery, extension and reader tests are
+separate from the authenticated system application. Files, Settings,
+Notes and the rest of the product suite belong to Phase 10. See the
+[release review](desktop-release.md) for measured limits and open work.

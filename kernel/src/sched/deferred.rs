@@ -59,11 +59,11 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use x86_64::instructions::interrupts;
+use crate::arch::interrupts;
 
 use super::{KERNEL_PRIORITY, Placing, Thread, Wake, block_on, enqueue_new, finish_switch};
-use crate::arch::x86_64::percpu::{self, MAX_CPUS, PerCpu};
-use crate::arch::x86_64::vectors::DEVICE_VECTORS;
+use crate::arch::percpu::{self, MAX_CPUS, PerCpu};
+use crate::arch::vectors::DEVICE_VECTORS;
 use crate::object::irq::Irq;
 use crate::object::wait::WaiterList;
 use crate::sync::IrqSpinLock;
@@ -356,10 +356,10 @@ pub fn listed(cpu: u32) -> usize {
 pub mod tests {
     use core::sync::atomic::Ordering;
 
-    use x86_64::instructions::interrupts;
+    use crate::arch::interrupts;
 
     use super::CORES;
-    use crate::arch::x86_64::percpu;
+    use crate::arch::percpu;
     use crate::sched::yield_now;
     use crate::time;
 

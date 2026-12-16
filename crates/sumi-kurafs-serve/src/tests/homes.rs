@@ -14,6 +14,22 @@ use crate::homes::WALK_PAGES;
 use crate::tree::PAGE_ENTRIES;
 use crate::{Node, SkelEntry};
 
+#[test]
+fn entropy_refusal_or_collision_never_creates_a_volume() {
+    type Source = fn() -> Result<[u8; 16], sumi_proto::Status>;
+    let sources: [Source; 3] = [|| Err(sumi_proto::IO), || Ok([0; 16]), || Ok([1; 16])];
+    for random in sources {
+        let mut fs = crate::Fs::new(pool(), POOL_UUID, random);
+        assert_eq!(
+            fs.make_home("new", 1010, 1010, &[], false, NOW),
+            Err(sumi_proto::IO)
+        );
+        assert_eq!(fs.open_storage("new", NOW), Err(sumi_proto::IO));
+        assert!(fs.pool_mut().volume("home/new").unwrap().is_none());
+        assert!(fs.pool_mut().volume("service/new").unwrap().is_none());
+    }
+}
+
 const INIT: &[u8] = b"# Fude's start file\nalias ll='ls -l'\n";
 
 /// The skeleton the home tests use: a start file two directories down, and an empty
@@ -306,6 +322,29 @@ fn homes_from_makes_the_missing() {
     assert_eq!(fs.homes_from(passwd, &skel, NOW), Ok((3, 0)));
     // A passwd that does not read is refused.
     assert_eq!(fs.homes_from("root:0\n", &skel, NOW), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn desktop_state_is_unmounted_private_and_stable_across_remount() {
+    let World { mut fs, .. } = world();
+    let a = fs.desktop_state(1000, NOW).unwrap();
+    let b = fs.desktop_state(1001, NOW).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(kind_of(&mut fs, "desktop/state"), Some(VolumeKind::Service));
+    let st = fs.stat(a).unwrap();
+    assert_eq!((st.uid, st.mode), (1000, 0o700));
+    put(&mut fs, a, "policy", &test(), b"one").unwrap();
+    assert_eq!(put(&mut fs, a, "other", &guest(), b"no"), Err(DENIED));
+    put(&mut fs, b, "policy", &guest(), b"two").unwrap();
+    let mut fs = reopen(fs);
+    assert_eq!(fs.desktop_state(1000, NOW).unwrap(), a);
+    assert_eq!(fs.desktop_state(1001, NOW).unwrap(), b);
+    let p = fs.lookup(a, "policy", &test()).unwrap();
+    assert_eq!(read_all(&mut fs, p), b"one");
+    assert_eq!(fs.lookup(a, "policy", &guest()), Err(DENIED));
+    assert_ne!(fs.open_storage("desktop", NOW).unwrap(), a);
+    fs.set_mode(a, "", 0o755, &test(), NOW).unwrap();
+    assert_eq!(fs.desktop_state(1000, NOW), Err(sumi_proto::IO));
 }
 
 /// Service storage: `service/NAME`, made once, root's and its own (0/0/0700), a `Service`

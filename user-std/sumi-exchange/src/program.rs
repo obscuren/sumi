@@ -1,0 +1,220 @@
+//! Dedicated list and launch connection. Opaque keys are scoped to one
+//! connection. Open carries only a key. Terminal may carry one unsubmitted editor line.
+use super::{Error, Result};
+pub const MAX: usize = 48 * 1024;
+pub const COUNT: usize = 256;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Program {
+    pub id: u64,
+    pub title: String,
+    pub bundle: String,
+    pub directory: String,
+    pub available: bool,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionAction {
+    Lock,
+    Logout,
+    Restart,
+    Shutdown,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Message {
+    Session(u64, SessionAction),
+    Scan(u64),
+    Terminal(u64, Option<String>),
+    /// Launch the session's fixed terminal shortcut. No command data on the wire.
+    Shortcut(u64),
+    Open(u64, u64),
+    List(u64, Vec<Program>),
+}
+fn read<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
+    b.split_off(..N)
+        .ok_or(Error::Invalid)?
+        .try_into()
+        .map_err(|_| Error::Invalid)
+}
+fn number(b: &mut &[u8]) -> Result<u64> {
+    Ok(u64::from_le_bytes(read(b)?))
+}
+fn string(b: &mut &[u8]) -> Result<String> {
+    let [n] = read(b)?;
+    let s = std::str::from_utf8(b.split_off(..n as usize).ok_or(Error::Invalid)?)
+        .map_err(|_| Error::Invalid)?;
+    Ok(s.into())
+}
+/// Restrict drafts to visible characters on the current keyboard layout.
+/// Never allow line terminators, invisible formatting or terminal escapes.
+pub fn valid_draft(line: &str) -> bool {
+    !line.trim().is_empty() && line.len() <= 128 && line.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+impl Message {
+    pub fn serial(&self) -> u64 {
+        match self {
+            Self::Session(n, _)
+            | Self::Terminal(n, _)
+            | Self::Shortcut(n)
+            | Self::Scan(n)
+            | Self::Open(n, _)
+            | Self::List(n, _) => *n,
+        }
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.serial() == 0 {
+            return Err(Error::Invalid);
+        }
+        let mut b = b"SP01".to_vec();
+        b.extend(self.serial().to_le_bytes());
+        match self {
+            Self::Session(_, kind) => b.push(match kind {
+                SessionAction::Lock => 7,
+                SessionAction::Logout => 8,
+                SessionAction::Restart => 9,
+                SessionAction::Shutdown => 10,
+            }),
+            Self::Scan(_) => b.push(1),
+            Self::Shortcut(_) => b.push(6),
+            Self::Terminal(_, None) => b.push(4),
+            Self::Terminal(_, Some(line)) if valid_draft(line) => {
+                b.push(5);
+                b.push(line.len() as u8);
+                b.extend(line.as_bytes());
+            }
+            Self::Open(_, id) if *id != 0 => {
+                b.push(2);
+                b.extend(id.to_le_bytes());
+            }
+            Self::List(_, items) if items.len() <= COUNT => {
+                b.push(3);
+                b.extend((items.len() as u16).to_le_bytes());
+                let mut keys = std::collections::BTreeSet::new();
+                for p in items {
+                    if p.id == 0
+                        || !keys.insert(p.id)
+                        || !p.directory.ends_with(".app")
+                        || p.directory.contains(['/', '\\'])
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    b.extend(p.id.to_le_bytes());
+                    b.push(p.available as u8);
+                    for s in [&p.title, &p.bundle, &p.directory] {
+                        if s.is_empty()
+                            || s.len() > 255
+                            || s.chars().any(|c| {
+                                c.is_control()
+                                    || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                            })
+                        {
+                            return Err(Error::Invalid);
+                        }
+                        b.push(s.len() as u8);
+                        b.extend(s.as_bytes());
+                    }
+                    if b.len() > MAX {
+                        return Err(Error::TooLarge);
+                    }
+                }
+            }
+            _ => return Err(Error::Invalid),
+        }
+        Ok(b)
+    }
+    pub fn decode(mut b: &[u8]) -> Result<Self> {
+        if b.len() > MAX || read::<4>(&mut b)? != *b"SP01" {
+            return Err(Error::Invalid);
+        }
+        let serial = number(&mut b)?;
+        let result = match read(&mut b)? {
+            [7] => Self::Session(serial, SessionAction::Lock),
+            [8] => Self::Session(serial, SessionAction::Logout),
+            [9] => Self::Session(serial, SessionAction::Restart),
+            [10] => Self::Session(serial, SessionAction::Shutdown),
+            [1] => Self::Scan(serial),
+            [6] => Self::Shortcut(serial),
+            [4] => Self::Terminal(serial, None),
+            [5] => Self::Terminal(serial, Some(string(&mut b)?)),
+            [2] => Self::Open(serial, number(&mut b)?),
+            [3] => {
+                let count = u16::from_le_bytes(read(&mut b)?) as usize;
+                if count > COUNT {
+                    return Err(Error::TooLarge);
+                }
+                let mut rows = Vec::with_capacity(count);
+                for _ in 0..count {
+                    rows.push(Program {
+                        id: number(&mut b)?,
+                        available: match read(&mut b)? {
+                            [0] => false,
+                            [1] => true,
+                            _ => return Err(Error::Invalid),
+                        },
+                        title: string(&mut b)?,
+                        bundle: string(&mut b)?,
+                        directory: string(&mut b)?,
+                    });
+                }
+                Self::List(serial, rows)
+            }
+            _ => return Err(Error::Invalid),
+        };
+        if !b.is_empty() {
+            return Err(Error::Invalid);
+        }
+        result.encode()?;
+        Ok(result)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn item() -> Program {
+        Program {
+            id: 1,
+            title: "Text".into(),
+            bundle: "org.text".into(),
+            directory: "Text.app".into(),
+            available: true,
+        }
+    }
+    #[test]
+    fn request_and_list_reject_truncation_surplus_and_ambiguous_ids() {
+        for frame in [
+            Message::Scan(1),
+            Message::Session(2, SessionAction::Lock),
+            Message::Session(2, SessionAction::Logout),
+            Message::Session(2, SessionAction::Restart),
+            Message::Session(2, SessionAction::Shutdown),
+            Message::Terminal(2, None),
+            Message::Shortcut(6),
+            Message::Terminal(3, Some("echo hi > output".into())),
+            Message::Open(2, 1),
+            Message::List(3, vec![item()]),
+        ] {
+            let mut b = frame.encode().unwrap();
+            assert_eq!(Message::decode(&b).unwrap(), frame);
+            for n in 0..b.len() {
+                assert!(Message::decode(&b[..n]).is_err());
+            }
+            b.push(0);
+            assert!(Message::decode(&b).is_err());
+        }
+        for bad in [
+            "",
+            "  ",
+            "ls\n",
+            "a\r",
+            "\x1b[A",
+            "a\u{202e}",
+            &"a".repeat(129),
+        ] {
+            assert!(Message::Terminal(1, Some(bad.into())).encode().is_err());
+        }
+        assert!(Message::Scan(0).encode().is_err());
+        assert!(Message::Open(1, 0).encode().is_err());
+        assert!(Message::List(1, vec![item(), item()]).encode().is_err());
+        let mut bad = item();
+        bad.title = "fake\nwindow".into();
+        assert!(Message::List(1, vec![bad]).encode().is_err());
+    }
+}

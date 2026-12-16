@@ -53,7 +53,7 @@
 //!      `[0]` in the caller's job with the caller's `tty` and `fd:0`–`fd:2`, the caller's
 //!      arguments and directory, in a view `privd` derives from its own with the session keep
 //!      list (the caller's `ns` is closed unread) and with an environment `privd` builds
-//!      ([`privd::root_environment`]: `PATH=/bin`, root's `HOME`, the caller's `TERM`, `LANG`,
+//!      ([`privd::root_environment`]: `PATH=/bin:/usr/local/bin:/usr/bin`, root's `HOME`, the caller's `TERM`, `LANG`,
 //!      `LC_*` and a `TZ` naming no file); the reply carries the process and the child's
 //!      `ctl` (ruling K17). At most [`privd::ROOT_PROGRAMS_PER_APP`] live views of root programs
 //!      per requesting app (`BUSY` past that): a place is held until the program's view has

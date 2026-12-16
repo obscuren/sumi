@@ -51,6 +51,8 @@ pub struct Spec {
     pub name: &'static str,
     /// What it does, in a sentence.
     pub about: &'static str,
+    /// Command syntax and one description per row. With commands, operands include option placement.
+    pub commands: &'static [(&'static str, &'static str)],
     /// Its flags (`--help` is every tool's and is not listed).
     pub flags: &'static [Flag],
     /// Its operands as the help shows them (`[FILE]...`).
@@ -246,14 +248,52 @@ impl Spec {
     /// The usage line: `Usage: head [OPTION]... [FILE]...`.
     #[must_use]
     pub fn usage(&self) -> String {
-        let mut s = format!("Usage: {} [OPTION]...", self.name);
+        let mut s = format!("Usage: {}", self.name);
+        if self.commands.is_empty() {
+            s.push_str(" [OPTION]...");
+        }
         if !self.operands.is_empty() {
             let _ = write!(s, " {}", self.operands);
         }
         s
     }
 
-    /// The `--help` text: the usage line, what the tool does, and its flags, one a line.
+    // Wrap at word boundaries, keeping continuation lines under the description.
+    fn paragraph(out: &mut String, text: &str, indent: usize) {
+        for line in text.lines() {
+            let mut column = indent;
+            for word in line.split_whitespace() {
+                let len = word.chars().count();
+                if column > indent {
+                    if column + 1 + len > 79 {
+                        let _ = write!(out, "\n{:indent$}", "");
+                        column = indent;
+                    } else {
+                        out.push(' ');
+                        column += 1;
+                    }
+                }
+                out.push_str(word);
+                column += len;
+            }
+            out.push('\n');
+        }
+    }
+
+    fn table(out: &mut String, title: &str, rows: &[(&str, &str)]) {
+        let width = rows
+            .iter()
+            .map(|(key, _)| key.chars().count())
+            .max()
+            .unwrap_or_default();
+        let _ = writeln!(out, "\n{title}:");
+        for (key, description) in rows {
+            let _ = write!(out, "  {key:<width$}  ");
+            Self::paragraph(out, description, width + 4);
+        }
+    }
+
+    /// Help and completions share flag definitions. Only help wraps descriptions.
     #[must_use]
     pub fn help(&self) -> String {
         const HELP: Flag = Flag {
@@ -262,21 +302,28 @@ impl Spec {
             value: None,
             about: HELP_ABOUT,
         };
-        let rows: Vec<(String, &str)> = self
-            .flags
-            .iter()
-            .chain([&HELP])
-            .map(|f| (Self::left(f), f.about))
-            .collect();
-        let width = rows
-            .iter()
-            .map(|(l, _)| l.chars().count())
-            .max()
-            .unwrap_or(0);
-        let mut s = format!("{}\n{}\n\nOptions:\n", self.usage(), self.about);
-        for (left, about) in rows {
-            let _ = writeln!(s, "  {left:<width$}  {about}");
+        let mut s = format!("{}\n", self.usage());
+        Self::paragraph(&mut s, self.about, 0);
+        if !self.commands.is_empty() {
+            Self::table(&mut s, "Commands", self.commands);
         }
+        let labels: Vec<_> = self.flags.iter().chain([&HELP]).map(Self::left).collect();
+        let has_short = self.flags.iter().any(|f| f.short.is_some());
+        let rows: Vec<_> = labels
+            .iter()
+            .zip(self.flags.iter().chain([&HELP]))
+            .map(|(label, f)| {
+                (
+                    if has_short {
+                        label.as_str()
+                    } else {
+                        label.trim_start()
+                    },
+                    f.about,
+                )
+            })
+            .collect();
+        Self::table(&mut s, "Options", &rows);
         s
     }
 

@@ -189,7 +189,10 @@ fn full_pool_still_frees() {
         Err(Error::NoSpace)
     );
     let (room, _) = p.store.space().room();
-    assert_eq!(room.unwrap().data, 0, "the data room is gone");
+    assert!(
+        room.unwrap().data <= p.store.space().system_blocks(),
+        "only protected data remains"
+    );
 
     // The inline file's cut to nothing needs no data block (K7, R19).
     p.set_size(v, tiny, 0, t).unwrap();
@@ -692,7 +695,7 @@ fn small_extents(p: &mut Pool<SimDisk>, v: VolId, name: &[u8], windows: u64, t: 
 }
 
 #[test]
-fn freeing_calls_reserve_their_pending_lists() {
+fn freeing_calls_reserve_bounded_range_work() {
     let mut t = S;
     let (mut p, v) = pool(&mut t);
     let other = p
@@ -709,14 +712,14 @@ fn freeing_calls_reserve_their_pending_lists() {
     let reserved = |p: &Pool<SimDisk>| p.store.space().reserved();
     let mut want = need(COMMIT_RESERVE + p.freed_pages(), 0);
     assert_eq!(reserved(&p), want);
-    // An unlink: one metadata block more for every 100 extents it lets go (248: 3).
+    // A split reserves the flat path budget and one bounded batch allowance.
     assert_eq!(extents(&mut p, v, a).len(), 248);
     p.unlink(v, ROOT_OBJ, b"a", t).unwrap();
-    want.meta += RESERVE_PER_OP + 3;
+    want.meta += RESERVE_PER_OP + 1;
     assert_eq!(reserved(&p), want);
-    // A cut on a window's edge lets go of the six windows past it (186 extents: 2).
+    // A cut on a window's edge lets go of the six windows past it (186 extents in one range).
     p.set_size(v, b, 2 * WINDOW, t).unwrap();
-    want.meta += RESERVE_PER_OP + 2;
+    want.meta += RESERVE_PER_OP + 1;
     assert_eq!(reserved(&p), want);
     // A cut inside a page: that page is kept dirty (1 data block, 1 metadata block for it), and
     // the extents from it on go (page 1's, 29 more in window 0, 31 in window 1: 61, so 1).
@@ -733,7 +736,7 @@ fn freeing_calls_reserve_their_pending_lists() {
     assert_eq!(reserved(&p), want);
     // A rename over a file: its 248 extents.
     p.rename(v, ROOT_OBJ, b"x", ROOT_OBJ, b"c", t).unwrap();
-    want.meta += RESERVE_PER_OP + 3;
+    want.meta += RESERVE_PER_OP + 1;
     assert_eq!(reserved(&p), want);
     // An unlink of a directory, a rename to a new name, a volume's removal: the flat amount.
     p.unlink(v, ROOT_OBJ, b"d", t).unwrap();
@@ -742,6 +745,7 @@ fn freeing_calls_reserve_their_pending_lists() {
     want.meta += 3 * RESERVE_PER_OP;
     assert_eq!(reserved(&p), want);
     commit(&mut p, &mut t);
+    assert_eq!(p.history.records.ranges.len(), 4);
     assert_eq!(reserved(&p), need(COMMIT_RESERVE + p.freed_pages(), 0));
 }
 
@@ -1066,20 +1070,21 @@ fn refused_write_shortens_the_keep() {
         }
     }
     commit(&mut p, &mut t);
-    let o = p
-        .create(v, ROOT_OBJ, b"probe", ObjKind::File, ROOT, t)
-        .unwrap();
     for _ in 0..70 {
         commit(&mut p, &mut t);
     }
+    let o = p
+        .create(v, ROOT_OBJ, b"probe", ObjKind::File, ROOT, t)
+        .unwrap();
+    commit(&mut p, &mut t);
     let data = body(9, 3 * PAGE);
     let call = Need::call(3, 0);
     let room = |p: &Pool<SimDisk>| {
         let (room, margin) = p.store.space().room();
         let room = room.unwrap();
         (
-            room.meta >= call.meta + margin,
-            room.data >= call.data + margin,
+            room.meta >= call.meta + margin + p.store.space().system_blocks().div_ceil(2),
+            room.data >= call.data + margin + p.store.space().system_blocks(),
         )
     };
     let mut made = 0u64;
@@ -1140,7 +1145,7 @@ fn a_release_reserves_its_bitmap_writes() {
     let data_chunks = |p: &Pool<SimDisk>| p.store.chunks().count(ChunkKind::Data);
     let mut files = Vec::new();
     while data_chunks(&p) < 4 {
-        for _ in 0..32 {
+        for _ in 0..16 {
             let i = files.len() as u64;
             let name = format!("f{i:05}").into_bytes();
             let o = p

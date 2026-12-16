@@ -325,6 +325,10 @@ fn once_each(copies: Vec<(usize, usize, Held)>) -> Vec<Held> {
 pub(crate) struct Found {
     pub(crate) ring: Ring,
     pub(crate) slots: BTreeMap<u64, Slot>,
+    /// Requirements from all counting copies, including those omitted
+    /// from `slots` when another copy of the same commit was seen first.
+    pub(crate) incompat: u64,
+    pub(crate) ro_compat: u64,
     /// The copies of each position whose read failed with `Io` (`unread[copy][pos]`).
     pub(crate) unread: [[bool; RING_SLOTS]; COPIES],
 }
@@ -382,9 +386,13 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
     // What this read put is no write of this session's.
     ring.cursor = None;
     let mut slots = BTreeMap::new();
+    let mut incompat = 0;
+    let mut ro_compat = 0;
     if let Some(newest) = ring.newest() {
         for (copy, pos, slot) in valid {
             if ring.counts(copy, pos, newest.commit).is_some() {
+                incompat |= slot.incompat;
+                ro_compat |= slot.ro_compat;
                 slots.entry(slot.commit).or_insert(slot);
             }
         }
@@ -392,6 +400,8 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
     Ok(Found {
         ring,
         slots,
+        incompat,
+        ro_compat,
         unread,
     })
 }

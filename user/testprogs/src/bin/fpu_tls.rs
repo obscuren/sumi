@@ -45,8 +45,10 @@ const FS_REGION: u64 = 0x5000_0000;
 /// The top of user space (`sumi_elf::USER_TOP`): the first address `set_fs_base` refuses.
 const USER_TOP: u64 = 0x0000_8000_0000_0000;
 /// MXCSR at reset (every exception masked, round to nearest).
+#[cfg(target_arch = "x86_64")]
 const DEFAULT_MXCSR: u32 = 0x1F80;
 /// The x87 control word after `FNINIT`.
+#[cfg(target_arch = "x86_64")]
 const DEFAULT_FCW: u16 = 0x037F;
 /// The short wait every 2000 rounds: about a tick (4 ms).
 const NAP_NS: u64 = 4_000_000;
@@ -68,6 +70,11 @@ fn main() -> i64 {
     }
     let seed = u64::from_le_bytes(buf[..8].try_into().unwrap_or_default());
     let hold = info.bytes == 16 && buf[8..] != [0; 8];
+    #[cfg(target_arch = "aarch64")]
+    if fpcr() != 0 {
+        return 3;
+    }
+    #[cfg(target_arch = "x86_64")]
     if fcw() != DEFAULT_FCW || mxcsr() != DEFAULT_MXCSR || xmm() != [(0, 0); 16] {
         return 3;
     }
@@ -82,9 +89,18 @@ fn main() -> i64 {
     if set_fs_base(fs).is_err() {
         return 5;
     }
+    #[cfg(target_arch = "aarch64")]
+    let control = ((seed as u32 >> 13) & 3) << 22;
+    #[cfg(target_arch = "x86_64")]
     let control = DEFAULT_MXCSR | (seed as u32 & 0x6000);
+    #[cfg(target_arch = "x86_64")]
     load_xmm(seed);
+    #[cfg(target_arch = "x86_64")]
     set_mxcsr(control);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!("msr fpcr, {}",in(reg)control as u64,options(nostack));
+    }
     let mut cores = 0u64;
     for i in 0..ROUNDS {
         if let Err(code) = round(args, i, seed, control, &mut cores) {
@@ -142,6 +158,7 @@ fn round(args: Handle, i: u32, seed: u64, control: u32, cores: &mut u64) -> Resu
 
 /// Whether every XMM register, MXCSR and the FS-relative read still hold what this process
 /// put there.
+#[cfg(target_arch = "x86_64")]
 fn state_holds(seed: u64, control: u32) -> bool {
     let expected: [(u64, u64); 16] = core::array::from_fn(|n| expected(seed, n as u64));
     xmm() == expected && mxcsr() == control && fs_word() == seed
@@ -161,6 +178,7 @@ fn expected(seed: u64, n: u64) -> (u64, u64) {
 }
 
 /// Loads XMM0–XMM15 with the values [`expected`] gives.
+#[cfg(target_arch = "x86_64")]
 fn load_xmm(seed: u64) {
     macro_rules! load {
         ($($n:literal),*) => {$({
@@ -181,6 +199,7 @@ fn load_xmm(seed: u64) {
 }
 
 /// The (low, high) quadwords of XMM0–XMM15.
+#[cfg(target_arch = "x86_64")]
 fn xmm() -> [(u64, u64); 16] {
     macro_rules! read {
         ($($n:literal),*) => {[$({
@@ -201,6 +220,7 @@ fn xmm() -> [(u64, u64); 16] {
     read!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn mxcsr() -> u32 {
     let mut value = 0u32;
     // SAFETY: stores MXCSR into `value`.
@@ -210,6 +230,7 @@ fn mxcsr() -> u32 {
     value
 }
 
+#[cfg(target_arch = "x86_64")]
 fn set_mxcsr(value: u32) {
     // SAFETY: `value` has only defined MXCSR bits (exception masks and rounding control).
     unsafe {
@@ -217,6 +238,7 @@ fn set_mxcsr(value: u32) {
     };
 }
 
+#[cfg(target_arch = "x86_64")]
 fn fcw() -> u16 {
     let mut value = 0u16;
     // SAFETY: stores the x87 control word into `value`.
@@ -225,6 +247,7 @@ fn fcw() -> u16 {
 }
 
 /// The quadword at `fs:[0]`.
+#[cfg(target_arch = "x86_64")]
 fn fs_word() -> u64 {
     let value;
     // SAFETY: the FS base points at the mapped page holding the seed.
@@ -232,4 +255,96 @@ fn fs_word() -> u64 {
         asm!("mov {}, qword ptr fs:[0]", out(reg) value, options(nostack, readonly, preserves_flags))
     };
     value
+}
+
+#[cfg(target_arch = "aarch64")]
+fn fpcr() -> u32 {
+    let value: u64;
+    unsafe {
+        asm!("mrs {},fpcr",out(reg)value,options(nostack));
+    }
+    value as u32
+}
+
+#[cfg(target_arch = "aarch64")]
+fn state_holds(seed: u64, control: u32) -> bool {
+    // AAPCS64 allows Rust to use vector registers between calls. Load and
+    // verify every lane around a real scheduling point inside one asm block.
+    let input: [(u64, u64); 32] = core::array::from_fn(|i| expected(seed, i as u64));
+    let mut output = [(0u64, 0u64); 32];
+    let word: u64;
+    unsafe {
+        asm!(
+            "ldp q0,q1,[{src},#0]",
+            "ldp q2,q3,[{src},#32]",
+            "ldp q4,q5,[{src},#64]",
+            "ldp q6,q7,[{src},#96]",
+            "ldp q8,q9,[{src},#128]",
+            "ldp q10,q11,[{src},#160]",
+            "ldp q12,q13,[{src},#192]",
+            "ldp q14,q15,[{src},#224]",
+            "ldp q16,q17,[{src},#256]",
+            "ldp q18,q19,[{src},#288]",
+            "ldp q20,q21,[{src},#320]",
+            "ldp q22,q23,[{src},#352]",
+            "ldp q24,q25,[{src},#384]",
+            "ldp q26,q27,[{src},#416]",
+            "ldp q28,q29,[{src},#448]",
+            "ldp q30,q31,[{src},#480]",
+            "svc #0",
+            "stp q0,q1,[{dst},#0]",
+            "stp q2,q3,[{dst},#32]",
+            "stp q4,q5,[{dst},#64]",
+            "stp q6,q7,[{dst},#96]",
+            "stp q8,q9,[{dst},#128]",
+            "stp q10,q11,[{dst},#160]",
+            "stp q12,q13,[{dst},#192]",
+            "stp q14,q15,[{dst},#224]",
+            "stp q16,q17,[{dst},#256]",
+            "stp q18,q19,[{dst},#288]",
+            "stp q20,q21,[{dst},#320]",
+            "stp q22,q23,[{dst},#352]",
+            "stp q24,q25,[{dst},#384]",
+            "stp q26,q27,[{dst},#416]",
+            "stp q28,q29,[{dst},#448]",
+            "stp q30,q31,[{dst},#480]",
+            "mrs {word}, tpidr_el0","ldr {word},[{word}]",
+            word=out(reg)word,src=in(reg)input.as_ptr(),dst=in(reg)output.as_mut_ptr(),
+            in("x8")sumi_abi::SYS_YIELD,lateout("x0") _,
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            out("v3") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+            out("v23") _,
+            out("v24") _,
+            out("v25") _,
+            out("v26") _,
+            out("v27") _,
+            out("v28") _,
+            out("v29") _,
+            out("v30") _,
+            out("v31") _,
+            options(nostack)
+        );
+    }
+    word == seed && fpcr() == control && input == output
 }

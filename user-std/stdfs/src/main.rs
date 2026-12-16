@@ -31,13 +31,14 @@
 //! - `sys_tree` (phase 7.7 Task 3, invariant N11): `/sys/etc/image` reads
 //!   `sumi system image 1`; `/sys` lists `bin` and `etc`; `/bin` and `/sys/bin` list the same
 //!   names, among them `fude`, `ls` and `stdfs` (phase 7.7 Task 4). The C library is there
-//!   (phase 7.7 Task 6): `/sys/etc` also lists `ld-musl-x86_64.path`, which reads `/sys/lib`;
+//!   (phase 7.7 Task 6): `/sys/etc` also lists `ld-musl-x86_64.path`, which lists the system and installation libraries;
 //!   `/sys/lib` lists `libc.so`, `ld-musl-x86_64.so.1` (two names of one file: the same
 //!   length) and the four start files. The compiler is there (phase 7.8 Task 10): the
 //!   headers (`/sys/include/stdio.h`, `sumi-posix`'s `/sys/include/sumi/interrupt.h`), TCC's
 //!   own folder (`/sys/lib/tcc/include/tccdefs.h`, `/sys/lib/tcc/libtcc1.a`), each a file
-//!   with bytes, and `/bin/cc` and `/bin/tcc` stat to one `(service_id, file_id)`: one file
-//!   of the image under two names.
+//!   with bytes, and `/bin/cc` and `/bin/tcc` hold the same bytes. Since phase 10 stage 4
+//!   (Task 7; ruling R92) they are two files of the volume `sys`, one service and two file
+//!   ids: xtask writes each second name as its own file until Kura has links or `CLONE`.
 //! - `sys_read_only`: creating `/sys/x` and `/bin/x` is `PermissionDenied`, and so is opening
 //!   `/sys/etc/image` to write; making a directory in `/sys` and removing `/sys/etc/image`
 //!   fail, and the file reads as before.
@@ -48,9 +49,16 @@
 //! - `sys_slice` (invariants N11, M12): `GetSlice` on `/sys/etc/image` answers 20 bytes and
 //!   an object of exactly one page; mapped read-only it reads the text, then zeros; it maps
 //!   executable; a writable mapping and a `vmo_write` are `AccessDenied`. 300 more
-//!   `GetSlice`s, every handle kept, are all answered (pre-flight amendment A5: the server
-//!   holds one slice a file). `GetSlice` on `/boot/etc/console.conf`, on a file of `/tmp`
+//!   `GetSlice`s, every handle kept, are all answered, each with the file's size (since
+//!   phase 10 stage 4, Task 7, `kurafsd` serves `/sys` from the sealed volume `sys`: one
+//!   frozen version of the file, made at the first ask and answered as a duplicate of one
+//!   handle after it, so the 300 cost it no new version; that a version is made once is
+//!   `sumi-kurafs-serve`'s host test `cache_same_key_same_handle`, as this program cannot
+//!   tell two objects apart). `GetSlice` on `/boot/etc/console.conf`, on a file of `/tmp`
 //!   and on the directory `/sys/etc` is `UNSUPPORTED`.
+//! - `bin_and_sys_bin_agree` (invariant P8; Review Focus 2): `/bin/ls` and `/sys/bin/ls`
+//!   stat to one `(service_id, file_id)` (`/bin` is `sys`'s directory `bin`), and a
+//!   `GetSlice` of each answers the same size, the file's.
 //! - `tmp_snapshot_rules` (phase 7.8 Task 5; invariants F1, F2, J13; Review Focus 3 and 5;
 //!   it was `tmp_gives_no_object`): a copy of a real program (`/bin/chello`) written to `/tmp`.
 //!   Mode `0o644`: `GetSnapshot` is `ACCESS_DENIED` and `Command` fails with
@@ -91,6 +99,16 @@
 //!   running copy costs its starter, printed
 //!   (`tmp_start: a started copy costs N frames`: measured as `sys_start`'s `chello`, not
 //!   asserted).
+//! - `snapshot_shared` (phase 10 stage 4 Task 5; R88): a file of 3 pages with its execute
+//!   bit in the home (`kurafsd`'s). Two `GetSnapshot`s, each with a fresh quota of 3 pages:
+//!   both hold the file and give its size, and neither quota is charged anything (`kurafsd`
+//!   pays for one frozen version of the file, shared by every start).
+//! - `snapshot_new_version` (Review Focus 1): such a file's snapshot is held while the file
+//!   is written again with other bytes; a new `GetSnapshot` holds the new bytes and charges
+//!   its quota nothing, while the held one still holds the old.
+//! - `usr_is_there` (Task 5): `/usr/local/bin`, `/usr/local/lib`, `/usr/bin`, `/usr/lib` and
+//!   `/applications` are directories; `/usr/bin` is root's, `0o755`, so `File::create` in it
+//!   is `PermissionDenied` for this session's user (F1 alone: no uid is special).
 //! - `tcc_cost` (phase 7.8 Task 10; spec §6's measurements; pre-flight A15): `tcc -o
 //!   /tmp/stdfs.h /sys/share/test/tcc/hello.c`, started in a job of its own below this
 //!   process's, must end with 0 and leave a file. While it runs its job's usage is read every
@@ -143,13 +161,17 @@ const CASES: &[Case] = &[
     ("sys_read_only", sys_read_only),
     ("sys_ids", sys_ids),
     ("sys_slice", sys_slice),
+    ("bin_and_sys_bin_agree", bin_and_sys_bin_agree),
     ("tmp_snapshot_rules", tmp_snapshot_rules),
     ("sys_start", sys_start),
     ("tmp_start", tmp_start),
+    ("snapshot_shared", snapshot_shared),
+    ("snapshot_new_version", snapshot_new_version),
+    ("usr_is_there", usr_is_there),
     ("tcc_cost", tcc_cost),
 ];
 
-/// The system image's own file, and what it holds (xtask writes it: `image::sysimage`).
+/// The file that names `/sys`'s layout, and what it holds (xtask writes it: `image::sys_files`).
 const IMAGE_FILE: &str = "/sys/etc/image";
 const IMAGE_TEXT: &str = "sumi system image 1\n";
 /// How long a request of the raw cases waits for its answer.
@@ -429,21 +451,24 @@ fn sys_tree() -> Result<(), String> {
     }
     // Phase 7.7 Task 6: the image holds the C library, so `/sys/etc` also has the file musl's
     // run-time linker reads its search path from, and `/sys/lib` the library under its two
-    // names, which are one file.
-    if names("/sys/etc")? != ["image", "ld-musl-x86_64.path"] {
+    // names, which are one file. Phase 10 stage 4, Task 8 (R93): and the second stage of the
+    // service configuration, `services.conf`.
+    let arch = std::env::consts::ARCH;
+    let config = format!("ld-musl-{arch}.path");
+    let config_path = format!("/sys/etc/{config}");
+    let linker_name = format!("ld-musl-{arch}.so.1");
+    let linker_path = format!("/sys/lib/{linker_name}");
+    if names("/sys/etc")? != ["image", config.as_str(), "services.conf"] {
         return Err(format!("/sys/etc lists {:?}", names("/sys/etc")?));
     }
-    let path = ok(
-        fs::read_to_string("/sys/etc/ld-musl-x86_64.path"),
-        "read /sys/etc/ld-musl-x86_64.path",
-    )?;
-    if path != "/sys/lib\n" {
-        return Err(format!("/sys/etc/ld-musl-x86_64.path holds {path:?}"));
+    let path = ok(fs::read_to_string(&config_path), &config_path)?;
+    if path != "/sys/lib\n/usr/local/lib\n/usr/lib\n" {
+        return Err(format!("{config_path} holds {path:?}"));
     }
     let lib = names("/sys/lib")?;
     for name in [
         "libc.so",
-        "ld-musl-x86_64.so.1",
+        linker_name.as_str(),
         "Scrt1.o",
         "crt1.o",
         "crti.o",
@@ -455,14 +480,11 @@ fn sys_tree() -> Result<(), String> {
     }
     let (so, linker) = (
         ok(fs::metadata("/sys/lib/libc.so"), "/sys/lib/libc.so")?,
-        ok(
-            fs::metadata("/sys/lib/ld-musl-x86_64.so.1"),
-            "/sys/lib/ld-musl-x86_64.so.1",
-        )?,
+        ok(fs::metadata(&linker_path), &linker_path)?,
     );
     if so.len() == 0 || so.len() != linker.len() {
         return Err(format!(
-            "/sys/lib/libc.so has {} bytes, /sys/lib/ld-musl-x86_64.so.1 {}",
+            "/sys/lib/libc.so has {} bytes, {linker_path} {}",
             so.len(),
             linker.len()
         ));
@@ -484,14 +506,25 @@ fn sys_tree() -> Result<(), String> {
             ));
         }
     }
-    // `cc` is a second name of `tcc` (ruling 78-D11): one file of the image, one id.
+    // `cc` is a second name of `tcc` (ruling 78-D11): the same bytes. On Kura (phase 10 stage
+    // 4, ruling R92) xtask writes it as a file of its own, as Kura has no links yet: one
+    // service, two file ids.
     let (cc, tcc) = (stat_raw("/bin/cc")?, stat_raw("/bin/tcc")?);
-    if (cc.service_id, cc.file_id) != (tcc.service_id, tcc.file_id) || tcc.file_id == 0 {
+    if cc.service_id != tcc.service_id
+        || cc.file_id == tcc.file_id
+        || tcc.file_id == 0
+        || cc.size != tcc.size
+    {
         return Err(format!(
-            "/bin/cc is {:?}, /bin/tcc {:?}: not one file",
+            "/bin/cc is {:?} of {} bytes, /bin/tcc {:?} of {}",
             (cc.service_id, cc.file_id),
-            (tcc.service_id, tcc.file_id)
+            cc.size,
+            (tcc.service_id, tcc.file_id),
+            tcc.size
         ));
+    }
+    if ok(fs::read("/bin/cc"), "read /bin/cc")? != ok(fs::read("/bin/tcc"), "read /bin/tcc")? {
+        return Err("/bin/cc and /bin/tcc hold other bytes".into());
     }
     Ok(())
 }
@@ -669,12 +702,18 @@ fn sys_slice() -> Result<(), String> {
         })();
         close(&[slice]);
         checked?;
-        // Asked again and again, every handle kept: all answered (one slice a file there).
+        // Asked again and again, every handle kept: all answered, each the file (one frozen
+        // version of it, which `kurafsd` holds and answers duplicates of).
         let mut kept = Vec::new();
         let mut asked = Ok(());
         for i in 0..300 {
             match file::get_slice(conn, deadline_after(ANSWER_NS)) {
-                Ok((Some(slice), _)) => kept.push(slice),
+                Ok((Some(slice), size)) => {
+                    kept.push(slice);
+                    if size != IMAGE_TEXT.len() as u64 {
+                        asked = Err(format!("GetSlice {i} says {size} bytes"));
+                    }
+                }
                 Ok((None, _)) => asked = Err(format!("GetSlice {i} gave no object")),
                 Err(s) => asked = Err(format!("GetSlice {i}: {}", StatusName(s))),
             }
@@ -714,6 +753,45 @@ fn sys_slice() -> Result<(), String> {
         "remove /tmp/stdfs.slice",
     )?;
     refused
+}
+
+/// The size a `GetSlice` on a new connection to `path` answers (its object closed).
+fn slice_size(path: &str) -> Result<u64, String> {
+    let (conn, _) = open_raw(path)?;
+    let got = file::get_slice(conn, deadline_after(ANSWER_NS));
+    close(&[conn]);
+    match got.map_err(named(&format!("GetSlice {path}")))? {
+        (Some(slice), size) => {
+            close(&[slice]);
+            Ok(size)
+        }
+        (None, _) => Err(format!("GetSlice {path} gave no object")),
+    }
+}
+
+/// Review Focus 2 (invariant P8): one file under two names, `/bin/ls` and `/sys/bin/ls`. One
+/// `(service_id, file_id)`, and a slice of each the same size, the file's.
+fn bin_and_sys_bin_agree() -> Result<(), String> {
+    let pair = |st: &StatReply| (st.service_id, st.file_id);
+    let (bin, sys_bin) = (stat_raw("/bin/ls")?, stat_raw("/sys/bin/ls")?);
+    if pair(&bin) != pair(&sys_bin) || bin.file_id == 0 || bin.service_id == 0 {
+        return Err(format!(
+            "/bin/ls is {:?}, /sys/bin/ls {:?}: not one file",
+            pair(&bin),
+            pair(&sys_bin)
+        ));
+    }
+    if bin.kind != kind::FILE || bin.size == 0 {
+        return Err(format!("/bin/ls: kind {}, {} bytes", bin.kind, bin.size));
+    }
+    let (a, b) = (slice_size("/bin/ls")?, slice_size("/sys/bin/ls")?);
+    if a != b || a != bin.size {
+        return Err(format!(
+            "a slice of /bin/ls has {a} bytes, of /sys/bin/ls {b}; the file {}",
+            bin.size
+        ));
+    }
+    Ok(())
 }
 
 /// What `GetSlice` or `GetVmo` (`what`) answered for a file of `/tmp`: only `UNSUPPORTED`
@@ -1275,6 +1353,119 @@ fn tmp_start() -> Result<(), String> {
     let _ = fs::remove_file("/tmp/c.out");
     ok(fs::remove_file(COPY), "remove the copy")?;
     checked
+}
+
+/// Writes `bytes` to `path` and gives it the execute bit.
+fn write_program(path: &str, bytes: &[u8]) -> Result<(), String> {
+    ok(fs::write(path, bytes), &format!("write {path}"))?;
+    ok(
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)),
+        &format!("chmod 755 {path}"),
+    )
+}
+
+/// `GetSnapshot` of `path` with a fresh quota of `pages` that must be charged nothing: the
+/// object (kept), which must hold `bytes`.
+fn shared_snapshot(path: &str, pages: u64, bytes: &[u8], which: &str) -> Result<Handle, String> {
+    let (object, size) = match snapshot_of(path, pages)? {
+        (Ok((Some(object), size)), 0) => (object, size),
+        (Ok((object, size)), used) => {
+            close(object.as_slice());
+            return Err(format!(
+                "{which} snapshot: {size} bytes, its quota charged {used} pages, not 0"
+            ));
+        }
+        (Err(s), used) => {
+            return Err(format!(
+                "{which} snapshot: {} ({used} pages charged)",
+                StatusName(s)
+            ));
+        }
+    };
+    let checked = if size != bytes.len() as u64 {
+        Err(format!(
+            "{which} snapshot says {size} bytes of {}",
+            bytes.len()
+        ))
+    } else {
+        check_snapshot(object, bytes).map_err(|why| format!("{which} snapshot: {why}"))
+    };
+    match checked {
+        Ok(()) => Ok(object),
+        Err(why) => {
+            close(&[object]);
+            Err(why)
+        }
+    }
+}
+
+/// R88: one frozen version of a file in a home, paid for by `kurafsd`, shared by every start.
+fn snapshot_shared() -> Result<(), String> {
+    const FILE: &str = "/home/test/stdfs.shared";
+    let bytes = pattern(3 * PAGE as usize, 5);
+    write_program(FILE, &bytes)?;
+    let checked = (|| {
+        let first = shared_snapshot(FILE, 3, &bytes, "the first")?;
+        let second = shared_snapshot(FILE, 3, &bytes, "the second");
+        close(&[first]);
+        close(&[second?]);
+        Ok(())
+    })();
+    ok(fs::remove_file(FILE), &format!("remove {FILE}"))?;
+    checked
+}
+
+/// Review Focus 1: a version held while its file is written again keeps the old bytes; the
+/// next snapshot is the new version, paid for by `kurafsd` too.
+fn snapshot_new_version() -> Result<(), String> {
+    const FILE: &str = "/home/test/stdfs.version";
+    let old = pattern(3 * PAGE as usize, 9);
+    let new = pattern(3 * PAGE as usize, 77);
+    write_program(FILE, &old)?;
+    let checked = (|| {
+        let held = shared_snapshot(FILE, 3, &old, "the first")?;
+        let checked = (|| {
+            ok(fs::write(FILE, &new), "write the file again")?;
+            let next = shared_snapshot(FILE, 3, &new, "the new")?;
+            close(&[next]);
+            check_snapshot(held, &old).map_err(|why| format!("the held snapshot: {why}"))
+        })();
+        close(&[held]);
+        checked
+    })();
+    ok(fs::remove_file(FILE), &format!("remove {FILE}"))?;
+    checked
+}
+
+/// Task 5: `/usr`'s directories and `/applications` are there, and `/usr/bin` takes no file
+/// from a plain user (F1: root's, `0o755`).
+fn usr_is_there() -> Result<(), String> {
+    for dir in [
+        "/usr/local/bin",
+        "/usr/local/lib",
+        "/usr/bin",
+        "/usr/lib",
+        "/applications",
+    ] {
+        let m = ok(fs::metadata(dir), &format!("metadata of {dir}"))?;
+        if !m.is_dir() {
+            return Err(format!("{dir} is no directory"));
+        }
+    }
+    let bin = ok(fs::metadata("/usr/bin"), "metadata of /usr/bin")?;
+    if (bin.uid(), bin.gid(), bin.mode()) != (0, 0, 0o755) {
+        return Err(format!(
+            "/usr/bin: uid {}, gid {}, mode {:o}",
+            bin.uid(),
+            bin.gid(),
+            bin.mode()
+        ));
+    }
+    fails_with(
+        File::create("/usr/bin/stdfs.x"),
+        ErrorKind::PermissionDenied,
+        "File::create(/usr/bin/stdfs.x)",
+    )
 }
 
 /// The frames `program one` (`chello`, linked either way) costs the job `job` once it has

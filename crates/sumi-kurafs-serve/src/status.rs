@@ -8,6 +8,7 @@ use sumi_proto::{
 
 /// The status a library error answers:
 /// - `NotFound`, `Exists`, `NotDir`, `NotEmpty`: the statuses of the same names;
+/// - `Busy` maps to the kernel's `Busy` status.
 /// - `InvalidName`: `BAD_PATH` (a name Kura cannot hold, such as `.versions`);
 /// - `NoSpace`, `TooBig`: `NO_SPACE`; `ReadOnly`: `ACCESS_DENIED`;
 /// - `IsDir` and `Invalid`: the kernel's `Invalid`, what `sumi-ramfs` answers for the same
@@ -20,6 +21,7 @@ pub fn status(e: Error) -> Status {
         Error::Exists => EXISTS,
         Error::NotDir => NOT_DIR,
         Error::NotEmpty => NOT_EMPTY,
+        Error::Busy => from_error(sumi_abi::Error::Busy),
         Error::InvalidName => BAD_PATH,
         Error::NoSpace | Error::TooBig => NO_SPACE,
         Error::ReadOnly => from_error(sumi_abi::Error::AccessDenied),

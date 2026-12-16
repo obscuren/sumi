@@ -34,6 +34,8 @@ sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 
 [target.'cfg(target_os = "sumi")'.dependencies]
+sumi-window = { path = "../sumi-window", default-features = false }
+sumi-app = { path = "../sumi-app", default-features = false }
 # Without `std` and without its entry point (ruling 75-L5): its heap, panic handler, bootstrap,
 # namespace and file clients, and `vm`.
 sumi-rt = { path = "../../user/sumi-rt", features = ["no-entry"] }

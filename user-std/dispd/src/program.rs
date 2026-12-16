@@ -16,13 +16,13 @@ use sumi_blit::Format;
 use sumi_config::console::Settings;
 use sumi_glyphs::GlyphCache;
 use sumi_proto::header::{Header, set_txid};
-use sumi_proto::input::Events;
+use sumi_proto::input::DeviceMessage;
 use sumi_proto::screen::{
     self, ATTACH, Attach, Attached, BORROW, Back, Borrowed, DAMAGE, Damage, FORMAT_8, Front, Input,
     Lost, PRESENT, Present, Presented, Regained, SET_MARK, SET_PALETTE, SET_USER, SetMark,
     SetPalette, SetUser, Shown, TAKE_BACK, TakeBack, Ticket, UNSEEN, Unseen,
 };
-use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNSUPPORTED, dir, from_error, kind};
+use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind};
 use sumi_rt::serve::{Handler, KEY_BASE, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
@@ -60,18 +60,20 @@ const KEY_MOUSE: u64 = 2;
 const KEY_MINUTE: u64 = 3;
 const KEY_RETRY: u64 = 4;
 const KEY_RESEND: u64 = 5;
+/// Its lifecycle channel (shutdown spec §6.5).
+const KEY_LIFECYCLE: u64 = 7;
 /// A borrow's channels: its control channel's key is `BORROW_KEYS + 2·k`, its input
 /// channel's the next (below the server's keys).
 const BORROW_KEYS: u64 = 1 << 40;
 /// The most bytes of a borrowed buffer read at once to copy it (whole rows, at least one).
 const PRESENT_READ: usize = 256 << 10;
-/// The node the marks connection is opened through (`marks:/admin/display/marks`).
-const MARKS_NODE: &str = "marks";
-/// The node the prompt connection is opened through (`prompt:/admin/display/prompt`).
-const PROMPT_NODE: &str = "prompt";
+use dispd::access::Access;
 
 mod borrow;
+mod consent;
+mod desktop;
 mod devices;
+mod login;
 mod prompt;
 
 use devices::{open_device, wall_clock};
@@ -96,21 +98,6 @@ fn close(handles: &[Handle]) {
 /// The pixel of `c` in `format`.
 fn pixel(format: Format, c: Rgb) -> u32 {
     format.pixel(c.0, c.1, c.2)
-}
-
-/// What a connection is, by how it was opened.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Access {
-    /// `/svc/display`.
-    Screen,
-    /// The `marks` node: only an open of `""` on it.
-    MarksNode,
-    /// `/admin/display/marks`.
-    Marks,
-    /// The `prompt` node: only an open of `""` on it.
-    PromptNode,
-    /// `/admin/display/prompt`.
-    Prompt,
 }
 
 /// A screen's pixel object: the handle `dispd` keeps and its read-only mapping.
@@ -190,10 +177,13 @@ struct Device {
     retry_at: Option<u64>,
     /// A failed open was logged in this outage (once per device per outage, T4-M5).
     failure_said: bool,
+    generation: u64,
 }
 
 /// Everything the loop works on.
 struct Display {
+    #[cfg(feature = "desktop-tests")]
+    desktop_check: Option<Handle>,
     log: Handle,
     view: Handle,
     port: Handle,
@@ -208,6 +198,9 @@ struct Display {
     settings: Settings,
     cache: GlyphCache,
     access: BTreeMap<u64, Access>,
+    countdown: Option<status::Countdown>,
+    redraw_at: u64,
+    announcements: Vec<status::Announcement>,
     pixels: BTreeMap<u8, Pixels>,
     devices: [Device; 2],
     /// The wall clock: Unix seconds at the monotonic time `mono_ns`.
@@ -225,17 +218,38 @@ struct Display {
     /// The borrows, by their control channel's key, and the next borrow's number.
     borrows: BTreeMap<u64, BorrowIo>,
     borrow_seq: u64,
+    seat: Option<desktop::Seat>,
+    login: Option<login::Link>,
+    graphical: bool,
+    phase: Option<dispd::state::Phase>,
+    seat_seq: u64,
     /// Where a presented buffer's rows are read to.
     scratch: Vec<u32>,
     /// The admin boxes asked for and not answered: their prompt connection and request's
     /// `txid`, by the id the state knows them by; the last id given.
     prompts: BTreeMap<u64, (u64, u32)>,
     prompt_seq: u64,
+    review: Option<consent::Pending>,
 }
 
 impl Display {
     fn say(&self, args: std::fmt::Arguments<'_>) {
         let _ = debug_format(self.log, args);
+    }
+
+    fn boot_screen(&mut self, counts: (u16, u16)) {
+        let _ = sumi_fbcon::Surface {
+            pixels: self.fb,
+            width: self.width as usize,
+            height: self.info.height as usize,
+            stride: self.info.stride as usize,
+            format: sumi_fbcon::PixelFormat {
+                red_shift: self.format.red_shift,
+                green_shift: self.format.green_shift,
+                blue_shift: self.format.blue_shift,
+            },
+        }
+        .splash(counts.0, counts.1);
     }
 
     /// Unix seconds now.
@@ -255,13 +269,16 @@ impl Display {
         }
     }
 
-    /// Draws the status row (not while the screen in front is borrowed: it is hidden).
+    /// Draws the trusted row on consoles and during protected interaction.
     fn row(&mut self) {
         if self.state.row_hidden() {
             return;
         }
         let clock = status::clock(self.now_s(), &self.settings.timezone);
-        let row = status::row(&self.state, &self.settings.hostname, &clock);
+        let mut row = status::row(&self.state, &self.settings.hostname, &clock);
+        if let Some(c) = self.countdown {
+            c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
+        }
         let stride = self.info.stride as usize;
         status::draw(
             &row,
@@ -277,7 +294,12 @@ impl Display {
     fn clear(&mut self) {
         let (stride, w) = (self.info.stride as usize, self.width as usize);
         let bg = pixel(self.format, TERM_BG);
-        for row in self.fb.chunks_mut(stride).take(self.height as usize) {
+        let height = if self.state.front() == dispd::state::DESKTOP {
+            self.info.height
+        } else {
+            self.height
+        };
+        for row in self.fb.chunks_mut(stride).take(height as usize) {
             row[..w].fill(bg);
         }
     }
@@ -442,6 +464,13 @@ impl Display {
                         .is_some_and(|p| copy::matches(self.fb, stride, &p.image(w, h), w, h));
                     let verdict = if same { "matches" } else { "does not match" };
                     self.say(format_args!("front {screen} {verdict} its buffer"));
+                    #[cfg(feature = "desktop-tests")]
+                    if screen == 2
+                        && same
+                        && let Some(h) = self.desktop_check
+                    {
+                        let _ = channel_write(h, &[2], &[]);
+                    }
                 }
                 Action::Row => self.row(),
                 Action::Bars => self.bars(),
@@ -461,8 +490,10 @@ impl Display {
                 Action::Crash => crash(self.log),
                 Action::Box { screen } => self.draw_box(screen),
                 Action::Answer { id, answer } => self.answer(server, id, answer),
+                Action::Consent { token, choice } => self.consent_reply(server, token, choice),
             }
         }
+        self.draw_review();
         if self.outbox.owes() && !self.resend_armed {
             let armed = timer_set(self.resend, deadline_after(RESEND_NS))
                 .and_then(|()| wait_async(self.resend, SIG_SIGNALED, self.port, KEY_RESEND));
@@ -524,6 +555,9 @@ fn crash(log: Handle) -> ! {
     let _ = debug_write(log, "crashing on purpose (test_crash_key)");
     // SAFETY: none: this faults, on purpose; the kernel ends the process.
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        std::arch::asm!("str wzr, [{p}]", p = in(reg) 0usize, options(nostack));
+        #[cfg(target_arch = "x86_64")]
         std::arch::asm!("mov dword ptr [{p}], 0", p = in(reg) 0usize, options(nostack));
     }
     unreachable!("a write to address 0 faults")
@@ -531,20 +565,11 @@ fn crash(log: Handle) -> ! {
 
 impl Handler for Display {
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        let node = open.flags & dir::NODE != 0;
-        let access = match (open.from, open.path, node) {
-            (None, "", false) => Access::Screen,
-            // Only its supervisor sends a `NODE` open on `outgoing`, and on its own behalf.
-            (None, MARKS_NODE, true) if open.on_behalf_of.is_none() => Access::MarksNode,
-            (None, PROMPT_NODE, true) if open.on_behalf_of.is_none() => Access::PromptNode,
-            (None, _, _) => return Err(NOT_FOUND),
-            (Some(from), path, _) => match self.access.get(&from) {
-                Some(Access::MarksNode) if path.is_empty() => Access::Marks,
-                Some(Access::PromptNode) if path.is_empty() => Access::Prompt,
-                Some(Access::MarksNode | Access::PromptNode) => return Err(NOT_FOUND),
-                _ => return Err(UNSUPPORTED),
-            },
-        };
+        let parent = open
+            .from
+            .map(|id| self.access.get(&id).copied().ok_or(NOT_FOUND))
+            .transpose()?;
+        let access = Access::open(parent, open.path, open.flags, open.on_behalf_of)?;
         self.access.insert(open.conn, access);
         Ok(kind::SERVICE)
     }
@@ -553,7 +578,7 @@ impl Handler for Display {
         &mut self,
         conn: u64,
         msg: &[u8],
-        _info: &MsgInfo,
+        info: &MsgInfo,
         handles: &[Handle],
     ) -> Option<Reply> {
         let Ok(header) = Header::decode(msg) else {
@@ -561,21 +586,95 @@ impl Handler for Display {
             return None;
         };
         let access = self.access.get(&conn).copied();
+        if access == Some(Access::Marks) && header.ordinal == sumi_proto::screen::login::LOGIN {
+            self.attach_login(info, msg, handles);
+            return None;
+        }
         if access == Some(Access::Screen) && header.ordinal == BORROW && header.txid != 0 {
             return Some(self.borrow(conn, &header, msg, handles));
         }
+        if let Some(Access::Desktop(owner)) = access {
+            let result = self.attach_desktop(owner, info, &header, msg, handles);
+            close(handles);
+            return (header.txid != 0)
+                .then(|| result.unwrap_or_else(|s| Reply::status(&header, s)));
+        }
         close(handles);
         match access {
+            Some(Access::Consent(owner)) => {
+                if header.txid == 0 {
+                    return None;
+                }
+                if owner != info.stamp || !handles.is_empty() {
+                    return Some(Reply::status(&header, BAD_MESSAGE));
+                }
+                // The session issuer can seed a clock without delegating a
+                // device or granting the component this private endpoint.
+                if header.ordinal == sumi_proto::rtc::GET_TIME {
+                    if header.status != OK
+                        || header.flags != 0
+                        || sumi_proto::rtc::GetTime::decode(msg).is_err()
+                    {
+                        return Some(Reply::status(&header, BAD_MESSAGE));
+                    }
+                    let mut b = [0; 32];
+                    let sample = sumi_proto::rtc::Time {
+                        unix_seconds: self.now_s(),
+                        nanos: 0,
+                    };
+                    let Ok(n) = sample.encode(&mut b) else {
+                        return Some(Reply::status(&header, BAD_MESSAGE));
+                    };
+                    if set_txid(&mut b, header.txid).is_err() {
+                        return Some(Reply::status(&header, BAD_MESSAGE));
+                    }
+                    return Some(Reply {
+                        bytes: b[..n].to_vec(),
+                        handles: Vec::new(),
+                    });
+                }
+                self.ask_consent(conn, header, msg)
+                    .err()
+                    .map(|s| Reply::status(&header, s))
+            }
+            Some(Access::Notice) => {
+                if header.txid == 0
+                    && header.flags == 0
+                    && header.status == OK
+                    && handles.is_empty()
+                {
+                    if let Ok(n) = sumi_proto::screen::Notice::decode(msg) {
+                        self.announcements.push(status::announce(
+                            n,
+                            clock_get(),
+                            self.now_s(),
+                            &self.settings.timezone,
+                        ));
+                    }
+                }
+                None
+            }
             Some(Access::Screen) => self.screen_request(conn, &header, msg),
             Some(Access::Marks) => Some(self.marks_request(&header, msg)),
             Some(Access::Prompt) => self.prompt_request(conn, &header, msg),
-            Some(Access::MarksNode | Access::PromptNode) | None => {
-                Some(Reply::status(&header, NOT_FOUND))
-            }
+            Some(
+                Access::MarksNode
+                | Access::NoticeNode
+                | Access::ConsentNode
+                | Access::PromptNode
+                | Access::DesktopNode
+                | Access::Desktop(_),
+            )
+            | None => Some(Reply::status(&header, NOT_FOUND)),
         }
     }
 
     fn closed(&mut self, conn: u64) {
+        self.state.stop_owner(conn);
+        if self.review.as_ref().is_some_and(|p| p.conn == conn) {
+            self.review = None;
+            self.state.cancel_review();
+        }
         if self.access.remove(&conn) == Some(Access::Prompt) {
             self.prompts_gone(conn);
         }
@@ -585,12 +684,52 @@ impl Handler for Display {
 }
 
 /// One packet: the server's, the minute tick, the retry or resend timer, or a device's.
+/// Whether `packet` is the lifecycle channel's and carries a `STOP` (shutdown spec §6.5; else it
+/// is watched again).
+fn stop_asked(own: Option<Handle>, port: Handle, packet: &Packet) -> bool {
+    match own {
+        Some(own) if packet.key == KEY_LIFECYCLE => {
+            sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some()
+        }
+        _ => false,
+    }
+}
+
 fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
     if server.owns(packet.key) {
         server.dispatch(packet, d);
+        d.finish_registration();
+        for a in std::mem::take(&mut d.announcements) {
+            let mut buf = [0; 600];
+            let mut count = 0;
+            if let Ok(n) = (sumi_proto::screen::Broadcast { text: &a.text }).encode(&mut buf) {
+                for &conn in d.access.keys() {
+                    if matches!(d.state.screen_of(conn), Some(1..=5))
+                        && server.send_event(conn, &buf[..n]).is_ok()
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            d.say(format_args!("notice: {}, to {count} screens", a.summary));
+            d.countdown = a.countdown;
+            d.send_countdown();
+            d.redraw_at = if d.countdown.is_some() {
+                deadline_after(SECOND)
+            } else {
+                WAIT_FOREVER
+            };
+            if a.going_down {
+                d.state.going_down(clock_get());
+            }
+            d.row();
+        }
         return;
     }
     match packet.key {
+        login::KEY => d.login_event(),
+        // A `STOP` was dealt with by the loop; anything else on it is dropped there too.
+        KEY_LIFECYCLE => {}
         KEY_MINUTE => {
             d.row();
             d.arm_minute();
@@ -598,6 +737,7 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
         KEY_RETRY => d.retry(),
         // What is owed is written when the state's actions are carried out, after this.
         KEY_RESEND => d.resend_armed = false,
+        key if (1 << 20..BORROW_KEYS).contains(&key) => d.seat_packet(packet),
         key if d.borrows.contains_key(&key) => d.control(key),
         // Only its `PEER_CLOSED` is watched: the borrower is gone.
         key if key & 1 == 1 && d.borrows.contains_key(&(key - 1)) => d.channel_closed(key - 1),
@@ -718,7 +858,12 @@ fn run() -> u8 {
         format_args!("claimed the screen {}x{}", info.width, info.height),
     );
     let height = info.height - BAR;
-    measure(log, fb, &info, height);
+    let splash = boot.take("desk-splash");
+    // Measuring writes a complete frame. Keep the kernel's logo in
+    // place until the first trusted progress update.
+    if splash.is_none() {
+        measure(log, fb, &info, height);
+    }
 
     let format = Format {
         red_shift: info.red_shift,
@@ -734,6 +879,14 @@ fn run() -> u8 {
         let _ = debug_write(log, "no port or timer");
         return 2;
     };
+    // A `STOP` on its `lifecycle` (shutdown spec §6.5): it exits 0 at once; the framebuffer
+    // keeps its last picture. (The notice, broadcast and log-screen work is shutdown Task 10.)
+    let own = sumi_rt::lifecycle::take();
+    if let Some(own) = own
+        && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+    {
+        let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+    }
     // Opens of /svc/display and the marks node wait in `outgoing` until the loop runs.
     let Ok(mut server) = Server::new(port, outgoing) else {
         let _ = debug_write(log, "cannot serve /svc/display");
@@ -742,6 +895,8 @@ fn run() -> u8 {
     server.set_log(log);
     let config = settings::config(&settings, info.width, height, info.height);
     let mut d = Display {
+        #[cfg(feature = "desktop-tests")]
+        desktop_check: boot.take("desk_check"),
         log,
         view,
         port,
@@ -754,6 +909,9 @@ fn run() -> u8 {
         settings,
         cache: GlyphCache::new(status::FONT, FONT_MONO_PX, format),
         access: BTreeMap::new(),
+        countdown: None,
+        redraw_at: WAIT_FOREVER,
+        announcements: Vec::new(),
         pixels: BTreeMap::new(),
         devices: [
             Device {
@@ -763,6 +921,7 @@ fn run() -> u8 {
                 conn: None,
                 retry_at: None,
                 failure_said: false,
+                generation: 0,
             },
             Device {
                 path: "/dev/mouse0",
@@ -771,6 +930,7 @@ fn run() -> u8 {
                 conn: None,
                 retry_at: None,
                 failure_said: false,
+                generation: 0,
             },
         ],
         wall_s: 0,
@@ -785,12 +945,23 @@ fn run() -> u8 {
         buf: vec![0u8; sumi_proto::HEADER_LEN + 2048],
         borrows: BTreeMap::new(),
         borrow_seq: 0,
+        seat: None,
+        login: None,
+        graphical: std::env::args().nth(1).as_deref() == Some("graphical"),
+        phase: None,
+        seat_seq: 0,
         scratch: Vec::new(),
         prompts: BTreeMap::new(),
         prompt_seq: 0,
+        review: None,
     };
-    d.clear();
-    d.row();
+    if d.graphical {
+        d.state.require_login();
+    }
+    if splash.is_none() {
+        d.clear();
+        d.row();
+    }
     for i in 0..d.devices.len() {
         let (path, name) = (d.devices[i].path, d.devices[i].name);
         d.devices[i].conn = open_device(log, view, path, name);
@@ -813,24 +984,111 @@ fn run() -> u8 {
             d.settings.timezone.local(wall_s).abbreviation
         ),
     );
-    d.row();
+    if splash.is_none() {
+        d.row();
+    }
     d.arm_minute();
+    let first = splash.or_else(|| boot.take("desk-boot"));
+    let mut progress = splash;
+    let mut counts = (0, 0);
+    let mut startup = first.or_else(|| boot.take("desk-f6"));
+    if startup.is_some() {
+        d.state.supervise_desktop(first.is_some(), clock_get());
+    }
 
     loop {
-        let packet = match port_wait(port, WAIT_FOREVER) {
-            Ok(p) => p,
+        if d.state.take_start()
+            && let Some(h) = startup.take()
+        {
+            if channel_write(h, &[1], &[]).is_err() {
+                d.state.cancel_start();
+                d.say(format_args!("desktop request failed"));
+            }
+            if progress.is_none() {
+                close(&[h]);
+            }
+        }
+        if let Some(h) = progress {
+            let mut msg = [0u8; 4];
+            let mut info = MsgInfo::default();
+            while channel_read(h, &mut msg, &mut [], &mut info).is_ok() {
+                if info.bytes == 4 && info.handles == 0 {
+                    if msg == [0; 4] {
+                        d.state.cancel_start();
+                        d.say(format_args!("no system, leaving boot log visible"));
+                        break;
+                    }
+                    counts = (
+                        u16::from_le_bytes([msg[0], msg[1]]),
+                        u16::from_le_bytes([msg[2], msg[3]]),
+                    );
+                }
+            }
+            if d.state.start_deadline().is_some() {
+                d.boot_screen(counts);
+            } else {
+                close(&[h]);
+                progress = None;
+                // Cancellation on F1 can leave the same console selected.
+                if d.state.front() != dispd::state::DESKTOP {
+                    d.clear();
+                    if let Some(p) = d.pixels.get(&d.state.front()) {
+                        copy::copy_rects(
+                            d.fb,
+                            d.info.stride as usize,
+                            &p.image(d.width, d.height),
+                            &[d.state.whole()],
+                        );
+                    }
+                    d.row();
+                    d.draw_box(d.state.front());
+                }
+            }
+        }
+        let until = d.review.as_ref().map_or(WAIT_FOREVER, |p| p.until);
+        let until = until.min(d.state.login_deadline().unwrap_or(WAIT_FOREVER));
+        let until = until.min(d.state.start_deadline().unwrap_or(WAIT_FOREVER));
+        if clock_get() >= d.redraw_at {
+            d.row();
+            d.redraw_at = deadline_after(SECOND);
+        }
+        match port_wait(port, d.seat_deadline().min(until).min(d.redraw_at)) {
+            Ok(p) if stop_asked(own, port, &p) => return 0,
+            Ok(p) => handle(&mut d, &mut server, &p),
+            Err(Error::TimedOut) => (),
             Err(e) => {
                 let _ = debug_format(log, format_args!("port failed: {e:?}"));
                 return 4;
             }
         };
-        handle(&mut d, &mut server, &packet);
         for _ in 0..DRAIN {
             match port_wait(port, 0) {
+                Ok(p) if stop_asked(own, port, &p) => return 0,
                 Ok(p) => handle(&mut d, &mut server, &p),
                 Err(_) => break,
             }
         }
+        if d.review.as_ref().is_some_and(|p| clock_get() >= p.until) {
+            d.state.cancel_review();
+        }
+        d.state.poll_login(clock_get());
+        d.send_login();
+        match d.state.poll_start(clock_get()) {
+            Ok(true) => d.say(format_args!("desktop registration complete")),
+            Err(_) => d.say(format_args!("desktop startup timed out")),
+            _ => {}
+        }
         d.act(&server);
+        let attached = d.state.has_desktop();
+        d.pump_seat();
+        if d.state.protected() && d.state.front() == dispd::state::DESKTOP {
+            d.paint_login();
+        } else {
+            d.phase = None;
+        }
+        // A failed send can restore the console without another wake.
+        if attached && !d.state.has_desktop() {
+            d.act(&server);
+        }
     }
 }

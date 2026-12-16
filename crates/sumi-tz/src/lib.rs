@@ -134,6 +134,49 @@ pub struct Local<'a> {
     pub summer: bool,
 }
 
+/// Civil time after application of the rule, including any summer offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Calendar {
+    pub year: i64,
+    pub month: u8,
+    pub day: u8,
+    /// Sunday is zero.
+    pub weekday: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+impl Rule {
+    pub fn calendar(&self, utc_seconds: i64) -> Calendar {
+        let local = utc_seconds.saturating_add(i64::from(self.local(utc_seconds).offset_seconds));
+        let days = local.div_euclid(86400);
+        let (year, month, day) = civil_from_days(days);
+        let t = local.rem_euclid(86400);
+        Calendar {
+            year,
+            month: month as u8,
+            day: day as u8,
+            weekday: (days + 4).rem_euclid(7) as u8,
+            hour: (t / 3600) as u8,
+            minute: (t / 60 % 60) as u8,
+            second: (t % 60) as u8,
+        }
+    }
+}
+#[test]
+fn calendar_handles_epoch_crossing_and_leap_days() {
+    let t = Rule::parse("EST5").unwrap().calendar(0);
+    assert_eq!(
+        (t.year, t.month, t.day, t.weekday, t.hour, t.minute),
+        (1969, 12, 31, 3, 19, 0)
+    );
+    let t = Rule::UTC.calendar(951782400);
+    assert_eq!((t.year, t.month, t.day, t.weekday), (2000, 2, 29, 2));
+    for n in [i64::MIN, i64::MAX] {
+        assert!((1..=12).contains(&Rule::UTC.calendar(n).month));
+    }
+}
+
 impl Rule {
     /// `UTC0`: no offset, no summer time.
     pub const UTC: Rule = Rule {

@@ -47,7 +47,10 @@ const REACH: usize = 8 << 10;
 /// The rounds.
 const ROUNDS: u64 = 200;
 /// `ret`, at the start of each round's object.
-const RET: u8 = 0xc3;
+#[cfg(target_arch = "x86_64")]
+const RET: &[u8] = &[0xc3];
+#[cfg(target_arch = "aarch64")]
+const RET: &[u8] = &0xd65f03c0u32.to_le_bytes();
 
 /// The code authority's handle, for the other thread.
 static CODE: AtomicU64 = AtomicU64::new(0);
@@ -135,7 +138,7 @@ fn round(round: u64) -> i64 {
     let Ok(vmo) = vmo_create(PAGE) else {
         return 10;
     };
-    check!(11, vmo_write(vmo, 0, &[RET]) == Ok(()));
+    check!(11, vmo_write(vmo, 0, RET) == Ok(()));
     OBJECT.store(vmo.0, Ordering::SeqCst);
     check!(12, wait_for(&ARMED, round + 1));
     GO.store(round + 1, Ordering::SeqCst);

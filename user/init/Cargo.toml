@@ -10,7 +10,11 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+desktop-tests = []
+
 [dependencies]
+sumi-power = { path = "../../crates/sumi-power" }
 sumi-bootfs = { path = "../../crates/sumi-bootfs" }
 sumi-config = { path = "../../crates/sumi-config" }
 sumi-initrd = { path = "../../crates/sumi-initrd" }
@@ -19,4 +23,3 @@ sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../sumi-rt" }
 # `after_packet`: a start's wait for `kurafsd` ends at its deadline (phase 10 stage 3).
 sumi-supervise = { path = "../../crates/sumi-supervise" }
-sumi-sysimg = { path = "../../crates/sumi-sysimg" }

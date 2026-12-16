@@ -49,7 +49,7 @@ use sumi_proto::privilege::{
 };
 use sumi_proto::screen::Ticket;
 use sumi_proto::sessions::SessionReply;
-use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNSUPPORTED, from_error};
+use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error};
 
 #[cfg(test)]
 mod tests;
@@ -77,6 +77,10 @@ impl Who {
 /// What a request asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wanted {
+    Kura {
+        request: sumi_proto::kura::Request,
+        pid: u64,
+    },
     /// `devices.restart <driver>`.
     Restart(String),
     /// `accounts.change <user>`: setting that user's password and nothing else (ruling
@@ -87,18 +91,30 @@ pub enum Wanted {
     AddUser(String),
     /// `accounts.remove <user>`, or `<user> -r` (`files`: the home is removed whatever it
     /// holds; ruling 76-C2).
-    RemoveUser { name: String, files: bool },
+    RemoveUser {
+        name: String,
+        files: bool,
+    },
     /// `accounts.groups <user> <list>`: the user's supplementary groups become exactly
     /// `groups` (`-` in the target: none; ruling 76-C8 I3).
-    SetGroups { name: String, groups: Vec<String> },
+    SetGroups {
+        name: String,
+        groups: Vec<String>,
+    },
     /// `run-as-root <program>` (only through `RUN_AS_ROOT`): the program as the request names
     /// it (the log's target), and its command line as the box shows it ([`box_command`];
     /// phase 7.6 Task 1, ruling 76-C8 I2, pre-flight A7).
-    RunAsRoot { program: String, command: String },
+    RunAsRoot {
+        program: String,
+        command: String,
+    },
     /// `processes.list` (phase 7.6 spec §5.4, `ps -a`; no target): one snapshot of every
     /// process on the system, through the `process_list` handle only `privd` holds; never the
     /// handle itself.
     ListProcesses,
+    Power {
+        restart: bool,
+    },
 }
 
 impl Wanted {
@@ -106,6 +122,16 @@ impl Wanted {
     /// `BAD_MESSAGE` for a target that action cannot have.
     pub fn from_request(action: &str, target: &str) -> Result<Wanted, Status> {
         match action {
+            "kura.snap" | "kura.volume" | "kura.quota" | "kura.usage" | "kura.clean"
+            | "kura.purge" => Ok(Self::Kura {
+                request: sumi_proto::kura::Request::from_target(action, target)?,
+                pid: 0,
+            }),
+            sumi_proto::privilege::SYSTEM_POWER => match target {
+                "shutdown" => Ok(Wanted::Power { restart: false }),
+                "reboot" => Ok(Wanted::Power { restart: true }),
+                _ => Err(BAD_MESSAGE),
+            },
             DEVICES_RESTART => {
                 let ok = !target.is_empty()
                     && target.len() <= sumi_proto::NAME_MAX
@@ -191,12 +217,13 @@ impl Wanted {
     /// The policy file's action.
     pub fn action(&self) -> &'static str {
         match self {
+            Wanted::Kura { request, .. } => request.op.action(),
             Wanted::Restart(_) => DEVICES_RESTART,
             Wanted::SetPassword(_) => ACCOUNTS_CHANGE,
             Wanted::AddUser(_) => ACCOUNTS_ADD,
             Wanted::RemoveUser { .. } => ACCOUNTS_REMOVE,
             Wanted::SetGroups { .. } => ACCOUNTS_GROUPS,
-            Wanted::RunAsRoot { .. } => RUN_AS_ROOT_ACTION,
+            Wanted::RunAsRoot { .. } | Wanted::Power { .. } => RUN_AS_ROOT_ACTION,
             Wanted::ListProcesses => PROCESSES_LIST,
         }
     }
@@ -216,6 +243,10 @@ impl Wanted {
                 Cow::Owned(format!("{name} {}", groups.join(",")))
             }
             Wanted::RunAsRoot { program, .. } => Cow::Borrowed(program),
+            Wanted::Power { restart } => {
+                Cow::Borrowed(if *restart { "reboot" } else { "shutdown" })
+            }
+            Wanted::Kura { request, .. } => Cow::Owned(request.description()),
             Wanted::ListProcesses => Cow::Borrowed(""),
         }
     }
@@ -223,6 +254,7 @@ impl Wanted {
     /// What the box says it wants to do.
     pub fn words(&self) -> String {
         match self {
+            Wanted::Kura { request, .. } => format!("Kura {}", request.description()),
             Wanted::Restart(d) => format!("restart the driver {d}"),
             Wanted::SetPassword(u) => format!("set the password of {u}"),
             Wanted::AddUser(u) => format!("add user {u}"),
@@ -237,6 +269,12 @@ impl Wanted {
                 format!("set the groups of {name} to {}", groups.join(", "))
             }
             Wanted::RunAsRoot { command, .. } => format!("run {command} as root"),
+            Wanted::Power { restart } => if *restart {
+                "restart this computer now"
+            } else {
+                "shut down this computer now"
+            }
+            .into(),
             Wanted::ListProcesses => "list every process".to_string(),
         }
     }
@@ -391,6 +429,11 @@ impl Privilege {
         wanted: &Wanted,
         now_ns: u64,
     ) -> Decision {
+        if matches!(wanted, Wanted::Power { .. })
+            && session.is_none_or(|s| s.console != sumi_proto::sessions::GRAPHICAL)
+        {
+            return Decision::Refused;
+        }
         let action = wanted.action();
         let groups: Vec<u32> = who
             .all_groups()
@@ -400,7 +443,14 @@ impl Privilege {
         let Some(rule) = self.policy.decide(action, who.uid, &groups) else {
             return Decision::Refused;
         };
-        if session.is_some() && self.remember.covers((who.app, who.uid), action, now_ns) {
+        let kura = matches!(wanted, Wanted::Kura { .. });
+        if kura && (!rule.password || rule.remember_ns != 0) {
+            return Decision::Refused;
+        }
+        if !kura
+            && session.is_some_and(|s| s.console != sumi_proto::sessions::GRAPHICAL)
+            && self.remember.covers((who.app, who.uid), action, now_ns)
+        {
             return Decision::Remembered(rule);
         }
         let ask = Ask {
@@ -416,7 +466,7 @@ impl Privilege {
         // one whose line `dispd` would cut, even over its three rows, is refused, never shown
         // in part (review I1, ruling 76-T2b-wrap).
         let account = matches!(wanted, Wanted::SetPassword(_)) || wanted.is_account_change();
-        if account && !box_shows(&ask.program, &ask.action) {
+        if (account || kura) && !box_shows(&ask.program, &ask.action) {
             return Decision::TooLong;
         }
         Decision::Ask(ask)
@@ -432,7 +482,8 @@ impl Privilege {
         rule: &Rule,
         now_ns: u64,
     ) {
-        if session.is_some() {
+        // Desktop administrative requests always require one trusted action.
+        if session.is_some_and(|s| s.console != sumi_proto::sessions::GRAPHICAL) {
             self.remember
                 .grant((who.app, who.uid), wanted.action(), now_ns, rule);
         }
@@ -462,6 +513,8 @@ pub enum How {
 /// How a request ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
+    /// A valid request resolved to no eligible target before approval.
+    NoTarget,
     Granted(How),
     RefusedPolicy,
     RefusedPassword,
@@ -481,6 +534,7 @@ pub enum Outcome {
 /// The line logged: `devices.restart i8042 for test: granted (password)`.
 pub fn outcome_line(wanted: &Wanted, user: &str, outcome: &Outcome) -> String {
     let what = match outcome {
+        Outcome::NoTarget => "no eligible target".to_string(),
         Outcome::Granted(How::Password) => "granted (password)".to_string(),
         Outcome::Granted(How::Confirmed) => "granted (confirmed)".to_string(),
         Outcome::Granted(How::Remembered) => "granted (remembered)".to_string(),
@@ -841,7 +895,7 @@ pub const KEPT_VARIABLES: [&str; 2] = ["TERM", "LANG"];
 /// the asker's passed on. Kept from `asker`: `TERM`, `LANG`, every `LC_*`, and `TZ` only if
 /// it is a POSIX rule ([`tz_is_a_rule`]: a `TZ` naming a file would reach the root program's
 /// unmarked children, whose musl reads it); otherwise `TZ` is the system's rule
-/// ([`RootAccount::zone`]). Set: `PATH=/bin`; `HOME` and `SHELL` from `root`;
+/// ([`RootAccount::zone`]). Set: `PATH=/bin:/usr/local/bin:/usr/bin`; `HOME` and `SHELL` from `root`;
 /// `USER` and `LOGNAME` `root`; `SUDO_USER`, `SUDO_UID` and `SUDO_GID` from `asker_ids` (the asker's
 /// uid, gid and name, from the stamp). Nothing else: no `PATH`, `HOME`, `FUDE_INIT` or
 /// `XDG_CONFIG_HOME` of the asker's, which would choose code the box never named; the
@@ -861,7 +915,7 @@ pub fn root_environment(
     let mut env: Vec<(String, String)> =
         asker.iter().filter(|(k, v)| kept(k, v)).cloned().collect();
     for (name, value) in [
-        ("PATH", "/bin".to_string()),
+        ("PATH", sumi_config::session_view::COMMAND_PATH.to_string()),
         ("HOME", root.home.clone()),
         ("USER", "root".to_string()),
         ("LOGNAME", "root".to_string()),
@@ -950,7 +1004,28 @@ pub fn startup_parts(bytes: &[u8]) -> Option<StartupParts> {
 /// connection closes or it is done.
 #[derive(Debug)]
 pub struct Pending<T> {
-    by_app: BTreeMap<u64, (u64, Option<T>)>,
+    by_app: BTreeMap<u64, Held<T>>,
+}
+
+/// One waiting request: its connection, its header (for the reply) and its token (taken once
+/// its connection closes).
+#[derive(Debug)]
+struct Held<T> {
+    conn: u64,
+    header: Header,
+    token: Option<T>,
+}
+
+/// A request held when `privd` was told to stop (shutdown spec §6.5): the answer to write on
+/// its connection, and its token, to cancel its worker (which takes any admin box down).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stopped<T> {
+    pub conn: u64,
+    /// The request's header: the reply carries its `txid`.
+    pub header: Header,
+    /// Always `UNAVAILABLE`.
+    pub status: Status,
+    pub token: T,
 }
 
 impl<T> Default for Pending<T> {
@@ -964,11 +1039,22 @@ impl<T> Default for Pending<T> {
 impl<T> Pending<T> {
     /// Admits a request of `app` on connection `conn`: `BUSY` (and the token back) if one of
     /// that app's is still waiting.
-    pub fn admit(&mut self, app: u64, conn: u64, token: T) -> Result<(), (T, Status)> {
+    pub fn admit(
+        &mut self,
+        app: u64,
+        conn: u64,
+        header: Header,
+        token: T,
+    ) -> Result<(), (T, Status)> {
         if self.by_app.contains_key(&app) {
             return Err((token, BUSY));
         }
-        self.by_app.insert(app, (conn, Some(token)));
+        let held = Held {
+            conn,
+            header,
+            token: Some(token),
+        };
+        self.by_app.insert(app, held);
         Ok(())
     }
 
@@ -978,15 +1064,33 @@ impl<T> Pending<T> {
     pub fn closed(&mut self, conn: u64) -> Vec<T> {
         self.by_app
             .values_mut()
-            .filter(|(c, _)| *c == conn)
-            .filter_map(|(_, token)| token.take())
+            .filter(|h| h.conn == conn)
+            .filter_map(|h| h.token.take())
+            .collect()
+    }
+
+    /// `privd` was told to stop (shutdown spec §6.5): every request it holds is answered
+    /// `UNAVAILABLE`, without waiting for what its worker waits for (the admin box's user,
+    /// `dispd`); the tokens come back to cancel the workers. A request whose requester left
+    /// has nobody to answer and is not listed. Nothing is held afterwards.
+    pub fn stop(&mut self) -> Vec<Stopped<T>> {
+        std::mem::take(&mut self.by_app)
+            .into_values()
+            .filter_map(|h| {
+                Some(Stopped {
+                    conn: h.conn,
+                    header: h.header,
+                    status: UNAVAILABLE,
+                    token: h.token?,
+                })
+            })
             .collect()
     }
 
     /// `app`'s request is decided: its place is free, and its token, unless its connection
     /// closed first, comes back.
     pub fn done(&mut self, app: u64) -> Option<T> {
-        self.by_app.remove(&app).and_then(|(_, token)| token)
+        self.by_app.remove(&app).and_then(|h| h.token)
     }
 
     /// How many are waiting.
@@ -1251,4 +1355,18 @@ pub fn process_list_parts(infos: &[ProcessInfo]) -> Result<Vec<Vec<u8>>, Status>
             Ok(bytes)
         })
         .collect()
+}
+
+#[test]
+fn desktop_power_is_closed_and_uses_the_sudo_rule() {
+    use sumi_proto::privilege::SYSTEM_POWER;
+    for name in ["shutdown", "reboot"] {
+        let w = Wanted::from_request(SYSTEM_POWER, name).unwrap();
+        assert_eq!(w.action(), RUN_AS_ROOT_ACTION);
+        assert_eq!(w.target(), name);
+        assert!(w.words().ends_with("now"));
+    }
+    for name in ["", "poweroff", "shutdown +1", "reboot -f", "/bin/shutdown"] {
+        assert!(Wanted::from_request(SYSTEM_POWER, name).is_err());
+    }
 }

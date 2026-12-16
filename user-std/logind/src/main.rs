@@ -63,6 +63,7 @@ mod session;
 
 #[cfg(target_os = "sumi")]
 mod program {
+    mod graphical;
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::ExitCode;
 
@@ -99,6 +100,8 @@ mod program {
     const KEY_MARKS: u64 = 2;
     /// The accounts query connection's port key.
     const KEY_ACCOUNTS: u64 = 3;
+    /// Its lifecycle channel (shutdown spec §6.5).
+    const KEY_LIFECYCLE: u64 = 9;
     /// A console's keys: its number times this, plus the kind (below 16).
     pub const KEYS_PER_CONSOLE: u64 = 16;
     const VERIFY_PATH: &str = "/admin/accounts/verify";
@@ -176,7 +179,7 @@ mod program {
 
         /// Sends `bytes` (a whole request), opening the connection first if there is none: its
         /// `txid`.
-        fn send(&mut self, view: Handle, port: Handle, bytes: &mut [u8]) -> Result<u32, String> {
+        fn connection(&mut self, view: Handle, port: Handle) -> Result<Handle, String> {
             let conn = match self.conn {
                 Some(c) => c,
                 None => {
@@ -208,6 +211,10 @@ mod program {
                     client
                 }
             };
+            Ok(conn)
+        }
+        fn send(&mut self, view: Handle, port: Handle, bytes: &mut [u8]) -> Result<u32, String> {
+            let conn = self.connection(view, port)?;
             self.txid = self.txid.wrapping_add(1).max(1);
             let txid = self.txid;
             set_txid(bytes, txid).map_err(|s| format!("txid: {}", StatusName(s)))?;
@@ -303,6 +310,7 @@ mod program {
         pub zone: sumi_tz::Rule,
         /// How long a password prompt waits for a line (`password_idle`, phase 7.6 Task 7).
         pub password_idle_ns: u64,
+        desk: graphical::Desktop,
         verify: Client,
         marks: Client,
         accounts: Client,
@@ -402,6 +410,9 @@ mod program {
                 .filter(|(_, s)| s.uid == uid)
                 .map(|(id, s)| (id, s.number))
                 .collect();
+            if self.desk.uid() == Some(uid) {
+                self.terminate_desktop();
+            }
             let mut all = true;
             for &(id, number) in &sessions {
                 all &= self.recheck(id, number, uid);
@@ -425,6 +436,10 @@ mod program {
                         UserReply::decode(&reply).is_ok_and(|r| r.user.name == check.name.as_str());
                     self.refused(check, verdict, known);
                 } else if let Some((id, number)) = self.rechecks.remove(&txid) {
+                    if id == 0 {
+                        self.desktop_rechecked(number, &reply);
+                        continue;
+                    }
                     // Only a plain "no such account" ends it (uids are never given twice in a
                     // boot, so the uid's account cannot be someone else's).
                     if status_of(&reply) == NOT_FOUND {
@@ -435,6 +450,9 @@ mod program {
             if gone.is_some() {
                 for (_, (check, verdict)) in std::mem::take(&mut self.lookups) {
                     self.refused(check, verdict, false);
+                }
+                if self.rechecks.values().any(|(id, _)| *id == 0) {
+                    self.terminate_desktop();
                 }
                 self.rechecks.clear();
             }
@@ -464,6 +482,11 @@ mod program {
 
         fn packet(&mut self, packet: &Packet) {
             match packet.key {
+                graphical::KEY_VIEW => self.desktop_view(),
+                graphical::KEY_END => self.end_packet(),
+                graphical::KEY_BROKER => self.broker_packet(),
+                graphical::KEY => self.desktop_packet(),
+                graphical::PROBE => self.desktop_probe(),
                 KEY_VERIFY => self.verified(),
                 KEY_MARKS => {
                     let (replies, gone) = self.marks.take(self.port, &mut self.buf);
@@ -551,12 +574,13 @@ mod program {
                         session: s.number,
                     })
                 })
-                .ok_or(NOT_FOUND)
+                .map_or_else(|| self.desk.session_of(q.app), Ok)
         }
 
         /// How many sessions `uid` has, starting or running (`SESSIONS_OF_UID`).
         fn sessions_of_uid(&self, q: SessionsOfUid) -> SessionsCount {
-            let count = self.per_user.get(&q.uid).copied().unwrap_or(0);
+            let count = self.per_user.get(&q.uid).copied().unwrap_or(0)
+                + usize::from(self.desk.uid() == Some(q.uid));
             SessionsCount {
                 count: u32::try_from(count).unwrap_or(u32::MAX),
             }
@@ -720,6 +744,7 @@ mod program {
                     .iter()
                     .map(String::as_str),
             ),
+            desk: graphical::Desktop::new(boot.take("desktop-view"), port),
             verify: Client::new(VERIFY_PATH, KEY_VERIFY),
             marks: Client::new(MARKS_PATH, KEY_MARKS),
             accounts: Client::new(ACCOUNTS_PATH, KEY_ACCOUNTS),
@@ -735,15 +760,36 @@ mod program {
             buf: vec![0u8; sumi_abi::MSG_MAX_BYTES],
         };
         logind.make_slots();
+        let own = sumi_rt::lifecycle::take();
+        if let Some(own) = own
+            && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+        {
+            say(format_args!("cannot watch lifecycle: {e:?}"));
+        }
         loop {
-            let packet = match port_wait(port, WAIT_FOREVER) {
+            let packet = match port_wait(port, logind.desktop_deadline()) {
+                Err(Error::TimedOut) => continue,
                 Ok(p) => p,
                 Err(e) => {
                     say(format_args!("port: {e:?}"));
                     return ExitCode::from(3);
                 }
             };
-            if server.owns(packet.key) {
+            if let (KEY_LIFECYCLE, Some(own)) = (packet.key, own) {
+                if sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some() {
+                    // A `STOP` (shutdown spec §6.5): every session's job is killed.
+                    let jobs = logind::stop::sessions_to_end(
+                        logind
+                            .consoles
+                            .iter()
+                            .map(|(&id, c)| (id, c.session.as_ref().map(|s| s.job))),
+                    );
+                    for job in jobs {
+                        let _ = sumi_rt::job_kill(job);
+                    }
+                    return ExitCode::SUCCESS;
+                }
+            } else if server.owns(packet.key) {
                 server.dispatch(&packet, &mut logind);
             } else {
                 logind.packet(&packet);

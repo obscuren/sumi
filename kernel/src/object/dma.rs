@@ -43,7 +43,7 @@ use sumi_abi::Error;
 
 use super::job::{Job, entry_headroom};
 use super::memory::{MemoryObject, Pinned};
-use crate::arch::x86_64::pci;
+use crate::arch::pci;
 use crate::mm::heap;
 use crate::sync::IrqSpinLock;
 
@@ -209,8 +209,8 @@ pub(crate) mod tests {
     use core::sync::atomic::{AtomicU32, Ordering};
 
     use sumi_abi::{DMA_RIGHTS, Handle, JobLimits, rights};
-    use x86_64::PhysAddr;
 
+    use crate::arch::vm::PhysAddr;
     use super::*;
     use crate::ktest::ktest;
     use crate::mm::pmm;

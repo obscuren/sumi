@@ -7,8 +7,8 @@ use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use sumi_kurafs::{Damage, DamageKind, DiskError, Error, ObjId, Owner, VolumeKind};
-use sumi_proto::dir::{CREATE, ENTRY_OVERHEAD, WRITE};
+use sumi_kurafs::{Damage, DamageKind, DiskError, Error, ObjId, ObjKind, Owner, VolumeKind};
+use sumi_proto::dir::{CREATE, ENTRY_OVERHEAD, EXCLUSIVE, TRUNCATE, WRITE};
 use sumi_proto::{
     BAD_PATH, CROSS_DEVICE, EXISTS, IO, NO_SPACE, NOT_DIR, NOT_EMPTY, NOT_FOUND, kind,
 };
@@ -116,6 +116,80 @@ fn nothing_is_made_in_home_itself() {
 }
 
 #[test]
+fn conditional_publication_checks_identity_and_bytes_without_truncating() {
+    use sumi_proto::dir::publish::{Prior, Publish};
+    let World { mut fs, tmp, .. } = world();
+    let who = test();
+    let publish = Publish {
+        name: "draft",
+        prior: None,
+        bytes: b"hello",
+    };
+    fs.publish(tmp, publish, "stage", &who, NOW).unwrap();
+    let old = fs.lookup(tmp, "draft", &who).unwrap();
+    let s = fs.stat(old).unwrap();
+    let prior = Prior {
+        file: s.file_id,
+        service: s.service_id,
+        mtime_ns: s.mtime_ns,
+        bytes: b"hello",
+    };
+    let replace = Publish {
+        name: "draft",
+        prior: Some(prior),
+        bytes: b"updated",
+    };
+    assert_eq!(fs.publish(tmp, publish, "stage", &who, NOW), Err(EXISTS));
+    fs.write(old, 0, b"other", NOW).unwrap();
+    assert_eq!(
+        fs.publish(tmp, replace, "stage", &who, NOW),
+        Err(sumi_proto::BUSY)
+    );
+    assert_eq!(read_all(&mut fs, old), b"other");
+    fs.write(old, 0, b"hello", NOW).unwrap();
+    let collision = put(&mut fs, tmp, "stage", &who, b"keep").unwrap();
+    assert_eq!(fs.publish(tmp, replace, "stage", &who, NOW), Err(EXISTS));
+    assert_eq!(read_all(&mut fs, collision), b"keep");
+    fs.publish(tmp, replace, "stage2", &who, NOW).unwrap();
+    let new = fs.lookup(tmp, "draft", &who).unwrap();
+    assert_ne!(new, old);
+    assert_eq!(fs.lookup(tmp, "stage2", &who), Err(NOT_FOUND));
+    assert_eq!(read_all(&mut fs, new), b"updated");
+    fs.unlink(tmp, "draft", &who, NOW).unwrap();
+    assert_eq!(
+        fs.publish(tmp, replace, "stage3", &who, NOW),
+        Err(NOT_FOUND)
+    );
+    let other = put(&mut fs, tmp, "draft", &who, b"hello").unwrap();
+    assert_eq!(
+        fs.publish(tmp, replace, "stage3", &who, NOW),
+        Err(sumi_proto::BUSY)
+    );
+    assert_eq!(read_all(&mut fs, other), b"hello");
+}
+#[test]
+fn conditional_publication_refuses_read_only_and_wrong_owner() {
+    use sumi_proto::dir::publish::{Prior, Publish};
+    let World { mut fs, tmp, .. } = world();
+    let old = put(&mut fs, tmp, "private", &test(), b"keep").unwrap();
+    let s = fs.stat(old).unwrap();
+    let q = Publish {
+        name: "private",
+        prior: Some(Prior {
+            file: s.file_id,
+            service: s.service_id,
+            mtime_ns: s.mtime_ns,
+            bytes: b"keep",
+        }),
+        bytes: b"bad",
+    };
+    assert!(fs.publish(tmp, q, "stage", &guest(), NOW).is_err());
+    fs.set_mode(tmp, "private", 0o400, &test(), NOW).unwrap();
+    assert!(fs.publish(tmp, q, "stage", &test(), NOW).is_err());
+    assert_eq!(read_all(&mut fs, old), b"keep");
+    assert_eq!(fs.lookup(tmp, "stage", &test()), Err(NOT_FOUND));
+}
+#[test]
 fn rename_within_a_volume_is_atomic() {
     let World { mut fs, home, .. } = world();
     let a = put(&mut fs, home, "test/a", &test(), b"one").unwrap();
@@ -194,7 +268,7 @@ fn stat_ids_are_stable() {
         [ids(&mut fs, f2), ids(&mut fs, home), ids(&mut fs, tmp)],
         before
     );
-    let mut fs = Fs::new(fs.into_pool(), POOL_UUID);
+    let mut fs = Fs::new(fs.into_pool(), POOL_UUID, super::test_uuid);
     assert_eq!(
         [ids(&mut fs, f), ids(&mut fs, home), ids(&mut fs, tmp)],
         before
@@ -208,6 +282,23 @@ fn stat_ids_are_stable() {
         let root = fs.volume_root(name).unwrap();
         assert!(devices.insert(ids(&mut fs, root).1), "{name}");
     }
+}
+
+#[test]
+fn stat_tells_the_data_gen() {
+    let World { mut fs, home, .. } = world();
+    let f = put(&mut fs, home, "test/f", &test(), b"one").unwrap();
+    assert_eq!(fs.stat(f).unwrap().data_gen, 1);
+    fs.write(f, 0, b"two", NOW).unwrap();
+    fs.set_size(f, 1, NOW).unwrap();
+    assert_eq!(fs.stat(f).unwrap().data_gen, 3);
+    fs.set_mode(home, "test/f", 0o700, &test(), NOW).unwrap();
+    let mut fs = reopen(fs);
+    assert_eq!(fs.stat(f).unwrap().data_gen, 3);
+    // /home itself and a directory are never written.
+    assert_eq!(fs.stat(home).unwrap().data_gen, 0);
+    let dir = fs.lookup(home, "test", &test()).unwrap();
+    assert_eq!(fs.stat(dir).unwrap().data_gen, 0);
 }
 
 #[test]
@@ -282,7 +373,7 @@ fn disk_damage_is_a_status() {
         disk.corrupt(at + 9, &[0xFF]);
     }
     let pool = Pool::open(disk, Mode::ReadWrite).unwrap();
-    let mut fs = Fs::new(pool, POOL_UUID);
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
     let f = fs.lookup(home, "test/big", &test()).unwrap();
     assert_eq!(fs.read(f, 0, 100), Err(IO));
     assert_eq!(fs.read(f, 4096, 100), Err(IO));
@@ -321,4 +412,178 @@ fn every_error_is_a_status() {
     for (e, want) in cases {
         assert_eq!(status(e), want, "{e:?}");
     }
+}
+
+/// The pool with `bin/tool` in the sealed volume `sys`, written through the library as xtask
+/// does, and the root of `sys`.
+fn sealed_world() -> (World, Node) {
+    let mut w = world();
+    let sys = w.fs.pool_mut().volume("sys").unwrap().unwrap();
+    let owner = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+    };
+    let bin =
+        w.fs.pool_mut()
+            .create(sys, ROOT_OBJ, b"bin", ObjKind::Dir, owner, NOW)
+            .unwrap();
+    let tool =
+        w.fs.pool_mut()
+            .create(sys, bin, b"tool", ObjKind::File, owner, NOW)
+            .unwrap();
+    w.fs.pool_mut().write(sys, tool, 0, b"tool!", NOW).unwrap();
+    let root = w.fs.volume_root("sys").unwrap();
+    (w, root)
+}
+
+#[test]
+fn clone_rejects_sealed_service_cross_volume_and_overwrite() {
+    use sumi_proto::dir::cloning::CloneTo;
+    let (World { mut fs, tmp, .. }, sys) = sealed_world();
+    let who = root();
+    let src = fs.open(sys, "bin/tool", 0, 0, &who, NOW).unwrap();
+    let to = CloneTo {
+        token: 1,
+        mode: 0o640,
+        name: "dest",
+    };
+    assert_eq!(fs.begin_clone(src, sys, to, &who, NOW).err(), Some(DENIED));
+    assert_eq!(
+        fs.begin_clone(src, tmp, to, &who, NOW).err(),
+        Some(CROSS_DEVICE)
+    );
+    assert_eq!(
+        fs.begin_clone(src, Node::Homes, to, &who, NOW).err(),
+        Some(DENIED)
+    );
+    let regular = fs
+        .open(tmp, "dest", CREATE | WRITE, 0o600, &who, NOW)
+        .unwrap();
+    assert_eq!(
+        fs.begin_clone(regular, tmp, to, &who, NOW).err(),
+        Some(EXISTS)
+    );
+    let owner = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o700,
+    };
+    fs.pool_mut()
+        .create_volume("private", [88; 16], VolumeKind::Service, owner, NOW)
+        .unwrap();
+    let svc = fs.volume_root("private").unwrap();
+    let private = fs
+        .open(svc, "file", CREATE | WRITE, 0o600, &who, NOW)
+        .unwrap();
+    assert_eq!(
+        fs.begin_clone(private, svc, to, &who, NOW).err(),
+        Some(DENIED)
+    );
+    assert_eq!(fs.lookup(svc, "dest", &who), Err(NOT_FOUND));
+}
+
+#[test]
+fn sealed_open_for_change_denied() {
+    let (World { mut fs, .. }, sys) = sealed_world();
+    for who in [root(), test()] {
+        for flags in [
+            WRITE,
+            CREATE,
+            TRUNCATE,
+            EXCLUSIVE,
+            WRITE | TRUNCATE,
+            WRITE | CREATE | EXCLUSIVE,
+        ] {
+            assert_eq!(
+                fs.open(sys, "bin/tool", flags, CREATE_MODE, &who, NOW),
+                Err(DENIED),
+                "{flags:#x} as {}",
+                who.uid
+            );
+        }
+        // A missing name is denied, not NOT_FOUND.
+        assert_eq!(
+            fs.open(sys, "bin/new", WRITE | CREATE, CREATE_MODE, &who, NOW),
+            Err(DENIED)
+        );
+        assert_eq!(
+            fs.open(sys, "bin/new", CREATE, CREATE_MODE, &who, NOW),
+            Err(DENIED)
+        );
+    }
+    let tool = fs.lookup(sys, "bin/tool", &root()).unwrap();
+    assert_eq!(read_all(&mut fs, tool), b"tool!");
+    assert_eq!(fs.lookup(sys, "bin/new", &root()), Err(NOT_FOUND));
+}
+
+#[test]
+fn sealed_changes_denied() {
+    let (World { mut fs, .. }, sys) = sealed_world();
+    let tool = fs.lookup(sys, "bin/tool", &root()).unwrap();
+    for who in [root(), test()] {
+        let who = &who;
+        assert_eq!(fs.mkdir(sys, "bin/d", 0o755, who, NOW), Err(DENIED));
+        assert_eq!(fs.mkdir(sys, "d", 0o755, who, NOW), Err(DENIED));
+        assert_eq!(fs.unlink(sys, "bin/tool", who, NOW), Err(DENIED));
+        assert_eq!(fs.set_mode(sys, "bin/tool", 0o777, who, NOW), Err(DENIED));
+        assert_eq!(fs.set_mtime(tool, who, None, true, NOW), Err(DENIED));
+        assert_eq!(fs.set_mtime(tool, who, Some(5), true, NOW), Err(DENIED));
+        assert_eq!(fs.write(tool, 0, b"x", NOW), Err(DENIED));
+        assert_eq!(fs.set_size(tool, 0, NOW), Err(DENIED));
+        assert_eq!(
+            fs.rename(sys, "bin/tool", "bin/other", who, NOW),
+            Err(DENIED)
+        );
+        assert_eq!(fs.rename(sys, "bin/tool", "tool", who, NOW), Err(DENIED));
+    }
+    assert_eq!(read_all(&mut fs, tool), b"tool!");
+    assert_eq!(fs.stat(tool).unwrap().mode, 0o755);
+}
+
+#[test]
+fn sealed_cross_volume_rename_stays_cross_device() {
+    let (World { mut fs, home, .. }, sys) = sealed_world();
+    put(&mut fs, home, "test/a", &test(), b"a").unwrap();
+    let from = fs.lookup(home, "test", &test()).unwrap();
+    // Both names below one directory: a name that climbs is no path, so the two volumes meet
+    // through `rename_between`.
+    for who in [root(), test()] {
+        assert_eq!(
+            fs.rename_between(from, "a", sys, "bin/a", &who, NOW),
+            Err(CROSS_DEVICE)
+        );
+        assert_eq!(
+            fs.rename_between(sys, "bin/tool", from, "a", &who, NOW),
+            Err(CROSS_DEVICE)
+        );
+    }
+}
+
+#[test]
+fn sealed_reads_unchanged() {
+    let (World { mut fs, .. }, sys) = sealed_world();
+    for who in [root(), test()] {
+        let o = fs.open(sys, "bin/tool", 0, 0, &who, NOW).unwrap();
+        assert_eq!((o.kind, o.read, o.write), (kind::FILE, true, false));
+        assert_eq!(fs.read(o.node, 1, 100).unwrap(), b"ool!");
+        let st = fs.stat(o.node).unwrap();
+        assert_eq!((st.size, st.kind, st.mode), (5, kind::FILE, 0o755));
+        let (all, next) = fs.read_dir(sys, &who, 0, 8192).unwrap();
+        assert_eq!((names(&all), next), (["bin"].to_vec(), 0));
+        assert_eq!(fs.open(sys, "none", 0, 0, &who, NOW), Err(NOT_FOUND));
+    }
+}
+
+#[test]
+fn library_writes_sealed() {
+    let (World { mut fs, .. }, sys) = sealed_world();
+    let tool = fs.lookup(sys, "bin/tool", &root()).unwrap();
+    let Node::In { vol, obj } = tool else {
+        panic!("not in a volume")
+    };
+    fs.pool_mut().write(vol, obj, 0, b"newer", NOW).unwrap();
+    assert_eq!(read_all(&mut fs, tool), b"newer");
+    // And through a fresh tree over the same pool, the volume is still sealed.
+    assert_eq!(fs.write(tool, 0, b"x", NOW), Err(DENIED));
 }

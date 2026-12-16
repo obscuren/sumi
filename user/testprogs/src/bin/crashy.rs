@@ -100,7 +100,12 @@ fn main() -> i64 {
         if packet.key == CRASH_KEY {
             // An absolute load from address 0, written in asm because a null read in Rust is
             // UB. SAFETY: the load only faults; it writes no memory.
-            unsafe { asm!("mov {}, qword ptr [0]", out(reg) _, options(nostack, readonly)) };
+            unsafe {
+                #[cfg(target_arch = "aarch64")]
+                asm!("ldr xzr, [{addr}]",addr=in(reg) 0usize,options(nostack,readonly));
+                #[cfg(target_arch = "x86_64")]
+                asm!("mov {}, qword ptr [0]", out(reg) _, options(nostack, readonly));
+            };
             return 4;
         }
         if server.owns(packet.key) {

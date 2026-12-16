@@ -176,3 +176,13 @@ pub fn command_set(hw: Handle, bdf: u16, bits: u16) -> Result<(), Error> {
     let command = read16(hw, bdf, COMMAND)?;
     write16(hw, bdf, COMMAND, command | bits)
 }
+
+/// Reclaim the level interrupt even if firmware left the device using MSI-X.
+#[cfg(target_arch = "aarch64")]
+pub fn intx_enable(hw: Handle, bdf: u16, cap: u8) -> Result<(), Error> {
+    let at = cap.checked_add(2).ok_or(Error::Invalid)?;
+    let control = read16(hw, bdf, at)?;
+    write16(hw, bdf, at, control & !MSIX_ENABLE)?;
+    let command = read16(hw, bdf, COMMAND)?;
+    write16(hw, bdf, COMMAND, command & !COMMAND_INTX_DISABLE)
+}

@@ -130,6 +130,7 @@ fn volumes_round_trip() {
                 mtime_ns: 2 * S,
                 ctime_ns: 2 * S,
                 btime_ns: 2 * S,
+                data_gen: 0,
             }
         );
         assert_eq!(p.stat(sys, ROOT_OBJ).unwrap().mode, 0o755);
@@ -390,9 +391,10 @@ fn a_dead_tree_that_reaches_a_node_twice_is_still_freed() {
     assert!(items.len() > 2);
     let twice = items[0].1;
     items[1].1 = twice;
+    let birth = p.next_commit().unwrap();
     let hostile = Node::Interior {
         tree,
-        birth: 10,
+        birth,
         level,
         items,
     };
@@ -401,7 +403,7 @@ fn a_dead_tree_that_reaches_a_node_twice_is_still_freed() {
         .write_new(
             ChunkKind::Meta,
             &hostile.encode().unwrap(),
-            10,
+            birth,
             level,
             KIND_NODE,
             Purpose::Normal,
@@ -727,9 +729,10 @@ fn a_dead_tree_naming_a_live_node_frees_none_of_it() {
     let (tree, level, mut items) = interior(&mut p, v);
     assert!(items.len() > 2);
     items[1].1 = u_leaf;
+    let birth = p.next_commit().unwrap();
     let hostile = Node::Interior {
         tree,
-        birth: 10,
+        birth,
         level,
         items,
     };
@@ -738,7 +741,7 @@ fn a_dead_tree_naming_a_live_node_frees_none_of_it() {
         .write_new(
             ChunkKind::Meta,
             &hostile.encode().unwrap(),
-            10,
+            birth,
             level,
             KIND_NODE,
             Purpose::Normal,

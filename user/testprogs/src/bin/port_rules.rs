@@ -54,6 +54,10 @@ fn raw_syscall(nr: u64) -> i64 {
     // SAFETY: a system call with all-zero arguments touches no user memory. `syscall` clobbers
     // rcx and r11 and preserves every other register but rax.
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        asm!("svc #0", in("x8")nr,inlateout("x0")0u64=>result,in("x1")0u64,
+            in("x2")0u64,in("x3")0u64,in("x4")0u64,in("x5")0u64,options(nostack));
+        #[cfg(target_arch = "x86_64")]
         asm!(
             "syscall",
             inlateout("rax") nr => result,

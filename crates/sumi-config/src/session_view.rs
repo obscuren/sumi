@@ -10,8 +10,14 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// Search installed commands after the sealed system commands. This is the
+/// child's environment. The privilege broker resolves its initial program separately.
+pub const COMMAND_PATH: &str = "/bin:/usr/local/bin:/usr/bin";
+
 /// The paths a session's view keeps. `/sys` and `/bin` are the system image, read-only
 /// (phase 7.7): the libraries a session's programs are linked to, and the image's programs.
+/// `/usr` and `/applications` are `kurafsd`'s volumes (phase 10 stage 4): what admins add after
+/// install, and the graphical programs for everyone.
 /// `/etc` and `/var` are `kurafsd`'s (phase 10 stage 3): the settings and the accounts' public
 /// copies, and the logs and state (`/var/private` shows empty: each service's storage is a
 /// volume of its own, added only to that service's view).
@@ -19,6 +25,8 @@ pub const KEEP: &[&str] = &[
     "/boot",
     "/sys",
     "/bin",
+    "/usr",
+    "/applications",
     "/svc/accounts",
     "/svc/privilege",
     "/svc/devices",
@@ -29,6 +37,11 @@ pub const KEEP: &[&str] = &[
     "/var",
     "/dev/rtc0",
 ];
+
+/// What the view `privd` derives for a program it starts as root keeps besides [`KEEP`]
+/// (shutdown spec §5.4): the power node, which no session's view keeps, so `sudo` then
+/// `shutdown` works. `logind` does not keep it; only `privd`'s own view does.
+pub const ROOT_EXTRA: &[&str] = &[crate::POWER_NODE];
 
 /// The ones looked up first (directory, name, path): they may not be bound yet.
 pub const OPTIONAL: &[(&str, &str, &str)] = &[

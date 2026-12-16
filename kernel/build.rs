@@ -2,6 +2,12 @@
 //! kernel embeds (set by `cargo xtask`).
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(arm_boot_check)");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    println!("cargo:rustc-env=SUMI_KERNEL_ARCH={arch}");
+    if arch == "aarch64" && std::env::var_os("CARGO_FEATURE_ARM_BOOT_CHECK").is_some() {
+        println!("cargo:rustc-cfg=arm_boot_check");
+    }
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rustc-link-arg=-T{dir}/linker.ld");
     println!("cargo:rerun-if-changed=linker.ld");

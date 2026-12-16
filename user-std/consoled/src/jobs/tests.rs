@@ -1591,6 +1591,18 @@ fn take_back(jobs: &mut Jobs, seen: &mut Seen, model: &Model) {
 /// (the borrow ends with it, §12.5) or the screen is taken back (its session gets an
 /// interrupt, §9.5).
 #[test]
+fn return_and_forced_reclamation_are_distinct() {
+    let mut jobs = Jobs::new();
+    let id = jobs.open().unwrap();
+    jobs.set_front(id).unwrap();
+    assert!(jobs.borrowed(id));
+    jobs.returned();
+    assert!(jobs.borrow(id).is_ok());
+    assert!(jobs.borrowed(id));
+    assert!(!jobs.taken_back().is_empty());
+    assert!(jobs.borrow(id).is_err());
+}
+#[test]
 fn borrow_refused_from_background() {
     let mut jobs = Jobs::new();
     let a = jobs.open().unwrap();

@@ -17,6 +17,7 @@ name = "fude"
 path = "src/main.rs"
 
 [dependencies]
+sumi-proto = { path = "../crates/sumi-proto" }
 brush-core = { path = "../third_party/brush/brush-core" }
 brush-builtins = { path = "../third_party/brush/brush-builtins" }
 # Fude's editor is reedline (src/editor), on the Mac and on Sumi (phase 7.5b Task 7); brush's
@@ -44,7 +45,6 @@ tokio = { version = "1.52.3", features = ["rt-multi-thread", "time"] }
 # Sumi's system calls and protocols (`sumi-rt` without its heap, as every `std` program links
 # it), and `getrandom`'s custom backend over `random_get` (ruling L2).
 [target.'cfg(target_os = "sumi")'.dependencies]
-sumi-proto = { path = "../crates/sumi-proto" }
 sumi-rt = { path = "../user/sumi-rt", features = ["std"] }
 getrandom = "0.4.4"
 

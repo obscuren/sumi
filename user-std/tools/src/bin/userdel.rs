@@ -110,6 +110,9 @@ mod sumi {
             BUSY => refused(format!(
                 "userdel: {name} is logged in (or the system is busy); nothing removed"
             )),
+            sumi_proto::HAS_HISTORY => refused(format!(
+                "userdel: /home/{name} has saved history. Check kura snap --list home/{name} before retrying"
+            )),
             NOT_EMPTY => refused(format!(
                 "userdel: /home/{name} holds files; nothing removed (userdel -r removes them)"
             )),

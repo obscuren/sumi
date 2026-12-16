@@ -253,6 +253,27 @@ impl ReedlineBackend {
                 mirror,
             )))
             .use_bracketed_paste(true);
+        // A launcher draft belongs to this editor once. It never enters
+        // argv, the environment, command evaluation or a child's input.
+        #[cfg(target_os = "sumi")]
+        let editor = {
+            use std::os::sumi::handle::AsRawHandle;
+            let mut editor = editor;
+            if let Some(h) = std::os::sumi::startup::take("editor-draft") {
+                let mut bytes = [0; 128];
+                let mut info = sumi_rt::MsgInfo::default();
+                if sumi_rt::channel_read(
+                    sumi_rt::Handle(h.as_raw_handle()), &mut bytes, &mut [], &mut info,
+                ).is_ok() && info.stamp.pid != 0 && info.handles == 0
+                    && let Ok(line) = std::str::from_utf8(&bytes[..info.bytes as usize])
+                    && !line.trim().is_empty()
+                    && line.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                {
+                    editor.run_edit_commands(&[reedline::EditCommand::InsertString(line.into())]);
+                }
+            }
+            editor
+        };
         let editor = Engine { editor };
 
         // On Sumi the editor edits on the shell's own job (`terminal::current()`), on a

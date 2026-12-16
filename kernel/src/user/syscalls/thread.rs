@@ -136,7 +136,7 @@ mod tests {
 
     use sumi_abi::{JobLimits, KILL_BY_MANAGE, PROCESS_RIGHTS, SIG_EXITED, SIG_READABLE};
 
-    use crate::arch::x86_64::smp;
+    use crate::arch::smp;
     use crate::klog::kinfo;
     use crate::ktest::ktest;
     use crate::object::channel::{self, END_RIGHTS, End, Message, Received};
@@ -392,7 +392,7 @@ mod tests {
         drop(report);
         assert_eq!(ended_within(&p, 5 * SECOND), Some(ExitStatus::Exited(7)));
         let took = time::nanos_since_boot() - exit_at;
-        let tick = SECOND / u64::from(crate::arch::x86_64::apic::TIMER_HZ);
+        let tick = SECOND / u64::from(crate::time::TIMER_HZ);
         kinfo!(tag: "user", "exit_ends_all_threads: spinners on cores {cores:?}, ended {took} ns after exit(7)");
         if smp::cores() >= 4 {
             assert!(

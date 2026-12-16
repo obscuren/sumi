@@ -12,13 +12,8 @@
 //!    namespace service, through `sumi_rt::serve::Server`. The ramdisk's `private/` is never in
 //!    the tree (plan 7d Task 2, invariant A1): a direct child granted `private` gets its own
 //!    files of `private/<node>/` instead, each as a read-only memory object (`private:<file>`).
-//!    It also takes the system image's handle (`sysimage`, phase 7.7: the one handle with
-//!    `EXECUTE`), reads the image's header and logs `system image: <n> KiB, <m> entries`, or
-//!    `system image: unusable (<why>)` and goes on: what needs the image then fails visibly.
-//!    It keeps the handle and gives a duplicate (`SYSIMAGE_RIGHTS`, never write) to each
-//!    direct child granted `system_image` (`sysfsd`, which serves the image at `/sys`).
 //!    It keeps the code authority (`code_authority`, phase 7.8: `CODE`, with which a holder
-//!    freezes a memory object into code) the same way, for the direct children granted
+//!    freezes a memory object into code), for the direct children granted
 //!    `code_authority`, each of which gets a duplicate (`CODE_AUTHORITY_RIGHTS`) at every
 //!    start. `init` uses it itself for one thing (Task 4: `spawn` runs only code): it freezes
 //!    every copy of a ramdisk file it makes, those it starts its children from (handed to
@@ -33,7 +28,7 @@
 //!    keeps `admin`'s client end as its own system-view connection (scope `/`). `nsd` is never
 //!    restarted (§11.7): when it ends, `init` logs it, kills `system` and waits forever.
 //! 5. Parses `etc/services.conf`; on an error logs `services.conf:N: reason` and starts
-//!    nothing from it.
+//!    nothing from it. Once it has started that, the second stage from `/sys` ([`system`]).
 //! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating),
 //!    then runs its loop on one port: `/boot` requests, children's exits, `nsd`'s exit and the
 //!    restart timer. A child with `storage = own` (phase 10 stage 3, Task 11) gets its own
@@ -55,26 +50,33 @@
 
 extern crate alloc;
 
+mod system;
+
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use sumi_bootfs::{NodeId, Response, Tree, status_reply};
+use sumi_bootfs::{NodeId, Response, Tree};
 use sumi_config::{BOOT, INIT_RESERVE_FRAMES, INIT_RESERVE_KERNEL_BYTES, ROOT};
 use sumi_initrd::{Archive, BLOCK};
-use sumi_proto::{Status, UNAVAILABLE, UNSUPPORTED, dir};
+use sumi_proto::{Status, UNAVAILABLE, dir};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
     Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, PROCESS_LIST_RIGHTS, Packet, SIG_EXITED,
-    SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, bootstrap, channel_create, clock_get,
-    debug_format, debug_write, file, handle_close, handle_duplicate, job_create, job_info,
-    job_kill, job_usage, port_create, port_wait, process_status, rights, spawn, vm, vmo_create,
-    vmo_freeze, vmo_read, vmo_write, wait_async,
+    WAIT_FOREVER, bootstrap, channel_create, clock_get, debug_format, debug_write, file,
+    handle_close, handle_duplicate, job_create, job_info, job_kill, job_usage, port_create,
+    port_wait, process_status, rights, spawn, vm, vmo_create, vmo_freeze, vmo_read, vmo_write,
+    wait_async,
 };
 use sumi_supervise::{AfterPacket, after_packet};
 
+#[cfg(feature = "desktop-tests")]
+mod desktop;
+mod graphical;
+mod power;
+use sumi_rt::{SIG_PEER_CLOSED, SIG_READABLE};
 const PAGE: u64 = 4096;
 /// The largest ramdisk `init` maps (1 GiB).
 const INITRD_MAX: usize = 1 << 30;
@@ -122,37 +124,6 @@ fn map_initrd(initrd: Handle) -> Result<&'static [u8], Error> {
     Ok(unsafe { core::slice::from_raw_parts(base as *const u8, len) })
 }
 
-/// Logs what the system image holds (phase 7.7; `image` is init's `sysimage` handle, the
-/// format `sumi-sysimg`'s), from its header alone, read through `vmo_read`:
-/// `system image: <n> KiB, <m> entries`. Without the handle, or with a header that cannot be
-/// read or is refused (a `sumi_sysimg::Bad`), `system image: unusable (<why>)`: init goes on,
-/// and the services that need the image fail visibly.
-fn log_system_image(log: Handle, image: Option<Handle>) {
-    let Some(image) = image else {
-        let _ = debug_write(log, "system image: unusable (no sysimage handle)");
-        return;
-    };
-    let mut header = [0u8; sumi_sysimg::HEADER_LEN];
-    if let Err(e) = vmo_read(image, 0, &mut header) {
-        let _ = debug_format(
-            log,
-            format_args!("system image: unusable (cannot read it: {e:?})"),
-        );
-        return;
-    }
-    let _ = match sumi_sysimg::Header::parse(&header) {
-        Ok(header) => debug_format(
-            log,
-            format_args!(
-                "system image: {} KiB, {} entries",
-                header.total_len / 1024,
-                header.entries
-            ),
-        ),
-        Err(bad) => debug_format(log, format_args!("system image: unusable ({bad:?})")),
-    };
-}
-
 /// The bytes a mapping of `vmo` covers (its size rounded up to a page), given that its first
 /// `len` bytes (`len > 0`) are readable. There is no size query, so it searches for the first
 /// unreadable page: one read when the object ends within the archive's last page, at most
@@ -183,6 +154,7 @@ fn mapped_size(vmo: Handle, len: u64) -> Result<u64, Error> {
 
 /// The `/boot` server's handler: the tree, and what each connection is a connection to.
 struct Boot<'a> {
+    power: power::Power,
     tree: &'a Tree<'static>,
     /// Each accepted connection's node, and whether it is a node connection (`NODE`).
     conns: BTreeMap<u64, (NodeId, bool)>,
@@ -193,6 +165,9 @@ struct Boot<'a> {
 
 impl Handler for Boot<'_> {
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
+        if let Some(result) = self.power.open(open) {
+            return result;
+        }
         let from = match open.from {
             None => Tree::root(),
             // Every accepted connection is in `conns`; an unknown one is not served (it must
@@ -209,7 +184,17 @@ impl Handler for Boot<'_> {
         Ok(self.tree.kind(node))
     }
 
-    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
+        if self.power.connections.contains(&conn) {
+            close(handles);
+            return self.power.request(info, msg);
+        }
         let Some(&(node, node_conn)) = self.conns.get(&conn) else {
             close(handles);
             return None;
@@ -222,11 +207,6 @@ impl Handler for Boot<'_> {
             Response::GetVmo { header, data } => {
                 return Some(file::answer_get_vmo(&header, data, handles, self.code));
             }
-            // Never from this tree (made from the archive, it does not share its files).
-            Response::Slice { header, .. } => {
-                close(handles);
-                status_reply(&header, UNSUPPORTED)
-            }
         };
         Some(Reply {
             bytes,
@@ -235,6 +215,7 @@ impl Handler for Boot<'_> {
     }
 
     fn closed(&mut self, conn: u64) {
+        self.power.connections.remove(&conn);
         self.conns.remove(&conn);
     }
 }
@@ -421,40 +402,42 @@ fn start_nsd(
     Ok(kept)
 }
 
-/// `etc/services.conf`'s direct children of `init`; nothing (and the error logged) if it
-/// does not load.
-fn config(tree: &Tree, log: Handle) -> Vec<sumi_config::Node> {
+/// `etc/services.conf` and its text; `None` (and the error logged) if it does not load.
+fn config<'t>(tree: &Tree<'t>, log: Handle) -> Option<(sumi_config::Config, &'t str)> {
     let text = tree
         .lookup(Tree::root(), "etc/services.conf")
         .ok()
         .and_then(|n| tree.file(n))
         .map(core::str::from_utf8);
     let config = match text {
-        Some(Ok(text)) => sumi_config::parse(text).and_then(|c| c.check("/").map(|()| c)),
+        Some(Ok(text)) => sumi_config::parse(text).and_then(|c| c.check("/").map(|()| (c, text))),
         Some(Err(_)) => {
             let _ = debug_write(log, "services.conf: not UTF-8");
-            return Vec::new();
+            return None;
         }
         None => {
             let _ = debug_write(log, "services.conf: missing");
-            return Vec::new();
+            return None;
         }
     };
     match config {
-        Ok(config) => config.children_of(ROOT).cloned().collect(),
+        Ok(config) => Some(config),
         Err(e) => {
             let _ = debug_format(log, format_args!("services.conf:{e}"));
-            Vec::new()
+            None
         }
     }
 }
 
-/// `init`'s `Ctx::wait` (phase 10 stage 3, Task 11): waits until `h` is readable or its peer
-/// closed, or until `deadline_ns` (`TimedOut`), serving `/boot` meanwhile: the child a start
-/// waits for (`kurafsd`, answering a storage step) may be reading `/boot` as it starts, and
-/// without this both would wait until the deadline. Every other packet is held, in order, for
-/// the loop, which takes them before it waits again. A packet of an earlier wait that timed out
-/// may end this one early; its caller looks at `h` again. The deadline holds under steady
+/// `init`'s `Ctx::wait` (phase 10 stage 3, Task 11): waits until one of `signals` is asserted
+/// on `h` (a reply's channel end readable or its peer closed; a child's process exited, for
+/// `Children::stop_all`, shutdown Task 5), or until `deadline_ns` (`TimedOut`), serving `/boot`
+/// meanwhile: the child a start waits for (`kurafsd`, answering a storage step) may be reading
+/// `/boot` as it starts, as a child asked to stop may as it stops, and without this both would
+/// wait until the deadline. Every other packet is held, in order, for the loop, which takes
+/// them before it waits again (a stopped child's exit packet among them: `Children::packet`
+/// finds no instance for it). A packet of an earlier wait that timed out may end this one
+/// early; its caller looks at `h` again. The deadline holds under steady
 /// `/boot` traffic (`port_wait` answers a queued packet even past it): once the clock is at or
 /// past it, the packet in hand is served or held and the wait ends `TimedOut`
 /// ([`after_packet`]).
@@ -463,9 +446,10 @@ fn serve_until(
     serving: &RefCell<(Server, Boot<'_>)>,
     held: &RefCell<VecDeque<Packet>>,
     h: Handle,
+    signals: u32,
     deadline_ns: u64,
 ) -> Result<(), Error> {
-    wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, WAIT_KEY)?;
+    wait_async(h, signals, port, WAIT_KEY)?;
     loop {
         let packet = port_wait(port, deadline_ns)?;
         let next = after_packet(packet.key == WAIT_KEY, clock_get(), deadline_ns);
@@ -521,7 +505,8 @@ fn main() -> i64 {
     let log_source = boot.take("log_source");
     // The framebuffer (when the kernel has one): passed on only to direct children granted
     // `framebuffer` (the display manager).
-    let framebuffer = boot.take("framebuffer");
+    let graphical = boot.take("graphical-fb");
+    let framebuffer = graphical.or_else(|| boot.take("framebuffer"));
     let bytes = match map_initrd(initrd) {
         Ok(b) => b,
         Err(e) => {
@@ -540,11 +525,6 @@ fn main() -> i64 {
         );
     }
     let _ = debug_format(log, format_args!("serving /boot: {} files", tree.files()));
-    // The system image: init says what the kernel handed over and keeps the handle, for
-    // the direct children granted `system_image` (the service that serves it at `/sys`):
-    // each gets a duplicate, and nothing else of init's reaches it.
-    let system_image = boot.take("sysimage");
-    log_system_image(log, system_image);
     // The code authority (phase 7.8): init keeps it and gives a duplicate to each direct
     // child granted `code_authority` (the file service that makes snapshots), and to
     // nothing else; init itself freezes its copies of the ramdisk's files with it.
@@ -572,7 +552,9 @@ fn main() -> i64 {
         return 3;
     };
     server.set_log(log);
+    let authority = boot.take("power_authority");
     let handler = Boot {
+        power: power::Power::new(log),
         tree: &tree,
         conns: BTreeMap::new(),
         code: code_authority,
@@ -601,10 +583,28 @@ fn main() -> i64 {
         }
     };
 
-    let nodes = config(&tree, log);
+    {
+        let (server, handler) = &mut *serving.borrow_mut();
+        if let Err(status) = handler.power.bind(server, admin_client) {
+            let _ = debug_format(log, format_args!("cannot bind power node: {status}"));
+            return 5;
+        }
+    }
+
+    let first = config(&tree, log);
+    let mut nodes = first
+        .as_ref()
+        .map_or_else(Vec::new, |(c, _)| c.children_of(ROOT).cloned().collect());
+    #[cfg(feature = "desktop-tests")]
+    let inner = desktop::Fixture::default();
+    #[cfg(not(feature = "desktop-tests"))]
+    let inner = sumi_rt::supervise::NoHooks;
+    let mut hooks = graphical::Startup::new(inner, &mut nodes, log, graphical.is_some());
     let elf = |path: &str| program(&tree, path, code_authority);
     let private = |node: &str| private(&archive, node);
-    let wait = |h: Handle, deadline_ns: u64| serve_until(port, &serving, &held, h, deadline_ns);
+    let wait = |h: Handle, signals: u32, deadline_ns: u64| {
+        serve_until(port, &serving, &held, h, signals, deadline_ns)
+    };
     let ctx = Ctx {
         log,
         job: system,
@@ -613,11 +613,12 @@ fn main() -> i64 {
         view: admin_client,
         scope: Some(admin_client),
         port,
+        #[cfg(target_arch = "aarch64")]
+        boot_time: boot.take("boot_time"),
         hardware_authority: Some(hardware),
         identity_authority: Some(identity),
         log_source,
         framebuffer,
-        system_image,
         code_authority,
         process_list,
         elf: Some(&elf),
@@ -634,14 +635,46 @@ fn main() -> i64 {
         }
     };
     // `init` never escalates.
-    let _ = children.start(&ctx);
+    let _ = children.start_with(&ctx, &mut hooks);
+    let needs_system = first
+        .as_ref()
+        .is_some_and(|(c, _)| c.publishes(sumi_config::SYS));
+    let mut second =
+        first.and_then(|(c, text)| system::second_stage(&ctx, &c, text, log, &mut hooks));
+    if needs_system && second.is_none() {
+        hooks.no_system();
+    }
 
     let mut usage = UsageWatch::new(root);
     loop {
+        #[cfg(feature = "desktop-tests")]
+        if clock_get() >= usage.next {
+            hooks.inner.sample(log, &children);
+            if let Some(s) = &second {
+                hooks.inner.sample(log, s);
+            }
+        }
+        let (stop, deadline) =
+            serving
+                .borrow_mut()
+                .1
+                .power
+                .poll(admin_client, port, hooks.login_for_stop());
+        if let Some(action) = stop {
+            let reason = power::wire(action);
+            hooks.stop(&ctx, reason);
+            if let Some(group) = &mut second {
+                group.stop_all(&ctx, reason);
+            }
+            children.stop_all(&ctx, reason);
+            power::finish(log, authority, action, port);
+        }
         usage.look(log);
         // What a start's wait held first, in order.
         let next = held.borrow_mut().pop_front();
-        let packet: Packet = match next.map_or_else(|| port_wait(port, usage.next), Ok) {
+        let packet: Packet = match next
+            .map_or_else(|| port_wait(port, usage.next.min(deadline)), Ok)
+        {
             Ok(p) => p,
             // Time to look at the root job's usage again (at the loop's top).
             Err(Error::TimedOut) => continue,
@@ -652,6 +685,16 @@ fn main() -> i64 {
                 return 4;
             }
         };
+        if packet.key == power::VOTE {
+            continue;
+        }
+        if hooks.packet(&ctx, &packet) {
+            continue;
+        }
+        #[cfg(feature = "desktop-tests")]
+        if hooks.inner.handle(&ctx, packet.key, &mut children) {
+            continue;
+        }
         let boots = serving.borrow().0.owns(packet.key);
         if boots {
             let mut serving = serving.borrow_mut();
@@ -662,7 +705,9 @@ fn main() -> i64 {
         } else if packet.key == NSD_KEY {
             nsd_ended(log, nsd, system, port);
         } else if children.owns(packet.key) {
-            let _ = children.packet(&ctx, &packet);
+            let _ = children.packet_with(&ctx, &packet, &mut hooks);
+        } else if let Some(second) = second.as_mut().filter(|s| s.owns(packet.key)) {
+            let _ = second.packet_with(&ctx, &packet, &mut hooks);
         }
     }
 }

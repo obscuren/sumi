@@ -1,0 +1,656 @@
+//! Standalone login boot. Interactive and scripted sessions never share a disk.
+use super::*;
+mod reopen;
+mod soak;
+
+pub(crate) fn launch(
+    root: &Path,
+    headless: bool,
+    large: bool,
+    timeout: Option<u64>,
+    cmdline: &str,
+) -> Result<ExitCode, String> {
+    let image = image::compile_graphical(root, headless)?;
+    let name = match (headless, large) {
+        (true, false) => "graphical",
+        (true, true) => "graphical-hd",
+        (false, false) => "graphical-local",
+        (false, true) => "graphical-local-hd",
+    };
+    if !headless {
+        // The freshly seeded Kura disk also contains the owner's password hashes.
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root.join(BOOTS_DIR).join(name))
+            .map_err(|e| format!("cannot create private desktop directory: {e}"))?;
+    }
+    let files = boot_files(root, name, &image)?;
+    let place = Place {
+        root,
+        files,
+        console: Console::live(),
+    };
+    let cmdline = if cmdline.is_empty() {
+        "sumi.boot=graphical"
+    } else {
+        cmdline
+    };
+    image::assemble(
+        root,
+        &image,
+        cmdline,
+        large.then_some(MEASURE_RESOLUTION),
+        &place.files,
+    )?;
+    if !headless {
+        return Ok(if qemu::run(root, &place.files, false, timeout)? {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+    check(&place, timeout.unwrap_or(120), cmdline, large)?;
+    eprintln!("xtask: {name} passed");
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> Result<(), String> {
+    let dir = place.root.join(place.files.esp.parent().unwrap());
+    let cmd = || {
+        Ok(qemu::headless_command(
+            place.root,
+            &place.files,
+            qemu::CORES,
+        ))
+    };
+    check_machine(cmd, &dir, &place.console, timeout, cmdline, large)
+}
+
+pub(crate) fn check_machine(
+    machine: impl Fn() -> Result<std::process::Command, String>,
+    dir: &Path,
+    console: &Console,
+    timeout: u64,
+    cmdline: &str,
+    large: bool,
+) -> Result<(), String> {
+    let mut cmd = machine()?;
+    let monitor = dir.join(MONITOR_SOCKET);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
+    let initial = if cmdline == "sumi.boot=graphical" {
+        "desktop waiting desk-splash"
+    } else {
+        "desktop waiting desk-boot"
+    };
+    let shot = |label: &str| {
+        format!(
+            "screendump {} -f png",
+            dir.join(format!("{label}.png")).display()
+        )
+    };
+    let (entry, locked, refused, active) = (
+        shot("greeter"),
+        shot("locked"),
+        shot("refused"),
+        shot("active"),
+    );
+    let pass = Secret(qemu::Protected("sumi-test-password\n"));
+    let terminal = shot("suzuri");
+    let original = format!("screendump {}", dir.join("original.ppm").display());
+    let copied = format!("screendump {}", dir.join("copied.ppm").display());
+    let second = shot("second");
+    let pixels = dir.join("session.ppm");
+    let capture = format!("screendump {}", pixels.display());
+    let other = shot("other");
+    let primary = shot("primary");
+    let separate = format!("screendump {}", dir.join("separate.ppm").display());
+    let ppm = |name: &str| format!("screendump {}", dir.join(format!("{name}.ppm")).display());
+    let before = ppm("before");
+    let hover = ppm("hover");
+    let cancel = ppm("cancel");
+    let dropped = ppm("dropped");
+    let drag = shot("drag");
+    let admin = shot("admin");
+    let listing = shot("shell-apps");
+    let resumed = shot("resumed");
+    let empty = format!("screendump {}", dir.join("empty.ppm").display());
+    let hello = shot("hello");
+    let clean = format!("screendump {}", dir.join("clean.ppm").display());
+    let keys: Vec<_> = (1..=5).map(|i| format!("sendkey ctrl-alt-f{i}")).collect();
+    let starts: Vec<_> = (1..=5)
+        .map(|i| format!("shelltest logged in on {i} (session {})", i + 1))
+        .collect();
+    let mut steps = vec![
+        ExpectAtLeast {
+            tag: "job",
+            text: "kernel heap,",
+            min: 91_008,
+            warn: None,
+        },
+        Await {
+            tag: "init",
+            text: initial,
+        },
+        Await {
+            tag: "init",
+            text: "desktop start requested",
+        },
+        Await {
+            tag: "dispd",
+            text: "desktop registration complete",
+        },
+        Seen {
+            tag: "logind",
+            text: "5 session slots reserved",
+        },
+        Await {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Monitor(&entry),
+        Type("shelltest\n"),
+        Secret(qemu::Protected("wrong\n")),
+        Await {
+            tag: "dispd",
+            text: "protected form Refused",
+        },
+        Monitor(&refused),
+        Type("shelltest\n"),
+        Secret(qemu::Protected("unfinished")),
+        Monitor("sendkey ctrl-alt-f1"),
+        Expect {
+            tag: "dispd",
+            text: "front 1 matches its buffer",
+        },
+        Monitor("sendkey ctrl-alt-f6"),
+        Pause(300),
+        Type("shelltest\n"),
+        pass,
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Pause(360),
+        Monitor(&active),
+        Monitor(&capture),
+        Monitor("sendkey meta_l-ret"),
+        Await {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(300),
+        Type("echo desktop\n"),
+        Pause(250),
+        Monitor(&terminal),
+        Type("echo primary=on > .sumi-desktop\n"),
+        Type("echo reopen=on >> .sumi-desktop\n"),
+        Pause(300),
+        Type("echo seal=972921 > .sumi-appearance\n"),
+        Pause(250),
+        Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
+        Pause(450),
+        Monitor(&original),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move 110 110"),
+        Monitor("mouse_move 0 12"),
+        Monitor("mouse_button 1"),
+        Monitor("mouse_move 56 0"),
+        Monitor("mouse_button 0"),
+        Monitor("sendkey meta_l-c"),
+        Pause(300),
+        Monitor("sendkey meta_l-spc"),
+        Pause(460),
+        Type("suz"),
+        Pause(300),
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(480),
+        Type("echo "),
+        Monitor("sendkey meta_l-v"),
+        Pause(330),
+        Monitor("sendkey ret"),
+        Pause(350),
+        Monitor(&copied),
+        Monitor(&second),
+        // Select just "sumi" in the second window. The clipboard remains
+        // "suminine". Switch back and paste from both independent offers.
+        Monitor("mouse_move -56 21"),
+        Monitor("mouse_button 1"),
+        Monitor("mouse_move 24 0"),
+        Monitor("mouse_button 0"),
+        Pause(300),
+        Monitor("sendkey meta_l-tab"),
+        Pause(440),
+        Type("printf '\\033[2J\\033[H'\n"),
+        Pause(380),
+        Type("echo "),
+        Monitor("mouse_button 4"),
+        Pause(100),
+        Monitor("mouse_button 0"),
+        Pause(300),
+        Monitor("sendkey meta_l-v"),
+        Pause(330),
+        Monitor(&primary),
+        Monitor(&separate),
+        Monitor("sendkey ctrl-c"),
+        Pause(300),
+        Monitor("sendkey meta_l-left"),
+        Expect {
+            tag: "windowd",
+            text: if large {
+                "size=952x1138 serial=2"
+            } else {
+                "size=632x738 serial=2"
+            },
+        },
+        Pause(500),
+        Type("printf '\\033[2J\\033[H'\n"),
+        Pause(360),
+        Type("echo "),
+        Monitor("sendkey meta_l-tab"),
+        Pause(470),
+        Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
+        Pause(460),
+        Monitor("mouse_move -24 -21"),
+        Monitor("mouse_button 1"),
+        Monitor("mouse_move 56 0"),
+        Monitor("mouse_button 0"),
+        Pause(300),
+        Monitor(&before),
+        Monitor("mouse_move -48 0"),
+        Monitor("mouse_button 1"),
+        Pause(240),
+        Monitor("mouse_move -82 -46"),
+        Pause(340),
+        Monitor(&drag),
+        Monitor(&hover),
+        Monitor("sendkey esc"),
+        Pause(230),
+        Monitor("mouse_button 0"),
+        Pause(330),
+        Monitor(&cancel),
+        Monitor("mouse_move 82 46"),
+        Monitor("mouse_button 1"),
+        Pause(240),
+        Monitor("mouse_move -82 -46"),
+        Pause(300),
+        Monitor("mouse_button 0"),
+        Pause(520),
+        Monitor(&dropped),
+        Monitor("sendkey meta_l-tab"),
+        Pause(440),
+        Monitor("sendkey ctrl-c"),
+        Pause(320),
+        Monitor("sendkey meta_l-tab"),
+        Pause(430),
+        Type("exit\n"),
+        Pause(550),
+    ];
+    // Open a third terminal from the panel after the search result has exited.
+    steps.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
+    steps.extend([
+        Monitor("mouse_move 25 -14"),
+        Pause(150),
+        Monitor("mouse_button 1"),
+        Pause(100),
+        Monitor("mouse_button 0"),
+        Pause(380),
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(720),
+        Monitor("sendkey ctrl-alt-l"),
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Monitor(&locked),
+        pass,
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Expect {
+            tag: "windowd",
+            text: "desk presented",
+        },
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(300),
+    ]);
+    steps.extend([
+        Type("ps -a"),
+        Pause(240),
+        Monitor(&resumed),
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "dispd",
+            text: "prompt on 6",
+        },
+        Pause(280),
+        Monitor(&admin),
+        pass,
+        Expect {
+            tag: "privd",
+            text: "processes.list  for shelltest: granted (password)",
+        },
+        Pause(400),
+    ]);
+    for (key, started) in keys.iter().zip(&starts) {
+        steps.extend([
+            Monitor(key),
+            Pause(300),
+            Type("shelltest\n"),
+            pass,
+            Expect {
+                tag: "logind",
+                text: started,
+            },
+            Pause(200),
+        ]);
+    }
+    steps.extend([
+        Monitor("sendkey ctrl-alt-f6"),
+        Pause(460),
+        Monitor("sendkey ctrl-alt-q"),
+        Expect {
+            tag: "dispd",
+            text: "protected form Confirm",
+        },
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 ready to commit",
+        },
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 logout committed",
+        },
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 ended, job empty",
+        },
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Type("guest\n"),
+        pass,
+        Expect {
+            tag: "logind",
+            text: "desktop session 7 verified",
+        },
+        Pause(460),
+    ]);
+    // On the first post-login present the compositor may relocate the
+    // pointer to a previously focused title. Park it outside every old
+    // surface before comparing the whole application area.
+    steps.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
+    steps.extend([
+        Pause(240),
+        Monitor(&clean),
+        Monitor("sendkey meta_l-ret"),
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(390),
+        Type("echo "),
+        Monitor("sendkey meta_l-v"),
+        Pause(300),
+        Monitor("sendkey ret"),
+        Pause(350),
+        Monitor(&other),
+        Monitor(&empty),
+        Type("ps -a\n"),
+        Expect {
+            tag: "privd",
+            text: "processes.list  for guest: refused (policy)",
+        },
+        Pause(330),
+        Type("app list --running && app permissions && app run Suzuri\n"),
+        Expect {
+            tag: "windowd",
+            text: "client frame 1 pid",
+        },
+        Pause(900),
+        Type("exit\n"),
+        Expect {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Pause(450),
+        Monitor(&listing),
+        Type("tcc -o hello /sys/share/examples/hello.c && ./hello\n"),
+        Expect {
+            tag: "windowd",
+            text: "size=400x200 serial=1",
+        },
+        Pause(300),
+        Monitor(&hello),
+        Monitor("sendkey meta_l-esc"),
+        Pause(230),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Pause(430),
+        // Build a faulty application in the disposable user's home. It
+        // maps normally, then wedges inside the first close request.
+        Type("echo '#include <sumi/window.h>' > stuck.c\n"),
+        Pause(200),
+        Type(concat!(
+            "echo 'int main(){SumiApplication*a=sumi_application_create();SumiEvent e;",
+            "while(sumi_application_next(a,&e,1)==SUMI_EVENT){",
+            "if(e.kind==SUMI_DID_FINISH)sumi_window_show(sumi_window_create(a,\"Stuck\",380,180));",
+            "if(e.kind==SUMI_SHOULD_CLOSE)for(;;){}",
+            "sumi_application_finish(a,&e,0);}return 0;}' >> stuck.c\n",
+        )),
+        Pause(300),
+        Type("tcc -o stuck stuck.c && ./stuck\n"),
+        Expect {
+            tag: "windowd",
+            text: "size=380x180 serial=1",
+        },
+        Pause(310),
+        Forbid {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Monitor("sendkey meta_l-esc"),
+        Pause(230),
+        Monitor("sendkey c"),
+        Pause(900),
+        Allow {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Monitor("sendkey meta_l-esc"),
+        Pause(230),
+        Monitor("sendkey x"),
+        Expect {
+            tag: "windowd",
+            text: "surface dismissed",
+        },
+        Pause(420),
+        // Dismissal releases the surface. The shell still owns the
+        // foreground process, so interrupt it via the terminal.
+        Monitor("sendkey ctrl-c"),
+        Pause(620),
+        Type("ps -a\n"),
+        Expect {
+            tag: "privd",
+            text: "processes.list  for guest: refused (policy)",
+        },
+        Pause(320),
+        Monitor("sendkey ctrl-alt-q"),
+        Expect {
+            tag: "dispd",
+            text: "protected form Confirm",
+        },
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "logind",
+            text: "desktop session 7 logout committed",
+        },
+        Expect {
+            tag: "logind",
+            text: "desktop session 7 ended, job empty",
+        },
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Monitor("sendkey ctrl-alt-f12"),
+        Expect {
+            tag: "dispd",
+            text: "front 12 matches its buffer",
+        },
+        Monitor("sendkey ctrl-alt-f1"),
+        Expect {
+            tag: "dispd",
+            text: "front 1 matches its buffer",
+        },
+    ]);
+    qemu::run_until(
+        cmd,
+        &steps,
+        &fail_on(&[
+            ("dispd", "does not match"),
+            ("windowd", "desktop stopped"),
+            ("init", "cannot start windowd"),
+            ("init", "logind crashed"),
+            ("init", "cannot start logind"),
+            ("init", "cannot start consoles"),
+            ("init", "cannot start privd"),
+            ("init", "cannot supply desktop view"),
+            ("init", "desktop state unavailable"),
+            ("logind", "cannot start desktop broker"),
+            ("logind", "desktop component"),
+            ("logind", "desktop broker disconnected"),
+            ("init", "dispd crashed"),
+            ("dispd", "desktop startup timed out"),
+        ]),
+        false,
+        Duration::from_secs(timeout),
+        Some(&monitor),
+        console,
+    )?;
+    let data = std::fs::read(pixels).map_err(|e| e.to_string())?;
+    let (w, h, p) = qemu::ppm(&data)?;
+    if !matches!((w, h), (1280, 800) | (1920, 1200)) {
+        return Err("unexpected session size".into());
+    }
+    let at = |x: usize, y: usize| &p[((h - 30 + y) * w + x) * 3..][..3];
+    if at(26, 21) != [184, 67, 46] || at(81, 7) != [38, 38, 36] {
+        return Err("no live desktop panel".into());
+    }
+    let next = std::fs::read(dir.join("clean.ppm")).map_err(|e| e.to_string())?;
+    let (nw, nh, np) = qemu::ppm(&next)?;
+    if (nw, nh) != (w, h)
+        || (0..h - 30).any(|y| {
+            let i = 3 * y * w;
+            np[i..i + w * 3]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|rgb| rgb != &p[..3])
+        })
+    {
+        return Err("previous user pixels on new desktop".into());
+    }
+    let bytes = std::fs::read(dir.join("empty.ppm")).map_err(|e| e.to_string())?;
+    let (ew, eh, ep) = qemu::ppm(&bytes)?;
+    let bg = 3 * (135 * w + 108);
+    if (ew, eh) != (w, h)
+        || ep[bg..bg + 3] != [50, 51, 50]
+        || (135..154).any(|y| {
+            let i = 3 * (y * w + 108);
+            ep[i..i + 64 * 3]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|rgb| rgb != &ep[bg..bg + 3])
+        })
+    {
+        return Err("unexpected paste output after logout".into());
+    }
+    // The second Fude prompt renders the pasted word after "echo ".
+    // Check all eight cells, away from the mouse cursor, and reject blank cells.
+    let cells = |name: &str, x: usize| -> Result<Vec<u8>, String> {
+        let bytes = std::fs::read(dir.join(name)).map_err(|e| e.to_string())?;
+        let (width, height, pix) = qemu::ppm(&bytes)?;
+        if (width, height) != (w, h) {
+            return Err("clipboard capture size".into());
+        }
+        let mut out = Vec::new();
+        for row in 116..135 {
+            let start = 3 * (w * row + x);
+            out.extend_from_slice(&pix[start..start + 64 * 3]);
+        }
+        Ok(out)
+    };
+    let word = cells("original.ppm", 108)?;
+    if word.iter().all(|v| *v == word[0]) || word != cells("copied.ppm", 300)? {
+        return Err("clipboard text did not reach second shell".into());
+    }
+    let both = cells("separate.ppm", 300)?;
+    if word != cells("separate.ppm", 332)?
+        || (0..19).any(|y| {
+            let i = y * 64 * 3;
+            word[i..i + 32 * 3] != both[i..i + 32 * 3]
+        })
+    {
+        return Err("middle click changed the clipboard or failed to paste the selection".into());
+    }
+    // Reedline may draw an inline history suggestion. Capture the prompt
+    // before the drag, while the target already lacks keyboard focus.
+    let bytes = std::fs::read(dir.join("before.ppm")).map_err(|e| e.to_string())?;
+    let (width, height, prior) = qemu::ppm(&bytes)?;
+    if (width, height) != (w, h) {
+        return Err("drag baseline size".into());
+    }
+    for (name, preview, delivered) in [
+        ("hover", true, false),
+        ("cancel", false, false),
+        ("dropped", false, true),
+    ] {
+        let bytes = std::fs::read(dir.join(format!("{name}.ppm"))).map_err(|e| e.to_string())?;
+        let (width, height, pix) = qemu::ppm(&bytes)?;
+        if (width, height) != (w, h) {
+            return Err("drag capture size".into());
+        }
+        let at = 3 * (w * 60 + 5);
+        if (pix[at..at + 3] == [184, 67, 46]) != preview {
+            return Err(format!("{name} drag indicator"));
+        }
+        for row in 0..19 {
+            let i = 3 * ((36 + row) * w + 204);
+            let j = row * 64 * 3;
+            if delivered {
+                if pix[i..i + 192] != word[j..j + 192] {
+                    return Err(format!("{name} drag text row {row}"));
+                }
+            } else if pix[i..i + 192] != prior[i..i + 192] {
+                return Err(format!("{name} disclosed text before drop"));
+            }
+        }
+    }
+    reopen::check(machine()?, dir, console, timeout, large)
+}

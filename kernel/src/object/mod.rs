@@ -6,7 +6,28 @@ pub mod dma;
 pub mod framebuffer;
 pub mod futex;
 pub mod handle;
+#[cfg(target_arch = "x86_64")]
 pub mod ioport;
+#[cfg(target_arch = "aarch64")]
+pub mod ioport {
+    use super::job::Job;
+    use alloc::sync::Arc;
+    use sumi_abi::Error;
+    /// No legacy I/O port space on virt. No such handle can be issued.
+    #[derive(Debug)]
+    pub enum IoPorts {}
+    impl IoPorts {
+        pub fn new(_: &Arc<Job>, _: u64, _: u64) -> Result<Arc<Self>, Error> {
+            Err(Error::AccessDenied)
+        }
+        pub fn read(&self, _: u64, _: u64) -> Result<u32, Error> {
+            match *self {}
+        }
+        pub fn write(&self, _: u64, _: u64, _: u64) -> Result<(), Error> {
+            match *self {}
+        }
+    }
+}
 pub mod irq;
 pub mod job;
 pub mod log;
@@ -59,6 +80,9 @@ pub enum Object {
     /// The code authority; `CODE` lets the holder freeze a memory object into code
     /// (`vmo_freeze`).
     CodeAuthority(&'static authority::CodeAuthority),
+    /// The power authority; `POWER` lets the holder power the machine off or restart it
+    /// (`system_power`).
+    PowerAuthority(&'static authority::PowerAuthority),
     /// The debug authority (only with SIP off); `INSPECT` lets the holder open any process
     /// with `INSPECT`.
     DebugAuthority(&'static authority::DebugAuthority),

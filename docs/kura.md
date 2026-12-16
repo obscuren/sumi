@@ -1,0 +1,252 @@
+# KuraFS operator guide
+
+Run `kura --help` in Fude for the command table. The tool is an ordinary
+program in the boot command set. Use the same commands in a console or
+the desktop terminal. The service resolves the caller's authority. A
+normal application never opens the disk to run a command.
+
+## See what uses space
+
+`kura usage` shows the caller's view of space. Use `kura volume list` to
+find accessible names and `kura usage home/NAME` for a specific home.
+Private details require additional authority. Reported sizes are bytes.
+
+- Logical file lengths include holes. A same-volume clone can have a large
+  logical size while sharing data with its source.
+- Live, history and automatic usage account for physical storage. Unique
+  bytes describe what only that snapshot holds. A pending removal, a
+  surviving clone or a rewind point can delay reuse.
+- The system reserves space for recovery and essential work. Ordinary
+  writes can fail before every block is occupied. Removing a large file
+  can take multiple commits to release its storage.
+
+## Save and recover a file
+
+Use `kura restore PATH` to browse saved versions and recover a file or
+folder. For a simple read-only view use `kura versions` and `.versions`.
+
+For example, from your home with an existing file named `note`, save a
+snapshot before editing it. Pick a name you haven't used before.
+
+```sh
+cd ~
+kura snap before-edit
+kura snap --list
+kura versions note
+```
+
+Read the version names first. Copy the file to a fresh destination and
+check its contents before replacing anything. If exactly one name matches
+the example, the following commands restore that version.
+
+```sh
+cp .versions/*-before-edit-*/note restored
+cat restored
+```
+
+`.versions` is a read-only view. A live directory can expose versions of
+an entry that has since been deleted. If the directory itself disappeared,
+start at its closest surviving parent. Permissions still apply to the
+saved path. Close readers before removing a snapshot. Reopen files and
+rescan directory watches after a service restart.
+
+By default `snap` uses your home. Use `kura snap home/NAME LABEL` for
+an explicit volume. The numeric ID in the list selects one point with
+`kura snap --info ID` or `kura snap --remove ID`. A held or protected
+point cannot be removed this way. An invalid wall clock can pause
+automatic history. Manual saving remains available. Home retention uses
+UTC buckets. Hourly snapshots last 24 hours, daily points last 14 days,
+and weekly points last two calendar months. An automatic point can
+cover multiple tiers. Space pressure can shorten automatic history.
+
+## Recover an item or a tree
+
+For the version picker run `kura restore note` or `kura restore Projects`
+in Fude. Use the same command in the desktop terminal and on a console.
+The history follows the name, so use the old path after a rename. If
+several parent directories disappeared, start with the full missing path.
+The command searches from the nearest directory you can still open.
+You must be able to traverse and read the selected saved entry.
+
+Inside saved folders the picker shows only children you can read. A full
+comparison or recursive action requires access to the whole selected tree.
+
+Use Up and Down to select a save, Right to expand equal adjacent file
+versions, Enter to view a file or open a saved folder, and Left or Esc
+to return. Use Page Up and Page Down to scroll. D compares the saved file
+(minus) with today's file (plus). For folders, D shows what restoring
+would do. A minus in a file diff and a removal from a folder have
+different meanings. `NO_COLOR=1 kura restore note` disables colours.
+
+R opens the action menu with **Restore as a copy** selected. C goes
+straight to copy review. In a saved folder select a child first to act
+only on that child. To recover the folder itself use R on its history row.
+
+| Choice | Result |
+|---|---|
+| Copy | Create a new sibling, for example `note (restored 2026-12-15 13-00).txt`. The suffix uses UTC, or the snapshot number for an unknown time. A collision adds a number. Existing names stay intact. |
+| Restore in place | Restore a missing path or replace the entire existing item. An exact folder replacement removes every live-only entry below it. |
+| Merge | Add saved-only entries to an existing folder. Keep live-only entries, identical files and type conflicts. Keep differing files by default. Space toggles individual file conflicts in review. The other merge option takes all differing saved files. |
+
+Scroll through the target, operation, costs and affected names.
+**L** acknowledges the listed removals or overwrites. **P** approves
+creating the missing parent chain. Enter opens a final confirmation
+with Cancel selected. A changed target, expired approval or unavailable
+undo requires a fresh review. Esc cancels the decision. Q leaves the
+browser from the history view. If the operation has already been sent,
+look it up before trying again.
+
+### Undo and space
+
+Any replacement that displaces live entries, and any merge that makes
+changes, first saves the whole destination home, including accepted
+edits since the previous snapshot. Only the owner with ordinary save
+authority can do this. No administrator prompt grants a bypass. If
+Kura cannot preserve a recoverable version, choose an independent copy
+where you have permission and space. New directories are private and
+new files are private and non-executable. Kura never imports another
+user's identity or privilege bits. The saved version retains the
+original metadata.
+
+Keep the **undo GUID** from the result. Select its `before-restore-…`
+entry at the same path or use `kura restore note --from "$UNDO" --replace`
+in a terminal. Undoing a replacement saves the displaced state again.
+Each manual point costs 2,048 bytes plus storage retained by the point.
+Later changes elsewhere in your home can grow that charge. These points
+survive logout, reboot and automatic cleanup. When you no longer need one,
+use `kura snap --list`, verify the label and use `kura snap --remove NUMBER`
+with the numeric snapshot number. An approved purge can also destroy
+saved content. Check the purge scope before approving it. A receipt records
+a past operation. It can still name an undo point after an explicit removal
+or purge. Check the current listing for availability.
+
+### Scripts and uncertain outcomes
+
+Use `kura restore --help` for the grammar. Start with a listing and
+choose a 32-character lowercase snapshot GUID. The short number in the
+browser is for display and snapshot administration. Use `--` before a
+path beginning with a dash, for example `kura restore --list -- -draft`.
+
+```sh
+kura restore note --list --json
+kura restore note --from "$ID" --preview
+kura restore note --from "$ID" --copy --to recovered.txt
+kura restore note --from "$ID" --diff --json
+kura restore note --from "$ID" --replace --expect "$HASH" --yes --json
+kura restore Projects --from "$PROJECT_ID" --merge --yes --json
+kura restore note --result "$OP" --json
+```
+
+An explicit copy may create a file without a prompt. Its `--to` parent
+must already exist. Unattended replacement, merge or recreation of
+missing parents requires `--yes`. Scripts keep conflicts on merge.
+Use the mode's `replace_hash` or `merge_hash` from a successful diff
+to bind `--expect`. A null hash means the plan could not be approved.
+Without that option `--yes` accepts the state reviewed in this invocation.
+
+Machine output uses one `kura.restore.v1` JSON object per line. Read all
+records through `end` and check the exit status. Missing final output,
+an `error` record or an incomplete comparison cannot establish equality
+or success. Byte counts, UTC nanoseconds and other 64-bit quantities
+are decimal strings. A missing time is null. A bounded preview reports
+its next offset. The [machine contract](superpowers/specs/2026-12-15-sumi-kura-stage5-m-restore-design.md#machine-output)
+describes the fields. Receipt lookup returns null for temporary counts.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Completed, including differences, empty history and unchanged results |
+| 2 | Invalid command or missing consent |
+| 3 | Unavailable or inaccessible history |
+| 4 | Conflict, changed review, or busy service |
+| 5 | Capacity, quota or undo refused |
+| 6 | Incomplete comparison or unsupported operation |
+| 7 | I/O failure or saved-only outcome |
+| 8 | Outcome indeterminate |
+| 130 | Decision cancelled |
+
+The operation ID goes to standard error before submission. After a lost
+reply use `--result` with **that operation ID and the selected source path**.
+A `saved_only` receipt means Kura saved an undo point but did not publish
+the replacement. A successful receipt records the destination and any
+undo GUID. The service keeps the last 512 receipts. An unavailable receipt
+does not establish that the write failed. Inspect the live file and
+snapshot list before deciding what to do. Never replay a write blindly.
+
+Publication is bounded to 4,096 create/remove actions, 8 MiB of copied
+payload, 16 MiB of displaced file lengths and a 2 MiB inventory budget
+per tree. Metadata, path length, quota and space checks can refuse
+smaller jobs. Inspect or recover a smaller subtree when necessary.
+A folder is always published as a unit. Previews cover up to 64 KiB of
+text or 4 KiB of binary data per window. File comparisons inspect up to
+1 MiB per side with bounded line and work budgets.
+
+## Administration
+
+Privileged edits require the policy grant for that operation. Verify
+the target shown by the trusted prompt. If it changed while approval
+was pending, inspect the current state before trying again.
+
+| Command | Effect |
+|---|---|
+| `kura quota NAME 4GiB --warn 3GiB` | Limit the named home and set its warning threshold. |
+| `kura volume create docs` | Create `data/docs`. |
+| `kura volume limit docs 2GiB` | Set a data volume's limit. Zero clears the limit. |
+| `kura volume reserve docs 128MiB` | Guarantee capacity if space permits. Zero clears it. |
+| `kura volume remove docs` | Remove an eligible empty data volume. |
+| `kura clean PATH...` | Remove the approved live file or directory tree, retaining saved versions. Each path gets a separate decision and result. |
+| `kura clean --snapshots home/NAME --before 2026-01-01` | Remove eligible automatic points strictly before midnight UTC on that date. Omitting the date selects all eligible automatic points. |
+
+Review each cleanup result. An earlier path may succeed even if a later
+path fails. A path that is too large to preview safely is refused. Owner
+notices can appear again if a delivery acknowledgement is lost. Cleanup preserves saved history.
+
+## Permanently removing a path
+
+`kura purge --list DIR` lists readable names in that directory's saved
+versions. `kura purge PATH` considers **every incarnation of the name**
+and its descendants on the same home or data volume, even when deleted.
+It permanently removes them from live and saved trees. Affected points
+keep their labels and times but receive new GUIDs. `kura snap --list`
+and `--info` report their rewrite count and most recent actor, UTC
+nanoseconds and operation ID.
+
+**All users lose their entire pre-purge crash rewind window.** The
+one-use administrator decision names this loss, the path, owners, save
+count, commit range and shared block count. Answering No is the default.
+`-f` skips only the local question. A warning too long to display in
+full is refused. Close history readers first. Holds, protected points,
+unresolved work, inconsistent replicas, insufficient space, quota or a
+stale decision can prevent the operation. Current bounds include a
+512 MiB partition and 32,768 inspected keys across recoverable views.
+
+Kura overwrites and verifies identified exclusive physical blocks.
+Other names sharing storage keep their data. This cannot erase private
+copies, earlier unidentifiable free space, logs, backups or sectors a
+device remapped. After interrupted publication, restart normally to let
+the boot owner finish the recorded operation. If validation fails, keep
+the image intact. Never clear a maintenance record by hand. See the
+[recovery protocol](superpowers/specs/2026-12-15-sumi-kura-purge-recovery.md).
+
+## Removing a user
+
+A new home can have automatic history even if its owner never logged in.
+`userdel -r NAME` can remove live files. It cannot discard saved points.
+If `userdel` reports saved history, inspect `kura snap --list home/NAME`.
+Preserve any files you need. Remove only the eligible points you intend
+to discard. The cleanup command in the table applies to automatic points
+only. A saved point can still protect the home while its removal finishes.
+A logged-in user must also log out before removal.
+
+## Inspect a stopped image
+
+Use `cargo xtask kura-check /path/to/stopped/disk.img` on the host. Pass
+the full GPT image path explicitly. Never inspect a disk while QEMU is
+writing to it. A clean result tests structural consistency. It cannot
+establish that an acknowledged edit survived if the entire disk is an
+older, internally consistent copy.
+
+If a recognised partition refuses to open, preserve the original image
+and the exact error. Do not reinitialise it or clear a maintenance record
+by hand. Neither the host checker nor a rewind may bypass an uncertain
+maintenance state. Online scrub, operator repair, `kura status` and
+independent rescue boot remain Stage 6 work.

@@ -66,13 +66,13 @@
 //! is never dropped under a spinning lock or in interrupt context: its `Drop` takes a timer
 //! queue's lock (and asserts interrupts are on).
 
+use crate::arch::interrupts;
 use alloc::sync::{Arc, Weak};
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use sumi_abi::{Error, SIG_SIGNALED, TIMERS_PER_PROCESS};
-use x86_64::instructions::interrupts;
 
 use super::job::Job;
 use super::wait::{OBSERVER_LIST_HEADROOM, ObserverList, WaiterList};
@@ -326,7 +326,7 @@ mod tests {
     use sumi_abi::{Error, JobLimits, PACKET_SIGNAL, SIG_EXITED, SIG_SIGNALED, TIMER_RIGHTS};
 
     use super::*;
-    use crate::arch::x86_64::{percpu, smp};
+    use crate::arch::{percpu, smp};
     use crate::klog::kinfo;
     use crate::ktest::ktest;
     use crate::object::port::Port;

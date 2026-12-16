@@ -1,0 +1,631 @@
+//! Single-flight desk compositor. The pending scene may change while the
+//! seat VMO is frozen. Only the matching acknowledgement advances history.
+#[cfg(any(test, target_os = "sumi"))]
+pub mod budget;
+pub mod buffers;
+mod caption;
+#[cfg(target_os = "sumi")]
+pub mod client;
+mod controls;
+mod damage;
+mod drag;
+pub mod keyboard;
+mod layers;
+mod menu;
+pub mod observe;
+mod pointer;
+mod spaces;
+mod watch;
+use layers::{Content, Layer, Store};
+pub mod family;
+pub mod interaction;
+pub mod policy;
+pub mod restore;
+use interaction::{Action, Grab, Routing};
+#[cfg(any(test, target_os = "sumi"))]
+mod outbox;
+mod render;
+pub mod state;
+use render::Scene;
+use sumi_proto::input::{BUTTON, REL};
+#[cfg(feature = "desktop-tests")]
+use sumi_proto::screen::Rect;
+use sumi_proto::window::{AttachedDesktop, SeatDamage, SeatInput, SeatShown, SeatState};
+use sumi_proto::{BAD_MESSAGE, Status};
+
+/// The seat includes every physical scanline. Console geometry is independent.
+pub const MAX_PAGES: u64 =
+    (sumi_proto::window::MAX_WIDTH as u64 * sumi_proto::window::MAX_HEIGHT as u64 * 4)
+        .div_ceil(4096);
+pub fn mapping_len(layout: &AttachedDesktop) -> Option<u64> {
+    let bytes = u64::from(layout.stride)
+        .checked_mul(u64::from(layout.height))?
+        .checked_mul(4)?;
+    (layout.stride >= layout.width && layout.width != 0 && bytes > 0 && bytes <= MAX_PAGES * 4096)
+        .then_some(bytes)
+}
+
+#[derive(Default)]
+pub struct Desk {
+    grab: Grab,
+    drag: Option<drag::Drag>,
+    pointer: pointer::Pointer,
+    held: [u64; 4],
+    controls: controls::Controls,
+    spaces: spaces::Spaces,
+    current: Option<SeatState>,
+    last: u64,
+    outstanding: Option<(u64, u64, Scene)>,
+    presented: Option<Scene>,
+    scene: Option<Scene>,
+    suspended: bool,
+    store: Store,
+    appearance: Option<(u64, u64)>,
+    placements: std::collections::BTreeMap<u64, state::Geometry>,
+    close_requests: std::collections::BTreeSet<u64>,
+    owners: std::collections::BTreeMap<u64, observe::Owner>,
+    #[cfg(feature = "desktop-tests")]
+    pub fixture: Vec<u32>,
+    #[cfg(feature = "desktop-tests")]
+    pub force_full: bool,
+}
+
+impl Desk {
+    pub fn menu_open(&self) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.menu.is_some())
+    }
+    pub fn pointer(&self) -> (u32, u32) {
+        self.scene.map_or((0, 0), |s| (s.x, s.y))
+    }
+    pub fn empty_presented(&self) -> bool {
+        self.outstanding.is_none() && self.presented.is_some_and(|s| s.layers.top().is_none())
+    }
+    pub fn reset_grab(&mut self) {
+        self.drag = None;
+        self.end_pick();
+        self.pointer.reset();
+        self.held = [0; 4];
+        self.grab = Grab::None;
+        if let Some(scene) = &mut self.scene {
+            scene.buttons = 0;
+            scene.menu = None;
+        }
+    }
+    pub fn presented_window(&self) -> Option<(state::Geometry, u64, u32, u32, u8)> {
+        let scene = self.presented?;
+        let i = scene.layers.top()?.image;
+        Some((i.geometry, i.commit, scene.x, scene.y, scene.buttons))
+    }
+    pub fn front(&self) -> Option<u64> {
+        Some(self.scene.as_ref()?.layers.top()?.image.surface)
+    }
+    pub fn focused(&self, id: u64) -> bool {
+        self.front() == Some(id) && self.scene.as_ref().is_some_and(|s| s.focused)
+    }
+    pub fn represented(&self, id: u64, commit: u64) -> bool {
+        self.outstanding.as_ref().is_some_and(|(_, _, s)| {
+            s.layers.visible(id)
+                && s.layers
+                    .iter()
+                    .any(|l| l.image.surface == id && l.image.commit == commit)
+        })
+    }
+    pub fn on_desktop(&self, id: u64) -> bool {
+        self.scene
+            .as_ref()
+            .is_some_and(|s| s.layers.iter().any(|l| l.image.surface == id))
+    }
+    pub fn visible(&self, id: u64) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.layers.visible(id))
+    }
+    pub fn raise(&mut self, id: u64) -> bool {
+        let Some(s) = self.scene.as_mut() else {
+            return false;
+        };
+        if !s.layers.raise(id) {
+            return false;
+        }
+        s.focused = true;
+        self.spaces.touch(id);
+        self.reset_grab();
+        true
+    }
+    pub fn apply_shape(&mut self, id: u64, g: state::Geometry) {
+        if let Some(scene) = self.scene.as_mut()
+            && let Some(l) = scene
+                .layers
+                .slots
+                .iter_mut()
+                .flatten()
+                .find(|l| l.image.surface == id)
+        {
+            l.image.geometry = g;
+        }
+    }
+    pub fn remove(&mut self) {
+        if let Some(id) = self.front() {
+            self.remove_surface(id);
+        }
+    }
+    pub fn remove_surface(&mut self, id: u64) {
+        if self.drag.is_some_and(|d| d.owns(id)) {
+            self.drag = None;
+        }
+        if self.front() == Some(id) {
+            self.reset_grab();
+        }
+        if let Some(child) = self.spaces.child(id) {
+            self.remove_surface(child);
+        }
+        self.unregister_controls(id);
+        self.detach_role(id);
+    }
+    fn detach_role(&mut self, id: u64) {
+        self.pointer.peers.remove(&id);
+        if self.pointer.capture.is_some_and(|(target, _)| target == id) {
+            self.pointer.capture = None;
+        }
+        if self.pointer.hover == Some(id) {
+            self.pointer.hover = None;
+        }
+        self.spaces.forget(id);
+        self.store.remove(&id);
+        self.owners.remove(&id);
+        self.placements.remove(&id);
+        self.close_requests.remove(&id);
+        if let Some(s) = &mut self.scene
+            && s.layers.remove(id)
+            && s.layers.top().is_none()
+        {
+            s.focused = false;
+        }
+    }
+    /// Panel leases are global and never reused in this compositor. Drop
+    /// the previous palette before a new issuer can publish its own.
+    pub fn retain_appearance(&mut self, layout: &AttachedDesktop, panel: Option<u64>) {
+        if let Some((id, _)) = self.appearance
+            && Some(id) != panel
+        {
+            self.appearance = None;
+            let defaults = sumi_gfx::appearance::Appearance::new(id);
+            self.appearance(layout, id, &defaults.snapshot());
+            self.appearance = None;
+        }
+    }
+    /// Called only by the session adapter. A transition updates the pending
+    /// scene while an already submitted frame keeps its exact old pixels.
+    pub fn appearance(
+        &mut self,
+        layout: &AttachedDesktop,
+        session: u64,
+        snapshot: &sumi_gfx::appearance::Snapshot,
+    ) -> bool {
+        if session == 0
+            || snapshot.session != session
+            || snapshot.version != 1
+            || snapshot.revision == 0
+            || self
+                .appearance
+                .is_some_and(|(id, r)| id != session || r >= snapshot.revision)
+        {
+            return false;
+        }
+        let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
+        if scene.theme.ui_size != snapshot.theme.ui_size {
+            for content in self.store.values_mut() {
+                content.caption = caption::Caption::new(&content.title, snapshot.theme.ui_size);
+            }
+        }
+        scene.theme = snapshot.theme;
+        self.appearance = Some((session, snapshot.revision));
+        true
+    }
+    pub fn publish(
+        &mut self,
+        l: &AttachedDesktop,
+        image: state::Image,
+        title: &str,
+        pixels: Vec<u32>,
+    ) -> Result<(), Status> {
+        self.publish_format(l, image, title, pixels, false)
+    }
+    pub fn publish_format(
+        &mut self,
+        layout: &AttachedDesktop,
+        image: state::Image,
+        title: &str,
+        pixels: Vec<u32>,
+        alpha: bool,
+    ) -> Result<(), Status> {
+        let c = image.geometry.content;
+        let g = image.geometry;
+        let (max_w, max_h) = sumi_proto::window::image_limit(if g.policy {
+            sumi_proto::window::FEATURE_POLICY
+        } else {
+            0
+        });
+        let bare = g.bare || g.mode == sumi_proto::window::FULLSCREEN;
+        let margin = if bare { 0 } else { 4 };
+        if c.x < margin
+            || c.y < if bare { 0 } else { 28 }
+            || !(160..=max_w).contains(&c.w)
+            || !((if matches!(
+                g.role,
+                sumi_proto::window::desktop::PANEL | sumi_proto::window::desktop::TRAY
+            ) {
+                16
+            } else {
+                100
+            })..=max_h)
+                .contains(&c.h)
+            || u64::from(c.x) + u64::from(c.w + margin) > u64::from(layout.width)
+            || u64::from(c.y) + u64::from(c.h + margin) > u64::from(layout.height)
+            || pixels.len() != c.w as usize * c.h as usize
+        {
+            return Err(BAD_MESSAGE);
+        }
+        let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
+        let empty = scene.layers.top().is_none();
+        if self.spaces.mapped(
+            Layer {
+                image,
+                source: (c.w, c.h),
+                alpha,
+            },
+            scene,
+        )? {
+            if g.takes_keys() {
+                self.grab = Grab::None;
+                self.pointer.reset();
+                self.held = [0; 4];
+                scene.menu = None;
+                scene.focused = true;
+            }
+            if empty && g.takes_keys() && g.relative.is_none() && g.role == 0 {
+                let r = image.geometry.outer();
+                scene.x = r.x + r.w / 2;
+                scene.y = r.y + 12;
+            }
+        }
+        #[cfg(feature = "desktop-tests")]
+        {
+            scene.marker = 0;
+        }
+        if let Some(old) = self.store.get_mut(&image.surface)
+            && old.title == title
+        {
+            old.pixels = pixels;
+            return Ok(());
+        }
+        self.store.insert(
+            image.surface,
+            Content {
+                caption: caption::Caption::new(title, scene.theme.ui_size),
+                title: title.into(),
+                pixels,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn state(&mut self, state: SeatState) -> Result<(), Status> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|s| s.epoch >= state.epoch)
+        {
+            return Err(BAD_MESSAGE);
+        }
+        self.reset_grab();
+        self.spaces.reset();
+        self.controls.cancel_chooser();
+        self.suspended = !state.enabled;
+        self.presented = None;
+        self.current = Some(state);
+        Ok(())
+    }
+    pub fn accepts(&self, epoch: u64) -> bool {
+        !self.suspended
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|s| s.epoch == epoch && s.enabled)
+    }
+    pub fn input(&mut self, layout: &AttachedDesktop, batch: &SeatInput) -> Vec<(u64, Routing)> {
+        let mut routes: Vec<(u64, Routing)> = Vec::new();
+        if !self.accepts(batch.epoch) {
+            return routes;
+        }
+        let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
+        for e in &batch.input.events {
+            if let Some(drag) = &mut self.drag {
+                match (e.kind, e.code, e.value) {
+                    (BUTTON, 1, 0) if matches!(self.grab, Grab::Client(1)) => {
+                        if !drag.release(scene, e.time_ns) {
+                            self.drag = None;
+                        }
+                    }
+                    (BUTTON, _, _) | (sumi_proto::input::KEY, _, 1) => self.drag = None,
+                    _ => {}
+                }
+            }
+            let key = |s: &Scene| {
+                s.layers
+                    .top()
+                    .filter(|_| s.focused)
+                    .map(|w| w.image.surface)
+            };
+            if self.controls.intercept(scene, layout, e) {
+                if e.kind == sumi_proto::input::KEY {
+                    self.spaces.consume(e.code);
+                }
+                continue;
+            }
+            let can_start = matches!(self.grab, Grab::None)
+                && self.pointer.capture.is_none()
+                && self.pointer.mode == 0
+                && !self.controls.picking()
+                && !scene.layers.top().is_some_and(|l| {
+                    l.image
+                        .geometry
+                        .relative
+                        .is_some_and(|r| r.role == sumi_proto::window::POPUP)
+                });
+            if self.controls.chooser(scene, e, can_start, &mut routes) {
+                if e.kind == sumi_proto::input::KEY && e.code < 256 && e.value == 1 {
+                    self.spaces.consume(e.code);
+                }
+                continue;
+            }
+            let old = key(scene);
+            let captured = matches!(self.grab, Grab::Client(_));
+            if self.pointer.escape(scene, e, &mut self.grab, &mut routes) {
+                if captured {
+                    self.held = [0; 4];
+                }
+                self.spaces.consume(e.code);
+                continue;
+            }
+            if self
+                .spaces
+                .shortcut(scene, layout, e, &mut self.grab, &mut routes)
+            {
+                if old != key(scene)
+                    || scene.menu.is_some()
+                    || captured && matches!(self.grab, Grab::None)
+                {
+                    self.held = [0; 4];
+                }
+                continue;
+            }
+            if let Some(action) = self.controls.shortcut(e) {
+                self.spaces.consume(e.code);
+                routes.push(action);
+                continue;
+            }
+            // A repeat or release is private to the focus interval that saw
+            // the press, including a round trip away from and back to the same window.
+            if e.kind == sumi_proto::input::KEY && e.code < 256 && old.is_some() {
+                let word = &mut self.held[e.code as usize / 64];
+                let bit = 1u64 << (e.code % 64);
+                match e.value {
+                    1 => *word |= bit,
+                    0 | 2 if *word & bit == 0 => continue,
+                    0 => *word &= !bit,
+                    _ => (),
+                }
+            }
+            match (e.kind, e.code) {
+                (REL, 0 | 1) if self.pointer.mode == sumi_proto::window::RELATIVE => (),
+                (REL, 0) => scene.x = scene.x.saturating_add_signed(e.value).min(layout.width - 1),
+                (REL, 1) => {
+                    scene.y = scene
+                        .y
+                        .saturating_add_signed(e.value)
+                        .min(layout.height - 1)
+                }
+                (BUTTON, 1..=3) => {
+                    let bit = 1 << (e.code - 1);
+                    match e.value {
+                        1 => scene.buttons |= bit,
+                        0 => scene.buttons &= !bit,
+                        _ => {}
+                    }
+                }
+                // Plain F6 and Space. No action on a release or repeat.
+                #[cfg(feature = "desktop-tests")]
+                (sumi_proto::input::KEY, 0x3f | 0x2c)
+                    if e.value == 1 && e.mods == 0 && scene.layers.top().is_none() =>
+                {
+                    scene.marker = (scene.marker + 1) % 3;
+                }
+                _ => {}
+            }
+            if self.pointer.panel(scene, e, &self.grab, &mut routes)
+                || self.pointer.motion(scene, e, &self.grab, &mut routes)
+            {
+                continue;
+            }
+            let Some(top) = scene.layers.top() else {
+                continue;
+            };
+            let mut id = top.image.surface;
+            if routes.last().is_none_or(|(last, _)| *last != id) {
+                routes.push((id, Routing::default()));
+            }
+            if matches!((e.kind, e.code, e.value), (BUTTON, 1..=3, 1))
+                && matches!(self.grab, Grab::None)
+            {
+                let picked = scene
+                    .layers
+                    .iter()
+                    .rev()
+                    .find(|l| {
+                        l.image.geometry.takes_keys()
+                            && l.image.geometry.pick(
+                                scene.x,
+                                scene.y,
+                                e.mods == sumi_proto::screen::mods::SUPER,
+                            ) != state::Hit::Desk
+                    })
+                    .map(|l| l.image.surface);
+                if picked != Some(id)
+                    && scene.layers.top().is_some_and(|l| {
+                        l.image
+                            .geometry
+                            .relative
+                            .is_some_and(|a| a.role == sumi_proto::window::POPUP)
+                    })
+                {
+                    routes.last_mut().unwrap().1.actions.push(Action::Dismiss);
+                    continue;
+                }
+                let modal = picked.and_then(|target| {
+                    scene
+                        .layers
+                        .iter()
+                        .find(|l| {
+                            l.image
+                                .geometry
+                                .relative
+                                .is_some_and(|a| a.parent == target && a.modal)
+                        })
+                        .map(|l| l.image.surface)
+                });
+                if let Some(modal) = modal {
+                    if modal != id {
+                        if scene.focused {
+                            routes
+                                .last_mut()
+                                .unwrap()
+                                .1
+                                .actions
+                                .push(Action::Focus(false));
+                        }
+                        self.held = [0; 4];
+                        scene.layers.raise(modal);
+                        self.spaces.touch(modal);
+                        scene.focused = true;
+                        routes.push((
+                            modal,
+                            Routing {
+                                actions: vec![Action::Focus(true)],
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(target) = picked
+                    && target != id
+                {
+                    if scene.focused {
+                        routes
+                            .last_mut()
+                            .unwrap()
+                            .1
+                            .actions
+                            .push(Action::Focus(false));
+                    }
+                    scene.layers.raise(target);
+                    self.spaces.touch(target);
+                    scene.focused = false;
+                    id = target;
+                    routes.push((id, Routing::default()));
+                }
+            }
+            if routes.last().is_none_or(|(last, _)| *last != id) {
+                routes.push((id, Routing::default()))
+            }
+            self.grab
+                .route(scene, layout, e, &mut routes.last_mut().unwrap().1);
+            if old != key(scene) {
+                self.held = [0; 4];
+            }
+        }
+        routes
+    }
+
+    #[cfg(feature = "desktop-tests")]
+    pub fn cursor_x(&self) -> u32 {
+        self.scene.map_or(0, |s| s.x)
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn idle(&self) -> bool {
+        self.outstanding.is_none()
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn set_fixture(&mut self, rect: Option<Rect>) {
+        if let Some(scene) = &mut self.scene {
+            scene.tile = rect;
+        }
+    }
+
+    pub fn shown(&mut self, msg: SeatShown) -> Result<bool, Status> {
+        let Some((id, epoch, scene)) = self.outstanding else {
+            return Err(BAD_MESSAGE);
+        };
+        if id != msg.submission {
+            return Err(BAD_MESSAGE);
+        }
+        self.outstanding = None;
+        if !self.accepts(epoch) {
+            return Ok(false);
+        }
+        if msg.presented {
+            self.presented = Some(scene);
+        } else {
+            // Unknown copy extent. Only a fresh seat epoch may resume.
+            self.presented = None;
+            self.suspended = true;
+        }
+        Ok(msg.presented)
+    }
+
+    pub fn paint(
+        &mut self,
+        layout: &AttachedDesktop,
+        pixels: &mut [u32],
+    ) -> Result<Option<SeatDamage>, Status> {
+        if self.suspended || self.outstanding.is_some() || self.current.is_none() {
+            return Ok(None);
+        }
+        let epoch = self.current.as_ref().ok_or(BAD_MESSAGE)?.epoch;
+        if mapping_len(layout) != Some(pixels.len() as u64 * 4) {
+            return Err(BAD_MESSAGE);
+        }
+        let scene = *self.scene.get_or_insert_with(|| Scene::center(layout));
+        if self.presented == Some(scene) {
+            return Ok(None);
+        }
+        let history = self.presented;
+        #[cfg(feature = "desktop-tests")]
+        let history = if self.force_full { None } else { history };
+        let damage = damage::between(layout, history, scene);
+        if damage.rects.is_empty() {
+            return Ok(None);
+        }
+        for &rect in &damage.rects {
+            scene.draw::<true>(
+                layout,
+                pixels,
+                rect,
+                &self.store,
+                #[cfg(feature = "desktop-tests")]
+                &self.fixture,
+            );
+        }
+        self.last = self.last.checked_add(1).ok_or(BAD_MESSAGE)?;
+        self.outstanding = Some((self.last, epoch, scene));
+        Ok(Some(SeatDamage {
+            epoch,
+            submission: self.last,
+            damage,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod lifecycle;
+#[cfg(test)]
+mod tests;

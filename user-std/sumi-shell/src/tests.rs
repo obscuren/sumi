@@ -1,0 +1,408 @@
+use super::*;
+#[test]
+fn command_entry_is_explicit_and_never_uses_an_application_label() {
+    use sumi_exchange::program::{Message, Program};
+    let mut l = Launcher::default();
+    l.refresh(vec![Program {
+        id: 43,
+        title: "echo surprise".into(),
+        bundle: "org.text".into(),
+        directory: "Text.app".into(),
+        available: true,
+    }]);
+    l.insert("echo");
+    l.toggle_mode();
+    assert_eq!(l.selection(1), Some(Message::Open(1, 43)));
+    l.terminal = true;
+    l.toggle_mode();
+    assert!(l.selection(2).is_none());
+    l.insert("echo hi");
+    l.insert("\n");
+    assert_eq!(
+        l.selection(3),
+        Some(Message::Terminal(3, Some("echo hi".into())))
+    );
+    l.reset();
+    assert_eq!(l.selection(4), Some(Message::Open(4, 43)));
+    let mut b = model(1);
+    assert_ne!(
+        Menu::open(&b, Target::Start).unwrap().choose(&b),
+        Some(Action::Terminal)
+    );
+    b.terminal = true;
+    let second = |b: &Bar| {
+        let mut menu = Menu::open(b, Target::Start).unwrap();
+        menu.step(1);
+        menu.choose(b)
+    };
+    assert_ne!(second(&b), Some(Action::Shortcut));
+    b.shortcut = Some("Doom".into());
+    assert_eq!(second(&b), Some(Action::Shortcut));
+    assert_eq!(
+        Menu::open(&b, Target::Start).unwrap().choose(&b),
+        Some(Action::Terminal)
+    );
+}
+use sumi_proto::window::desktop::*;
+#[test]
+fn hostile_titles_are_one_bounded_label_and_long_names_do_not_cover_the_clock() {
+    let mut b = model(3);
+    let mut items = b.items.clone();
+    items[0].title = Some("line\n\u{202e}two\t".into());
+    items[2].title = Some("long é".repeat(18));
+    b.windows(Windows {
+        generation: 1,
+        reason: UPDATE,
+        revision: 2,
+        items,
+    })
+    .unwrap();
+    assert_eq!(b.items[0].title.as_deref(), Some("linetwo"));
+    let mut pixels = vec![0; 640 * 30];
+    b.paint(
+        &b.layout(640),
+        &mut pixels,
+        &mut Default::default(),
+        &Default::default(),
+        "user · 11:00",
+    )
+    .unwrap();
+}
+
+#[test]
+fn full_title_is_readable_without_changing_the_action_or_popup_bounds() {
+    let mut bar = model(3);
+    let name = "Wé e\u{301} ".repeat(14);
+    bar.items.iter_mut().find(|i| i.id == 3).unwrap().title = Some(name.clone());
+    let mut m = Menu::open(&bar, Target::Window(3)).unwrap();
+    let action = m.choose(&bar);
+    let height = m.height();
+    m.paginate(14).unwrap();
+    assert!(m.headings.len() > 1);
+    assert_eq!(m.headings.concat(), name);
+    assert!(m.headings.iter().all(|s| !s.starts_with('\u{301}')));
+    m.click(&bar, 220, 10, true);
+    m.click(&bar, 199, 10, false);
+    assert_eq!(m.page, 0);
+    m.click(&bar, 220, 10, true);
+    m.click(&bar, 220, 10, false);
+    assert_eq!(m.page, 1);
+    m.turn(-1);
+    assert_eq!(m.page, 0);
+    m.turn(-1);
+    assert_eq!(m.page, m.headings.len() - 1);
+    assert_eq!(m.choose(&bar), action);
+    assert_eq!(m.height(), height);
+    let mut pixels = vec![0; (height * Menu::WIDTH) as usize];
+    m.paint(&mut pixels, &mut Default::default(), &Default::default())
+        .unwrap();
+}
+
+#[test]
+fn minimize_is_reversed_by_activation_and_not_a_resize_of_a_parked_window() {
+    let mut bar = model(3);
+    bar.items.iter_mut().find(|i| i.id == 3).unwrap().state = MINIMIZED;
+    let m = Menu::open(&bar, Target::Window(3)).unwrap();
+    assert_eq!(m.choose(&bar), Some(bar.manage(3, ACTIVATE, 0)));
+    assert!(
+        m.rows
+            .iter()
+            .all(|(_, q)| !matches!(q, Action::Manage(op) if op.operation==SET_STATE))
+    );
+}
+
+#[test]
+fn menus_only_act_on_live_windows_and_matching_clicks() {
+    let mut bar = model(3);
+    let mut m = Menu::open(&bar, Target::Window(3)).unwrap();
+    assert_eq!(m.choose(&bar), Some(bar.manage(3, SET_STATE, MINIMIZED)));
+    assert!(m.click(&bar, 40, 33, true).is_none());
+    assert!(m.click(&bar, 40, 55, false).is_none());
+    m.step(-1);
+    assert_eq!(m.choose(&bar), Some(bar.manage(3, CLOSE, 0)));
+    bar.items.retain(|i| i.id != 3);
+    assert_eq!(m.choose(&bar), None);
+    assert!(Menu::open(&bar, Target::Window(3)).is_none());
+}
+#[test]
+fn start_menu_supports_empty_desktops_and_bounded_scrolling() {
+    for n in [0, 8] {
+        let bar = model(n);
+        let mut m = Menu::open(&bar, Target::Start).unwrap();
+        assert_eq!(m.choose(&bar), Some(bar.manage(0, SWITCH, 1)));
+        assert!(m.height() * Menu::WIDTH <= 64 * 1024);
+        m.step(-1);
+        assert!(m.selected >= m.offset && m.selected < m.offset + Menu::ROWS);
+        if n > 0 {
+            assert_eq!(m.choose(&bar), Some(bar.manage(8, ACTIVATE, 0)));
+        }
+        let mut pixels = vec![0; (m.height() * Menu::WIDTH) as usize];
+        m.paint(&mut pixels, &mut Default::default(), &Default::default())
+            .unwrap();
+        assert!(pixels.iter().any(|&p| p != pixels[0]));
+    }
+}
+#[test]
+fn cycling_freezes_recency_and_never_activates_a_vanished_id() {
+    let mut b = model(4);
+    let mut s = Switcher::default();
+    for id in [2, 1, 4, 3] {
+        b.workspace.active = id;
+        s.observe(&b);
+    }
+    assert_eq!(s.begin(&b), Some(4));
+    assert_eq!(s.advance(), Some(1));
+    b.workspace.active = 4;
+    s.observe(&b);
+    assert_eq!(s.selected(), Some(1));
+    b.items.retain(|i| i.id != 1);
+    s.observe(&b);
+    assert_eq!(s.selected(), Some(2));
+    assert_eq!(s.accept(&b), Some(b.manage(2, ACTIVATE, 0)));
+    assert_eq!(s.accept(&b), None);
+    assert_eq!(s.begin(&b), Some(3));
+    s.cancel();
+    assert_eq!(s.accept(&b), None);
+}
+#[test]
+fn empty_and_singleton_switchers_do_not_invent_another_target() {
+    let mut b = model(0);
+    b.workspace.active = 0;
+    let mut s = Switcher::default();
+    assert_eq!(s.begin(&b), None);
+    let mut b = model(1);
+    b.workspace.active = 1;
+    assert_eq!(s.begin(&b), Some(1));
+    assert_eq!(s.advance(), Some(1));
+    let mut pixels = vec![0; (Switcher::WIDTH * Switcher::HEIGHT) as usize];
+    s.paint(
+        &b,
+        &mut pixels,
+        &mut Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    b.items.clear();
+    assert_eq!(s.accept(&b), None);
+}
+
+#[test]
+fn duplicate_window_titles_have_distinct_visible_prefixes() {
+    let mut b = model(3);
+    b.items[0].title = Some("Same".into());
+    b.items[2].title = Some("Same".into());
+    assert_eq!(b.label(&b.items[0]), "1 · Same");
+    assert_eq!(b.label(&b.items[2]), "2 · Same");
+}
+#[test]
+fn launch_preserves_selection_on_refresh_and_invalidates_changed_identity() {
+    let p = |id: u64, name: &str| sumi_exchange::program::Program {
+        id,
+        title: name.into(),
+        bundle: format!("org.{name}"),
+        directory: format!("{name}{id}.app"),
+        available: true,
+    };
+    let mut l = Launcher::default();
+    let mut changed = p(3, "Editor");
+    changed.available = false;
+    l.refresh(vec![p(2, "Notes"), p(1, "Notes"), changed]);
+    l.insert("NOTES");
+    assert_eq!(l.chosen(), None);
+    l.step(1);
+    let id = l.chosen().unwrap();
+    l.refresh(vec![p(1, "Notes"), p(2, "Notes")]);
+    assert_eq!(l.chosen(), Some(id));
+    l.refresh(vec![p(5, "Notes")]);
+    assert_eq!(l.chosen(), None);
+    l.step(1);
+    assert_eq!(l.chosen(), Some(5));
+    l.insert(" /tmp; anything");
+    assert_eq!(l.chosen(), None);
+    l.reset();
+    l.insert("org.notes");
+    assert_eq!(l.chosen(), Some(5));
+}
+#[test]
+fn launcher_scrolls_eight_rows_and_refuses_unavailable_programs() {
+    use sumi_exchange::program::Program;
+    let mut l = Launcher::default();
+    l.refresh(
+        (1..=12)
+            .map(|id| Program {
+                id,
+                title: format!("App{id:02}"),
+                directory: format!("App{id:02}.app"),
+                bundle: format!("org.app{id}"),
+                available: id != 12,
+            })
+            .collect(),
+    );
+    l.step(-1);
+    assert_eq!(l.chosen(), None);
+    assert_eq!(l.visible().count(), 8);
+    let mut pixels = vec![0; (Launcher::WIDTH * Launcher::HEIGHT) as usize];
+    l.paint(&mut pixels, &mut Default::default(), &Default::default())
+        .unwrap();
+}
+fn model(n: u64) -> Bar {
+    let mut bar = Bar::new(1);
+    bar.workspace(Workspace {
+        generation: 1,
+        desktop: 2,
+        count: 4,
+        active: 3,
+    })
+    .unwrap();
+    let items = (1..=n)
+        .rev()
+        .map(|id| Item {
+            id,
+            desktop: if id == 2 { 1 } else { 2 },
+            state: sumi_proto::window::NORMAL,
+            title: Some(format!("Document {id}")),
+            x: 0,
+            y: 0,
+            w: 240,
+            h: 120,
+            visible: true,
+            app: None,
+            process: None,
+        })
+        .collect();
+    bar.windows(Windows {
+        generation: 1,
+        revision: 1,
+        reason: SNAPSHOT,
+        items,
+    })
+    .unwrap();
+    bar
+}
+#[test]
+fn shared_bounds_keep_creation_order_and_fixed_buttons() {
+    let bar = model(6);
+    let bounds = bar.layout(1280);
+    assert_eq!(
+        bounds
+            .parts
+            .iter()
+            .filter_map(|p| if let Target::Window(n) = p.target {
+                Some(n)
+            } else {
+                None
+            })
+            .collect::<Vec<_>>(),
+        [1, 3, 4, 5, 6]
+    );
+    for part in &bounds.parts {
+        let r = part.rect;
+        assert_eq!(bounds.hit(r.x, r.y), Some(part.target));
+        assert_eq!(
+            bounds.hit(r.x + r.w as i32 - 1, r.y + r.h as i32 - 1),
+            Some(part.target)
+        );
+        assert_ne!(bounds.hit(r.x - 1, r.y), Some(part.target));
+    }
+    assert_eq!(bounds.hit(-1, 4), None);
+    assert_eq!(bounds.hit(4, 30), None);
+    assert_eq!(bounds.clock, model(0).layout(1280).clock);
+}
+#[test]
+fn press_and_release_must_identify_the_same_live_window() {
+    let mut b = model(4);
+    let t = Target::Window(3);
+    b.press(Some(t), 1);
+    assert!(b.release(Some(Target::Window(1)), 1).is_none());
+    b.press(Some(t), 1);
+    let Some(Action::Manage(q)) = b.release(Some(t), 1) else {
+        panic!()
+    };
+    assert_eq!((q.operation, q.target, q.value), (SET_STATE, 3, MINIMIZED));
+    b.press(Some(t), 1);
+    b.windows(Windows {
+        generation: 1,
+        revision: 2,
+        reason: UPDATE,
+        items: vec![],
+    })
+    .unwrap();
+    assert!(b.release(Some(t), 1).is_none());
+    assert!(
+        b.windows(Windows {
+            generation: 1,
+            revision: 1,
+            reason: SNAPSHOT,
+            items: vec![]
+        })
+        .is_err()
+    );
+    assert!(
+        b.workspace(Workspace {
+            generation: 2,
+            desktop: 1,
+            count: 4,
+            active: 0
+        })
+        .is_err()
+    );
+}
+#[test]
+fn overflow_scrolls_without_changing_tray_or_clock_and_recovers() {
+    let mut b = model(8);
+    let old = b.layout(640);
+    b.press(Some(Target::Next), 1);
+    assert_eq!(b.release(Some(Target::Next), 1), Some(Action::Redraw));
+    let new = b.layout(640);
+    assert_ne!(old.parts, new.parts);
+    assert_eq!(old.clock, new.clock);
+    assert_eq!(old.tray, new.tray);
+    for width in [168, 216, 320, 500, 640, 1280, 1920] {
+        let l = b.layout(width);
+        let mut past = 0;
+        for p in &l.parts {
+            assert!(p.rect.x >= past && p.rect.w > 0);
+            past = p.rect.x + p.rect.w as i32;
+        }
+        assert!(
+            past <= l.tray.x
+                && l.tray.x + l.tray.w as i32 <= l.clock.x
+                && l.clock.x + l.clock.w as i32 <= width as i32
+        );
+    }
+    b.windows(Windows {
+        generation: 1,
+        revision: 2,
+        reason: RESYNC,
+        items: vec![],
+    })
+    .unwrap();
+    assert!(
+        b.layout(640)
+            .parts
+            .iter()
+            .all(|p| !matches!(p.target, Target::Window(_)))
+    );
+}
+#[test]
+fn clock_and_paint_use_real_time_and_only_the_given_strip() {
+    let mut pixels = vec![0x123456; 1280 * 30 + 1];
+    let b = model(5);
+    assert_eq!(
+        clock("guest", 0, &sumi_tz::Rule::UTC),
+        "guest · Thu 1 Jan · 00:00"
+    );
+    b.paint(
+        &b.layout(1280),
+        &mut pixels[..1280 * 30],
+        &mut sumi_gfx::text::Text::default(),
+        &Default::default(),
+        "guest · Thu 1 Jan · 00:00",
+    )
+    .unwrap();
+    assert_eq!(pixels[1280 * 30], 0x123456);
+    assert_eq!(
+        pixels[1280],
+        sumi_gfx::Color::rgb(sumi_gfx::appearance::Theme::SYSTEM.light).premultiplied()
+    );
+}

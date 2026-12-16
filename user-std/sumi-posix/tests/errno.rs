@@ -67,3 +67,28 @@ fn statuses_become_errno() {
         assert_eq!(errno::from_status(status), e, "{status}");
     }
 }
+
+#[test]
+fn arm_numbers_and_at_arguments_match_musl() {
+    use sumi_posix::calls::arm64::{DIRECT, decode};
+    let header = defines(
+        include_str!("../../../third_party/musl/arch/aarch64/bits/syscall.h.in"),
+        "__NR_",
+    );
+    for &(name, number, op) in DIRECT {
+        assert!(header.contains(&(name.into(), number)), "{name}");
+        assert_eq!(unsafe { decode(number, [0; 6]) }, Ok((op, [0; 6])));
+    }
+    let cwd = (-100i64) as u64;
+    let ren = unsafe { decode(38, [cwd, 1, cwd, 2, 0, 0]) }.unwrap();
+    assert_eq!((ren.0, &ren.1[..2]), (nr::RENAME, &[1, 2][..]));
+    assert_eq!(
+        unsafe { decode(35, [cwd, 1, 0x200, 0, 0, 0]) },
+        Err(errno::ENOSYS)
+    );
+    assert_eq!(unsafe { decode(0, [0; 6]) }, Err(errno::ENOSYS));
+    assert_eq!(
+        unsafe { decode(79, [cwd, 1, 2, 0, 0, 0]) }.unwrap().0,
+        nr::STAT
+    );
+}

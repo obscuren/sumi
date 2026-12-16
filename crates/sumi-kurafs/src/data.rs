@@ -21,13 +21,14 @@
 //!
 //! # Dirty data
 //!
-//! A write or `set_size` changes the file's inode (size, mtime, ctime) in the volume tree at
-//! once, and its bytes in memory: the 4 KiB pages it touches become *dirty* (a [`Dirt`] per file,
-//! kept on its volume), and reads see them. When a page first becomes dirty, what it holds is
-//! read (from its extent, the inline item, or zeros for a hole) and the extent or inline item
-//! leaves the tree, its blocks released by the next commit (below). A page inside a BIG extent
-//! makes the whole window dirty: the extent is read once and all 32 of its pages kept (decision
-//! 1), so a commit never reads file data, and no dirty page is ever also under an extent.
+//! A write or `set_size` changes the file's inode (size, mtime, ctime, and 1 more `data_gen`,
+//! R87) in the volume tree at once, and its bytes in memory: the 4 KiB pages it touches become
+//! *dirty* (a [`Dirt`] per file, kept on its volume), and reads see them. When a page first
+//! becomes dirty, what it holds is read (from its extent, the inline item, or zeros for a hole)
+//! and the extent or inline item leaves the tree, its blocks released by the next commit
+//! (below). A page inside a BIG extent makes the whole window dirty: the extent is read once and
+//! all 32 of its pages kept (decision 1), so a commit never reads file data, and no dirty page
+//! is ever also under an extent.
 //! Everything a call reads is read before it changes anything: a damaged or unreadable extent
 //! fails the call with nothing changed. A page wholly overwritten is not read.
 //!
@@ -59,9 +60,12 @@
 //! # Freed data
 //!
 //! Extents leave the tree when overwritten, cut off by `set_size`, or with their file
-//! (`remove_object`: an unlink, a rename over it). Each is kept on its volume until the commit,
-//! whose data phase releases it under that commit (pending until no kept root needs it; a
-//! service volume's with the wipe flag): every such extent is still in the root the volume last
+//! (`remove_object`, including rename over a target). A tail of more than
+//! 32 extents becomes a separate tree in the same commit, with its own
+//! bounded retirement cursor. Smaller releases stay on the volume until the commit,
+//! whose data phase assigns it to the latest covering cut or releases it
+//! to pending (with the wipe flag for service storage). Every such extent
+//! is still in the root the volume last
 //! committed, so a volume removed before the commit drops the list, and its walk (volume.rs)
 //! releases them with the rest, once. The walk releases the extents of each leaf it visits, and
 //! its budget counts their blocks. An extent left without being read that does not decode, or
@@ -93,7 +97,7 @@ const WINDOW: u64 = PAGE * WINDOW_PAGES;
 const WINDOW_EXTENTS: usize = BIG as usize;
 
 /// A file's data not written yet (module header).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Dirt {
     /// Page index -> its `BLOCK` bytes. Bytes past the file's size are zeros.
     pages: BTreeMap<u64, Vec<u8>>,
@@ -187,7 +191,7 @@ fn copy_overlap(out: &mut [u8], at: u64, src_at: u64, src: &[u8]) {
     }
 }
 
-fn inline_key(obj: ObjId) -> Key {
+pub(crate) fn inline_key(obj: ObjId) -> Key {
     Key {
         obj: obj.0,
         ty: TY_INLINE,
@@ -195,7 +199,16 @@ fn inline_key(obj: ObjId) -> Key {
     }
 }
 
-fn extent_key(obj: ObjId, off: u64) -> Key {
+/// Pending-list and clone-table reservations have different costs. Only
+/// count table changes made by this call, never a later range transfer.
+#[derive(Default)]
+pub(crate) struct Releases {
+    pub(crate) total: u64,
+    pub(crate) shared: u64,
+}
+
+const DIRECT: usize = 32;
+pub(crate) fn extent_key(obj: ObjId, off: u64) -> Key {
     Key {
         obj: obj.0,
         ty: TY_EXTENT,
@@ -204,7 +217,7 @@ fn extent_key(obj: ObjId, off: u64) -> Key {
 }
 
 /// The key just past every extent of `obj`.
-fn extents_end(obj: ObjId) -> Key {
+pub(crate) fn extents_end(obj: ObjId) -> Key {
     Key {
         obj: obj.0,
         ty: TY_EXTENT + 1,
@@ -287,7 +300,10 @@ struct Stage {
 impl<D: Disk> Pool<D> {
     /// Object `obj` as a file: `IsDir` for a directory, `Invalid` for a symlink.
     fn file_inode(&mut self, vol: VolId, obj: ObjId) -> Result<Inode, Error> {
-        let inode = self.inode(vol, obj)?;
+        self.file_inode_in(vol.into(), obj)
+    }
+    fn file_inode_in(&mut self, view: crate::snapshot::View, obj: ObjId) -> Result<Inode, Error> {
+        let inode = self.view_inode(view, obj)?;
         match inode.kind {
             ObjKind::File => Ok(inode),
             ObjKind::Dir => Err(Error::IsDir),
@@ -374,7 +390,29 @@ impl<D: Disk> Pool<D> {
         buf: &mut [u8],
     ) -> Result<usize, Error> {
         self.usable()?;
-        let size = self.file_inode(vol, obj)?.size;
+        self.read_in(vol.into(), obj, offset, buf)
+    }
+
+    /// Read bytes from a pinned cut, even while the live object is dirty or gone.
+    pub fn snapshot_read(
+        &mut self,
+        reader: &crate::SnapshotReader,
+        obj: ObjId,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, Error> {
+        let view = self.saved_view(reader)?;
+        self.read_in(view, obj, offset, buf)
+    }
+    fn read_in(
+        &mut self,
+        view: crate::snapshot::View,
+        obj: ObjId,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, Error> {
+        let vol = view.vol;
+        let size = self.file_inode_in(view, obj)?.size;
         let left = size.saturating_sub(offset);
         let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
         let Some(out) = buf.get_mut(..n).filter(|o| !o.is_empty()) else {
@@ -383,7 +421,10 @@ impl<D: Disk> Pool<D> {
         out.fill(0);
         // `offset + n <= size`: no overflow below.
         let end = offset + n as u64;
-        if let Some(v) = self.fget(vol, obj, &inline_key(obj))? {
+        if let Some(v) = self
+            .view_get(view, &inline_key(obj))
+            .map_err(|e| in_vol(e, vol, Some(obj)))?
+        {
             if v.len() > INLINE_MAX {
                 return Err(bad(vol, obj, 0));
             }
@@ -394,7 +435,9 @@ impl<D: Disk> Pool<D> {
         let to = extent_key(obj, end);
         let mut covered = 0u64;
         loop {
-            let items = self.frange(vol, obj, &from, &to, 64)?;
+            let items = self
+                .view_range(view, &from, &to, 64)
+                .map_err(|e| in_vol(e, vol, Some(obj)))?;
             for (k, v) in &items {
                 let p = decode_extent(k.off, v).map_err(|_| bad(vol, obj, 0))?;
                 if k.off < covered {
@@ -412,7 +455,9 @@ impl<D: Disk> Pool<D> {
                 _ => break,
             }
         }
-        if let Some(d) = self.dirt(vol, obj) {
+        if view.root.is_none()
+            && let Some(d) = self.dirt(vol, obj)
+        {
             for (&i, page) in d.pages.range(offset / PAGE..=(end - 1) / PAGE) {
                 copy_overlap(out, offset, i * PAGE, page);
             }
@@ -421,7 +466,8 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Writes `data` into file `obj` at `offset`, all of it or nothing: `TooBig` if it would
-    /// pass `MAX_FILE`, `IsDir` for a directory. Sets its `mtime` and `ctime` to `now_ns`.
+    /// pass `MAX_FILE`, `IsDir` for a directory. Sets its `mtime` and `ctime` to `now_ns` and
+    /// adds 1 to its `data_gen` (R87). A zero-length write changes nothing (P13).
     pub fn write(
         &mut self,
         vol: VolId,
@@ -432,6 +478,7 @@ impl<D: Disk> Pool<D> {
     ) -> Result<usize, Error> {
         self.writable()?;
         let mut inode = self.file_inode(vol, obj)?;
+        self.admit(vol, |p| p.write(vol, obj, offset, data, now_ns))?;
         let len = u64::try_from(data.len()).map_err(|_| Error::TooBig)?;
         let end = offset
             .checked_add(len)
@@ -440,11 +487,13 @@ impl<D: Disk> Pool<D> {
         if len == 0 {
             return Ok(0);
         }
+        inode.data_gen = inode.data_gen.checked_add(1).ok_or(Error::TooBig)?;
         let mut st = Self::stage(vol, obj, inode.size);
         self.stage_inline(&mut st)?;
         self.stage_write(&mut st, offset, end)?;
         let size = inode.size.max(end);
-        self.reserve(self.need(&st, None, 0), Purpose::Normal)?;
+        let releases = self.staged_releases(&st)?;
+        self.reserve_volume(vol, self.need(&st, None, 0), releases, Purpose::Normal)?;
         inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;
@@ -454,7 +503,7 @@ impl<D: Disk> Pool<D> {
 
     /// Makes file `obj` `size` bytes long: what was past a smaller size is gone, a larger one
     /// reads zeros up to it (`TooBig` past `MAX_FILE`). Sets its `mtime` and `ctime` to
-    /// `now_ns` when the size changes.
+    /// `now_ns` and adds 1 to its `data_gen` (R87) when the size changes.
     pub fn set_size(
         &mut self,
         vol: VolId,
@@ -467,24 +516,31 @@ impl<D: Disk> Pool<D> {
         if size > MAX_FILE {
             return Err(Error::TooBig);
         }
+        if size > inode.size {
+            self.admit(vol, |p| p.set_size(vol, obj, size, now_ns))?;
+        }
         if size == inode.size {
             return Ok(());
         }
+        inode.data_gen = inode.data_gen.checked_add(1).ok_or(Error::TooBig)?;
         let mut st = Self::stage(vol, obj, inode.size);
         let cut = if size < inode.size {
             self.stage_inline(&mut st)?;
             self.stage_end(&mut st, size)?;
             // What it lets go of: the extents from the new end on, and the one holding the end.
-            let held = st.gone.iter().filter(|(_, p)| p.is_some()).count() as u64;
-            let past = self.count_extents(vol, obj, size)?;
-            let need = self.need(&st, Some(size), past.saturating_add(held));
-            self.reserve(need, Purpose::Freeing)?;
+            let mut releases = self.retirement_need(vol, obj, size)?;
+            let held = self.staged_releases(&st)?;
+            releases.total += held.total;
+            releases.shared += held.shared;
+            let need = self.need(&st, Some(size), releases.total);
+            self.reserve_volume(vol, need, releases, Purpose::Freeing)?;
             Some(size)
         } else {
             if size > INLINE_MAX as u64 {
                 self.stage_inline(&mut st)?;
             }
-            self.reserve(self.need(&st, None, 0), Purpose::Normal)?;
+            let releases = self.staged_releases(&st)?;
+            self.reserve_volume(vol, self.need(&st, None, 0), releases, Purpose::Normal)?;
             None
         };
         inode.size = size;
@@ -494,25 +550,64 @@ impl<D: Disk> Pool<D> {
         self.settled(r)
     }
 
-    /// How many extents file `obj` has from file offset `from` on: what a call that removes
-    /// them lets go of in the commit (module header "Space" of pool.rs).
-    pub(crate) fn count_extents(
+    fn shared_pointer(&mut self, vol: VolId, p: BlockPtr) -> Result<bool, Error> {
+        Ok(self.ro_compat & crate::format::history::CLONE_RO != 0
+            && self.vget(vol, &crate::clone::key(p.addr))?.is_some())
+    }
+
+    fn staged_releases(&mut self, st: &Stage) -> Result<Releases, Error> {
+        let mut releases = Releases::default();
+        for p in st.gone.iter().filter_map(|(_, p)| *p) {
+            releases.total += 1;
+            releases.shared += u64::from(self.shared_pointer(st.vol, p)?);
+        }
+        Ok(releases)
+    }
+
+    /// Probe one leaf's worth, independent of file length. Oversized
+    /// operations split two paths instead of reserving a pending list
+    /// proportional to the whole file.
+    pub(crate) fn retirement_need(
         &mut self,
         vol: VolId,
         obj: ObjId,
         from: u64,
-    ) -> Result<u64, Error> {
-        let end = extents_end(obj);
-        let mut at = extent_key(obj, from);
-        let mut count = 0u64;
-        loop {
-            let items = self.frange(vol, obj, &at, &end, 64)?;
-            count = count.saturating_add(items.len() as u64);
-            match items.last().and_then(|(k, _)| k.off.checked_add(1)) {
-                Some(next) if items.len() == 64 => at = extent_key(obj, next),
-                _ => return Ok(count),
+    ) -> Result<Releases, Error> {
+        let items = self.frange(
+            vol,
+            obj,
+            &extent_key(obj, from),
+            &extents_end(obj),
+            DIRECT + 1,
+        )?;
+        let mut releases = Releases {
+            total: items.len() as u64,
+            shared: 0,
+        };
+        if items.len() > DIRECT {
+            self.admit_range()?;
+        } else if self.ro_compat & crate::format::history::CLONE_RO != 0 {
+            for (k, v) in items {
+                if let Ok(p) = decode_extent(k.off, &v) {
+                    releases.shared += u64::from(self.shared_pointer(vol, p)?);
+                }
             }
         }
+        Ok(releases)
+    }
+
+    pub(crate) fn release_tail(&mut self, vol: VolId, obj: ObjId, from: u64) -> Result<(), Error> {
+        let start = extent_key(obj, from);
+        let end = extents_end(obj);
+        let items = self.frange(vol, obj, &start, &end, DIRECT + 1)?;
+        if items.len() > DIRECT {
+            return self.detach_range(vol, start, end);
+        }
+        for (k, v) in items {
+            self.vdel(vol, &k)?;
+            self.drop_item(vol, &k, &v)?;
+        }
+        Ok(())
     }
 
     /// What a call reserves (pool.rs "Space") that leaves `st` staged, cuts the file at `cut`
@@ -669,18 +764,7 @@ impl<D: Disk> Pool<D> {
             }
         }
         if let Some(size) = cut {
-            loop {
-                let items = self.frange(vol, obj, &extent_key(obj, size), &extents_end(obj), 64)?;
-                if items.is_empty() {
-                    break;
-                }
-                for (k, v) in items {
-                    self.vdel(vol, &k)?;
-                    if let Ok(p) = decode_extent(k.off, &v) {
-                        self.let_go(vol, p)?;
-                    }
-                }
-            }
+            self.release_tail(vol, obj, size)?;
         }
         let v = self.vol_mut(vol)?;
         let dirt = v.data.entry(obj.0).or_default();
@@ -709,7 +793,13 @@ impl<D: Disk> Pool<D> {
     /// Releases data extent `p` under `commit` (wiped when it comes free if `wipe`), unless the
     /// allocator does not hold it as allocated, not pending, in a DATA chunk: then it leaks
     /// with [`Event::DataSkipped`] (module header).
-    pub(crate) fn free_data(&mut self, p: BlockPtr, commit: u64, wipe: bool) -> Result<(), Error> {
+    pub(crate) fn free_data(
+        &mut self,
+        vol: VolId,
+        p: BlockPtr,
+        commit: u64,
+        wipe: bool,
+    ) -> Result<(), Error> {
         if !self
             .store
             .space()
@@ -718,7 +808,10 @@ impl<D: Disk> Pool<D> {
             self.events.push(Event::DataSkipped { addr: p.addr });
             return Ok(());
         }
-        self.retire(p, commit, wipe)
+        if !wipe && self.drop_reference(vol, p)? {
+            return Ok(());
+        }
+        self.retire_volume(vol, p, commit, wipe)
     }
 
     /// The data phase of commit `n` (module header): the extents let go since the last commit
@@ -730,7 +823,7 @@ impl<D: Disk> Pool<D> {
             let vol = self.vol_mut(VolId(id))?;
             let wipe = vol.kind == VolumeKind::Service;
             for p in core::mem::take(&mut vol.let_go) {
-                self.free_data(p, n, wipe)?;
+                self.free_data(VolId(id), p, n, wipe)?;
             }
         }
         let files: Vec<(u64, u64)> = self

@@ -1,0 +1,528 @@
+//! Agent for the disposable desktop boot. This code never enters the
+//! shipped image. Exercise a real bundle in an exclusive private directory.
+mod actions;
+mod documents;
+mod editor;
+mod ending;
+pub(super) mod terminal;
+mod trigger;
+use super::guest::*;
+use appd::{Outcome, Profile, STARTUP};
+use std::{fs, os::sumi::fs::PermissionsExt};
+use sumi_bundle::{
+    catalogue::{Catalogue, Location, Origin},
+    guest::pin_static,
+    installation::Registry,
+};
+use sumi_proto::app::{Intent, Reply};
+use sumi_rt::{Handle, clock_get, deadline_after, debug_format, debug_write, ns, quota_create};
+fn require(b: bool) -> Result<(), String> {
+    if b {
+        Ok(())
+    } else {
+        Err("unexpected lifecycle result".into())
+    }
+}
+fn err(e: impl std::fmt::Debug) -> String {
+    format!("{e:?}")
+}
+fn issuer_test(
+    log: Handle,
+    view: Handle,
+    root: Handle,
+    parent: Handle,
+    name: &'static str,
+    reset: bool,
+    mut document: Option<std::os::sumi::handle::OwnedHandle>,
+) -> Result<(), String> {
+    use sumi_proto::app::control::{Answer, Open, ResultCode, SIZE};
+    use sumi_rt::{
+        MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_create, channel_read, channel_write,
+        wait_one,
+    };
+    let (local, remote) = channel_create().map_err(err)?;
+    let (local, remote) = (own(local), own(remote));
+    let worker = std::thread::spawn(move || -> Result<(), String> {
+        let mut b = [0; SIZE];
+        for (serial, name) in [(1, "Missing.app"), (2, name), (3, name)] {
+            let n = Open {
+                serial,
+                target: 0,
+                directory: name,
+                intent: if serial == 2 && document.is_some() {
+                    Intent::Documents
+                } else {
+                    Intent::Launch
+                },
+            }
+            .encode(&mut b)
+            .map_err(err)?;
+            if serial == 2
+                && let Some(f) = document.take()
+            {
+                use std::os::sumi::handle::IntoRawHandle;
+                channel_write(raw(&remote), &b[..n], &[raw(&f)]).map_err(err)?;
+                let _ = f.into_raw_handle();
+            } else {
+                channel_write(raw(&remote), &b[..n], &[]).map_err(err)?;
+            }
+        }
+        let mut first = None;
+        for id in 1..=3 {
+            wait_one(
+                raw(&remote),
+                SIG_READABLE | SIG_PEER_CLOSED,
+                deadline_after(if name == "Snow.app" {
+                    125_000_000_000
+                } else {
+                    STARTUP
+                }),
+            )
+            .map_err(err)?;
+            let mut info = MsgInfo::default();
+            channel_read(raw(&remote), &mut b, &mut [], &mut info).map_err(err)?;
+            let a = Answer::decode(&b[..info.bytes as usize]).map_err(err)?;
+            require(a.serial == id)?;
+            match id {
+                1 => require(a.result == ResultCode::Stale)?,
+                2 => {
+                    if a.result != ResultCode::Handled {
+                        return Err(format!("issuer {name} launch {:?}", a.result));
+                    }
+                    first = Some(a.instance);
+                }
+                _ => require(a.result == ResultCode::Handled && first == Some(a.instance))?,
+            }
+        }
+        if reset {
+            revoke(raw(&remote), first.ok_or("no instance")?)?;
+        }
+        Ok(())
+    });
+    let result = crate::driver::serve(raw(&local), root, view, parent);
+    drop(local);
+    worker
+        .join()
+        .map_err(|_| "issuer thread failed".to_owned())??;
+    result.map_err(err)?;
+    let _ = debug_write(
+        log,
+        "issuer missing bundle refused and two launches coalesced",
+    );
+    Ok(())
+}
+fn revoke(h: Handle, instance: u64) -> Result<(), String> {
+    use sumi_proto::app::{
+        consent::{GEOMETRY, OVERLAY},
+        control::{Answer, Open, ResultCode},
+        permissions::{Operation, Query, Record, SIZE},
+    };
+    use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, wait_one};
+    let exchange = |b: &mut [u8], n| -> Result<usize, String> {
+        channel_write(h, &b[..n], &[]).map_err(err)?;
+        wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline_after(STARTUP)).map_err(err)?;
+        let mut info = MsgInfo::default();
+        channel_read(h, b, &mut [], &mut info).map_err(err)?;
+        Ok(info.bytes as usize)
+    };
+    let mut b = [0; SIZE];
+    // Enumeration order is never authority. Locate Snow from its record.
+    let mut index = None;
+    for n in 0..16 {
+        let serial = 4 + n;
+        let len = Query {
+            serial,
+            op: Operation::List(n as u16),
+        }
+        .encode(&mut b)
+        .map_err(err)?;
+        let len = exchange(&mut b, len)?;
+        let r = Record::decode(&b[..len]).map_err(err)?;
+        if r.directory == "Snow.app" {
+            index = Some(n as u16);
+            break;
+        }
+    }
+    let index = index.ok_or("no Snow record")?;
+    for (serial, expected) in [(20, GEOMETRY | OVERLAY), (23, OVERLAY)] {
+        let n = Query {
+            serial,
+            op: Operation::List(index),
+        }
+        .encode(&mut b)
+        .map_err(err)?;
+        let n = exchange(&mut b, n)?;
+        let r = Record::decode(&b[..n]).map_err(err)?;
+        require(
+            r.serial == serial
+                && r.directory == "Snow.app"
+                && r.allowed == expected
+                && r.live == expected
+                && r.denied == 0,
+        )?;
+        if serial == 20 {
+            for (number, expected) in [(21, ResultCode::Stale), (22, ResultCode::Reset)] {
+                let mut id = r.identity;
+                if number == 21 {
+                    id.code[0] ^= 1
+                }
+                let mut buf = [0; SIZE];
+                let n = Query {
+                    serial: number,
+                    op: Operation::Reset(id, GEOMETRY),
+                }
+                .encode(&mut buf)
+                .map_err(err)?;
+                let n = exchange(&mut buf, n)?;
+                let answer = Answer::decode(&buf[..n]).map_err(err)?;
+                require(answer.serial == number && answer.result == expected)?;
+            }
+        }
+    }
+    let n = Open {
+        serial: 24,
+        target: instance,
+        directory: "Snow.app",
+        intent: Intent::Reopen,
+    }
+    .encode(&mut b)
+    .map_err(err)?;
+    let n = exchange(&mut b, n)?;
+    let answer = Answer::decode(&b[..n]).map_err(err)?;
+    require(
+        answer.serial == 24 && answer.instance == instance && answer.result == ResultCode::Handled,
+    )
+}
+// init launches this isolated disposable test issuer as UID zero.
+fn checkpoint() -> Result<(), String> {
+    use appd::{
+        checkpoint::{Placement, Snapshot},
+        policy::store,
+    };
+    let dir = std::path::Path::new(store::DIRECTORY).join("0");
+    let (registry, _) = store::load(&dir, 0)
+        .map_err(err)?
+        .ok_or("missing private registry")?;
+    let loc = Location::new(Origin::Home, "Snow.app").map_err(err)?;
+    let rec = registry.get(&loc).ok_or("missing verified installation")?;
+    let mut snapshot = Snapshot::new(0, true);
+    snapshot
+        .record(
+            rec,
+            1,
+            Placement {
+                x: 64,
+                y: 90,
+                width: 320,
+                height: 200,
+                output: 1,
+                desktop: 2,
+                mode: 1,
+                prior: 1,
+                minimized: false,
+            },
+            None,
+        )
+        .map_err(err)?;
+    snapshot.save(&dir).map_err(err)
+}
+fn restored(root: Handle) -> Result<bool, String> {
+    use appd::policy::{Check, Policy, Response, Rights, Scope, Subject, store};
+    let dir = std::path::Path::new(store::DIRECTORY).join("0");
+    if !dir.try_exists().map_err(err)? {
+        return Ok(false);
+    }
+    let Some((registry, ledger)) = store::load(&dir, 0).map_err(err)? else {
+        return Ok(false);
+    };
+    let mut catalogue = Catalogue::default();
+    let until = deadline_after(STARTUP);
+    catalogue.scan(Origin::Home, root, until).map_err(err)?;
+    let loc = Location::new(Origin::Home, "Snow.app").map_err(err)?;
+    let entry = catalogue.get(&loc).map_err(err)?;
+    let Some(rec) = registry.get(&loc) else {
+        return Ok(false);
+    };
+    let state = rec
+        .installation
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    require(fs::read(dir.join(format!("state-{state}/identity"))).map_err(err)? == b"bin/snow")?;
+    let set = pin_static(root, entry, 8 << 20, until).map_err(err)?;
+    require(rec.manifest == set.source() && rec.code == set.digest())?;
+    let rights = Rights::from([Scope::Overlay, Scope::Geometry(None)]);
+    let mut q = Check {
+        who: Subject {
+            user: 0,
+            installation: rec.installation,
+            code: rec.code,
+        },
+        instance: sumi_proto::app::Instance {
+            session: 1,
+            serial: 1,
+        },
+        manifest: rec.manifest,
+        requested: rights.clone(),
+        declared: rights.clone(),
+        ceiling: rights.clone(),
+        interactive: false,
+    };
+    let mut policy = Policy::new(0, 1, Some(ledger));
+    require(policy.check(q.clone(), clock_get()) == Response::Allowed(rights))?;
+    let mut snapshot = appd::checkpoint::Snapshot::load(&dir, 0)
+        .map_err(err)?
+        .ok_or("missing session checkpoint")?;
+    let mut stale = rec.clone();
+    stale.code[0] ^= 1;
+    require(
+        snapshot
+            .claim(&dir, &stale, 1, true, &[])
+            .map_err(err)?
+            .is_none(),
+    )?;
+    require(
+        snapshot
+            .claim(&dir, rec, 1, false, &[])
+            .map_err(err)?
+            .is_none(),
+    )?;
+    let saved = snapshot
+        .claim(&dir, rec, 1, true, &[])
+        .map_err(err)?
+        .ok_or("missing eligible window")?;
+    require(
+        saved.placement.desktop == 2 && saved.placement.width == 320 && saved.document.is_none(),
+    )?;
+    snapshot.stable(&dir, saved).map_err(err)?;
+    require(snapshot.stable(&dir, saved).is_err())?;
+    q.who.code[0] ^= 1;
+    require(policy.check(q, clock_get()) == Response::Denied)?;
+    Ok(true)
+}
+fn confined(log: Handle, view: Handle, base: &str) -> Result<(), String> {
+    use crate::files::confine;
+    use sumi_proto::{dir, from_error};
+    use sumi_rt::{Error, file};
+    let denied = from_error(Error::AccessDenied);
+    let until = deadline_after(STARTUP);
+    let path = format!("{base}/authority-{}", clock_get());
+    fs::create_dir(&path).map_err(err)?;
+    let file = format!("{path}/payload");
+    fs::write(&file, b"plain data").map_err(err)?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).map_err(err)?;
+    let folder = own(ns::open(view, &path, dir::DIRECTORY, until).map_err(err)?.0);
+    confine(raw(&folder), dir::Access::Data, until).map_err(err)?;
+    let f = own(ns::open(raw(&folder), "payload", dir::WRITE, until)
+        .map_err(err)?
+        .0);
+    require(file::get_snapshot(raw(&f), quota_create(1).map_err(err)?, until) == Err(denied))?;
+    drop(f);
+    confine(raw(&folder), dir::Access::ReadOnly, until).map_err(err)?;
+    require(confine(raw(&folder), dir::Access::Data, until).is_err())?;
+    let copy = own(ns::open(raw(&folder), "", dir::DIRECTORY, until)
+        .map_err(err)?
+        .0);
+    require(
+        matches!(ns::open(raw(&copy),"payload",dir::WRITE|dir::TRUNCATE,until),Err(e) if e==denied),
+    )?;
+    require(ns::open(raw(&copy), "../policy", 0, until).is_err())?;
+    let f = own(ns::open(raw(&copy), "payload", 0, until).map_err(err)?.0);
+    require(file::read_all(raw(&f), 128, until).map_err(err)? == b"plain data")?;
+    require(file::get_snapshot(raw(&f), quota_create(1).map_err(err)?, until) == Err(denied))?;
+    drop((f, copy, folder));
+    fs::remove_file(file).map_err(err)?;
+    fs::remove_dir(path).map_err(err)?;
+    let _ = debug_write(
+        log,
+        "delegated data cannot become code or reopen for writing",
+    );
+    Ok(())
+}
+
+pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Result<(), String> {
+    let tmp = own(ns::open_wait(view, "/tmp", 0, deadline_after(STARTUP))
+        .map_err(err)?
+        .0);
+    drop(tmp);
+    let source = fs::read("/boot/bin/windowprobe").map_err(err)?;
+    let generation = clock_get().max(1);
+    let path = format!("/tmp/appd-{generation}");
+    fs::create_dir(&path).map_err(err)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(err)?;
+    confined(log, view, &path).map_err(|why| format!("scratch restriction {why}"))?;
+    confined(log, view, appd::policy::store::DIRECTORY)
+        .map_err(|why| format!("state restriction {why}"))?;
+    let dir = format!("{path}/Notes.app");
+    fs::create_dir(&dir).map_err(err)?;
+    fs::create_dir(format!("{dir}/bin")).map_err(err)?;
+    let manifest = format!("{dir}/app.toml");
+    fs::write(
+        &manifest,
+        include_bytes!("../../sumi-bundle/fixtures/Notes.app/app.toml"),
+    )
+    .map_err(err)?;
+    let exe = format!("{dir}/bin/notes");
+    let root = own(ns::open(view, &path, 0, deadline_after(STARTUP))
+        .map_err(err)?
+        .0);
+    let mut catalogue = Catalogue::default();
+    catalogue
+        .scan(Origin::Home, raw(&root), deadline_after(STARTUP))
+        .map_err(err)?;
+    let entry = catalogue
+        .get(&Location::new(Origin::Home, "Notes.app").map_err(err)?)
+        .map_err(err)?;
+    entry.manifest.supported(&[]).map_err(err)?;
+    let mut namespace = [0; 32];
+    namespace[..8].copy_from_slice(&generation.to_le_bytes());
+    let mut registry = Registry::new(0, namespace).map_err(err)?;
+    let mut broker = Broker::new(generation, 0).map_err(err)?;
+    for intent in [Intent::Launch, Intent::Login] {
+        fs::write(&exe, &source).map_err(err)?;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).map_err(err)?;
+        let code = pin_static(raw(&root), entry, 2 << 20, deadline_after(STARTUP)).map_err(err)?;
+        if registry.get(&entry.location).is_none() {
+            registry.install(entry, &code).map_err(err)?;
+        }
+        let record = registry.get(&entry.location).unwrap();
+        let program = code
+            .into_static(record.manifest, record.code)
+            .map_err(err)?;
+        // This must happen after review and before Command::spawn.
+        fs::write(&exe, b"replaced after review").map_err(err)?;
+        require(pin_static(raw(&root), entry, 2 << 20, deadline_after(STARTUP)).is_err())?;
+        let profile = Profile {
+            installation: record.installation,
+            multiple: !entry.manifest.lifecycle.single_instance,
+            document: true,
+            background: false,
+        };
+        let now = clock_get();
+        let until = deadline_after(STARTUP);
+        let first = broker
+            .submit(profile, None, intent, now, until, None)
+            .map_err(|(e, _)| err(e))?;
+        let second = broker
+            .submit(profile, None, Intent::Launch, now, until, None)
+            .map_err(|(e, _)| err(e))?;
+        require(second.instance == first.instance && second.startup.is_none())?;
+        let narrow =
+            own(ns::derive(view, &[], &[], quota_create(64).map_err(err)?, until).map_err(err)?);
+        let child = ChildJob::start(
+            parent,
+            program,
+            &exe,
+            narrow,
+            (intent == Intent::Launch).then_some((view, 0)),
+            first,
+            &mut broker,
+        )
+        .map_err(|e| format!("spawn {e:?}"))?;
+        child
+            .receive(&mut broker, until)
+            .map_err(|e| format!("ready {e:?}"))?;
+        let resident = child.frames().map_err(err)?;
+        if intent == Intent::Launch {
+            child.restrict(0).map_err(err)?;
+            require(child.restrict(sumi_proto::app::consent::OVERLAY).is_err())?;
+        }
+        for t in [first, second] {
+            require(child.deliver(&mut broker).map_err(err)?)?;
+            child
+                .receive(&mut broker, until)
+                .map_err(|e| format!("reply {e:?}"))?;
+            require(broker.take(t.id) == Some(Outcome::Replied(Reply::Handled)))?;
+        }
+        let pid = child.owner.pid;
+        child
+            .finish(&mut broker, until)
+            .map_err(|e| format!("drain {e:?}"))?;
+        let _ = debug_format(
+            log,
+            format_args!("frozen {intent:?} and reopen pid={pid} resident={resident} drained"),
+        );
+    }
+    fs::write(&exe, &source).map_err(err)?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).map_err(err)?;
+    let resources = format!("{dir}/resources");
+    fs::create_dir(&resources).map_err(err)?;
+    let icon = format!("{resources}/icon");
+    fs::write(&icon, b"original").map_err(err)?;
+    issuer_test(log, view, raw(&root), parent, "Notes.app", false, None)?;
+    require(fs::read(&icon).map_err(err)? == b"original")?;
+
+    let snow = format!("{path}/Snow.app");
+    fs::create_dir(&snow).map_err(err)?;
+    fs::create_dir(format!("{snow}/bin")).map_err(err)?;
+    let frozen = format!("{snow}/bin/snow");
+    let file = format!("{snow}/app.toml");
+    let text = include_str!("../../sumi-bundle/fixtures/Notes.app/app.toml")
+        .replace("Notes", "Snow")
+        .replace("notes", "snow");
+    fs::write(&file,format!("{text}\n[permissions.essential]\noverlay = \"Draw snow.\"\ngeometry = \"Follow visible windows.\"\n")).map_err(err)?;
+    fs::write(&frozen, &source).map_err(err)?;
+    fs::set_permissions(&frozen, fs::Permissions::from_mode(0o755)).map_err(err)?;
+    drop(source);
+    if restored(raw(&root))? {
+        let _ = debug_write(log, "checkpoint revalidated after reboot");
+        let _ = debug_write(log, "Kura policy recovered for verified overlay");
+        trigger::wait_for_reset(outgoing)?;
+        issuer_test(log, view, raw(&root), parent, "Snow.app", true, None)?;
+        let _ = debug_write(log, "running overlay lost only the reset permission");
+        return Ok(());
+    }
+    let _ = debug_write(log, "bundle replacement and both entry points passed");
+    trigger::exercise(view, log, outgoing)?;
+    for _ in 0..2 {
+        issuer_test(log, view, raw(&root), parent, "Snow.app", false, None)?;
+    }
+    checkpoint()?;
+    let _ = debug_write(log, "approved overlay twice across session restart");
+    let map = format!("{path}/Map.app");
+    fs::create_dir(&map).map_err(err)?;
+    fs::create_dir(format!("{map}/bin")).map_err(err)?;
+    let executable = format!("{map}/bin/map");
+    let spec = format!("{map}/app.toml");
+    let optional = include_str!("../../sumi-bundle/fixtures/Notes.app/app.toml")
+        .replace("Notes", "Map")
+        .replace("notes", "map")
+        .replace("hotkey =", "geometry =")
+        .replace(
+            "Create a note from another application",
+            "Show outlines of visible windows.",
+        );
+    fs::write(&spec, optional).map_err(err)?;
+    fs::write(&executable, fs::read(&exe).map_err(err)?).map_err(err)?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).map_err(err)?;
+    issuer_test(log, view, raw(&root), parent, "Map.app", false, None)?;
+    let _ = debug_write(log, "optional geometry accepted and gesture replay refused");
+    documents::exercise(log, view, raw(&root), parent)?;
+    editor::exercise(log, view, parent).map_err(|why| format!("editor {why}"))?;
+    editor::watches(log, view, parent).map_err(|why| format!("watch {why}"))?;
+    editor::components(view, parent).map_err(|why| format!("component {why}"))?;
+    let _ = debug_write(log, "component queues and three lease lifetimes verified");
+    editor::bar(log, view, parent).map_err(|why| format!("bar {why}"))?;
+    editor::launcher(log, view, raw(&root), parent).map_err(|why| format!("launcher {why}"))?;
+    actions::exercise(log, view, raw(&root), parent, &path, &exe)?;
+    ending::exercise(log, view, raw(&root), parent, &path, &exe)
+        .map_err(|e| format!("session {e}"))?;
+    fs::remove_file(icon).map_err(err)?;
+    fs::remove_dir(resources).map_err(err)?;
+    drop(root);
+    for f in [exe, manifest, frozen, file, executable, spec] {
+        fs::remove_file(f).map_err(err)?;
+    }
+    for d in [
+        format!("{dir}/bin"),
+        dir,
+        format!("{snow}/bin"),
+        snow,
+        format!("{map}/bin"),
+        map,
+        path,
+    ] {
+        fs::remove_dir(d).map_err(err)?;
+    }
+    Ok(())
+}

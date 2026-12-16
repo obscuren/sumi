@@ -36,10 +36,11 @@ use alloc::sync::Arc;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::arch::interrupts;
+use crate::arch::vm::{PhysAddr, VirtAddr};
 use sumi_abi::{Error, FramebufferInfo};
-use x86_64::instructions::interrupts;
-use x86_64::{PhysAddr, VirtAddr};
 
+#[cfg(target_arch = "x86_64")]
 use crate::boot;
 use crate::klog::{self, kwarn};
 use crate::mm::vmm::{self, CacheType};
@@ -91,6 +92,9 @@ fn make() -> Option<Framebuffer> {
         return None;
     }
     let pages = kept.size.div_ceil(PAGE_SIZE);
+    #[cfg(target_arch = "aarch64")]
+    let regions = core::iter::once(crate::arch::display::linear_region());
+    #[cfg(target_arch = "x86_64")]
     let regions = boot::memory_map()
         .iter()
         .filter(|e| e.kind == boot::memmap::FRAMEBUFFER)
@@ -371,6 +375,9 @@ mod tests {
         assert!(!whole_pages_inside(mb, pages, [(mb, u64::MAX)].into_iter()));
         // The screen this boot kept passes: its pages are framebuffer memory.
         let kept = klog::kept_framebuffer().expect("a kept framebuffer");
+        #[cfg(target_arch = "aarch64")]
+        let regions = core::iter::once(crate::arch::display::linear_region());
+        #[cfg(target_arch = "x86_64")]
         let regions = boot::memory_map()
             .iter()
             .filter(|e| e.kind == boot::memmap::FRAMEBUFFER)

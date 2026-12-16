@@ -7,7 +7,66 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-const OVMF_CODE: &str = "/opt/homebrew/share/qemu/edk2-x86_64-code.fd";
+use crate::guest::Guest;
+
+/// Select the executable and its matching firmware together, per architecture.
+pub fn emulator(guest: Guest) -> PathBuf {
+    let name = match guest {
+        Guest::Arm => "qemu-system-aarch64",
+        Guest::X86 => "qemu-system-x86_64",
+    };
+    let local = crate::workspace_root()
+        .join("third_party-fetched/qemu/bin")
+        .join(name);
+    if local.is_file() { local } else { name.into() }
+}
+
+pub fn firmware(guest: Guest) -> PathBuf {
+    if let Some(path) = std::env::var_os("SUMI_QEMU_SHARE") {
+        return path.into();
+    }
+    if emulator(guest).is_absolute() {
+        return crate::workspace_root().join("third_party-fetched/qemu/share/qemu");
+    }
+    "/opt/homebrew/share/qemu".into()
+}
+
+pub fn doctor(guest: Guest) -> Result<String, String> {
+    let program = emulator(guest);
+    let version = Command::new(&program)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    if !version.status.success() {
+        return Err(format!("{} --version failed", program.display()));
+    }
+    let files = match guest {
+        Guest::Arm => [
+            "edk2-aarch64-code.fd",
+            "edk2-arm-vars.fd",
+            "vgabios-bochs-display.bin",
+        ],
+        Guest::X86 => [
+            "edk2-x86_64-code.fd",
+            "edk2-i386-vars.fd",
+            "vgabios-stdvga.bin",
+        ],
+    };
+    for file in files {
+        let path = firmware(guest).join(file);
+        if !path.is_file() {
+            return Err(format!("{} missing, set SUMI_QEMU_SHARE", path.display()));
+        }
+    }
+    Ok(format!(
+        "{} ({})",
+        String::from_utf8_lossy(&version.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default(),
+        program.display()
+    ))
+}
 
 /// Exit code QEMU reports when the kernel wrote `QemuExit::Success` to the debug-exit port.
 const EXIT_SUCCESS: i32 = 33;
@@ -32,6 +91,8 @@ pub const CORES: u32 = 4;
 /// each have their own ([`Files::in_dir`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Files {
+    pub guest: crate::guest::Guest,
+    pub cpu: &'static str,
     pub esp: PathBuf,
     pub vars: PathBuf,
     pub disk: PathBuf,
@@ -42,6 +103,8 @@ impl Files {
     /// `target/sumi/ovmf-vars.fd` and [`DISK_IMAGE`].
     pub fn shared() -> Files {
         Files {
+            guest: crate::guest::Guest::X86,
+            cpu: "max",
             esp: PathBuf::from("target/sumi/esp"),
             vars: PathBuf::from("target/sumi/ovmf-vars.fd"),
             disk: PathBuf::from(DISK_IMAGE),
@@ -52,6 +115,8 @@ impl Files {
     /// `esp`, `ovmf-vars.fd` and `disk.img` in it.
     pub fn in_dir(dir: &Path) -> Files {
         Files {
+            guest: crate::guest::Guest::X86,
+            cpu: "max",
             esp: dir.join("esp"),
             vars: dir.join("ovmf-vars.fd"),
             disk: dir.join("disk.img"),
@@ -118,6 +183,20 @@ impl Console {
         })
     }
 
+    /// A snapshot of selected service lines, excluding monitor commands.
+    pub fn service_log(&self, tags: &[&str]) -> String {
+        let kept = self.text.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = String::new();
+        for line in kept.lines() {
+            let line = strip_ansi(line);
+            if split_line(&line).is_some_and(|(tag, _)| tags.contains(&tag)) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     /// The lines kept so far (none if live: they were printed), leaving none kept.
     pub fn take(&self) -> String {
         let text = std::mem::take(&mut *self.text.lock().unwrap_or_else(|e| e.into_inner()));
@@ -134,7 +213,23 @@ fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
 
 /// [`base_command`], where a reset restarts the machine instead if `allow_reset`.
 fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Command {
-    let mut cmd = Command::new("qemu-system-x86_64");
+    if files.guest == crate::guest::Guest::Arm {
+        let mut cmd = crate::arm_boot::command(root, files.cpu, cores, &files.vars, &files.esp);
+        if !allow_reset {
+            cmd.arg("-no-reboot");
+        }
+        cmd.args([
+            "-drive",
+            &format!(
+                "if=none,id=disk0,format=raw,file={}",
+                Files::arg(&files.disk)
+            ),
+            "-device",
+            "virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x2",
+        ]);
+        return cmd;
+    }
+    let mut cmd = Command::new(emulator(Guest::X86));
     cmd.current_dir(root)
         .args([
             "-machine",
@@ -159,7 +254,10 @@ fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) ->
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .args([
             "-drive",
-            &format!("if=pflash,format=raw,readonly=on,file={OVMF_CODE}"),
+            &format!(
+                "if=pflash,format=raw,readonly=on,file={}",
+                Files::arg(&firmware(Guest::X86).join("edk2-x86_64-code.fd"))
+            ),
         ])
         .args([
             "-drive",
@@ -211,7 +309,7 @@ pub const DISK_IMAGE: &str = "target/sumi/disk.img";
 
 /// Boots headless with a QEMU monitor, waits `after` seconds, saves a PNG screendump of the
 /// display to `out` and quits QEMU.
-pub fn screenshot(root: &Path, out: &Path, after: u64) -> Result<(), String> {
+pub fn screenshot(root: &Path, files: &Files, out: &Path, after: u64) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
@@ -226,10 +324,10 @@ pub fn screenshot(root: &Path, out: &Path, after: u64) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let _ = std::fs::remove_file(&out);
-    let sock = root.join("target/sumi/monitor.sock");
+    let sock = root.join(files.esp.parent().unwrap()).join("monitor.sock");
     let _ = std::fs::remove_file(&sock);
 
-    let mut cmd = base_command(root, &Files::shared(), CORES);
+    let mut cmd = base_command(root, files, CORES);
     cmd.args(["-display", "none"])
         .arg("-monitor")
         .arg(format!("unix:{},server,nowait", sock.display()))
@@ -279,7 +377,11 @@ pub fn run(
     headless: bool,
     timeout: Option<u64>,
 ) -> Result<bool, String> {
-    let mut cmd = base_command(root, files, CORES);
+    // A user-requested restart should boot the same disk again. Ordinary
+    // boot checks keep -no-reboot so an unexpected reset still fails them.
+    run_machine(machine_command(root, files, CORES, true), headless, timeout)
+}
+pub fn run_machine(mut cmd: Command, headless: bool, timeout: Option<u64>) -> Result<bool, String> {
     if headless {
         cmd.args(["-display", "none"]);
     }
@@ -346,7 +448,15 @@ pub fn run_test(
     console: &Console,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<Status, String> {
-    let mut cmd = base_command(root, files, cores);
+    run_serial(base_command(root, files, cores), timeout, console, on_line)
+}
+
+pub fn run_serial(
+    mut cmd: Command,
+    timeout: u64,
+    console: &Console,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Status, String> {
     cmd.args(["-display", "none"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
@@ -398,9 +508,22 @@ pub fn run_test(
     })
 }
 
+/// Scripted test credential. Never include it in monitor or timeout diagnostics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Protected<'a>(pub &'a str);
+impl std::fmt::Debug for Protected<'_> {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// One step of a boot check's script ([`run_until`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step<'a> {
+    /// Final step only. Require an actual successful machine exit.
+    Ends {
+        within_s: u64,
+    },
     /// Wait for a log line with this tag (empty: any) whose message contains `text`.
     Expect { tag: &'a str, text: &'a str },
     /// Like `Expect`, but in any order: met by a matching line at any time during the run,
@@ -415,6 +538,11 @@ pub enum Step<'a> {
     /// comes again after an event, in any order with the steps around it (task 4 review M10:
     /// a dialogue's mark after `dispd` restarts).
     SeenAfter { tag: &'a str, text: &'a str },
+    /// Like `Seen` (it holds no order up), but for lines `(tag, text)` that must come in this
+    /// order, each after the one before, other lines between them: met at the last (shutdown
+    /// Task 5: one supervisor's stops, last started first). A line out of turn counts for
+    /// nothing.
+    InOrder(&'a [(&'a str, &'a str)]),
     /// Send this command to the QEMU monitor (HMP) once the steps before it are met; the
     /// run needs a monitor socket. Consecutive commands go [`MONITOR_GAP`] apart.
     Monitor(&'a str),
@@ -422,6 +550,7 @@ pub enum Step<'a> {
     /// character ([`type_keys`]: printable ASCII and `\n` for Return), each held
     /// [`TYPE_HOLD_MS`] and [`TYPE_GAP`] apart (plan 7d Task 4, ruling L26).
     Type(&'a str),
+    Secret(Protected<'a>),
     /// Wait this many milliseconds before the next monitor command or typed key; met as soon
     /// as it is reached (phase 7.6: a program started by a typed line, kibi, has its job in
     /// front before the keys meant for it are typed).
@@ -640,6 +769,29 @@ fn keep(last: &mut VecDeque<String>, line: String) {
     last.push_back(line);
 }
 
+/// Feeds `script` the serial lines already queued on `rx`, without waiting for more: a run
+/// whose script is done still fails on a failing line that came before its end (Task 11: the
+/// lines that queued while its last monitor command waited out a `Pause`, as in the no-pool
+/// boot's quiet window, are otherwise never read). Each line is kept in `last` for the quote.
+fn feed_queued(
+    script: &mut Script,
+    rx: &mpsc::Receiver<String>,
+    last: &mut VecDeque<String>,
+    deadline: Instant,
+) -> Result<(), String> {
+    while let Ok(line) = rx.try_recv() {
+        if Instant::now() >= deadline {
+            return Err("timed out draining queued serial lines".into());
+        }
+        let progress = script.feed(&line);
+        keep(last, line);
+        if let Progress::Failed(why) = progress {
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
 /// Removes ANSI escape sequences (`ESC [ … final byte`, and any other `ESC x` pair).
 pub fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -727,6 +879,8 @@ struct Script<'a> {
     next: usize,
     /// Which steps are met (the `Seen` ones in any order).
     met: Vec<bool>,
+    /// For each `InOrder` step, how many of its lines have come (0 for any other step).
+    in_order: Vec<usize>,
     fail_on: &'a [(&'a str, &'a str)],
     /// How many more of the kernel's `PANIC` lines may pass without failing the run: one if
     /// the script allows a panic (ruling F11: only the panic page's boots, which panic on
@@ -745,6 +899,7 @@ impl<'a> Script<'a> {
             steps,
             next: 0,
             met: vec![false; steps.len()],
+            in_order: vec![0; steps.len()],
             fail_on,
             panics_allowed: usize::from(allow_panic),
             forbidden: Vec::new(),
@@ -759,7 +914,7 @@ impl<'a> Script<'a> {
     fn skip_met(&mut self) {
         loop {
             match self.steps.get(self.next) {
-                Some(Step::Seen { .. } | Step::SeenAfter { .. }) => {}
+                Some(Step::Seen { .. } | Step::SeenAfter { .. } | Step::InOrder(_)) => {}
                 Some(Step::Await { .. }) if self.met[self.next] => {}
                 Some(&Step::Forbid { tag, text }) => {
                     self.forbidden.push((tag, text));
@@ -805,6 +960,13 @@ impl<'a> Script<'a> {
                 && matches(line, tag, text)
             {
                 self.met[i] = true;
+            }
+            if let Step::InOrder(lines) = step
+                && let Some(&(tag, text)) = lines.get(self.in_order[i])
+                && matches(line, tag, text)
+            {
+                self.in_order[i] += 1;
+                self.met[i] = self.in_order[i] == lines.len();
             }
             // Reached: `next` has passed it.
             if let Step::SeenAfter { tag, text } = step
@@ -902,6 +1064,7 @@ impl<'a> Script<'a> {
     fn monitor_commands(&self) -> Option<Result<Vec<String>, String>> {
         match self.steps.get(self.next) {
             Some(Step::Monitor(command)) => Some(Ok(vec![command.to_string()])),
+            Some(Step::Secret(Protected(text))) => Some(type_keys(text).map_err(|_| "invalid protected input".to_string())),
             Some(Step::Type(text)) => Some(
                 type_keys(text).map_err(|c| format!("step {}: no key types {c:?}", self.next + 1)),
             ),
@@ -913,7 +1076,7 @@ impl<'a> Script<'a> {
     /// go: [`TYPE_GAP`] after a key of a `Type` step, else [`MONITOR_GAP`].
     fn monitor_gap(&self) -> Duration {
         match self.steps.get(self.next) {
-            Some(Step::Type(_)) => TYPE_GAP,
+            Some(Step::Type(_) | Step::Secret(_)) => TYPE_GAP,
             _ => MONITOR_GAP,
         }
     }
@@ -992,7 +1155,10 @@ impl<'a> Script<'a> {
                     && (i == self.next
                         || matches!(
                             step,
-                            Step::Seen { .. } | Step::Await { .. } | Step::SeenAfter { .. }
+                            Step::Seen { .. }
+                                | Step::Await { .. }
+                                | Step::SeenAfter { .. }
+                                | Step::InOrder(_)
                         ))
             })
             .map(|(i, step)| format!("step {} {step:?}", i + 1))
@@ -1095,7 +1261,11 @@ fn run_watched(
     // went: what [`Quiet`] counts from.
     let mut heard: Option<Instant> = None;
     let mut last_sent = started;
-    let mut script = Script::new(script, fail_on, allow_panic);
+    let (steps, exit_timeout) = match script.split_last() {
+        Some((Step::Ends { within_s }, prefix)) => (prefix, Some(Duration::from_secs(*within_s))),
+        _ => (script, None),
+    };
+    let mut script = Script::new(steps, fail_on, allow_panic);
     let mut last: VecDeque<String> = VecDeque::with_capacity(QUOTED_LINES);
     let mut connected: Option<Monitor> = None;
     // When the next monitor command may go (serial lines queue up meanwhile; none is lost).
@@ -1136,6 +1306,7 @@ fn run_watched(
                 Err(e) => break Err(e),
             };
             let gap = script.monitor_gap();
+            let secret = matches!(script.steps.get(script.next), Some(Step::Secret(_)));
             let mut failed = None;
             for command in &commands {
                 let command = command.as_str();
@@ -1159,12 +1330,14 @@ fn run_watched(
                         let answer = answer
                             .rsplit_once(command)
                             .map_or(answer.as_str(), |(_, a)| a);
-                        console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
+                        if !secret {
+                            console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
+                        }
                         last_sent = Instant::now();
                         next_send = last_sent + gap;
                     }
                     Err(e) => {
-                        failed = Some(e);
+                        failed = Some(if secret { "protected input failed".into() } else { e });
                         break;
                     }
                 }
@@ -1176,7 +1349,28 @@ fn run_watched(
             continue;
         }
         if script.progress() == Progress::Done {
-            break Ok(());
+            if let Some(wait) = exit_timeout {
+                let until = deadline.min(Instant::now() + wait);
+                break loop {
+                    if Instant::now() >= until {
+                        break Err("QEMU did not exit after shutdown".into());
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) if status.success() => {
+                            // Wait for the serial reader too. A last queued failure
+                            // must still fail a clean machine exit.
+                            while !reader.is_finished() && Instant::now() < until {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            break feed_queued(&mut script, &rx, &mut last, until);
+                        }
+                        Ok(Some(status)) => break Err(format!("QEMU exited with {status}")),
+                        Err(e) => break Err(e.to_string()),
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                };
+            }
+            break feed_queued(&mut script, &rx, &mut last, deadline);
         }
         // Ruling 76-T2c-hang: the deadline holds even while lines keep coming (a line queued
         // at every look would otherwise never let the wait below time out), and a QEMU that
@@ -1244,6 +1438,52 @@ fn run_watched(
             quoted.join("\n")
         )
     })
+}
+
+/// QEMU HMP screendump. Consume exactly the header delimiter, never any
+/// leading pixel bytes even if they happen to be ASCII whitespace.
+pub fn ppm(ppm: &[u8]) -> Result<(usize, usize, &[u8]), String> {
+    // The header: `P6`, width, height, the largest value, each after white space, then one
+    // white space byte and the pixels.
+    let mut fields = Vec::new();
+    let mut at = 0;
+    while fields.len() < 4 {
+        while ppm.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        let start = at;
+        while ppm.get(at).is_some_and(|b| !b.is_ascii_whitespace()) {
+            at += 1;
+        }
+        if start == at {
+            return Err("not a PPM: its header ends early".into());
+        }
+        fields.push(&ppm[start..at]);
+    }
+    at += 1;
+    if fields[0] != b"P6" {
+        return Err("not a binary PPM (P6)".into());
+    }
+    let number = |f: &[u8]| -> Result<usize, String> {
+        std::str::from_utf8(f)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "not a PPM: a bad number in its header".to_string())
+    };
+    let (width, height, max) = (number(fields[1])?, number(fields[2])?, number(fields[3])?);
+    if max != 255 || width == 0 || height == 0 {
+        return Err(format!("a PPM of {width}x{height}, max {max}"));
+    }
+    let len = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("PPM size overflow")?;
+    let pixels = ppm
+        .get(at..)
+        .and_then(|data| data.get(..len))
+        .ok_or_else(|| format!("a PPM of {width}x{height} with too few pixels"))?;
+
+    Ok((width, height, pixels))
 }
 
 #[cfg(test)]
@@ -1378,6 +1618,23 @@ mod tests {
         },
     ];
 
+    #[test]
+    fn final_step_requires_successful_exit() {
+        for (command, ok) in [("exit 0", true), ("exit 1", false), ("exec sleep 3", false)] {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", command]);
+            let result = run_until(
+                cmd,
+                &[Step::Ends { within_s: 1 }],
+                &[],
+                false,
+                Duration::from_secs(2),
+                None,
+                &Console::kept(),
+            );
+            assert_eq!(result.is_ok(), ok, "{command}: {result:?}");
+        }
+    }
     #[test]
     fn script_walks_in_order() {
         let mut s = Script::new(SCRIPT, &[], false);
@@ -1610,6 +1867,40 @@ mod tests {
         );
     }
 
+    /// Task 11: a script done on its last monitor command (a `Pause`, then the command: the
+    /// no-pool boot's quiet window) still fails on a failing line that queued meanwhile, and
+    /// passes on harmless ones; every line fed is kept for the quote.
+    #[test]
+    fn a_done_script_still_fails_on_a_queued_line() {
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "a",
+                text: "up",
+            },
+            Step::Pause(5000),
+            Step::Monitor("info status"),
+        ];
+        let fail: &[(&str, &str)] = &[("console1", "attached 1")];
+        let run = |queued: &[&str]| {
+            let mut s = Script::new(steps, fail, false);
+            assert_eq!(s.feed("  1.000  a  up"), Progress::Waiting);
+            assert!(s.take_pause().is_some());
+            assert!(s.monitor_commands().is_some());
+            s.sent();
+            assert_eq!(s.progress(), Progress::Done);
+            let (tx, rx) = mpsc::channel();
+            for line in queued {
+                tx.send((*line).to_string()).unwrap();
+            }
+            let mut last = VecDeque::new();
+            (feed_queued(&mut s, &rx, &mut last, Instant::now() + Duration::from_secs(2)), last.len())
+        };
+        assert_eq!(run(&["  2.000  logscreen  unseen 1"]), (Ok(()), 1));
+        let (failed, kept) = run(&["  2.000  b  x", "  3.000  console1  attached 1"]);
+        assert!(failed.unwrap_err().contains("attached 1"));
+        assert_eq!(kept, 2);
+    }
+
     /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.
     #[test]
     fn not_within_steps_bound_the_next_step_from_below() {
@@ -1756,6 +2047,47 @@ mod tests {
         assert_eq!(s.feed("  0.300  b  x"), Progress::Waiting);
         assert!(s.waiting_for().starts_with("step 3"));
         assert_eq!(s.feed("  0.400  a  2"), Progress::Done);
+    }
+
+    /// An `InOrder` step holds no order up, as a `Seen`, and is met once its lines came in its
+    /// order, other lines between them (shutdown Task 5: a supervisor's stops, last first).
+    #[test]
+    fn in_order_steps_need_their_order() {
+        let steps: &[Step] = &[
+            Step::InOrder(&[("s", "stop b"), ("s", "stopped b"), ("s", "stopped a")]),
+            Step::Expect {
+                tag: "x",
+                text: "done",
+            },
+        ];
+        let mut s = Script::new(steps, &[], false);
+        // Out of order: `stopped a` before `stop b` counts for nothing.
+        assert_eq!(s.feed("  0.100  s  stopped a"), Progress::Waiting);
+        assert_eq!(s.feed("  0.200  s  stop b"), Progress::Waiting);
+        // It does not hold the `Expect` up.
+        assert_eq!(s.feed("  0.300  x  done"), Progress::Waiting);
+        assert_eq!(
+            s.feed("  0.400  t  stopped b"),
+            Progress::Waiting,
+            "wrong tag"
+        );
+        assert_eq!(s.feed("  0.500  s  stopped b in 3 ms"), Progress::Waiting);
+        assert!(
+            s.waiting_for().starts_with("step 1 InOrder"),
+            "{}",
+            s.waiting_for()
+        );
+        assert_eq!(s.feed("  0.600  s  stopped a in 1 ms"), Progress::Done);
+        // A wrong order never meets it.
+        let steps: &[Step] = &[Step::InOrder(&[("s", "1"), ("s", "2")])];
+        assert_eq!(
+            replay(steps, &[], &["  0.1  s  2", "  0.2  s  1"]),
+            Ok(false)
+        );
+        assert_eq!(
+            replay(steps, &[], &["  0.1  s  1", "  0.2  s  2"]),
+            Ok(true)
+        );
     }
 
     #[test]

@@ -2,12 +2,11 @@
 //! a program's view (`procinfo_rules`, in ring 3, one part per test) and the kernel's own
 //! counts (the resident pages of an address space against a walk of its page tables).
 
+use crate::arch::vm::{VirtAddr,PageTableFlags};
 use alloc::string::String;
 use alloc::sync::Arc;
 
 use sumi_abi::JobLimits;
-use x86_64::VirtAddr;
-use x86_64::structures::paging::PageTableFlags;
 
 use super::{Exited, child_job, ended_within, start_with};
 use crate::ktest::ktest;
@@ -200,7 +199,8 @@ ktest!(resident_equals_a_walk, {
     step(&space, "map_range with MAP_REPLACE", 6);
     // Device memory, by `vmo_map` and by `vmo_map_range`: not counted.
     let device =
-        MemoryObject::create_physical(&job, 0xE_0000_0000, 2 * PAGE).expect("a free range");
+        MemoryObject::create_physical(&job, crate::object::memory::TEST_DEVICE_BASE, 2 * PAGE)
+            .expect("a free range");
     space
         .map_object(VirtAddr::new(D), &device, Access::ReadWrite)
         .expect("free");
@@ -234,8 +234,10 @@ ktest!(resident_equals_a_walk, {
         .expect("a record starts there");
     step(&space, "unmap_object of device memory", 5);
     // The address space's own page (`map_new`, as the loader makes a program's data).
-    let flags =
-        PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE;
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE;
     space.map_new(VirtAddr::new(F), flags).expect("room");
     step(&space, "map_new", 6);
     // Gone with the address space; the count is still there to read.

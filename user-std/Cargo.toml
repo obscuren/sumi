@@ -10,10 +10,19 @@
 resolver = "3"
 members = [
     "accountd",
+    "appd",
     "borrowtest",
     "checker",
     "consoled",
     "dispd",
+    "windowd",
+    "sumi-app",
+    "sumi-bundle",
+    "sumi-window",
+    "sumi-shell",
+    "sumi-recovery",
+    "suzuri",
+    "windowtest",
     "doom-sumi",
     "elfcheck",
     "fakebox",
@@ -33,6 +42,9 @@ members = [
     "std-rules",
     "stdfs",
     "sumi-args",
+    "sumi-gfx",
+    "sumi-ui",
+    "sumi-exchange",
     "sumi-glyphs",
     "sumi-posix",
     "sumi-term",
@@ -42,14 +54,25 @@ members = [
     "verifytest",
 ]
 default-members = [
+    "sumi-app",
+    "sumi-bundle",
+    "sumi-window",
+    "sumi-shell",
+    "sumi-recovery",
+    "suzuri",
     "accountd",
+    "appd",
     "consoled",
     "dispd",
+    "windowd",
     "elfcheck",
     "kurafsd",
     "logind",
     "privd",
     "sumi-args",
+    "sumi-gfx",
+    "sumi-ui",
+    "sumi-exchange",
     "sumi-glyphs",
     "sumi-term",
     "tools",
@@ -66,6 +89,32 @@ debug = false
 
 [profile.dev]
 panic = "abort"
+
+# Both login paths include the same account and session services.
+# Keep the boot image within its existing frame budget, including the
+# protected desktop. Leave password hashing and rendering libraries at
+# their usual release optimisation level.
+[profile.release.package.logind]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.privd]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.dispd]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+
+# The disposable desktop image carries three clients in this package.
+# Reduce their permanent boot pages while keeping server optimisations.
+[profile.release.package.windowtest]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
 
 # The tools (plan 7e Task 5) go into every ramdisk, whose pages the machine holds for good, so
 # they are built small: without symbols, optimised for size, as one unit each (2.3 MB for the

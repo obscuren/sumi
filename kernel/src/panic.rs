@@ -14,10 +14,10 @@
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use x86_64::instructions::interrupts;
+use crate::arch::interrupts;
 
-use crate::arch::x86_64::serial::{self, serial_println};
-use crate::arch::x86_64::{cpu, smp};
+use crate::arch::serial::{self, serial_println};
+use crate::arch::{cpu, smp};
 
 /// No core is panicking.
 const NONE: u32 = u32::MAX;
@@ -51,7 +51,7 @@ fn panic(info: &PanicInfo) -> ! {
         // drawing still leaves the report for the next boot. `restart` takes no lock, maps
         // nothing and allocates nothing.
         #[cfg(not(feature = "ktest"))]
-        crate::arch::x86_64::reset::restart();
+        crate::arch::reset::restart();
     }
     let (stopped, running) = smp::stop_other_cores();
     if stopped | running != 0 {
@@ -83,7 +83,7 @@ fn panic(info: &PanicInfo) -> ! {
 mod tests {
     use core::fmt;
 
-    use x86_64::instructions::interrupts;
+    use crate::arch::interrupts;
 
     use crate::ktest::ktest;
     use crate::sched;

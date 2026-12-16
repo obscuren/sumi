@@ -38,6 +38,7 @@ const DEMO: Spec = Spec {
         },
     ],
     operands: "[FILE]...",
+    commands: &[],
     number_flag: None,
 };
 
@@ -159,6 +160,50 @@ fn until_operand_leaves_the_command_its_flags() {
 }
 
 #[test]
+fn command_help_has_sections_and_fits_the_console() {
+    for spec in specs::ALL {
+        let help = spec.help();
+        for line in help.lines() {
+            assert!(line.chars().count() < 80, "{}: {line}", spec.name);
+        }
+        assert_eq!(help.contains("\n\nCommands:\n"), !spec.commands.is_empty());
+    }
+    let help = specs::KURA.help();
+    let (intro, rest) = help.split_once("\n\nCommands:\n").unwrap();
+    assert_eq!(
+        intro.lines().next(),
+        Some("Usage: kura COMMAND [OPTIONS] [ARG]...")
+    );
+    let (commands, options) = rest.split_once("\n\nOptions:\n").unwrap();
+    for command in [
+        "restore PATH --list",
+        "restore PATH --from ID",
+        "restore PATH --result OP",
+    ] {
+        assert!(commands.contains(command));
+    }
+    for (label, about) in specs::KURA.commands {
+        assert!(
+            commands
+                .lines()
+                .any(|line| line.trim_start().starts_with(label) && line.ends_with(about)),
+            "{label}"
+        );
+    }
+    assert!(
+        options
+            .lines()
+            .any(|line| line.starts_with("  -f, --force "))
+    );
+    assert!(
+        options
+            .lines()
+            .any(|line| line.starts_with("      --list "))
+    );
+    assert!(options.lines().last().unwrap().starts_with("      --help "));
+}
+
+#[test]
 fn help_lists_flags() {
     let help = DEMO.help();
     let lines: Vec<&str> = help.lines().collect();
@@ -185,7 +230,7 @@ fn help_lists_flags() {
     };
     assert_eq!(
         bare.help(),
-        "Usage: demo [OPTION]...\nA demonstration.\n\nOptions:\n      --help  show this help\n"
+        "Usage: demo [OPTION]...\nA demonstration.\n\nOptions:\n  --help  show this help\n"
     );
     // The completion file: names, two spaces, the description; `--help` too.
     assert_eq!(
@@ -199,7 +244,10 @@ fn help_lists_flags() {
 /// flag of the spec is in the file under each of its names.
 #[test]
 fn completion_matches_parser() {
-    assert_eq!(specs::ALL.len(), 33);
+    assert_eq!(specs::ALL.len(), 37);
+    for command in ["shutdown", "poweroff", "reboot", "kura"] {
+        assert_eq!(specs::ALL.iter().filter(|s| s.name == command).count(), 1);
+    }
     for spec in specs::ALL {
         let file = spec.completion();
         let mut named = Vec::new();
@@ -249,7 +297,14 @@ fn completion_matches_parser() {
             if let Some(c) = flag.short {
                 assert!(help.contains(&format!("-{c}")), "{}: -{c}", spec.name);
             }
-            assert!(help.contains(flag.about), "{}", spec.name);
+            assert!(
+                help.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains(&flag.about.split_whitespace().collect::<Vec<_>>().join(" ")),
+                "{}",
+                spec.name
+            );
         }
     }
 }

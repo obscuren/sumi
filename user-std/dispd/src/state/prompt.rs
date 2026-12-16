@@ -24,7 +24,7 @@ use sumi_proto::screen::{PROMPT_PASSWORD_MAX, Ticket, mods};
 use sumi_proto::{BUSY, NOT_FOUND, OK, Status};
 use zeroize::Zeroizing;
 
-use super::{Action, Mark, Rect, SCREENS, State, picture, slot};
+use super::{Action, Mark, Rect, SLOTS, State, picture, slot};
 use crate::keys::usage;
 
 /// The most boxes shown or waiting, across every screen.
@@ -93,6 +93,12 @@ pub(super) struct Asking {
 }
 
 impl State {
+    pub(super) fn cancel_desktop_boxes(&mut self) {
+        while self.boxed(super::DESKTOP) {
+            self.close_box(super::DESKTOP, Some(Answer::Cancelled));
+        }
+    }
+
     /// Whether a box is shown on screen `n`.
     pub(super) fn boxed(&self, n: u8) -> bool {
         self.screen(n).is_some_and(|s| !s.boxes.is_empty())
@@ -113,7 +119,12 @@ impl State {
     /// `ticket` (zeros: the screen in front): shown at once if its screen has none, else
     /// queued. Its answer comes as [`Action::Answer`].
     pub fn prompt(&mut self, id: u64, ticket: &Ticket, asked: Asked) -> Status {
-        let n = if *ticket == [0; 16] {
+        let n = if self.desktop_ticket(ticket) {
+            if self.front != super::DESKTOP {
+                return BUSY;
+            }
+            super::DESKTOP
+        } else if *ticket == [0; 16] {
             self.front
         } else {
             match self.by_ticket(ticket) {
@@ -121,6 +132,9 @@ impl State {
                 None => return NOT_FOUND,
             }
         };
+        if n == super::DESKTOP && (self.reviewing() || self.protected()) {
+            return BUSY;
+        }
         let waiting: usize = self.screens.iter().map(|s| s.boxes.len()).sum();
         if waiting >= BOXES_MAX {
             return BUSY;
@@ -132,6 +146,9 @@ impl State {
             typed: Password::new(),
         });
         if self.screens[i].boxes.len() == 1 {
+            if n == super::DESKTOP {
+                self.reset_desktop();
+            }
             self.show_box(n, true);
         }
         OK
@@ -145,10 +162,10 @@ impl State {
             match screen.boxes.iter().position(|b| b.id == id) {
                 Some(0) => {
                     if self.config.log_frames {
-                        let n = SCREENS[i];
+                        let n = SLOTS[i];
                         self.out.push(Action::Log(format!("box on {n} withdrawn")));
                     }
-                    self.close_box(SCREENS[i], None);
+                    self.close_box(SLOTS[i], None);
                     return;
                 }
                 Some(at) => {
@@ -227,6 +244,9 @@ impl State {
                 id: done.id,
                 answer,
             });
+        }
+        if n == super::DESKTOP {
+            self.reset_desktop();
         }
         if !self.screens[i].boxes.is_empty() {
             self.show_box(n, false);

@@ -5,14 +5,14 @@
 //! # Items
 //!
 //! ```text
-//! TY_VOLUME       pool tree, obj = volume id (from 1), off 0 (290 + L bytes):
+//! TY_VOLUME       pool tree, obj = volume id (from 1), off 0 (306 + L bytes):
 //!                 0 L = name length (1..=64)  1..1+L name, then from o = 1 + L:
 //!                 o..o+16 uuid (the caller's, spec §22)  o+16 kind (VolumeKind)
 //!                 o+17..o+113 root BlockPtr of the volume's tree  o+113..o+121 created_commit
 //!                 o+121..o+129 next_obj  o+129..o+137 limit (0)  o+137..o+145 reserve (0)
-//!                 o+145..o+153 newest_snapshot (0)  o+153..o+161 flags (0)
+//!                 o+145..o+153 newest_snapshot (0 if none)  o+153..o+161 pending home (uid << 1 | 1)
 //!                 o+161..o+289 key_slot [u8; 128] (0)
-//!                 (limit .. key_slot: the later stages' room, kept as read.)
+//!                 o+289..o+297 next_snapshot (from 1), o+297..o+305 warning (0)
 //! TY_VOLUME       pool tree, obj 0 (no volume has id 0), off 0 (8 bytes): the id the next
 //!                 volume gets. Volume ids are never reused in a pool: this counter only grows.
 //!                 (`decode_volume_item` is the one decoder of these items.)
@@ -28,9 +28,11 @@
 //! A commit writes the volume trees first, before the pool's own metadata (pool.rs
 //! `write_trees`), with the allocator's log off: first the files' dirty pages go into the trees
 //! as extents or inline items (data.rs), then the trees are written; what they allocate is in
-//! the commit's bitmaps, so open never walks a volume tree. Each changed volume's tree is
+//! the commit's bitmaps. A writable open checks the path to each nonzero removal cursor.
+//! Each changed volume's tree is
 //! written, its `TY_VOLUME` item updated with the new root, and every node it replaced retired
-//! under the commit (pending until no kept root needs it). A [`VolumeKind::Service`] volume's
+//! through the same retention decision as file data. Saved volumes cannot
+//! be removed. A [`VolumeKind::Service`] volume's
 //! blocks are retired with the wipe flag (spec §21.2): every copy is zeroed, and that flushed,
 //! before the block becomes free.
 //!
@@ -38,6 +40,9 @@
 //!
 //! `remove_volume` drops the volume's name and its `TY_VOLUME` item and records it as
 //! `TY_DEAD_VOLUME` with the root it last committed (a volume never committed leaves nothing).
+//! A previously published detached range still needs the volume's kind.
+//! Finish those ranges before advancing the dead root. A split made during
+//! the removal transaction itself is discarded with the dirty live tree.
 //! From the commit after that one, each commit's volume phase walks one dead tree (the lowest
 //! id that may be walked) with btree.rs's `drain`, post-order from the persisted cursor,
 //! releasing at most [`VOLUME_FREE_PER_COMMIT`] blocks (a service volume's with the wipe flag),
@@ -88,7 +93,7 @@ const VOLUME_NAME_MAX: usize = 64;
 /// Bytes of a volume's key slot (the later stages' room).
 const KEY_SLOT: usize = 128;
 /// Bytes of a `TY_VOLUME` value past its name.
-const VOLUME_FIXED: usize = 16 + 1 + 96 + 6 * 8 + KEY_SLOT;
+const VOLUME_FIXED: usize = 16 + 1 + 96 + 8 * 8 + KEY_SLOT;
 /// Bytes of a `TY_DEAD_VOLUME` value.
 const DEAD_VALUE: usize = 128;
 /// The cursor of a walk not started: below every key.
@@ -109,13 +114,15 @@ pub struct VolumeInfo {
     pub created_commit: u64,
 }
 
-/// What the later stages keep in a volume's item: 0 in stage 1, kept as read.
+/// Policy fields and monotone snapshot numbering, preserved across rewrites.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Room {
-    limit: u64,
-    reserve: u64,
+pub(crate) struct Room {
+    pub(crate) limit: u64,
+    pub(crate) reserve: u64,
     newest_snapshot: u64,
-    flags: u64,
+    next_snapshot: u64,
+    pub(crate) warning: u64,
+    pub(crate) flags: u64,
     key_slot: [u8; KEY_SLOT],
 }
 
@@ -124,13 +131,15 @@ impl Room {
         limit: 0,
         reserve: 0,
         newest_snapshot: 0,
+        next_snapshot: 1,
+        warning: 0,
         flags: 0,
         key_slot: [0; KEY_SLOT],
     };
 }
 
 /// A live volume.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Vol {
     pub(crate) name: String,
     pub(crate) uuid: [u8; 16],
@@ -148,7 +157,7 @@ pub(crate) struct Vol {
     /// Data extents let go since the last commit, which releases them (data.rs). Every one is
     /// in the root last committed, so a removed volume drops them: its walk releases them.
     pub(crate) let_go: Vec<BlockPtr>,
-    room: Room,
+    pub(crate) room: Room,
 }
 
 /// A removed volume whose tree is being freed.
@@ -188,10 +197,11 @@ struct Stalled {
 }
 
 /// The pool's volumes.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Volumes {
     pub(crate) live: BTreeMap<u64, Vol>,
     dead: BTreeMap<u64, Dead>,
+    updating: BTreeMap<u64, Tree>,
     /// The id the next volume gets (0 stands for 1).
     next_id: u64,
     /// The commit whose volume phase walked the dead volumes (a retried phase walks once).
@@ -310,6 +320,8 @@ fn encode_volume(v: &Vol, root: &BlockPtr) -> Vec<u8> {
         out.extend_from_slice(&x.to_le_bytes());
     }
     out.extend_from_slice(&v.room.key_slot);
+    out.extend_from_slice(&v.room.next_snapshot.to_le_bytes());
+    out.extend_from_slice(&v.room.warning.to_le_bytes());
     out
 }
 
@@ -327,15 +339,26 @@ fn decode_volume(id: u64, v: &[u8]) -> Option<Vol> {
     uuid.copy_from_slice(v.get(o..o + 16)?);
     let kind = volume_kind(*v.get(o + 16)?)?;
     let root = BlockPtr::decode(v.get(o + 17..o + 113)?.try_into().ok()?).ok()?;
-    if root.is_null() {
-        return None;
-    }
+    crate::btree::node_ptr_ok(&root, None).ok()?;
     let next_obj = rd64(v, o + 121)?;
     if next_obj <= ROOT_OBJ.0 {
         return None;
     }
     let mut key_slot = [0u8; KEY_SLOT];
     key_slot.copy_from_slice(v.get(o + 161..o + 161 + KEY_SLOT)?);
+    let next_snapshot = rd64(v, o + 289)?;
+    let newest_snapshot = rd64(v, o + 145)?;
+    let flags = rd64(v, o + 153)?;
+    if newest_snapshot >= next_snapshot
+        || (flags != 0
+            && (flags & 1 == 0
+                || flags >> 33 != 0
+                || kind != VolumeKind::File
+                || !name.starts_with("home/")
+                || uuid == [0; 16]))
+    {
+        return None;
+    }
     Some(Vol {
         name: String::from(name),
         uuid,
@@ -350,7 +373,9 @@ fn decode_volume(id: u64, v: &[u8]) -> Option<Vol> {
         room: Room {
             limit: rd64(v, o + 129)?,
             reserve: rd64(v, o + 137)?,
-            newest_snapshot: rd64(v, o + 145)?,
+            newest_snapshot,
+            next_snapshot,
+            warning: rd64(v, o + 297)?,
             flags: rd64(v, o + 153)?,
             key_slot,
         },
@@ -373,7 +398,8 @@ fn decode_dead(v: &[u8]) -> Option<Dead> {
     let v: &[u8; DEAD_VALUE] = v.try_into().ok()?;
     let kind = volume_kind(v[0])?;
     let root = BlockPtr::decode(v[8..104].try_into().ok()?).ok()?;
-    if root.is_null() {
+    crate::btree::node_ptr_ok(&root, None).ok()?;
+    if v[1..8] != [0; 7] || v[121..] != [0; 7] {
         return None;
     }
     let cursor = Key::decode(v[104..121].try_into().ok()?);
@@ -410,6 +436,7 @@ pub(crate) enum Named {
         id: u64,
         root: BlockPtr,
         cursor: Key,
+        kind: VolumeKind,
     },
 }
 
@@ -462,12 +489,43 @@ pub(crate) fn named_tree(k: &Key, v: &[u8]) -> Result<Option<Named>, DamageKind>
             id: k.obj,
             root: d.root,
             cursor: d.cursor,
+            kind: d.kind,
         }),
         Some(VolumeItem::Counter(_)) | None => None,
     })
 }
 
 impl Volumes {
+    pub(crate) fn range_kind(&self, id: u64, retired: u64) -> Option<VolumeKind> {
+        self.live
+            .get(&id)
+            .filter(|v| v.created <= retired)
+            .map(|v| v.kind)
+            .or_else(|| {
+                self.dead
+                    .get(&id)
+                    // removed_in is a same-transaction guard and is zero on disk.
+                    .filter(|d| {
+                        (d.removed_in == 0 || d.removed_in > retired) && d.cursor == CURSOR_START
+                    })
+                    .map(|d| d.kind)
+            })
+    }
+    pub(crate) fn has_dead(&self) -> bool {
+        !self.dead.is_empty()
+    }
+    pub(crate) fn validate_cursors<D: Disk>(
+        &self,
+        store: &mut crate::store::Store<D>,
+    ) -> Result<(), Error> {
+        for (&id, d) in &self.dead {
+            if d.cursor != CURSOR_START {
+                crate::btree::validate_drain_cursor(store, tree_id(id)?, d.root, d.cursor)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The volumes from the pool tree's `TY_VOLUME` and `TY_DEAD_VOLUME` items (with the address
     /// of the leaf each came from). `Damaged(Decode)` for an item that does not decode.
     pub(crate) fn load(items: &[(Key, Vec<u8>, u64)]) -> Result<Volumes, Error> {
@@ -482,11 +540,15 @@ impl Volumes {
             match item {
                 VolumeItem::Counter(n) => next = next.max(n),
                 VolumeItem::Live(vol) => {
-                    vols.live.insert(id, vol);
+                    if vols.live.insert(id, vol).is_some() {
+                        return Err(bad(*addr, id));
+                    }
                     next = next.max(id.saturating_add(1));
                 }
                 VolumeItem::Dead(d) => {
-                    vols.dead.insert(id, d);
+                    if vols.dead.insert(id, d).is_some() {
+                        return Err(bad(*addr, id));
+                    }
                     next = next.max(id.saturating_add(1));
                 }
             }
@@ -524,6 +586,19 @@ impl<D: Disk> Pool<D> {
         let (found, free) = self.find_volume(name)?;
         if found.is_some() {
             return Err(Error::Exists);
+        }
+        if self.ro_compat & crate::format::history::SNAPSHOT_RO != 0
+            && (uuid == [0; 16]
+                || self.history.records.reserved_id(uuid)
+                || self.vols.live.values().any(|v| v.uuid == uuid)
+                || self
+                    .history
+                    .catalogue
+                    .rows
+                    .values()
+                    .any(|s| s.guid == uuid || s.set == uuid))
+        {
+            return Err(Error::Invalid);
         }
         let id = self.vols.next_id.max(1);
         let plan = NewVolume {
@@ -598,7 +673,11 @@ impl<D: Disk> Pool<D> {
     pub fn volume(&mut self, name: &str) -> Result<Option<VolId>, Error> {
         self.usable()?;
         check_volume_name(name)?;
-        Ok(self.find_volume(name)?.0.map(|(_, id)| VolId(id)))
+        let id = self.find_volume(name)?.0.map(|(_, id)| VolId(id));
+        if let Some(v) = id {
+            self.check_attached(v)?;
+        }
+        Ok(id)
     }
 
     /// Every live volume, by id.
@@ -608,6 +687,7 @@ impl<D: Disk> Pool<D> {
             .vols
             .live
             .iter()
+            .filter(|(_, v)| v.room.flags == 0)
             .map(|(&id, v)| VolumeInfo {
                 id: VolId(id),
                 uuid: v.uuid,
@@ -622,6 +702,13 @@ impl<D: Disk> Pool<D> {
     /// its blocks are released by the commits after the next one (module header).
     pub fn remove_volume(&mut self, vol: VolId) -> Result<(), Error> {
         self.writable()?;
+        self.check_attached(vol)?;
+        if self.stage_on(vol) {
+            return Err(Error::Busy);
+        }
+        if self.has_history(vol) {
+            return Err(Error::Exists);
+        }
         let name = self.vol(vol)?.name.clone();
         let cookie = self
             .find_volume(&name)?
@@ -630,7 +717,11 @@ impl<D: Disk> Pool<D> {
             .map(|(c, _)| c);
         let removed_in = self.next_commit()?;
         // Its blocks are released by the walk, a commit's background work (COMMIT_RESERVE).
-        self.reserve(Need::call(0, 0), Purpose::Freeing)?;
+        let mut need = Need::call(0, 0);
+        if self.has_bucket(vol.0) {
+            need.meta += 2 * crate::format::MAX_HEIGHT as u64 + 1;
+        }
+        self.reserve(need, Purpose::Freeing)?;
         let r = self.remove_volume_in(vol.0, cookie, removed_in);
         self.settled(r)
     }
@@ -641,7 +732,12 @@ impl<D: Disk> Pool<D> {
         cookie: Option<u64>,
         removed_in: u64,
     ) -> Result<(), Error> {
+        self.forget_bucket(id)?;
+        self.policy.owners.discard(VolId(id));
         let v = self.vols.live.remove(&id).ok_or(Error::Invalid)?;
+        // Its last durable root still owns uncommitted range splits.
+        // Previously committed ranges remain separate until fully drained.
+        self.discard_splits(id);
         v.tree.discard(&mut self.cache);
         if let Some(c) = cookie {
             self.pool_tree
@@ -685,6 +781,12 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Live volume `vol` (`NotFound` if there is none).
+    pub(crate) fn check_attached(&self, v: VolId) -> Result<(), Error> {
+        if self.vol(v)?.room.flags != 0 {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
     pub(crate) fn vol(&self, vol: VolId) -> Result<&Vol, Error> {
         self.vols.live.get(&vol.0).ok_or(Error::NotFound)
     }
@@ -696,6 +798,7 @@ impl<D: Disk> Pool<D> {
 
     /// The value under `key` in volume `vol`'s tree.
     pub(crate) fn vget(&mut self, vol: VolId, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .get(&mut self.cache, &mut self.store, key)
@@ -704,6 +807,7 @@ impl<D: Disk> Pool<D> {
 
     /// The greatest object id with an item in volume `vol`'s tree (`None` for an empty tree).
     pub(crate) fn highest_obj(&mut self, vol: VolId) -> Result<Option<u64>, Error> {
+        self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .last_key(&mut self.cache, &mut self.store)
@@ -713,6 +817,7 @@ impl<D: Disk> Pool<D> {
 
     /// Sets `key` to `value` in volume `vol`'s tree.
     pub(crate) fn vput(&mut self, vol: VolId, key: Key, value: &[u8]) -> Result<(), Error> {
+        self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .insert(&mut self.cache, &mut self.store, key, value)
@@ -722,6 +827,7 @@ impl<D: Disk> Pool<D> {
 
     /// Removes `key` from volume `vol`'s tree; returns its value.
     pub(crate) fn vdel(&mut self, vol: VolId, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .remove(&mut self.cache, &mut self.store, key)
@@ -737,6 +843,7 @@ impl<D: Disk> Pool<D> {
         to: &Key,
         max: usize,
     ) -> Result<Vec<(Key, Vec<u8>)>, Error> {
+        self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .range(&mut self.cache, &mut self.store, from, to, max)
@@ -772,10 +879,118 @@ impl<D: Disk> Pool<D> {
             self.pool_tree
                 .insert(&mut self.cache, &mut self.store, volume_key(id), &value)?;
             for p in released {
-                self.retire(p, n, wipe)?;
+                self.retire_volume(VolId(id), p, n, wipe)?;
             }
         }
-        self.free_dead(n)
+        self.free_dead(n)?;
+        self.write_dead_counts(n)
+    }
+
+    // Detached ranges may outlive the name of their volume. Their
+    // ownership changes must still update its last reference table.
+    pub(crate) fn drop_reference(&mut self, vol: VolId, ptr: BlockPtr) -> Result<bool, Error> {
+        if self.ro_compat & crate::format::history::CLONE_RO == 0 {
+            return Ok(false);
+        }
+        let tree = if let Some(v) = self.vols.live.get_mut(&vol.0) {
+            &mut v.tree
+        } else {
+            let d = self.vols.dead.get(&vol.0).ok_or(Error::Invalid)?;
+            if d.cursor != CURSOR_START {
+                return Err(Error::Invalid);
+            }
+            let tree = tree_id(vol.0)?;
+            self.vols
+                .updating
+                .entry(vol.0)
+                .or_insert_with(|| Tree::open(tree, d.root))
+        };
+        crate::clone::decrement(tree, &mut self.cache, &mut self.store, ptr)
+    }
+
+    /// Keep the count prefix reachable while consuming a shared dead
+    /// tree from its high end. Once there are no counts the ordinary
+    /// post-order walk can take over. No already released child is read.
+    fn consume_shared_dead(&mut self, id: u64, d: &Dead, n: u64) -> Result<bool, Error> {
+        if d.kind == VolumeKind::Service
+            || d.cursor != CURSOR_START
+            || self.ro_compat & crate::format::history::CLONE_RO == 0
+        {
+            return Ok(false);
+        }
+        let mut tree = Tree::open(tree_id(id)?, d.root);
+        let first = crate::clone::key(0);
+        let after = Key {
+            ty: first.ty + 1,
+            ..first
+        };
+        if tree
+            .range(&mut self.cache, &mut self.store, &first, &after, 1)?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        // A rightmost path and up to four decrement paths, with siblings.
+        let need = Need {
+            meta: 10 * (u64::from(d.root.level) + 1) + 2 * crate::format::MAX_HEIGHT as u64,
+            data: 0,
+        };
+        if let Err(e) = self.reserve(need, Purpose::Freeing) {
+            if e != Error::NoSpace {
+                return Err(e);
+            }
+            self.events.push(Event::WorkDeferred {
+                volume: VolId(id),
+                metadata: need.meta,
+            });
+            return Ok(true);
+        }
+        for _ in 0..4 {
+            let Some(k) = tree.last_key(&mut self.cache, &mut self.store)? else {
+                break;
+            };
+            if k.obj == 0 {
+                return Err(Error::Invalid);
+            }
+            let raw = tree
+                .remove(&mut self.cache, &mut self.store, &k)?
+                .ok_or(Error::Invalid)?;
+            if k.ty == crate::format::TY_EXTENT {
+                let p = crate::data::decode_extent(k.off, &raw)
+                    .map_err(|why| crate::pool::damaged(d.root.addr, why))?;
+                if !crate::clone::decrement(&mut tree, &mut self.cache, &mut self.store, p)? {
+                    self.retire(p, n, false)?;
+                }
+            }
+        }
+        self.vols.updating.insert(id, tree);
+        Ok(true)
+    }
+
+    fn write_dead_counts(&mut self, n: u64) -> Result<(), Error> {
+        while let Some((&id, tree)) = self.vols.updating.iter_mut().next() {
+            let mut freed = Vec::new();
+            let root = tree.write_dirty(
+                &mut self.cache,
+                &mut self.store,
+                n,
+                &mut freed,
+                Purpose::Freeing,
+            )?;
+            let d = self.vols.dead.get_mut(&id).ok_or(Error::Invalid)?;
+            d.root = root;
+            self.pool_tree.insert(
+                &mut self.cache,
+                &mut self.store,
+                dead_key(id),
+                &encode_dead(d),
+            )?;
+            for p in freed {
+                self.retire(p, n, false)?;
+            }
+            self.vols.updating.remove(&id);
+        }
+        Ok(())
     }
 
     /// Releases up to the budget of one dead volume's blocks in commit `n`, once per commit. Only
@@ -795,10 +1010,23 @@ impl<D: Disk> Pool<D> {
             return Ok(());
         }
         self.vols.walked = Some(n);
-        let Some((&id, d)) = self.vols.dead.iter().find(|(_, d)| d.removed_in < n) else {
+        let Some((&id, d)) = self.vols.dead.iter().find(|(id, d)| {
+            d.removed_in < n
+                && !self.vols.updating.contains_key(*id)
+                && self
+                    .history
+                    .records
+                    .ranges
+                    .range((**id, 0)..=(**id, u64::MAX))
+                    .next()
+                    .is_none()
+        }) else {
             return Ok(());
         };
         let d = d.clone();
+        if self.consume_shared_dead(id, &d, n)? {
+            return Ok(());
+        }
         // The nodes stopped before at this cursor in `DEAD_IO_TRIES` commits: given up.
         let give_up: Vec<u64> = match &self.vols.stalled {
             Some(s) if (s.vol, s.cursor) == (id, d.cursor) => s
@@ -982,10 +1210,130 @@ impl<D: Disk> Pool<D> {
             out.extend(self.vol_blocks(VolId(id))?);
             out.extend(self.vol_data(VolId(id))?);
         }
+        for (&(id, _), work) in &self.history.records.ranges {
+            Tree::open(tree_id(id)?, work.root).walk(
+                &mut self.cache,
+                &mut self.store,
+                &mut |ptr, node| {
+                    out.push(*ptr);
+                    out.extend(leaf_extents(node.ok_or(Error::Invalid)?));
+                    Ok(())
+                },
+            )?;
+        }
         let dead: Vec<u64> = self.vols.dead.keys().copied().collect();
         for id in dead {
             out.extend(self.dead_held(VolId(id))?);
         }
         Ok(out)
+    }
+}
+
+/// Keep only bounded headers on the catalogue path. Data and retention trees
+/// are walked separately, so a list cannot certify its own reachability.
+#[derive(Default, Clone)]
+pub(crate) struct Catalogue {
+    pub(crate) traces: BTreeMap<(u64, u64), crate::snapshot::spans::Trace>,
+    pub(crate) spans: BTreeMap<u64, crate::snapshot::spans::Exception>,
+    pub(crate) rows: BTreeMap<(u64, u64), crate::format::history::Snapshot>,
+}
+
+impl Catalogue {
+    pub(crate) fn add(&mut self, k: Key, value: &[u8]) -> Result<(), DamageKind> {
+        use crate::format::history::{MAX_SNAPSHOTS, Snapshot};
+        if self.rows.len() >= MAX_SNAPSHOTS || self.rows.contains_key(&(k.obj, k.off)) {
+            return Err(DamageKind::Decode);
+        }
+        self.rows
+            .insert((k.obj, k.off), Snapshot::decode(k, value)?);
+        Ok(())
+    }
+
+    pub(crate) fn validate(
+        &self,
+        vols: &Volumes,
+        commit: u64,
+        blocks: u64,
+    ) -> Result<(), DamageKind> {
+        use alloc::collections::BTreeSet;
+        let bad = DamageKind::Decode;
+        let mut guids = BTreeSet::new();
+        let mut sets = BTreeMap::new();
+        if self
+            .traces
+            .iter()
+            .any(|(row, t)| self.rows.get(row).is_none_or(|s| s.guid != t.guid))
+        {
+            return Err(bad);
+        }
+        // validate_work checks the shared admission of same-volume removals.
+        let mut operations = BTreeSet::new();
+        let mut reserved = 0u64;
+        let mut previous = BTreeMap::new();
+        let mut heads = BTreeMap::new();
+        for (&(id, number), s) in &self.rows {
+            let v = vols.live.get(&id).ok_or(bad)?;
+            if v.kind == VolumeKind::Service
+                || s.volume != v.uuid
+                || number >= v.room.next_snapshot
+                || !(v.created..=commit).contains(&s.cut)
+                || s.root.birth > commit
+                || s.drain.is_none() && !self.holds(id, s.root, s.cut, u64::MAX)
+                || s.drain
+                    .and_then(|d| d.cursor)
+                    .is_some_and(|k| k.obj > commit)
+                || s.list.birth > commit
+                || !guids.insert(s.guid)
+                || previous.insert(id, s.cut).is_some_and(|c| c >= s.cut)
+                || sets.insert(s.set, s.cut).is_some_and(|c| c != s.cut)
+            {
+                return Err(bad);
+            }
+            if let Some(d) = s.drain {
+                reserved = reserved.checked_add(d.reserved_blocks).ok_or(bad)?;
+                if !operations.insert(d.operation) || reserved > blocks {
+                    return Err(bad);
+                }
+            } else {
+                heads.insert(id, number);
+            }
+        }
+        for (&id, v) in &vols.live {
+            if v.room.newest_snapshot != heads.get(&id).copied().unwrap_or(0) {
+                return Err(bad);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Vol {
+    pub(crate) fn snapshot_number(&self) -> Result<u64, Error> {
+        self.room
+            .next_snapshot
+            .checked_add(1)
+            .ok_or(Error::NoSpace)?;
+        Ok(self.room.next_snapshot)
+    }
+
+    pub(crate) fn set_newest(&mut self, n: u64) {
+        self.room.newest_snapshot = n;
+        self.dirty = true;
+    }
+    pub(crate) fn advance_snapshot(&mut self, n: u64) -> Result<(), Error> {
+        if self.snapshot_number()? != n {
+            return Err(Error::Invalid);
+        }
+        self.room.newest_snapshot = n;
+        self.room.next_snapshot = n.checked_add(1).ok_or(Error::NoSpace)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_history(&mut self, newest: u64, next: u64) {
+        self.room.newest_snapshot = newest;
+        self.room.next_snapshot = next;
+        self.dirty = true;
     }
 }

@@ -391,6 +391,34 @@ where
     }
 }
 
+#[cfg(target_os = "sumi")]
+words_builtin!(
+    AppCommand,
+    "Control applications in the authorised desktop session.",
+    "app list --running | run NAME | activate NAME | quit NAME | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE",
+    "Use the bundle directory name with or without .app. Integers and true or false are typed. Prefix text with str= to force a string. Reset accepts overlay, geometry or desktop."
+);
+
+#[cfg(target_os = "sumi")]
+impl<SE: ShellExtensions> builtins::Builtin<SE> for AppCommand {
+    type Error = brush_core::Error;
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
+        match crate::application::execute(&self.args) {
+            Ok(output) => {
+                write!(context.stdout(), "{output}")?;
+                Ok(status(0))
+            }
+            Err(e) => {
+                writeln!(context.stderr(), "app: {e}")?;
+                Ok(status(1))
+            }
+        }
+    }
+}
+
 /// Fude's builtins, to register in a shell.
 #[must_use]
 pub fn registrations<SE: ShellExtensions>() -> Vec<(String, Registration<SE>)>
@@ -398,6 +426,8 @@ where
     SE::ProcessLauncher: HasPolicy,
 {
     vec![
+        #[cfg(target_os = "sumi")]
+        ("app".to_owned(), Registration::of::<AppCommand>()),
         ("only".to_owned(), Registration::of::<OnlyCommand>()),
         ("reach".to_owned(), Registration::of::<ReachCommand>()),
         ("profile".to_owned(), Registration::of::<ProfileCommand>()),

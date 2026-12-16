@@ -283,8 +283,11 @@ extern "C" fn thread_worker(_: usize) -> ! {
     let mut joined = 0u64;
     while going() && joined < MAX_ROUNDS {
         let code = joined % 100;
-        // 8 below the top, as after a `call`.
-        let Ok(h) = thread_create(child, CHILD_STACK_AT + STACK - 8, code as usize) else {
+        let Ok(h) = thread_create(
+            child,
+            sumi_rt::entry_sp(CHILD_STACK_AT + STACK),
+            code as usize,
+        ) else {
             thread_exit(42)
         };
         match h.join() {

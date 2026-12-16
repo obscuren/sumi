@@ -1,5 +1,5 @@
 //! The input protocol (spec §13.3): a connection to `/dev/kbd0` or `/dev/mouse0` receives
-//! [`Events`] messages (events, `txid` 0).
+//! [`Events`] batches and [`InputReset`] barriers (events, `txid` 0).
 
 use alloc::vec::Vec;
 
@@ -74,3 +74,99 @@ impl<'a> Body<'a> for Events {
 }
 
 codec!(Events);
+
+/// Ordered after previously delivered events, before any surviving new ones.
+/// Generation is scoped to one reader connection and may skip values.
+pub const INPUT_RESET: u32 = 0x201;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputReset {
+    pub generation: u64,
+}
+
+impl<'a> Body<'a> for InputReset {
+    const ORDINAL: u32 = INPUT_RESET;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if self.generation == 0 {
+            return Err(BAD_MESSAGE);
+        }
+        w.u64(self.generation)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let generation = r.u64()?;
+        if generation == 0 {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(Self { generation })
+    }
+}
+codec!(InputReset);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeviceMessage {
+    Events(Events),
+    Reset(InputReset),
+}
+
+impl DeviceMessage {
+    /// Each device has its own generation, initially zero on open.
+    pub fn decode(msg: &[u8], generation: &mut u64) -> Result<Self, Status> {
+        let header = Header::decode(msg)?;
+        if header != Header::new(header.ordinal) {
+            return Err(BAD_MESSAGE);
+        }
+        match header.ordinal {
+            EVENTS => Events::decode(msg).map(Self::Events),
+            INPUT_RESET => {
+                let reset = InputReset::decode(msg)?;
+                if reset.generation <= *generation {
+                    return Err(BAD_MESSAGE);
+                }
+                *generation = reset.generation;
+                Ok(Self::Reset(reset))
+            }
+            _ => Err(BAD_MESSAGE),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reset_wire_generation_and_envelope() {
+        let mut bytes = [0; 25];
+        let reset = InputReset { generation: 7 };
+        let n = reset.encode(&mut bytes).unwrap();
+        assert_eq!(n, 24);
+        assert_eq!(&bytes[4..8], &[1, 2, 0, 0]);
+        assert_eq!(&bytes[16..24], &7u64.to_le_bytes());
+        let mut generation = 0;
+        for i in [0, 4, 8, 12, 16] {
+            let mut bad = bytes;
+            bad[i] = if i == 16 { 0 } else { 99 };
+            assert_eq!(
+                DeviceMessage::decode(&bad[..n], &mut generation),
+                Err(BAD_MESSAGE)
+            );
+        }
+        for size in [0, 15, 23, 25] {
+            assert_eq!(
+                DeviceMessage::decode(&bytes[..size], &mut generation),
+                Err(BAD_MESSAGE)
+            );
+        }
+        assert_eq!(generation, 0);
+        assert_eq!(
+            DeviceMessage::decode(&bytes[..n], &mut generation),
+            Ok(DeviceMessage::Reset(reset))
+        );
+        assert_eq!(
+            DeviceMessage::decode(&bytes[..n], &mut generation),
+            Err(BAD_MESSAGE)
+        );
+        assert_eq!(generation, 7);
+    }
+}

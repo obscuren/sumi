@@ -14,11 +14,39 @@ use std::collections::BTreeMap;
 
 use sumi_abi::Stamp;
 use sumi_kurafs::Disk;
-use sumi_kurafs_serve::{Fs, Node};
+use sumi_kurafs_serve::{Fs, Node, SYS_VOLUME, status};
 use sumi_proto::dir::{self, CREATE, NODE, TRUNCATE};
-use sumi_proto::{NOT_DIR, NOT_FOUND, Status, kind};
+use sumi_proto::{IO, NOT_DIR, NOT_FOUND, Status, kind};
 use sumi_ramfs::{Who, heap_room};
 
+// A confirmed operation also has a separately bounded set of sessions.
+// An idle connection never retains a manifest or a caller's conflict list.
+#[cfg(any(test, target_os = "sumi"))]
+impl Conn {
+    pub(crate) fn expire_recovery(&mut self, mono: u64) {
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|s| mono.saturating_sub(s.touched) >= 300_000_000_000)
+        {
+            self.recovery = None;
+        }
+        if self.recovery.is_none()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|(_, t)| mono.saturating_sub(*t) >= 120_000_000_000)
+        {
+            self.pending = None;
+        }
+        if self
+            .link
+            .is_some_and(|(_, t)| mono.saturating_sub(t) >= 120_000_000_000)
+        {
+            self.link = None;
+        }
+    }
+}
 /// The connections one client app may hold on `kurafsd` (item 7; the owner's floor).
 pub const OPENS_PER_APP: usize = 256;
 /// The most heap one open connection may cost `kurafsd`, in bytes (the measurement's bound).
@@ -32,13 +60,23 @@ const _: () = assert!(OPENS_PER_APP * CONN_COST_MAX * 64 <= 32768 * 4096 / 4);
 const ADMIN_NODE: &str = "admin";
 /// The node the storage connections are opened on (`storage:/admin/kurafs-storage`, Task 11).
 const STORAGE_NODE: &str = "storage";
-/// The nodes of the tree its supervisor publishes: `/home` and the volumes `etc` and `var`.
-const TREE_NODES: [&str; 3] = ["home", "etc", "var"];
+/// The node `bin`: the directory `bin` of the volume `sys` (`/bin`, a view of `/sys/bin`).
+const BIN_NODE: &str = "bin";
+/// The nodes of the tree its supervisor publishes: the sealed volume `sys` and its directory
+/// `bin` (phase 10 stage 4, Task 7), `/home` and the volumes `usr`, `applications` (Task 5),
+/// `etc` and `var`; each volume at its root.
+const TREE_NODES: [&str; 7] = ["sys", BIN_NODE, "usr", "applications", "home", "etc", "var"];
 
 /// Where a connection is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
-    /// A node connection of the tree (`home`, `etc`, `var`): only opens, below this node.
+    ControlNode,
+    Audit(u64, u64),
+    Control,
+    Approved,
+    Spent,
+    /// A node connection of the tree (`sys`, `bin`, `usr`, `applications`, `home`, `etc`,
+    /// `var`): only opens, below this node.
     TreeNode(Node),
     /// The `admin` node: only opens of `""`, which are homes connections.
     AdminNode,
@@ -56,6 +94,18 @@ pub enum At {
 /// What a connection reaches, and as whom.
 pub struct Conn {
     pub at: At,
+    /// Descended from the storage capability provisioned for accountd.
+    pub permit: Option<Box<sumi_kurafs_serve::Approval>>,
+    pub account: bool,
+    /// Only the namespace opener can start personal recovery.
+    pub opener: Option<(u64, u64)>,
+    #[cfg(any(test, target_os = "sumi"))]
+    pub link: Option<([u8; 16], u64)>,
+    #[cfg(any(test, target_os = "sumi"))]
+    pub pending: Option<(Box<sumi_kurafs_serve::RestorePlan>, u64)>,
+    pub recovery: Option<sumi_kurafs_serve::HistoryPin>,
+    pub _pin: Option<sumi_kurafs::SnapshotReader>,
+    pub access: dir::Access,
     pub who: Who,
     /// `kind::DIR`, `kind::FILE` or `kind::SERVICE`.
     pub kind: u32,
@@ -70,6 +120,16 @@ impl Conn {
     fn bare(at: At, kind: u32) -> Conn {
         Conn {
             at,
+            permit: None,
+            opener: None,
+            #[cfg(any(test, target_os = "sumi"))]
+            link: None,
+            #[cfg(any(test, target_os = "sumi"))]
+            pending: None,
+            recovery: None,
+            account: false,
+            _pin: None,
+            access: dir::Access::Normal,
             who: Who::nobody(),
             kind,
             read: false,
@@ -103,8 +163,46 @@ pub struct OpenArgs<'a> {
 fn tree_node<D: Disk>(fs: &mut Fs<D>, name: &str) -> Result<Node, Status> {
     match name {
         "home" => Ok(Node::Homes),
+        BIN_NODE => sys_bin(fs),
         _ if TREE_NODES.contains(&name) => fs.volume_root(name),
         _ => Err(NOT_FOUND),
+    }
+}
+
+/// The directory `bin` of the volume `sys`: one object under both names, so `/bin/x` and
+/// `/sys/bin/x` are one file (P8). Looked up once, at the publish open, as the supervisor's
+/// own (no rule: the volume is sealed, so the object never changes while `kurafsd` runs).
+/// `NOT_FOUND` without one (a pool whose `sys` is empty): the open is refused and
+/// `kurafsd` serves on (P3); `NOT_DIR` if `bin` is not a directory.
+fn sys_bin<D: Disk>(fs: &mut Fs<D>) -> Result<Node, Status> {
+    let Node::In { vol, obj } = fs.volume_root(SYS_VOLUME)? else {
+        return Err(NOT_FOUND);
+    };
+    let bin = fs
+        .pool_mut()
+        .lookup(vol, obj, BIN_NODE.as_bytes())
+        .map_err(status)?
+        .ok_or(NOT_FOUND)?;
+    let node = Node::In { vol, obj: bin };
+    if fs.stat(node)?.kind != kind::DIR {
+        return Err(NOT_DIR);
+    }
+    Ok(node)
+}
+
+/// The open of the no-pool state (R96; see the crate docs): the supervisor's publish opens
+/// (`NODE` on `outgoing`, on its own behalf, of a node `kurafsd` publishes) are accepted as
+/// with a pool, so its start succeeds and the mounts stay bound; every other open on a node is
+/// `IO`, at once. The server keeps the connections; nothing of them is kept here.
+pub fn no_pool_open(open: &OpenArgs<'_>) -> Result<u32, Status> {
+    match open.from {
+        None if open.flags != NODE || open.on_behalf_of.is_some() => Err(NOT_FOUND),
+        None => match open.path {
+            "control" | ADMIN_NODE | STORAGE_NODE => Ok(kind::SERVICE),
+            name if TREE_NODES.contains(&name) => Ok(kind::DIR),
+            _ => Err(NOT_FOUND),
+        },
+        Some(_) => Err(IO),
     }
 }
 
@@ -116,13 +214,14 @@ pub fn open<D: Disk>(
     open: &OpenArgs<'_>,
     now: impl FnOnce() -> u64,
 ) -> Result<u32, Status> {
-    let (from, who) = match open.from {
+    let (from, who, access) = match open.from {
         // Only the supervisor's `NODE` opens come on `outgoing`, on their own behalf.
         None => {
             if open.flags != NODE || open.on_behalf_of.is_some() {
                 return Err(NOT_FOUND);
             }
             let conn = match open.path {
+                "control" => Conn::bare(At::ControlNode, kind::SERVICE),
                 ADMIN_NODE => Conn::bare(At::AdminNode, kind::SERVICE),
                 STORAGE_NODE => Conn::bare(At::StorageNode, kind::SERVICE),
                 name => Conn::bare(At::TreeNode(tree_node(fs, name)?), kind::DIR),
@@ -139,7 +238,15 @@ pub fn open<D: Disk>(
                 // The homes node and the storage node: only an open of `""` on each, a homes
                 // or a storage connection; the write flags a service that writes no file
                 // ignores are refused.
-                node @ (At::AdminNode | At::StorageNode) => {
+                // The private control view has its own root. Never intercept
+                // this name on the public /var volume or a user tree.
+                At::ControlNode if open.path == "var/state/kurafsd/events" && open.flags == 0 => {
+                    heap_room()?;
+                    let (first, size) = fs.pool().event_range();
+                    conns.insert(open.conn, Conn::bare(At::Audit(first, size), kind::FILE));
+                    return Ok(kind::FILE);
+                }
+                node @ (At::AdminNode | At::StorageNode | At::ControlNode) => {
                     if !open.path.is_empty() {
                         return Err(NOT_FOUND);
                     }
@@ -147,7 +254,9 @@ pub fn open<D: Disk>(
                         return Err(status);
                     }
                     heap_room()?;
-                    let at = if node == At::AdminNode {
+                    let at = if node == At::ControlNode {
+                        At::Control
+                    } else if node == At::AdminNode {
                         At::Homes
                     } else {
                         At::Storage
@@ -155,10 +264,25 @@ pub fn open<D: Disk>(
                     conns.insert(open.conn, Conn::bare(at, kind::SERVICE));
                     return Ok(kind::SERVICE);
                 }
-                At::Homes | At::Storage => return Err(NOT_FOUND),
+                At::Audit(..)
+                | At::Control
+                | At::Approved
+                | At::Spent
+                | At::Homes
+                | At::Storage => {
+                    return Err(NOT_FOUND);
+                }
                 _ if base.kind != kind::DIR => return Err(NOT_DIR),
-                At::TreeNode(node) => (node, Who::for_open(&base.who, true, open.on_behalf_of)),
-                At::Tree(node) => (node, Who::for_open(&base.who, false, open.on_behalf_of)),
+                At::TreeNode(node) => (
+                    node,
+                    Who::for_open(&base.who, true, open.on_behalf_of),
+                    base.access.child(open.flags)?,
+                ),
+                At::Tree(node) => (
+                    node,
+                    Who::for_open(&base.who, false, open.on_behalf_of),
+                    base.access.child(open.flags)?,
+                ),
             }
         }
     };
@@ -167,15 +291,35 @@ pub fn open<D: Disk>(
     let t = now();
     let (path, flags, mode) = (open.path, open.flags, open.mode);
     // An open that may make or cut a file is a change (items 55 and 58).
+    let account = open
+        .from
+        .and_then(|id| conns.get(&id))
+        .is_some_and(|c| c.account)
+        && access == dir::Access::Normal;
+    if account && let Node::In { vol, .. } = from {
+        fs.pool_mut().storage_scope(Some(vol)).map_err(status)?;
+    }
     let opened = if flags & (CREATE | TRUNCATE) != 0 {
         fs.with_room(t, |fs| fs.open(from, path, flags, mode, &who, t))
     } else {
         fs.open(from, path, flags, mode, &who, t)
-    }?;
+    };
+    fs.pool_mut().storage_scope(None).map_err(status)?;
+    let opened = opened?;
     conns.insert(
         open.conn,
         Conn {
             at: At::Tree(opened.node),
+            permit: None,
+            opener: open.on_behalf_of.map(|s| (s.pid, s.app)),
+            #[cfg(any(test, target_os = "sumi"))]
+            link: None,
+            #[cfg(any(test, target_os = "sumi"))]
+            pending: None,
+            recovery: None,
+            _pin: fs.pin(opened.node)?,
+            account,
+            access,
             who,
             kind: opened.kind,
             read: opened.read,
@@ -193,7 +337,7 @@ mod tests {
 
     use sumi_abi::{Error, Handle, MAX_GROUPS, Stamp};
     use sumi_kurafs::sim::SimDisk;
-    use sumi_kurafs::{FormatOptions, Owner, Pool, VolumeKind};
+    use sumi_kurafs::{FormatOptions, ObjKind, Owner, Pool, ROOT_OBJ, VolumeKind};
     use sumi_kurafs_serve::{Fs, Node};
     use sumi_ns::admission::Admission;
     use sumi_proto::dir::{self, CREATE, NODE, WRITE};
@@ -304,12 +448,133 @@ mod tests {
         pool.create_volume("home/root", [3; 16], VolumeKind::File, owner, NOW)
             .unwrap();
         pool.commit(NOW).unwrap();
-        let mut fs = Fs::new(pool, [1; 16]);
+        let mut fs = Fs::new(pool, [1; 16], || Ok([4; 16]));
         let root = Who::new(0, 0, &[]);
         fs.open(Node::Homes, "root/note", WRITE | CREATE, 0o644, &root, NOW)
             .unwrap();
         fs.pool_mut().commit(NOW).unwrap();
         fs
+    }
+
+    #[test]
+    fn clone_needs_both_connections_and_rechecks_authority() {
+        use crate::cloning::{Copies, Request};
+        use sumi_proto::{BAD_MESSAGE, UNSUPPORTED, dir::cloning::*, header::set_txid};
+        let mut fs = fs();
+        let sender = stamp(CLIENT, 0, 0);
+        let root = Who::from_stamp(&sender);
+        let dir = fs.volume_root("home/root").unwrap();
+        let src = fs.lookup(dir, "note", &root).unwrap();
+        for i in 0..21 {
+            fs.write(src, 8192 * i, &[7; 4096], NOW).unwrap();
+        }
+        fs.commit(NOW).unwrap();
+        let conn = |at, kind| Conn {
+            at: At::Tree(at),
+            permit: None,
+            opener: None,
+            #[cfg(any(test, target_os = "sumi"))]
+            link: None,
+            #[cfg(any(test, target_os = "sumi"))]
+            pending: None,
+            recovery: None,
+            account: false,
+            _pin: None,
+            access: Default::default(),
+            who: root.clone(),
+            kind,
+            read: kind == kind::FILE,
+            write: false,
+        };
+        let mut conns = BTreeMap::from([(1, conn(src, kind::FILE)), (2, conn(dir, kind::DIR))]);
+        let mut copies = Copies::default();
+        let to = CloneTo {
+            token: 42,
+            mode: 0o640,
+            name: "dup",
+        };
+        let packet = |file: bool, name: &str| {
+            let mut b = vec![0; 128];
+            let n = if file {
+                Source { token: 42 }.encode(&mut b)
+            } else {
+                CloneTo { name, ..to }.encode(&mut b)
+            }
+            .unwrap();
+            b.truncate(n);
+            set_txid(&mut b, 7).unwrap();
+            b
+        };
+        let request = packet(true, "");
+        let dest = packet(false, to.name);
+        let denied = Err(from_error(sumi_abi::Error::AccessDenied));
+        macro_rules! send {
+            ($id:expr,$msg:expr,$stamp:expr,$handles:expr,$enabled:expr) => {{
+                let r = Request {
+                    conn: $id,
+                    current: &conns[&$id],
+                    others: &conns,
+                    sender: &$stamp,
+                    monotonic: NOW,
+                    bytes: $msg,
+                    handles: $handles,
+                };
+                copies.request(&mut fs, r, NOW, $enabled)
+            }};
+            ($id:expr,$msg:expr) => {
+                send!($id, $msg, sender, 0, true)
+            };
+        }
+        assert_eq!(send!(1, &request, sender, 0, false), Err(UNSUPPORTED));
+        assert_eq!(send!(1, &request, sender, 1, true), Err(BAD_MESSAGE));
+        assert_eq!(send!(2, &dest), denied);
+        conns.get_mut(&1).unwrap().read = false;
+        assert_eq!(send!(1, &request), denied);
+        conns.get_mut(&1).unwrap().read = true;
+        send!(1, &request).unwrap();
+        assert_eq!(send!(2, &dest, stamp(CLIENT + 1, 0, 0), 0, true), denied);
+        assert_eq!(send!(2, &dest, stamp(CLIENT, 1, 0), 0, true), denied);
+        assert_eq!(send!(2, &dest), Err(MORE));
+        assert_eq!(send!(2, &packet(false, "other")), denied);
+        assert_eq!(fs.lookup(dir, to.name, &root), Err(sumi_proto::NOT_FOUND));
+        copies.closed(1);
+        assert!(fs.next_commit_at().is_some());
+        assert_eq!(send!(2, &dest), denied);
+        fs.commit(NOW).unwrap();
+        send!(1, &request).unwrap();
+        assert_eq!(send!(2, &dest), Err(MORE));
+        let expiry = copies.deadline().unwrap();
+        copies.expire(expiry - 1);
+        assert_eq!(copies.deadline(), Some(expiry));
+        copies.expire(expiry);
+        assert_eq!(copies.deadline(), None);
+        assert!(fs.next_commit_at().is_some());
+        assert_eq!(send!(2, &dest), denied);
+        fs.commit(NOW).unwrap();
+        send!(1, &request).unwrap();
+        assert_eq!(send!(2, &dest), Err(MORE));
+        conns.get_mut(&1).unwrap().access = dir::Access::ReadOnly;
+        assert_eq!(send!(2, &dest), denied);
+        conns.get_mut(&1).unwrap().access = dir::Access::Normal;
+        fs.commit(NOW).unwrap();
+        send!(1, &request).unwrap();
+        fs.set_mode(dir, "note", 0o200, &root, NOW).unwrap();
+        assert_eq!(send!(2, &dest), denied);
+        fs.set_mode(dir, "note", 0o600, &root, NOW).unwrap();
+        send!(1, &request).unwrap();
+        assert_eq!(send!(2, &dest), Err(MORE));
+        fs.set_mode(Node::Homes, "root", 0o500, &root, NOW).unwrap();
+        assert_eq!(send!(2, &dest), denied);
+        fs.set_mode(Node::Homes, "root", 0o700, &root, NOW).unwrap();
+        fs.commit(NOW).unwrap();
+        send!(1, &request).unwrap();
+        assert_eq!(send!(2, &dest), Err(MORE));
+        send!(2, &dest).unwrap();
+        assert_eq!(send!(2, &dest), denied);
+        let target = fs.lookup(dir, to.name, &root).unwrap();
+        assert_ne!(target, src);
+        assert_eq!(fs.stat(target).unwrap().mode, 0o640);
+        assert_eq!(fs.read(target, 8192 * 20, 4).unwrap(), [7; 4]);
     }
 
     /// An open on `conns`' connection `from` (`None`: `outgoing`).
@@ -333,11 +598,187 @@ mod tests {
         open(fs, conns, &args, || NOW)
     }
 
+    #[test]
+    fn events_are_only_in_the_private_view() {
+        let mut fs = fs();
+        let mut c = BTreeMap::new();
+        let uid = stamp(10, 0, 1);
+        let path = "var/state/kurafsd/events";
+        open_on(&mut fs, &mut c, None, 1, "control", NODE, None).unwrap();
+        open_on(&mut fs, &mut c, None, 2, "home", NODE, None).unwrap();
+        assert_eq!(
+            open_on(&mut fs, &mut c, Some(1), 3, path, 0, Some(&uid)),
+            Ok(kind::FILE)
+        );
+        assert!(matches!(c[&3].at, At::Audit(..)));
+        for (from, flags) in [(1, WRITE), (2, 0), (3, 0)] {
+            assert!(open_on(&mut fs, &mut c, Some(from), 4, path, flags, Some(&uid)).is_err());
+        }
+    }
+
+    #[test]
+    fn delegated_root_cannot_be_reopened_with_more_rights() {
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        open_on(&mut fs, &mut conns, None, 1, "home", NODE, None).unwrap();
+        open_on(
+            &mut fs,
+            &mut conns,
+            Some(1),
+            2,
+            "root",
+            0,
+            Some(&stamp(CLIENT, 0, 0)),
+        )
+        .unwrap();
+        conns.get_mut(&2).unwrap().access = dir::Access::ReadOnly;
+        open_on(&mut fs, &mut conns, Some(2), 3, "", 0, None).unwrap();
+        assert_eq!(conns[&3].access, dir::Access::ReadOnly);
+        for flags in [WRITE, CREATE, WRITE | dir::TRUNCATE] {
+            assert!(open_on(&mut fs, &mut conns, Some(3), 4, "note", flags, None).is_err());
+        }
+        open_on(&mut fs, &mut conns, Some(3), 4, "note", 0, None).unwrap();
+        assert_eq!(conns[&4].access, dir::Access::ReadOnly);
+        assert_eq!(conns[&1].access, dir::Access::Normal);
+    }
+
     /// Task 11: the node `storage` (a `NODE` open on `outgoing`) takes only opens of `""`
     /// without write flags, each a storage connection, on which nothing opens. A storage end
     /// served as [`storage_node`] is a tree node connection on the volume's root: an open on it
     /// acts as the stamp `nsd` forwarded (root may make a file in the root's `0700` volume),
     /// and as `nobody` without one (refused).
+    #[test]
+    fn idle_recovery_loses_approvals_before_the_pin_and_disconnect_releases_it() {
+        use sumi_kurafs_serve::RecoveryScope;
+        use sumi_proto::kura::recovery::*;
+        let mut fs = fs();
+        let v = fs.pool_mut().volume("home/root").unwrap().unwrap();
+        let point = fs
+            .pool_mut()
+            .create_snapshot_set(
+                sumi_kurafs::SnapshotRequest {
+                    principal: 7,
+                    set: [15; 16],
+                    members: &[v],
+                    label: b"",
+                    kind: sumi_kurafs::SnapshotKind::Manual,
+                    utc_ns: None,
+                    bucket: 0,
+                },
+                NOW,
+                || Ok([16; 16]),
+            )
+            .unwrap()
+            .members[0];
+        let anchor = fs.volume_root("home/root").unwrap();
+        let mut c = Conn::bare(At::Tree(anchor), kind::DIR);
+        let mut q = Browse::history("note");
+        q.action = SELECT;
+        q.id = point.guid;
+        let who = Who::new(0, 0, &[]);
+        fs.browse(anchor, &who, &q, &mut c.recovery).unwrap();
+        let scope = RecoveryScope {
+            pin: c.recovery.as_ref().unwrap(),
+            home: false,
+            destination: None,
+        };
+        let plan = fs
+            .review_restore(
+                &scope,
+                &Transaction {
+                    action: PLAN,
+                    id: point.guid,
+                    path: "note".into(),
+                    mode: AS_COPY,
+                    ..Default::default()
+                },
+                [10; 16],
+                NOW,
+            )
+            .unwrap();
+        c.pending = Some((Box::new(plan), 1));
+        c.link = Some(([9; 16], 1));
+        c.recovery.as_mut().unwrap().touched = 1;
+        c.expire_recovery(120_000_000_000);
+        assert!(c.link.is_some() && c.pending.is_some());
+        c.expire_recovery(120_000_000_001);
+        assert!(c.link.is_none() && c.pending.is_none());
+        c.expire_recovery(300_000_000_000);
+        assert!(
+            fs.pool_mut()
+                .remove_snapshot(point, 7, [17; 16], NOW)
+                .is_err()
+        );
+        c.expire_recovery(300_000_000_001);
+        assert!(c.recovery.is_none());
+        fs.browse(anchor, &who, &q, &mut c.recovery).unwrap();
+        drop(c);
+        fs.pool_mut()
+            .remove_snapshot(point, 7, [17; 16], NOW)
+            .unwrap();
+    }
+
+    #[test]
+    fn history_children_pin_and_control_cannot_be_reopened() {
+        let mut fs = fs();
+        let mut c = BTreeMap::new();
+        let st = stamp(CLIENT, 0, 0);
+        let v = fs.pool_mut().volume("home/root").unwrap().unwrap();
+        let point = fs
+            .pool_mut()
+            .create_snapshot_set(
+                sumi_kurafs::SnapshotRequest {
+                    principal: 7,
+                    set: [15; 16],
+                    members: &[v],
+                    label: b"",
+                    kind: sumi_kurafs::SnapshotKind::Manual,
+                    utc_ns: None,
+                    bucket: 0,
+                },
+                NOW,
+                || Ok([16; 16]),
+            )
+            .unwrap()
+            .members[0];
+        open_on(&mut fs, &mut c, None, 1, "home", NODE, None).unwrap();
+        open_on(
+            &mut fs,
+            &mut c,
+            Some(1),
+            2,
+            "root/.versions/id-1",
+            0,
+            Some(&st),
+        )
+        .unwrap();
+        open_on(&mut fs, &mut c, Some(2), 3, "note", 0, None).unwrap();
+        assert_eq!(c[&2].opener, Some((st.pid, st.app)));
+        assert!(c[&2].recovery.is_none());
+        assert_eq!(c[&3].opener, None);
+        c.remove(&2);
+        assert!(
+            fs.pool_mut()
+                .remove_snapshot(point, 7, [17; 16], NOW)
+                .is_err()
+        );
+        c.remove(&3);
+        fs.pool_mut()
+            .remove_snapshot(point, 7, [17; 16], NOW)
+            .unwrap();
+        open_on(&mut fs, &mut c, None, 4, "control", NODE, None).unwrap();
+        open_on(&mut fs, &mut c, Some(4), 5, "", 0, Some(&st)).unwrap();
+        for at in [At::Control, At::Approved, At::Spent] {
+            let conn = c.get_mut(&5).unwrap();
+            assert!(conn.permit.is_none());
+            conn.at = at;
+            assert_eq!(
+                open_on(&mut fs, &mut c, Some(5), 6, "", 0, None),
+                Err(NOT_FOUND)
+            );
+        }
+    }
+
     #[test]
     fn storage_node_opens() {
         let mut fs = fs();
@@ -377,6 +818,68 @@ mod tests {
         assert_eq!(got, Err(from_error(Error::AccessDenied)));
         let got = open_on(&mut fs, &mut conns, Some(4), 6, "", 0, Some(&root));
         assert_eq!(got, Ok(kind::DIR));
+    }
+
+    /// Task 7 (P3, P8): the nodes `sys` and `bin`. Without a volume `sys` both are refused
+    /// with `NOT_FOUND`; with an empty `sys` `sys` opens and `bin` is
+    /// `NOT_FOUND`, nothing kept; `bin` as a file is `NOT_DIR`. With `sys/bin/ls`, `bin` is
+    /// that directory: `ls` opened on it and `bin/ls` opened on `sys` reach one node, one
+    /// `file_id`.
+    #[test]
+    fn sys_and_bin_nodes() {
+        let sys_owner = Owner {
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        };
+        let anyone = stamp(CLIENT, 1000, 0);
+        // No volume `sys`.
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        for (key, name) in [(1, "sys"), (2, "bin")] {
+            let got = open_on(&mut fs, &mut conns, None, key, name, NODE, None);
+            assert_eq!(got, Err(NOT_FOUND), "{name}");
+        }
+        assert!(conns.is_empty());
+        // An empty `sys`, sealed.
+        let pool = fs.pool_mut();
+        let vol = pool
+            .create_volume(SYS_VOLUME, [4; 16], VolumeKind::Sealed, sys_owner, NOW)
+            .unwrap();
+        pool.commit(NOW).unwrap();
+        let got = open_on(&mut fs, &mut conns, None, 1, "sys", NODE, None);
+        assert_eq!(got, Ok(kind::DIR));
+        let got = open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None);
+        assert_eq!(got, Err(NOT_FOUND));
+        assert!(!conns.contains_key(&2));
+        // `bin` a file.
+        fs.pool_mut()
+            .create(vol, ROOT_OBJ, b"bin", ObjKind::File, sys_owner, NOW)
+            .unwrap();
+        let got = open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None);
+        assert_eq!(got, Err(NOT_DIR));
+        assert!(!conns.contains_key(&2));
+        // `sys/bin/ls`.
+        let pool = fs.pool_mut();
+        pool.unlink(vol, ROOT_OBJ, b"bin", NOW).unwrap();
+        let bin = pool
+            .create(vol, ROOT_OBJ, b"bin", ObjKind::Dir, sys_owner, NOW)
+            .unwrap();
+        pool.create(vol, bin, b"ls", ObjKind::File, sys_owner, NOW)
+            .unwrap();
+        pool.commit(NOW).unwrap();
+        let got = open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None);
+        assert_eq!(got, Ok(kind::DIR));
+        assert_eq!(conns[&2].at, At::TreeNode(Node::In { vol, obj: bin }));
+        let got = open_on(&mut fs, &mut conns, Some(2), 3, "ls", 0, Some(&anyone));
+        assert_eq!(got, Ok(kind::FILE));
+        let got = open_on(&mut fs, &mut conns, Some(1), 4, "bin/ls", 0, Some(&anyone));
+        assert_eq!(got, Ok(kind::FILE));
+        let (At::Tree(a), At::Tree(b)) = (conns[&3].at, conns[&4].at) else {
+            panic!("not files of the tree");
+        };
+        assert_eq!(a, b);
+        assert_eq!(fs.stat(a).unwrap().file_id, fs.stat(b).unwrap().file_id);
     }
 
     /// Item 7: the heap one open connection costs `kurafsd`, measured with a counting
@@ -464,5 +967,45 @@ mod tests {
             per_conn as usize <= CONN_COST_MAX,
             "{per_conn} bytes per connection, more than {CONN_COST_MAX}"
         );
+    }
+
+    /// R96: with no Kura pool, the supervisor's publish opens (`NODE` on `outgoing`, on its own
+    /// behalf) are still accepted, so `kurafsd`'s start succeeds and every mount stays bound;
+    /// any other open answers `IO`, at once, so nothing waits on a pool that is not there.
+    #[test]
+    fn no_pool_opens() {
+        let args = |from: Option<u64>, path: &'static str, flags: u32| OpenArgs {
+            from,
+            conn: 9,
+            path,
+            flags,
+            mode: 0,
+            on_behalf_of: None,
+        };
+        for name in TREE_NODES {
+            assert_eq!(
+                no_pool_open(&args(None, name, NODE)),
+                Ok(kind::DIR),
+                "{name}"
+            );
+        }
+        assert_eq!(no_pool_open(&args(None, "admin", NODE)), Ok(kind::SERVICE));
+        assert_eq!(
+            no_pool_open(&args(None, "storage", NODE)),
+            Ok(kind::SERVICE)
+        );
+        // Not a node it publishes, or not a `NODE` open: refused as with a pool.
+        assert_eq!(no_pool_open(&args(None, "boot", NODE)), Err(NOT_FOUND));
+        assert_eq!(no_pool_open(&args(None, "sys", 0)), Err(NOT_FOUND));
+        let behalf = stamp(CLIENT, 1000, 0);
+        let forwarded = OpenArgs {
+            on_behalf_of: Some(&behalf),
+            ..args(None, "sys", NODE)
+        };
+        assert_eq!(no_pool_open(&forwarded), Err(NOT_FOUND));
+        // Below any node: `IO`, the pool's absence (`init`'s wait for `/sys` ends on it).
+        for (path, flags) in [("etc/services.conf", 0), ("", 0), ("x", CREATE | WRITE)] {
+            assert_eq!(no_pool_open(&args(Some(5), path, flags)), Err(IO), "{path}");
+        }
     }
 }

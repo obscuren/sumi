@@ -10,7 +10,7 @@ use sumi_proto::input::{BUTTON, InputEvent, KEY, MAX_EVENTS, REL};
 use sumi_proto::{BUSY, NOT_FOUND, UNAVAILABLE, UNSUPPORTED, from_error, kind};
 
 use crate::reader::{Motion, Summary, key_name};
-use crate::{Dropping, Keys, Mouse, Nodes, PENDING_MAX};
+use crate::{Batch, Dropping, Keys, Mouse, Nodes, PENDING_MAX};
 
 const KBD: usize = 0;
 const MOUSE: usize = 1;
@@ -138,7 +138,9 @@ fn the_reader_closing_lets_a_new_reader_in() {
     // What the old reader had queued is not the new reader's.
     let sent = RefCell::new(Vec::new());
     n.flush(
-        |c, e| {
+        0,
+        |c, batch| {
+            let Batch::Events(e) = batch else { panic!() };
             sent.borrow_mut().push((c, e.to_vec()));
             Ok(())
         },
@@ -174,9 +176,16 @@ fn flush(n: &mut Nodes, result: Result<(), Error>) -> (Vec<(u64, usize)>, Vec<Dr
     let sent = RefCell::new(Vec::new());
     let logged = RefCell::new(Vec::new());
     n.flush(
-        |c, e| {
-            assert!((1..=MAX_EVENTS).contains(&e.len()));
-            sent.borrow_mut().push((c, e.len()));
+        n.retry_at().unwrap_or(0),
+        |c, batch| {
+            let count = match batch {
+                Batch::Events(e) => {
+                    assert!((1..=MAX_EVENTS).contains(&e.len()));
+                    e.len()
+                }
+                Batch::Reset(_) => 0,
+            };
+            sent.borrow_mut().push((c, count));
             result
         },
         |name, why| {
@@ -214,12 +223,15 @@ fn a_reader_that_cannot_take_events_is_logged_once_per_episode() {
     );
     for _ in 0..3 {
         n.push(KBD, key(4, 2, 0));
-        assert_eq!(flush(&mut n, Err(full)), (vec![(READER, 1)], vec![]));
+        assert_eq!(flush(&mut n, Err(full)), (vec![(READER, 0)], vec![]));
     }
     assert_eq!(n.reader(KBD), Some(READER));
     // It takes one again: the episode is over, and nothing is logged.
     n.push(KBD, key(4, 0, 0));
-    assert_eq!(flush(&mut n, Ok(())), (vec![(READER, 1)], vec![]));
+    assert_eq!(
+        flush(&mut n, Ok(())),
+        (vec![(READER, 0), (READER, 4)], vec![])
+    );
     // A new episode is logged again, once.
     n.push(KBD, key(4, 1, 0));
     let poor = Error::NoMemory;
@@ -228,7 +240,7 @@ fn a_reader_that_cannot_take_events_is_logged_once_per_episode() {
         (vec![(READER, 1)], vec![Dropping::Refused(poor)])
     );
     n.push(KBD, key(4, 1, 0));
-    assert_eq!(flush(&mut n, Err(poor)), (vec![(READER, 1)], vec![]));
+    assert_eq!(flush(&mut n, Err(poor)), (vec![(READER, 0)], vec![]));
 }
 
 #[test]
@@ -261,7 +273,7 @@ fn the_queue_is_bounded_and_a_full_one_is_logged_once() {
     assert_eq!(n.push(KBD, key(4, 1, 0)), Some(("kbd", Dropping::Full)));
     assert_eq!(n.push(KBD, key(4, 1, 0)), None);
     let (sent, logged) = flush(&mut n, Ok(()));
-    assert_eq!(sent.iter().map(|s| s.1).sum::<usize>(), PENDING_MAX);
+    assert_eq!(sent, [(READER, 0), (READER, 1)]);
     assert_eq!(logged, vec![]);
     // Recovered: a full queue starts a new episode.
     for t in 0..=PENDING_MAX as u64 {
@@ -388,4 +400,100 @@ fn motion_sums_an_interval() {
     m.add(&ev(REL, 1, -1));
     let s = m.take().unwrap();
     assert_eq!((s.dx, s.dy), (i32::MAX, i32::MIN));
+}
+
+fn lose_last_release(overflow: bool) {
+    let mut n = published();
+    n.open(Some(MOUSE_NODE), READER, "", 0).unwrap();
+    n.push(MOUSE, ev(BUTTON, 1, 1));
+    assert_eq!(flush(&mut n, Ok(())).0, [(READER, 1)]);
+    if overflow {
+        for _ in 0..PENDING_MAX {
+            n.push(MOUSE, ev(REL, 0, 1));
+        }
+    }
+    n.push(MOUSE, ev(BUTTON, 1, 0));
+    if !overflow {
+        n.flush(0, |_, _| Err(Error::ShouldWait), |_, _| {});
+    }
+    // No further IRQ. A zero count in the test trace denotes the barrier.
+    assert_eq!(flush(&mut n, Ok(())).0, [(READER, 0)]);
+    assert!(flush(&mut n, Ok(())).0.is_empty());
+}
+
+#[test]
+fn reset_after_final_release_lost_at_pending_bound() {
+    lose_last_release(true);
+}
+
+#[test]
+fn reset_after_final_release_lost_at_send() {
+    lose_last_release(false);
+}
+
+#[test]
+fn reset_is_paced_per_reader_and_cannot_be_overtaken() {
+    let mut n = published();
+    n.open(Some(KBD_NODE), READER, "", 0).unwrap();
+    n.open(Some(MOUSE_NODE), SECOND, "", 0).unwrap();
+    n.push(KBD, key(4, 1, 1));
+    flush(&mut n, Err(Error::ShouldWait));
+    let at = n.retry_at().unwrap();
+    n.push(KBD, key(5, 1, 2));
+    n.push(MOUSE, ev(REL, 0, 9));
+    n.flush(
+        at - 1,
+        |id, b| {
+            assert_eq!(id, SECOND);
+            assert!(matches!(b, Batch::Events(_)));
+            Ok(())
+        },
+        |_, _| panic!(),
+    );
+    n.flush(
+        at,
+        |id, b| {
+            assert_eq!((id, b), (READER, Batch::Reset(1)));
+            Err(Error::NoMemory)
+        },
+        |_, _| panic!(),
+    );
+    assert_eq!(n.retry_at(), Some(at + crate::RETRY_NS));
+    assert_eq!(flush(&mut n, Ok(())).0, [(READER, 0), (READER, 1)]);
+    assert_eq!(n.retry_at(), None);
+    n.push(KBD, key(5, 0, 3));
+    flush(&mut n, Err(Error::ShouldWait));
+    n.flush(
+        n.retry_at().unwrap(),
+        |_, b| {
+            assert_eq!(b, Batch::Reset(2));
+            Err(Error::ShouldWait)
+        },
+        |_, _| panic!(),
+    );
+    n.closed(READER);
+    n.open(Some(KBD_NODE), 300, "", 0).unwrap();
+    assert_eq!(n.retry_at(), None);
+    assert!(flush(&mut n, Ok(())).0.is_empty());
+}
+
+#[test]
+fn explicit_release_after_restart_clears_the_previous_drivers_press() {
+    let mut mouse = Mouse::new();
+    assert_eq!(
+        mouse.virtio_button(0x110, false, 10),
+        Some(InputEvent {
+            kind: BUTTON,
+            code: 1,
+            value: 0,
+            time_ns: 10,
+        })
+    );
+    assert_eq!(mouse.virtio_button(0x110, true, 11).unwrap().value, 1);
+    assert_eq!(mouse.events(0, 0, 0, 1, 12).count(), 0);
+    assert_eq!(mouse.virtio_button(0x113, true, 13), None);
+    assert_eq!(mouse.virtio_button(0x10f, true, 14), None);
+    assert_eq!(mouse.virtio_button(0x111, true, 15).unwrap().code, 2);
+    assert_eq!(mouse.virtio_button(0x112, true, 16).unwrap().code, 3);
+    assert_eq!(mouse.motion([1, 0, 0], 17).count(), 1);
 }

@@ -1,0 +1,319 @@
+use super::*;
+#[test]
+fn f6_owns_the_final_row_until_protected_input_or_console_switch() {
+    let mut s = start();
+    assert!(s.row_hidden());
+    s.review(review(), (9, 18)).unwrap();
+    assert!(!s.row_hidden());
+    assert!(s.take().contains(&Action::Row));
+    assert!(!s.desktop_state().unwrap().enabled);
+    s.cancel_review();
+    assert!(s.row_hidden());
+    assert!(!s.take().contains(&Action::Row));
+    assert!(s.desktop_state().unwrap().enabled);
+    s.switch(1, 10);
+    assert!(!s.row_hidden());
+    assert!(s.take().contains(&Action::Row));
+}
+#[test]
+fn single_file_page_never_offers_a_second_selection() {
+    let mut s = start();
+    let q = Pick {
+        token: review().token,
+        app: "Editor",
+        first: "third",
+        purpose: Purpose::Page {
+            second: None,
+            number: 2,
+            count: 2,
+        },
+    };
+    s.picker(q, (8, 16)).unwrap();
+    let labels = s.review_view().unwrap().labels;
+    assert!(labels.contains(&NEXT));
+    assert!(!labels.contains(&OPEN[2]));
+}
+fn watch_form(s: &mut State) {
+    let q = ReviewWatch {
+        session: 33,
+        number: 4,
+        watch: Watch {
+            operation: CAPTURE,
+            generation: 2,
+            owner: 7,
+            target: 8,
+        },
+        requester: "org.sumi.reader".into(),
+        destination: "org.sumi.editor".into(),
+    };
+    s.review_watch(55, q, (8, 16)).unwrap();
+    assert!(s.watch().is_none());
+    s.take();
+    s.sent_state();
+    s.review_view().unwrap().arm(5);
+}
+#[test]
+fn denial_and_remember_never_start_capture() {
+    let mut s = start();
+    watch_form(&mut s);
+    key(&mut s, 0x15, 1);
+    assert!(s.reviewing());
+    key(&mut s, 0x15, 0);
+    key(&mut s, 7, 1);
+    assert!(!s.reviewing());
+    assert!(s.watch().is_none());
+    assert!(s.row_hidden());
+}
+#[test]
+fn trusted_stop_survives_without_any_shell() {
+    let mut s = start();
+    watch_form(&mut s);
+    key(&mut s, 0x12, 1);
+    assert_eq!(s.watch().unwrap().target, 8);
+    assert!(s.take().contains(&Action::Row));
+    assert!(!s.row_hidden());
+    assert!(
+        crate::status::row(&s, "", "")
+            .left_text()
+            .contains("Ctrl+Alt+Esc")
+    );
+    let epoch = s.pending_state().unwrap().epoch;
+    s.sent_state();
+    key(&mut s, 0x12, 0);
+    for code in [0xe0, 0xe2, 0x29] {
+        key(&mut s, code, 1)
+    }
+    assert!(s.watch().is_none());
+    let revoked = s.pending_state().unwrap();
+    assert!(revoked.epoch > epoch && revoked.watch.is_none());
+    s.sent_state();
+    for code in [0x29, 0xe2, 0xe0] {
+        key(&mut s, code, 0)
+    }
+    assert!(s.take_input().is_none());
+    s.received_frame(epoch);
+    assert!(!s.row_hidden());
+    s.received_frame(revoked.epoch);
+    assert!(s.row_hidden());
+}
+#[test]
+fn loss_of_seat_or_requester_withdraws_approval() {
+    for reason in 0..4 {
+        let mut s = start();
+        watch_form(&mut s);
+        key(&mut s, 0x12, 1);
+        s.stop_owner(54);
+        assert!(s.watch().is_some());
+        match reason {
+            0 => s.stop_owner(55),
+            1 => s.device_lost(),
+            2 => s.switch(1, 20),
+            _ => s.review(review(), (8, 16)).unwrap(),
+        }
+        assert!(s.pending_state().unwrap().watch.is_none());
+    }
+}
+fn review() -> Review<'static> {
+    Review {
+        token: Token {
+            session: 33,
+            number: 4,
+        },
+        rights: GEOMETRY | OVERLAY,
+        system: false,
+        code: [1; 32],
+        name: "Snow",
+        id: "org.sumi.snow",
+        explanation: "Follow the active window",
+    }
+}
+fn start() -> State {
+    let mut s = State::new(Config {
+        width: 1280,
+        height: 770,
+        full_height: 800,
+        crash_key: false,
+        log_frames: false,
+    });
+    s.register_desktop().unwrap();
+    s.switch(DESKTOP, 1);
+    s.take();
+    s.sent_state();
+    s
+}
+fn event(kind: u16, code: u16, value: i32) -> InputEvent {
+    InputEvent {
+        kind,
+        code,
+        value,
+        time_ns: 10,
+    }
+}
+fn key(s: &mut State, code: u16, v: i32) {
+    s.input(&event(input::KEY, code, v))
+}
+fn open(s: &mut State) {
+    s.review(review(), (9, 18)).unwrap();
+    s.take();
+    s.sent_state();
+    s.review_view().unwrap().arm(5);
+}
+#[test]
+fn picker_uses_its_own_choices_and_cancels_on_seat_loss() {
+    let mut s = start();
+    let q = Pick {
+        token: review().token,
+        app: "org.sumi.notes",
+        first: "one.txt",
+        purpose: Purpose::Open { second: "two.txt" },
+    };
+    s.picker(q, (9, 18)).unwrap();
+    s.review_view().unwrap().arm(5);
+    key(&mut s, 0x15, 1);
+    key(&mut s, 0x15, 0);
+    assert!(s.reviewing());
+    key(&mut s, 0x1f, 1);
+    key(&mut s, 0x1f, 0);
+    assert!(!s.reviewing());
+    assert!(s.take().iter().any(|a| matches!(
+        a,
+        Action::Consent {
+            choice: Choice::Remember,
+            ..
+        }
+    )));
+    s.picker(
+        Pick {
+            purpose: Purpose::Replace,
+            ..q
+        },
+        (9, 18),
+    )
+    .unwrap();
+    s.review_view().unwrap().arm(5);
+    key(&mut s, 0x16, 1);
+    key(&mut s, 0x16, 0);
+    assert!(s.reviewing());
+    s.switch(1, 11);
+    assert!(s.take().iter().any(|a| matches!(
+        a,
+        Action::Consent {
+            choice: Choice::Cancel,
+            ..
+        }
+    )));
+}
+#[test]
+fn review_owns_only_live_f6_and_fresh_presses() {
+    let mut s = start();
+    key(&mut s, 0x15, 1);
+    s.review(review(), (9, 18)).unwrap();
+    assert!(!s.desktop_state().unwrap().enabled);
+    assert_eq!(s.review(review(), (9, 18)), Err(BUSY));
+    key(&mut s, 7, 1);
+    key(&mut s, 7, 0);
+    assert!(s.reviewing());
+    s.review_view().unwrap().arm(5);
+    key(&mut s, 0x15, 2);
+    key(&mut s, 0x15, 1);
+    key(&mut s, 0x15, 0);
+    assert!(s.reviewing());
+    s.sent_state();
+    assert!(s.take_input().is_none());
+    key(&mut s, 0x15, 1);
+    key(&mut s, 0x15, 0);
+    assert!(!s.reviewing());
+    assert!(s.pending_state().unwrap().enabled);
+    s.sent_state();
+    assert!(s.take_input().is_none());
+    assert!(s.take().iter().any(|a| matches!(
+        a,
+        Action::Consent {
+            choice: Choice::Remember,
+            ..
+        }
+    )));
+}
+#[test]
+fn loss_switch_and_disconnect_cancel_and_do_not_replay() {
+    for case in 0..3 {
+        let mut s = start();
+        open(&mut s);
+        match case {
+            0 => s.switch(1, 11),
+            1 => s.disconnected(),
+            _ => s.retire_desktop(),
+        }
+        assert!(!s.reviewing());
+        assert_eq!(
+            s.take()
+                .iter()
+                .filter(|a| matches!(
+                    a,
+                    Action::Consent {
+                        choice: Choice::Cancel,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+        s.cancel_review();
+        assert!(s.take().is_empty());
+    }
+}
+#[test]
+fn no_permission_on_release_of_a_button_held_before_review() {
+    let mut s = start();
+    s.input(&event(input::BUTTON, 1, 1));
+    open(&mut s);
+    let b = s.consent.as_ref().unwrap().buttons[2];
+    s.input(&event(input::REL, 0, (b.x + 8) as i32 - 640));
+    let start = s.consent.as_ref().unwrap().y;
+    s.input(&event(input::REL, 1, (b.y + 8) as i32 - start as i32));
+    s.input(&event(input::BUTTON, 1, 0));
+    assert!(s.reviewing());
+    s.input(&event(input::BUTTON, 1, 1));
+    s.input(&event(input::BUTTON, 1, 0));
+    assert!(s.take().iter().any(|a| matches!(
+        a,
+        Action::Consent {
+            choice: Choice::Once,
+            ..
+        }
+    )));
+    s.sent_state();
+    assert!(s.take_input().is_none());
+}
+#[test]
+fn no_input_or_partial_paint_on_an_unusable_output() {
+    let mut s = start();
+    assert!(s.review(review(), (24, 30)).is_err());
+    assert!(s.desktop_state().unwrap().enabled);
+    s.switch(1, 1);
+    assert_eq!(s.review(review(), (8, 16)), Err(BUSY));
+}
+#[test]
+fn permission_screen_keeps_trusted_row_and_pitch_untouched() {
+    let mut s = start();
+    let mut cache = GlyphCache::new(
+        crate::status::FONT,
+        sumi_style::FONT_MONO_PX,
+        sumi_blit::Format {
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+        },
+    );
+    s.review(review(), cache.cell_size()).unwrap();
+    let mut fb = vec![0xaaaa_aaaa; 1300 * 800];
+    assert!(s.review_view().unwrap().draw(&mut cache, &mut fb, 1300));
+    assert!(fb.iter().any(|p| *p != 0xaaaa_aaaa));
+    for (y, r) in fb.chunks(1300).enumerate() {
+        assert!(
+            r[if y >= 770 { 0 } else { 1280 }..]
+                .iter()
+                .all(|p| *p == 0xaaaa_aaaa)
+        )
+    }
+}

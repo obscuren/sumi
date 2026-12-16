@@ -1,0 +1,142 @@
+use sumi_exchange::program::Program;
+/// Only entries returned by the session broker can be selected. A label
+/// cannot be treated as an executable path or as text for a shell.
+#[derive(Default)]
+pub struct Launcher {
+    all: Vec<Program>,
+    matches: Vec<usize>,
+    pub(crate) query: String,
+    pub(crate) selected: usize,
+    pub(crate) terminal: bool,
+    pub(crate) drafting: bool,
+    explicit: bool,
+    stale: bool,
+}
+impl Launcher {
+    pub const WIDTH: u32 = 448;
+    pub const HEIGHT: u32 = 304;
+    fn filter(&mut self) {
+        if self.drafting {
+            self.matches.clear();
+            return;
+        }
+        let s = self.query.trim().to_lowercase();
+        let rank = |p: &Program| {
+            [&p.title, &p.directory, &p.bundle]
+                .into_iter()
+                .map(|name| {
+                    let key = name.to_lowercase();
+                    if s.is_empty() || key == s {
+                        0
+                    } else if key.starts_with(&s) {
+                        1
+                    } else if key.contains(&s) {
+                        2
+                    } else {
+                        3
+                    }
+                })
+                .min()
+                .unwrap()
+        };
+        self.matches = (0..self.all.len())
+            .filter(|&i| rank(&self.all[i]) < 3)
+            .collect();
+        self.matches.sort_by_cached_key(|&i| {
+            let p = &self.all[i];
+            (rank(p), p.title.to_lowercase(), p.directory.clone())
+        });
+        self.selected = 0;
+        self.explicit = false;
+        self.stale = false;
+    }
+    pub fn toggle_mode(&mut self) {
+        if self.terminal {
+            self.drafting = !self.drafting;
+            self.query.clear();
+            self.filter();
+        }
+    }
+    pub fn selection(&self, serial: u64) -> Option<sumi_exchange::program::Message> {
+        use sumi_exchange::program::{Message, valid_draft};
+        if self.drafting {
+            return valid_draft(&self.query)
+                .then(|| Message::Terminal(serial, Some(self.query.clone())));
+        }
+        self.chosen().map(|id| Message::Open(serial, id))
+    }
+    pub fn reset(&mut self) {
+        self.drafting = false;
+        self.query.clear();
+        self.filter();
+    }
+    pub fn refresh(&mut self, rows: Vec<Program>) {
+        let old = self.current().map(|p| p.id);
+        let explicit = self.explicit;
+        let stale = self.stale;
+        self.all = rows;
+        self.filter();
+        if let Some(id) = old {
+            if let Some(i) = self.matches.iter().position(|&i| self.all[i].id == id) {
+                self.selected = i;
+                self.explicit = explicit;
+                self.stale = stale;
+            } else {
+                self.stale = true;
+            }
+        }
+    }
+    pub fn insert(&mut self, s: &str) {
+        if self.drafting && !s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return;
+        }
+        if self.query.len() + s.len() <= 128 && !s.chars().any(char::is_control) {
+            self.query.push_str(s);
+            self.filter();
+        }
+    }
+    pub fn backspace(&mut self) {
+        self.query.pop();
+        self.filter();
+    }
+    pub fn step(&mut self, delta: i32) {
+        if self.matches.is_empty() {
+            return;
+        }
+        self.selected = (self.selected as i64 + i64::from(delta))
+            .rem_euclid(self.matches.len() as i64) as usize;
+        self.explicit = true;
+        self.stale = false;
+    }
+    fn current(&self) -> Option<&Program> {
+        self.matches.get(self.selected).map(|&i| &self.all[i])
+    }
+    pub fn chosen(&self) -> Option<u64> {
+        let p = self.current()?;
+        if self.stale
+            || !p.available
+            || (!self.explicit
+                && self
+                    .matches
+                    .iter()
+                    .filter(|&&i| self.all[i].title.eq_ignore_ascii_case(&p.title))
+                    .count()
+                    > 1)
+        {
+            return None;
+        }
+        Some(p.id)
+    }
+    pub fn visible(&self) -> impl Iterator<Item = (usize, &Program)> {
+        self.matches
+            .iter()
+            .enumerate()
+            .skip(
+                self.selected
+                    .saturating_sub(4)
+                    .min(self.matches.len().saturating_sub(8)),
+            )
+            .take(8)
+            .map(|(i, &j)| (i, &self.all[j]))
+    }
+}

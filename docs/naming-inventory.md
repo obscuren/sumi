@@ -615,7 +615,7 @@ processes, `mmap`, time, termios, `isatty`, `getrandom`; signals accepted, never
 
 | Where | Names | Verdict |
 |---|---|---|
-| `/boot/bin`, services boot | `selftest`, `nschild`, `startup_child`, `opener`, `crashy`, `alwayscrash`, `hog`, `keeper`, `hello-std`, `std-rules`, `std-child` | |
+| `/boot/bin`, services boot | `selftest`, `nschild`, `startup_child`, `opener`, `crashy`, `alwayscrash`, `stopper`, `hog`, `keeper`, `hello-std`, `std-rules`, `std-child` | |
 | `/boot/bin`, consoles boot | `screentest`, `termtest`, `rawcrash`, `borrowtest`, `warner` | |
 | `/boot/bin`, login boot | `verifytest`, `checker` | |
 | `/sys/bin` (= `/bin`), login boot | `stdfs`, `filler`, `sessiontest`, `fakelogin`, `fakebox`, `stacktest`, `bigstack`, `ttytest`, `chello`, `chello-static`, `cstack`, `cterm` | |

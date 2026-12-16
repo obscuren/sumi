@@ -862,7 +862,7 @@ impl Job {
     /// not nest). Thread context, with interrupts on and no spinning lock held (asserted).
     pub fn kill(self: &Arc<Self>) {
         assert!(
-            x86_64::instructions::interrupts::are_enabled(),
+            crate::arch::interrupts::are_enabled(),
             "job: a kill with interrupts off"
         );
         // Put back as this returns, with no lock held (see `sched::raise_ceiling`).
@@ -1118,7 +1118,8 @@ impl Drop for Job {
     /// nothing is left in the lists or charged.
     fn drop(&mut self) {
         let lists = self.lists.get_mut();
-        debug_assert!(lists.processes.is_empty() && lists.children.first.is_null());
+        debug_assert!(lists.processes.is_empty());
+        debug_assert!(lists.children.first.is_null());
         debug_assert_eq!(
             self.usage(),
             JobLimits::default(),
@@ -1328,7 +1329,7 @@ impl SuspendToken {
             .expect("a new token has one holder")
             .applied = true;
         assert!(
-            x86_64::instructions::interrupts::are_enabled(),
+            crate::arch::interrupts::are_enabled(),
             "job: a suspend with interrupts off"
         );
         // Put back once the IPIs are sent, with no lock held (see `sched::raise_ceiling`).
@@ -1353,7 +1354,7 @@ impl Drop for SuspendToken {
     fn drop(&mut self) {
         if self.applied {
             assert!(
-                x86_64::instructions::interrupts::are_enabled(),
+                crate::arch::interrupts::are_enabled(),
                 "job: a suspend token dropped with interrupts off"
             );
             // Put back as the walk ends, with no lock held (see `sched::raise_ceiling`).
@@ -2173,7 +2174,7 @@ mod tests {
         *STORM.lock() = Some(jobs.each_ref().map(|j| Arc::clone(j)));
         RESERVED_REFUSED.store(0, Ordering::SeqCst);
         OPEN_REFUSED.store(0, Ordering::SeqCst);
-        let cores = crate::arch::x86_64::smp::cores();
+        let cores = crate::arch::smp::cores();
         let threads: Vec<_> = (0..4)
             .map(|i| {
                 crate::sched::spawn_kernel_on(i % cores, charge_storm, "charge-storm")
@@ -2314,7 +2315,7 @@ mod tests {
         // walk's visit twice (once copied, once stepped) would leave it at 1.
         let top = child(&Job::root(), UNLIMITED);
         *RACE_TOP.lock() = Some(Arc::clone(&top));
-        let cores = crate::arch::x86_64::smp::cores();
+        let cores = crate::arch::smp::cores();
         let threads = [
             crate::sched::spawn_kernel_on(0, race_tokens, "race-tokens"),
             crate::sched::spawn_kernel_on(1 % cores, race_jobs, "race-jobs"),

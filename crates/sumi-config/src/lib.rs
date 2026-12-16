@@ -46,8 +46,17 @@ pub const PROCESS_LIST_HOLDER: &str = "privd";
 pub const CODE_AUTHORITY_HOLDERS: &[&str] = &["ramfsd", "kurafsd"];
 /// The namespace service's name: `init` starts it itself (§12.5), so no node may take it.
 pub const NAMESPACE: &str = "nsd";
-/// Where programs come from: a node's `program` lies below it.
+/// Where programs come from: a node's `program` lies below it (or, in the second stage, below
+/// [`SYS`]).
 pub const BOOT: &str = "/boot";
+/// The sealed system (phase 10 stage 4, R93): `kurafsd`'s volume `sys`. A second-stage node's
+/// `program` may lie below it ([`two_stage`]).
+pub const SYS: &str = "/sys";
+/// The first stage of the service configuration (R93): what `init` starts from the ramdisk.
+pub const BOOT_CONFIG: &str = "/boot/etc/services.conf";
+/// The second stage of the service configuration (R93): what `init` starts once the first
+/// stage serves [`SYS`] ([`two_stage`]).
+pub const SYSTEM_CONFIG: &str = "/sys/etc/services.conf";
 /// Where drivers publish: a driver's `publish` paths lie below it.
 pub const DEV: &str = "/dev";
 /// The longest node name, in bytes.
@@ -59,11 +68,34 @@ pub const STORAGE_NODE: &str = "/admin/kurafs-storage";
 /// Where a service's own volume appears in its view: this and its node name
 /// (`/var/private/NAME`), added by `init` with Derive's `add` (decision C1).
 pub const STORAGE_VIEW_PREFIX: &str = "/var/private/";
+/// Where `init` binds the power node (shutdown spec §5.4): `shutdown` schedules and cancels a
+/// power-off or reboot there. No node publishes at, inside or above it, and no view keeps it
+/// but [`POWER_NODE_HOLDER`]'s ([`Config::check`]); `/admin` and `/` are kept by nobody.
+pub const POWER_NODE: &str = "/admin/power";
+/// The one node whose view may keep [`POWER_NODE`]: `privd` hands it on to the programs it
+/// starts as root (`session_view::ROOT_EXTRA`).
+pub const POWER_NODE_HOLDER: &str = "privd";
+/// Where `dispd` serves the notices `init` sends it (shutdown spec §6.3). Only `init`'s view
+/// reaches it: [`Config::check`] refuses any other node's view that keeps it, a path inside
+/// it, or one above it.
+pub const NOTICE_NODE: &str = "/admin/display/notice";
+/// How long a service gets to stop when `init` asks it to, in seconds, when no `stop_wait`
+/// says otherwise (shutdown spec §6.4.1).
+pub const DEFAULT_STOP_WAIT_S: u32 = 2;
+/// The most a `stop_wait` may be, in seconds.
+pub const STOP_WAIT_MAX_S: u32 = 120;
 /// The node name the storage node is published under (`publish = storage:/admin/kurafs-storage`).
 const STORAGE_NODE_NAME: &str = "storage";
 /// A node with `storage` keeps no path at or inside this one: its add would lie inside a kept
 /// path, which Derive refuses (`BAD_PATH`).
 const STORAGE_VIEW_TOP: &str = "/var";
+/// The raw disk (phase 10 stage 4, R81, R85): only [`DISK_HOLDER`]'s view keeps it, and only
+/// this exact path. [`Config::check`] refuses any other keep of it, of a path below it, of
+/// `/dev` whole or of `/`, unless the node has `raw_disk = yes` in a configuration without
+/// [`DISK_HOLDER`].
+pub const RAW_DISK: &str = "/dev/blk0";
+/// The one node whose view keeps [`RAW_DISK`]: the Kura file service.
+pub const DISK_HOLDER: &str = "kurafsd";
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
 pub const KEEP_MAX: usize = 64;
 /// The most words a service's `args` holds (consoles spec §11.2: its supervisor passes them
@@ -173,12 +205,6 @@ pub enum Grant {
     /// `private/<node>/` in the ramdisk, which `init` never serves under `/boot`, named
     /// `private:<file>` in its bootstrap (`init`'s direct children only).
     Private,
-    /// The system image (phase 7.7): a handle to the read-only memory object the boot loader
-    /// loaded beside the ramdisk, named `sysimage` in its bootstrap, with the rights `init`
-    /// holds on it (`SYSIMAGE_RIGHTS`: read, map, execute, duplicate, transfer; never
-    /// write). It is the one object whose pages may be mapped executable, so it goes to the
-    /// service that serves it as files and to nothing else (`init`'s direct children only).
-    SystemImage,
     /// The code authority (phase 7.8): a handle with `CODE`, with which its holder freezes a
     /// memory object into code (`vmo_freeze`: nobody writes it again, and the new handle
     /// maps executable), named `code_authority` in its bootstrap, with
@@ -205,7 +231,6 @@ impl Grant {
             Grant::LogSource => "log_source",
             Grant::Framebuffer => "framebuffer",
             Grant::Private => "private",
-            Grant::SystemImage => "system_image",
             Grant::CodeAuthority => "code_authority",
             Grant::ProcessList => "process_list",
         }
@@ -218,6 +243,8 @@ pub enum Storage {
     /// A Kura volume of its own, `service/NAME` in `kurafsd`'s pool, which `init` adds to its
     /// view at `/var/private/NAME` and hands over as the start handle `storage`.
     Own,
+    /// As `Own`, with a persistent volume limit in bytes.
+    OwnLimited(u64),
 }
 
 /// The devices a driver is for (§13.1).
@@ -225,8 +252,20 @@ pub enum Storage {
 pub enum Match {
     /// `pci:vvvv:dddd`: a PCI function with this vendor and device id (4 hex digits each).
     Pci { vendor: u16, device: u16 },
+    /// `pci:vvvv:dddd@bb:ss.f` additionally fixes the bus, slot and function.
+    PciAt { vendor: u16, device: u16, bdf: u16 },
     /// `isa:name`: a fixed ISA device the device manager knows by name.
     Isa(String),
+}
+
+impl Match {
+    pub fn accepts_pci(&self, vid: u16, did: u16, requester: u16) -> bool {
+        match *self {
+            Self::Pci { vendor, device } => (vendor, device) == (vid, did),
+            Self::PciAt { vendor, device, bdf } => (vendor, device, bdf) == (vid, did, requester),
+            Self::Isa(_) => false,
+        }
+    }
 }
 
 /// A frames or kernel-bytes amount in `limits`: exact (`frames:8192`), or a share of the same
@@ -328,6 +367,16 @@ pub struct KeyLines {
     pub limits: u32,
     pub keep_reserve: u32,
     pub storage: u32,
+    pub stop_wait: u32,
+    pub raw_disk: u32,
+}
+
+/// Start policy for the optional windowd and appd services.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Desktop {
+    Off,
+    FirstF6,
+    Boot,
 }
 
 /// One section of a configuration.
@@ -339,11 +388,14 @@ pub struct Node {
     pub line: u32,
     /// `init` or a supervisor's name (services.conf); a driver has none.
     pub parent: Option<String>,
-    /// The ELF to start, a path below `/boot` (a supervisor runs `supervisor`, so it has none).
+    /// The ELF to start, a path below `/boot`, or in the second stage below `/sys` ([`two_stage`])
+    /// (a supervisor runs `supervisor`, so it has none).
     pub program: Option<String>,
-    /// A service's `args`: the arguments its supervisor passes after the program's own name
-    /// (at most [`ARGS_MAX`] words of at most [`ARG_LEN_MAX`] bytes; no quoting).
+    /// A service's or a supervisor's `args`: the arguments its supervisor passes after the
+    /// program's own name (at most [`ARGS_MAX`] words of at most [`ARG_LEN_MAX`] bytes; no
+    /// quoting). A supervisor's go to `supervisor` (its test argument `stop_after_ms`).
     pub args: Vec<String>,
+    pub desktop: Option<Desktop>,
     pub restart: Restart,
     pub max_restarts: u32,
     pub window_s: u32,
@@ -369,6 +421,17 @@ pub struct Node {
     /// with an earlier node publishing `storage:` at [`STORAGE_NODE`], and no keep at or inside
     /// `/var` (see [`Config::check`]).
     pub storage: Option<Storage>,
+    /// `raw_disk = yes` (phase 10 stage 4, R85): its view may keep [`RAW_DISK`], `/dev` whole
+    /// or paths below the disk. Only in a configuration without [`DISK_HOLDER`] (the services
+    /// boot's tests), and never on [`DISK_HOLDER`] itself. A child's view is derived from its
+    /// supervisor's, so a supervisor above such a node needs it too.
+    pub raw_disk: bool,
+    /// How long its supervisor waits for it to stop when asked, in seconds (`stop_wait`,
+    /// 1..=[`STOP_WAIT_MAX_S`]): [`DEFAULT_STOP_WAIT_S`] for a service or a driver; for a
+    /// supervisor that does not say, one more than the sum of its children's, worked out by
+    /// [`parse`] (children first, so a nested supervisor counts its own), and a written one
+    /// below that is refused by [`Config::check`].
+    pub stop_wait_s: u32,
     /// A driver's `match`.
     pub matches: Option<Match>,
     pub key_lines: KeyLines,
@@ -441,12 +504,15 @@ enum Key {
     Limits,
     Match,
     Args,
+    Desktop,
     KeepReserve,
     Storage,
+    StopWait,
+    RawDisk,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 16] = [
+    const ALL: [(&'static str, Key); 19] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -461,8 +527,11 @@ impl Key {
         ("limits", Key::Limits),
         ("match", Key::Match),
         ("args", Key::Args),
+        ("desktop", Key::Desktop),
         ("keep_reserve", Key::KeepReserve),
         ("storage", Key::Storage),
+        ("raw_disk", Key::RawDisk),
+        ("stop_wait", Key::StopWait),
     ];
 
     fn from_word(word: &str) -> Option<Key> {
@@ -470,15 +539,16 @@ impl Key {
     }
 
     /// Whether a section of `kind` takes this key. A supervisor runs `supervisor`, so it has no
-    /// `program` and no `args`; only drivers `match`; drivers get an empty namespace, no grants
-    /// and no `args`; only services take `keep_reserve` and `storage`. A driver takes `parent`
-    /// in the grammar only so that `check_drivers` can name the line.
+    /// `program` (its `args` go to `supervisor`: the test argument `stop_after_ms`); only
+    /// drivers `match`; drivers get an empty namespace, no grants and no `args`; only services
+    /// take `keep_reserve` and `storage`. A driver takes `parent` in the grammar only so that
+    /// `check_drivers` can name the line.
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
-            (Key::Args | Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
+            (Key::Desktop | Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
-            (Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
+            (Key::Args | Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
         }
     }
@@ -556,7 +626,6 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
             Grant::LogSource,
             Grant::Framebuffer,
             Grant::Private,
-            Grant::SystemImage,
             Grant::CodeAuthority,
             Grant::ProcessList,
         ]
@@ -572,6 +641,33 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
         return Err("grant app needs job".to_string());
     }
     Ok(grants)
+}
+
+/// Persistent pool bytes, independent of the service's memory limits.
+fn storage_size(text: &str) -> Option<Storage> {
+    let mut args = text.split_whitespace();
+    if args.next()? != "own" {
+        return None;
+    }
+    let size = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    let digits = size.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    if !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(match size.strip_prefix(digits)? {
+            "" => 1,
+            "K" | "KiB" => 1024,
+            "M" | "MiB" => 1 << 20,
+            "G" | "GiB" => 1 << 30,
+            _ => return None,
+        })?;
+    (n >= 8192).then_some(Storage::OwnLimited(n))
 }
 
 fn limits(value: &str) -> Result<Limits, String> {
@@ -647,9 +743,22 @@ fn match_(value: &str) -> Result<Match, String> {
         }
     };
     if let Some(ids) = value.strip_prefix("pci:") {
+        let (ids, at) = ids.split_once('@').map_or((ids, None), |(ids, at)| (ids, Some(at)));
         let (vendor, device) = ids.split_once(':').ok_or_else(bad)?;
         match (hex4(vendor), hex4(device)) {
-            (Some(vendor), Some(device)) => Ok(Match::Pci { vendor, device }),
+            (Some(vendor), Some(device)) => {
+                let Some(at) = at else { return Ok(Match::Pci { vendor, device }); };
+                let (bus, rest) = at.split_once(':').ok_or_else(bad)?;
+                let (slot, function) = rest.split_once('.').ok_or_else(bad)?;
+                let hex = |s: &str, len, max| {
+                    (s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u16::from_str_radix(s, 16).ok()).flatten().filter(|&n| n <= max)
+                };
+                let bdf = (hex(bus, 2, 255).ok_or_else(bad)? << 8)
+                    | (hex(slot, 2, 31).ok_or_else(bad)? << 3)
+                    | hex(function, 1, 7).ok_or_else(bad)?;
+                Ok(Match::PciAt { vendor, device, bdf })
+            }
             _ => Err(bad()),
         }
     } else if let Some(name) = value.strip_prefix("isa:") {
@@ -750,6 +859,14 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             lines.limits = line;
         }
         Key::Match => node.matches = Some(match_(value)?),
+        Key::Desktop => {
+            node.desktop = Some(match value {
+                "off" => Desktop::Off,
+                "first-f6" => Desktop::FirstF6,
+                "boot" => Desktop::Boot,
+                _ => return Err("desktop must be off, first-f6 or boot".to_string()),
+            });
+        }
         Key::Args => node.args = args(value)?,
         Key::KeepReserve => {
             node.keep_reserve = match value {
@@ -759,12 +876,32 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             };
             lines.keep_reserve = line;
         }
+        Key::StopWait => {
+            node.stop_wait_s = number(value)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (1..=STOP_WAIT_MAX_S).contains(n))
+                .ok_or_else(|| {
+                    format!("bad stop_wait \"{value}\" (1 to {STOP_WAIT_MAX_S} seconds)")
+                })?;
+            lines.stop_wait = line;
+        }
         Key::Storage => {
             node.storage = match value {
                 "own" => Some(Storage::Own),
+                x if x.split_whitespace().next() == Some("own") => {
+                    Some(storage_size(x).ok_or_else(|| format!("bad storage \"{value}\" (own)"))?)
+                }
                 _ => return Err(format!("bad storage \"{value}\" (own)")),
             };
             lines.storage = line;
+        }
+        Key::RawDisk => {
+            node.raw_disk = match value {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(format!("bad raw_disk \"{value}\" (yes or no)")),
+            };
+            lines.raw_disk = line;
         }
     }
     Ok(())
@@ -804,6 +941,7 @@ fn section(inner: &str, line: u32) -> Result<Node, ConfigError> {
         window_s: DEFAULT_WINDOW_S,
         backoff_min_ms: DEFAULT_BACKOFF_MIN_MS,
         backoff_max_ms: DEFAULT_BACKOFF_MAX_MS,
+        stop_wait_s: DEFAULT_STOP_WAIT_S,
         ..Node::default()
     })
 }
@@ -894,7 +1032,50 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     if let Some(last) = nodes.last() {
         finish(last)?;
     }
+    work_out_stop_waits(&mut nodes);
     Ok(Config { nodes })
+}
+
+/// The two stages of the service configuration (phase 10 stage 4, R93): `first`, the text of
+/// [`BOOT_CONFIG`], and `second`, the text of [`SYSTEM_CONFIG`]. Each is parsed, and the two
+/// are checked as one configuration ([`Config::check`] with `/` as `init`'s bind scope, the
+/// second stage's nodes after the first's), so every rule between nodes (names, the raw disk,
+/// the code authority, storage, publish paths) holds across them; then:
+/// - a first-stage node's `program` lies below `/boot` (it starts before `/sys` is served),
+///   a second-stage node's below `/boot` or [`SYS`];
+/// - a second-stage node's `parent` is `init` or a supervisor of the second stage (a
+///   first-stage supervisor read its children before the second stage existed).
+///
+/// An error's line is in the file of the node it is about. Returns the two stages apart.
+pub fn two_stage(first: &str, second: &str) -> Result<(Config, Config), ConfigError> {
+    let first = parse(first)?;
+    let second = parse(second)?;
+    let both = Config {
+        nodes: first.nodes.iter().chain(&second.nodes).cloned().collect(),
+    };
+    both.check_stages("/", first.nodes.len())?;
+    Ok((first, second))
+}
+
+/// Fills in the `stop_wait` of each supervisor that does not write one: one more than the sum
+/// of its children's. A child comes after its parent in a checked file, so going backwards
+/// finishes the children first and a nested supervisor counts its own worked-out value.
+fn work_out_stop_waits(nodes: &mut [Node]) {
+    for at in (0..nodes.len()).rev() {
+        if nodes[at].kind != Kind::Supervisor || nodes[at].key_lines.stop_wait != 0 {
+            continue;
+        }
+        let name = nodes[at].name.clone();
+        nodes[at].stop_wait_s = children_stop_wait(nodes, &name);
+    }
+}
+
+/// One more than the sum of the `stop_wait`s of the nodes whose parent is `name`.
+fn children_stop_wait(nodes: &[Node], name: &str) -> u32 {
+    nodes
+        .iter()
+        .filter(|n| n.parent.as_deref() == Some(name))
+        .fold(1u32, |sum, n| sum.saturating_add(n.stop_wait_s))
 }
 
 /// Where a node's parent stands, for [`Config::check`].
@@ -927,8 +1108,25 @@ impl Config {
     ///   node: phase 10 stage 3, decision C2);
     /// - `storage` only for `init`'s direct children, with an earlier node publishing the node
     ///   `storage` at [`STORAGE_NODE`], and with no keep at or inside `/var` (the add at
-    ///   [`STORAGE_VIEW_PREFIX`]`NAME` would lie inside it).
+    ///   [`STORAGE_VIEW_PREFIX`]`NAME` would lie inside it);
+    /// - no view keeps [`RAW_DISK`], a path below it, `/dev` whole or `/`, but
+    ///   [`DISK_HOLDER`]'s, which keeps [`RAW_DISK`] exactly, and a `raw_disk = yes` node's;
+    ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85).
+    /// - no node publishes at, inside or above [`POWER_NODE`] (`init` binds it), and no view
+    ///   keeps it, a path inside it or one above it (`/admin`, `/`) but [`POWER_NODE_HOLDER`]'s,
+    ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or a path
+    ///   inside or above it (only `init`'s view reaches it);
+    /// - each `stop_wait` is 1..=[`STOP_WAIT_MAX_S`], and a supervisor's is at least one more
+    ///   than the sum of its children's.
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
+        self.check_stages(root_scope, self.nodes.len())
+    }
+
+    /// [`Config::check`] of two stages in one list (R93, [`two_stage`]): the nodes from
+    /// `second_from` on are the second stage's, whose programs may also lie below [`SYS`] and
+    /// whose parents are `init` or a supervisor of their own stage.
+    fn check_stages(&self, root_scope: &str, second_from: usize) -> Result<(), ConfigError> {
+        let disk_holder = self.nodes.iter().any(|n| n.name == DISK_HOLDER);
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
             check_name(node, earlier)?;
@@ -956,10 +1154,36 @@ impl Config {
                     None => return error(parent_line, format!("unknown parent \"{name}\"")),
                 },
             };
+            let second = at >= second_from;
+            if second
+                && let Parent::Supervisor(p) = parent
+                && !self.nodes[second_from..at].iter().any(|n| n.name == p.name)
+            {
+                return error(
+                    parent_line,
+                    format!(
+                        "parent \"{}\" is a supervisor of the first stage, which has read its \
+                         children before the second stage is read",
+                        p.name
+                    ),
+                );
+            }
             if node.kind == Kind::Service && node.program.is_none() {
                 return error(node.line, "missing program".to_string());
             }
-            check_program(node)?;
+            if node.desktop.is_some()
+                && (node.name != "windowd"
+                    || node.program.as_deref() != Some("/boot/bin/windowd")
+                    || node.parent.as_deref() != Some(ROOT)
+                    || !earlier.iter().any(|d| {
+                        d.name == "dispd"
+                            && d.parent.as_deref() == Some(ROOT)
+                            && d.program.as_deref() == Some("/boot/bin/dispd")
+                    }))
+            {
+                return error(node.line, "desktop requires init's windowd after dispd".to_string());
+            }
+            check_program(node, second)?;
             check_reserves(node)?;
             // The process list sees every process on the system: `privd` alone, which shows
             // it only as a snapshot after the admin box (spec §5.4).
@@ -998,6 +1222,7 @@ impl Config {
                 );
             }
             check_keeps(node, &parent, &self.nodes)?;
+            check_raw_disk(node, disk_holder)?;
             check_storage(node, &parent, earlier)?;
             let (scope_owner, scope) = match parent {
                 Parent::Root => (ROOT, Some(root_scope)),
@@ -1020,13 +1245,18 @@ impl Config {
                 }
             }
             check_publish_overlap(node, earlier)?;
+            check_power_publish(node)?;
+        }
+        // Validate parentage across stages before summing child deadlines.
+        for node in &self.nodes {
+            check_stop_wait(node, &self.nodes)?;
         }
         Ok(())
     }
 
     /// drivers.conf's rules (§13.1): only kind `driver`, names unique, no `parent`, a `match`
     /// and a `program` (below `/boot`), no reserve above its cap (as in [`Config::check`]), and
-    /// every `publish` path below `/dev`.
+    /// every `publish` path below `/dev`, and each `stop_wait` in range.
     pub fn check_drivers(&self) -> Result<(), ConfigError> {
         for (at, node) in self.nodes.iter().enumerate() {
             if node.kind != Kind::Driver {
@@ -1039,13 +1269,19 @@ impl Config {
                     "a driver has no parent".to_string(),
                 );
             }
+            if let Some(Match::PciAt { bdf, .. }) = &node.matches
+                && self.nodes[..at].iter().any(|other|
+                    matches!(&other.matches, Some(Match::PciAt { bdf: used, .. }) if used == bdf))
+            {
+                return error(node.line, "duplicate PCI function".to_string());
+            }
             if node.matches.is_none() {
                 return error(node.line, "missing match".to_string());
             }
             if node.program.is_none() {
                 return error(node.line, "missing program".to_string());
             }
-            check_program(node)?;
+            check_program(node, false)?;
             check_reserves(node)?;
             for (_, path) in &node.publish {
                 if !below(path, DEV) {
@@ -1056,8 +1292,17 @@ impl Config {
                 }
             }
             check_publish_overlap(node, &self.nodes[..at])?;
+            check_stop_wait(node, &self.nodes)?;
         }
         Ok(())
+    }
+
+    /// Whether a node publishes `path` itself (a bare path or a node pair's path; not a path
+    /// below or above one): `init` reads the second stage only if the first publishes [`SYS`].
+    pub fn publishes(&self, path: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.publish.iter().any(|(_, p)| p == path))
     }
 
     /// The nodes whose `parent` is `name`, in file order.
@@ -1087,11 +1332,17 @@ fn check_name(node: &Node, earlier: &[Node]) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn check_program(node: &Node) -> Result<(), ConfigError> {
+/// A node's `program` lies below `/boot`, or with `sys` (a second-stage node, R93) below
+/// `/boot` or [`SYS`].
+fn check_program(node: &Node, sys: bool) -> Result<(), ConfigError> {
     match &node.program {
-        Some(p) if !below(p, BOOT) => error(
+        Some(p) if !below(p, BOOT) && !(sys && below(p, SYS)) => error(
             node.at(node.key_lines.program),
-            format!("program \"{p}\" is not under {BOOT}/"),
+            if sys {
+                format!("program \"{p}\" is not under {BOOT}/ or {SYS}/")
+            } else {
+                format!("program \"{p}\" is not under {BOOT}/")
+            },
         ),
         _ => Ok(()),
     }
@@ -1160,6 +1411,48 @@ fn check_publish_overlap(node: &Node, earlier: &[Node]) -> Result<(), ConfigErro
     Ok(())
 }
 
+/// No node publishes at, inside or above [`POWER_NODE`]: it is `init`'s alone.
+fn check_power_publish(node: &Node) -> Result<(), ConfigError> {
+    for (_, path) in &node.publish {
+        if inside(path, POWER_NODE) || inside(POWER_NODE, path) {
+            return error(
+                node.at(node.key_lines.publish),
+                format!("publish path \"{path}\" overlaps {POWER_NODE}, which {ROOT} binds"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A node's `stop_wait` is in range, and a supervisor's covers its children's: at least one
+/// more than the sum of theirs (spec §6.4.1). The children's are already worked out or
+/// checked, as a child comes after its parent.
+fn check_stop_wait(node: &Node, all: &[Node]) -> Result<(), ConfigError> {
+    let line = node.at(node.key_lines.stop_wait);
+    if !(1..=STOP_WAIT_MAX_S).contains(&node.stop_wait_s) {
+        return error(
+            line,
+            format!(
+                "stop_wait {} is outside 1 to {STOP_WAIT_MAX_S} seconds",
+                node.stop_wait_s
+            ),
+        );
+    }
+    if node.kind == Kind::Supervisor {
+        let least = children_stop_wait(all, &node.name);
+        if node.stop_wait_s < least {
+            return error(
+                line,
+                format!(
+                    "stop_wait {} is below {least}: its children's stop_waits and 1 more",
+                    node.stop_wait_s
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A node's `storage` (decision C2): only below `init`, with an earlier node that publishes
 /// the node `storage` at [`STORAGE_NODE`], and with no keep at or inside `/var`.
 fn check_storage(node: &Node, parent: &Parent<'_>, earlier: &[Node]) -> Result<(), ConfigError> {
@@ -1203,6 +1496,46 @@ fn check_storage(node: &Node, parent: &Parent<'_>, earlier: &[Node]) -> Result<(
     Ok(())
 }
 
+/// The raw disk (R81, R85): `raw_disk` only in a configuration without [`DISK_HOLDER`]
+/// (`disk_holder`) and not on it; then no keep of [`RAW_DISK`], below it, or above it (`/dev`,
+/// `/`), but [`DISK_HOLDER`]'s keep of [`RAW_DISK`] itself and any keep of a `raw_disk` node.
+fn check_raw_disk(node: &Node, disk_holder: bool) -> Result<(), ConfigError> {
+    if node.raw_disk {
+        let line = node.at(node.key_lines.raw_disk);
+        if node.name == DISK_HOLDER {
+            return error(
+                line,
+                format!("raw_disk on {DISK_HOLDER}: it keeps the raw disk {RAW_DISK} by name"),
+            );
+        }
+        if disk_holder {
+            return error(
+                line,
+                format!(
+                    "raw_disk in a configuration with {DISK_HOLDER}: only its view keeps the raw \
+                     disk {RAW_DISK}"
+                ),
+            );
+        }
+        return Ok(());
+    }
+    let holder = node.name == DISK_HOLDER;
+    let raw = node
+        .view_keeps()
+        .into_iter()
+        .find(|&k| (inside(RAW_DISK, k) || inside(k, RAW_DISK)) && !(holder && k == RAW_DISK));
+    match raw {
+        Some(k) => error(
+            node.at(node.key_lines.ns),
+            format!(
+                "ns path \"{k}\" holds the raw disk {RAW_DISK}, which only {DISK_HOLDER}'s view \
+                 keeps (as {RAW_DISK} exactly)"
+            ),
+        ),
+        None => Ok(()),
+    }
+}
+
 /// The node's view: at most [`KEEP_MAX`] keeps, none holding [`STORAGE_NODE`], none inside
 /// another, none strictly below `/boot` or a path one of `all` publishes (mounts: `Derive` cannot keep what another server
 /// holds), each in its parent's view.
@@ -1218,6 +1551,30 @@ fn check_keeps(node: &Node, parent: &Parent<'_>, all: &[Node]) -> Result<(), Con
             return error(
                 line,
                 format!("ns path \"{k}\" holds {STORAGE_NODE}, which only {ROOT}'s view keeps"),
+            );
+        }
+        if (inside("/admin/kurafs", k) || inside(k, "/admin/kurafs"))
+            && (node.name != "privd" || *k != "/admin/kurafs")
+        {
+            return error(line, "only privd may keep /admin/kurafs".to_string());
+        }
+        // Only `init`'s view reaches the notice node (shutdown spec §8).
+        if inside(NOTICE_NODE, k) || inside(k, NOTICE_NODE) {
+            return error(
+                line,
+                format!("ns path \"{k}\" overlaps {NOTICE_NODE}, which only {ROOT}'s view keeps"),
+            );
+        }
+        // The power node: `privd`'s view alone keeps it (or a path inside it); no view keeps
+        // `/admin` or `/`, which would hold it.
+        let holds_power = inside(POWER_NODE, k);
+        let in_power = inside(k, POWER_NODE);
+        if (holds_power && k != &POWER_NODE) || (in_power && node.name != POWER_NODE_HOLDER) {
+            return error(
+                line,
+                format!(
+                    "ns path \"{k}\" holds {POWER_NODE}, which only {POWER_NODE_HOLDER}'s view keeps"
+                ),
             );
         }
         if below(k, BOOT) {

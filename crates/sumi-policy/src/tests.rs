@@ -66,6 +66,12 @@ fn parse_shipped_policy() {
             // Phase 7.6 (spec §5.2): the three account actions, as `accounts.change`.
             ("accounts.add", None, Some("admin"), true, 0),
             ("accounts.remove", None, Some("admin"), true, 0),
+            ("kura.usage", None, Some("admin"), true, 0),
+            ("kura.snap", None, Some("admin"), true, 0),
+            ("kura.quota", None, Some("admin"), true, 0),
+            ("kura.volume", None, Some("admin"), true, 0),
+            ("kura.clean", None, Some("admin"), true, 0),
+            ("kura.purge", None, Some("admin"), true, 0),
             ("accounts.groups", None, Some("admin"), true, 0),
             ("run-as-root", None, Some("admin"), true, 5 * MINUTE),
             // Phase 7.6 (spec §5.4): `ps -a`, remembered as `run-as-root` (ruling 76-C7).
@@ -74,7 +80,7 @@ fn parse_shipped_policy() {
     );
     // The test policy: the same lines, remembering nothing (ruling K24).
     let t = parse(TEST).expect("the test policy parses");
-    assert_eq!(t.lines().len(), 7);
+    assert_eq!(t.lines().len(), p.lines().len());
     for (shipped, test) in p.lines().iter().zip(t.lines()) {
         assert_eq!(shipped.action, test.action);
         assert_eq!(shipped.group, test.group);

@@ -1,10 +1,18 @@
 //! Everything that is x86_64-specific: descriptor tables, interrupts and the APICs, cores,
 //! paging support, the FPU, serial, and the platform's ACPI, I/O APIC and PCI access.
 
+pub(crate) use ::x86_64::{PhysAddr, instructions::interrupts};
+
 pub mod acpi;
 pub mod apic;
+pub mod clock;
 pub mod context;
 pub mod cpu;
+pub mod entropy {
+    pub use super::cpu::{rdrand64 as random_word, rdseed64 as seed_word};
+    pub const SEED_NAME: &str = "RDSEED";
+    pub const RANDOM_NAME: &str = "RDRAND";
+}
 pub mod fpu;
 pub mod gdt;
 pub mod idt;
@@ -15,10 +23,12 @@ pub mod pit;
 pub mod reset;
 pub mod serial;
 pub mod smp;
+pub mod stack_pages;
 pub mod syscall;
 pub mod tlb;
 pub mod trap;
 pub mod uaccess;
+#[path = "../vectors.rs"]
 pub mod vectors;
 
 use core::arch::x86_64::{__cpuid, __cpuid_count};
@@ -96,3 +106,4 @@ mod tests {
         interrupts::enable();
     });
 }
+pub mod vm;

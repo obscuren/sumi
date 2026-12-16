@@ -1,0 +1,37 @@
+[package]
+name = "windowd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "windowd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# Only the disposable Desktop image selects this feature.
+desktop-tests = []
+
+[dependencies]
+sumi-gfx = { path = "../sumi-gfx" }
+sumi-input = { path = "../../crates/sumi-input" }
+sumi-font = { path = "../../crates/sumi-font" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-blit = { path = "../../crates/sumi-blit" }
+sumi-style = { path = "../../crates/sumi-style" }
+
+[dev-dependencies]
+dispd = { path = "../dispd" }
+sumi-abi = { path = "../../crates/sumi-abi" }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+sumi-abi = { path = "../../crates/sumi-abi" }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

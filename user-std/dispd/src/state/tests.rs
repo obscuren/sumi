@@ -75,7 +75,7 @@ fn sent(actions: &[Action], conn: u64, event: &Event) -> bool {
 #[test]
 fn attach_once_per_screen() {
     let mut s = state(false);
-    assert_eq!(s.front(), 1);
+    assert_eq!(s.front(), LOG_SCREEN);
     assert_eq!(s.attach(1, 2, ticket(2)), OK);
     assert_eq!(s.attach(2, 2, ticket(9)), BUSY, "screen 2 is taken");
     assert_eq!(s.attach(1, 3, ticket(3)), BUSY, "connection 1 is a screen");
@@ -83,7 +83,7 @@ fn attach_once_per_screen() {
     assert_eq!(s.screen_of(2), None);
     // Not in front: no `Front`.
     assert!(!sent(&s.take(), 1, &Event::Front));
-    // In front: `Front`, once the reply is out.
+    // Screen 1 comes forward (R97): `Front`, once the reply is out.
     assert_eq!(s.attach(3, 1, ticket(1)), OK);
     assert!(sent(&s.take(), 3, &Event::Front));
     assert_eq!(s.detach(1), Some(2));
@@ -475,6 +475,453 @@ fn unseen_from_the_log_screen_only() {
     assert!(s.take().contains(&Action::Log("log seen".into())));
 }
 
+/// Review Focus 5 (R97): a boot that never gets a console 1 (no Kura pool, so no second stage)
+/// shows the log screen, where `kurafsd`'s line is. The log screen is in front from the start;
+/// screen 1 attaching brings it forward, unless the user switched first; with nothing
+/// attached, switching still works.
+#[test]
+fn console_one_does_not_cover_a_desktop_or_an_explicit_log_screen() {
+    let mut s = state(false);
+    s.supervise_desktop(true, 0);
+    s.register_desktop().unwrap();
+    assert_eq!(s.poll_start(1), Ok(true));
+    assert_eq!(s.attach(101, 1, ticket(1)), OK);
+    assert_eq!(s.front(), DESKTOP);
+    let mut s = state(false);
+    chord(&mut s, &[usage::LEFT_SUPER, usage::F12]);
+    assert_eq!(s.attach(101, 1, ticket(1)), OK);
+    assert_eq!(s.front(), LOG_SCREEN);
+}
+
+#[test]
+fn log_screen_until_console_one() {
+    // At start: the log screen in front. Its program attaching there gets `Front`.
+    let mut s = state(true);
+    assert_eq!(s.front(), LOG_SCREEN);
+    assert_eq!(s.attach(112, LOG_SCREEN, ticket(12)), OK);
+    assert!(sent(&s.take(), 112, &Event::Front));
+    // Screen 1 attaching brings it forward: 12 gets `Back`, 1 is copied whole and gets
+    // `Front` (its answer checked, as after a switch), and the row is drawn.
+    assert_eq!(s.attach(101, 1, ticket(1)), OK);
+    assert_eq!(s.front(), 1);
+    let actions = s.take();
+    assert!(sent(&actions, 112, &Event::Back));
+    assert!(sent(&actions, 101, &Event::Front));
+    assert!(actions.contains(&Action::Copy {
+        screen: 1,
+        rects: vec![s.whole()],
+    }));
+    assert!(actions.contains(&Action::Row));
+    // Screen 1 again (console 1 restarted) while 1 is in front: in front, as before.
+    s.detach(101);
+    s.take();
+    assert_eq!(s.attach(102, 1, ticket(1)), OK);
+    assert_eq!(s.front(), 1);
+    assert!(sent(&s.take(), 102, &Event::Front));
+
+    // The user switches to 3 before screen 1 attaches: 3 stays in front after the attach.
+    let mut user = state(false);
+    assert_eq!(user.attach(112, LOG_SCREEN, ticket(12)), OK);
+    chord(&mut user, &[usage::LEFT_SUPER, usage::F1 + 2]); // F3
+    assert_eq!(user.front(), 3);
+    user.take();
+    assert_eq!(user.attach(101, 1, ticket(1)), OK);
+    assert_eq!(user.front(), 3);
+    let actions = user.take();
+    assert!(!sent(&actions, 101, &Event::Front));
+    assert!(!sent(&actions, 112, &Event::Back));
+
+    // Nothing attached: a switch to 2 shows 2 (cleared: no program), back to 12 shows 12.
+    let mut empty = state(false);
+    chord(&mut empty, &[usage::LEFT_SUPER, usage::F1 + 1]); // F2
+    assert_eq!(empty.front(), 2);
+    assert!(empty.take().contains(&Action::Clear));
+    chord(&mut empty, &[usage::LEFT_SUPER, usage::F12]);
+    assert_eq!(empty.front(), LOG_SCREEN);
+    assert!(empty.take().contains(&Action::Clear));
+}
+
 mod borrow;
 
+mod login;
 mod prompt;
+
+#[test]
+fn first_f6_requests_once_and_never_steals_a_console_on_restart() {
+    let mut s = attached(false);
+    let f6 = [usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6];
+    chord(&mut s, &f6);
+    assert!(!s.take_start());
+    s.supervise_desktop(false, 1);
+    assert!(!s.take_start());
+    chord(&mut s, &f6);
+    assert!(s.take_start());
+    chord(&mut s, &f6);
+    assert!(!s.take_start());
+    assert_eq!(s.front(), 1);
+    s.register_desktop().unwrap();
+    assert_eq!(s.poll_start(10), Ok(true));
+    assert_eq!(s.front(), 6);
+    s.retire_desktop();
+    s.register_desktop().unwrap();
+    assert_eq!(s.poll_start(11), Ok(false));
+    assert_eq!(s.front(), 1);
+}
+
+#[test]
+fn boot_deadline_escape_disconnect_and_function_keys_cancel_foregrounding() {
+    for case in 0..5 {
+        let mut s = attached(false);
+        s.supervise_desktop(true, 1);
+        assert!(s.take_start());
+        match case {
+            0 => assert!(s.poll_start(s.start_deadline().unwrap()).is_err()),
+            1 => chord(&mut s, &[usage::ESCAPE]),
+            2 => s.device_lost(),
+            3 => chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x3a]),
+            _ => s.cancel_start(),
+        }
+        assert_eq!(s.front(), if case == 1 { 12 } else { 1 });
+        s.register_desktop().unwrap();
+        assert_eq!(s.poll_start(100), Ok(false));
+        assert_ne!(s.front(), 6);
+        chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+        assert_eq!(s.front(), 6);
+    }
+}
+
+#[test]
+fn desktop_is_not_a_console_and_switches_are_ordered() {
+    let mut s = attached(false);
+    assert_eq!(s.attach(106, 6, ticket(6)), NOT_FOUND);
+    assert_eq!(s.register_desktop(), Ok(()));
+    assert_eq!(s.register_desktop(), Err(BUSY));
+    assert_eq!(s.front(), 1);
+    assert!(!s.pending_state().unwrap().enabled);
+    s.take();
+    s.input(&key(usage::LEFT_CTRL, 1));
+    s.input(&key(usage::LEFT_ALT, 1));
+    for f in [usage::F6, 0x3a, usage::F12, usage::F6] {
+        s.input(&key(f, 1));
+        s.input(&key(f, 2));
+        s.input(&key(f, 0));
+    }
+    assert_eq!(s.front(), 6);
+    let actions = s.take();
+    let changes: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send {
+                conn,
+                event: Event::Back,
+            } => Some(-(*conn as i64)),
+            Action::Send {
+                conn,
+                event: Event::Front,
+            } => Some(*conn as i64),
+            Action::Clear => Some(6),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes, [-101, 6, 101, -101, 112, -112, 6]);
+    assert!(keys_to(&actions, 101).contains(&(usage::LEFT_CTRL, 0)));
+    assert_eq!(s.pending_state().unwrap().epoch, 4);
+    s.sent_state();
+    assert!(s.take_input().is_none());
+    s.retire_desktop();
+    assert_eq!(s.front(), 1);
+    assert!(!s.has_desktop());
+}
+#[test]
+fn trusted_prompt_and_loss_reset_the_seat() {
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(3, 0);
+    chord(&mut s, &[usage::LEFT_SUPER, usage::F6]);
+    s.sent_state();
+    s.input(&key(4, 1));
+    let asked = Asked {
+        program: "test".into(),
+        user: "guest".into(),
+        action: "check".into(),
+    };
+    assert_eq!(s.prompt(9, &[0; 16], asked.clone()), OK);
+    assert_eq!(s.mark(6), Mark::Admin);
+    assert!(!s.pending_state().unwrap().enabled);
+    s.sent_state();
+    assert!(s.take_input().is_none());
+    assert_eq!(s.take().last(), Some(&Action::Box { screen: 6 }));
+    s.prompt_gone(9);
+    assert!(s.pending_state().unwrap().enabled);
+    let epoch = s.pending_state().unwrap().epoch;
+    s.sent_state();
+    for _ in 0..=MAX_INPUTS {
+        s.input(&key(4, 1));
+    }
+    assert!(s.pending_state().unwrap().epoch > epoch);
+    s.device_lost();
+    assert!(s.take_input().is_none());
+    for id in 10..12 {
+        assert_eq!(s.prompt(id, &[0; 16], asked.clone()), OK);
+    }
+    s.retire_desktop();
+    assert_eq!(s.front(), 3);
+    assert_eq!(
+        s.take()
+            .iter()
+            .filter(|a| matches!(
+                a,
+                Action::Answer {
+                    answer: Answer::Cancelled,
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    s.register_desktop().unwrap();
+    s.retire_desktop();
+    assert_eq!(s.front(), 3);
+}
+
+#[test]
+fn prompt_interrupts_a_submission_and_lost_button_is_reset() {
+    use crate::seat::{Presentation, Target};
+    use sumi_proto::window::SeatDamage;
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 1);
+    let epoch = s.pending_state().unwrap().epoch;
+    s.sent_state();
+    let mut copy = Presentation::default();
+    copy.submit(
+        SeatDamage {
+            epoch,
+            submission: 1,
+            damage: screen::Damage {
+                rects: vec![s.whole()],
+            },
+        },
+        W,
+        H,
+        epoch,
+    )
+    .unwrap();
+    s.input(&InputEvent {
+        time_ns: 2,
+        kind: input::BUTTON,
+        code: 1,
+        value: 1,
+    });
+    assert_eq!(s.take_input().unwrap().epoch, epoch);
+    // The mouse disappears before the release.
+    s.device_lost();
+    assert!(s.pending_state().unwrap().epoch > epoch);
+    assert_eq!(
+        s.prompt(
+            9,
+            &[0; 16],
+            Asked {
+                program: "test".into(),
+                user: "guest".into(),
+                action: "check".into()
+            }
+        ),
+        OK
+    );
+    let state = s.pending_state().unwrap();
+    assert!(!state.enabled);
+    assert_eq!(s.take().last(), Some(&Action::Box { screen: 6 }));
+    copy.step(
+        &state,
+        Target {
+            fb: &mut [],
+            visible_rows: 0,
+            pitch: W as usize,
+            width: W as usize,
+            scratch: &mut vec![],
+        },
+        |_, _| panic!("covered seat read"),
+        || panic!("no presentation"),
+    )
+    .unwrap();
+    assert!(!copy.owed.unwrap().presented);
+    s.prompt_gone(9);
+    assert!(s.pending_state().unwrap().enabled);
+    for _ in 0..64 {
+        s.retire_desktop();
+        s.register_desktop().unwrap();
+        assert_eq!(s.front(), 1);
+    }
+}
+
+#[test]
+fn blocked_seat_preserves_state_and_exactly_one_outcome() {
+    use crate::seat::Presentation;
+    use sumi_proto::window::{SeatShown, SeatState};
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 0);
+    let mut copy = Presentation::default();
+    let mut buf = [0; 2048];
+    copy.owed = Some(SeatShown {
+        submission: 1,
+        presented: false,
+        time_ns: 0,
+    });
+    assert!(
+        copy.flush(&mut s, &mut buf, |_| Err("full"), || "bad")
+            .is_err()
+    );
+    s.switch(1, 1);
+    s.switch(6, 2);
+    let epoch = s.pending_state().unwrap().epoch;
+    let mut messages = vec![];
+    copy.flush(
+        &mut s,
+        &mut buf,
+        |m| {
+            messages.push(m.to_vec());
+            Ok(())
+        },
+        || "bad",
+    )
+    .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(SeatState::decode(&messages[0]).unwrap().epoch, epoch);
+    assert_eq!(SeatShown::decode(&messages[1]).unwrap().submission, 1);
+    s.input(&key(4, 1));
+    assert!(
+        copy.flush(&mut s, &mut buf, |_| Err("full"), || "bad")
+            .is_err()
+    );
+    assert!(s.pending_state().unwrap().epoch > epoch);
+    s.input(&key(4, 0));
+    copy.flush(
+        &mut s,
+        &mut buf,
+        |m| {
+            messages.push(m.to_vec());
+            Ok(())
+        },
+        || "bad",
+    )
+    .unwrap();
+    assert_eq!(messages.len(), 3);
+    assert!(SeatState::decode(&messages[2]).is_ok());
+    s.retire_desktop();
+    assert_eq!(s.front(), 1);
+}
+
+fn mouse(value: i32) -> InputEvent {
+    InputEvent {
+        kind: input::BUTTON,
+        code: 1,
+        value,
+        time_ns: 10,
+    }
+}
+
+#[test]
+fn disconnected_controls_need_a_break_even_with_a_new_decoder() {
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.input(&key(usage::LEFT_SUPER, 1));
+    s.input(&key(4, 1));
+    s.input(&mouse(1));
+    s.take();
+    s.disconnected();
+    let released = keys_to(&s.take(), 101);
+    assert_eq!(released, [(4, 0), (usage::LEFT_SUPER, 0)]);
+    s.device_lost(); // reopen
+    s.input(&key(usage::LEFT_SUPER, 1));
+    s.input(&key(4, 1));
+    s.input(&key(4, 2));
+    s.input(&mouse(1));
+    s.input(&mouse(0));
+    s.input(&key(usage::LEFT_SUPER, 0));
+    s.input(&key(4, 0));
+    assert!(s.take().is_empty());
+    chord(&mut s, &[4]);
+    assert_eq!(keys_to(&s.take(), 101), [(4, 1), (4, 0)]);
+}
+
+#[test]
+fn blocked_button_release_resets_before_motion_and_drops_orphan_repeats() {
+    use crate::seat::Presentation;
+    use sumi_proto::window::{SeatInput, SeatState};
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 0);
+    s.sent_state();
+    let mut p = Presentation::default();
+    let mut buf = [0; 2048];
+    s.input(&mouse(1));
+    s.input(&key(usage::LEFT_SUPER, 1));
+    let before = s.take_input().unwrap().epoch;
+    s.input(&mouse(0));
+    assert!(
+        p.flush(&mut s, &mut buf, |_| Err("blocked"), || "bad")
+            .is_err()
+    );
+    let reset = s.pending_state().unwrap();
+    assert!(reset.epoch > before);
+    assert!(
+        p.flush(&mut s, &mut buf, |_| Err("blocked"), || "bad")
+            .is_err()
+    );
+    assert_eq!(s.pending_state(), Some(reset.clone()));
+    s.input(&key(usage::LEFT_SUPER, 2));
+    s.input(&key(usage::LEFT_SUPER, 0));
+    s.input(&mouse(0));
+    s.input(&InputEvent {
+        kind: input::REL,
+        code: 0,
+        value: 1,
+        time_ns: 12,
+    });
+    let mut sent = vec![];
+    p.flush(
+        &mut s,
+        &mut buf,
+        |b| {
+            sent.push(b.to_vec());
+            Ok(())
+        },
+        || "bad",
+    )
+    .unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(SeatState::decode(&sent[0]).unwrap(), reset);
+    let input = SeatInput::decode(&sent[1]).unwrap();
+    assert_eq!(input.epoch, reset.epoch);
+    assert_eq!(input.input.events.len(), 1);
+    assert_eq!(input.input.events[0].kind, input::REL);
+    assert_eq!(input.input.events[0].mods, 0);
+}
+
+#[test]
+fn in_band_reset_cannot_invoke_a_shortcut_or_confirm_a_prompt() {
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.input(&key(usage::LEFT_SUPER, 1));
+    s.reset_reader(false);
+    s.input(&key(usage::LEFT_SUPER, 2));
+    chord(&mut s, &[usage::F6]);
+    assert_eq!(s.front(), 1);
+    let asked = Asked {
+        program: "test".into(),
+        user: "guest".into(),
+        action: "check".into(),
+    };
+    assert_eq!(s.prompt(7, &[0; 16], asked), OK);
+    chord(&mut s, &[4]);
+    s.take();
+    s.reset_reader(false);
+    for code in [usage::BACKSPACE, usage::ENTER, 4] {
+        s.input(&key(code, 2));
+        s.input(&key(code, 0));
+    }
+    assert_eq!(s.shown_box(1).unwrap().typed, 1);
+    assert!(s.take().is_empty());
+}

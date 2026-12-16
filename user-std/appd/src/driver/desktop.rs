@@ -1,0 +1,668 @@
+//! The session's trusted bootstrap. Only logind can supply the dedicated
+//! login channel and app-creation job. Each shell role uses an empty
+//! namespace and a fresh application id, even with one shared ELF.
+use super::*;
+use appd::Owner;
+use std::os::sumi::process::{ChildExt, CommandExt};
+use std::process::{Child, Command, Stdio};
+use sumi_proto::{
+    screen::login::{CAP, Kind, Message as Login},
+    window::admission::Component,
+};
+use sumi_rt::{
+    JOB_NEW_APP, JOB_RIGHTS, JobLimits, SIG_EXITED, channel_create, handle_duplicate, job_create,
+    job_kill, ns, process_info, quota_create,
+};
+
+mod clients;
+mod commands;
+use appd::admission::shell::{Event, Listener};
+use sumi_exchange::link::{Link, PREFIX};
+const CONSOLE: u64 = 3 << 60;
+mod reopen;
+use appd::terminal::{Role, Route, Selection};
+use sumi_bundle::{catalogue::Entry, guest::pin_boot, installation::Record};
+const POWER: u64 = ending::KEY - 11;
+const PANEL: u64 = ending::KEY - 10;
+const CLIENTS: u64 = 1 << 62;
+struct Panel {
+    notice: Option<(Owner, u64)>,
+    channel: OwnedHandle,
+    route: Route,
+}
+impl Panel {
+    fn arm(&self, port: Handle) -> Result<(), Error> {
+        wait_async(
+            raw(&self.channel),
+            SIG_READABLE | SIG_PEER_CLOSED,
+            port,
+            PANEL,
+        )
+    }
+}
+fn system(d: &mut Driver) -> Result<(Entry, Record), Error> {
+    let until = deadline_after(STARTUP);
+    let mut list = Catalogue::default();
+    list.scan(Origin::System, d.root, until)
+        .map_err(|_| Error::Invalid)?;
+    let loc = Location::new(Origin::System, "Suzuri.app").map_err(|_| Error::Invalid)?;
+    let entry = list.get(&loc).map_err(|_| Error::Invalid)?.clone();
+    let code = pin_boot(d.root, &entry, 4 << 20, until).map_err(|_| Error::AccessDenied)?;
+    if d.registry
+        .get(&loc)
+        .is_none_or(|old| !appd::terminal::verifies(&entry, old) || old.code != code.digest())
+    {
+        d.registry
+            .install(&entry, &code)
+            .map_err(|_| Error::Invalid)?;
+        if let Some(ledger) = d.access.policy.list()
+            && appd::policy::store::save(&d.access.dir, &d.registry, ledger).is_err()
+        {
+            d.access.policy.storage_lost();
+        }
+    }
+    let record = d.registry.get(&loc).ok_or(Error::Invalid)?.clone();
+    if !appd::terminal::verifies(&entry, &record) || code.digest() != record.code {
+        return Err(Error::AccessDenied);
+    }
+    Ok((entry, record))
+}
+/// Restoring a placement can never execute a command or replay a shortcut.
+enum TerminalStart<'a> {
+    Shell(Option<&'a str>),
+    Restore(appd::checkpoint::Entry),
+    Doom,
+}
+
+impl Driver {
+    pub(super) fn open_terminal(&mut self, line: Option<&str>) -> Result<Ticket, Code> {
+        self.terminal(TerminalStart::Shell(line))
+    }
+    fn terminal(&mut self, start: TerminalStart<'_>) -> Result<Ticket, Code> {
+        let (line, saved, shortcut) = match start {
+            TerminalStart::Shell(line) => (line, None, None),
+            TerminalStart::Restore(entry) => (None, Some(entry), None),
+            TerminalStart::Doom => (None, None, Some("/bin/doom")),
+        };
+        let placement = saved.map(|s| s.placement);
+        let state = if let Some(s) = saved {
+            let (writer, reader) = pair().map_err(|_| Code::Failed)?;
+            let raw_state = sumi_exchange::restore::State {
+                role: s.role,
+                placement: s.placement,
+            }
+            .encode()
+            .ok_or(Code::Failed)?;
+            channel_write(raw(&writer), &raw_state, &[]).map_err(|_| Code::Failed)?;
+            Some(reader)
+        } else {
+            None
+        };
+        let intent = if placement.is_some() {
+            Intent::Restore
+        } else {
+            Intent::Launch
+        };
+        let d = self.desktop.as_mut().ok_or(Code::Denied)?;
+        let home = env("HOME").map_err(|_| Code::Denied)?;
+        let settings = appd::settings::Settings::read(std::path::Path::new(&home));
+        d.clients.primary(settings.primary);
+        let until = deadline_after(STARTUP);
+        let draft = line
+            .map(appd::terminal::prepare_draft)
+            .transpose()
+            .map_err(|_| Code::Denied)?;
+        let code = pin_boot(self.root, &d.entry, 4 << 20, until).map_err(|_| Code::Stale)?;
+        let image = self
+            .registry
+            .launch_static(&d.entry.location, &d.record, code)
+            .map_err(|_| Code::Stale)?;
+        let profile = Profile {
+            installation: d.record.installation,
+            multiple: true,
+            document: false,
+            background: false,
+        };
+        let ticket = self
+            .broker
+            .submit(profile, None, intent, clock_get(), until, state)
+            .map_err(|_| Code::Busy)?;
+        let launch = || -> Result<(), Error> {
+            let ns = own(ns::derive(
+                self.view,
+                &[
+                    "/bin",
+                    "/usr",
+                    "/applications",
+                    "/sys",
+                    "/etc",
+                    "/home",
+                    "/tmp",
+                    "/svc/accounts",
+                    "/svc/privilege",
+                ],
+                &[],
+                quota_create(64)?,
+                until,
+            )
+            .map_err(|_| Error::AccessDenied)?);
+            let (issuer, peer) = pair()?;
+            let (local, exchange) = pair()?;
+            let (control, commands) = pair()?;
+            let role = Terminal {
+                shortcut,
+                commands: shortcut.is_none().then_some(commands),
+                placement,
+                direct: Some(peer),
+                draft,
+                exchange,
+                home,
+                user: env("USER")?,
+                zone: env("TZ")?,
+            };
+            let child = ChildJob::spawn(
+                self.parent,
+                image,
+                "/boot/applications/Suzuri.app/bin/suzuri",
+                ns,
+                Some((self.view, 0)),
+                ticket,
+                &mut self.broker,
+                Some(role),
+            )?;
+            let port = raw(&self.port);
+            child.watch(port, true)?;
+            d.clients
+                .attach(&self.broker, &child, self.view, port, issuer, local)?;
+            if shortcut.is_none() {
+                let shell = commands::Shell::new(control, child.owner, port, ticket.instance)?;
+                d.shells.insert(ticket.instance, shell);
+            }
+            self.children.insert(ticket.instance, child);
+            Ok(())
+        };
+        if launch().is_err() {
+            self.broker.reject(ticket.instance, Outcome::Lost);
+        }
+        Ok(ticket)
+    }
+    fn panel_request(&mut self) -> Result<(), Error> {
+        let d = self.desktop.as_mut().ok_or(Error::Invalid)?;
+        let panel = d.panel.as_mut().ok_or(Error::PeerClosed)?;
+        let mut buf = [0; 256];
+        let (stamp, n, transfer) = read(raw(&panel.channel), &mut buf)?;
+        if transfer.is_some() {
+            return Err(Error::AccessDenied);
+        }
+        if let Some((owner, id)) = panel.notice
+            && Owner::from(&stamp) == owner
+            && n == 12
+            && buf[..4] == *b"KACK"
+            && buf[4..12] == id.to_le_bytes()
+        {
+            panel.notice = None;
+            let _ = sumi_rt::kura::notice(self.view, id, deadline_after(1_000_000_000));
+            return panel.arm(raw(&self.port));
+        }
+        let (_, action) = self
+            .broker
+            .receive_program(
+                &mut panel.route,
+                &Default::default(),
+                Owner::from(&stamp),
+                &buf[..n],
+                Some((&d.entry, &d.record)),
+            )
+            .map_err(|_| Error::Invalid)?;
+        panel.arm(raw(&self.port))?;
+        if let Ok(Selection::Session(kind)) = action {
+            use sumi_exchange::program::SessionAction::*;
+            if d.locked || self.broker.preparing().is_some() || d.power.is_some() {
+                return Ok(());
+            }
+            match kind {
+                Lock | Logout => {
+                    let action = if matches!(kind, Lock) {
+                        Kind::RequestLock
+                    } else {
+                        Kind::RequestLogout
+                    };
+                    send(self.issuer, Login::signal(action, 1))?;
+                }
+                Restart | Shutdown => {
+                    // This is a fixed request, never a command or shell line. The
+                    // protected password prompt is the user's confirmation.
+                    let target = if matches!(kind, Restart) {
+                        "reboot"
+                    } else {
+                        "shutdown"
+                    };
+                    let Ok((h, _)) = ns::open(
+                        self.view,
+                        sumi_rt::privilege::PATH,
+                        0,
+                        deadline_after(STARTUP),
+                    ) else {
+                        return Ok(());
+                    };
+                    let peer = own(h);
+                    let mut bytes = [0; 128];
+                    let n = sumi_proto::privilege::Request {
+                        action: sumi_proto::privilege::SYSTEM_POWER,
+                        target,
+                    }
+                    .encode(&mut bytes)
+                    .map_err(|_| Error::Invalid)?;
+                    sumi_proto::header::set_txid(&mut bytes, 1).map_err(|_| Error::Invalid)?;
+                    if wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, raw(&self.port), POWER).is_ok()
+                        && channel_write(h, &bytes[..n], &[]).is_ok()
+                    {
+                        d.power = Some(peer)
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let start = match action {
+            Ok(Selection::Terminal(None)) => TerminalStart::Shell(None),
+            Ok(Selection::Shortcut) if d.doom => TerminalStart::Doom,
+            _ => return Ok(()),
+        };
+        if let Ok(t) = self.terminal(start) {
+            self.desktop.as_mut().unwrap().panel_tickets.push(t.id);
+        }
+        Ok(())
+    }
+    pub(super) fn desktop_event(&mut self, key: u64) -> Result<bool, Error> {
+        if self.desktop.is_none() {
+            return Ok(false);
+        }
+        if let Some(index) = part_index(key) {
+            self.restart_component(index)?;
+        } else if key == POWER {
+            // No grant is transferred. A refusal or cancel simply dismisses the box.
+            self.desktop.as_mut().unwrap().power = None;
+        } else if key == PANEL {
+            if !matches!(self.panel_request(), Ok(()) | Err(Error::ShouldWait)) {
+                self.desktop.as_mut().unwrap().panel = None;
+            }
+        } else if (commands::SHELLS..CONSOLE).contains(&key) {
+            self.shell_command(key);
+        } else if (CONSOLE..CLIENTS).contains(&key) {
+            let d = self.desktop.as_mut().unwrap();
+            if let Some((base, l)) = &mut d.console
+                && key >> 32 == *base >> 32
+                && matches!(
+                    l.dispatch(&self.broker, key, deadline_after(STARTUP)),
+                    Err(_) | Ok(Event::Closed)
+                )
+            {
+                d.console = None;
+            }
+        } else if (CLIENTS..PANEL).contains(&key) {
+            let d = self.desktop.as_mut().unwrap();
+            if let Some(i) = d.clients.dispatch(
+                key,
+                &self.broker,
+                &self.children,
+                d.locked || self.broker.preparing().is_some(),
+            ) {
+                self.retire(i)
+            }
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+struct Job(OwnedHandle);
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = job_kill(raw(&self.0));
+    }
+}
+struct Part {
+    _lease: Lease,
+    _job: Job,
+    _child: Child,
+    _peer: Option<OwnedHandle>,
+}
+pub(super) struct Desktop {
+    doom: bool,
+    appearance: String,
+    shells: BTreeMap<Instance, commands::Shell>,
+    console: Option<(u64, Listener)>,
+    attempts: Option<reopen::Attempts>,
+    pub(super) entry: Entry,
+    pub(super) record: Record,
+    panel: Option<Panel>,
+    power: Option<OwnedHandle>,
+    countdown: Vec<u8>,
+    pub(super) panel_tickets: Vec<u64>,
+    pub(super) clients: clients::Clients,
+    parts: Vec<Part>,
+    failures: [(u64, u8); 4],
+    locked: bool,
+    last: u64,
+    controller: Option<Stamp>,
+}
+fn env(key: &str) -> Result<String, Error> {
+    std::env::var(key).map_err(|_| Error::Invalid)
+}
+fn pair() -> Result<(OwnedHandle, OwnedHandle), Error> {
+    channel_create().map(|(a, b)| (own(a), own(b)))
+}
+fn send(h: Handle, m: Login<'_>) -> Result<(), Error> {
+    let mut b = [0; CAP];
+    let n = m.encode(&mut b).map_err(|_| Error::Invalid)?;
+    channel_write(h, &b[..n], &[])
+}
+pub(crate) fn serve(
+    login: Handle,
+    view: Handle,
+    parent: Handle,
+    control: OwnedHandle,
+) -> Result<(), Error> {
+    // Use the kernel's own stamp, including the supplementary groups.
+    let (a, b) = pair()?;
+    channel_write(raw(&a), &[1], &[])?;
+    let (owner, _, _) = read(raw(&b), &mut [0])?;
+    drop((a, b));
+    let root = own(ns::open(
+        view,
+        "/boot/applications",
+        sumi_proto::dir::DIRECTORY,
+        deadline_after(STARTUP),
+    )
+    .map_err(|_| Error::AccessDenied)?
+    .0);
+    let mut d = Driver::new(login, raw(&root), view, parent, Some(control), owner, true)?;
+    let (entry, record) = system(&mut d).inspect_err(|_| {
+        let _ = send(login, Login::signal(Kind::Refused, 10));
+    })?;
+    // Only the immutable system program can enable this menu action. A user
+    // bundle, a PATH entry and a label supplied by the panel never select code.
+    d.desktop = Some(Desktop {
+        doom: std::path::Path::new("/sys/bin/doom").is_file(),
+        appearance: appd::settings::appearance(std::path::Path::new(&env("HOME")?)),
+        shells: BTreeMap::new(),
+        console: None,
+        attempts: None,
+        entry,
+        record,
+        panel: None,
+        power: None,
+        countdown: Vec::new(),
+        panel_tickets: Vec::new(),
+        clients: clients::Clients::new(d.generation, d.owner.uid)?,
+        parts: Vec::new(),
+        failures: Default::default(),
+        locked: false,
+        last: 0,
+        controller: None,
+    });
+    for c in Component::ALL {
+        let part = d.start_component(c).inspect_err(|_| {
+            let _ = send(login, Login::signal(Kind::Refused, c as u64));
+        })?;
+        d.desktop.as_mut().unwrap().parts.push(part);
+    }
+    d.watch_issuer()?;
+    send(login, Login::signal(Kind::Ready, 0))?;
+    d.restore_terminals();
+    d.run()
+}
+impl Driver {
+    fn start_component(&mut self, c: Component) -> Result<Part, Error> {
+        let name = match c {
+            Component::Panel => "bar",
+            Component::Switcher => "switcher",
+            Component::Launcher => "launcher",
+            Component::Tray => "tray",
+        };
+        let job = Job(own(job_create(
+            self.parent,
+            &JobLimits {
+                frames: 1024,
+                kernel_bytes: 3 << 20,
+                processes: 1,
+                threads: 2,
+                max_priority: 16,
+                ..JobLimits::UNLIMITED
+            },
+            JOB_NEW_APP,
+        )?));
+        let j = raw(&job.0);
+        let empty = own(ns::derive(
+            self.view,
+            &[],
+            &[],
+            quota_create(64)?,
+            deadline_after(STARTUP),
+        )
+        .map_err(|_| Error::AccessDenied)?);
+        let (left, right) = pair()?;
+        let mut cmd = Command::new("/boot/bin/sumi-shell");
+        let appearance = &self.desktop.as_ref().ok_or(Error::Invalid)?.appearance;
+        cmd.env_clear()
+            .env("SUMI_APPEARANCE", appearance)
+            .current_dir("/")
+            .session(None)
+            .terminal(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .handle("ns", empty)
+            .handle(name, right)
+            .job(own(handle_duplicate(j, JOB_RIGHTS)?));
+        if matches!(c, Component::Panel | Component::Launcher) {
+            cmd.env("SUMI_TERMINAL", "1");
+        }
+        let mut notice = None;
+        if c == Component::Panel {
+            if let Ok(Some(n)) = sumi_rt::kura::notice(self.view, 0, deadline_after(1_000_000_000))
+                && let Some(title) = n.summary()
+            {
+                notice = Some(n.id);
+                cmd.env("SUMI_KURA_ID", n.id.to_string())
+                    .env("SUMI_KURA_TEXT", title);
+            }
+            if self.desktop.as_ref().is_some_and(|d| d.doom) {
+                cmd.env("SUMI_SHORTCUT", "Doom");
+            }
+            cmd.env("USER", env("USER")?).env("TZ", env("TZ")?).env(
+                "SUMI_BOOT_UTC",
+                crate::consent::clock_sample(self.view)?.to_string(),
+            );
+        }
+        let child = cmd.spawn().map_err(|_| Error::Invalid)?;
+        let mut ids = [0; 2];
+        if sumi_rt::job_list(j, &mut ids)? != 1 {
+            return Err(Error::Invalid);
+        }
+        let p = process_info(j, ids[0])?;
+        if p.uid != self.owner.uid || p.app == self.owner.app || p.pid == 0 {
+            return Err(Error::AccessDenied);
+        }
+        let owner = Owner {
+            uid: p.uid,
+            pid: p.pid,
+            app: p.app,
+        };
+        let lease = Lease::component(self.view, raw(&left), owner, c, deadline_after(STARTUP))?;
+        if c == Component::Panel {
+            lease.appearance(appearance, deadline_after(STARTUP))?;
+        }
+        let peer = match c {
+            Component::Panel => {
+                let panel = Panel {
+                    notice: notice.map(|id| (owner, id)),
+                    channel: left,
+                    route: Route::new(owner, Role::Panel).map_err(|_| Error::Invalid)?,
+                };
+                panel.arm(raw(&self.port))?;
+                let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;
+                if !desktop.countdown.is_empty() {
+                    let _ = channel_write(raw(&panel.channel), &desktop.countdown, &[]);
+                }
+                desktop.panel = Some(panel);
+                None
+            }
+            Component::Tray => {
+                self.install_tray(owner, left)?;
+                None
+            }
+            Component::Launcher => {
+                self.install_launcher(owner, left)?;
+                None
+            }
+            _ => Some(left),
+        };
+        wait_async(
+            Handle(child.process()),
+            SIG_EXITED,
+            raw(&self.port),
+            part_key(c),
+        )?;
+        Ok(Part {
+            _lease: lease,
+            _job: job,
+            _child: child,
+            _peer: peer,
+        })
+    }
+    pub(super) fn restart_component(&mut self, index: usize) -> Result<(), Error> {
+        let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;
+        let c = Component::ALL[index];
+        let now = clock_get();
+        let failures = &mut desktop.failures[index];
+        if now.saturating_sub(failures.0) > 60_000_000_000 {
+            *failures = (now, 0);
+        }
+        if failures.1 >= 3 {
+            return Err(Error::PeerClosed);
+        }
+        failures.1 += 1;
+        let old = desktop.parts.remove(index);
+        let _ = old._lease.release(deadline_after(1_000_000_000));
+        if c == Component::Launcher {
+            self.launcher = None;
+            // Keep the ticket for settlement but never send its result to a replacement.
+            if let Some((_, serial, _)) = &mut self.program_ticket {
+                *serial = 0;
+            }
+        }
+        let part = self.start_component(c)?;
+        self.desktop
+            .as_mut()
+            .ok_or(Error::Invalid)?
+            .parts
+            .insert(index, part);
+        Ok(())
+    }
+    pub(super) fn login_request(&mut self) -> Result<(), Error> {
+        let mut b = [0; CAP];
+        let (sender, n, h) = read(self.issuer, &mut b)?;
+        if let Ok(note) = sumi_proto::screen::Notice::decode(&b[..n]) {
+            let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;
+            if desktop.controller.is_some_and(|s| s != sender)
+                || h.is_some()
+                || !note.message.is_empty()
+            {
+                return Err(Error::AccessDenied);
+            }
+            desktop.controller = Some(sender);
+            desktop.countdown.clear();
+            if note.kind == sumi_proto::screen::NOTICE_SCHEDULED {
+                desktop.countdown.extend_from_slice(&b[..n]);
+            }
+            if let Some(panel) = &desktop.panel {
+                let _ = channel_write(raw(&panel.channel), &b[..n], &[]);
+            }
+            return self.watch_issuer();
+        }
+        if b[..n].starts_with(PREFIX) {
+            let link = Link::decode(&b[..n], h.is_some()).ok_or(Error::Invalid)?;
+            let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;
+            if desktop.controller.is_some_and(|s| s != sender)
+                || link.serial <= desktop.last
+                || desktop.locked
+            {
+                return Err(Error::AccessDenied);
+            }
+            desktop.controller = Some(sender);
+            desktop.last = link.serial;
+            // Each listener occupies a distinct range. A stale queued signal
+            // from a previous console cannot wake its replacement.
+            desktop.console = None;
+            let mut reply = Kind::Linked;
+            if let (Some(p), Some(issuer)) = (link.shell, h) {
+                let owner = Owner {
+                    uid: p.uid,
+                    app: p.app,
+                    pid: p.pid,
+                };
+                if link.serial < 1 << 28
+                    && let Ok(grant) = self.broker.console_grant(
+                        owner,
+                        p.session,
+                        Some((p.session, self.generation)),
+                    )
+                {
+                    let base = CONSOLE | (link.serial << 32);
+                    if let Ok(l) = Listener::shared(self.view, issuer, grant, raw(&self.port), base)
+                    {
+                        desktop.console = Some((base, l))
+                    }
+                }
+                if desktop.console.is_none() {
+                    reply = Kind::Refused;
+                }
+            }
+            self.watch_issuer()?;
+            return send(self.issuer, Login::signal(reply, link.serial));
+        }
+        let m = Login::decode(&b[..n], usize::from(h.is_some())).map_err(|_| Error::Invalid)?;
+        let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;
+        if desktop.controller.is_some_and(|s| s != sender) || m.serial <= desktop.last {
+            return Err(Error::AccessDenied);
+        }
+        desktop.controller = Some(sender);
+        desktop.last = m.serial;
+        let reply = match (desktop.locked, m.kind) {
+            (false, Kind::Lock) => Kind::Locked,
+            (true, Kind::Resume) if m.name == env("USER")? => Kind::Ready,
+            _ => return Err(Error::AccessDenied),
+        };
+        desktop.console = None;
+        if desktop.locked {
+            // Never execute a command queued during the protected interval.
+            // A caller which raced unlock must reconnect in a new terminal.
+            desktop.shells.retain(|_, shell| {
+                if !shell.queued() {
+                    return true;
+                }
+                if let Some(t) = shell.pending {
+                    desktop.panel_tickets.push(t.id);
+                }
+                false
+            });
+        }
+        desktop.locked = !desktop.locked;
+        let frames = self.broker.lock(desktop.locked);
+        desktop.clients.lock(desktop.locked, &self.broker)?;
+        self.broadcast(frames);
+        self.watch_issuer()?;
+        send(
+            self.issuer,
+            Login::signal(reply, if reply == Kind::Ready { 0 } else { m.serial }),
+        )
+    }
+}
+const fn part_key(c: Component) -> u64 {
+    ending::KEY - 1 - (c as u64 - Component::Panel as u64)
+}
+pub(super) fn part_index(key: u64) -> Option<usize> {
+    Component::ALL.iter().position(|&c| part_key(c) == key)
+}

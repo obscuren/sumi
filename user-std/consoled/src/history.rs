@@ -51,6 +51,9 @@ pub struct Bounded {
     trimmed: Option<usize>,
     /// Whether a trim was reported since the last [`Bounded::set_history`].
     reported: bool,
+    /// Avoid asking the parser for damage on idle frame callbacks.
+    /// The parser always counts the current cursor cell as damaged.
+    changed: bool,
 }
 
 impl Deref for Bounded {
@@ -70,6 +73,7 @@ impl Bounded {
             budget,
             trimmed: None,
             reported: false,
+            changed: true,
         }
     }
 
@@ -92,6 +96,7 @@ impl Bounded {
     /// synchronised update that holds back more than [`SYNC_HOLD`] is ended first.
     pub fn feed(&mut self, bytes: &[u8]) {
         for chunk in bytes.chunks(FEED_CHUNK) {
+            self.changed = true;
             self.term.feed(chunk);
             if self.term.sync_bytes() > SYNC_HOLD {
                 self.term.stop_sync();
@@ -143,18 +148,35 @@ impl Bounded {
     /// again for a moment, and the heap keeps what it once held.
     pub fn resize(&mut self, cols: usize, rows: usize, lines: usize) {
         self.set_history(lines / 2);
+        self.changed = true;
         self.term.resize(cols, rows);
         self.set_history(lines);
     }
 
     pub fn reset(&mut self) {
+        self.changed = true;
         self.term.reset();
         self.hold();
+    }
+
+    /// Query the terminal only after mutation or when a held update
+    /// expires. This lets a client wait for output between presentations.
+    pub fn changes(&mut self) -> Vec<CellRange> {
+        if self.changed
+            || self
+                .sync_deadline()
+                .is_some_and(|at| at <= std::time::Instant::now())
+        {
+            self.damage()
+        } else {
+            Vec::new()
+        }
     }
 
     /// The cells changed (see [`Terminal::damage`]); held after it, since it ends a
     /// synchronised update whose time ran out, which parses what that update held back.
     pub fn damage(&mut self) -> Vec<CellRange> {
+        self.changed = false;
         let damage = self.term.damage();
         self.hold();
         damage
@@ -169,10 +191,12 @@ impl Bounded {
     }
 
     pub fn scroll_display(&mut self, lines: i32) {
+        self.changed = true;
         self.term.scroll_display(lines);
     }
 
     pub fn reset_display_offset(&mut self) {
+        self.changed = true;
         self.term.reset_display_offset();
     }
 }

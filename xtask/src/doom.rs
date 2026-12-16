@@ -333,10 +333,25 @@ pub const LINK: crate::c::Link = crate::c::Link::Static;
 
 /// Builds Doom for Sumi: `doom-sumi` (with `sumi-posix` in it) and doomgeneric's [`SOURCES`]
 /// over musl, linked into `target/user-c/bin/doom`; its path.
-pub fn build(root: &Path, doom: &Doom) -> Result<PathBuf, String> {
-    let toolchain = crate::std_toolchain::ensure(root)?;
-    let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
-    let rust_lib = crate::c::build_rust_lib(root, &toolchain, PACKAGE, LINK)?;
+pub fn build(root: &Path, doom: &Doom, guest: crate::guest::Guest) -> Result<PathBuf, String> {
+    let toolchain = crate::std_toolchain::ensure_for(root, guest)?;
+    let sysroot = crate::musl::build_for(
+        guest,
+        &root.join(if guest == crate::guest::Guest::Arm {
+            crate::musl::ARM_OUT
+        } else {
+            crate::musl::OUT
+        }),
+    )?;
+    // The pinned port searches only the working directory. Bake in the
+    // guest path so plain "doom" works from any home, including in Suzuri.
+    let rust_lib = crate::c::build_rust_lib_with_env(
+        root,
+        &toolchain,
+        PACKAGE,
+        LINK,
+        &[("SUMI_IMAGE_IWAD", &doom.iwad_arg())],
+    )?;
     let dir = doom.source.join("doomgeneric");
     let sources: Vec<PathBuf> = SOURCES.iter().map(|s| dir.join(format!("{s}.c"))).collect();
     // Static, as it was (phase 7.7 Task 6: Doom stays so).
@@ -354,8 +369,12 @@ pub fn build(root: &Path, doom: &Doom) -> Result<PathBuf, String> {
 
 /// The files Doom adds to a system image: `(image path, host file)` for `bin/doom` (built
 /// here) and the WAD.
-pub fn image_files(root: &Path, doom: &Doom) -> Result<Vec<(String, PathBuf)>, String> {
-    let elf = build(root, doom)?;
+pub fn image_files(
+    root: &Path,
+    doom: &Doom,
+    guest: crate::guest::Guest,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let elf = build(root, doom, guest)?;
     Ok(vec![
         ("bin/doom".to_string(), elf),
         (doom.image_wad(), doom.wad.clone()),
@@ -365,41 +384,7 @@ pub fn image_files(root: &Path, doom: &Doom) -> Result<Vec<(String, PathBuf)>, S
 /// Checks QEMU's screendump of Doom's title screen (a binary PPM, `P6`, of the whole screen):
 /// the picture is not one colour; how many colours it has.
 pub fn check_title(ppm: &[u8]) -> Result<String, String> {
-    // The header: `P6`, width, height, the largest value, each after white space, then one
-    // white space byte and the pixels.
-    let mut fields = Vec::new();
-    let mut at = 0;
-    while fields.len() < 4 {
-        while ppm.get(at).is_some_and(u8::is_ascii_whitespace) {
-            at += 1;
-        }
-        let start = at;
-        while ppm.get(at).is_some_and(|b| !b.is_ascii_whitespace()) {
-            at += 1;
-        }
-        if start == at {
-            return Err("not a PPM: its header ends early".into());
-        }
-        fields.push(&ppm[start..at]);
-    }
-    at += 1;
-    if fields[0] != b"P6" {
-        return Err("not a binary PPM (P6)".into());
-    }
-    let number = |f: &[u8]| -> Result<usize, String> {
-        std::str::from_utf8(f)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| "not a PPM: a bad number in its header".to_string())
-    };
-    let (width, height, max) = (number(fields[1])?, number(fields[2])?, number(fields[3])?);
-    if max != 255 || width == 0 || height == 0 {
-        return Err(format!("a PPM of {width}x{height}, max {max}"));
-    }
-    let pixels = ppm
-        .get(at..)
-        .filter(|p| p.len() >= width * height * 3)
-        .ok_or_else(|| format!("a PPM of {width}x{height} with too few pixels"))?;
+    let (width, height, pixels) = crate::qemu::ppm(ppm)?;
     let colours: std::collections::BTreeSet<&[u8]> = pixels[..width * height * 3]
         .as_chunks::<3>()
         .0

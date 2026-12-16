@@ -1,6 +1,7 @@
 //! Memory-object system calls; quotas, which charge memory objects to another job; and the
 //! claim of the screen, which makes a memory object over the framebuffer.
 
+use crate::arch::vm::VirtAddr;
 use alloc::sync::Arc;
 
 use sumi_abi::{
@@ -8,7 +9,6 @@ use sumi_abi::{
     QUOTA_RIGHTS, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, rights,
 };
 use sumi_elf::USER_TOP;
-use x86_64::VirtAddr;
 
 use super::{handle_arg, lookup};
 use crate::mm::vmm::{Access, FILL_PAGES_MAX, MapError};

@@ -4,7 +4,9 @@
 //! - **Screens** 1–5 and 12 ([`SCREENS`]), each attached by at most one connection, with its
 //!   ticket (16 random bytes the program makes, ruling H24), its mark and user (only from the
 //!   marks connection: [`State::set_mark`], [`State::set_user`]) and its pending damage. One is
-//!   in front (1 at start), attached or not.
+//!   in front, attached or not: the log screen at start, until screen 1 attaches, which brings
+//!   1 forward unless the user has switched by then (R97: a boot with no Kura pool never gets a
+//!   console 1, and its log screen, with `kurafsd`'s line, stays in front).
 //! - **Damage** ([`State::damage`]) is cut to the screen and kept until [`State::take`]: a
 //!   screen's damage arriving before its `Shown` is merged, at most 64 rectangles, else their
 //!   bounding box. `take` then copies the front screen's ([`Action::Copy`]) and answers every
@@ -53,7 +55,24 @@ use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNSUPPORTED};
 use crate::keys::{Modifiers, Own, own_key};
 
 mod borrow;
+mod consent;
+pub use consent::Consent;
+mod desktop;
+mod greeter;
+pub use greeter::{Form, Phase};
 mod prompt;
+mod startup;
+pub use desktop::DESKTOP;
+// The last slot holds trusted prompts, never a console connection.
+const SLOTS: [u8; SCREENS.len() + 1] = {
+    let mut slots = [DESKTOP; SCREENS.len() + 1];
+    let mut i = 0;
+    while i < SCREENS.len() {
+        slots[i] = SCREENS[i];
+        i += 1;
+    }
+    slots
+};
 
 pub use prompt::{Answer, Asked, BOXES_MAX, BoxView, Password};
 
@@ -64,9 +83,9 @@ pub const SCREENS: [u8; 6] = [1, 2, 3, 4, 5, LOG_SCREEN];
 /// wrong must not grow the map).
 pub const HELD_MAX: usize = 128;
 
-/// The slot of screen `n` in [`SCREENS`].
+/// The slot of `n` in the console table extended by the trusted F6 prompt slot.
 fn slot(n: u8) -> Option<usize> {
-    SCREENS.iter().position(|&s| s == n)
+    SLOTS.iter().position(|&s| s == n)
 }
 
 /// A screen's mark on the status row (spec §16.4).
@@ -185,6 +204,10 @@ pub enum Action {
     Box { screen: u8 },
     /// The admin box asked for as `id` is answered: reply to its asker.
     Answer { id: u64, answer: Answer },
+    Consent {
+        token: sumi_proto::app::consent::Token,
+        choice: sumi_proto::app::consent::Choice,
+    },
 }
 
 /// What a [`State`] is set up with.
@@ -250,12 +273,24 @@ struct Pending {
 /// `dispd`'s screens and keys (see the module docs).
 pub struct State {
     config: Config,
-    screens: [Screen; 6],
+    screens: [Screen; SLOTS.len()],
+    desktop: desktop::Desktop,
+    gate: Option<greeter::Gate>,
+    startup: startup::Startup,
+    consent: Option<Consent>,
     front: u8,
+    /// The user has pressed a switch key: screen 1 attaching no longer comes forward (R97).
+    user_switched: bool,
     mods: Modifiers,
     /// Keys held: the screen that got the press, or `None` if no screen did (one of
     /// `dispd`'s own keys, or a key whose screen was switched away from and got its release).
     held: BTreeMap<u16, Option<u8>>,
+    // Physical history survives switches; logical ownership does not. After
+    // a driver restart a held control can look like a brand new press.
+    blocked_keys: std::collections::BTreeSet<u16>,
+    buttons_down: u8,
+    buttons_owned: u8,
+    repeat_backspace: bool,
     /// The log screen's count of unseen warnings (spec §7.4).
     unseen: u32,
     /// The time of the latest input event (for the releases an admin box sends).
@@ -264,14 +299,23 @@ pub struct State {
 }
 
 impl State {
-    /// Screens 1–5 and 12, none attached; 1 in front.
+    /// Screens 1–5 and 12, none attached; the log screen in front (R97).
     pub fn new(config: Config) -> State {
         State {
             config,
             screens: Default::default(),
-            front: 1,
+            desktop: Default::default(),
+            gate: None,
+            startup: Default::default(),
+            consent: None,
+            front: LOG_SCREEN,
+            user_switched: false,
             mods: Modifiers::default(),
             held: BTreeMap::new(),
+            blocked_keys: Default::default(),
+            buttons_down: 0,
+            buttons_owned: 0,
+            repeat_backspace: false,
             unseen: 0,
             last_ns: 0,
             out: Vec::new(),
@@ -296,16 +340,22 @@ impl State {
     /// The screen the connection `conn` is attached as.
     pub fn screen_of(&self, conn: u64) -> Option<u8> {
         let i = self.screens.iter().position(|s| s.conn == Some(conn))?;
-        Some(SCREENS[i])
+        Some(SLOTS[i])
     }
 
     fn screen(&self, n: u8) -> Option<&Screen> {
         self.screens.get(slot(n)?)
     }
 
-    /// Whether the screen in front is borrowed with no admin box shown: the status row is
-    /// hidden.
+    /// A live, unprotected desktop or fullscreen console borrower owns
+    /// the last row. Trusted prompts always reclaim it.
     pub fn row_hidden(&self) -> bool {
+        if self.front == DESKTOP {
+            return self
+                .desktop_state()
+                .is_some_and(|s| s.enabled && s.watch.is_none())
+                && !self.stopping();
+        }
         self.screen(self.front)
             .is_some_and(|s| s.borrow.is_some() && s.boxes.is_empty())
     }
@@ -317,7 +367,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|b| b.ids.control == id || b.ids.input == id)
         })?;
-        Some(SCREENS[i])
+        Some(SLOTS[i])
     }
 
     /// Where input for screen `n` goes: its borrower's input channel, else its program.
@@ -335,11 +385,14 @@ impl State {
             .screens
             .iter()
             .position(|s| s.conn.is_some() && s.ticket == *ticket)?;
-        Some((SCREENS[i], &mut self.screens[i]))
+        Some((SLOTS[i], &mut self.screens[i]))
     }
 
     /// Screen `n`'s mark: `Admin` while an admin box is shown on it.
     pub fn mark(&self, n: u8) -> Mark {
+        if n == DESKTOP && self.protected() {
+            return Mark::Login;
+        }
         match self.screen(n) {
             Some(s) if !s.boxes.is_empty() => Mark::Admin,
             Some(s) => s.mark,
@@ -349,6 +402,9 @@ impl State {
 
     /// Screen `n`'s user (empty: none).
     pub fn user(&self, n: u8) -> &str {
+        if n == DESKTOP {
+            return self.login_user().unwrap_or("");
+        }
         self.screen(n).map_or("", |s| s.user.as_str())
     }
 
@@ -360,8 +416,12 @@ impl State {
     /// Attaches `conn` as screen `n` with `ticket`: `BUSY` if another connection is that
     /// screen or `conn` is a screen already. A screen attached while in front gets `Front`
     /// (once the program has the reply: the caller writes the reply before carrying out
-    /// [`State::take`]'s actions).
+    /// [`State::take`]'s actions). Screen 1 attaching is then shown, as a switch shows it,
+    /// unless the user has switched since `dispd` started (R97).
     pub fn attach(&mut self, conn: u64, n: u8, ticket: Ticket) -> Status {
+        if !screen::valid_screen(n) {
+            return NOT_FOUND;
+        }
         let Some(i) = slot(n) else {
             return NOT_FOUND;
         };
@@ -380,6 +440,8 @@ impl State {
                 conn,
                 event: Event::Front,
             });
+        } else if n == 1 && self.front == LOG_SCREEN && !self.user_switched {
+            self.switch(1, self.last_ns);
         }
         OK
     }
@@ -443,33 +505,132 @@ impl State {
         }
     }
 
+    /// Route an ordered device message, with reset scoped to the reader
+    /// that lost physical history. Both devices share one logical seat.
+    pub fn device_message(&mut self, message: input::DeviceMessage, mouse: bool) {
+        match message {
+            input::DeviceMessage::Events(events) => {
+                for e in &events.events {
+                    self.input(e);
+                }
+            }
+            input::DeviceMessage::Reset(_) => self.reset_reader(mouse),
+        }
+    }
+
     /// An input event from the keyboard or the mouse.
     pub fn input(&mut self, e: &InputEvent) {
         self.last_ns = e.time_ns;
-        let boxed = self.boxed(self.front);
+        let boxed = self.boxed(self.front) || self.reviewing();
         if e.kind != input::KEY {
+            if self.front == DESKTOP && self.protected() {
+                self.login_pointer(e);
+                return;
+            }
+            if e.kind == input::BUTTON {
+                if !(1..=3).contains(&e.code) {
+                    return;
+                }
+                let bit = 1 << (e.code - 1);
+                match e.value {
+                    1 if self.buttons_down & bit == 0 => {
+                        self.buttons_down |= bit;
+                        if !boxed {
+                            self.buttons_owned |= bit;
+                        }
+                    }
+                    0 => {
+                        self.buttons_down &= !bit;
+                        if self.buttons_owned & bit == 0 && !self.reviewing() {
+                            return;
+                        }
+                        self.buttons_owned &= !bit;
+                    }
+                    _ => return,
+                }
+            }
+            if self.reviewing() {
+                self.review_pointer(e);
+                return;
+            }
             // The mouse does nothing to an admin box.
             if !boxed {
                 self.forward(e, self.front);
             }
             return;
         }
+        if self.blocked_keys.contains(&e.code) {
+            if e.value == 0 {
+                self.blocked_keys.remove(&e.code);
+            }
+            return;
+        }
+        // Never set a modifier whose release cannot be tracked.
+        if !self.held.contains_key(&e.code) && (e.value != 1 || self.held.len() >= HELD_MAX) {
+            return;
+        }
         self.mods.update(e.code, e.value);
+        let chord = sumi_proto::screen::mods::CTRL | sumi_proto::screen::mods::ALT;
+        if e.value == 1
+            && e.code == crate::keys::usage::ESCAPE
+            && self.mods.bits() & chord == chord
+            && self.watch().is_some()
+        {
+            self.hold(e.code, None);
+            self.reset_desktop();
+            return;
+        }
         match e.value {
             1 => {
                 if let Some(own) = own_key(e.code, self.mods.bits(), self.config.crash_key) {
                     self.hold(e.code, None);
                     match own {
-                        Own::Switch(n) => self.switch(n, e.time_ns),
-                        // The desktop's key (phase 8).
-                        Own::Nothing => {}
+                        Own::Switch(n) => {
+                            self.user_switched = true;
+                            self.cancel_start();
+                            self.switch(n, e.time_ns)
+                        }
+                        Own::Desktop => self.want_desktop(e.time_ns),
                         Own::TakeBack => self.take_back(),
                         Own::Crash => self.out.push(Action::Crash),
                     }
                     return;
                 }
+                // The device event can be queued during splash and read
+                // just after the compositor registers. Keep Escape valid
+                // across that boundary until the user begins signing in.
+                if e.code == crate::keys::usage::ESCAPE
+                    && self.mods.bits() == 0
+                    && !boxed
+                    && (self.start_deadline().is_some() || self.blank_greeter())
+                {
+                    self.hold(e.code, None);
+                    self.cancel_start();
+                    self.user_switched = true;
+                    self.switch(12, e.time_ns);
+                    self.out.push(Action::Log("boot log selected".into()));
+                    return;
+                }
+                if self.login_key(e) {
+                    self.hold(e.code, None);
+                    return;
+                }
+                if self.start_deadline().is_some() && !boxed {
+                    self.hold(e.code, None);
+                    return;
+                }
+                if self.reviewing() {
+                    if !self.held.contains_key(&e.code) {
+                        self.hold(e.code, None);
+                        self.review_key(e);
+                    }
+                    return;
+                }
                 if boxed {
                     self.hold(e.code, None);
+                    if e.code == crate::keys::usage::BACKSPACE {
+                        self.repeat_backspace = true;
+                    }
                     self.box_key(e.code);
                     return;
                 }
@@ -479,7 +640,14 @@ impl State {
                 }
             }
             value => {
-                if value == 2 && boxed && e.code == crate::keys::usage::BACKSPACE {
+                if value == 0 && e.code == crate::keys::usage::BACKSPACE {
+                    self.repeat_backspace = false;
+                }
+                if value == 2
+                    && boxed
+                    && self.repeat_backspace
+                    && e.code == crate::keys::usage::BACKSPACE
+                {
                     self.box_key(e.code);
                 }
                 let owner = if value == 0 {
@@ -509,15 +677,19 @@ impl State {
     /// Sends `e` to screen `n`: to its borrower if it is borrowed, else to its program, if
     /// one is attached as it.
     fn forward(&mut self, e: &InputEvent, n: u8) {
-        let Some(conn) = self.destination(n) else {
-            return;
-        };
         let event = ScreenInput {
             time_ns: e.time_ns,
             kind: e.kind,
             code: e.code,
             value: e.value,
             mods: self.mods.bits(),
+        };
+        if n == DESKTOP {
+            self.desktop_input(event);
+            return;
+        }
+        let Some(conn) = self.destination(n) else {
+            return;
         };
         self.out.push(Action::Send {
             conn,
@@ -528,6 +700,10 @@ impl State {
     /// Sends a release of every key still held for screen `n` to where its input goes now
     /// (its borrower or its program), and notes the keys as no one's.
     fn release_held(&mut self, n: u8, time_ns: u64) {
+        if n == self.front {
+            self.buttons_owned = 0;
+            self.repeat_backspace = false;
+        }
         let to = self.destination(n);
         let mut released = Vec::new();
         for (&code, owner) in &mut self.held {
@@ -552,10 +728,14 @@ impl State {
     }
 
     /// Shows screen `n` (see the module docs).
+    pub fn going_down(&mut self, now: u64) {
+        self.switch(LOG_SCREEN, now);
+    }
     fn switch(&mut self, n: u8, time_ns: u64) {
-        if n == self.front || slot(n).is_none() {
+        if n == self.front || slot(n).is_none() || (n == DESKTOP && !self.has_desktop()) {
             return;
         }
+        self.cancel_review();
         let old = self.front;
         // Presents not copied yet are not copied over the next screen: their `Presented` waits
         // for `Regained`, with the latest buffer shown then.
@@ -581,7 +761,16 @@ impl State {
                 });
             }
         }
+        if old == DESKTOP {
+            self.interrupt_login();
+        }
         self.front = n;
+        if n == DESKTOP || old == DESKTOP {
+            if (1..=5).contains(&old) {
+                self.desktop.previous = old;
+            }
+            self.reset_desktop();
+        }
         let whole = self.whole();
         let log_frames = self.config.log_frames;
         let Some(screen) = slot(n).map(|i| &mut self.screens[i]) else {
@@ -735,7 +924,7 @@ impl State {
                 continue;
             };
             let Some(p) = b.pending.take() else { continue };
-            if SCREENS[i] != front {
+            if SLOTS[i] != front {
                 b.owed = true;
                 continue;
             }
@@ -758,7 +947,7 @@ impl State {
             if !screen.waiting {
                 continue;
             }
-            let n = SCREENS[i];
+            let n = SLOTS[i];
             let rects = core::mem::take(&mut screen.pending);
             let due = core::mem::take(&mut screen.check_due);
             screen.waiting = false;

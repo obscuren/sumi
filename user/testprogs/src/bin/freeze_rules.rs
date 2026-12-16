@@ -76,7 +76,10 @@ const REACH: usize = 16 << 10;
 const CHILD_EXIT: i64 = 77;
 
 /// `ret`: the one instruction the executable checks run.
-const RET: u8 = 0xc3;
+#[cfg(target_arch = "x86_64")]
+const RET: &[u8] = &[0xc3];
+#[cfg(target_arch = "aarch64")]
+const RET: &[u8] = &0xd65f03c0u32.to_le_bytes();
 
 fn peek(addr: u64) -> u8 {
     // SAFETY: callers pass an address inside a live readable mapping.
@@ -515,8 +518,8 @@ fn exec(code: Handle) -> i64 {
     let Ok(vmo) = filled(2) else {
         return 700;
     };
-    check!(701, vmo_write(vmo, 0, &[RET]) == Ok(()));
-    check!(702, vmo_write(vmo, PAGE, &[RET]) == Ok(()));
+    check!(701, vmo_write(vmo, 0, RET) == Ok(()));
+    check!(702, vmo_write(vmo, PAGE, RET) == Ok(()));
     let Ok(before) = vmo_slice(vmo, PAGE, PAGE) else {
         return 703;
     };
@@ -558,7 +561,7 @@ fn exec(code: Handle) -> i64 {
     );
     // The slice made before is the same pages: it reads them, mapped read-only.
     check!(714, vmo_map(before, C, 0) == Ok(C));
-    check!(715, peek(C) == RET);
+    check!(715, peek(C) == RET[0]);
     // A duplicate of the frozen handle, narrowed, keeps what it keeps; widened, refused.
     let Ok(dup) = handle_duplicate(frozen, VMO_FROZEN_RIGHTS) else {
         return 716;

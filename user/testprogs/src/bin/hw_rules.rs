@@ -97,8 +97,13 @@ fn main() -> i64 {
         return 2;
     };
 
-    // PCI configuration: the q35 host bridge is Intel's.
-    check!(3, pci_config_read(hw, 0, VENDOR, 2) == Ok(0x8086));
+    // QEMU virt exposes a Red Hat generic PCIe bridge, q35 an Intel bridge.
+    let vendor = if cfg!(target_arch = "aarch64") {
+        0x1b36
+    } else {
+        0x8086
+    };
+    check!(3, pci_config_read(hw, 0, VENDOR, 2) == Ok(vendor));
     let Some(disk) = find_disk(hw) else {
         return 4;
     };
@@ -183,23 +188,21 @@ fn main() -> i64 {
         29,
         mmio_create(hw, bar + size - PAGE, PAGE) == Err(Error::Busy)
     );
-    // Memory the kernel owns: RAM, the local APIC, the I/O APIC.
-    check!(
-        30,
-        mmio_create(hw, 0x10_0000, PAGE) == Err(Error::AccessDenied)
-    );
+    // RAM, the interrupt controller and a second reserved device range.
+    #[cfg(target_arch = "aarch64")]
+    let (ram, controller, other, boundary) = (0x4000_0000, 0x0800_0000, 0x0900_0000, 0x3ee0_0000);
+    #[cfg(target_arch = "x86_64")]
+    let (ram, controller, other, boundary) = (0x10_0000, 0xFEE0_0000, 0xFEC0_0000, 0xFEE0_0000);
+    check!(30, mmio_create(hw, ram, PAGE) == Err(Error::AccessDenied));
     check!(
         31,
-        mmio_create(hw, 0xFEE0_0000, PAGE) == Err(Error::AccessDenied)
+        mmio_create(hw, controller, PAGE) == Err(Error::AccessDenied)
     );
-    check!(
-        32,
-        mmio_create(hw, 0xFEC0_0000, PAGE) == Err(Error::AccessDenied)
-    );
-    // A range that only reaches into the local APIC's page.
+    check!(32, mmio_create(hw, other, PAGE) == Err(Error::AccessDenied));
+    // A range that crosses into a reserved page.
     check!(
         33,
-        mmio_create(hw, 0xFEDF_F000, 2 * PAGE) == Err(Error::AccessDenied)
+        mmio_create(hw, boundary - PAGE, 2 * PAGE) == Err(Error::AccessDenied)
     );
     // Alignment, size and the 2^52 bound.
     check!(34, mmio_create(hw, bar + 8, PAGE) == Err(Error::Invalid));

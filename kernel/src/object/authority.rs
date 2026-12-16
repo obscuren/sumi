@@ -12,6 +12,10 @@
 //!   [`CodeAuthority::freeze`]): nobody writes the object again, and the holder gets a handle
 //!   that maps it executable. It is how bytes someone wrote become a program, and the only
 //!   way (invariants M6, M15).
+//! - The **power authority** ([`PowerAuthority`], the shutdown phase): one, made at boot
+//!   ([`init`]) and given to init alone, with `POWER` and nothing else (no `DUPLICATE`, no
+//!   `TRANSFER`: init cannot pass it on). With `POWER`, its holder powers the machine off or
+//!   restarts it (`system_power`, invariant O1).
 //! - The **debug authority** ([`DebugAuthority`]): turns any pid into a process handle with
 //!   `INSPECT` (`debug_open_process`). It exists only when the kernel was booted with
 //!   `sumi.sip=off`, system integrity protection off: [`init`] makes it then and only then,
@@ -22,12 +26,21 @@
 //! a method on it, so only code holding one (from a handle) can do it.
 
 use alloc::sync::Arc;
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use sumi_abi::{Error, rights};
 
-use crate::arch::x86_64::pci;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::interrupts;
+
+use crate::arch::pci;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::{acpi, reset, smp};
 use crate::boot;
-use crate::klog::kwarn;
+#[cfg(target_arch = "x86_64")]
+use crate::klog;
+use crate::klog::{kinfo, kwarn};
 use crate::object::dma::Dma;
 use crate::object::ioport::IoPorts;
 use crate::object::irq::Irq;
@@ -57,6 +70,11 @@ impl HardwareAuthority {
     /// A message-signalled interrupt, charged to `job` ([`Irq::new_msi`]).
     pub fn irq_msi(&self, job: &Arc<Job>) -> Result<Arc<Irq>, Error> {
         Irq::new_msi(job)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn irq_pci(&self, job: &Arc<Job>, bdf: u16) -> Result<Arc<Irq>, Error> {
+        Irq::new_pci(job, bdf)
     }
 
     /// The I/O ports `base .. base + count`, charged to `job` ([`IoPorts::new`]).
@@ -108,6 +126,75 @@ impl CodeAuthority {
     }
 }
 
+/// Holding it with `POWER` allows powering the machine off or restarting it.
+#[derive(Debug)]
+pub struct PowerAuthority {
+    _private: (),
+}
+
+impl PowerAuthority {
+    /// Turns the machine off through ACPI S5 ([`acpi::power_off`]). Never returns: logs
+    /// `power  powering off`, turns interrupts off and stops every other core (as a panic
+    /// does), then writes the sleep registers; if the machine still runs a second later, logs
+    /// `power  power off did not take; halted` and halts this core for good.
+    pub fn power_off(&self) -> ! {
+        kinfo!(tag: "power", "powering off");
+        #[cfg(target_arch = "aarch64")]
+        crate::arch::power::shutdown(false);
+        #[cfg(target_arch = "x86_64")]
+        {
+            stop_the_machine();
+            acpi::power_off();
+            klog::panic_line("power", format_args!("power off did not take; halted"));
+            smp::halt_here()
+        }
+    }
+
+    /// Restarts the machine ([`reset::restart_tagged`], its lines tagged `power`). Never
+    /// returns: logs `power  restarting`, turns interrupts off and stops every other core
+    /// first.
+    pub fn restart(&self) -> ! {
+        kinfo!(tag: "power", "restarting");
+        #[cfg(target_arch = "aarch64")]
+        {
+            kinfo!(tag: "power", "restarting through PSCI SYSTEM_RESET");
+            crate::arch::power::shutdown(true);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            stop_the_machine();
+            reset::restart_tagged("power")
+        }
+    }
+}
+
+/// Set by the first [`stop_the_machine`]; never cleared.
+#[cfg(target_arch = "x86_64")]
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Turns interrupts off and stops every other core (`smp::stop_other_cores`, as the panic
+/// handler does), so nothing else runs while the machine is turned off or restarted. From
+/// here on only lock-free output is used (`klog::panic_line`): a stopped core may hold the
+/// log's lock. A second caller (another thread of the holder, at the same time) halts its own
+/// core instead: the first one acts, and two cores stopping each other would leave none.
+#[cfg(target_arch = "x86_64")]
+fn stop_the_machine() {
+    interrupts::disable();
+    if STOPPING.swap(true, Ordering::SeqCst) {
+        smp::halt_here();
+    }
+    let (stopped, running) = smp::stop_other_cores();
+    if running != 0 {
+        klog::panic_line(
+            "power",
+            format_args!("cores {} did not stop", smp::display_cores(running)),
+        );
+    } else if stopped != 0 {
+        // A stopped core may have been in the middle of a serial line: start a fresh one.
+        crate::arch::serial::write_bytes(b"\n");
+    }
+}
+
 /// Holding it with `INSPECT` allows opening any process with `INSPECT`. Exists only with SIP
 /// off.
 #[derive(Debug)]
@@ -136,21 +223,26 @@ pub const IDENTITY_AUTHORITY_RIGHTS: u32 = rights::SPAWN_AS | rights::DUPLICATE 
 /// The rights of init's code-authority handle (phase 7.8).
 pub const CODE_AUTHORITY_RIGHTS: u32 = sumi_abi::CODE_AUTHORITY_RIGHTS;
 
+/// The rights of init's power-authority handle (the shutdown phase): `POWER` alone.
+pub const POWER_AUTHORITY_RIGHTS: u32 = sumi_abi::POWER_AUTHORITY_RIGHTS;
+
 /// The rights of init's debug-authority handle (with SIP off).
 pub const DEBUG_AUTHORITY_RIGHTS: u32 = rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
 
 static IDENTITY: spin::Once<IdentityAuthority> = spin::Once::new();
 static HARDWARE: spin::Once<HardwareAuthority> = spin::Once::new();
 static CODE: spin::Once<CodeAuthority> = spin::Once::new();
+static POWER: spin::Once<PowerAuthority> = spin::Once::new();
 static DEBUG: spin::Once<Option<DebugAuthority>> = spin::Once::new();
 
-/// Makes the identity, hardware and code authorities, and the debug authority if the kernel
-/// command line turns SIP off (logging a warning then). Call once, at boot, before any process
-/// starts.
+/// Makes the identity, hardware, code and power authorities, and the debug authority if the
+/// kernel command line turns SIP off (logging a warning then). Call once, at boot, before any
+/// process starts.
 pub fn init() {
     IDENTITY.call_once(|| IdentityAuthority { _private: () });
     HARDWARE.call_once(|| HardwareAuthority { _private: () });
     CODE.call_once(|| CodeAuthority { _private: () });
+    POWER.call_once(|| PowerAuthority { _private: () });
     DEBUG.call_once(|| {
         boot::sip_off(boot::cmdline()).then(|| {
             kwarn!(tag: "sip", "system integrity protection is off");
@@ -172,6 +264,11 @@ pub fn hardware_authority() -> &'static HardwareAuthority {
 /// The code authority.
 pub fn code_authority() -> &'static CodeAuthority {
     CODE.get().expect("authority: used before init")
+}
+
+/// The power authority.
+pub fn power_authority() -> &'static PowerAuthority {
+    POWER.get().expect("authority: used before init")
 }
 
 /// The debug authority, if SIP is off.
@@ -198,8 +295,7 @@ mod tests {
     use crate::user::identity::Identity;
     use crate::user::process::{Process, spawn};
     use crate::user::{
-        INITRD_RIGHTS, SYSIMAGE_RIGHTS, TEST_AUTHORITY_RULES_ELF, TEST_SPAWN_AS_ELF,
-        init_bootstrap, initrd, sysimage,
+        INITRD_RIGHTS, TEST_AUTHORITY_RULES_ELF, TEST_SPAWN_AS_ELF, init_bootstrap, initrd,
     };
 
     const KILLED: ExitStatus = ExitStatus::Killed {
@@ -222,7 +318,7 @@ mod tests {
 
     /// The names in init's bootstrap.
     fn init_names() -> Vec<String> {
-        let (_, names) = init_bootstrap(initrd().0, sysimage());
+        let (_, names) = init_bootstrap(initrd().0);
         names
             .split(|&b| b == 0)
             .filter(|n| !n.is_empty())
@@ -322,13 +418,15 @@ mod tests {
                 "hardware_authority",
                 "code_authority",
                 "initrd",
-                "sysimage",
                 "log_source",
+                "power_authority",
+                #[cfg(target_arch = "aarch64")]
+                "boot_time",
                 "framebuffer"
             ],
             "init's bootstrap"
         );
-        let (handles, _) = init_bootstrap(initrd().0, sysimage());
+        let (handles, _) = init_bootstrap(initrd().0);
         assert!(
             !handles
                 .iter()
@@ -359,12 +457,13 @@ mod tests {
             matches!(object, Object::Memory(_)) && rights == INITRD_RIGHTS
         }));
         assert_eq!(INITRD_RIGHTS & sumi_abi::rights::WRITE, 0);
-        // The system image (invariant B3): the one handle with EXECUTE, never writable
-        // (`sysimage_handle_rights` checks it whole).
-        assert!(handles.iter().any(|&(ref object, rights)| {
-            matches!(object, Object::Memory(_)) && rights == SYSIMAGE_RIGHTS
-        }));
-        assert_eq!(SYSIMAGE_RIGHTS & sumi_abi::rights::WRITE, 0);
+        // No handle of init's carries EXECUTE (invariant B3): the system image's was the one
+        // until it retired (phase 10 stage 4, Task 10); code comes from frozen objects alone.
+        assert!(
+            handles
+                .iter()
+                .all(|&(_, rights)| rights & sumi_abi::rights::EXECUTE == 0)
+        );
         // The log source (invariant B11): readers of the system log are made from it.
         assert!(handles.iter().any(|&(ref object, rights)| {
             matches!(object, Object::LogSource(_)) && rights == sumi_abi::LOG_SOURCE_RIGHTS
@@ -373,6 +472,32 @@ mod tests {
         assert!(handles.iter().any(|&(ref object, rights)| {
             matches!(object, Object::Framebuffer(_)) && rights == sumi_abi::FRAMEBUFFER_RIGHTS
         }));
+    });
+
+    // Invariant O1: the power authority is given to init alone, once, with `POWER` and
+    // nothing else (no `DUPLICATE`, no `TRANSFER`: init cannot pass it on), named
+    // `power_authority`, right after `log_source`.
+    ktest!(power_authority_only_in_init_bootstrap, {
+        let (handles, _) = init_bootstrap(initrd().0);
+        let names = init_names();
+        assert_eq!(handles.len(), names.len(), "a name per handle");
+        let power: Vec<(&str, u32)> = handles
+            .iter()
+            .zip(&names)
+            .filter(|((object, _), _)| matches!(object, Object::PowerAuthority(_)))
+            .map(|((_, rights), name)| (name.as_str(), *rights))
+            .collect();
+        assert_eq!(
+            power,
+            [("power_authority", rights::POWER)],
+            "init's bootstrap"
+        );
+        assert_eq!(POWER_AUTHORITY_RIGHTS, rights::POWER);
+        let log_source = names.iter().position(|n| n == "log_source");
+        let power_at = names.iter().position(|n| n == "power_authority");
+        assert_eq!(power_at, log_source.map(|i| i + 1), "after log_source");
+        // The authority is one object, made once at boot.
+        assert!(core::ptr::eq(power_authority(), power_authority()));
     });
 
     ktest!(authority_rules_hold, {
@@ -435,8 +560,10 @@ mod tests {
                 "hardware_authority",
                 "code_authority",
                 "initrd",
-                "sysimage",
                 "log_source",
+                "power_authority",
+                #[cfg(target_arch = "aarch64")]
+                "boot_time",
                 "framebuffer",
                 "debug_authority"
             ],

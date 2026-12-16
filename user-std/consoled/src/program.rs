@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use consoled::history::Bounded;
-use consoled::jobs::{Jobs, Out};
+
 use consoled::screen::{
     self, Draw, GROWTH_BYTES, LOG_RECORDS_BYTES, MAX_PIXELS, PADDING, RowCells, Screen,
 };
@@ -16,24 +16,23 @@ use sumi_config::console;
 use sumi_glyphs::GlyphCache;
 use sumi_proto::header::Header;
 use sumi_proto::screen::{
-    Attach, Attached, BACK, BORROW, Damage, FRONT, INPUT, Input, Rect, SHOWN, TAKE_BACK, TakeBack,
-    Ticket,
+    Attach, Attached, BACK, BORROW, Damage, FRONT, INPUT, Input, Rect, SHOWN, TAKE_BACK, Ticket,
 };
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, MAP_WRITE, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
-    bootstrap, call, channel_read, channel_write, deadline_after, debug_format, debug_write,
-    handle_close, ns, port_create, port_wait, timer_cancel, timer_create, timer_set, vm,
-    wait_async,
+    bootstrap, call, channel_read, channel_write, deadline_after, debug_format, debug_write, ns,
+    port_create, port_wait, timer_cancel, timer_create, timer_set, vm, wait_async,
 };
 use sumi_style::{FONT_MONO_PX, TERM_BG};
-use sumi_term::discipline::SessionEvent;
+
 use sumi_term::keys::{self, KeyModes, Mods, usage};
 use sumi_term::layout::Layout;
 use sumi_term::render::Renderer;
 use sumi_term::screen::{CellRange, Terminal};
 
-use crate::session::Session;
+use consoled::session::KEY_SESSION;
+pub use consoled::session::{READS_PER_WAKE, Tty, close, status_of};
 
 mod logmode;
 use logmode::LogMode;
@@ -52,14 +51,12 @@ const ATTACH_NS: u64 = 5 * SECOND;
 const DISPLAY_RETRY_NS: u64 = 100 * MS;
 /// The most packets taken after the first before the screen is drawn.
 const DRAIN: usize = 64;
-/// The most messages read from one channel per packet.
-pub const READS_PER_WAKE: usize = 64;
 const FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
 const DISPLAY: &str = "/svc/display";
-/// Port keys; a job's are from [`session::JOB_KEYS`](crate::session::JOB_KEYS), a sub-session's
-/// from [`session::SUBSESSION_KEYS`](crate::session::SUBSESSION_KEYS).
+/// Port keys; a job's are from [`session::JOB_KEYS`](consoled::session::JOB_KEYS), a sub-session's
+/// from [`session::SUBSESSION_KEYS`](consoled::session::SUBSESSION_KEYS).
 const KEY_SCREEN: u64 = 1;
-pub const KEY_SESSION: u64 = 2;
+
 const KEY_BLINK: u64 = 3;
 const KEY_SYNC: u64 = 4;
 pub const KEY_LOGIN: u64 = 5;
@@ -69,6 +66,8 @@ const KEY_DISPLAY: u64 = 7;
 const KEY_LOG: u64 = 8;
 /// The answer to a `Reticket` (ruling K20).
 pub const KEY_RETICKET: u64 = 9;
+/// Its lifecycle channel (shutdown spec §6.5): below the jobs' keys.
+const KEY_LIFECYCLE: u64 = 10;
 
 pub fn main() -> ExitCode {
     let worker = std::thread::Builder::new()
@@ -79,17 +78,6 @@ pub fn main() -> ExitCode {
         Ok(Ok(code)) => ExitCode::from(code),
         _ => ExitCode::from(5),
     }
-}
-
-pub fn close(handles: &[Handle]) {
-    for &h in handles {
-        let _ = handle_close(h);
-    }
-}
-
-/// The status of a bare reply header (or the decoder's, if it is not one).
-pub fn status_of(reply: &[u8]) -> sumi_proto::Status {
-    Header::decode(reply).map_or_else(|s| s, |h| h.status)
 }
 
 /// A screen's pixel object, mapped writable; let go (unmapped, closed) when dropped.
@@ -198,29 +186,25 @@ fn attach_on(conn: Handle, n: u8) -> Result<Pixels, String> {
 /// Everything the loop works on.
 pub struct Console {
     pub n: u8,
-    pub log: Handle,
+    pub tty: Tty,
     pub view: Handle,
-    pub port: Handle,
+
     pub hostname: String,
     layout: &'static Layout,
-    /// `test_log_frames`: log the restores (and which job comes in front: `session.rs`).
-    pub log_frames: bool,
+
     glyphs: GlyphCache,
     renderer: Renderer,
-    /// The terminal, held to its memory budget by measurement ([`Bounded`]).
-    pub term: Bounded,
-    cell: (u32, u32),
+
     /// What the terminal's rows may hold, which sets its history (task 5 fix round 1).
     row_cells: RowCells,
     /// The bytes of history (`scrollback`, as the start-time check left it).
     scrollback: usize,
     screen: Screen,
-    display: Option<Handle>,
+
     pixels: Option<Pixels>,
     /// The ticket of the screen last attached (handed to `/admin/login` with the session).
     pub ticket: Ticket,
-    pub jobs: Jobs,
-    pub session: Session,
+    pub handover: crate::handover::Handover,
     blink: Handle,
     blink_armed: bool,
     sync: Handle,
@@ -237,21 +221,6 @@ pub struct Console {
 }
 
 impl Console {
-    pub fn say(&self, args: std::fmt::Arguments<'_>) {
-        let _ = debug_format(self.log, args);
-    }
-
-    /// The text area's size: cells and pixels.
-    pub fn size(&self) -> sumi_proto::term::Size {
-        let (cols, rows) = (self.term.cols(), self.term.rows());
-        sumi_proto::term::Size {
-            cols: cols as u16,
-            rows: rows as u16,
-            width: cols as u32 * self.cell.0,
-            height: rows as u32 * self.cell.1,
-        }
-    }
-
     /// Prints the greeting (a new console, or after a hang-up).
     pub fn banner(&mut self) {
         let line = format!(
@@ -260,75 +229,25 @@ impl Console {
             self.hostname,
             self.n
         );
-        self.term.feed(line.as_bytes());
+        self.tty.term.feed(line.as_bytes());
     }
 
     /// Prints `text` dimmed on a line of its own: SGR 90 is the theme's `ANSI[8]`.
     pub fn note(&mut self, text: &str) {
         let line = format!("\x1b[90m{text}\x1b[0m\r\n");
-        self.term.feed(line.as_bytes());
-    }
-
-    /// Carries out what the jobs ask, in order.
-    pub fn apply(&mut self, outs: Vec<Out>) {
-        for out in outs {
-            match out {
-                Out::Echo(bytes) => self.term.feed(&bytes),
-                Out::Input {
-                    job,
-                    target,
-                    mut bytes,
-                    unseen,
-                    raw,
-                } => {
-                    self.session_input(job, target, &bytes, unseen, raw);
-                    // What was typed may be a password: no copy stays in the heap once it is
-                    // written (phase 7.6 Task 7; what the job's stream took is the job's).
-                    sumi_term::discipline::wipe(&mut bytes);
-                }
-                Out::CloseStdin { job } => self.close_stdin(job),
-                Out::NewStdin { job } => self.new_stdin(job),
-                Out::NoNewStdin { job } => {
-                    self.no_new_stdin(job, format_args!("{} waiting", consoled::jobs::PENDING_MAX))
-                }
-                Out::Event { session, event } => self.session_event(session, event),
-                Out::EndBorrow => self.end_borrow(),
-                Out::CloseJob { job, map_newline } => self.close_job(job, map_newline),
-                Out::CloseSession { session } => self.close_subsession(session),
-                Out::Restore { job } => {
-                    self.term.reset();
-                    if self.log_frames {
-                        self.say(format_args!("terminal restored (job {job} ended)"));
-                    }
-                }
-            }
-        }
-    }
-
-    /// The screen connection, if attached.
-    pub fn display_conn(&self) -> Option<Handle> {
-        self.display
-    }
-
-    /// The borrow is over: its job ended, left the front (another job, or none, was set in
-    /// front), or the session hung up. `TAKE_BACK` tells `dispd`. The write does not fail in
-    /// practice (`consoled` has at most one `Damage` in flight, so the channel is never full).
-    /// Were it to, a borrower that ended still ends the borrow as its channels close (D11);
-    /// one that only left the front would keep the screen until it ends, or until
-    /// Ctrl+Alt+Backspace.
-    pub fn end_borrow(&mut self) {
-        let Some(conn) = self.display else { return };
-        let mut buf = [0u8; 32];
-        if let Ok(len) = TakeBack.encode(&mut buf) {
-            let _ = channel_write(conn, &buf[..len], &[]);
-        }
+        self.tty.term.feed(line.as_bytes());
     }
 
     /// Watches the screen connection.
     fn watch_screen(&mut self) {
-        let Some(conn) = self.display else { return };
-        if let Err(e) = wait_async(conn, SIG_READABLE | SIG_PEER_CLOSED, self.port, KEY_SCREEN) {
-            self.say(format_args!("cannot watch the screen: {e:?}"));
+        let Some(conn) = self.tty.display else { return };
+        if let Err(e) = wait_async(
+            conn,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            self.tty.port,
+            KEY_SCREEN,
+        ) {
+            self.tty.say(format_args!("cannot watch the screen: {e:?}"));
             self.lose_screen();
         }
     }
@@ -336,21 +255,24 @@ impl Console {
     /// The screen connection closed (`dispd` ended): the pixel object goes at once (it is
     /// charged to `dispd`'s job while held), and attaching again starts.
     fn lose_screen(&mut self) {
-        self.borrow_lost();
+        self.tty.borrow_lost();
         self.pixels = None;
-        if let Some(conn) = self.display.take() {
+        if let Some(conn) = self.tty.display.take() {
             close(&[conn]);
         }
-        self.say(format_args!("{DISPLAY} closed; attaching again"));
+        self.tty
+            .say(format_args!("{DISPLAY} closed; attaching again"));
         self.display_said = false;
         self.retry_display();
     }
 
     fn retry_display(&mut self) {
-        let armed = timer_set(self.display_timer, deadline_after(DISPLAY_RETRY_NS))
-            .and_then(|()| wait_async(self.display_timer, SIG_SIGNALED, self.port, KEY_DISPLAY));
+        let armed =
+            timer_set(self.display_timer, deadline_after(DISPLAY_RETRY_NS)).and_then(|()| {
+                wait_async(self.display_timer, SIG_SIGNALED, self.tty.port, KEY_DISPLAY)
+            });
         if let Err(e) = armed {
-            self.say(format_args!("display timer: {e:?}"));
+            self.tty.say(format_args!("display timer: {e:?}"));
         }
     }
 
@@ -361,7 +283,7 @@ impl Console {
             Err(why) => {
                 if !self.display_said {
                     self.display_said = true;
-                    self.say(format_args!("cannot attach yet: {why}"));
+                    self.tty.say(format_args!("cannot attach yet: {why}"));
                 }
                 self.retry_display();
             }
@@ -374,27 +296,27 @@ impl Console {
         let a = pixels.attached;
         if pixels.format() != self.glyphs.format() {
             self.glyphs = GlyphCache::new(FONT, FONT_MONO_PX, pixels.format());
-            self.cell = self.glyphs.cell_size();
-            self.renderer = renderer(pixels.format(), self.cell);
-            self.term.set_cell_size(self.cell);
+            self.tty.cell = self.glyphs.cell_size();
+            self.renderer = renderer(pixels.format(), self.tty.cell);
+            self.tty.term.set_cell_size(self.tty.cell);
         }
-        let (cols, rows) = screen::grid(a.width, a.height, self.cell);
-        if (cols, rows) != (self.term.cols(), self.term.rows()) {
+        let (cols, rows) = screen::grid(a.width, a.height, self.tty.cell);
+        if (cols, rows) != (self.tty.term.cols(), self.tty.term.rows()) {
             // The history shrinks first, to what the rows may hold during and after the
             // resize: the memory stays within the budget throughout.
-            if cols != self.term.cols() {
+            if cols != self.tty.term.cols() {
                 self.row_cells.resized(cols);
             }
             let lines = self.row_cells.history(rows, self.scrollback);
-            self.term.resize(cols, rows, lines);
+            self.tty.term.resize(cols, rows, lines);
             self.resized();
         }
         let old = std::mem::replace(&mut self.ticket, a.ticket);
-        self.display = Some(conn);
+        self.tty.display = Some(conn);
         self.pixels = Some(pixels);
-        self.screen.attached(self.term.rows());
+        self.screen.attached(self.tty.term.rows());
         self.watch_screen();
-        self.say(format_args!("attached {}", self.n));
+        self.tty.say(format_args!("attached {}", self.n));
         self.log_attached();
         // Attached again (`dispd` restarted): the login service knows the session by the old
         // ticket, and sets the mark and user again under the new one (ruling K20).
@@ -405,7 +327,7 @@ impl Console {
 
     /// Reads the screen connection's events.
     fn screen_events(&mut self) {
-        let Some(conn) = self.display else { return };
+        let Some(conn) = self.tty.display else { return };
         let mut handles = [Handle(0); 4];
         for _ in 0..READS_PER_WAKE {
             let mut info = MsgInfo::default();
@@ -418,7 +340,7 @@ impl Console {
                         // The answer to a `BORROW` sent on (the only request `consoled` makes
                         // on its screen connection once attached).
                         Ok(h) if h.txid != 0 && h.ordinal == BORROW => {
-                            self.borrow_reply(h.txid, &msg, &got);
+                            self.tty.borrow_reply(h.txid, &msg, &got);
                         }
                         _ => {
                             close(&got);
@@ -444,6 +366,15 @@ impl Console {
             return;
         };
         match header.ordinal {
+            sumi_proto::screen::BROADCAST => {
+                if let Ok(b) = sumi_proto::screen::Broadcast::decode(msg) {
+                    self.tty
+                        .term
+                        .feed(format!("\r\n\r\n{}\r\n\r\n", b.text).as_bytes());
+                    self.tty
+                        .say(format_args!("console {}: broadcast shown", self.n));
+                }
+            }
             SHOWN => self.screen.shown(),
             FRONT => {
                 self.screen.front();
@@ -464,11 +395,11 @@ impl Console {
             }
             // Ctrl+Alt+Backspace took the borrowed screen back: the session is interrupted.
             TAKE_BACK => {
-                let outs = self.jobs.taken_back();
-                if self.log_frames && !outs.is_empty() {
-                    self.say(format_args!("screen taken back"));
+                let outs = self.tty.jobs.taken_back();
+                if self.tty.log_frames && !outs.is_empty() {
+                    self.tty.say(format_args!("screen taken back"));
                 }
-                self.apply(outs);
+                self.tty.apply(outs);
             }
             // Anything else from `dispd` (a later protocol's events) changes nothing here.
             _ => {}
@@ -490,14 +421,14 @@ impl Console {
             return;
         }
         if let Some(pages) = screen::scroll_key(e.code, mods) {
-            let page = self.term.rows().saturating_sub(1).max(1) as i32;
-            self.term.scroll_display(pages * page);
+            let page = self.tty.term.rows().saturating_sub(1).max(1) as i32;
+            self.tty.term.scroll_display(pages * page);
             return;
         }
-        if self.term.display_offset() != 0 {
-            self.term.reset_display_offset();
+        if self.tty.term.display_offset() != 0 {
+            self.tty.term.reset_display_offset();
         }
-        let m = self.term.modes();
+        let m = self.tty.term.modes();
         let key_modes = KeyModes {
             app_cursor: m.app_cursor,
             app_keypad: m.app_keypad,
@@ -506,8 +437,8 @@ impl Console {
         if out.as_bytes().is_empty() {
             return;
         }
-        let outs = self.jobs.key(out.as_bytes());
-        self.apply(outs);
+        let outs = self.tty.jobs.key(out.as_bytes());
+        self.tty.apply(outs);
     }
 
     fn arm_blink(&mut self) {
@@ -515,10 +446,10 @@ impl Console {
             return;
         }
         let armed = timer_set(self.blink, deadline_after(BLINK_NS))
-            .and_then(|()| wait_async(self.blink, SIG_SIGNALED, self.port, KEY_BLINK));
+            .and_then(|()| wait_async(self.blink, SIG_SIGNALED, self.tty.port, KEY_BLINK));
         match armed {
             Ok(()) => self.blink_armed = true,
-            Err(e) => self.say(format_args!("blink timer: {e:?}")),
+            Err(e) => self.tty.say(format_args!("blink timer: {e:?}")),
         }
     }
 
@@ -533,7 +464,7 @@ impl Console {
     }
 
     fn damage_cursor(&mut self) {
-        if let Some(r) = self.term.cursor_range() {
+        if let Some(r) = self.tty.term.cursor_range() {
             self.screen.damage(&[r]);
         }
     }
@@ -543,29 +474,29 @@ impl Console {
         if self.sync_armed {
             return;
         }
-        let Some(deadline) = self.term.sync_deadline() else {
+        let Some(deadline) = self.tty.term.sync_deadline() else {
             return;
         };
         let left = deadline.saturating_duration_since(Instant::now());
         let ns = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX);
         let armed = timer_set(self.sync, deadline_after(ns))
-            .and_then(|()| wait_async(self.sync, SIG_SIGNALED, self.port, KEY_SYNC));
+            .and_then(|()| wait_async(self.sync, SIG_SIGNALED, self.tty.port, KEY_SYNC));
         match armed {
             Ok(()) => self.sync_armed = true,
-            Err(e) => self.say(format_args!("sync timer: {e:?}")),
+            Err(e) => self.tty.say(format_args!("sync timer: {e:?}")),
         }
     }
 
     /// After a batch of packets: the terminal's replies go to the job in front, its damage is
     /// collected, and the screen drawn if it may be.
     fn settle(&mut self) {
-        let replies = self.term.take_replies();
+        let replies = self.tty.term.take_replies();
         if !replies.is_empty() {
-            let outs = self.jobs.replies(&replies);
-            self.apply(outs);
+            let outs = self.tty.jobs.replies(&replies);
+            self.tty.apply(outs);
         }
-        if let Some(lines) = self.term.take_trimmed() {
-            self.say(format_args!(
+        if let Some(lines) = self.tty.term.take_trimmed() {
+            self.tty.say(format_args!(
                 "history held to {lines} lines: the terminal reached its memory budget"
             ));
         }
@@ -573,7 +504,7 @@ impl Console {
         // not only at the next record (T6-M3).
         self.log_tell();
         // `damage` also ends a synchronised update whose time ran out.
-        let damage = self.term.damage();
+        let damage = self.tty.term.damage();
         self.screen.damage(&damage);
         self.arm_sync();
         self.draw();
@@ -581,14 +512,14 @@ impl Console {
 
     /// Draws what [`Screen::take`] allows into the buffer and sends its `Damage`.
     fn draw(&mut self) {
-        let (Some(conn), Some(pixels)) = (self.display, self.pixels.as_mut()) else {
+        let (Some(conn), Some(pixels)) = (self.tty.display, self.pixels.as_mut()) else {
             return;
         };
         let Some(draw) = self.screen.take() else {
             return;
         };
         let stride = pixels.attached.stride as usize;
-        let (cols, rows) = (self.term.cols(), self.term.rows());
+        let (cols, rows) = (self.tty.term.cols(), self.tty.term.rows());
         let cursor_on = self.screen.cursor_on();
         let rects = match draw {
             Draw::Whole => {
@@ -602,8 +533,14 @@ impl Console {
                         right: cols - 1,
                     })
                     .collect();
-                self.renderer
-                    .draw(&mut self.glyphs, &self.term, &all, dst, stride, cursor_on);
+                self.renderer.draw(
+                    &mut self.glyphs,
+                    &self.tty.term,
+                    &all,
+                    dst,
+                    stride,
+                    cursor_on,
+                );
                 vec![Rect {
                     x: 0,
                     y: 0,
@@ -614,7 +551,7 @@ impl Console {
             Draw::Cells(ranges) => {
                 let drawn = self.renderer.draw(
                     &mut self.glyphs,
-                    &self.term,
+                    &self.tty.term,
                     &ranges,
                     pixels.slice(),
                     stride,
@@ -636,7 +573,7 @@ impl Console {
             // Not sent: nothing will be shown for it, so the next draw is whole. A closed
             // connection is found when its `PEER_CLOSED` is read.
             if e != Error::PeerClosed {
-                self.say(format_args!("Damage: {e:?}"));
+                self.tty.say(format_args!("Damage: {e:?}"));
             }
             self.screen.redraw();
         }
@@ -657,36 +594,37 @@ impl Console {
             KEY_LOGIN => self.login_timer_fired(),
             KEY_LOGIN_REPLY => self.login_reply(),
             KEY_RETICKET => self.reticket_reply(),
-            KEY_SESSION => self.session_requests(0),
-            key => self.job_packet(key),
+            KEY_LIFECYCLE => {}
+            KEY_SESSION => {
+                let was = self.tty.connected();
+                self.tty.session_requests(0);
+                if was && !self.tty.connected() {
+                    self.tty
+                        .say(format_args!("the session ended; handing over a new one"));
+                    self.clear_screen();
+                    self.login();
+                }
+            }
+            key => self.tty.job_packet(key),
         }
     }
 
     /// The session is gone (spec §12.6): the screen is cleared, the greeting printed again,
     /// and history given up to the last session's output comes back.
     pub fn clear_screen(&mut self) {
-        self.term.reset();
-        self.term.feed(b"\x1b[H\x1b[2J\x1b[3J");
-        let rows = self.term.rows();
-        self.term
+        self.tty.term.reset();
+        self.tty.term.feed(b"\x1b[H\x1b[2J\x1b[3J");
+        let rows = self.tty.term.rows();
+        self.tty
+            .term
             .set_history(self.row_cells.history(rows, self.scrollback));
         self.banner();
     }
 
     /// Tells the session and every job the new size.
     fn resized(&mut self) {
-        let size = self.size();
-        self.send_resized(size);
-    }
-
-    /// Sends `event` on session `session`'s connection.
-    fn session_event(&mut self, session: u32, event: SessionEvent) {
-        let kind = match event {
-            SessionEvent::Interrupt => sumi_proto::term::EVENT_INTERRUPT,
-            SessionEvent::Suspend => sumi_proto::term::EVENT_SUSPEND,
-            SessionEvent::Quit => sumi_proto::term::EVENT_QUIT,
-        };
-        self.send_session_event(session, kind);
+        let size = self.tty.size();
+        self.tty.send_resized(size);
     }
 }
 
@@ -724,6 +662,16 @@ fn console_number() -> Option<u8> {
         .filter(|n| sumi_proto::term::valid_console(*n))
 }
 
+/// Whether `packet` is the lifecycle channel's and carries a `STOP` (else it is watched again).
+fn stop_asked(own: Option<Handle>, port: Handle, packet: &Packet) -> bool {
+    match own {
+        Some(own) if packet.key == KEY_LIFECYCLE => {
+            sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some()
+        }
+        _ => false,
+    }
+}
+
 fn run() -> u8 {
     let mut boot = bootstrap();
     let Some(log) = boot.take("debug_log") else {
@@ -749,6 +697,14 @@ fn run() -> u8 {
         let _ = debug_write(log, "no port or timer");
         return 2;
     };
+    // A `STOP` on its `lifecycle` (shutdown spec §6.5; the log screen too): it exits 0 at once.
+    // A console started without one (by hand) is never stopped politely.
+    let own = sumi_rt::lifecycle::take();
+    if let Some(own) = own
+        && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+    {
+        let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+    }
 
     // The log screen holds the system log's source, and serves `/svc/log` on `outgoing`.
     let logmode = if n == sumi_proto::screen::LOG_SCREEN {
@@ -799,24 +755,20 @@ fn run() -> u8 {
     }
     let mut c = Console {
         n,
-        log,
         view,
-        port,
+        tty: Tty::new(port, term, cell, Some(log), settings.test_log_frames),
         hostname: settings.hostname.clone(),
         layout,
-        log_frames: settings.test_log_frames,
+
         glyphs,
         renderer: renderer(format, cell),
-        term,
-        cell,
         row_cells,
         scrollback,
         screen: Screen::new(rows),
-        display: None,
+
         pixels: None,
         ticket: [0; 16],
-        jobs: Jobs::new(),
-        session: Session::default(),
+        handover: Default::default(),
         blink,
         blink_armed: false,
         sync,
@@ -847,9 +799,13 @@ fn run() -> u8 {
                 return 4;
             }
         };
+        if stop_asked(own, port, &packet) {
+            return 0;
+        }
         c.handle(&packet);
         for _ in 0..DRAIN {
             match port_wait(port, 0) {
+                Ok(p) if stop_asked(own, port, &p) => return 0,
                 Ok(p) => c.handle(&p),
                 Err(_) => break,
             }

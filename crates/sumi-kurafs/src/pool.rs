@@ -49,8 +49,9 @@
 //! - While a commit writes its own metadata (bitmaps, chunk tree, pool tree: the *metadata
 //!   phase*) the allocator logs what it allocates. A bitmap page records the chunk's bits
 //!   **without** those logged blocks: allocation as it stood before the metadata phase.
-//! - The volume phase allocates with the log off, so the volume trees' blocks are in the
-//!   bitmaps and open never walks a volume tree.
+//! - Volume, detached and retention trees allocate with logging off. Their blocks
+//!   are in the bitmaps. A writable mount with history or resumable work verifies
+//!   ownership before rewind, pending release or reuse.
 //! - Open loads the bitmaps, then marks allocated every block the newest root's chunk tree and
 //!   pool tree reach and the bitmap pages themselves (a walk of the two small trees), then
 //!   replays the pending lists. The logged blocks still in use are exactly blocks that walk
@@ -58,8 +59,9 @@
 //!   check it equals what the kept roots reach plus what is pending.
 //! - A block the metadata phase wrote and replaced again (a node of the pool tree written in one
 //!   pass and changed in the next, a bitmap page rewritten on a retry) was never in a durable
-//!   root: it is freed at once, and it is in no bitmap. Every other replaced block is released:
-//!   pending, under a `TY_PENDING` item of `N`.
+//!   root and is freed at once. A replaced volume block covered by an
+//!   earlier cut stays allocated in that cut's list. Other replacements
+//!   go to `TY_PENDING` under `N`.
 //! - The chunk tree and the pool tree are written in rounds: writing them allocates (perhaps a
 //!   new chunk: a `TY_CHUNK` item) and replaces old nodes (more `TY_PENDING` items), so each
 //!   round writes what the last one changed, until a round changes nothing.
@@ -158,10 +160,12 @@
 //! full: the answer is `NoSpace` (ENOSPC) to the program. On the churn test of a nearly full
 //! pool, 207 of 216 refused calls went through on that retry (tests/space.rs).
 //!
-//! **Limits.** On a completely full pool, a file whose extents need more metadata than the
-//! margin holds (more than about margin × 100 extents) cannot be freed in one commit; background
-//! freeing of large files (an orphan list, like the dead-volume walk) is a follow-up for stage 5
-//! together with snapshot removal (spec §5.2 item 11). A cut inside an extent keeps the page
+//! Range splits cap the tail contribution to E at 33. A detached tree
+//! owns the excess until subsequent commits advance its cursor. Each
+//! commit admits a single history or range batch against the available
+//! freeing margin before modifying the source. See snapshot/drain.rs.
+//!
+//! **Limits.** A cut inside an extent keeps the page
 //! holding the new end (a BIG extent: its whole window, data.rs), so it needs data blocks: where
 //! the data room is gone it is `NoSpace`, while an unlink, a rename over a name, a cut to a
 //! window's edge and a cut to nothing (an inline file's too) need metadata only. Dirty data is held
@@ -181,9 +185,10 @@
 //!
 //! # Open and rewind
 //!
-//! `open` reads label A (else label B at the disk's last block), takes the pool's size from it
-//! (rings and label B are found from the recorded size; a shorter disk is `Damaged`), reads both
-//! rings and takes the valid slot with the highest commit. `open_at` takes a given kept root (a
+//! `open` reads label A and checks label B at the recorded pool end. If A is unreadable,
+//! it tries B at the disk's last block. Valid labels must agree and a shorter disk is
+//! `Damaged`. Both rings are read, and every counting copy contributes its format requirements
+//! before any write. `open` selects the highest commit. `open_at` takes a given kept root (a
 //! valid slot that does not count is `NoSuchRoot`); in `ReadWrite` it first deals with every
 //! copy that does not count but would once the newer slots are gone (left by a refused write):
 //! a recent one is zeroed, and a timed one is kept out by writing the opened root's slot over
@@ -212,10 +217,14 @@ use crate::allocator::{Need, Purpose};
 use crate::btree::{NodeCache, NodeRef, Tree};
 use crate::chunks::{CHUNK_MAX, CHUNK_MIN, Chunk, ChunkKind, ChunkMap, DATA_START, DATA_TAIL};
 use crate::data::Dirt;
+use crate::format::history::{
+    CLONE_RO, SNAPSHOT_RO, TY_HOLD, TY_RANGE, TY_REMOVAL, TY_SET, TY_STAGE, WORK_RO, clear_fence,
+    fence_blocks,
+};
 use crate::format::{
     BlockPtr, BootstrapChunk, CHUNK_SYSTEM, CHUNK_TREE, DeviceEntry, FORMAT_VERSION, KIND_BITMAP,
-    Key, Label, Node, POOL_TREE, Slot, TY_CHUNK, TY_DEAD_VOLUME, TY_DEVICE, TY_PENDING, TY_SPACE,
-    TY_VOLUME,
+    Key, Label, Node, POOL_TREE, Slot, TY_CHUNK, TY_DEAD_VOLUME, TY_DEVICE, TY_PENDING,
+    TY_SNAPSHOT, TY_SPACE, TY_VOLUME, TY_VOLUME_NAME,
 };
 use crate::ring::{
     COPIES, Held, KEEP_FLOOR, RECENT_SLOTS, RING_ATTEMPTS, RING_SLOTS, Ring, read_ring, recent_pos,
@@ -235,8 +244,15 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-/// The `ro_compat` bits this build knows (none in v1). Unknown ones: read-only.
-pub(crate) const KNOWN_RO_COMPAT: u64 = 0;
+/// Active sets and resumable work are writable. B's inspection-only
+/// fixtures remain fenced, including the experimental clone counts.
+pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO
+    | WORK_RO
+    | CLONE_RO
+    | crate::format::history::POLICY_RO
+    | crate::format::history::TIME_RO
+    | crate::snapshot::spans::PURGE_RO
+    | crate::recovery::RECOVERY_RO;
 /// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
 pub(crate) const KNOWN_INCOMPAT: u64 = 0;
 
@@ -281,14 +297,18 @@ pub struct Usage {
     pub pending_blocks: u64,
 }
 
+mod projection;
+
 /// An open pool.
 pub struct Pool<D: Disk> {
+    pub(crate) policy: crate::quota::State,
     pub(crate) store: Store<D>,
     pub(crate) cache: NodeCache,
     pub(crate) chunk_tree: Tree,
     pub(crate) pool_tree: Tree,
     /// The volumes, live and dead (volume.rs).
     pub(crate) vols: Volumes,
+    pub(crate) history: crate::snapshot::History,
     pub(crate) label: Label,
     mode: Mode,
     /// What the rings hold on disk.
@@ -306,7 +326,7 @@ pub struct Pool<D: Disk> {
     /// The lowest number the next commit may take.
     next: u64,
     compat: u64,
-    ro_compat: u64,
+    pub(crate) ro_compat: u64,
     devices: Vec<DeviceEntry>,
     /// The chunk tree's `TY_CHUNK` items, as the (in-memory) chunk tree holds them.
     chunk_items: BTreeMap<u64, Chunk>,
@@ -321,7 +341,7 @@ pub struct Pool<D: Disk> {
     pend_synced: usize,
     /// Chunks whose bitmap the commit being written writes (or deletes).
     dirty_chunks: BTreeSet<u64>,
-    failed: bool,
+    pub(crate) failed: bool,
     /// The last keep shortening did not reach the disk: the next commit tries again (R26).
     shorten_due: bool,
     /// The bitmaps were rebuilt since the last commit (check.rs), with the metadata blocks
@@ -341,7 +361,7 @@ pub struct Pool<D: Disk> {
     pub(crate) events: Vec<Event>,
 }
 
-fn damaged(addr: u64, what: DamageKind) -> Error {
+pub(crate) fn damaged(addr: u64, what: DamageKind) -> Error {
     Error::Damaged(Damage {
         addr,
         what,
@@ -418,27 +438,42 @@ fn walk_strict<D: Disk>(
     })
 }
 
-/// The label at block 0, else the one at the disk's last block.
-fn read_label<D: Disk>(disk: &mut D) -> Result<Label, OpenError> {
+/// A missing or unreadable label can be recovered from its twin. Two
+/// checksum-valid labels must agree before the pool can be opened.
+pub(crate) fn read_label<D: Disk>(disk: &mut D) -> Result<Label, OpenError> {
     let blocks = disk.size() / BLOCK as u64;
     if blocks == 0 {
         return Err(OpenError::NotKura);
     }
-    let mut buf = [0u8; BLOCK];
-    for at in [0, blocks - 1] {
+    let mut read = |at: u64| -> Result<Option<Label>, OpenError> {
+        let mut buf = [0u8; BLOCK];
         match disk.read(at * BLOCK as u64, &mut buf) {
             Ok(()) => {}
-            Err(DiskError::Io) => continue,
+            Err(DiskError::Io) => return Ok(None),
             Err(e) => return Err(OpenError::Disk(e)),
         }
-        if let Ok(label) = Label::decode(&buf) {
-            if label.version != FORMAT_VERSION {
-                return Err(OpenError::Unsupported);
-            }
-            return Ok(label);
+        let Ok(label) = Label::decode(&buf) else {
+            return Ok(None);
+        };
+        if label.version != FORMAT_VERSION {
+            return Err(OpenError::Unsupported);
         }
+        Ok(Some(label))
+    };
+    let Some(primary) = read(0)? else {
+        return read(blocks - 1)?.ok_or(OpenError::NotKura);
+    };
+    // A partition may have grown. Never follow an unchecked size off the device.
+    if primary.pool_blocks == 0 || primary.pool_blocks > blocks {
+        return Err(open_damaged(0));
     }
-    Err(OpenError::NotKura)
+    let last = primary.pool_blocks - 1;
+    if let Some(other) = read(last)?
+        && primary != other
+    {
+        return Err(open_damaged(last));
+    }
+    Ok(primary)
 }
 
 impl<D: Disk> Pool<D> {
@@ -467,6 +502,9 @@ impl<D: Disk> Pool<D> {
         let zero = [0u8; BLOCK];
         store.write_block(0, &zero)?;
         store.write_block(n - 1, &zero)?;
+        for block in fence_blocks(n) {
+            store.write_block(block, &clear_fence(label.pool_uuid, block))?;
+        }
         for copy in 0..COPIES {
             for pos in 0..RING_SLOTS {
                 store.write_block(slot_block(n, copy, pos), &zero)?;
@@ -482,11 +520,13 @@ impl<D: Disk> Pool<D> {
             blocks: n,
         };
         let mut pool = Pool {
+            policy: Default::default(),
             store,
             cache,
             chunk_tree,
             pool_tree,
             vols: Volumes::default(),
+            history: crate::snapshot::History::default(),
             label,
             mode: Mode::ReadWrite,
             ring: Ring::new(),
@@ -519,6 +559,7 @@ impl<D: Disk> Pool<D> {
             device_key(DEVICE_ID),
             &encode_device(&device),
         )?;
+        pool.install_policy()?;
         pool.commit_as(0, opts.now_ns)?;
         // The labels last: a disk cut before them holds no pool.
         let bytes = label.encode();
@@ -547,6 +588,16 @@ impl<D: Disk> Pool<D> {
         if bytes < MIN_POOL_BYTES || disk.size() < bytes {
             return Err(open_damaged(0));
         }
+        // Fail closed on a torn, foreign or non-clear maintenance record.
+        // No root selection, repair, release or rewind may precede this check.
+        for block in fence_blocks(n) {
+            let mut fence = [0; BLOCK];
+            disk.read(block * BLOCK as u64, &mut fence)
+                .map_err(OpenError::Disk)?;
+            if fence != clear_fence(label.pool_uuid, block) {
+                return Err(open_damaged(block));
+            }
+        }
         let map = ChunkMap::new(n, label.chunk_blocks).map_err(|_| open_damaged(0))?;
         let found = read_ring(&mut disk, n).map_err(OpenError::Disk)?;
         let newest = found.ring.newest().ok_or(OpenError::NoSuchRoot)?;
@@ -556,10 +607,11 @@ impl<D: Disk> Pool<D> {
             .get(&chosen)
             .ok_or(OpenError::NoSuchRoot)?
             .clone();
-        if slot.incompat & !KNOWN_INCOMPAT != 0 {
-            return Err(OpenError::Unsupported);
-        }
-        if mode == Mode::ReadWrite && slot.ro_compat & !KNOWN_RO_COMPAT != 0 {
+        // A writable rewind can erase newer roots. Check every retained
+        // copy before loading trees, repairing blocks or dropping slots.
+        if found.incompat & !KNOWN_INCOMPAT != 0
+            || (mode == Mode::ReadWrite && found.ro_compat & !KNOWN_RO_COMPAT != 0)
+        {
             return Err(OpenError::Unsupported);
         }
         let mut store = Store::new(disk, map).map_err(|_| open_damaged(0))?;
@@ -567,11 +619,13 @@ impl<D: Disk> Pool<D> {
         let kept = found.ring.kept();
         let time = kept.iter().map(|h| h.time_ns).max().unwrap_or(slot.time_ns);
         let mut pool = Pool {
+            policy: Default::default(),
             store,
             cache: NodeCache::new(),
             chunk_tree: Tree::open(CHUNK_TREE, slot.chunk_root),
             pool_tree: Tree::open(POOL_TREE, slot.pool_root),
             vols: Volumes::default(),
+            history: crate::snapshot::History::default(),
             label,
             mode,
             ring: found.ring,
@@ -606,6 +660,14 @@ impl<D: Disk> Pool<D> {
             events: Vec::new(),
         };
         let unreadable = pool.load(&slot).map_err(open_err)?;
+        if slot.ro_compat & CLONE_RO != 0 {
+            pool.store.space_mut().shared_floor();
+        }
+        if mode == Mode::ReadWrite && slot.ro_compat & KNOWN_RO_COMPAT != 0 {
+            pool.validate_history_before_write(&unreadable)
+                .map_err(open_err)?;
+        }
+        pool.install_policy().map_err(open_err)?;
         if mode == Mode::ReadWrite && chosen < newest.commit {
             pool.drop_newer(chosen).map_err(open_err)?;
         }
@@ -701,6 +763,8 @@ impl<D: Disk> Pool<D> {
         let mut space: BTreeMap<(u64, u64), BlockPtr> = BTreeMap::new();
         let mut lists: Vec<PendingList> = Vec::new();
         let mut volumes: Vec<(Key, Vec<u8>, u64)> = Vec::new();
+        let mut history = crate::volume::Catalogue::default();
+        let mut records = crate::snapshot::Records::default();
         walk_strict(
             &mut self.pool_tree,
             &mut self.cache,
@@ -716,16 +780,88 @@ impl<D: Disk> Pool<D> {
                             }
                             TY_PENDING => lists.push((k.obj, k.off, decode_pending(v).map_err(w)?)),
                             TY_VOLUME | TY_DEAD_VOLUME => volumes.push((*k, v.clone(), ptr.addr)),
-                            // Volume names and the rest: their owners read them.
-                            _ => {}
+                            crate::snapshot::timing::TY_CLOCK
+                                ..=crate::snapshot::timing::TY_NOTICE
+                                if slot.ro_compat & crate::format::history::TIME_RO != 0 =>
+                            {
+                                records.load_time(*k, v, slot.commit).map_err(w)?
+                            }
+                            crate::recovery::TY_RECOVERY
+                                if slot.ro_compat & crate::recovery::RECOVERY_RO != 0 =>
+                            {
+                                records.add_recovery(*k, v, slot.commit).map_err(w)?
+                            }
+                            crate::snapshot::spans::TY_TRACE
+                                if slot.ro_compat & crate::snapshot::spans::PURGE_RO != 0 =>
+                            {
+                                history.add_trace(*k, v).map_err(w)?
+                            }
+                            crate::snapshot::spans::TY_SPAN
+                                if slot.ro_compat & crate::snapshot::spans::PURGE_RO != 0 =>
+                            {
+                                history.add_span(*k, v, slot.commit).map_err(w)?
+                            }
+                            crate::snapshot::TY_RESULT
+                                if slot.ro_compat & crate::format::history::POLICY_RO != 0 =>
+                            {
+                                records.add_result(*k, v, slot.commit).map_err(w)?
+                            }
+                            TY_RANGE | TY_REMOVAL if slot.ro_compat & WORK_RO != 0 => {
+                                records.add_work(*k, v).map_err(w)?
+                            }
+                            TY_STAGE
+                                if slot.ro_compat & CLONE_RO != 0 && records.stage.is_none() =>
+                            {
+                                records.stage =
+                                    Some(crate::clone::Stage::decode(*k, v).map_err(w)?);
+                            }
+                            TY_SET | TY_HOLD if slot.ro_compat & SNAPSHOT_RO != 0 => {
+                                records.add(*k, v).map_err(w)?
+                            }
+                            TY_SNAPSHOT
+                                if slot.ro_compat
+                                    & (SNAPSHOT_RO | crate::format::history::HISTORY_RO)
+                                    != 0 =>
+                            {
+                                history.add(*k, v).map_err(w)?
+                            }
+                            TY_VOLUME_NAME => {}
+                            #[cfg(test)]
+                            TY_TEST => {}
+                            _ => return Err(bad(ptr.addr)),
                         }
                     }
                 }
                 Ok(())
             },
         )?;
-        // Volume trees are not walked: what they hold is in the bitmaps (pool.rs header).
+        // Volume trees are covered by the bitmaps. Check the ancestor path
+        // of a persisted removal before a writer can act on its cursor.
         self.vols = Volumes::load(&volumes)?;
+        if self.mode == Mode::ReadWrite {
+            self.vols.validate_cursors(&mut self.store)?;
+        }
+        history
+            .validate(&self.vols, self.last, self.label.pool_blocks)
+            .map_err(|_| bad(root))?;
+
+        if slot.ro_compat & KNOWN_RO_COMPAT != 0 {
+            records
+                .validate_work(&history, &self.vols, self.last)
+                .map_err(|_| bad(root))?;
+        }
+        if slot.ro_compat & SNAPSHOT_RO != 0 {
+            records
+                .validate(&history, &self.vols)
+                .map_err(|_| bad(root))?;
+        }
+        if slot.ro_compat & crate::format::history::TIME_RO != 0 {
+            records
+                .check_time(&self.vols, &history)
+                .map_err(|_| bad(root))?;
+        }
+        self.history.catalogue = history;
+        self.history.records = records;
 
         // The bitmaps: every page of a chunk, or none (a chunk made by the last commit's own
         // metadata, which the walk above covers).
@@ -810,7 +946,7 @@ impl<D: Disk> Pool<D> {
             }
         }
         for (freed_in, seq, extents) in lists {
-            if freed_in > self.last {
+            if freed_in == 0 || freed_in > self.last {
                 return Err(bad(root));
             }
             for (addr, blocks, flags) in extents {
@@ -1002,6 +1138,86 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Whether the pool may change: `Failed` when it failed, `ReadOnly` when read-only.
+    // Destruction is complete. Reopen through the same checked path as
+    // boot, moving the freshly reconstructed state onto the original disk.
+    pub(crate) fn reload(&mut self, expected: u64) -> Result<(), Error> {
+        self.failed = true;
+        let fresh =
+            Pool::open(self.store.disk_mut(), Mode::ReadWrite).map_err(|_| Error::Failed)?;
+        if fresh.last != expected {
+            return Err(Error::Failed);
+        }
+        let Pool {
+            store,
+            policy,
+            cache,
+            chunk_tree,
+            pool_tree,
+            vols,
+            history,
+            label,
+            mode,
+            ring,
+            last,
+            last_slot,
+            time,
+            clock,
+            next,
+            compat,
+            ro_compat,
+            devices,
+            chunk_items,
+            pend_items,
+            freed_lists,
+            pend_new,
+            pend_synced,
+            dirty_chunks,
+            failed,
+            shorten_due,
+            space_rebuilt,
+            freed_pages,
+            unread_bitmaps,
+            events,
+            #[cfg(test)]
+            fallbacks,
+        } = fresh;
+        let state = store.detach();
+        self.store.attach(state);
+        self.policy = policy;
+        self.cache = cache;
+        self.chunk_tree = chunk_tree;
+        self.pool_tree = pool_tree;
+        self.vols = vols;
+        self.history = history;
+        self.label = label;
+        self.mode = mode;
+        self.ring = ring;
+        self.last = last;
+        self.last_slot = last_slot;
+        self.time = time;
+        self.clock = clock;
+        self.next = next;
+        self.compat = compat;
+        self.ro_compat = ro_compat;
+        self.devices = devices;
+        self.chunk_items = chunk_items;
+        self.pend_items = pend_items;
+        self.freed_lists = freed_lists;
+        self.pend_new = pend_new;
+        self.pend_synced = pend_synced;
+        self.dirty_chunks = dirty_chunks;
+        self.failed = failed;
+        self.shorten_due = shorten_due;
+        self.space_rebuilt = space_rebuilt;
+        self.freed_pages = freed_pages;
+        self.unread_bitmaps = unread_bitmaps;
+        self.events = events;
+        #[cfg(test)]
+        {
+            self.fallbacks = fallbacks;
+        }
+        Ok(())
+    }
     pub(crate) fn writable(&self) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Failed);
@@ -1081,8 +1297,11 @@ impl<D: Disk> Pool<D> {
     /// The commit protocol for the trees of commit `n` at `time`: an error only before its slot
     /// is durable. Returns the number that became durable.
     fn commit_as(&mut self, n: u64, time: u64) -> Result<u64, Error> {
+        self.publish_result()?;
+        self.publish_event()?;
+        self.step_work(n)?;
         let wrote = match self.write_trees(n) {
-            Err(Error::NoSpace) => {
+            Err(Error::NoSpace) if !self.history.restoring => {
                 #[cfg(test)]
                 {
                     self.fallbacks = self.fallbacks.saturating_add(1);
@@ -1119,6 +1338,7 @@ impl<D: Disk> Pool<D> {
         self.freed_pages = 0;
         self.space_rebuilt = None;
         self.after_durable();
+        self.policy.changed();
         Ok(k)
     }
 
@@ -1310,6 +1530,11 @@ impl<D: Disk> Pool<D> {
         // attempt (and the dead volumes' walk is not run twice).
         self.store.space_mut().set_logging(false);
         self.write_volumes(n)?;
+        self.write_ranges(n)?;
+        self.finish_history(n)?;
+        if self.ro_compat & crate::format::history::POLICY_RO != 0 {
+            self.install_policy()?;
+        }
         if !self.metadata_due() {
             return Ok(false);
         }
@@ -1353,6 +1578,7 @@ impl<D: Disk> Pool<D> {
     /// the metadata phase wrote: the volume phase allocates with the log off, so that is a bug
     /// (`Invalid`).
     pub(crate) fn retire(&mut self, p: BlockPtr, n: u64, wipe: bool) -> Result<(), Error> {
+        self.forget_span(p)?;
         if self.store.space().is_logged(p.addr, p.blocks) {
             if wipe {
                 return Err(Error::Invalid);
@@ -1549,7 +1775,7 @@ impl<D: Disk> Pool<D> {
         if self.mode == Mode::ReadWrite {
             let mut zeroed = Vec::new();
             for &(_, addr, blocks) in &due {
-                if !self.store.space().wipes(addr) {
+                if self.store.space().is_held(addr) || !self.store.space().wipes(addr) {
                     continue;
                 }
                 match self.store.zero(addr, blocks) {

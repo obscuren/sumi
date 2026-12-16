@@ -7,6 +7,8 @@
 //!   and so on. It logs `presenting` after the first `PRESENTED`, `lost` and `regained` when
 //!   told so, and `borrow ended` when the control channel closes (the screen was taken back),
 //!   and then exits.
+//! - `sample`: animate four full frames, then keep presenting the same pattern so a
+//!   screenshot read across scanlines under load can be checked against one frame.
 //! - `crash`: borrows and presents twice like `present`, then writes half a frame and crashes
 //!   (a write through a null pointer): `dispd` sees the borrow's channels close and shows the
 //!   console again (invariant D11).
@@ -44,7 +46,16 @@ const QUOTA_PAGES: u64 = 128;
 const FRAME_GAP: Duration = Duration::from_millis(30);
 
 fn say(text: &str) {
-    let _ = log::write(LOG_INFO, text);
+    // The Fude acceptance run deliberately has no system log handle.
+    // Report only fixed protocol milestones into its private directory.
+    if log::write(LOG_INFO, text).is_err()
+        && matches!(
+            text,
+            "presenting" | "lost" | "regained" | "stuck" | "crashing mid-frame"
+        )
+    {
+        let _ = std::fs::write(format!("/tmp/borrow-{text}"), b"ok");
+    }
 }
 
 /// What the borrow gave.
@@ -173,11 +184,20 @@ impl Borrow {
 }
 
 /// Presents frames, `frames` of them (`None`: until the borrow ends); whether it ended.
-fn frames(b: &mut Borrow, frames: Option<u32>, log_first: bool) -> Result<bool, String> {
+fn frames(
+    b: &mut Borrow,
+    frames: Option<u32>,
+    log_first: bool,
+    sample: bool,
+) -> Result<bool, String> {
     let mut frame = 0u32;
     while frames.is_none_or(|n| frame < n) {
         let i = (frame % 2) as usize;
-        b.draw(i, frame, HEIGHT as usize);
+        b.draw(
+            i,
+            if sample { frame.min(3) } else { frame },
+            HEIGHT as usize,
+        );
         if !b.present(i)? {
             return Ok(true);
         }
@@ -185,7 +205,7 @@ fn frames(b: &mut Borrow, frames: Option<u32>, log_first: bool) -> Result<bool, 
             Control::Presented => {}
             Control::Ended => return Ok(true),
         }
-        if frame == 0 && log_first {
+        if frame == if sample { 3 } else { 0 } && log_first {
             say("presenting");
         }
         frame = frame.wrapping_add(1);
@@ -197,13 +217,13 @@ fn frames(b: &mut Borrow, frames: Option<u32>, log_first: bool) -> Result<bool, 
 fn run(mode: &str, tty: Handle) -> Result<(), String> {
     let mut b = borrow(tty)?;
     match mode {
-        "present" => {
-            frames(&mut b, None, true)?;
+        "present" | "sample" => {
+            frames(&mut b, None, true, mode == "sample")?;
             say("borrow ended");
             Ok(())
         }
         "crash" => {
-            if frames(&mut b, Some(2), false)? {
+            if frames(&mut b, Some(2), false, false)? {
                 return Err("the borrow ended before the crash".into());
             }
             // Half of the next frame, then the crash.
@@ -211,6 +231,9 @@ fn run(mode: &str, tty: Handle) -> Result<(), String> {
             say("crashing mid-frame");
             // SAFETY: none: this faults, on purpose; the kernel ends the process.
             unsafe {
+                #[cfg(target_arch = "aarch64")]
+                std::arch::asm!("str wzr, [{p}]", p = in(reg) 0usize, options(nostack));
+                #[cfg(target_arch = "x86_64")]
                 std::arch::asm!("mov dword ptr [{p}], 0", p = in(reg) 0usize, options(nostack));
             }
             unreachable!("a write to address 0 faults")
@@ -224,11 +247,124 @@ fn run(mode: &str, tty: Handle) -> Result<(), String> {
     }
 }
 
+/// Exercise the shell's ordinary direct path without using a fixture
+/// endpoint, bundle identity or special access.
+fn direct(name: &str) -> Result<(), sumi_proto::Status> {
+    use sumi_window::{Event, Window};
+    let mut window = Window::direct("Direct child", 320, 200)?;
+    use sumi_proto::{UNAVAILABLE, window::desktop::*};
+    if window.role(PANEL, 0, 0) != Err(UNAVAILABLE)
+        || window.role(BACKGROUND, 0, 0) != Err(UNAVAILABLE)
+        || window.observe(LIST, GEOMETRY | TITLES, 0, 0) != Err(UNAVAILABLE)
+        || [
+            "/admin/display/desktop",
+            "/admin/display/consent",
+            "/admin/window/admission",
+            "/dev/fb0",
+        ]
+        .iter()
+        .any(|path| std::fs::metadata(path).is_ok())
+        || Window::direct("Replay", 320, 200).is_ok()
+        || [
+            "application",
+            "app-issuer",
+            "direct-issuer",
+            "exchange",
+            "window",
+            "bar",
+            "admission",
+            "session-control",
+        ]
+        .iter()
+        .any(|key| bootstrap().take(key).is_some())
+    {
+        return Err(sumi_proto::BAD_MESSAGE);
+    }
+    let mut serial = None;
+    let mut painted = false;
+    loop {
+        match window.wait()? {
+            Event::Configure(c) => {
+                serial = Some(c.serial);
+                painted = false;
+            }
+            Event::FrameDone(_) if !painted => {
+                painted = true;
+                std::fs::write(format!("/tmp/{name}-shown"), b"ok")
+                    .map_err(|_| sumi_proto::BAD_MESSAGE)?;
+            }
+            Event::Close => {
+                window.destroy()?;
+                std::fs::write(format!("/tmp/{name}-closed"), b"ok")
+                    .map_err(|_| sumi_proto::BAD_MESSAGE)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        if let Some(s) = serial
+            && window.prepare_single(s)?
+            && let Some(mut f) = window.frame()
+        {
+            f.pixels().fill(if name == "right" {
+                0x006a404a
+            } else {
+                0x00304b61
+            });
+            f.commit()?;
+            serial = None;
+        }
+    }
+}
 fn main() -> ExitCode {
     let mode = std::env::args().nth(1).unwrap_or_default();
-    if !matches!(mode.as_str(), "present" | "crash" | "stuck") {
+    if matches!(mode.as_str(), "window" | "left" | "right") {
+        return if direct(&mode).is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    if mode == "view" {
+        let mut b = bootstrap();
+        let private = [
+            "application",
+            "app-issuer",
+            "direct-issuer",
+            "window",
+            "editor-draft",
+            "exchange",
+            "shell-job",
+            "session-control",
+            "bar",
+            "launcher",
+            "debug_log",
+            "admission",
+            "outgoing",
+        ];
+        if private.iter().all(|name| b.take(name).is_none())
+            && b.take("tty").is_some()
+            && [
+                "/admin",
+                "/boot",
+                "/var/private",
+                "/dev",
+                "/applications",
+                "/etc/services.conf",
+            ]
+            .iter()
+            .all(|p| std::fs::metadata(p).is_err())
+            && std::fs::read("/etc/console.conf").is_ok()
+            && std::fs::metadata("/bin/fude").is_ok()
+            && std::fs::write("/etc/forbidden", b"no").is_err()
+            && std::fs::write("/tmp/checked", b"ok").is_ok()
+        {
+            return ExitCode::SUCCESS;
+        }
+        return ExitCode::FAILURE;
+    }
+    if !matches!(mode.as_str(), "present" | "sample" | "crash" | "stuck") {
         say(&format!(
-            "FAILED: usage: borrowtest present|crash|stuck, not {mode:?}"
+            "FAILED: usage: borrowtest present|sample|crash|stuck, not {mode:?}"
         ));
         return ExitCode::from(1);
     }

@@ -82,11 +82,37 @@ impl<D: Disk> Store<D> {
         &self.alloc
     }
 
+    pub(crate) fn reader(&mut self) -> Self
+    where
+        D: Clone,
+    {
+        Store {
+            disk: self.disk.clone(),
+            alloc: self.alloc.clone(),
+            events: Vec::new(),
+            read_only: true,
+        }
+    }
+    pub(crate) fn fork(&mut self) -> Store<crate::quota::Trial<'_>> {
+        Store {
+            disk: crate::quota::Trial::new(&mut self.disk),
+            alloc: self.alloc.clone(),
+            events: Vec::new(),
+            read_only: false,
+        }
+    }
+
     /// The allocation state, to load it from disk or change it.
     pub(crate) fn space_mut(&mut self) -> &mut Alloc {
         &mut self.alloc
     }
 
+    pub(crate) fn detach(self) -> (Alloc, Vec<Event>, bool) {
+        (self.alloc, self.events, self.read_only)
+    }
+    pub(crate) fn attach(&mut self, state: (Alloc, Vec<Event>, bool)) {
+        (self.alloc, self.events, self.read_only) = state;
+    }
     #[cfg(test)]
     pub(crate) fn disk(&self) -> &D {
         &self.disk

@@ -17,3 +17,6 @@ pub mod history;
 pub mod jobs;
 pub mod logview;
 pub mod screen;
+
+#[cfg(target_os = "sumi")]
+pub mod session;

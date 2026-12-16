@@ -293,7 +293,7 @@ pub(crate) mod tests {
     use sumi_abi::{LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK, LOG_WARN};
 
     use super::*;
-    use crate::arch::x86_64::{percpu, smp};
+    use crate::arch::{percpu, smp};
     use crate::ktest::ktest;
     use crate::sched::{self, ExitStatus};
     use crate::time;

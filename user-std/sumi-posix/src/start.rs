@@ -456,6 +456,9 @@ pub(crate) mod entry {
         let image = boot.take("sys");
         let tty = boot.take("tty:job").or_else(|| boot.take("tty"));
         let ctl = boot.take("ctl");
+        if let Some(h) = boot.take("direct") {
+            crate::gui::install(h);
+        }
         let mut fds = Table::new();
         // Every `fd:N` and `fd:N:file` (phase 7.6 spec §5.5.4), each below `MAX_FDS`: the
         // table has room for each.
@@ -552,6 +555,16 @@ pub(crate) mod entry {
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn _start() -> ! {
+            #[cfg(target_arch = "aarch64")]
+            naked_asm!(
+                ".weak __ehdr_start", ".weak _DYNAMIC",
+                "mov x29,xzr",
+                "adrp x0, __ehdr_start", "add x0,x0,:lo12:__ehdr_start",
+                "adrp x1, _DYNAMIC", "add x1,x1,:lo12:_DYNAMIC",
+                "bl {relocate}", "bl {start}", "brk #0",
+                relocate=sym relocate_or_exit, start=sym start,
+            );
+            #[cfg(target_arch = "x86_64")]
             naked_asm!(
                 ".weak __ehdr_start",
                 ".weak _DYNAMIC",

@@ -469,7 +469,7 @@ mod tests {
     use sumi_abi::{JobLimits, KILL_BY_MANAGE, SIG_EXITED, SIG_READABLE};
 
     use super::*;
-    use crate::arch::x86_64::smp;
+    use crate::arch::smp;
     use crate::klog::kinfo;
     use crate::ktest::ktest;
     use crate::object::channel::{self, END_RIGHTS, End, Message, Received};
@@ -902,9 +902,7 @@ mod tests {
             })
             .collect();
 
-        let here = x86_64::instructions::interrupts::without_interrupts(
-            crate::arch::x86_64::percpu::index,
-        );
+        let here = crate::arch::interrupts::without_interrupts(crate::arch::percpu::index);
         let other = |k: u32| (here + k) % smp::cores();
         GAP_HOLD[0].store(a, Ordering::SeqCst);
         GAP_HOLD[1].store(b, Ordering::SeqCst);

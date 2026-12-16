@@ -1,0 +1,11 @@
+[package]
+name = "sumi-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sumi-exchange = { path = "../sumi-exchange" }
+sumi-gfx = { path = "../sumi-gfx" }
+unicode-segmentation = "1.13"

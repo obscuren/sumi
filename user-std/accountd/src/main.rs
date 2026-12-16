@@ -8,7 +8,7 @@
 //!    `group`, `hashes` and `retired` in its storage are loaded ([`Accounts::load`], and
 //!    `Accounts::with_retired` of the retired numbers) after the start's recovery of a change
 //!    cut short (C4): `{n} users, {m} groups (from storage)`. A storage that holds no record
-//!    (a pool in RAM, or one made before xtask seeded it) gets `/boot`'s: `/boot/etc/passwd`,
+//!    (a pool made before xtask seeded it) gets `/boot`'s: `/boot/etc/passwd`,
 //!    `/boot/etc/group` and the hash file, saved there at once (`(from /boot, written to
 //!    storage)`). Without storage (a configuration with no `kurafsd`) it works on `/boot`'s
 //!    alone, and changes last until it stops (`(from /boot, no storage)`). A file it cannot

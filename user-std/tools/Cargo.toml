@@ -214,7 +214,36 @@ path = "src/bin/ps.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "kura"
+path = "src/bin/kura.rs"
+bench = false
+
+[[bin]]
+name = "shutdown"
+path = "src/bin/shutdown.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "poweroff"
+path = "src/bin/poweroff.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "reboot"
+path = "src/bin/reboot.rs"
+test = false
+bench = false
+
+[dev-dependencies]
+sumi-term = { path = "../sumi-term" }
+
 [dependencies]
+unicode-width = "0.2.3"
+sumi-recovery = { path = "../sumi-recovery" }
+sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-args = { path = "../sumi-args" }
 # `bootlog`: the log's records (`LogRecord`) and the log screen's own row (plan 7e ruling L18).
 sumi-abi = { path = "../../crates/sumi-abi" }
@@ -234,7 +263,6 @@ regex = { version = "1", default-features = false, features = ["std", "unicode-p
 # Sumi's services (`/svc/accounts`, `/svc/log`, `privd`, the job connection): only on Sumi.
 # `passwd` reads passwords as `logind` does.
 [target.'cfg(target_os = "sumi")'.dependencies]
-sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 
 # `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`

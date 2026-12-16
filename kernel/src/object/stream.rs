@@ -60,13 +60,13 @@
 //! and a round that finds no room or no bytes returns rather than waits. So a turn is given
 //! back within the system call that took it, after at most [`ROUNDS_MAX`] rounds.
 
+use crate::arch::interrupts;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
 use sumi_abi::{Error, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, STREAM_CAPACITY};
-use x86_64::instructions::interrupts;
 
 use super::job::Job;
 use super::wait::{OBSERVER_LIST_HEADROOM, ObserverList, WaiterList};
@@ -486,7 +486,7 @@ mod tests {
     use sumi_abi::JobLimits;
 
     use super::*;
-    use crate::arch::x86_64::{percpu, smp};
+    use crate::arch::{percpu, smp};
     use crate::ktest::ktest;
     use crate::sched::{self, ExitStatus};
     use crate::time;

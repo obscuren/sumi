@@ -3,13 +3,13 @@
 //!
 //! **The generator.** ChaCha20 (RFC 8439's block function, `sumi-chacha`) with a 256-bit key
 //! and a 64-bit block counter (its low half is the RFC's counter, its high half the nonce's
-//! first word). [`init`] seeds the key at boot from four 64-bit values of `RDSEED` (else
-//! `RDRAND`, each tried up to 10 times: `cpu::rdseed64`, `cpu::rdrand64`), mixed with the TSC;
-//! without either instruction from the TSC alone, with a warning. Each request takes the
+//! first word). Boot mixes four hardware seed words (RDSEED or RNDRRS, then
+//! RDRAND or RNDR, each tried up to ten times) with the architecture counter.
+//! Counter fallback produces a warning. Each request takes the
 //! first 32 bytes of its first block as the next key and hands out the bytes after them (fast
 //! key erasure): once it returns, the key that made its bytes is gone, so nothing read from
 //! the kernel later gives back bytes handed out earlier. After every 1 MiB handed out, a fresh
-//! `RDRAND` value is mixed into the key (the TSC if the CPU has no `RDRAND`).
+//! hardware random word is mixed into the key (counter if unavailable).
 //!
 //! **Mixing.** A value is mixed into the key by replacing the key with the first 32 bytes of
 //! the block of the old key whose nonce holds the value and a 1 in its last word (the output's
@@ -34,7 +34,7 @@
 use sumi_abi::RANDOM_GET_MAX;
 use sumi_chacha::wipe_bytes;
 
-use crate::arch::x86_64::cpu;
+use crate::arch::entropy;
 use crate::klog::{kok, kwarn};
 use crate::sync::IrqSpinLock;
 use crate::time;
@@ -60,8 +60,8 @@ const SCRUB_BYTES: usize = 1024;
 /// Where the seed came from, weakest last.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Source {
-    Rdseed,
-    Rdrand,
+    Seed,
+    Random,
     Clock,
 }
 
@@ -142,7 +142,7 @@ impl Generator {
     #[inline(never)]
     fn fill(&mut self, buf: &mut [u8]) {
         if self.since_mix >= MIX_EVERY_BYTES {
-            self.mix(cpu::rdrand64().unwrap_or_else(time::rdtsc));
+            self.mix(entropy::random_word().unwrap_or_else(time::rdtsc));
             self.since_mix = 0;
         }
         let mut block = [0u8; BLOCK_BYTES];
@@ -162,33 +162,29 @@ impl Generator {
     }
 }
 
-/// One 64-bit seed value and where it came from: `RDSEED`, else `RDRAND`, else the TSC.
+/// Prefer a fresh hardware seed, then a hardware random word, then the counter.
 fn seed_value() -> (u64, Source) {
-    if let Some(value) = cpu::rdseed64() {
-        (value, Source::Rdseed)
-    } else if let Some(value) = cpu::rdrand64() {
-        (value, Source::Rdrand)
+    if let Some(value) = entropy::seed_word() {
+        (value, Source::Seed)
+    } else if let Some(value) = entropy::random_word() {
+        (value, Source::Random)
     } else {
         (time::rdtsc(), Source::Clock)
     }
 }
 
-/// Seeds the generator (see the module docs) and logs where the seed came from: `seeded from
-/// RDSEED` or `seeded from RDRAND` (ok, the weakest source any of the four values came from),
-/// or a warning if neither instruction gave one for at least one of the four values (which
-/// then came from the clock). Call once, at boot, after `time::init` and
-/// `klog::init`, before anything asks for random bytes.
-pub fn init() {
-    let source = seed();
+/// Report the weakest source contributing to the boot seed.
+pub fn init(boot_seed: Option<&mut [u8]>) {
+    let supplied = boot_seed.as_ref().is_some_and(|s| s.len() >= KEY_BYTES);
+    let source = seed(boot_seed);
     scrub_stack();
+    let (seed, random) = (entropy::SEED_NAME, entropy::RANDOM_NAME);
     match source {
-        Source::Rdseed => kok!(tag: "random", "seeded from RDSEED"),
-        Source::Rdrand => kok!(tag: "random", "seeded from RDRAND"),
+        Source::Seed => kok!(tag: "random", "seeded from {}", seed),
+        Source::Random => kok!(tag: "random", "seeded from {}", random),
+        Source::Clock if supplied => kok!(tag: "random", "seeded from device tree rng-seed"),
         Source::Clock => {
-            kwarn!(
-                tag: "random",
-                "RDSEED and RDRAND failed for a seed value: it came from the clock"
-            );
+            kwarn!(tag: "random", "{} and {} failed for a seed value: it came from the clock", seed, random)
         }
     }
 }
@@ -196,10 +192,10 @@ pub fn init() {
 /// Seeds the generator for [`init`] and returns the weakest source a seed value came from.
 /// Never inlined: see "Wiping".
 #[inline(never)]
-fn seed() -> Source {
+fn seed(boot_seed: Option<&mut [u8]>) -> Source {
     let tsc = time::rdtsc();
     let mut seed = [0u8; KEY_BYTES];
-    let mut source = Source::Rdseed;
+    let mut source = Source::Seed;
     let (pieces, _) = seed.as_chunks_mut::<8>();
     for piece in pieces {
         let (value, from) = seed_value();
@@ -209,6 +205,14 @@ fn seed() -> Source {
     {
         let mut g = GENERATOR.lock();
         g.key = key_words(&seed);
+        // Mix the firmware contribution separately. Keep CPU entropy even
+        // if a virtual machine supplies the same DTB on more than one boot.
+        if let Some(bytes) = boot_seed {
+            for word in bytes.as_chunks::<8>().0.iter().take(KEY_BYTES / 8) {
+                g.mix(u64::from_le_bytes(*word));
+            }
+            wipe(bytes);
+        }
         g.mix(tsc);
         g.seeded = true;
     }
@@ -302,12 +306,19 @@ mod tests {
             g.since_mix = 0;
             (g.key, g.counter)
         };
-        let result = x86_64::instructions::interrupts::without_interrupts(|| {
+        let result = crate::arch::interrupts::without_interrupts(|| {
             let result =
                 crate::user::syscalls::dispatch(SYS_RANDOM_GET, [0x40_0000, 256, 0, 0, 0, 0]);
             let sp: usize;
             // SAFETY: reads the stack pointer only.
-            unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack)) };
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                core::arch::asm!("mov {}, sp",out(reg)sp,options(nomem,nostack))
+            };
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack))
+            };
             // SAFETY: the window lies in this thread's kernel stack (64 KiB, and this test
             // runs far from its bottom), mapped and readable; nothing below the stack pointer
             // is live, and `below` is a heap buffer of the window's length.

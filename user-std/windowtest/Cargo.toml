@@ -1,0 +1,36 @@
+[package]
+name = "windowtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sumi-shell = { path = "../sumi-shell" }
+sumi-exchange = { path = "../sumi-exchange" }
+sumi-ui = { path = "../sumi-ui" }
+sumi-gfx = { path = "../sumi-gfx" }
+sumi-app = { path = "../sumi-app" }
+sumi-window = { path = "../sumi-window", features = ["transfer-tests"] }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-abi = { path = "../../crates/sumi-abi" }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
+
+[[bin]]
+name="windowtest"
+path="src/main.rs"
+test=false
+
+[[bin]]
+name="windowprobe"
+path="src/probe.rs"
+test=false
+
+[[bin]]
+name = "gallery"
+path = "src/gallery.rs"

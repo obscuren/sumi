@@ -42,6 +42,20 @@ fn panic(_: &PanicInfo) -> ! {
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start() -> ! {
+    // ARM uses x1 and x2 for the ELF header and entry respectively.
+    #[cfg(target_arch = "aarch64")]
+    naked_asm!(
+        ".irp n,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",
+        "orr x0,x0,x\\n",".endr","mov x3,sp","and x3,x3,#4095",
+        "cbnz x1,2f","orr x0,x0,x2","orr x0,x0,x3","cmp x0,#0",
+        "mov x0,#70","cinc x0,x0,ne","b 9f",
+        "2:","cmp x0,#0","mov x0,#63","b.ne 9f","mov x0,#64","cbnz x3,9f",
+        "mov x0,#61","ldr w3,[x1]","mov w4,#0x457f","movk w4,#0x464c,lsl #16",
+        "cmp w3,w4","b.ne 9f","mov x0,#62","sub x3,x2,x1","lsr x3,x3,#40","cbnz x3,9f",
+        "ldrb w0,[x1,#15]","cbnz x0,9f","mov x4,xzr","br x2",
+        "9:","mov x8,{exit}","svc #0","brk #0",exit=const sumi_abi::SYS_EXIT,
+    );
+    #[cfg(target_arch = "x86_64")]
     naked_asm!(
         // `rax`: every register that must be 0, or-ed together.
         "or rax, rdi",

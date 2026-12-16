@@ -21,7 +21,7 @@
 //!   `VERIFY`, through the identity authority: ruling K17), with the handles `tty` (the session
 //!   connection, moved: `logind` keeps no copy, ruling K19), `fd:0`–`fd:2` and `tty:job` (the
 //!   dialogue's job), `job` and `ns` (the session's view), and the start-up environment
-//!   `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH=/bin`, `TERM=xterm-256color`,
+//!   `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH=/bin:/usr/local/bin:/usr/bin`, `TERM=xterm-256color`,
 //!   `COLORTERM=truecolor`, `EDITOR=kibi` (phase 7.6), `TZ` (the `timezone` of
 //!   `/etc/console.conf`, read once at start, `UTC0` if it is no rule: phase 7.6 Task 3) and
 //!   `SUMI_TTY_JOB` (the dialogue's job's number, plan 7e ruling
@@ -62,27 +62,59 @@ use sumi_rt::{
 use crate::console::{Console, K_PROBE, K_SHELL, Term};
 use crate::program::{Logind, NS_NS, close, encode};
 
-/// The probe: this program.
-const SELF_PATH: &str = "/boot/bin/logind";
-const PAGE: u64 = 4096;
+/// The probe: this program, a service of the second stage (phase 10 stage 4, Task 9: R94).
+const SELF_PATH: &str = "/sys/services/logind";
 
 /// A session: starting (its probe runs; nothing of the user's yet), then running (its shell).
 pub struct Session {
     pub number: u32,
     pub name: String,
     pub uid: u32,
-    /// The session's job (`APP_JOB_RIGHTS`), killed at the end.
-    job: Handle,
+    /// The session's job (`APP_JOB_RIGHTS`), killed at the end (and on a `STOP`).
+    pub job: Handle,
     /// The console slot it was made in (an index of `Logind::slots`), freed at the end.
     slot: Option<usize>,
     /// The shell's leaf job and the account, until the shell starts.
     starting: Option<(Handle, Account)>,
     /// The shell, once started (dropping it closes its process handle).
     shell: Option<Child>,
+    link: Option<OwnedHandle>,
     /// The session's app, once the probe has said: the shell starts only then (ruling T4-I2).
     pub app: Option<u64>,
     /// The probe's channel end, until it has said.
     probe: Option<Handle>,
+}
+
+impl Session {
+    pub(crate) fn desktop_link(
+        &self,
+        account: &Account,
+    ) -> Option<(sumi_exchange::Peer, OwnedHandle)> {
+        use std::os::sumi::handle::AsRawHandle;
+        let endpoint = Handle(self.link.as_ref()?.as_raw_handle());
+        let pid = u64::from(self.shell.as_ref()?.id());
+        let stamp = sumi_rt::process_info(self.job, pid).ok()?;
+        if self.uid != account.uid
+            || self.name != account.name
+            || stamp.state != sumi_abi::PROCESS_RUNNING
+            || stamp.uid != self.uid
+            || stamp.app != self.app?
+        {
+            return None;
+        }
+        let peer = sumi_exchange::Peer {
+            session: self.number.into(),
+            uid: self.uid,
+            app: stamp.app,
+            pid,
+        };
+        let (a, b) = channel_create().ok()?;
+        if sumi_rt::channel_write(endpoint, b"DL01", &[b]).is_err() {
+            close(&[a, b]);
+            return None;
+        }
+        Some((peer, owned(a)))
+    }
 }
 
 /// `h`, owned (for `CommandExt::handle`).
@@ -92,21 +124,16 @@ fn owned(h: Handle) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(h.0) }
 }
 
-/// The program at `path` of `view` as a memory object to spawn: `/boot`'s frozen copy, paid
-/// for from a quota of `logind`'s, handed over without `MAP` (`run_copied`, phase 7.8 Task
-/// 4), so the loader copies it into the session's job and none of it stays charged here.
+/// The program at `path` of `view` as a memory object to spawn: the frozen version `kurafsd`
+/// shares for a file of `/sys` (`GetSlice`, phase 10 stage 4), read, map and execute and never
+/// write, charged to none of `logind`'s quotas and none of the session's; the loader maps it
+/// into the session's job as any program of `/sys` is mapped. Nothing is copied.
 fn elf_of(view: Handle, path: &str) -> Result<Handle, String> {
     let (conn, _) = ns::open(view, path, 0, deadline_after(NS_NS))
         .map_err(|s| format!("{path}: {}", StatusName(s)))?;
-    let got = sumi_rt::file::stat(conn, deadline_after(NS_NS))
-        .map_err(|s| format!("stat {path}: {}", StatusName(s)))
-        .and_then(|size| {
-            let quota =
-                quota_create(size.div_ceil(PAGE).max(1)).map_err(|e| format!("quota: {e:?}"))?;
-            let (vmo, _) = sumi_rt::file::get_vmo(conn, quota, deadline_after(NS_NS))
-                .map_err(|s| format!("{path}: {}", StatusName(s)))?;
-            sumi_rt::file::run_copied(vmo).map_err(|e| format!("{path}: {e:?}"))
-        });
+    let got = sumi_rt::file::get_slice(conn, deadline_after(NS_NS))
+        .map_err(|s| format!("{path}: {}", StatusName(s)))
+        .and_then(|(slice, _)| slice.ok_or_else(|| format!("{path}: empty")));
     close(&[conn]);
     got
 }
@@ -164,7 +191,7 @@ impl Logind {
                 return;
             }
         };
-        let limits = slot_limits(&in_force);
+        let limits = slot_limits(&self.console_pool(in_force));
         for _ in 0..CONSOLES {
             match job_create(self.job, &limits, 0) {
                 Ok(slot) => self.slots.push((slot, false)),
@@ -181,7 +208,7 @@ impl Logind {
     /// the shell's leaf job in it.
     fn session_jobs(&mut self) -> Result<(Handle, Option<usize>, Handle), String> {
         let in_force = job_info(self.job).map_err(|e| format!("job_info: {e:?}"))?;
-        let limits = session_limits(&in_force);
+        let limits = session_limits(&self.console_pool(in_force));
         let slot = self.slots.iter().position(|&(_, busy)| !busy);
         let parent = slot.map_or(self.job, |i| self.slots[i].0);
         let session =
@@ -216,7 +243,7 @@ impl Logind {
         leaf: Handle,
         conn: Handle,
         term: Term,
-    ) -> Result<Child, String> {
+    ) -> Result<(Child, Option<OwnedHandle>), String> {
         let handles = [conn, term.stdin, term.stdout, term.stderr, term.tty];
         let made = handle_duplicate(session, JOB_RIGHTS)
             .map_err(|e| format!("job handle: {e:?}"))
@@ -237,7 +264,18 @@ impl Logind {
         };
         // A failed spawn consumes the handles given (`std` 7b follow-up): the session
         // connection closes, a hang-up.
-        let spawned = Command::new(&account.shell)
+        let mut command = Command::new(&account.shell);
+        let link = if self.graphical_enabled() && account.shell == "/bin/fude" {
+            // Console startup does not depend on the desktop. This endpoint
+            // has no launch authority until a separate approval is sent.
+            channel_create().ok().map(|(a, b)| {
+                command.handle("desktop-link", owned(b));
+                owned(a)
+            })
+        } else {
+            None
+        };
+        let spawned = command
             .env_clear()
             .envs(account.shell_environment(term.job, &self.zone))
             .current_dir(&account.home)
@@ -256,11 +294,13 @@ impl Logind {
             .identity(self.authority.0, account.uid, account.gid, &account.groups)
             .job(owned(leaf))
             .spawn();
-        spawned.map_err(|e| format!("{}: {e}", account.shell))
+        spawned
+            .map(|child| (child, link))
+            .map_err(|e| format!("{}: {e}", account.shell))
     }
 
     /// Starts the probe in the session's job `session` as `account`: its channel end.
-    fn spawn_probe(&self, session: Handle, account: &Account) -> Result<Handle, String> {
+    pub(crate) fn spawn_probe(&self, session: Handle, account: &Account) -> Result<Handle, String> {
         let elf = elf_of(self.view, SELF_PATH)?;
         let (ours, theirs) = match channel_create() {
             Ok(pair) => pair,
@@ -351,6 +391,7 @@ impl Logind {
             slot,
             starting: Some((leaf, account)),
             shell: None,
+            link: None,
             app: None,
             probe: Some(probe),
         };
@@ -410,7 +451,7 @@ impl Logind {
             return self.end(id);
         };
         let (job, number) = (s.job, s.number);
-        let shell = match self.spawn_shell(&account, job, leaf, conn, term) {
+        let (shell, link) = match self.spawn_shell(&account, job, leaf, conn, term) {
             Ok(shell) => shell,
             Err(why) => {
                 self.log_at(
@@ -423,6 +464,7 @@ impl Logind {
         let watched = wait_async(Handle(shell.process()), SIG_EXITED, self.port, shell_key);
         if let Some(s) = self.consoles.get_mut(&id).and_then(|c| c.session.as_mut()) {
             s.shell = Some(shell);
+            s.link = link;
         }
         if let Err(e) = watched {
             // A session whose end cannot be seen would never end: none at all.

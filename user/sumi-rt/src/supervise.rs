@@ -7,6 +7,10 @@
 //!   order.
 //! - [`stop`] kills a child's job and waits for it to end; [`after_exit`] cleans up after an
 //!   instance (its job must hold nothing within 1 s, else the `still holds` line).
+//! - Every child gets the start handle `lifecycle`, one end of a channel of its own; its
+//!   supervisor keeps the other in [`Running::lifecycle`] (shutdown spec §6.2;
+//!   [`crate::lifecycle`] is the child's side). [`Children::stop_all`] is the polite stop:
+//!   `STOP` on it, then up to the child's `stop_wait` for the exit, then the kill.
 //! - [`Children`] is the loop helper: one supervisor's children on the caller's port, one
 //!   timer set to [`Supervisor::next_deadline`], and the [`Action`]s applied in order. Its
 //!   [`Hooks`] let a supervisor do more around each instance (`devd` builds a driver's
@@ -33,31 +37,41 @@ use core::fmt;
 use sumi_abi::{
     APP_JOB_RIGHTS, CODE_AUTHORITY_RIGHTS, FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS,
     JOB_NEW_APP, JOB_RIGHTS, JobLimits, LOG_SOURCE_RIGHTS, MSG_MAX_HANDLES, PROCESS_LIST_RIGHTS,
-    SYSIMAGE_RIGHTS,
 };
 use sumi_config::{
-    DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
+    BOOT, DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
     STORAGE_NODE, STORAGE_VIEW_PREFIX, Storage,
 };
 use sumi_ns::admission::node_publication;
 use sumi_proto::header::{HEADER_LEN, Header};
+use sumi_proto::lifecycle::Stop as LifecycleStop;
 use sumi_proto::storage::{self, OpenStorage};
 use sumi_proto::{NOT_DIR, OK, Status, from_error, kind};
-use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor};
+use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor, missing_keeps};
 
 use crate::{
-    Error, Handle, KILL_BY_MANAGE, Packet, ProcessStatus, SIG_EXITED, SIG_SIGNALED, STATUS_EXITED,
-    STATUS_KILLED, channel_create, channel_write, clock_get, deadline_after, debug_format, file,
-    handle_close, handle_duplicate, job_create, job_info, job_kill, job_usage, ns, process_status,
-    quota_create, rights, spawn, timer_cancel, timer_create, timer_set, wait_async, wait_one,
+    Error, Handle, KILL_BY_MANAGE, Packet, ProcessStatus, SIG_EXITED, SIG_PEER_CLOSED,
+    SIG_READABLE, SIG_SIGNALED, STATUS_EXITED, STATUS_KILLED, channel_create, channel_write,
+    clock_get, deadline_after, debug_format, file, handle_close, handle_duplicate, job_create,
+    job_info, job_kill, job_usage, ns, process_status, quota_create, rights, spawn, timer_cancel,
+    timer_create, timer_set, wait_async, wait_one,
 };
 
 const MS: u64 = 1_000_000;
+const S: u64 = 1_000 * MS;
 /// How long one request to the namespace service or `/boot` may take (carried item 7).
 pub const REQUEST_NS: u64 = 5_000 * MS;
 /// How long each storage step waits for `kurafsd` (phase 10 stage 3, decision C1): opening
 /// [`STORAGE_NODE`], the answer to `OpenStorage`, and opening the storage through the new view.
 pub const STORAGE_WAIT_NS: u64 = 10_000_000_000;
+/// How long a start waits for the paths its view keeps to be bound (phase 10 stage 4, R85):
+/// with `/dev` no longer kept whole, `dispd` keeps `/dev/kbd0`, which `devd` binds once it has
+/// loaded `i8042`. Past it the start fails (`cannot start NAME: PATH not bound after 5 s`) and
+/// the restart policy applies.
+pub const KEEP_WAIT_NS: u64 = 5_000_000_000;
+/// How often the keep wait looks again.
+const KEEP_POLL_NS: u64 = 50 * MS;
+const NS_PER_S: u64 = 1_000_000_000;
 /// How long [`stop`] waits for a killed child to end.
 const STOP_NS: u64 = 1_000 * MS;
 /// How long [`after_exit`] waits for an ended instance's job to hold nothing, and how often
@@ -106,6 +120,8 @@ pub struct Ctx<'a> {
     pub port: Handle,
     /// The authorities it may pass to its direct children (`init` only).
     pub hardware_authority: Option<Handle>,
+    #[cfg(target_arch = "aarch64")]
+    pub boot_time: Option<Handle>,
     pub identity_authority: Option<Handle>,
     /// The log source it may pass to its direct children (`init` only): the grant
     /// `log_source`, from which a child makes readers of the system log.
@@ -113,11 +129,6 @@ pub struct Ctx<'a> {
     /// The framebuffer it may pass to its direct children (`init` only): the grant
     /// `framebuffer`, through which a child (the display manager) claims the screen.
     pub framebuffer: Option<Handle>,
-    /// The system image it may pass to its direct children (`init` only, phase 7.7): the
-    /// grant `system_image`, the read-only object the service that serves `/sys` cuts its
-    /// files' slices from. Each such child gets a duplicate named `sysimage`, with
-    /// `SYSIMAGE_RIGHTS` (never write), at every start.
-    pub system_image: Option<Handle>,
     /// The code authority it may pass to its direct children (`init` only, phase 7.8): the
     /// grant `code_authority`, with which a child freezes memory objects into code
     /// (`vmo_freeze`). Each such child gets a duplicate named `code_authority`, with
@@ -141,16 +152,18 @@ pub struct Ctx<'a> {
     /// is published by then: `sumi-config` wants an earlier node to publish it) and kept;
     /// opened again once if its server is gone (`kurafsd` restarted). Starts as `None`.
     pub storage: Cell<Option<Handle>>,
-    /// How it waits for a reply from a child it started (the storage steps wait for
-    /// `kurafsd`); `None` waits with `wait_one`. `init` serves `/boot` meanwhile, which that
-    /// child may be reading as it starts: a plain wait would hold both up until the deadline.
+    /// How it waits for a child it started: for a reply (the storage steps wait for
+    /// `kurafsd`) and for an exit ([`Children::stop_all`]); `None` waits with `wait_one`.
+    /// `init` serves `/boot` meanwhile, which that child may be reading as it starts or as it
+    /// stops: a plain wait would hold both up until the deadline.
     pub wait: Option<&'a Waiter<'a>>,
 }
 
-/// How a supervisor waits for a child ([`Ctx::wait`]): until the channel end `h` is readable
-/// or its peer closed, or until the clock reaches `deadline_ns` (`TimedOut`), doing its own
-/// work meanwhile. It may return early: the caller looks at `h` again and waits again.
-pub type Waiter<'a> = dyn Fn(Handle, u64) -> Result<(), Error> + 'a;
+/// How a supervisor waits for a child ([`Ctx::wait`]): `wait(h, signals, deadline_ns)` waits
+/// until one of `signals` is asserted on `h` (a channel end readable or its peer closed, a
+/// process exited), or until the clock reaches `deadline_ns` (`TimedOut`), doing its own work
+/// meanwhile. It may return early: the caller looks at `h` again and waits again.
+pub type Waiter<'a> = dyn Fn(Handle, u32, u64) -> Result<(), Error> + 'a;
 
 /// Where a supervisor's programs come from instead of `/boot` ([`Ctx::elf`]): a memory object
 /// holding the file at a `/boot` path.
@@ -180,18 +193,27 @@ pub struct Running {
     pub process: Handle,
     /// The port key its exit is watched under.
     pub key: u64,
+    /// The supervisor's end of its lifecycle channel (the child's is its start handle
+    /// `lifecycle`): [`Children::stop_all`] writes `STOP` on it. Closed by [`after_exit`].
+    pub lifecycle: Handle,
 }
 
 /// Why a child could not be started: the step of spec §12.2 that failed, and its status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartError {
     pub step: &'static str,
     pub status: Status,
+    /// The kept path that was still not bound when the keep wait ran out ([`KEEP_WAIT_NS`]):
+    /// shown instead of the step and status (`/dev/mouse0 not bound after 5 s`).
+    pub unbound: Option<String>,
 }
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.step, StatusName(self.status))
+        match &self.unbound {
+            Some(path) => write!(f, "{path} not bound after {} s", KEEP_WAIT_NS / NS_PER_S),
+            None => write!(f, "{}: {}", self.step, StatusName(self.status)),
+        }
     }
 }
 
@@ -210,6 +232,7 @@ impl fmt::Display for StatusName {
             sumi_proto::BAD_MESSAGE => "BAD_MESSAGE",
             sumi_proto::BUSY => "BUSY",
             sumi_proto::CANCELLED => "CANCELLED",
+            sumi_proto::HAS_HISTORY => "HAS_HISTORY",
             code => {
                 return match Error::from_code(i64::from(code)) {
                     Some(e) => write!(f, "{e:?}"),
@@ -271,19 +294,49 @@ fn kernel(step: &'static str) -> impl Fn(Error) -> StartError {
     move |e| StartError {
         step,
         status: from_error(e),
+        unbound: None,
     }
 }
 
 /// A step of [`start_child`] failed with `status`.
 fn protocol(step: &'static str) -> impl Fn(Status) -> StartError {
-    move |status| StartError { step, status }
+    move |status| StartError {
+        step,
+        status,
+        unbound: None,
+    }
 }
 
-/// The ELF of `path` (below `/boot`) as a memory object: through `ctx.elf`, or with `GetVmo`
+/// The ELF of `path` as a memory object. Below `/boot`: through `ctx.elf`, or with `GetVmo`
 /// from `ctx.view`'s `/boot`, paid for from a quota of the supervisor's sized to the file.
 /// `/boot`'s copy is frozen (phase 7.8 Task 4); it goes to `spawn` without `MAP`
-/// ([`file::run_copied`]), so the loader copies it into the child's job as before.
+/// ([`file::run_copied`]), so the loader copies it into the child's job as before. Anywhere
+/// else (a second-stage program below `/sys`, phase 10 stage 4, R93): the file itself, by
+/// `GetSlice` through `ctx.view` (a frozen version of the sealed volume's file, shared and
+/// never writable), which `spawn` maps as `std` does with it (`program_object`). A server that
+/// shares no files (`UNSUPPORTED`) or an empty file (no object) fails the start.
+///
+/// The open and the `GetSlice` wait for their answers as `ctx` says ([`Ctx::wait`]; ruling
+/// B6): `/sys` is bound in `nsd` before `kurafsd` runs, and a `kurafsd` that is starting again
+/// reads `/boot` (its skeleton files, `/boot/etc/passwd`) before it answers anything. `init`,
+/// restarting a second-stage child meanwhile, must go on serving `/boot`, or both would wait
+/// until [`REQUEST_NS`].
 fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
+    let in_boot = path
+        .strip_prefix(BOOT)
+        .is_some_and(|rest| rest.starts_with('/'));
+    if !in_boot {
+        let conn =
+            open_in_view(ctx, path, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
+        let slice = file::get_slice_with(conn, deadline_after(REQUEST_NS), &|h, d| {
+            wait_for(ctx, h, REPLY_SIGNALS, d)
+        });
+        close(&[conn]);
+        return match slice.map_err(protocol("program"))? {
+            (Some(slice), _) => Ok(slice),
+            (None, _) => Err(protocol("program")(from_error(Error::Invalid))),
+        };
+    }
     if let Some(elf) = ctx.elf {
         return elf(path).map_err(kernel("program"));
     }
@@ -345,6 +398,7 @@ pub fn start_child(
         elf: None,
         job: None,
         leaf: None,
+        lifecycle: None,
     };
     let result = start_steps(ctx, node, held, &mut boot, &mut made);
     let failed = |boot: &Bootstrap, made: Made, e: StartError| {
@@ -353,8 +407,8 @@ pub fn start_child(
         made.discard();
         Err(e)
     };
-    let (job, elf) = match (result, made.job, made.elf) {
-        (Ok(()), Some(job), Some(elf)) => (job, elf),
+    let (job, elf, lifecycle) = match (result, made.job, made.elf, made.lifecycle) {
+        (Ok(()), Some(job), Some(elf), Some(lifecycle)) => (job, elf, lifecycle),
         (Err(e), ..) => return failed(&boot, made, e),
         (Ok(()), ..) => return failed(&boot, made, kernel("job")(Error::Invalid)),
     };
@@ -383,7 +437,7 @@ pub fn start_child(
         Err(e) => {
             close(&boot.handles);
             let _ = job_kill(job);
-            close(&[job]);
+            close(&[job, lifecycle]);
             return Err(kernel("spawn")(e));
         }
     };
@@ -397,13 +451,14 @@ pub fn start_child(
             job,
             process,
             key,
+            lifecycle,
         }),
         Err(e) => {
             if let Ok(p) = kept {
                 close(&[p]);
             }
             let _ = job_kill(job);
-            close(&[job]);
+            close(&[job, lifecycle]);
             Err(kernel("watch")(e))
         }
     }
@@ -426,11 +481,12 @@ fn hold_reserve(ctx: &Ctx, node: &Node) -> Result<Handle, StartError> {
 }
 
 /// What [`start_steps`] made for an instance besides its bootstrap handles: its program's
-/// ELF, its job, and its leaf job if it has one.
+/// ELF, its job, its leaf job if it has one, and the supervisor's end of its lifecycle channel.
 struct Made {
     elf: Option<Handle>,
     job: Option<Handle>,
     leaf: Option<Handle>,
+    lifecycle: Option<Handle>,
 }
 
 impl Made {
@@ -446,6 +502,9 @@ impl Made {
         }
         if let Some(leaf) = self.leaf {
             close(&[leaf]);
+        }
+        if let Some(lifecycle) = self.lifecycle {
+            close(&[lifecycle]);
         }
     }
 }
@@ -470,6 +529,7 @@ fn start_steps(
             return Err(StartError {
                 step: "program",
                 status: sumi_proto::NOT_FOUND,
+                unbound: None,
             });
         }
     };
@@ -480,12 +540,21 @@ fn start_steps(
     // 2. The view, which the supervisor pays for too (its quota): none for a child in its
     // supervisor's app (see `Ctx::new_apps`), which must hold no connection to `nsd` that could
     // use up that app's allowances there. With `storage = own`, its own volume first (decision
-    // C1, steps 1 and 2), added to the view (step 3) and opened through it (step 4).
+    // C1, steps 1 and 2), added to the view (step 3) and opened through it (step 4). Before
+    // either, the keep wait: every path its `ns` names bound (R85).
     if ctx.new_apps {
+        wait_for_keeps(ctx, node)?;
         let storage = match node.storage {
-            Some(Storage::Own) => {
+            Some(storage) => {
+                let cap = match storage {
+                    Storage::Own => None,
+                    Storage::OwnLimited(n) => Some(n),
+                };
                 let path = alloc::format!("{STORAGE_VIEW_PREFIX}{}", node.name);
-                Some((path, open_storage(ctx, &node.name)?))
+                Some((
+                    path,
+                    open_storage(ctx, StorageTarget::Service(&node.name, cap))?,
+                ))
             }
             None => None,
         };
@@ -518,6 +587,7 @@ fn start_steps(
         return Err(StartError {
             step: "storage",
             status: from_error(Error::AccessDenied),
+            unbound: None,
         });
     }
     // 1. A fresh job: a new app if this supervisor starts apps (see `Ctx::new_apps`). Shares
@@ -551,6 +621,7 @@ fn start_steps(
         let scope = ctx.scope.ok_or(StartError {
             step: "publish",
             status: from_error(Error::AccessDenied),
+            unbound: None,
         })?;
         let (client, server) = channel_create().map_err(kernel("publish"))?;
         boot.push("outgoing", server);
@@ -579,6 +650,7 @@ fn start_steps(
         let scope = ctx.scope.ok_or(StartError {
             step: "bind",
             status: from_error(Error::AccessDenied),
+            unbound: None,
         })?;
         let conn =
             ns::bind_scope(scope, bind, deadline_after(REQUEST_NS)).map_err(protocol("bind"))?;
@@ -622,12 +694,6 @@ fn start_steps(
             "framebuffer",
         ),
         (
-            Grant::SystemImage,
-            ctx.system_image,
-            SYSIMAGE_RIGHTS,
-            "sysimage",
-        ),
-        (
             Grant::CodeAuthority,
             ctx.code_authority,
             CODE_AUTHORITY_RIGHTS,
@@ -644,16 +710,26 @@ fn start_steps(
             let held = held.ok_or(StartError {
                 step: "grants",
                 status: from_error(Error::AccessDenied),
+                unbound: None,
             })?;
             let h = handle_duplicate(held, rights).map_err(kernel("grants"))?;
             boot.push(name, h);
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if node.grants.contains(&Grant::HardwareAuthority)
+        && let Some(time) = ctx.boot_time
+    {
+        let copy = handle_duplicate(time, rights::READ | rights::TRANSFER | rights::DUPLICATE)
+            .map_err(kernel("grants"))?;
+        boot.push("boot_time", copy);
     }
     // 5a. Its private files (`init` only).
     if node.grants.contains(&Grant::Private) {
         let source = ctx.private.ok_or(StartError {
             step: "grants",
             status: from_error(Error::AccessDenied),
+            unbound: None,
         })?;
         for (file, vmo) in source(&node.name).map_err(kernel("grants"))? {
             let mut name = alloc::string::String::from("private:");
@@ -672,25 +748,132 @@ fn start_steps(
         }
         boot.push("name", theirs);
     }
+    // 6a. Its lifecycle channel (shutdown spec §6.2): its end as `lifecycle`, ours kept.
+    let (ours, theirs) = channel_create().map_err(kernel("lifecycle"))?;
+    made.lifecycle = Some(ours);
+    boot.push(crate::lifecycle::NAME, theirs);
     Ok(())
 }
 
-/// Waits as `ctx` says ([`Ctx::wait`]) until `h` is readable or its peer closed, or until
-/// `deadline_ns`.
-fn wait_for(ctx: &Ctx, h: Handle, deadline_ns: u64) -> Result<(), Error> {
-    match ctx.wait {
-        Some(wait) => wait(h, deadline_ns),
-        None => ns::wait_readable(h, deadline_ns),
+/// The keep wait (phase 10 stage 4, R85): until every path of `node.ns` is bound in
+/// `ctx.view`, for at most [`KEEP_WAIT_NS`], looking every [`KEEP_POLL_NS`]. A path is bound
+/// when its parent's listing names it ([`missing_keeps`]); the path itself is never opened
+/// (`kbd0` admits one reader, ruling D3, and an open of `blk0` makes a client). Its parents
+/// are listed through `nsd`, which answers for its own directories without `devd`. Between
+/// looks it waits as `ctx` says ([`Ctx::wait`]: `init` serves `/boot` meanwhile, which `devd`
+/// loads its drivers from) on a timer of its own, a fresh one each time so that no observation
+/// is left on it; else it sleeps on it. A node with no `ns` waits for nothing and lists
+/// nothing. Past the time, a `NOT_FOUND` start error naming the path.
+fn wait_for_keeps(ctx: &Ctx, node: &Node) -> Result<(), StartError> {
+    if node.ns.is_empty() {
+        return Ok(());
+    }
+    let keeps: Vec<&str> = node.ns.iter().map(String::as_str).collect();
+    let deadline = deadline_after(KEEP_WAIT_NS);
+    loop {
+        // Each directory listed once a look.
+        let listings: core::cell::RefCell<Vec<(String, Option<Vec<String>>)>> =
+            core::cell::RefCell::new(Vec::new());
+        let missing = missing_keeps(&keeps, |dir, name| {
+            let mut listings = listings.borrow_mut();
+            let at = match listings.iter().position(|(d, _)| d == dir) {
+                Some(at) => at,
+                None => {
+                    listings.push((String::from(dir), listing(ctx, dir)));
+                    listings.len() - 1
+                }
+            };
+            listings[at]
+                .1
+                .as_ref()
+                .map(|names| names.iter().any(|n| n == name))
+        });
+        let Some(path) = missing else {
+            return Ok(());
+        };
+        if clock_get() >= deadline {
+            return Err(StartError {
+                step: "ns",
+                status: sumi_proto::NOT_FOUND,
+                unbound: Some(path),
+            });
+        }
+        let until = deadline_after(KEEP_POLL_NS).min(deadline);
+        let timer = timer_create().map_err(kernel("ns"))?;
+        let set = timer_set(timer, until);
+        if set.is_ok() {
+            match ctx.wait {
+                Some(wait) => {
+                    let _ = wait(timer, SIG_SIGNALED, until);
+                }
+                None => {
+                    let _ = wait_one(timer, SIG_SIGNALED, until.saturating_add(STOP_NS));
+                }
+            }
+        }
+        close(&[timer]);
+        set.map_err(kernel("ns"))?;
     }
 }
+
+/// The names the directory `dir` of `ctx.view` lists, for [`missing_keeps`]; `None` when it
+/// cannot be opened or read (not there yet).
+fn listing(ctx: &Ctx, dir: &str) -> Option<Vec<String>> {
+    let entries = if dir == "/" {
+        ns::read_dir(ctx.view, deadline_after(REQUEST_NS))
+    } else {
+        let (conn, _) = ns::open(ctx.view, dir, 0, deadline_after(REQUEST_NS)).ok()?;
+        let entries = ns::read_dir(conn, deadline_after(REQUEST_NS));
+        close(&[conn]);
+        entries
+    };
+    Some(entries.ok()?.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Waits as `ctx` says ([`Ctx::wait`]) until one of `signals` is asserted on `h`, or until
+/// `deadline_ns`.
+fn wait_for(ctx: &Ctx, h: Handle, signals: u32, deadline_ns: u64) -> Result<(), Error> {
+    match ctx.wait {
+        Some(wait) => wait(h, signals, deadline_ns),
+        None => wait_one(h, signals, deadline_ns).map(drop),
+    }
+}
+
+/// Opens `path` (read-only) in `ctx.view`, waiting for the answer until `deadline_ns` as `ctx`
+/// says ([`Ctx::wait`]): `init` serves `/boot` meanwhile, which the server of `path` may be
+/// reading as it starts (phase 10 stage 4, R93: the second stage's configuration, from
+/// `kurafsd`; a second-stage program, [`program`]). One try: the caller retries what it
+/// retries.
+pub fn open_in_view(ctx: &Ctx, path: &str, deadline_ns: u64) -> Result<Handle, Status> {
+    ns::open_with(ctx.view, path, 0, 0, deadline_ns, |h, d| {
+        wait_for(ctx, h, REPLY_SIGNALS, d)
+    })
+    .map(|(c, _)| c)
+}
+
+/// The whole file on `conn` ([`file::read_all`], at most `max` bytes), each wait for an answer
+/// as `ctx` says ([`Ctx::wait`]), until `deadline_ns`: as [`open_in_view`], for a file a
+/// child serves while `init` must go on serving `/boot`.
+pub fn read_all_in_view(
+    ctx: &Ctx,
+    conn: Handle,
+    max: usize,
+    deadline_ns: u64,
+) -> Result<Vec<u8>, Status> {
+    file::read_all_with(conn, max, deadline_ns, &|h, d| wait_for(ctx, h, REPLY_SIGNALS, d))
+}
+/// The signals a wait for a reply on a channel end waits for.
+const REPLY_SIGNALS: u32 = SIG_READABLE | SIG_PEER_CLOSED;
 
 /// Opens `path` through `dir`, waiting for `kurafsd` at most [`STORAGE_WAIT_NS`] as `ctx`
 /// says: the storage node (step 1), or a child's storage through its view (step 4, which must
 /// be a directory: `dir_only`).
 fn open_waiting(ctx: &Ctx, dir: Handle, path: &str, dir_only: bool) -> Result<Handle, StartError> {
     let deadline = deadline_after(STORAGE_WAIT_NS);
-    let (conn, got) = ns::open_with(dir, path, 0, 0, deadline, |h, d| wait_for(ctx, h, d))
-        .map_err(protocol("storage"))?;
+    let (conn, got) = ns::open_with(dir, path, 0, 0, deadline, |h, d| {
+        wait_for(ctx, h, REPLY_SIGNALS, d)
+    })
+    .map_err(protocol("storage"))?;
     if dir_only && got != kind::DIR {
         close(&[conn]);
         return Err(protocol("storage")(NOT_DIR));
@@ -698,12 +881,24 @@ fn open_waiting(ctx: &Ctx, dir: Handle, path: &str, dir_only: bool) -> Result<Ha
     Ok(conn)
 }
 
+/// Only init has access to the storage publisher. Give the resulting
+/// node to nsd in Derive, never to the login or the broker directly.
+pub fn desktop_storage(ctx: &Ctx, uid: u32) -> Result<Handle, StartError> {
+    open_storage(ctx, StorageTarget::Desktop(uid))
+}
+
+#[derive(Clone, Copy)]
+enum StorageTarget<'a> {
+    Service(&'a str, Option<u64>),
+    Desktop(u32),
+}
+
 /// Decision C1, steps 1 and 2, for the node `name`: `OpenStorage { name }` on the kept storage
 /// connection ([`Ctx::storage`], opened in `ctx.view` first if there is none) with the server
 /// end of a new channel; the client end once `kurafsd` answers `OK`, a node connection on the
 /// volume `service/NAME`. A kept connection whose server is gone is closed and opened again,
 /// once.
-fn open_storage(ctx: &Ctx, name: &str) -> Result<Handle, StartError> {
+fn open_storage(ctx: &Ctx, target: StorageTarget<'_>) -> Result<Handle, StartError> {
     let gone = from_error(Error::PeerClosed);
     let mut fresh = false;
     loop {
@@ -716,7 +911,7 @@ fn open_storage(ctx: &Ctx, name: &str) -> Result<Handle, StartError> {
                 conn
             }
         };
-        match storage_request(ctx, conn, name) {
+        match storage_request(ctx, conn, target) {
             Err(status) if status == gone => {
                 ctx.storage.set(None);
                 close(&[conn]);
@@ -732,9 +927,15 @@ fn open_storage(ctx: &Ctx, name: &str) -> Result<Handle, StartError> {
 
 /// Step 2 on the storage connection `conn`: sends `OpenStorage { name }` with the server end of
 /// a new channel and waits for its bare status; the client end on `OK` (else it is closed).
-fn storage_request(ctx: &Ctx, conn: Handle, name: &str) -> Result<Handle, Status> {
-    let mut msg = [0u8; HEADER_LEN + 1 + storage::NAME_MAX];
-    let n = OpenStorage { name }.encode(&mut msg)?;
+fn storage_request(ctx: &Ctx, conn: Handle, target: StorageTarget<'_>) -> Result<Handle, Status> {
+    let mut msg = [0u8; HEADER_LEN + 1 + storage::NAME_MAX + 8];
+    let n = match target {
+        StorageTarget::Service(name, Some(limit)) => {
+            storage::OpenLimited { name, limit }.encode(&mut msg)?
+        }
+        StorageTarget::Service(name, None) => OpenStorage { name }.encode(&mut msg)?,
+        StorageTarget::Desktop(uid) => storage::OpenDesktop { uid }.encode(&mut msg)?,
+    };
     let (client, server) = channel_create().map_err(from_error)?;
     let txid = match crate::call::send(conn, &mut msg[..n], &[server]) {
         Ok(txid) => txid,
@@ -748,7 +949,7 @@ fn storage_request(ctx: &Ctx, conn: Handle, name: &str) -> Result<Handle, Status
     let deadline = deadline_after(STORAGE_WAIT_NS);
     let answer =
         crate::call::wait_reply_with(conn, txid, &mut reply, &mut handles, deadline, |h, d| {
-            wait_for(ctx, h, d)
+            wait_for(ctx, h, REPLY_SIGNALS, d)
         })
         .map_err(from_error)
         .and_then(|info| {
@@ -832,7 +1033,8 @@ pub fn stop(running: &Running) {
 /// left running there ends too), polls the job's usage every 20 ms for up to 1 s until no
 /// process, thread or frame is left (teardown can trail the exit on another core), logs
 /// `<name>'s job still holds …` if something is (kernel bytes shown, not checked), and closes
-/// the job and the process handle. Returns how the instance ended.
+/// the job, the process handle and the supervisor's end of its lifecycle channel. Returns how
+/// the instance ended.
 pub fn after_exit(ctx: &Ctx, name: &str, running: Running) -> ProcessStatus {
     let _ = job_kill(running.job);
     let deadline = deadline_after(DRAIN_NS);
@@ -853,7 +1055,7 @@ pub fn after_exit(ctx: &Ctx, name: &str, running: Running) -> ProcessStatus {
         Err(e) => ctx.log(format_args!("{name}'s job usage unreadable: {e:?}")),
     }
     let status = process_status(running.process).unwrap_or_default();
-    close(&[running.job, running.process]);
+    close(&[running.job, running.process, running.lifecycle]);
     status
 }
 
@@ -864,6 +1066,26 @@ pub fn sleep(ns: u64) {
             let _ = wait_one(t, SIG_SIGNALED, deadline_after(ns + STOP_NS));
         }
         close(&[t]);
+    }
+}
+
+/// Waits as `ctx` says ([`Ctx::wait`]) for `process` to exit, until `deadline_ns`: whether it
+/// has. A wait that returns early (`init`'s may) is waited again; one that fails other than by
+/// the deadline falls back to `wait_one`.
+fn wait_exit(ctx: &Ctx, process: Handle, deadline_ns: u64) -> bool {
+    let has_exited = || wait_one(process, SIG_EXITED, 0).is_ok();
+    loop {
+        if has_exited() {
+            return true;
+        }
+        if clock_get() >= deadline_ns {
+            return false;
+        }
+        match wait_for(ctx, process, SIG_EXITED, deadline_ns) {
+            Ok(()) => {}
+            Err(Error::TimedOut) => return has_exited(),
+            Err(_) => return wait_one(process, SIG_EXITED, deadline_ns).is_ok(),
+        }
     }
 }
 
@@ -1030,6 +1252,11 @@ impl Children {
         self.running.get(i)?.as_ref().map(|r| r.pid)
     }
 
+    /// Sample a live instance without lending the supervisor's job handle.
+    pub fn usage(&self, i: usize) -> Option<JobLimits> {
+        job_usage(self.running.get(i)?.as_ref()?.job).ok()
+    }
+
     /// Kills child `i`'s running instance's job (`devd`'s `Restart`): its exit comes as
     /// any other, and its policy decides what follows. `false` if none runs.
     pub fn kill(&mut self, i: usize) -> bool {
@@ -1037,6 +1264,62 @@ impl Children {
             Some(Some(running)) => job_kill(running.job).is_ok(),
             _ => false,
         }
+    }
+
+    /// The polite stop (shutdown spec §6.4): stops every running child, last started first
+    /// ([`Supervisor::stop_all`]), and from then on starts and restarts nothing. For each: writes
+    /// `STOP { reason }` (`reason` a `sumi_proto::power` action) on its lifecycle channel,
+    /// waits for its exit up to its `stop_wait` ([`Node::stop_wait_s`]) through [`Ctx::wait`]
+    /// (so `init` keeps serving `/boot`; others wait with `wait_one`), and kills its job at the
+    /// deadline. Then [`Hooks::ended`] and [`after_exit`] as for any end, and one line:
+    /// `stopped {name} ({how}) in {ms} ms`, or `{name} did not stop within {s} s; killed`. A
+    /// child that has already exited (its exit packet not handled yet) is found at once, never
+    /// waited for. A child that is not running (ended, waiting for a restart, given up on) is
+    /// not named.
+    ///
+    /// The exit packets of the children it stopped may still come on `ctx.port` (or, for
+    /// `init`, from what its wait held): [`Children::packet`] finds no instance for them and
+    /// does nothing.
+    pub fn stop_all(&mut self, ctx: &Ctx, reason: u8) {
+        self.stop_all_with(ctx, reason, &mut NoHooks);
+    }
+
+    /// [`Children::stop_all`] with `hooks` (`devd`'s drivers).
+    pub fn stop_all_with(&mut self, ctx: &Ctx, reason: u8, hooks: &mut impl Hooks) {
+        for i in self.supervisor.stop_all() {
+            let Some(running) = self.running[i].take() else {
+                continue;
+            };
+            let node = &self.nodes[i];
+            let began = clock_get();
+            let mut msg = [0u8; HEADER_LEN + 1];
+            // A child gone already, or one whose channel is full, is waited for all the same.
+            if let Ok(n) = (LifecycleStop { reason }).encode(&mut msg) {
+                let _ = channel_write(running.lifecycle, &msg[..n], &[]);
+            }
+            let deadline = began.saturating_add(u64::from(node.stop_wait_s) * S);
+            let exited = wait_exit(ctx, running.process, deadline);
+            let took = clock_get().saturating_sub(began) / MS;
+            if !exited {
+                stop(&running);
+            }
+            hooks.ended(ctx, i, node);
+            let status = after_exit(ctx, &node.name, running);
+            if exited {
+                ctx.log(format_args!(
+                    "stopped {} ({}) in {took} ms",
+                    node.name,
+                    How(status)
+                ));
+            } else {
+                ctx.log(format_args!(
+                    "{} did not stop within {} s; killed",
+                    node.name, node.stop_wait_s
+                ));
+            }
+        }
+        // Nothing waits for a restart any more: the timer is cancelled.
+        self.arm(ctx.port);
     }
 
     /// Child `i`'s instance ended: cleans up, logs, and asks the policy.

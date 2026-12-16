@@ -27,6 +27,9 @@ use std::process::ExitCode;
 
 /// Every tool's command line (`sumi_args::Spec`), also read by xtask for the completion files.
 pub mod specs;
+pub mod power;
+#[cfg(any(test, target_os = "sumi"))]
+mod cloning;
 
 pub mod platform;
 
@@ -408,6 +411,10 @@ pub fn remove_tree_reporting(path: &Path, report: &mut dyn FnMut(&Path, &io::Err
 pub fn copy_tree(from: &Path, to: &Path) -> Result<(), (PathBuf, io::Error)> {
     let meta = fs::metadata(from).map_err(|e| (from.to_path_buf(), e))?;
     if !meta.is_dir() {
+        #[cfg(target_os = "sumi")]
+        if cloning::copy(from, to, &meta).map_err(|e| (to.to_path_buf(), e))? {
+            return Ok(());
+        }
         return fs::copy(from, to)
             .map(|_| ())
             .map_err(|e| (to.to_path_buf(), e));

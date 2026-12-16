@@ -40,8 +40,11 @@ pub const LABEL_MAGIC: [u8; 8] = *b"KURAFS\0L";
 pub const SLOT_MAGIC: [u8; 8] = *b"KURAFS\0S";
 /// A tree node's magic.
 pub const NODE_MAGIC: [u8; 4] = *b"KRND";
-/// The format this build writes.
-pub const FORMAT_VERSION: u32 = 1;
+
+pub mod history;
+
+/// Development layout revision. This is separate from the KuraFS product version.
+pub const FORMAT_VERSION: u32 = 0x0001_0005;
 /// Block checksum algorithm: BLAKE3 of all the block's bytes.
 pub const CSUM_BLAKE3: u8 = 1;
 
@@ -55,12 +58,16 @@ pub const TY_INODE: u8 = 1;
 pub const TY_DIR_ENTRY: u8 = 2;
 pub const TY_INLINE: u8 = 3;
 pub const TY_EXTENT: u8 = 4;
+/// Live clone evidence lives in the same tree as the extents it counts.
+pub const TY_CLONE: u8 = 5;
 /// Pool tree. `TY_VOLUME` obj = a volume's id, off 0: the volume; obj 0, off 0: an 8-byte
 /// little-endian counter, the id the next volume gets (any other length is damage):
 pub const TY_VOLUME: u8 = 16;
 pub const TY_VOLUME_NAME: u8 = 17;
-/// Reserved for stage 5; never written in stage 1.
+/// Catalogue, keyed by volume and local number.
 pub const TY_SNAPSHOT: u8 = 18;
+/// Only in the retention tree of one snapshot.
+pub const TY_RETAINED: u8 = 20;
 /// Reserved for stage 5; never written in stage 1.
 pub const TY_BOOKMARK: u8 = 19;
 pub const TY_SPACE: u8 = 48;
@@ -121,7 +128,7 @@ fn rd32(b: &[u8], at: usize) -> u32 {
     a.copy_from_slice(b.get(at..at + 4).unwrap_or(&[0; 4]));
     u32::from_le_bytes(a)
 }
-fn rd64(b: &[u8], at: usize) -> u64 {
+pub(crate) fn rd64(b: &[u8], at: usize) -> u64 {
     let mut a = [0u8; 8];
     a.copy_from_slice(b.get(at..at + 8).unwrap_or(&[0; 8]));
     u64::from_le_bytes(a)

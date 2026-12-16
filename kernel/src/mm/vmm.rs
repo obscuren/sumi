@@ -46,18 +46,20 @@ use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{self, AtomicU64, Ordering};
 
-use x86_64::registers::control::{Cr3, Cr3Flags};
+use crate::arch::vm::{self, PageTableFlags, PhysAddr, PhysFrame, VirtAddr};
+#[cfg(target_arch = "x86_64")]
 use x86_64::registers::model_specific::{Efer, EferFlags};
+#[cfg(target_arch = "x86_64")]
 use x86_64::structures::paging::mapper::{MapToError, UnmapError as MapperUnmapError};
+#[cfg(target_arch = "x86_64")]
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
+    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, Size4KiB,
 };
-use x86_64::{PhysAddr, VirtAddr};
 
 use sumi_abi::Error;
 use sumi_elf::USER_TOP;
 
-use crate::arch::x86_64::{percpu, tlb};
+use crate::arch::{percpu, tlb};
 use crate::boot;
 use crate::klog::kok;
 use crate::mm::{heap, pmm};
@@ -69,10 +71,17 @@ use crate::sync::IrqSpinLock;
 const PAGE_SIZE: u64 = 4096;
 
 /// Uncached MMIO mappings are bump-allocated from here up to the kernel heap.
+#[cfg(all(target_arch = "aarch64", feature = "ktest"))]
+const MMIO_BASE: u64 = 0xffff_d000_4000_0000;
+#[cfg(target_arch = "x86_64")]
 const MMIO_BASE: u64 = 0xFFFF_D000_0000_0000;
+#[cfg(any(feature = "ktest", target_arch = "x86_64"))]
 const MMIO_END: u64 = 0xFFFF_E000_0000_0000;
 
 /// Physical address bits of a page-table entry.
+#[cfg(target_arch = "aarch64")]
+const ENTRY_ADDR_MASK: u64 = 0x0000_ffff_ffff_f000;
+#[cfg(target_arch = "x86_64")]
 const ENTRY_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 
 /// How many pages [`AddressSpace::map_object`] walks between checks for a kill of the calling
@@ -216,6 +225,9 @@ const ACTIVE_HEADROOM: u64 = heap::arc_headroom::<Counts>();
 /// memory (a page of a physical object or of the framebuffer), which is not counted as
 /// resident ([`Counts::resident`]). Set by `map_object_as` and `map_range_as` from
 /// [`MemoryObject::is_physical`]; `protect_range` keeps it, as it keeps every bit but write.
+#[cfg(target_arch = "aarch64")]
+const DEVICE: PageTableFlags = PageTableFlags::DEVICE_OWNED;
+#[cfg(target_arch = "x86_64")]
 const DEVICE: PageTableFlags = PageTableFlags::BIT_9;
 
 /// Whether a leaf entry `raw` of a user address space counts as a resident page: present,
@@ -259,26 +271,48 @@ pub enum Access {
 pub struct CacheType(u8);
 
 /// PAT's place in a 4 KiB page's entry (bit 7).
+#[cfg(target_arch = "x86_64")]
 const PAT_4K: u64 = 1 << 7;
 /// PAT's place in a 2 MiB or 1 GiB page's entry (bit 12).
+#[cfg(target_arch = "x86_64")]
 const PAT_HUGE: u64 = 1 << 12;
 /// PWT and PCD (bits 3 and 4), in every entry.
+#[cfg(target_arch = "x86_64")]
 const PWT: u64 = 1 << 3;
+#[cfg(target_arch = "x86_64")]
 const PCD: u64 = 1 << 4;
 
 impl CacheType {
+    #[cfg(target_arch = "aarch64")]
+    fn of_leaf(raw: u64, _huge: bool) -> Self {
+        if vm::uncached(raw) {
+            Self::UNCACHED
+        } else {
+            Self::WRITE_BACK
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn flags(self) -> PageTableFlags {
+        if self == Self::UNCACHED {
+            PageTableFlags::NO_CACHE
+        } else {
+            PageTableFlags::empty()
+        }
+    }
     /// Write-back: RAM, and every page of a memory object with frames of its own.
     pub const WRITE_BACK: CacheType = CacheType(0);
     /// Uncached (`PCD | PWT`): device memory (a physical memory object).
     pub const UNCACHED: CacheType = CacheType(0b011);
 
     /// The type a leaf entry `raw` picks; `huge` for a 2 MiB or 1 GiB page's entry.
+    #[cfg(target_arch = "x86_64")]
     fn of_leaf(raw: u64, huge: bool) -> CacheType {
         let pat = raw & if huge { PAT_HUGE } else { PAT_4K } != 0;
         CacheType((u8::from(pat) << 2) | (u8::from(raw & PCD != 0) << 1) | u8::from(raw & PWT != 0))
     }
 
     /// Its PWT and PCD bits, as flags of a 4 KiB page's entry.
+    #[cfg(target_arch = "x86_64")]
     fn flags(self) -> PageTableFlags {
         let mut flags = PageTableFlags::empty();
         if self.0 & 0b001 != 0 {
@@ -460,7 +494,7 @@ impl Root {
     /// Whether this address space is the running core's active one (CR3 holds its PML4).
     /// Takes no lock.
     pub fn is_active(&self) -> bool {
-        Cr3::read().0 == self.pml4
+        vm::current() == self.pml4
     }
 
     /// Whether the page at `virt` (below `USER_TOP`) is mapped present and user-accessible
@@ -490,9 +524,7 @@ impl Root {
             // volatile read creates no reference.
             let raw = unsafe { entry.read_volatile() };
             // A huge page is never user memory here (a user address space has none).
-            if raw & PageTableFlags::PRESENT.bits() == 0
-                || raw & PageTableFlags::HUGE_PAGE.bits() != 0
-            {
+            if raw & PageTableFlags::PRESENT.bits() == 0 || vm::block(raw) {
                 return false;
             }
             table = PhysAddr::new(raw & ENTRY_ADDR_MASK);
@@ -527,8 +559,14 @@ unsafe impl Sync for Root {}
 struct PmmFrames<'a>(Option<&'a mut Charge>);
 
 // SAFETY: `pmm::alloc_frame` returns frames that are unused and owned by the caller.
+#[cfg(target_arch = "x86_64")]
 unsafe impl FrameAllocator<Size4KiB> for PmmFrames<'_> {
-    fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
+    fn allocate_frame(&mut self) -> Option<PhysFrame> {
+        PmmFrames::allocate_frame(self)
+    }
+}
+impl PmmFrames<'_> {
+    fn allocate_frame(&mut self) -> Option<PhysFrame> {
         if let Some(charge) = self.0.as_deref_mut() {
             charge.grow(1).ok()?;
         }
@@ -546,9 +584,11 @@ unsafe impl FrameAllocator<Size4KiB> for PmmFrames<'_> {
 static KERNEL: spin::Once<IrqSpinLock<AddressSpace>> = spin::Once::new();
 /// The kernel PML4's physical address, readable without the [`KERNEL`] lock (it never changes).
 static KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(feature = "ktest", target_arch = "x86_64"))]
 static MMIO_NEXT: AtomicU64 = AtomicU64::new(MMIO_BASE);
 
 /// Pointer to the page table held in physical frame `phys`, through the HHDM.
+#[cfg(target_arch = "x86_64")]
 fn table_ptr(phys: PhysAddr) -> *mut PageTable {
     (boot::hhdm_offset() + phys.as_u64()) as *mut PageTable
 }
@@ -561,7 +601,13 @@ fn table_ptr(phys: PhysAddr) -> *mut PageTable {
 fn try_alloc_table() -> Option<PhysFrame> {
     let frame = pmm::alloc_frame()?;
     // SAFETY: the frame was just allocated, so nothing else references it; the HHDM maps it.
-    unsafe { (*table_ptr(frame)).zero() };
+    unsafe {
+        core::ptr::write_bytes(
+            (boot::hhdm_offset() + frame.as_u64()) as *mut u8,
+            0,
+            PAGE_SIZE as usize,
+        )
+    };
     zeroed_before_linked();
     Some(PhysFrame::containing_address(frame))
 }
@@ -575,9 +621,12 @@ fn try_alloc_table() -> Option<PhysFrame> {
 #[inline(always)]
 pub fn zeroed_before_linked() {
     atomic::compiler_fence(Ordering::Release);
+    #[cfg(target_arch = "aarch64")]
+    vm::publish();
 }
 
 /// Allocates a zeroed frame for a page table. Panics if physical memory ran out.
+#[cfg(target_arch = "x86_64")]
 fn alloc_table() -> PhysFrame {
     try_alloc_table().expect("vmm: out of frames for a page table")
 }
@@ -585,46 +634,54 @@ fn alloc_table() -> PhysFrame {
 /// Builds the kernel address space and switches to it.
 pub fn init() {
     assert!(KERNEL.get().is_none(), "vmm::init called twice");
-    // SAFETY: NX is supported by every CPU we target (QEMU `-cpu max`); enabling it only gives
-    // the NO_EXECUTE page bit its meaning and changes no existing mapping.
-    unsafe { Efer::update(|f| f.insert(EferFlags::NO_EXECUTE_ENABLE)) };
+    #[cfg(target_arch = "aarch64")]
+    let pml4 = vm::kernel();
+    #[cfg(target_arch = "x86_64")]
+    let pml4 = {
+        // SAFETY: NX is supported by every CPU we target (QEMU `-cpu max`); enabling it only gives
+        // the NO_EXECUTE page bit its meaning and changes no existing mapping.
+        unsafe { Efer::update(|f| f.insert(EferFlags::NO_EXECUTE_ENABLE)) };
 
-    let (limine, _) = Cr3::read();
-    let pml4 = alloc_table();
-    // SAFETY: `pml4` is freshly allocated and Limine's PML4 is live but no longer written by
-    // anyone; both are mapped by the HHDM and distinct.
-    let (new, old) = unsafe {
-        (
-            &mut *table_ptr(pml4.start_address()),
-            &*table_ptr(limine.start_address()),
-        )
-    };
-    // The lower half is copied too: Limine's identity mappings may still be in use.
-    for i in 0..512 {
-        new[i] = old[i].clone();
-    }
-    for entry in new.iter_mut().skip(256) {
-        if entry.is_unused() {
-            entry.set_frame(
-                alloc_table(),
-                PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
-            );
+        let limine = vm::current();
+        let pml4 = alloc_table();
+        // SAFETY: `pml4` is freshly allocated and Limine's PML4 is live but no longer written by
+        // anyone; both are mapped by the HHDM and distinct.
+        let (new, old) = unsafe {
+            (
+                &mut *table_ptr(pml4.start_address()),
+                &*table_ptr(limine.start_address()),
+            )
+        };
+        // The lower half is copied too: Limine's identity mappings may still be in use.
+        for i in 0..512 {
+            new[i] = old[i].clone();
         }
-    }
+        for entry in new.iter_mut().skip(256) {
+            if entry.is_unused() {
+                entry.set_frame(
+                    alloc_table(),
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+                );
+            }
+        }
+        pml4
+    };
     let space = AddressSpace {
         pml4,
         frames: None,
         active: None,
         mappings: LinkedList::new(),
     };
+    #[cfg(target_arch = "x86_64")]
     space.activate();
-    KERNEL_PML4.store(pml4.start_address().as_u64(), Ordering::Relaxed);
+    KERNEL_PML4.store(vm::current().start_address().as_u64(), Ordering::Relaxed);
     KERNEL.call_once(|| IrqSpinLock::new(space));
     kok!(tag: "vmm", "kernel address space ready");
 }
 
 /// The physical address of the kernel address space's PML4 (what a core loads into CR3 to
 /// run on the kernel's page tables).
+#[cfg(target_arch = "x86_64")]
 pub fn kernel_pml4() -> PhysAddr {
     let pml4 = KERNEL_PML4.load(Ordering::Relaxed);
     assert!(pml4 != 0, "vmm: used before init");
@@ -665,11 +722,11 @@ pub unsafe fn switch_to(from: Option<Root>, to: Option<Root>) {
         // core loads CR3 and walks the tables (it pairs with the fence of `active_cores`).
         active.fetch_or(bit, Ordering::SeqCst);
     }
-    if Cr3::read().0 != target {
+    if vm::current() != target {
         // SAFETY: `target` is a live PML4 (the kernel's, or one owned by an address space the
         // caller keeps alive while it is active); every PML4 shares the kernel half, so the
         // running code and data stay mapped.
-        unsafe { Cr3::write(target, Cr3Flags::empty()) };
+        unsafe { vm::activate(target) };
     }
     if let Some(from) = from
         && Some(from) != to
@@ -696,17 +753,20 @@ impl AddressSpace {
         .ok()?;
         // On `None` the charge and the mask are dropped, released.
         let pml4 = try_alloc_table()?;
-        let kernel = kernel().lock();
-        // SAFETY: `pml4` is freshly allocated (no other reference); the kernel PML4 is only
-        // written with the kernel lock held, which we hold.
-        let (new, k) = unsafe {
-            (
-                &mut *table_ptr(pml4.start_address()),
-                &*table_ptr(kernel.pml4.start_address()),
-            )
-        };
-        for i in 256..512 {
-            new[i] = k[i].clone();
+        #[cfg(target_arch = "x86_64")]
+        {
+            let kernel = kernel().lock();
+            // SAFETY: `pml4` is freshly allocated (no other reference); the kernel PML4 is only
+            // written with the kernel lock held, which we hold.
+            let (new, k) = unsafe {
+                (
+                    &mut *table_ptr(pml4.start_address()),
+                    &*table_ptr(kernel.pml4.start_address()),
+                )
+            };
+            for i in 256..512 {
+                new[i] = k[i].clone();
+            }
         }
         Some(AddressSpace {
             pml4,
@@ -807,6 +867,7 @@ impl AddressSpace {
 
     /// The page tables under `pml4`, the PML4 frame of an address space; the exclusive borrow
     /// of that field stands for exclusive access to the address space.
+    #[cfg(target_arch = "x86_64")]
     fn mapper(pml4: &mut PhysFrame) -> OffsetPageTable<'_> {
         // SAFETY: `pml4` is a valid PML4 frame owned by its address space, and the `&mut`
         // borrow of that address space's field makes this the only live reference to it; the
@@ -870,6 +931,52 @@ impl AddressSpace {
     /// Maps the 4 KiB page at `virt` to the frame at `phys`. Intermediate tables are created as
     /// needed and become user accessible when `flags` contains `USER_ACCESSIBLE`; in a user
     /// address space they are charged to its job, and `virt` must lie below `USER_TOP`.
+    #[cfg(target_arch = "aarch64")]
+    fn map_page(
+        &mut self,
+        virt: VirtAddr,
+        phys: PhysAddr,
+        flags: PageTableFlags,
+    ) -> Result<(), MapError> {
+        if (virt.as_u64() | phys.as_u64()) & (PAGE_SIZE - 1) != 0 {
+            return Err(MapError::Unaligned);
+        }
+        if self.is_user() && virt.as_u64() >= USER_TOP {
+            return Err(MapError::NotUserAddress);
+        }
+        assert!(
+            !flags.contains(PageTableFlags::WRITABLE) || flags.contains(PageTableFlags::NO_EXECUTE)
+        );
+        let mut table = self.pml4.start_address();
+        for index in [virt.p4_index(), virt.p3_index(), virt.p2_index()] {
+            let slot = (boot::hhdm_offset() + table.as_u64() + u64::from(index) * 8) as *mut u64;
+            // SAFETY: this address space owns the table and serializes writers.
+            let raw = unsafe { slot.read_volatile() };
+            if raw & 1 == 0 {
+                table = PmmFrames(self.frames.as_mut())
+                    .allocate_frame()
+                    .ok_or(MapError::OutOfFrames)?
+                    .start_address();
+                unsafe { slot.write_volatile(table.as_u64() | 3) };
+                vm::publish();
+            } else if vm::block(raw) {
+                return Err(MapError::HugePage);
+            } else {
+                table = PhysAddr::new(raw & ENTRY_ADDR_MASK)
+            }
+        }
+        let slot = self.entry_4k(virt).expect("just allocated tables");
+        // SAFETY: the walk above verified every parent.
+        if unsafe { slot.read_volatile() } & 1 != 0 {
+            return Err(MapError::AlreadyMapped);
+        }
+        let new = vm::leaf(phys, flags);
+        unsafe { slot.write_volatile(new) };
+        vm::publish();
+        self.count_resident(u64::from(counts_resident(new)), true);
+        Ok(())
+    }
+    #[cfg(target_arch = "x86_64")]
     fn map_page(
         &mut self,
         virt: VirtAddr,
@@ -930,6 +1037,7 @@ impl AddressSpace {
     /// The mapper writes the entry not present (it refuses bit 7 in a 4 KiB entry, taking it
     /// for the huge-page bit), and the whole entry is then written at once, so the page is
     /// never present with another memory type.
+    #[cfg(target_arch = "x86_64")]
     fn map_page_with_pat(
         &mut self,
         virt: VirtAddr,
@@ -945,7 +1053,7 @@ impl AddressSpace {
         // its page tables, which the `&mut self` borrow lets only us write. An aligned 8-byte
         // write is atomic, so a page walk sees the old entry or the new one.
         unsafe { entry.write_volatile(raw) };
-        x86_64::instructions::tlb::flush(virt);
+        vm::invalidate_page(virt);
         self.count_resident(u64::from(counts_resident(raw)), true);
         Ok(())
     }
@@ -953,6 +1061,26 @@ impl AddressSpace {
     /// Removes the 4 KiB mapping at `virt`, flushes its TLB entry and returns the frame it
     /// mapped. A user address space never unmaps at or above `USER_TOP`: that is the shared
     /// kernel half.
+    #[cfg(target_arch = "aarch64")]
+    fn unmap_page(&mut self, virt: VirtAddr) -> Result<PhysAddr, UnmapError> {
+        if virt.as_u64() & (PAGE_SIZE - 1) != 0 {
+            return Err(UnmapError::Unaligned);
+        }
+        if self.is_user() && virt.as_u64() >= USER_TOP {
+            return Err(UnmapError::NotMapped);
+        }
+        let slot = self.entry_4k(virt).ok_or(UnmapError::NotMapped)?;
+        // SAFETY: owned leaf, serialized against other writers.
+        let raw = unsafe { slot.read_volatile() };
+        if raw & 1 == 0 {
+            return Err(UnmapError::NotMapped);
+        }
+        unsafe { slot.write_volatile(0) };
+        vm::invalidate_page(virt);
+        self.count_resident(u64::from(counts_resident(raw)), false);
+        Ok(PhysAddr::new(raw & ENTRY_ADDR_MASK))
+    }
+    #[cfg(target_arch = "x86_64")]
     fn unmap_page(&mut self, virt: VirtAddr) -> Result<PhysAddr, UnmapError> {
         let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| UnmapError::Unaligned)?;
         if self.is_user() && virt.as_u64() >= USER_TOP {
@@ -968,7 +1096,7 @@ impl AddressSpace {
             if raw & PageTableFlags::PRESENT.bits() != 0 && raw & PAT_4K != 0 {
                 // SAFETY: as above; the aligned write is atomic.
                 unsafe { entry.write_volatile(0) };
-                x86_64::instructions::tlb::flush(virt);
+                vm::invalidate_page(virt);
                 self.count_resident(u64::from(counts_resident(raw)), false);
                 return Ok(PhysAddr::new(raw & ENTRY_ADDR_MASK));
             }
@@ -1124,7 +1252,12 @@ impl AddressSpace {
             let mapped = if killed_at(i) {
                 Err(MapError::Killed)
             } else if cache.pat() {
-                self.map_page_with_pat(page(i), object.frame(i), flags)
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.map_page_with_pat(page(i), object.frame(i), flags)
+                }
+                #[cfg(target_arch = "aarch64")]
+                unreachable!()
             } else {
                 self.map_page(page(i), object.frame(i), flags)
             };
@@ -1362,8 +1495,9 @@ impl AddressSpace {
             } else {
                 PageTableFlags::empty()
             };
-            let flags = (access_flags(access) | cache.flags() | device).bits()
-                | if cache.pat() { PAT_4K } else { 0 };
+            let flags = (access_flags(access) | cache.flags() | device).bits();
+            #[cfg(target_arch = "x86_64")]
+            let flags = flags | if cache.pat() { PAT_4K } else { 0 };
             for i in 0..pages {
                 #[cfg(feature = "ktest")]
                 if i == KILL_MAP_AT.load(Ordering::SeqCst) {
@@ -1385,7 +1519,16 @@ impl AddressSpace {
                 // SAFETY: our own PML4.
                 let slot = unsafe { entry_4k_under(pml4, virt) }
                     .expect("vmm: the page tables of the range were just made");
+                #[cfg(target_arch = "x86_64")]
                 let new = object.frame(first_page + i).as_u64() | flags;
+                #[cfg(target_arch = "aarch64")]
+                let new = {
+                    let frame = object.frame(first_page + i);
+                    if !access_flags(access).contains(PageTableFlags::NO_EXECUTE) {
+                        vm::sync_code(frame)
+                    }
+                    vm::leaf(frame, PageTableFlags::from_bits_truncate(flags))
+                };
                 // SAFETY: an entry of our own tables, read and written under the `&mut self`
                 // borrow. The aligned write is atomic: a page walk on another core sees the
                 // old page or the new one, never none.
@@ -1394,7 +1537,14 @@ impl AddressSpace {
                     gone += 1;
                 }
                 // SAFETY: as above.
-                unsafe { slot.write_volatile(new) };
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    slot.write_volatile(new)
+                };
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    vm::replace(slot, old, new)
+                };
                 self.count_resident(u64::from(counts_resident(old)), false);
                 self.count_resident(u64::from(counts_resident(new)), true);
             }
@@ -1545,8 +1695,8 @@ impl AddressSpace {
                 unsafe {
                     let raw = slot.read_volatile();
                     if raw & PageTableFlags::PRESENT.bits() != 0 && raw & writable != 0 {
-                        slot.write_volatile(raw & !writable);
-                        x86_64::instructions::tlb::flush(virt);
+                        slot.write_volatile(vm::readonly(raw));
+                        vm::invalidate_page(virt);
                         lowered += 1;
                     }
                 }
@@ -1656,7 +1806,7 @@ impl AddressSpace {
                 return Some(span);
             }
             // A huge page (a user address space has none) would be mapped pages.
-            if span == PAGE_SIZE || raw & PageTableFlags::HUGE_PAGE.bits() != 0 {
+            if span == PAGE_SIZE || vm::block(raw) {
                 return None;
             }
             table = PhysAddr::new(raw & ENTRY_ADDR_MASK);
@@ -1811,6 +1961,9 @@ impl AddressSpace {
     fn ensure_tables(&mut self, start: u64, pages: u64) -> Result<(), Error> {
         /// What one page table maps.
         const TABLE_SPAN: u64 = 512 * PAGE_SIZE;
+        #[cfg(target_arch = "aarch64")]
+        let parent = 3;
+        #[cfg(target_arch = "x86_64")]
         let parent =
             (PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE)
                 .bits();
@@ -1839,12 +1992,11 @@ impl AddressSpace {
                     // SAFETY: as above; the aligned write is atomic, and the entry was not
                     // present, so no core holds a translation through it.
                     unsafe { entry.write_volatile(table.as_u64() | parent) };
+                    #[cfg(target_arch = "aarch64")]
+                    vm::publish();
                     continue;
                 }
-                assert!(
-                    raw & PageTableFlags::HUGE_PAGE.bits() == 0,
-                    "vmm: huge page in a user address space"
-                );
+                assert!(!vm::block(raw), "vmm: huge page in a user address space");
                 if raw & parent != parent {
                     // A table made for pages user code does not reach: the bits a user page
                     // under it needs. The table it names stays the same.
@@ -2160,8 +2312,8 @@ impl AddressSpace {
                 return None;
             }
             let page_size = match level {
-                1 if flags.contains(PageTableFlags::HUGE_PAGE) => 1 << 30,
-                2 if flags.contains(PageTableFlags::HUGE_PAGE) => 1 << 21,
+                1 if vm::block(raw) => 1 << 30,
+                2 if vm::block(raw) => 1 << 21,
                 3 => PAGE_SIZE,
                 _ => {
                     table = PhysAddr::new(raw & ENTRY_ADDR_MASK);
@@ -2174,18 +2326,19 @@ impl AddressSpace {
     }
 
     /// Switches the CPU to this address space.
+    #[cfg(any(target_arch = "x86_64", feature = "ktest"))]
     pub fn activate(&self) {
         // SAFETY: the kernel half of every address space is identical, so the code and data
         // in use stay mapped across the switch.
-        unsafe { Cr3::write(self.pml4, Cr3Flags::empty()) };
+        unsafe { vm::activate(self.pml4) };
     }
 
     /// Whether this address space is the one in CR3.
     pub fn is_active(&self) -> bool {
-        Cr3::read().0 == self.pml4
+        vm::current() == self.pml4
     }
 
-    #[cfg(feature = "ktest")]
+    #[cfg(all(feature = "ktest", target_arch = "x86_64"))]
     fn table(&self) -> &PageTable {
         // SAFETY: the PML4 is mapped by the HHDM; tests only read it while no mapping changes.
         unsafe { &*table_ptr(self.pml4.start_address()) }
@@ -2258,8 +2411,7 @@ unsafe fn entry_4k_under(pml4: PhysAddr, virt: VirtAddr) -> Option<*mut u64> {
         // SAFETY: as in `leaf`: a page-table frame of the address space (the caller's
         // contract), mapped by the HHDM; a raw read.
         let raw = unsafe { entry.read_volatile() };
-        if raw & PageTableFlags::PRESENT.bits() == 0 || raw & PageTableFlags::HUGE_PAGE.bits() != 0
-        {
+        if raw & PageTableFlags::PRESENT.bits() == 0 || vm::block(raw) {
             return None;
         }
         table = PhysAddr::new(raw & ENTRY_ADDR_MASK);
@@ -2298,7 +2450,7 @@ unsafe fn clear_present(pml4: PhysAddr, start: u64, pages: u64) -> (u64, u64) {
             let raw = entry.read_volatile();
             if raw & PageTableFlags::PRESENT.bits() != 0 {
                 entry.write_volatile(0);
-                x86_64::instructions::tlb::flush(virt);
+                vm::invalidate_page(virt);
                 cleared += 1;
                 resident += u64::from(counts_resident(raw));
             }
@@ -2333,10 +2485,7 @@ fn walk_present(
         if level == 1 {
             f(at, raw);
         } else {
-            assert!(
-                raw & PageTableFlags::HUGE_PAGE.bits() == 0,
-                "vmm: huge page in a user address space"
-            );
+            assert!(!vm::block(raw), "vmm: huge page in a user address space");
             walk_present(
                 PhysAddr::new(raw & ENTRY_ADDR_MASK),
                 level - 1,
@@ -2361,15 +2510,18 @@ fn free_lower_tables(table: PhysAddr, level: u8, range: Range<usize>) {
     for i in range {
         // SAFETY: `table` is a page table owned by an address space being dropped, so nothing
         // else uses it; the HHDM maps it. The entry is copied out, no reference is kept.
-        let (flags, next) = unsafe {
-            let table = &*table_ptr(table);
-            (table[i].flags(), table[i].addr())
+        let raw = unsafe {
+            ((boot::hhdm_offset() + table.as_u64()) as *const u64)
+                .add(i)
+                .read()
         };
+        let flags = PageTableFlags::from_bits_truncate(raw);
+        let next = PhysAddr::new(raw & ENTRY_ADDR_MASK);
         if !flags.contains(PageTableFlags::PRESENT) {
             continue;
         }
         assert!(
-            level == 1 || !flags.contains(PageTableFlags::HUGE_PAGE),
+            level == 1 || !vm::block(raw),
             "vmm: huge page in a user address space"
         );
         if level > 1 {
@@ -2381,6 +2533,7 @@ fn free_lower_tables(table: PhysAddr, level: u8, range: Range<usize>) {
 
 /// Maps `len` bytes of device memory at `phys` uncached and returns the matching virtual
 /// address. Unaligned `phys`/`len` map the whole covering pages.
+#[cfg(any(feature = "ktest", target_arch = "x86_64"))]
 pub fn map_mmio(phys: PhysAddr, len: usize) -> VirtAddr {
     assert!(len > 0, "vmm: empty MMIO mapping");
     let start = phys.align_down(PAGE_SIZE);
@@ -2394,8 +2547,9 @@ pub fn map_mmio(phys: PhysAddr, len: usize) -> VirtAddr {
     let flags = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
         | PageTableFlags::NO_CACHE
-        | PageTableFlags::WRITE_THROUGH
         | PageTableFlags::NO_EXECUTE;
+    #[cfg(target_arch = "x86_64")]
+    let flags = flags | PageTableFlags::WRITE_THROUGH;
     let mut k = kernel().lock();
     for off in (0..size).step_by(PAGE_SIZE as usize) {
         k.map(VirtAddr::new(base + off), start + off, flags)
@@ -2469,9 +2623,10 @@ mod tests {
         let k = kernel().lock();
         let (pa, flags) = k.translate(va).expect("mapped");
         assert_eq!(pa, phys);
-        assert!(flags.contains(
-            PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH | PageTableFlags::NO_EXECUTE
-        ));
+        let required = PageTableFlags::NO_CACHE | PageTableFlags::NO_EXECUTE;
+        #[cfg(target_arch = "x86_64")]
+        let required = required | PageTableFlags::WRITE_THROUGH;
+        assert!(flags.contains(required));
         // The range straddles a page boundary, so the next page is mapped too.
         let (pa2, _) = k.translate(va + 0x1000u64).expect("second page mapped");
         assert_eq!(pa2, PhysAddr::new(0xFED0_1123));
@@ -2516,7 +2671,6 @@ mod tests {
         // it, and another thread of the process may be running on another core, where the
         // hardware walks whatever the parent points to. So the frame is cleared before the
         // mapper gets it: a walk never reads what the frame held in its last use.
-        use x86_64::structures::paging::FrameAllocator;
         const N: usize = 8;
         let hhdm = boot::hhdm_offset();
         let mut dirtied = [PhysAddr::zero(); N];
@@ -2640,9 +2794,12 @@ mod tests {
     fn killed_mapper() {
         const PAGES: u64 = 2048;
         let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
-        // Device memory far above RAM, below MAXPHYADDR (at least 36 bits).
-        let object = MemoryObject::create_physical(&job, 0xE_0000_0000, PAGES * PAGE_SIZE)
-            .expect("a free range");
+        let object = MemoryObject::create_physical(
+            &job,
+            crate::object::memory::TEST_DEVICE_BASE,
+            PAGES * PAGE_SIZE,
+        )
+        .expect("a free range");
         let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let at = 0x1000_0000;
         let mut outcome = [(Ok(()), 0, 0); 2];
@@ -3654,9 +3811,12 @@ mod tests {
     fn killed_ranger() {
         const PAGES: u64 = 2048;
         let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
-        // Device memory far above RAM, below MAXPHYADDR (at least 36 bits).
-        let object = MemoryObject::create_physical(&job, 0xE_4000_0000, PAGES * PAGE_SIZE)
-            .expect("a free range");
+        let object = MemoryObject::create_physical(
+            &job,
+            crate::object::memory::TEST_DEVICE_BASE,
+            PAGES * PAGE_SIZE,
+        )
+        .expect("a free range");
         let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let at = 0x1000_0000u64;
         let left = |space: &AddressSpace| {
@@ -3692,10 +3852,18 @@ mod tests {
     fn killed_replacer() {
         const PAGES: u64 = 2048;
         let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
-        let old = MemoryObject::create_physical(&job, 0xE_8000_0000, PAGES * PAGE_SIZE)
-            .expect("a free range");
-        let new = MemoryObject::create_physical(&job, 0xE_C000_0000, PAGES * PAGE_SIZE)
-            .expect("a free range");
+        let old = MemoryObject::create_physical(
+            &job,
+            crate::object::memory::TEST_DEVICE_BASE,
+            PAGES * PAGE_SIZE,
+        )
+        .expect("a free range");
+        let new = MemoryObject::create_physical(
+            &job,
+            crate::object::memory::TEST_DEVICE_BASE + PAGES * PAGE_SIZE,
+            PAGES * PAGE_SIZE,
+        )
+        .expect("a free range");
         let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let at = 0x1000_0000u64;
         space
@@ -3741,6 +3909,21 @@ mod tests {
         assert_eq!(outcome, (true, 2048, [0, 1]));
     });
 
+    #[cfg(target_arch = "aarch64")]
+    ktest!(user_space_shares_kernel_half, {
+        let user = AddressSpace::new_user(&Job::root()).expect("TTBR0 root");
+        let shared = vm::kernel();
+        let before = vm::current();
+        crate::arch::interrupts::without_interrupts(|| {
+            // SAFETY: user stays alive, IRQs masked until the original root is back.
+            unsafe { vm::activate(user.pml4) };
+            let roots = (vm::current(), vm::kernel());
+            unsafe { vm::activate(before) };
+            assert_eq!(roots, (user.pml4, shared));
+            assert_ne!(roots.0, roots.1);
+        });
+    });
+    #[cfg(target_arch = "x86_64")]
     ktest!(user_space_shares_kernel_half, {
         let user = AddressSpace::new_user(&Job::root()).expect("a PML4 frame");
         let k = kernel().lock();

@@ -33,7 +33,7 @@ use sumi_abi::{LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK, LOG_TAG_MAX, LOG_TEXT_MAX
 use sumi_fbcon::{PixelFormat, Surface, TextConsole};
 use sumi_style::{ANSI, BOOT_LOG_PADDING_X_PX, BOOT_LOG_PADDING_Y_PX, Rgb, SEAL, TERM_BG, TERM_FG};
 
-use crate::arch::x86_64::serial;
+use crate::arch::serial;
 use crate::log_ring;
 use crate::sync::IrqSpinLock;
 
@@ -234,6 +234,13 @@ pub struct KeptFramebuffer {
 /// Set once by [`init`] when a supported framebuffer exists; never cleared.
 static KEPT_FRAMEBUFFER: spin::Once<KeptFramebuffer> = spin::Once::new();
 
+/// Early presentation only. The physical screen returns to the log on
+/// error or claim loss. Serial and ring output never depend on this.
+static SPLASH: AtomicBool = AtomicBool::new(false);
+pub fn graphical_boot() -> bool {
+    SPLASH.load(Ordering::Acquire)
+}
+
 /// The framebuffer the kernel keeps (B8), if the bootloader gave it a usable one: for the
 /// framebuffer object (`object::framebuffer`).
 pub fn kept_framebuffer() -> Option<KeptFramebuffer> {
@@ -372,7 +379,7 @@ fn write_banner(out: &mut impl Out) {
     out.color(Color::Fg);
     let _ = write!(out, " Sumi {}  ", env!("CARGO_PKG_VERSION"));
     out.color(Color::Ansi(8));
-    let _ = out.write_str("x86_64");
+    let _ = out.write_str(env!("SUMI_KERNEL_ARCH"));
     out.color(Color::Fg);
     let _ = out.write_str("\n\n");
 }
@@ -380,17 +387,43 @@ fn write_banner(out: &mut impl Out) {
 /// Sets up the framebuffer console (when a supported framebuffer exists) and warns once if there
 /// is none. Call after `serial::init` and `time::init`. Must be called once; a second call is a
 /// no-op (it would otherwise alias the framebuffer with a second `&'static mut`).
+#[cfg(target_arch = "x86_64")]
 pub fn init() {
+    // SAFETY: Limine mapped the boot framebuffer for the kernel's lifetime.
+    unsafe { init_with(crate::boot::framebuffer(), crate::boot::hhdm_offset()) };
+}
+
+/// # Safety
+/// The framebuffer must be exclusively available, permanently mapped and
+/// addressable at its physical address plus the supplied virtual offset.
+pub(crate) unsafe fn init_with(framebuffer: Option<&crate::boot::Framebuffer>, offset: u64) {
     if INITIALIZED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let kept = crate::boot::framebuffer()
-        .and_then(|fb| usable(fb, crate::boot::hhdm_offset()))
+    let kept = framebuffer
+        .and_then(|fb| usable(fb, offset))
         .map(|fb| *KEPT_FRAMEBUFFER.call_once(|| fb));
     // SAFETY: `init` runs at most once (INITIALIZED guard), so this is the only console over the
     // mapping, owned by the SINK lock from here on (the panic path's is the one exception, see
     // `KeptFramebuffer::console`).
-    let console = kept.map(|fb| unsafe { fb.console() });
+    let console = kept.and_then(|fb| {
+        if sumi_fbcon::splash::graphical(crate::boot::cmdline()) {
+            let drawn = Surface {
+                // SAFETY: before the first console and before any claim.
+                pixels: unsafe { fb.pixels() },
+                width: fb.width,
+                height: fb.height,
+                stride: fb.stride,
+                format: fb.format,
+            }.splash(0, 0);
+            if drawn {
+                SPLASH.store(true, Ordering::Release);
+                return None;
+            }
+        }
+        // SAFETY: the temporary surface above has been dropped.
+        Some(unsafe { fb.console() })
+    });
     {
         let mut sink = SINK.lock();
         sink.console = console;
@@ -564,12 +597,25 @@ impl fmt::Write for Lines<'_> {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", arm_boot_check))]
+pub(crate) fn with_serial<T>(write: impl FnOnce() -> T) -> T {
+    let _guard = SINK.lock();
+    write()
+}
+
 /// Writes one line to serial and, if `on_screen`, the screen, holding the log lock (and so
 /// interrupts off) only for it.
 fn emit_line(nanos: u64, tag: &str, text: &str, status: Option<Status>, on_screen: bool) {
     let args = format_args!("{text}");
     let mut sink = SINK.lock();
 
+    if status == Some(Status::Error) && SPLASH.swap(false, Ordering::AcqRel)
+        && let Some(fb) = KEPT_FRAMEBUFFER.get()
+    {
+        // SAFETY: SPLASH is set only without a console and cleared under
+        // this lock before handing the screen over.
+        sink.console = Some(unsafe { fb.console() });
+    }
     write_line(&mut SerialOut, nanos, tag, args, status);
     if on_screen && let Some(con) = sink.console.as_mut() {
         #[cfg(feature = "ktest")]
@@ -594,6 +640,7 @@ fn emit_line(nanos: u64, tag: &str, text: &str, status: Option<Status>, on_scree
 /// Takes the log lock, so a line being drawn is finished first.
 pub fn hand_over_screen() {
     let mut sink = SINK.lock();
+    SPLASH.store(false, Ordering::Release);
     sink.console = None;
     HANDED_OVER.store(true, Ordering::SeqCst);
     #[cfg(feature = "ktest")]
@@ -665,7 +712,7 @@ pub fn capture<F: FnOnce()>(f: F) -> alloc::string::String {
 
 /// Takes the log lock and never lets it go, leaving interrupts off (ktest builds): for a core
 /// that is to hold it when a panic comes.
-#[cfg(feature = "ktest")]
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
 pub fn hold_lock_for_test() {
     core::mem::forget(SINK.lock());
 }
@@ -866,12 +913,12 @@ mod tests {
         // not spin on the core this thread runs on. Should this thread move to the holder's
         // core later, an idle core steals it from there (the holder's core is busy).
         assert!(
-            crate::arch::x86_64::smp::cores() >= 2,
+            crate::arch::smp::cores() >= 2,
             "needs a second core for the holder"
         );
         let there = {
             let _irq = crate::sync::IrqOff::new();
-            (crate::arch::x86_64::percpu::index() + 1) % crate::arch::x86_64::smp::cores()
+            (crate::arch::percpu::index() + 1) % crate::arch::smp::cores()
         };
         crate::sched::spawn_kernel_on(there, hold_log_lock, "log-holder").expect("a thread");
         let begin = crate::time::nanos_since_boot();
@@ -880,7 +927,9 @@ mod tests {
                 crate::time::nanos_since_boot().saturating_sub(begin) < 60_000_000_000,
                 "the holder never took the log lock"
             );
-            crate::sched::sleep(1_000_000);
+            // The lock holder can be the timer owner. Do not depend on a
+            // scheduled wakeup once that CPU has masked normal interrupts.
+            core::hint::spin_loop();
         }
         panic!("panic with the log lock held elsewhere");
     });
@@ -1142,8 +1191,9 @@ mod tests {
         assert_eq!(
             r.0,
             alloc::format!(
-                "{{seal}}\u{25A0}{{fg}} Sumi {}  {{8}}x86_64{{fg}}\n\n",
-                env!("CARGO_PKG_VERSION")
+                "{{seal}}\u{25A0}{{fg}} Sumi {}  {{8}}{}{{fg}}\n\n",
+                env!("CARGO_PKG_VERSION"),
+                env!("SUMI_KERNEL_ARCH")
             )
         );
     });

@@ -9,9 +9,10 @@
 //! skipped):
 //! - `conf/accounts.local` (the owner's, git-ignored) for the normal image that `cargo xtask
 //!   build`, `run` and `screenshot` make; without it the image has root alone and xtask says
-//!   `no conf/accounts.local; nobody can log in`.
+//!   `no conf/accounts.local; nobody can log in`. Interactive `desktop --login`
+//!   requires this file and at least one configured account.
 //! - `user/testconf/accounts` (committed: the test users, never in a normal image) for the
-//!   login boot's image.
+//!   login boot and automated desktop checks.
 //! - Nothing for every other image `cargo xtask test` makes: root alone. **`cargo xtask test`
 //!   never reads `conf/accounts.local`** ([`source`]).
 //!
@@ -54,6 +55,12 @@ const OLD_FUDE: &str = "/boot/bin/fude";
 /// Whose accounts an image holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
+    /// Real shell on a disposable disk. Exclude sessiontest accounts.
+    Desktop,
+    /// The two Fude users for the automated login and turnover checks.
+    GraphicalTest,
+    /// Interactive graphical login requires a nonempty local account set.
+    GraphicalOwner,
     /// `conf/accounts.local` if it is there, else root alone.
     Owner,
     /// `user/testconf/accounts`.
@@ -62,13 +69,13 @@ pub enum Source {
     RootOnly,
 }
 
-/// Whose accounts the image of ramdisk `which` holds: the login boot's (and the Doom boot's,
-/// which logs in the same way) has the test users;
-/// the normal image the owner's when `owner` (`cargo xtask build`, `run`, `screenshot`), else
-/// root alone, as has every other (ruling K10: `cargo xtask test` never reads the owner's
-/// file).
+/// Only local builds of the normal image and interactive graphical login
+/// may read the owner's file. All automated boots pass `owner = false` (K10).
 pub fn source(which: Ramdisk, owner: bool) -> Source {
     match which {
+        Ramdisk::Graphical if owner => Source::GraphicalOwner,
+        Ramdisk::Graphical => Source::GraphicalTest,
+        Ramdisk::Desktop | Ramdisk::Terminal | Ramdisk::DesktopControl => Source::Desktop,
         Ramdisk::Login | Ramdisk::Doom => Source::Test,
         Ramdisk::Normal if owner => Source::Owner,
         _ => Source::RootOnly,
@@ -304,6 +311,27 @@ fn os_salt() -> [u8; SALT_LEN] {
 pub fn ramdisk_files(root: &Path, source: Source) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
     let accounts = match source {
         Source::RootOnly => Vec::new(),
+        Source::GraphicalOwner => {
+            let accounts = read(&root.join(LOCAL))?;
+            if accounts.is_empty() {
+                return Err(format!(
+                    "desktop --login needs at least one account in {LOCAL}"
+                ));
+            }
+            accounts
+        }
+        Source::GraphicalTest => read(&root.join(TEST))?
+            .into_iter()
+            .filter(|a| matches!(a.name.as_str(), "shelltest" | "guest"))
+            .map(|mut a| {
+                a.shell = ROOT_SHELL.into();
+                a
+            })
+            .collect(),
+        Source::Desktop => read(&root.join(TEST))?
+            .into_iter()
+            .filter(|a| a.name == "shelltest")
+            .collect(),
         Source::Test => read(&root.join(TEST))?,
         Source::Owner => {
             let local = root.join(LOCAL);
@@ -444,8 +472,62 @@ mod tests {
         assert!(!err.contains(PASSWORD) && !err.contains("Jeff"), "{err}");
     }
 
-    /// Ruling K10: only the normal image of `cargo xtask build`/`run` reads the owner's file;
-    /// every image `cargo xtask test` makes has root alone, or the test users.
+    #[test]
+    fn graphical_login_seeds_only_the_selected_accounts() {
+        let fixture = Fixture::new("graphical", &local());
+        let root = fixture.0.parent().unwrap();
+        let owner = root.join(LOCAL);
+        let test = root.join(TEST);
+        fs::create_dir_all(owner.parent().unwrap()).unwrap();
+        fs::create_dir_all(test.parent().unwrap()).unwrap();
+        fs::rename(&fixture.0, &owner).unwrap();
+        // No test file exists. Verify a local password and group membership.
+        let make = |interactive| {
+            let entries = ramdisk_files(root, source(Ramdisk::Graphical, interactive)).unwrap();
+            let text = |path| {
+                let (_, data) = entries.iter().find(|(p, _)| *p == path).unwrap();
+                std::str::from_utf8(data).unwrap()
+            };
+            Accounts::load(text("etc/passwd"), text("etc/group"), text(HASHES)).unwrap()
+        };
+        let local = make(true);
+        assert!(sumi_accounts::verify(
+            local.hash_of("jeff").unwrap(),
+            PASSWORD.as_bytes()
+        ));
+        assert_eq!(local.groups_of(1000), Some(vec![1000, 10, 100]));
+        assert!(local.user_by_name("shelltest").is_none());
+        assert!(local.user_by_name("guest").is_none());
+
+        // A malformed local file cannot break the automated image.
+        fs::write(&owner, "invalid").unwrap();
+        fs::write(&test, include_str!("../../user/testconf/accounts")).unwrap();
+        let automated = make(false);
+        for name in ["shelltest", "guest"] {
+            assert_eq!(automated.user_by_name(name).unwrap().shell, ROOT_SHELL);
+        }
+        assert!(automated.user_by_name("jeff").is_none());
+        assert!(automated.user_by_name("test").is_none());
+    }
+
+    #[test]
+    fn interactive_login_never_falls_back_to_test_users() {
+        let fixture = Fixture::new("no-login", "# no accounts yet\n");
+        let root = fixture.0.parent().unwrap();
+        let test = root.join(TEST);
+        fs::create_dir_all(test.parent().unwrap()).unwrap();
+        fs::write(&test, include_str!("../../user/testconf/accounts")).unwrap();
+        let owner = root.join(LOCAL);
+        fs::create_dir_all(owner.parent().unwrap()).unwrap();
+        let seed = || ramdisk_files(root, source(Ramdisk::Graphical, true));
+        assert!(seed().is_err());
+        fs::rename(&fixture.0, &owner).unwrap();
+        assert!(seed().is_err());
+        fs::write(owner, "invalid").unwrap();
+        assert!(seed().is_err());
+    }
+
+    /// Ruling K10: every automated image has root alone or the test users.
     #[test]
     fn test_images_never_read_the_owners_file() {
         for which in [
@@ -454,8 +536,16 @@ mod tests {
             Ramdisk::Consoles,
             Ramdisk::Login,
             Ramdisk::Doom,
+            Ramdisk::Desktop,
+            Ramdisk::DesktopControl,
+            Ramdisk::Terminal,
+            Ramdisk::Graphical,
+            Ramdisk::Kura,
         ] {
-            assert_ne!(source(which, false), Source::Owner, "{which:?}");
+            assert!(
+                !matches!(source(which, false), Source::Owner | Source::GraphicalOwner),
+                "{which:?}"
+            );
         }
         assert_eq!(source(Ramdisk::Normal, false), Source::RootOnly);
         assert_eq!(source(Ramdisk::Login, false), Source::Test);

@@ -26,6 +26,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod accounts;
+pub mod app;
 pub mod block;
 pub mod ctl;
 pub mod device;
@@ -35,10 +36,13 @@ pub mod echo;
 pub mod file;
 pub mod header;
 pub mod homes;
+pub mod kura;
 pub mod input;
 pub mod keeper;
+pub mod lifecycle;
 pub mod log;
 pub mod path;
+pub mod power;
 pub mod privilege;
 pub mod rtc;
 pub mod screen;
@@ -46,6 +50,7 @@ pub mod sessions;
 pub mod startup;
 pub mod storage;
 pub mod term;
+pub mod window;
 
 #[cfg(test)]
 mod tests;
@@ -88,6 +93,8 @@ pub const NOT_EMPTY: Status = -110;
 pub const CANCELLED: Status = -111;
 /// The two paths are on different volumes (a rename or a link cannot cross them).
 pub const CROSS_DEVICE: Status = -112;
+/// Account removal would discard saved home history, including a point still draining.
+pub const HAS_HISTORY: Status = -113;
 
 /// The status that passes the kernel error `e` through.
 pub const fn from_error(e: Error) -> Status {

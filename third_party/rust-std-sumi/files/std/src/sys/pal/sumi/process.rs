@@ -101,6 +101,7 @@ use crate::{fmt, io, mem};
 
 pub struct Command {
     program: OsString,
+    frozen: Option<(OwnedHandle, u64)>,
     args: Vec<OsString>,
     env: CommandEnv,
 
@@ -144,6 +145,7 @@ impl Command {
     pub fn new(program: &OsStr) -> Command {
         Command {
             program: program.to_owned(),
+            frozen: None,
             args: vec![program.to_owned()],
             env: Default::default(),
             cwd: None,
@@ -163,6 +165,10 @@ impl Command {
     /// handle, `None` none.
     pub fn set_session(&mut self, session: Option<OwnedHandle>) {
         self.session = Some(session);
+    }
+
+    pub fn set_frozen_program(&mut self, snapshot: OwnedHandle, len: u64) {
+        self.frozen = Some((snapshot, len));
     }
 
     /// Marks the child's start (`std::os::sumi::process::CommandExt::secure`).
@@ -277,10 +283,17 @@ impl Command {
             }
         };
         let env = self.env.capture();
-        let (path, conn) = self.find_program(env.get(OsStr::new("PATH")).map(|p| p.as_bytes()))?;
+        let (path, elf, file_len) = if let Some((snapshot, len)) = &self.frozen {
+            let raw = sumi_sys::handle_duplicate(snapshot.sys(), VMO_FROZEN_RIGHTS).map_err(error)?;
+            let elf = OwnedHandle::from_raw(raw.0);
+            let name = String::from_utf8_lossy(self.program.as_bytes()).into_owned();
+            (name, elf, *len)
+        } else {
+            let (path, conn) = self.find_program(env.get(OsStr::new("PATH")).map(|p| p.as_bytes()))?;
+            let (elf, len) = program_object(conn.sys(), process_name(&path))?;
+            (path, elf, len)
+        };
         let name = process_name(&path);
-        let (elf, file_len) = program_object(conn.sys(), name)?;
-        drop(conn);
         // Read before the spawn: what the file's headers say against it, and the run-time
         // linker it names.
         let (refusal, interp) = match read_headers(&elf, file_len) {
@@ -288,6 +301,12 @@ impl Command {
             Some(Err(why)) => (Some(why), None),
             Some(Ok(head)) => match sumi_elf::parse_headers(&head, file_len) {
                 Err(why) => (Some(why), None),
+                Ok(image) if self.frozen.is_some() && image.interp => {
+                    return Err(io::const_error!(
+                        io::ErrorKind::Unsupported,
+                        "frozen program requires a verified interpreter",
+                    ));
+                }
                 Ok(image) => match linker(&elf, &head, file_len, name)? {
                     None => (None, None),
                     Some((interp, len)) => {

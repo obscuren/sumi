@@ -1,0 +1,110 @@
+//! Temporary keyboard routing only while a broker-authorised chooser
+//! is active. The server owns cancellation, including after a lost keyup.
+use super::*;
+use chooser::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Active {
+    owner: u64,
+    key: u16,
+    until: u64,
+}
+fn notify(owner: u64, code: u64) -> (u64, Routing) {
+    (
+        owner,
+        Routing {
+            geometry: None,
+            actions: vec![Action::Shortcut(code)],
+        },
+    )
+}
+impl Desk {
+    pub fn chooser_deadline(&self) -> u64 {
+        self.controls.active.map_or(u64::MAX, |a| a.until)
+    }
+    pub fn expire_chooser(&mut self, now: u64) -> Option<(u64, Routing)> {
+        let a = self.controls.active?;
+        if now < a.until {
+            return None;
+        }
+        self.controls.active = None;
+        Some(notify(a.owner, CANCEL))
+    }
+    pub fn choosing(&self, id: u64) -> bool {
+        self.controls.active.is_some_and(|a| a.owner == id)
+    }
+}
+impl Controls {
+    pub(crate) fn cancel_chooser(&mut self) {
+        self.active = None;
+    }
+    pub(super) fn drop_owner(&mut self, id: u64) {
+        if self.active.is_some_and(|a| a.owner == id) {
+            self.active = None;
+        }
+    }
+    pub(crate) fn chooser(
+        &mut self,
+        s: &Scene,
+        e: &ScreenInput,
+        can_start: bool,
+        out: &mut Vec<(u64, Routing)>,
+    ) -> bool {
+        if let Some(a) = self.active {
+            // A pointer press cancels without falling through to a
+            // different window. Motion alone cannot change selection.
+            let (action, eat) = match (e.kind, e.code, e.value) {
+                (BUTTON, _, 1) => (CANCEL, true),
+                (KEY, 0x29, 1) => (CANCEL, true),
+                (KEY, 0xe3 | 0xe7, 0) if a.key == TAB && e.mods & mods::SUPER == 0 => {
+                    (ACCEPT, false)
+                }
+                (KEY, TAB, 1) if a.key == TAB && e.mods == mods::SUPER => (ADVANCE, true),
+                (KEY, 0x28, 1) if a.key == SPACE && e.mods == 0 => (ACCEPT, true),
+                (KEY, _, 1) if a.key == TAB || e.mods & mods::SUPER != 0 => (CANCEL, true),
+                (KEY, _, _)
+                    if a.key == SPACE
+                        && s.layers.top().is_some_and(|l| l.image.surface == a.owner) =>
+                {
+                    return false;
+                }
+                (KEY, _, _) => return e.value != 0,
+                _ => return false,
+            };
+            if action != ADVANCE {
+                self.active = None;
+            }
+            out.push(notify(a.owner, action));
+            return eat;
+        }
+        if !can_start
+            || s.menu.is_some()
+            || e.kind != KEY
+            || e.mods != mods::SUPER
+            || e.value != 1
+            || !matches!(e.code, TAB | SPACE | 0x28)
+        {
+            return false;
+        }
+        let key = if e.code == 0x28 { SPACE } else { e.code };
+        let Some(&(owner, BEGIN)) = self.chords.get(&(key, mods::SUPER)) else {
+            return false;
+        };
+        if e.code == 0x28 {
+            out.push(notify(owner, TERMINAL));
+            return true;
+        }
+        let ttl = if key == TAB {
+            10_000_000_000
+        } else {
+            120_000_000_000
+        };
+        self.active = Some(Active {
+            owner,
+            key,
+            until: e.time_ns.saturating_add(ttl),
+        });
+        out.push(notify(owner, BEGIN));
+        true
+    }
+}

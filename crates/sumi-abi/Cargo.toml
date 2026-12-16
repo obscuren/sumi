@@ -10,3 +10,6 @@ core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core
 [features]
 # Only when built as a dependency of the standard library (`-Zbuild-std`).
 rustc-dep-of-std = ["core"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

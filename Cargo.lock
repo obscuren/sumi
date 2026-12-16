@@ -265,10 +265,10 @@ dependencies = [
  "sumi-config",
  "sumi-initrd",
  "sumi-ns",
+ "sumi-power",
  "sumi-proto",
  "sumi-rt",
  "sumi-supervise",
- "sumi-sysimg",
 ]
 
 [[package]]
@@ -427,7 +427,6 @@ dependencies = [
  "sumi-abi",
  "sumi-initrd",
  "sumi-proto",
- "sumi-sysimg",
 ]
 
 [[package]]
@@ -487,6 +486,7 @@ dependencies = [
 name = "sumi-kernel"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "spin",
  "sumi-abi",
  "sumi-acpi",
@@ -517,6 +517,7 @@ dependencies = [
  "sumi-kurafs",
  "sumi-proto",
  "sumi-ramfs",
+ "sumi-tz",
 ]
 
 [[package]]
@@ -545,6 +546,14 @@ version = "0.1.0"
 [[package]]
 name = "sumi-policy"
 version = "0.1.0"
+
+[[package]]
+name = "sumi-power"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+]
 
 [[package]]
 name = "sumi-proto"
@@ -607,10 +616,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sumi-sysimg"
-version = "0.1.0"
-
-[[package]]
 name = "sumi-tz"
 version = "0.1.0"
 dependencies = [
@@ -626,19 +631,9 @@ name = "supervisor"
 version = "0.1.0"
 dependencies = [
  "sumi-config",
- "sumi-rt",
- "sumi-supervise",
-]
-
-[[package]]
-name = "sysfsd"
-version = "0.1.0"
-dependencies = [
- "sumi-abi",
- "sumi-bootfs",
  "sumi-proto",
  "sumi-rt",
- "sumi-sysimg",
+ "sumi-supervise",
 ]
 
 [[package]]
@@ -686,6 +681,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtio-input"
+version = "0.1.0"
+dependencies = [
+ "sumi-input",
+ "sumi-proto",
+ "sumi-ps2",
+ "sumi-rt",
+ "sumi-virtio",
+]
+
+[[package]]
 name = "volatile"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -722,7 +728,7 @@ dependencies = [
  "sumi-elf",
  "sumi-initrd",
  "sumi-kurafs",
- "sumi-sysimg",
+ "sumi-kurafs-serve",
  "sumi-tz",
 ]
 

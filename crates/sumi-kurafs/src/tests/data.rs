@@ -49,6 +49,21 @@ fn file(p: &mut Pool<SimDisk>, v: VolId, name: &str, now: u64) -> ObjId {
         .unwrap()
 }
 
+#[test]
+fn generation_never_wraps_into_an_existing_identity() {
+    let (mut p, v) = pool(32 * MIB, VolumeKind::File);
+    let f = file(&mut p, v, "full", S);
+    let mut inode = p.inode(v, f).unwrap();
+    inode.data_gen = u64::MAX;
+    p.put_inode(v, f, &inode).unwrap();
+    p.commit(S).unwrap();
+    assert_eq!(p.set_size(v, f, 1, S), Err(Error::TooBig));
+    assert_eq!(p.write(v, f, 0, b"x", S), Err(Error::TooBig));
+    assert_eq!(p.write(v, f, 0, b"", S), Ok(0));
+    assert_eq!(p.stat(v, f).unwrap().data_gen, u64::MAX);
+    assert!(!p.dirty());
+}
+
 /// The whole file, read with a buffer longer than it.
 fn contents(p: &mut Pool<SimDisk>, v: VolId, o: ObjId) -> Vec<u8> {
     let size = p.stat(v, o).unwrap().size as usize;
@@ -459,7 +474,7 @@ pub(super) fn model_run(ops: u64, seed: u64, max_off: u64) {
         let keys: Vec<(VolId, ObjId)> = m.keys().copied().collect();
         let (v, o) = keys[rng.below(keys.len() as u64) as usize];
         let size = m[&(v, o)].len() as u64;
-        let what = format!("op {op}");
+        let what = format!("seed {seed} op {op}");
         match rng.below(100) {
             0..=54 => {
                 let len = match rng.below(10) {
@@ -561,6 +576,7 @@ fn data_matches_a_model() {
 #[ignore = "5 seeds of 20 000 operations; run in release"]
 fn data_matches_a_model_long() {
     for seed in 2..7 {
+        std::println!("data model seed {seed}");
         model_run(20_000, seed, 8 * MIB);
     }
 }

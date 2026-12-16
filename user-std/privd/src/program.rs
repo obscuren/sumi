@@ -64,6 +64,8 @@ pub const WORKERS_MAX: usize = 8;
 const WORKER_STACK: usize = 256 << 10;
 /// The port key of a worker's "done" packet (below the server's keys).
 const KEY_DONE: u64 = 1;
+/// Its lifecycle channel (shutdown spec §6.5).
+const KEY_LIFECYCLE: u64 = 2;
 /// The first port key of a process list's channel (phase 7.6 Task 4c: `privd` watches each
 /// one it made for its reader's end, [`Snapshots`]); each gets its own, counting up, below the
 /// server's keys (`serve::KEY_BASE`, 2^62).
@@ -424,7 +426,8 @@ impl Shared {
         let mut tries = 2;
         loop {
             tries -= 1;
-            let (keep, _) = session_view::keeps(|dir| self.names_in(dir));
+            let (mut keep, _) = session_view::keeps(|dir| self.names_in(dir));
+            keep.extend_from_slice(session_view::ROOT_EXTRA);
             let quota = quota_create(VIEW_QUOTA_PAGES).map_err(|e| format!("quota: {e:?}"))?;
             let token = handle_duplicate(quota, rights::READ).map_err(|e| {
                 close(&[quota]);
@@ -526,6 +529,37 @@ impl Shared {
     }
 
     /// One restart of `driver`, counted for `who`'s app (ruling K4): `devd`'s grant.
+    fn power(&self, restart: bool) -> Result<(), (Status, String)> {
+        use sumi_proto::power::*;
+        let action = if restart {
+            ACTION_REBOOT
+        } else {
+            ACTION_POWER_OFF
+        };
+        let mut bytes = [0; 64];
+        let n = Schedule {
+            action,
+            delay_s: 0,
+            message: "",
+        }
+        .encode(&mut bytes)
+        .map_err(|s| (s, "encode power request".into()))?;
+        let (s, _, handles) = self
+            .call(
+                sumi_config::POWER_NODE,
+                &mut bytes[..n],
+                &[],
+                &mut [0; 64],
+                deadline_after(CALL_NS),
+            )
+            .map_err(|why| (UNAVAILABLE, why))?;
+        close(&handles);
+        if s == OK {
+            Ok(())
+        } else {
+            Err((s, format!("shutdown: {}", StatusName(s))))
+        }
+    }
     fn grant_restart(&self, who: &Who, driver: &str) -> Result<Handle, (Status, String)> {
         let mut req =
             encode(|b| device_grant(who, driver).encode(b)).map_err(|w| (UNAVAILABLE, w))?;
@@ -753,18 +787,11 @@ impl Shared {
         (made, None)
     }
 
-    /// `accounts.remove NAME` (spec §5.2 steps 2 to 5; rulings 76-C2, 76-C8 I4, I5): the user
-    /// looked up (`NOT_FOUND`; a system account `Invalid`, before anything changes); a user
-    /// with a session is `BUSY` (`userdel: bob is logged in`); the home goes first, in one
-    /// step (`NOT_EMPTY` without `files` unless it holds only the skeleton; none there: there
-    /// is nothing to remove), then the user. If the user cannot be removed, the home is made
-    /// again (empty but for the skeleton) and the error answered. Once the user is removed,
-    /// `logind` looks each of the uid's sessions up again and ends them
-    /// (`END_SESSIONS_OF_UID`, review I3): a login that raced the count started none that
-    /// outlives the removal.
+    /// One serialized account operation. A persistent accountd coordinates
+    /// the durable detach. Only legacy RAM-only boots use the homes endpoint.
     fn remove_user(&self, name: &str, files: bool) -> Status {
-        let (uid, gid) = match self.user_named(name) {
-            Ok(Some(ids)) => ids,
+        let uid = match self.user_named(name) {
+            Ok(Some((uid, _))) => uid,
             Ok(None) => return NOT_FOUND,
             Err(why) => {
                 self.say(LOG_WARN, format_args!("{why}"));
@@ -782,50 +809,28 @@ impl Shared {
                 return UNAVAILABLE;
             }
         }
-        let recursive = files;
-        let gone = match encode(|b| {
-            RemoveHome {
-                name,
-                uid,
-                recursive,
-            }
-            .encode(b)
-        }) {
-            Ok(req) => self.homes(req),
-            Err(_) => BAD_MESSAGE,
-        };
-        let had_home = match gone {
-            OK => true,
-            NOT_FOUND => false,
-            s => return s,
-        };
-        let removed = encode(|b| RemoveUser { name }.encode(b))
-            .map_or(BAD_MESSAGE, |mut req| self.admin(&mut req).0);
-        // Unless `accountd` refused it cleanly (then nothing was removed), the user may be
-        // gone: a lost answer too (`UNAVAILABLE`) may follow a removal (rereview m2).
-        if matches!(removed, OK | UNAVAILABLE) {
-            self.end_sessions_of_uid(uid);
-        }
-        if removed != OK && had_home {
-            let again = true;
-            let back = encode(|b| {
-                MakeHome {
+        let request = || {
+            encode(|b| {
+                RemoveHome {
                     name,
                     uid,
-                    gid,
-                    again,
+                    recursive: files,
                 }
                 .encode(b)
             })
-            .map_or(BAD_MESSAGE, |req| self.homes(req));
-            self.say(
-                LOG_WARN,
-                format_args!(
-                    "{name} stays ({}); its home made again: {}",
-                    StatusName(removed),
-                    StatusName(back)
-                ),
-            );
+        };
+        let mut removed = request().map_or(BAD_MESSAGE, |mut req| self.admin(&mut req).0);
+        if removed == UNSUPPORTED {
+            match request().map_or(BAD_MESSAGE, |req| self.homes(req)) {
+                OK | NOT_FOUND => {}
+                s => return s,
+            }
+            removed = encode(|b| RemoveUser { name }.encode(b))
+                .map_or(BAD_MESSAGE, |mut req| self.admin(&mut req).0);
+        }
+        // Recheck racing logins even if the outcome was lost.
+        if matches!(removed, OK | UNAVAILABLE | sumi_proto::IO) {
+            self.end_sessions_of_uid(uid);
         }
         removed
     }
@@ -867,7 +872,7 @@ impl Shared {
     /// ruling R4, invariant A8). The program's `ns` is a view `privd` derives from its own
     /// with the session keep list ([`Shared::root_view`]), so every file it and its children
     /// reach and every program they start is the system's as a session sees it, never a view
-    /// the asker made. Its environment is built here ([`root_environment`]): `PATH=/bin`,
+    /// the asker made. Its environment is built here ([`root_environment`]): `PATH=/bin:/usr/local/bin:/usr/bin`,
     /// root's `HOME`, the asker's `TERM`, `LANG`, `LC_*` and a `TZ` naming no file, and
     /// nothing else of the asker's. The asker still chooses the arguments and the working
     /// directory (kept as a path, unchecked: if root cannot enter it, the program's relative
@@ -1236,6 +1241,62 @@ struct Done {
 
 /// Decides `job` (see `main.rs`): the reply, and an account grant to serve. `watch` says
 /// whether the requester left; then nothing is done (ruling T5-I1).
+/// The worker holds this private endpoint only across the trusted
+/// prompt. On cancellation or worker failure drop closes the plan.
+struct KuraGrant(Option<Handle>);
+impl Drop for KuraGrant {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            close(&[h]);
+        }
+    }
+}
+fn kura_prepare(
+    shared: &Shared,
+    who: &Who,
+    pid: u64,
+    request: &sumi_proto::kura::Request,
+) -> Result<(KuraGrant, String), Status> {
+    let mut msg = [0; sumi_proto::kura::MAX];
+    let len = sumi_proto::kura::Prepare {
+        uid: who.uid,
+        app: who.app,
+        pid,
+        request: request.clone(),
+    }
+    .encode(&mut msg)?;
+    let (h, _) = ns::open(shared.view, "/admin/kurafs", 0, deadline_after(CALL_NS))?;
+    let grant = KuraGrant(Some(h));
+    let mut b = [0; sumi_proto::kura::MAX];
+    let info = call(
+        h,
+        &mut msg[..len],
+        &[],
+        &mut b,
+        &mut [],
+        // The purge inventory verifies every kept root before approval.
+        deadline_after(if request.op == sumi_proto::kura::Op::Purge {
+            HOMES_NS
+        } else {
+            CALL_NS
+        }),
+    )
+    .map_err(|_| UNAVAILABLE)?;
+    let bytes = b.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?;
+    let reply = Header::decode(bytes)?;
+    if reply.txid != Header::decode(&msg)?.txid
+        || info.handles != 0
+        || reply.flags != 0
+        || reply.ordinal != sumi_proto::kura::PREPARE
+    {
+        return Err(BAD_MESSAGE);
+    }
+    if reply.status != OK {
+        return Err(reply.status);
+    }
+    Ok((grant, sumi_proto::kura::Preview::decode(bytes)?.0))
+}
+
 fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     let Job {
         header,
@@ -1284,7 +1345,7 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     // The requester's groups as `accountd` has them now: the group test needs a group there
     // too (phase 7.6 Task 1, ruling 76-C8 I10; no answer passes none).
     let current = shared.groups_of(who.uid);
-    let decision = match shared.privilege.lock() {
+    let mut decision = match shared.privilege.lock() {
         Ok(p) => p.decide(
             &who,
             current.as_deref(),
@@ -1318,6 +1379,32 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
             BUSY,
         );
     }
+    let mut approval =
+        if let (Wanted::Kura { request, pid }, Decision::Ask(ask)) = (&wanted, &mut decision) {
+            match kura_prepare(shared, &who, *pid, request) {
+                Ok((p, text)) => {
+                    if !privd::box_shows(&ask.program, &text) {
+                        return ended(&mut run, &user, Outcome::TooLong, NO_SPACE);
+                    }
+                    ask.action = text;
+                    Some(p)
+                }
+                Err(s) => {
+                    return ended(
+                        &mut run,
+                        &user,
+                        if s == NOT_FOUND {
+                            Outcome::NoTarget
+                        } else {
+                            Outcome::Failed("Kura plan rejected".into())
+                        },
+                        s,
+                    );
+                }
+            }
+        } else {
+            None
+        };
     let (rule, how): (Rule, How) = match decision {
         Decision::Refused => {
             return ended(
@@ -1364,6 +1451,43 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     }
     let mut adopt = None;
     let granted = match &wanted {
+        Wanted::Kura { .. } => {
+            let current = shared.groups_of(who.uid);
+            let fresh = shared.session_of(who.app).ok().flatten();
+            let valid = fresh.as_ref().map(|s| s.ticket) == session.as_ref().map(|s| s.ticket)
+                && shared.privilege.lock().is_ok_and(|p| {
+                    matches!(
+                        p.decide(
+                            &who,
+                            current.as_deref(),
+                            fresh.as_ref(),
+                            &wanted,
+                            clock_get()
+                        ),
+                        Decision::Ask(_)
+                    )
+                });
+            if !valid {
+                return ended(&mut run, &user, Outcome::Withdrawn, CANCELLED);
+            }
+            approval
+                .as_mut()
+                .and_then(|a| a.0.take())
+                .map(|h| (0, vec![h]))
+                .ok_or((UNAVAILABLE, "expired Kura plan".into(), None))
+        }
+        Wanted::Power { restart } => {
+            // A lock or session change while the protected prompt was up
+            // invalidates this decision.
+            if !matches!(shared.session_of(who.app),Ok(Some(current)) if session.as_ref().is_some_and(|s|s.ticket==current.ticket && current.console==sumi_proto::sessions::GRAPHICAL))
+            {
+                return ended(&mut run, &user, Outcome::Withdrawn, CANCELLED);
+            }
+            shared
+                .power(*restart)
+                .map(|()| (0, vec![]))
+                .map_err(|(s, why)| (s, why, None))
+        }
         Wanted::Restart(driver) => shared
             .grant_restart(&who, driver)
             .map(|h| (0, vec![h]))
@@ -1523,7 +1647,7 @@ impl Privd {
             return refused(BUSY);
         };
         let (app, conn) = (job.who.app, job.conn);
-        if let Err((waker, status)) = self.pending.admit(app, conn, waker) {
+        if let Err((waker, status)) = self.pending.admit(app, conn, header, waker) {
             waker.drop_quietly();
             return refused(status);
         }
@@ -1644,6 +1768,10 @@ impl Handler for Privd {
                     Err(s) => return bad(s),
                 };
                 let wanted = match Wanted::from_request(r.action, r.target) {
+                    Ok(Wanted::Kura { request, .. }) => Wanted::Kura {
+                        request,
+                        pid: s.pid,
+                    },
                     Ok(w) => w,
                     Err(s) => return bad(s),
                 };
@@ -1773,6 +1901,18 @@ fn finish(server: &mut Server, privd: &mut Privd, d: Done) {
     server.send_reply(d.conn, reply, privd);
 }
 
+/// A `STOP` (shutdown spec §6.5): every request it holds is answered `UNAVAILABLE` (the
+/// decision is [`Pending::stop`]) and its worker cancelled, which takes its admin box down,
+/// without waiting for `dispd`. The caller then exits: its handles, grants and the rest close
+/// with it.
+fn stop(server: &mut Server, privd: &mut Privd) {
+    for held in privd.pending.stop() {
+        held.token.cancel();
+        let reply = Reply::status(&held.header, held.status);
+        server.send_reply(held.conn, reply, privd);
+    }
+}
+
 /// The policy file, its names not looked up yet ([`Shared::refresh_names`]); empty (refusing
 /// everything) if it cannot be read or parsed.
 fn load_policy(log: Handle) -> Privilege {
@@ -1853,6 +1993,12 @@ pub fn main() -> ExitCode {
     // The policy's names, waiting up to `START_NS` for `/svc/accounts`; any not found are
     // looked up again later (final review I2).
     privd.shared.refresh_names(START_NS);
+    let own = sumi_rt::lifecycle::take();
+    if let Some(own) = own
+        && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+    {
+        say(format_args!("cannot watch lifecycle: {e:?}"));
+    }
     loop {
         let packet = match port_wait(port, WAIT_FOREVER) {
             Ok(p) => p,
@@ -1861,7 +2007,16 @@ pub fn main() -> ExitCode {
                 return ExitCode::from(3);
             }
         };
-        if server.owns(packet.key) {
+        if let (KEY_LIFECYCLE, Some(own)) = (packet.key, own) {
+            if sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some() {
+                // Answers already made are written first; the rest are `UNAVAILABLE`.
+                while let Ok(d) = finished.try_recv() {
+                    finish(&mut server, &mut privd, d);
+                }
+                stop(&mut server, &mut privd);
+                return ExitCode::SUCCESS;
+            }
+        } else if server.owns(packet.key) {
             server.dispatch(&packet, &mut privd);
         } else if packet.key >= KEY_LIST_FIRST {
             list_closed(&privd.shared, packet.key);

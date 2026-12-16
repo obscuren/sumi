@@ -47,6 +47,9 @@ unsafe extern "C" {
 fn store(at: usize, value: usize) {
     // SAFETY: none is needed for memory safety here: the store faults, or the test fails.
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        asm!("str {value}, [{at}]", at=in(reg)at,value=in(reg)value,options(nostack));
+        #[cfg(target_arch = "x86_64")]
         asm!("mov qword ptr [{at}], {value}", at = in(reg) at, value = in(reg) value, options(nostack))
     };
 }

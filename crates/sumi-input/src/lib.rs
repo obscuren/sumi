@@ -101,6 +101,29 @@ impl Mouse {
         Mouse { buttons: 0 }
     }
 
+    /// VirtIO sends explicit transitions. The first event after a driver
+    /// restart can release a button held across the restart. The display
+    /// server still needs that release even if this driver missed the press.
+    pub fn virtio_button(&mut self, raw: u16, down: bool, time_ns: u64) -> Option<InputEvent> {
+        let &(bit, code) = BUTTONS.get(usize::from(raw.checked_sub(0x110)?))?;
+        if down {
+            self.buttons |= bit;
+        } else {
+            self.buttons &= !bit;
+        }
+        Some(InputEvent {
+            time_ns,
+            kind: BUTTON,
+            code,
+            value: i32::from(down),
+        })
+    }
+
+    /// Relative axes at SYN_REPORT after explicit button transitions.
+    pub fn motion(&mut self, [x, y, wheel]: [i32; 3], now: u64) -> impl Iterator<Item = InputEvent> + use<> {
+        self.events(x, y, wheel, self.buttons, now)
+    }
+
     /// The events of one report at `time_ns`: `REL` x (code 0), y (1) and wheel (2) for each
     /// that is not 0, then a `BUTTON` event for each of left (bit 0, code 1), right (bit 1,
     /// code 2) and middle (bit 2, code 3) that changed since the last report: value 1 pressed,
@@ -151,6 +174,16 @@ impl fmt::Display for Dropping {
     }
 }
 
+/// One ordered write to the reader.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Batch<'a> {
+    Events(&'a [InputEvent]),
+    Reset(u64),
+}
+
+/// A refused write must not require another IRQ, or retry on every IRQ.
+pub const RETRY_NS: u64 = 20_000_000;
+
 /// One input node.
 #[derive(Debug)]
 struct Node {
@@ -161,9 +194,21 @@ struct Node {
     pending: Vec<InputEvent>,
     /// In a drop episode: from the first dropped event to the next event the reader takes.
     dropping: bool,
+    generation: u64,
+    // Zero for an immediate barrier, otherwise the earliest retry time.
+    reset_at: Option<u64>,
 }
 
 impl Node {
+    fn invalidate(&mut self, at: u64) {
+        self.pending.clear();
+        // One generation covers all losses until its barrier is sent.
+        if self.reset_at.is_none() {
+            self.generation = self.generation.saturating_add(1);
+            self.reset_at = Some(at);
+        }
+    }
+
     /// Starts a drop episode for `why`, if not in one: what to log.
     fn drop_for(&mut self, why: Dropping) -> Option<(&'static str, Dropping)> {
         (!core::mem::replace(&mut self.dropping, true)).then_some((self.name, why))
@@ -198,6 +243,8 @@ impl Nodes {
                     reader: None,
                     pending: Vec::new(),
                     dropping: false,
+                    generation: 0,
+                    reset_at: None,
                 })
                 .collect(),
             conns: BTreeMap::new(),
@@ -246,6 +293,8 @@ impl Nodes {
             return Err(BUSY);
         }
         n.reader = Some(conn);
+        n.generation = 0;
+        n.reset_at = None;
         n.pending.clear();
         n.dropping = false;
         self.conns.insert(conn, Conn::Reader(node));
@@ -259,6 +308,7 @@ impl Nodes {
             && n.reader == Some(conn)
         {
             n.reader = None;
+            n.reset_at = None;
             n.pending.clear();
             n.dropping = false;
         }
@@ -276,33 +326,51 @@ impl Nodes {
         let n = self.nodes.get_mut(node)?;
         n.reader?;
         if n.pending.len() >= PENDING_MAX {
+            n.invalidate(0);
             return n.drop_for(Dropping::Full);
         }
         n.pending.push(event);
         None
     }
 
-    /// Writes every queued event to its node's reader with `send(reader, events)`, oldest
-    /// first, at most [`MAX_EVENTS`] per call; the queues are empty after. A send that
-    /// succeeds ends a drop episode. One that fails with `PeerClosed` stops that node quietly
-    /// (its close follows); with anything else the rest are dropped and, if that starts an
-    /// episode, `log(name, Dropping::Refused(e))` is called.
+    /// Earliest outstanding reset. The driver arms its port wait to this deadline.
+    pub fn retry_at(&self) -> Option<u64> {
+        self.nodes.iter().filter_map(|n| n.reset_at).min()
+    }
+
+    /// A failed data write discards the unsent suffix. A failed reset keeps
+    /// both the barrier and subsequent deltas. Only peer closure ends the debt.
     pub fn flush(
         &mut self,
-        mut send: impl FnMut(u64, &[InputEvent]) -> Result<(), Error>,
+        now: u64,
+        mut send: impl FnMut(u64, Batch<'_>) -> Result<(), Error>,
         mut log: impl FnMut(&'static str, Dropping),
     ) {
         for n in &mut self.nodes {
-            let Some(reader) = n.reader else {
-                n.pending.clear();
-                continue;
-            };
-            let pending = core::mem::take(&mut n.pending);
-            for chunk in pending.chunks(MAX_EVENTS) {
-                match send(reader, chunk) {
+            let Some(reader) = n.reader else { continue };
+            if let Some(at) = n.reset_at {
+                if at > now {
+                    continue;
+                }
+                match send(reader, Batch::Reset(n.generation)) {
+                    Ok(()) => n.reset_at = None,
+                    Err(Error::PeerClosed) => {
+                        n.pending.clear();
+                        n.reset_at = None;
+                        continue;
+                    }
+                    Err(_) => {
+                        n.reset_at = Some(now.saturating_add(RETRY_NS));
+                        continue;
+                    }
+                }
+            }
+            for chunk in n.pending.chunks(MAX_EVENTS) {
+                match send(reader, Batch::Events(chunk)) {
                     Ok(()) => n.dropping = false,
                     Err(Error::PeerClosed) => break,
                     Err(e) => {
+                        n.invalidate(now.saturating_add(RETRY_NS));
                         if let Some((name, why)) = n.drop_for(Dropping::Refused(e)) {
                             log(name, why);
                         }
@@ -310,8 +378,6 @@ impl Nodes {
                     }
                 }
             }
-            // Keep the allocation.
-            n.pending = pending;
             n.pending.clear();
         }
     }

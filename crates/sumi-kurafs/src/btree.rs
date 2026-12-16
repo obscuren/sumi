@@ -74,6 +74,7 @@
 //! is freed and written again is never served stale. A node leaves the cache when it is copied
 //! into the slab. [`Tree::walk`] reads past the cache, from the disk.
 
+mod range;
 use crate::allocator::Purpose;
 use crate::chunks::ChunkKind;
 use crate::format::{
@@ -100,7 +101,7 @@ pub(crate) enum NodeRef {
 }
 
 /// A changed node's contents; an interior node's children may be dirty themselves.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Body {
     Leaf(Vec<(Key, Vec<u8>)>),
     Interior {
@@ -110,7 +111,7 @@ enum Body {
 }
 
 /// A node of the slab.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Dirty {
     body: Body,
     /// The clean node this is a copy of: released when this one is written or dropped.
@@ -118,7 +119,7 @@ struct Dirty {
 }
 
 /// A node of the clean cache.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Clean {
     ptr: BlockPtr,
     tree: u64,
@@ -127,7 +128,7 @@ struct Clean {
 }
 
 /// The nodes of every tree of a pool: changed ones (the slab) and clean ones read from disk.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct NodeCache {
     slab: Vec<Option<Dirty>>,
     vacant: Vec<usize>,
@@ -331,7 +332,7 @@ fn check_bounds(
 
 /// The node in `bytes` (read from `ptr` and checked against its checksum) for tree `tree`, with
 /// the module header's checks after the read: the node magic (else `Decode`), the pointer's
-/// level and the tree's id in its header (else `Tree`), the decode (else its damage), the keys
+/// level, birth and the tree's id in its header (else `Tree`), the decode (else its damage), the keys
 /// within `lo..hi` (else `Tree`). (Task 9's check makes them too.)
 pub(crate) fn decode_node(
     bytes: &[u8],
@@ -350,7 +351,7 @@ pub(crate) fn decode_node(
         return Err(DamageKind::Tree);
     }
     let node = Node::decode(block, tree)?;
-    if !within(&node, lo, hi) {
+    if node.birth() != ptr.birth || !within(&node, lo, hi) {
         return Err(DamageKind::Tree);
     }
     Ok(node)
@@ -748,6 +749,36 @@ pub(crate) enum DrainEnd {
     Stalled { addr: u64 },
 }
 
+/// A persisted removal can resume only at a child boundary left by
+/// `drain_in`. Read just its ancestor path, never a released child.
+pub(crate) fn validate_drain_cursor<D: Disk>(
+    store: &mut Store<D>,
+    tree: u64,
+    mut ptr: BlockPtr,
+    cursor: Key,
+) -> Result<(), Error> {
+    let mut expect = Expect::ROOT;
+    for _ in 0..MAX_HEIGHT {
+        let Node::Interior { items, level, .. } = read_node(store, tree, &ptr, expect)? else {
+            return Err(damaged(&ptr, DamageKind::Tree));
+        };
+        let child = child_at(&items, level, expect.hi, child_pos(&items, &cursor), |p| {
+            NodeRef::Disk(*p)
+        })?;
+        match child.expect.lo {
+            Some(lo) if lo == cursor => return Ok(()),
+            Some(lo) if lo < cursor && child.expect.level != Some(0) => {}
+            _ => return Err(damaged(&ptr, DamageKind::Tree)),
+        }
+        let NodeRef::Disk(p) = child.at else {
+            return Err(Error::Invalid);
+        };
+        ptr = p;
+        expect = child.expect;
+    }
+    Err(damaged(&ptr, DamageKind::Tree))
+}
+
 /// What [`drain`] calls for every node it visits: its pointer, and the node (`None` when no copy
 /// of it reads: it is visited, and nothing below it).
 pub(crate) type Drained<'a> = dyn FnMut(&BlockPtr, Option<&Node>) -> Result<(), Error> + 'a;
@@ -890,7 +921,7 @@ fn drain_in<D: Disk>(
 /// [`Tree::write_dirty`]. Its dirty nodes live in the [`NodeCache`] it changed them through, so
 /// a tree is always used with the same cache; a tree dropped while dirty leaves its dirty nodes
 /// in that cache's slab.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Tree {
     pub(crate) id: u64,
     pub(crate) root: NodeRef,

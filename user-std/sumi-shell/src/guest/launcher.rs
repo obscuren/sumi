@@ -1,0 +1,291 @@
+use super::*;
+use sumi_exchange::program::{MAX, Message};
+use sumi_proto::{
+    Stamp,
+    app::control::Answer,
+    screen::mods,
+    window::{COMMIT_TEXT, KEY, desktop::chooser::*},
+};
+use sumi_rt::{
+    MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, handle_close, wait_async,
+};
+
+#[derive(Debug, Clone, Copy)]
+pub enum LaunchEvent {
+    Ready,
+    Shown,
+    Filtered,
+    Result(Answer),
+}
+struct Port(Handle);
+impl Drop for Port {
+    fn drop(&mut self) {
+        let _ = handle_close(self.0);
+    }
+}
+struct Link {
+    h: Handle,
+    sender: Option<Stamp>,
+    serial: u64,
+    outstanding: Option<bool>,
+}
+impl Link {
+    fn request(&mut self, port: Handle, q: Message) -> Result<()> {
+        if self.outstanding.is_some() {
+            return Err(sumi_proto::BUSY);
+        }
+        self.serial = self.serial.checked_add(1).ok_or(BAD_MESSAGE)?;
+        if self.serial != q.serial() {
+            return Err(BAD_MESSAGE);
+        }
+        let bytes = q.encode().map_err(|_| BAD_MESSAGE)?;
+        channel_write(self.h, &bytes, &[]).map_err(from_error)?;
+        self.outstanding = Some(!matches!(q, Message::Scan(_)));
+        wait_async(self.h, SIG_READABLE | SIG_PEER_CLOSED, port, 2).map_err(from_error)
+    }
+    fn receive(&mut self, model: &mut Launcher) -> Result<Option<Answer>> {
+        let mut b = vec![0; MAX];
+        let mut info = MsgInfo::default();
+        channel_read(self.h, &mut b, &mut [], &mut info).map_err(from_error)?;
+        if info.stamp.pid == 0 || self.sender.is_some_and(|s| s != info.stamp) {
+            return Err(BAD_MESSAGE);
+        }
+        self.sender = Some(info.stamp);
+        let b = &b[..info.bytes as usize];
+        let opening = self.outstanding.take().ok_or(BAD_MESSAGE)?;
+        if !opening && b.starts_with(b"SP01") {
+            let Message::List(serial, rows) = Message::decode(b).map_err(|_| BAD_MESSAGE)? else {
+                return Err(BAD_MESSAGE);
+            };
+            if serial != self.serial {
+                return Err(BAD_MESSAGE);
+            }
+            model.refresh(rows);
+            return Ok(None);
+        }
+        let a = Answer::decode(b)?;
+        if a.serial != self.serial {
+            return Err(BAD_MESSAGE);
+        }
+        if !opening {
+            model.refresh(vec![]);
+        }
+        Ok(Some(a))
+    }
+}
+pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<()>) -> Result<()> {
+    let mut w = Window::join_component(startup, "Programs", Launcher::WIDTH, Launcher::HEIGHT)?;
+    let (generation, window) = w.identity();
+    let mut app = sumi_app::Dispatcher::<()>::new(sumi_app::Launch {
+        generation,
+        window,
+        reason: sumi_proto::app::Intent::Direct,
+        instance: None,
+    });
+    while let Some(e) = app.poll() {
+        app.default_action(&e);
+    }
+    let port = Port(port_create().map_err(from_error)?);
+    let mut link = Link {
+        h: startup,
+        sender: None,
+        serial: 0,
+        outstanding: None,
+    };
+    let mut model = Launcher::default();
+    model.terminal = std::env::var("SUMI_TERMINAL").as_deref() == Ok("1");
+    let mut text = Text::default();
+    let style = session_appearance(generation);
+    let mut config = None;
+    let mut armed = false;
+    let mut bound = false;
+    let mut showing = false;
+    let mut dirty = false;
+    let mut focus = None;
+    let mut pending = None;
+    let mut ready = false;
+    let mut scan = false;
+    link.request(port.0, Message::Scan(link.serial.saturating_add(1)))?;
+    loop {
+        while let Some(e) = w.poll()? {
+            match e {
+                Event::Configure(c) => {
+                    if c.width != Launcher::WIDTH || c.height != Launcher::HEIGHT || c.scale != 1 {
+                        return Err(BAD_MESSAGE);
+                    }
+                    app.configured(&c);
+                    config = Some(c.serial);
+                }
+                Event::Focus(f) => {
+                    focus = f.focused.then_some(f.epoch);
+                    if !f.focused {
+                        showing = false;
+                        ready = false;
+                        model.reset();
+                    }
+                }
+                Event::Activity(a) => {
+                    app.activity(&a);
+                }
+                Event::Shortcut(q) => match q.action {
+                    BEGIN => {
+                        showing = true;
+                        ready = false;
+                        dirty = true;
+                        scan = true;
+                        model.reset();
+                    }
+                    ACCEPT => {
+                        if showing
+                            && ready
+                            && !scan
+                            && link.outstanding.is_none()
+                            && let Some(req) = model.selection(link.serial.saturating_add(1))
+                        {
+                            link.request(port.0, req)?;
+                        }
+                        showing = false;
+                        ready = false;
+                    }
+                    CANCEL => {
+                        showing = false;
+                        ready = false;
+                        model.reset();
+                    }
+                    // A terminal needs a trusted system binding. Never
+                    // resolve this shortcut by an untrusted display name.
+                    TERMINAL => {
+                        if model.terminal && link.outstanding.is_none() {
+                            link.request(
+                                port.0,
+                                Message::Terminal(link.serial.saturating_add(1), None),
+                            )?;
+                        }
+                    }
+                    _ => return Err(BAD_MESSAGE),
+                },
+                Event::Input(input) if showing && focus == Some(input.epoch) => {
+                    for k in input.events {
+                        if k.kind != KEY || !matches!(k.value, 1 | 2) {
+                            continue;
+                        }
+                        match k.code {
+                            0x2b if k.value == 1 && k.mods == 0 => model.toggle_mode(),
+                            0x51 => model.step(1),
+                            0x52 => model.step(-1),
+                            0x2a => model.backspace(),
+                            0x3e => scan = true,
+                            _ => continue,
+                        }
+                        dirty = true;
+                    }
+                }
+                Event::Text(t) if showing && focus == Some(t.epoch) => {
+                    for edit in t.edits {
+                        if edit.kind == COMMIT_TEXT {
+                            model.insert(&edit.text);
+                            dirty = true;
+                        }
+                    }
+                }
+                Event::FrameDone(d) => {
+                    let (id, filtered) = pending.take().ok_or(BAD_MESSAGE)?;
+                    if d.commit != id {
+                        return Err(BAD_MESSAGE);
+                    }
+                    app.opened();
+                    if showing && focus.is_some() {
+                        if !ready {
+                            match w.set_text_input(true) {
+                                Ok(()) => ready = true,
+                                Err(sumi_proto::UNAVAILABLE) => continue,
+                                Err(s) => return Err(s),
+                            }
+                        }
+                        report(if filtered {
+                            LaunchEvent::Filtered
+                        } else {
+                            LaunchEvent::Shown
+                        })?;
+                    }
+                }
+                Event::Discarded(_) => {
+                    pending = None;
+                    dirty = true;
+                }
+                Event::Redraw => dirty = true,
+                Event::Close => app.close(),
+                _ => (),
+            }
+        }
+        while let Some(e) = app.poll() {
+            if matches!(e, sumi_app::Event::WillClose) {
+                w.destroy()?;
+                app.destroyed();
+                while let Some(e) = app.poll() {
+                    app.default_action(&e);
+                }
+                return Ok(());
+            }
+            app.default_action(&e);
+        }
+        if showing && scan && link.outstanding.is_none() {
+            link.request(port.0, Message::Scan(link.serial.saturating_add(1)))?;
+            scan = false;
+        }
+        if !showing {
+            w.unregister_idle()?;
+        }
+        if showing
+            && dirty
+            && !scan
+            && link.outstanding.is_none()
+            && pending.is_none()
+            && let Some(serial) = config
+            && w.prepare_single(serial)?
+            && let Some(mut f) = w.frame()
+        {
+            model
+                .paint(f.pixels(), &mut text, &style.theme)
+                .map_err(|_| BAD_MESSAGE)?;
+            match f.commit() {
+                Ok(id) => {
+                    pending = Some((id, !model.query.is_empty() && model.visible().count() == 1))
+                }
+                Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
+                Err(e) => return Err(e),
+            }
+            dirty = false;
+            continue;
+        }
+        if !armed {
+            w.arm(port.0, 1)?;
+            armed = true;
+        }
+        match port_wait(
+            port.0,
+            if link.outstanding.is_some() {
+                deadline_after(125 * SECOND)
+            } else {
+                sumi_rt::WAIT_FOREVER
+            },
+        )
+        .map_err(from_error)?
+        .key
+        {
+            1 => armed = false,
+            2 => {
+                if let Some(a) = link.receive(&mut model)? {
+                    report(LaunchEvent::Result(a))?;
+                }
+                dirty = true;
+                if !bound {
+                    w.hotkey(SPACE, mods::SUPER, BEGIN)?;
+                    bound = true;
+                    report(LaunchEvent::Ready)?;
+                }
+            }
+            _ => return Err(BAD_MESSAGE),
+        }
+    }
+}

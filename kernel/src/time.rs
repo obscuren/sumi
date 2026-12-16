@@ -1,38 +1,30 @@
-//! Monotonic time since boot, based on the TSC, and the timer ticks.
+//! Monotonic time since boot, based on the architecture counter, and the timer ticks.
 
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use crate::arch::x86_64::percpu;
+use crate::arch::percpu;
+
+/// Scheduler tick rate shared by all timer backends.
+pub const TIMER_HZ: u32 = 250;
 
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 
 /// The tick hook, a `fn()` as a pointer; null = none.
 static TICK_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
-/// The TSC frequency; 0 until [`init`] ran. Published after [`BOOT_TSC`] (see `init`).
-static TSC_HZ: AtomicU64 = AtomicU64::new(0);
-static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+/// The counter frequency; 0 until [`init`] ran. Published after [`BOOT_COUNTER`] (see `init`).
+static COUNTER_HZ: AtomicU64 = AtomicU64::new(0);
+static BOOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub fn rdtsc() -> u64 {
-    // SAFETY: RDTSC has no memory effects and is available on every x86_64 CPU.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
+pub use crate::arch::clock::counter as rdtsc;
 
-/// Starts the clock. Uses the bootloader's TSC frequency, else calibrates against the PIT.
-/// Returns the frequency in Hz and whether it came from the bootloader.
+/// Start the monotonic counter, returning Hz and whether Limine supplied it.
 pub fn init() -> (u64, bool) {
-    let (hz, from_limine) = match crate::boot::tsc_frequency() {
-        Some(hz) if hz > 0 => (hz, true),
-        _ => (
-            crate::arch::x86_64::pit::calibrate_tsc_hz()
-                .expect("no TSC frequency: Limine gave none and PIT calibration timed out"),
-            false,
-        ),
-    };
-    BOOT_TSC.store(rdtsc(), Ordering::Relaxed);
+    let (hz, from_limine) = crate::arch::clock::frequency();
+    BOOT_COUNTER.store(rdtsc(), Ordering::Relaxed);
     // Release, paired with the Acquire in `nanos_since_boot`: whoever sees the frequency sees
     // the boot TSC too, so no core ever measures from a boot TSC of 0.
-    TSC_HZ.store(hz, Ordering::Release);
+    COUNTER_HZ.store(hz, Ordering::Release);
     (hz, from_limine)
 }
 
@@ -73,20 +65,20 @@ impl SpinDeadline {
 
 /// Nanoseconds since [`init`] (0 before it ran).
 ///
-/// Every core reads its own TSC, which is assumed invariant and synchronised across cores
+/// Every core reads its own counter, which is assumed invariant and synchronised across cores
 /// (`smp` warns about a core whose clock reads behind core 0's when it starts). A core whose
-/// TSC reads slightly below core 0's boot value gets 0, not a wrapped-around huge value, so the
+/// counter reads slightly below core 0's boot value gets 0, not a wrapped-around huge value, so the
 /// clock never jumps far ahead and back.
 pub fn nanos_since_boot() -> u64 {
-    let hz = TSC_HZ.load(Ordering::Acquire);
+    let hz = COUNTER_HZ.load(Ordering::Acquire);
     if hz == 0 {
         return 0;
     }
-    let ticks = rdtsc().saturating_sub(BOOT_TSC.load(Ordering::Relaxed));
+    let ticks = rdtsc().saturating_sub(BOOT_COUNTER.load(Ordering::Relaxed));
     (ticks as u128 * NANOS_PER_SEC / hz as u128) as u64
 }
 
-/// Timer interrupts core 0 has taken since its APIC timer started: "250 Hz since boot". Every
+/// Timer interrupts core 0 has taken since its local timer started: "250 Hz since boot". Every
 /// core counts its own (`PerCpu::ticks`). 0 before core 0's per-CPU data exists.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
 pub fn ticks() -> u64 {
@@ -115,7 +107,7 @@ pub struct TickHookPaused {
 /// Pauses the running core's tick hook (see [`TickHookPaused`]).
 #[cfg(feature = "ktest")]
 pub fn pause_tick_hook_here() -> TickHookPaused {
-    use x86_64::instructions::interrupts;
+    use crate::arch::interrupts;
     let core = interrupts::without_interrupts(percpu::index);
     let was = PAUSED.fetch_or(1 << core, Ordering::SeqCst);
     assert_eq!(
@@ -168,13 +160,29 @@ mod tests {
 
     ktest!(time_advances, {
         let a = nanos_since_boot();
-        crate::arch::x86_64::pit::wait_ticks(1193); // ~1 ms on an independent clock
+        #[cfg(target_arch = "aarch64")]
+        {
+            let start = crate::arch::clock::counter();
+            let ticks = crate::arch::clock::frequency().0 / 1000;
+            while crate::arch::clock::counter().wrapping_sub(start) < ticks {
+                core::hint::spin_loop()
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::pit::wait_ticks(1193); // ~1 ms on an independent clock
         let elapsed = nanos_since_boot().saturating_sub(a);
         assert!(elapsed >= 500_000, "only {elapsed} ns elapsed");
     });
 
+    #[cfg(target_arch = "aarch64")]
+    ktest!(arm_timer_frequency, {
+        let hz = crate::arch::clock::frequency().0;
+        assert!(hz >= 1_000_000);
+        assert!(hz / TIMER_HZ as u64 > 0);
+    });
+    #[cfg(target_arch = "x86_64")]
     ktest!(pit_calibration_close_to_limine, {
-        let pit = crate::arch::x86_64::pit::calibrate_tsc_hz().expect("PIT calibration timed out");
+        let pit = crate::arch::pit::calibrate_tsc_hz().expect("PIT calibration timed out");
         if let Some(l) = crate::boot::tsc_frequency() {
             let diff = pit.abs_diff(l);
             assert!(diff * 10 <= l, "PIT estimate {pit} Hz vs Limine {l} Hz");
@@ -183,7 +191,7 @@ mod tests {
     });
 
     ktest!(timer_ticks, {
-        use x86_64::instructions::interrupts;
+        use crate::arch::interrupts;
         let was_enabled = interrupts::are_enabled();
         interrupts::enable();
         let t0 = ticks();
@@ -201,8 +209,8 @@ mod tests {
     });
 
     ktest!(ticks_are_per_core, {
-        use crate::arch::x86_64::percpu;
-        use x86_64::instructions::interrupts;
+        use crate::arch::interrupts;
+        use crate::arch::percpu;
         // Counts the ticks of the core the test starts on. (It reads that core's counter even
         // if the thread moves meanwhile: a fixed core, not "the current one".)
         let core = interrupts::without_interrupts(percpu::index);

@@ -594,6 +594,9 @@ impl Logind {
             },
             Err(why) => Verdict::Failed { why, known: false },
         };
+        if check.id == 0 {
+            return self.desktop_verified(check, verdict);
+        }
         match verdict {
             Verdict::Accepted { .. } => self.verdict(check, verdict),
             refused => {

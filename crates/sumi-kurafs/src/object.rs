@@ -7,14 +7,18 @@
 //!                      13..17 mode u32 (0o7777)  17..25 size u64  25..33 mtime_ns
 //!                      33..41 ctime_ns  41..49 btime_ns  49..53 key_id u32 (0)
 //!                      53..57 flags u32 (bit 0 NO_BACKUP, spec §22; nothing sets it in
-//!                      stage 1)  57..85 reserved (0)
+//!                      stage 1)  57..65 data_gen u64  65..85 reserved (0)
 //! ```
 //!
-//! `key_id`, unknown flag bits and the reserved bytes are kept as read. No access time (spec
-//! §5.2 item 13). `nlink` is 1 for a file and `2 + subdirectories` for a directory. Times follow
-//! Unix: a change to an object's inode data (`set_mode`, `set_owner`, `set_mtime`, a rename of
-//! it) sets its `ctime`; dir.rs sets a directory's `mtime` and `ctime` when its names change.
-//! The library never reads a clock: every time is the caller's `now_ns`, stored as given.
+//! `data_gen` is the file's data generation (R87): every `write` and `set_size` that changes
+//! the file adds 1 (data.rs), nothing else touches it, so `(volume, object, data_gen)` names
+//! one version of a file's bytes. An inode written before it existed has zeros there and reads
+//! 0, so the format version did not change. `key_id`, unknown flag bits and the reserved bytes
+//! are kept as read. No access time (spec §5.2 item 13). `nlink` is 1 for a file and
+//! `2 + subdirectories` for a directory. Times follow Unix: a change to an object's inode data
+//! (`set_mode`, `set_owner`, `set_mtime`, a rename of it) sets its `ctime`; dir.rs sets a
+//! directory's `mtime` and `ctime` when its names change. The library never reads a clock:
+//! every time is the caller's `now_ns`, stored as given.
 
 use crate::allocator::{Need, Purpose};
 use crate::format::{Key, TY_INODE};
@@ -39,6 +43,8 @@ pub struct Stat {
     pub mtime_ns: u64,
     pub ctime_ns: u64,
     pub btime_ns: u64,
+    /// The data generation (R87): with the volume and object, it names a version of the file.
+    pub data_gen: u64,
 }
 
 /// A `TY_INODE` item.
@@ -55,7 +61,8 @@ pub(crate) struct Inode {
     pub(crate) btime: u64,
     key_id: u32,
     flags: u32,
-    reserved: [u8; 28],
+    pub(crate) data_gen: u64,
+    reserved: [u8; 20],
 }
 
 pub(crate) fn obj_kind(b: u8) -> Option<ObjKind> {
@@ -100,7 +107,8 @@ impl Inode {
             btime: now_ns,
             key_id: 0,
             flags: 0,
-            reserved: [0; 28],
+            data_gen: 0,
+            reserved: [0; 20],
         }
     }
 
@@ -117,7 +125,8 @@ impl Inode {
         out[41..49].copy_from_slice(&self.btime.to_le_bytes());
         out[49..53].copy_from_slice(&self.key_id.to_le_bytes());
         out[53..57].copy_from_slice(&self.flags.to_le_bytes());
-        out[57..].copy_from_slice(&self.reserved);
+        out[57..65].copy_from_slice(&self.data_gen.to_le_bytes());
+        out[65..].copy_from_slice(&self.reserved);
         out
     }
 
@@ -129,8 +138,8 @@ impl Inode {
         if mode & !MODE_MASK != 0 {
             return Err(DamageKind::Decode);
         }
-        let mut reserved = [0u8; 28];
-        reserved.copy_from_slice(&v[57..]);
+        let mut reserved = [0u8; 20];
+        reserved.copy_from_slice(&v[65..]);
         Ok(Inode {
             kind,
             nlink: rd32(v, 1)?,
@@ -143,6 +152,7 @@ impl Inode {
             btime: rd64(v, 41)?,
             key_id: rd32(v, 49)?,
             flags: rd32(v, 53)?,
+            data_gen: rd64(v, 57)?,
             reserved,
         })
     }
@@ -158,6 +168,7 @@ impl Inode {
             mtime_ns: self.mtime,
             ctime_ns: self.ctime,
             btime_ns: self.btime,
+            data_gen: self.data_gen,
         }
     }
 }
@@ -175,8 +186,16 @@ pub(crate) fn bad_obj(vol: VolId, obj: ObjId) -> Error {
 impl<D: Disk> Pool<D> {
     /// Object `obj`'s inode (`NotFound` if there is none).
     pub(crate) fn inode(&mut self, vol: VolId, obj: ObjId) -> Result<Inode, Error> {
+        self.view_inode(vol.into(), obj)
+    }
+    pub(crate) fn view_inode(
+        &mut self,
+        view: crate::snapshot::View,
+        obj: ObjId,
+    ) -> Result<Inode, Error> {
+        let vol = view.vol;
         let v = self
-            .vget(vol, &inode_key(obj))
+            .view_get(view, &inode_key(obj))
             .map_err(|e| in_vol(e, vol, Some(obj)))?
             .ok_or(Error::NotFound)?;
         Inode::decode(&v).map_err(|_| bad_obj(vol, obj))
@@ -189,7 +208,10 @@ impl<D: Disk> Pool<D> {
     /// Removes every item of object `obj`: its inode, and its data, which the next commit
     /// releases (data.rs; its dirty pages are forgotten).
     pub(crate) fn remove_object(&mut self, vol: VolId, obj: ObjId) -> Result<(), Error> {
+        let owner = self.inode(vol, obj)?.uid;
+        self.policy.owners.update(vol, Some(owner), None);
         self.vol_mut(vol)?.data.remove(&obj.0);
+        self.release_tail(vol, obj, 0)?;
         let from = Key {
             obj: obj.0,
             ty: 0,
@@ -223,6 +245,16 @@ impl<D: Disk> Pool<D> {
     pub fn stat(&mut self, vol: VolId, obj: ObjId) -> Result<Stat, Error> {
         self.usable()?;
         Ok(self.inode(vol, obj)?.stat())
+    }
+
+    /// Attributes in the saved volume, including the saved generation.
+    pub fn snapshot_stat(
+        &mut self,
+        reader: &crate::SnapshotReader,
+        obj: ObjId,
+    ) -> Result<Stat, Error> {
+        let view = self.saved_view(reader)?;
+        Ok(self.view_inode(view, obj)?.stat())
     }
 
     /// Sets the object's mode (cut to `0o7777`) and its `ctime` to `now_ns`.
@@ -274,12 +306,15 @@ impl<D: Disk> Pool<D> {
         &mut self,
         vol: VolId,
         obj: ObjId,
-        f: impl FnOnce(&mut Inode),
+        f: impl Fn(&mut Inode) + Copy,
     ) -> Result<(), Error> {
         self.writable()?;
+        self.admit(vol, |p| p.change_inode(vol, obj, f))?;
         let mut inode = self.inode(vol, obj)?;
-        self.reserve(Need::call(0, 0), Purpose::Normal)?;
+        self.reserve_volume(vol, Need::call(0, 0), Default::default(), Purpose::Normal)?;
+        let old = inode.uid;
         f(&mut inode);
+        self.policy.owners.update(vol, Some(old), Some(inode.uid));
         let r = self.put_inode(vol, obj, &inode);
         self.settled(r)
     }

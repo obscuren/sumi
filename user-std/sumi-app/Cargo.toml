@@ -1,0 +1,21 @@
+[package]
+name = "sumi-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["std"]
+std = ["dep:sumi-exchange", "dep:sumi-rt", "dep:sumi-abi"]
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-exchange = { path = "../sumi-exchange", optional = true }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"], optional = true }
+sumi-abi = { path = "../../crates/sumi-abi", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

@@ -1,0 +1,1733 @@
+//! Disposable desktop boots. Interactive login uses a separate local account seed.
+use super::*;
+pub(super) mod doom;
+mod evidence;
+mod extensions;
+mod faults;
+mod gallery;
+mod layers;
+pub(super) mod login;
+mod policy;
+pub(super) mod terminal;
+pub(super) use faults::faults;
+use image::Ramdisk;
+use qemu::Step::*;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn launch(
+    guest: guest::Guest,
+    root: &Path,
+    headless: bool,
+    large: bool,
+    control: bool,
+    fault: bool,
+    terminal: bool,
+    timeout: Option<u64>,
+) -> Result<ExitCode, String> {
+    if fault && (!headless || control || large) {
+        return Err("use desktop --headless --faults alone".into());
+    }
+    if terminal && (fault || control) {
+        return Err("use desktop --terminal without --control or --faults".into());
+    }
+    let disk = if terminal {
+        Ramdisk::Terminal
+    } else if control {
+        Ramdisk::DesktopControl
+    } else {
+        Ramdisk::Desktop
+    };
+    let image = image::test_image(root, guest, disk)?;
+    let name = if terminal {
+        if large { "terminal-hd" } else { "terminal" }
+    } else if fault {
+        "desk-faults"
+    } else if control {
+        "desk-off"
+    } else if large {
+        "desk-hd"
+    } else {
+        "desk"
+    };
+    let mut files = boot_files(root, &format!("single-{name}"), &image)?;
+    if guest == guest::Guest::Arm && !headless {
+        files.cpu = arm_boot::launch_cpu(false)?;
+    }
+    let place = Place {
+        root,
+        files,
+        console: Console::live(),
+    };
+    if fault {
+        faults(&place, &image, timeout.unwrap_or(120))?;
+        eprintln!("xtask: desk-faults passed");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if terminal && headless {
+        terminal::check(&place, &image, large, timeout.unwrap_or(90))?;
+        eprintln!("xtask: {name} passed");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if headless {
+        check(
+            &place,
+            &image,
+            large,
+            control,
+            timeout.unwrap_or(if control { 120 } else { WALKTHROUGH_TIMEOUT }),
+        )?;
+        eprintln!("xtask: {name} passed");
+        return Ok(ExitCode::SUCCESS);
+    }
+    image::assemble(
+        root,
+        &image,
+        "",
+        large.then_some(MEASURE_RESOLUTION),
+        &place.files,
+    )?;
+    Ok(if qemu::run(root, &place.files, false, timeout)? {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+// The large ARM walkthrough can reach the fifth login after 150 s under
+// parallel emulation. Keep per-step, idle and fault deadlines independent.
+pub(super) const WALKTHROUGH_TIMEOUT: u64 = 210;
+pub(super) fn check(
+    place: &Place,
+    image: &image::Image,
+    large: bool,
+    control: bool,
+    timeout: u64,
+) -> Result<(), String> {
+    image::assemble(
+        place.root,
+        image,
+        "",
+        large.then_some(MEASURE_RESOLUTION),
+        &place.files,
+    )?;
+    let dir = place.root.join(place.files.esp.parent().unwrap());
+    let monitor = dir.join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
+    let mut steps = vec![
+        Forbid {
+            tag: "",
+            text: "sumi-test-password",
+        },
+        ExpectAtLeast {
+            tag: "job",
+            text: "kernel heap,",
+            // Same conservative 512 MiB image floor as consoles_fit_the_memory.
+            min: 91_008,
+            warn: None,
+        },
+        Seen {
+            tag: "logind",
+            text: "5 session slots reserved",
+        },
+        Await {
+            tag: "dispd",
+            text: if large {
+                "claimed the screen 1920x1200"
+            } else {
+                "claimed the screen 1280x800"
+            },
+        },
+        Await {
+            tag: "dispd",
+            text: "keyboard open",
+        },
+        Await {
+            tag: "dispd",
+            text: "screen 1 mark login",
+        },
+        Await {
+            tag: "logscreen",
+            text: "attached 12",
+        },
+    ];
+    let ppm = dir.join("desk.ppm");
+    let recovery = dir.join("recovered.ppm");
+    let capture = format!("screendump {}", ppm.display());
+    let recapture = format!("screendump {}", recovery.display());
+    let png = format!("screendump {} -f png", dir.join("desk.png").display());
+    let login = format!("screendump {} -f png", dir.join("console.png").display());
+    let log = format!("screendump {} -f png", dir.join("log.png").display());
+    let editor = format!("screendump {} -f png", dir.join("editor.png").display());
+    let watch_path = dir.join("capture.ppm");
+    let watch_ppm = format!("screendump {}", watch_path.display());
+    let watch_png = format!("screendump {} -f png", dir.join("capture.png").display());
+    let bar_path = dir.join("bar.ppm");
+    let sumi_png = format!("screendump {} -f png", dir.join("sumi-menu.png").display());
+    let context_png = format!(
+        "screendump {} -f png",
+        dir.join("window-actions.png").display()
+    );
+    let switcher_png = format!("screendump {} -f png", dir.join("switcher.png").display());
+    let programs_png = format!("screendump {} -f png", dir.join("programs.png").display());
+    let filtered_png = format!("screendump {} -f png", dir.join("filtered.png").display());
+    let tray_png = format!("screendump {} -f png", dir.join("tray.png").display());
+    let notice_png = format!("screendump {} -f png", dir.join("notice.png").display());
+    let bar_png = format!("screendump {} -f png", dir.join("bar.png").display());
+    let bar_ppm = format!("screendump {}", bar_path.display());
+    let trusted = dir.join("consent.ppm");
+    let trusted_shot = format!("screendump {}", trusted.display());
+    let review = format!("screendump {} -f png", dir.join("consent.png").display());
+    let restored = format!("screendump {} -f png", dir.join("restored.png").display());
+    let app_paths =
+        ["app", "changed", "resumed", "empty", "replacement"].map(|n| dir.join(format!("{n}.ppm")));
+    let app_shots = app_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let drag_paths = ["drag", "enlarge", "shrink", "cancel"].map(|n| dir.join(format!("{n}.ppm")));
+    let drag_shots = drag_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let resized_png = format!("screendump {} -f png", dir.join("resized.png").display());
+    let delegate_paths = app_paths
+        .each_ref()
+        .map(|p| p.with_extension("delegate.ppm"));
+    let delegate_moves = drag_paths
+        .each_ref()
+        .map(|p| p.with_extension("delegate.ppm"));
+    let delegate_shots = delegate_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let delegate_drags = delegate_moves
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let policy_paths = ["parked", "snapped", "fullscreen", "restored-window"]
+        .map(|s| dir.join(format!("{s}.ppm")));
+    let menu = format!(
+        "screendump {} -f png",
+        dir.join("window-menu.png").display()
+    );
+    let controls = format!("screendump {} -f png", dir.join("controls.png").display());
+    let gallery_paths =
+        ["gallery", "gallery-nl", "gallery-2x"].map(|s| dir.join(format!("{s}.ppm")));
+    let gallery_shots = gallery_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let gallery_png = gallery_paths
+        .each_ref()
+        .map(|p| format!("screendump {} -f png", p.with_extension("png").display()));
+    let extension_paths = ["perch", "perch-right", "tile"].map(|s| dir.join(format!("{s}.ppm")));
+    let extension_shots = extension_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let policy_shots = policy_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let layer_paths = ["blend", "tint", "raise", "expose"].map(|s| dir.join(format!("{s}.ppm")));
+    let layer_shots = layer_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let unmapped = dir.join("unmapped.ppm");
+    let slow = dir.join("slow.ppm");
+    let unmapped_shot = format!("screendump {}", unmapped.display());
+    let slow_shot = format!("screendump {}", slow.display());
+    let app_png = format!("screendump {} -f png", dir.join("app.png").display());
+    let changed_png = format!("screendump {} -f png", dir.join("changed.png").display());
+    let samples = ["moved", "pressed", "returned", "reopened", "released"];
+    let paths = samples.map(|n| dir.join(format!("{n}.ppm")));
+    let shots = paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let pressed = format!("screendump {} -f png", dir.join("pressed.png").display());
+    if control {
+        steps.extend([
+            Forbid {
+                tag: "windowd",
+                text: "desk ready",
+            },
+            Monitor("sendkey ctrl-alt-f6"),
+            Monitor("sendkey meta_l-f6"),
+        ]);
+    } else {
+        // Refuse to accept a stale capture if HMP cannot write a new one.
+        for path in [&ppm, &recovery]
+            .into_iter()
+            .chain(&paths)
+            .chain(&app_paths)
+            .chain(&drag_paths)
+            .chain(&delegate_paths)
+            .chain(&delegate_moves)
+            .chain(&layer_paths)
+            .chain([&unmapped, &slow])
+        {
+            if path.exists() {
+                fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+        }
+        steps.push(Await {
+            tag: "dispd",
+            text: "desktop registration rolled back",
+        });
+        steps.push(Await {
+            tag: "windowd",
+            text: "private seat checks passed",
+        });
+        steps.push(Await {
+            tag: "windowd",
+            text: "desk ready",
+        });
+    }
+    steps.extend([
+        Type("shelltest\n"),
+        Type("sumi-test-password\n"),
+        Expect {
+            tag: "logind",
+            text: "shelltest logged in on 1",
+        },
+        Await {
+            tag: "dispd",
+            text: "screen 1 user shelltest",
+        },
+        Pause(400),
+        Monitor(&login),
+    ]);
+    if !control {
+        steps.extend([
+            Monitor("sendkey ctrl-alt-f6"),
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Monitor(&capture),
+            Monitor(&png),
+            Pause(500),
+            Monitor("sendkey f7"),
+            Expect {
+                tag: "windowd",
+                text: "completed frames=1 intervening wakes=",
+            },
+            Monitor("sendkey f9"),
+            Expect {
+                tag: "windowd",
+                text: "bench complete",
+            },
+            Pause(200),
+            Monitor("sendkey f8"),
+            Expect {
+                tag: "windowd",
+                text: "bench complete",
+            },
+            Pause(200),
+            Await {
+                tag: "dispd",
+                text: "seat copy read=1848 wrote=1848",
+            },
+            Monitor("mouse_move 80 36"),
+            Expect {
+                tag: "windowd",
+                text: "mouse receipt to copy",
+            },
+            Monitor(&shots[0]),
+            Monitor("sendkey f6"),
+            Monitor("mouse_button 1"),
+            Monitor(&shots[1]),
+            Monitor(&pressed),
+        ]);
+    }
+    steps.extend([
+        Monitor("sendkey ctrl-alt-f12"),
+        Expect {
+            tag: "dispd",
+            text: "front 12 matches its buffer",
+        },
+        Monitor(&log),
+    ]);
+    if !control {
+        steps.extend([
+            Monitor("sendkey meta_l-f6"),
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Monitor(&shots[2]),
+        ]);
+    }
+    steps.extend([
+        Monitor("sendkey ctrl-alt-f1"),
+        Expect {
+            tag: "dispd",
+            text: "front 1 matches its buffer",
+        },
+        Monitor(&restored),
+    ]);
+    if !control {
+        steps.extend([
+            // The mouse is still physically down across both switches and
+            // the actual driver restart. It must not latch on first motion.
+            Type("devctl restart i8042\n"),
+            Expect {
+                tag: "dispd",
+                text: "prompt on 1",
+            },
+            Type("sumi-test-password\n"),
+            Expect {
+                tag: "privd",
+                text: "devices.restart i8042 for shelltest: granted (password)",
+            },
+            Await {
+                tag: "dispd",
+                text: "keyboard open again",
+            },
+        ]);
+        // On virt these are two PCI functions with independent IRQs and
+        // driver processes. Exercise death and rebind for both devices.
+        if image.guest == guest::Guest::Arm {
+            steps.extend([
+                Type("devctl restart mouse\n"),
+                Expect {
+                    tag: "dispd",
+                    text: "prompt on 1",
+                },
+                Type("sumi-test-password\n"),
+                Expect {
+                    tag: "privd",
+                    text: "devices.restart mouse for shelltest: granted (password)",
+                },
+            ]);
+        }
+        steps.extend([
+            Await {
+                tag: "dispd",
+                text: "mouse open again",
+            },
+            Monitor("sendkey ctrl-alt-f6"),
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Monitor("mouse_move -10 8"),
+            Monitor(&shots[3]),
+            Monitor("mouse_button 0"),
+            Monitor("sendkey spc"),
+            Monitor(&shots[4]),
+            Await {
+                tag: "windowtest",
+                text: "controller ready",
+            },
+            Await {
+                tag: "appd",
+                text: "bundle replacement and both entry points passed",
+            },
+        ]);
+        for (start, ready, images, drags) in [
+            (
+                "sendkey f5",
+                "loop ready generation=",
+                &app_shots,
+                &drag_shots,
+            ),
+            (
+                "sendkey d",
+                "delegate ready generation=",
+                &delegate_shots,
+                &delegate_drags,
+            ),
+        ] {
+            steps.extend([
+                Monitor(start),
+                Expect {
+                    tag: "windowtest",
+                    text: "unauthorised first Hello refused",
+                },
+                Expect {
+                    tag: "windowtest",
+                    text: ready,
+                },
+                Expect {
+                    tag: "windowd",
+                    text: "client frame 1 pid",
+                },
+                Monitor(&images[0]),
+                Monitor(&app_png),
+                Monitor("sendkey a 300"),
+                Expect {
+                    tag: "windowd",
+                    text: "client frame 2 pid",
+                },
+                Pause(500),
+                Monitor(&images[1]),
+                Monitor(&changed_png),
+                Monitor("sendkey ctrl-alt-f12"),
+                Expect {
+                    tag: "dispd",
+                    text: "front 12 matches its buffer",
+                },
+                Monitor("sendkey meta_l-f6"),
+                Expect {
+                    tag: "windowd",
+                    text: "client frame 3 pid",
+                },
+                Monitor(&images[2]),
+                Monitor("mouse_button 1"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 340,92 buttons=1",
+                },
+                Monitor("mouse_move 80 36"),
+                Expect {
+                    tag: "windowd",
+                    text: "shown 176,116 488x332 at 420,128 buttons=1",
+                },
+                Monitor("mouse_button 0"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 420,128 buttons=0",
+                },
+                Monitor(&drags[0]),
+                Monitor("mouse_move 118 104"),
+                Monitor("mouse_move 118 104"),
+                Monitor("mouse_move 0 104"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 656,440 buttons=0",
+                },
+                Monitor("mouse_button 1"),
+                Monitor("mouse_move 64 48"),
+                Within(5),
+                Expect {
+                    tag: "windowd",
+                    text: "size=544x348 serial=",
+                },
+                Monitor("mouse_button 0"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 720,488 buttons=0",
+                },
+                Monitor(&drags[1]),
+                Monitor("mouse_button 1"),
+                Monitor("mouse_move -96 -72"),
+                Within(5),
+                Expect {
+                    tag: "windowd",
+                    text: "size=448x276 serial=",
+                },
+                Monitor("mouse_button 0"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 624,416 buttons=0",
+                },
+                Monitor(&drags[2]),
+                Monitor(&resized_png),
+                Monitor("mouse_move -110 -96"),
+                Monitor("mouse_move -110 -96"),
+                Monitor("mouse_move 0 -96"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 404,128 buttons=0",
+                },
+                Monitor("mouse_button 1"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 404,128 buttons=1",
+                },
+                Monitor("sendkey ctrl-alt-f1"),
+                Expect {
+                    tag: "dispd",
+                    text: "front 1 matches its buffer",
+                },
+                Monitor("mouse_button 0"),
+                Monitor("sendkey ctrl-alt-f12"),
+                Expect {
+                    tag: "dispd",
+                    text: "front 12 matches its buffer",
+                },
+                Monitor("sendkey meta_l-f6"),
+                Expect {
+                    tag: "windowd",
+                    text: "size=448x276 serial=",
+                },
+                Monitor("mouse_move 106 2"),
+                Monitor("mouse_move 106 2"),
+                Expect {
+                    tag: "windowd",
+                    text: "shown 176,116 456x308 at 616,132 buttons=0",
+                },
+                Monitor(&drags[3]),
+                Monitor("mouse_button 1"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 616,132 buttons=1",
+                },
+                Monitor("mouse_button 0"),
+                Expect {
+                    tag: "windowtest",
+                    text: "close allowed last-window quit",
+                },
+                Expect {
+                    tag: "windowtest",
+                    text: "success=true frames=0",
+                },
+                Pause(200),
+                Monitor(&images[3]),
+            ]);
+        }
+        steps.extend([
+            Monitor("sendkey s"),
+            Expect {
+                tag: "windowtest",
+                text: "hold first",
+            },
+            Monitor("mouse_move -20 -10"),
+            Monitor(&unmapped_shot),
+            Within(8),
+            Expect {
+                tag: "windowd",
+                text: "client frame 1 pid",
+            },
+            Monitor("mouse_button 1"),
+            Monitor("mouse_move 80 36"),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "windowd",
+                text: "shown 176,116 488x332 at 420,128 buttons=0",
+            },
+            Monitor("mouse_move 118 104"),
+            Monitor("mouse_move 118 104"),
+            Monitor("mouse_move 0 104"),
+            Expect {
+                tag: "windowd",
+                text: "at 656,440 buttons=0",
+            },
+            Monitor("mouse_button 1"),
+            Monitor("mouse_move 64 48"),
+            Expect {
+                tag: "windowtest",
+                text: "hold resize",
+            },
+            Monitor("mouse_move -96 -72"),
+            Monitor("mouse_button 0"),
+            Monitor("sendkey f7"),
+            Expect {
+                tag: "windowd",
+                text: "client pressure reset owed",
+            },
+            Within(6),
+            Expect {
+                tag: "windowtest",
+                text: "obsolete frame refused",
+            },
+            Expect {
+                tag: "windowd",
+                text: "size=448x276 serial=",
+            },
+            Await {
+                tag: "windowd",
+                text: "client pressure reset sent",
+            },
+            Await {
+                tag: "windowtest",
+                text: "pressure epoch observed",
+            },
+            Monitor(&slow_shot),
+            Monitor("sendkey a"),
+            Expect {
+                tag: "windowd",
+                text: "client frame 3 pid",
+            },
+            Monitor("sendkey f4"),
+            Expect {
+                tag: "windowtest",
+                text: "success=true frames=0",
+            },
+            Pause(250),
+            Monitor("sendkey f5"),
+            Expect {
+                tag: "windowd",
+                text: "client frame 1 pid",
+            },
+            Monitor(&app_shots[4]),
+            Monitor("sendkey f4"),
+            Expect {
+                tag: "windowtest",
+                text: "success=true frames=0",
+            },
+            Pause(300),
+            Monitor("sendkey f1"),
+            Expect {
+                tag: "windowtest",
+                text: "pre-registration exit cleared",
+            },
+            Monitor("sendkey f2"),
+            Expect {
+                tag: "windowtest",
+                text: "death revoked both held endpoints",
+            },
+            Monitor("sendkey f3"),
+            Expect {
+                tag: "windowtest",
+                text: "transferred helper refused with owner alive",
+            },
+            Expect {
+                tag: "windowtest",
+                text: "success=true frames=0",
+            },
+        ]);
+        layers::steps(&mut steps, &layer_shots);
+        policy::steps(&mut steps, &policy_shots, large, &menu);
+        extensions::steps(&mut steps, &extension_shots);
+        gallery::steps(&mut steps, &gallery_shots, &gallery_png, &controls);
+        steps.extend([
+            Await {
+                tag: "appd",
+                text: "bundle replacement and both entry points passed",
+            },
+            Monitor("sendkey b"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Monitor(&review),
+            Monitor(&trusted_shot),
+            // These normally launch a client and toggle a desktop shortcut.
+            // Neither must reach the compositor during exclusive consent.
+            Monitor("sendkey f5"),
+            Monitor("sendkey meta_l-2"),
+            Monitor("sendkey d"),
+            Expect {
+                tag: "appd",
+                text: "protected review Deny",
+            },
+            Pause(200),
+            Monitor("sendkey b"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Monitor("mouse_move 65 38"),
+            Monitor("mouse_button 1"),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "protected review Once",
+            },
+            Pause(200),
+            Monitor("sendkey b"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Monitor("sendkey ctrl-alt-f1"),
+            Await {
+                tag: "appd",
+                text: "protected review Cancel",
+            },
+            Monitor("sendkey ctrl-alt-f6"),
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Pause(200),
+            Monitor("sendkey b"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Monitor("sendkey r"),
+            Expect {
+                tag: "appd",
+                text: "approved overlay twice across session restart",
+            },
+            Expect {
+                tag: "windowd",
+                text: "size=320x200 serial=1",
+            },
+            Pause(200),
+            Monitor("sendkey j"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Monitor("sendkey o"),
+            Expect {
+                tag: "appd",
+                text: "optional geometry accepted and gesture replay refused",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey esc"),
+            Expect {
+                tag: "appd",
+                text: "picker cancellation passed",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey 2"),
+            Expect {
+                tag: "appd",
+                text: "selected file delivered without its parent",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey s"),
+            Expect {
+                tag: "appd",
+                text: "incomplete save unpublished",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey s"),
+            Expect {
+                tag: "appd",
+                text: "new document published",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey esc"),
+            Expect {
+                tag: "appd",
+                text: "replacement cancelled",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey r"),
+            Expect {
+                tag: "appd",
+                text: "replacement conflict preserved other writer",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey r"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey n"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey 1"),
+            Expect {
+                tag: "appd",
+                text: "second page selected without sibling access",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey r"),
+            Expect {
+                tag: "appd",
+                text: "abandoned transfer and 96 KiB replacement passed",
+            },
+            Expect {
+                tag: "appd",
+                text: "confirmed replacement passed",
+            },
+            Expect {
+                tag: "appd",
+                text: "editor ready",
+            },
+            Monitor("sendkey tab"),
+            Expect {
+                tag: "appd",
+                text: "editor tab focused Open",
+            },
+            Monitor("sendkey shift-tab"),
+            Expect {
+                tag: "appd",
+                text: "editor field focused",
+            },
+            Monitor("sendkey meta_l-o"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey 1"),
+            Expect {
+                tag: "appd",
+                text: "editor published 4 bytes",
+            },
+            Monitor("sendkey meta_l-a"),
+            Pause(180),
+            Monitor("sendkey meta_l-c"),
+            Expect {
+                tag: "appd",
+                text: "editor offered text lazily",
+            },
+            Pause(150),
+            Monitor("sendkey right"),
+            Pause(180),
+            Monitor("sendkey meta_l-v"),
+            Expect {
+                tag: "appd",
+                text: "editor pasted and refused replay",
+            },
+            Expect {
+                tag: "appd",
+                text: "editor published 8 bytes",
+            },
+            Monitor("sendkey meta_l-a"),
+            Pause(150),
+            Monitor("sendkey i"),
+            Pause(150),
+            Monitor("sendkey n"),
+            Pause(150),
+            Monitor("sendkey k"),
+            Expect {
+                tag: "appd",
+                text: "editor published 3 bytes",
+            },
+            Monitor(&editor),
+            Monitor("sendkey meta_l-s"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey s"),
+            Expect {
+                tag: "appd",
+                text: "keyboard save verified on Kura",
+            },
+            Pause(300),
+            Monitor("sendkey dot"),
+            Expect {
+                tag: "appd",
+                text: "scoped reader invoked Save without input access",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey r"),
+            Expect {
+                tag: "appd",
+                text: "semantic save verified on Kura",
+            },
+            Pause(200),
+            Monitor("sendkey f4"),
+            Expect {
+                tag: "appd",
+                text: "editor and reader jobs drained",
+            },
+            Expect {
+                tag: "appd",
+                text: "two watch clients mapped without shell",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey d"),
+            Expect {
+                tag: "appd",
+                text: "capture denied",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey o"),
+            Expect {
+                tag: "appd",
+                text: "isolated capture verified",
+            },
+            Pause(250),
+            Monitor(&watch_ppm),
+            Monitor(&watch_png),
+            Monitor("sendkey ctrl-alt-esc"),
+            Expect {
+                tag: "appd",
+                text: "capture stopped and stale tile refused",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(250),
+            Monitor("sendkey o"),
+            Expect {
+                tag: "appd",
+                text: "synthetic command delivered without gesture",
+            },
+            Expect {
+                tag: "appd",
+                text: "broker loss stopped automation",
+            },
+            Expect {
+                tag: "appd",
+                text: "component queues and three lease lifetimes verified",
+            },
+            Expect {
+                tag: "appd",
+                text: "bar ready on empty desktop",
+            },
+            Monitor("sendkey f5"),
+            Expect {
+                tag: "appd",
+                text: "bar replaced with application intact",
+            },
+            Expect {
+                tag: "appd",
+                text: "switcher registered",
+            },
+            Monitor(&bar_png),
+            Monitor(&bar_ppm),
+            Monitor("sendkey a"),
+            Expect {
+                tag: "windowtest",
+                text: "presented 2",
+            },
+            Monitor("sendkey d"),
+            Expect {
+                tag: "appd",
+                text: "two live window buttons",
+            },
+            Pause(160),
+            Monitor("sendkey meta_l-tab 800"),
+            Expect {
+                tag: "appd",
+                text: "switcher preview shown",
+            },
+            Expect {
+                tag: "appd",
+                text: "switcher replaced while cycling",
+            },
+            Pause(920),
+            Monitor("sendkey meta_l-tab 1250"),
+            Expect {
+                tag: "appd",
+                text: "switcher repeated preview",
+            },
+            Monitor(&switcher_png),
+            Expect {
+                tag: "appd",
+                text: "switcher activated preview on modifier release",
+            },
+            Pause(150),
+            Monitor("sendkey f4"),
+            Expect {
+                tag: "appd",
+                text: "one live window button after switch",
+            },
+        ]);
+        // Physical input, including a clamped move to the bottom-left.
+        for _ in 0..12 {
+            steps.push(Monitor("mouse_move -110 110"));
+        }
+        steps.extend([
+            Pause(160),
+            Monitor("mouse_move 115 -14"),
+            Pause(120),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "bar switched to second desktop",
+            },
+            Monitor("mouse_move -90 0"),
+            Pause(110),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "windowd",
+                text: "size=240x142 serial=1",
+            },
+            Pause(160),
+            Monitor(&sumi_png),
+            Monitor("sendkey esc"),
+            Expect {
+                tag: "windowd",
+                text: "surface dismissed",
+            },
+            Pause(120),
+            Monitor("mouse_move 66 0"),
+            Pause(110),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "bar restored first desktop",
+            },
+            Monitor("mouse_move 105 0"),
+            Pause(110),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "bar minimized active window",
+            },
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "bar reactivated window",
+            },
+            Monitor("mouse_button 2"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "windowd",
+                text: "size=240x164 serial=1",
+            },
+            Pause(160),
+            Monitor("sendkey up"),
+            Pause(150),
+            Monitor(&context_png),
+            Monitor("sendkey ret"),
+            Expect {
+                tag: "appd",
+                text: "bar jobs retired",
+            },
+            Expect {
+                tag: "appd",
+                text: "launcher bound",
+            },
+            Monitor("sendkey meta_l-spc"),
+            Expect {
+                tag: "appd",
+                text: "programs visible",
+            },
+            Monitor(&programs_png),
+            Monitor("sendkey n"),
+            Monitor("sendkey o"),
+            Monitor("sendkey t"),
+            Expect {
+                tag: "appd",
+                text: "programs filtered",
+            },
+            Monitor(&filtered_png),
+            Monitor("sendkey ret"),
+            Expect {
+                tag: "appd",
+                text: "launcher cold launch handled",
+            },
+            Monitor("sendkey meta_l-spc"),
+            Expect {
+                tag: "appd",
+                text: "programs reopened",
+            },
+            Expect {
+                tag: "appd",
+                text: "replacement launcher bound",
+            },
+            Monitor("sendkey meta_l-spc"),
+            Expect {
+                tag: "appd",
+                text: "replacement programs visible",
+            },
+            Monitor("sendkey n"),
+            Monitor("sendkey o"),
+            Monitor("sendkey t"),
+            Expect {
+                tag: "appd",
+                text: "programs filtered again",
+            },
+            Monitor("sendkey ret"),
+            Expect {
+                tag: "appd",
+                text: "launcher Reopen handled",
+            },
+            Expect {
+                tag: "appd",
+                text: "tray owner running without a window",
+            },
+            Expect {
+                tag: "appd",
+                text: "tray host presented item",
+            },
+            Expect {
+                tag: "appd",
+                text: "replacement tray host rediscovered item",
+            },
+        ]);
+        for _ in 0..18 {
+            steps.push(Monitor("mouse_move 110 110"));
+        }
+        steps.extend([
+            Pause(140),
+            Monitor("mouse_move -110 -14"),
+            Monitor("mouse_move -110 0"),
+            Monitor("mouse_move -110 0"),
+            Monitor("mouse_move -27 0"),
+            Expect {
+                tag: "appd",
+                text: "tray tooltip shown",
+            },
+            Monitor(&tray_png),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "tray owner reopened and replaced item",
+            },
+            Expect {
+                tag: "appd",
+                text: "notice replaced with completed progress",
+            },
+            Monitor(&notice_png),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "notice invoked live action",
+            },
+            Monitor("mouse_button 2"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "tray quit confirmation shown",
+            },
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "tray item withdrawn after owner exit",
+            },
+            Expect {
+                tag: "appd",
+                text: "Fude app commands and background discovery passed",
+            },
+            Expect {
+                tag: "appd",
+                text: "typed exports, cold action and quit passed",
+            },
+            Expect {
+                tag: "appd",
+                text: "logout cancelled and both windows reopened",
+            },
+            Expect {
+                tag: "appd",
+                text: "saved revision and committed both participants",
+            },
+            Expect {
+                tag: "appd",
+                text: "forced exit drained blocked participant",
+            },
+            Pause(200),
+        ]);
+        if large {
+            // Console 1 is already authenticated. Keep the two largest legal
+            // mappings and the compositor's retained copy alive across the
+            // remaining starts. Require a live shell and a redraw on return.
+            steps.extend([
+                Pause(250),
+                Monitor("sendkey p"),
+                Expect {
+                    tag: "windowtest",
+                    text: "pressure checks passed",
+                },
+                Expect {
+                    tag: "windowd",
+                    text: "size=800x600 serial=",
+                },
+                Monitor("sendkey meta_l-shift-f"),
+                Expect {
+                    tag: "windowd",
+                    text: "size=1920x1200 serial=2",
+                },
+            ]);
+            for (switch, front, logged, console, user) in [
+                (
+                    "sendkey ctrl-alt-f2",
+                    "front 2 matches",
+                    "shelltest logged in on 2",
+                    "console2",
+                    "screen 2 user shelltest",
+                ),
+                (
+                    "sendkey ctrl-alt-f3",
+                    "front 3 matches",
+                    "shelltest logged in on 3",
+                    "console3",
+                    "screen 3 user shelltest",
+                ),
+                (
+                    "sendkey ctrl-alt-f4",
+                    "front 4 matches",
+                    "shelltest logged in on 4",
+                    "console4",
+                    "screen 4 user shelltest",
+                ),
+                (
+                    "sendkey ctrl-alt-f5",
+                    "front 5 matches",
+                    "shelltest logged in on 5",
+                    "console5",
+                    "screen 5 user shelltest",
+                ),
+            ] {
+                steps.extend([
+                    Monitor(switch),
+                    Expect {
+                        tag: "dispd",
+                        text: front,
+                    },
+                    Type("shelltest\n"),
+                    Expect {
+                        tag: console,
+                        text: "echo off",
+                    },
+                    Type("sumi-test-password\n"),
+                    Within(10),
+                    Expect {
+                        tag: "logind",
+                        text: logged,
+                    },
+                    Await {
+                        tag: "dispd",
+                        text: user,
+                    },
+                ]);
+            }
+            steps.extend([
+                Monitor("sendkey ctrl-alt-f6"),
+                Expect {
+                    tag: "windowd",
+                    text: "client frame 3 pid",
+                },
+                Monitor("sendkey a"),
+                Expect {
+                    tag: "windowd",
+                    text: "client frame 4 pid",
+                },
+                Monitor("sendkey f4"),
+                Expect {
+                    tag: "windowtest",
+                    text: "success=true frames=0",
+                },
+            ]);
+        }
+        steps.extend([
+            Monitor("sendkey f10"),
+            Expect {
+                tag: "windowd",
+                text: "test detach",
+            },
+            Expect {
+                tag: "dispd",
+                text: "desktop retired",
+            },
+            // Recovery restores the last selected console. The pressure
+            // case visited all five immediately before returning to F6.
+            Expect {
+                tag: "dispd",
+                text: if large {
+                    "front 5 matches its buffer"
+                } else {
+                    "front 1 matches its buffer"
+                },
+            },
+            Expect {
+                tag: "windowd",
+                text: "desk ready",
+            },
+            Monitor("sendkey ctrl-alt-f6"),
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Monitor(&recapture),
+            Monitor("sendkey ctrl-alt-f1"),
+            Expect {
+                tag: "dispd",
+                text: "front 1 matches its buffer",
+            },
+        ]);
+    }
+    let outcome = qemu::run_until(
+        cmd,
+        &guest_steps(image.guest, &steps),
+        &fail_on(&[
+            ("dispd", "does not match"),
+            ("windowd", "desktop stopped"),
+            ("init", "cannot start windowd"),
+            ("init", "windowtest crashed"),
+            ("windowtest", "controller stopped"),
+            ("appd", "bundle check failed"),
+        ]),
+        false,
+        Duration::from_secs(timeout),
+        Some(&monitor),
+        &place.console,
+    );
+    let evidence = evidence::write(&dir, &place.console)?;
+    outcome?;
+    if !control {
+        evidence::verify(&evidence)?;
+        // A fresh QEMU process must recover the policy from the original
+        // disk. Do not assemble or reseed the image between these boots.
+        let mut reboot = qemu::headless_command(place.root, &place.files, qemu::CORES);
+        reboot
+            .arg("-monitor")
+            .arg(format!("unix:{},server,nowait", monitor.display()));
+        qemu::run_until(
+            reboot,
+            &[
+                Forbid {
+                    tag: "dispd",
+                    text: "protected review shown",
+                },
+                Await {
+                    tag: "appd",
+                    text: "checkpoint revalidated after reboot",
+                },
+                Await {
+                    tag: "appd",
+                    text: "Kura policy recovered for verified overlay",
+                },
+                Await {
+                    tag: "windowtest",
+                    text: "controller ready",
+                },
+                Await {
+                    tag: "dispd",
+                    text: "keyboard open",
+                },
+                Monitor("sendkey ctrl-alt-f6"),
+                Expect {
+                    tag: "windowd",
+                    text: "desk presented",
+                },
+                Pause(200),
+                Monitor("sendkey b"),
+                Expect {
+                    tag: "appd",
+                    text: "running overlay lost only the reset permission",
+                },
+            ],
+            &fail_on(&[("appd", "bundle check failed")]),
+            false,
+            Duration::from_secs(timeout.min(30)),
+            Some(&monitor),
+            &place.console,
+        )?;
+        let dimensions = if large {
+            MEASURE_RESOLUTION
+        } else {
+            (1280, 800)
+        };
+        check_trusted_row(
+            &fs::read(watch_path).map_err(|e| e.to_string())?,
+            dimensions,
+        )?;
+        check_bar(&fs::read(bar_path).map_err(|e| e.to_string())?, dimensions)?;
+        check_trusted_row(&fs::read(trusted).map_err(|e| e.to_string())?, dimensions)?;
+        layers::check(&layer_paths, dimensions)?;
+        policy::check(&policy_paths, dimensions)?;
+        extensions::check(&extension_paths, dimensions)?;
+        gallery::check(&gallery_paths, dimensions)?;
+        check_desk(
+            &fs::read(unmapped).map_err(|e| e.to_string())?,
+            dimensions,
+            Some((596, 122, false, 0)),
+        )?;
+        check_application(
+            &fs::read(slow).map_err(|e| e.to_string())?,
+            dimensions,
+            false,
+            (176, 116, 448, 276, 624, 416),
+        )?;
+        for (app_paths, drag_paths) in [
+            (&app_paths, &drag_paths),
+            (&delegate_paths, &delegate_moves),
+        ] {
+            for (index, path) in app_paths.iter().enumerate() {
+                if index == 4 && path == &delegate_paths[4] {
+                    continue;
+                }
+                let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if index == 3 {
+                    check_desk(&bytes, dimensions, Some((616, 132, false, 0)))?;
+                } else {
+                    check_application(
+                        &bytes,
+                        dimensions,
+                        index == 1 || index == 2,
+                        (96, 80, 480, 300, 340, 92),
+                    )
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+            }
+            for (path, geometry) in drag_paths.iter().zip([
+                (176, 116, 480, 300, 420, 128),
+                (176, 116, 544, 348, 720, 488),
+                (176, 116, 448, 276, 624, 416),
+                (176, 116, 448, 276, 616, 132),
+            ]) {
+                check_application(
+                    &fs::read(path).map_err(|e| e.to_string())?,
+                    dimensions,
+                    true,
+                    geometry,
+                )
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+        }
+        let center = (0, 0, false, 0);
+        let mut captures = vec![(ppm, center), (recovery, center)];
+        captures.extend(paths.into_iter().zip([
+            (80, 36, false, 0),
+            (80, 36, true, 1),
+            (80, 36, false, 1),
+            (70, 44, false, 1),
+            (70, 44, false, 2),
+        ]));
+        for (path, scene) in captures {
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            check_desk(
+                &bytes,
+                if large {
+                    MEASURE_RESOLUTION
+                } else {
+                    (1280, 800)
+                },
+                Some((
+                    dimensions.0 as usize / 2 + scene.0,
+                    dimensions.1 as usize / 2 + scene.1,
+                    scene.2,
+                    scene.3,
+                )),
+            )
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+// Compare the real client's entire content and the surrounding desk. The
+// cursor begins over the title and the grip covers the last twelve pixels.
+fn check_application(
+    bytes: &[u8],
+    expected: image::Resolution,
+    changed: bool,
+    (left, top, w, h, cx, cy): (usize, usize, usize, usize, usize, usize),
+) -> Result<(), String> {
+    let (width, height, rgb) = qemu::ppm(bytes)?;
+    if (width, height) != (expected.0 as usize, expected.1 as usize)
+        || width < left + w + 8
+        || height < top + h + 32
+    {
+        return Err("invalid app capture".into());
+    }
+    for (i, p) in rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .take(width * height)
+        .enumerate()
+    {
+        let (x, y) = (i % width, i / width);
+        let (a, b) = (x.wrapping_sub(left), y.wrapping_sub(top));
+        let (u, v) = (a.wrapping_sub(4), b.wrapping_sub(28));
+        let want = if (x, y) == (cx, cy) {
+            [216, 215, 210]
+        } else if x.wrapping_sub(cx) < 14 && y.wrapping_sub(cy) < 21 {
+            continue;
+        } else if a >= w + 8 || b >= h + 32 {
+            [143, 142, 137]
+        } else if a == 0 || b == 0 || a == w + 7 || b == h + 31 {
+            [94, 94, 90]
+        } else if (a, b) == (2, 2) {
+            [201, 200, 195]
+        } else if (a, b) == (34, 4) {
+            [74, 74, 71]
+        } else if u >= w || v >= h || u >= w - 12 && v >= h - 12 {
+            continue;
+        } else if u == 0 || v == 0 || u == w - 1 || v == h - 1 {
+            [36, 37, 33]
+        } else if u >= w - 17 && v >= h - 17 {
+            [38, 38, 36]
+        } else if (36..116).contains(&u) && (36..116).contains(&v) {
+            if changed {
+                [36, 59, 66]
+            } else {
+                [255, 239, 191]
+            }
+        } else if u < w * 3 / 5 {
+            if v < h * 2 / 3 {
+                [198, 92, 66]
+            } else {
+                [231, 190, 112]
+            }
+        } else if v < h / 3 {
+            [233, 225, 203]
+        } else {
+            [60, 105, 108]
+        };
+        if *p != want {
+            return Err(format!("app pixel {x},{y} {p:?}, expected {want:?}"));
+        }
+    }
+    Ok(())
+}
+
+// Independently pin the design palette and geometry. Check the entire desk,
+// including the final scanline normally occupied by the console row.
+fn check_desk(
+    bytes: &[u8],
+    expected: image::Resolution,
+    scene: Option<(usize, usize, bool, u8)>,
+) -> Result<(), String> {
+    let (w, h, rgb) = qemu::ppm(bytes)?;
+    if (w, h) != (expected.0 as usize, expected.1 as usize) || h <= 30 {
+        return Err(format!("unexpected screen {w}x{h}"));
+    }
+    let desk = rgb;
+    // Independent golden masks, one pair of paper / ink bitsets per row.
+    const MASK: [[u16; 2]; 21] = [
+        [1, 0],
+        [3, 0],
+        [5, 2],
+        [9, 6],
+        [17, 14],
+        [33, 30],
+        [65, 62],
+        [129, 126],
+        [257, 254],
+        [513, 510],
+        [1025, 1022],
+        [2049, 2046],
+        [4097, 4094],
+        [16129, 254],
+        [305, 206],
+        [553, 454],
+        [581, 386],
+        [1091, 896],
+        [1153, 768],
+        [896, 0],
+        [256, 0],
+    ];
+    for (i, p) in desk.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y) = (i % w, i / w);
+        let mut want = [0x8f, 0x8e, 0x89];
+        if let Some((dx, dy, down, marker)) = scene {
+            if (24..56).contains(&x) && (24..56).contains(&y) {
+                want = match marker {
+                    1 => [0x37, 0x5d, 0x28],
+                    2 => [0x6b, 0x4f, 0x10],
+                    _ => want,
+                };
+            }
+            let col = x.wrapping_sub(dx);
+            let line = y.wrapping_sub(dy);
+            if col < 14 && line < MASK.len() {
+                for (k, mask) in MASK[line].iter().enumerate() {
+                    if mask & (1 << col) != 0 {
+                        want = if (k == 0) ^ down {
+                            [0xd8, 0xd7, 0xd2]
+                        } else {
+                            [0x26, 0x26, 0x24]
+                        };
+                    }
+                }
+            }
+        }
+        if *p != want {
+            return Err(format!("pixel {x},{y} {p:?}, expected {want:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_bar(bytes: &[u8], expected: image::Resolution) -> Result<(), String> {
+    let (w, h, p) = qemu::ppm(bytes)?;
+    if (w, h) != (expected.0 as usize, expected.1 as usize) || w < 640 || h < 30 {
+        return Err("unexpected bar size".into());
+    }
+    let at = |x: usize, y: usize| &p[((h - 30 + y) * w + x) * 3..][..3];
+    for (x, y, want) in [
+        (0, 29, [201, 200, 195]),
+        (26, 21, [184, 67, 46]),
+        (81, 7, [38, 38, 36]),
+        (187, 5, [189, 188, 183]),
+    ] {
+        if at(x, y) != want {
+            return Err(format!(
+                "bar pixel {x},{y} {:?} expected {want:?}",
+                at(x, y)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_trusted_row(bytes: &[u8], expected: image::Resolution) -> Result<(), String> {
+    let (w, h, rgb) = qemu::ppm(bytes)?;
+    if (w, h) != (expected.0 as usize, expected.1 as usize) || h <= 30 {
+        return Err("unexpected protected output".into());
+    }
+    let row = &rgb[w * (h - 30) * 3..];
+    for (name, c) in [
+        ("face", [0xc9, 0xc8, 0xc3]),
+        ("seal", [0xb8, 0x43, 0x2e]),
+        ("selection", [0xd3, 0xd2, 0xcd]),
+    ] {
+        if !row.as_chunks::<3>().0.contains(&c) {
+            return Err(format!("missing {name} in trusted row"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn requires_the_last_scanline_and_reclaims_the_trusted_row_for_consent() {
+        let mut ppm = b"P6\n4 32\n255\n".to_vec();
+        let start = ppm.len();
+        ppm.extend([0x8f, 0x8e, 0x89].repeat(4 * 32));
+        assert!(check_desk(&ppm, (4, 32), None).is_ok());
+        assert!(check_trusted_row(&ppm, (4, 32)).is_err());
+        let last = ppm.len() - 1;
+        ppm[last] ^= 1;
+        assert!(check_desk(&ppm, (4, 32), None).is_err());
+        ppm[last] ^= 1;
+        ppm[start + 24..start + 33]
+            .copy_from_slice(&[0xc9, 0xc8, 0xc3, 0xb8, 0x43, 0x2e, 0xd3, 0xd2, 0xcd]);
+        assert!(check_trusted_row(&ppm, (4, 32)).is_ok());
+        assert!(check_desk(&ppm, (4, 32), None).is_err());
+        ppm[start + 23] ^= 1;
+        assert!(check_desk(&ppm, (4, 32), None).is_err());
+    }
+}

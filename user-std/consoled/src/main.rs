@@ -63,8 +63,6 @@ static HEAP: consoled::heap::Counting = consoled::heap::Counting;
 mod handover;
 #[cfg(target_os = "sumi")]
 mod program;
-#[cfg(target_os = "sumi")]
-mod session;
 
 #[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {

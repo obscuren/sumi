@@ -42,6 +42,43 @@ fn exhaust<D: Disk>(fs: &mut Fs<D>, node: Node, who: &Who) -> u32 {
 }
 
 #[test]
+fn idle_recovery_drains_detached_file_and_stops_its_timer() {
+    // The short private range now fits one commit. A longer range still
+    // needs at least seven timer turns at the 192-entry ceiling.
+    assert_eq!(idle_recovery(50), 1);
+    assert!(idle_recovery(1200) >= 7);
+}
+
+fn idle_recovery(entries: u64) -> usize {
+    let (mut fs, tmp) = small_world();
+    let file = put(&mut fs, tmp, "gone", &test(), b"").unwrap();
+    for i in 0..entries {
+        fs.write(file, i * 8192, &[1; 4096], NOW).unwrap();
+        if i % 10 == 9 {
+            fs.commit(NOW).unwrap();
+        }
+    }
+    fs.with_room(NOW, |fs| fs.unlink(tmp, "gone", &test(), NOW))
+        .unwrap();
+    fs.commit(NOW).unwrap();
+    assert_eq!(fs.read(file, 0, 1), Err(sumi_proto::NOT_FOUND));
+    assert_eq!(fs.next_commit_at(), Some(NOW + COMMIT_INTERVAL_NS));
+    let pool = Pool::open(fs.into_pool().into_disk(), Mode::ReadWrite).unwrap();
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
+    let mut steps = 0;
+    while let Some(at) = fs.next_commit_at() {
+        assert_eq!(fs.changed_calls(), 0);
+        assert!(fs.commit_due(at));
+        fs.commit(at).unwrap();
+        steps += 1;
+        assert!(steps <= 50);
+    }
+    assert!(!fs.pool().has_background_work());
+    assert!(fs.into_pool().check().unwrap().is_clean());
+    steps
+}
+
+#[test]
 fn commit_after_five_seconds() {
     let World { mut fs, tmp, .. } = world();
     let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();
@@ -141,7 +178,7 @@ fn small_world() -> (Fs<SimDisk>, Node) {
     pool.create_volume("tmp-test", [1; 16], VolumeKind::File, scratch, NOW)
         .unwrap();
     pool.commit(NOW).unwrap();
-    let mut fs = Fs::new(pool, POOL_UUID);
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
     let tmp = fs.volume_root("tmp-test").unwrap();
     (fs, tmp)
 }
@@ -315,7 +352,7 @@ fn flaky_world() -> (Fs<FlushFails>, Node, Rc<Cell<bool>>) {
     };
     pool.create_volume("tmp-test", [1; 16], VolumeKind::File, scratch, NOW)
         .unwrap();
-    let mut fs = Fs::new(pool, POOL_UUID);
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
     let tmp = fs.volume_root("tmp-test").unwrap();
     let o = fs
         .open(tmp, "f", WRITE | CREATE, CREATE_MODE, &test(), NOW)
@@ -381,4 +418,82 @@ fn every_commit_error_is_io() {
     ] {
         assert_eq!(commit_status(e), IO, "{e:?}");
     }
+}
+
+/// `kurafsd`'s test argument `commit_interval_s N` (shutdown Task 7): the interval replaces
+/// [`COMMIT_INTERVAL_NS`] in [`Fs::commit_due`] and [`Fs::next_commit_at`]; the batch and the
+/// dirty bounds stay.
+#[test]
+fn commit_interval_set() {
+    let World { mut fs, tmp, .. } = world();
+    let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();
+    fs.commit(NOW).unwrap();
+    let hour = 3600 * 1_000_000_000;
+    fs.set_commit_interval(hour);
+    let t = NOW + 7;
+    fs.with_room(t, |fs| fs.write(file, 0, b"x", t)).unwrap();
+    assert!(!fs.commit_due(t + COMMIT_INTERVAL_NS));
+    assert!(!fs.commit_due(t + hour - 1));
+    assert!(fs.commit_due(t + hour));
+    assert_eq!(fs.next_commit_at(), Some(t + hour));
+    fs.commit(t).unwrap();
+    for n in 0..BATCH_OPS {
+        let when = NOW + u64::from(n);
+        fs.with_room(t, |fs| touch(fs, file, &test(), when))
+            .unwrap();
+    }
+    assert!(fs.commit_due(t));
+}
+
+/// Review focus 4 (shutdown Task 7): a write answered before the `STOP` is in the last
+/// commit. [`Fs::close`] commits it (with the flush every commit ends with), so the disk's
+/// durable bytes alone, as a power off right after leaves them, hold it.
+#[test]
+fn stop_after_answered_write_is_committed() {
+    let World { mut fs, tmp, .. } = world();
+    let file = fs
+        .with_room(NOW, |fs| put(fs, tmp, "kept", &test(), b"kept\n"))
+        .unwrap();
+    fs.with_room(NOW, |fs| fs.write(file, 5, b"too\n", NOW))
+        .unwrap();
+    let before = fs.pool().last_commit();
+    assert_eq!(fs.close(NOW + 1), Ok(before + 1));
+    assert_eq!(fs.pool().last_commit(), before + 1);
+    let durable = SimDisk::from_image(fs.into_pool().into_disk().image().to_vec());
+    let pool = Pool::open(durable, Mode::ReadWrite).unwrap();
+    assert_eq!(pool.last_commit(), before + 1);
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
+    let tmp = fs.volume_root("tmp-test").unwrap();
+    let o = fs.open(tmp, "kept", 0, CREATE_MODE, &test(), NOW).unwrap();
+    assert_eq!(read_all(&mut fs, o.node), b"kept\ntoo\n");
+}
+
+/// [`Fs::close`] with nothing changed since the last commit writes nothing: the pool's
+/// commit stays, and nothing reaches the disk (its flushes fail, and the pool does not). A
+/// change made past `with_room` still counts.
+#[test]
+fn close_with_nothing_changed_writes_nothing() {
+    let (mut fs, file, fail) = flaky_world();
+    let before = fs.pool().last_commit();
+    fail.set(true);
+    assert_eq!(fs.close(NOW), Ok(before));
+    assert_eq!(fs.pool().last_commit(), before);
+    assert!(!fs.pool().is_failed());
+    fail.set(false);
+    fs.write(file, 0, b"more", NOW).unwrap();
+    assert_eq!(fs.changed_calls(), 0);
+    assert_eq!(fs.close(NOW), Ok(before + 1));
+}
+
+/// [`Fs::close`] of a pool that failed, or whose last commit fails, is `IO`: what was
+/// written may be lost, even with nothing changed since.
+#[test]
+fn close_of_a_failed_pool_is_io() {
+    let (mut fs, file, fail) = flaky_world();
+    fs.with_room(NOW, |fs| fs.write(file, 0, b"data", NOW))
+        .unwrap();
+    fail.set(true);
+    assert_eq!(fs.close(NOW), Err(IO));
+    assert!(fs.pool().is_failed());
+    assert_eq!(fs.close(NOW), Err(IO));
 }
