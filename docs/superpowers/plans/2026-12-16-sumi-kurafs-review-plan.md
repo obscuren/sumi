@@ -324,3 +324,15 @@ READ. Treating only the live comparison as missing let HISTORY and SELECT
 reach the saved leaf. Exact traversal still failed and alternate copy
 returned one while the original file retained live. The debug service
 tests::history filter passed 11 in 0.02 s with this regression alone.
+
+**Repeated exact restore.** At 2414fe42 both inline and sparse fresh
+plans returned phase 0 instead of UNCHANGED (5). New inode identity is
+expected. Compare the effective private mode, caller UID/GID, saved
+mtime, bytes and allocation ranges for recreated objects. Retain the
+unchanged original identity shortcut. The additive engine layout query
+uses the same coalesced ranges as recovery and materialises dirty pages
+in isolation. Existing contracts and format are unchanged. Debug
+tests::history passed 12 in 0.02 s, including two fresh file IDs with
+zero effects, charge delta, undo and commits, folder repeat, allocated
+zero versus hole and stale-plan refusal. Same-ID receipt replay and cold
+undo use dirty_preimage_survives_reopen_replay_and_second_restore.

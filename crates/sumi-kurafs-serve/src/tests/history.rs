@@ -519,6 +519,45 @@ fn replacing_a_file_requires_home_authority_and_a_fresh_plan() {
             .charge,
         sumi_kurafs::quota::POINT_BYTES
     );
+    let revision = fs.pool().last_commit();
+    let charge = fs
+        .pool_mut()
+        .volume_usage(saved.volume, revision)
+        .unwrap()
+        .charged();
+    for tag in [9, 10] {
+        let ask = Transaction {
+            action: PLAN,
+            flags: 0,
+            op: [0; 16],
+            digest: [0; 32],
+            ..t.clone()
+        };
+        let next = fs.review_restore(&scope, &ask, [tag; 16], NOW).unwrap();
+        assert_ne!(next.report.op, result.op);
+        assert_eq!(next.report.phase, UNCHANGED);
+        assert_eq!(
+            (next.report.created, next.report.removed, next.report.charge),
+            (0, 0, 0)
+        );
+        let apply = Transaction {
+            action: APPLY,
+            op: next.report.op,
+            digest: next.report.digest,
+            ..ask
+        };
+        let done = fs.execute_restore(&scope, &apply, &next).unwrap();
+        assert_eq!(done.phase, UNCHANGED);
+        assert_eq!(done.undo, [0; 16]);
+        assert_eq!(fs.pool().last_commit(), revision);
+        assert_eq!(
+            fs.pool_mut()
+                .volume_usage(saved.volume, revision)
+                .unwrap()
+                .charged(),
+            charge
+        );
+    }
     let point = fs.pool().snapshots(saved.volume).unwrap().pop().unwrap().id;
     let r = fs.pool_mut().open_snapshot(point).unwrap();
     let Node::In { obj, .. } = f else {
@@ -623,6 +662,9 @@ fn folders_merge_exact_and_undo_preserve_every_live_byte() {
     apply.digest = plan.report.digest;
     let receipt = fs.execute_restore(&s, &apply, &plan).unwrap();
     assert_ne!(receipt.undo, [0; 16]);
+    let repeat = fs.review_restore(&s, &exact, [12; 16], NOW).unwrap();
+    assert_eq!(repeat.report.phase, UNCHANGED);
+    assert_eq!(repeat.report.undo, [0; 16]);
     let mut fs = reopen(fs);
     let new = fs.lookup(h, "project/sub/leaf", &test()).unwrap();
     assert_eq!(fs.read(new, 0, 3).unwrap(), b"one");
@@ -762,4 +804,45 @@ fn former_parent_file_allows_saved_selection_and_alternate_copy() {
     assert_eq!(fs.read(file, 0, 4).unwrap(), b"live");
     let copy = fs.lookup(h, "copy", &test()).unwrap();
     assert_eq!(fs.read(copy, 0, 3).unwrap(), b"one");
+}
+
+#[test]
+fn exact_restore_distinguishes_holes_from_allocated_zeroes() {
+    use crate::RecoveryScope;
+    use sumi_proto::kura::recovery::*;
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    let f = put(&mut fs, h, "sparse", &test(), b"start").unwrap();
+    fs.write(f, 8192, b"end", NOW).unwrap();
+    let (a, _) = point(&mut fs, 21);
+    fs.write(f, 4096, &[0], NOW).unwrap();
+    let mut pin = None;
+    let mut q = Browse::history("sparse");
+    q.action = SELECT;
+    q.id = a.guid;
+    fs.browse(h, &test(), &q, &mut pin).unwrap();
+    let scope = RecoveryScope {
+        pin: pin.as_ref().unwrap(),
+        home: true,
+        destination: None,
+    };
+    let ask = Transaction {
+        action: PLAN,
+        id: a.guid,
+        path: q.path,
+        mode: EXACT,
+        ..Default::default()
+    };
+    let plan = fs.review_restore(&scope, &ask, [7; 16], NOW).unwrap();
+    assert_ne!(plan.report.undo, [0; 16]);
+    let apply = Transaction {
+        action: APPLY,
+        flags: LOSSES,
+        op: plan.report.op,
+        digest: plan.report.digest,
+        ..ask.clone()
+    };
+    fs.execute_restore(&scope, &apply, &plan).unwrap();
+    let next = fs.review_restore(&scope, &ask, [8; 16], NOW).unwrap();
+    assert_eq!(next.report.phase, UNCHANGED);
 }
