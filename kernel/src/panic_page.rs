@@ -106,8 +106,12 @@ fn keep_value(value: &str) -> Option<u64> {
         .filter(|a| a.is_multiple_of(KEPT_SIZE as u64))
 }
 
-/// Whether the page at `phys` lies wholly in one usable region of the memory map.
+/// Whether the page at `phys` can hold a kept panic report.
 fn usable(phys: u64) -> bool {
+    // KEPT_PHYS uses zero for "off", even when firmware exposes frame zero as RAM.
+    if phys == 0 {
+        return false;
+    }
     let Some(end) = phys.checked_add(KEPT_SIZE as u64) else {
         return false;
     };
@@ -782,7 +786,7 @@ pub mod tests {
             assert_eq!(keep_value(bad), None, "{bad:?}");
         }
         assert!(usable(KEEP_DEFAULT));
-        assert!(!usable(0), "the first page is never usable RAM");
+        assert!(!usable(0), "frame zero is reserved for the disabled state");
         assert!(!usable(u64::MAX - 4095));
         // This boot's (no `sumi.panic=`) waits for a key.
         if word(boot::cmdline(), "sumi.panic=").is_none() {
