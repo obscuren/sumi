@@ -201,9 +201,17 @@ fn first_log_attachment_preserves_a_pending_zero_ticket_prompt() {
 
 #[test]
 fn automatic_startup_never_redirects_admin_input() {
-    for case in 0..3 {
+    for case in 0..6 {
         let mut s = state(false);
-        s.supervise_desktop(true, 0);
+        if case < 3 {
+            s.supervise_desktop(true, 0);
+        } else {
+            use sumi_proto::screen::login::{Kind, Message};
+            s.require_login();
+            s.supervise_login_boot(0);
+            assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+            s.login_service_ready(1);
+        }
         assert!(s.take_start());
         let deadline = s.start_deadline().unwrap();
         assert_eq!(s.attach(112, LOG_SCREEN, ticket(LOG_SCREEN)), OK);
@@ -216,7 +224,7 @@ fn automatic_startup_never_redirects_admin_input() {
         assert_eq!(s.front(), LOG_SCREEN);
         chord(&mut s, &[KEY_A]);
         assert_eq!(typed(&s, LOG_SCREEN), Some(1));
-        match case {
+        match case % 3 {
             0 => {
                 s.prompt_gone(7);
                 assert_eq!(s.poll_start(2), Ok(true));

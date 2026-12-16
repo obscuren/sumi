@@ -162,6 +162,18 @@ pub(crate) fn check_machine(
         alternate: None,
         size: (212, 17),
     };
+    // Suzuri draws TERM_FG, inverting every RGB component on selection.
+    // These ink samples only gate capture. Compare the full word below.
+    let ink_at = |to, selected| {
+        let ink = [211u8, 210, 205];
+        qemu::PixelMatch {
+            reference: qemu::PixelSource::Solid(if selected { ink.map(|v| !v) } else { ink }),
+            from: (0, 0),
+            to,
+            alternate: None,
+            size: (1, 1),
+        }
+    };
     let indicator = qemu::PixelMatch {
         reference: qemu::PixelSource::Solid([184, 67, 46]),
         from: (0, 0),
@@ -255,7 +267,13 @@ pub(crate) fn check_machine(
         Pause(250),
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
         Pause(450),
-        snapshot(&original),
+        // The clear and printf can finish on separate frames. Wait for
+        // the final 'e' of "suminine" before taking the reference.
+        Within(4),
+        Screendump {
+            capture: &original,
+            wait_for: Some(ink_at((170, 124), false)),
+        },
         Monitor("mouse_move -110 -110"),
         Monitor("mouse_move -110 -110"),
         Monitor("mouse_move -110 -110"),
@@ -362,7 +380,13 @@ pub(crate) fn check_machine(
         Monitor("mouse_move 56 0"),
         Monitor("mouse_button 0"),
         Pause(300),
-        snapshot(&before),
+        // A second mouse-down before the selection is visible can
+        // change the selection instead of starting the drag.
+        Within(4),
+        Screendump {
+            capture: &before,
+            wait_for: Some(ink_at((114, 127), true)),
+        },
         Monitor("mouse_move -48 0"),
         Monitor("mouse_button 1"),
         Pause(240),

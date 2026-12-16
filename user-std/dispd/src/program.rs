@@ -1077,7 +1077,9 @@ fn run() -> u8 {
     let mut counts = (0, 0);
     let mut drawn = None;
     let mut startup = first.or_else(|| boot.take("desk-f6"));
-    if startup.is_some() {
+    if splash.is_some() && d.graphical {
+        d.state.supervise_login_boot(clock_get());
+    } else if startup.is_some() {
         d.state.supervise_desktop(first.is_some(), clock_get());
     }
 

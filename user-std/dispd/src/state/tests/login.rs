@@ -25,6 +25,78 @@ fn accept(s: &mut State, serial: u64, name: &str) -> bool {
     s.login_reply(m).unwrap()
 }
 
+fn splash() -> State {
+    let mut s = state(false);
+    s.require_login();
+    s.supervise_login_boot(0);
+    assert!(s.take_start());
+    assert!(!s.take_start());
+    assert!(s.splash_visible());
+    s
+}
+
+#[test]
+fn slow_login_boot_accepts_both_orders_without_renewing_the_seat_deadline() {
+    const READY: u64 = 24_000_000_000;
+    for seat_first in [true, false] {
+        let mut s = splash();
+        assert_eq!(s.start_deadline(), Some(30_000_000_000));
+        if seat_first {
+            s.register_desktop().unwrap();
+        }
+        assert_eq!(s.poll_start(READY - 1), Ok(false));
+        assert_eq!(s.front(), LOG_SCREEN);
+        assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+        s.login_service_ready(READY);
+        s.login_service_ready(READY + 1);
+        assert_eq!(s.start_deadline(), Some(READY + 10_000_000_000));
+        if !seat_first {
+            assert_eq!(s.poll_start(READY + 2), Ok(false));
+            s.register_desktop().unwrap();
+        }
+        assert_eq!(s.poll_start(READY + 3), Ok(true));
+        assert_eq!(s.front(), DESKTOP);
+        assert!(s.protected());
+        assert!(!s.desktop_state().unwrap().enabled);
+        assert_eq!(s.start_deadline(), None);
+    }
+}
+
+#[test]
+fn expired_or_cancelled_login_boot_never_selects_a_late_seat() {
+    for case in 0..9 {
+        let mut s = splash();
+        match case {
+            0 => {
+                let t = s.start_deadline().unwrap();
+                s.login_service_ready(t);
+                assert!(s.poll_start(t).is_err());
+            }
+            1 => {
+                s.login_service_ready(4);
+                let t = s.start_deadline().unwrap();
+                s.login_service_ready(t);
+                assert!(s.poll_start(t).is_err());
+            }
+            2 => chord(&mut s, &[usage::ESCAPE]),
+            3 => chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1]),
+            4 => s.device_lost(),
+            5 => s.going_down(1),
+            6 => s.cancel_start(), // no system
+            7 => s.login_service_gone(),
+            _ => {
+                s.login_service_ready(4);
+                s.login_service_gone();
+            }
+        }
+        s.login_service_ready(31_000_000_000);
+        s.register_desktop().unwrap();
+        assert_eq!(s.start_deadline(), None);
+        assert_eq!(s.poll_start(31_000_000_001), Ok(false));
+        assert_ne!(s.front(), DESKTOP);
+    }
+}
+
 #[test]
 fn no_typing_before_paint_and_no_event_or_secret_survives_loss() {
     for case in 0..4 {

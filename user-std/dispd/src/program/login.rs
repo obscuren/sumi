@@ -36,6 +36,7 @@ impl Display {
         self.say(format_args!("login service attached"));
     }
     fn login_gone(&mut self) {
+        self.state.login_service_gone();
         self.login = None;
         self.state.require_login();
         self.say(format_args!("login service disconnected"));
@@ -54,8 +55,11 @@ impl Display {
                 if m.kind == Kind::Accepted && self.countdown.is_some() {
                     self.send_countdown();
                 }
-                if self.state.login_reply(m).is_err() {
-                    return self.login_gone();
+                let ready = m.kind == Kind::Ready;
+                match self.state.login_reply(m) {
+                    Ok(true) if ready => self.state.login_service_ready(clock_get()),
+                    Ok(_) => (),
+                    Err(_) => return self.login_gone(),
                 }
             }
             Err(Error::ShouldWait) => return,
