@@ -53,6 +53,9 @@ static CREATED: AtomicU64 = AtomicU64::new(0);
 /// share one (or none).
 #[unsafe(naked)]
 extern "C" fn quick_exit(_: usize) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    naked_asm!("mov x8, {nr}","mov x0,xzr","svc #0","brk #0",nr=const SYS_THREAD_EXIT);
+    #[cfg(target_arch = "x86_64")]
     naked_asm!(
         "mov eax, {nr}",
         "xor edi, edi",

@@ -136,6 +136,8 @@ impl Bars {
 struct Device<'a> {
     /// The register that notifies queue 0, and its offset there.
     notify: (&'a Mmio, u64),
+    /// Reading this register deasserts the level on INTx transports.
+    isr: Option<(&'a Mmio, u64)>,
     disk: Disk,
 }
 
@@ -198,9 +200,17 @@ fn bring_up<'a>(
     let common = VirtioCommon::new(mmio, offset).ok_or(Refused("no common configuration"))?;
     sumi_virtio::reset(&common, clock_get, deadline_after(RESET_NS))
         .map_err(|_| Refused("it does not reset"))?;
+    let isr = if info.msi.is_none() {
+        Some(
+            bars.region(&caps.isr, 1)
+                .ok_or(Refused("no ISR inside its BAR"))?,
+        )
+    } else {
+        None
+    };
     let result = set_up(&common, bars, caps, info, page, phys);
     match result {
-        Ok((notify, disk, queue)) => Ok((Device { notify, disk }, queue)),
+        Ok((notify, disk, queue)) => Ok((Device { notify, disk, isr }, queue)),
         Err(why) => {
             let _ = add_status(&common, status::FAILED);
             Err(why)
@@ -238,12 +248,14 @@ fn set_up<'a>(
     common.write64(common::QUEUE_DESC, queue.desc_phys())?;
     common.write64(common::QUEUE_DRIVER, queue.avail_phys())?;
     common.write64(common::QUEUE_DEVICE, queue.used_phys())?;
-    msix_entry(bars, caps, info)?;
-    common.write16(common::QUEUE_MSIX_VECTOR, 0)?;
-    if common.read16(common::QUEUE_MSIX_VECTOR)? != 0 {
-        return Err(Refused("it takes no MSI-X vector for the queue"));
+    if info.msi.is_some() {
+        msix_entry(bars, caps, info)?;
+        common.write16(common::QUEUE_MSIX_VECTOR, 0)?;
+        if common.read16(common::QUEUE_MSIX_VECTOR)? != 0 {
+            return Err(Refused("it takes no MSI-X vector for the queue"));
+        }
+        common.write16(common::CONFIG_MSIX_VECTOR, NO_VECTOR)?;
     }
-    common.write16(common::CONFIG_MSIX_VECTOR, NO_VECTOR)?;
     let notify_off = common.read16(common::QUEUE_NOTIFY_OFF)?;
     let notify = caps
         .notify_at(notify_off)
@@ -569,6 +581,9 @@ fn serve_disk(
             let _ = lifecycle::watch(own, port, KEY_LIFECYCLE);
         } else if packet.key == KEY_IRQ {
             // Acknowledge, service, re-arm (spec §6.3).
+            if let Some((mmio, offset)) = device.isr {
+                let _ = mmio.read8(offset);
+            }
             let _ = irq.ack();
             driver
                 .blk
@@ -602,6 +617,9 @@ fn finish(
         }
         match port_wait(port, WAIT_FOREVER) {
             Ok(p) if p.key == KEY_IRQ => {
+                if let Some((mmio, offset)) = device.isr {
+                    let _ = mmio.read8(offset);
+                }
                 let _ = irq.ack();
                 driver
                     .blk

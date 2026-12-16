@@ -86,6 +86,7 @@
 //! close on another core meanwhile) are kept in an [`OwnerChain`] that the caller drops after
 //! unlocking. An end's teardown asserts that interrupts are on.
 
+use crate::arch::interrupts;
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -95,7 +96,6 @@ use sumi_abi::{
     CHANNEL_QUEUE_MAX, Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SIG_PEER_CLOSED,
     SIG_READABLE, SIG_WRITABLE, SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, Stamp, rights,
 };
-use x86_64::instructions::interrupts;
 
 use super::Object;
 use super::handle::HandleTable;
@@ -931,7 +931,7 @@ mod tests {
     use sumi_abi::{CHANNEL_QUEUE_MAX, JobLimits, MSG_MAX_BYTES, MSG_MAX_HANDLES, PACKET_SIGNAL};
 
     use super::*;
-    use crate::arch::x86_64::{percpu, smp};
+    use crate::arch::{percpu, smp};
     use crate::ktest::ktest;
     use crate::object::job::{ChargeKind, KERNEL_BYTES_MIN};
     use crate::object::port::Port;

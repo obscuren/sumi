@@ -15,10 +15,13 @@
 //! runs in ring 0, and fills through `usercopy::fill_user` (which fails with `NoMemory`, and
 //! kills nothing).
 
+use crate::arch::vm::VirtAddr;
 use sumi_elf::USER_TOP;
-use x86_64::VirtAddr;
 
-use crate::arch::x86_64::trap::PF_WRITE;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::trap::PF_WRITE;
+#[cfg(target_arch = "aarch64")]
+const PF_WRITE: u64 = 1 << 6;
 use crate::mm::vmm::FillError;
 use crate::sched;
 
@@ -60,4 +63,14 @@ pub fn user_page_fault(cr2: u64, error_code: u64) -> Result<(), FaultKill> {
                 .is_some_and(|mapping| mapping.is_main_stack()),
         }),
     }
+}
+
+/// Release the process reference before the non-returning exit path.
+pub fn exit_over_budget(address: u64, stack: bool, vector: u32) -> ! {
+    {
+        let process = sched::current_process().expect("user fault in a kernel thread");
+        let what = if stack { "stack page" } else { "page" };
+        crate::klog::kwarn!(tag:"user","{}: killed: {what} at {address:#x} over its job's memory budget",process.name);
+    }
+    sched::exit_killed(vector)
 }

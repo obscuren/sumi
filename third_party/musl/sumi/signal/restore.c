@@ -7,9 +7,15 @@
 #include <features.h>
 #include "syscall.h"
 
+#ifdef __x86_64__
 __attribute__((__force_align_arg_pointer__))
+#endif
 hidden void __restore_rt(void)
 {
 	__syscall(SYS_rt_sigreturn);
 	__builtin_trap();
 }
+
+#ifdef __aarch64__
+hidden void __restore(void) __attribute__((alias("__restore_rt")));
+#endif

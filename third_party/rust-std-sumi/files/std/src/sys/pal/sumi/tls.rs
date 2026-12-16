@@ -189,13 +189,32 @@ impl Template {
     /// The bytes an area needs from a page-aligned start: room to align the thread pointer,
     /// the block and the control block, in whole pages.
     pub fn area_size(&self) -> u64 {
+        #[cfg(target_arch="x86_64")]
         let bytes = self.block() + self.align + 8;
+        // AAPCS64 variant I places the aligned TLS image after a two-word TCB.
+        #[cfg(target_arch="aarch64")]
+        let bytes = self.block() + self.align + self.tcb_size();
         (bytes as u64).next_multiple_of(PAGE)
     }
 
     /// Where the thread pointer of an area at `area` (page-aligned) is.
     fn tp(&self, area: u64) -> u64 {
-        (area + self.block() as u64).next_multiple_of(self.align as u64)
+        #[cfg(target_arch="x86_64")]
+        { (area + self.block() as u64).next_multiple_of(self.align as u64) }
+        #[cfg(target_arch="aarch64")]
+        { area.next_multiple_of(self.align as u64) }
+    }
+
+    #[cfg(target_arch="aarch64")]
+    fn tcb_size(&self) -> usize {
+        16usize.next_multiple_of(self.align)
+    }
+
+    fn image_start(&self, tp:u64) -> u64 {
+        #[cfg(target_arch="x86_64")]
+        { tp - self.block() as u64 }
+        #[cfg(target_arch="aarch64")]
+        { tp + self.tcb_size() as u64 }
     }
 
     /// Lays out the area at `area` of the zeroed, fill-on-touch object `vmo`, which will be
@@ -205,13 +224,14 @@ impl Template {
     /// pointer.
     fn write_area(&self, vmo: &OwnedHandle, at: u64, area: u64) -> Result<u64, Error> {
         let tp = self.tp(at + area);
-        let block = tp - self.block() as u64;
+        let block = self.image_start(tp);
         if self.data_len > 0 {
             // SAFETY: the template's initialised bytes are the program's own, read-only for
             // its life (relocated, if they hold addresses, before anything ran).
             let data = unsafe { crate::slice::from_raw_parts(self.data, self.data_len) };
             sumi_sys::vmo_write(vmo.sys(), block - at, data)?;
         }
+        #[cfg(target_arch="x86_64")]
         sumi_sys::vmo_write(vmo.sys(), tp - at, &tp.to_le_bytes())?;
         Ok(tp)
     }
@@ -223,7 +243,7 @@ impl Template {
     /// `area .. area + area_size()` is writable memory nothing else uses.
     pub unsafe fn init_area(&self, area: u64) -> u64 {
         let tp = self.tp(area);
-        let block = tp - self.block() as u64;
+        let block = self.image_start(tp);
         // SAFETY: `block .. tp + 8` lies inside the area (`area_size` counts the alignment
         // padding, the block and the word), which the caller hands over; the template's
         // initialised bytes are the program's own, read-only.
@@ -233,6 +253,7 @@ impl Template {
                 ptr::copy_nonoverlapping(self.data, block, self.data_len);
             }
             ptr::write_bytes(block.add(self.data_len), 0, self.block() - self.data_len);
+            #[cfg(target_arch="x86_64")]
             ptr::with_exposed_provenance_mut::<u64>(tp as usize).write(tp);
         }
         tp
@@ -410,8 +431,7 @@ pub struct ThreadArea {
     pub base: u64,
     /// The object's size: the stack and the thread-local area.
     pub bytes: u64,
-    /// The stack pointer the thread starts with: 8 below the stack's (16-byte aligned) top,
-    /// as a function entered by a `call` expects.
+    /// Initial stack pointer for this target's C calling convention.
     pub stack_top: u64,
     /// The thread pointer its FS base must hold before it touches a thread-local.
     pub tp: u64,
@@ -432,7 +452,7 @@ impl ThreadArea {
         Ok(ThreadArea {
             base,
             bytes,
-            stack_top: base + stack - 8,
+            stack_top: sumi_sys::entry_sp(base+stack),
             tp,
         })
     }

@@ -101,6 +101,29 @@ impl Mouse {
         Mouse { buttons: 0 }
     }
 
+    /// VirtIO sends explicit transitions. The first event after a driver
+    /// restart can release a button held across the restart. The display
+    /// server still needs that release even if this driver missed the press.
+    pub fn virtio_button(&mut self, raw: u16, down: bool, time_ns: u64) -> Option<InputEvent> {
+        let &(bit, code) = BUTTONS.get(usize::from(raw.checked_sub(0x110)?))?;
+        if down {
+            self.buttons |= bit;
+        } else {
+            self.buttons &= !bit;
+        }
+        Some(InputEvent {
+            time_ns,
+            kind: BUTTON,
+            code,
+            value: i32::from(down),
+        })
+    }
+
+    /// Relative axes at SYN_REPORT after explicit button transitions.
+    pub fn motion(&mut self, [x, y, wheel]: [i32; 3], now: u64) -> impl Iterator<Item = InputEvent> + use<> {
+        self.events(x, y, wheel, self.buttons, now)
+    }
+
     /// The events of one report at `time_ns`: `REL` x (code 0), y (1) and wheel (2) for each
     /// that is not 0, then a `BUTTON` event for each of left (bit 0, code 1), right (bit 1,
     /// code 2) and middle (bit 2, code 3) that changed since the last report: value 1 pressed,

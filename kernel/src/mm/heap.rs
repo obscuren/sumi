@@ -99,10 +99,13 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsiz
 
 use sumi_abi::Error;
 
+#[cfg(target_arch = "x86_64")]
 use x86_64::VirtAddr;
+#[cfg(target_arch = "x86_64")]
 use x86_64::structures::paging::PageTableFlags;
 
 use crate::klog::kok;
+#[cfg(target_arch = "x86_64")]
 use crate::mm::{pmm, vmm};
 use crate::object::job::Job;
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
@@ -1076,7 +1079,8 @@ pub fn held(job: &Job) -> u64 {
 pub const PAGE_BYTES: u64 = PAGE as u64;
 
 /// Maps the whole heap region and hands it to the allocator as one order-14 block.
-pub fn init() {
+#[cfg(target_arch = "x86_64")]
+fn map_heap() {
     let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
     {
         let mut k = vmm::kernel().lock();
@@ -1086,6 +1090,16 @@ pub fn init() {
                 .expect("heap: mapping failed");
         }
     }
+}
+
+pub fn init() {
+    #[cfg(target_arch = "x86_64")]
+    map_heap();
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the bootstrap CPU initializes the heap before AP startup.
+    unsafe {
+        crate::arch::paging::map_heap()
+    };
     {
         let mut heap = HEAP.lock();
         assert_eq!(heap.base, 0, "heap: init called twice");
@@ -1526,7 +1540,7 @@ mod tests {
         ] {
             counter.store(0, Ordering::SeqCst);
         }
-        let cores = crate::arch::x86_64::smp::cores();
+        let cores = crate::arch::smp::cores();
         let threads: Vec<_> = (0..PARKED_THREADS)
             .map(|i| {
                 crate::sched::spawn_kernel_on(i % cores, scope_sleeper, "scope-sleeper")

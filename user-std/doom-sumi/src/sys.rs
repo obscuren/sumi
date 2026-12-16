@@ -327,6 +327,9 @@ fn close_all(handles: &[Handle], info: &MsgInfo) {
 fn crash() -> ! {
     // SAFETY: none: this faults, on purpose; the kernel ends the process.
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("str wzr, [{p}]", p = in(reg) 0usize, options(nostack));
+        #[cfg(target_arch = "x86_64")]
         core::arch::asm!("mov dword ptr [{p}], 0", p = in(reg) 0usize, options(nostack));
     }
     unreachable!("a write to address 0 faults")

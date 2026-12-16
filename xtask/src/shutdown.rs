@@ -27,8 +27,8 @@ pub(super) fn task<'a>(
         },
     )
 }
-pub(super) fn run(root: &Path) -> Result<ExitCode, String> {
-    let image = image::compile(root, false, image::Ramdisk::Login)?;
+pub(super) fn run(root: &Path, guest: guest::Guest) -> Result<ExitCode, String> {
+    let image = image::test_image(root, guest, image::Ramdisk::Login)?;
     for cancel in [false, true] {
         let place = Place {
             root,
@@ -55,124 +55,7 @@ fn check(place: &Place, image: &image::Image, cancel: bool) -> Result<(), String
             180,
         )
     };
-    let mut s = FUDE_LOGIN.to_vec();
-    s.push(Seen {
-        tag: "init",
-        text: "verifytest ended (exited with 0)",
-    });
-    let prompt = [
-        Expect {
-            tag: "dispd",
-            text: "prompt on 2",
-        },
-        Type("sumi-test-password\n"),
-    ];
-    if cancel {
-        s.extend([
-            Type("shutdown now 2> /tmp/no.out\n"),
-            Expect {
-                tag: "checker",
-                text: "no.out: shutdown: run it with sudo",
-            },
-            Type("sudo shutdown +5 test message\n"),
-        ]);
-        s.extend(prompt);
-        s.extend([
-            Expect {
-                tag: "init",
-                text: "power off in 300 s",
-            },
-            Expect {
-                tag: "dispd",
-                text: "notice: scheduled power off at",
-            },
-            Seen {
-                tag: "dispd",
-                text: "to 5 screens",
-            },
-            Seen {
-                tag: "console2",
-                text: "console 2: broadcast shown",
-            },
-            Type("sudo shutdown -c\n"),
-        ]);
-        s.extend(prompt);
-        s.extend([
-            Expect {
-                tag: "init",
-                text: "power off cancelled",
-            },
-            Expect {
-                tag: "dispd",
-                text: "notice: cancelled power off",
-            },
-            Type("sudo shutdown -c 2> /tmp/again.out\n"),
-        ]);
-        s.extend(prompt);
-        s.extend([
-            Expect {
-                tag: "checker",
-                text: "again.out: shutdown: no shutdown is pending",
-            },
-            Type("sudo reboot\n"),
-        ]);
-    } else {
-        s.push(Type("echo kept > ~/sd; sudo shutdown now\n"));
-    }
-    s.extend(prompt);
-    s.push(Expect {
-        tag: "privd",
-        text: if cancel {
-            "run-as-root reboot for shelltest: granted"
-        } else {
-            "run-as-root shutdown for shelltest: granted"
-        },
-    });
-    s.push(Allow {
-        tag: "logind",
-        text: "session 1 ended",
-    });
-    s.push(Expect {
-        tag: "init",
-        text: if cancel {
-            "reboot: stopping the system"
-        } else {
-            "power off: stopping the system"
-        },
-    });
-    for text in [
-        "checker did not stop within 2 s; killed",
-        "stopped consoles",
-        "stopped privd",
-        "stopped logind",
-        "stopped ramfsd",
-        "stopped accountd",
-    ] {
-        s.push(Expect { tag: "init", text });
-    }
-    s.push(Expect {
-        tag: "kurafsd",
-        text: "pool closed clean at commit",
-    });
-    for text in [
-        "stopped kurafsd",
-        "stopped logscreen",
-        "stopped dispd",
-        "stopped devd",
-    ] {
-        s.push(Expect { tag: "init", text });
-    }
-    s.extend([
-        Expect {
-            tag: "power",
-            text: if cancel {
-                "restarting through acpi reset register"
-            } else {
-                "powering off"
-            },
-        },
-        Ends { within_s: 90 },
-    ]);
+    let s = shutdown_script(cancel);
     boot(&s)?;
     if !cancel {
         let mut read = FUDE_LOGIN.to_vec();
@@ -207,13 +90,17 @@ fn check(place: &Place, image: &image::Image, cancel: bool) -> Result<(), String
     Ok(())
 }
 
-pub(super) fn desktop_run(root: &Path, pressure: bool) -> Result<ExitCode, String> {
+pub(super) fn desktop_run(
+    root: &Path,
+    pressure: bool,
+    guest: guest::Guest,
+) -> Result<ExitCode, String> {
     let (name, image) = if pressure {
-        ("desktop-pressure", image::pressure_image(root)?)
+        ("desktop-pressure", image::pressure_image(root, guest)?)
     } else {
         (
             "desktop-power",
-            image::compile(root, false, image::Ramdisk::Graphical)?,
+            image::test_image(root, guest, image::Ramdisk::Graphical)?,
         )
     };
     let place = Place {
@@ -592,7 +479,7 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
     ]);
     qemu::run_until(
         cmd,
-        &script,
+        &guest_steps(image.guest, &script),
         &[
             ("init", "did not stop within"),
             ("logind", "desktop broker disconnected"),
@@ -688,5 +575,216 @@ fn check_desktop_pool(path: &Path, pressure: bool) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+fn shutdown_script(cancel: bool) -> Vec<Step<'static>> {
+    let mut s = FUDE_LOGIN.to_vec();
+    s.push(Seen {
+        tag: "init",
+        text: "verifytest ended (exited with 0)",
+    });
+    let prompt = [
+        Expect {
+            tag: "dispd",
+            text: "prompt on 2",
+        },
+        Type("sumi-test-password\n"),
+    ];
+    if cancel {
+        s.extend([
+            Type("shutdown now 2> /tmp/no.out\n"),
+            Expect {
+                tag: "checker",
+                text: "no.out: shutdown: run it with sudo",
+            },
+            Type("sudo shutdown +5 test message\n"),
+        ]);
+        s.extend(prompt);
+        s.extend([
+            Expect {
+                tag: "init",
+                text: "power off in 300 s",
+            },
+            Expect {
+                tag: "dispd",
+                text: "notice: scheduled power off at",
+            },
+            Seen {
+                tag: "dispd",
+                text: "to 5 screens",
+            },
+            Seen {
+                tag: "console2",
+                text: "console 2: broadcast shown",
+            },
+            Type("sudo shutdown -c\n"),
+        ]);
+        s.extend(prompt);
+        s.extend([
+            Expect {
+                tag: "init",
+                text: "power off cancelled",
+            },
+            Expect {
+                tag: "dispd",
+                text: "notice: cancelled power off",
+            },
+            Type("sudo shutdown -c 2> /tmp/again.out\n"),
+        ]);
+        s.extend(prompt);
+        s.extend([
+            Expect {
+                tag: "checker",
+                text: "again.out: shutdown: no shutdown is pending",
+            },
+            Type("sudo reboot\n"),
+        ]);
+    } else {
+        s.push(Type("echo kept > ~/sd; sudo shutdown now\n"));
+    }
+    s.extend(prompt);
+    s.push(Expect {
+        tag: "privd",
+        text: if cancel {
+            "run-as-root reboot for shelltest: granted"
+        } else {
+            "run-as-root shutdown for shelltest: granted"
+        },
+    });
+    s.push(Allow {
+        tag: "logind",
+        text: "session 1 ended",
+    });
+    s.push(Expect {
+        tag: "init",
+        text: if cancel {
+            "reboot: stopping the system"
+        } else {
+            "power off: stopping the system"
+        },
+    });
+    for text in [
+        "checker did not stop within 2 s; killed",
+        "stopped consoles",
+        "stopped privd",
+        "stopped logind",
+        "stopped ramfsd",
+        "stopped accountd",
+    ] {
+        s.push(Expect { tag: "init", text });
+    }
+    s.push(Expect {
+        tag: "kurafsd",
+        text: "pool closed clean at commit",
+    });
+    for text in [
+        "stopped kurafsd",
+        "stopped logscreen",
+        "stopped dispd",
+        "stopped devd",
+    ] {
+        s.push(Expect { tag: "init", text });
+    }
+    s.extend([
+        Expect {
+            tag: "power",
+            text: if cancel {
+                "restarting through acpi reset register"
+            } else {
+                "powering off"
+            },
+        },
+        Ends { within_s: 90 },
+    ]);
+    s
+}
+
+/// Exchange just the offline Kura disk. The ESP, firmware variables and
+/// monitor are private to each boot. Refresh sealed binaries for the new ISA
+/// without copying user files through the host.
+pub(super) fn exchange(root: &Path) -> Result<(), String> {
+    let _x86 = lock_esp(root)?;
+    let _arm = lock_dir(root.join("target/sumi/aarch64"))?;
+    let x86 = image::test_image(root, guest::Guest::X86, image::Ramdisk::Login)?.shutdown_test()?;
+    let arm = image::test_image(root, guest::Guest::Arm, image::Ramdisk::Login)?.shutdown_test()?;
+    let mut previous: Option<PathBuf> = None;
+    for (n, image) in [&x86, &arm, &x86].into_iter().enumerate() {
+        let name = format!("exchange-{n}");
+        let files = boot_files(root, &name, image)?;
+        let disk = root.join(&files.disk);
+        let sys = image.sys().ok_or("exchange image lacks sealed system")?;
+        if let Some(from) = previous {
+            fs::copy(&from, &disk).map_err(|e| format!("copying detached Kura disk: {e}"))?;
+            kura::sync_sys(&disk, sys, kura::now_ns())?;
+        }
+        kura::check_sys_files(&disk, sys)?;
+        let place = Place {
+            root,
+            files,
+            console: Console::live(),
+        };
+        let mut steps = shutdown_script(false);
+        if n != 0 {
+            steps.retain(|step| {
+                !matches!(
+                    step,
+                    Seen {
+                        tag: "kurafsd",
+                        text: "homes made: 4"
+                    }
+                )
+            });
+            steps.insert(
+                0,
+                Forbid {
+                    tag: "kurafsd",
+                    text: "homes made:",
+                },
+            );
+        }
+        let write = steps
+            .iter()
+            .position(|s| matches!(s, Type("echo kept > ~/sd; sudo shutdown now\n")))
+            .ok_or("missing shutdown write")?;
+        steps[write] = Type(match n {
+            0 => "echo x86 > ~/sd; sudo shutdown now\n",
+            1 => "echo arm >> ~/sd; sudo shutdown now\n",
+            _ => "sudo shutdown now\n",
+        });
+        if n != 0 {
+            let mut read = vec![
+                Type("cat ~/sd > /tmp/after.out\n"),
+                Expect {
+                    tag: "checker",
+                    text: "after.out: x86",
+                },
+            ];
+            if n == 2 {
+                read.push(Expect {
+                    tag: "checker",
+                    text: "after.out: arm",
+                });
+            }
+            steps.splice(write..write, read);
+        }
+        monitored_login_boot(
+            &place,
+            image,
+            &steps,
+            &[
+                ("init", "notice not shown"),
+                ("kurafsd", "pool close failed"),
+            ],
+            180,
+        )?;
+        let report = kura::check_image(&disk)?;
+        if !report.is_clean() {
+            return Err(format!("exchange {n}: {report:?}"));
+        }
+        kura::check_sys_files(&disk, sys)?;
+        previous = Some(disk);
+    }
+    println!("xtask: Kura x86 → ARM → x86 exchange passed");
     Ok(())
 }

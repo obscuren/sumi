@@ -24,6 +24,27 @@ use crate::sys::pal::{EXIT_NO_MEMORY_AT_START, startup, tls};
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn _start() -> ! {
+
+    #[cfg(target_arch="aarch64")]
+    core::arch::naked_asm!(
+        ".weak __ehdr_start",
+        ".weak _DYNAMIC",
+        "mov x29, xzr",
+        "mov x19, sp",
+        "adrp x20, __ehdr_start",
+        "add x20, x20, :lo12:__ehdr_start",
+        "mov x0, x20",
+        "adrp x1, _DYNAMIC",
+        "add x1, x1, :lo12:_DYNAMIC",
+        "bl {relocate}",
+        "mov x0, x19",
+        "mov x1, x20",
+        "bl {start}",
+        "brk #0",
+        relocate = sym relocate_or_exit,
+        start = sym start,
+    );
+    #[cfg(target_arch="x86_64")]
     core::arch::naked_asm!(
         ".weak __ehdr_start",
         ".weak _DYNAMIC",

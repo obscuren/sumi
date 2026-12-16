@@ -89,7 +89,7 @@ const DT_RELAENT: u64 = 9;
 const DT_RELRSZ: u64 = 35;
 const DT_RELR: u64 = 36;
 const DT_RELRENT: u64 = 37;
-const R_X86_64_RELATIVE: u32 = 8;
+const RELATIVE: u32 = crate::Machine::TARGET.relative();
 /// The size of a `DT_RELA` entry.
 const RELA_ENTRY: u64 = 24;
 /// The size of a `DT_RELR` entry.
@@ -235,7 +235,7 @@ unsafe fn apply(base: usize, dynamic: *const u64, skip_others: bool) -> Result<(
             )
         };
         let kind = info as u32;
-        if kind == R_X86_64_RELATIVE {
+        if kind == RELATIVE {
             let place = base.wrapping_add(offset) as *mut u64;
             // SAFETY: the caller's contract: a place the table names is writable.
             unsafe { place.write_unaligned(base.wrapping_add(addend)) };

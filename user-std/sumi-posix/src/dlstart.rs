@@ -88,6 +88,24 @@ struct Words {
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _dlstart() -> ! {
+    #[cfg(target_arch = "aarch64")]
+    naked_asm!(
+        ".hidden __ehdr_start", ".hidden _DYNAMIC",
+        "mov x29, xzr",
+        "mov x19, x1", "mov x20, x2",
+        "adrp x21, __ehdr_start", "add x21, x21, :lo12:__ehdr_start",
+        "mov x0, x21", "adrp x1, _DYNAMIC", "add x1, x1, :lo12:_DYNAMIC",
+        "bl {relocate}",
+        "mov x0, x21", "mov x1, x19", "mov x2, x20", "bl {start}",
+        // AAPCS64 returns Words in x0 and x1. Round the new stack down.
+        "add x2, x1, #1", "and x2, x2, #-2", "sub sp, sp, x2, lsl #3",
+        "mov x2, sp", "cbz x1, 3f",
+        "2:", "ldr x3, [x0], #8", "str x3, [x2], #8",
+        "subs x1, x1, #1", "b.ne 2b",
+        "3:", "mov x0, x21", "mov x1, sp", "bl {dls2}", "brk #0",
+        relocate=sym relocate_or_exit, start=sym dl_start, dls2=sym __dls2,
+    );
+    #[cfg(target_arch = "x86_64")]
     naked_asm!(
         ".hidden __ehdr_start",
         ".hidden _DYNAMIC",

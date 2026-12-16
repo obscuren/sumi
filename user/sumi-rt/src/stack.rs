@@ -63,6 +63,9 @@ fn stack_pointer() -> u64 {
     let sp: u64;
     // SAFETY: copies the stack pointer into a register; reads and writes no memory.
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("mov {}, sp", out(reg) sp,options(nomem,nostack,preserves_flags));
+        #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "mov {}, rsp",
             out(reg) sp,

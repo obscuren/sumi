@@ -3,13 +3,12 @@
 //! `range_race`, in ring 3) and the kernel's own (the page tables, the records' counts on
 //! their objects, and what a call leaves when the job cannot pay for it).
 
+use crate::arch::vm::{VirtAddr,PageTableFlags};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use sumi_abi::{Error, JobLimits, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, rights};
-use x86_64::VirtAddr;
-use x86_64::structures::paging::PageTableFlags;
 
 use super::{Exited, Killed, child_job, ended, ended_within, receive, send, start_with};
 use crate::ktest::ktest;
@@ -51,8 +50,17 @@ fn pages_object(job: &Arc<Job>, pages: u64, first: u8) -> Arc<MemoryObject> {
 fn code_object(job: &Arc<Job>, pages: u64) -> Arc<MemoryObject> {
     let vmo = MemoryObject::create(job, pages * PAGE).expect("room for a memory object");
     for page in 0..pages {
-        vmo.write(page * PAGE, &[0xb8, 42 + page as u8, 0, 0, 0, 0xc3])
-            .expect("in range");
+        #[cfg(target_arch = "aarch64")]
+        let code = {
+            // mov w0,#(42+page), ret
+            let mut code = [0u8; 8];
+            code[..4].copy_from_slice(&(0x52800000 | ((42 + page as u32) << 5)).to_le_bytes());
+            code[4..].copy_from_slice(&0xd65f03c0u32.to_le_bytes());
+            code
+        };
+        #[cfg(target_arch = "x86_64")]
+        let code = [0xb8, 42 + page as u8, 0, 0, 0, 0xc3];
+        vmo.write(page * PAGE, &code).expect("in range");
     }
     vmo
 }
@@ -138,7 +146,7 @@ fn said(ctl: &Arc<End>, step: &[u8], process: &Arc<Process>) {
 }
 
 /// The frame and the flags `addr` is mapped with in `process`, if it is mapped.
-fn mapped_at(process: &Process, addr: u64) -> Option<(x86_64::PhysAddr, PageTableFlags)> {
+fn mapped_at(process: &Process, addr: u64) -> Option<(crate::arch::vm::PhysAddr, PageTableFlags)> {
     process.space().translate(VirtAddr::new(addr))
 }
 
@@ -271,7 +279,7 @@ ktest!(unmap_middle_splits, {
     );
     assert!(
         log.contains("user range_rules: killed by #PF page fault at 0x")
-            && log.contains(", cr2 0x10001000"),
+            && log.contains(&super::fault_address(0x10001000)),
         "log:\n{log}"
     );
     assert_eq!(job.usage(), JobLimits::default());
@@ -306,7 +314,7 @@ ktest!(protect_only_down, {
     );
     assert!(
         log.contains("user range_rules: killed by #PF page fault at 0x")
-            && log.contains(", cr2 0x10002000"),
+            && log.contains(&super::fault_address(0x10002000)),
         "log:\n{log}"
     );
     assert_eq!(job.usage(), JobLimits::default());
@@ -547,7 +555,7 @@ fn assert_shared_saves(elf: &[u8], frames_shared: u64, frames_copied: u64) {
 }
 
 /// Whether `frame` is a page of `object`.
-fn page_of(object: &MemoryObject, frame: x86_64::PhysAddr) -> bool {
+fn page_of(object: &MemoryObject, frame: crate::arch::vm::PhysAddr) -> bool {
     (0..object.page_count()).any(|page| object.frame(page) == frame)
 }
 
@@ -921,7 +929,7 @@ fn report_race(test: &str, log: &str) {
         .find(|line| line.contains(" through, "))
         .unwrap_or_else(|| panic!("{test}: no line with the counts; log:\n{log}"));
     let line = line.trim_end_matches("\\x0a");
-    crate::arch::x86_64::serial::serial_println!("{test}: {line}");
+    crate::arch::serial::serial_println!("{test}: {line}");
     let crossed = line
         .split(", ")
         .find_map(|part| part.trim().strip_suffix(" crossed"))
@@ -950,7 +958,7 @@ fn race_ends_in_a_fault(test: &str, mode: &[u8], held: &str) {
     report_race(test, &log);
     assert!(
         log.contains("user range_race: killed by #PF page fault at 0x")
-            && log.contains(", cr2 0x10000000"),
+            && log.contains(&super::fault_address(0x10000000)),
         "log:\n{log}"
     );
     assert_eq!(job.usage(), JobLimits::default());

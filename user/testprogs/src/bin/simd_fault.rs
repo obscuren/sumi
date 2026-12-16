@@ -11,12 +11,18 @@
 
 use core::arch::asm;
 
+#[cfg(target_arch = "aarch64")]
+use sumi_rt as _;
+#[cfg(target_arch = "x86_64")]
 use sumi_rt::bootstrap;
 
 /// MXCSR's divide-by-zero flag (ZE) and mask (ZM).
+#[cfg(target_arch = "x86_64")]
 const MXCSR_ZE: u32 = 1 << 2;
+#[cfg(target_arch = "x86_64")]
 const MXCSR_ZM: u32 = 1 << 9;
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
@@ -58,4 +64,18 @@ fn main() -> i64 {
         )
     };
     if after & MXCSR_ZE != 0 { 2 } else { 1 }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(no_mangle)]
+fn main() -> i64 {
+    let after: u64;
+    // SAFETY: this test process deliberately enables divide-by-zero traps.
+    // Implementations without trapping support still set DZC in FPSR.
+    unsafe {
+        asm!("msr fpsr,xzr","msr fpcr,{enable}","isb","fmov s0,#1.0",
+             "fmov s1,wzr","fdiv s0,s0,s1","mrs {after},fpsr",
+             enable=in(reg)1u64<<9,after=out(reg)after,out("v0") _,out("v1") _,options(nostack));
+    }
+    if after & 2 != 0 { 2 } else { 1 }
 }

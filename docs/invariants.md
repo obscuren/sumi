@@ -1,5 +1,7 @@
 # Sumi invariants
 
+See [ARM platform invariants](arm64.md#platform-invariants) for the corresponding ARM boot, interrupt, memory, and device rules.
+
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
 **As of 15 December 2026** · Kura Stage 4 and shutdown on the Codex desktop integration branch. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).

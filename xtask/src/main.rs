@@ -1,11 +1,13 @@
 //! Build and run orchestration for Sumi: `cargo xtask <build|run|test|ktest|screenshot|musl|tcc|doctor>`.
 
 mod accounts;
+mod arm_boot;
 mod c;
 mod completions;
 mod desktop;
 mod doctor;
 mod doom;
+mod guest;
 mod image;
 mod kibi;
 mod kura;
@@ -26,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--console] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh]   (the Kura disk target/sumi/kura.img: made, or kept if it is one)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
+const USAGE: &str = "usage: cargo xtask [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-exchange\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--console] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh]   (the Kura disk target/sumi/kura.img: made, or kept if it is one)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -42,7 +44,10 @@ fn workspace_root() -> PathBuf {
 /// boot each other's images. Held until the returned file is dropped, i.e. across a whole
 /// command (its parallel boots included).
 fn lock_esp(root: &Path) -> Result<File, String> {
-    let dir = root.join("target/sumi");
+    lock_dir(root.join("target/sumi"))
+}
+
+fn lock_dir(dir: PathBuf) -> Result<File, String> {
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let path = dir.join("xtask.lock");
     let file = File::options()
@@ -88,26 +93,159 @@ fn run_profile(console: bool, mut cmdline: String) -> (image::Ramdisk, String) {
 }
 
 fn run() -> Result<ExitCode, String> {
-    let mut args = std::env::args().skip(1);
+    let (selected, rest) = guest::options(std::env::args().skip(1))?;
+    let mut args = rest.into_iter();
     let cmd = args.next().ok_or(USAGE)?;
+    if cmd == "kura-exchange" {
+        if selected.is_some() || args.next().is_some() {
+            return Err("kura-exchange runs both guests and takes no options".into());
+        }
+        shutdown::exchange(&workspace_root())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let guest = match selected {
+        Some(g) => g,
+        None => guest::Guest::native()?,
+    };
+    if matches!(
+        cmd.as_str(),
+        "bare-check" | "std-check" | "fude-check" | "kibi-check"
+    ) {
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        let root = workspace_root();
+        let _lock = match guest {
+            guest::Guest::Arm => lock_dir(root.join("target/sumi/aarch64"))?,
+            guest::Guest::X86 => lock_esp(&root)?,
+        };
+        match cmd.as_str() {
+            "bare-check" => user::check_bare(&root, guest)?,
+            "fude-check" => std_toolchain::fude_check(&root, guest)?,
+            "kibi-check" => std_toolchain::kibi_check(&root, guest)?,
+            _ => user::check_std(&root, guest)?,
+        }
+        println!("xtask: {cmd} passed for {}", guest.name());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if matches!(cmd.as_str(), "c-check" | "musl" | "tcc") && guest == guest::Guest::Arm {
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        let root = workspace_root();
+        let _lock = lock_dir(root.join(musl::ARM_OUT).with_file_name("musl-lock"))?;
+        if cmd == "c-check" {
+            let built = user::check_c(&root, guest)?;
+            println!(
+                "xtask: ARM C programs and libraries checked ({} files)",
+                built.sys.len()
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+        let sysroot = musl::build_for(guest, &root.join(musl::ARM_OUT))?;
+        println!("xtask: musl: {}", musl::check_for(guest, &sysroot)?);
+        if cmd == "tcc" {
+            let built = tcc::build(&root, &sysroot)?;
+            println!("xtask: tcc: {}", tcc::check_for(guest, &root, &built)?);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "hvf-check" {
+        if guest != guest::Guest::Arm || args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        hvf_check(&workspace_root())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "services-boot" {
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        let root = workspace_root();
+        let _lock = match guest {
+            guest::Guest::Arm => lock_dir(root.join("target/sumi/aarch64/services-boot"))?,
+            guest::Guest::X86 => lock_esp(&root)?,
+        };
+        let image = image::test_image(&root, guest, image::Ramdisk::Services)?;
+        let files = boot_files(&root, "services-only", &image)?;
+        let place = Place {
+            root: &root,
+            files,
+            console: Console::live(),
+        };
+        services_boot_check(&place, &image)?;
+        println!("xtask: services boot passed");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cmd == "fude-boot" && guest == guest::Guest::Arm {
+        let name = args
+            .next()
+            .ok_or("expected a Fude boot name, e.g. fude-libs")?;
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        let (_, lines) = FUDE_BOOTS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .ok_or("unknown Fude boot")?;
+        let root = workspace_root();
+        let _lock = lock_dir(root.join("target/sumi/aarch64/fude-lock"))?;
+        return arm_boot::launch(
+            &root,
+            false,
+            true,
+            String::new(),
+            true,
+            None,
+            None,
+            Some(lines),
+        );
+    }
+    if cmd == "boot-check" && guest == guest::Guest::Arm {
+        let root = workspace_root();
+        let _lock = lock_dir(root.join("target/sumi/aarch64/boot-check"))?;
+        return arm_boot::check(&root, args);
+    }
+    if guest == guest::Guest::Arm
+        && !matches!(
+            cmd.as_str(),
+            "build"
+                | "run"
+                | "kura-image"
+                | "kura-check"
+                | "fude-eye"
+                | "doom-boot"
+                | "desktop"
+                | "shutdown-boot"
+                | "desktop-power"
+                | "desktop-pressure"
+                | "screenshot"
+                | "test"
+                | "ktest"
+                | "doctor"
+                | "fetch-doom"
+        )
+    {
+        return Err(format!("{cmd}: unknown command for aarch64"));
+    }
     if cmd == "screenshot" {
-        return screenshot(args);
+        return screenshot(args, guest);
     }
     if cmd == "ktest" {
-        return ktest(args);
+        return ktest(args, guest);
     }
     if cmd == "doctor" {
         if let Some(arg) = args.next() {
             return Err(format!("unknown argument `{arg}`\n{USAGE}"));
         }
-        return doctor::run(&workspace_root());
+        return doctor::run(&workspace_root(), guest);
     }
     if cmd == "kura-image" || cmd == "kura-check" {
         let root = workspace_root();
         let clean = if cmd == "kura-image" {
-            kura::image_command(&root, args, USAGE)?
+            kura::image_command(&root, guest, args, USAGE)?
         } else {
-            kura::check_command(&root, args, USAGE)?
+            kura::check_command(&root, guest, args, USAGE)?
         };
         return Ok(if clean {
             ExitCode::SUCCESS
@@ -130,11 +268,13 @@ fn run() -> Result<ExitCode, String> {
     let mut headless = false;
     let mut timeout = None;
     let mut boots_only = false;
+    let mut all_arch = false;
     let mut jobs_flag = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--cmdline" => cmdline = args.next().ok_or("--cmdline needs a value")?,
-            "--boots" => boots_only = true,
+            "--boots" if cmd == "test" => boots_only = true,
+            "--all-arch" if cmd == "test" && !all_arch => all_arch = true,
             "--jobs" => jobs_flag = Some(args.next().ok_or("--jobs needs a value")?),
             "--headless" => headless = true,
             "--control" if cmd == "desktop" => control = true,
@@ -168,6 +308,98 @@ fn run() -> Result<ExitCode, String> {
     };
 
     let root = workspace_root();
+    if cmd == "test" {
+        if all_arch && (selected.is_some() || boots_only) {
+            return Err("--all-arch cannot be combined with --arch or --boots".into());
+        }
+        let targets = if all_arch {
+            &[guest::Guest::X86, guest::Guest::Arm][..]
+        } else {
+            std::slice::from_ref(&guest)
+        };
+        let mut success = true;
+        for &target in targets {
+            println!("xtask: running {} tests", target.name());
+            if all_arch && !gate(&format!("doctor --arch {}", target.name()), doctor::run(&root, target)) {
+                success = false;
+            }
+            match test_guest(&root, target, jobs, boots_only) {
+                Ok(code) if code == ExitCode::SUCCESS => {}
+                Ok(_) => success = false,
+                Err(error) => {
+                    eprintln!("xtask: {}: {error}", target.name());
+                    success = false;
+                }
+            }
+            if all_arch {
+                let pressure = || {
+                    let _lock = guest_test_lock(&root, target)?;
+                    shutdown::desktop_run(&root, true, target)
+                };
+                success &= gate(&format!("desktop-pressure --arch {}", target.name()), pressure());
+            }
+        }
+        if all_arch {
+            let hvf = cfg!(target_os = "macos") && guest::Guest::native()? == guest::Guest::Arm;
+            success &= arm_boot::matrix(&root, hvf)?;
+            if let Err(e) = shutdown::exchange(&root) {
+                eprintln!("xtask: kura-exchange failed: {e}");
+                success = false;
+            }
+            if hvf && let Err(e) = hvf_check(&root) {
+                eprintln!("xtask: hvf-check failed: {e}");
+                success = false;
+            }
+        }
+        return Ok(if success {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+    if guest == guest::Guest::Arm {
+        if cmd == "doom-boot" {
+            return doom_boot_alone(&root, guest);
+        }
+        let scope = if cmd == "desktop" && graphical && headless {
+            "target/sumi/aarch64/login-lock"
+        } else if matches!(cmd.as_str(), "run" | "build") || (cmd == "desktop" && graphical) {
+            "target/sumi/aarch64/system-lock"
+        } else if cmd == "desktop" {
+            "target/sumi/aarch64/desktop-lock"
+        } else {
+            "target/sumi/aarch64"
+        };
+        let _lock = lock_dir(root.join(scope))?;
+        if matches!(cmd.as_str(), "desktop-power" | "desktop-pressure") {
+            return shutdown::desktop_run(&root, cmd == "desktop-pressure", guest);
+        }
+        if cmd == "fude-eye" {
+            return fude_eye(&root, guest);
+        }
+        if cmd == "shutdown-boot" {
+            return shutdown::run(&root, guest);
+        }
+        let login = cmd == "desktop";
+        if login && !graphical {
+            return desktop::launch(
+                guest, &root, headless, large, control, faults, terminal, timeout,
+            );
+        }
+        if login && (control || faults || terminal) {
+            return Err("use --login without --terminal, --control or --faults".into());
+        }
+        return arm_boot::launch(
+            &root,
+            cmd == "build",
+            console,
+            cmdline,
+            headless,
+            timeout,
+            login.then_some(large),
+            None,
+        );
+    }
     let _lock = lock_esp(&root)?;
     match cmd.as_str() {
         "build" => {
@@ -212,9 +444,11 @@ fn run() -> Result<ExitCode, String> {
             }
             desktop::login::launch(&root, headless, large, timeout, &cmdline)
         }
-        "desktop" => desktop::launch(&root, headless, large, control, faults, terminal, timeout),
-        "fude-eye" => fude_eye(&root),
-        "doom-boot" => doom_boot_alone(&root),
+        "desktop" => desktop::launch(
+            guest, &root, headless, large, control, faults, terminal, timeout,
+        ),
+        "fude-eye" => fude_eye(&root, guest),
+        "doom-boot" => doom_boot_alone(&root, guest),
         "musl" => {
             let sysroot = musl::build(&root.join(musl::OUT))?;
             println!("xtask: musl: {}", musl::check(&sysroot)?);
@@ -228,26 +462,19 @@ fn run() -> Result<ExitCode, String> {
             println!("xtask: tcc: {}", tcc::check(&root, &built)?);
             Ok(ExitCode::SUCCESS)
         }
-        "fude-check" => {
-            std_toolchain::fude_check(&root)?;
-            println!("xtask: fude-check passed");
-            Ok(ExitCode::SUCCESS)
+        "desktop-power" | "desktop-pressure" => {
+            shutdown::desktop_run(&root, cmd == "desktop-pressure", guest)
         }
-        "kibi-check" => {
-            std_toolchain::kibi_check(&root)?;
-            println!("xtask: kibi-check passed");
-            Ok(ExitCode::SUCCESS)
-        }
-        "test" if boots_only => boots(&root, jobs),
-        "desktop-power" | "desktop-pressure" => shutdown::desktop_run(&root, cmd == "desktop-pressure"),
-        "shutdown-boot" => shutdown::run(&root),
-        "test" => test(&root, jobs),
+        "shutdown-boot" => shutdown::run(&root, guest),
         _ => Err(format!("unknown command `{cmd}`\n{USAGE}")),
     }
 }
 
 /// `cargo xtask screenshot <out.png> [--after <secs>]`: boots headless and saves a screendump.
-fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+fn screenshot(
+    mut args: impl Iterator<Item = String>,
+    guest: guest::Guest,
+) -> Result<ExitCode, String> {
     let out = PathBuf::from(args.next().ok_or(USAGE)?);
     let mut after = 20;
     while let Some(arg) = args.next() {
@@ -263,6 +490,15 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
         }
     }
     let root = workspace_root();
+    if guest == guest::Guest::Arm {
+        let _lock = lock_dir(root.join("target/sumi/aarch64"))?;
+        let image = image::test_image(&root, guest, image::Ramdisk::Normal)?;
+        let files = boot_files(&root, "screenshot", &image)?;
+        image::assemble(&root, &image, "", None, &files)?;
+        qemu::screenshot(&root, &files, &out, after)?;
+        println!("xtask: wrote {}", out.display());
+        return Ok(ExitCode::SUCCESS);
+    }
     let _lock = lock_esp(&root)?;
     let image = image::build(&root, "", false, image::Ramdisk::Normal)?;
     let disk = root.join(qemu::DISK_IMAGE);
@@ -277,7 +513,7 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
     if let Some(sys) = image.sys() {
         kura::sync_sys(&disk, sys, kura::now_ns())?;
     }
-    qemu::screenshot(&root, &out, after)?;
+    qemu::screenshot(&root, &Files::shared(), &out, after)?;
     println!("xtask: wrote {}", out.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -310,6 +546,12 @@ fn parse_jobs(flag: Option<&str>, env: Option<&str>) -> Result<usize, String> {
 /// Where each test boot keeps its own files ([`Files::in_dir`]), in a directory named after
 /// the boot, relative to the workspace root.
 const BOOTS_DIR: &str = "target/sumi/boots";
+fn boot_parent(guest: guest::Guest) -> &'static str {
+    match guest {
+        guest::Guest::Arm => "target/arm-boots",
+        guest::Guest::X86 => BOOTS_DIR,
+    }
+}
 
 /// A boot name for the boot of the test `test`: `prefix` and the test's path without the
 /// crate (`::` as `.`; anything but letters, digits, `_`, `-` and `.` as `_`), so that it can
@@ -336,10 +578,15 @@ fn boot_name(prefix: &str, test: &str) -> String {
 /// decision C6), [`kura::KURA_DISK_BYTES`] long, its volume `sys` holding `image`'s `/sys`
 /// when the image has one ([`kura::sync_sys`]; phase 10 stage 4, R92).
 fn boot_files(root: &Path, name: &str, image: &image::Image) -> Result<Files, String> {
-    let dir = Path::new(BOOTS_DIR).join(name);
+    let parent = boot_parent(image.guest);
+    let dir = Path::new(parent).join(name);
     fs::create_dir_all(root.join(&dir))
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let files = Files::in_dir(&dir);
+    let mut files = Files::in_dir(&dir);
+    files.guest = image.guest;
+    if image.guest == guest::Guest::Arm {
+        files.cpu = arm_boot::launch_cpu(true)?;
+    }
     let disk = root.join(&files.disk);
     kura::make_image(
         &disk,
@@ -621,6 +868,70 @@ fn boot_ktest(
     Ok(status)
 }
 
+/// Keep the same service checks while selecting the actual device names and ABI.
+fn guest_steps<'a>(guest: guest::Guest, steps: &[qemu::Step<'a>]) -> Vec<qemu::Step<'a>> {
+    use qemu::Step;
+    let mut result = Vec::with_capacity(steps.len() + 1);
+    for mut step in steps.iter().copied() {
+        if guest == guest::Guest::Arm {
+            if step == I8042_BOUND {
+                result.push(Step::Seen {
+                    tag: "devd",
+                    text: "keyboard → /dev/kbd0",
+                });
+                result.push(Step::Seen {
+                    tag: "devd",
+                    text: "mouse → /dev/mouse0",
+                });
+                continue;
+            }
+            if let Step::Expect { text, .. }
+            | Step::SeenAfter { text, .. }
+            | Step::Await { text, .. }
+            | Step::Seen { text, .. }
+            | Step::Type(text) = &mut step
+            {
+                *text = match *text {
+                    "restarting through acpi reset register" => {
+                        "restarting through PSCI SYSTEM_RESET"
+                    }
+                    // AArch64 sets TPIDR_EL0 directly. Its first traced
+                    // startup operation is set_tid_address, not arch_prctl.
+                    "trace.out: sumi-posix: call 158" => "trace.out: sumi-posix: call 218",
+                    MEASURE_FB_LINE => ARM_MEASURE_FB_LINE,
+                    "seeded from RD" => "seeded from ",
+                    OTHER_LINKER_REFUSED => {
+                        // checker bounds the logged diagnostic. Verify the
+                        // complete prefix it can return for the longer ISA name.
+                        "its run-time linker is /sys/lib/ld-other.so.1; Sumi has only /sys/lib/ld-musl-aarch6"
+                    }
+                    "after 5 devctl restart i8042\n" => "after 5 devctl restart keyboard\n",
+                    "dc.out: restarted i8042" => "dc.out: restarted keyboard",
+                    "devctl  restarted i8042" => "devctl  restarted keyboard",
+                    "devctl restart i8042 > /tmp/dc.out\n" => {
+                        "devctl restart keyboard > /tmp/dc.out\n"
+                    }
+                    "devctl restart i8042\n" => "devctl restart keyboard\n",
+                    "devices.restart i8042 for guest: refused (policy)" => {
+                        "devices.restart keyboard for guest: refused (policy)"
+                    }
+                    "devices.restart i8042 for shelltest: granted (password)" => {
+                        "devices.restart keyboard for shelltest: granted (password)"
+                    }
+                    "devices.restart i8042 for test: granted (password)" => {
+                        "devices.restart keyboard for test: granted (password)"
+                    }
+                    "i8042 crashed (" => "keyboard crashed (",
+                    "i8042 → /dev/kbd0" => "keyboard → /dev/kbd0",
+                    other => other,
+                };
+            }
+        }
+        result.push(step);
+    }
+    result
+}
+
 /// The line the device manager logs once the PS/2 driver runs and its nodes are bound.
 const I8042_BOUND: qemu::Step = qemu::Step::Seen {
     tag: "devd",
@@ -858,7 +1169,7 @@ fn normal_boot_check(place: &Place, image: &image::Image) -> Result<(), String> 
     image::assemble(place.root, image, "", None, &place.files)?;
     qemu::run_until(
         qemu::headless_command(place.root, &place.files, qemu::CORES),
-        NORMAL_BOOT,
+        &guest_steps(image.guest, NORMAL_BOOT),
         &fail_on(NORMAL_BOOT_FAIL_ON),
         false,
         Duration::from_secs(NORMAL_BOOT_TIMEOUT),
@@ -1394,9 +1705,11 @@ fn kura_snapshot_check(
     source: &Files,
 ) -> Result<(), String> {
     use sumi_kurafs::{Mode, ROOT_OBJ, SnapshotKind, SnapshotRequest};
-    let dir = Path::new(BOOTS_DIR).join(format!("{name}-saved"));
+    let dir = Path::new(boot_parent(source.guest)).join(format!("{name}-saved"));
     fs::create_dir_all(place.root.join(&dir)).map_err(|e| e.to_string())?;
-    let files = Files::in_dir(&dir);
+    let mut files = Files::in_dir(&dir);
+    files.guest = source.guest;
+    files.cpu = source.cpu;
     let path = place.root.join(&files.disk);
     fs::copy(place.root.join(&source.disk), &path).map_err(|e| e.to_string())?;
     let mut pool = kura::open_pool(&path, Mode::ReadWrite)?;
@@ -1645,7 +1958,7 @@ fn services_boot_check(place: &Place, image: &image::Image) -> Result<(), String
         .arg(format!("unix:{},server,nowait", monitor.display()));
     qemu::run_until(
         cmd,
-        SERVICES_BOOT,
+        &guest_steps(image.guest, SERVICES_BOOT),
         &fail_on(SERVICES_BOOT_FAIL_ON),
         false,
         Duration::from_secs(SERVICES_BOOT_TIMEOUT),
@@ -2040,7 +2353,7 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
         .arg(format!("unix:{},server,nowait", monitor.display()));
     qemu::run_until(
         cmd,
-        CONSOLES_BOOT,
+        &guest_steps(image.guest, CONSOLES_BOOT),
         &fail_on(CONSOLES_BOOT_FAIL_ON),
         false,
         Duration::from_secs(CONSOLES_BOOT_TIMEOUT),
@@ -3007,7 +3320,7 @@ fn monitored_login_boot(
         .arg(format!("unix:{},server,nowait", monitor.display()));
     qemu::run_until(
         cmd,
-        script,
+        &guest_steps(image.guest, script),
         fail,
         false,
         Duration::from_secs(timeout),
@@ -7764,11 +8077,23 @@ struct DoomImages {
 }
 
 /// Both Doom images use test accounts. With no local game return `None`, said ([`doom::SKIPPED`]).
-fn doom_image(root: &Path) -> Result<Option<DoomImages>, String> {
+fn doom_image(root: &Path, arm: Option<&image::ArmImages>) -> Result<Option<DoomImages>, String> {
     match doom::configured(root, doom::conf_var()?.as_deref())? {
         Some(doom) => {
-            let (console, graphical) = image::compile_doom(root, &doom)?;
-            Ok(Some(DoomImages { game: doom, console, graphical }))
+            let (console, graphical) = if let Some(images) = arm {
+                let _lock = lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
+                (
+                    images.compile_with(root, image::Ramdisk::Doom, Some(&doom))?,
+                    images.compile_with(root, image::Ramdisk::Graphical, Some(&doom))?,
+                )
+            } else {
+                image::compile_doom(root, &doom)?
+            };
+            Ok(Some(DoomImages {
+                game: doom,
+                console,
+                graphical,
+            }))
         }
         None => {
             println!("{}", doom::SKIPPED);
@@ -7804,8 +8129,21 @@ fn desktop_doom_boot<'a>(root: &'a Path, live: bool, image: &'a image::Image) ->
 
 /// `cargo xtask doom-boot` checks both the desktop and console. Reports `doom skipped` if Doom is
 /// not configured.
-fn doom_boot_alone(root: &Path) -> Result<ExitCode, String> {
-    let Some(images) = doom_image(root)? else {
+fn doom_boot_alone(root: &Path, guest: guest::Guest) -> Result<ExitCode, String> {
+    let _guard = if guest == guest::Guest::Arm {
+        Some(lock_dir(root.join("target/sumi/aarch64/doom"))?)
+    } else {
+        None
+    };
+    let arm = if guest == guest::Guest::Arm
+        && doom::configured(root, doom::conf_var()?.as_deref())?.is_some()
+    {
+        let _lock = lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
+        Some(image::ArmImages::new(root)?)
+    } else {
+        None
+    };
+    let Some(images) = doom_image(root, arm.as_ref())? else {
         return Ok(ExitCode::SUCCESS);
     };
     let started = Instant::now();
@@ -7827,9 +8165,9 @@ fn doom_boot_alone(root: &Path) -> Result<ExitCode, String> {
 /// a peek, the completion menu, history search) and `sudo fude` with Ctrl+C in it, and a PNG
 /// screendump of console 2 after each part, in `target/sumi/boots/fude-eye/` (plan 7e Task 7,
 /// 7.5b Task 8: a look by eye, no assertions on the screen).
-fn fude_eye(root: &Path) -> Result<ExitCode, String> {
-    let image = image::compile(root, false, image::Ramdisk::Login)?;
-    let dir = root.join(BOOTS_DIR).join("fude-eye");
+fn fude_eye(root: &Path, guest: guest::Guest) -> Result<ExitCode, String> {
+    let image = image::test_image(root, guest, image::Ramdisk::Login)?;
+    let dir = root.join(boot_parent(guest)).join("fude-eye");
     let dumps: Vec<String> = [
         "pipeline",
         "jobs",
@@ -8029,18 +8367,28 @@ struct ServiceImages {
 
 impl ServiceImages {
     /// Builds them, one after another.
-    fn compile(root: &Path) -> Result<ServiceImages, String> {
+    fn compile(root: &Path, guest: guest::Guest) -> Result<ServiceImages, String> {
+        let arm = if guest == guest::Guest::Arm {
+            let _lock = lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
+            Some(image::ArmImages::new(root)?)
+        } else {
+            None
+        };
+        let compile = |which| match &arm {
+            Some(images) => images.compile(root, which),
+            None => image::compile(root, false, which),
+        };
         Ok(ServiceImages {
-            normal: image::compile(root, false, image::Ramdisk::Normal)?,
-            services: image::compile(root, false, image::Ramdisk::Services)?,
-            consoles: image::compile(root, false, image::Ramdisk::Consoles)?,
-            login: image::compile(root, false, image::Ramdisk::Login)?,
-            terminal: image::compile(root, false, image::Ramdisk::Terminal)?,
-            graphical: image::compile(root, false, image::Ramdisk::Graphical)?,
-            desktop: image::compile(root, false, image::Ramdisk::Desktop)?,
-            control: image::compile(root, false, image::Ramdisk::DesktopControl)?,
-            kura: image::compile(root, false, image::Ramdisk::Kura)?,
-            doom: doom_image(root)?,
+            normal: compile(image::Ramdisk::Normal)?,
+            services: compile(image::Ramdisk::Services)?,
+            consoles: compile(image::Ramdisk::Consoles)?,
+            login: compile(image::Ramdisk::Login)?,
+            terminal: compile(image::Ramdisk::Terminal)?,
+            graphical: compile(image::Ramdisk::Graphical)?,
+            desktop: compile(image::Ramdisk::Desktop)?,
+            control: compile(image::Ramdisk::DesktopControl)?,
+            kura: compile(image::Ramdisk::Kura)?,
+            doom: doom_image(root, arm.as_ref())?,
         })
     }
 }
@@ -8239,9 +8587,16 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
 
 /// `cargo xtask test --boots`: only the normal, services, consoles, login, desktop, fude and Kura boots
 /// (at most `jobs` at once), for running them again and again (no host tests, no ktests).
-fn boots(root: &Path, jobs: usize) -> Result<ExitCode, String> {
+fn boots(root: &Path, jobs: usize, guest: guest::Guest) -> Result<ExitCode, String> {
     let started = Instant::now();
-    let images = ServiceImages::compile(root)?;
+    let _doom_guard = if guest == guest::Guest::Arm
+        && doom::configured(root, doom::conf_var()?.as_deref())?.is_some()
+    {
+        Some(lock_dir(root.join("target/sumi/aarch64/doom"))?)
+    } else {
+        None
+    };
+    let images = ServiceImages::compile(root, guest)?;
     let boots_started = Instant::now();
     let ok = run_boots(jobs, service_boots(root, jobs == 1, &images));
     print_took(started, boots_started, jobs);
@@ -8292,16 +8647,21 @@ fn resolution(cmdline: &str) -> Option<image::Resolution> {
 }
 
 /// The kernel's boot line for the framebuffer at [`MEASURE_RESOLUTION`].
+const ARM_MEASURE_FB_LINE: &str = "1920x1200, stride 2048, 32 bpp";
 const MEASURE_FB_LINE: &str = "1920x1200, stride 1920, 32 bpp";
 
 /// Checks the output of the copy-cost boot: the framebuffer is 1920×1200, [`BLIT_COST_TEST`]
 /// ran alone and passed, and `blit_cost` logged its measurement; returns that line's message.
 fn check_blit_cost_boot(output: &str) -> Result<String, String> {
+    check_blit_for(output, MEASURE_FB_LINE)
+}
+
+fn check_blit_for(output: &str, expected: &str) -> Result<String, String> {
     let lines = || output.lines().map(qemu::strip_ansi);
     if !lines().any(|l| {
-        qemu::split_line(&l).is_some_and(|(t, m)| t == "fb" && m.contains(MEASURE_FB_LINE))
+        qemu::split_line(&l).is_some_and(|(t, m)| t == "fb" && m.contains(expected))
     }) {
-        return Err(format!("no `fb  {MEASURE_FB_LINE}` line"));
+        return Err(format!("no `fb  {expected}` line"));
     }
     check_alone(output, BLIT_COST_TEST)?;
     lines()
@@ -8492,6 +8852,109 @@ fn panic_page_boot(
     )
 }
 
+/// Native acceptance uses distinct test images and disks. No fallback to
+/// emulation once the caller requested the Apple hypervisor.
+fn hvf_check(root: &Path) -> Result<(), String> {
+    use guest::Guest;
+    let _lock = lock_dir(root.join("target/sumi/aarch64/hvf-check"))?;
+    arm_boot::probe_hvf()?;
+    println!("xtask: HVF, four cores, {}", qemu::doctor(Guest::Arm)?);
+    let place = |name: &str, image: &image::Image| -> Result<Place<'_>, String> {
+        let mut files = boot_files(root, name, image)?;
+        files.cpu = "host";
+        Ok(Place {
+            root,
+            files,
+            console: Console::live(),
+        })
+    };
+    let (services, graphical) = {
+        let _build = lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
+        let images = image::ArmImages::new(root)?;
+        (
+            images.compile(root, image::Ramdisk::Services)?,
+            images.compile(root, image::Ramdisk::Graphical)?,
+        )
+    };
+    services_boot_check(&place("hvf-services", &services)?, &services)?;
+    println!("xtask: HVF services passed");
+    for (name, large) in [("hvf-login", false), ("hvf-login-hd", true)] {
+        let login = place(name, &graphical)?;
+        let cmdline = "sumi.boot=graphical";
+        image::assemble(root, &graphical, cmdline, large.then_some(MEASURE_RESOLUTION), &login.files)?;
+        desktop::login::check(&login, 300, cmdline, large)?;
+        println!("xtask: {name} and reopen passed");
+    }
+    shutdown::desktop(&place("hvf-power", &graphical)?, &graphical)?;
+    println!("xtask: HVF desktop power passed");
+    Ok(())
+}
+
+fn gate(command: &str, result: Result<ExitCode, String>) -> bool {
+    match result {
+        Ok(ExitCode::SUCCESS) => return true,
+        Ok(_) => eprintln!("xtask: {command} failed"),
+        Err(error) => eprintln!("xtask: {command} failed: {error}"),
+    }
+    false
+}
+
+fn guest_test_lock(root: &Path, guest: guest::Guest) -> Result<File, String> {
+    match guest {
+        guest::Guest::Arm => lock_dir(root.join("target/sumi/aarch64")),
+        guest::Guest::X86 => lock_esp(root),
+    }
+}
+
+fn test_guest(
+    root: &Path,
+    guest: guest::Guest,
+    jobs: usize,
+    boots_only: bool,
+) -> Result<ExitCode, String> {
+    let _lock = guest_test_lock(root, guest)?;
+    if boots_only {
+        return boots(root, jobs, guest);
+    }
+    let started = Instant::now();
+    if !host_tests(root)? {
+        return Ok(ExitCode::FAILURE);
+    }
+    match guest {
+        guest::Guest::X86 => test_x86(root, jobs, started),
+        guest::Guest::Arm => {
+            arm_boot::ktest(root, "all", 1, 4)?;
+            boots(root, jobs, guest)
+        }
+    }
+}
+
+fn host_tests(root: &Path) -> Result<bool, String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let host = std::process::Command::new(&cargo)
+        .current_dir(root)
+        .arg("test")
+        .status()
+        .map_err(|e| format!("failed to run cargo test: {e}"))?;
+    if !host.success() {
+        eprintln!("xtask: host tests failed, kernel tests skipped");
+        return Ok(false);
+    }
+    if !user_std_host_tests(root, &cargo)? {
+        eprintln!("xtask: user-std host tests failed, kernel tests skipped");
+        return Ok(false);
+    }
+    let fude = fude_host_tests_command(&cargo)
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("failed to run cargo test for fude: {e}"))?;
+    if !fude.success() {
+        eprintln!("xtask: fude host tests failed, kernel tests skipped");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Host tests (default members only, never `--workspace`), kernel clippy (warnings are errors),
 /// the kernel and ramdisk builds, then the boots, at most `jobs` at once, each from its own
 /// files ([`BOOTS_DIR`]), reported in this order: the normal boot check ([`NORMAL_BOOT`]), the
@@ -8502,30 +8965,7 @@ fn panic_page_boot(
 /// AP starts ([`AP_PANIC_FLAG`]), one single-core boot for [`SMP1_TEST`], and the panic page's
 /// two ([`PANIC_HALT_BOOT`], [`PANIC_REBOOT_BOOT`]), which restart the machine. All but the
 /// single-core boot run on [`qemu::CORES`] cores.
-fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
-    let started = Instant::now();
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let host = std::process::Command::new(&cargo)
-        .current_dir(root)
-        .arg("test")
-        .status()
-        .map_err(|e| format!("failed to run cargo test: {e}"))?;
-    if !host.success() {
-        eprintln!("xtask: host tests failed, kernel tests skipped");
-        return Ok(ExitCode::FAILURE);
-    }
-    if !user_std_host_tests(root, &cargo)? {
-        eprintln!("xtask: user-std host tests failed, kernel tests skipped");
-        return Ok(ExitCode::FAILURE);
-    }
-    let fude = fude_host_tests_command(&cargo)
-        .current_dir(root)
-        .status()
-        .map_err(|e| format!("failed to run cargo test for fude: {e}"))?;
-    if !fude.success() {
-        eprintln!("xtask: fude host tests failed, kernel tests skipped");
-        return Ok(ExitCode::FAILURE);
-    }
+fn test_x86(root: &Path, jobs: usize, started: Instant) -> Result<ExitCode, String> {
     if let Err(e) = image::clippy(root) {
         eprintln!("xtask: kernel clippy failed, kernel tests skipped: {e}");
         return Ok(ExitCode::FAILURE);
@@ -8553,7 +8993,7 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     }
 
     // Every build first, one after another; the boots only put the images on their ESPs.
-    let images = ServiceImages::compile(root)?;
+    let images = ServiceImages::compile(root, guest::Guest::X86)?;
     let kt = image::compile(root, true, image::Ramdisk::Normal)?;
     let kt = &kt;
     let live = jobs == 1;
@@ -8869,7 +9309,7 @@ fn repeat_timeout(runs: u32) -> u64 {
 /// `cargo xtask ktest <name> [--repeat <n>] [--cores <c>]`: builds the ktest kernel and boots it
 /// once with `ktest=<name>` (and `ktest_repeat=<n>` unless `n` is 1) on `c` cores (default
 /// [`qemu::CORES`]); passes if the boot exits successfully and [`check_repeat`] holds.
-fn ktest(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+fn ktest(mut args: impl Iterator<Item = String>, guest: guest::Guest) -> Result<ExitCode, String> {
     let name = args.next().ok_or(USAGE)?;
     if name.starts_with('-') {
         return Err(format!("`{name}`: the test's name comes first\n{USAGE}"));
@@ -8892,6 +9332,9 @@ fn ktest(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
         return Err("--cores must be at least 1".into());
     }
     let root = workspace_root();
+    if guest == guest::Guest::Arm {
+        return arm_boot::ktest(&root, &name, runs, cores);
+    }
     let _lock = lock_esp(&root)?;
     let image = image::compile(&root, true, image::Ramdisk::Normal)?;
     // The harness checks the count (a bad one fails the boot with its message), so it gets
@@ -8966,6 +9409,25 @@ fn panicked_as_expected(output: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm_scripts_check_both_input_devices_and_restart_the_keyboard() {
+        use guest::Guest;
+        for script in [NORMAL_BOOT, SERVICES_BOOT, LOGIN_ADMIN_BOOT] {
+            assert_eq!(guest_steps(Guest::X86, script), script);
+            let arm = guest_steps(Guest::Arm, script);
+            assert!(!format!("{arm:?}").contains("i8042"));
+        }
+        let arm = guest_steps(Guest::Arm, NORMAL_BOOT);
+        for text in ["keyboard → /dev/kbd0", "mouse → /dev/mouse0"] {
+            assert!(arm.contains(&qemu::Step::Seen { tag: "devd", text }));
+        }
+        assert!(
+            guest_steps(Guest::Arm, LOGIN_ADMIN_BOOT)
+                .contains(&qemu::Step::Type("devctl restart keyboard\n"))
+        );
+        assert_ne!(boot_parent(Guest::Arm), boot_parent(Guest::X86));
+    }
 
     #[test]
     fn run_defaults_to_graphical_and_respects_the_requested_boot_display() {
@@ -11718,6 +12180,10 @@ mod tests {
         let ok = format!("test {BLIT_COST_TEST} ... ok\nktest: 1 passed\n");
         let good = format!("{fb}{measured}{ok}");
         assert_eq!(check_blit_cost_boot(&good), Ok(numbers.to_owned()));
+        let padded = good.replace(MEASURE_FB_LINE, ARM_MEASURE_FB_LINE);
+        assert_eq!(check_blit_for(&padded, ARM_MEASURE_FB_LINE), Ok(numbers.to_owned()));
+        assert!(check_blit_for(&good, ARM_MEASURE_FB_LINE).is_err());
+        assert!(check_blit_cost_boot(&padded).is_err());
         let small = good.replace("1920x1200, stride 1920", "1280x800, stride 1280");
         assert!(check_blit_cost_boot(&small).is_err(), "another mode");
         assert!(

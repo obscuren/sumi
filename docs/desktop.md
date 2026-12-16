@@ -2,15 +2,17 @@
 
 ## Start a session
 
-From this checkout, run `cargo xtask run` with the project toolchain and
-QEMU installed. The default opens graphical login. Use `cargo xtask run
---console` for text login on the same persistent disk, `run/disk.img` in
-this worktree. A different checkout has its own disk. The first run here
-does not import data from another worktree.
+Run `cargo xtask` or `cargo xtask run` with the project toolchain and QEMU
+installed. Both open graphical login on the native architecture. Use
+`cargo xtask run --console` for text login on the same guest disk. Choose
+the other guest with `--arch x86_64` or `--arch aarch64`. Each worktree
+keeps separate persistent disks in `run/disk.img` for x86 and
+`run/aarch64/disk.img` for ARM. See [running ARM](arm64.md) for firmware,
+acceleration and isolated tests.
 
 Provide at least one account in the [normal account format](../xtask/src/accounts.rs)
 in this worktree's Git-ignored `conf/accounts.local`. Graphical startup
-checks this file even with `run --headless`. A new disk takes its initial
+on ARM uses disposable test accounts for headless checks and requires the owner file for interactive login. A new disk takes its initial
 accounts from the seed. Editing the host file does not reset accounts or
 passwords already stored on Kura. Use the guest's account tools for changes.
 
@@ -23,7 +25,7 @@ matching older build to access its contents. There is no migration tool.
 
 If the disk has a Kura partition but this build cannot open it, `run` stops
 and leaves it in place. With QEMU stopped, use `cargo xtask kura-check
-run/disk.img` for a read-only check. For a fresh development pool, move
+run/disk.img` on x86 or `cargo xtask kura-check run/aarch64/disk.img` on ARM for a read-only check. For a fresh development pool, move
 the original disk to a safe location first. The next run seeds a new one.
 
 For a fresh, disposable disk with your local accounts, use

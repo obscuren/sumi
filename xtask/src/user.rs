@@ -1546,37 +1546,59 @@ pub struct Built {
 /// `target/fude-sumi` and kibi to `target/kibi` (made with the second toolchain, which only a build that needs a `std`
 /// program makes).
 pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String> {
-    let programs: Vec<&Program> = PROGRAMS
+    build_for(root, ktest, ramdisk, crate::guest::Guest::X86)
+}
+
+const INPUT: Program = Program {
+    package: "virtio-input",
+    bin: "virtio-input",
+    toolchain: Toolchain::Stable,
+    embed: None,
+    place: Some((Where::Boot, "bin/virtio-input", In::All)),
+};
+
+fn programs_for(guest: crate::guest::Guest) -> impl Iterator<Item = &'static Program> {
+    let arm = guest == crate::guest::Guest::Arm;
+    PROGRAMS
         .iter()
-        .filter(|p| {
-            p.embedded(ktest).is_some()
-                || p.in_ramdisk(ramdisk).is_some()
-                || p.in_image(ramdisk).is_some()
-        })
+        .filter(move |p| !arm || p.bin != "i8042")
+        .chain(arm.then_some(&INPUT))
+}
+
+pub fn check_c(root: &Path, guest: crate::guest::Guest) -> Result<Built, String> {
+    let mut built = Built {
+        embedded: vec![],
+        ramdisk: vec![],
+        sys: vec![],
+    };
+    let c: Vec<_> = programs_for(guest)
+        .filter(|p| matches!(p.toolchain, Toolchain::C(_)))
         .collect();
-    let (stable, rest): (Vec<&Program>, Vec<&Program>) = programs
-        .into_iter()
-        .partition(|p| p.toolchain == Toolchain::Stable);
-    let (fixed, rest): (Vec<&Program>, Vec<&Program>) = rest
-        .into_iter()
-        .partition(|p| p.toolchain == Toolchain::StableFixed);
-    let (fude, rest): (Vec<&Program>, Vec<&Program>) = rest
-        .into_iter()
-        .partition(|p| p.toolchain == Toolchain::Fude);
-    let (kibi, rest): (Vec<&Program>, Vec<&Program>) = rest
-        .into_iter()
-        .partition(|p| p.toolchain == Toolchain::Kibi);
-    let (c, std): (Vec<&Program>, Vec<&Program>) = rest
-        .into_iter()
-        .partition(|p| matches!(p.toolchain, Toolchain::C(_)));
-    let mut built = build_stable(root, ktest, ramdisk, &stable, Link::Pie)?;
-    let fixed = build_stable(root, ktest, ramdisk, &fixed, Link::Fixed)?;
-    built.embedded.extend(fixed.embedded);
-    built.ramdisk.extend(fixed.ramdisk);
-    built.sys.extend(fixed.sys);
+    build_c_programs(root, guest, false, Ramdisk::Login, &c, &mut built)?;
+    Ok(built)
+}
+
+fn build_c_programs(
+    root: &Path,
+    guest: crate::guest::Guest,
+    ktest: bool,
+    ramdisk: Ramdisk,
+    c: &[&Program],
+    built: &mut Built,
+) -> Result<(), String> {
     if !c.is_empty() {
-        let toolchain = crate::std_toolchain::ensure(root)?;
-        let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
+        let toolchain = crate::std_toolchain::ensure_for(root, guest)?;
+        let sysroot = crate::musl::build_for(
+            guest,
+            &root.join(if guest == crate::guest::Guest::Arm {
+                crate::musl::ARM_OUT
+            } else {
+                crate::musl::OUT
+            }),
+        )?;
+        if guest == crate::guest::Guest::Arm {
+            crate::musl::check_for(guest, &sysroot)?;
+        };
         let posix =
             crate::c::build_rust_lib(root, &toolchain, crate::c::POSIX, crate::c::Link::Static)?;
         // The libraries first: a program is linked against the built file.
@@ -1587,7 +1609,7 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
             built.sys.push((library.place, so.clone()));
             libraries.push((library.place, so));
         }
-        for p in &c {
+        for p in c {
             let Toolchain::C(link) = p.toolchain else {
                 continue;
             };
@@ -1609,30 +1631,183 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
             );
         }
     }
+    Ok(())
+}
+
+pub fn build_for(
+    root: &Path,
+    ktest: bool,
+    ramdisk: Ramdisk,
+    guest: crate::guest::Guest,
+) -> Result<Built, String> {
+    let programs: Vec<&Program> = programs_for(guest)
+        .filter(|p| {
+            p.embedded(ktest).is_some()
+                || p.in_ramdisk(ramdisk).is_some()
+                || (!ktest || guest == crate::guest::Guest::X86) && p.in_image(ramdisk).is_some()
+        })
+        .collect();
+    let (stable, rest): (Vec<&Program>, Vec<&Program>) = programs
+        .into_iter()
+        .partition(|p| p.toolchain == Toolchain::Stable);
+    let (fixed, rest): (Vec<&Program>, Vec<&Program>) = rest
+        .into_iter()
+        .partition(|p| p.toolchain == Toolchain::StableFixed);
+    let (fude, rest): (Vec<&Program>, Vec<&Program>) = rest
+        .into_iter()
+        .partition(|p| p.toolchain == Toolchain::Fude);
+    let (kibi, rest): (Vec<&Program>, Vec<&Program>) = rest
+        .into_iter()
+        .partition(|p| p.toolchain == Toolchain::Kibi);
+    let (c, std): (Vec<&Program>, Vec<&Program>) = rest
+        .into_iter()
+        .partition(|p| matches!(p.toolchain, Toolchain::C(_)));
+    let mut built = build_stable(root, ktest, ramdisk, &stable, Link::Pie, guest)?;
+    let fixed = build_stable(root, ktest, ramdisk, &fixed, Link::Fixed, guest)?;
+    built.embedded.extend(fixed.embedded);
+    built.ramdisk.extend(fixed.ramdisk);
+    built.sys.extend(fixed.sys);
+    build_c_programs(root, guest, ktest, ramdisk, &c, &mut built)?;
     if !fude.is_empty() {
-        let toolchain = crate::std_toolchain::ensure(root)?;
+        let toolchain = crate::std_toolchain::ensure_for(root, guest)?;
         let out = crate::std_toolchain::build_fude(root, &toolchain)?;
-        check_pie(&fude, &out)?;
+        check_pie(&fude, &out, guest)?;
         built.add(&fude, &out, ktest, ramdisk);
     }
     if !kibi.is_empty() {
-        let toolchain = crate::std_toolchain::ensure(root)?;
+        let toolchain = crate::std_toolchain::ensure_for(root, guest)?;
         let out = crate::std_toolchain::build_kibi(root, &toolchain)?;
-        check_pie(&kibi, &out)?;
+        check_pie(&kibi, &out, guest)?;
         built.add(&kibi, &out, ktest, ramdisk);
     }
     if !std.is_empty() {
-        let toolchain = crate::std_toolchain::ensure(root)?;
+        let toolchain = crate::std_toolchain::ensure_for(root, guest)?;
         let pairs: Vec<(&str, &str)> = std.iter().map(|p| (p.package, p.bin)).collect();
         let manifest = root.join("user-std/Cargo.toml");
         let manifest = std::fs::read_to_string(&manifest)
             .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
         let libs = crate::std_toolchain::library_packages(&manifest);
         let out = crate::std_toolchain::build(root, &toolchain, &pairs, &libs, ramdisk)?;
-        check_pie(&std, &out)?;
+        check_pie(&std, &out, guest)?;
         built.add(&std, &out, ktest, ramdisk);
     }
     Ok(built)
+}
+
+/// Use the same entry point, linker flags and ELF validation as the full catalogue.
+pub fn arm_boot_programs(root: &Path, archive: &mut sumi_initrd::Writer) -> Result<(), String> {
+    let names = [
+        "init",
+        "nsd",
+        "devd",
+        "rtc",
+        "virtio-blk",
+        "virtio-input",
+        "exit_zero",
+        "fault_null",
+        "interp_stub",
+        "relro_write",
+        "bad_ptr",
+        "copy_fault",
+        "read_fault",
+        "handle_rules",
+        "chan_rules",
+        "stack_small",
+        "deep_main",
+        "vmo_rules",
+        "cores",
+    ];
+    let fixtures: Vec<_> = programs_for(crate::guest::Guest::Arm)
+        .filter(|p| names.contains(&p.bin) && p.toolchain == Toolchain::Stable)
+        .collect();
+    if fixtures.len() != names.len() {
+        return Err("missing ARM user fixtures".into());
+    }
+    build_stable(
+        root,
+        true,
+        Ramdisk::Normal,
+        &fixtures,
+        Link::Pie,
+        crate::guest::Guest::Arm,
+    )?;
+    let dir = root
+        .join(crate::guest::Guest::Arm.cargo_dir(Link::Pie.target_dir()))
+        .join("aarch64-unknown-none/release");
+    for name in names {
+        let bytes = std::fs::read(dir.join(name)).map_err(|e| e.to_string())?;
+        archive
+            .add_file(&format!("bin/{name}"), &bytes)
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    let guest = crate::guest::Guest::Arm;
+    let tc = crate::std_toolchain::ensure_for(root, guest)?;
+    let pairs = [
+        ("dispd", "dispd"),
+        ("consoled", "consoled"),
+        ("kurafsd", "kurafsd"),
+        ("hello-std", "hello-std"),
+        ("std-rules", "std-rules"),
+        ("std-child", "std-child"),
+    ];
+    let dir = crate::std_toolchain::build(root, &tc, &pairs, &[], Ramdisk::Normal)?;
+    for (_, name) in pairs {
+        let path = dir.join(name);
+        guest.check_static(&path)?;
+        archive
+            .add_file(
+                &format!("bin/{name}"),
+                &std::fs::read(path).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(())
+}
+
+/// Build the entire bare Rust program catalogue, including kernel fixtures.
+pub fn check_bare(root: &Path, guest: crate::guest::Guest) -> Result<(), String> {
+    for (tool, link) in [
+        (Toolchain::Stable, Link::Pie),
+        (Toolchain::StableFixed, Link::Fixed),
+    ] {
+        let programs: Vec<_> = programs_for(guest)
+            .filter(|p| p.toolchain == tool)
+            .collect();
+        build_stable(root, true, Ramdisk::Desktop, &programs, link, guest)?;
+        println!(
+            "{} {} executables checked in {}",
+            programs.len(),
+            guest.name(),
+            guest.cargo_dir(link.target_dir()).display()
+        );
+    }
+    Ok(())
+}
+
+/// Cross-build every registered std executable, including the test profiles.
+/// Inspect the resulting files independently of the host architecture.
+pub fn check_std(root: &Path, guest: crate::guest::Guest) -> Result<(), String> {
+    let tc = crate::std_toolchain::ensure_for(root, guest)?;
+    let mut pairs: Vec<_> = PROGRAMS
+        .iter()
+        .filter(|p| p.toolchain == Toolchain::Std)
+        .map(|p| (p.package, p.bin))
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    let manifest =
+        std::fs::read_to_string(root.join("user-std/Cargo.toml")).map_err(|e| e.to_string())?;
+    let libs = crate::std_toolchain::library_packages(&manifest);
+    let out = crate::std_toolchain::build(root, &tc, &pairs, &libs, Ramdisk::Desktop)?;
+    for (_, bin) in &pairs {
+        guest.check_static(&out.join(bin))?;
+    }
+    println!(
+        "{} std executables checked for {}",
+        pairs.len(),
+        guest.name()
+    );
+    Ok(())
 }
 
 /// The libraries the C program `bin` is linked against ([`NEEDS`]).
@@ -1646,9 +1821,13 @@ fn needs(bin: &str) -> &'static [&'static str] {
 /// Checks each of `programs`, built into `out` with the `std` toolchain (phase 7.5b Task 3:
 /// position-independent, by `user-std.ld`), for the layout the loader and the relocator need
 /// ([`crate::pie::check_layout`], pre-flight A5), as [`build_stable`] checks `sumi-rt`'s.
-fn check_pie(programs: &[&Program], out: &Path) -> Result<(), String> {
+fn check_pie(programs: &[&Program], out: &Path, guest: crate::guest::Guest) -> Result<(), String> {
     for p in programs {
         let path = out.join(p.bin);
+        if guest == crate::guest::Guest::Arm {
+            guest.check_static(&path)?;
+            continue;
+        }
         let elf = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         crate::pie::check_layout(&elf).map_err(|e| format!("{} {e}", path.display()))?;
     }
@@ -1735,6 +1914,7 @@ fn build_stable(
     ramdisk: Ramdisk,
     programs: &[&Program],
     link: Link,
+    guest: crate::guest::Guest,
 ) -> Result<Built, String> {
     let mut built = Built {
         embedded: Vec::new(),
@@ -1746,12 +1926,23 @@ fn build_stable(
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut cmd = Command::new(&cargo);
+    let mut flags = link.rustflags(&root.join(link.script()));
+    let target = format!("{}-unknown-none", guest.name());
+    if guest == crate::guest::Guest::Arm {
+        flags.push_str(" -C link-arg=-zmax-page-size=4096");
+        if link == Link::Pie {
+            // The distributed bare-metal liballoc contains absolute pointers
+            // in .rodata. Re-emit its bitcode as PIC rather than permit text relocations.
+            flags.push_str(" -C lto=fat -C embed-bitcode=yes -C relocation-model=pic -C link-arg=-pie -C link-arg=-static -C link-arg=--no-dynamic-linker");
+        }
+    }
     cmd.current_dir(root)
-        .env("RUSTFLAGS", link.rustflags(&root.join(link.script())))
+        .env("RUSTFLAGS", flags)
         .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
         .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
-        .args(["build", "--target", "x86_64-unknown-none", "--release"])
-        .args(["--target-dir", link.target_dir()]);
+        .args(["build", "--target", &target, "--release"])
+        .arg("--target-dir")
+        .arg(guest.cargo_dir(link.target_dir()));
     if ramdisk == Ramdisk::Desktop && programs.iter().any(|p| p.package == "init") {
         cmd.args(["--features", "init/desktop-tests"]);
     }
@@ -1771,12 +1962,29 @@ fn build_stable(
         return Err(format!("{cmd:?} failed with {status}"));
     }
     let out = root
-        .join(link.target_dir())
-        .join("x86_64-unknown-none/release");
+        .join(guest.cargo_dir(link.target_dir()))
+        .join(&target)
+        .join("release");
     for p in programs {
         let path = out.join(p.bin);
+        if guest == crate::guest::Guest::Arm && link == Link::Pie {
+            guest.check_static(&path)?;
+            continue;
+        }
         let elf = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let checked = match link {
+            // exec.ld deliberately omits PT_DYNAMIC and in-memory headers.
+            // Kind::Fixed checks TCC's distinct static C runtime contract.
+            Link::Fixed if guest == crate::guest::Guest::Arm => {
+                let image =
+                    sumi_elf::parse_headers_for(&elf, elf.len() as u64, sumi_elf::Machine::Aarch64)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                if image.kind == sumi_elf::ElfKind::Exec && !image.interp {
+                    Ok(())
+                } else {
+                    Err("expected fixed-address Rust fixture".into())
+                }
+            }
             Link::Pie => crate::pie::check_layout(&elf),
             Link::Fixed => match crate::pie::is_fixed_address(&elf) {
                 Ok(true) => Ok(()),
@@ -2040,7 +2248,7 @@ mod tests {
         ];
         let named = conf_programs("/boot/bin/");
         assert!(named.len() > 15, "{named:?}");
-        for p in PROGRAMS {
+        for p in PROGRAMS.iter().chain([&INPUT]) {
             let Some((place, path, _)) = p.place else {
                 continue;
             };
@@ -2065,6 +2273,7 @@ mod tests {
             let path = format!("bin/{name}");
             let p = PROGRAMS
                 .iter()
+                .chain([&INPUT])
                 .find(|p| matches!(p.place, Some((_, at, _)) if at == path))
                 .unwrap_or_else(|| panic!("{name}: no program"));
             assert!(matches!(p.place, Some((Where::Boot, _, _))), "{name}");
@@ -2110,6 +2319,17 @@ mod tests {
             "kurafsd",
         ];
         early.sort_unstable();
+        let mut arm_early = early.clone();
+        arm_early.retain(|name| *name != "i8042");
+        arm_early.push("virtio-input");
+        arm_early.sort_unstable();
+        assert_eq!(
+            names_in_bin(
+                programs_for(crate::guest::Guest::Arm)
+                    .filter_map(|p| p.in_ramdisk(Ramdisk::Normal))
+            ),
+            arm_early
+        );
         assert_eq!(boot_bin_names(Ramdisk::Normal), early);
     }
 

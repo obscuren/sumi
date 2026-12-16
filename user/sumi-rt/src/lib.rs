@@ -92,6 +92,26 @@ pub use sumi_sys::*;
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start() -> ! {
+    #[cfg(target_arch = "aarch64")]
+    naked_asm!(
+        ".weak __ehdr_start",
+        ".weak _DYNAMIC",
+        "mov x29, xzr",
+        "mov x19, sp",
+        "adrp x20, __ehdr_start",
+        "add x20, x20, :lo12:__ehdr_start",
+        "mov x0, x20",
+        "adrp x1, _DYNAMIC",
+        "add x1, x1, :lo12:_DYNAMIC",
+        "bl {relocate}",
+        "mov x0, x19",
+        "mov x1, x20",
+        "bl {start}",
+        "brk #0",
+        relocate = sym relocate_or_exit,
+        start = sym start,
+    );
+    #[cfg(target_arch = "x86_64")]
     naked_asm!(
         ".weak __ehdr_start",
         ".weak _DYNAMIC",
@@ -504,10 +524,10 @@ pub fn spawn_thread(
     // The mapping holds the object.
     let _ = handle_close(vmo);
     mapped?;
-    // Below the record, and 8 below that, as after a `call`. The thread links its record
+    // Below the record, aligned for the target calling convention. The thread links its record
     // first, then runs `f(arg)`.
     let record = base + size - stack::known::RECORD_BYTES;
-    thread_create(stack::known::entry, record - 8, record as usize).inspect_err(|_| {
+    thread_create(stack::known::entry, entry_sp(record), record as usize).inspect_err(|_| {
         let _ = vmo_unmap(base);
     })
 }
@@ -530,6 +550,14 @@ pub fn touch_stack(bytes: usize) {
     // addresses are inside the caller's own stack mapping (below it lies the unmapped guard
     // page, where a read is the ordinary fault of an overflow, not another object's memory).
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "mov {p}, sp", "2:", "cmp {n}, #4096", "b.lo 3f",
+            "sub {p}, {p}, #4096", "sub {n}, {n}, #4096",
+            "ldrb wzr, [{p}]", "b 2b", "3:", "sub {p}, {p}, {n}", "ldrb wzr, [{p}]",
+            p=out(reg) _,n=inout(reg) bytes=>_,options(nostack,readonly),
+        );
+        #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "mov {p}, rsp",
             "2:",

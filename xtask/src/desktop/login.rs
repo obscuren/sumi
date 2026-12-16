@@ -58,8 +58,26 @@ pub(crate) fn launch(
 
 pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> Result<(), String> {
     let dir = place.root.join(place.files.esp.parent().unwrap());
+    let cmd = || {
+        Ok(qemu::headless_command(
+            place.root,
+            &place.files,
+            qemu::CORES,
+        ))
+    };
+    check_machine(cmd, &dir, &place.console, timeout, cmdline, large)
+}
+
+pub(crate) fn check_machine(
+    machine: impl Fn() -> Result<std::process::Command, String>,
+    dir: &Path,
+    console: &Console,
+    timeout: u64,
+    cmdline: &str,
+    large: bool,
+) -> Result<(), String> {
+    let mut cmd = machine()?;
     let monitor = dir.join(MONITOR_SOCKET);
-    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
     let initial = if cmdline == "sumi.boot=graphical" {
@@ -532,7 +550,7 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
         false,
         Duration::from_secs(timeout),
         Some(&monitor),
-        &place.console,
+        console,
     )?;
     let data = std::fs::read(pixels).map_err(|e| e.to_string())?;
     let (w, h, p) = qemu::ppm(&data)?;
@@ -634,5 +652,5 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
             }
         }
     }
-    reopen::check(place, timeout, large)
+    reopen::check(machine()?, dir, console, timeout, large)
 }

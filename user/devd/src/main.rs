@@ -99,10 +99,10 @@ use sumi_rt::driver::{Mmio, VirtioCommon};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, Hooks, REQUEST_NS, StartError, StatusName, sleep};
 use sumi_rt::{
-    Error, Handle, IRQ_ISA, IRQ_MSI, MsgInfo, WAIT_FOREVER, bootstrap, channel_create,
-    channel_write, clock_get, deadline_after, debug_format, debug_write, dma_create, exit, file,
-    handle_close, handle_duplicate, ioport_create, irq_create, lifecycle, mmio_create, ns,
-    port_create, port_wait, rights,
+    Error, Handle, IRQ_ISA, MsgInfo, WAIT_FOREVER, bootstrap, channel_create, channel_write,
+    clock_get, deadline_after, debug_format, debug_write, dma_create, exit, file, handle_close,
+    handle_duplicate, ioport_create, irq_create, lifecycle, mmio_create, ns, port_create,
+    port_wait, rights,
 };
 use sumi_supervise::{BusyRetry, ChildState};
 use sumi_virtio::pci::Caps;
@@ -124,7 +124,9 @@ const I8042_COMMAND: u16 = 0x64;
 const I8042_KEYBOARD_IRQ: u64 = 1;
 const I8042_MOUSE_IRQ: u64 = 12;
 /// The CMOS clock's index and data ports (`isa:rtc`): one object over both, no interrupt.
+#[cfg(target_arch = "x86_64")]
 const RTC_PORTS: u16 = 0x70;
+#[cfg(target_arch = "x86_64")]
 const RTC_PORT_COUNT: u16 = 2;
 
 fn close(handles: &[Handle]) {
@@ -236,6 +238,7 @@ fn i8042_objects(ctx: &Ctx, hw: Handle) -> Result<(DeviceInfo, Vec<Handle>), Err
 
 /// The CMOS clock's objects: one I/O port object over ports 0x70 and 0x71 (the index and the
 /// data port), and no interrupt. Nothing else of the CMOS is reachable: no other port.
+#[cfg(target_arch = "x86_64")]
 fn rtc_objects(ctx: &Ctx, hw: Handle) -> Result<(DeviceInfo, Vec<Handle>), Error> {
     let info = DeviceInfo {
         bus: Bus::Isa {
@@ -341,9 +344,32 @@ fn virtio_objects(
             *object = Some(mmio);
         }
         let n_mmio = made.len();
-        let (irq, msi) = retry_busy(ctx, "MSI interrupt", || irq_create(hw, IRQ_MSI, 0))?;
+        #[cfg(target_arch = "x86_64")]
+        let (irq, msi) = retry_busy(ctx, "MSI interrupt", || irq_create(hw, sumi_rt::IRQ_MSI, 0))?;
+        #[cfg(target_arch = "aarch64")]
+        let (irq, msi) = match retry_busy(ctx, "PCI MSI-X", || {
+            irq_create(hw, sumi_rt::IRQ_PCI_MSI, f.bdf.into())
+        }) {
+            Ok(pair) => pair,
+            Err(Error::AccessDenied) => {
+                // Root bus INTx pins rotate by PCI slot on virt. INTID 35
+                // corresponds to SPI 3, the first of four level interrupts.
+                let pin = (config[0x3c / 4] >> 8) & 255;
+                if f.bdf >= 256 || !(1..=4).contains(&pin) {
+                    return Err(Error::Invalid);
+                }
+                let id = 35 + ((u32::from(f.bdf >> 3) + pin - 1) & 3);
+                retry_busy(ctx, "PCI interrupt", || irq_create(hw, IRQ_ISA, id.into()))?
+            }
+            Err(e) => return Err(e),
+        };
         made.push(irq);
-        pci::msix_enable(hw, f.bdf, caps.msix.cap)?;
+        if msi.is_some() {
+            pci::msix_enable(hw, f.bdf, caps.msix.cap)?;
+        } else {
+            #[cfg(target_arch = "aarch64")]
+            pci::intx_enable(hw, f.bdf, caps.msix.cap)?;
+        }
         pci::command_set(hw, f.bdf, pci::COMMAND_MEMORY)?;
         virtio_reset(&bars, &objects, &caps).inspect_err(|e| {
             ctx.log(format_args!("{}: reset: {e:?}", pci::Bdf(f.bdf)));
@@ -351,7 +377,13 @@ fn virtio_objects(
         pci::command_set(
             hw,
             f.bdf,
-            pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE,
+            pci::COMMAND_MEMORY
+                | pci::COMMAND_BUS_MASTER
+                | if msi.is_some() {
+                    pci::COMMAND_INTX_DISABLE
+                } else {
+                    0
+                },
         )?;
         made.push(handle_duplicate(dma, rights::WRITE | rights::TRANSFER)?);
         Ok(DeviceInfo {
@@ -444,7 +476,21 @@ impl Hooks for Drivers {
                 (info, handles, None)
             }
             Some(Device::Rtc) => {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    match retry_busy(ctx, "PL031", || mmio_create(self.hw, 0x0901_0000, 4096)) {
+                        Ok(page) => return Ok(vec![("pl031", page)]),
+                        Err(Error::AccessDenied) => {} // Firmware owns this RTC.
+                        Err(error) => return Err(failed(error)),
+                    }
+                    let time = ctx.boot_time.ok_or_else(|| failed(Error::Invalid))?;
+                    let copy =
+                        handle_duplicate(time, rights::READ | rights::TRANSFER).map_err(failed)?;
+                    return Ok(vec![("boot_time", copy)]);
+                }
+                #[cfg(target_arch = "x86_64")]
                 let (info, handles) = rtc_objects(ctx, self.hw).map_err(failed)?;
+                #[cfg(target_arch = "x86_64")]
                 (info, handles, None)
             }
             Some(Device::Virtio(f)) => {
@@ -754,10 +800,16 @@ fn matched(log: Handle, nodes: Vec<Node>, found: &[pci::Function]) -> (Vec<Node>
                 let _ = debug_format(log, format_args!("{}: no ISA device {name}", node.name));
                 None
             }
-            Some(Match::Pci { vendor, device }) => {
-                let here = found
-                    .iter()
-                    .find(|f| f.vendor == *vendor && f.device == *device);
+            Some(selector @ (Match::Pci { vendor, device } | Match::PciAt { vendor, device, .. })) => {
+                let here = found.iter().find(|f| {
+                    // On virt the firmware ESP is a second virtio disk.
+                    // Even an unqualified selector must never publish it.
+                    if cfg!(target_arch="aarch64") && f.bdf == 0x18 { return false; }
+                    selector.accepts_pci(f.vendor, f.device, f.bdf)
+                        && !devices
+                            .iter()
+                            .any(|d| matches!(d,Device::Virtio(taken) if taken.bdf==f.bdf))
+                });
                 let why = match here {
                     Some(f) if f.vendor == VIRTIO_VENDOR && VIRTIO_MODERN.contains(&f.device) => {
                         None
@@ -837,6 +889,8 @@ fn main() -> i64 {
         scope: Some(scope),
         port,
         // Drivers never get it: they get their device's objects.
+        #[cfg(target_arch = "aarch64")]
+        boot_time: boot.take("boot_time"),
         hardware_authority: None,
         identity_authority: None,
         log_source: None,

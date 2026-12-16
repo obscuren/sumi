@@ -7,7 +7,7 @@ use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::arch::x86_64::serial::serial_println;
+use crate::arch::serial::serial_println;
 use crate::qemu::{self, QemuExit};
 
 pub struct KTest {

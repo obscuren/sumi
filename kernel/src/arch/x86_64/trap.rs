@@ -400,20 +400,7 @@ fn touch(cr2: u64, error_code: u64) -> bool {
         }
         Err(FaultKill::NotFillable) => false,
         Err(FaultKill::OverBudget { stack }) => {
-            {
-                // `exit_killed` never returns, so no `Arc<Process>` may be live across it:
-                // the reference is dropped at the end of this block.
-                let process = sched::current_process().expect("ring-3 fault in a kernel thread");
-                let process = &process.name;
-                // The main stack's pages are named as such: the usual way to get here is a
-                // recursion too deep for the job.
-                let what = if stack { "stack page" } else { "page" };
-                kwarn!(
-                    tag: "user",
-                    "{process}: killed: {what} at {cr2:#x} over its job's memory budget"
-                );
-            }
-            sched::exit_killed(PAGE_FAULT as u32)
+            crate::user::fault::exit_over_budget(cr2, stack, PAGE_FAULT as u32)
         }
     }
 }

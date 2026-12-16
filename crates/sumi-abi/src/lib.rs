@@ -1288,7 +1288,14 @@ pub const SPAWN_CMDLINE_MAX: usize = 256;
 /// file names an interpreter (`std`'s `Command`) accepts this path and no other, opens it
 /// through its own view and passes the file as [`SpawnArgs::interp_vmo`]. The kernel never
 /// reads a path.
-pub const INTERP_PATH: &str = "/sys/lib/ld-musl-x86_64.so.1";
+pub const INTERP_PATH: &str = if cfg!(all(
+    target_arch = "aarch64",
+    any(target_os = "none", target_os = "sumi")
+)) {
+    "/sys/lib/ld-musl-aarch64.so.1"
+} else {
+    "/sys/lib/ld-musl-x86_64.so.1"
+};
 
 /// Whether `spawn` takes `name` as a process name (its length is checked apart): it may hold
 /// no C0 control (U+0000–001F, so no newline or ESC), no DEL (U+007F), no C1 control
@@ -1415,6 +1422,8 @@ pub const HARDWARE_AUTHORITY_RIGHTS: u32 = rights::HARDWARE | rights::DUPLICATE 
 pub const IRQ_ISA: u64 = 0;
 /// `irq_create` kind: a message-signalled interrupt.
 pub const IRQ_MSI: u64 = 1;
+/// PCI MSI on ARM. The number is the requester ID (bus, device and function).
+pub const IRQ_PCI_MSI: u64 = 2;
 
 /// The lowest thread priority.
 pub const PRIORITY_MIN: u64 = 0;

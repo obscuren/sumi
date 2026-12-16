@@ -26,15 +26,21 @@
 //! a method on it, so only code holding one (from a handle) can do it.
 
 use alloc::sync::Arc;
+#[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use sumi_abi::{Error, rights};
 
-use x86_64::instructions::interrupts;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::interrupts;
 
-use crate::arch::x86_64::{acpi, pci, reset, smp};
+use crate::arch::pci;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::{acpi, reset, smp};
 use crate::boot;
-use crate::klog::{self, kinfo, kwarn};
+#[cfg(target_arch = "x86_64")]
+use crate::klog;
+use crate::klog::{kinfo, kwarn};
 use crate::object::dma::Dma;
 use crate::object::ioport::IoPorts;
 use crate::object::irq::Irq;
@@ -64,6 +70,11 @@ impl HardwareAuthority {
     /// A message-signalled interrupt, charged to `job` ([`Irq::new_msi`]).
     pub fn irq_msi(&self, job: &Arc<Job>) -> Result<Arc<Irq>, Error> {
         Irq::new_msi(job)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn irq_pci(&self, job: &Arc<Job>, bdf: u16) -> Result<Arc<Irq>, Error> {
+        Irq::new_pci(job, bdf)
     }
 
     /// The I/O ports `base .. base + count`, charged to `job` ([`IoPorts::new`]).
@@ -128,10 +139,15 @@ impl PowerAuthority {
     /// `power  power off did not take; halted` and halts this core for good.
     pub fn power_off(&self) -> ! {
         kinfo!(tag: "power", "powering off");
-        stop_the_machine();
-        acpi::power_off();
-        klog::panic_line("power", format_args!("power off did not take; halted"));
-        smp::halt_here()
+        #[cfg(target_arch = "aarch64")]
+        crate::arch::power::shutdown(false);
+        #[cfg(target_arch = "x86_64")]
+        {
+            stop_the_machine();
+            acpi::power_off();
+            klog::panic_line("power", format_args!("power off did not take; halted"));
+            smp::halt_here()
+        }
     }
 
     /// Restarts the machine ([`reset::restart_tagged`], its lines tagged `power`). Never
@@ -139,12 +155,21 @@ impl PowerAuthority {
     /// first.
     pub fn restart(&self) -> ! {
         kinfo!(tag: "power", "restarting");
-        stop_the_machine();
-        reset::restart_tagged("power")
+        #[cfg(target_arch = "aarch64")]
+        {
+            kinfo!(tag: "power", "restarting through PSCI SYSTEM_RESET");
+            crate::arch::power::shutdown(true);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            stop_the_machine();
+            reset::restart_tagged("power")
+        }
     }
 }
 
 /// Set by the first [`stop_the_machine`]; never cleared.
+#[cfg(target_arch = "x86_64")]
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// Turns interrupts off and stops every other core (`smp::stop_other_cores`, as the panic
@@ -152,6 +177,7 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 /// here on only lock-free output is used (`klog::panic_line`): a stopped core may hold the
 /// log's lock. A second caller (another thread of the holder, at the same time) halts its own
 /// core instead: the first one acts, and two cores stopping each other would leave none.
+#[cfg(target_arch = "x86_64")]
 fn stop_the_machine() {
     interrupts::disable();
     if STOPPING.swap(true, Ordering::SeqCst) {
@@ -165,7 +191,7 @@ fn stop_the_machine() {
         );
     } else if stopped != 0 {
         // A stopped core may have been in the middle of a serial line: start a fresh one.
-        crate::arch::x86_64::serial::write_bytes(b"\n");
+        crate::arch::serial::write_bytes(b"\n");
     }
 }
 
@@ -394,6 +420,8 @@ mod tests {
                 "initrd",
                 "log_source",
                 "power_authority",
+                #[cfg(target_arch = "aarch64")]
+                "boot_time",
                 "framebuffer"
             ],
             "init's bootstrap"
@@ -534,6 +562,8 @@ mod tests {
                 "initrd",
                 "log_source",
                 "power_authority",
+                #[cfg(target_arch = "aarch64")]
+                "boot_time",
                 "framebuffer",
                 "debug_authority"
             ],

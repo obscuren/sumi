@@ -26,6 +26,32 @@ use core::fmt;
 
 use sumi_abi::layout::{STACK_DEFAULT, STACK_MAX, STACK_MIN};
 
+/// Explicit guest selector for tools which inspect foreign ELF files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Machine {
+    X86_64 = 62,
+    Aarch64 = 183,
+}
+
+impl Machine {
+    /// Host-side callers default to the legacy x86 image, even on Apple Silicon.
+    pub const TARGET: Self = if cfg!(all(
+        target_arch = "aarch64",
+        any(target_os = "none", target_os = "sumi")
+    )) {
+        Self::Aarch64
+    } else {
+        Self::X86_64
+    };
+    pub const fn relative(self) -> u32 {
+        match self {
+            Self::X86_64 => 8,
+            Self::Aarch64 => 1027,
+        }
+    }
+}
+
 pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
 /// Maximum number of non-empty PT_LOAD segments accepted.
 pub const MAX_SEGMENTS: usize = 16;
@@ -219,6 +245,7 @@ pub enum ElfError {
     Not64Bit,
     NotLittleEndian,
     NotX86_64,
+    NotAarch64,
     NotExecutable,
     SegmentOutOfFile,
     SegmentOverflow,
@@ -275,6 +302,7 @@ impl fmt::Display for ElfError {
             ElfError::BadMagic => "is not a program (no ELF header)",
             ElfError::Not64Bit => "is not a 64-bit program",
             ElfError::NotLittleEndian => "is not a little-endian program",
+            ElfError::NotAarch64 => "is not built for aarch64",
             ElfError::NotX86_64 => "is not built for x86_64",
             ElfError::NotExecutable => "is not an executable file",
             ElfError::SegmentOutOfFile => "has a segment that reaches past the end of the file",
@@ -365,6 +393,10 @@ struct Header {
 /// bytes, or a program-header entry smaller than its fields; `HeadersTooLarge` for a table
 /// ending past [`HEADERS_MAX`] (or past what a `usize` holds).
 fn header(bytes: &[u8]) -> Result<Header, ElfError> {
+    header_for(bytes, Machine::TARGET)
+}
+
+fn header_for(bytes: &[u8], machine: Machine) -> Result<Header, ElfError> {
     let t = ElfError::TooShort;
     if bytes.len() < EHDR_SIZE {
         return Err(t);
@@ -378,8 +410,11 @@ fn header(bytes: &[u8]) -> Result<Header, ElfError> {
     if bytes[5] != 1 {
         return Err(ElfError::NotLittleEndian);
     }
-    if u16_at(bytes, 18).ok_or(t)? != 62 {
-        return Err(ElfError::NotX86_64);
+    if u16_at(bytes, 18).ok_or(t)? != machine as u16 {
+        return Err(match machine {
+            Machine::X86_64 => ElfError::NotX86_64,
+            Machine::Aarch64 => ElfError::NotAarch64,
+        });
     }
     let kind = match u16_at(bytes, 16).ok_or(t)? {
         ET_EXEC => ElfKind::Exec,
@@ -438,6 +473,15 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
 /// position-independent file is checked as a fixed-address one is, on the addresses the file
 /// gives (they count from 0); the loader adds its base and checks the sum.
 pub fn parse_headers(head: &[u8], file_len: u64) -> Result<ElfImage, ElfError> {
+    parse_headers_for(head, file_len, Machine::TARGET)
+}
+
+/// Validate only files for the selected guest, regardless of the host.
+pub fn parse_headers_for(
+    head: &[u8],
+    file_len: u64,
+    machine: Machine,
+) -> Result<ElfImage, ElfError> {
     let t = ElfError::TooShort;
     let Header {
         kind,
@@ -446,7 +490,7 @@ pub fn parse_headers(head: &[u8], file_len: u64) -> Result<ElfImage, ElfError> {
         phentsize,
         phnum,
         table_end,
-    } = header(head)?;
+    } = header_for(head, machine)?;
     if table_end > head.len() || table_end as u64 > file_len {
         return Err(t);
     }
@@ -645,6 +689,22 @@ mod tests {
                 load(R | W, 0x40_1000, 0x2000, 0x100, 0x300),
             ],
         )
+    }
+
+    #[test]
+    fn guest_machine_is_explicit() {
+        let mut bytes = valid();
+        let size = bytes.len() as u64;
+        assert_eq!(
+            parse_headers_for(&bytes, size, Machine::Aarch64),
+            Err(ElfError::NotAarch64)
+        );
+        bytes[18..20].copy_from_slice(&183u16.to_le_bytes());
+        assert_eq!(
+            parse_headers_for(&bytes, size, Machine::X86_64),
+            Err(ElfError::NotX86_64)
+        );
+        assert!(parse_headers_for(&bytes, size, Machine::Aarch64).is_ok());
     }
 
     #[test]

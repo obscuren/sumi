@@ -262,6 +262,9 @@ mod runqueue;
 mod thread;
 pub(crate) mod timer;
 
+use crate::arch::interrupts;
+use crate::time::TIMER_HZ;
+use thread::UserParts;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, LinkedList};
 use alloc::sync::{Arc, Weak};
@@ -271,15 +274,16 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use sumi_abi::{KILL_BY_MANAGE, PRIORITY_DEFAULT as PRIORITY_DEFAULT_ABI};
-use x86_64::instructions::interrupts;
 
-use crate::arch::x86_64::apic::{self, TIMER_HZ};
-use crate::arch::x86_64::context::{self, UserContext};
-use crate::arch::x86_64::percpu::{self, PerCpu};
-use crate::arch::x86_64::smp::{self, VECTOR_RESCHEDULE};
-use crate::arch::x86_64::{fpu, gdt, syscall};
+use crate::arch::context::{self, UserContext};
+#[cfg(target_arch = "x86_64")]
+use crate::arch::fpu;
+use crate::arch::percpu::{self, PerCpu};
+use crate::arch::smp;
+use crate::arch::syscall;
 use crate::klog::kok;
-use crate::mm::{heap, kstack, vmm};
+use crate::mm::vmm;
+use crate::mm::{heap, kstack};
 use crate::object::job::{ChargeKind, Job};
 use crate::object::wait::{self, EXIT_SIGNAL_HEADROOM, ExitSignal, WaitNodes, WaiterList};
 use crate::sync::{IrqOff, IrqSpinGuard, IrqSpinLock};
@@ -287,7 +291,7 @@ use crate::time;
 use crate::user::process::{LIVE_ENTRY_HEADROOM, Process};
 pub use runqueue::{KERNEL_PRIORITY, RunQueue};
 pub use thread::{ExitStatus, Thread, ThreadId, ThreadState};
-use thread::{SchedState, UserParts, WaitState};
+use thread::{SchedState, WaitState};
 pub use timer::TimerQueue;
 use timer::{TimerNode, TimerRef};
 
@@ -306,7 +310,14 @@ pub fn user_thread_headroom() -> u64 {
         + LIVE_ENTRY_HEADROOM
         + heap::arc_headroom::<Thread>()
         + EXIT_SIGNAL_HEADROOM;
-    FIXED + heap::headroom(fpu::layout())
+    #[cfg(target_arch = "x86_64")]
+    {
+        FIXED + heap::headroom(fpu::layout())
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        FIXED
+    } // ARM stores SIMD state inline.
 }
 
 /// A B-tree node holds up to 11 threads and at least 5 (but for the root). A leaf (192 bytes)
@@ -512,7 +523,7 @@ fn kick_core(here: &PerCpu, cpu: &PerCpu) {
         // Relaxed: set and read by this core alone, with interrupts off.
         here.core_sched().check_now.store(true, Ordering::Relaxed);
     } else {
-        apic::send_ipi(cpu.apic_id(), VECTOR_RESCHEDULE);
+        smp::request_reschedule(cpu);
     }
 }
 
@@ -783,8 +794,7 @@ pub fn init(main: fn()) -> ! {
     let top = first.kstack_top();
     // SAFETY: the thread is new: nothing else switches to it.
     let rsp = unsafe { first.saved_rsp() };
-    gdt::set_kernel_stack(top);
-    cpu.set_kernel_rsp(top);
+    cpu.set_kernel_stack(top);
     // Its own reference keeps it alive.
     drop(first);
     time::on_tick(tick);
@@ -835,8 +845,7 @@ pub fn init_ap() {
     idle.on_cpu.store(true, Ordering::Relaxed);
     cpu.set_current_thread(idle);
     let top = idle.kstack_top();
-    gdt::set_kernel_stack(top);
-    cpu.set_kernel_rsp(top);
+    cpu.set_kernel_stack(top);
 }
 
 /// Makes the running core's deferred-work thread (the core is registered now, so the thread
@@ -1008,9 +1017,9 @@ fn account(core: &CoreSched, cur: &Thread, now: u64) {
 pub(crate) mod tick_trace {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    use x86_64::instructions::interrupts;
+    use crate::arch::interrupts;
 
-    use crate::arch::x86_64::percpu::{self, MAX_CPUS};
+    use crate::arch::percpu::{self, MAX_CPUS};
 
     /// Something the tick's deadline check could do.
     #[derive(Clone, Copy)]
@@ -1204,8 +1213,7 @@ fn switch_to(cpu: &PerCpu, cur: &Thread, next: Arc<Thread>) {
         )
     };
     let top = next.kstack_top();
-    gdt::set_kernel_stack(top);
-    cpu.set_kernel_rsp(top);
+    cpu.set_kernel_stack(top);
     cpu.core_sched()
         .prev
         .store(ptr::from_ref(cur).cast_mut(), Ordering::Relaxed);
@@ -1492,7 +1500,7 @@ fn interrupt_if_elsewhere(s: &SchedState, here: &PerCpu) {
         && s.last_cpu != here.index()
         && let Some(cpu) = percpu::get(s.last_cpu)
     {
-        apic::send_ipi(cpu.apic_id(), VECTOR_RESCHEDULE);
+        smp::request_reschedule(cpu);
     }
 }
 
@@ -1520,7 +1528,7 @@ pub fn interrupt_cores(cores: u64) {
     let here = percpu::current().index();
     percpu::for_each(|cpu| {
         if cores & (1 << cpu.index()) != 0 && cpu.index() != here {
-            apic::send_ipi(cpu.apic_id(), VECTOR_RESCHEDULE);
+            smp::request_reschedule(cpu);
         }
     });
 }
@@ -1773,7 +1781,7 @@ pub fn spawn_kernel(entry: fn(), name: &'static str) -> Option<ThreadId> {
 /// there (stealing takes only from busy cores); once it runs it moves like any other thread,
 /// only when it is queued again (woken, preempted for its own level) and another core takes
 /// it.
-#[cfg(feature = "ktest")]
+#[cfg(any(feature = "ktest", arm_boot_check))]
 pub fn spawn_kernel_on(cpu: u32, entry: fn(), name: &'static str) -> Option<ThreadId> {
     assert!(cpu < smp::cores(), "sched: core {cpu} is not up");
     let t = new_kernel_thread(entry, name)?;
@@ -2124,7 +2132,7 @@ pub fn syscall_preemptions(id: ThreadId) -> Option<u32> {
 
 /// Blocks the calling thread for at least `nanos` (ktest builds). Unlike yielding, this lets
 /// threads of lower levels run meanwhile.
-#[cfg(feature = "ktest")]
+#[cfg(any(feature = "ktest", arm_boot_check))]
 pub fn sleep(nanos: u64) {
     let deadline = time::nanos_since_boot().saturating_add(nanos);
     while let Wake::Woken = block_on(&[], Some(deadline), || None::<()>) {}
@@ -3127,6 +3135,13 @@ mod tests {
         assert!(process.is_none(), "a kernel thread has no process");
     });
 
+    #[cfg(target_arch = "aarch64")]
+    ktest!(should_panic(expected = "kernel stack guard fault") kernel_stack_overflow, {
+        let t=spawn_kernel(overflow,"overflow").expect("a thread");
+        join(t);
+    });
+
+    #[cfg(target_arch = "x86_64")]
     ktest!(should_panic(expected = "double fault") kernel_stack_overflow, {
         // Running into the guard page faults (#PF); the CPU cannot push the #PF frame onto the
         // same stack and raises #DF, whose gate switches to IST1, so the handler panics.

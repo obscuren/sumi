@@ -7,7 +7,66 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-const OVMF_CODE: &str = "/opt/homebrew/share/qemu/edk2-x86_64-code.fd";
+use crate::guest::Guest;
+
+/// Select the executable and its matching firmware together, per architecture.
+pub fn emulator(guest: Guest) -> PathBuf {
+    let name = match guest {
+        Guest::Arm => "qemu-system-aarch64",
+        Guest::X86 => "qemu-system-x86_64",
+    };
+    let local = crate::workspace_root()
+        .join("third_party-fetched/qemu/bin")
+        .join(name);
+    if local.is_file() { local } else { name.into() }
+}
+
+pub fn firmware(guest: Guest) -> PathBuf {
+    if let Some(path) = std::env::var_os("SUMI_QEMU_SHARE") {
+        return path.into();
+    }
+    if emulator(guest).is_absolute() {
+        return crate::workspace_root().join("third_party-fetched/qemu/share/qemu");
+    }
+    "/opt/homebrew/share/qemu".into()
+}
+
+pub fn doctor(guest: Guest) -> Result<String, String> {
+    let program = emulator(guest);
+    let version = Command::new(&program)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    if !version.status.success() {
+        return Err(format!("{} --version failed", program.display()));
+    }
+    let files = match guest {
+        Guest::Arm => [
+            "edk2-aarch64-code.fd",
+            "edk2-arm-vars.fd",
+            "vgabios-bochs-display.bin",
+        ],
+        Guest::X86 => [
+            "edk2-x86_64-code.fd",
+            "edk2-i386-vars.fd",
+            "vgabios-stdvga.bin",
+        ],
+    };
+    for file in files {
+        let path = firmware(guest).join(file);
+        if !path.is_file() {
+            return Err(format!("{} missing, set SUMI_QEMU_SHARE", path.display()));
+        }
+    }
+    Ok(format!(
+        "{} ({})",
+        String::from_utf8_lossy(&version.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default(),
+        program.display()
+    ))
+}
 
 /// Exit code QEMU reports when the kernel wrote `QemuExit::Success` to the debug-exit port.
 const EXIT_SUCCESS: i32 = 33;
@@ -32,6 +91,8 @@ pub const CORES: u32 = 4;
 /// each have their own ([`Files::in_dir`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Files {
+    pub guest: crate::guest::Guest,
+    pub cpu: &'static str,
     pub esp: PathBuf,
     pub vars: PathBuf,
     pub disk: PathBuf,
@@ -42,6 +103,8 @@ impl Files {
     /// `target/sumi/ovmf-vars.fd` and [`DISK_IMAGE`].
     pub fn shared() -> Files {
         Files {
+            guest: crate::guest::Guest::X86,
+            cpu: "max",
             esp: PathBuf::from("target/sumi/esp"),
             vars: PathBuf::from("target/sumi/ovmf-vars.fd"),
             disk: PathBuf::from(DISK_IMAGE),
@@ -52,6 +115,8 @@ impl Files {
     /// `esp`, `ovmf-vars.fd` and `disk.img` in it.
     pub fn in_dir(dir: &Path) -> Files {
         Files {
+            guest: crate::guest::Guest::X86,
+            cpu: "max",
             esp: dir.join("esp"),
             vars: dir.join("ovmf-vars.fd"),
             disk: dir.join("disk.img"),
@@ -148,7 +213,23 @@ fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
 
 /// [`base_command`], where a reset restarts the machine instead if `allow_reset`.
 fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Command {
-    let mut cmd = Command::new("qemu-system-x86_64");
+    if files.guest == crate::guest::Guest::Arm {
+        let mut cmd = crate::arm_boot::command(root, files.cpu, cores, &files.vars, &files.esp);
+        if !allow_reset {
+            cmd.arg("-no-reboot");
+        }
+        cmd.args([
+            "-drive",
+            &format!(
+                "if=none,id=disk0,format=raw,file={}",
+                Files::arg(&files.disk)
+            ),
+            "-device",
+            "virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x2",
+        ]);
+        return cmd;
+    }
+    let mut cmd = Command::new(emulator(Guest::X86));
     cmd.current_dir(root)
         .args([
             "-machine",
@@ -173,7 +254,10 @@ fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) ->
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .args([
             "-drive",
-            &format!("if=pflash,format=raw,readonly=on,file={OVMF_CODE}"),
+            &format!(
+                "if=pflash,format=raw,readonly=on,file={}",
+                Files::arg(&firmware(Guest::X86).join("edk2-x86_64-code.fd"))
+            ),
         ])
         .args([
             "-drive",
@@ -225,7 +309,7 @@ pub const DISK_IMAGE: &str = "target/sumi/disk.img";
 
 /// Boots headless with a QEMU monitor, waits `after` seconds, saves a PNG screendump of the
 /// display to `out` and quits QEMU.
-pub fn screenshot(root: &Path, out: &Path, after: u64) -> Result<(), String> {
+pub fn screenshot(root: &Path, files: &Files, out: &Path, after: u64) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
@@ -240,10 +324,10 @@ pub fn screenshot(root: &Path, out: &Path, after: u64) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let _ = std::fs::remove_file(&out);
-    let sock = root.join("target/sumi/monitor.sock");
+    let sock = root.join(files.esp.parent().unwrap()).join("monitor.sock");
     let _ = std::fs::remove_file(&sock);
 
-    let mut cmd = base_command(root, &Files::shared(), CORES);
+    let mut cmd = base_command(root, files, CORES);
     cmd.args(["-display", "none"])
         .arg("-monitor")
         .arg(format!("unix:{},server,nowait", sock.display()))
@@ -295,7 +379,9 @@ pub fn run(
 ) -> Result<bool, String> {
     // A user-requested restart should boot the same disk again. Ordinary
     // boot checks keep -no-reboot so an unexpected reset still fails them.
-    let mut cmd = machine_command(root, files, CORES, true);
+    run_machine(machine_command(root, files, CORES, true), headless, timeout)
+}
+pub fn run_machine(mut cmd: Command, headless: bool, timeout: Option<u64>) -> Result<bool, String> {
     if headless {
         cmd.args(["-display", "none"]);
     }
@@ -362,7 +448,15 @@ pub fn run_test(
     console: &Console,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<Status, String> {
-    let mut cmd = base_command(root, files, cores);
+    run_serial(base_command(root, files, cores), timeout, console, on_line)
+}
+
+pub fn run_serial(
+    mut cmd: Command,
+    timeout: u64,
+    console: &Console,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Status, String> {
     cmd.args(["-display", "none"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped());

@@ -156,7 +156,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_RANDOM_GET => random_get(args[0], args[1]),
         SYS_SYSTEM_POWER => system_power(args[0], args[1]),
         #[cfg(feature = "ktest")]
-        SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
+        SYS_TEST_IRQ_ENABLED => Ok(crate::arch::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
     };
     // A copy of the call that faulted where it could not fill a page: was a fill missing?
@@ -215,8 +215,8 @@ fn random_get(buf: u64, len: u64) -> Result<u64, Error> {
 /// returns: the thread may move). Acts on the caller alone and needs no handle.
 fn cpu_current() -> u64 {
     // With interrupts off, so the thread does not move between finding its core and reading it.
-    u64::from(x86_64::instructions::interrupts::without_interrupts(
-        crate::arch::x86_64::percpu::index,
+    u64::from(crate::arch::interrupts::without_interrupts(
+        crate::arch::percpu::index,
     ))
 }
 
@@ -485,7 +485,7 @@ mod tests {
         // Nor does the core index: it names a core that is up.
         let cpu = dispatch(SYS_CPU_CURRENT, [0; 6]);
         assert!(
-            (0..i64::from(crate::arch::x86_64::smp::cores())).contains(&cpu),
+            (0..i64::from(crate::arch::smp::cores())).contains(&cpu),
             "cpu_current gave {cpu}"
         );
         // A handle value whose slot bits are 0 (here `1 << 32`: generation 65 536, slot bits

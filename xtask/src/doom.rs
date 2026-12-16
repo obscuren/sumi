@@ -333,9 +333,16 @@ pub const LINK: crate::c::Link = crate::c::Link::Static;
 
 /// Builds Doom for Sumi: `doom-sumi` (with `sumi-posix` in it) and doomgeneric's [`SOURCES`]
 /// over musl, linked into `target/user-c/bin/doom`; its path.
-pub fn build(root: &Path, doom: &Doom) -> Result<PathBuf, String> {
-    let toolchain = crate::std_toolchain::ensure(root)?;
-    let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
+pub fn build(root: &Path, doom: &Doom, guest: crate::guest::Guest) -> Result<PathBuf, String> {
+    let toolchain = crate::std_toolchain::ensure_for(root, guest)?;
+    let sysroot = crate::musl::build_for(
+        guest,
+        &root.join(if guest == crate::guest::Guest::Arm {
+            crate::musl::ARM_OUT
+        } else {
+            crate::musl::OUT
+        }),
+    )?;
     // The pinned port searches only the working directory. Bake in the
     // guest path so plain "doom" works from any home, including in Suzuri.
     let rust_lib = crate::c::build_rust_lib_with_env(
@@ -362,8 +369,12 @@ pub fn build(root: &Path, doom: &Doom) -> Result<PathBuf, String> {
 
 /// The files Doom adds to a system image: `(image path, host file)` for `bin/doom` (built
 /// here) and the WAD.
-pub fn image_files(root: &Path, doom: &Doom) -> Result<Vec<(String, PathBuf)>, String> {
-    let elf = build(root, doom)?;
+pub fn image_files(
+    root: &Path,
+    doom: &Doom,
+    guest: crate::guest::Guest,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let elf = build(root, doom, guest)?;
     Ok(vec![
         ("bin/doom".to_string(), elf),
         (doom.image_wad(), doom.wad.clone()),

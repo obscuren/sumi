@@ -29,7 +29,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::doctor::{C_TARGET, CLANG};
+#[cfg(test)]
+use crate::doctor::C_TARGET;
+use crate::doctor::CLANG;
+use crate::guest::Guest;
 use crate::std_toolchain::Toolchain;
 
 /// Where `sumi-posix` and the C programs are built, relative to the repository root.
@@ -92,12 +95,21 @@ pub fn rust_lib_command(root: &Path, toolchain: &Toolchain, package: &str, link:
         .args(["run", &toolchain.nightly, "cargo", "build"])
         .arg("-Zjson-target-spec")
         .arg("-Zbuild-std=core,alloc")
-        .args(["--release", "--target", TARGET_JSON])
+        .args([
+            "--release",
+            "--target",
+            match toolchain.guest {
+                crate::guest::Guest::Arm => "third_party/rust-std-sumi/aarch64-unknown-sumi.json",
+                _ => TARGET_JSON,
+            },
+        ])
         .args(["--manifest-path", "user-std/Cargo.toml"])
         .args(["-p", package, "--lib"]);
     match link {
-        Link::Static => cmd.args(["--target-dir", OUT]),
-        Link::Dynamic => cmd.args(["--features", "dso", "--target-dir", OUT_DSO]),
+        Link::Static => cmd.arg("--target-dir").arg(toolchain.guest.cargo_dir(OUT)),
+        Link::Dynamic => cmd
+            .args(["--features", "dso", "--target-dir"])
+            .arg(toolchain.guest.cargo_dir(OUT_DSO)),
     };
     cmd.env("RUSTC", toolchain.rustc())
         .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "z")
@@ -137,11 +149,11 @@ pub fn build_rust_lib_with_env(
 ) -> Result<PathBuf, String> {
     run(rust_lib_command(root, toolchain, package, link).envs(env.iter().copied()))?;
     Ok(root
-        .join(match link {
+        .join(toolchain.guest.cargo_dir(match link {
             Link::Static => OUT,
             Link::Dynamic => OUT_DSO,
-        })
-        .join("x86_64-unknown-sumi/release")
+        }))
+        .join(format!("{}-unknown-sumi/release", toolchain.guest.name()))
         .join(format!("lib{}.a", package.replace('-', "_"))))
 }
 
@@ -152,15 +164,31 @@ pub const POSIX_INCLUDE: &str = "user-std/sumi-posix/include";
 /// The clang command that compiles `source` into `object`, against the headers `includes` (in
 /// order: musl's, then [`POSIX_INCLUDE`]), with [`C_FLAGS`] and then the program's own `extra`
 /// flags (Doom's defines).
+#[cfg(test)]
 pub fn compile_command(
     source: &Path,
     object: &Path,
     includes: &[&Path],
     extra: &[&str],
 ) -> Command {
+    compile_command_for(Guest::X86, source, object, includes, extra)
+}
+
+pub fn compile_command_for(
+    guest: Guest,
+    source: &Path,
+    object: &Path,
+    includes: &[&Path],
+    extra: &[&str],
+) -> Command {
     let mut cmd = Command::new(CLANG);
-    cmd.arg(format!("--target={C_TARGET}"))
-        .args(C_FLAGS)
+    cmd.arg(format!("--target={}", guest.c_target()))
+        .args(
+            C_FLAGS
+                .iter()
+                .copied()
+                .filter(|flag| guest == Guest::X86 || *flag != "-msse2"),
+        )
         .args(extra);
     for include in includes {
         cmd.arg("-isystem").arg(include);
@@ -217,6 +245,7 @@ pub fn link_command(
 /// run that ends on a page boundary, where the static programs' script would leave the
 /// dynamic sections wherever they fell. `libs` are the program's own libraries
 /// ([`build_so`]), which it then names before `libc.so`.
+#[cfg(test)]
 pub fn dynamic_link_command(
     rust_lld: &Path,
     crt: &Path,
@@ -347,7 +376,14 @@ pub fn build_so(
         .ok_or_else(|| format!("library {place}: no file name"))?;
     let key = format!("so-{}", place.replace('/', "-"));
     let objects = compile(root, sysroot, &key, sources, &library_flags(extra))?;
-    let out = root.join(OUT).join(LIBRARIES).join(place);
+    let out = root
+        .join(if sysroot.guest == Guest::Arm {
+            "target/sumi/aarch64/user-c"
+        } else {
+            OUT
+        })
+        .join(LIBRARIES)
+        .join(place);
     let dir = out.parent().expect("below target/user-c/so");
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let rust_lld = crate::doctor::LlvmTools::find()?
@@ -361,7 +397,12 @@ pub fn build_so(
         &out,
     ))?;
     let elf = fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    crate::pie::check_layout_library(&elf).map_err(|e| format!("{}: {e}", out.display()))?;
+    (if sysroot.guest == Guest::Arm {
+        sysroot.guest.layout(&elf, sumi_elf::layout::Kind::Linker)
+    } else {
+        crate::pie::check_layout_library(&elf)
+    })
+    .map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(out)
 }
 
@@ -382,11 +423,22 @@ pub fn build_c(
     libs: &[PathBuf],
     extra: &[&str],
 ) -> Result<PathBuf, String> {
+    let interp = if sysroot.guest == Guest::Arm && name != OTHER_PROGRAM {
+        sysroot.guest.interpreter()
+    } else {
+        interpreter_of(name)
+    };
     if link == Link::Static && !libs.is_empty() {
         return Err(format!("C program {name} is static and names libraries"));
     }
     let objects = compile(root, sysroot, name, sources, extra)?;
-    let bin = root.join(OUT).join("bin");
+    let bin = root
+        .join(if sysroot.guest == Guest::Arm {
+            "target/sumi/aarch64/user-c"
+        } else {
+            OUT
+        })
+        .join("bin");
     fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
     let out = bin.join(name);
     let rust_lld = crate::doctor::LlvmTools::find()?
@@ -403,7 +455,7 @@ pub fn build_c(
         ),
         Link::Dynamic => dynamic_link_command_naming(
             &rust_lld,
-            interpreter_of(name),
+            interp,
             &sysroot.crt,
             &objects,
             libs,
@@ -412,7 +464,7 @@ pub fn build_c(
         ),
     })?;
     let elf = fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    check_elf_naming(&elf, link, interpreter_of(name))
+    check_elf_for(sysroot.guest, &elf, link, interp)
         .map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(out)
 }
@@ -430,7 +482,14 @@ fn compile(
     if sources.is_empty() {
         return Err(format!("C program {name} has no sources"));
     }
-    let obj = root.join(OUT).join("obj").join(name);
+    let obj = root
+        .join(if sysroot.guest == Guest::Arm {
+            "target/sumi/aarch64/user-c"
+        } else {
+            OUT
+        })
+        .join("obj")
+        .join(name);
     fs::create_dir_all(&obj).map_err(|e| format!("{}: {e}", obj.display()))?;
     let mut objects = Vec::with_capacity(sources.len());
     for source in sources {
@@ -450,7 +509,13 @@ fn compile(
             .map(|chunk| {
                 scope.spawn(move || {
                     chunk.iter().try_for_each(|(source, object)| {
-                        run(&mut compile_command(source, object, includes, extra))
+                        run(&mut compile_command_for(
+                            sysroot.guest,
+                            source,
+                            object,
+                            includes,
+                            extra,
+                        ))
                     })
                 })
             })
@@ -494,10 +559,29 @@ pub fn check_elf(elf: &[u8], link: Link) -> Result<(), String> {
 
 /// [`check_elf`] for a dynamic program that must name `interp` as its run-time linker
 /// ([`interpreter_of`]).
+#[cfg(test)]
 pub fn check_elf_naming(elf: &[u8], link: Link, interp: &str) -> Result<(), String> {
-    match link {
-        Link::Static => crate::pie::check_layout(elf)?,
-        Link::Dynamic => crate::pie::check_layout_dynamic_naming(elf, interp)?,
+    check_elf_for(Guest::X86, elf, link, interp)
+}
+
+fn check_elf_for(guest: Guest, elf: &[u8], link: Link, interp: &str) -> Result<(), String> {
+    if guest == Guest::Arm {
+        use sumi_elf::layout::{self, Kind};
+        layout::check_for(
+            elf,
+            if link == Link::Static {
+                Kind::Static
+            } else {
+                Kind::Dynamic
+            },
+            interp,
+            guest.elf(),
+        )?;
+    } else {
+        match link {
+            Link::Static => crate::pie::check_layout(elf)?,
+            Link::Dynamic => crate::pie::check_layout_dynamic_naming(elf, interp)?,
+        }
     }
     let u16_at = |o: usize| elf.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u32_at = |o: usize| {
@@ -922,6 +1006,7 @@ mod tests {
     #[test]
     fn posix_is_built_for_sumi_without_std() {
         let toolchain = Toolchain {
+            guest: crate::guest::Guest::X86,
             nightly: "nightly-x".into(),
             sysroot: PathBuf::from("/tc"),
         };

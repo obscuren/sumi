@@ -73,10 +73,14 @@ impl Framebuffer {
             && 2 * (sumi_style::BOOT_LOG_PADDING_Y_PX as u64) < self.height
     }
 
-    /// A 32-bpp framebuffer description with 8-bit channels at `shifts` (red, green, blue), for
-    /// tests of [`validate`](Self::validate) (ktest builds).
     #[cfg(feature = "ktest")]
     pub fn for_test(address: u64, width: u64, height: u64, pitch: u64, shifts: [u8; 3]) -> Self {
+        Self::rgb(address, width, height, pitch, shifts)
+    }
+
+    /// A packed 32-bit display with one byte per colour channel.
+    #[cfg(any(feature = "ktest", target_arch = "aarch64"))]
+    pub fn rgb(address: u64, width: u64, height: u64, pitch: u64, shifts: [u8; 3]) -> Self {
         Framebuffer {
             address: address as *mut u8,
             width,
@@ -213,7 +217,12 @@ pub struct MpInfo {
     /// The ACPI processor UID.
     _processor_id: u32,
     /// Its local APIC id.
+    #[cfg(target_arch = "x86_64")]
     pub lapic_id: u32,
+    #[cfg(target_arch = "aarch64")]
+    _reserved1: u32,
+    #[cfg(target_arch = "aarch64")]
+    pub mpidr: u64,
     _reserved: u64,
     /// Where the processor jumps once this is written (it polls the field).
     goto_address: AtomicU64,
@@ -245,8 +254,14 @@ impl MpInfo {
 #[repr(C)]
 struct MpResponse {
     revision: u64,
+    #[cfg(target_arch = "x86_64")]
     flags: u32,
+    #[cfg(target_arch = "x86_64")]
     bsp_lapic_id: u32,
+    #[cfg(target_arch = "aarch64")]
+    flags: u64,
+    #[cfg(target_arch = "aarch64")]
+    bsp_mpidr: u64,
     cpu_count: u64,
     cpus: *const &'static MpInfo,
 }
@@ -262,7 +277,10 @@ struct MpRequest {
 /// The processors the bootloader found.
 pub struct Mp {
     /// The bootstrap processor's local APIC id.
+    #[cfg(target_arch = "x86_64")]
     pub bsp_lapic_id: u32,
+    #[cfg(target_arch = "aarch64")]
+    pub bsp_mpidr: u64,
     /// Every processor, the bootstrap processor included.
     pub cpus: &'static [&'static MpInfo],
 }
@@ -321,6 +339,7 @@ static CMDLINE: Request<CmdlineResponse> = Request::new([0x4b161536e598651e, 0xb
 
 #[used]
 #[unsafe(link_section = ".requests")]
+#[cfg(target_arch = "x86_64")]
 static TSC_FREQUENCY: Request<TscResponse> = Request::new([0x10f2ee1d87d195e4, 0xf747a2b78f6ddb31]);
 
 #[used]
@@ -444,6 +463,7 @@ pub fn modules() -> impl Iterator<Item = Module> {
 }
 
 /// TSC frequency in Hz, if the bootloader could determine it.
+#[cfg(target_arch = "x86_64")]
 pub fn tsc_frequency() -> Option<u64> {
     TSC_FREQUENCY.response().map(|r| r.frequency)
 }
@@ -455,7 +475,68 @@ pub fn mp() -> Option<Mp> {
     // kernel lifetime; `&MpInfo` has pointer layout.
     let cpus = unsafe { core::slice::from_raw_parts(r.cpus, r.cpu_count as usize) };
     Some(Mp {
+        #[cfg(target_arch = "x86_64")]
         bsp_lapic_id: r.bsp_lapic_id,
+        #[cfg(target_arch = "aarch64")]
+        bsp_mpidr: r.bsp_mpidr,
         cpus,
     })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct DtbResponse {
+    revision: u64,
+    address: *const u8,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[used]
+#[unsafe(link_section = ".requests")]
+static DTB: Request<DtbResponse> = Request::new([0xb40ddb48fb54bac7, 0x545081493f81ffb7]);
+
+/// Limine revision 6 supplies an HHDM pointer in bootloader-reclaimable memory.
+#[cfg(target_arch = "aarch64")]
+pub fn take_device_tree() -> Option<&'static mut [u8]> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if TAKEN.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let ptr = DTB.response()?.address;
+    let phys = (ptr as u64).checked_sub(hhdm_offset())?;
+    let region = memory_map().iter().find(|r| {
+        r.kind == memmap::BOOTLOADER_RECLAIMABLE && phys >= r.base && phys - r.base < r.length
+    })?;
+    let available = region.length - (phys - region.base);
+    if available < 40 {
+        return None;
+    }
+    // SAFETY: the first 40 bytes and the checked range both lie in the same
+    // permanently reserved Limine region. No alignment is assumed.
+    let len = unsafe { u32::from_be(ptr.add(4).cast::<u32>().read_unaligned()) } as usize;
+    if !(40..=0x200000).contains(&len) || len as u64 > available {
+        return None;
+    }
+    // Exclusively claim this writable bootloader allocation once so that
+    // the boot seed can be scrubbed in place.
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr.cast_mut(), len) })
+}
+
+/// Firmware time at boot, in Unix seconds. EDK2 may keep the PL031 for
+/// runtime services. Never map a disabled DT node into a driver.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct DateAtBoot {
+    revision: u64,
+    timestamp: i64,
+}
+#[cfg(target_arch = "aarch64")]
+#[used]
+#[unsafe(link_section = ".requests")]
+static DATE: Request<DateAtBoot> = Request::new([0x502746e184c088aa, 0xfbc5ec83e6327893]);
+
+#[cfg(target_arch = "aarch64")]
+pub fn firmware_time() -> Option<i64> {
+    DATE.response().map(|r| r.timestamp).filter(|&t| t > 0)
 }

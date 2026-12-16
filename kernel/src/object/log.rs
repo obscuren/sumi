@@ -267,8 +267,8 @@ pub(crate) mod tests {
     use core::sync::atomic::{AtomicU32, Ordering};
 
     use sumi_abi::{JobLimits, LOG_INFO, LOG_READER_RIGHTS, LogRecord, PACKET_SIGNAL};
-    use x86_64::instructions::interrupts;
 
+    use crate::arch::interrupts;
     use super::*;
     use crate::ktest::ktest;
     use crate::log_ring::{LOG_SLOT_BYTES, LOG_SLOTS, append};
@@ -494,7 +494,7 @@ pub(crate) mod tests {
         // writer, so a read that went on until it caught up would run until the writer
         // stopped (10 s); this one ends within 2 s, and reads no record published after its
         // first round began.
-        use crate::arch::x86_64::{percpu, smp};
+        use crate::arch::{percpu, smp};
         assert!(smp::cores() >= 2, "needs a second core for the writer");
         let reader = LogReader::new().expect("room for a reader");
         drain(&reader);

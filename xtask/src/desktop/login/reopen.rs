@@ -2,10 +2,14 @@
 //! a launch shortcut, a command, or an application name before capture.
 use super::soak;
 use super::*;
-pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), String> {
-    let dir = place.root.join(place.files.esp.parent().unwrap());
+pub(super) fn check(
+    mut cmd: std::process::Command,
+    dir: &Path,
+    console: &Console,
+    timeout: u64,
+    large: bool,
+) -> Result<(), String> {
     let monitor = dir.join(MONITOR_SOCKET);
-    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
     let shot = |f: &str| format!("screendump {}", dir.join(f).display());
@@ -279,7 +283,7 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
         false,
         Duration::from_secs(timeout.min(105)),
         Some(&monitor),
-        &place.console,
+        console,
     )?;
     let load = |name: &str| std::fs::read(dir.join(name)).map_err(|e| e.to_string());
     let before = load("separate.ppm")?;

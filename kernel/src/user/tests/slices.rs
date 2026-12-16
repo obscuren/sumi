@@ -590,7 +590,8 @@ ktest!(slice_bad_ranges, {
     drop(touch);
     // Device memory far above RAM, below MAXPHYADDR (at least 36 bits).
     let device =
-        MemoryObject::create_physical(&job, 0xE_0000_0000, 2 * PAGE).expect("a free range");
+        MemoryObject::create_physical(&job, crate::object::memory::TEST_DEVICE_BASE, 2 * PAGE)
+            .expect("a free range");
     assert_eq!(device.slice(&job, 0, PAGE).err(), Some(Error::Invalid));
     drop(device);
     assert_eq!(job.usage(), before);

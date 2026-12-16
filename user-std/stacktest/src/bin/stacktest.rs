@@ -248,6 +248,9 @@ fn relro() -> ExitCode {
     // nothing writes it.
     // SAFETY: none is needed for memory safety: the store faults, or this check fails.
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        std::arch::asm!("str {value}, [{slot}]", slot = in(reg) slot, value = in(reg) value, options(nostack));
+        #[cfg(target_arch = "x86_64")]
         std::arch::asm!("mov qword ptr [{slot}], {value}", slot = in(reg) slot, value = in(reg) value, options(nostack));
     }
     // Only reached if the store did not fault.

@@ -14,7 +14,6 @@ use crate::qemu::Files;
 
 const LIMINE_TAG: &str = "v11.2.1-binary";
 const LIMINE_URL: &str = "https://codeberg.org/Limine/Limine.git";
-const OVMF_VARS_TEMPLATE: &str = "/opt/homebrew/share/qemu/edk2-i386-vars.fd";
 
 fn run(cmd: &mut Command) -> Result<(), String> {
     let status = cmd
@@ -249,11 +248,20 @@ fn sys_files(
     made: &[(String, Vec<u8>)],
     library: Option<&CLibrary>,
 ) -> Result<Vec<SysFile>, String> {
+    sys_files_for(programs, made, library, crate::guest::Guest::X86)
+}
+
+fn sys_files_for(
+    programs: &[(&str, PathBuf)],
+    made: &[(String, Vec<u8>)],
+    library: Option<&CLibrary>,
+    guest: crate::guest::Guest,
+) -> Result<Vec<SysFile>, String> {
     let mut in_bin = programs.to_vec();
     if let Some(library) = library {
         in_bin.push((TCC, library.tcc.clone()));
     }
-    let checked = crate::pie::check_image(&in_bin)?;
+    let checked = crate::pie::check_image_for(guest, &in_bin)?;
     let [pie, interpreters, _, first_load] = crate::pie::IMAGE_CHECKS;
     println!(
         "xtask: image checks: {pie}, {interpreters}, {first_load} passed over {} files of bin/ ({} dynamic)",
@@ -296,12 +304,12 @@ fn sys_files(
             data: so.clone(),
         });
         files.push(SysFile {
-            path: LINKER.into(),
+            path: LINKER.replace("x86_64", guest.name()),
             mode: 0o755,
             data: so,
         });
         files.push(SysFile {
-            path: LINKER_PATH_FILE.0.into(),
+            path: LINKER_PATH_FILE.0.replace("x86_64", guest.name()),
             mode: 0o644,
             data: LINKER_PATH_FILE.1.to_vec(),
         });
@@ -585,7 +593,23 @@ fn ramdisk(
     local: bool,
     made: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, String> {
-    crate::pie::every_image_program_is_pie(programs)?;
+    ramdisk_for(root, programs, which, local, made, crate::guest::Guest::X86)
+}
+fn ramdisk_for(
+    root: &Path,
+    programs: &[(&str, PathBuf)],
+    which: Ramdisk,
+    local: bool,
+    made: &[(String, Vec<u8>)],
+    guest: crate::guest::Guest,
+) -> Result<Vec<u8>, String> {
+    if guest == crate::guest::Guest::Arm {
+        for (_, path) in programs {
+            guest.check_static(path)?;
+        }
+    } else {
+        crate::pie::every_image_program_is_pie(programs)?;
+    }
     let mut files: Vec<(&str, PathBuf)> = programs.to_vec();
     if which == Ramdisk::Graphical {
         let (path, _) = files
@@ -598,11 +622,14 @@ fn ramdisk(
             root.join("user-std/suzuri/Suzuri.app/app.toml"),
         ));
     }
-    files.extend(
-        config_files(which, local)
-            .into_iter()
-            .map(|(path, src)| (path, root.join(src))),
-    );
+    files.extend(config_files(which, local).into_iter().map(|(path, src)| {
+        let src = if guest == crate::guest::Guest::Arm && path == "etc/drivers.conf" {
+            "user/conf/drivers-arm.conf"
+        } else {
+            src
+        };
+        (path, root.join(src))
+    }));
     let dirs: BTreeSet<&str> = files
         .iter()
         .map(|(path, _)| *path)
@@ -694,6 +721,7 @@ pub fn clippy(root: &Path) -> Result<(), String> {
 /// A built kernel and ramdisk, ready to be put on any number of ESPs ([`assemble`]), and the
 /// files of its `/sys` for the disks it boots with.
 pub struct Image {
+    pub guest: crate::guest::Guest,
     /// A copy of the kernel ELF that a later build of another flavour does not overwrite.
     kernel: PathBuf,
     initrd: Vec<u8>,
@@ -749,6 +777,7 @@ impl Image {
         }
         let initrd = out.finish();
         Ok(Self {
+            guest: self.guest,
             kernel: self.kernel.clone(),
             seed: seed_of(&initrd)?,
             initrd,
@@ -842,16 +871,30 @@ pub fn compile_doom(root: &Path, doom: &crate::doom::Doom) -> Result<(Image, Ima
 
 /// Add the test client only to a separate disposable graphical image.
 /// Neither the ordinary desktop nor the general login image carries it.
-pub(super) fn pressure_image(root: &Path) -> Result<Image, String> {
-    let mut image = compile(root, false, Ramdisk::Graphical)?;
-    let test = crate::user::build(root, false, Ramdisk::Kura)?;
+pub(super) fn test_image(
+    root: &Path,
+    guest: crate::guest::Guest,
+    which: Ramdisk,
+) -> Result<Image, String> {
+    match guest {
+        crate::guest::Guest::X86 => compile(root, false, which),
+        crate::guest::Guest::Arm => {
+            let _lock = crate::lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
+            ArmImages::new(root)?.compile(root, which)
+        }
+    }
+}
+
+pub(super) fn pressure_image(root: &Path, guest: crate::guest::Guest) -> Result<Image, String> {
+    let mut image = test_image(root, guest, Ramdisk::Graphical)?;
+    let test = crate::user::build_for(root, false, Ramdisk::Kura, guest)?;
     let (_, elf) = test
         .ramdisk
         .into_iter()
         .find(|(path, _)| *path == "bin/kurafstest")
         .ok_or("missing Kura guest test client")?;
     let path = "bin/kuraqual";
-    crate::pie::check_image(&[(path, elf.clone())])?;
+    crate::pie::check_image_for(guest, &[(path, elf.clone())])?;
     let sys = image.sys.as_mut().ok_or("missing desktop system volume")?;
     if sys.iter().any(|f| f.path == path) {
         return Err("duplicate Kura test client".into());
@@ -877,7 +920,7 @@ fn compile_with(
     let (mut cargo, programs, sys_programs) = kernel_cargo(root, "build", ktest, which)?;
     run(&mut cargo)?;
     let doom_files = match doom {
-        Some(doom) => crate::doom::image_files(root, doom)?,
+        Some(doom) => crate::doom::image_files(root, doom, crate::guest::Guest::X86)?,
         None => Vec::new(),
     };
     let sys_programs: Vec<(&str, PathBuf)> = sys_programs
@@ -889,22 +932,7 @@ fn compile_with(
         )
         .collect();
 
-    let limine = root.join("target/limine");
-    if !limine.exists() {
-        run(Command::new("git")
-            .args([
-                "-c",
-                "advice.detachedHead=false",
-                "clone",
-                "--quiet",
-                "--depth",
-                "1",
-                "--branch",
-                LIMINE_TAG,
-                LIMINE_URL,
-            ])
-            .arg(&limine))?;
-    }
+    ensure_limine(root)?;
 
     // Both flavours build to the same path: keep this one's apart. (On APFS `fs::copy` clones
     // the file, so the copies cost no space or time.)
@@ -919,29 +947,10 @@ fn compile_with(
     let built = root.join("target/kernel/x86_64-unknown-none/release/sumi-kernel");
     fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     let made = made_files(root, accounts)?;
-    let mut made_sys = made_sys_files(root)?;
-    made_sys.extend(crate::user::test_sources(root, which)?);
-    if which == Ramdisk::Graphical {
-        made_sys.push((
-            "share/examples/hello.c".into(),
-            include_bytes!("../../user/c/window/hello.c").to_vec(),
-        ));
-    }
-    made_sys.extend(system_config_files(root, which)?);
+    let made_sys = system_data(root, which)?;
     let interactive = accounts == crate::accounts::Source::GraphicalOwner;
     let initrd = ramdisk(root, &programs, which, interactive, &made)?;
-    if which == Ramdisk::Graphical {
-        let first = sumi_initrd::Archive::new(&initrd)
-            .find("etc/services.conf")
-            .ok_or("missing boot service configuration")?;
-        let (_, second) = made_sys.iter()
-            .find(|(path, _)| path == "etc/services.conf")
-            .ok_or("missing system service configuration")?;
-        desktop::check(
-            std::str::from_utf8(first).map_err(|e| e.to_string())?,
-            std::str::from_utf8(second).map_err(|e| e.to_string())?,
-        )?;
-    }
+    validate_desktop(which, &initrd, &made_sys)?;
     let sys = sys_files(
         &sys_programs,
         &made_sys,
@@ -952,6 +961,7 @@ fn compile_with(
     )
     .map_err(|e| format!("the {which:?} image: {e}"))?;
     Ok(Image {
+        guest: crate::guest::Guest::X86,
         kernel,
         seed: seed_of(&initrd)?,
         initrd,
@@ -961,6 +971,127 @@ fn compile_with(
 
 /// The files xtask makes for a ramdisk: the accounts files of `accounts`
 /// ([`crate::accounts::ramdisk_files`]).
+fn system_data(root: &Path, which: Ramdisk) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut made_sys = made_sys_files(root)?;
+    made_sys.extend(crate::user::test_sources(root, which)?);
+    if which == Ramdisk::Graphical {
+        made_sys.push((
+            "share/examples/hello.c".into(),
+            include_bytes!("../../user/c/window/hello.c").to_vec(),
+        ));
+    }
+    made_sys.extend(system_config_files(root, which)?);
+    Ok(made_sys)
+}
+
+fn validate_desktop(
+    which: Ramdisk,
+    initrd: &[u8],
+    made_sys: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    if which == Ramdisk::Graphical {
+        let first = sumi_initrd::Archive::new(initrd)
+            .find("etc/services.conf")
+            .ok_or("missing boot service configuration")?;
+        let (_, second) = made_sys.iter()
+            .find(|(path, _)| path == "etc/services.conf")
+            .ok_or("missing system service configuration")?;
+        desktop::check(
+            std::str::from_utf8(first).map_err(|e| e.to_string())?,
+            std::str::from_utf8(second).map_err(|e| e.to_string())?,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn arm_ktest(root: &Path) -> Result<(crate::user::Elfs, Vec<u8>), String> {
+    let guest = crate::guest::Guest::Arm;
+    let which = Ramdisk::Normal;
+    let built = crate::user::build_for(root, true, which, guest)?;
+    let made = made_files(root, crate::accounts::Source::RootOnly)?;
+    let initrd = ramdisk_for(root, &built.ramdisk, which, false, &made, guest)?;
+    Ok((built.embedded, initrd))
+}
+
+pub(crate) struct ArmImages {
+    kernel: PathBuf,
+    library: CLibrary,
+}
+
+impl ArmImages {
+    pub fn new(root: &Path) -> Result<Self, String> {
+        let kernel =
+            crate::arm_boot::kernel(root, &root.join("target/sumi/aarch64/images"), false)?
+                .join("boot/sumi-kernel");
+        let library = arm_library(root)?;
+        Ok(Self { kernel, library })
+    }
+    pub fn compile(&self, root: &Path, which: Ramdisk) -> Result<Image, String> {
+        self.compile_with(root, which, None)
+    }
+    pub fn compile_with(
+        &self,
+        root: &Path,
+        which: Ramdisk,
+        doom: Option<&crate::doom::Doom>,
+    ) -> Result<Image, String> {
+        let library = holds_c_library(which, false).then_some(&self.library);
+        let (initrd, sys) = arm_contents(root, which, false, library, doom)?;
+        Ok(Image {
+            guest: crate::guest::Guest::Arm,
+            kernel: self.kernel.clone(),
+            seed: seed_of(&initrd)?,
+            initrd,
+            sys: holds_sys(which, false).then_some(sys),
+        })
+    }
+}
+
+fn arm_library(root: &Path) -> Result<CLibrary, String> {
+    let guest = crate::guest::Guest::Arm;
+    let sysroot = crate::musl::build_for(guest, &root.join(crate::musl::ARM_OUT))?;
+    crate::musl::check_for(guest, &sysroot)?;
+    let tcc = crate::tcc::build(root, &sysroot)?;
+    crate::tcc::check_for(guest, root, &tcc)?;
+    c_library_from(root, &sysroot, &tcc)
+}
+
+pub fn arm_files(
+    root: &Path,
+    which: Ramdisk,
+    local: bool,
+) -> Result<(Vec<u8>, Vec<SysFile>), String> {
+    let library = arm_library(root)?;
+    let doom = local_doom(root, which, local)?;
+    arm_contents(root, which, local, Some(&library), doom.as_ref())
+}
+
+fn arm_contents(
+    root: &Path,
+    which: Ramdisk,
+    local: bool,
+    library: Option<&CLibrary>,
+    doom: Option<&crate::doom::Doom>,
+) -> Result<(Vec<u8>, Vec<SysFile>), String> {
+    let guest = crate::guest::Guest::Arm;
+    let built = crate::user::build_for(root, false, which, guest)?;
+    let made = made_files(root, crate::accounts::source(which, local))?;
+    let initrd = ramdisk_for(root, &built.ramdisk, which, local, &made, guest)?;
+    let made_sys = system_data(root, which)?;
+    validate_desktop(which, &initrd, &made_sys)?;
+    let game = doom
+        .map(|game| crate::doom::image_files(root, game, guest))
+        .transpose()?
+        .unwrap_or_default();
+    let mut programs = built.sys;
+    programs.extend(
+        game.iter()
+            .map(|(name, path)| (name.as_str(), path.clone())),
+    );
+    let system = sys_files_for(&programs, &made_sys, library, guest)?;
+    Ok((initrd, system))
+}
+
 fn made_files(
     root: &Path,
     accounts: crate::accounts::Source,
@@ -1007,6 +1138,27 @@ fn system_config_files(root: &Path, which: Ramdisk) -> Result<Vec<(String, Vec<u
     Ok(vec![("etc/services.conf".to_string(), data.into_bytes())])
 }
 
+pub fn ensure_limine(root: &Path) -> Result<(), String> {
+    let limine = root.join("target/limine");
+    if !limine.exists() {
+        run(Command::new("git")
+            .args([
+                "-c",
+                "advice.detachedHead=false",
+                "clone",
+                "--quiet",
+                "--depth",
+                "1",
+                "--branch",
+                LIMINE_TAG,
+                LIMINE_URL,
+            ])
+            .arg(&limine))?;
+    }
+
+    Ok(())
+}
+
 /// Removes the file at `path` if there is one.
 fn remove_file(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
@@ -1024,7 +1176,7 @@ pub type Resolution = (u32, u32);
 /// (the kernel finds it by the end of its path, and panics without it: invariant B2), and
 /// `cmdline`, in the display mode `resolution` if given (else the one Limine picks, the
 /// firmware's).
-fn limine_conf(cmdline: &str, resolution: Option<Resolution>) -> String {
+pub fn limine_conf(cmdline: &str, resolution: Option<Resolution>) -> String {
     // `module_path` as Limine v11's CONFIG.md gives it for the Limine protocol.
     let mut conf = format!(
         "timeout: 0\n/Sumi\n    protocol: limine\n    path: boot():/boot/sumi-kernel\n    module_path: boot():/{INITRD}\n    cmdline: {cmdline}\n"
@@ -1057,11 +1209,20 @@ pub fn assemble(
     let io = |e: std::io::Error| format!("{}: {e}", esp.display());
     fs::create_dir_all(esp.join("EFI/BOOT")).map_err(io)?;
     fs::create_dir_all(esp.join("boot/limine")).map_err(io)?;
+    let arm = image.guest == crate::guest::Guest::Arm;
+    let efi = if arm { "BOOTAA64.EFI" } else { "BOOTX64.EFI" };
     fs::copy(
-        root.join("target/limine/BOOTX64.EFI"),
-        esp.join("EFI/BOOT/BOOTX64.EFI"),
+        root.join("target/limine").join(efi),
+        esp.join("EFI/BOOT").join(efi),
     )
     .map_err(io)?;
+    let display;
+    let cmdline = if arm && resolution == Some((1920, 1200)) {
+        display = format!("{cmdline} sumi.display=1920x1200");
+        &display
+    } else {
+        cmdline
+    };
     fs::copy(&image.kernel, esp.join("boot/sumi-kernel")).map_err(io)?;
     // Owner-only: the initrd holds the accounts' password hashes (task 2 review M10).
     {
@@ -1083,8 +1244,13 @@ pub fn assemble(
 
     let vars = root.join(&files.vars);
     if !vars.exists() {
-        fs::copy(OVMF_VARS_TEMPLATE, &vars)
-            .map_err(|e| format!("cannot copy {OVMF_VARS_TEMPLATE}: {e}"))?;
+        let template = crate::qemu::firmware(image.guest).join(if arm {
+            "edk2-arm-vars.fd"
+        } else {
+            "edk2-i386-vars.fd"
+        });
+        fs::copy(&template, &vars)
+            .map_err(|e| format!("cannot copy {}: {e}", template.display()))?;
     }
     Ok(())
 }
@@ -1537,6 +1703,7 @@ mod tests {
             fs::write(dir.join(path), path).unwrap();
         }
         crate::musl::Sysroot {
+            guest: crate::guest::Guest::X86,
             dir: dir.to_path_buf(),
             include: dir.join("include"),
             libc: dir.join("lib/libc.a"),

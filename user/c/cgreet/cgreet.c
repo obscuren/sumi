@@ -114,7 +114,12 @@ static int smash(const char *what)
 		 * write lands (said on stdout); the call must fault at its first byte. Were
 		 * the page run, the call would return and the program end with 42.
 		 * The library's file, and every other process that runs it, sees nothing. */
-		static const unsigned char forty_two[] = { 0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3 };
+#ifdef __aarch64__
+        /* mov w0,#42; ret */
+        static const unsigned char forty_two[] = { 0x40, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6 };
+#else
+        static const unsigned char forty_two[] = { 0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3 };
+#endif
 		/* Asked before the mapping: greet_relro() is code of that page too. */
 		int (*add)(int, int) = greet_relro()->add;
 		unsigned char *volatile code = (unsigned char *)add;

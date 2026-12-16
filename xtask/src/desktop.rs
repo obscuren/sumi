@@ -13,7 +13,9 @@ pub(super) use faults::faults;
 use image::Ramdisk;
 use qemu::Step::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn launch(
+    guest: guest::Guest,
     root: &Path,
     headless: bool,
     large: bool,
@@ -35,7 +37,7 @@ pub(super) fn launch(
     } else {
         Ramdisk::Desktop
     };
-    let image = image::compile(root, false, disk)?;
+    let image = image::test_image(root, guest, disk)?;
     let name = if terminal {
         if large { "terminal-hd" } else { "terminal" }
     } else if fault {
@@ -47,7 +49,10 @@ pub(super) fn launch(
     } else {
         "desk"
     };
-    let files = boot_files(root, name, &image)?;
+    let mut files = boot_files(root, &format!("single-{name}"), &image)?;
+    if guest == guest::Guest::Arm && !headless {
+        files.cpu = arm_boot::launch_cpu(false)?;
+    }
     let place = Place {
         root,
         files,
@@ -375,6 +380,24 @@ pub(super) fn check(
                 tag: "dispd",
                 text: "keyboard open again",
             },
+        ]);
+        // On virt these are two PCI functions with independent IRQs and
+        // driver processes. Exercise death and rebind for both devices.
+        if image.guest == guest::Guest::Arm {
+            steps.extend([
+                Type("devctl restart mouse\n"),
+                Expect {
+                    tag: "dispd",
+                    text: "prompt on 1",
+                },
+                Type("sumi-test-password\n"),
+                Expect {
+                    tag: "privd",
+                    text: "devices.restart mouse for shelltest: granted (password)",
+                },
+            ]);
+        }
+        steps.extend([
             Await {
                 tag: "dispd",
                 text: "mouse open again",
@@ -1354,7 +1377,7 @@ pub(super) fn check(
     }
     let outcome = qemu::run_until(
         cmd,
-        &steps,
+        &guest_steps(image.guest, &steps),
         &fail_on(&[
             ("dispd", "does not match"),
             ("windowd", "desktop stopped"),

@@ -36,14 +36,14 @@
 //! a message or spawn moving handles (`moving_handles_cancels_outside_the_table_lock`, at most
 //! one walk of an observer list).
 
+use crate::arch::interrupts;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use sumi_abi::OBSERVERS_PER_OBJECT;
-use x86_64::instructions::interrupts;
 
 use super::{Thread, deferred};
-use crate::arch::x86_64::percpu::{self, MAX_CPUS};
+use crate::arch::percpu::{self, MAX_CPUS};
 
 /// The most steps one timer tick's interrupts-off work may take.
 pub const TICK_STEP_BUDGET: u64 = 8;
@@ -210,7 +210,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::arch::x86_64::apic;
+    #[cfg(target_arch = "x86_64")]
+    use crate::arch::apic;
+    #[cfg(target_arch = "aarch64")]
+    use crate::arch::gic as apic;
     use crate::ktest::ktest;
     use crate::object::Object;
     use crate::object::channel::{self, End, Message};
@@ -389,7 +392,7 @@ mod tests {
             &quiet,
             0,
         );
-        let irq = Irq::new_msi(&job).expect("a free vector");
+        let irq = Irq::test_vector(&job).expect("a free vector");
         let irq_handles = observe_full(
             &p,
             &job,

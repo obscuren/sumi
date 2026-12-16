@@ -252,8 +252,20 @@ pub enum Storage {
 pub enum Match {
     /// `pci:vvvv:dddd`: a PCI function with this vendor and device id (4 hex digits each).
     Pci { vendor: u16, device: u16 },
+    /// `pci:vvvv:dddd@bb:ss.f` additionally fixes the bus, slot and function.
+    PciAt { vendor: u16, device: u16, bdf: u16 },
     /// `isa:name`: a fixed ISA device the device manager knows by name.
     Isa(String),
+}
+
+impl Match {
+    pub fn accepts_pci(&self, vid: u16, did: u16, requester: u16) -> bool {
+        match *self {
+            Self::Pci { vendor, device } => (vendor, device) == (vid, did),
+            Self::PciAt { vendor, device, bdf } => (vendor, device, bdf) == (vid, did, requester),
+            Self::Isa(_) => false,
+        }
+    }
 }
 
 /// A frames or kernel-bytes amount in `limits`: exact (`frames:8192`), or a share of the same
@@ -731,9 +743,22 @@ fn match_(value: &str) -> Result<Match, String> {
         }
     };
     if let Some(ids) = value.strip_prefix("pci:") {
+        let (ids, at) = ids.split_once('@').map_or((ids, None), |(ids, at)| (ids, Some(at)));
         let (vendor, device) = ids.split_once(':').ok_or_else(bad)?;
         match (hex4(vendor), hex4(device)) {
-            (Some(vendor), Some(device)) => Ok(Match::Pci { vendor, device }),
+            (Some(vendor), Some(device)) => {
+                let Some(at) = at else { return Ok(Match::Pci { vendor, device }); };
+                let (bus, rest) = at.split_once(':').ok_or_else(bad)?;
+                let (slot, function) = rest.split_once('.').ok_or_else(bad)?;
+                let hex = |s: &str, len, max| {
+                    (s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u16::from_str_radix(s, 16).ok()).flatten().filter(|&n| n <= max)
+                };
+                let bdf = (hex(bus, 2, 255).ok_or_else(bad)? << 8)
+                    | (hex(slot, 2, 31).ok_or_else(bad)? << 3)
+                    | hex(function, 1, 7).ok_or_else(bad)?;
+                Ok(Match::PciAt { vendor, device, bdf })
+            }
             _ => Err(bad()),
         }
     } else if let Some(name) = value.strip_prefix("isa:") {
@@ -1243,6 +1268,12 @@ impl Config {
                     node.at(node.key_lines.parent),
                     "a driver has no parent".to_string(),
                 );
+            }
+            if let Some(Match::PciAt { bdf, .. }) = &node.matches
+                && self.nodes[..at].iter().any(|other|
+                    matches!(&other.matches, Some(Match::PciAt { bdf: used, .. }) if used == bdf))
+            {
+                return error(node.line, "duplicate PCI function".to_string());
             }
             if node.matches.is_none() {
                 return error(node.line, "missing match".to_string());

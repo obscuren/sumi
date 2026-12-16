@@ -4,10 +4,10 @@
 //! birth: every write, writable mapping and DMA pin is refused by the object itself, from the
 //! kernel side and through the system calls (`frozen_rules`, in ring 3).
 
+use crate::arch::vm::PhysAddr;
 use alloc::sync::Arc;
 
 use sumi_abi::{DMA_RIGHTS, Error, VMO_FROZEN_RIGHTS, rights};
-use x86_64::PhysAddr;
 
 use super::{Exited, child_job, ended_within, start_with};
 use crate::boot;

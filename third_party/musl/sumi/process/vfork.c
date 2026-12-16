@@ -9,5 +9,9 @@
 
 pid_t vfork(void)
 {
+#ifdef SYS_fork
 	return __syscall_ret(__syscall(SYS_fork));
+#else
+	return __syscall_ret(__syscall(SYS_clone, 17, 0, 0, 0, 0));
+#endif
 }

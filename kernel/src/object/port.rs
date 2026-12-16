@@ -48,13 +48,13 @@
 //! no spinning lock held (asserted in all builds), never under an observer list's lock
 //! (asserted in ktest builds).
 
+use crate::arch::interrupts;
 use alloc::collections::LinkedList;
 use alloc::sync::Arc;
 use core::fmt;
 use core::ptr;
 
 use sumi_abi::{Error, Handle, PACKET_USER, PORT_USER_PACKETS_MAX, Packet};
-use x86_64::instructions::interrupts;
 
 use super::job::{Job, entry_headroom};
 use super::wait::{self, KILLED, Observer, WaiterList};
@@ -1242,7 +1242,7 @@ mod tests {
             .collect();
         // All due at the same deadline, on this core's queue.
         let cpu = interrupts::without_interrupts(|| {
-            let cpu = crate::arch::x86_64::percpu::index();
+            let cpu = crate::arch::percpu::index();
             hold_before_deliver(cpu);
             let deadline = time::nanos_since_boot() + 20_000_000;
             for (timer, _) in &timers {

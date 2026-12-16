@@ -1258,22 +1258,38 @@ fn driver<'a>(drivers: &'a [Driver], name: &str) -> Result<&'a Driver, String> {
         .ok_or_else(|| format!("no {name} in {drivers:?}"))
 }
 
+const KEYBOARD_DRIVER: &str = if cfg!(target_arch = "aarch64") {
+    "keyboard"
+} else {
+    "i8042"
+};
+
 fn devices_list(env: &Env) -> Result<(), String> {
     let conn = open(env, "/svc/devices")?;
     let drivers = list_drivers(conn);
     close(&[conn]);
     let drivers = drivers?;
-    let d = driver(&drivers, "i8042")?;
-    ensure(d.1 == "isa i8042", || {
-        format!("i8042's device is {:?}", d.1)
-    })?;
+    let d = driver(&drivers, KEYBOARD_DRIVER)?;
+    ensure(
+        d.1 == if cfg!(target_arch = "aarch64") {
+            "pci 00:04.0 1af4:1052"
+        } else {
+            "isa i8042"
+        },
+        || format!("{KEYBOARD_DRIVER}'s device is {:?}", d.1),
+    )?;
     ensure(d.2 == devices::RUNNING && d.3 == 0 && d.4 != 0, || {
-        format!("i8042 is not running with 0 restarts: {d:?}")
+        format!("{KEYBOARD_DRIVER} is not running with 0 restarts: {d:?}")
     })?;
     let d = driver(&drivers, "virtio-blk")?;
-    ensure(d.1 == "pci 00:03.0 1af4:1042", || {
-        format!("virtio-blk's device is {:?}", d.1)
-    })?;
+    ensure(
+        d.1 == if cfg!(target_arch = "aarch64") {
+            "pci 00:02.0 1af4:1042"
+        } else {
+            "pci 00:03.0 1af4:1042"
+        },
+        || format!("virtio-blk's device is {:?}", d.1),
+    )?;
     ensure(d.2 == devices::RUNNING && d.3 == 0 && d.4 != 0, || {
         format!("virtio-blk is not running with 0 restarts: {d:?}")
     })
@@ -1332,19 +1348,22 @@ fn devices_split(env: &Env) -> Result<(), String> {
     let denied = from_error(Error::AccessDenied);
     let conn = open(env, "/svc/devices")?;
     let result = (|| {
-        let before = driver(&list_drivers(conn)?, "i8042")?.clone();
+        let before = driver(&list_drivers(conn)?, KEYBOARD_DRIVER)?.clone();
         expect_status(conn, "Restart on /svc/devices", denied, |b| {
-            Restart { name: "i8042" }.encode(b)
+            Restart {
+                name: KEYBOARD_DRIVER,
+            }
+            .encode(b)
         })?;
         let grant = Grant {
-            name: "i8042",
+            name: KEYBOARD_DRIVER,
             action: ACTION_RESTART,
             app: env.app,
         };
         expect_status(conn, "Grant on /svc/devices", denied, |b| grant.encode(b))?;
-        let after = driver(&list_drivers(conn)?, "i8042")?.clone();
+        let after = driver(&list_drivers(conn)?, KEYBOARD_DRIVER)?.clone();
         ensure(after == before && after.2 == devices::RUNNING, || {
-            format!("i8042 after the refused restart: {after:?} (before: {before:?})")
+            format!("{KEYBOARD_DRIVER} after the refused restart: {after:?} (before: {before:?})")
         })
     })();
     close(&[conn]);
@@ -2026,11 +2045,13 @@ fn key_c(env: &Env, kbd: Handle, end: u64) -> Result<(), String> {
 fn driver_restart(env: &Env) -> Result<(), String> {
     let conn = open(env, "/admin/devices")?;
     let result = (|| {
-        let before = driver(&list_drivers(conn)?, "i8042")?.clone();
-        let mut request = vec![0u8; HEADER_LEN + 1 + 5];
-        let n = Restart { name: "i8042" }
-            .encode(&mut request)
-            .map_err(|s| format!("encode Restart: {}", st(s)))?;
+        let before = driver(&list_drivers(conn)?, KEYBOARD_DRIVER)?.clone();
+        let mut request = vec![0u8; HEADER_LEN + 1 + KEYBOARD_DRIVER.len()];
+        let n = Restart {
+            name: KEYBOARD_DRIVER,
+        }
+        .encode(&mut request)
+        .map_err(|s| format!("encode Restart: {}", st(s)))?;
         let mut reply = [0u8; HEADER_LEN];
         let info = call(
             conn,
@@ -2047,23 +2068,31 @@ fn driver_restart(env: &Env) -> Result<(), String> {
         // Polled every 50 ms until it runs again as a new instance.
         let end = deadline_after(RESTART_NS);
         let after = loop {
-            let now = driver(&list_drivers(conn)?, "i8042")?.clone();
+            let now = driver(&list_drivers(conn)?, KEYBOARD_DRIVER)?.clone();
             if now.2 == devices::RUNNING && now.4 != before.4 {
                 break now;
             }
             if clock_get() >= end {
-                return Err(format!("i8042 not running again after 10 s: {now:?}"));
+                return Err(format!(
+                    "{KEYBOARD_DRIVER} not running again after 10 s: {now:?}"
+                ));
             }
             sleep(50 * MS);
         };
         ensure(after.3 == 1, || {
-            format!("i8042 restarted with {} restarts: {after:?}", after.3)
+            format!(
+                "{KEYBOARD_DRIVER} restarted with {} restarts: {after:?}",
+                after.3
+            )
         })?;
         let (kbd, _) = ns::open_wait(env.view, "/dev/kbd0", 0, deadline_after(RESTART_NS))
             .map_err(|s| format!("open /dev/kbd0 after the restart: {}", st(s)))?;
         let _ = debug_format(
             env.log,
-            format_args!("i8042 restarted: pid {} -> {}", before.4, after.4),
+            format_args!(
+                "{KEYBOARD_DRIVER} restarted: pid {} -> {}",
+                before.4, after.4
+            ),
         );
         let typed = key_c(env, kbd, deadline_after(INPUT_NS));
         close(&[kbd]);
@@ -2201,7 +2230,7 @@ fn fill_devd(env: &Env, path: &str, others: usize, held: &mut Vec<Handle>) -> Re
 /// channel, or the status it was refused with.
 fn ask_grant(admin: Handle, app: u64) -> Result<Result<Handle, Status>, String> {
     let grant = Grant {
-        name: "i8042",
+        name: KEYBOARD_DRIVER,
         action: ACTION_RESTART,
         app,
     };
@@ -2308,37 +2337,39 @@ fn use_grant(env: &Env, granted: Handle) -> Result<(), String> {
     let denied = from_error(Error::AccessDenied);
     let admin = open(env, "/admin/devices")?;
     let result = (|| {
-        let before = driver(&list_drivers(admin)?, "i8042")?.clone();
+        let before = driver(&list_drivers(admin)?, KEYBOARD_DRIVER)?.clone();
         expect_status(granted, "Restart virtio-blk on the grant", denied, |b| {
             Restart { name: "virtio-blk" }.encode(b)
         })?;
         expect_status(granted, "List on the grant", denied, |b| List.encode(b))?;
         let again = Grant {
-            name: "i8042",
+            name: KEYBOARD_DRIVER,
             action: ACTION_RESTART,
             app: env.app,
         };
         expect_status(granted, "Grant on the grant", denied, |b| again.encode(b))?;
-        let restart = Restart { name: "i8042" };
-        expect_status(granted, "Restart i8042 on the grant", OK, |b| {
-            restart.encode(b)
-        })?;
+        let restart = Restart {
+            name: KEYBOARD_DRIVER,
+        };
+        expect_status(granted, "Restart on the grant", OK, |b| restart.encode(b))?;
         // Polled every 50 ms until it runs again as a new instance.
         let end = deadline_after(RESTART_NS);
         let after = loop {
-            let now = driver(&list_drivers(admin)?, "i8042")?.clone();
+            let now = driver(&list_drivers(admin)?, KEYBOARD_DRIVER)?.clone();
             if now.2 == devices::RUNNING && now.4 != before.4 {
                 break now;
             }
             if clock_get() >= end {
-                return Err(format!("i8042 not running again after 10 s: {now:?}"));
+                return Err(format!(
+                    "{KEYBOARD_DRIVER} not running again after 10 s: {now:?}"
+                ));
             }
             sleep(50 * MS);
         };
         let _ = debug_format(
             env.log,
             format_args!(
-                "grant_once: i8042 restarted: pid {} -> {}",
+                "grant_once: {KEYBOARD_DRIVER} restarted: pid {} -> {}",
                 before.4, after.4
             ),
         );
@@ -2357,7 +2388,7 @@ fn grant_once(env: &Env) -> Result<(), String> {
     let result = (|| {
         expect_status(admin, "Grant with action 2", UNSUPPORTED, |b| {
             Grant {
-                name: "i8042",
+                name: KEYBOARD_DRIVER,
                 action: 2,
                 app: env.app,
             }

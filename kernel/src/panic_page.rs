@@ -43,14 +43,17 @@ use sumi_style::{
     ANSI, BAR_HEIGHT_PX, BOOT_LOG_PADDING_X_PX, BOOT_LOG_PADDING_Y_PX, FACE, INK, Rgb, SEAL,
     STATUS_ERROR, TERM_BG, TERM_FG,
 };
-use x86_64::instructions::port::Port;
 
-use crate::arch::x86_64::{percpu, reset, serial, smp};
+use crate::arch::{percpu, serial, smp};
 use crate::klog::{self, KeptFramebuffer, PanicScreen, kwarn};
 use crate::{boot, log_ring, time};
 
 /// The kept page's physical address unless `sumi.panic_keep=` says otherwise: 64 MiB.
+#[cfg(target_arch = "x86_64")]
 pub const KEEP_DEFAULT: u64 = 0x0400_0000;
+#[cfg(target_arch = "aarch64")]
+// Leave room for the firmware, kernel and boot modules on virt.
+pub const KEEP_DEFAULT: u64 = 0x5000_0000;
 
 /// The kept page's physical address; 0 while the kept report is off.
 static KEPT_PHYS: AtomicU64 = AtomicU64::new(0);
@@ -619,59 +622,75 @@ impl PageOut for ScreenOut<'_> {
 
 // --- Waiting --------------------------------------------------------------------------------------
 
-/// The 8042 keyboard controller's data and status ports.
-const KBC_DATA: u16 = 0x60;
-const KBC_STATUS: u16 = 0x64;
-/// Status bits: a byte waits in the output buffer; it came from the second port (the mouse).
-const KBC_OUTPUT_FULL: u8 = 1 << 0;
-const KBC_AUX: u8 = 1 << 5;
-/// Status bit: the controller has not taken the last byte written to it.
-const KBC_INPUT_FULL: u8 = 1 << 1;
-/// The least one turn of a loop that reads a keyboard-controller port takes (for
-/// `time::SpinDeadline`).
+/// Minimum duration of a polling iteration for the panic screen deadline.
 const PORT_SPIN_NS_MIN: u64 = 50;
-/// Controller command: enable the first port (the keyboard).
-const KBC_ENABLE_KEYBOARD: u8 = 0xAE;
+#[cfg(target_arch = "x86_64")]
+mod keyboard {
+    use super::{PORT_SPIN_NS_MIN, time};
+    use x86_64::instructions::port::Port;
+    const KBC_DATA: u16 = 0x60;
+    const KBC_STATUS: u16 = 0x64;
+    /// Status bits: a byte waits in the output buffer; it came from the second port (the mouse).
+    const KBC_OUTPUT_FULL: u8 = 1 << 0;
+    const KBC_AUX: u8 = 1 << 5;
+    /// Status bit: the controller has not taken the last byte written to it.
+    const KBC_INPUT_FULL: u8 = 1 << 1;
 
-/// Reads a port of the keyboard controller.
-fn inb(port: u16) -> u8 {
-    // SAFETY: the 8042's ports; reading them has no effect beyond taking a waiting byte, and
-    // nothing else runs.
-    unsafe { Port::<u8>::new(port).read() }
-}
+    /// Controller command: enable the first port (the keyboard).
+    const KBC_ENABLE_KEYBOARD: u8 = 0xAE;
 
-/// Gets the keyboard controller ready to be polled: enables the keyboard's port (the panic may
-/// have cut its driver short) and drops any bytes waiting from before the panic. Bounded.
-fn prepare_keyboard() {
-    if inb(KBC_STATUS) == 0xFF {
-        return; // No controller.
+    /// Reads a port of the keyboard controller.
+    fn inb(port: u16) -> u8 {
+        // SAFETY: the 8042's ports; reading them has no effect beyond taking a waiting byte, and
+        // nothing else runs.
+        unsafe { Port::<u8>::new(port).read() }
     }
-    let mut deadline = time::SpinDeadline::after(10_000_000, PORT_SPIN_NS_MIN);
-    while inb(KBC_STATUS) & KBC_INPUT_FULL != 0 && !deadline.passed() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: the controller's command port; enabling the first port changes nothing else.
-    unsafe { Port::<u8>::new(KBC_STATUS).write(KBC_ENABLE_KEYBOARD) };
-    for _ in 0..64 {
-        if inb(KBC_STATUS) & KBC_OUTPUT_FULL == 0 {
-            break;
+
+    /// Gets the keyboard controller ready to be polled: enables the keyboard's port (the panic may
+    /// have cut its driver short) and drops any bytes waiting from before the panic. Bounded.
+    pub(super) fn prepare_keyboard() {
+        if inb(KBC_STATUS) == 0xFF {
+            return; // No controller.
         }
-        inb(KBC_DATA);
+        let mut deadline = time::SpinDeadline::after(10_000_000, PORT_SPIN_NS_MIN);
+        while inb(KBC_STATUS) & KBC_INPUT_FULL != 0 && !deadline.passed() {
+            core::hint::spin_loop();
+        }
+        // SAFETY: the controller's command port; enabling the first port changes nothing else.
+        unsafe { Port::<u8>::new(KBC_STATUS).write(KBC_ENABLE_KEYBOARD) };
+        for _ in 0..64 {
+            if inb(KBC_STATUS) & KBC_OUTPUT_FULL == 0 {
+                break;
+            }
+            inb(KBC_DATA);
+        }
+    }
+
+    /// Whether a key was pressed: a byte from the keyboard (not the mouse) that starts a key
+    /// press (below 0x80: not a release in scan code set 1, nor an acknowledgement or a prefix).
+    /// Takes one waiting byte.
+    pub(super) fn key_pressed() -> bool {
+        let status = inb(KBC_STATUS);
+        if status == 0xFF || status & KBC_OUTPUT_FULL == 0 {
+            return false;
+        }
+        let byte = inb(KBC_DATA);
+        status & KBC_AUX == 0 && byte < 0x80
     }
 }
-
-/// Whether a key was pressed: a byte from the keyboard (not the mouse) that starts a key
-/// press (below 0x80: not a release in scan code set 1, nor an acknowledgement or a prefix).
-/// Takes one waiting byte.
-fn key_pressed() -> bool {
-    let status = inb(KBC_STATUS);
-    if status == 0xFF || status & KBC_OUTPUT_FULL == 0 {
-        return false;
+#[cfg(target_arch = "aarch64")]
+mod keyboard {
+    // virt's polled panic console is the PL011.
+    pub(super) fn prepare_keyboard() {
+        for _ in 0..64 {
+            if !key_pressed() {
+                break;
+            }
+        }
     }
-    let byte = inb(KBC_DATA);
-    status & KBC_AUX == 0 && byte < 0x80
+    pub(super) use crate::arch::serial::key_pressed;
 }
-
+use keyboard::{key_pressed, prepare_keyboard};
 /// Waits as `sumi.panic=` says, then restarts: for a key (polling the keyboard controller,
 /// interrupts off), or until the countdown ends (redrawing the last line each second). Once
 /// the controller is drained, and before it waits, logs `panic  page drawn, waiting for a
@@ -732,7 +751,12 @@ pub fn wait_and_restart(shown: Shown) -> ! {
         }
         core::hint::spin_loop();
     }
-    reset::restart()
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::arch::reset::restart()
+    }
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::power::shutdown(true)
 }
 
 #[cfg(feature = "ktest")]
@@ -753,7 +777,7 @@ pub mod tests {
             assert_eq!(behaviour_value(bad), None, "{bad:?}");
         }
         assert_eq!(keep_value("0x4000000"), Some(0x0400_0000));
-        assert_eq!(keep_value("0x04000000"), Some(KEEP_DEFAULT));
+        assert_eq!(keep_value("0x04000000"), Some(0x0400_0000));
         for bad in ["0x4000001", "4000000", "0x", "0xzz", ""] {
             assert_eq!(keep_value(bad), None, "{bad:?}");
         }

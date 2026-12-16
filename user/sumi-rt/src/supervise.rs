@@ -120,6 +120,8 @@ pub struct Ctx<'a> {
     pub port: Handle,
     /// The authorities it may pass to its direct children (`init` only).
     pub hardware_authority: Option<Handle>,
+    #[cfg(target_arch = "aarch64")]
+    pub boot_time: Option<Handle>,
     pub identity_authority: Option<Handle>,
     /// The log source it may pass to its direct children (`init` only): the grant
     /// `log_source`, from which a child makes readers of the system log.
@@ -713,6 +715,14 @@ fn start_steps(
             let h = handle_duplicate(held, rights).map_err(kernel("grants"))?;
             boot.push(name, h);
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if node.grants.contains(&Grant::HardwareAuthority)
+        && let Some(time) = ctx.boot_time
+    {
+        let copy = handle_duplicate(time, rights::READ | rights::TRANSFER | rights::DUPLICATE)
+            .map_err(kernel("grants"))?;
+        boot.push("boot_time", copy);
     }
     // 5a. Its private files (`init` only).
     if node.grants.contains(&Grant::Private) {

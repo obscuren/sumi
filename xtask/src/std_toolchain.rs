@@ -37,6 +37,7 @@ const DONE: &str = ".done";
 
 /// A ready copy of the nightly with Sumi's overlay.
 pub struct Toolchain {
+    pub guest: crate::guest::Guest,
     /// The nightly's name (`nightly-2026-12-01`), for `rustup run`.
     pub nightly: String,
     /// The copy's sysroot.
@@ -113,7 +114,7 @@ pub fn find_nightly(root: &Path) -> Result<(String, PathBuf), String> {
 }
 
 /// Makes (or finds) the copy of the pinned nightly with Sumi's overlay.
-pub fn ensure(root: &Path) -> Result<Toolchain, String> {
+pub fn ensure_for(root: &Path, guest: crate::guest::Guest) -> Result<Toolchain, String> {
     let overlay = root.join(OVERLAY);
     let (nightly, sysroot) = find_nightly(root)?;
 
@@ -126,10 +127,14 @@ pub fn ensure(root: &Path) -> Result<Toolchain, String> {
             .map_err(|e| format!("cannot read the root Cargo.toml: {e}"))?,
     )?;
     let hash = tree_hash(&nightly, &manifest, root, &inputs)?;
-    let parent = root.join("target/sumi/toolchain");
+    let parent = root.join(match guest {
+        crate::guest::Guest::X86 => "target/sumi/toolchain",
+        crate::guest::Guest::Arm => "target/sumi/aarch64/toolchain",
+    });
     let name = format!("{nightly}-{hash:016x}");
     let copy = parent.join(&name);
     let toolchain = Toolchain {
+        guest,
         nightly,
         sysroot: copy.clone(),
     };
@@ -335,9 +340,13 @@ fn cargo_build(root: &Path, toolchain: &Toolchain) -> Command {
             "-Zbuild-std-features=compiler-builtins-mem",
         ])
         .args(["--release", "--target"])
-        .arg(format!("{OVERLAY}/x86_64-unknown-sumi.json"))
+        .arg(format!(
+            "{OVERLAY}/{}-unknown-sumi.json",
+            toolchain.guest.name()
+        ))
         .args(["--manifest-path", "user-std/Cargo.toml"])
-        .args(["--target-dir", "target/user-std"])
+        .arg("--target-dir")
+        .arg(toolchain.guest.cargo_dir("target/user-std"))
         .env("RUSTC", toolchain.rustc())
         // Position-independent programs (the target's `pie`) pack the relative relocations
         // their start applies (`DT_RELR`), as `sumi-rt`'s do (phase 7.5b Task 3).
@@ -394,7 +403,9 @@ pub fn build(
         cmd.arg("--lib");
         run(&mut cmd)?;
     }
-    Ok(root.join("target/user-std/x86_64-unknown-sumi/release"))
+    Ok(root
+        .join(toolchain.guest.cargo_dir("target/user-std"))
+        .join(format!("{}-unknown-sumi/release", toolchain.guest.name())))
 }
 
 /// Where Fude and brush are built for Sumi: `target/fude-sumi`, its own `std` build (plan 7e).
@@ -420,9 +431,12 @@ fn cargo_check_brush(root: &Path, toolchain: &Toolchain) -> Command {
             "-Zbuild-std-features=compiler-builtins-mem",
         ])
         .args(["--release", "--target"])
-        .arg(root.join(OVERLAY).join("x86_64-unknown-sumi.json"))
+        .arg(
+            root.join(OVERLAY)
+                .join(format!("{}-unknown-sumi.json", toolchain.guest.name())),
+        )
         .arg("--target-dir")
-        .arg(root.join(FUDE_TARGET_DIR));
+        .arg(root.join(toolchain.guest.cargo_dir(FUDE_TARGET_DIR)));
     for p in FUDE_CHECK_PACKAGES {
         cmd.args(["-p", p]);
     }
@@ -450,11 +464,14 @@ fn cargo_check_fude(root: &Path, toolchain: &Toolchain) -> Command {
             "-Zbuild-std-features=compiler-builtins-mem",
         ])
         .args(["--release", "--target"])
-        .arg(root.join(OVERLAY).join("x86_64-unknown-sumi.json"))
+        .arg(
+            root.join(OVERLAY)
+                .join(format!("{}-unknown-sumi.json", toolchain.guest.name())),
+        )
         .arg("--manifest-path")
         .arg(root.join(FUDE_MANIFEST))
         .arg("--target-dir")
-        .arg(root.join(FUDE_TARGET_DIR))
+        .arg(root.join(toolchain.guest.cargo_dir(FUDE_TARGET_DIR)))
         .env("RUSTC", toolchain.rustc())
         .env("RUSTFLAGS", FUDE_RUSTFLAGS)
         .env_remove("CARGO")
@@ -465,8 +482,8 @@ fn cargo_check_fude(root: &Path, toolchain: &Toolchain) -> Command {
 
 /// `cargo xtask fude-check`: checks that brush's crates (plan 7e Task 1) and Fude (Task 2)
 /// build for Sumi.
-pub fn fude_check(root: &Path) -> Result<(), String> {
-    let toolchain = ensure(root)?;
+pub fn fude_check(root: &Path, guest: crate::guest::Guest) -> Result<(), String> {
+    let toolchain = ensure_for(root, guest)?;
     run(&mut cargo_check_brush(root, &toolchain))?;
     run(&mut cargo_check_fude(root, &toolchain))
 }
@@ -511,11 +528,14 @@ fn cargo_build_small(
             "-Zbuild-std-features=compiler-builtins-mem",
         ])
         .args(["--release", "--target"])
-        .arg(root.join(OVERLAY).join("x86_64-unknown-sumi.json"))
+        .arg(
+            root.join(OVERLAY)
+                .join(format!("{}-unknown-sumi.json", toolchain.guest.name())),
+        )
         .arg("--manifest-path")
         .arg(root.join(manifest))
         .arg("--target-dir")
-        .arg(root.join(target_dir))
+        .arg(root.join(toolchain.guest.cargo_dir(target_dir)))
         .env("RUSTC", toolchain.rustc())
         .env("RUSTFLAGS", rustflags)
         .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
@@ -541,35 +561,35 @@ fn cargo_build_kibi(root: &Path, toolchain: &Toolchain) -> Command {
 }
 
 /// The folder kibi's Sumi build puts its ELF, `kibi`, in.
-fn kibi_out(root: &Path) -> PathBuf {
-    root.join(KIBI_TARGET_DIR)
-        .join("x86_64-unknown-sumi/release")
+fn kibi_out(root: &Path, guest: crate::guest::Guest) -> PathBuf {
+    root.join(guest.cargo_dir(KIBI_TARGET_DIR))
+        .join(format!("{}-unknown-sumi/release", guest.name()))
 }
 
 /// Builds kibi for Sumi ([`cargo_build_kibi`]); returns the folder its ELF, `kibi`, is in.
 pub fn build_kibi(root: &Path, toolchain: &Toolchain) -> Result<PathBuf, String> {
     run(&mut cargo_build_kibi(root, toolchain))?;
-    Ok(kibi_out(root))
+    Ok(kibi_out(root, toolchain.guest))
 }
 
 /// `cargo xtask kibi-check`: builds kibi for Sumi (phase 7.6), to see it build without the
 /// rest of the images.
-pub fn kibi_check(root: &Path) -> Result<(), String> {
-    let toolchain = ensure(root)?;
+pub fn kibi_check(root: &Path, guest: crate::guest::Guest) -> Result<(), String> {
+    let toolchain = ensure_for(root, guest)?;
     build_kibi(root, &toolchain).map(drop)
 }
 
 /// The folder Fude's Sumi build puts its ELF in.
-fn fude_out(root: &Path) -> PathBuf {
-    root.join(FUDE_TARGET_DIR)
-        .join("x86_64-unknown-sumi/release")
+fn fude_out(root: &Path, guest: crate::guest::Guest) -> PathBuf {
+    root.join(guest.cargo_dir(FUDE_TARGET_DIR))
+        .join(format!("{}-unknown-sumi/release", guest.name()))
 }
 
 /// Builds Fude for Sumi (plan 7e Task 2; [`cargo_build_fude`]); returns the folder its ELF,
 /// `fude`, is in.
 pub fn build_fude(root: &Path, toolchain: &Toolchain) -> Result<PathBuf, String> {
     run(&mut cargo_build_fude(root, toolchain))?;
-    Ok(fude_out(root))
+    Ok(fude_out(root, toolchain.guest))
 }
 
 /// The packages of the `user-std` workspace manifest `manifest`'s `default-members` (the
@@ -668,6 +688,7 @@ mod tests {
     fn std_programs_link_with_packed_relocations() {
         let root = Path::new("/repo");
         let toolchain = Toolchain {
+            guest: crate::guest::Guest::X86,
             nightly: "nightly-2026-12-01".into(),
             sysroot: PathBuf::from("/repo/target/sumi/toolchain/copy"),
         };
@@ -691,6 +712,7 @@ mod tests {
     fn fude_check_checks_brush_for_sumi_offline() {
         let root = Path::new("/repo");
         let toolchain = Toolchain {
+            guest: crate::guest::Guest::X86,
             nightly: "nightly-2026-12-01".into(),
             sysroot: PathBuf::from("/repo/target/sumi/toolchain/copy"),
         };
@@ -765,6 +787,7 @@ mod tests {
 
     fn toolchain() -> Toolchain {
         Toolchain {
+            guest: crate::guest::Guest::X86,
             nightly: "nightly-2026-12-01".into(),
             sysroot: PathBuf::from("/repo/target/sumi/toolchain/copy"),
         }
@@ -839,7 +862,7 @@ mod tests {
         assert_eq!(get("RUSTC"), "/repo/target/sumi/toolchain/copy/bin/rustc");
         assert!(env.contains(&("CARGO".into(), None)));
         assert_eq!(
-            fude_out(root),
+            fude_out(root, crate::guest::Guest::X86),
             Path::new("/repo/target/fude-sumi/x86_64-unknown-sumi/release")
         );
     }
@@ -888,7 +911,7 @@ mod tests {
         assert!(env.contains(&("CARGO".into(), None)));
         assert!(env.contains(&("RUSTUP_TOOLCHAIN".into(), None)));
         assert_eq!(
-            kibi_out(root),
+            kibi_out(root, crate::guest::Guest::X86),
             Path::new("/repo/target/kibi/x86_64-unknown-sumi/release")
         );
     }

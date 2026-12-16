@@ -4101,3 +4101,22 @@ fn privd_keeps_the_power_node() {
         }
     }
 }
+
+#[test]
+fn arm_drivers_select_pci_roles_independently_of_enumeration() {
+    let source = include_str!("../../../user/conf/drivers-arm.conf");
+    let config = load_drivers(source).unwrap();
+    let devices = [(0x28, 0x1052), (0x18, 0x1042), (0x20, 0x1052), (0x10, 0x1042)];
+    for (name, expected) in [("keyboard", 0x20), ("mouse", 0x28), ("virtio-blk", 0x10)] {
+        let selector = config.nodes.iter().find(|n| n.name == name).unwrap().matches.as_ref().unwrap();
+        let hits: Vec<_> = devices.iter().filter_map(|&(id, dev)| {
+            selector.accepts_pci(0x1af4, dev, id).then_some(id)
+        }).collect();
+        assert_eq!(hits, [expected]);
+        assert!(!selector.accepts_pci(0xffff, 0x1052, expected));
+        assert!(!selector.accepts_pci(0x1af4, 0x1042, 0x18));
+    }
+    for bad in ["00:04.0", "00:20.0", "00:01.8", "000:01.0", "00:01", "+0:00.0"] {
+        assert!(load_drivers(&source.replace("00:05.0", bad)).is_err(), "{bad}");
+    }
+}

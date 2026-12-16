@@ -14,8 +14,8 @@ use core::sync::atomic::AtomicU32;
 pub use sumi_abi::{
     APP_JOB_RIGHTS, CODE_AUTHORITY_RIGHTS, DEBUG_PROCESS_RIGHTS, DMA_RIGHTS, Error,
     FRAMEBUFFER_MEMORY_RIGHTS, FRAMEBUFFER_RIGHTS, FramebufferInfo, HARDWARE_AUTHORITY_RIGHTS,
-    Handle, IOPORT_RIGHTS, IRQ_ISA, IRQ_MSI, IRQ_RIGHTS, JOB_KERNEL_BYTES_MIN, JOB_NEW_APP,
-    JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK,
+    Handle, IOPORT_RIGHTS, IRQ_ISA, IRQ_MSI, IRQ_PCI_MSI, IRQ_RIGHTS, JOB_KERNEL_BYTES_MIN,
+    JOB_NEW_APP, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK,
     LOG_READER_RIGHTS, LOG_READERS_MAX, LOG_RECORD_HEADER, LOG_RECORD_MAX, LOG_SOURCE_RIGHTS,
     LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN, LogRecord, LogRecordView, MAP_EXEC, MAP_REPLACE,
     MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo, OBSERVERS_PER_OBJECT,
@@ -56,7 +56,26 @@ pub fn check(result: i64) -> Result<u64, Error> {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 {
+    syscall6(nr, [a, b, c, 0, 0, 0])
+}
+
+#[cfg(target_arch = "aarch64")]
+fn syscall6(nr: u64, args: [u64; 6]) -> i64 {
+    let result: i64;
+    // SAFETY: Sumi returns the signed result in x0, preserving x1..x30.
+    // The syscall can change memory even when all its arguments are scalars.
+    unsafe {
+        asm!("svc #0", in("x8") nr, inlateout("x0") args[0]=>result,
+            in("x1") args[1],in("x2") args[2],in("x3") args[3],
+            in("x4") args[4],in("x5") args[5],options(nostack));
+    }
+    result
+}
+
 /// Makes system call `nr` with up to three arguments; returns the raw result.
+#[cfg(target_arch = "x86_64")]
 fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 {
     let result;
     // SAFETY: the kernel only reads user memory named by the arguments, and only after
@@ -79,6 +98,7 @@ fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 {
 
 /// Makes system call `nr` with six arguments; returns the raw result. The kernel may write
 /// the user memory the arguments name.
+#[cfg(target_arch = "x86_64")]
 fn syscall6(nr: u64, args: [u64; 6]) -> i64 {
     let result;
     // SAFETY: the kernel only touches user memory named by the arguments, and only after
@@ -546,7 +566,7 @@ pub fn timer_cancel(t: Handle) -> Result<(), Error> {
 /// nothing pending → [`wait_async`] again (acknowledging first loses no interrupt).
 pub fn irq_create(hw: Handle, kind: u64, number: u64) -> Result<(Handle, Option<MsiInfo>), Error> {
     let mut out = [0u8; size_of::<MsiInfo>()];
-    let msi = kind == IRQ_MSI;
+    let msi = matches!(kind, IRQ_MSI | IRQ_PCI_MSI);
     let ptr = if msi { out.as_mut_ptr() as u64 } else { 0 };
     let h = handle(irq_create_raw(hw, kind, number, ptr))?;
     Ok((h, msi.then(|| MsiInfo::from_bytes(&out))))
@@ -1131,6 +1151,9 @@ pub fn thread_create_raw(entry: u64, stack_top: u64, arg: u64) -> i64 {
 pub fn thread_exit(code: i64) -> ! {
     // SAFETY: `thread_exit` never returns to user mode.
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        asm!("svc #0",in("x8") SYS_THREAD_EXIT,in("x0") code,options(nostack,noreturn));
+        #[cfg(target_arch = "x86_64")]
         asm!(
             "syscall",
             in("rax") SYS_THREAD_EXIT,
@@ -1177,6 +1200,9 @@ pub fn thread_set_priority(h: Handle, priority: u64) -> Result<(), Error> {
 pub fn exit(code: i64) -> ! {
     // SAFETY: `exit` never returns to user mode.
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        asm!("svc #0",in("x8") SYS_EXIT,in("x0") code,options(nostack,noreturn));
+        #[cfg(target_arch = "x86_64")]
         asm!(
             "syscall",
             in("rax") SYS_EXIT,
@@ -1190,6 +1216,9 @@ pub fn exit(code: i64) -> ! {
 pub fn yield_now() {
     // SAFETY: as in `debug_write`. Not `nomem`: other threads may change memory meanwhile.
     unsafe {
+        #[cfg(target_arch = "aarch64")]
+        asm!("svc #0",in("x8") SYS_YIELD,lateout("x0") _,options(nostack));
+        #[cfg(target_arch = "x86_64")]
         asm!(
             "syscall",
             inlateout("rax") SYS_YIELD => _,
@@ -1218,5 +1247,16 @@ impl Write for Truncating {
             self.len += bytes.len();
         }
         Ok(())
+    }
+}
+
+/// Initial SP for an extern "C" thread entry below an aligned stack top.
+/// x86-64 leaves room for the return address. AArch64 passes it in LR.
+pub const fn entry_sp(top: u64) -> u64 {
+    assert!(top & 15 == 0);
+    if cfg!(target_arch = "x86_64") {
+        top - 8
+    } else {
+        top
     }
 }

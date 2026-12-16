@@ -149,6 +149,8 @@ fn main() -> i64 {
         view,
         scope,
         port,
+        #[cfg(target_arch = "aarch64")]
+        boot_time: None,
         hardware_authority: None,
         identity_authority: None,
         log_source: None,

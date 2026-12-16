@@ -1,10 +1,10 @@
 //! Kernel physical frame allocator: `sumi-pmm` over the bootloader's usable memory.
 
+use crate::arch::vm::PhysAddr;
 use sumi_pmm::{FRAME_SIZE, FrameAllocator, FreeError, Region, bitmap_words_needed};
-use x86_64::PhysAddr;
 
 use crate::boot;
-use crate::klog::kok;
+
 use crate::sync::IrqSpinLock;
 
 /// Upper bound on usable memory-map entries we can track.
@@ -17,7 +17,7 @@ static PMM: IrqSpinLock<Option<FrameAllocator<'static>>> = IrqSpinLock::new(None
 /// page (`panic_page::kept_page`, found usable by `panic_page::init`, which runs first) is
 /// taken out before anything is handed out, and the bitmap is never placed on it. Call once: a
 /// second call panics (it would hand out every allocated frame again).
-pub fn init() {
+pub fn init(kept: Option<u64>) -> usize {
     assert!(PMM.lock().is_none(), "pmm::init called twice");
     let mut regions = [Region { start: 0, len: 0 }; MAX_REGIONS];
     let mut n = 0;
@@ -35,7 +35,6 @@ pub fn init() {
 
     let words = bitmap_words_needed(regions);
     let bytes = words as u64 * 8;
-    let kept = crate::panic_page::kept_page();
     // Place the bitmap in the first usable region that can hold it (frame 0 is never used),
     // after the kept page if it would cover it.
     let bitmap_phys = regions
@@ -65,7 +64,7 @@ pub fn init() {
     }
     let free = alloc.free_frames();
     *PMM.lock() = Some(alloc);
-    kok!(tag: "pmm", "{} MiB free", (free as u64 * FRAME_SIZE) >> 20);
+    free
 }
 
 fn with<R>(f: impl FnOnce(&mut FrameAllocator<'static>) -> R) -> R {
@@ -131,7 +130,7 @@ mod tests {
     });
 
     ktest!(should_panic(expected = "pmm::init called twice") pmm_init_twice_panics, {
-        init();
+        init(crate::panic_page::kept_page());
     });
 
     ktest!(should_panic(expected = "frame is not allocated (double free?)") pmm_double_free_panics, {

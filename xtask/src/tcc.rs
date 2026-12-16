@@ -29,7 +29,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::doctor::{C_TARGET, CLANG, LlvmTools};
+use crate::doctor::{CLANG, LlvmTools};
+use crate::guest::Guest;
+use sumi_elf::layout::Kind;
 use crate::musl::Sysroot;
 use crate::std_toolchain::Toolchain;
 
@@ -37,6 +39,28 @@ use crate::std_toolchain::Toolchain;
 pub const SOURCE: &str = "third_party/tcc";
 /// Where TCC is built, relative to the repository root.
 pub const OUT: &str = "target/tcc";
+fn out_dir(guest: Guest) -> &'static str {
+    match guest {
+        Guest::X86 => OUT,
+        Guest::Arm => "target/sumi/aarch64/tcc",
+    }
+}
+fn config(guest: Guest) -> &'static str {
+    match guest {
+        Guest::X86 => SUMI,
+        Guest::Arm => "third_party/tcc/sumi/aarch64",
+    }
+}
+const ARM_RUNTIME: &[&str] = &[
+    "lib-arm64.c",
+    "stdatomic.c",
+    "atomic.S",
+    "builtin.c",
+    "alloca.S",
+    "alloca-bt.S",
+    "armflush.c",
+    "dsohandle.c",
+];
 /// Sumi's own files beside TCC's (`config.h`), relative to the repository root.
 const SUMI: &str = "third_party/tcc/sumi";
 /// The test sources [`check`] compiles, relative to the repository root (the fude-tcc boots
@@ -131,11 +155,12 @@ pub struct Built {
 /// (`ONE_SOURCE`), with Sumi's `config.h` found first (`-I third_party/tcc/sumi`), against
 /// musl's headers in `sysroot` and `sumi-posix`'s, with the C programs' flags.
 pub fn compile_command(root: &Path, sysroot: &Sysroot, out: &Path) -> Command {
-    let sumi = root.join(SUMI);
+    let sumi = root.join(config(sysroot.guest));
     let source = root.join(SOURCE);
     let (sumi, source_dir) = (sumi.to_string_lossy(), source.to_string_lossy());
     let posix = root.join(crate::c::POSIX_INCLUDE);
-    crate::c::compile_command(
+    crate::c::compile_command_for(
+        sysroot.guest,
         &source.join("tcc.c"),
         out,
         &[sysroot.include.as_path(), posix.as_path()],
@@ -161,7 +186,11 @@ fn sysroot_define(host_root: &Path) -> Result<String, String> {
 /// The host clang command that compiles and links TCC for the Mac into `out`: the same one
 /// unit and `config.h`, `-O2`, and `CONFIG_SYSROOT` the staged root `<root>/target/tcc/root`
 /// ([`sysroot_define`]; an error for a root it cannot name).
+#[cfg(test)]
 pub fn host_compile_command(root: &Path, out: &Path) -> Result<Command, String> {
+    host_compile_for(Guest::X86, root, out)
+}
+fn host_compile_for(guest: Guest, root: &Path, out: &Path) -> Result<Command, String> {
     let source = root.join(SOURCE);
     let mut cmd = Command::new(CLANG);
     // `-Wno-pointer-sign`: upstream's fold of an x86 `long double` constant on an AArch64
@@ -169,10 +198,10 @@ pub fn host_compile_command(root: &Path, out: &Path) -> Result<Command, String> 
     // passes a `char *` where `unsigned char *` is declared. Upstream's code, left as it is.
     cmd.args(["-O2", "-DONE_SOURCE=1", "-Wno-pointer-sign"])
         .arg("-I")
-        .arg(root.join(SUMI))
+        .arg(root.join(config(guest)))
         .arg("-I")
         .arg(&source)
-        .arg(sysroot_define(&root.join(OUT).join("root"))?)
+        .arg(sysroot_define(&root.join(out_dir(guest)).join("root"))?)
         .arg(source.join("tcc.c"))
         .arg("-o")
         .arg(out);
@@ -225,8 +254,9 @@ pub fn static_start_command(rust_lld: &Path, script: &Path, lib: &Path, out: &Pa
 /// static program.
 pub fn static_start(root: &Path, toolchain: &Toolchain) -> Result<PathBuf, String> {
     let lib = crate::c::build_rust_lib(root, toolchain, crate::c::POSIX, crate::c::Link::Static)?;
-    let out = root.join(OUT).join(STATIC_START);
-    mkdir(&root.join(OUT))?;
+    let dir = root.join(out_dir(toolchain.guest));
+    let out = dir.join(STATIC_START);
+    mkdir(&dir)?;
     let rust_lld = LlvmTools::find()?.ar.with_file_name("rust-lld");
     let linked = output(&mut static_start_command(
         &rust_lld,
@@ -462,8 +492,14 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 /// `include/` with musl's headers and `sumi-posix`'s) from musl's `sysroot`. The three
 /// compiles run at once. TCC for Sumi is checked as a dynamic program.
 pub fn build(root: &Path, sysroot: &Sysroot) -> Result<Built, String> {
-    let out = root.join(OUT);
-    let toolchain = crate::std_toolchain::ensure(root)?;
+    let guest = sysroot.guest;
+    let out = root.join(out_dir(guest));
+    let toolchain = crate::std_toolchain::ensure_for(root, guest)?;
+    let runtime = if guest == Guest::Arm {
+        ARM_RUNTIME
+    } else {
+        &LIBTCC1
+    };
     let static_start = static_start(root, &toolchain)?;
     let built = Built {
         tcc: out.join("tcc"),
@@ -474,7 +510,7 @@ pub fn build(root: &Path, sysroot: &Sysroot) -> Result<Built, String> {
         static_start,
         empty: Vec::new(),
     };
-    let host_cmd = host_compile_command(root, &built.host)?;
+    let host_cmd = host_compile_for(guest, root, &built.host)?;
     let obj = out.join("obj");
     mkdir(&obj)?;
     mkdir(&out.join("host"))?;
@@ -488,7 +524,7 @@ pub fn build(root: &Path, sysroot: &Sysroot) -> Result<Built, String> {
     let tcc_o = obj.join("tcc.o");
     let lib = root.join(SOURCE).join("lib");
     let posix = root.join(crate::c::POSIX_INCLUDE);
-    let members: Vec<PathBuf> = LIBTCC1
+    let members: Vec<PathBuf> = runtime
         .iter()
         .map(|name| obj.join(Path::new(name).with_extension("o")))
         .collect();
@@ -499,8 +535,12 @@ pub fn build(root: &Path, sysroot: &Sysroot) -> Result<Built, String> {
             output(&mut cmd)
         });
         let libtcc1 = scope.spawn(|| {
-            LIBTCC1.iter().zip(&members).try_for_each(|(name, object)| {
-                output(&mut crate::c::compile_command(
+            runtime.iter().zip(&members).try_for_each(|(name, object)| {
+                if *name == "armflush.c" {
+                    return Ok(());
+                }
+                output(&mut crate::c::compile_command_for(
+                    sysroot.guest,
                     &lib.join(name),
                     object,
                     &[sysroot.include.as_path(), posix.as_path()],
@@ -521,6 +561,18 @@ pub fn build(root: &Path, sysroot: &Sysroot) -> Result<Built, String> {
             .map_err(|e| format!("libtcc1.a: {e}"))
     })?;
 
+    // armflush.c calls TCC's own AArch64 builtin. Compile it after the host
+    // compiler has finished, without requiring the staged headers or libc.
+    if guest == Guest::Arm {
+        output(
+            host(&built)
+                .args(["-nostdinc", "-c", "-fPIC", "-I"])
+                .arg(&built.include)
+                .arg(lib.join("armflush.c"))
+                .arg("-o")
+                .arg(obj.join("armflush.o")),
+        )?;
+    }
     let _ = fs::remove_file(&built.libtcc1);
     output(
         Command::new(&tools.ar)
@@ -531,11 +583,16 @@ pub fn build(root: &Path, sysroot: &Sysroot) -> Result<Built, String> {
     .map_err(|e| format!("libtcc1.a: {e}"))?;
 
     let rust_lld = tools.ar.with_file_name("rust-lld");
-    let linked = output(&mut crate::c::dynamic_link_command(
+    let linked = output(&mut crate::c::dynamic_link_command_naming(
         &rust_lld,
+        guest.interpreter(),
         &sysroot.crt,
         &[tcc_o],
-        &[],
+        if guest == Guest::Arm {
+            std::slice::from_ref(&built.libtcc1)
+        } else {
+            &[]
+        },
         &sysroot.libc_so,
         &built.tcc,
     ));
@@ -544,7 +601,9 @@ pub fn build(root: &Path, sysroot: &Sysroot) -> Result<Built, String> {
         return Err(format!("tcc for Sumi: {e}"));
     }
     let elf = fs::read(&built.tcc).map_err(|e| format!("{}: {e}", built.tcc.display()))?;
-    crate::pie::check_layout_dynamic(&elf).map_err(|e| format!("{}: {e}", built.tcc.display()))?;
+    guest
+        .layout(&elf, Kind::Dynamic)
+        .map_err(|e| format!("{}: {e}", built.tcc.display()))?;
 
     // The Mac build's root: a copy of what the image holds under `/sys`, made anew.
     if built.host_root.exists() {
@@ -609,19 +668,27 @@ pub fn run_imports_verdict(undefined: &[String]) -> Result<(), String> {
 /// (`symbolic`, [`crate::pie::DynamicTable`]): an error for a copy relocation, or if one of
 /// [`ENV_READS`] is not bound by an `R_X86_64_GLOB_DAT` (the tables were not read, or the
 /// name is reached some other way).
+#[cfg(test)]
 pub fn copy_relocation_verdict(symbolic: &[(u32, String)]) -> Result<(), String> {
-    if let Some((_, name)) = symbolic.iter().find(|(kind, _)| *kind == R_COPY) {
+    copy_verdict(Guest::X86, symbolic)
+}
+fn copy_verdict(guest: Guest, symbolic: &[(u32, String)]) -> Result<(), String> {
+    let (copy, glob, arch) = match guest {
+        Guest::Arm => (1024, 1025, "AARCH64"),
+        Guest::X86 => (R_COPY, R_GLOB_DAT, "X86_64"),
+    };
+    if let Some((_, name)) = symbolic.iter().find(|(kind, _)| *kind == copy) {
         return Err(format!(
-            "has a copy relocation (R_X86_64_COPY) against {name}"
+            "has a copy relocation (R_{arch}_COPY) against {name}"
         ));
     }
     for read in ENV_READS {
         if !symbolic
             .iter()
-            .any(|(kind, name)| *kind == R_GLOB_DAT && name == read)
+            .any(|(kind, name)| *kind == glob && name == read)
         {
             return Err(format!(
-                "binds {read} by no R_X86_64_GLOB_DAT: its relocations were not read as expected"
+                "binds {read} by no R_{arch}_GLOB_DAT: its relocations were not read as expected"
             ));
         }
     }
@@ -670,9 +737,12 @@ pub fn copy_relocation_verdict(symbolic: &[(u32, String)]) -> Result<(), String>
 ///   `PT_GNU_RELRO` ([`data_rel_ro_in_relro`]), `relro_libc.c` musl's `.data.rel.ro.stdout`
 ///   among them (the section the fude-tcc-static boot's `s7` stores into).
 pub fn check(root: &Path, built: &Built) -> Result<String, String> {
+    check_for(Guest::X86, root, built)
+}
+pub fn check_for(guest: Guest, root: &Path, built: &Built) -> Result<String, String> {
     let tools = LlvmTools::find()?;
     let tests = root.join(TESTS);
-    let scratch = root.join(OUT).join("check");
+    let scratch = root.join(out_dir(guest)).join("check");
     if scratch.exists() {
         fs::remove_dir_all(&scratch)
             .map_err(|e| format!("cannot remove {}: {e}", scratch.display()))?;
@@ -698,7 +768,9 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
     let tcc =
         |args: &[&str], source: &str, out: &str| tcc_with(args, &tests.join(source), &[], out);
     let fixed = |elf: &[u8], what: &str| {
-        crate::pie::check_layout_fixed(elf).map_err(|e| format!("{what} {e}"))
+        guest
+            .layout(elf, Kind::Fixed)
+            .map_err(|e| format!("{what} {e}"))
     };
     let checks: [&dyn Fn() -> Result<(), String>; 12] = [
         &|| {
@@ -707,28 +779,35 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
         },
         &|| {
             let hello = tcc(&[], "hello.c", "hello")?;
-            crate::pie::check_layout_dynamic(&hello).map_err(|e| format!("hello.c {e}"))?;
-            no_text_relocation(&hello, "hello.c")?;
+            guest
+                .layout(&hello, Kind::Dynamic)
+                .map_err(|e| format!("hello.c {e}"))?;
+            no_text_relocation(guest, &hello, "hello.c")?;
             // A constant table of a function pointer: a relocation in read-only data, which
             // must land in the RELRO run, not in a read-only segment.
             let relro = tcc(&[], "relro.c", "relro")?;
-            crate::pie::check_layout_dynamic(&relro).map_err(|e| format!("relro.c {e}"))?;
-            no_text_relocation(&relro, "relro.c")
+            guest
+                .layout(&relro, Kind::Dynamic)
+                .map_err(|e| format!("relro.c {e}"))?;
+            no_text_relocation(guest, &relro, "relro.c")
         },
         &|| {
             let library = tcc(&["-shared"], "t.c", "t.so")?;
-            crate::pie::check_layout_library(&library).map_err(|e| format!("t.c -shared {e}"))?;
-            no_text_relocation(&library, "t.c -shared")?;
+            guest
+                .layout(&library, Kind::Linker)
+                .map_err(|e| format!("t.c -shared {e}"))?;
+            no_text_relocation(guest, &library, "t.c -shared")?;
             // TCC's own object alone: no start file or library brings a `.note.GNU-stack`,
             // so only patch 3 gives it the header.
             let bare = tcc(&["-shared", "-nostdlib"], "t.c", "t0.so")?;
-            crate::pie::check_layout_library(&bare)
+            guest
+                .layout(&bare, Kind::Linker)
                 .map_err(|e| format!("t.c -shared -nostdlib {e}"))?;
-            no_text_relocation(&bare, "t.c -shared -nostdlib")
+            no_text_relocation(guest, &bare, "t.c -shared -nostdlib")
         },
         &|| {
             let env = tcc(&[], "env.c", "env")?;
-            let kind = sumi_elf::layout::headers(&env)
+            let kind = sumi_elf::layout::headers_for(&env, guest.elf())
                 .map_err(|e| format!("env.c {e}"))?
                 .kind;
             if kind != sumi_elf::layout::ET_DYN {
@@ -736,8 +815,9 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
                     "env.c is not position-independent (e_type {kind}, not ET_DYN)"
                 ));
             }
-            let table = crate::pie::dynamic_table(&env).map_err(|e| format!("env.c {e}"))?;
-            copy_relocation_verdict(&table.symbolic).map_err(|e| format!("env.c {e}"))
+            let table =
+                crate::pie::dynamic_table_for(guest, &env).map_err(|e| format!("env.c {e}"))?;
+            copy_verdict(guest, &table.symbolic).map_err(|e| format!("env.c {e}"))
         },
         &|| tcc(&["-c"], "forty.c", "forty.o").map(|_| ()),
         &|| {
@@ -758,7 +838,7 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
         },
         &|| {
             let hello = tcc(&["-static"], "hello.c", "hs")?;
-            let kind = sumi_elf::layout::headers(&hello)
+            let kind = sumi_elf::layout::headers_for(&hello, guest.elf())
                 .map_err(|e| format!("hello.c -static {e}"))?
                 .kind;
             if kind != sumi_elf::layout::ET_EXEC {
@@ -779,7 +859,7 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
             fixed(&ints, "a program calling sumi_interrupt_fd, -static")?;
             // TCC writes a symbol table only with `-g`; the layout is the same.
             let with_symbols = tcc(&["-static", "-g"], "hello.c", "hsg")?;
-            let first = sumi_elf::layout::headers(&with_symbols)
+            let first = sumi_elf::layout::headers_for(&with_symbols, guest.elf())
                 .map_err(|e| format!("hello.c -static -g {e}"))?
                 .phdrs
                 .iter()
@@ -863,33 +943,44 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
             let ms = tcc_with(&["-static"], &tests.join("m.c"), &["-lm"], "ms")?;
             fixed(&ms, "m.c -static -lm")?;
             let md = tcc_with(&[], &tests.join("m.c"), &["-lm"], "md")?;
-            crate::pie::check_layout_dynamic(&md).map_err(|e| format!("m.c -lm {e}"))
+            guest
+                .layout(&md, Kind::Dynamic)
+                .map_err(|e| format!("m.c -lm {e}"))
         },
         &|| {
             // An object (clang's: TCC's assembler writes no section type) whose only RELRO
             // section is empty, linked alone.
             let source = scratch.join("empty-relro.s");
-            fs::write(&source, EMPTY_RELRO_SOURCE)
-                .map_err(|e| format!("{}: {e}", source.display()))?;
+            fs::write(
+                &source,
+                if guest == Guest::Arm {
+                    EMPTY_RELRO_SOURCE
+                        .replace("jmp _start", "b _start")
+                        .replace("@init_array", "%init_array")
+                } else {
+                    EMPTY_RELRO_SOURCE.to_owned()
+                },
+            )
+            .map_err(|e| format!("{}: {e}", source.display()))?;
             let object = scratch.join("empty-relro.o");
             output(
                 Command::new(CLANG)
-                    .arg(format!("--target={C_TARGET}"))
+                    .arg(format!("--target={}", guest.c_target()))
                     .arg("-c")
                     .arg(&source)
                     .arg("-o")
                     .arg(&object),
             )?;
             let elf = tcc_with(&["-static", "-nostdlib"], &object, &[], "empty-relro")?;
-            relro_run_in_writable_segment(&elf).map_err(|e| format!("empty-relro.o {e}"))
+            relro_run_in_writable_segment(guest, &elf).map_err(|e| format!("empty-relro.o {e}"))
         },
         &|| {
             let hello = tcc(&["-static"], "hello.c", "hsr")?;
-            data_rel_ro_in_relro(&hello).map_err(|e| format!("hello.c -static {e}"))?;
+            data_rel_ro_in_relro(guest, &hello).map_err(|e| format!("hello.c -static {e}"))?;
             let libc = tcc(&["-static"], "relro_libc.c", "rl")?;
             fixed(&libc, "relro_libc.c -static")?;
-            let names =
-                data_rel_ro_in_relro(&libc).map_err(|e| format!("relro_libc.c -static {e}"))?;
+            let names = data_rel_ro_in_relro(guest, &libc)
+                .map_err(|e| format!("relro_libc.c -static {e}"))?;
             if !names.iter().any(|name| name == ".data.rel.ro.stdout") {
                 return Err(format!(
                     "relro_libc.c -static has no .data.rel.ro.stdout (it has {names:?}): the \
@@ -933,9 +1024,9 @@ const EMPTY_RELRO_SOURCE: &str = "\t.section .init_array,\"aw\",@init_array\n\
 /// writable `PT_LOAD`: what would be made read-only there is part of another segment (code,
 /// or read-only data), which patch 2 once stretched over an empty run (Task 9's review, m1).
 /// An empty run marks nothing and passes.
-fn relro_run_in_writable_segment(elf: &[u8]) -> Result<(), String> {
+fn relro_run_in_writable_segment(guest: Guest, elf: &[u8]) -> Result<(), String> {
     use sumi_elf::layout::{PF_W, PT_GNU_RELRO, PT_LOAD};
-    let phdrs = sumi_elf::layout::headers(elf)?.phdrs;
+    let phdrs = sumi_elf::layout::headers_for(elf, guest.elf())?.phdrs;
     for run in phdrs
         .iter()
         .filter(|p| p.kind == PT_GNU_RELRO && p.memsz > 0)
@@ -963,9 +1054,9 @@ fn relro_run_in_writable_segment(elf: &[u8]) -> Result<(), String> {
 /// read-only once relocated (patch 7). An error names the first one outside the run (it would
 /// stay writable for the program's life), or says there is none: the check would pass for
 /// nothing.
-fn data_rel_ro_in_relro(elf: &[u8]) -> Result<Vec<String>, String> {
+fn data_rel_ro_in_relro(guest: Guest, elf: &[u8]) -> Result<Vec<String>, String> {
     use sumi_elf::layout::PT_GNU_RELRO;
-    let run = sumi_elf::layout::headers(elf)?
+    let run = sumi_elf::layout::headers_for(elf, guest.elf())?
         .phdrs
         .iter()
         .find(|p| p.kind == PT_GNU_RELRO)
@@ -1001,8 +1092,8 @@ const R_GLOB_DAT: u32 = 6;
 /// An error if the dynamic file `elf` (`what`) has a relocation in a read-only segment
 /// (`DT_TEXTREL`, or `DF_TEXTREL` in `DT_FLAGS`): its loader would have to write code or
 /// read-only data (Task 9's review, m3).
-fn no_text_relocation(elf: &[u8], what: &str) -> Result<(), String> {
-    let table = crate::pie::dynamic_table(elf).map_err(|e| format!("{what} {e}"))?;
+fn no_text_relocation(guest: Guest, elf: &[u8], what: &str) -> Result<(), String> {
+    let table = crate::pie::dynamic_table_for(guest, elf).map_err(|e| format!("{what} {e}"))?;
     if table.textrel {
         return Err(format!(
             "{what} has relocations in a read-only segment (DT_TEXTREL)"
@@ -1024,6 +1115,7 @@ mod tests {
 
     fn sysroot(dir: &Path) -> Sysroot {
         Sysroot {
+            guest: crate::guest::Guest::X86,
             dir: dir.to_owned(),
             include: dir.join("include"),
             libc: dir.join("lib/libc.a"),
@@ -1476,14 +1568,14 @@ mod tests {
         let data = (PT_LOAD, r, 0x40_1328, 0x18);
         // Upstream: an empty header where the run would have begun.
         let empty = with_headers(&[code, data, (PT_GNU_RELRO, r | w, 0x40_1340, 0)]);
-        assert_eq!(relro_run_in_writable_segment(&empty), Ok(()));
+        assert_eq!(relro_run_in_writable_segment(Guest::X86, &empty), Ok(()));
         // Padded to the page's end: it covers the read-only segment's tail.
         let stretched = with_headers(&[
             code,
             (PT_LOAD, r, 0x40_1328, 0xcd8),
             (PT_GNU_RELRO, r | w, 0x40_1340, 0xcc0),
         ]);
-        let e = relro_run_in_writable_segment(&stretched).unwrap_err();
+        let e = relro_run_in_writable_segment(Guest::X86, &stretched).unwrap_err();
         assert!(e.contains("outside every writable segment"), "{e}");
         // A run in its writable segment, as every program has one.
         let good = with_headers(&[
@@ -1491,7 +1583,7 @@ mod tests {
             (PT_LOAD, r | w, 0x40_2d18, 0x12e8),
             (PT_GNU_RELRO, r | w, 0x40_2d18, 0x12e8),
         ]);
-        assert_eq!(relro_run_in_writable_segment(&good), Ok(()));
+        assert_eq!(relro_run_in_writable_segment(Guest::X86, &good), Ok(()));
     }
 
     #[test]
@@ -1527,6 +1619,14 @@ mod tests {
         assert_eq!(copy_relocation_verdict(&good), Ok(()));
         let e = copy_relocation_verdict(&table(&[(5, "environ"), (6, "stdout")])).unwrap_err();
         assert_eq!(e, "has a copy relocation (R_X86_64_COPY) against environ");
+        let arm = table(&[(1025, "environ"), (1025, "stdout")]);
+        assert_eq!(copy_verdict(Guest::Arm, &arm), Ok(()));
+        assert!(copy_verdict(Guest::Arm, &good).is_err());
+        assert!(
+            copy_verdict(Guest::Arm, &table(&[(1024, "stdout")]))
+                .unwrap_err()
+                .contains("R_AARCH64_COPY")
+        );
         // Nothing read, or a name reached another way: no evidence, no pass.
         let e = copy_relocation_verdict(&[]).unwrap_err();
         assert!(

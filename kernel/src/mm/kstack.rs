@@ -8,11 +8,11 @@
 
 use alloc::vec::Vec;
 
-use x86_64::structures::paging::PageTableFlags;
-use x86_64::{PhysAddr, VirtAddr};
-
-use crate::arch::x86_64::tlb;
-use crate::mm::{pmm, vmm};
+use crate::arch::{
+    stack_pages,
+    vm::{PageTableFlags, PhysAddr, VirtAddr},
+};
+use crate::mm::pmm;
 use crate::sync::IrqSpinLock;
 
 const WINDOW_BASE: u64 = 0xFFFF_E800_0000_0000;
@@ -90,14 +90,15 @@ pub fn alloc() -> Option<KernelStack> {
         }
     };
     let bottom = slot_base(slot) + GUARD_SIZE;
-    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
     let mut mapped = 0;
     {
-        let mut k = vmm::kernel().lock();
+        let mut k = super::vmm::kernel().lock();
         for off in (0..STACK_SIZE).step_by(PAGE_SIZE as usize) {
             let Some(frame) = pmm::alloc_frame() else {
                 break;
             };
+            let flags =
+                PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
             if k.map(VirtAddr::new(bottom + off), frame, flags).is_err() {
                 // Out of frames for a page table (the slot's pages are never mapped twice).
                 pmm::free_frame(frame);
@@ -128,7 +129,7 @@ pub fn alloc() -> Option<KernelStack> {
 }
 
 /// Whether `addr` lies in the kernel-stack window (in a stack or a guard page).
-#[cfg(feature = "ktest")]
+#[cfg(all(feature = "ktest", target_arch = "x86_64"))]
 pub fn in_window(addr: VirtAddr) -> bool {
     (WINDOW_BASE..WINDOW_END).contains(&addr.as_u64())
 }
@@ -150,14 +151,14 @@ pub fn free(stack: KernelStack) {
     let bottom = top - STACK_SIZE;
     let mut frames = [PhysAddr::zero(); STACK_PAGES];
     {
-        let mut k = vmm::kernel().lock();
+        let mut k = super::vmm::kernel().lock();
         for (i, frame) in frames.iter_mut().enumerate() {
             *frame = k
                 .unmap(VirtAddr::new(bottom + i as u64 * PAGE_SIZE))
                 .expect("kstack: stack page not mapped");
         }
     }
-    tlb::shootdown(tlb::all_cores(), VirtAddr::new(bottom)..VirtAddr::new(top));
+    stack_pages::invalidate(bottom, top);
     for frame in frames {
         pmm::free_frame(frame);
     }

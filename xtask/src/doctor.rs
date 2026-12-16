@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use crate::std_toolchain;
+use crate::{guest::Guest, std_toolchain};
 
 /// The stable toolchain (`rust-toolchain.toml`), whose `llvm-tools` component xtask uses.
 pub const STABLE: &str = "1.98";
@@ -93,17 +93,18 @@ impl LlvmTools {
 }
 
 /// Whether `bytes` begin a 64-bit little-endian ELF relocatable object for x86_64.
-fn is_x86_64_object(bytes: &[u8]) -> bool {
+fn is_object(guest: Guest, bytes: &[u8]) -> bool {
     bytes.len() >= 20
         && bytes[..4] == *b"\x7fELF"
         && bytes[4] == 2
         && bytes[5] == 1
         && u16::from_le_bytes([bytes[16], bytes[17]]) == 1
-        && u16::from_le_bytes([bytes[18], bytes[19]]) == 62
+        && u16::from_le_bytes([bytes[18], bytes[19]]) == guest.machine()
 }
 
 /// Checks that clang compiles C into an x86_64 ELF object; its version line if it does.
-pub fn check_clang(scratch: &Path) -> Result<String, String> {
+fn check_clang(scratch: &Path, guest: Guest) -> Result<String, String> {
+    let target = guest.c_target();
     let version = output(Command::new(CLANG).arg("--version"))
         .map_err(|e| format!("{e}; install it: {CLANG_FIX}"))?;
     fs::create_dir_all(scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
@@ -114,7 +115,7 @@ pub fn check_clang(scratch: &Path) -> Result<String, String> {
     let _ = fs::remove_file(&object);
     output(
         Command::new(CLANG)
-            .arg(format!("--target={C_TARGET}"))
+            .arg(format!("--target={target}"))
             .args(["-ffreestanding", "-nostdinc", "-c"])
             .arg(&source)
             .arg("-o")
@@ -122,20 +123,21 @@ pub fn check_clang(scratch: &Path) -> Result<String, String> {
     )
     .map_err(|e| format!("{e}; install Xcode's command-line tools: {CLANG_FIX}"))?;
     let bytes = fs::read(&object).map_err(|e| format!("{}: {e}", object.display()))?;
-    if !is_x86_64_object(&bytes) {
+    if !is_object(guest, &bytes) {
         return Err(format!(
-            "clang --target={C_TARGET} -c wrote no x86_64 ELF object; install Xcode's command-line tools: {CLANG_FIX}"
+            "clang --target={target} -c wrote no matching ELF object; install Xcode's command-line tools: {CLANG_FIX}"
         ));
     }
     Ok(version.lines().next().unwrap_or_default().to_owned())
 }
 
 /// `cargo xtask doctor`: one line per prerequisite, `ok` or `missing` with the fix.
-pub fn run(root: &Path) -> Result<ExitCode, String> {
-    let checks = [
+pub fn run(root: &Path, guest: Guest) -> Result<ExitCode, String> {
+    let label = format!("clang emits {} ELF objects", guest.name());
+    let mut checks = vec![
         (
-            "clang emits x86_64 ELF objects",
-            check_clang(&root.join("target/sumi/doctor")),
+            label.as_str(),
+            check_clang(&root.join("target/sumi/doctor").join(guest.name()), guest),
         ),
         (
             "llvm-ar, llvm-nm, llvm-objdump (llvm-tools of 1.98)",
@@ -150,6 +152,7 @@ pub fn run(root: &Path) -> Result<ExitCode, String> {
             std_toolchain::find_nightly(root).map(|(nightly, _)| nightly),
         ),
     ];
+    checks.push(("QEMU and EDK2", crate::qemu::doctor(guest)));
     let mut missing = 0;
     for (what, result) in &checks {
         match result {
@@ -242,11 +245,12 @@ mod tests {
         elf[5] = 1; // little-endian
         elf[16] = 1; // ET_REL
         elf[18] = 62; // EM_X86_64
-        assert!(is_x86_64_object(&elf));
+        assert!(is_object(Guest::X86, &elf));
         let mut arm = elf.clone();
         arm[18] = 183; // EM_AARCH64
-        assert!(!is_x86_64_object(&arm));
-        assert!(!is_x86_64_object(b"\xcf\xfa\xed\xfe")); // Mach-O
-        assert!(!is_x86_64_object(&elf[..10]));
+        assert!(!is_object(Guest::X86, &arm));
+        assert!(is_object(Guest::Arm, &arm));
+        assert!(!is_object(Guest::X86, b"\xcf\xfa\xed\xfe")); // Mach-O
+        assert!(!is_object(Guest::X86, &elf[..10]));
     }
 }

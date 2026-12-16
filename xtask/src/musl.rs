@@ -56,7 +56,9 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::doctor::{C_TARGET, CLANG, LlvmTools};
+use crate::doctor::{CLANG, LlvmTools};
+use crate::guest::Guest;
+
 use crate::std_toolchain;
 
 /// The vendored release, relative to the repository root.
@@ -64,7 +66,7 @@ pub const SOURCE: &str = "third_party/musl";
 /// The sysroot and its build folder, relative to the repository root.
 pub const OUT: &str = "target/musl";
 /// musl's name for the architecture.
-const ARCH: &str = "x86_64";
+pub const ARM_OUT: &str = "target/sumi/aarch64/musl";
 /// The stamp a finished build leaves: the hash of what it was built from.
 const STAMP: &str = ".stamp";
 
@@ -107,9 +109,15 @@ pub const CFLAGS: &[&str] = &[
 /// `-fPIC` in place of `-fPIE` (musl's `Makefile`: `$(LOBJS) $(LDSO_OBJS): CFLAGS_ALL +=
 /// -fPIC`), so that a symbol a program may define itself is reached through the table of
 /// addresses.
+#[cfg(test)]
 pub fn cflags(pic: bool) -> Vec<&'static str> {
+    cflags_for(Guest::X86, pic)
+}
+
+pub fn cflags_for(guest: Guest, pic: bool) -> Vec<&'static str> {
     CFLAGS
         .iter()
+        .filter(|&&f| guest == Guest::X86 || f != "-msse2")
         .map(|&flag| {
             if pic && flag == "-fPIE" {
                 "-fPIC"
@@ -152,6 +160,7 @@ const START: &str = "crt";
 
 /// A built sysroot.
 pub struct Sysroot {
+    pub guest: Guest,
     /// Its folder (`target/musl`).
     pub dir: PathBuf,
     /// The headers C programs compile against.
@@ -228,7 +237,12 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 
 /// The sources of `libc.a` in the musl tree at `tree`, relative to it and sorted, chosen as
 /// musl's `Makefile` chooses them for x86_64, with Sumi's `sumi/` files over both.
+#[cfg(test)]
 pub fn sources(tree: &Path) -> Result<Vec<PathBuf>, String> {
+    sources_for(Guest::X86, tree)
+}
+
+pub fn sources_for(guest: Guest, tree: &Path) -> Result<Vec<PathBuf>, String> {
     let mut dirs = dirs_in(&tree.join("src"))?;
     dirs.push(tree.join("src/malloc/mallocng"));
     // Keyed by (folder below the tree, name without extension): later entries replace.
@@ -253,7 +267,7 @@ pub fn sources(tree: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     for dir in &dirs {
-        for file in files_in(&dir.join(ARCH))?
+        for file in files_in(&dir.join(guest.name()))?
             .into_iter()
             .filter(|f| has_extension(f, &["c", "s", "S"]))
         {
@@ -272,6 +286,10 @@ pub fn sources(tree: &Path) -> Result<Vec<PathBuf>, String> {
             .into_iter()
             .filter(|f| has_extension(f, &["c"]))
         {
+            // The upstream arm64 routine writes TPIDR_EL0 without a Linux syscall.
+            if guest == Guest::Arm && file == sumi.join("thread/__set_thread_area.c") {
+                continue;
+            }
             let below = dir.strip_prefix(&sumi).unwrap_or(Path::new(""));
             chosen.insert((Path::new("src").join(below), stem(&file)?), rel(&file));
         }
@@ -283,8 +301,13 @@ pub fn sources(tree: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// The sources of `libc.so`'s objects in the musl tree at `tree`, relative to it and sorted:
 /// those of `libc.a` ([`sources`]) and musl's run-time linker (`ldso/dynlink.c`).
+#[cfg(test)]
 pub fn pic_sources(tree: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut out = sources(tree)?;
+    pic_sources_for(Guest::X86, tree)
+}
+
+pub fn pic_sources_for(guest: Guest, tree: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = sources_for(guest, tree)?;
     out.push(PathBuf::from(LDSO));
     out.sort();
     Ok(out)
@@ -356,6 +379,7 @@ pub fn libc_so_link_command(
 
 /// The clang command that compiles the start file `source` (of the musl tree at `tree`, with
 /// the generated headers under `generated`) into `out`: [`cflags`] and `-DCRT`.
+#[cfg(test)]
 pub fn start_file_command(
     tree: &Path,
     generated: &Path,
@@ -363,11 +387,22 @@ pub fn start_file_command(
     pic: bool,
     out: &Path,
 ) -> Command {
+    start_file_command_for(Guest::X86, tree, generated, source, pic, out)
+}
+
+pub fn start_file_command_for(
+    guest: Guest,
+    tree: &Path,
+    generated: &Path,
+    source: &str,
+    pic: bool,
+    out: &Path,
+) -> Command {
     let mut cmd = Command::new(CLANG);
-    cmd.arg(format!("--target={C_TARGET}"))
-        .args(cflags(pic))
+    cmd.arg(format!("--target={}", guest.c_target()))
+        .args(cflags_for(guest, pic))
         .arg("-DCRT");
-    for dir in include_dirs(tree, generated) {
+    for dir in include_dirs(guest, tree, generated) {
         cmd.arg("-I").arg(dir);
     }
     cmd.arg("-c").arg(tree.join(source)).arg("-o").arg(out);
@@ -391,8 +426,17 @@ pub fn dynamic_list(text: &str) -> BTreeSet<String> {
 /// `libc.so` itself. And it must have found both kinds, at least one relocation against a
 /// symbol and one relative one (plain or packed): a file in which none was found is one
 /// whose tables were not read. A summary if so: the relocations by type.
+#[cfg(test)]
 pub fn libc_so_binds_inside(elf: &[u8], list: &BTreeSet<String>) -> Result<String, String> {
-    let table = crate::pie::dynamic_table(elf).map_err(|e| format!("libc.so {e}"))?;
+    libc_so_binds_inside_for(Guest::X86, elf, list)
+}
+
+pub fn libc_so_binds_inside_for(
+    guest: Guest,
+    elf: &[u8],
+    list: &BTreeSet<String>,
+) -> Result<String, String> {
+    let table = crate::pie::dynamic_table_for(guest, elf).map_err(|e| format!("libc.so {e}"))?;
     if !table.needed.is_empty() {
         return Err(format!(
             "libc_so_binds_inside: libc.so needs other libraries (DT_NEEDED): {}",
@@ -555,9 +599,9 @@ fn install_headers(from: &Path, to: &Path, deep: bool) -> Result<(), String> {
 
 /// The folders musl's own sources find their headers in, in order: the tree's (`tree`) and
 /// the generated ones (under `generated`).
-fn include_dirs(tree: &Path, generated: &Path) -> [PathBuf; 7] {
+fn include_dirs(guest: Guest, tree: &Path, generated: &Path) -> [PathBuf; 7] {
     [
-        tree.join("arch").join(ARCH),
+        tree.join("arch").join(guest.name()),
         tree.join("arch/generic"),
         generated.join("src/internal"),
         tree.join("src/include"),
@@ -570,13 +614,14 @@ fn include_dirs(tree: &Path, generated: &Path) -> [PathBuf; 7] {
 /// Compiles every source into `obj` with `flags` (the generated headers are under
 /// `generated`), on as many threads as the Mac has cores.
 fn compile_all(
+    guest: Guest,
     tree: &Path,
     generated: &Path,
     obj: &Path,
     sources: &[PathBuf],
     flags: &[&str],
 ) -> Result<(), String> {
-    let includes = include_dirs(tree, generated);
+    let includes = include_dirs(guest, tree, generated);
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -588,7 +633,8 @@ fn compile_all(
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(source) = sources.get(i) else { break };
                     let mut cmd = Command::new(CLANG);
-                    cmd.arg(format!("--target={C_TARGET}")).args(flags);
+                    cmd.arg(format!("--target={}", guest.c_target()))
+                        .args(flags);
                     for dir in &includes {
                         cmd.arg("-I").arg(dir);
                     }
@@ -645,12 +691,16 @@ fn compile_all(
 /// stamp says it is built from the same inputs already, then `sumi-posix` for `libc.so`
 /// (cargo's to keep fresh) and `libc.so` itself, linked anew each time.
 pub fn build(out: &Path) -> Result<Sysroot, String> {
+    build_for(Guest::X86, out)
+}
+
+pub fn build_for(guest: Guest, out: &Path) -> Result<Sysroot, String> {
     let root = crate::workspace_root();
-    let sysroot = build_c_parts(out)?;
-    let toolchain = std_toolchain::ensure(&root)?;
+    let sysroot = build_c_parts(guest, out)?;
+    let toolchain = std_toolchain::ensure_for(&root, guest)?;
     let built_lib =
         crate::c::build_rust_lib(&root, &toolchain, crate::c::POSIX, crate::c::Link::Dynamic)?;
-    let objects = libc_so_objects(&pic_sources(&root.join(SOURCE))?);
+    let objects = libc_so_objects(&pic_sources_for(guest, &root.join(SOURCE))?);
     let tools = LlvmTools::find()?;
     let rust_lld = tools.ar.with_file_name("rust-lld");
     // The Rust library, without its own copies of musl's names (see the module's docs).
@@ -731,13 +781,14 @@ pub fn shadowed(rust: &str, musl: &str) -> Vec<String> {
 }
 
 /// The parts of the sysroot clang makes (see [`build`]).
-fn build_c_parts(out: &Path) -> Result<Sysroot, String> {
+fn build_c_parts(guest: Guest, out: &Path) -> Result<Sysroot, String> {
     let root = crate::workspace_root();
     let tree = root.join(SOURCE);
     let tools = LlvmTools::find()?;
     let clang = output(Command::new(CLANG).arg("--version"))?;
     let salt = format!(
-        "{C_TARGET} {}\n{clang}\n{}",
+        "{} {}\n{clang}\n{}",
+        guest.c_target(),
         CFLAGS.join(" "),
         include_str!("musl.rs")
     );
@@ -746,6 +797,7 @@ fn build_c_parts(out: &Path) -> Result<Sysroot, String> {
         std_toolchain::tree_hash("musl", &salt, &root, std::slice::from_ref(&tree))?
     );
     let sysroot = Sysroot {
+        guest,
         dir: out.to_owned(),
         include: out.join("include"),
         libc: out.join("lib/libc.a"),
@@ -764,7 +816,7 @@ fn build_c_parts(out: &Path) -> Result<Sysroot, String> {
     let obj = out.join("obj");
     mkdir(&obj.join("include/bits"))?;
     mkdir(&obj.join("src/internal"))?;
-    let arch = tree.join("arch").join(ARCH);
+    let arch = tree.join("arch").join(guest.name());
     write(
         &obj.join("include/bits/alltypes.h"),
         &alltypes(
@@ -784,29 +836,37 @@ fn build_c_parts(out: &Path) -> Result<Sysroot, String> {
         ),
     )?;
 
-    let sources = sources(&tree)?;
+    let sources = sources_for(guest, &tree)?;
     let names: Vec<String> = sources.iter().map(|s| object_name(s)).collect();
     if names.iter().collect::<BTreeSet<_>>().len() != names.len() {
         return Err("two musl sources would make the same archive member".into());
     }
-    compile_all(&tree, &obj, &obj, &sources, CFLAGS)?;
+    compile_all(
+        guest,
+        &tree,
+        &obj,
+        &obj,
+        &sources,
+        &cflags_for(guest, false),
+    )?;
 
     // The same again as position-independent code, with the run-time linker, for `libc.so`.
     let obj_pic = out.join(OBJ_PIC);
     mkdir(&obj_pic)?;
-    let pic = pic_sources(&tree)?;
+    let pic = pic_sources_for(guest, &tree)?;
     let pic_names: BTreeSet<String> = pic.iter().map(|s| object_name(s)).collect();
     if pic_names.len() != pic.len() {
         return Err("two musl sources would make the same object of libc.so".into());
     }
-    compile_all(&tree, &obj, &obj_pic, &pic, &cflags(true))?;
+    compile_all(guest, &tree, &obj, &obj_pic, &pic, &cflags_for(guest, true))?;
 
     mkdir(&out.join("lib"))?;
     for (name, source, pic) in START_FILES {
-        output(&mut start_file_command(
+        output(&mut start_file_command_for(
+            guest,
             &tree,
             &obj,
-            source,
+            &source.replace("x86_64", guest.name()),
             pic,
             &sysroot.crt.join(name),
         ))?;
@@ -858,7 +918,10 @@ pub fn raw_syscalls(dump: &str) -> Vec<String> {
     let mut function = "";
     let mut found = Vec::new();
     for line in dump.lines() {
-        if let Some(head) = line.strip_suffix("file format elf64-x86-64") {
+        if let Some(head) = line
+            .strip_suffix("file format elf64-x86-64")
+            .or_else(|| line.strip_suffix("file format elf64-littleaarch64"))
+        {
             let head = head.trim_end().trim_end_matches(':');
             member = match (head.find('('), head.rfind(')')) {
                 (Some(a), Some(b)) if a < b => &head[a + 1..b],
@@ -875,7 +938,7 @@ pub fn raw_syscalls(dump: &str) -> Vec<String> {
             let insn = insn.trim();
             let mut words = insn.split_whitespace();
             let raw = match words.next() {
-                Some("syscall" | "sysenter") => true,
+                Some("syscall" | "sysenter" | "svc") => true,
                 Some("int") => words.next() == Some("$0x80"),
                 _ => false,
             };
@@ -891,10 +954,25 @@ pub fn raw_syscalls(dump: &str) -> Vec<String> {
 /// objects) disassembled: exactly as many as the build has (`members`: an archive's `llvm-ar
 /// t` listing or the folder's object names, one a line), or an error. An object objdump
 /// skipped would be one `no_raw_syscalls` never looked at.
+#[cfg(test)]
 pub fn scanned_all(what: &str, dump: &str, members: &str) -> Result<usize, String> {
+    scanned_all_for(Guest::X86, what, dump, members)
+}
+
+pub fn scanned_all_for(
+    guest: Guest,
+    what: &str,
+    dump: &str,
+    members: &str,
+) -> Result<usize, String> {
     let objects = dump
         .lines()
-        .filter(|l| l.ends_with("file format elf64-x86-64"))
+        .filter(|l| {
+            l.ends_with(match guest {
+                Guest::X86 => "file format elf64-x86-64",
+                Guest::Arm => "file format elf64-littleaarch64",
+            })
+        })
         .count();
     let listed = members.lines().filter(|l| !l.trim().is_empty()).count();
     if objects != listed {
@@ -909,8 +987,18 @@ pub fn scanned_all(what: &str, dump: &str, members: &str) -> Result<usize, Strin
 /// the objects of `libc.so`): `dump` is `llvm-objdump -d --no-show-raw-insn` of all of it
 /// and `members` its objects, one a line. Every object was disassembled ([`scanned_all`])
 /// and none enters the kernel itself ([`raw_syscalls`]). How many objects, if so.
+#[cfg(test)]
 pub fn no_raw_syscalls(what: &str, dump: &str, members: &str) -> Result<usize, String> {
-    let objects = scanned_all(what, dump, members)?;
+    no_raw_syscalls_for(Guest::X86, what, dump, members)
+}
+
+pub fn no_raw_syscalls_for(
+    guest: Guest,
+    what: &str,
+    dump: &str,
+    members: &str,
+) -> Result<usize, String> {
+    let objects = scanned_all_for(guest, what, dump, members)?;
     let raw = raw_syscalls(dump);
     if !raw.is_empty() {
         return Err(format!(
@@ -962,6 +1050,10 @@ const LIBC_SO_EXPORTS: [&str; 7] = [
 /// and for every image that holds the C library (`image::c_library`: `cargo xtask build`
 /// and `run`, the boots of `cargo xtask test` and `test --boots`, the Doom boot).
 pub fn check(sysroot: &Sysroot) -> Result<String, String> {
+    check_for(Guest::X86, sysroot)
+}
+
+pub fn check_for(guest: Guest, sysroot: &Sysroot) -> Result<String, String> {
     let tools = LlvmTools::find()?;
     let root = crate::workspace_root();
     let dump = output(
@@ -970,10 +1062,10 @@ pub fn check(sysroot: &Sysroot) -> Result<String, String> {
             .arg(&sysroot.libc),
     )?;
     let members = output(Command::new(&tools.ar).arg("t").arg(&sysroot.libc))?;
-    let objects = no_raw_syscalls("libc.a", &dump, &members)?;
+    let objects = no_raw_syscalls_for(guest, "libc.a", &dump, &members)?;
     // The other build: every object `libc.so` could be linked from, by the names the
     // sources give (an object that is missing fails the disassembly).
-    let pic: Vec<String> = pic_sources(&root.join(SOURCE))?
+    let pic: Vec<String> = pic_sources_for(guest, &root.join(SOURCE))?
         .iter()
         .map(|s| object_name(s))
         .collect();
@@ -983,15 +1075,21 @@ pub fn check(sysroot: &Sysroot) -> Result<String, String> {
             .args(["-d", "--no-show-raw-insn"])
             .args(&pic),
     )?;
-    let pic_objects = no_raw_syscalls(OBJ_PIC, &pic_dump, &pic.join("\n"))?;
+    let pic_objects = no_raw_syscalls_for(guest, OBJ_PIC, &pic_dump, &pic.join("\n"))?;
 
     let shared = fs::read(&sysroot.libc_so)
         .map_err(|e| format!("cannot read {}: {e}", sysroot.libc_so.display()))?;
-    crate::pie::check_layout_linker(&shared).map_err(|e| format!("libc.so {e}"))?;
+    guest
+        .layout(&shared, sumi_elf::layout::Kind::Linker)
+        .map_err(|e| format!("libc.so {e}"))?;
     if shared.get(24..32).is_none_or(|entry| entry == [0; 8]) {
         return Err("libc.so has no entry point: sumi-posix's _dlstart is not in it".into());
     }
-    let bound = libc_so_binds_inside(&shared, &dynamic_list(&read(&root.join(DYNAMIC_LIST))?))?;
+    let bound = libc_so_binds_inside_for(
+        guest,
+        &shared,
+        &dynamic_list(&read(&root.join(DYNAMIC_LIST))?),
+    )?;
     let exported = output(
         Command::new(&tools.nm)
             .args(["-D", "--defined-only"])
@@ -1024,7 +1122,7 @@ pub fn check(sysroot: &Sysroot) -> Result<String, String> {
             .args(["-d", "--no-show-raw-insn"])
             .args(&start),
     )?;
-    let start_objects = no_raw_syscalls(START, &start_dump, &start.join("\n"))?;
+    let start_objects = no_raw_syscalls_for(guest, START, &start_dump, &start.join("\n"))?;
 
     let symbols = output(Command::new(&tools.nm).arg(&sysroot.libc))?;
     let callers = symbols
@@ -1050,10 +1148,21 @@ pub fn check(sysroot: &Sysroot) -> Result<String, String> {
     let probe = sysroot.dir.join("probe");
     mkdir(&probe)?;
     let c = probe.join("probe.c");
-    write(&c, PROBE)?;
+    let arm_probe = PROBE.replace(
+        "SYS_read == 0 && SYS_arch_prctl == 158",
+        "SYS_read == 63 && SYS_clone == 220",
+    );
+    write(
+        &c,
+        if guest == Guest::Arm {
+            &arm_probe
+        } else {
+            PROBE
+        },
+    )?;
     output(
         Command::new(CLANG)
-            .arg(format!("--target={C_TARGET}"))
+            .arg(format!("--target={}", guest.c_target()))
             .args(["-std=c99", "-nostdinc", "-ffreestanding", "-fsyntax-only"])
             .arg("-isystem")
             .arg(&sysroot.include)
@@ -1086,6 +1195,20 @@ fn check_summary(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arm_scan_requires_arm_objects_and_rejects_svc() {
+        let listing =
+            "a.o: file format elf64-littleaarch64\n0000000000000000 <entry>:\n  0: svc #0\n";
+        assert!(
+            no_raw_syscalls_for(Guest::Arm, START, listing, "a.o")
+                .unwrap_err()
+                .contains("<entry>: svc")
+        );
+        let clean = listing.replace("svc #0", "ret");
+        assert_eq!(no_raw_syscalls_for(Guest::Arm, START, &clean, "a.o"), Ok(1));
+        assert!(no_raw_syscalls_for(Guest::X86, START, &clean, "a.o").is_err());
+    }
+
     use super::*;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1251,11 +1374,15 @@ mod tests {
         assert!(e.contains("src_a.o <f>: syscall"), "{e}");
         // The check itself names both builds, the second before `libc.so` is linked from it.
         let source = include_str!("musl.rs");
-        let check = &source[source.find("pub fn check(").expect("check")..];
+        let check = &source[source.find("pub fn check_for(").expect("check")..];
         let check = &check[..check.find("\n}\n").expect("its end")];
         assert!(
-            check.contains("no_raw_syscalls(\"libc.a\"")
-                && check.contains("no_raw_syscalls(OBJ_PIC"),
+            check
+                .replace(' ', "")
+                .contains("no_raw_syscalls_for(guest,\"libc.a\"")
+                && check
+                    .replace(' ', "")
+                    .contains("no_raw_syscalls_for(guest,OBJ_PIC"),
             "{check}"
         );
         assert_eq!(OBJ_PIC, "obj-pic");
@@ -1299,9 +1426,14 @@ mod tests {
         assert!(e.contains("Scrt1.o <_start>: syscall"), "{e}");
         // The check itself scans them.
         let source = include_str!("musl.rs");
-        let check = &source[source.find("pub fn check(").expect("check")..];
+        let check = &source[source.find("pub fn check_for(").expect("check")..];
         let check = &check[..check.find("\n}\n").expect("its end")];
-        assert!(check.contains("no_raw_syscalls(START,"), "{check}");
+        assert!(
+            check
+                .replace(' ', "")
+                .contains("no_raw_syscalls_for(guest,START,"),
+            "{check}"
+        );
     }
 
     /// Phase 7.7 Task 6: what goes into `libc.so`. musl's sources of `libc.a` and its
@@ -1412,6 +1544,7 @@ mod tests {
         // Pre-flight A19: that build of `sumi-posix` is position-independent code with the
         // feature `dso`, in a target folder of its own.
         let toolchain = crate::std_toolchain::Toolchain {
+            guest: crate::guest::Guest::X86,
             nightly: "nightly-x".into(),
             sysroot: PathBuf::from("/tc"),
         };

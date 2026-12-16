@@ -66,12 +66,11 @@
 //! lock, never through the active address space. So it refuses device memory, which the HHDM
 //! need not map.
 
+use crate::arch::vm::{VirtAddr,PageTableFlags};
 use sumi_abi::Error;
 use sumi_elf::USER_TOP;
-use x86_64::VirtAddr;
-use x86_64::structures::paging::PageTableFlags;
 
-use crate::arch::x86_64::uaccess;
+use crate::arch::uaccess;
 use crate::boot;
 use crate::mm::vmm::{AddressSpace, CacheType, FILL_PAGES_MAX, FillError};
 use crate::object::wait;
@@ -152,7 +151,7 @@ pub fn read_u32(addr: u64) -> Result<u32, Error> {
 /// interrupts are on (so no spinning lock is held: L2) and it holds no sleeping lock (L6:
 /// the address-space lock is not taken under a stream's turn, and not twice).
 fn may_fill() -> bool {
-    x86_64::instructions::interrupts::are_enabled() && !sched::current_holds_mutex()
+    crate::arch::interrupts::are_enabled() && !sched::current_holds_mutex()
 }
 
 /// After a copy of `addr..addr + len` faulted: fills the pages of the range, if the running
@@ -539,12 +538,14 @@ fn check_pages(
 
 #[cfg(feature = "ktest")]
 mod tests {
-    use x86_64::instructions::interrupts;
+    #[cfg(target_arch = "x86_64")]
+    use crate::arch::interrupts;
 
     use super::*;
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
+    #[cfg(target_arch = "x86_64")]
     use crate::mm::vmm;
     use crate::object::job::Job;
 
@@ -652,6 +653,15 @@ mod tests {
         assert_eq!(pmm::free_frames(), before);
     });
 
+    #[cfg(target_arch = "aarch64")]
+    ktest!(user_access_respects_el0_permissions, {
+        // LDTR/STTR must reject a present kernel page even when EL1 can read it.
+        let word = 42u32;
+        let address = core::ptr::addr_of!(word) as u64;
+        assert!(crate::arch::uaccess::read_u32(address).is_err());
+    });
+
+    #[cfg(target_arch = "x86_64")]
     ktest!(should_panic(expected = "error code 0x1, cr2 0x400000") smap_blocks_kernel_access_to_user_memory, {
         let mut space = AddressSpace::new_user(&Job::root()).expect("a PML4 frame");
         let va = VirtAddr::new(0x40_0000);

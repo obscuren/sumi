@@ -476,3 +476,24 @@ fn reset_is_paced_per_reader_and_cannot_be_overtaken() {
     assert_eq!(n.retry_at(), None);
     assert!(flush(&mut n, Ok(())).0.is_empty());
 }
+
+#[test]
+fn explicit_release_after_restart_clears_the_previous_drivers_press() {
+    let mut mouse = Mouse::new();
+    assert_eq!(
+        mouse.virtio_button(0x110, false, 10),
+        Some(InputEvent {
+            kind: BUTTON,
+            code: 1,
+            value: 0,
+            time_ns: 10,
+        })
+    );
+    assert_eq!(mouse.virtio_button(0x110, true, 11).unwrap().value, 1);
+    assert_eq!(mouse.events(0, 0, 0, 1, 12).count(), 0);
+    assert_eq!(mouse.virtio_button(0x113, true, 13), None);
+    assert_eq!(mouse.virtio_button(0x10f, true, 14), None);
+    assert_eq!(mouse.virtio_button(0x111, true, 15).unwrap().code, 2);
+    assert_eq!(mouse.virtio_button(0x112, true, 16).unwrap().code, 3);
+    assert_eq!(mouse.motion([1, 0, 0], 17).count(), 1);
+}

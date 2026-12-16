@@ -2,6 +2,7 @@
 //! 77, phase 7.8 Task 3; invariants M15, M6, M14, H2, B3): the kernel's own view
 //! (`MemoryObject::freeze`) and a program's (`freeze_rules` and `freeze_race`, in ring 3).
 
+use crate::arch::vm::{VirtAddr,PageTableFlags};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -10,8 +11,6 @@ use sumi_abi::{
     CODE_AUTHORITY_RIGHTS, DMA_RIGHTS, Error, FRAMEBUFFER_MEMORY_RIGHTS, Handle, JobLimits,
     MMIO_RIGHTS, VMO_FROZEN_RIGHTS, rights,
 };
-use x86_64::VirtAddr;
-use x86_64::structures::paging::PageTableFlags;
 
 use super::{Exited, child_job, ended, ended_within, receive, send, start_with};
 use crate::ktest::ktest;
@@ -182,7 +181,8 @@ ktest!(freeze_refusals_in_order, {
     let slice = parent.slice(&job, 0, PAGE).expect("room for a slice");
     let on_touch = MemoryObject::create_on_touch(&job, 2 * PAGE).expect("room");
     let device =
-        MemoryObject::create_physical(&job, 0xE_0000_0000, 2 * PAGE).expect("a free range");
+        MemoryObject::create_physical(&job, crate::object::memory::TEST_DEVICE_BASE, 2 * PAGE)
+            .expect("a free range");
     let fb = framebuffer::framebuffer().expect("the framebuffer object");
     let (screen, _) = fb.claim(&job).expect("the screen is free");
     let image = initrd().0;
@@ -625,7 +625,7 @@ ktest!(freeze_races_writable_map, {
         .find(|line| line.contains(" mapped, "))
         .unwrap_or_else(|| panic!("no line with the counts; log:\n{log}"));
     let line = line.trim_end_matches("\\x0a");
-    crate::arch::x86_64::serial::serial_println!("freeze_races_writable_map: {line}");
+    crate::arch::serial::serial_println!("freeze_races_writable_map: {line}");
     let crossed = line
         .split(", ")
         .find_map(|part| part.trim().strip_suffix(" crossed"))

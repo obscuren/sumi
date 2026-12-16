@@ -613,6 +613,8 @@ fn main() -> i64 {
         view: admin_client,
         scope: Some(admin_client),
         port,
+        #[cfg(target_arch = "aarch64")]
+        boot_time: boot.take("boot_time"),
         hardware_authority: Some(hardware),
         identity_authority: Some(identity),
         log_source,

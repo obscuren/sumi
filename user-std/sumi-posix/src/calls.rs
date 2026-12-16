@@ -299,13 +299,88 @@ pub mod nr {
     ];
 }
 
+/// ARM Linux numbers are decoded at the musl boundary. The POSIX dispatcher
+/// and its existing internal callers keep using the same operation IDs.
+pub mod arm64 {
+    use super::*;
+    pub const DIRECT: &[(&str, i64, i64)] = &[
+        ("read", 63, nr::READ),
+        ("write", 64, nr::WRITE),
+        ("close", 57, nr::CLOSE),
+        ("fstat", 80, nr::FSTAT),
+        ("lseek", 62, nr::LSEEK),
+        ("mmap", 222, nr::MMAP),
+        ("mprotect", 226, nr::MPROTECT),
+        ("munmap", 215, nr::MUNMAP),
+        ("brk", 214, nr::BRK),
+        ("rt_sigaction", 134, nr::RT_SIGACTION),
+        ("rt_sigprocmask", 135, nr::RT_SIGPROCMASK),
+        ("ioctl", 29, nr::IOCTL),
+        ("pread64", 67, nr::PREAD64),
+        ("readv", 65, nr::READV),
+        ("writev", 66, nr::WRITEV),
+        ("mremap", 216, nr::MREMAP),
+        ("madvise", 233, nr::MADVISE),
+        ("nanosleep", 101, nr::NANOSLEEP),
+        ("getpid", 172, nr::GETPID),
+        ("clone", 220, nr::CLONE),
+        ("exit", 93, nr::EXIT),
+        ("fcntl", 25, nr::FCNTL),
+        ("getcwd", 17, nr::GETCWD),
+        ("umask", 166, nr::UMASK),
+        ("getuid", 174, nr::GETUID),
+        ("getgid", 176, nr::GETGID),
+        ("geteuid", 175, nr::GETEUID),
+        ("getegid", 177, nr::GETEGID),
+        ("set_tid_address", 96, nr::SET_TID_ADDRESS),
+        ("clock_gettime", 113, nr::CLOCK_GETTIME),
+        ("exit_group", 94, nr::EXIT_GROUP),
+        ("openat", 56, nr::OPENAT),
+        ("getrandom", 278, nr::GETRANDOM),
+    ];
+
+    /// Adapt the *at variants and ppoll used by musl on AArch64.
+    /// # Safety
+    /// Pointers must satisfy musl's syscall contract for the supplied number.
+    pub unsafe fn decode(n: i64, mut a: [u64; 6]) -> Result<(i64, [u64; 6]), Errno> {
+        if let Some(&(_, _, op)) = DIRECT.iter().find(|(_, id, _)| *id == n) {
+            return Ok((op, a));
+        }
+        let cwd = a[0] as i32 == AT_FDCWD;
+        let op = match n {
+            34 if cwd => nr::MKDIR,
+            35 if cwd && a[2] as i32 == 0 => nr::UNLINK,
+            38 if cwd && a[2] as i32 == AT_FDCWD => {
+                a[2] = a[3];
+                nr::RENAME
+            }
+            48 if cwd => nr::ACCESS,
+            53 if cwd => nr::CHMOD,
+            78 if cwd => nr::READLINK,
+            79 if cwd && a[3] as u32 & !0x100 == 0 => nr::STAT,
+            73 if a[2] != 0 && a[3] == 0 => {
+                // Only a zero timeout is supported by the shared poll implementation.
+                if unsafe { read_u64(a[2])? | read_u64(offset(a[2], 8)?)? } != 0 {
+                    return Err(ENOSYS);
+                }
+                a[2] = 0;
+                return Ok((nr::POLL, a));
+            }
+            _ => return Err(ENOSYS),
+        };
+        a.copy_within(1..6, 0);
+        Ok((op, a))
+    }
+}
+
 // Linux's flags and constants (x86_64, as musl's headers have them).
 const O_ACCMODE: u64 = 3;
 const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
-const O_DIRECTORY: u64 = 0o200000;
+const ARM_ABI: bool = cfg!(all(target_os = "sumi", target_arch = "aarch64"));
+const O_DIRECTORY: u64 = if ARM_ABI { 0o40000 } else { 0o200000 };
 const AT_FDCWD: i32 = -100;
 const SEEK_SET: u64 = 0;
 const SEEK_CUR: u64 = 1;
@@ -338,7 +413,9 @@ const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
 /// `sizeof(struct stat)` (and musl's `struct kstat`) on x86_64.
-const STAT_SIZE: usize = 144;
+const STAT_SIZE: usize = if ARM_ABI { 128 } else { 144 };
+const MODE_AT: usize = if ARM_ABI { 16 } else { 24 };
+const RDEV_AT: usize = if ARM_ABI { 32 } else { 40 };
 /// The longest path read from the program (Linux's `PATH_MAX`).
 const PATH_LIMIT: usize = 4096;
 /// The signal set's size `rt_sigaction` and `rt_sigprocmask` take (Linux's `sigset_t`, 64
@@ -641,7 +718,9 @@ fn kstat(kind: u32, stat: &StatReply) -> [u8; STAT_SIZE] {
     let mut put64 = |at: usize, v: u64| st[at..at + 8].copy_from_slice(&v.to_le_bytes());
     put64(0, stat.service_id); // st_dev
     put64(8, stat.file_id); // st_ino
-    put64(16, 1); // st_nlink
+    if !ARM_ABI {
+        put64(16, 1);
+    } // st_nlink
     put64(48, stat.size); // st_size
     put64(56, 4096); // st_blksize
     put64(64, stat.size.div_ceil(512)); // st_blocks
@@ -652,9 +731,13 @@ fn kstat(kind: u32, stat: &StatReply) -> [u8; STAT_SIZE] {
         put64(at + 8, nsec);
     }
     let mode = file_type | u32::from(stat.mode & MODE_BITS);
-    st[24..28].copy_from_slice(&mode.to_le_bytes());
-    st[28..32].copy_from_slice(&stat.uid.to_le_bytes());
-    st[32..36].copy_from_slice(&stat.gid.to_le_bytes());
+    if ARM_ABI {
+        st[20..24].copy_from_slice(&1u32.to_le_bytes());
+    }
+    st[MODE_AT..MODE_AT + 4].copy_from_slice(&mode.to_le_bytes());
+    let uid = if ARM_ABI { 24 } else { 28 };
+    st[uid..uid + 4].copy_from_slice(&stat.uid.to_le_bytes());
+    st[uid + 4..uid + 8].copy_from_slice(&stat.gid.to_le_bytes());
     st
 }
 
@@ -662,8 +745,8 @@ fn kstat(kind: u32, stat: &StatReply) -> [u8; STAT_SIZE] {
 /// write, with no file behind it (`st_dev` and `st_ino` are zeros).
 fn null_stat() -> [u8; STAT_SIZE] {
     let mut st = kstat(kind::FILE, &StatReply::default());
-    st[24..28].copy_from_slice(&(S_IFCHR | 0o666).to_le_bytes());
-    st[40..48].copy_from_slice(&NULL_RDEV.to_le_bytes()); // st_rdev
+    st[MODE_AT..MODE_AT + 4].copy_from_slice(&(S_IFCHR | 0o666).to_le_bytes());
+    st[RDEV_AT..RDEV_AT + 8].copy_from_slice(&NULL_RDEV.to_le_bytes()); // st_rdev
     st
 }
 

@@ -453,20 +453,22 @@ fn sys_tree() -> Result<(), String> {
     // run-time linker reads its search path from, and `/sys/lib` the library under its two
     // names, which are one file. Phase 10 stage 4, Task 8 (R93): and the second stage of the
     // service configuration, `services.conf`.
-    if names("/sys/etc")? != ["image", "ld-musl-x86_64.path", "services.conf"] {
+    let arch = std::env::consts::ARCH;
+    let config = format!("ld-musl-{arch}.path");
+    let config_path = format!("/sys/etc/{config}");
+    let linker_name = format!("ld-musl-{arch}.so.1");
+    let linker_path = format!("/sys/lib/{linker_name}");
+    if names("/sys/etc")? != ["image", config.as_str(), "services.conf"] {
         return Err(format!("/sys/etc lists {:?}", names("/sys/etc")?));
     }
-    let path = ok(
-        fs::read_to_string("/sys/etc/ld-musl-x86_64.path"),
-        "read /sys/etc/ld-musl-x86_64.path",
-    )?;
+    let path = ok(fs::read_to_string(&config_path), &config_path)?;
     if path != "/sys/lib\n/usr/local/lib\n/usr/lib\n" {
-        return Err(format!("/sys/etc/ld-musl-x86_64.path holds {path:?}"));
+        return Err(format!("{config_path} holds {path:?}"));
     }
     let lib = names("/sys/lib")?;
     for name in [
         "libc.so",
-        "ld-musl-x86_64.so.1",
+        linker_name.as_str(),
         "Scrt1.o",
         "crt1.o",
         "crti.o",
@@ -478,14 +480,11 @@ fn sys_tree() -> Result<(), String> {
     }
     let (so, linker) = (
         ok(fs::metadata("/sys/lib/libc.so"), "/sys/lib/libc.so")?,
-        ok(
-            fs::metadata("/sys/lib/ld-musl-x86_64.so.1"),
-            "/sys/lib/ld-musl-x86_64.so.1",
-        )?,
+        ok(fs::metadata(&linker_path), &linker_path)?,
     );
     if so.len() == 0 || so.len() != linker.len() {
         return Err(format!(
-            "/sys/lib/libc.so has {} bytes, /sys/lib/ld-musl-x86_64.so.1 {}",
+            "/sys/lib/libc.so has {} bytes, {linker_path} {}",
             so.len(),
             linker.len()
         ));

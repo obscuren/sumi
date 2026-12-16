@@ -1,0 +1,68 @@
+# Running ARM Sumi
+
+`cargo xtask` and `cargo xtask run` choose the native guest. On Apple
+Silicon this includes running an Intel build of xtask under Rosetta.
+`--arch` works before or after a subcommand. Cross-architecture runs
+use TCG. Keep the two [desktop disks and account seeds](desktop.md)
+separate. An existing account on one guest does not create one on the other.
+
+| Command | Purpose |
+| --- | --- |
+| `cargo xtask doctor --arch aarch64` | Check the toolchain and show the selected QEMU binary and version |
+| `cargo xtask build --arch aarch64` | Prepare ARM kernel, userspace, ESP and system files |
+| `cargo xtask run --arch x86_64` | Run x86 on an ARM Mac |
+| `cargo xtask run --arch aarch64 --console` | Start ARM in text mode |
+| `cargo xtask hvf-check` | Require HVF and test services, driver restarts, graphical login, storage and power with disposable guests |
+| `cargo xtask boot-check --arch aarch64 --cpu host --cores 4` | Check the ARM platform and run an offline disk check |
+| `cargo xtask ktest all --arch aarch64` | Run the ARM kernel suite including separate panic boots |
+| `cargo xtask test --all-arch --jobs 1` | Check prerequisites, run both suites and desktop pressure, test the ARM CPU matrix and blank disk, exchange a Kura disk and require HVF on ARM Macs |
+
+## Tools and acceleration
+
+Install the repository toolchain and both Rust targets
+`aarch64-unknown-none-softfloat` and `aarch64-unknown-none`. The kernel
+uses the soft-float target. Use QEMU 11.1.4 with EDK2 and Limine v11.2.1.
+This workspace has an ignored local installation. A clean checkout needs
+its own QEMU. xtask first looks for each `qemu-system-*` executable under
+`third_party-fetched/qemu/bin` and pairs it with the firmware under
+`third_party-fetched/qemu/share/qemu`. Otherwise it uses PATH and
+`/opt/homebrew/share/qemu`. Set `SUMI_QEMU_SHARE` for firmware in another
+location. The emulator also needs its own matching display ROMs.
+
+Interactive ARM runs probe a paused four-core HVF machine on Apple Silicon
+before opening the disk. Failed preflight selects TCG and prints the reason.
+QEMU 9.1 failed during graphical input on the test Mac and is skipped for
+automatic HVF. Once a guest has started, a failure is reported directly.
+Set `SUMI_ARM_ACCEL=hvf` to require acceleration, `tcg` to force emulation
+or `auto` to probe explicitly. Headless checks default to TCG.
+`boot-check` takes an explicit CPU instead. Use `max` or `cortex-a72` for
+TCG and `host` for HVF. The supported core counts are one through four.
+
+## Platform invariants
+
+- Both accelerators use QEMU virt with GICv3, the userspace interrupt
+  controller, low PCI windows and a device tree. The kernel checks the
+  memory ranges and PCI requester mapping before using the ITS. The
+  framebuffer uses Bochs display. In the 1920×1200 mode the scanout has a
+  2048-pixel stride. The padded length is a multiple of the 16 KiB HVF
+  host page size. Consumers must read the reported pitch. VirtIO GPU 2D
+  is separate future work.
+- Kernel mappings stay in TTBR1. The user root in TTBR0 uses broadcast
+  invalidation across cores. EL0 faults follow the shared VM, process,
+  accounting and signal paths. CPU-local state includes FP and TLS.
+- The BSP owns the ITS collection. The disk at slot 2 and the keyboard
+  and mouse at slots 4 and 5 each have one exclusive MSI-X route. Slot 3
+  is the firmware boot disk. The hardware authority gates PCI IRQ creation.
+  The interrupt table serializes route lookup and teardown. CLEAR, DISCARD
+  and SYNC retire a mapping before vector release. A separate range of
+  1024 event identifiers per device rotates on rebind.
+- The timer uses PPI 27. A priority mask allows the stop interrupt while
+  an IRQ spinlock is held. PSCI handles poweroff and restart. PL011 carries
+  the test records. Boot checks require a complete ordered transcript,
+  a delivered disk MSI-X and a verified scratch disk or explicit blank case.
+- Random initialization mixes the DT boot seed into the shared generator
+  and erases the property in place. The RNDRRS and RNDR instructions are
+  gated by the CPU feature register. A clock-only seed emits a warning.
+- ARM builds use the AArch64 ELF machine, relocation rules, native TLS
+  layout and musl interpreter. The Kura format is shared. Only exchange
+  detached copies and refresh the sealed system for the destination ISA.

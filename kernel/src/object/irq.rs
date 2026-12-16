@@ -1,6 +1,6 @@
 //! Interrupt objects (`irq_create`, `irq_ack`): a device interrupt turned into `SIG_SIGNALED`.
 //!
-//! An [`Irq`] owns one device vector (`arch::x86_64::vectors`) and, for an ISA line, the GSI
+//! An [`Irq`] owns one device vector (`arch::vectors`) and, for an ISA line, the GSI
 //! that line is wired to (`acpi::isa`), routed to that vector in the I/O APIC (`ioapic`), to
 //! core 0. A message-signalled interrupt (MSI) owns only its vector; a device raises it by
 //! writing [`Irq::msi_info`]'s message.
@@ -68,14 +68,19 @@ use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::arch::interrupts;
 use sumi_abi::{Error, MsiInfo, SIG_SIGNALED};
-use x86_64::instructions::interrupts;
 
 use super::job::Job;
 use super::wait::{OBSERVER_LIST_HEADROOM, ObserverList, WaiterList};
-use crate::arch::x86_64::trap::TrapFrame;
-use crate::arch::x86_64::vectors::{self, DEVICE_VECTORS};
-use crate::arch::x86_64::{acpi, apic, idt, ioapic, percpu};
+#[cfg(target_arch = "aarch64")]
+use crate::arch::lines;
+use crate::arch::percpu;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::trap::TrapFrame;
+use crate::arch::vectors::{self, DEVICE_VECTORS};
+#[cfg(target_arch = "x86_64")]
+use crate::arch::{acpi, apic, idt, ioapic as lines};
 use crate::mm::heap;
 use crate::sched::deferred;
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
@@ -84,6 +89,7 @@ use crate::sync::{IrqSpinGuard, IrqSpinLock};
 pub const IRQ_HEADROOM: u64 = heap::arc_headroom::<Irq>() + OBSERVER_LIST_HEADROOM;
 
 /// ISA lines the kernel owns: the PIT, the cascade, COM1.
+#[cfg(target_arch = "x86_64")]
 const KERNEL_LINES: [u8; 3] = [0, 2, 4];
 
 /// What raises an interrupt.
@@ -92,7 +98,10 @@ pub enum Source {
     /// An I/O APIC input; `level` lines are masked from a fire to the next ack.
     Isa { gsi: u32, level: bool },
     /// A message-signalled interrupt.
+    #[cfg(any(target_arch = "x86_64", feature = "ktest"))]
     Msi,
+    #[cfg(target_arch = "aarch64")]
+    Pci(u16),
 }
 
 /// A device interrupt turned into `SIG_SIGNALED` (see the module docs).
@@ -120,13 +129,20 @@ impl fmt::Debug for Irq {
     }
 }
 
+/// The hardware resource reserved before publishing a vector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reservation {
+    Line(u32),
+    #[cfg(target_arch = "aarch64")]
+    Requester(u16),
+}
+
 /// A device vector's owner.
 struct Slot {
     /// Weak: the table keeps no interrupt alive (pre-flight F21). `Weak::new()` while the owner
     /// is being made.
     irq: Weak<Irq>,
-    /// The GSI it holds, for an ISA line: one owner per GSI.
-    gsi: Option<u32>,
+    reservation: Option<Reservation>,
 }
 
 /// The owner of each device vector, by its index in the pool. A slot is taken from the moment
@@ -143,6 +159,7 @@ static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 
 /// Registers [`device_interrupt`] for every device vector. Call once at boot, before any
 /// interrupt object is made.
+#[cfg(target_arch = "x86_64")]
 pub fn init() {
     for vector in vectors::DEVICE_VECTOR_FIRST..=vectors::DEVICE_VECTOR_LAST {
         idt::register(vector, device_interrupt);
@@ -150,6 +167,7 @@ pub fn init() {
 }
 
 /// The handler of every device vector: fires its owner, if it has one, then EOI.
+#[cfg(target_arch = "x86_64")]
 fn device_interrupt(frame: &mut TrapFrame) {
     // The stub pushes the vector it was entered through: a device vector, < 256.
     let vector = frame.vector as u8;
@@ -161,8 +179,22 @@ fn device_interrupt(frame: &mut TrapFrame) {
 }
 
 /// Fires the owner of `vector`, or counts it as spurious. Interrupt context, no lock held.
-fn handle(vector: u8) {
+pub(crate) fn handle(vector: u8) {
     let table = TABLE.lock();
+    handle_locked(vector, table);
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn handle_lpi(lpi: u32) {
+    let table = TABLE.lock();
+    if let Some(vector) = crate::arch::its::resolve(lpi) {
+        handle_locked(vector, table);
+    } else {
+        SPURIOUS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn handle_locked(vector: u8, table: Table<'_>) {
     let owner = vectors::index(vector)
         .and_then(|i| table[i].as_ref())
         .and_then(|slot| slot.irq.upgrade());
@@ -179,6 +211,18 @@ impl Irq {
     /// The interrupt of ISA line `line`, charged to `job`: `Invalid` above 15, `AccessDenied`
     /// for a line the kernel owns, `Busy` while another object holds its GSI, `NoMemory` if
     /// no vector is free or `job` has no room.
+    #[cfg(target_arch = "aarch64")]
+    pub fn new_isa(job: &Arc<Job>, line: u8) -> Result<Arc<Irq>, Error> {
+        Self::create(
+            job,
+            Source::Isa {
+                gsi: line.into(),
+                level: true,
+            },
+            false,
+        )
+    }
+    #[cfg(target_arch = "x86_64")]
     pub fn new_isa(job: &Arc<Job>, line: u8) -> Result<Arc<Irq>, Error> {
         if line > 15 {
             return Err(Error::Invalid);
@@ -200,31 +244,64 @@ impl Irq {
     /// A message-signalled interrupt, charged to `job`: `NoMemory` if no vector is free or
     /// `job` has no room.
     pub fn new_msi(job: &Arc<Job>) -> Result<Arc<Irq>, Error> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = job;
+            Err(Error::AccessDenied)
+        }
+        #[cfg(target_arch = "x86_64")]
+        Self::create(job, Source::Msi, false)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn new_pci(job: &Arc<Job>, bdf: u16) -> Result<Arc<Irq>, Error> {
+        crate::arch::its::validate(bdf)?;
+        Self::create(job, Source::Pci(bdf), false)
+    }
+
+    // A vector with no device route for testing deferred delivery by self-IPI.
+    // The syscall path still rejects MSI on hardware without an ITS.
+    #[cfg(feature = "ktest")]
+    pub fn test_vector(job: &Arc<Job>) -> Result<Arc<Irq>, Error> {
         Self::create(job, Source::Msi, false)
     }
 
     fn create(job: &Arc<Job>, source: Source, active_low: bool) -> Result<Arc<Irq>, Error> {
-        let gsi = match source {
-            Source::Isa { gsi, .. } if !ioapic::covers(gsi) => return Err(Error::Invalid),
-            Source::Isa { gsi, .. } => Some(gsi),
+        let reservation = match source {
+            Source::Isa { gsi, .. } if !lines::covers(gsi) => return Err(Error::Invalid),
+            Source::Isa { gsi, .. } => Some(Reservation::Line(gsi)),
+            #[cfg(any(target_arch = "x86_64", feature = "ktest"))]
             Source::Msi => None,
+            #[cfg(target_arch = "aarch64")]
+            Source::Pci(bdf) => Some(Reservation::Requester(bdf)),
         };
-        heap::charging(job, IRQ_HEADROOM, || Self::build(source, gsi, active_low))?
+        heap::charging(job, IRQ_HEADROOM, || {
+            Self::build(source, reservation, active_low)
+        })?
     }
 
     /// [`Irq::create`]'s object, in its charging scope.
-    fn build(source: Source, gsi: Option<u32>, active_low: bool) -> Result<Arc<Irq>, Error> {
-        // Reserve the vector (and the GSI) first, under the table's lock.
+    fn build(
+        source: Source,
+        reservation: Option<Reservation>,
+        active_low: bool,
+    ) -> Result<Arc<Irq>, Error> {
+        // Reserve the vector and its source first, under the table's lock.
         let vector = {
             let mut table = TABLE.lock();
-            if gsi.is_some() && table.iter().flatten().any(|slot| slot.gsi == gsi) {
+            if reservation.is_some()
+                && table
+                    .iter()
+                    .flatten()
+                    .any(|slot| slot.reservation == reservation)
+            {
                 return Err(Error::Busy);
             }
             let vector = vectors::alloc().ok_or(Error::NoMemory)?;
             let i = vectors::index(vector).expect("a device vector");
             table[i] = Some(Slot {
                 irq: Weak::new(),
-                gsi,
+                reservation,
             });
             vector
         };
@@ -244,8 +321,14 @@ impl Irq {
                 slot.irq = Arc::downgrade(&irq);
             }
             match source {
-                Source::Isa { gsi, level } => ioapic::route(gsi, vector, active_low, level),
+                Source::Isa { gsi, level } => lines::route(gsi, vector, active_low, level),
+                #[cfg(any(target_arch = "x86_64", feature = "ktest"))]
                 Source::Msi => true,
+                #[cfg(target_arch = "aarch64")]
+                Source::Pci(bdf) => {
+                    crate::arch::its::route(bdf, vector);
+                    true
+                }
             }
         };
         if !routed {
@@ -271,6 +354,14 @@ impl Irq {
 
     /// The message a device writes to raise it: to core 0's local APIC (physical destination,
     /// fixed delivery), with its vector (edge).
+    #[cfg(target_arch = "aarch64")]
+    pub fn msi_info(&self) -> MsiInfo {
+        let Source::Pci(bdf) = self.source else {
+            unreachable!("no PCI requester")
+        };
+        crate::arch::its::message(bdf)
+    }
+    #[cfg(target_arch = "x86_64")]
     pub fn msi_info(&self) -> MsiInfo {
         let bsp = percpu::get(0).expect("core 0").apic_id();
         MsiInfo {
@@ -289,7 +380,7 @@ impl Irq {
         #[cfg(feature = "ktest")]
         crate::sched::budget::step();
         if let Source::Isa { gsi, level: true } = irq.source {
-            ioapic::mask(gsi);
+            lines::mask(gsi);
         }
         irq.count.fetch_add(1, Ordering::SeqCst);
         irq.signaled.store(true, Ordering::SeqCst);
@@ -329,7 +420,7 @@ impl Irq {
         self.signaled.store(false, Ordering::SeqCst);
         let count = self.count.swap(0, Ordering::SeqCst);
         if let Source::Isa { gsi, level: true } = self.source {
-            ioapic::unmask(gsi);
+            lines::unmask(gsi);
         }
         count
     }
@@ -364,8 +455,12 @@ impl Drop for Irq {
             "irq: dropped under a spinning lock or in interrupt context"
         );
         let mut table = TABLE.lock();
-        if let Source::Isa { gsi, .. } = self.source {
-            ioapic::mask(gsi);
+        match self.source {
+            Source::Isa { gsi, .. } => lines::mask(gsi),
+            #[cfg(any(target_arch = "x86_64", feature = "ktest"))]
+            Source::Msi => {}
+            #[cfg(target_arch = "aarch64")]
+            Source::Pci(bdf) => crate::arch::its::discard(bdf),
         }
         if let Some(i) = vectors::index(self.vector) {
             // The slot's `Weak` names this `Irq`, whose allocation outlives this `Drop`: taking
@@ -395,11 +490,13 @@ mod tests {
     use alloc::vec::Vec;
     use core::sync::atomic::Ordering;
 
-    use sumi_abi::{IRQ_MSI, IRQ_RIGHTS, JobLimits, PACKET_SIGNAL, SIG_EXITED};
-    use x86_64::instructions::interrupts;
+    use crate::arch::interrupts;
+    #[cfg(target_arch = "x86_64")]
+    use sumi_abi::IRQ_MSI;
+    use sumi_abi::{IRQ_RIGHTS, JobLimits, PACKET_SIGNAL, SIG_EXITED};
 
     use super::*;
-    use crate::arch::x86_64::smp;
+    use crate::arch::smp;
     use crate::ktest::ktest;
     use crate::object::port::Port;
     use crate::object::wait::tests::{SEEN_ON, job, process, watch_notifies, watched_notify};
@@ -410,6 +507,7 @@ mod tests {
     use crate::time;
     use crate::user::identity::Identity;
     use crate::user::process as user_process;
+    #[cfg(target_arch = "x86_64")]
     use crate::user::syscalls::hw::irq_create_in;
     use crate::user::{TEST_IRQ_RULES_ELF, test_hooks};
 
@@ -448,6 +546,8 @@ mod tests {
         ) == Ok(SIG_SIGNALED)
     }
 
+    #[cfg(target_arch = "aarch64")]
+    use crate::arch::gic as apic;
     ktest!(irq_rules_hold, {
         let job = job();
         let (_, program) = user_process::spawn(
@@ -474,27 +574,46 @@ mod tests {
             "number of the first irq rule that failed"
         );
         drop(program);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let irq = Irq::new_pci(&job, 0x20).expect("route reclaimed on driver exit");
+            let info = irq.msi_info();
+            let lpi = 8192 + 1024 + info.data;
+            assert_eq!(crate::arch::its::resolve(lpi), Some(irq.vector()));
+            drop(irq);
+            assert_eq!(crate::arch::its::resolve(lpi), None);
+        }
         assert_eq!(job.usage(), JobLimits::default());
         // Every object it made is gone: its lines are masked again.
-        assert_eq!(ioapic::is_masked(acpi::isa(1).gsi), Some(true));
-        assert_eq!(ioapic::is_masked(acpi::isa(12).gsi), Some(true));
+        #[cfg(target_arch = "aarch64")]
+        for line in [35, 36] {
+            assert_eq!(lines::is_masked(line), Some(true));
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(lines::is_masked(acpi::isa(1).gsi), Some(true));
+            assert_eq!(lines::is_masked(acpi::isa(12).gsi), Some(true));
+        }
     });
 
     ktest!(msi_irq_self_ipi, {
         let job = job();
         let free = vectors::free_count();
-        let irq = Irq::new_msi(&job).expect("a free vector");
+        let irq = Irq::test_vector(&job).expect("a free vector");
         let vector = irq.vector();
         assert_eq!(vectors::free_count(), free - 1);
-        let bsp = percpu::get(0).expect("core 0").apic_id();
-        assert_eq!(
-            irq.msi_info(),
-            MsiInfo {
-                address: 0xFEE0_0000 | (u64::from(bsp) << 12),
-                data: u32::from(vector),
-                reserved: 0
-            }
-        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            let bsp = percpu::get(0).expect("core 0").apic_id();
+            assert_eq!(
+                irq.msi_info(),
+                MsiInfo {
+                    address: 0xFEE0_0000 | (u64::from(bsp) << 12),
+                    data: u32::from(vector),
+                    reserved: 0
+                }
+            );
+        }
         assert_eq!(irq.signals(), 0);
         apic::send_self_ipi(vector);
         assert!(
@@ -508,60 +627,65 @@ mod tests {
         drop(irq);
         assert_eq!(vectors::free_count(), free, "the vector was not freed");
         // Round-robin: the next one is another vector.
-        let next = Irq::new_msi(&job).expect("a free vector");
+        let next = Irq::test_vector(&job).expect("a free vector");
         assert_ne!(next.vector(), vector);
         drop(next);
         assert_eq!(vectors::free_count(), free);
 
         // Through the system call: a fault writing `out_msi` drops the new object.
-        let p = process(&job);
-        let hw = p
-            .handles
-            .lock()
-            .insert(
-                test_hooks::hardware_authority().0,
-                test_hooks::hardware_authority().1,
-            )
-            .expect("room for a handle");
-        assert_eq!(
-            irq_create_in(&p, hw.0, IRQ_MSI, 0, 0x40_0000),
-            Err(Error::Fault)
-        );
-        assert_eq!(
-            vectors::free_count(),
-            free,
-            "the faulting create kept its vector"
-        );
-        assert_eq!(
-            irq_create_in(&p, hw.0, IRQ_MSI, 0, 0),
-            Err(Error::Fault),
-            "a null out_msi"
-        );
-        assert_eq!(vectors::free_count(), free);
-        drop(p);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let p = process(&job);
+            let hw = p
+                .handles
+                .lock()
+                .insert(
+                    test_hooks::hardware_authority().0,
+                    test_hooks::hardware_authority().1,
+                )
+                .expect("room for a handle");
+            assert_eq!(
+                irq_create_in(&p, hw.0, IRQ_MSI, 0, 0x40_0000),
+                Err(Error::Fault)
+            );
+            assert_eq!(
+                vectors::free_count(),
+                free,
+                "the faulting create kept its vector"
+            );
+            assert_eq!(
+                irq_create_in(&p, hw.0, IRQ_MSI, 0, 0),
+                Err(Error::Fault),
+                "a null out_msi"
+            );
+            assert_eq!(vectors::free_count(), free);
+            drop(p);
+        }
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(Irq::new_msi(&job).err(), Some(Error::AccessDenied));
         assert_eq!(job.usage(), JobLimits::default());
     });
 
     ktest!(level_line_masked_until_ack, {
         // GSI 7 (ISA 7, the parallel port): unused on QEMU q35, and idle low, so a level-
         // triggered, active-high entry never fires by itself.
-        const GSI: u32 = 7;
+        const GSI: u32 = if cfg!(target_arch = "aarch64") { 35 } else { 7 };
         let irq = Irq::new_level_for_test(GSI).expect("GSI 7 is free");
-        assert_eq!(ioapic::is_masked(GSI), Some(false), "routed unmasked");
+        assert_eq!(lines::is_masked(GSI), Some(false), "routed unmasked");
         interrupts::without_interrupts(|| fire_for_test(irq.vector()));
         assert_eq!(irq.signals(), SIG_SIGNALED);
-        assert_eq!(ioapic::is_masked(GSI), Some(true), "a fire masks the line");
+        assert_eq!(lines::is_masked(GSI), Some(true), "a fire masks the line");
         // Still masked while it stays unacknowledged, however many fires.
         interrupts::without_interrupts(|| fire_for_test(irq.vector()));
-        assert_eq!(ioapic::is_masked(GSI), Some(true));
+        assert_eq!(lines::is_masked(GSI), Some(true));
         assert_eq!(irq.ack(), 2);
         assert_eq!(irq.signals(), 0);
-        assert_eq!(ioapic::is_masked(GSI), Some(false), "ack unmasks the line");
+        assert_eq!(lines::is_masked(GSI), Some(false), "ack unmasks the line");
         // One holder per GSI.
         assert_eq!(Irq::new_level_for_test(GSI).err(), Some(Error::Busy));
         settle(&irq, 1);
         drop(irq);
-        assert_eq!(ioapic::is_masked(GSI), Some(true), "drop masks the line");
+        assert_eq!(lines::is_masked(GSI), Some(true), "drop masks the line");
         let again = Irq::new_level_for_test(GSI).expect("free again");
         drop(again);
     });
@@ -574,10 +698,10 @@ mod tests {
             "a vector is held"
         );
         let held: Vec<Arc<Irq>> = (0..112)
-            .map(|i| Irq::new_msi(&job).unwrap_or_else(|e| panic!("MSI {i}: {e:?}")))
+            .map(|i| Irq::test_vector(&job).unwrap_or_else(|e| panic!("MSI {i}: {e:?}")))
             .collect();
         assert_eq!(vectors::free_count(), 0);
-        assert_eq!(Irq::new_msi(&job).err(), Some(Error::NoMemory));
+        assert_eq!(Irq::test_vector(&job).err(), Some(Error::NoMemory));
         // Each vector once.
         let mut seen = 0u128;
         for irq in &held {
@@ -592,7 +716,7 @@ mod tests {
 
     ktest!(unknown_vector_eoi, {
         let job = job();
-        let irq = Irq::new_msi(&job).expect("a free vector");
+        let irq = Irq::test_vector(&job).expect("a free vector");
         let class = irq.vector() >> 4;
         // A free vector of a priority class at least the MSI's: left un-EOIed, it would block
         // the MSI's delivery on this core.
@@ -634,7 +758,7 @@ mod tests {
         let job = job();
         let p = process(&job);
         let port = Port::new(&job).expect("room for a port");
-        let irq = Irq::new_msi(&job).expect("a free vector");
+        let irq = Irq::test_vector(&job).expect("a free vector");
         let h = p
             .handles
             .lock()
@@ -675,7 +799,7 @@ mod tests {
         let job = job();
         let p = process(&job);
         let port = Port::new(&job).expect("room for a port");
-        let irq = Irq::new_msi(&job).expect("a free vector");
+        let irq = Irq::test_vector(&job).expect("a free vector");
         let vector = irq.vector();
         let h = p
             .handles
@@ -737,7 +861,7 @@ mod tests {
         // interrupts on (its `Drop` asserts it). The vector is free again.
         let job = job();
         let p = process(&job);
-        let irq = Irq::new_msi(&job).expect("a free vector");
+        let irq = Irq::test_vector(&job).expect("a free vector");
         let vector = irq.vector();
         let h = p
             .handles

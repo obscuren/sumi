@@ -21,6 +21,12 @@ use sumi_kurafs::{
 pub const KURA_DISK_BYTES: u64 = 128 << 20;
 /// The image for people, relative to the workspace root.
 pub const KURA_IMAGE: &str = "target/sumi/kura.img";
+fn guest_image(guest: crate::guest::Guest) -> &'static str {
+    match guest {
+        crate::guest::Guest::Arm => "target/sumi/aarch64/kura.img",
+        crate::guest::Guest::X86 => KURA_IMAGE,
+    }
+}
 /// The disk `cargo xtask run` keeps, relative to the current checkout.
 pub const RUN_DISK: &str = "run/disk.img";
 /// Its size, sparse.
@@ -767,7 +773,11 @@ pub fn run_disk_path(root: &Path) -> PathBuf {
 /// Takes `run/disk.img.lock` under `root` exclusively, as `lock_esp` takes the ESP's lock; held
 /// until the file is dropped.
 pub fn lock_run_disk(root: &Path) -> Result<File, String> {
-    let path = PathBuf::from(format!("{}.lock", run_disk_path(root).display()));
+    lock_disk(&run_disk_path(root))
+}
+
+pub fn lock_disk(disk: &Path) -> Result<File, String> {
+    let path = PathBuf::from(format!("{}.lock", disk.display()));
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
@@ -816,7 +826,14 @@ pub fn keep_run_disk(
     now_ns: u64,
     seed: &Seed,
 ) -> Result<(PathBuf, Option<String>), String> {
-    let path = run_disk_path(root);
+    keep_disk(run_disk_path(root), now_ns, seed)
+}
+
+pub fn keep_disk(
+    path: PathBuf,
+    now_ns: u64,
+    seed: &Seed,
+) -> Result<(PathBuf, Option<String>), String> {
     let mut message = None;
     if path.exists() {
         match open_pool(&path, Mode::ReadOnly) {
@@ -876,6 +893,7 @@ pub fn now_ns() -> u64 {
 /// build` makes would seed it ([`crate::image::normal_seed`]).
 pub fn image_command(
     root: &Path,
+    guest: crate::guest::Guest,
     args: impl Iterator<Item = String>,
     usage: &str,
 ) -> Result<bool, String> {
@@ -886,11 +904,12 @@ pub fn image_command(
             _ => return Err(format!("unknown argument `{arg}`\n{usage}")),
         }
     }
-    let path = root.join(KURA_IMAGE);
+    let image = guest_image(guest);
+    let path = root.join(image);
     let seed = crate::image::normal_seed(root)?;
     match make_image(&path, KURA_DISK_BYTES, fresh, now_ns(), &seed)? {
-        Made::Made => println!("kura: made {KURA_IMAGE} ({} MiB)", KURA_DISK_BYTES >> 20),
-        Made::Kept => println!("kura: kept {KURA_IMAGE}"),
+        Made::Made => println!("kura: made {image} ({} MiB)", KURA_DISK_BYTES >> 20),
+        Made::Kept => println!("kura: kept {image}"),
     }
     Ok(true)
 }
@@ -898,12 +917,13 @@ pub fn image_command(
 /// `cargo xtask kura-check [PATH]`; false when the disk is not clean.
 pub fn check_command(
     root: &Path,
+    guest: crate::guest::Guest,
     mut args: impl Iterator<Item = String>,
     usage: &str,
 ) -> Result<bool, String> {
     let path = match args.next() {
         Some(p) => PathBuf::from(p),
-        None => root.join(KURA_IMAGE),
+        None => root.join(guest_image(guest)),
     };
     if let Some(extra) = args.next() {
         return Err(format!("unexpected argument `{extra}`\n{usage}"));

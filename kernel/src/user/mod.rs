@@ -427,6 +427,19 @@ pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>
     let mut names = b"debug_log\0root_job\0identity_authority\0hardware_authority\0\
         code_authority\0initrd\0log_source\0power_authority\0"
         .to_vec();
+    // Give the clock service a read-only boot epoch. The common monotonic
+    // clock supplies elapsed time, including time across driver restarts.
+    #[cfg(target_arch = "aarch64")]
+    if let Some(epoch) = boot::firmware_time() {
+        let time = MemoryObject::create(&Job::root(), 4096).expect("firmware time");
+        time.write(0, &epoch.to_le_bytes()).unwrap();
+        time.freeze().unwrap();
+        handles.push((
+            Object::Memory(time),
+            rights::READ | rights::DUPLICATE | rights::TRANSFER,
+        ));
+        names.extend_from_slice(b"boot_time\0");
+    }
     if let Some(fb) = framebuffer::framebuffer() {
         handles.push((Object::Framebuffer(fb), FRAMEBUFFER_RIGHTS));
         names.extend_from_slice(if crate::klog::graphical_boot() {
@@ -570,11 +583,10 @@ pub(crate) mod tests {
         Error, Handle, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SYS_DEBUG_WRITE, SYS_EXIT,
         SYS_YIELD, rights,
     };
-    use x86_64::structures::paging::PageTableFlags;
-    use x86_64::{PhysAddr, VirtAddr};
 
     use alloc::sync::Arc;
 
+    use crate::arch::vm::{PhysAddr,VirtAddr,PageTableFlags};
     use super::*;
     use crate::boot;
     use crate::ktest::ktest;
@@ -604,11 +616,47 @@ pub(crate) mod tests {
 
     /// Where the test programs below are copied, and a user-readable data page after them.
     const CODE: u64 = 0x40_0000;
+
+    fn fault_address(address: u64) -> alloc::string::String {
+        let reg = if cfg!(target_arch = "aarch64") {
+            "far"
+        } else {
+            "cr2"
+        };
+        alloc::format!(", {reg} {address:#x}\n")
+    }
     const FLAG: u64 = 0x40_1000;
     const STACK_TOP: u64 = 0x40_3000;
 
     // Tiny ring-3 programs: assembled into kernel rodata (never executed there), copied to CODE
     // and entered there. They use no stack and only absolute addresses.
+    #[cfg(target_arch = "aarch64")]
+    core::arch::global_asm!(include_str!("../arch/aarch64/test_programs.S"),
+        flag = const FLAG,
+        stack = const STACK_TOP - 0x1000,
+        exit = const SYS_EXIT,
+        yield_ = const SYS_YIELD,
+        write = const SYS_DEBUG_WRITE,
+        chan_write = const sumi_abi::SYS_CHANNEL_WRITE,
+        chan_read = const sumi_abi::SYS_CHANNEL_READ,
+        read_memory = const sumi_abi::SYS_PROCESS_READ_MEMORY,
+        job_kill = const sumi_abi::SYS_JOB_KILL,
+        job_suspend = const sumi_abi::SYS_JOB_SUSPEND,
+        futex_wait = const sumi_abi::SYS_FUTEX_WAIT,
+        vmo_create = const sumi_abi::SYS_VMO_CREATE,
+        vmo_map = const sumi_abi::SYS_VMO_MAP,
+        vmo_unmap = const sumi_abi::SYS_VMO_UNMAP,
+        map_write = const sumi_abi::MAP_WRITE,
+        vmo_addr = const VMO_ADDR,
+        access_denied = const Error::AccessDenied as i64,
+        watch_max = const WATCH_MAX,
+        loop_max = const VMO_LOOP_MAX,
+        preserve_max = const PRESERVE_ROUNDS_MAX,
+        irq = const SYS_TEST_IRQ_ENABLED,
+        max_writes = const LONG_WRITE_MAX,
+    );
+
+    #[cfg(target_arch = "x86_64")]
     core::arch::global_asm!(
         ".pushsection .rodata.sumi_user_tests, \"a\"",
         // Spins until the kernel sets the byte at FLAG, then exits with 7.
@@ -1192,9 +1240,13 @@ pub(crate) mod tests {
     /// At most this many writes in `long_debug_write_keeps_ticking`.
     const LONG_WRITE_MAX: i64 = 64;
 
+    #[cfg(target_arch = "x86_64")]
     const RFLAGS_TF: u64 = 1 << 8;
+    #[cfg(target_arch = "x86_64")]
     const RFLAGS_IF: u64 = 1 << 9;
+    #[cfg(target_arch = "x86_64")]
     const RFLAGS_NT: u64 = 1 << 14;
+    #[cfg(target_arch = "x86_64")]
     const RFLAGS_AC: u64 = 1 << 18;
 
     unsafe extern "C" {
@@ -1266,6 +1318,10 @@ pub(crate) mod tests {
         // SAFETY: the frame was just mapped into `space`, which no thread runs in yet; the
         // HHDM maps all 4096 bytes; `contents` is kernel memory distinct from it.
         unsafe { core::ptr::copy_nonoverlapping(contents.as_ptr(), dst, contents.len()) };
+        #[cfg(target_arch = "aarch64")]
+        if !flags.contains(PageTableFlags::NO_EXECUTE) {
+            crate::arch::vm::sync_code(frame);
+        }
         frame
     }
 
@@ -1362,7 +1418,7 @@ pub(crate) mod tests {
         assert_eq!(code, Some(Killed { vector: 14 }), "killed by #PF");
         assert!(
             log.contains("fault_null: killed by #PF page fault at 0x")
-                && log.contains(", cr2 0x0\n"),
+                && log.contains(&fault_address(0)),
             "captured log:\n{log}"
         );
         // The kernel is still in a consistent state: a new process runs to completion.
@@ -1407,7 +1463,14 @@ pub(crate) mod tests {
         });
         assert_eq!(
             codes,
-            Some([6, 13, 0, 13].map(|vector| Killed { vector })),
+            Some(
+                (if cfg!(target_arch = "aarch64") {
+                    [6, 6, 13, 3]
+                } else {
+                    [6, 13, 0, 13]
+                })
+                .map(|vector| Killed { vector })
+            ),
             "#UD, #GP, #DE, #GP"
         );
         // The four die in whatever order, and on whichever cores, the scheduler runs them:
@@ -1418,14 +1481,29 @@ pub(crate) mod tests {
             .filter(|l| l.starts_with("user asm-test"))
             .collect();
         lines.sort_unstable();
-        let mut expected = [
-            "user asm-test: killed by #UD invalid opcode at 0x400000",
-            "user asm-test: killed by #GP general protection at 0x400000",
-            "user asm-test: killed by #DE divide error at 0x400002",
-            "user asm-test: killed by #GP general protection at 0x400000",
-        ];
-        expected.sort_unstable();
-        assert_eq!(lines, expected, "captured log:\n{log}");
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(lines.len(), 4);
+            for (vector, count) in [
+                ("#UND undefined instruction", 2),
+                ("#ALIGN alignment fault", 1),
+                ("#BRK breakpoint", 1),
+            ] {
+                let key = alloc::format!("user asm-test: killed by {vector} at ");
+                assert_eq!(lines.iter().filter(|l| l.starts_with(&key)).count(), count);
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut expected = [
+                "user asm-test: killed by #UD invalid opcode at 0x400000",
+                "user asm-test: killed by #GP general protection at 0x400000",
+                "user asm-test: killed by #DE divide error at 0x400002",
+                "user asm-test: killed by #GP general protection at 0x400000",
+            ];
+            expected.sort_unstable();
+            assert_eq!(lines, expected, "captured log:\n{log}");
+        }
     });
 
     ktest!(kill_reaches_a_hand_built_process, {
@@ -1467,7 +1545,7 @@ pub(crate) mod tests {
     });
 
     ktest!(copy_fault_returns_fault, {
-        use crate::arch::x86_64::uaccess;
+        use crate::arch::uaccess;
         use crate::user::usercopy::PageChecksOff;
         let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED, false).unwrap();
         // Without the early page checks every case reaches its copy, which faults in the
@@ -1706,7 +1784,7 @@ pub(crate) mod tests {
             READ_MEMORY_HOLDING.load(Ordering::SeqCst)
         });
         let spin_job = child_job();
-        let cores = crate::arch::x86_64::smp::cores();
+        let cores = crate::arch::smp::cores();
         let spinners: Vec<Arc<Process>> = (0..cores)
             .map(|_| {
                 let (_, s) = process::spawn(
@@ -2007,8 +2085,7 @@ pub(crate) mod tests {
         });
         assert_eq!(result, Some(Killed { vector: 14 }), "log:\n{log}");
         assert!(
-            log.contains("asm-test mapped\n")
-                && log.contains(&alloc::format!(", cr2 {VMO_ADDR:#x}\n")),
+            log.contains("asm-test mapped\n") && log.contains(&fault_address(VMO_ADDR)),
             "it wrote to the mapping, then faulted on it; log:\n{log}"
         );
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
@@ -2175,7 +2252,7 @@ pub(crate) mod tests {
         });
         assert_eq!(result, Some(Some(Killed { vector: 14 })), "log:\n{log}");
         assert!(
-            log.contains(", cr2 0x10001000\n") && !log.contains("memory budget"),
+            log.contains(&fault_address(0x10001000)) && !log.contains("memory budget"),
             "log:\n{log}"
         );
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
@@ -2213,7 +2290,7 @@ pub(crate) mod tests {
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
         // Not asserted (a race is never certain), but reported: how often a touch found its
         // page filled by another thread once it had the lock.
-        crate::arch::x86_64::serial::serial_println!(
+        crate::arch::serial::serial_println!(
             "concurrent_touch_one_frame: {} touches of 512 pages lost their race",
             crate::mm::vmm::fills_found_present() - found
         );
@@ -2233,7 +2310,7 @@ pub(crate) mod tests {
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
         // Not asserted (a race is never certain), but reported: how often two fills of one
         // page met in the object, and one gave its frame and its charge back.
-        crate::arch::x86_64::serial::serial_println!(
+        crate::arch::serial::serial_println!(
             "touch_races_vmo_write: {} fills of 512 pages lost their race",
             crate::object::memory::fills_lost() - lost
         );
@@ -2334,7 +2411,7 @@ pub(crate) mod tests {
         let given = crate::mm::vmm::give_backs();
         touch_giveback_leaves_nothing(b"race");
         // Not asserted here (the program checks that its givers ran), but reported.
-        crate::arch::x86_64::serial::serial_println!(
+        crate::arch::serial::serial_println!(
             "give_back_races_touch: {} give-backs took pages out",
             crate::mm::vmm::give_backs() - given
         );
@@ -2409,8 +2486,7 @@ pub(crate) mod tests {
             "the reader is killed for writing, the writer ends normally; log:\n{log}"
         );
         assert!(
-            log.contains("asm-test counter moved\n")
-                && log.contains(&alloc::format!(", cr2 {VMO_ADDR:#x}\n")),
+            log.contains("asm-test counter moved\n") && log.contains(&fault_address(VMO_ADDR)),
             "the reader saw the counter move, then faulted writing it; log:\n{log}"
         );
         // The writer's increments are in the object.
@@ -2834,10 +2910,10 @@ pub(crate) mod tests {
             "the cores are listed once each, in order: {seen:?}"
         );
         assert!(
-            seen.iter().all(|&c| c < crate::arch::x86_64::smp::cores()),
+            seen.iter().all(|&c| c < crate::arch::smp::cores()),
             "{seen:?}"
         );
-        if crate::arch::x86_64::smp::cores() >= 2 {
+        if crate::arch::smp::cores() >= 2 {
             assert!(seen.len() >= 2, "the threads ran on one core: {seen:?}");
         }
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
@@ -3507,7 +3583,7 @@ pub(crate) mod tests {
         // victims spin on every core: a kill not yet raised there would never run again (every
         // victim outranks it), and every later kill of that process would find it ending and
         // return. Raised before that hold, it marks them all within 2 s of waking.
-        let cores = crate::arch::x86_64::smp::cores() as usize;
+        let cores = crate::arch::smp::cores() as usize;
         let victims_n = 16 * cores + 16;
         let victims_job = child_job();
         let wake_at = time::nanos_since_boot() + 600_000_000;
@@ -3619,7 +3695,7 @@ pub(crate) mod tests {
         // process, until the second one's threads spin on every core: a kill that ran at its
         // caller's level between processes would never run again (every spinner outranks it).
         // Raised across the whole walk, it kills the second within 2 s of waking.
-        let cores = crate::arch::x86_64::smp::cores() as usize;
+        let cores = crate::arch::smp::cores() as usize;
         let victims_job = child_job();
         let wake_at = time::nanos_since_boot() + 600_000_000;
         let (first, mut ids) = spinners(&victims_job, 4 * cores, wake_at);
@@ -3679,7 +3755,7 @@ pub(crate) mod tests {
         // C's threads spin on every core: a walk that ran at its caller's level between jobs
         // would never step C (every spinner outranks it). Raised across the whole walk, it
         // steps C and C's spinners stop within 2 s of the walk waking.
-        let cores = crate::arch::x86_64::smp::cores() as usize;
+        let cores = crate::arch::smp::cores() as usize;
         let t = child_job();
         let c = Job::new_child(&t, sumi_abi::JobLimits::UNLIMITED, false).expect("room for a job");
         let wake_at = time::nanos_since_boot() + 600_000_000;
@@ -3786,8 +3862,8 @@ pub(crate) mod tests {
         // framebuffer as `dispd` will, logs each case's median time, and exits with 0 only if
         // every copy's CRC matched. At another screen size it would measure something else,
         // so a boot at another mode (the full test boot) skips it.
-        let fb = boot::framebuffer().expect("a framebuffer");
-        if (fb.width, fb.height) != BLIT_SCREEN {
+        let fb = crate::klog::kept_framebuffer().expect("a framebuffer");
+        if (fb.width as u64, fb.height as u64) != BLIT_SCREEN {
             crate::klog::kinfo!(
                 tag: "user",
                 "blit_cost: the screen is {}x{}, not 1920x1200; measured in its own boot",

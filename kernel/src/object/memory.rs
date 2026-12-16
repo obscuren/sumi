@@ -148,10 +148,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use crate::arch::PhysAddr;
 use sumi_abi::{Error, rights};
-use x86_64::PhysAddr;
 
-use crate::arch::x86_64::{apic, cpu, ioapic};
+#[cfg(target_arch = "x86_64")]
+use crate::arch::{apic, cpu, ioapic};
 use crate::boot;
 use crate::mm::vmm::{Access, CacheType};
 use crate::mm::{heap, pmm};
@@ -208,8 +209,22 @@ const PHYSICAL_LIMIT: u64 = 1 << 52;
 /// frame at or above `1 << MAXPHYADDR` has reserved bits set, and the kernel's own accesses
 /// through it (a user copy) would take a fault it does not resume from.
 fn physical_end() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        PHYSICAL_LIMIT.min(1 << 48)
+    }
+    #[cfg(target_arch = "x86_64")]
     PHYSICAL_LIMIT.min(1u64 << cpu::physical_address_bits().min(52))
 }
+
+/// Unclaimed device range for mapping tests. No test accesses the device bytes.
+/// On virt, stay inside the PCI aperture and away from the display BARs.
+#[cfg(feature = "ktest")]
+pub(crate) const TEST_DEVICE_BASE: u64 = if cfg!(target_arch = "aarch64") {
+    0x3000_0000
+} else {
+    0xE_0000_0000
+};
 
 /// The ranges (`start..end`, page aligned) live physical objects hold: at most one holder per
 /// page. A leaf lock (L6: only the kernel heap's lock is taken under it, as `claim_physical`
@@ -1185,14 +1200,26 @@ fn kernel_owns(range: &Range<u64>) -> bool {
     {
         return true;
     }
-    let page = |address: u64| address & !(PAGE_SIZE - 1);
-    if overlaps(page(apic::registers_phys()), PAGE_SIZE) {
-        return true;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::arch::clock::rtc_page(range.start, range.end - range.start) {
+            return false;
+        }
+        range.start < 0x1000_0000
+            || range.end > 0x3ee0_0000
+            || crate::arch::display::reserved(range)
     }
-    // Every I/O APIC the firmware listed, a rejected one's too.
-    let mut ioapic = false;
-    ioapic::each_address(|address| ioapic |= overlaps(page(address), PAGE_SIZE));
-    ioapic
+    #[cfg(target_arch = "x86_64")]
+    {
+        let page = |address: u64| address & !(PAGE_SIZE - 1);
+        if overlaps(page(apic::registers_phys()), PAGE_SIZE) {
+            return true;
+        }
+        // Every I/O APIC the firmware listed, a rejected one's too.
+        let mut ioapic = false;
+        ioapic::each_address(|address| ioapic |= overlaps(page(address), PAGE_SIZE));
+        ioapic
+    }
 }
 
 impl Drop for MemoryObject {
@@ -1688,10 +1715,10 @@ mod tests {
     });
 
     ktest!(mmio_mapping_uncached, {
-        use x86_64::VirtAddr;
-        use x86_64::structures::paging::PageTableFlags;
+        use crate::arch::vm::PageTableFlags;
+        use crate::arch::vm::VirtAddr;
 
-        use crate::arch::x86_64::pci;
+        use crate::arch::pci;
         use crate::mm::vmm::{AddressSpace, MapError};
         use crate::object::dma::tests::DISK;
         use crate::user::usercopy::read_translated;
@@ -1735,7 +1762,9 @@ mod tests {
             .map_object(at, &mmio, Access::ReadWrite)
             .expect("mapped");
         // Uncached, and the device's own pages.
-        let uncached = PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH;
+        let uncached = PageTableFlags::NO_CACHE;
+        #[cfg(target_arch = "x86_64")]
+        let uncached = uncached | PageTableFlags::WRITE_THROUGH;
         for i in 0..2 {
             let (pa, flags) = space.translate(at + i * PAGE_SIZE).expect("mapped");
             assert_eq!(pa.as_u64(), bar + i * PAGE_SIZE);
@@ -1794,31 +1823,45 @@ mod tests {
         // The machine's own bound, MAXPHYADDR: a range that reaches it
         // would map with reserved PTE bits set. Its last page below is fine; at it, or across
         // it, is not.
-        let bits = cpu::physical_address_bits();
-        assert!((36..=52).contains(&bits), "MAXPHYADDR {bits}");
-        let limit = 1u64 << bits;
-        assert_eq!(
-            create(limit, PAGE_SIZE),
-            Some(Error::Invalid),
-            "MAXPHYADDR {bits}"
-        );
-        assert_eq!(
-            create(limit - PAGE_SIZE, 2 * PAGE_SIZE),
-            Some(Error::Invalid)
-        );
-        assert_eq!(create(limit - PAGE_SIZE, PAGE_SIZE), None);
-        // The local APIC and every I/O APIC, alone or reached into.
-        let lapic = apic::registers_phys() & !(PAGE_SIZE - 1);
-        assert_eq!(create(lapic, PAGE_SIZE), Some(Error::AccessDenied));
-        assert_eq!(
-            create(lapic - PAGE_SIZE, 2 * PAGE_SIZE),
-            Some(Error::AccessDenied)
-        );
-        let mut ioapics = Vec::new();
-        ioapic::each_address(|address| ioapics.push(address & !(PAGE_SIZE - 1)));
-        assert!(!ioapics.is_empty());
-        for address in ioapics {
-            assert_eq!(create(address, PAGE_SIZE), Some(Error::AccessDenied));
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(create(physical_end(), PAGE_SIZE), Some(Error::Invalid));
+            assert_eq!(
+                create(physical_end() - PAGE_SIZE, 2 * PAGE_SIZE),
+                Some(Error::Invalid)
+            );
+            for addr in [0x0800_0000, 0x0900_0000, 0x4000_0000, 0x3f00_0000] {
+                assert_eq!(create(addr, PAGE_SIZE), Some(Error::AccessDenied));
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let bits = cpu::physical_address_bits();
+            assert!((36..=52).contains(&bits), "MAXPHYADDR {bits}");
+            let limit = 1u64 << bits;
+            assert_eq!(
+                create(limit, PAGE_SIZE),
+                Some(Error::Invalid),
+                "MAXPHYADDR {bits}"
+            );
+            assert_eq!(
+                create(limit - PAGE_SIZE, 2 * PAGE_SIZE),
+                Some(Error::Invalid)
+            );
+            assert_eq!(create(limit - PAGE_SIZE, PAGE_SIZE), None);
+            // The local APIC and every I/O APIC, alone or reached into.
+            let lapic = apic::registers_phys() & !(PAGE_SIZE - 1);
+            assert_eq!(create(lapic, PAGE_SIZE), Some(Error::AccessDenied));
+            assert_eq!(
+                create(lapic - PAGE_SIZE, 2 * PAGE_SIZE),
+                Some(Error::AccessDenied)
+            );
+            let mut ioapics = Vec::new();
+            ioapic::each_address(|address| ioapics.push(address & !(PAGE_SIZE - 1)));
+            assert!(!ioapics.is_empty());
+            for address in ioapics {
+                assert_eq!(create(address, PAGE_SIZE), Some(Error::AccessDenied));
+            }
         }
         // Every memory-map entry the kernel owns, at its first and last page.
         for e in boot::memory_map() {
@@ -1848,6 +1891,18 @@ mod tests {
         assert_eq!(job.usage(), JobLimits::default());
     });
 
+    #[cfg(target_arch = "aarch64")]
+    ktest!(display_bar_refused, {
+        let job = job(JobLimits::UNLIMITED);
+        let (base, len) = crate::arch::display::linear_region();
+        assert_ne!(base, 0);
+        assert_eq!(
+            MemoryObject::create_physical(&job, base, len).err(),
+            Some(Error::AccessDenied)
+        );
+    });
+
+    #[cfg(target_arch = "x86_64")]
     ktest!(rejected_ioapic_page_refused, {
         // An I/O APIC `ioapic::add` rejected (its GSIs pass u32::MAX) stays the kernel's: its
         // register page is refused like a used one's. Far above RAM, below MAXPHYADDR (≥ 36).

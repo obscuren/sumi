@@ -486,6 +486,7 @@ dependencies = [
 name = "sumi-kernel"
 version = "0.1.0"
 dependencies = [
+ "bitflags",
  "spin",
  "sumi-abi",
  "sumi-acpi",
@@ -675,6 +676,17 @@ dependencies = [
  "sumi-abi",
  "sumi-blk",
  "sumi-proto",
+ "sumi-rt",
+ "sumi-virtio",
+]
+
+[[package]]
+name = "virtio-input"
+version = "0.1.0"
+dependencies = [
+ "sumi-input",
+ "sumi-proto",
+ "sumi-ps2",
  "sumi-rt",
  "sumi-virtio",
 ]

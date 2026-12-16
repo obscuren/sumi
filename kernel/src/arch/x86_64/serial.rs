@@ -55,8 +55,8 @@ pub fn _print(args: core::fmt::Arguments) {
 /// Prints formatted text to the serial port.
 macro_rules! serial_println {
     ($($arg:tt)*) => {{
-        $crate::arch::x86_64::serial::_print(format_args!($($arg)*));
-        $crate::arch::x86_64::serial::write_bytes(b"\n");
+        $crate::arch::serial::_print(format_args!($($arg)*));
+        $crate::arch::serial::write_bytes(b"\n");
     }};
 }
 pub(crate) use serial_println;

@@ -555,6 +555,16 @@ pub(crate) mod entry {
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn _start() -> ! {
+            #[cfg(target_arch = "aarch64")]
+            naked_asm!(
+                ".weak __ehdr_start", ".weak _DYNAMIC",
+                "mov x29,xzr",
+                "adrp x0, __ehdr_start", "add x0,x0,:lo12:__ehdr_start",
+                "adrp x1, _DYNAMIC", "add x1,x1,:lo12:_DYNAMIC",
+                "bl {relocate}", "bl {start}", "brk #0",
+                relocate=sym relocate_or_exit, start=sym start,
+            );
+            #[cfg(target_arch = "x86_64")]
             naked_asm!(
                 ".weak __ehdr_start",
                 ".weak _DYNAMIC",
