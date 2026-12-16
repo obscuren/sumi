@@ -369,3 +369,87 @@ fn withdrawn_box_answers_nothing() {
         [(KEY_B, 1), (KEY_B, 0), (ENTER, 1), (ENTER, 0)]
     );
 }
+
+#[test]
+fn withdrawal_does_not_send_password_keys_to_the_revealed_console_or_borrower() {
+    for mut s in [attached(true), borrowed(true)] {
+        s.require_visible_prompt();
+        assert_eq!(s.prompt(7, &[0; 16], asked("test")), OK);
+        s.take();
+        assert!(s.prompt_displayed(7, 1));
+        chord(&mut s, &[KEY_A]);
+        assert_eq!(typed(&s, 1), Some(1));
+        s.take();
+        s.prompt_gone(7);
+        let input = |a: &Action| {
+            matches!(
+                a,
+                Action::Send {
+                    event: Event::Input(_),
+                    ..
+                }
+            )
+        };
+        assert!(!s.replacement_displayed(5)); // Finishes the last dot, before the redraw.
+        chord(&mut s, &[KEY_B]);
+        assert!(!s.take().iter().any(input));
+        s.replacement_painted();
+        chord(&mut s, &[KEY_B]);
+        assert!(!s.take().iter().any(input));
+        assert!(s.replacement_displayed(9));
+        chord(&mut s, &[KEY_B]); // Device timestamps precede the acknowledgement.
+        assert!(!s.take().iter().any(input));
+        for value in [1, 0] {
+            s.input(&InputEvent {
+                time_ns: 10,
+                ..key(KEY_B, value)
+            });
+        }
+        assert!(s.take().iter().any(input));
+    }
+}
+
+#[test]
+fn display_loss_cancels_console_password_including_partial_text() {
+    let mut s = attached(true);
+    s.require_visible_prompt();
+    assert_eq!(s.prompt(7, &[0; 16], asked("test")), OK);
+    s.take();
+    assert!(s.prompt_displayed(7, 1));
+    chord(&mut s, &[KEY_A]);
+    assert_eq!(typed(&s, 1), Some(1));
+    s.output_lost();
+    assert!(s.output_restored());
+    assert_eq!(typed(&s, 1), None);
+    assert_eq!(answers(&s.take()), vec![(7, None)]);
+}
+
+#[test]
+fn replacing_a_console_cancels_the_old_boxes_and_fences_password_input() {
+    let mut s = attached(true);
+    s.require_visible_prompt();
+    for id in [7, 8] {
+        assert_eq!(s.prompt(id, &[0; 16], asked("test")), OK);
+    }
+    s.take();
+    assert!(s.prompt_displayed(7, 1));
+    chord(&mut s, &[KEY_A]);
+    assert_eq!(typed(&s, 1), Some(1));
+    s.take();
+    assert_eq!(s.detach(101), Some(1));
+    assert_eq!(s.attach(201, 1, [81; 16]), OK);
+    s.replacement_displayed(5);
+    chord(&mut s, &[KEY_B]);
+    let actions = s.take();
+    assert!(keys_to(&actions, 201).is_empty());
+    assert_eq!(answers(&actions), vec![(7, None), (8, None)]);
+    s.replacement_painted();
+    s.replacement_displayed(9);
+    chord(&mut s, &[KEY_B]);
+    assert!(keys_to(&s.take(), 201).is_empty());
+    s.input(&InputEvent {
+        time_ns: 10,
+        ..key(KEY_B, 1)
+    });
+    assert_eq!(keys_to(&s.take(), 201), vec![(KEY_B, 1)]);
+}

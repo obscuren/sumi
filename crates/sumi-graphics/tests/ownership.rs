@@ -60,6 +60,41 @@ fn device_loss_reports_waiters_once_and_quarantines_all_readers() {
 }
 
 #[test]
+fn disconnect_at_every_phase_resolves_each_obligation_once() {
+    for phase in 0..=5 {
+        let mut pool = Pool::new(1, 1).unwrap();
+        pool.advance(1).unwrap();
+        let frame = pool.acquire(0).unwrap();
+        if phase >= 1 {
+            pool.offer(frame, 7).unwrap();
+        }
+        if phase >= 2 {
+            pool.accept(frame).unwrap();
+        }
+        if phase == 3 || phase == 5 {
+            pool.release(frame).unwrap();
+        }
+        if phase >= 4 {
+            pool.feedback(frame, Outcome::Committed).unwrap();
+        }
+        let mut notifications = vec![];
+        pool.lose(|f, value| notifications.push((f, value)));
+        pool.lose(|_, _| panic!("duplicate notification"));
+        if (1..=3).contains(&phase) {
+            assert_eq!(notifications, [(frame, 7)]);
+        } else {
+            assert!(notifications.is_empty());
+        }
+        assert_eq!(pool.next_slot(), None);
+        if matches!(phase, 1 | 2 | 4) {
+            assert!(!pool.is_idle());
+            pool.release(frame).unwrap();
+        }
+        assert!(pool.is_idle());
+    }
+}
+
+#[test]
 fn compare_with_an_independent_reader_and_waiter_model() {
     for slots in 1..=MAX_SLOTS {
         let mut pool = Pool::new(3, slots).unwrap();

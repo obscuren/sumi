@@ -1955,6 +1955,14 @@ fn build_stable(
     if ramdisk == Ramdisk::Desktop && programs.iter().any(|p| p.package == "init") {
         cmd.args(["--features", "init/desktop-tests"]);
     }
+    if ramdisk == Ramdisk::Desktop && programs.iter().any(|p| p.package == "virtio-gpu") {
+        let feature = if crate::gpu::inject_driver() {
+            "virtio-gpu/desktop-tests"
+        } else {
+            "virtio-gpu/scanout-trace"
+        };
+        cmd.args(["--features", feature]);
+    }
     let mut packages: Vec<&str> = programs.iter().map(|p| p.package).collect();
     packages.sort_unstable();
     packages.dedup();

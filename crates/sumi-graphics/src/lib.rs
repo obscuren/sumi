@@ -4,5 +4,6 @@
 #![forbid(unsafe_code)]
 
 pub mod image;
+pub mod mode;
 pub mod present;
 pub mod timeline;

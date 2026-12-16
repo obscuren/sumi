@@ -595,14 +595,65 @@ pub enum Step<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelMatch<'a> {
-    pub reference: &'a Path,
+    pub reference: PixelSource<'a>,
     pub from: (usize, usize),
     pub to: (usize, usize),
+    pub alternate: Option<(usize, usize)>,
     pub size: (usize, usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelSource<'a> {
+    Screenshot(&'a Path),
+    Complement {
+        reference: &'a Path,
+        previous: &'a Path,
+    },
+    Solid([u8; 3]),
+}
+
 impl PixelMatch<'_> {
+    /// The previous capture can show either target, or both. Wait for
+    /// any missing region rather than accepting the same region twice.
+    fn complements(
+        &self,
+        reference: &[u8],
+        previous: &[u8],
+        capture: &[u8],
+    ) -> Result<bool, String> {
+        let left = Self {
+            alternate: None,
+            ..*self
+        };
+        let right = Self {
+            to: self.alternate.ok_or("missing alternate pixel target")?,
+            ..left
+        };
+        let a = left.matches(reference, previous)?;
+        let b = right.matches(reference, previous)?;
+        let x = left.matches(reference, capture)?;
+        let y = right.matches(reference, capture)?;
+        Ok((a || b) && (x || y) && (a || x) && (b || y))
+    }
+
     fn matches(&self, reference: &[u8], capture: &[u8]) -> Result<bool, String> {
+        if let Some(to) = self.alternate {
+            let first = PixelMatch {
+                alternate: None,
+                ..*self
+            };
+            let second = PixelMatch { to, ..first };
+            return Ok(first.matches(reference, capture)? | second.matches(reference, capture)?);
+        }
+        if let PixelSource::Solid(rgb) = self.reference {
+            let (w, h, actual) = ppm(capture)?;
+            let (x, y) = self.to;
+            if self.size != (1, 1) || x >= w || y >= h {
+                return Err("invalid single-pixel comparison".into());
+            }
+            let at = 3 * (y * w + x);
+            return Ok(actual[at..at + 3] == rgb);
+        }
         let (w, h, expected) = ppm(reference)?;
         let (cw, ch, actual) = ppm(capture)?;
         let (width, height) = self.size;
@@ -614,7 +665,9 @@ impl PixelMatch<'_> {
                     || y.checked_add(height).is_none_or(|bottom| bottom > h)
             })
         {
-            return Err(format!("invalid pixel comparison for {w}x{h} and {cw}x{ch}"));
+            return Err(format!(
+                "invalid pixel comparison for {w}x{h} and {cw}x{ch}"
+            ));
         }
         Ok((0..height).all(|row| {
             let start = |(x, y)| 3 * ((y + row) * w + x);
@@ -636,7 +689,14 @@ fn check_screendump(
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
     let pixels = read(capture)?;
     match wait_for {
-        Some(check) => check.matches(&read(check.reference)?, &pixels),
+        Some(check) => match check.reference {
+            PixelSource::Screenshot(path) => check.matches(&read(path)?, &pixels),
+            PixelSource::Complement {
+                reference,
+                previous,
+            } => check.complements(&read(reference)?, &read(previous)?, &pixels),
+            PixelSource::Solid(_) => check.matches(&[], &pixels),
+        },
         None => ppm(&pixels).map(|_| true),
     }
 }
@@ -1303,11 +1363,30 @@ fn run_watched(
     let (tx, rx) = mpsc::channel();
     // Ends when QEMU's stdout closes (it exited or was killed).
     let pid = child.id();
+    let args = cmd
+        .get_args()
+        .filter_map(|s| s.to_str())
+        .collect::<Vec<_>>();
+    let device = if args.iter().any(|s| s.starts_with("virtio-gpu-pci,")) {
+        "virtio"
+    } else if args.iter().any(|s| s.starts_with("bochs-display,")) {
+        "bochs"
+    } else {
+        "vga"
+    };
+    if let Some(accel) = args.windows(2).find(|a| a[0] == "-accel") {
+        let accel = accel[1].split(',').next().unwrap_or_default();
+        eprintln!("xtask: graphics device={device} accel={accel}");
+    }
     let echo = console.clone();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&line).trim_end().to_owned();
-            if crate::gpu::checking() && line.contains("scanout bench") {
+            if (crate::gpu::checking() && line.contains("scanout bench"))
+                || (line.contains("windowd")
+                    && (line.contains("bench ") || line.contains("stress mixed "))
+                    && (line.ends_with(" begin") || line.contains(" frames=")))
+            {
                 crate::gpu::sample(pid, &line);
             }
             echo.line(&line);
@@ -1579,7 +1658,8 @@ mod tests {
     #[test]
     fn pixel_wait_compares_every_rgb_byte_at_the_requested_offsets() {
         let check = PixelMatch {
-            reference: Path::new("original.ppm"),
+            reference: PixelSource::Screenshot(Path::new("original.ppm")),
+            alternate: None,
             from: (0, 0),
             to: (1, 0),
             size: (2, 2),
@@ -1588,6 +1668,16 @@ mod tests {
         let capture = b"P6\n3 2\n255\n---abcdef---ghijkl";
         assert_eq!(check.matches(reference, reference), Ok(false));
         assert_eq!(check.matches(reference, capture), Ok(true));
+        let either = PixelMatch {
+            alternate: Some((0, 0)),
+            ..check
+        };
+        assert_eq!(either.matches(reference, reference), Ok(true));
+        assert_eq!(either.matches(reference, capture), Ok(true));
+        for (one, two) in [(reference, capture), (capture, reference)] {
+            assert_eq!(either.complements(reference, one, one), Ok(false));
+            assert_eq!(either.complements(reference, one, two), Ok(true));
+        }
         let mut wrong = *capture;
         *wrong.last_mut().unwrap() ^= 1;
         assert_eq!(check.matches(reference, &wrong), Ok(false));
@@ -1596,20 +1686,47 @@ mod tests {
     #[test]
     fn pixel_wait_rejects_bad_images_and_rectangles() {
         let check = PixelMatch {
-            reference: Path::new("original.ppm"),
+            reference: PixelSource::Screenshot(Path::new("original.ppm")),
+            alternate: None,
             from: (0, 0),
             to: (0, 0),
             size: (1, 1),
         };
         let image = b"P6\n1 1\n255\nabc";
+        let solid = PixelMatch {
+            reference: PixelSource::Solid(*b"abc"),
+            ..check
+        };
+        assert_eq!(solid.matches(&[], image), Ok(true));
+        assert_eq!(solid.matches(&[], b"P6\n1 1\n255\nxyz"), Ok(false));
+        assert!(
+            PixelMatch {
+                to: (0, 1),
+                ..solid
+            }
+            .matches(&[], image)
+            .is_err()
+        );
         assert!(check.matches(image, b"P6\n2 1\n255\nabcdef").is_err());
         assert!(check.matches(image, b"P6\n1 1\n255\nab").is_err());
         assert!(check.matches(b"", image).is_err());
         for invalid in [
-            PixelMatch { size: (0, 1), ..check },
-            PixelMatch { size: (1, 2), ..check },
-            PixelMatch { from: (1, 0), ..check },
-            PixelMatch { to: (0, usize::MAX), ..check },
+            PixelMatch {
+                size: (0, 1),
+                ..check
+            },
+            PixelMatch {
+                size: (1, 2),
+                ..check
+            },
+            PixelMatch {
+                from: (1, 0),
+                ..check
+            },
+            PixelMatch {
+                to: (0, usize::MAX),
+                ..check
+            },
         ] {
             assert!(invalid.matches(image, image).is_err());
         }

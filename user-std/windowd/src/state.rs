@@ -92,7 +92,8 @@ pub struct Image {
 pub enum Phase {
     Reading,
     Ready,
-    Submitted(u64),
+    // At most one entry per unresolved presentation. Zero means free.
+    Submitted([u64; sumi_graphics::present::MAX_SLOTS]),
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Pending {
@@ -229,17 +230,45 @@ impl<H> Surface<H> {
             commit: p.commit,
         })
     }
-    pub fn submitted(&mut self, submission: u64, epoch: u64) {
-        if let Some(p) = &mut self.pending
-            && p.phase == Phase::Ready
-            && p.epoch == epoch
-        {
-            p.phase = Phase::Submitted(submission);
+    /// One retained commit can contribute to multiple frozen scenes. Each
+    /// scene must be eligible independently, even when feedback is reordered.
+    pub fn submitted(&mut self, submission: u64, epoch: u64) -> bool {
+        let Some(p) = self.pending.as_mut().filter(|p| p.epoch == epoch) else {
+            return false;
+        };
+        let mut frames = match p.phase {
+            Phase::Reading => return false,
+            Phase::Ready => [0; sumi_graphics::present::MAX_SLOTS],
+            Phase::Submitted(frames) => frames,
+        };
+        if submission == 0 || frames.contains(&submission) {
+            return false;
         }
+        let Some(id) = frames.iter_mut().find(|id| **id == 0) else {
+            return false;
+        };
+        *id = submission;
+        p.phase = Phase::Submitted(frames);
+        true
+    }
+    pub fn skipped(&mut self, submission: u64) -> Option<Discarded> {
+        let Phase::Submitted(frames) = &mut self.pending.as_mut()?.phase else {
+            return None;
+        };
+        *frames
+            .iter_mut()
+            .find(|id| **id == submission && submission != 0)? = 0;
+        if frames.iter().any(|id| *id != 0) {
+            return None;
+        }
+        self.discard(HIDDEN)
     }
     pub fn done(&mut self, s: &SeatShown) -> Option<FrameDone> {
         let p = self.pending?;
-        if !s.presented || p.phase != Phase::Submitted(s.submission) {
+        if !s.presented
+            || s.submission == 0
+            || !matches!(p.phase, Phase::Submitted(frames) if frames.contains(&s.submission))
+        {
             return None;
         }
         self.pending = None;

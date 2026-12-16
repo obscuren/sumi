@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+sumi-proto = { path = "../crates/sumi-proto", features = ["scanout-tests"] }
 sumi-initrd = { path = "../crates/sumi-initrd", features = ["std"] }
 # The one path of a run-time linker (phase 7.7 Task 6: `INTERP_PATH`), which the build checks
 # every dynamic program names: the constant `std`'s `Command` compares it with.

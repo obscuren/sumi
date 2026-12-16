@@ -119,6 +119,7 @@ impl Display {
                 geometry,
                 palette: Box::new(copy::default_palette(self.format)),
                 read_failed: false,
+                deferred: false,
             },
         );
         self.state.start_borrow(n, ids, geometry);
@@ -128,12 +129,36 @@ impl Display {
         })
     }
 
+    /// Resume each held one-shot once. A fresh packet is possible only
+    /// after control reads a bounded batch and rearms the channel.
+    pub(super) fn resume_controls(&mut self) {
+        while let Some(key) = self
+            .borrows
+            .iter_mut()
+            .find_map(|(&k, b)| std::mem::take(&mut b.deferred).then_some(k))
+        {
+            self.control(key);
+        }
+    }
+
     /// The control channel of the borrow `key` is readable or closed: `PRESENT` and
     /// `SET_PALETTE` are taken; a closed channel ends the borrow (D11).
     pub(super) fn control(&mut self, key: u64) {
-        let Some(control) = self.borrows.get(&key).map(|b| b.control) else {
+        let Some(borrow) = self.borrows.get_mut(&key) else {
             return;
         };
+        let control = borrow.control;
+        if self.output.busy() {
+            // Leave PRESENTs in the bounded kernel queue. Reading and
+            // rearming while act() is blocked would accumulate unbounded
+            // Presented obligations across consecutive port drains.
+            if peer_closed(control) {
+                self.channel_closed(key);
+            } else {
+                borrow.deferred = true;
+            }
+            return;
+        }
         let mut handles = [Handle(0); MSG_MAX_HANDLES];
         let mut closed = false;
         for _ in 0..READS_PER_WAKE {

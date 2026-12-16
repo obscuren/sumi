@@ -40,6 +40,8 @@ struct Slot {
     barrier: Option<Barrier>,
 }
 pub(super) struct Hub {
+    #[cfg(feature = "desktop-tests")]
+    pub(super) mode: windowd::mode::Mode,
     limits: Limits,
     pool: windowd::budget::Copies,
     port: Handle,
@@ -68,6 +70,8 @@ pub(super) struct Hub {
 impl Hub {
     pub fn new(port: Handle, log: Handle, generation: u64, limits: Limits) -> Self {
         Self {
+            #[cfg(feature = "desktop-tests")]
+            mode: Default::default(),
             limits,
             pool: Default::default(),
             port,
@@ -147,6 +151,10 @@ impl Hub {
             }
             if self.brokers.get(&conn) != Some(&stamp) {
                 return Err(from_error(Error::AccessDenied));
+            }
+            #[cfg(feature = "desktop-tests")]
+            if !matches!(self.mode, windowd::mode::Mode::Idle) {
+                return Err(BUSY);
             }
             let b = Binding::decode(msg)?;
             if b.pid == 0
@@ -246,6 +254,10 @@ impl Hub {
                 self.base()
             }
             TAKE if !self.slots.iter().any(|s| s.owner == conn) => {
+                #[cfg(feature = "desktop-tests")]
+                if !matches!(self.mode, windowd::mode::Mode::Idle) {
+                    return Err(BUSY);
+                }
                 if broker.is_some() {
                     if b != Binding::default() {
                         return Err(BAD_MESSAGE);
@@ -423,6 +435,20 @@ impl Hub {
     #[cfg(feature = "desktop-tests")]
     pub fn occupied(&self) -> bool {
         self.normal() != 0 || self.requested.is_some()
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn can_resize(&self) -> bool {
+        self.slots.is_empty() && self.requested.is_none() && self.pending_leaf.is_none()
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn replace_seat(&mut self, pages: u64) -> Result<(), Error> {
+        // The controller's admission binding and the broker connections
+        // belong to this process. Only the display lease changes identity.
+        if !self.can_resize() {
+            return Err(Error::Invalid);
+        }
+        self.limits = Limits::for_seat(pages).map_err(|_| Error::Invalid)?;
+        Ok(())
     }
     fn apply(&mut self, mut f: impl FnMut(&mut Client) -> Result<(), Error>) {
         for i in 0..self.slots.len() {
@@ -689,10 +715,7 @@ impl Hub {
         }
     }
     pub fn submitted(&mut self, frame: &SeatDamage, desk: &Desk) {
-        self.apply(|c| {
-            c.submitted(frame, desk);
-            Ok(())
-        });
+        self.apply(|c| c.submitted(frame, desk));
     }
     pub fn shown(&mut self, msg: &SeatShown, current: bool) {
         self.apply(|c| c.shown(msg, current));

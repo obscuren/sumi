@@ -37,6 +37,11 @@ pub struct Transport<'a> {
     generation: u64,
     timeline: Timeline,
     requests: Requests,
+    #[cfg(feature = "desktop-tests")]
+    pub injection: super::Injection,
+    setup_deadline: Option<u64>,
+    pub kicks: u64,
+    pub interrupts: u64,
     log: Handle,
 }
 struct Queue<'a> {
@@ -172,6 +177,11 @@ impl<'a> Transport<'a> {
             generation,
             timeline: Timeline::new(generation).map_err(|_| Error::Invalid)?,
             requests: Requests::default(),
+            #[cfg(feature = "desktop-tests")]
+            injection: super::Injection::Idle,
+            setup_deadline: None,
+            kicks: 0,
+            interrupts: 0,
             log,
         })
     }
@@ -191,16 +201,34 @@ impl<'a> Transport<'a> {
         self.irq.arm(port, IRQ_KEY)
     }
 
-    pub fn acknowledge(&self) -> Result<(), Error> {
+    pub fn acknowledge(&mut self) -> Result<(), Error> {
+        self.interrupts = self.interrupts.saturating_add(1);
         self.irq.ack().map(|_| ())
+    }
+
+    pub fn control_size(&self) -> u16 {
+        self.queues[gpu::CONTROL].ring.size()
     }
 
     pub fn deadline(&self) -> Option<u64> {
         self.requests.deadline()
     }
 
+    pub fn drain_deadline(&mut self) -> u64 {
+        self.requests
+            .drain_deadline()
+            .unwrap_or_else(|| deadline_after(COMMAND_TIMEOUT))
+    }
+
+    pub fn next_wake(&self) -> Result<Option<u64>, Error> {
+        self.requests
+            .next_wake(clock_get())
+            .map_err(|_| Error::TimedOut)
+    }
+
     fn healthy(&self) -> Result<(), Error> {
-        if self.cfg.read8(common::DEVICE_STATUS)? & 0xc0 != 0 {
+        if self.cfg.read8(common::DEVICE_STATUS)? & (0xc0 | status::DRIVER_OK) != status::DRIVER_OK
+        {
             return Err(Error::Invalid);
         }
         Ok(())
@@ -270,10 +298,15 @@ impl<'a> Transport<'a> {
             .map_err(|_| Error::Invalid)?;
         q.ring.publish();
         fence(Ordering::SeqCst);
+        self.kicks = self.kicks.saturating_add(1);
         q.notify.write16(q.offset, command.queue as u16)
     }
 
     pub fn poll(&mut self, queue: usize) -> Result<Option<(Request, [u32; 12])>, Error> {
+        #[cfg(feature = "desktop-tests")]
+        if queue == gpu::CONTROL && self.injection.withhold() {
+            return Ok(None);
+        }
         let ring = &mut self.queues[queue].ring;
         let Some((head, len)) = ring.take_used_checked().map_err(|_| Error::Invalid)? else {
             return Ok(None);
@@ -296,6 +329,8 @@ impl<'a> Transport<'a> {
                 // returned its dedicated response page. Read <= 12 words.
                 *word = unsafe { reply.add(i).read_volatile() };
             }
+            #[cfg(feature = "desktop-tests")]
+            self.injection.response(self.log, &mut out);
         }
         let request = self.requests.complete(queue, self.generation, head, len, &out)
             .map_err(|_| {
@@ -308,7 +343,17 @@ impl<'a> Transport<'a> {
                 value: request.fence,
             })
             .map_err(|_| Error::Invalid)?;
+        #[cfg(feature = "desktop-tests")]
+        if queue == gpu::CONTROL {
+            self.injection.completed(self.log);
+        }
         Ok(Some((request, out)))
+    }
+
+    /// Begin an IPC transaction or disconnected teardown. All synchronous
+    /// commands within it share the deadline of the first command.
+    pub fn begin_setup(&mut self) {
+        self.setup_deadline = None;
     }
 
     /// Cold path only. Setup and teardown require exclusive access to both
@@ -317,22 +362,28 @@ impl<'a> Transport<'a> {
         if self.deadline().is_some() {
             return Err(Error::Invalid);
         }
-        let until = deadline_after(COMMAND_TIMEOUT);
+        let until = *self
+            .setup_deadline
+            .get_or_insert_with(|| deadline_after(COMMAND_TIMEOUT));
         self.start(op, body, until)?;
         loop {
             for queue in [gpu::CONTROL, gpu::CURSOR] {
                 if let Some((request, reply)) = self.poll(queue)? {
+                    if clock_get() >= until {
+                        return Err(Error::TimedOut);
+                    }
                     if request.command.op != op {
                         return Err(Error::Invalid);
                     }
                     return Ok(reply);
                 }
             }
-            if clock_get() >= until {
-                return Err(Error::TimedOut);
+            let wake = self.next_wake()?.ok_or(Error::Invalid)?;
+            match wait_one(self.irq.0, SIG_SIGNALED, wake) {
+                Ok(_) => self.acknowledge()?,
+                Err(Error::TimedOut) if clock_get() < until => {}
+                Err(e) => return Err(e),
             }
-            wait_one(self.irq.0, SIG_SIGNALED, until)?;
-            self.acknowledge()?;
         }
     }
 }

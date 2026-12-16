@@ -65,6 +65,8 @@ impl Support {
     pub fn shared(self, other: Self) -> Result<Self, Error> {
         if !self.pitch_alignment.is_power_of_two()
             || !other.pitch_alignment.is_power_of_two()
+            || self.usage == 0
+            || other.usage == 0
             || (self.usage | other.usage) & !USAGES != 0
         {
             return Err(Error::Invalid);
@@ -86,6 +88,79 @@ impl Support {
             ..self
         })
     }
+
+    /// Validate the combined requirements before spending quota. Here
+    /// `allocator.usage` and `allocator.contiguous` describe what can be
+    /// supplied. Never add unused access rights just because they exist.
+    pub fn allocate_linear(self, width: u32, height: u32, allocator: Self) -> Result<Image, Error> {
+        let limits = self.shared(allocator)?;
+        if self.modifier != 0
+            || self.usage & !allocator.usage != 0
+            || (self.contiguous && !allocator.contiguous)
+        {
+            return Err(Error::Unsupported);
+        }
+        let pitch = width
+            .checked_mul(4)
+            .and_then(|row| row.checked_next_multiple_of(limits.pitch_alignment))
+            .ok_or(Error::Overflow)?;
+        Image::with_pitch(
+            width,
+            height,
+            pitch,
+            self.format,
+            self.usage,
+            self.coherency,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeatPath {
+    Direct,
+    Copy(CopyReason),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyReason {
+    Policy,
+    Layout,
+    Usage,
+}
+
+/// Compare a desktop allocation with the intended device resource. Only
+/// dispd can establish authority, reader lifetime and absence of protected
+/// content. Pass false if any of these guarantees is missing. A layout
+/// mismatch requires a pitch-aware copy with channel conversion as needed.
+pub fn seat_path(seat: &Image, output: &Image, direct_allowed: bool) -> Result<SeatPath, Error> {
+    for image in [seat, output] {
+        image.linear_bytes()?;
+        if image.coherency != Coherency::Coherent
+            || image.usage & CPU_WRITE == 0
+            || image.format == Format::PremultipliedBgra
+        {
+            return Err(Error::Unsupported);
+        }
+    }
+    if (seat.width, seat.height) != (output.width, output.height) {
+        return Err(Error::Unsupported);
+    }
+    let reason = if !direct_allowed {
+        CopyReason::Policy
+    } else if seat.format != output.format
+        || seat.planes[0] != output.planes[0]
+        || seat.planes[0].offset != 0
+    {
+        CopyReason::Layout
+    } else if seat.usage & output.usage & TRANSFER == 0 {
+        CopyReason::Usage
+    } else {
+        return Ok(SeatPath::Direct);
+    };
+    if seat.usage & CPU_READ == 0 {
+        return Err(Error::Unsupported);
+    }
+    Ok(SeatPath::Copy(reason))
 }
 
 /// Packed 32-bit CPU seats may also have a legacy, non-standard channel
@@ -111,15 +186,27 @@ impl Image {
         format: Format,
         usage: u32,
     ) -> Result<Self, Error> {
+        let pitch = stride_pixels.checked_mul(4).ok_or(Error::Overflow)?;
+        Self::with_pitch(width, height, pitch, format, usage, Coherency::Coherent)
+    }
+
+    fn with_pitch(
+        width: u32,
+        height: u32,
+        pitch: u32,
+        format: Format,
+        usage: u32,
+        coherency: Coherency,
+    ) -> Result<Self, Error> {
         let mut planes = [Plane::default(); MAX_PLANES];
-        planes[0].pitch = stride_pixels.checked_mul(4).ok_or(Error::Overflow)?;
+        planes[0].pitch = pitch;
         let image = Self {
             width,
             height,
             format,
             modifier: 0,
             usage,
-            coherency: Coherency::Coherent,
+            coherency,
             plane_count: 1,
             planes,
         };

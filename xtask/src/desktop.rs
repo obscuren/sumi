@@ -5,6 +5,7 @@ mod evidence;
 mod extensions;
 mod faults;
 mod gallery;
+mod graphics;
 mod layers;
 pub(super) mod login;
 mod policy;
@@ -321,7 +322,7 @@ pub(super) fn check(
     }
     steps.extend([
         Type("shelltest\n"),
-        Type("sumi-test-password\n"),
+        Secret(qemu::Protected("sumi-test-password\n")),
         Expect {
             tag: "logind",
             text: "shelltest logged in on 1",
@@ -333,6 +334,9 @@ pub(super) fn check(
         Pause(400),
         Monitor(&login),
     ]);
+    if let Some(case) = crate::gpu::stress_case() {
+        return graphics::stress(place, image, &steps, large, timeout, case);
+    }
     if !control {
         steps.extend([
             Monitor("sendkey ctrl-alt-f6"),
@@ -362,12 +366,24 @@ pub(super) fn check(
             Pause(200),
             Await {
                 tag: "dispd",
-                text: "seat copy read=1848 wrote=1848",
+                text: if crate::gpu::enabled() {
+                    "slot=0 read=0 wrote=0"
+                } else {
+                    "seat copy read=1848 wrote=1848"
+                },
             },
             Monitor("mouse_move 80 36"),
             Expect {
                 tag: "windowd",
-                text: "mouse receipt to copy",
+                text: if crate::gpu::enabled() {
+                    "mouse receipt to ready"
+                } else {
+                    "mouse receipt to copy"
+                },
+            },
+            Expect {
+                tag: "windowd",
+                text: "mouse receipt to backend",
             },
             Monitor(&shots[0]),
             Monitor("sendkey f6"),
@@ -413,7 +429,7 @@ pub(super) fn check(
                 tag: "dispd",
                 text: "prompt on 1",
             },
-            Type("sumi-test-password\n"),
+            Secret(qemu::Protected("sumi-test-password\n")),
             Expect {
                 tag: "privd",
                 text: "devices.restart gpu for shelltest: granted (password)",
@@ -430,6 +446,10 @@ pub(super) fn check(
                 tag: "gpu",
                 text: "presented 1 bytes",
             },
+            Expect {
+                tag: "dispd",
+                text: "GPU recovery verified",
+            },
         ]);
     }
     if !control {
@@ -441,7 +461,7 @@ pub(super) fn check(
                 tag: "dispd",
                 text: "prompt on 1",
             },
-            Type("sumi-test-password\n"),
+            Secret(qemu::Protected("sumi-test-password\n")),
             Expect {
                 tag: "privd",
                 text: "devices.restart i8042 for shelltest: granted (password)",
@@ -460,7 +480,7 @@ pub(super) fn check(
                     tag: "dispd",
                     text: "prompt on 1",
                 },
-                Type("sumi-test-password\n"),
+                Secret(qemu::Protected("sumi-test-password\n")),
                 Expect {
                     tag: "privd",
                     text: "devices.restart mouse for shelltest: granted (password)",
@@ -770,7 +790,13 @@ pub(super) fn check(
             Monitor("sendkey f5"),
             Monitor("sendkey meta_l-2"),
             Monitor("sendkey d"),
+            // appd can answer before the protected view is replaced.
+            // Wait for both signals before sending ordinary input.
             Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Await {
                 tag: "appd",
                 text: "protected review Deny",
             },
@@ -784,6 +810,10 @@ pub(super) fn check(
             Monitor("mouse_button 1"),
             Monitor("mouse_button 0"),
             Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Await {
                 tag: "appd",
                 text: "protected review Once",
             },
@@ -1383,7 +1413,7 @@ pub(super) fn check(
                         tag: console,
                         text: "echo off",
                     },
-                    Type("sumi-test-password\n"),
+                    Secret(qemu::Protected("sumi-test-password\n")),
                     Within(10),
                     Expect {
                         tag: "logind",

@@ -67,6 +67,7 @@ impl Display {
         };
         let stride = self.info.stride as usize;
         self.output.full();
+        self.box_pending = self.state.prompt_id();
         adminbox::draw(
             &view,
             &mut self.cache,

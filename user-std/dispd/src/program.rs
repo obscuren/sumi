@@ -62,6 +62,7 @@ const KEY_RETRY: u64 = 4;
 const KEY_RESEND: u64 = 5;
 /// Its lifecycle channel (shutdown spec §6.5).
 const KEY_LIFECYCLE: u64 = 7;
+const KEY_SCANOUT: u64 = 8;
 /// A borrow's channels: its control channel's key is `BORROW_KEYS + 2·k`, its input
 /// channel's the next (below the server's keys).
 const BORROW_KEYS: u64 = 1 << 40;
@@ -153,6 +154,8 @@ struct BorrowIo {
     palette: Box<[u32; 256]>,
     /// Whether a failed read was logged (once a borrow).
     read_failed: bool,
+    /// The one-shot control wake is held until an output reader retires.
+    deferred: bool,
 }
 
 impl BorrowIo {
@@ -221,6 +224,14 @@ struct Display {
     borrows: BTreeMap<u64, BorrowIo>,
     borrow_seq: u64,
     seat: Option<desktop::Seat>,
+    output_woke: bool,
+    recovering_output: bool,
+    row_pending: bool,
+    login_pending: Option<(u64, dispd::state::Phase)>,
+    review_pending: Option<u64>,
+    box_pending: Option<u64>,
+    #[cfg(feature = "desktop-tests")]
+    changing: Option<desktop::Changing>,
     login: Option<login::Link>,
     graphical: bool,
     phase: Option<dispd::state::Phase>,
@@ -255,6 +266,41 @@ impl Display {
         .splash(counts.0, counts.1);
     }
 
+    /// Only completion of the private upload for this particular epoch
+    /// makes a newly painted credential form or consent view interactive.
+    fn arm_displayed(&mut self) {
+        if !self.output.needs_restore() && self.output.safe() {
+            if self.state.replacement_displayed(clock_get())
+                && std::mem::take(&mut self.recovering_output)
+            {
+                let _ = debug_write(self.log, "GPU recovery verified");
+            }
+        }
+        let epoch = self.state.desktop_state().map(|s| s.epoch);
+        if let Some((sent, phase)) = self.login_pending.take()
+            && epoch == Some(sent)
+            && self.state.login_displayed(phase, clock_get())
+        {
+            if self.phase != Some(phase) {
+                self.phase = Some(phase);
+                self.say(format_args!("protected form {phase:?}"));
+            }
+        }
+        if let Some(sent) = self.review_pending.take()
+            && epoch == Some(sent)
+            && let Some(view) = self.state.review_view()
+        {
+            view.arm(clock_get());
+            self.say(format_args!("protected review shown"));
+        }
+        if let Some(id) = self.box_pending.take()
+            && self.state.prompt_displayed(id, clock_get())
+            && self.settings.test_log_frames
+        {
+            self.say(format_args!("prompt on {}", self.state.front()));
+        }
+    }
+
     /// Unix seconds now.
     fn now_s(&self) -> i64 {
         let since = clock_get().saturating_sub(self.mono_ns) / SECOND;
@@ -274,6 +320,11 @@ impl Display {
 
     /// Draws the trusted row on consoles and during protected interaction.
     fn row(&mut self) {
+        if self.output.private_busy() {
+            self.row_pending = true;
+            return;
+        }
+        self.row_pending = false;
         if self.state.row_hidden() {
             return;
         }
@@ -507,6 +558,7 @@ impl Display {
             }
         }
         self.draw_review();
+        self.state.replacement_painted();
         if self.outbox.owes() && !self.resend_armed {
             let armed = timer_set(self.resend, deadline_after(RESEND_NS))
                 .and_then(|()| wait_async(self.resend, SIG_SIGNALED, self.port, KEY_RESEND));
@@ -685,8 +737,8 @@ impl Handler for Display {
     fn closed(&mut self, conn: u64) {
         self.state.stop_owner(conn);
         if self.review.as_ref().is_some_and(|p| p.conn == conn) {
+            self.state.review_caller_gone();
             self.review = None;
-            self.state.cancel_review();
         }
         if self.access.remove(&conn) == Some(Access::Prompt) {
             self.prompts_gone(conn);
@@ -740,6 +792,7 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
         return;
     }
     match packet.key {
+        KEY_SCANOUT => d.output_woke = true,
         login::KEY => d.login_event(),
         // A `STOP` was dealt with by the loop; anything else on it is dropped there too.
         KEY_LIFECYCLE => {}
@@ -967,6 +1020,14 @@ fn run() -> u8 {
         borrows: BTreeMap::new(),
         borrow_seq: 0,
         seat: None,
+        output_woke: false,
+        recovering_output: false,
+        row_pending: false,
+        login_pending: None,
+        review_pending: None,
+        box_pending: None,
+        #[cfg(feature = "desktop-tests")]
+        changing: None,
         login: None,
         graphical: std::env::args().nth(1).as_deref() == Some("graphical"),
         phase: None,
@@ -1008,6 +1069,8 @@ fn run() -> u8 {
     if splash.is_none() {
         d.row();
     }
+    d.output.install(port);
+    d.state.require_visible_prompt();
     d.arm_minute();
     let first = splash.or_else(|| boot.take("desk-boot"));
     let mut progress = splash;
@@ -1030,7 +1093,9 @@ fn run() -> u8 {
                 close(&[h]);
             }
         }
-        if let Some(h) = progress {
+        if let Some(h) = progress
+            && !d.output.private_busy()
+        {
             let mut msg = [0u8; 4];
             let mut info = MsgInfo::default();
             while channel_read(h, &mut msg, &mut [], &mut info).is_ok() {
@@ -1077,14 +1142,17 @@ fn run() -> u8 {
                 }
             }
         }
-        let until = d.review.as_ref().map_or(WAIT_FOREVER, |p| p.until);
-        let until = until.min(d.state.login_deadline().unwrap_or(WAIT_FOREVER));
-        let until = until.min(d.state.start_deadline().unwrap_or(WAIT_FOREVER));
         if clock_get() >= d.redraw_at {
             d.row();
             d.redraw_at = deadline_after(SECOND);
         }
-        let until = until.min(d.output.flush(log, view, d.fb));
+        let display = d.output.flush(log, view, d.fb);
+        let until = d
+            .state
+            .interaction_deadline(display, d.review.as_ref().map(|p| p.until));
+        if !d.output.busy() && d.output.safe() {
+            d.arm_displayed();
+        }
         match port_wait(port, d.seat_deadline().min(until).min(d.redraw_at)) {
             Ok(p) if stop_asked(own, port, &p) => return 0,
             Ok(p) => handle(&mut d, &mut server, &p),
@@ -1101,7 +1169,7 @@ fn run() -> u8 {
                 Err(_) => break,
             }
         }
-        if d.review.as_ref().is_some_and(|p| clock_get() >= p.until) {
+        if d.state.reviewing() && d.review.as_ref().is_some_and(|p| clock_get() >= p.until) {
             d.state.cancel_review();
         }
         d.state.poll_login(clock_get());
@@ -1110,6 +1178,15 @@ fn run() -> u8 {
             Ok(true) => d.say(format_args!("desktop registration complete")),
             Err(_) => d.say(format_args!("desktop startup timed out")),
             _ => {}
+        }
+        d.advance_output();
+        if d.output.busy() {
+            d.flush_control();
+            continue;
+        }
+        d.resume_controls();
+        if d.row_pending {
+            d.row();
         }
         d.act(&server, progress.is_some());
         let attached = d.state.has_desktop();
@@ -1120,7 +1197,7 @@ fn run() -> u8 {
             d.phase = None;
         }
         // A failed send can restore the console without another wake.
-        if attached && !d.state.has_desktop() {
+        if attached && !d.state.has_desktop() && !d.output.busy() {
             d.act(&server, progress.is_some());
         }
     }

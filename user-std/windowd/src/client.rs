@@ -760,7 +760,7 @@ impl Client {
                         .ok_or(sumi_proto::UNAVAILABLE)?;
                     if h.ordinal == watch::ReadTile::OP {
                         let q = watch::ReadTile::decode(msg)?;
-                        let tile = desk.tile(self.id, l.generation, &q)?;
+                        let tile = desk.tile(self.id, self.binding.generation, &q)?;
                         let mut b = vec![0; 4160];
                         let n = tile.encode(&mut b)?;
                         set_txid(&mut b, h.txid)?;
@@ -768,7 +768,8 @@ impl Client {
                         return Ok(b);
                     }
                     let q = watch::Perform::decode(msg)?;
-                    let event = desk.synthetic(self.id, l.generation, &q, other.permit)?;
+                    let event =
+                        desk.synthetic(self.id, self.binding.generation, &q, other.permit)?;
                     if !live.output.is_empty() {
                         return Err(BUSY);
                     }
@@ -1075,17 +1076,14 @@ impl Client {
         if let Some(s) = &mut self.live {
             s.discard(HIDDEN)?;
             s.focus(state.enabled && s.focused)?;
-            let grant = state
-                .watch
-                .filter(|w| w.owner == self.id && w.generation == self.binding.generation);
-            if self.features & watch::FEATURE_WATCH != 0 && (grant.is_some() || self.watching) {
-                let (operation, target) = grant.map_or((0, 0), |w| (w.operation, w.target));
-                self.watching = grant.is_some();
+            // Withdraw immediately. Announce new authority in sync only
+            // after the matching watched scene has reached the display.
+            if std::mem::take(&mut self.watching) {
                 s.event(|b| {
                     watch::WatchChanged {
                         epoch: state.epoch,
-                        operation,
-                        target,
+                        operation: 0,
+                        target: 0,
                     }
                     .encode(b)
                 })?;
@@ -1102,6 +1100,23 @@ impl Client {
     pub fn sync(&mut self, desk: &mut Desk, seat: &SeatState) -> Result<(), Error> {
         if let Some(s) = self.live.as_mut().filter(|s| !s.closing) {
             let generation = self.binding.generation;
+            if self.features & watch::FEATURE_WATCH != 0
+                && !self.watching
+                && let Some(w) = seat.watch
+                && desk
+                    .watched_layer(self.id, generation, w.target, seat.epoch, w.operation)
+                    .is_ok()
+            {
+                s.event(|b| {
+                    watch::WatchChanged {
+                        epoch: seat.epoch,
+                        operation: w.operation,
+                        target: w.target,
+                    }
+                    .encode(b)
+                })?;
+                self.watching = true;
+            }
             if let Some((fields, id)) = desk.controls.answers.remove(&self.id) {
                 let v = self
                     .observer
@@ -1369,29 +1384,50 @@ impl Client {
         }
     }
 
-    pub fn submitted(&mut self, frame: &SeatDamage, desk: &Desk) {
+    pub fn submitted(&mut self, frame: &SeatDamage, desk: &Desk) -> Result<(), Error> {
         if let Some(s) = &mut self.live
-            && s.state
-                .pending
-                .is_some_and(|p| p.phase == Phase::Ready && desk.represented(s.state.id, p.commit))
+            && let Some(p) = s.state.pending
+            && p.phase != Phase::Reading
+            && let Some(image) = desk.contribution(s.state.id, p.commit)
         {
-            s.state.submitted(frame.submission, frame.epoch);
-            if let Some(t) = &mut s.timing {
+            if (frame.epoch, frame.submission) != (image.epoch, image.submission)
+                || !s.state.submitted(image.submission, image.epoch)
+            {
+                return Err(Error::Invalid);
+            }
+            if p.phase == Phase::Ready
+                && let Some(t) = &mut s.timing
+            {
                 // Geometry can change again before this submission is shown.
                 let r = s.state.geometry.content;
                 t.size = (r.w, r.h, s.state.serial);
                 t.submitted = clock_get();
+                #[cfg(feature = "desktop-tests")]
+                if p.commit == 1 || image.submission.is_multiple_of(256) {
+                    let _ = debug_format(
+                        self.log,
+                        format_args!(
+                            "client scene generation={} epoch={} submission={} surface={} commit={} accepted_ns={} read_ns={}",
+                            image.generation,
+                            image.epoch,
+                            image.submission,
+                            s.state.id,
+                            p.commit,
+                            t.started,
+                            t.read_ns
+                        ),
+                    );
+                }
             }
         }
+        Ok(())
     }
     pub fn shown(&mut self, msg: &SeatShown, current: bool) -> Result<(), Error> {
-        if let Some(s) = &mut self.live
-            && s.state
-                .pending
-                .is_some_and(|p| p.phase == Phase::Submitted(msg.submission))
-        {
+        if let Some(s) = &mut self.live {
             if !current {
-                s.discard(HIDDEN)?;
+                if let Some(discarded) = s.state.skipped(msg.submission) {
+                    s.event(|b| discarded.encode(b))?;
+                }
             } else if let Some(done) = s.state.done(msg) {
                 if let Some(t) = &s.timing {
                     let _ = debug_format(

@@ -484,6 +484,47 @@ mod application {
         assert_eq!(s.discard(HIDDEN), None);
     }
     #[test]
+    fn later_frame_can_present_the_same_commit_before_the_first_result() {
+        let mut s = surface();
+        s.accept(&commit(1), 1, |_| Ok(())).unwrap();
+        assert_eq!(s.release().unwrap().commit, 1);
+        s.submitted(41, 1);
+        s.submitted(42, 2);
+        s.submitted(43, 1);
+        assert!(s.done(&shown(42)).is_none());
+        assert_eq!(s.done(&shown(43)).unwrap().commit, 1);
+        s.accept(&commit(2), 1, |_| Ok(())).unwrap();
+        s.release().unwrap();
+        s.submitted(44, 1);
+        assert!(s.done(&shown(41)).is_none());
+        assert_eq!(s.done(&shown(44)).unwrap().commit, 2);
+        assert!(s.done(&shown(44)).is_none());
+    }
+    #[test]
+    fn skip_is_terminal_only_after_the_last_contributing_frame() {
+        let mut s = surface();
+        for id in 1..=2 {
+            s.accept(&commit(id), 3, |_| Ok(())).unwrap();
+            s.release().unwrap();
+            assert!(!s.submitted(0, 3));
+            assert!(!s.submitted(5, 2));
+            assert!(s.submitted(id * 10, 3));
+            assert!(!s.submitted(id * 10, 3));
+            assert!(s.submitted(id * 10 + 1, 3));
+            assert!(s.skipped(id * 10).is_none());
+            assert!(s.skipped(id * 10).is_none());
+            assert!(s.done(&shown(id * 10)).is_none());
+            assert!(s.release().is_none());
+            if id == 1 {
+                assert_eq!(s.done(&shown(id * 10 + 1)).unwrap().commit, id);
+            } else {
+                assert_eq!(s.skipped(id * 10 + 1).unwrap().commit, id);
+            }
+            assert!(s.pending.is_none());
+            assert!(s.skipped(id * 10 + 1).is_none());
+        }
+    }
+    #[test]
     fn hide_in_each_phase_then_deliver_late_ack() {
         for step in 0..3 {
             let mut s = surface();

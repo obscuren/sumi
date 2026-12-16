@@ -7,6 +7,10 @@ use crate::{
     screen::Rect,
 };
 
+#[cfg(feature = "scanout-tests")]
+pub mod fault;
+pub mod pool;
+
 pub const SET_MODE: u32 = 0x4750_0001;
 pub const PRESENT: u32 = SET_MODE + 1;
 pub const CURSOR: u32 = SET_MODE + 2;

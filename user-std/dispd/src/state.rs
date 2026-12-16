@@ -281,6 +281,11 @@ pub struct State {
     front: u8,
     /// A switch key or shutdown disabled automatic console 1 selection (R97).
     suppress_auto_switch: bool,
+    shutting_down: bool,
+    require_prompt_ack: bool,
+    visible_prompt: Option<(u64, u64)>,
+    reveal: prompt::Reveal,
+    output_blocked: bool,
     mods: Modifiers,
     /// Keys held: the screen that got the press, or `None` if no screen did (one of
     /// `dispd`'s own keys, or a key whose screen was switched away from and got its release).
@@ -310,6 +315,11 @@ impl State {
             consent: None,
             front: LOG_SCREEN,
             suppress_auto_switch: false,
+            shutting_down: false,
+            require_prompt_ack: false,
+            visible_prompt: None,
+            reveal: prompt::Reveal::default(),
+            output_blocked: false,
             mods: Modifiers::default(),
             held: BTreeMap::new(),
             blocked_keys: Default::default(),
@@ -458,6 +468,7 @@ impl State {
     pub fn detach(&mut self, conn: u64) -> Option<u8> {
         let n = self.screen_of(conn)?;
         self.end_borrow(n, Ended::ConsoleGone);
+        self.cancel_boxes(n);
         self.screens[slot(n)?] = Screen::default();
         for owner in self.held.values_mut() {
             if *owner == Some(n) {
@@ -528,9 +539,24 @@ impl State {
     /// An input event from the keyboard or the mouse.
     pub fn input(&mut self, e: &InputEvent) {
         self.last_ns = e.time_ns;
+        let blocked = self.output_blocked || self.awaiting_replacement(e.time_ns);
         let boxed = self.boxed(self.front) || self.reviewing();
         if e.kind != input::KEY {
-            if self.front == DESKTOP && self.protected() {
+            let login = self.front == DESKTOP && self.protected();
+            if (blocked || login)
+                && e.kind == input::BUTTON
+                && e.value == 0
+                && (1..=3).contains(&e.code)
+            {
+                // Consume releases from the previous owner without routing them.
+                let bit = 1 << (e.code - 1);
+                self.buttons_down &= !bit;
+                self.buttons_owned &= !bit;
+            }
+            if blocked {
+                return;
+            }
+            if login {
                 self.login_pointer(e);
                 return;
             }
@@ -601,6 +627,10 @@ impl State {
                         Own::TakeBack => self.take_back(),
                         Own::Crash => self.out.push(Action::Crash),
                     }
+                    return;
+                }
+                if blocked {
+                    self.hold(e.code, None);
                     return;
                 }
                 // The device event can be queued during splash and read
@@ -737,17 +767,32 @@ impl State {
     /// The shutdown log takes priority even when already selected
     /// underneath a splash. A late registration may not reclaim it.
     pub fn going_down(&mut self, now: u64) {
+        self.shutting_down = true;
+        self.cancel_review();
+        self.cancel_all_boxes();
         self.suppress_auto_switch = true;
         self.cancel_start();
         self.switch(LOG_SCREEN, now);
     }
 
+    /// Only the final notice commits the system to supervised teardown.
+    pub fn shutting_down(&self) -> bool {
+        self.shutting_down
+    }
+
     /// Shows screen `n` (see the module docs).
     fn switch(&mut self, n: u8, time_ns: u64) {
+        if self.shutting_down && n != LOG_SCREEN {
+            return;
+        }
         if n == self.front || slot(n).is_none() || (n == DESKTOP && !self.has_desktop()) {
             return;
         }
+        if self.boxed(self.front) || self.front == DESKTOP && self.protected() {
+            self.hide_private_input();
+        }
         self.cancel_review();
+        self.visible_prompt = None;
         let old = self.front;
         // Presents not copied yet are not copied over the next screen: their `Presented` waits
         // for `Regained`, with the latest buffer shown then.

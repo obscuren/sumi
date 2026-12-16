@@ -122,12 +122,9 @@ impl Display {
             self.info.height,
         ) {
             self.output.full();
-            self.state.login_painted();
+            self.state.login_drawn();
+            self.login_pending = self.state.desktop_state().map(|s| (s.epoch, phase));
             self.row();
-            if self.phase != Some(phase) {
-                self.phase = Some(phase);
-                self.say(format_args!("protected form {phase:?}"));
-            }
         } else {
             self.clear();
             self.row();

@@ -20,7 +20,7 @@ test = false
 bench = false
 
 [features]
-desktop-tests = []
+desktop-tests = ["sumi-proto/scanout-tests"]
 
 [dependencies]
 sumi-graphics = { path = "../../crates/sumi-graphics" }

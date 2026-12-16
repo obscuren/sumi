@@ -3,87 +3,64 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+#[cfg(feature = "desktop-tests")]
+mod fault;
+mod present;
+mod resources;
 mod transport;
 use alloc::{vec, vec::Vec};
+#[cfg(feature = "desktop-tests")]
+use fault::{Fault, Injection};
+use present::{Barrier, Metrics, Motion, Present};
+use resources::{Failure, Resource, SEAT, Seat, Vmo};
 use sumi_proto::{
-    BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE,
+    BAD_MESSAGE, BUSY, CANCELLED, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED,
     device::Bus,
     dir,
     header::Header,
     kind,
-    scanout::{CAP_CURSOR, CAP_MODE, Command, Mode},
+    scanout::{
+        CAP_CURSOR, CAP_MODE, Command, Mode,
+        pool::{CAP_POOL, Caps as PoolCaps, Request, SLOTS, is_pool},
+    },
     screen::Rect,
 };
 use sumi_rt::{
-    Error, Handle, MsgInfo, bootstrap, clock_get, debug_format, debug_write,
+    Error, Handle, MsgInfo, Stamp, WAIT_FOREVER, bootstrap, clock_get, debug_format, debug_write,
     driver::{holds_no_namespace, raise_priority, take_device},
-    handle_close, lifecycle, port_create,
-    serve::{Handler, OpenRequest, Reply, Server},
+    handle_close, lifecycle, port_create, port_wait,
+    serve::{Handler, OpenRequest, Reply, STOP_KEY, Server},
 };
-use sumi_virtio::{pci::Caps, queue::PAGE};
-use transport::Transport;
-
-use sumi_rt::{WAIT_FOREVER, port_wait, serve::STOP_KEY};
-use sumi_virtio::gpu::{
-    ATTACH, CONTROL, CREATE_2D, CURSOR, DETACH, FLUSH, GET_DISPLAY_INFO, MOVE_CURSOR, SET_SCANOUT,
-    TRANSFER, UNREF, UPDATE_CURSOR,
+use sumi_virtio::{
+    gpu::{
+        CONTROL, CURSOR, GET_DISPLAY_INFO, SET_SCANOUT, TRANSFER, UPDATE_CURSOR,
+        scanout::{Flow, Pool},
+    },
+    pci::Caps,
 };
-use transport::{COMMAND_TIMEOUT, IRQ_KEY};
-const FRAME: u32 = 1;
-const POINTER: u32 = 2;
-
-/// A 2D resource includes stride padding. Only the logical rectangle
-/// may ever be transferred to the visible scanout.
-fn backing(mode: Mode) -> Result<sumi_graphics::image::Image, Error> {
-    use sumi_graphics::image::{CPU_WRITE, Format, Image, TRANSFER};
-    use sumi_proto::scanout::{BGRX, RGBX};
-    let format = match mode.format {
-        BGRX => Format::Bgrx,
-        RGBX => Format::Rgbx,
-        _ => return Err(Error::Invalid),
-    };
-    Image::linear(
-        mode.width,
-        mode.height,
-        mode.stride,
-        format,
-        CPU_WRITE | TRANSFER,
-    )
-    .map_err(|_| Error::Invalid)
-}
-
-struct Vmo(Handle);
-impl Drop for Vmo {
-    fn drop(&mut self) {
-        let _ = handle_close(self.0);
-    }
-}
-struct Present {
-    header: Header,
-    damage: Rect,
-    started: u64,
-    transferred: Option<u64>,
-}
+use transport::{COMMAND_TIMEOUT, IRQ_KEY, Transport};
 
 struct Driver<'a> {
     io: Transport<'a>,
     log: Handle,
     node: Option<u64>,
-    client: Option<u64>,
-    mode: Option<(Mode, Vmo)>,
-    cursor: Option<(Vmo, u32, u32)>,
-    initialized: bool,
+    client: Option<(u64, Stamp)>,
+    mode: Option<(Mode, Resource)>,
+    cursor: Option<(Resource, u32, u32)>,
+    queried: bool,
+    last_generation: u64,
+    seat: Option<Seat>,
+    selected: Option<u32>,
+    flow: Flow,
     present: Option<Present>,
     movement: Option<Header>,
-    transfers: u64,
-    frames: u64,
-    bytes: u64,
-    elapsed: u64,
+    queued_move: Option<Motion>,
+    barrier: Option<Barrier>,
+    metrics: Metrics,
 }
 
 impl Driver<'_> {
-    fn display(&mut self) -> Result<(), Error> {
-        let r = self.io.submit(GET_DISPLAY_INFO, &[])?;
+    fn check_display(&self, r: [u32; 12]) -> Result<(), Error> {
         if r[10] == 0 || r[8] == 0 || r[9] == 0 {
             return Err(Error::Invalid);
         }
@@ -93,199 +70,199 @@ impl Driver<'_> {
         );
         Ok(())
     }
-    fn create(
+
+    fn pool_request(
         &mut self,
-        id: u32,
-        vmo: &Vmo,
-        size: u64,
-        width: u32,
-        height: u32,
-        format: u32,
-    ) -> Result<(), Error> {
-        let pages = self.io.dma.pin(vmo.0, size)?;
-        if pages.len() as u64 != size.div_ceil(PAGE as u64) {
-            // Nothing has been published to the device yet.
-            self.io.dma.unpin(vmo.0)?;
-            return Err(Error::Invalid);
+        header: Header,
+        req: Request,
+        vmos: Vec<Vmo>,
+    ) -> Result<Option<Reply>, Failure> {
+        let mode = self.mode.as_ref().ok_or(Failure::Refused(BAD_MESSAGE))?.0;
+        if !self.queried && req != Request::Query {
+            return Err(Failure::Refused(BAD_MESSAGE));
         }
-        let mut entries = Vec::with_capacity(2 + 4 * pages.len());
-        entries.extend([id, pages.len() as u32]);
-        let mut left = size;
-        for addr in pages {
-            let n = left.min(PAGE as u64);
-            entries.extend([addr as u32, (addr >> 32) as u32, n as u32, 0]);
-            left -= n;
+        // No queued admission may delay a generation barrier. The driver
+        // invalidates the epoch immediately, then drains both rings.
+        match req {
+            Request::Barrier { generation, epoch } => {
+                self.seat
+                    .as_mut()
+                    .ok_or(Failure::Refused(BAD_MESSAGE))?
+                    .state
+                    .barrier(generation, epoch)
+                    .map_err(|_| Failure::Refused(BAD_MESSAGE))?;
+                self.begin_barrier(header)?;
+                return Ok(None);
+            }
+            _ if self.present.is_some() || self.movement.is_some() => {
+                return Err(Failure::Refused(BUSY));
+            }
+            Request::Query => {
+                let bytes = PoolCaps::new(mode)
+                    .encode(&header)
+                    .map_err(Failure::Refused)?;
+                self.queried = true;
+                return Ok(Some(Reply {
+                    bytes: bytes.to_vec(),
+                    handles: Vec::new(),
+                }));
+            }
+            Request::TestMode(m) => {
+                self.test_mode(m)?;
+            }
+            Request::Import { generation, mode } => {
+                let pair = vmos.try_into().map_err(|_| Failure::Refused(BAD_MESSAGE))?;
+                self.import(generation, mode, pair)?;
+            }
+            Request::Submit {
+                generation,
+                epoch,
+                submission,
+                slot,
+                damage,
+            } => {
+                let seat = self.seat.as_mut().ok_or(Failure::Refused(BAD_MESSAGE))?;
+                let Rect { x, y, w, h } = damage;
+                let [x, y, w, h] = seat
+                    .state
+                    .submit(generation, epoch, submission, slot, [x, y, w, h])
+                    .map_err(|_| Failure::Refused(BAD_MESSAGE))?;
+                let m = seat.mode;
+                self.begin_present(header, SEAT[usize::from(slot)], m, Rect { x, y, w, h })?;
+                #[cfg(feature = "scanout-trace")]
+                self.trace_submission(generation, epoch, submission);
+                return Ok(None);
+            }
+            Request::Retire { generation } => {
+                let seat = self.seat.as_ref().ok_or(Failure::Refused(BAD_MESSAGE))?;
+                if generation != seat.state.generation() {
+                    return Err(Failure::Refused(BAD_MESSAGE));
+                }
+                if seat.state.active() {
+                    return Err(Failure::Refused(BUSY));
+                }
+                self.retire()?;
+            }
         }
-        self.io.submit(CREATE_2D, &[id, format, width, height])?;
-        self.io.submit(ATTACH, &entries)?;
-        Ok(())
+        Ok(Some(Reply::status(&header, OK)))
     }
-    fn release(&mut self, id: u32, vmo: Vmo) -> Result<(), Error> {
-        // The detach fence completes before DMA authority is relinquished.
-        self.io.submit(DETACH, &[id, 0])?;
-        self.io.submit(UNREF, &[id, 0])?;
-        self.io.dma.unpin(vmo.0)
-    }
-    fn clear_cursor(&mut self) -> Result<(), Error> {
-        if let Some((vmo, _, _)) = self.cursor.take() {
-            self.io.submit(UPDATE_CURSOR, &[0; 8])?;
-            self.release(POINTER, vmo)?;
+
+    fn command(
+        &mut self,
+        header: Header,
+        msg: &[u8],
+        mut vmos: Vec<Vmo>,
+    ) -> Result<Option<Reply>, Failure> {
+        if self.barrier.is_some()
+            || self
+                .present
+                .as_ref()
+                .is_some_and(|job| job.header.txid == header.txid)
+            || self.movement.is_some_and(|m| m.txid == header.txid)
+            || self
+                .queued_move
+                .as_ref()
+                .is_some_and(|m| m.header.txid == header.txid)
+        {
+            return Err(Failure::Refused(BUSY));
         }
-        Ok(())
-    }
-    fn disable(&mut self) -> Result<(), Error> {
-        self.clear_cursor()?;
-        if let Some((_, vmo)) = self.mode.take() {
-            self.io.submit(SET_SCANOUT, &[0; 6])?;
-            self.release(FRAME, vmo)?;
+        #[cfg(feature = "desktop-tests")]
+        if let Some(fault) = Fault::from_ordinal(header.ordinal) {
+            fault
+                .decode_request(msg, vmos.len())
+                .map_err(Failure::Refused)?;
+            if !self.queried {
+                return Err(Failure::Refused(BAD_MESSAGE));
+            }
+            if self.seat.is_some()
+                || self.io.deadline().is_some()
+                || self.io.injection != Injection::Idle
+            {
+                return Err(Failure::Refused(BUSY));
+            }
+            self.io.injection = Injection::Armed(fault);
+            return Ok(Some(Reply::status(&header, OK)));
         }
-        Ok(())
-    }
-    fn scanout(&mut self, m: Mode) -> Result<(), Error> {
-        self.io
-            .submit(SET_SCANOUT, &[0, 0, m.width, m.height, 0, FRAME])?;
-        Ok(())
-    }
-    fn execute(&mut self, cmd: Command, vmo: Option<Vmo>) -> Result<(), Error> {
+        if is_pool(header.ordinal) {
+            let req = Request::decode(msg, vmos.len()).map_err(Failure::Refused)?;
+            return self.pool_request(header, req, vmos);
+        }
+        let cmd = Command::decode(msg, vmos.len()).map_err(Failure::Refused)?;
+        if (self.movement.is_some() || self.present.is_some())
+            && !matches!(cmd, Command::Move { visible: true, .. })
+        {
+            return Err(Failure::Refused(BUSY));
+        }
         match cmd {
             Command::SetMode(m) => {
-                let v = vmo.ok_or(Error::Invalid)?;
-                self.disable()?;
-                self.create(
-                    FRAME,
-                    &v,
-                    backing(m)?.linear_bytes().map_err(|_| Error::Invalid)?,
-                    m.stride,
-                    m.height,
-                    m.format,
-                )?;
-                self.scanout(m)?;
-                self.mode = Some((m, v));
-                self.initialized = false;
-                let _ = debug_format(
-                    self.log,
-                    format_args!(
-                        "resource {}x{} stride {} bound",
-                        m.width, m.height, m.stride
-                    ),
-                );
+                self.set_mode(m, vmos.pop().ok_or(Failure::Refused(BAD_MESSAGE))?)?;
+                let mut bytes = vec![0; 20];
+                header
+                    .reply(OK)
+                    .encode(&mut bytes)
+                    .map_err(Failure::Refused)?;
+                bytes[16..].copy_from_slice(&(CAP_MODE | CAP_CURSOR | CAP_POOL).to_le_bytes());
+                return Ok(Some(Reply {
+                    bytes,
+                    handles: Vec::new(),
+                }));
             }
-            // The request handler admits these on the asynchronous path.
-            Command::Present(_) | Command::Move { visible: true, .. } => {
-                return Err(Error::Invalid);
+            Command::Present(damage) => {
+                if self.seat.as_ref().is_some_and(|seat| seat.state.active()) {
+                    return Err(Failure::Refused(BUSY));
+                }
+                let (mode, image) = self.mode.as_ref().ok_or(Failure::Refused(BAD_MESSAGE))?;
+                if !mode.contains(damage) {
+                    return Err(Failure::Refused(BAD_MESSAGE));
+                }
+                self.begin_present(header, image.id, *mode, damage)?;
+                return Ok(None);
             }
             Command::Cursor { x, y, hot_x, hot_y } => {
-                let v = vmo.ok_or(Error::Invalid)?;
-                self.clear_cursor()?;
-                self.create(POINTER, &v, 64 * 64 * 4, 64, 64, 1)?;
-                self.io
-                    .submit(TRANSFER, &[0, 0, 64, 64, 0, 0, POINTER, 0])?;
-                self.io
-                    .submit(UPDATE_CURSOR, &[0, x, y, 0, POINTER, hot_x, hot_y, 0])?;
-                self.cursor = Some((v, hot_x, hot_y));
+                self.check_cursor(x, y)?;
+                self.upload(
+                    vmos.pop().ok_or(Failure::Refused(BAD_MESSAGE))?,
+                    x,
+                    y,
+                    hot_x,
+                    hot_y,
+                )?;
             }
-            Command::Move { visible: false, .. } => self.clear_cursor()?,
+            Command::Move { x, y, visible } => {
+                self.check_cursor(x, y)?;
+                if self.cursor.is_none() {
+                    return Err(Failure::Refused(BAD_MESSAGE));
+                }
+                if visible {
+                    let motion = Motion::new(header, x, y);
+                    if self.movement.is_some() {
+                        // Keep only the latest unissued position. Answer
+                        // the superseded txid on the same connection.
+                        return Ok(self
+                            .queued_move
+                            .replace(motion)
+                            .map(|old| Reply::status(&old.header, CANCELLED)));
+                    }
+                    self.begin_move(motion)?;
+                    return Ok(None);
+                }
+                self.clear_cursor()?;
+            }
             Command::Disable => self.disable()?,
         }
-        Ok(())
-    }
-    fn begin_present(&mut self, header: Header, mut r: Rect) -> Result<(), Error> {
-        let started = clock_get();
-        let m = self.mode.as_ref().ok_or(Error::Invalid)?.0;
-        // A host resize does not change the authorized guest mode.
-        if self.io.display_changed()? {
-            self.display()?;
-            self.scanout(m)?;
-            r = m.full();
-        }
-        if !self.initialized {
-            // An incremental first present has no prior resource contents.
-            r = m.full();
-        }
-        let Rect { x, y, w, h } = r;
-        let off = backing(m)?.offset(x, y, w, h).map_err(|_| Error::Invalid)?;
-        self.io.start(
-            TRANSFER,
-            &[x, y, w, h, off as u32, (off >> 32) as u32, FRAME, 0],
-            started.saturating_add(COMMAND_TIMEOUT),
-        )?;
-        self.present = Some(Present {
-            header,
-            damage: r,
-            started,
-            transferred: None,
-        });
-        Ok(())
+        Ok(Some(Reply::status(&header, OK)))
     }
 
-    fn begin_move(&mut self, header: Header, x: u32, y: u32) -> Result<(), Error> {
-        let (_, hx, hy) = self.cursor.as_ref().ok_or(Error::Invalid)?;
-        self.io.start(
-            MOVE_CURSOR,
-            &[0, x, y, 0, POINTER, *hx, *hy, 0],
-            clock_get().saturating_add(COMMAND_TIMEOUT),
-        )?;
-        self.movement = Some(header);
-        Ok(())
-    }
-
-    /// The two queues share an MSI-X vector. Progress both even after an
-    /// unrelated port wake. Never wait here or dispatch an unbounded batch.
-    fn progress(&mut self, server: &mut Server) -> Result<(), Error> {
-        for queue in [CONTROL, CURSOR] {
-            let Some((request, _)) = self.io.poll(queue)? else {
-                continue;
-            };
-            let now = clock_get();
-            let reply = match request.command.op {
-                TRANSFER => {
-                    let job = self.present.as_mut().ok_or(Error::Invalid)?;
-                    if job.transferred.replace(now).is_some() {
-                        return Err(Error::Invalid);
-                    }
-                    let Rect { x, y, w, h } = job.damage;
-                    // The transfer fence, not notification order, permits
-                    // the flush. Both commands share one absolute deadline.
-                    self.io
-                        .start(FLUSH, &[x, y, w, h, FRAME, 0], request.deadline)?;
-                    continue;
-                }
-                FLUSH => {
-                    let job = self.present.take().ok_or(Error::Invalid)?;
-                    let transfer = job.transferred.ok_or(Error::Invalid)?;
-                    self.initialized = true;
-                    self.frames += 1;
-                    self.elapsed += now.saturating_sub(job.started);
-                    self.transfers += transfer.saturating_sub(job.started);
-                    self.bytes += u64::from(job.damage.w) * u64::from(job.damage.h) * 4;
-                    if self.frames == 1 || self.frames.is_multiple_of(256) {
-                        let _ = debug_format(
-                            self.log,
-                            format_args!(
-                                "presented {} bytes {} queue_us {} transfer_us {} flush_us {}",
-                                self.frames,
-                                self.bytes,
-                                self.elapsed / 1000,
-                                self.transfers / 1000,
-                                self.elapsed.saturating_sub(self.transfers) / 1000,
-                            ),
-                        );
-                    }
-                    job.header
-                }
-                MOVE_CURSOR => self.movement.take().ok_or(Error::Invalid)?,
-                _ => return Err(Error::Invalid),
-            };
-            // A dropped connection never transfers the reply or the job
-            // to a later client. Server may synchronously call closed().
-            if let Some(conn) = self.client {
-                server.send_reply(conn, Reply::status(&reply, OK), self);
-            }
+    fn check_cursor(&self, x: u32, y: u32) -> Result<(), Failure> {
+        if self
+            .mode
+            .as_ref()
+            .is_some_and(|(m, _)| x < m.width && y < m.height)
+        {
+            Ok(())
+        } else {
+            Err(Failure::Refused(BAD_MESSAGE))
         }
-        if self.client.is_none() && self.io.deadline().is_none() && self.mode.is_some() {
-            self.disable()?;
-        }
-        Ok(())
     }
 
     fn serve(
@@ -300,18 +277,26 @@ impl Driver<'_> {
         self.io.arm(port)?;
         let mut stopping = false;
         loop {
-            let deadline = self.io.deadline().unwrap_or(WAIT_FOREVER);
-            if stopping && deadline == WAIT_FOREVER {
-                return Ok(());
-            }
-            if clock_get() >= deadline {
-                return Err(Error::TimedOut);
-            }
-            let packet = port_wait(port, deadline)?;
+            let until = match self.io.next_wake()? {
+                Some(deadline) => deadline,
+                None if stopping => return Ok(()),
+                None => WAIT_FOREVER,
+            };
+            let packet = match port_wait(port, until) {
+                Ok(p) => p,
+                Err(Error::TimedOut) if self.io.deadline().is_some_and(|d| clock_get() < d) => {
+                    #[cfg(feature = "desktop-tests")]
+                    self.io.injection.timed_recheck();
+                    self.progress(server)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             match (packet.key, own) {
                 (STOP_KEY, Some(h)) => {
                     if lifecycle::read_stop(h).is_some() {
                         stopping = true;
+                        self.client = None;
                     } else {
                         lifecycle::watch(h, port, STOP_KEY)?;
                     }
@@ -337,18 +322,6 @@ impl Driver<'_> {
         let _ = self.io.reset();
         sumi_rt::exit(3)
     }
-    fn valid(&self, cmd: Command) -> bool {
-        match cmd {
-            Command::SetMode(_) | Command::Disable => true,
-            Command::Present(r) => self.mode.as_ref().is_some_and(|(m, _)| m.contains(r)),
-            Command::Cursor { x, y, .. } | Command::Move { x, y, .. } => {
-                self.mode
-                    .as_ref()
-                    .is_some_and(|(m, _)| x < m.width && y < m.height)
-                    && (!matches!(cmd, Command::Move { .. }) || self.cursor.is_some())
-            }
-        }
-    }
 }
 
 impl Handler for Driver<'_> {
@@ -360,76 +333,45 @@ impl Handler for Driver<'_> {
                 if self.client.is_some() || self.io.deadline().is_some() {
                     return Err(BUSY);
                 }
-                self.client = Some(o.conn);
+                let stamp = o.on_behalf_of.copied().ok_or(UNAVAILABLE)?;
+                self.client = Some((o.conn, stamp));
+                self.last_generation = 0;
             }
             _ => return Err(NOT_FOUND),
         }
         Ok(kind::SERVICE)
     }
-    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
-        let mut received = handles.iter().copied().map(Vmo).collect::<Vec<_>>();
+
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
+        // Own every received handle even when header parsing fails.
+        let received = handles.iter().copied().map(Vmo).collect();
         let header = Header::decode(msg).ok()?;
-        if self.client != Some(conn) {
+        if self.client != Some((conn, info.stamp)) {
             return Some(Reply::status(&header, UNAVAILABLE));
         }
-        let Ok(cmd) = Command::decode(msg, handles.len()) else {
-            return Some(Reply::status(&header, BAD_MESSAGE));
-        };
-        if !self.valid(cmd) {
-            return Some(Reply::status(&header, BAD_MESSAGE));
+        self.io.begin_setup();
+        match self.command(header, msg, received) {
+            Ok(reply) => reply,
+            Err(Failure::Refused(status)) => Some(Reply::status(&header, status)),
+            Err(Failure::Lost(err)) => self.failed(err),
         }
-        // Mode changes, teardown and cursor upload are barriers. A move
-        // uses the independent cursor queue and may overlap a frame.
-        let visible_move = matches!(cmd, Command::Move { visible: true, .. });
-        if self.movement.is_some() || (self.present.is_some() && !visible_move) {
-            return Some(Reply::status(&header, BUSY));
-        }
-        match cmd {
-            Command::Present(r) => {
-                if let Err(e) = self.begin_present(header, r) {
-                    self.failed(e);
-                }
-                return None;
-            }
-            Command::Move {
-                x,
-                y,
-                visible: true,
-            } => {
-                if let Err(e) = self.begin_move(header, x, y) {
-                    self.failed(e);
-                }
-                return None;
-            }
-            _ => {}
-        }
-        if let Err(e) = self.execute(cmd, received.pop()) {
-            self.failed(e)
-        }
-        if matches!(cmd, Command::SetMode(_)) {
-            let mut bytes = vec![0; 20];
-            header.reply(OK).encode(&mut bytes).ok()?;
-            bytes[16..].copy_from_slice(&(CAP_MODE | CAP_CURSOR).to_le_bytes());
-            return Some(Reply {
-                bytes,
-                handles: Vec::new(),
-            });
-        }
-        Some(Reply::status(&header, OK))
     }
+
     fn closed(&mut self, conn: u64) {
         if self.node == Some(conn) {
             self.node = None
         }
-        if self.client == Some(conn) {
+        if self.client.is_some_and(|(id, _)| id == conn) {
+            // Progress retires all resources only after both queues drain.
             self.client = None;
-            // The last DMA reader can outlive its IPC peer. Progress
-            // retires the resources after both queues have drained.
-            if self.io.deadline().is_none()
-                && let Err(e) = self.disable()
-            {
-                self.failed(e)
-            }
+            #[cfg(feature = "desktop-tests")]
+            self.io.injection.disarm();
         }
     }
 }
@@ -460,15 +402,22 @@ fn run(mut boot: sumi_rt::Bootstrap, log: Handle) -> Result<(), Error> {
         client: None,
         mode: None,
         cursor: None,
-        initialized: false,
+        queried: false,
+        last_generation: 0,
+        seat: None,
+        selected: None,
+        flow: Flow::default(),
+        barrier: None,
         present: None,
         movement: None,
-        transfers: 0,
-        frames: 0,
-        bytes: 0,
-        elapsed: 0,
+        queued_move: None,
+        metrics: Metrics::default(),
     };
-    if let Err(e) = driver.display() {
+    if let Err(e) = driver
+        .io
+        .submit(GET_DISPLAY_INFO, &[])
+        .and_then(|r| driver.check_display(r))
+    {
         driver.failed(e);
     }
     let _ = raise_priority();

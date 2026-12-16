@@ -13,10 +13,14 @@ mod drag;
 pub mod keyboard;
 mod layers;
 mod menu;
+#[cfg(feature = "desktop-tests")]
+pub mod mode;
 pub mod observe;
 mod pointer;
 mod spaces;
 mod watch;
+#[cfg(feature = "desktop-tests")]
+pub mod workload;
 use layers::{Content, Layer, Store};
 pub mod family;
 pub mod interaction;
@@ -101,13 +105,14 @@ impl Desk {
     pub fn focused(&self, id: u64) -> bool {
         self.front() == Some(id) && self.scene.as_ref().is_some_and(|s| s.focused)
     }
-    pub fn represented(&self, id: u64, commit: u64) -> bool {
-        self.frames.latest().is_some_and(|(_, s)| {
-            s.layers.visible(id)
-                && s.layers
-                    .iter()
-                    .any(|l| l.image.surface == id && l.image.commit == commit)
-        })
+    pub fn contribution(&self, id: u64, commit: u64) -> Option<Frame> {
+        let (frame, scene) = self.frames.latest()?;
+        (scene.layers.visible(id)
+            && scene
+                .layers
+                .iter()
+                .any(|l| l.image.surface == id && l.image.commit == commit))
+        .then_some(frame)
     }
     pub fn on_desktop(&self, id: u64) -> bool {
         self.scene
@@ -332,7 +337,46 @@ impl Desk {
                 .as_ref()
                 .is_some_and(|s| s.epoch == epoch && s.enabled)
     }
-    pub fn input(&mut self, layout: &AttachedDesktop, batch: &SeatInput) -> Vec<(u64, Routing)> {
+    /// Keep processing the desired scene while the output is backlogged,
+    /// but never deliver a key or click to an as-yet invisible recipient.
+    /// Drop the matching grab or held keys too so a later repeat or break
+    /// cannot disclose a press suppressed at the presentation boundary.
+    pub fn seat_input(
+        &mut self,
+        layout: &AttachedDesktop,
+        batch: &SeatInput,
+    ) -> Vec<(u64, Routing)> {
+        let mut routes = self.input(layout, batch);
+        for (id, route) in &mut routes {
+            if self
+                .presented
+                .as_ref()
+                .is_some_and(|shown| shown.layers.visible(*id))
+            {
+                continue;
+            }
+            route
+                .actions
+                .retain(|a| !matches!(a, Action::Input(_) | Action::Close | Action::Dismiss));
+            if self.front() == Some(*id) {
+                self.held = [0; 4];
+                self.grab = Grab::None;
+            }
+            if self.pointer.hover == Some(*id) {
+                self.pointer.hover = None;
+            }
+            if self
+                .pointer
+                .capture
+                .is_some_and(|(target, _)| target == *id)
+            {
+                self.pointer.capture = None;
+            }
+        }
+        routes
+    }
+
+    fn input(&mut self, layout: &AttachedDesktop, batch: &SeatInput) -> Vec<(u64, Routing)> {
         let mut routes: Vec<(u64, Routing)> = Vec::new();
         if !self.accepts(batch.epoch) {
             return routes;
@@ -559,6 +603,15 @@ impl Desk {
     pub fn set_fixture(&mut self, rect: Option<Rect>) {
         if let Some(scene) = &mut self.scene {
             scene.tile = rect;
+        }
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn fixture_changed(&mut self) {
+        if let Some(scene) = &mut self.scene {
+            scene.tile_revision = scene
+                .tile_revision
+                .checked_add(1)
+                .expect("fixture revision");
         }
     }
 

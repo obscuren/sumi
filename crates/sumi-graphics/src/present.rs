@@ -106,7 +106,11 @@ impl<T> Pool<T> {
     }
 
     pub fn next_slot(&self) -> Option<u8> {
-        if self.lost || self.epoch == 0 || self.pending[..self.depth].iter().all(Option::is_some) {
+        if self.lost
+            || self.epoch == 0
+            || self.last == u64::MAX
+            || self.pending[..self.depth].iter().all(Option::is_some)
+        {
             return None;
         }
         (0..self.depth as u8).find(|&slot| !self.busy(slot))
@@ -266,5 +270,28 @@ impl<T> Pool<T> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_pool_stops_advertising_writable_slots_but_still_drains() {
+        let mut pool = Pool::new(1, 2).unwrap();
+        pool.advance(1).unwrap();
+        pool.last = u64::MAX - 1;
+        let frame = pool.acquire(0).unwrap();
+        assert_eq!(frame.submission, u64::MAX);
+        assert_eq!(pool.next_slot(), None);
+        assert!(!pool.writable(1));
+        assert_eq!(pool.acquire(1), Err(Error::Exhausted));
+        pool.offer(frame, ()).unwrap();
+        pool.accept(frame).unwrap();
+        pool.feedback(frame, Outcome::Committed).unwrap();
+        pool.release(frame).unwrap();
+        assert!(pool.is_idle());
+        assert_eq!(pool.next_slot(), None);
     }
 }

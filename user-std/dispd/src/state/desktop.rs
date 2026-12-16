@@ -78,7 +78,11 @@ impl State {
             epoch: self.desktop.epoch,
             foreground,
             watch: self.watch(),
-            enabled: foreground && !self.protected() && !self.boxed(DESKTOP) && !self.reviewing(),
+            enabled: foreground
+                && !self.output_blocked
+                && !self.protected()
+                && !self.boxed(DESKTOP)
+                && !self.reviewing(),
         })
     }
     /// With a new decoder, a typematic make may be tagged as a press.
@@ -97,14 +101,38 @@ impl State {
         }
         self.device_lost();
     }
+    /// Revoke input before any output recovery work. Emergency switches
+    /// still work, but no ordinary key may enter the previous session.
+    pub fn output_lost(&mut self) {
+        self.output_blocked = true;
+        self.require_visible_prompt();
+        self.disconnected();
+        self.buttons_owned = 0;
+        self.cancel_all_boxes();
+        self.hide_private_input();
+        self.lock_output();
+        self.redraw_front();
+    }
+    /// Called only on completion of a fresh private upload.
+    pub fn output_restored(&mut self) -> bool {
+        if !std::mem::take(&mut self.output_blocked) {
+            return false;
+        }
+        self.disconnected();
+        self.buttons_owned = 0;
+        self.redraw_front();
+        true
+    }
     pub fn device_lost(&mut self) {
-        self.interrupt_login();
+        let switched = self.interrupt_form();
         self.cancel_start();
         self.cancel_review();
         self.release_held(self.front, self.last_ns);
         self.held.clear();
         self.mods = Modifiers::default();
-        self.reset_desktop();
+        if !switched {
+            self.reset_desktop();
+        }
     }
     pub(super) fn reset_desktop(&mut self) {
         if !self.has_desktop() {

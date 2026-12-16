@@ -49,7 +49,7 @@ pub(super) fn between(l: &AttachedDesktop, old: Option<Scene>, new: Scene) -> Da
         if old.marker != new.marker {
             add(&mut rects, full, super::render::MARKER);
         }
-        if old.tile != new.tile {
+        if old.tile != new.tile || old.tile_revision != new.tile_revision {
             for tile in [old.tile, new.tile].into_iter().flatten() {
                 add(&mut rects, full, tile);
             }

@@ -131,6 +131,9 @@ pub fn ensure_for(root: &Path, guest: crate::guest::Guest) -> Result<Toolchain, 
         crate::guest::Guest::X86 => "target/sumi/toolchain",
         crate::guest::Guest::Arm => "target/sumi/aarch64/toolchain",
     });
+    // GPU checks and desktop boots have separate image locks but share
+    // this sysroot. Serialize construction before checking the stamp.
+    let _build = crate::lock_dir(parent.with_file_name("toolchain-lock"))?;
     let name = format!("{nightly}-{hash:016x}");
     let copy = parent.join(&name);
     let toolchain = Toolchain {

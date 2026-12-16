@@ -130,7 +130,7 @@ pub(crate) fn check_machine(
     let separate = format!("screendump {}", dir.join("separate.ppm").display());
     let ppm = |name: &str| format!("screendump {}", dir.join(format!("{name}.ppm")).display());
     let before = ppm("before");
-    let hover = ppm("hover");
+    let hover = dir.join("hover.ppm");
     let cancel = ppm("cancel");
     let dropped = dir.join("dropped.ppm");
     let drag = shot("drag");
@@ -298,7 +298,19 @@ pub(crate) fn check_machine(
         Monitor("mouse_move -82 -46"),
         Pause(340),
         Monitor(&drag),
-        Monitor(&hover),
+        // The target may still be painting when the mouse reaches it.
+        // Never replay the drag or cancel before its preview is visible.
+        Within(4),
+        Screendump {
+            capture: &hover,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Solid([184, 67, 46]),
+                from: (0, 0),
+                to: (5, 60),
+                alternate: None,
+                size: (1, 1),
+            }),
+        },
         Monitor("sendkey esc"),
         Pause(230),
         Monitor("mouse_button 0"),
@@ -316,7 +328,8 @@ pub(crate) fn check_machine(
         Screendump {
             capture: &dropped,
             wait_for: Some(qemu::PixelMatch {
-                reference: &original,
+                reference: qemu::PixelSource::Screenshot(&original),
+                alternate: None,
                 from: (108, 116),
                 to: (204, 36),
                 size: (64, 19),
@@ -339,6 +352,13 @@ pub(crate) fn check_machine(
         Monitor("mouse_button 1"),
         Pause(100),
         Monitor("mouse_button 0"),
+        // The panel routes Return only after the menu is presented. A
+        // delayed frame must not deliver the key to the terminal behind it.
+        Within(6),
+        Expect {
+            tag: "windowd",
+            text: "size=240x252 serial=1",
+        },
         Pause(380),
         Monitor("sendkey ret"),
         Expect {

@@ -1,4 +1,44 @@
 use super::*;
+
+#[test]
+fn closing_review_during_upload_drops_only_the_old_callers_answer() {
+    for reuse in [false, true] {
+        for decided in [false, true] {
+            let mut s = start();
+            s.review(review(), (9, 18)).unwrap();
+            s.take();
+            if decided {
+                s.end_review(Choice::Once);
+            }
+            // No act() between the old caller's decision, its close,
+            // and the new caller's request. Both may use the same token.
+            s.review_caller_gone();
+            let mut next = review();
+            next.token.number += u64::from(!reuse);
+            let token = next.token;
+            s.review(next, (9, 18)).unwrap();
+            assert!(s.reviewing());
+            assert_eq!(s.interaction_deadline(80, Some(40)), 40);
+            let pending = s.take();
+            assert!(pending.contains(&Action::Clear));
+            assert!(!pending.iter().any(|a| matches!(a, Action::Consent { .. })));
+            s.end_review(Choice::Deny);
+            let answers: Vec<_> = s
+                .take()
+                .into_iter()
+                .filter(|a| matches!(a, Action::Consent { .. }))
+                .collect();
+            assert_eq!(
+                answers,
+                [Action::Consent {
+                    token,
+                    choice: Choice::Deny
+                }]
+            );
+        }
+    }
+}
+
 #[test]
 fn f6_owns_the_final_row_until_protected_input_or_console_switch() {
     let mut s = start();

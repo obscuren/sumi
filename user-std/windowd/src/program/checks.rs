@@ -121,6 +121,30 @@ pub(super) fn before(view: Handle, bootstrap: Handle, deadline: u64) -> Result<(
 
     Ok(())
 }
+/// Use a real short object in place of each image in turn. The second
+/// failure happens after mapping the first image. No mapping is used for
+/// rendering until the full negotiated extent passes for both slots.
+pub(super) fn mapping_rollback(log: Handle, images: &[Handle], len: u64) -> Result<(), Error> {
+    if len <= 4096 {
+        return Err(Error::Invalid);
+    }
+    let short = sumi_rt::vmo_create(4096)?;
+    let mut trial = images.to_vec();
+    for (i, &vmo) in images.iter().enumerate() {
+        trial[i] = short;
+        if map_images(&trial, len) != Err(Error::Invalid) {
+            return Err(Error::Invalid);
+        }
+        trial[i] = vmo;
+    }
+    handle_close(short)?;
+    let _ = debug_format(
+        log,
+        format_args!("mapping rollback checked slots={}", images.len()),
+    );
+    Ok(())
+}
+
 pub(super) fn after(log: Handle, view: Handle, deadline: u64) -> Result<(), Error> {
     let (second, _) = ns::open(view, PATH, 0, deadline).map_err(|_| Error::AccessDenied)?;
     refused(
@@ -172,6 +196,16 @@ pub(super) fn fault(batch: &SeatInput, h: Handle, log: Handle) -> Result<(), Err
 #[derive(Default)]
 pub(super) struct Diagnostics {
     pub stream: bench::Stream,
+    generation: u64,
+    epochs: u64,
+    offered: u64,
+    outcomes: u64,
+    skipped: u64,
+    released: u64,
+    high_water: u64,
+    input_packets: u64,
+    stale: u64,
+    stress_report: bool,
     completed: u64,
     wakes: u64,
     since: u64,
@@ -183,8 +217,79 @@ impl Diagnostics {
         self.wakes = self.wakes.saturating_add(1);
     }
     pub fn reset(&mut self, desk: &mut Desk) {
+        self.epochs += 1;
+        self.stress_report = false;
         self.motion = None;
         self.stream.cancel(desk);
+    }
+
+    pub fn offered(&mut self, log: Handle, frame: sumi_graphics::present::Frame, snapshot: u64) {
+        self.generation = frame.generation;
+        self.offered += 1;
+        self.high_water = self.high_water.max(self.offered - self.released);
+        if frame.submission == 1 || frame.submission.is_multiple_of(256) {
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "scene clock=monotonic_ns generation={} epoch={} submission={} slot={} snapshot={} sent={} refresh=unknown",
+                    frame.generation,
+                    frame.epoch,
+                    frame.submission,
+                    frame.slot,
+                    snapshot,
+                    sumi_rt::clock_get()
+                ),
+            );
+        }
+    }
+
+    pub fn release(&mut self, log: Handle, r: &seat::Release) {
+        self.released += 1;
+        if r.submission == 1 || r.submission.is_multiple_of(256) {
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "lease generation={} epoch={} submission={} slot={} release_received_ns={}",
+                    r.generation,
+                    r.epoch,
+                    r.submission,
+                    r.slot,
+                    sumi_rt::clock_get()
+                ),
+            );
+        }
+    }
+    pub fn outcome(&mut self, shown: &SeatShown, pooled: bool, current: bool) {
+        self.outcomes += 1;
+        self.skipped += u64::from(!shown.presented);
+        self.stale += u64::from(shown.presented && !current);
+        if !pooled {
+            self.released += 1;
+        }
+    }
+    fn totals(&self, log: Handle) {
+        // The channel write offers a slot. The result is the first
+        // confirmation of admission on the current seat protocol.
+        let _ = debug_format(
+            log,
+            format_args!(
+                "seat totals offered={} admitted={} completed={} skipped={} released={} high={} epochs={} inputs={} generation={} stale={}",
+                self.offered,
+                self.outcomes,
+                self.completed,
+                self.skipped,
+                self.released,
+                self.high_water,
+                self.epochs,
+                self.input_packets,
+                self.generation,
+                self.stale
+            ),
+        );
+    }
+
+    pub fn received_input(&mut self) {
+        self.input_packets += 1;
     }
 
     pub fn input(
@@ -208,6 +313,7 @@ impl Diagnostics {
                     sumi_rt::clock_get().saturating_sub(self.since) / 1000
                 ),
             );
+            self.totals(log);
         }
         let motion = batch
             .input
@@ -220,13 +326,16 @@ impl Diagnostics {
         if desk.idle() {
             if motion && !self.measured {
                 self.motion = Some(sumi_rt::clock_get());
-            } else if (press(batch, 0x41) || press(batch, 0x42))
+            } else if (press(batch, 0x41) || press(batch, 0x42) || press(batch, 0x44))
                 && layout.width >= 904
                 && layout.height >= 680
             {
                 desk.force_full = press(batch, 0x42);
-                self.stream
-                    .start(batch.epoch, desk.cursor_x() + 8 < layout.width);
+                self.stream.start(
+                    batch.epoch,
+                    desk.cursor_x() + 8 < layout.width,
+                    press(batch, 0x44),
+                );
             }
         }
         false
@@ -236,6 +345,7 @@ impl Diagnostics {
         &mut self,
         log: Handle,
         shown: &SeatShown,
+        direct: bool,
         backend: Option<u64>,
         desk: &mut Desk,
     ) {
@@ -253,21 +363,30 @@ impl Diagnostics {
             );
         }
         if let Some(start) = self.motion.take() {
+            let stage = if direct { "ready" } else { "copy" };
+            let elapsed = |end: u64| end.saturating_sub(start) / 1000;
             let _ = debug_format(
                 log,
-                format_args!(
-                    "mouse receipt to copy {} us",
-                    shown.time_ns.saturating_sub(start) / 1000
-                ),
+                format_args!("mouse receipt to {stage} {} us", elapsed(shown.time_ns)),
             );
+            if let Some(end) = backend {
+                let _ = debug_format(
+                    log,
+                    format_args!("mouse receipt to backend {} us", elapsed(end)),
+                );
+            }
             self.measured = true;
         }
-        self.stream.complete(log, shown, backend, desk);
+        self.stress_report |= self.stream.complete(log, shown, backend, desk);
     }
-    pub fn no_submission(&mut self, desk: &Desk) {
+    pub fn no_submission(&mut self, log: Handle, desk: &Desk) {
         // A clamped move may produce no visible change.
         if desk.idle() {
             self.motion = None;
+            if std::mem::take(&mut self.stress_report) {
+                self.totals(log);
+                let _ = debug_write(log, "stress complete");
+            }
         }
     }
 }

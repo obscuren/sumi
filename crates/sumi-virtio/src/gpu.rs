@@ -3,6 +3,9 @@
 //! with control work. Cursor commands have no device-writable descriptor.
 use crate::queue::PAGE;
 
+pub mod resource;
+pub mod scanout;
+
 pub const GET_DISPLAY_INFO: u32 = 0x100;
 pub const CREATE_2D: u32 = 0x101;
 pub const UNREF: u32 = 0x102;
@@ -13,6 +16,7 @@ pub const ATTACH: u32 = 0x106;
 pub const DETACH: u32 = 0x107;
 pub const UPDATE_CURSOR: u32 = 0x300;
 pub const MOVE_CURSOR: u32 = 0x301;
+pub const OUT_OF_MEMORY: u32 = 0x1201;
 
 pub const MAX_ENTRIES: usize = (4096usize * 2160 * 4).div_ceil(PAGE);
 pub const HEADER_WORDS: usize = 6;
@@ -22,6 +26,48 @@ pub const CURSOR: usize = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Invalid;
+
+/// Preflight the entire worst-case scatter list, including the reply
+/// descriptor. No assumption about adjacent guest physical pages.
+pub struct Attachment {
+    bytes: u64,
+    pages: usize,
+}
+
+impl Attachment {
+    pub fn new(bytes: u64, ring_size: u16) -> Result<Self, Invalid> {
+        let pages = usize::try_from(bytes.div_ceil(PAGE as u64)).map_err(|_| Invalid)?;
+        if !(1..=MAX_ENTRIES).contains(&pages) {
+            return Err(Invalid);
+        }
+        let words = HEADER_WORDS + 2 + pages * 4;
+        if (words * 4).div_ceil(PAGE) + 1 > usize::from(ring_size) {
+            return Err(Invalid);
+        }
+        Ok(Self { bytes, pages })
+    }
+
+    pub fn words(&self) -> usize {
+        2 + 4 * self.pages
+    }
+
+    pub fn encode(&self, id: u32, pages: &[u64], body: &mut [u32]) -> Result<(), Invalid> {
+        if id == 0 || pages.len() != self.pages || body.len() != self.words() {
+            return Err(Invalid);
+        }
+        body[..2].copy_from_slice(&[id, self.pages as u32]);
+        let mut left = self.bytes;
+        for (&addr, entry) in pages.iter().zip(body[2..].as_chunks_mut::<4>().0) {
+            if !addr.is_multiple_of(PAGE as u64) {
+                return Err(Invalid);
+            }
+            let len = left.min(PAGE as u64);
+            entry.copy_from_slice(&[addr as u32, (addr >> 32) as u32, len as u32, 0]);
+            left -= len;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Command {
@@ -113,9 +159,32 @@ impl Requests {
         self.pending.iter().flatten().map(|r| r.deadline).min()
     }
 
+    /// Once the queues must drain together, the first reader's deadline
+    /// also bounds the other queue even if that first reader retires.
+    pub fn drain_deadline(&mut self) -> Option<u64> {
+        let deadline = self.deadline()?;
+        for request in self.pending.iter_mut().flatten() {
+            request.deadline = deadline;
+        }
+        Some(deadline)
+    }
+
+    /// Nanosecond deadline for the next port/IRQ wait. Recheck a live
+    /// descriptor after 10 ms even without an interrupt. Idle is untimed.
+    pub fn next_wake(&self, now: u64) -> Result<Option<u64>, Invalid> {
+        let Some(deadline) = self.deadline() else {
+            return Ok(None);
+        };
+        if now >= deadline {
+            return Err(Invalid);
+        }
+        Ok(Some(deadline.min(now.saturating_add(10_000_000))))
+    }
+
     /// The caller has taken the used-ring acquire and read at most the
     /// initialized prefix of this queue's dedicated response page. A bad
-    /// completion keeps the record live until device reset.
+    /// completion keeps the record live until device reset. Setup callers
+    /// must handle an explicit fenced OUT_OF_MEMORY as a refusal.
     pub fn complete(
         &mut self,
         queue: usize,
@@ -134,14 +203,14 @@ impl Requests {
                 return Err(Invalid);
             }
         } else {
-            let (kind, min) = if r.command.op == GET_DISPLAY_INFO {
-                (0x1101, 408)
-            } else {
-                (0x1100, 24)
+            let (kind, expected) = match r.command.op {
+                GET_DISPLAY_INFO => (0x1101, 408),
+                CREATE_2D | ATTACH if response[0] == OUT_OF_MEMORY => (OUT_OF_MEMORY, 24),
+                _ => (0x1100, 24),
             };
-            if !(min..=PAGE as u32).contains(&len)
+            if len != expected
                 || response[0] != kind
-                || response[1] & 1 == 0
+                || response[1] != 1
                 || response[2..4] != r.command.header(r.fence)[2..4]
             {
                 return Err(Invalid);
@@ -156,6 +225,29 @@ impl Requests {
 mod tests {
     use super::*;
     use std::vec;
+
+    #[test]
+    fn fragmented_attach_has_exact_length_and_final_page() {
+        let mut body = [0; 14];
+        let a = Attachment::new(8192 + 19, 2).unwrap();
+        let pages = [0x1000, 0x78_0010_8000, 0x3000];
+        a.encode(7, &pages, &mut body).unwrap();
+        assert_eq!(
+            body,
+            [
+                7, 3, 0x1000, 0, 4096, 0, 0x108000, 0x78, 4096, 0, 0x3000, 0, 19, 0
+            ]
+        );
+        assert!(a.encode(7, &pages[..2], &mut body).is_err());
+        assert!(a.encode(7, &[0; 4], &mut body).is_err());
+        assert!(a.encode(7, &[0, 42, 0], &mut body).is_err());
+        assert!(a.encode(7, &pages, &mut body[..13]).is_err());
+        assert!(a.encode(0, &pages, &mut body).is_err());
+        assert!(Attachment::new(0, 2).is_err());
+        assert!(Attachment::new(u64::MAX, 128).is_err());
+        assert!(Attachment::new(2400 * 4096, 10).is_err());
+        assert!(Attachment::new(2400 * 4096, 11).is_ok());
+    }
 
     fn request(op: u32, body: &[u32]) -> Request {
         Request {
@@ -221,6 +313,42 @@ mod tests {
     }
 
     #[test]
+    fn lost_irq_recheck_never_renews_a_live_deadline_or_wakes_an_idle_driver() {
+        let mut work = Requests::default();
+        let mut transfer = request(TRANSFER, &[0; 8]);
+        transfer.deadline = 21_000_000;
+        assert_eq!(work.next_wake(0), Ok(None));
+        work.insert(transfer).unwrap();
+        assert_eq!(work.next_wake(0), Ok(Some(10_000_000)));
+        assert_eq!(work.next_wake(10_000_000), Ok(Some(20_000_000)));
+        for now in 20_999_900..21_000_000 {
+            assert_eq!(work.next_wake(now), Ok(Some(transfer.deadline)));
+        }
+        assert_eq!(work.next_wake(21_000_000), Err(Invalid));
+        assert_eq!(work.deadline(), Some(transfer.deadline));
+        // Expiry is never a completion or authorization to reuse storage.
+        assert!(!work.available(transfer.command, 128));
+    }
+
+    #[test]
+    fn a_late_cursor_interrupt_cannot_renew_or_complete_the_other_queue() {
+        let mut work = Requests::default();
+        let mut cursor = request(MOVE_CURSOR, &[0; 8]);
+        cursor.deadline = 15_000_000;
+        let mut transfer = request(TRANSFER, &[0; 8]);
+        transfer.deadline = 99_000_000;
+        transfer.fence += 1;
+        work.insert(cursor).unwrap();
+        work.insert(transfer).unwrap();
+        assert_eq!(work.drain_deadline(), Some(cursor.deadline));
+        let recheck = work.next_wake(0).unwrap().unwrap();
+        assert_eq!(work.complete(CURSOR, 9, 5, 0, &[0; 12]), Ok(cursor));
+        assert_eq!(work.next_wake(recheck), Ok(Some(cursor.deadline)));
+        assert_eq!(work.complete(CURSOR, 9, 5, 0, &[0; 12]), Err(Invalid));
+        assert_eq!(work.next_wake(cursor.deadline), Err(Invalid));
+    }
+
+    #[test]
     fn display_requires_the_complete_response() {
         let mut work = Requests::default();
         let r = request(GET_DISPLAY_INFO, &[]);
@@ -230,5 +358,28 @@ mod tests {
         work.insert(r).unwrap();
         assert_eq!(work.complete(CONTROL, 9, 5, 407, &info), Err(Invalid));
         assert_eq!(work.complete(CONTROL, 9, 5, 408, &info), Ok(r));
+    }
+
+    #[test]
+    fn only_a_fenced_setup_refusal_can_be_rolled_back_without_reset() {
+        let mut work = Requests::default();
+        let mut reply = [0; 12];
+        reply[..4].copy_from_slice(&[OUT_OF_MEMORY, 1, 0x89ab_cdef, 0x1234_5678]);
+        for r in [
+            request(CREATE_2D, &[0; 4]),
+            request(ATTACH, &[1, 1, 0, 0, 4096, 0]),
+        ] {
+            work.insert(r).unwrap();
+            for i in 0..4 {
+                let mut bad = reply;
+                bad[i] ^= 2;
+                assert_eq!(work.complete(CONTROL, 9, 5, 24, &bad), Err(Invalid));
+            }
+            assert_eq!(work.complete(CONTROL, 9, 5, 25, &reply), Err(Invalid));
+            assert_eq!(work.complete(CONTROL, 9, 5, 24, &reply), Ok(r));
+        }
+        work.insert(request(TRANSFER, &[0; 8])).unwrap();
+        assert_eq!(work.complete(CONTROL, 9, 5, 24, &reply), Err(Invalid));
+        assert_eq!(work.deadline(), Some(91));
     }
 }

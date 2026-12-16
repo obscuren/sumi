@@ -51,6 +51,8 @@ pub(super) struct Gate {
     secret: Zeroizing<String>,
     password: bool,
     armed: bool,
+    lock_required: bool,
+    visible_since: Option<u64>,
     dirty: bool,
     until: Option<u64>,
     next: Option<Kind>,
@@ -69,17 +71,27 @@ impl Gate {
             secret: Zeroizing::new(String::with_capacity(PASSWORD_MAX)),
             password: false,
             armed: false,
+            lock_required: false,
+            visible_since: None,
             dirty: true,
             until: None,
             next: None,
         }
     }
     fn enter(&mut self, phase: Phase) {
+        // A late link or logout reply cannot reopen an authenticated
+        // session after display loss. Finish that IPC before asking logind
+        // for its lock, preserving the original serial.
+        if self.lock_required && matches!(phase, Phase::Open | Phase::LinkFailed) {
+            self.request(Kind::Lock, Phase::Locking);
+            return;
+        }
         self.phase = phase;
         self.pressed = None;
         self.secret.zeroize();
         self.until = None;
         self.armed = false;
+        self.visible_since = None;
         self.dirty = true;
         self.password = self.user.is_some();
         if self.user.is_none() {
@@ -88,6 +100,7 @@ impl Gate {
     }
     fn interrupt(&mut self) {
         self.armed = false;
+        self.visible_since = None;
         self.dirty = true;
         match self.phase {
             Phase::Checking => {
@@ -110,6 +123,7 @@ impl Gate {
         self.phase = phase;
         self.until = None;
         self.armed = false;
+        self.visible_since = None;
         self.dirty = true;
     }
     fn key(&mut self, code: u16, held: u16, now: u64) {
@@ -211,8 +225,20 @@ impl State {
     }
     pub fn poll_login(&mut self, now: u64) {
         if self.login_deadline().is_some_and(|t| t <= now) {
-            self.interrupt_login();
+            self.interrupt_form();
         }
+    }
+    /// A timeout or a lost reader may dismiss a protected form without
+    /// switching screens. Fence ordinary input until its replacement is
+    /// visible and tell the caller whether we already reset the seat.
+    pub(super) fn interrupt_form(&mut self) -> bool {
+        let protected = self.protected();
+        self.interrupt_login();
+        if protected && !self.protected() {
+            self.switch_form();
+            return true;
+        }
+        false
     }
     pub fn form(&self) -> Option<Form<'_>> {
         let g = self.gate.as_ref()?;
@@ -225,12 +251,52 @@ impl State {
             pointer: g.pointer,
         })
     }
-    pub fn login_painted(&mut self) {
+    /// Consume only the dirtiness painted into this upload. Input arriving
+    /// after dispatch can dirty the same phase again before completion.
+    pub fn login_drawn(&mut self) {
         if let Some(g) = self.gate.as_mut()
             && self.front == DESKTOP
         {
-            g.armed = true;
             g.dirty = false;
+        }
+    }
+    pub fn login_displayed(&mut self, phase: Phase, now: u64) -> bool {
+        if let Some(g) = self.gate.as_mut()
+            && self.front == DESKTOP
+            && g.phase == phase
+            // Escape can replace a password with a name field in the
+            // same phase and epoch. Only its own draw clears dirtiness.
+            // Edits on an already visible form may remain queued.
+            && (g.armed || !g.dirty)
+            && !self.output_blocked
+        {
+            if !g.armed {
+                g.visible_since = Some(now);
+            }
+            g.armed = true;
+            return true;
+        }
+        false
+    }
+    #[cfg(test)]
+    pub fn login_painted(&mut self) {
+        if let Some(phase) = self.form().map(|f| f.phase) {
+            self.login_drawn();
+            self.login_displayed(phase, 0);
+        }
+    }
+    pub(super) fn lock_output(&mut self) {
+        if let Some(g) = self.gate.as_mut()
+            && g.user.is_some()
+            && !matches!(
+                g.phase,
+                Phase::Entry | Phase::Checking | Phase::Refused | Phase::Offline
+            )
+        {
+            g.lock_required = true;
+            if g.phase == Phase::Open {
+                g.request(Kind::Lock, Phase::Locking);
+            }
         }
     }
     pub(super) fn interrupt_login(&mut self) {
@@ -241,7 +307,12 @@ impl State {
     pub(super) fn login_pointer(&mut self, e: &InputEvent) {
         let Some(g) = self.gate.as_mut() else { return };
         let (w, h) = (self.config.width, self.config.full_height);
-        if w < 420 || h < 500 || !g.armed || !matches!(g.phase, Phase::Entry | Phase::Refused) {
+        if g.visible_since.is_some_and(|t| e.time_ns <= t)
+            || w < 420
+            || h < 500
+            || !g.armed
+            || !matches!(g.phase, Phase::Entry | Phase::Refused)
+        {
             return;
         }
         let (x, y) = g.pointer.get_or_insert((w / 2, h / 2));
@@ -292,6 +363,9 @@ impl State {
         let Some(g) = self.gate.as_mut() else {
             return false;
         };
+        if g.phase != Phase::Open && g.visible_since.is_some_and(|t| e.time_ns <= t) {
+            return true;
+        }
         let previous = g.phase;
         if g.phase == Phase::Open {
             if held != mods::CTRL | mods::ALT {
@@ -341,13 +415,23 @@ impl State {
                 Phase::Confirm | Phase::Link | Phase::Locking | Phase::Ending | Phase::Open
             )
         {
-            self.cancel_review();
-            self.cancel_desktop_boxes();
-            self.reset_desktop();
+            self.switch_form();
+        }
+        true
+    }
+    // Both brokers and keyboard shortcuts can change the protected form.
+    // Once hidden, an armed approval must never accept another keystroke.
+    fn switch_form(&mut self) {
+        if self.front == DESKTOP {
+            self.hide_private_input();
+        }
+        self.cancel_review();
+        self.cancel_desktop_boxes();
+        self.reset_desktop();
+        if self.front == DESKTOP {
             self.out.push(Action::Clear);
             self.out.push(Action::Row);
         }
-        true
     }
     pub fn login_message(&mut self, buf: &mut [u8; CAP]) -> Result<Option<usize>, Status> {
         let Some(g) = self.gate.as_mut() else {
@@ -397,19 +481,19 @@ impl State {
             (Phase::Waiting | Phase::ForceConfirm | Phase::Ending, Kind::Refused) => {
                 g.enter(Phase::Open)
             }
-            (Phase::Locking, Kind::Locked) => g.enter(Phase::Entry),
+            (Phase::Locking, Kind::Locked) => {
+                g.lock_required = false;
+                g.enter(Phase::Entry);
+            }
             (_, Kind::Ended) => {
+                g.lock_required = false;
                 g.ticket = [0; 16];
                 g.user = None;
                 g.enter(Phase::Entry);
             }
             _ => return Ok(false),
         }
-        self.reset_desktop();
-        if self.front == DESKTOP {
-            self.out.push(Action::Clear);
-            self.out.push(Action::Row);
-        }
+        self.switch_form();
         Ok(true)
     }
 }

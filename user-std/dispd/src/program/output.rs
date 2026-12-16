@@ -3,6 +3,10 @@
 use super::*;
 #[cfg(feature = "desktop-tests")]
 mod check;
+mod link;
+use dispd::scanout::{Event, Frame};
+use link::Link;
+use sumi_proto::scanout::pool::SLOTS;
 use sumi_proto::{
     OK,
     scanout::{BGRX, CAP_MODE, Command, Mode, RGBX},
@@ -16,6 +20,7 @@ pub(super) enum Output {
     },
     Virtio {
         mode: Mode,
+        link: Box<Link>,
         pixels: Handle,
         linear: &'static mut [u32],
         channel: Option<Handle>,
@@ -25,15 +30,15 @@ pub(super) enum Output {
     },
 }
 
-fn bind(ch: Handle, mode: Mode, pixels: Handle) -> Result<u32, Error> {
+fn exchange_owned(
+    link: &mut Link,
+    ch: Handle,
+    cmd: Command,
+    pixels: Handle,
+) -> Result<Option<(u32, sumi_proto::Stamp)>, Error> {
+    let (request, msg) = link.stream.setup(cmd).ok_or(Error::Invalid)?;
     // Transfer only read/write for DMA pinning, never duplication, mapping
     // or execution rights. Keep the writer's handle across driver restarts.
-    exchange(ch, Command::SetMode(mode), pixels)
-}
-
-fn exchange(ch: Handle, cmd: Command, pixels: Handle) -> Result<u32, Error> {
-    let mut msg = cmd.encode().map_err(|_| Error::Invalid)?;
-    set_txid(&mut msg, 1).map_err(|_| Error::Invalid)?;
     let transfer = handle_duplicate(pixels, rights::READ | rights::WRITE | rights::TRANSFER)?;
     channel_write(ch, &msg, &[transfer]).inspect_err(|_| close(&[transfer]))?;
     wait_one(
@@ -44,11 +49,18 @@ fn exchange(ch: Handle, cmd: Command, pixels: Handle) -> Result<u32, Error> {
     let mut reply = [0; 20];
     let mut info = MsgInfo::default();
     channel_read(ch, &mut reply, &mut [], &mut info)?;
-    if Header::decode(&reply) != Header::decode(&msg) {
+    let response = Header::decode(&reply).map_err(|_| Error::Invalid)?;
+    if link.owner.is_some_and(|s| s != info.stamp) || info.stamp.pid == 0 || info.handles != 0 {
+        return Err(Error::Invalid);
+    }
+    if response == request.reply(UNSUPPORTED) && info.bytes == 16 {
+        return Ok(None);
+    }
+    if response != request {
         return Err(Error::Invalid);
     }
     if matches!(cmd, Command::Cursor { .. }) && info.bytes == 16 {
-        return Ok(0);
+        return Ok(Some((0, info.stamp)));
     }
     if info.bytes != 20 {
         return Err(Error::Invalid);
@@ -57,7 +69,7 @@ fn exchange(ch: Handle, cmd: Command, pixels: Handle) -> Result<u32, Error> {
     if caps & CAP_MODE == 0 {
         return Err(Error::Invalid);
     }
-    Ok(caps)
+    Ok(Some((caps, info.stamp)))
 }
 
 fn present(ch: Handle, rect: Rect) -> Result<(), Error> {
@@ -126,10 +138,18 @@ impl Output {
         let addr = vm::map_anywhere(pixels, size, MAP_WRITE)?;
         // SAFETY: private mapping of exactly stride * height words, retained
         // for the display lifetime. Only this thread writes it. The device
-        // reads synchronously on Present, before any subsequent writes.
+        // reads only while a private flight freezes all framebuffer writers.
         let fb = unsafe { std::slice::from_raw_parts_mut(addr as *mut u32, (size / 4) as usize) };
         let ch = open_device(log, view, "/dev/gpu0", "GPU").ok_or(Error::PeerClosed)?;
-        let caps = bind(ch, mode, pixels)?;
+        let mut link = Box::<Link>::default();
+        let caps = link.configure(ch, mode, pixels)?.ok_or(Error::Invalid)?;
+        #[cfg(feature = "desktop-tests")]
+        if let Some(fault) =
+            std::env::args().find_map(|arg| sumi_proto::scanout::fault::Fault::named(&arg))
+        {
+            // Arm only on initial setup. A rebind must be free of faults.
+            link.inject(ch, fault)?;
+        }
         // The second output is a recovery surface, never a stale session.
         linear.fill(0);
         let _ = debug_format(
@@ -142,6 +162,7 @@ impl Output {
         Ok((
             Self::Virtio {
                 mode,
+                link,
                 pixels,
                 linear,
                 channel: Some(ch),
@@ -151,6 +172,243 @@ impl Output {
             },
             fb,
         ))
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn small(&self) -> bool {
+        matches!(self, Self::Virtio{ link,.. } if link.small)
+    }
+
+    /// Exercise a real drained mode change with a different private backing.
+    /// The console geometry is fixed at boot. Restore it before any protected draw.
+    #[cfg(feature = "desktop-tests")]
+    pub fn change_mode(&mut self, small: bool) -> Result<(), Error> {
+        self.try_mode(small)?.then_some(()).ok_or(Error::Invalid)
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn try_mode(&mut self, small: bool) -> Result<bool, Error> {
+        use sumi_proto::scanout::pool::Request;
+        let Self::Virtio {
+            channel: Some(ch),
+            mode,
+            link,
+            damage,
+            pixels,
+            ..
+        } = self
+        else {
+            return Err(Error::Invalid);
+        };
+        if link.stream.pending() || link.stream.visible().is_some() {
+            return Err(Error::Invalid);
+        }
+        let target = if small {
+            Mode {
+                width: 640,
+                height: 480,
+                stride: 640,
+                format: mode.format,
+            }
+        } else {
+            *mode
+        };
+        let refusal = match link.control(*ch, Request::TestMode(target), &[])? {
+            OK => false,
+            UNSUPPORTED => true,
+            _ => return Err(Error::Invalid),
+        };
+        // Reserve before retiring the old pool. A definite refusal keeps
+        // the prior private mode and rebuilds its seat at a new generation.
+        let candidate = if refusal {
+            None
+        } else if small {
+            vmo_create(target.bytes().map_err(|_| Error::Invalid)?).ok()
+        } else {
+            Some(*pixels)
+        };
+        let configured = (|| {
+            link.retire(*ch)?;
+            let Some(v) = candidate else { return Ok(None) };
+            link.configure(*ch, target, v)
+        })();
+        if small && let Some(v) = candidate {
+            close(&[v]);
+        }
+        if configured?.is_none() {
+            return Ok(false);
+        }
+        link.small = small;
+        *damage = (!small).then_some(mode.full());
+        Ok(true)
+    }
+
+    pub fn install(&mut self, port: Handle) {
+        if let Self::Virtio { link, .. } = self {
+            link.port = Some(port);
+        }
+    }
+    pub fn busy(&self) -> bool {
+        matches!(self,Self::Virtio{link,..} if link.stream.pending() || link.reset_needed)
+    }
+    pub fn private_busy(&self) -> bool {
+        matches!(self,Self::Virtio{link,..} if link.stream.private() || link.reset_needed)
+    }
+    pub fn safe(&self) -> bool {
+        match self {
+            Self::Linear { .. } => true,
+            Self::Virtio { link, channel, .. } => channel.is_some() && !link.failed,
+        }
+    }
+    pub fn lost(&mut self, log: Handle, e: Error) {
+        if let Self::Virtio {
+            link,
+            channel,
+            damage,
+            mode,
+            next,
+            ..
+        } = self
+        {
+            if let Some(ch) = channel.take() {
+                close(&[ch]);
+            }
+            *damage = Some(mode.full());
+            *next = deadline_after(SECOND);
+            **link = Link {
+                port: link.port,
+                failed: true,
+                reset_needed: true,
+                ..Link::default()
+            };
+            let _ = debug_format(
+                log,
+                format_args!("GPU present failed {e:?}, using boot display"),
+            );
+        }
+    }
+    /// During an outage the display loop writes only to the independently
+    /// claimed boot head. Never write into a potentially pinned old image.
+    pub fn take_loss(&mut self, fb: &mut &'static mut [u32]) -> bool {
+        if let Self::Virtio { link, linear, .. } = self
+            && std::mem::take(&mut link.reset_needed)
+        {
+            std::mem::swap(fb, linear);
+            fb.fill(0);
+            return true;
+        }
+        false
+    }
+    /// The GPU serializes ownership. A fresh SetMode cannot succeed
+    /// until previous access was retired or the device reset.
+    pub fn take_return(&mut self, fb: &mut &'static mut [u32]) -> bool {
+        if let Self::Virtio { link, linear, .. } = self
+            && std::mem::take(&mut link.returning)
+        {
+            std::mem::swap(fb, linear);
+            linear.fill(0);
+            fb.fill(0);
+            return true;
+        }
+        false
+    }
+    pub fn capable(&self) -> bool {
+        matches!(self,Self::Virtio{link,channel:Some(_),..} if link.capable)
+    }
+    pub fn import(
+        &mut self,
+        seat_id: u64,
+        size: (u32, u32),
+        vm: [Handle; SLOTS],
+        log: Handle,
+    ) -> Result<bool, Error> {
+        let Self::Virtio {
+            channel: Some(ch),
+            mode,
+            link,
+            ..
+        } = self
+        else {
+            return Ok(false);
+        };
+        let tight = Mode {
+            width: size.0,
+            height: size.1,
+            stride: size.0,
+            format: mode.format,
+        };
+        let importing = link.imported != Some(seat_id);
+        if !link.import(*ch, tight, seat_id, vm)? {
+            return Ok(false);
+        }
+        if importing {
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "GPU imported generation={} {}x{} slots=2",
+                    seat_id, size.0, size.1
+                ),
+            );
+        }
+        Ok(true)
+    }
+    pub fn submit(
+        &mut self,
+        f: Frame,
+        size: (u32, u32),
+        vm: [Handle; SLOTS],
+        r: Rect,
+        log: Handle,
+    ) -> Result<bool, Error> {
+        if !self.import(f.generation, size, vm, log)? {
+            return Ok(false);
+        }
+        let Self::Virtio {
+            link,
+            channel: Some(ch),
+            damage,
+            ..
+        } = self
+        else {
+            return Err(Error::Invalid);
+        };
+        link.submit(*ch, f, r)?;
+        // A direct first frame reconstructs every pixel. Pending private
+        // clears from the switch must not replace that frame on the next turn.
+        *damage = None;
+        Ok(true)
+    }
+    pub fn advance(
+        &mut self,
+        live: Option<(u64, u64)>,
+        notified: bool,
+    ) -> Result<Option<Event>, Error> {
+        let Self::Virtio {
+            channel: Some(ch),
+            link,
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+        link.fence(*ch, live)?;
+        let event = link.poll(*ch, notified)?;
+        if let Some(Event::Retired(dispd::scanout::Reader::Private, true)) = event {
+            link.failed = false;
+        }
+        Ok(event)
+    }
+    pub fn release_pool(&mut self, seat_id: Option<u64>) -> Result<(), Error> {
+        if let Self::Virtio {
+            link,
+            channel: Some(ch),
+            ..
+        } = self
+            && link.imported != seat_id
+            && link.imported.is_some()
+            && !link.stream.pending()
+        {
+            link.retire(*ch)?;
+        }
+        Ok(())
     }
     /// Did another writer touch the image since the last flush? Direct
     /// scanout only needs a dirty bit, buffered scanout has a rectangle.
@@ -200,6 +458,7 @@ impl Output {
     pub fn flush(&mut self, log: Handle, view: Handle, fb: &[u32]) -> u64 {
         let Self::Virtio {
             mode,
+            link,
             pixels,
             linear,
             channel,
@@ -213,25 +472,69 @@ impl Output {
             }
             return WAIT_FOREVER;
         };
+        if link.reset_needed {
+            return 0;
+        }
+        if let Some(at) = link.stream.deadline() {
+            return at;
+        }
         let now = clock_get();
         if now >= *next {
             *next = now.saturating_add(SECOND);
             if channel.is_none() {
-                if let Ok((ch, _)) = ns::open(view, "/dev/gpu0", 0, deadline_after(REOPEN_NS)) {
-                    if bind(ch, *mode, *pixels).is_ok() {
-                        // Do not leave a previously unlocked session readable
-                        // on the separate boot head after recovery.
-                        linear.fill(0);
+                let node = "/dev/gpu0";
+                #[cfg(feature = "desktop-tests")]
+                let node = if std::env::args().any(|a| a == "no-rebind") {
+                    let _ = debug_write(log, "testing unavailable GPU node");
+                    "/dev/test-no-gpu"
+                } else {
+                    node
+                };
+                if let Ok((ch, _)) = ns::open(view, node, 0, deadline_after(REOPEN_NS)) {
+                    let mut replacement = Link {
+                        port: link.port,
+                        failed: true,
+                        ..Link::default()
+                    };
+                    if matches!(replacement.configure(ch, *mode, *pixels), Ok(Some(_))) {
+                        #[cfg(feature = "desktop-tests")]
+                        if std::env::args().any(|a| a == "exhaust-restarts")
+                            && replacement
+                                .inject(ch, sumi_proto::scanout::fault::Fault::Transfer)
+                                .is_err()
+                        {
+                            close(&[ch]);
+                            return *next;
+                        }
+                        **link = replacement;
                         *channel = Some(ch);
                         *damage = Some(mode.full());
                         let _ = debug_write(log, "GPU reopened, restoring scanout");
+                        if link.port.is_some() {
+                            link.returning = true;
+                            return 0;
+                        }
+                        linear.fill(0);
                     } else {
                         close(&[ch]);
                     }
                 }
             } else if channel.is_some_and(|ch| wait_one(ch, SIG_PEER_CLOSED, 0).is_ok()) {
-                *damage = Some(mode.full());
+                self.lost(log, Error::PeerClosed);
+                return 0;
             }
+        }
+        if channel.is_none() && link.port.is_some() {
+            // The mapping used by CPU writers is already the boot head.
+            *damage = None;
+            return *next;
+        }
+        if link.stream.visible().is_some() {
+            return *next;
+        }
+        #[cfg(feature = "desktop-tests")]
+        if link.small {
+            return *next;
         }
         // Batch tiny repeated console damage (e.g. a blinking cell). Large
         // changes, including every protected screen, bypass this deadline.
@@ -243,6 +546,16 @@ impl Output {
         };
         *refresh = now.saturating_add(16 * MS);
         if let Some(ch) = *channel {
+            if link.port.is_some() {
+                match link.private(ch, r) {
+                    Ok(()) => return link.stream.deadline().unwrap_or(*next),
+                    Err(e) => {
+                        self.lost(log, e);
+                        return 0;
+                    }
+                }
+            }
+            // The isolated boot probe runs before the display port exists.
             match present(ch, r) {
                 Ok(()) => return *next,
                 Err(e) => {

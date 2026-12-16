@@ -267,6 +267,9 @@ impl Consent {
             fill(dst, stride, i64::from(self.x) - r, self.y.into(), len, 1, c);
             fill(dst, stride, self.x.into(), i64::from(self.y) - r, 1, len, c);
         }
+        true
+    }
+    pub fn needs_arm(&self) -> bool {
         self.armed.is_none()
     }
     pub fn arm(&mut self, now: u64) {
@@ -276,6 +279,16 @@ impl Consent {
     }
 }
 impl State {
+    /// The caller can still owe a consent reply while waiting for a
+    /// private reader. Only an active review has an input deadline.
+    pub fn interaction_deadline(&self, display: u64, review: Option<u64>) -> u64 {
+        review
+            .filter(|_| self.reviewing())
+            .into_iter()
+            .chain(self.login_deadline())
+            .chain(self.start_deadline())
+            .fold(display, u64::min)
+    }
     pub fn reviewing(&self) -> bool {
         self.consent.is_some()
     }
@@ -335,6 +348,7 @@ impl State {
     }
     pub fn end_review(&mut self, choice: Choice) {
         if let Some(review) = self.consent.take() {
+            self.hide_private_input();
             self.reset_desktop();
             if choice == Choice::Once
                 && let Some((id, w)) = review.watch
@@ -348,6 +362,13 @@ impl State {
             self.out.push(Action::Clear);
             self.out.push(Action::Row);
         }
+    }
+    /// Only one caller can own consent. Drain its answer synchronously
+    /// before releasing the slot, including a decision queued while an
+    /// upload was pending. Tokens are local to the caller and can recur.
+    pub fn review_caller_gone(&mut self) {
+        self.cancel_review();
+        self.out.retain(|a| !matches!(a, Action::Consent { .. }));
     }
     pub fn cancel_review(&mut self) {
         self.end_review(Choice::Cancel)

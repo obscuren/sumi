@@ -19,6 +19,7 @@ pub struct Presentation {
     loan: Option<Loan>,
     queued: Option<seat::Submit>,
     outcome_sent: bool,
+    direct_done: bool,
     backend_ns: u64,
     work: Option<SeatDamage>,
     rect: usize,
@@ -29,9 +30,92 @@ pub struct Presentation {
     /// Successful source reads and destination writes for this submission.
     pub read_bytes: u64,
     pub written_bytes: u64,
+    #[cfg(feature = "desktop-tests")]
+    pub copy_started_ns: u64,
+    #[cfg(feature = "desktop-tests")]
+    pub read_calls: u64,
+    #[cfg(feature = "desktop-tests")]
+    pub copy_epoch: u64,
 }
 
 impl Presentation {
+    /// A complete CPU-published image can be loaned without reading
+    /// any source pixels. The outstanding work stays here through the
+    /// driver reply, including a concurrent seat withdrawal.
+    pub fn direct(
+        &self,
+        state: &SeatState,
+    ) -> Option<(crate::scanout::Frame, sumi_proto::screen::Rect)> {
+        let loan = self.loan?;
+        let work = self.work.as_ref()?;
+        if !state.enabled
+            || state.watch.is_some()
+            || state.epoch != loan.epoch
+            || self.rect != 0
+            || self.row != 0
+        {
+            return None;
+        }
+        let mut iter = work.damage.rects.iter();
+        let mut r = *iter.next()?;
+        for next in iter {
+            let right = (r.x + r.w).max(next.x + next.w);
+            let bottom = (r.y + r.h).max(next.y + next.h);
+            r.x = r.x.min(next.x);
+            r.y = r.y.min(next.y);
+            r.w = right - r.x;
+            r.h = bottom - r.y;
+        }
+        Some((
+            crate::scanout::Frame {
+                generation: loan.generation,
+                epoch: loan.epoch,
+                slot: loan.slot,
+                submission: work.submission,
+            },
+            r,
+        ))
+    }
+    pub fn retire_direct(
+        &mut self,
+        frame: crate::scanout::Frame,
+        shown: bool,
+        ready: u64,
+        now: u64,
+    ) -> Result<(), Status> {
+        let loan = self.loan.ok_or(BAD_MESSAGE)?;
+        let work = self.work.as_ref().ok_or(BAD_MESSAGE)?;
+        if (loan.generation, loan.epoch, loan.slot, work.submission)
+            != (frame.generation, frame.epoch, frame.slot, frame.submission)
+        {
+            return Err(BAD_MESSAGE);
+        }
+        self.work = None;
+        self.owed = Some(SeatShown {
+            submission: frame.submission,
+            presented: shown,
+            time_ns: if shown { ready.max(1) } else { 0 },
+        });
+        self.finished(now);
+        self.direct_done = shown;
+        Ok(())
+    }
+    pub fn waiting_for_backend(&self) -> bool {
+        self.owed
+            .as_ref()
+            .is_some_and(|s| s.presented && self.backend_ns == 0)
+    }
+    pub fn backend_lost(&mut self) {
+        if let Some(s) = self.owed.as_mut()
+            && !self.outcome_sent
+        {
+            self.direct_done = false;
+            s.presented = false;
+            s.time_ns = 0;
+            self.backend_ns = 0;
+        }
+    }
+
     /// One replaceable state, ordered completion and release, one input
     /// batch. A failed input write cancels held input via a newer epoch.
     pub fn flush<E>(
@@ -41,12 +125,25 @@ impl Presentation {
         mut send: impl FnMut(&[u8]) -> Result<(), E>,
         invalid: impl Fn() -> E,
     ) -> Result<(), E> {
+        self.flush_ready(state, buf, &mut send, invalid, true)
+    }
+
+    /// Even during DMA, publish newer state and drain bounded input.
+    /// No outcome or release can cross the outstanding reader.
+    pub fn flush_ready<E>(
+        &mut self,
+        state: &mut crate::state::State,
+        buf: &mut [u8],
+        mut send: impl FnMut(&[u8]) -> Result<(), E>,
+        invalid: impl Fn() -> E,
+        ready: bool,
+    ) -> Result<(), E> {
         if let Some(msg) = state.pending_state() {
             let n = msg.encode(buf).map_err(|_| invalid())?;
             send(&buf[..n])?;
             state.sent_state();
         }
-        if let Some(msg) = &self.owed {
+        if ready && let Some(msg) = &self.owed {
             if let Some(Loan {
                 generation,
                 epoch,
@@ -54,31 +151,50 @@ impl Presentation {
             }) = self.loan
             {
                 let submission = msg.submission;
-                if !self.outcome_sent {
-                    let event = seat::Outcome {
+                if self.direct_done {
+                    // A validated direct completion retired the last DMA
+                    // reader. One atomic write conveys both independent
+                    // facts. Neither is consumed if the channel is full.
+                    let n = seat::DirectDone {
                         generation,
                         epoch,
                         slot,
                         submission,
-                        presented: msg.presented,
-                        copy_ns: msg.time_ns,
+                        ready_ns: msg.time_ns,
                         backend_ns: self.backend_ns,
-                    };
-                    let n = event.encode(buf).map_err(|_| invalid())?;
+                        released_ns: self.backend_ns,
+                    }
+                    .encode(buf)
+                    .map_err(|_| invalid())?;
                     send(&buf[..n])?;
-                    self.outcome_sent = true;
+                    self.direct_done = false;
+                } else {
+                    if !self.outcome_sent {
+                        let event = seat::Outcome {
+                            generation,
+                            epoch,
+                            slot,
+                            submission,
+                            presented: msg.presented,
+                            copy_ns: msg.time_ns,
+                            backend_ns: self.backend_ns,
+                        };
+                        let n = event.encode(buf).map_err(|_| invalid())?;
+                        send(&buf[..n])?;
+                        self.outcome_sent = true;
+                    }
+                    let n = seat::Release {
+                        generation,
+                        epoch,
+                        slot,
+                        submission,
+                    }
+                    .encode(buf)
+                    .map_err(|_| invalid())?;
+                    send(&buf[..n])?;
+                    self.outcome_sent = false;
                 }
-                let n = seat::Release {
-                    generation,
-                    epoch,
-                    slot,
-                    submission,
-                }
-                .encode(buf)
-                .map_err(|_| invalid())?;
-                send(&buf[..n])?;
                 self.loan = None;
-                self.outcome_sent = false;
             } else {
                 let n = msg.encode(buf).map_err(|_| invalid())?;
                 send(&buf[..n])?;
@@ -183,6 +299,12 @@ impl Presentation {
         self.backend_ns = 0;
         self.read_bytes = 0;
         self.written_bytes = 0;
+        #[cfg(feature = "desktop-tests")]
+        {
+            self.read_calls = 0;
+            self.copy_started_ns = 0;
+            self.copy_epoch = frame.epoch;
+        }
         self.work = Some(frame);
         self.rect = 0;
         self.row = 0;
@@ -198,13 +320,17 @@ impl Presentation {
         state: &SeatState,
         target: Target<'_>,
         mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Status>,
-        now: impl FnOnce() -> u64,
+        now: impl Fn() -> u64,
     ) -> Result<bool, Status> {
         let Some(work) = self.work.as_ref() else {
             return Ok(false);
         };
         let current = work.epoch == state.epoch && state.enabled;
         if current {
+            #[cfg(feature = "desktop-tests")]
+            if self.rect == 0 && self.row == 0 {
+                self.copy_started_ns = now();
+            }
             let r = work.damage.rects[self.rect];
             let Target {
                 fb,
@@ -233,6 +359,12 @@ impl Presentation {
             // until the kernel finishes the read. All bit patterns are valid.
             let bytes = unsafe {
                 std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<u8>(), len * 4)
+            };
+            #[cfg(feature = "desktop-tests")]
+            let mut read = |offset, bytes: &mut [u8]| {
+                read(offset, bytes)?;
+                self.read_calls += 1;
+                Ok::<_, Status>(())
             };
             if span == width && visible != 0 {
                 read((start * width * 4) as u64, bytes)?;
@@ -385,6 +517,8 @@ mod tests {
         );
         assert_eq!((p.read_bytes, p.written_bytes), (24, 24));
         assert_eq!(reads, [(4, 8), (20, 8), (36, 8)]);
+        #[cfg(feature = "desktop-tests")]
+        assert_eq!((p.copy_started_ns, p.read_calls, p.copy_epoch), (99, 3, 1));
         for row in fb.chunks(6).take(3) {
             assert_eq!(row, [42, 0, 0, 42, 42, 42]);
         }

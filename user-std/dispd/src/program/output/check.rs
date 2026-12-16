@@ -73,7 +73,10 @@ pub(super) fn run(
             format: BGRX,
         };
         let second = vmo_create(small.bytes().map_err(|_| Error::Invalid)?)?;
-        let caps = bind(ch, small, second)?;
+        let Output::Virtio { link, .. } = output else {
+            return Err(Error::Invalid);
+        };
+        let caps = link.configure(ch, small, second)?.ok_or(Error::Invalid)?;
         close(&[second]);
         present(ch, small.full())?;
         shot(log, "scanout 640x480 ready");
@@ -86,7 +89,8 @@ pub(super) fn run(
             pixels_bgra[i * 260..i * 260 + 4].fill(255);
         }
         sumi_rt::vmo_write(cursor, 0, &pixels_bgra)?;
-        exchange(
+        exchange_owned(
+            link,
             ch,
             Command::Cursor {
                 x: 8,
@@ -95,7 +99,8 @@ pub(super) fn run(
                 hot_y: 0,
             },
             cursor,
-        )?;
+        )?
+        .ok_or(Error::Invalid)?;
         close(&[cursor]);
         send(
             ch,
@@ -114,7 +119,7 @@ pub(super) fn run(
             },
         )?;
         send(ch, Command::Disable)?;
-        bind(ch, mode, pixels)?;
+        link.configure(ch, mode, pixels)?.ok_or(Error::Invalid)?;
         present(ch, mode.full())?;
         shot(log, "scanout cursor and restore ready");
     }

@@ -2994,7 +2994,7 @@ const LOGIN_ADMIN_BOOT: &[qemu::Step] = &[
         text: "front 2 matches its buffer",
     },
     qemu::Step::Type("test\n"),
-    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Secret(qemu::Protected("sumi-test-password\n")),
     qemu::Step::ExpectAtMost {
         tag: "accountd",
         text: "verify took",
@@ -3016,7 +3016,7 @@ const LOGIN_ADMIN_BOOT: &[qemu::Step] = &[
         text: "front 3 matches its buffer",
     },
     qemu::Step::Type("guest\n"),
-    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Secret(qemu::Protected("sumi-test-password\n")),
     qemu::Step::ExpectAtMost {
         tag: "accountd",
         text: "verify took",
@@ -3040,23 +3040,26 @@ const LOGIN_ADMIN_BOOT: &[qemu::Step] = &[
     // i8042 from its session on 2 while console 3 is in front: the admin box goes on 2, marks
     // it `admin`, and waits there (ruling K24: `after`).
     qemu::Step::Type("after 5 devctl restart i8042\n"),
+    qemu::Step::Forbid { tag: "dispd", text: "prompt on " },
     qemu::Step::Monitor("sendkey ctrl-alt-f3"),
     qemu::Step::Expect {
         tag: "dispd",
         text: "front 3 matches its buffer",
     },
-    qemu::Step::Expect {
-        tag: "dispd",
-        text: "prompt on 2",
-    },
+    // A background request may set its mark. It must not arm a hidden box.
     qemu::Step::Expect {
         tag: "dispd",
         text: "screen 2 mark admin",
     },
+    qemu::Step::Allow { tag: "dispd", text: "prompt on " },
     // The box takes the keys of screen 2 (never logged: the `Forbid` above); the grant is
     // `devd`'s, for one restart (ruling K23: the driver is `i8042`).
     qemu::Step::Monitor("sendkey ctrl-alt-f2"),
-    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Secret(qemu::Protected("sumi-test-password\n")),
     qemu::Step::Expect {
         tag: "privd",
         text: "devices.restart i8042 for test: granted (password)",
@@ -3087,7 +3090,7 @@ const LOGIN_ADMIN_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "prompt on 2",
     },
-    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Secret(qemu::Protected("sumi-test-password\n")),
     qemu::Step::Expect {
         tag: "privd",
         text: "devices.restart rtc for test: granted (password)",
@@ -3181,7 +3184,7 @@ const LOGIN_ADMIN_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "prompt on 2",
     },
-    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Secret(qemu::Protected("sumi-test-password\n")),
     qemu::Step::Expect {
         tag: "privd",
         text: "run-as-root devctl for test: granted (password)",
@@ -9959,9 +9962,9 @@ mod tests {
                         tag: "dispd",
                         text: "screen 2 mark login",
                     } => marked = true,
-                    qemu::Step::Type(text) => {
-                        assert!(marked, "{text:?} typed before the dialogue");
-                        assert!(qemu::type_keys(text).is_ok(), "{text:?}");
+                    qemu::Step::Type(text) | qemu::Step::Secret(qemu::Protected(text)) => {
+                        assert!(marked, "typing before the login dialogue");
+                        assert!(qemu::type_keys(text).is_ok(), "unsupported login key");
                     }
                     _ => {}
                 }

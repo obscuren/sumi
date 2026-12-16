@@ -27,14 +27,50 @@ impl Gpu {
     }
 }
 
-#[derive(Default, Copy, Clone)]
+#[derive(Default)]
 struct Profile {
+    stress: Option<String>,
     gpu: Gpu,
     check: bool,
+    fault: Option<Fault>,
+}
+#[derive(Clone, Copy)]
+enum Fault {
+    Driver(sumi_proto::scanout::fault::Fault),
+    NoRebind,
+    Exhaust,
+    Delay,
+    Disconnect,
+    Rollback,
 }
 static PROFILE: OnceLock<Profile> = OnceLock::new();
-fn profile() -> Profile {
-    PROFILE.get().copied().unwrap_or_default()
+fn profile() -> &'static Profile {
+    PROFILE.get_or_init(Profile::default)
+}
+
+pub fn stress_case() -> Option<&'static str> {
+    profile().stress.as_deref()
+}
+
+// Only an explicit fixture launch can replace the desktop walkthrough.
+// The same selection controls the guest's fault configuration.
+fn stress_for(args: &[String], requested: Option<String>) -> Option<String> {
+    requested.filter(|_| {
+        args.first().is_some_and(|s| s == "desktop")
+            && args.iter().any(|s| s == "--headless")
+            && !args.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "--login" | "--control" | "--terminal" | "--faults"
+                )
+            })
+    })
+}
+pub fn inject_driver() -> bool {
+    matches!(
+        profile().fault,
+        Some(Fault::Driver(_) | Fault::NoRebind | Fault::Exhaust)
+    )
 }
 pub fn checking() -> bool {
     profile().check
@@ -72,10 +108,31 @@ pub fn select(gpu: Gpu, selected: Option<Guest>, args: &[String]) -> Result<(), 
             preflight(guest, gpu)?;
         }
     }
+    let stress = stress_for(args, std::env::var("SUMI_GRAPHICS_STRESS").ok());
     PROFILE
         .set(Profile {
             gpu,
             check: args.first().is_some_and(|s| s == "gpu-check"),
+            fault: if gpu == Gpu::Virtio {
+                match stress.as_deref() {
+                    Some("power-stuck") => {
+                        Some(Fault::Driver(sumi_proto::scanout::fault::Fault::Stuck))
+                    }
+                    Some("power-crash") => {
+                        Some(Fault::Driver(sumi_proto::scanout::fault::Fault::Transfer))
+                    }
+                    Some("power-rebind") => Some(Fault::NoRebind),
+                    Some("exhaust") => Some(Fault::Exhaust),
+                    Some("disconnect") => Some(Fault::Disconnect),
+                    Some("overlap") => Some(Fault::Delay),
+                    Some("rollback") => Some(Fault::Rollback),
+                    Some(name) => sumi_proto::scanout::fault::Fault::named(name).map(Fault::Driver),
+                    _ => None,
+                }
+            } else {
+                None
+            },
+            stress,
         })
         .map_err(|_| "GPU already selected".to_string())
 }
@@ -158,7 +215,7 @@ pub fn configure(path: &str, data: &mut Vec<u8>) -> Result<(), String> {
         }
         "etc/services.conf" if virtio || checking() => {
             let conf = std::str::from_utf8(data).map_err(|e| e.to_string())?;
-            *data = display_config(conf, virtio, checking())?.into_bytes();
+            *data = configure_display(conf, virtio, checking(), profile().fault)?.into_bytes();
         }
         _ => (),
     }
@@ -167,14 +224,35 @@ pub fn configure(path: &str, data: &mut Vec<u8>) -> Result<(), String> {
 
 // Only extend the dispd section. Keep existing arguments (particularly
 // graphical, which must stay first) and all other service views intact.
+#[cfg(test)]
 pub(crate) fn display_config(text: &str, virtio: bool, check: bool) -> Result<String, String> {
+    configure_display(text, virtio, check, None)
+}
+fn configure_display(
+    text: &str,
+    virtio: bool,
+    check: bool,
+    fault: Option<Fault>,
+) -> Result<String, String> {
     let mut out = String::new();
     let mut display = false;
     let mut args = false;
     let mut bound = false;
+    let driver;
     let extra = match (virtio, check) {
         (true, true) => "virtio-gpu scanout-check",
-        (true, false) => "virtio-gpu",
+        (true, false) => match fault {
+            Some(Fault::Driver(f)) => {
+                driver = format!("virtio-gpu {}", f.name());
+                &driver
+            }
+            Some(Fault::NoRebind) => "virtio-gpu fail-transfer no-rebind",
+            Some(Fault::Exhaust) => "virtio-gpu fail-transfer exhaust-restarts",
+            Some(Fault::Delay) => "virtio-gpu delay-scanout",
+            Some(Fault::Rollback) => "virtio-gpu rollback-scanout",
+            Some(Fault::Disconnect) => "virtio-gpu disconnect-scanout",
+            None => "virtio-gpu",
+        },
         (false, true) => "scanout-check",
         (false, false) => return Ok(text.to_owned()),
     };
@@ -216,6 +294,28 @@ mod tests {
         crate::guest::options(s.split_whitespace().map(str::to_owned))
             .map(|(_, gpu, args)| (gpu, args))
     }
+    #[test]
+    fn inherited_stress_cannot_replace_the_walkthrough_in_the_suite() {
+        for name in ["bench", "mixed", "fail-stuck"] {
+            let case = |line: &str| stress_for(&parse(line).unwrap().1, Some(name.to_string()));
+            assert_eq!(
+                case("desktop --headless --gpu virtio").as_deref(),
+                Some(name)
+            );
+            for cmd in [
+                "test --all-arch",
+                "test --arch x86_64",
+                "desktop",
+                "desktop --headless --control",
+                "desktop --headless --terminal",
+                "desktop --headless --faults",
+                "desktop --headless --login",
+            ] {
+                assert_eq!(case(cmd), None, "{cmd}");
+            }
+        }
+    }
+
     #[test]
     fn selection() {
         assert_eq!(
@@ -259,6 +359,18 @@ mod tests {
             "[service dispd]\nargs = virtio-gpu\nns = /boot /dev/gpu0\n[service other]\nns = /boot\n"
         );
         assert_eq!(display_config(text, false, false).unwrap(), text);
+        let dropped = configure_display(text, true, false, Some(Fault::Disconnect)).unwrap();
+        assert_eq!(dropped.matches("disconnect-scanout").count(), 1);
+        assert!(dropped.contains("args = virtio-gpu disconnect-scanout\n"));
+        assert!(!data.contains("disconnect-scanout"));
+        for f in sumi_proto::scanout::fault::Fault::ALL {
+            let fault = Some(Fault::Driver(f));
+            let armed = configure_display(text, true, false, fault).unwrap();
+            assert!(armed.contains(&format!("args = virtio-gpu {}\n", f.name())));
+            assert_eq!(armed.matches(f.name()).count(), 1);
+            assert_eq!(configure_display(text, false, false, fault).unwrap(), text);
+            assert!(!data.contains(f.name()));
+        }
         assert!(display_config("[service devd]\nns = /boot\n", true, false).is_err());
         let graphical = "[service dispd]\nargs = graphical\nns = /boot\n";
         assert!(

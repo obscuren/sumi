@@ -1028,14 +1028,31 @@ fn compile_with(
     // the file, so the copies cost no space or time.)
     let images = root.join("target/sumi/images");
     fs::create_dir_all(&images).map_err(|e| format!("cannot create {}: {e}", images.display()))?;
+    // Limine keeps the x86 ELF resident. DWARF alone can consume the
+    // headroom for a second HD seat image during a terminal resize.
+    // Keep the full build for the debugger and use a distinct boot copy
+    // so compiling the other concurrent test images cannot replace it.
+    let terminal = !ktest && which == Ramdisk::Terminal;
     let kernel = images.join(if ktest {
         "sumi-kernel.ktest"
+    } else if terminal {
+        "sumi-kernel.terminal"
     } else {
         "sumi-kernel"
     });
     remove_file(&kernel)?;
     let built = root.join("target/kernel/x86_64-unknown-none/release/sumi-kernel");
-    fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
+    if terminal {
+        let objcopy = crate::doctor::LlvmTools::find()?
+            .ar
+            .with_file_name("llvm-objcopy");
+        run(Command::new(objcopy)
+            .arg("--strip-debug")
+            .arg(&built)
+            .arg(&kernel))?;
+    } else {
+        fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
+    }
     let made = made_files(root, accounts)?;
     let made_sys = system_data(root, which)?;
     let interactive = accounts == crate::accounts::Source::GraphicalOwner;
