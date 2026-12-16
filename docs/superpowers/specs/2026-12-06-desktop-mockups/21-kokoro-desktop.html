@@ -121,13 +121,28 @@ footer svg,#compact,.smallhide{display:none}
   #sheet.win aside button{border:0;padding:2px;font-size:12px}
   #sheet.win #history{flex:1}
 }
+#preferences{margin:auto;padding:0;background:transparent;border:0;width:min(865px,97vw);max-width:97vw;max-height:97dvh}
+#preferences::backdrop{background:#24242355}
+.identity{display:inline-flex;gap:5px;align-items:center;min-width:0;max-width:145px}
+.identity svg{flex:none}
+.identity span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.turn{grid-template-columns:minmax(72px,19%) minmax(0,1fr)}
+.turn b:last-of-type{color:var(--color)}
+.turn .identity{display:flex;align-items:flex-start}
+.answer{white-space:pre-line}
+#caption .identity svg{background:var(--paper);padding:1px}
+#task{max-width:145px}
+#settingsButton{margin-left:3px}
+#sheet.win footer .identity{display:none}
+@media(max-width:850px){footer .identity,.bar [data-win]{display:none}}
+@media(max-width:620px){#tools,.bar #switcher{display:none}.turn{grid-template-columns:1fr}}
 </style>
 <main class="screen" id="screen">
 <section id="sheet" aria-label="Kokoro">
-<div class="title" id="caption"><i class="sq"></i>Kokoro<button class="push raised" id="minimize" aria-label="Minimize Kokoro">_</button></div>
+<div class="title" id="caption"><span class="identity"></span><button class="push raised" id="minimize" aria-label="Minimize Kokoro">_</button></div>
 <div id="inside">
 
-<div class="flex"><button id="suggest"></button><span class="push optional">Files　 /　 2 invoices</span></div>
+<div class="flex"><button id="suggest"></button><span class="push optional">Files　 /　 2 invoices</span><button class="raised" id="settingsButton">Settings…</button></div>
 <div id="body">
 <div class="sunken" id="history" role="log" tabindex="0"></div>
 <aside class="sunken"><strong>Sources</strong>
@@ -138,7 +153,7 @@ footer svg,#compact,.smallhide{display:none}
 
 </div>
 <footer class="flex">
-<i class="sq"></i><strong>Kokoro</strong>
+<strong class="identity"></strong>
 <form><input class="sunken" aria-label="Open or ask" autocomplete="off"><button class="raised" id="send">Ask ↵</button></form>
 <button class="raised" id="fresh">New</button><button class="raised" id="pop">Pop out</button><button class="raised" id="compact">Fold</button><button class="raised" id="hide">Hide<span class="optional">　Esc</span></button>
 </footer>
@@ -185,10 +200,13 @@ Send the final figures to the studio.</textarea></section>
 <button class="bbtn raised" data-win="notes">Edit</button>
 <button class="bbtn raised smallhide" data-win="paper">Preview</button>
 <button class="bbtn raised optional" data-win="terminal">Terminal</button>
-<button class="bbtn raised" id="task" hidden>Kokoro</button><span class="clock sunken push optional">jeff · Wed 16 Dec · 14:02</span><div id="tools"><button class="bbtn raised" id="closed">Closed</button>
+<button class="bbtn raised" id="preferencesButton">Settings</button>
+<button class="bbtn raised" id="task" hidden><span class="identity"></span></button><span class="clock sunken push optional">jeff · Wed 16 Dec · 14:02</span><div id="tools"><button class="bbtn raised" id="closed">Closed</button>
 <button class="bbtn raised" id="invoked">Runner</button>
 <button class="bbtn raised" id="chat">Conversation</button></div>
 </div></main>
+<dialog id="preferences" aria-label="Personal assistant settings"><div class="embedded"></div></dialog>
+<script src="kokoro-settings.js"></script>
 <script>
 const $=id=>document.getElementById(id)
 const root=$('screen'), field=document.querySelector('input'), log=$('history')
@@ -282,18 +300,58 @@ function preview(i){
     <tr><th>Amount due</th><th>€${total}</th></tr></table>`
 }
 document.querySelectorAll('[data-doc]').forEach(b=>b.onclick=()=>preview(+b.dataset.doc))
+const steps=code?[
+  ['Pass &title on line 3.', 'Change the parameter to text: &str.', 'Run cargo build again.'],
+  ['Borrow title at the call site.', 'Accept a string slice in print_title.', 'Review the diff before applying it.'],
+  ['Cloning allocates another string.', 'Borrowing reuses the original.', 'Use a clone if you need independent ownership.']
+]:[
+  ['North Paper billed €84.70.', 'Studio Ink billed €36.30.', 'Together that comes to €121.00.'],
+  ['North Paper cost €70 before tax.', 'Studio Ink cost €30 before tax.', 'The difference is €21 in VAT.'],
+  ['Compare €84.70 with €36.30.', 'Subtract the smaller amount to get €48.40.'],
+  ['North Paper is due 23 December.', 'Studio Ink is due 30 December.']
+]
+const brief=code?[
+  'Line 3 moves title before line 4 can use it.',
+  'Borrow title as &str.',
+  'Borrowing avoids a copy.'
+]:['€121.00 including VAT.', '€100.00 before VAT.', 'North Paper, by €48.40 including VAT.', '23 and 30 December.']
+let profile={...KokoroSettings.defaults}
+function decorate(label){
+  const text=document.createElement('span')
+  text.textContent=profile.assistant
+  label.title=profile.assistant
+  label.replaceChildren(KokoroSettings.icon(profile.pixels,15),text)
+}
+function styleTurn(turn){
+  decorate(turn.querySelector('.identity'))
+  const idx=Number(turn.dataset.example)
+  if(idx<0)return
+  const [first,...rest]=examples[idx][1].split(/(?<=\.) /)
+  const short=profile.detail==='Brief'?brief[idx]:first
+  turn.querySelector('.answer').textContent=KokoroSettings.format(profile,short,rest.join(' '),steps[idx],!turn.previousElementSibling)
+}
+function personalize(){
+  root.style.setProperty('--color',KokoroSettings.inks[profile.ink])
+  sheet.setAttribute('aria-label',profile.assistant)
+  $('minimize').setAttribute('aria-label','Minimize '+profile.assistant)
+  for(const label of document.querySelectorAll('#caption .identity,footer .identity,#task .identity'))decorate(label)
+  for(const turn of log.querySelectorAll('.turn'))styleTurn(turn)
+  log.scrollTop=log.scrollHeight
+}
 function answer(q){
   const idx=code?(/clone|copy/i.test(q)?2:/show|change|fix|patch/i.test(q)?1:/fail|build|error|borrow|why/i.test(q)?0:-1):[/spend|total|how much|sum/i,/before|without|excluding|net|vat|tax/i,/more|expensive|difference/i,/due|when/i]
     .map(r=>r.test(q)).lastIndexOf(true)
   const turn=document.createElement('div')
   turn.className='turn'
-  turn.innerHTML='<b>You</b><div></div><b>Kokoro</b><div></div>'
+  turn.innerHTML='<b>You</b><div></div><b class="identity"></b><div><span class="answer"></span></div>'
   turn.children[1].textContent=q
-  turn.children[3].textContent=idx<0?'This mockup has scripted replies. Try the suggested question above.':examples[idx][1]
+  turn.dataset.example=idx
+  if(idx<0)turn.querySelector('.answer').textContent='This mockup has scripted replies. Try the suggested question above.'
 
   log.querySelector('#empty')?.remove()
   if(code && idx===1)offerEdit(turn)
   log.append(turn)
+  styleTurn(turn)
   if(idx>=0)next=(idx+1)%examples.length
   field.value=''
   if(!expanded())setHeight(preferred)
@@ -337,6 +395,7 @@ $('compact').onclick=$('invoked').onclick=()=>show(compact)
 $('chat').onclick=()=>show(preferred)
 $('launcher').onclick=()=>show((detached?!sheet.hidden:lift)?0:resume)
 document.onkeydown=e=>{
+  if($('preferences').open)return
   if(e.key==='Escape')show(0)
   if((e.metaKey||e.ctrlKey)&&e.code==='Space'){e.preventDefault();$('launcher').click()}
 }
@@ -426,7 +485,7 @@ for(const win of document.querySelectorAll('.win,#sheet')){
 document.querySelectorAll('[data-win]').forEach(b=>b.onclick=()=>activate($(b.dataset.win)))
 function match(){
   const q=field.value.trim().toLowerCase()
-  return q && (code?['Files','Terminal','Edit']:['Files','Terminal','Edit','Preview']).find(app=>app.toLowerCase().startsWith(q))
+  return q && (code?['Settings','Files','Terminal','Edit']:['Settings','Files','Terminal','Edit','Preview']).find(app=>app.toLowerCase().startsWith(q))
 }
 function update(){
   field.placeholder=log.querySelector('.turn')?'Ask a follow-up or open an app…':code?'Open an app or ask about the build…':'Open an app or ask about the two invoices…'
@@ -437,6 +496,12 @@ field.oninput=update
 document.querySelector('form').onsubmit=e=>{
   e.preventDefault()
   const app=match()
+  if(app==='Settings'){
+    field.value=''
+    update()
+    $('settingsButton').click()
+    return
+  }
   if(app){
     const apps=code?{Edit:'codeEditor',Files:'project',Terminal:'console'}:{Edit:'notes',Preview:'paper'}
     activate($(apps[app]||app.toLowerCase()))
@@ -457,6 +522,16 @@ function clearThread(){
 $('fresh').onclick=()=>{clearThread();show(compact)}
 // Keep the newest reply above the field throughout a resize.
 new ResizeObserver(()=>{if(expanded())log.scrollTop=log.scrollHeight}).observe(log)
+const openSettings=KokoroSettings.mount($('preferences').firstElementChild,values=>{
+  profile=values
+  $('preferences').close()
+  if(!detached&&!lift)show(resume)
+  if(detached)activate(sheet)
+  personalize()
+  field.focus({preventScroll:true})
+})
+$('settingsButton').onclick=$('preferencesButton').onclick=()=>openSettings(profile)
+personalize()
 if(!code)preview(0)
 clearThread()
 setHeight(0)

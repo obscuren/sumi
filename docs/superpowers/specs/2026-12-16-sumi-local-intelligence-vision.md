@@ -4,7 +4,7 @@
 
 Sumi should understand what the user means by “this” and act across apps
 without requiring a cloud account. The desktop remains fully usable with
-no model installed. Kokoro is a working name. Model choice, compute backend,
+no model installed. Kokoro is the proposed default name. Model choice, compute backend,
 service boundaries and public APIs remain open.
 
 ## Preferred design — push-down runner with optional pop-out
@@ -49,6 +49,19 @@ shortcuts in the bottom bar are mockup controls.
 Earlier explorations of [launcher routing](2026-12-06-desktop-mockups/19-kokoro.html)
 and [alternative layouts](2026-12-06-desktop-mockups/20-kokoro-conversation.html)
 remain available for design history.
+
+## Personalizing the assistant
+
+Open **Settings** from the [desktop conversation](2026-12-06-desktop-mockups/21-kokoro-desktop.html#chat)
+or [try the standalone editor](2026-12-06-desktop-mockups/22-kokoro-settings.html).
+Apply updates the scripted replies, name and seal in the current thread,
+including its pop-out window and task button. The draft and pending changes
+survive. Escape dismisses the editor without applying changes.
+Choose a display name for the assistant and, optionally, how it should
+address you. Draw a small seal or choose a preset. Preview the same
+question with different tones and levels of detail. These preferences
+belong to the individual user and grant no additional access to their
+files or activity. The mockup keeps changes only until the page reloads.
 
 ## A first interaction
 
