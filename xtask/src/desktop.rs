@@ -275,9 +275,11 @@ pub(super) fn check(
         .each_ref()
         .map(|p| format!("screendump {} -f png", p.with_extension("png").display()));
     let extension_paths = ["perch", "perch-right", "tile"].map(|s| dir.join(format!("{s}.ppm")));
-    let extension_shots = extension_paths
-        .each_ref()
-        .map(|p| format!("screendump {}", p.display()));
+    let dimensions = if large {
+        MEASURE_RESOLUTION
+    } else {
+        (1280, 800)
+    };
     let policy_shots = policy_paths
         .each_ref()
         .map(|p| format!("screendump {}", p.display()));
@@ -788,7 +790,7 @@ pub(super) fn check(
         ]);
         layers::steps(&mut steps, &layer_shots);
         policy::steps(&mut steps, &policy_shots, large, &menu);
-        extensions::steps(&mut steps, &extension_shots);
+        extensions::steps(&mut steps, &extension_paths, dimensions);
         gallery::steps(&mut steps, &gallery_shots, &gallery_png, &controls);
         steps.extend([
             Await {
@@ -1573,11 +1575,6 @@ pub(super) fn check(
             Some(&monitor),
             &place.console,
         )?;
-        let dimensions = if large {
-            MEASURE_RESOLUTION
-        } else {
-            (1280, 800)
-        };
         check_trusted_row(
             &fs::read(watch_path).map_err(|e| e.to_string())?,
             dimensions,

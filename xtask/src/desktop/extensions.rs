@@ -1,6 +1,25 @@
 //! Public API only. The supervisor grants and revokes an independent job.
 use super::*;
-pub(super) fn steps<'a>(s: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 3]) {
+const PET: [u8; 3] = [241, 184, 90];
+const PAPER: [u8; 3] = [255, 239, 191];
+
+pub(super) fn steps<'a>(
+    s: &mut Vec<qemu::Step<'a>>,
+    paths: &'a [PathBuf; 3],
+    size: image::Resolution,
+) {
+    // The geometry event describes the new position. The frame containing
+    // the overlay can still be queued. Keep the final multi-pixel checks.
+    let visible = |index: usize, to, rgb| Screendump {
+        capture: &paths[index],
+        wait_for: Some(qemu::PixelMatch {
+            reference: qemu::PixelSource::Solid(rgb),
+            from: (0, 0),
+            to,
+            alternate: None,
+            size: (1, 1),
+        }),
+    };
     let app = |text| Expect {
         tag: "windowtest",
         text,
@@ -15,11 +34,12 @@ pub(super) fn steps<'a>(s: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 3]) {
         desk("client frame 1 pid"),
         Monitor("sendkey o"),
         app("pet presented, denied title identity process action and close"),
-        Monitor(&shots[0]),
+        Within(4),
+        visible(0, (158, 57), PET),
         Monitor("sendkey meta_l-right"),
         app("pet tracked window edge"),
-        Pause(350),
-        Monitor(&shots[1]),
+        Within(4),
+        visible(1, (size.0 as usize / 2 + 62, 17), PET),
         Monitor("sendkey v"),
         desk("extension reduced to geometry"),
         Monitor("sendkey meta_l-down"),
@@ -31,7 +51,8 @@ pub(super) fn steps<'a>(s: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 3]) {
         Monitor("sendkey meta_l-shift-t"),
         app("tiler observed accepted rectangle"),
         desk("size=512x320 serial=4"),
-        Monitor(&shots[2]),
+        Within(4),
+        visible(2, (88, 130), PAPER),
         Monitor("sendkey v"),
         desk("extension reduced to geometry"),
         Monitor("sendkey meta_l-left"),
@@ -54,7 +75,7 @@ pub(super) fn check(paths: &[PathBuf; 3], size: image::Resolution) -> Result<(),
         let desk = [143, 142, 137];
         let good = if i < 2 {
             let (x, y) = if i == 0 { (136, 40) } else { (w / 2 + 40, 0) };
-            at(x + 22, y + 17) == [241, 184, 90]
+            at(x + 22, y + 17) == PET
                 && at(x + 13, y + 20) == [36, 37, 33]
                 && (if i == 1 {
                     at(158, 57) == desk
@@ -64,7 +85,7 @@ pub(super) fn check(paths: &[PathBuf; 3], size: image::Resolution) -> Result<(),
         } else {
             at(45, 50) == desk
                 && at(44, 84) == [36, 37, 33]
-                && at(88, 130) == [255, 239, 191]
+                && at(88, 130) == PAPER
                 && at(564, 380) == desk
         };
         if !good {
