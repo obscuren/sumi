@@ -56,6 +56,7 @@ struct Work {
 
 #[derive(Default)]
 struct FrameTiming {
+    edits: crate::edit_timing::EditTiming,
     started: u64,
     read_ns: u64,
     submitted: u64,
@@ -133,10 +134,20 @@ impl Live {
     fn flush(&mut self) -> Result<(), Error> {
         self.output.flush(clock_get(), |bytes, handle| {
             let list = handle.map(|h| [h.0]);
-            channel_write(self.end.0, bytes, list.as_ref().map_or(&[], |l| &l[..]))
+            channel_write(self.end.0, bytes, list.as_ref().map_or(&[], |l| &l[..]))?;
+            if let Some(t) = &mut self.timing {
+                t.edits.sent(clock_get);
+            }
+            Ok(())
         })
     }
+    fn reset_edits(&mut self) {
+        if let Some(t) = &mut self.timing {
+            t.edits.reset();
+        }
+    }
     fn focus(&mut self, enabled: bool) -> Result<(), Error> {
+        self.reset_edits();
         self.input_epoch = self.input_epoch.checked_add(1).ok_or(Error::Invalid)?;
         self.lost = false;
         self.keyboard.reset();
@@ -157,6 +168,7 @@ impl Live {
         Ok(())
     }
     fn discard(&mut self, reason: u8) -> Result<(), Error> {
+        self.reset_edits();
         self.work = None;
         self.release()?;
         if let Some(d) = self.state.discard(reason) {
@@ -235,6 +247,7 @@ impl Live {
                 self.redraw = false;
                 if let Some(t) = &mut self.timing {
                     t.started = clock_get();
+                    t.edits.accepted(c.commit);
                 }
                 self.work = Some(Work {
                     _credit: credit,
@@ -925,6 +938,9 @@ impl Client {
                     let mut mode = None;
                     let status = match h.ordinal {
                         SetTextInput::OP => SetTextInput::decode(msg).map(|q| {
+                            if !q.enabled {
+                                s.reset_edits();
+                            }
                             s.keyboard.set_text(q.enabled);
                         }),
                         SetPointer::OP if self.component.is_some() => Err(UNSUPPORTED),
@@ -1052,6 +1068,7 @@ impl Client {
                 Action::Close => s.event(|b| CloseRequested {}.encode(b))?,
                 Action::Input(events) => {
                     if s.lost || !s.output.can_input() {
+                        s.reset_edits();
                         s.lost = true;
                         continue;
                     }
@@ -1078,6 +1095,15 @@ impl Client {
                     } else {
                         (Vec::new(), None)
                     };
+                    // Protected prompts belong to dispd. Only sample ordinary
+                    // focused application roots on the current input epoch.
+                    let measure = s.timing.is_some()
+                        && self.component.is_none()
+                        && self.id == self.binding.launch
+                        && s.focused
+                        && !s.covered
+                        && s.state.geometry.role == 0
+                        && edits.iter().any(|e| e.kind == COMMIT_TEXT);
                     if self.features & FEATURE_ORDERED != 0 && !edits.is_empty() {
                         s.event(|b| {
                             OrderedInput {
@@ -1092,6 +1118,11 @@ impl Client {
                         if !edits.is_empty() {
                             s.event(|b| TextInput { epoch, edits }.encode(b))?;
                         }
+                    }
+                    // Both ordered and separate text input enqueue edits last,
+                    // before any gesture. Delivery can be delayed by backpressure.
+                    if measure && let Some(t) = &mut s.timing {
+                        t.edits.queued(s.output.usage().0);
                     }
                     if let Some(g) = gesture {
                         s.event(|b| g.encode(b))?;
@@ -1229,6 +1260,7 @@ impl Client {
         }
         let hidden = !desk.visible(s.state.id);
         if hidden != s.covered {
+            s.reset_edits();
             s.covered = hidden;
             s.redraw = !hidden;
             s.offered = false;
@@ -1427,18 +1459,24 @@ impl Client {
             if !current {
                 s.discard(HIDDEN)?;
             } else if let Some(done) = s.state.done(msg) {
-                if let Some(t) = &s.timing {
+                if let Some(t) = &mut s.timing {
+                    let edit = t
+                        .edits
+                        .shown(done.commit, done.time_ns)
+                        .map(|us| format!(" edit_to_shown={us}us"))
+                        .unwrap_or_default();
                     let _ = debug_format(
                         self.log,
                         format_args!(
-                            "client frame {} pid {} read+convert={}us submit={}us size={}x{} serial={}",
+                            "client frame {} pid {} read+convert={}us submit={}us size={}x{} serial={}{}",
                             done.commit,
                             self.binding.pid,
                             t.read_ns / 1000,
                             msg.time_ns.saturating_sub(t.submitted) / 1000,
                             t.size.0,
                             t.size.1,
-                            t.size.2
+                            t.size.2,
+                            edit
                         ),
                     );
                 }

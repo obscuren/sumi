@@ -1,13 +1,14 @@
 //! All named opens use the catalogue held by this session. The source
 //! comes from an authenticated channel, never a field in a client packet.
 use super::*;
-use appd::checkpoint::{Entry as Saved, Placement, Snapshot};
+use appd::checkpoint::{Entry as Saved, Snapshot};
 use sumi_bundle::{catalogue::Entry, code::Bound, guest::Program, installation::Record};
 
 pub(super) enum Source<'a> {
     Issuer,
     Application,
     Fude,
+    Default(&'a sumi_bundle::catalogue::Location, &'a Record, &'a str),
     Launcher(&'a appd::programs::Choice),
     Action(&'a Call, &'a mut Option<Method>),
 }
@@ -42,7 +43,12 @@ impl Driver {
         };
         let until = deadline_after(STARTUP);
         let catalogue = self.catalogue(until)?;
-        let at = if let Some(choice) = selected {
+        let at = if let Source::Default(at, record, _) = source {
+            if open.intent != Intent::Documents || self.registry.get(at) != Some(record) {
+                return Err(Code::Stale);
+            }
+            at.clone()
+        } else if let Some(choice) = selected {
             if choice.installation.is_some_and(|generation| {
                 self.registry
                     .get(&choice.location)
@@ -89,6 +95,11 @@ impl Driver {
             );
         }
         let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
+        let preferred = if let Source::Default(_, record, mime) = source {
+            Some((record, mime))
+        } else {
+            None
+        };
         if let Source::Action(q, method) = source {
             *method = Some(appd::actions::validate(
                 &entry.manifest,
@@ -120,6 +131,13 @@ impl Driver {
         if selected.is_some_and(|choice| !choice.matches(entry, set.digest())) {
             return Err(Code::Stale);
         }
+        if let Some((record, mime)) = preferred
+            && (record.manifest != entry.source
+                || record.code != set.digest()
+                || !entry.manifest.files.accepts.iter().any(|t| t == mime))
+        {
+            return Err(Code::Stale);
+        }
         self.register(entry, &set)?;
         let record = self.registry.get(&at).ok_or(Code::Stale)?;
         let program = self
@@ -141,7 +159,7 @@ impl Driver {
         }
     }
 
-    /// The private checkpoint only selects a placement. Reopen current
+    /// Use placement and an optional opaque private bookmark. Reopen current
     /// code through normal admission, with no transfer or interactive review.
     pub(super) fn restore_installed(
         &mut self,
@@ -168,9 +186,14 @@ impl Driver {
             .registry
             .launch_bound(&entry.location, record, set)
             .ok()?;
-        let saved = snapshot
-            .claim_geometry(&self.access.dir, record, role)
-            .ok()??;
+        let saved = if entry.manifest.lifecycle.restore_documents
+            && desktop::reopen::settings().documents
+        {
+            snapshot.claim(&self.access.dir, record, role, true, &[])
+        } else {
+            snapshot.claim_geometry(&self.access.dir, record, role)
+        }
+        .ok()??;
         let ticket = self
             .broker
             .admit(
@@ -181,13 +204,7 @@ impl Driver {
                 None,
             )
             .ok()?;
-        self.start_verified(
-            ticket,
-            entry,
-            program,
-            Intent::Launch,
-            Some(saved.placement),
-        );
+        self.start_verified(ticket, entry, program, Intent::Launch, Some(saved));
         Some((ticket, saved))
     }
 
@@ -197,7 +214,7 @@ impl Driver {
         entry: &Entry,
         program: Bound<Program>,
         intent: Intent,
-        placement: Option<Placement>,
+        placement: Option<Saved>,
     ) {
         if ticket.startup.is_some()
             && let Err(e) = self.authorize(ticket, entry.clone(), program, intent, placement)

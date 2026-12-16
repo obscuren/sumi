@@ -34,6 +34,9 @@ impl Drop for Job {
 pub type Broker = Session<Option<OwnedHandle>>;
 use sumi_proto::app::action;
 pub enum Incoming {
+    Publish(u64, u64, String, Vec<u8>, OwnedHandle),
+    Pick(u64, u64, OwnedHandle),
+    Root(sumi_exchange::root::Request, Option<OwnedHandle>),
     Open(sumi_exchange::program::ApplicationOpen, OwnedHandle),
     Vote(sumi_proto::Stamp, sumi_proto::app::termination::Message),
     Lifecycle,
@@ -43,7 +46,9 @@ pub enum Incoming {
     Action(sumi_proto::Stamp, action::Message, Option<OwnedHandle>),
 }
 pub struct ChildJob {
+    pub bookmark: Option<[u8; 32]>,
     _lease: Option<Lease>,
+    roots: Vec<Lease>,
     reopen: std::cell::Cell<Option<u64>>,
     _job: Job,
     _runtime: Option<runtime::View>,
@@ -68,6 +73,8 @@ pub struct Terminal {
 }
 #[derive(Default)]
 pub struct Interactive {
+    pub bookmark: Option<[u8; 32]>,
+    pub previous: Option<[u8; 32]>,
     pub clipboard: Option<OwnedHandle>,
     pub placement: Option<appd::checkpoint::Placement>,
 }
@@ -225,6 +232,14 @@ impl ChildJob {
             .as_ref()
             .and_then(|t| t.placement)
             .or(extras.placement);
+        for (name, key) in [
+            ("SUMI_NEXT_BOOKMARK", extras.bookmark),
+            ("SUMI_PRIVATE_BOOKMARK", extras.previous),
+        ] {
+            if let Some(bytes) = key {
+                cmd.env(name, blake3::Hash::from(bytes).to_hex().as_str());
+            }
+        }
         if let Some(end) = extras.clipboard {
             cmd.handle("clipboard", end);
         }
@@ -291,7 +306,9 @@ impl ChildJob {
             }
         }
         let this = Self {
+            bookmark: extras.bookmark,
             _lease: lease,
+            roots: Vec::new(),
             reopen: Default::default(),
             _job: job,
             _runtime: runtime,
@@ -331,6 +348,7 @@ impl ChildJob {
         channel_write(raw(&self.channel), &bytes[..n], &[])
     }
     pub fn revoke(&mut self) {
+        self.roots.clear();
         self._lease = None
     }
     #[cfg(feature = "application-check")]
@@ -366,6 +384,35 @@ impl ChildJob {
             .as_ref()
             .ok_or(Error::AccessDenied)?
             .optional(op, q)
+    }
+    pub fn release_root(&mut self, id: (u64, u64)) {
+        if let Some(i) = self.roots.iter().position(|l| l.identity() == id) {
+            self.roots.swap_remove(i);
+        }
+    }
+    pub fn add_root(
+        &mut self,
+        view: Handle,
+        proof: sumi_proto::window::admission::Evidence,
+        reply: OwnedHandle,
+    ) -> Result<(), Error> {
+        if self.roots.len() >= 2 || self._lease.is_none() {
+            return Err(Error::AccessDenied);
+        }
+        let until = sumi_rt::deadline_after(1_000_000_000);
+        self.exchange(proof, until)?;
+        let (mut lease, end) = Lease::reserve(view, until)?;
+        lease.bind(self.owner, until)?;
+        // Extra roots are ordinary windows without optional scopes.
+        lease.scope(0, until)?;
+        let (generation, launch) = lease.identity();
+        let token = sumi_exchange::root::Request::Release { generation, launch }
+            .encode()
+            .map_err(|_| Error::Invalid)?;
+        channel_write(raw(&reply), &token, &[raw(&end)])?;
+        let _ = end.into_raw_handle();
+        self.roots.push(lease);
+        Ok(())
     }
     pub fn restrict(&self, mask: u16) -> Result<(), Error> {
         self._lease
@@ -406,9 +453,10 @@ impl ChildJob {
         let h = raw(&self.channel);
         let mut b = vec![0; action::MAX];
         let mut info = MsgInfo::default();
-        let mut handles = [Handle(0)];
+        let mut handles = [Handle(0); 2];
         channel_read(h, &mut b, &mut handles, &mut info)?;
-        let doc = (info.handles == 1).then(|| own(handles[0]));
+        let doc = (info.handles >= 1).then(|| own(handles[0]));
+        let reply = (info.handles == 2).then(|| own(handles[1]));
         if Owner::from(&info.stamp) != self.owner {
             return Err(Error::AccessDenied);
         }
@@ -419,6 +467,32 @@ impl ChildJob {
             let m = sumi_proto::app::termination::Message::decode(bytes, info.handles as usize)
                 .map_err(|_| Error::Invalid)?;
             return Ok(Incoming::Vote(info.stamp, m));
+        }
+        if let Some(reply) = reply {
+            let q = sumi_exchange::picker::Save::decode(bytes, 2).map_err(|_| Error::Invalid)?;
+            // Copy before presenting consent. The client can never mutate
+            // the staged snapshot even if it retained a writable alias.
+            let mut data = vec![0; q.size];
+            if !data.is_empty() {
+                sumi_rt::vmo_read(raw(doc.as_ref().ok_or(Error::Invalid)?), 0, &mut data)?;
+            }
+            return Ok(Incoming::Publish(
+                q.epoch,
+                q.serial,
+                q.name.into(),
+                data,
+                reply,
+            ));
+        }
+        if bytes.starts_with(sumi_exchange::picker::PREFIX) {
+            let (epoch, serial) = sumi_exchange::picker::decode(bytes, info.handles as usize)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Pick(epoch, serial, doc.ok_or(Error::Invalid)?));
+        }
+        if bytes.starts_with(sumi_exchange::root::PREFIX) {
+            let request = sumi_exchange::root::Request::decode(bytes, info.handles as usize)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Root(request, doc));
         }
         if bytes.starts_with(sumi_exchange::program::ApplicationOpen::PREFIX) {
             let request = sumi_exchange::program::ApplicationOpen::decode(bytes)

@@ -2,6 +2,7 @@
 //! A single owner serialises reservations for one authenticated session.
 //! Tickets remain charged until the waiting caller takes its outcome.
 pub mod actions;
+pub mod associations;
 #[cfg(target_os = "sumi")]
 pub mod admission;
 pub mod checkpoint;

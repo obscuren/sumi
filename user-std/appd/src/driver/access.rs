@@ -119,7 +119,7 @@ impl Driver {
         entry: Entry,
         program: sumi_bundle::code::Bound<Program>,
         intent: Intent,
-        placement: Option<appd::checkpoint::Placement>,
+        placement: Option<appd::checkpoint::Entry>,
     ) -> Result<(), Error> {
         let r = self.registry.get(&entry.location).ok_or(Error::Invalid)?;
         let requested = scopes(&entry)?;
@@ -143,6 +143,7 @@ impl Driver {
             }
             Response::Review(id)
                 if placement.is_none()
+                    && self.picker.is_none()
                     && self.access.pending.is_none()
                     && self.access.optional.is_none() =>
             {
@@ -242,7 +243,7 @@ impl Driver {
         entry: Entry,
         program: sumi_bundle::code::Bound<Program>,
         bits: u16,
-        placement: Option<appd::checkpoint::Placement>,
+        placement: Option<appd::checkpoint::Entry>,
     ) -> Result<(), Error> {
         let r = self.registry.get(&entry.location).ok_or(Error::Invalid)?;
         let subject = Subject {
@@ -278,6 +279,17 @@ impl Driver {
         } else {
             (None, None)
         };
+        let mut bookmark = None;
+        if window.is_some()
+            && self.desktop.is_some()
+            && entry.manifest.lifecycle.restore_documents
+            && desktop::reopen::settings().documents
+        {
+            let mut id = [0; 32];
+            if random_get(&mut id).is_ok() && id != [0; 32] {
+                bookmark = Some(id);
+            }
+        }
         let mut child = ChildJob::interactive(
             self.parent,
             program,
@@ -288,7 +300,9 @@ impl Driver {
             &mut self.broker,
             Interactive {
                 clipboard,
-                placement,
+                bookmark,
+                previous: bookmark.and_then(|_| placement.and_then(|p| p.document)),
+                placement: placement.map(|p| p.placement),
             },
         )?;
         child.scratch = Some(scratch);

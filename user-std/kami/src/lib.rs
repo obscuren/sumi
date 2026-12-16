@@ -7,7 +7,7 @@ mod runtime;
 mod state;
 mod view;
 pub use menu::{Menu, MenuKey, MenuRow};
-pub use runtime::App;
+pub use runtime::{App, CloseReply, Export, WindowRequest};
 pub use state::{Binding, State};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::Arc};
 pub use sumi_gfx::{Canvas, Color, Rect, appearance::Snapshot as Environment};

@@ -261,6 +261,7 @@ impl Clients {
         m: Clip,
     ) -> Result<(), Error> {
         use Clip::*;
+        let rich = matches!(m, RichInput(_));
         match m {
             Selected(v) => {
                 let q = sumi_proto::window::admission::Evidence {
@@ -296,7 +297,10 @@ impl Clients {
                 }
                 Ok(())
             }
-            Input(q) => {
+            Input(q) | RichInput(q) => {
+                if rich && !matches!(q.purpose, Purpose::Copy | Purpose::Cut | Purpose::Paste) {
+                    return self.send(peer, Denied);
+                }
                 if !matches!(
                     q.purpose,
                     Purpose::Copy
@@ -319,9 +323,11 @@ impl Clients {
                         {
                             self.cancel()
                         }
-                        let Ok(o) =
-                            self.transfers
-                                .offer(peer, Slot::Clipboard, vec![Format::Text], false)
+                        let mut formats = vec![Format::Text];
+                        if rich {
+                            formats.push(Format::Rich);
+                        }
+                        let Ok(o) = self.transfers.offer(peer, Slot::Clipboard, formats, false)
                         else {
                             return self.send(peer, Denied);
                         };
@@ -334,16 +340,10 @@ impl Clients {
                             Gesture::Paste
                         };
                         let now = clock_get();
-                        let Ok((o, _)) = self.transfers.gesture(peer, gesture, now) else {
+                        let Ok(t) = self.transfers.paste(peer, gesture, rich, now) else {
                             return self.send(peer, Denied);
                         };
-                        let Ok(t) =
-                            self.transfers
-                                .request(peer, o, Format::Text, Operation::Copy, now)
-                        else {
-                            return self.send(peer, Denied);
-                        };
-                        let Ok((src, _)) = self.transfers.fetch(t) else {
+                        let Ok((src, format)) = self.transfers.fetch(t) else {
                             return self.send(peer, Denied);
                         };
                         self.pending = Some(Pending {
@@ -353,13 +353,15 @@ impl Clients {
                             until: now.saturating_add(2_000_000_000),
                             delivered: false,
                         });
-                        let fetch = if o.slot == Slot::Primary {
+                        let fetch = if t.offer.slot == Slot::Primary {
                             let Some((_, version)) = self.selection.filter(|(p, _)| *p == src)
                             else {
                                 self.cancel();
                                 return Ok(());
                             };
                             FetchPrimary(t.serial, version)
+                        } else if *format == Format::Rich {
+                            FetchRich(t.serial)
                         } else {
                             Fetch(t.serial)
                         };
@@ -371,7 +373,7 @@ impl Clients {
                     _ => self.send(peer, Denied),
                 }
             }
-            Data(id, s) => {
+            data @ (Data(id, _) | RichData(id, _)) => {
                 let Some(p) = self
                     .pending
                     .filter(|p| p.src == peer && p.ticket.serial == id && !p.delivered)
@@ -384,7 +386,7 @@ impl Clients {
                     return Ok(());
                 }
                 // A slow provider can outlive the receiving window's
-                // focus or lease. Recheck before any text leaves appd.
+                // focus or lease. Recheck before any bytes leave appd.
                 if !drop {
                     let active = sumi_proto::window::admission::Evidence {
                         purpose: Purpose::Active,
@@ -402,13 +404,21 @@ impl Clients {
                         return Ok(());
                     }
                 }
-                let Ok(d) = self.transfers.deliver(
-                    peer,
-                    p.ticket,
-                    Payload::<()>::Bytes(s.into_bytes()),
-                    clock_get(),
-                ) else {
-                    self.cancel();
+                let (format, bytes) = match data {
+                    Data(_, text) => (Format::Text, text.into_bytes()),
+                    RichData(_, bytes) => (Format::Rich, bytes),
+                    _ => unreachable!(),
+                };
+                let rich = format == Format::Rich;
+                let Ok(d) =
+                    self.transfers
+                        .deliver_bytes(peer, p.ticket, format, bytes, clock_get())
+                else {
+                    if drop {
+                        self.end_drag()
+                    } else {
+                        self.cancel()
+                    }
                     return Ok(());
                 };
                 let Payload::Bytes(bytes) = d.payload else {
@@ -417,22 +427,21 @@ impl Clients {
                 if d.destination != p.dst {
                     return Err(Error::Invalid);
                 }
-                let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
+                let insert = if rich {
+                    InsertRich(id, bytes)
+                } else {
+                    let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
+                    if drop {
+                        DropText(id, text)
+                    } else {
+                        Insert(id, text)
+                    }
+                };
                 self.pending = Some(Pending {
                     delivered: true,
                     ..p
                 });
-                if self
-                    .send(
-                        p.dst,
-                        if drop {
-                            DropText(id, text)
-                        } else {
-                            Insert(id, text)
-                        },
-                    )
-                    .is_err()
-                {
+                if self.send(p.dst, insert).is_err() {
                     self.cancel()
                 }
                 Ok(())

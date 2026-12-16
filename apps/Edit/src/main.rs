@@ -5,29 +5,74 @@ mod workspace;
 
 use kami::{Environment, Schema, Shortcut, Spec, document::Decision, prelude::*};
 use std::{cell::RefCell, rc::Rc};
+use sumi::document::private::PrivateEntry;
 use sumi_proto::screen::mods;
 use surface::Surface;
 use workspace::{Panel, VIEW, Workspace};
 
 #[derive(Clone)]
 struct Ui {
+    views: kami::WindowRequest,
     model: Rc<RefCell<Workspace>>,
     surface: Rc<RefCell<Surface>>,
     epoch: State<u64>,
     term: State<String>,
     replace: State<String>,
     name: State<String>,
+    folder_name: State<String>,
 }
 impl Ui {
     fn new() -> Self {
         Self {
+            views: Default::default(),
             model: Rc::new(RefCell::new(Workspace::start())),
             surface: Default::default(),
             epoch: State::new(0),
             term: State::new(String::new()),
             replace: State::new(String::new()),
             name: State::new(String::new()),
+            folder_name: State::new(String::new()),
         }
+    }
+    fn export(&self) -> Option<kami::Export> {
+        let mut w = self.model.borrow_mut();
+        let Panel::Save(id, None) = w.panel else {
+            return None;
+        };
+        let name = self.name.get();
+        let model = w.docs.model(id)?;
+        if model.read_only()
+            || name.starts_with('.')
+            || !sumi_proto::app::consent::picker::label(&name)
+        {
+            w.status = "Use a short, visible ASCII filename and at most 96 KiB".into();
+            self.changed();
+            return None;
+        }
+        let bytes = model.text().as_bytes().to_vec();
+        let ui = self.clone();
+        let revision = model.revision();
+        w.status = "Awaiting desktop approval".into();
+        self.changed();
+        Some(kami::Export {
+            name,
+            bytes,
+            completed: Box::new(move |ok| {
+                let mut w = ui.model.borrow_mut();
+                if w.panel != Panel::Save(id, None)
+                    || w.docs.model(id).is_none_or(|b| b.revision() != revision)
+                {
+                    return;
+                }
+                if ok {
+                    w.panel = Panel::None;
+                    w.status = "Copy saved in ~/documents".into();
+                } else {
+                    w.status = "Copy unconfirmed. Check ~/documents before retrying".into();
+                }
+                ui.changed();
+            }),
+        })
     }
     fn receive(&self, selected: sumi::document::selected::Selected) -> sumi::document::Result<()> {
         let mut w = self.model.borrow_mut();
@@ -43,8 +88,16 @@ impl Ui {
     }
     fn update(&self, f: impl FnOnce(&mut Workspace) -> sumi::document::Result<()>) {
         let mut w = self.model.borrow_mut();
+        let old_panel = w.panel;
+        let old_folder = w.folder.clone();
         if let Err(e) = f(&mut w) {
             w.report(e);
+        }
+        if old_panel != w.panel || old_folder != w.folder {
+            self.folder_name.set(String::new());
+        }
+        if old_panel != w.panel && matches!(w.panel, Panel::Save(..)) {
+            self.name.set(String::new());
         }
         self.changed();
     }
@@ -71,30 +124,117 @@ impl Ui {
             .on_key(move |key, _, repeat| {
                 match key {
                     0x28 if !repeat => ui.update(&enter),
-                    0x29 => ui.update(|w| {
-                        w.panel = Panel::None;
-                        Ok(())
-                    }),
+                    0x29 => ui.update(Workspace::dismiss),
                     _ => return false,
                 }
                 true
             })
     }
-    fn panel(&self, w: &Workspace) -> Option<View> {
-        let dismiss = || {
-            self.button("Done", |w| {
-                w.panel = Panel::None;
+    fn browser(&self, w: &Workspace, rows: &mut Vec<View>) {
+        const PAGE: usize = 3;
+        let mut header = vec![];
+        if let Some(parent) = w.folder.parent() {
+            header.push(self.button("Up", move |w| w.browse(parent.clone())).key(61));
+        }
+        let path = w.folder.path();
+        let label = if path.is_empty() {
+            "App storage".to_owned()
+        } else {
+            use unicode_segmentation::UnicodeSegmentation;
+            match path.grapheme_indices(true).rev().nth(27) {
+                Some((i, _)) => format!("…{}", &path[i..]),
+                None => format!("/{path}"),
+            }
+        };
+        header.push(Text::new(label));
+        let folder = w.folder.clone();
+        let panel = w.panel;
+        let name = self.folder_name.clone();
+        let create = move |w: &mut Workspace| {
+            if w.panel != panel || w.folder != folder {
+                return Ok(());
+            }
+            w.create_folder(&name.get())
+        };
+        header.push(
+            self.field(
+                self.folder_name.binding(),
+                "New folder name",
+                false,
+                create.clone(),
+            )
+            .key(62),
+        );
+        header.push(self.button("Create folder", create).key(63));
+        rows.push(Row::new(header).grow(0).key(6));
+
+        let mut entries = vec![];
+        let page = w.page;
+        if page > 0 {
+            entries.push(self.button("Prev", move |w| {
+                w.page = page - 1;
                 Ok(())
+            }));
+        }
+        for (index, entry) in w.files.iter().skip(PAGE * page).take(PAGE).enumerate() {
+            let label = match entry {
+                PrivateEntry::Folder(name) => format!("{}/", short(name, 14)),
+                PrivateEntry::File(name) => short(name, 14),
+            };
+            let entry = entry.clone();
+            let folder = w.folder.clone();
+            entries.push(
+                self.button(label, move |w| {
+                    if w.folder != folder || w.panel != panel || w.page != page {
+                        return Ok(());
+                    }
+                    w.choose_entry(&entry)
+                })
+                .key(70 + index as u64),
+            );
+        }
+        if w.files.len() > PAGE * (page + 1) {
+            entries.push(self.button("More", move |w| {
+                w.page = page + 1;
+                Ok(())
+            }));
+        }
+        if panel == Panel::Open {
+            if w.files.is_empty() && w.status.is_empty() {
+                entries.push(Text::new("This folder is empty"));
+            }
+            entries.push(self.button("Done", Workspace::dismiss));
+        }
+        if !entries.is_empty() {
+            rows.push(Row::new(entries).grow(0).key(7));
+        }
+    }
+    fn panel(&self, w: &Workspace) -> Option<View> {
+        let panel = w.panel;
+        let dismiss = || {
+            self.button(if w.modal() { "Cancel" } else { "Done" }, move |w| {
+                if w.panel != panel {
+                    return Ok(());
+                }
+                w.dismiss()
+            })
+        };
+        let answer = |label, choice| {
+            self.button(label, move |w| {
+                if w.panel != panel {
+                    return Ok(());
+                }
+                w.answer(choice)
             })
         };
         let row = match w.panel {
             Panel::None => return None,
+            Panel::Waiting => Row::new(vec![Text::new("Waiting for session termination…")]),
             Panel::Confirm(_) => Row::new((
                 Text::new("Save changes before closing?"),
-                self.button("Save", |w| w.answer(Decision::Save)),
-                self.button("Discard", |w| w.answer(Decision::Discard)),
-                self.button("Cancel", |w| w.answer(Decision::Cancel))
-                    .autofocus(true),
+                answer("Save", Decision::Save),
+                answer("Discard", Decision::Discard),
+                answer("Cancel", Decision::Cancel).autofocus(true),
             )),
             Panel::Find => {
                 let query = self.term.clone();
@@ -116,46 +256,47 @@ impl Ui {
                     dismiss(),
                 ))
             }
-            Panel::Save(_) => {
+            Panel::Save(id, _) => {
                 let name = self.name.clone();
-                let entered = name.clone();
+                let folder = w.folder.clone();
+                let save = move |w: &mut Workspace| {
+                    if w.panel != panel || w.folder != folder {
+                        return Ok(());
+                    }
+                    w.save_copy(&name.get())
+                };
                 Row::new((
-                    Text::new("App storage"),
-                    self.field(self.name.binding(), "New filename", true, move |w| {
-                        w.save_copy(&entered.get())
+                    Text::new(if id == w.active() {
+                        "Filename".to_owned()
+                    } else {
+                        let tab = w.tabs.keys().iter().position(|&key| key == id).unwrap() + 1;
+                        format!("Tab {tab} · Filename")
                     }),
-                    self.button("Save as", move |w| w.save_copy(&name.get())),
+                    self.field(self.name.binding(), "New filename", true, save.clone())
+                        .key(64),
+                    self.button("Save as", save),
+                    Text::new(if matches!(panel, Panel::Save(_, None)) {
+                        "Super+S · Export"
+                    } else {
+                        ""
+                    }),
                     dismiss(),
                 ))
             }
-            Panel::Open => {
-                let mut items = vec![Text::new(if w.files.is_empty() {
-                    "App storage is empty"
-                } else {
-                    "App storage"
-                })];
-                if w.page > 0 {
-                    items.push(self.button("Prev", |w| {
-                        w.page -= 1;
-                        Ok(())
-                    }));
-                }
-                for name in w.files.iter().skip(3 * w.page).take(3) {
-                    let label = short(name, 14);
-                    let name = name.clone();
-                    items.push(self.button(label, move |w| w.open(&name)));
-                }
-                if w.files.len() > 3 * (w.page + 1) {
-                    items.push(self.button("More", |w| {
-                        w.page += 1;
-                        Ok(())
-                    }));
-                }
-                items.push(dismiss());
-                Row::new(items)
-            }
+            Panel::Open => return None,
         };
-        Some(row.grow(0).key(3))
+        // Do not carry keyboard focus on Discard into the next prompt.
+        let key = if matches!(panel, Panel::Confirm(_)) {
+            10 + w
+                .tabs
+                .keys()
+                .iter()
+                .position(|&id| id == w.active())
+                .unwrap() as u64
+        } else {
+            3
+        };
+        Some(row.grow(0).key(key))
     }
     fn selection(&self) -> Option<(u64, String)> {
         let w = self.model.borrow();
@@ -179,10 +320,13 @@ impl Ui {
         let point = self.clone();
         let context = self.clone();
         Drawing::new("Document", move |rect, canvas| {
-            paint
-                .surface
-                .borrow_mut()
-                .paint(&mut paint.model.borrow_mut(), &theme, rect, canvas)
+            paint.surface.borrow_mut().paint(
+                VIEW,
+                &mut paint.model.borrow_mut(),
+                &theme,
+                rect,
+                canvas,
+            )
         })
         .on_clipboard(
             move || selection.selection(),
@@ -225,12 +369,68 @@ impl Ui {
                 .command(Command::Save)
         })
     }
+    fn extra(&self, slot: u64) -> Scene {
+        use editor::ViewId;
+        let id = ViewId(slot);
+        let ui = self.clone();
+        let surface = Rc::new(RefCell::new(Surface::default()));
+        Scene::new(move |env| {
+            ui.epoch.get();
+            let w = ui.model.borrow();
+            if w.modal() || w.panel != Panel::None {
+                return Text::new("Finish the dialog in Sumi Edit").padding(12);
+            }
+            let doc = w.active();
+            let title = short(w.title(doc), 48);
+            let theme = env.clone();
+            let paint = ui.clone();
+            let drawing = surface.clone();
+            let point = ui.clone();
+            let hit = surface.clone();
+            let input = ui.clone();
+            let key = ui.clone();
+            let target =
+                move |w: &Workspace| w.active() == doc && !w.modal() && w.panel == Panel::None;
+            let area = Drawing::new("Document", move |r, c| {
+                let mut w = paint.model.borrow_mut();
+                if target(&w) {
+                    drawing.borrow_mut().paint(id, &mut w, &theme, r, c);
+                }
+            })
+            .on_text_checked(move |text| {
+                let mut w = input.model.borrow_mut();
+                let accepted = target(&w) && w.input_at(id, text);
+                input.changed();
+                accepted
+            })
+            .on_point(move |x, y| {
+                let (row, col) = hit.borrow().hit(x, y);
+                let mut w = point.model.borrow_mut();
+                if target(&w) {
+                    w.point_at(id, row, col);
+                    point.changed();
+                }
+            })
+            .on_key(move |code, m, _| {
+                let mut w = key.model.borrow_mut();
+                let handled = target(&w) && w.key_at(id, code, m);
+                if handled {
+                    key.changed();
+                }
+                handled
+            })
+            .read_only(w.buffer().read_only())
+            .autofocus(true)
+            .key(900);
+            Column::new((Text::new(title).grow(0), area)).padding(6)
+        })
+    }
     fn view(&self, env: &Environment) -> View {
         use Command::*;
         self.epoch.get();
         let w = self.model.borrow();
         let mut rows = vec![];
-        if !matches!(w.panel, Panel::Confirm(_)) {
+        if !w.modal() {
             rows.push(
                 Row::new(vec![
                     Button::menu("File", |m| {
@@ -249,6 +449,10 @@ impl Ui {
                     Button::command(Undo),
                     Button::command(Redo),
                     Button::command(Find),
+                    {
+                        let request = self.views.clone();
+                        Button::new("New View", move || request.open()).key(700)
+                    },
                 ])
                 .grow(0)
                 .key(1),
@@ -266,20 +470,23 @@ impl Ui {
                 let tab = self
                     .button(label, move |w| w.switch(id))
                     .key(100 + w.tabs.key(index))
-                    .context_menu(|m| m.command(Save).command(Close));
-                let tab = [Save, Close].into_iter().fold(tab, |tab, c| {
-                    let ui = self.clone();
-                    tab.on_command(
-                        c.clone(),
-                        |_| true,
-                        move |_| {
-                            ui.update(|w| {
-                                w.switch(id)?;
-                                w.command(&c)
-                            })
-                        },
-                    )
-                });
+                    .context_menu(|m| {
+                        m.command(Save)
+                            .command(Close)
+                            .command(Custom("kami.close-others".into()))
+                    });
+                let tab = [Save, Close, Custom("kami.close-others".into())]
+                    .into_iter()
+                    .fold(tab, |tab, c| {
+                        let check = c.clone();
+                        let enabled = self.clone();
+                        let invoke = self.clone();
+                        tab.on_command(
+                            c.clone(),
+                            move |_| enabled.model.borrow().tab_enabled(id, &check),
+                            move |_| invoke.update(|w| w.tab_command(id, &c)),
+                        )
+                    });
                 tabs.push(tab);
             }
             if tabs.len() > 1 {
@@ -294,6 +501,9 @@ impl Ui {
             }
             tabs.push(Button::command(Close));
             rows.push(Row::new(tabs).grow(0).key(2));
+        }
+        if matches!(w.panel, Panel::Open | Panel::Save(..)) {
+            self.browser(&w, &mut rows);
         }
         if let Some(panel) = self.panel(&w) {
             rows.push(panel);
@@ -393,17 +603,37 @@ fn specs() -> [Spec; 2] {
 }
 fn main() -> kami::Result<()> {
     let ui = Ui::new();
+    if ui.model.borrow_mut().resume().is_err() {
+        ui.model.borrow_mut().status = "Previous document unavailable".into();
+    }
+    let views = ui.clone();
     let close = ui.clone();
+    let cancel = ui.clone();
     let open = ui.clone();
+    let export = ui.clone();
     let mut app = App::new("Sumi Edit")
         .size(900, 600)
+        .additional_window(ui.views.clone(), "Sumi Edit", move |slot| views.extra(slot))
         .on_document(move |selected| open.receive(selected))
-        .can_close(move || {
-            let ready = close.model.borrow_mut().can_close();
-            if !ready {
-                close.changed();
+        .on_export(move || export.export())
+        .on_close(move |token, reply| {
+            use kami::document::Close;
+            let scope = token
+                .termination()
+                .map_or(Close::Quit, |(_, a)| Close::Session(a));
+            close.model.borrow_mut().request_close(scope, reply);
+            close.changed();
+        })
+        .on_event(move |event| {
+            if matches!(event, sumi::lifecycle::Event::WillTerminate) {
+                // Publication is optional. Only the matching committed session
+                // can select this nonce, and no document bytes are stored.
+                let _ = cancel.model.borrow().remember();
             }
-            ready
+            if let sumi::lifecycle::Event::TerminationCancelled(a) = event {
+                cancel.model.borrow_mut().abort(*a);
+                cancel.changed();
+            }
         })
         .window("Sumi Edit", move |env| ui.view(env));
     for spec in specs() {

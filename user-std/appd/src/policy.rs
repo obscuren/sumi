@@ -5,7 +5,10 @@ pub mod store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use sumi_bundle::code::Digest;
 use sumi_proto::app::Instance;
-const MAX_RECORDS: usize = 1024;
+// store persists three independent decisions per registered installation:
+// overlay, desktop, and geometry. Both counts are encoded as u16.
+const MAX_RECORDS: usize = 3 * sumi_bundle::installation::MAX_INSTALLATIONS;
+const _: () = assert!(MAX_RECORDS <= u16::MAX as usize);
 const MAX_REVIEWS: usize = 8;
 const WINDOW: u64 = 30_000_000_000;
 pub type Rights = BTreeSet<Scope>;
@@ -218,6 +221,12 @@ impl Policy {
         }
         if !q.interactive {
             return Response::Denied;
+        }
+        // Every offered choice, including a remembered denial, must fit.
+        // A successful ledger change supersedes other pending reviews, so
+        // their missing scopes do not need additional reservations here.
+        if choices.choices.len() + missing.len() > MAX_RECORDS {
+            return Response::Busy;
         }
         self.reviews.retain(|_, p| p.expires > now);
         if let Some((&id, _)) = self.reviews.iter().find(|(_, p)| p.check == q) {

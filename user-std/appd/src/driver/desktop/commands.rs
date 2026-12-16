@@ -2,6 +2,7 @@
 //! private login controller, shell role attachment and arbitrary
 //! paths are deliberately unreachable from this command channel.
 use super::*;
+use sumi_exchange::association::{Operation as Handler, Request as Association};
 use sumi_exchange::program::Message as ProgramRequest;
 use sumi_proto::app::{action::Body, control, permissions};
 pub(super) const SHELLS: u64 = 2 << 60;
@@ -49,6 +50,56 @@ impl Shell {
         self.last = serial;
         Ok(())
     }
+    fn associate(
+        &self,
+        d: &mut Driver,
+        q: Association<'_>,
+        end: Option<OwnedHandle>,
+    ) -> Result<Option<Ticket>, Code> {
+        use appd::associations;
+        let uid = d.owner.uid;
+        let id = match q.operation {
+            Handler::Clear => None,
+            Handler::Set(key) => {
+                let choice = self.book.select(key).ok_or(Code::Stale)?;
+                let until = deadline_after(STARTUP);
+                let list = d.catalogue(until)?;
+                let record = d.registry.get(&choice.location).ok_or(Code::Stale)?;
+                let entry = list.get(&choice.location).map_err(|_| Code::Stale)?;
+                if Some(record.installation) != choice.installation
+                    || !choice.matches(entry, d.pin_application(entry, until)?.digest())
+                {
+                    return Err(Code::Stale);
+                }
+                if !entry.manifest.files.accepts.iter().any(|t| t == q.mime) {
+                    return Err(Code::Unsupported);
+                }
+                Some(record.installation)
+            }
+            Handler::Open => {
+                let id = associations::get(&d.access.dir, uid, q.mime)
+                    .map_err(|_| Code::Failed)?
+                    .ok_or(Code::Stale)?;
+                let (at, record) = d
+                    .registry
+                    .entries()
+                    .find(|(_, r)| r.installation == id)
+                    .map(|(a, r)| (a.clone(), r.clone()))
+                    .ok_or(Code::Stale)?;
+                let open = Open {
+                    serial: q.serial,
+                    target: 0,
+                    directory: &at.directory,
+                    intent: Intent::Documents,
+                };
+                return d
+                    .submit(open, end, Source::Default(&at, &record, q.mime))
+                    .map(Some);
+            }
+        };
+        associations::update(&d.access.dir, uid, q.mime, id).map_err(|_| Code::Failed)?;
+        Ok(None)
+    }
     fn request(&mut self, d: &mut Driver, i: Instance) -> Result<(), Error> {
         let h = raw(&self.channel);
         let mut b = vec![0; action::MAX];
@@ -66,6 +117,7 @@ impl Shell {
         self.sender = Some(sender);
         let packet = &b[..n];
         if end.is_some()
+            && !packet.starts_with(Association::PREFIX)
             && sumi_proto::Header::decode(packet).map(|h| h.ordinal) != Ok(control::OPEN)
         {
             return Err(Error::AccessDenied);
@@ -74,6 +126,22 @@ impl Shell {
             || d.broker.preparing().is_some()
             || d.broker.committed();
         let reply = |serial, code| Driver::answer_to(h, serial, 0, code);
+        if packet.starts_with(Association::PREFIX) {
+            let q = Association::decode(packet, usize::from(end.is_some()))
+                .map_err(|_| Error::Invalid)?;
+            self.next(q.serial)?;
+            if deny || d.access.policy.list().is_none() {
+                return reply(q.serial, Code::Denied);
+            }
+            return match self.associate(d, q, end) {
+                Ok(Some(ticket)) => {
+                    self.pending = Some(ticket);
+                    Ok(())
+                }
+                Ok(None) => reply(q.serial, Code::Reset),
+                Err(code) => reply(q.serial, code),
+            };
+        }
         if packet.starts_with(b"SP02") {
             let request = ProgramRequest::decode(packet).map_err(|_| Error::Invalid)?;
             let serial = request.serial();

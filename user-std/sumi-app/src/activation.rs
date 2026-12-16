@@ -356,3 +356,185 @@ impl Connection {
         })
     }
 }
+
+/// A second top-level surface has an independent lease. Return this
+/// token after destroying the surface, even if its connection failed.
+pub struct RootLease {
+    instance: Instance,
+    release: [u8; 21],
+}
+impl Connection {
+    /// Consume a fresh Open gesture from the primary window. The returned
+    /// endpoint is for Window::connect and has no optional window scopes.
+    pub fn reserve_root(
+        &self,
+        gesture: &sumi_proto::window::Gesture,
+    ) -> Result<(OwnedHandle, RootLease), Error> {
+        use std::os::sumi::handle::IntoRawHandle;
+        use sumi_exchange::root::Request;
+        if !self.registered {
+            return Err(Error::Invalid);
+        }
+        let request = Request::Create {
+            epoch: gesture.epoch,
+            serial: gesture.serial,
+        }
+        .encode()
+        .map_err(|_| Error::Invalid)?;
+        let (a, b) = sumi_rt::channel_create()?;
+        // SAFETY: fresh pair from channel_create, each owned exactly once.
+        let (local, remote) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(a.0),
+                OwnedHandle::from_raw_handle(b.0),
+            )
+        };
+        channel_write(self.handle(), &request, &[b])?;
+        let _ = remote.into_raw_handle();
+        wait_one(
+            a,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            sumi_rt::deadline_after(2_000_000_000),
+        )?;
+        let mut release = [0; 21];
+        let mut info = MsgInfo::default();
+        let mut handles = [Handle(0)];
+        channel_read(a, &mut release, &mut handles, &mut info)?;
+        drop(local);
+        if info.handles != 1 {
+            return Err(Error::Invalid);
+        }
+        // SAFETY: the single transferred handle is now owned by this process.
+        let end = unsafe { OwnedHandle::from_raw_handle(handles[0].0) };
+        if info.stamp != self.broker
+            || info.bytes != 21
+            || !matches!(Request::decode(&release, 0), Ok(Request::Release { .. }))
+        {
+            return Err(Error::AccessDenied);
+        }
+        Ok((
+            end,
+            RootLease {
+                instance: self.instance,
+                release,
+            },
+        ))
+    }
+    pub fn release_root(&self, lease: RootLease) -> Result<(), Error> {
+        if self.instance != lease.instance {
+            return Err(Error::AccessDenied);
+        }
+        channel_write(self.handle(), &lease.release, &[])
+    }
+}
+
+/// Wait on handle() along with the main event loop. Closing this object
+/// abandons the request and does not grant any filesystem authority.
+pub struct Picker {
+    local: OwnedHandle,
+    broker: Stamp,
+}
+impl Picker {
+    pub fn handle(&self) -> Handle {
+        Handle(self.local.as_raw_handle())
+    }
+    pub fn finish(self) -> Result<OwnedHandle, Error> {
+        let mut b = [0; 4];
+        let mut handles = [Handle(0)];
+        let mut info = MsgInfo::default();
+        channel_read(self.handle(), &mut b, &mut handles, &mut info)?;
+        if info.handles != 1 {
+            return Err(Error::Invalid);
+        }
+        // SAFETY: exactly one new transferred handle is now owned.
+        let file = unsafe { OwnedHandle::from_raw_handle(handles[0].0) };
+        if info.stamp != self.broker || info.bytes != 4 || b != sumi_exchange::picker::PREFIX {
+            return Err(Error::AccessDenied);
+        }
+        Ok(file)
+    }
+}
+impl Connection {
+    pub fn pick_document(&self, gesture: &sumi_proto::window::Gesture) -> Result<Picker, Error> {
+        use std::os::sumi::handle::IntoRawHandle;
+        if !self.registered {
+            return Err(Error::Invalid);
+        }
+        let bytes = sumi_exchange::picker::encode(gesture.epoch, gesture.serial)
+            .map_err(|_| Error::Invalid)?;
+        let (a, b) = sumi_rt::channel_create()?;
+        // SAFETY: new pair, owned once, transfer remote only on success.
+        let (local, remote) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(a.0),
+                OwnedHandle::from_raw_handle(b.0),
+            )
+        };
+        channel_write(self.handle(), &bytes, &[b])?;
+        let _ = remote.into_raw_handle();
+        Ok(Picker {
+            local,
+            broker: self.broker,
+        })
+    }
+}
+
+/// A missing acknowledgement can indicate a lost reply. Never resubmit
+/// automatically, and keep the source document in that case.
+pub struct Publication(Picker);
+impl Publication {
+    pub fn handle(&self) -> Handle {
+        self.0.handle()
+    }
+    pub fn finish(self) -> Result<(), Error> {
+        let mut b = [0; 4];
+        let mut info = MsgInfo::default();
+        channel_read(self.handle(), &mut b, &mut [], &mut info)?;
+        if info.stamp != self.0.broker || info.bytes != 4 || b != sumi_exchange::picker::SAVE {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
+}
+impl Connection {
+    pub fn publish_copy(
+        &self,
+        gesture: &sumi_proto::window::Gesture,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<Publication, Error> {
+        use std::os::sumi::handle::IntoRawHandle;
+        if !self.registered {
+            return Err(Error::Invalid);
+        }
+        let msg = sumi_exchange::picker::Save {
+            epoch: gesture.epoch,
+            serial: gesture.serial,
+            name,
+            size: bytes.len(),
+        }
+        .encode()
+        .map_err(|_| Error::Invalid)?;
+        let h = sumi_rt::vmo_create(bytes.len().max(1) as u64)?;
+        // SAFETY: fresh object, ownership passes only on a successful write.
+        let data = unsafe { OwnedHandle::from_raw_handle(h.0) };
+        if !bytes.is_empty() {
+            sumi_rt::vmo_write(h, 0, bytes)?;
+        }
+        let (a, b) = sumi_rt::channel_create()?;
+        // SAFETY: fresh pair from channel_create.
+        let (local, remote) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(a.0),
+                OwnedHandle::from_raw_handle(b.0),
+            )
+        };
+        channel_write(self.handle(), &msg, &[h, b])?;
+        let _ = remote.into_raw_handle();
+        let _ = data.into_raw_handle();
+        Ok(Publication(Picker {
+            local,
+            broker: self.broker,
+        }))
+    }
+}

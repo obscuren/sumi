@@ -49,7 +49,8 @@ impl Driver {
         i: Instance,
         q: Request,
     ) -> Result<Option<(Check, Review, Prompt)>, Code> {
-        if self.access.pending.is_some() || self.access.optional.is_some() {
+        if self.picker.is_some() || self.access.pending.is_some() || self.access.optional.is_some()
+        {
             return Err(Code::Busy);
         }
         if !self

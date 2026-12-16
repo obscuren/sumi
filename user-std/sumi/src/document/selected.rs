@@ -3,8 +3,11 @@
 //! success or error. The resulting document can be copied to private storage.
 use super::{
     Destination, Document, Error, Identity, Prior, Provider, Result, StatReply, Version,
-    private::{PrivateFile, PrivateFiles},
+    private::{PrivateEntry, PrivateFile, PrivateFiles, PrivateFolder},
 };
+
+mod resume;
+pub use resume::remember;
 
 const MAX_OPEN: usize = 8 << 20;
 pub struct Selected {
@@ -89,6 +92,19 @@ pub enum File {
 }
 
 impl Document<File> {
+    /// Record the last verified private version for opt-in session restore.
+    /// Keep the opaque bytes in this installation's private storage.
+    /// Dirty editor state is outside the document provider.
+    pub fn bookmark(&self) -> Result<Vec<u8>> {
+        if self.uncertain {
+            return Err(Error::Uncertain);
+        }
+        match &self.handle {
+            File::Selected(_) => Err(Error::Denied),
+            File::Private(h) => Ok(h.bookmark(self.version.prior())),
+        }
+    }
+
     pub fn is_selected(&self) -> bool {
         matches!(self.handle, File::Selected(_))
     }
@@ -97,8 +113,33 @@ impl Document<File> {
 #[derive(Default)]
 pub struct Files(PrivateFiles);
 impl Files {
+    /// Unix previews only. Use a private, stable test directory. This
+    /// adapter cannot guard against concurrent path substitution and
+    /// permits only exclusive creation when saving.
+    #[cfg(unix)]
+    pub fn for_preview(root: std::path::PathBuf) -> Self {
+        Self(PrivateFiles::for_preview(root))
+    }
+
+    /// Reopen a bookmark only through the current private root. Reading
+    /// the returned handle checks the exact version again before exposure.
+    pub fn restore(&mut self, bytes: &[u8]) -> Result<File> {
+        let mut h = PrivateFile::from_bookmark(bytes)?;
+        self.0.read(&mut h)?;
+        Ok(File::Private(h))
+    }
+
     pub fn file(name: &str) -> Result<File> {
         PrivateFiles::file(name).map(File::Private)
+    }
+    pub fn list_in(&self, folder: &PrivateFolder) -> Result<Vec<PrivateEntry>> {
+        self.0.list_in(folder)
+    }
+    pub fn create_folder(&self, folder: &PrivateFolder, name: &str) -> Result<PrivateFolder> {
+        self.0.create_folder(folder, name)
+    }
+    pub fn choose_in(&mut self, folder: &PrivateFolder, name: &str) -> Result<()> {
+        self.0.choose_in(folder, name)
     }
     pub fn list(&self) -> Result<Vec<String>> {
         self.0.list()

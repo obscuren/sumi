@@ -34,7 +34,7 @@ impl Driver {
         }
     }
 
-    pub(super) fn catalogue(&self, until: u64) -> Result<Catalogue, Code> {
+    pub(super) fn catalogue(&mut self, until: u64) -> Result<Catalogue, Code> {
         let mut list = Catalogue::default();
         for origin in [Origin::System, Origin::Home] {
             if origin == Origin::System && self.desktop.is_none() {
@@ -46,6 +46,18 @@ impl Driver {
                 Err(err) => return Err(err),
             }
             .map_err(|_| Code::Failed)?;
+        }
+        // Launch and refresh share this successful enumeration. Reclaim
+        // slots before either path can issue a new generation.
+        if let Some(d) = &self.desktop {
+            let removed = appd::programs::removals(&list, &self.registry, &d.entry.location);
+            for at in removed {
+                if clock_get() >= until {
+                    return Err(Code::Expired);
+                }
+                let old = self.registry.remove(&at);
+                self.persist(old)?;
+            }
         }
         Ok(list)
     }
@@ -169,17 +181,6 @@ impl Driver {
         let list = self.catalogue(until)?;
         let mut rows = Vec::new();
         let mut invalid = Vec::new();
-        let removed: Vec<_> = self
-            .registry
-            .entries()
-            .filter(|(at, _)| {
-                self.desktop
-                    .as_ref()
-                    .is_some_and(|d| d.entry.location != **at)
-                    && appd::programs::confirmed_absent(&list, at)
-            })
-            .map(|(at, _)| at.clone())
-            .collect();
         for origin in [Origin::System, Origin::Home] {
             for e in list.list(origin) {
                 if self
@@ -231,10 +232,6 @@ impl Driver {
         }
         if clock_get() >= until {
             return Err(Code::Expired);
-        }
-        for at in removed {
-            let old = self.registry.remove(&at);
-            self.persist(old)?;
         }
         if let Some(d) = &self.desktop {
             rows.insert(

@@ -5,6 +5,7 @@ use kami::{
 };
 use sumi::document::{
     Error, Result,
+    private::{PrivateEntry, PrivateFolder},
     selected::{File, Files, Selected},
 };
 use sumi_proto::{dir::publish::LIMIT, screen::mods};
@@ -37,7 +38,8 @@ pub enum Panel {
     None,
     Find,
     Open,
-    Save(bool),
+    Save(DocumentId, Option<Ticket>),
+    Waiting,
     Confirm(Ticket),
 }
 
@@ -47,10 +49,13 @@ pub struct Workspace {
     pub tabs: Tabs<DocumentId>,
     pub panel: Panel,
     pub status: String,
-    pub files: Vec<String>,
+    pub folder: PrivateFolder,
+    pub files: Vec<PrivateEntry>,
     pub page: usize,
     pub numbers: bool,
     pub highlight: bool,
+    reply: Option<kami::CloseReply>,
+    before_close: Option<DocumentId>,
     provider: Files,
     initial: Option<View>,
     clipboard: String,
@@ -67,6 +72,13 @@ impl Workspace {
         w.tabs.open(v.document);
         w.initial = Some(v);
         w
+    }
+    #[cfg(all(test, unix))]
+    pub fn preview(root: std::path::PathBuf) -> Self {
+        Self {
+            provider: Files::for_preview(root),
+            ..Self::start()
+        }
     }
     pub fn active(&self) -> DocumentId {
         *self.tabs.active().unwrap()
@@ -96,6 +108,9 @@ impl Workspace {
     }
     pub fn report(&mut self, error: Error) {
         self.status = match error {
+            Error::TooLarge if matches!(self.panel, Panel::Open | Panel::Save(..)) => {
+                "Folder, path or file exceeds the supported limit"
+            }
             Error::TooLarge => "Edit exceeds the 96 KiB save limit",
             Error::Conflict => "File exists or changed. Choose a new name.",
             Error::Invalid => "Expected a valid filename or UTF-8 text",
@@ -128,17 +143,58 @@ impl Workspace {
             },
         );
     }
-    pub fn open(&mut self, name: &str) -> Result<()> {
-        if self.tabs.keys().len() >= MAX_TABS {
-            return Err(Error::Busy);
+    pub fn browse(&mut self, folder: PrivateFolder) -> Result<()> {
+        if !matches!(self.panel, Panel::Open | Panel::Save(..)) {
+            return Err(Error::Stale);
         }
-        let view = self.docs.open(1, &mut self.provider, Files::file(name)?)?;
-        self.switch(view.document)
+        let mut files = self.provider.list_in(&folder)?;
+        if matches!(self.panel, Panel::Save(..)) {
+            files.retain(|entry| matches!(entry, PrivateEntry::Folder(_)));
+        }
+        self.folder = folder;
+        self.files = files;
+        self.page = 0;
+        self.status.clear();
+        Ok(())
+    }
+    fn picker(&mut self, panel: Panel) {
+        self.panel = panel;
+        self.files.clear();
+        self.page = 0;
+        // An unavailable listing must not abandon a pending dirty close.
+        // Leave Up, Cancel and explicit filename entry available.
+        if let Err(e) = self.browse(self.folder.clone()) {
+            self.report(e);
+        }
+    }
+    pub fn create_folder(&mut self, name: &str) -> Result<()> {
+        if !matches!(self.panel, Panel::Open | Panel::Save(..)) {
+            return Err(Error::Stale);
+        }
+        let folder = self.provider.create_folder(&self.folder, name)?;
+        self.browse(folder)
+    }
+    pub fn choose_entry(&mut self, entry: &PrivateEntry) -> Result<()> {
+        if !self.files.contains(entry) {
+            return Err(Error::Stale);
+        }
+        match entry {
+            PrivateEntry::Folder(name) => self.browse(self.folder.child(name)?),
+            PrivateEntry::File(name) if self.panel == Panel::Open => {
+                if self.tabs.keys().len() >= MAX_TABS {
+                    return Err(Error::Busy);
+                }
+                let file = File::Private(self.folder.file(name)?);
+                let view = self.docs.open(1, &mut self.provider, file)?;
+                self.switch(view.document)
+            }
+            _ => Err(Error::Stale),
+        }
     }
     /// Open only after the broker's transfer is verified. Keep the starter
     /// tab intact until the incoming model has loaded successfully.
     pub fn selected(&mut self, selected: Selected) -> Result<()> {
-        if matches!(self.panel, Panel::Confirm(_) | Panel::Save(_)) {
+        if matches!(self.panel, Panel::Confirm(_) | Panel::Save(..)) {
             return Err(Error::Busy);
         }
         if self.tabs.keys().len() >= MAX_TABS
@@ -150,6 +206,22 @@ impl Workspace {
         {
             return Err(Error::Busy);
         }
+        self.receive_file(File::Selected(selected))
+    }
+    pub fn resume(&mut self) -> Result<()> {
+        if let Some(file) = self.provider.resume()? {
+            self.receive_file(file)?;
+        }
+        Ok(())
+    }
+    pub fn remember(&self) -> Result<()> {
+        let doc = self
+            .docs
+            .file(self.active())
+            .filter(|file| !file.is_selected() && !self.buffer().dirty());
+        sumi::document::selected::remember(doc)
+    }
+    fn receive_file(&mut self, file: File) -> Result<()> {
         let starter = self.initial.filter(|v| {
             self.tabs.keys() == [v.document]
                 && self.docs.file(v.document).is_none()
@@ -157,9 +229,7 @@ impl Workspace {
                 && !self.buffer().dirty()
                 && !self.buffer().can_redo()
         });
-        let target = self
-            .docs
-            .open(1, &mut self.provider, File::Selected(selected))?;
+        let target = self.docs.open(1, &mut self.provider, file)?;
         self.initial = None;
         if let Some(view) = starter {
             let Progress::Ready(ticket) = self.docs.begin(Close::Tab(view))? else {
@@ -169,61 +239,145 @@ impl Workspace {
             self.tabs.detach(&view.document);
         }
         self.switch(target.document)?;
-        if self.needs_destination() {
+        if self.needs_destination(self.active()) {
             self.status = "Read-only source. Save creates a private copy.".into();
         }
         Ok(())
     }
-    fn needs_destination(&self) -> bool {
-        self.docs
-            .file(self.active())
-            .is_none_or(|file| file.is_selected())
+    fn needs_destination(&self, id: DocumentId) -> bool {
+        self.docs.file(id).is_none_or(|file| file.is_selected())
+    }
+    pub fn modal(&self) -> bool {
+        matches!(
+            self.panel,
+            Panel::Confirm(_) | Panel::Save(_, Some(_)) | Panel::Waiting
+        )
+    }
+    pub fn dismiss(&mut self) -> Result<()> {
+        match self.panel {
+            Panel::Save(_, Some(t)) | Panel::Confirm(t) => self.resolve(t, Decision::Cancel, false),
+            Panel::Waiting => Err(Error::Busy),
+            _ => {
+                self.panel = Panel::None;
+                Ok(())
+            }
+        }
     }
     pub fn save_copy(&mut self, name: &str) -> Result<()> {
-        let Panel::Save(close) = self.panel else {
+        let Panel::Save(id, ticket) = self.panel else {
             return Err(Error::Stale);
         };
-        self.provider.choose(name)?;
-        self.docs.save_as(self.active(), &mut self.provider)?;
+        self.provider.choose_in(&self.folder, name)?;
+        if let Some(t) = ticket {
+            return self.resolve(t, Decision::Save, true);
+        }
+        self.docs.save_as(id, &mut self.provider)?;
         self.panel = Panel::None;
         self.status = "Saved in app storage".into();
-        if close {
-            self.close()?;
-        }
         Ok(())
     }
-    pub fn can_close(&mut self) -> bool {
-        if matches!(self.panel, Panel::Confirm(_)) {
-            return false;
+    pub fn request_close(&mut self, close: Close, reply: kami::CloseReply) {
+        match self.docs.begin(close) {
+            Ok(progress) => {
+                self.reply = Some(reply);
+                if let Err(e) = self.finish(progress) {
+                    self.report(e);
+                }
+            }
+            Err(_) => reply(false),
         }
-        if let Some(id) = self
-            .tabs
-            .keys()
-            .iter()
-            .copied()
-            .find(|&id| self.docs.model(id).unwrap().dirty())
-        {
-            let _ = self.switch(id);
-            let _ = self.close();
-            return false;
-        }
-        true
     }
-    fn close(&mut self) -> Result<()> {
-        let progress = self.docs.begin(Close::Tab(View {
-            window: 1,
-            document: self.active(),
-        }))?;
-        self.finish(progress)
+    pub fn abort(&mut self, attempt: sumi::lifecycle::Attempt) {
+        if self.docs.abort_session(attempt) {
+            self.reply = None;
+            self.panel = Panel::None;
+            self.status = "Session termination cancelled".into();
+        }
+    }
+    pub fn tab_enabled(&self, id: DocumentId, c: &Command) -> bool {
+        if self.modal() || !self.tabs.keys().contains(&id) {
+            return false;
+        }
+        let Some(model) = self.docs.model(id) else {
+            return false;
+        };
+        match c {
+            Command::Save | Command::SaveAs => !model.read_only(),
+            Command::Close => true,
+            Command::Custom(name) if name == "kami.close-others" => self.tabs.keys().len() > 1,
+            _ => false,
+        }
+    }
+    pub fn tab_command(&mut self, id: DocumentId, c: &Command) -> Result<()> {
+        if !self.tab_enabled(id, c) {
+            return Err(Error::Busy);
+        }
+        self.status.clear();
+        match c {
+            Command::Save if !self.needs_destination(id) => {
+                self.docs.save(id, &mut self.provider)?;
+                self.status = format!("Saved {}", self.title(id));
+            }
+            Command::Save | Command::SaveAs => self.picker(Panel::Save(id, None)),
+            Command::Close | Command::Custom(_) => {
+                let view = View {
+                    window: 1,
+                    document: id,
+                };
+                let close = if *c == Command::Close {
+                    Close::Tab(view)
+                } else {
+                    Close::Others(view)
+                };
+                let progress = self.docs.begin(close)?;
+                self.before_close = Some(self.active());
+                self.finish(progress)?;
+            }
+            _ => return Err(Error::Invalid),
+        }
+        Ok(())
     }
     fn finish(&mut self, p: Progress) -> Result<()> {
         self.panel = Panel::None;
         match p {
-            Progress::Cancelled => (),
-            Progress::Prompt(ticket, _) => self.panel = Panel::Confirm(ticket),
+            Progress::Cancelled => {
+                if let Some(id) = self.before_close.take() {
+                    self.switch(id)?;
+                }
+                if let Some(reply) = self.reply.take() {
+                    reply(false);
+                }
+            }
+            Progress::Prompt(ticket, id) => {
+                self.tabs.open(id);
+                self.status.clear();
+                self.panel = Panel::Confirm(ticket);
+            }
+            Progress::Ready(_) if self.reply.is_some() => {
+                // Keep all models frozen until WillClose drops this window or
+                // the coordinator aborts, even for an initially clean window.
+                self.panel = Panel::Waiting;
+                self.reply.take().unwrap()(true);
+            }
             Progress::Ready(t) => {
-                self.docs.commit(t)?;
-                self.tabs.detach(&self.active());
+                let close = self.docs.commit(t)?;
+                let previous = self.before_close.take();
+                match close {
+                    Close::Tab(view) => {
+                        self.tabs.detach(&view.document);
+                        if let Some(id) = previous.filter(|&id| id != view.document) {
+                            self.tabs.open(id);
+                        }
+                    }
+                    Close::Others(keep) => {
+                        for id in self.tabs.keys().to_vec() {
+                            if id != keep.document {
+                                self.tabs.detach(&id);
+                            }
+                        }
+                    }
+                    _ => unreachable!("window and session closures have a lifecycle reply"),
+                }
                 let id = match self.tabs.active() {
                     Some(id) => *id,
                     None => self.docs.untitled(1)?.document,
@@ -237,16 +391,25 @@ impl Workspace {
         let Panel::Confirm(t) = self.panel else {
             return Err(Error::Stale);
         };
-        // An untitled or selected document needs the filename panel before publication.
-        let pick = choice == Decision::Save && self.needs_destination();
-        let action = if pick { Decision::Cancel } else { choice };
-        self.panel = Panel::None;
-        let p = self.docs.decide(t, action, &mut self.provider)?;
-        self.finish(p)?;
-        if pick {
-            self.panel = Panel::Save(true);
+        if choice == Decision::Save && self.needs_destination(self.active()) {
+            self.picker(Panel::Save(self.active(), Some(t)));
+            return Ok(());
         }
-        Ok(())
+        self.resolve(t, choice, false)
+    }
+    fn resolve(&mut self, t: Ticket, choice: Decision, pick: bool) -> Result<()> {
+        let progress = if pick {
+            self.docs.decide_save_as(t, &mut self.provider)
+        } else {
+            self.docs.decide(t, choice, &mut self.provider)
+        };
+        match progress {
+            Ok(p) => self.finish(p),
+            Err(e) => {
+                self.finish(Progress::Cancelled)?;
+                Err(e)
+            }
+        }
     }
     pub fn find(&mut self, term: &str, replacement: Option<&str>) -> Result<()> {
         if term.is_empty() {
@@ -265,15 +428,13 @@ impl Workspace {
         Ok(())
     }
     pub fn enabled(&self, c: &Command) -> bool {
-        if self.buffer().read_only()
-            && matches!(
-                c,
-                Command::Save | Command::SaveAs | Command::Cut | Command::Paste
-            )
-        {
+        if matches!(c, Command::Save | Command::SaveAs | Command::Close) {
+            return self.tab_enabled(self.active(), c);
+        }
+        if self.buffer().read_only() && matches!(c, Command::Cut | Command::Paste) {
             return false;
         }
-        if matches!(self.panel, Panel::Confirm(_)) {
+        if self.modal() {
             return false;
         }
         match c {
@@ -295,18 +456,11 @@ impl Workspace {
                 let v = self.docs.untitled(1)?;
                 self.switch(v.document)?;
             }
-            Command::Open => {
-                self.files = self.provider.list()?;
-                self.page = 0;
-                self.panel = Panel::Open;
+            Command::Open => self.picker(Panel::Open),
+            Command::Save | Command::SaveAs | Command::Close => {
+                return self.tab_command(self.active(), c);
             }
-            Command::Save if !self.needs_destination() => {
-                self.docs.save(self.active(), &mut self.provider)?;
-                self.status = "Saved".into();
-            }
-            Command::Save | Command::SaveAs => self.panel = Panel::Save(false),
             Command::Find => self.panel = Panel::Find,
-            Command::Close => self.close()?,
             Command::Undo => {
                 self.edit()?.undo(VIEW);
             }
@@ -329,15 +483,18 @@ impl Workspace {
         Ok(())
     }
     pub fn input(&mut self, text: &str) -> bool {
+        self.input_at(VIEW, text)
+    }
+    pub fn input_at(&mut self, view: ViewId, text: &str) -> bool {
         if !text
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
             && let Ok(b) = self.edit()
         {
-            if (b.text().len() - b.selected(VIEW).len()).saturating_add(text.len()) > LIMIT {
+            if (b.text().len() - b.selected(view).len()).saturating_add(text.len()) > LIMIT {
                 self.report(Error::TooLarge);
             } else {
-                let accepted = b.insert(VIEW, text);
+                let accepted = b.insert(view, text);
                 self.status.clear();
                 return accepted;
             }
@@ -345,15 +502,21 @@ impl Workspace {
         false
     }
     pub fn point(&mut self, row: usize, col: usize) {
+        self.point_at(VIEW, row, col)
+    }
+    pub fn point_at(&mut self, view: ViewId, row: usize, col: usize) {
         if let Ok(b) = self.edit() {
             let pos = b.offset(row, col).unwrap_or(b.text().len());
-            b.select(VIEW, pos, pos);
+            b.select(view, pos, pos);
         }
     }
     pub fn key(&mut self, key: u16, m: u16) -> bool {
+        self.key_at(VIEW, key, m)
+    }
+    pub fn key_at(&mut self, view: ViewId, key: u16, m: u16) -> bool {
         use Motion::*;
         let control = m & mods::CTRL != 0;
-        if control && matches!(key, 0x4b | 0x4e) && !matches!(self.panel, Panel::Confirm(_)) {
+        if control && matches!(key, 0x4b | 0x4e) && !self.modal() {
             let right = key == 0x4e;
             if m & mods::SHIFT != 0 {
                 self.reorder(right);
@@ -383,13 +546,13 @@ impl Workspace {
             0x4a => Home,
             0x4d => End,
             0x28 => {
-                if !b.enter(VIEW) {
+                if !b.enter(view) {
                     self.report(Error::TooLarge);
                 }
                 return true;
             }
             0x2a | 0x4c => {
-                b.delete(VIEW, key == 0x2a);
+                b.delete(view, key == 0x2a);
                 return true;
             }
             0x29 => {
@@ -398,7 +561,7 @@ impl Workspace {
             }
             _ => return false,
         };
-        b.navigate(VIEW, motion, m & mods::SHIFT != 0);
+        b.navigate(view, motion, m & mods::SHIFT != 0);
         true
     }
 }

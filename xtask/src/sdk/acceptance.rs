@@ -182,12 +182,32 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let save = shot("save");
     let saved = shot("saved");
     let changed = shot("changed");
+    let second = shot("second");
+    let click = shot("click");
     let external = shot("external");
     let details = shot("details");
+    let picked = shot("picked");
+    // Either restored process can finish mapping last. Click Edit below
+    // Suzuri at (835, 550), then move to the document end with Ctrl+End.
+    let focus_editor = |steps: &mut Vec<qemu::Step<'_>>| {
+        steps.extend((0..12).map(|_| Monitor("mouse_move -110 -110")));
+        steps.extend((0..5).map(|_| Monitor("mouse_move 110 110")));
+        steps.extend([
+            Monitor("mouse_move 110 0"),
+            Monitor("mouse_move 110 0"),
+            Monitor("mouse_move 65 0"),
+            Monitor("mouse_button 1"),
+            Pause(150),
+            Monitor("mouse_button 0"),
+            Pause(400),
+        ]);
+    };
     let restored = shot("restored");
     if editor {
         steps.extend([
-            Type("echo reopen=on > .sumi-desktop\n"),
+            Type("mkdir documents; echo picked > documents/one.txt\n"),
+            Pause(700),
+            Type("echo reopen=on > .sumi-desktop; echo documents=on >> .sumi-desktop\n"),
             Pause(500),
             Type("app install /sys/share/test/Edit.app\n"),
             Pause(2000),
@@ -250,6 +270,28 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Monitor("sendkey ctrl-s"),
             Pause(1100),
             Monitor(&changed),
+            // From the Suzuri selection endpoint, click New View.
+            Monitor("mouse_move 110 0"),
+            Monitor("mouse_move 110 0"),
+            Monitor("mouse_move 110 0"),
+            Monitor("mouse_move 28 4"),
+            Pause(350),
+            Monitor(&click),
+            Monitor("mouse_button 1"),
+            Pause(200),
+            Monitor("mouse_button 0"),
+            Expect{tag:"windowd",text:"size=600x400 serial=1"},
+            Pause(800),
+            Type("// other view\n"),
+            Pause(600),
+            Monitor(&second),
+            Monitor("sendkey meta_l-esc"),
+            Pause(300),
+            Monitor("sendkey c"),
+            Expect{tag:"windowd",text:"retired launch"},
+            Pause(700),
+            Monitor("sendkey ctrl-s"),
+            Pause(1000),
             Monitor("sendkey meta_l-esc"),
             Pause(300),
             Monitor("sendkey c"),
@@ -260,7 +302,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(700),
             // Mapping alone does not establish that the issuer got Handled.
             // Only a successful cold New lets the shell send the quit.
-            Type("app run Edit && sleep 1 && app quit Edit\n"),
+            // Fail a pin without removing the installation. Recovery must
+            // keep both saves in the same private directory on remount.
+            Type("mv Edit.app/bin/Edit held && app refresh && ! app run Edit && mv held Edit.app/bin/Edit && app run Edit && sleep 1 && app quit Edit\n"),
             Expect {
                 tag: "windowd",
                 text: "size=800x600 serial=1",
@@ -270,7 +314,12 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 text: "retired launch",
             },
             Pause(700),
-            Type("app open Edit /sys/share/test/Edit.app/app.toml\n"),
+            // Keep explicit Open With independent of the remembered route.
+            Type("app open Edit /sys/share/test/Edit.app/app.toml && sleep 1 && app quit Edit\n"),
+            Expect{tag:"windowd",text:"size=800x600 serial=1"},
+            Expect{tag:"windowd",text:"retired launch"},
+            Pause(700),
+            Type("app default text/plain --home Edit && app open --default text/plain /sys/share/test/Edit.app/app.toml\n"),
             Expect {
                 tag: "windowd",
                 text: "size=800x600 serial=1",
@@ -280,6 +329,45 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Monitor("sendkey ctrl-s"),
             Pause(700),
             Type("copy.toml\n"),
+            Pause(1200),
+            Monitor("sendkey meta_l-o"),
+            Expect{tag:"dispd",text:"protected review shown"},
+            Pause(400),
+            Monitor("sendkey esc"),
+            Pause(800),
+            Monitor("sendkey meta_l-o"),
+            Expect{tag:"dispd",text:"protected review shown"},
+            Pause(400),
+            Monitor("sendkey 1"),
+            Pause(1400),
+            Monitor(&picked),
+            Monitor("sendkey ctrl-s"),
+            Pause(700),
+            Type("picked.txt\n"),
+            Pause(1400),
+            Monitor("sendkey ctrl-shift-s"),
+            Pause(700),
+            Type("export.txt"),
+            Pause(400),
+            Monitor("sendkey meta_l-s"),
+            Expect{tag:"dispd",text:"protected review shown"},
+            Pause(400),
+            Monitor("sendkey s"),
+            Pause(1400),
+            Monitor("sendkey meta_l-esc"),
+            Pause(300),
+            Monitor("sendkey c"),
+            Expect { tag: "windowd", text: "retired launch" },
+            Pause(700),
+            // A valid but different manifest must select a fresh generation.
+            Type("grep ^picked$ ../documents/export.txt && echo >> Edit.app/app.toml && ! app open --default text/plain Edit.app/app.toml && app refresh && app default text/plain --clear && app default text/plain --home Edit && app run Edit\n"),
+            Expect { tag: "windowd", text: "size=800x600 serial=1" },
+            Pause(1000),
+            Type("new generation\n"),
+            Pause(600),
+            Monitor("sendkey ctrl-s"),
+            Pause(700),
+            Type("new.txt\n"),
             Pause(1400),
         ]);
         if memory == crate::desktop_memory::Memory::EightGiB {
@@ -313,7 +401,34 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     text: "size=800x600 serial=1",
                 },
                 Pause(1300),
+            ]);
+            focus_editor(&mut steps);
+            steps.extend([
                 Monitor(&restored),
+                Monitor("sendkey ctrl-end"),
+                Pause(300),
+                Type("restored after logout\n"),
+                Pause(500),
+                Monitor("sendkey ctrl-s"),
+                Pause(1300),
+                Monitor("sendkey ctrl-alt-q"),
+                Expect {
+                    tag: "dispd",
+                    text: "protected form Confirm",
+                },
+                Monitor("sendkey ret"),
+                Expect {
+                    tag: "logind",
+                    text: "desktop session 2 logout committed",
+                },
+                Expect {
+                    tag: "logind",
+                    text: "desktop session 2 ended, job empty",
+                },
+                Expect {
+                    tag: "dispd",
+                    text: "protected form Entry",
+                },
             ]);
         } else {
             steps.extend([
@@ -469,7 +584,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             (
                 "logind",
                 if editor {
-                    "desktop session 2 ended"
+                    "desktop session 3 ended"
                 } else {
                     "desktop session 1 ended"
                 },
@@ -477,27 +592,212 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             ("init", "appd crashed"),
         ]),
         false,
-        Duration::from_secs(if editor { 85 } else { 125 }),
+        Duration::from_secs(if editor { 160 } else { 125 }),
         Some(&monitor),
         &qemu::Console::live(),
     )?;
     if editor {
-        verify_saved(
+        if memory == crate::desktop_memory::Memory::EightGiB {
+            // Recover on the same disk without reassembling or reseeding it.
+            let mut reboot = qemu::headless_command(root, &files, qemu::CORES);
+            reboot
+                .arg("-monitor")
+                .arg(format!("unix:{},server,nowait", monitor.display()));
+            let after_reboot = shot("after-reboot");
+            let guest_edit = shot("guest-edit");
+            let idle_before = shot("idle-before");
+            let idle_after = shot("idle-after");
+            let mut resume = vec![
+                Await {
+                    tag: "dispd",
+                    text: "protected form Entry",
+                },
+                Pause(400),
+                Type("shelltest\n"),
+                Secret(qemu::Protected("sumi-test-password\n")),
+                Expect {
+                    tag: "logind",
+                    text: "desktop session 1 verified",
+                },
+                Expect {
+                    tag: "windowd",
+                    text: "size=800x600 serial=1",
+                },
+                Pause(1400),
+            ];
+            focus_editor(&mut resume);
+            resume.extend([
+                    Monitor(&after_reboot),
+                    Monitor("sendkey ctrl-end"),
+                    Pause(300),
+                    Type("restored after reboot\n"),
+                    Pause(500),
+                    Monitor("sendkey ctrl-s"),
+                    Pause(1300),
+                    Monitor("sendkey meta_l-esc"),
+                    Pause(300),
+                    Monitor("sendkey c"),
+                    Expect {
+                        tag: "windowd",
+                        text: "retired launch",
+                    },
+                    Pause(800),
+                    Type("app open --default text/plain /sys/share/test/Edit.app/app.toml\n"),
+                    Expect {
+                        tag: "windowd",
+                        text: "size=800x600 serial=1",
+                    },
+                    Pause(1000),
+                    Monitor("sendkey ctrl-alt-q"),
+                    Expect {
+                        tag: "dispd",
+                        text: "protected form Confirm",
+                    },
+                    Monitor("sendkey ret"),
+                    Expect {
+                        tag: "logind",
+                        text: "desktop session 1 logout committed",
+                    },
+                    Expect {
+                        tag: "logind",
+                        text: "desktop session 1 ended, job empty",
+                    },
+                    Expect {
+                        tag: "dispd",
+                        text: "protected form Entry",
+                    },
+                    Type("guest\n"),
+                    Secret(qemu::Protected("sumi-test-password\n")),
+                    Expect {
+                        tag: "logind",
+                        text: "desktop session 2 verified",
+                    },
+                    Pause(700),
+                    Monitor("sendkey meta_l-ret"),
+                    Expect {
+                        tag: "windowd",
+                        text: "size=720x440 serial=1",
+                    },
+                    Pause(700),
+                    // This account starts with neither the home installation
+                    // nor the previous user's handler. It can install its own.
+                    Type(
+                        "! app info --home Edit && app install /sys/share/test/Edit.app && ! app open --default text/plain /sys/share/test/Edit.app/app.toml && app run Edit\n",
+                    ),
+                    Expect {
+                        tag: "windowd",
+                        text: "size=800x600 serial=1",
+                    },
+                    Pause(1000),
+                    Type("guest only\n"),
+                    Pause(500),
+                    Monitor("sendkey ctrl-s"),
+                    Pause(700),
+                    Type("hello.rs\n"),
+                    Pause(1500),
+                    Monitor(&guest_edit),
+                    // Ask the administrator on an independent console for
+                    // two snapshots of the quiescent, hidden guest editor.
+                    Monitor("sendkey ctrl-alt-f1"),
+                    Pause(500),
+                    Type("shelltest\n"),
+                    Secret(qemu::Protected("sumi-test-password\n")),
+                    Expect {
+                        tag: "logind",
+                        text: "shelltest logged in on 1 (session 3)",
+                    },
+                    Pause(800),
+                    Type("ps -a > first; grep Edit first\n"),
+                    Expect {
+                        tag: "dispd",
+                        text: "prompt on 1",
+                    },
+                    Pause(300),
+                    Secret(qemu::Protected("sumi-test-password\n")),
+                    Expect {
+                        tag: "privd",
+                        text: "processes.list  for shelltest: granted (password)",
+                    },
+                    Pause(1000),
+                    Monitor(&idle_before),
+                    Pause(6000),
+                    Type("ps -a > second; grep Edit second\n"),
+                    Expect {
+                        tag: "dispd",
+                        text: "prompt on 1",
+                    },
+                    Pause(300),
+                    Secret(qemu::Protected("sumi-test-password\n")),
+                    Expect {
+                        tag: "privd",
+                        text: "processes.list  for shelltest: granted (password)",
+                    },
+                    Pause(1000),
+                    Monitor(&idle_after),
+                    Monitor("sendkey ctrl-alt-f6"),
+                    Pause(800),
+                    Monitor("sendkey ctrl-alt-q"),
+                    Expect {
+                        tag: "dispd",
+                        text: "protected form Confirm",
+                    },
+                    Monitor("sendkey ret"),
+                    Expect {
+                        tag: "logind",
+                        text: "desktop session 2 logout committed",
+                    },
+                    Expect {
+                        tag: "logind",
+                        text: "desktop session 2 ended, job empty",
+                    },
+            ]);
+            qemu::run_until(
+                reboot,
+                &resume,
+                &crate::fail_on(&[
+                    ("windowd", "desktop stopped"),
+                    ("logind", "desktop broker disconnected"),
+                    ("init", "appd crashed"),
+                ]),
+                false,
+                Duration::from_secs(115),
+                Some(&monitor),
+                &qemu::Console::live(),
+            )?;
+        }
+        if memory == crate::desktop_memory::Memory::EightGiB {
+            saved_for(&disk, 1001, b"hello.rs", b"guest only\n")?;
+        }
+        let original = verify_saved(
             &disk,
             b"hello.rs",
-            b"fn main() {\n    // hello from suminine\n}\n// saved twice\n",
+            b"// other view\nfn main() {\n    // hello from suminine\n}\n// saved twice\n",
         )?;
-        verify_saved(
+        let recovered = verify_saved(
             &disk,
             b"copy.toml",
             include_bytes!("../../../apps/Edit/app.toml"),
         )?;
+        let expected: &[u8] = if memory == crate::desktop_memory::Memory::EightGiB {
+            b"new generation\nrestored after logout\nrestored after reboot\n"
+        } else {
+            b"new generation\n"
+        };
+        let replacement = verify_saved(&disk, b"new.txt", expected)?;
+        let picked = verify_saved(&disk, b"picked.txt", b"picked\n")?;
+        if original != recovered || original != picked || original == replacement {
+            return Err("incorrect private storage identity after retry or replacement".into());
+        }
     }
     kura::check_sys_files(&disk, &sys)
 }
 
 // Inspect only the isolated test user's private installation on a read-only remount.
-fn verify_saved(disk: &Path, name: &[u8], expected: &[u8]) -> Result<(), String> {
+fn verify_saved(disk: &Path, name: &[u8], expected: &[u8]) -> Result<Vec<u8>, String> {
+    saved_for(disk, 1002, name, expected)
+}
+
+fn saved_for(disk: &Path, user: u32, name: &[u8], expected: &[u8]) -> Result<Vec<u8>, String> {
     use sumi_kurafs::{Mode, ObjKind, ROOT_OBJ};
     let mut pool = kura::open_pool(disk, Mode::ReadOnly)?;
     let v = pool
@@ -505,7 +805,7 @@ fn verify_saved(disk: &Path, name: &[u8], expected: &[u8]) -> Result<(), String>
         .map_err(|e| format!("{e:?}"))?
         .ok_or("missing desktop state")?;
     let mut dir = ROOT_OBJ;
-    for name in ["user-1002", "1002"] {
+    for name in [format!("user-{user}"), user.to_string()] {
         dir = pool
             .lookup(v, dir, name.as_bytes())
             .map_err(|e| format!("{e:?}"))?
@@ -524,7 +824,7 @@ fn verify_saved(disk: &Path, name: &[u8], expected: &[u8]) -> Result<(), String>
                 .read(v, obj, 0, &mut buf)
                 .map_err(|e| format!("{e:?}"))?;
             if &buf[..n] == expected {
-                return Ok(());
+                return Ok(e.name.to_vec());
             }
             return Err(format!("unexpected saved editor contents ({n} bytes)"));
         }

@@ -25,6 +25,8 @@ pub struct View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Close {
     Tab(View),
+    /// Close all other tabs in the same window, keeping this view.
+    Others(View),
     Window(u64),
     Quit,
     Session(Attempt),
@@ -33,6 +35,7 @@ impl Close {
     fn includes(self, v: View) -> bool {
         match self {
             Self::Tab(t) => t == v,
+            Self::Others(keep) => keep.window == v.window && keep != v,
             Self::Window(w) => v.window == w,
             Self::Quit | Self::Session(_) => true,
         }
@@ -223,7 +226,12 @@ impl<M: Model, H> DocumentApp<M, H> {
     /// ready or cancelled. Edits are frozen until commit or cancellation.
     pub fn begin(&mut self, close: Close) -> Result<Progress> {
         self.idle()?;
-        if matches!(close, Close::Tab(_) | Close::Window(_))
+        if let Close::Others(keep) = close
+            && !self.views.contains(&keep)
+        {
+            return Err(Error::Stale);
+        }
+        if matches!(close, Close::Tab(_) | Close::Window(_) | Close::Others(_))
             && !self.views.iter().any(|&v| close.includes(v))
         {
             return Err(Error::Stale);
@@ -257,6 +265,25 @@ impl<M: Model, H> DocumentApp<M, H> {
         decision: Decision,
         provider: &mut impl Provider<Handle = H>,
     ) -> Result<Progress> {
+        self.resolve(ticket, decision, provider, false)
+    }
+
+    /// Save to the chosen destination without abandoning earlier decisions.
+    pub fn decide_save_as(
+        &mut self,
+        ticket: Ticket,
+        provider: &mut impl Provider<Handle = H>,
+    ) -> Result<Progress> {
+        self.resolve(ticket, Decision::Save, provider, true)
+    }
+
+    fn resolve(
+        &mut self,
+        ticket: Ticket,
+        decision: Decision,
+        provider: &mut impl Provider<Handle = H>,
+        pick: bool,
+    ) -> Result<Progress> {
         let p = self
             .pending
             .as_ref()
@@ -266,7 +293,7 @@ impl<M: Model, H> DocumentApp<M, H> {
         let mut p = self.pending.take().unwrap();
         match decision {
             Decision::Cancel => return Ok(Progress::Cancelled),
-            Decision::Save => self.publish(id, provider, false)?,
+            Decision::Save => self.publish(id, provider, pick)?,
             Decision::Discard => (),
         }
         p.dirty.pop_front();

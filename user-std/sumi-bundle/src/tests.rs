@@ -285,3 +285,55 @@ fn essential_unknown_blocks_launch_optional_unknown_stays_unavailable() {
 }
 
 mod runtime;
+
+#[test]
+fn registry_fits_both_catalogue_roots_and_the_boot_record_at_once() {
+    use crate::installation::Registry;
+    let mut entry = notes();
+    let code = CodeSet::verify(&entry, [("bin/notes".into(), elf(1))]).unwrap();
+    let mut registry = Registry::new(1, [9; 32]).unwrap();
+    entry.location = Location::new(System, "Boot.app").unwrap();
+    let (boot, _) = registry.install(&entry, &code).unwrap();
+    let mut other = Registry::new(2, [9; 32]).unwrap();
+    assert_ne!(other.install(&entry, &code).unwrap().0, boot);
+    for origin in [System, Home] {
+        for i in 0..MAX_ENTRIES {
+            entry.location = Location::new(origin, &format!("App{i}.app")).unwrap();
+            assert!(registry.install(&entry, &code).unwrap().1.is_none());
+        }
+    }
+    let old = registry.get(&entry.location).unwrap().clone();
+    let (replacement, retired) = registry.install(&entry, &code).unwrap();
+    assert_eq!(retired, Some(old.clone()));
+    assert_ne!(replacement, old.installation);
+    let at = entry.location.clone();
+    entry.location = Location::new(Home, "New.app").unwrap();
+    let issuer = registry.issuer();
+    assert_eq!(registry.install(&entry, &code), Err(Error::Limit));
+    assert_eq!(registry.issuer(), issuer);
+    assert_eq!(registry.remove(&at).unwrap().installation, replacement);
+    let (fresh, prior) = registry.install(&entry, &code).unwrap();
+    assert!(prior.is_none());
+    assert_ne!(fresh, replacement);
+}
+
+#[test]
+fn document_reopen_is_explicit_and_needs_a_single_document_instance() {
+    let source = "[application]\nid=\"org.test.edit\"\nname=\"Editor\"\nversion=\"1.0.0\"\nexecutable=\"bin/Edit\"\n";
+    assert!(
+        !Manifest::parse(source.as_bytes())
+            .unwrap()
+            .lifecycle
+            .restore_documents
+    );
+    let settings = "[lifecycle]\nrestore_documents=true\nrestore_geometry=true\n";
+    assert!(Manifest::parse(format!("{source}{settings}").as_bytes()).is_err());
+    let full = format!("{source}[files]\naccepts=[\"text/plain\"]\n{settings}");
+    assert!(
+        Manifest::parse(full.as_bytes())
+            .unwrap()
+            .lifecycle
+            .restore_documents
+    );
+    assert!(Manifest::parse(format!("{full}single_instance=false\n").as_bytes()).is_err());
+}

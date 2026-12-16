@@ -211,6 +211,12 @@ pub(crate) fn check_machine(
         Type("suz"),
         Pause(300),
         Monitor("sendkey ret"),
+        // A repaint of the first Suzuri has the same size. Wait for
+        // both mappings before accepting a terminal frame.
+        Await {
+            tag: "windowd",
+            text: "capacity peak Usage { roots: 2, children: 0, mapped: 2,",
+        },
         Expect {
             tag: "windowd",
             text: "size=720x440 serial=1",

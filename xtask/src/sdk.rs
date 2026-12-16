@@ -1,5 +1,6 @@
 //! Host Cargo subcommand. The SDK paths are tied to the checkout that built it.
 pub(crate) mod acceptance;
+pub(crate) mod measure;
 mod launch;
 mod package;
 use crate::{

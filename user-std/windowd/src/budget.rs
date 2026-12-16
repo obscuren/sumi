@@ -153,6 +153,7 @@ impl Limits {
     ) -> Result<(), Status> {
         let mut apps = std::collections::BTreeSet::new();
         let mut siblings = 0;
+        let mut shared_with_child = false;
         for (b, component, is_direct) in live {
             if b.pid == 0 {
                 continue;
@@ -169,12 +170,25 @@ impl Limits {
                     return Err(sumi_proto::BUSY);
                 }
                 siblings += 1;
-            } else if b.app == target.app && (!direct || component || b.uid != target.uid) {
-                return Err(sumi_proto::BUSY);
+            } else if b.app == target.app {
+                if component
+                    || b.uid != target.uid
+                    || b.generation != target.generation
+                    || (!direct && !is_direct)
+                {
+                    return Err(sumi_proto::BUSY);
+                }
+                shared_with_child |= is_direct;
             }
             if !component {
                 apps.insert(b.app);
             }
+        }
+        // A direct child can coexist with additional roots of an
+        // already-bound owner. Its basic lease alone cannot establish
+        // that owner. Check after the scan since slots are swap-removed.
+        if !direct && shared_with_child && siblings == 0 {
+            return Err(sumi_proto::BUSY);
         }
         apps.insert(target.app);
         if apps.len() > self.apps || siblings >= self.per_process {
@@ -291,6 +305,67 @@ mod tests {
             Err(NO_SPACE)
         );
     }
+    #[test]
+    fn direct_child_does_not_block_independent_roots_of_its_bound_parent() {
+        let limits = Limits::desktop();
+        let parent = Binding {
+            launch: 11,
+            pid: 7,
+            uid: 3,
+            app: 9,
+            generation: 1,
+        };
+        let child = Binding {
+            pid: 8,
+            launch: 12,
+            ..parent
+        };
+        let mut live = vec![(parent, false, false)];
+        assert_eq!(limits.bind(live.iter().copied(), child, true), Ok(()));
+        live.insert(0, (child, false, true)); // Slot order changes on release.
+        let bind = |rows: &[(Binding, bool, bool)], b| limits.bind(rows.iter().copied(), b, false);
+        for launch in [13, 14] {
+            let b = Binding { launch, ..parent };
+            assert_eq!(bind(&live, b), Ok(()));
+            live.push((b, false, false));
+        }
+        let next = Binding {
+            launch: 15,
+            ..parent
+        };
+        assert_eq!(bind(&live, next), Err(NO_SPACE));
+        live.swap_remove(1);
+        assert_eq!(bind(&live, next), Ok(()));
+        assert_eq!(
+            bind(&live, Binding { pid: 10, ..next }),
+            Err(sumi_proto::BUSY)
+        );
+        assert_eq!(
+            bind(
+                &live,
+                Binding {
+                    generation: 2,
+                    ..next
+                }
+            ),
+            Err(sumi_proto::BUSY)
+        );
+        assert_eq!(
+            bind(
+                &live,
+                Binding {
+                    pid: child.pid,
+                    ..next
+                }
+            ),
+            Err(sumi_proto::BUSY)
+        );
+        live.retain(|(b, _, _)| b.pid != parent.pid);
+        assert_eq!(bind(&live, next), Err(sumi_proto::BUSY));
+        live.clear();
+        assert_eq!(bind(&live, next), Ok(()));
+    }
+
     #[test]
     fn independent_app_root_and_transient_pressure_reclaims_credits() {
         let p = Limits::desktop();

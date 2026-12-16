@@ -191,7 +191,9 @@ bundle at that location. The admin shell manages files only. Use
 `app refresh` after a manual copy or a change inside a bundle. If two
 installations share a name, specify the origin for info, run and removal.
 The launcher shows the origin. Right-click a result or use Shift+F10
-to inspect it. Enter launches the selected result.
+to inspect it. Enter launches the selected result. F2 in the details
+view toggles a favourite for the current launcher connection. A retired
+installation key loses its favourite.
 
 Use `app permissions` to see remembered and live scopes. In the
 authenticated Suzuri shell, `app reset Sketch geometry` clears the decision
@@ -202,7 +204,30 @@ be disambiguated before reset.
 To open an existing UTF-8 file from Suzuri, use `app open Edit notes.txt`
 with an unambiguous installation. Edit receives a read-only connection
 to that file. Save creates a copy in Edit's private storage. The Open
-panel browses those private files. A system file picker is still pending.
+panel browses private folders. Super+O in the main window requests a
+protected file selection in `~/documents`.
+
+Fude can remember a handler by its declared media type. For example,
+
+```sh
+app default text/plain --home Edit
+app open --default text/plain notes.txt
+app default text/plain --clear
+```
+
+The explicit type comes from the caller. The preference selects one verified
+installation, carries no file permission and is stored separately from
+grants. A replacement needs a new selection. A failed verification blocks
+the open. The original selection can work again once identical code is
+verified under the same installation. Up to 64 types can be remembered
+per user.
+
+Use `cargo xtask desktop-report LOG` to summarise a desktop serial log.
+Frame timings cover client read and conversion, then submission to the
+display acknowledgement. Samples are grouped by process, which can own
+several windows. The report treats clock reversals over 10 ms as separate
+segments and reports only observed resource peaks and drains.
+
 See the [editor guide](../apps/Edit/README.md) for keys and test commands.
 
 ## Try an application
@@ -272,12 +297,12 @@ both Doom boots. Use `SUMI_DOOM_CONF=none` to omit them.
 
 ## Preferences
 
-The optional home file `~/.sumi-desktop` accepts these independent
-settings. Both default to off.
+The optional home file `~/.sumi-desktop` accepts these settings. All default to off.
 
 ```ini
 primary=on
 reopen=on
+documents=on
 ```
 
 Primary selection permits middle-click paste between terminals.
@@ -285,7 +310,18 @@ Reopen restores up to five verified placements after normal logout.
 Terminals have priority. Installed apps can opt in with
 `restore_geometry = true` under `[lifecycle]` in their manifest. The
 small profile restores up to two terminals. Shell commands, scrollback and existing
-processes are never restored. The optional `~/.sumi-appearance`
+processes are never restored.
+
+Document restore also requires `documents=on` and a single-instance
+document handler with `restore_documents = true` alongside
+`restore_geometry = true`. Set both preferences before launch.
+Sumi Edit keeps one clean active private file bookmark in its own
+storage. The session record holds a matching nonce. Turning off
+document restore skips placements carrying such a nonce. A stale
+bookmark cannot reopen a changed file. See the [Edit guide](../apps/Edit/README.md)
+for restore limits and protected export to an existing `~/documents`.
+
+The optional `~/.sumi-appearance`
 file uses [the drawing library's parser](../user-std/sumi-gfx/src/appearance.rs).
 For example, `seal=972921` changes the shell accent on the next login.
 Malformed files use defaults. Protected forms retain their system style.

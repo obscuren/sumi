@@ -9,6 +9,8 @@ pub mod client;
 mod controls;
 mod damage;
 mod drag;
+#[cfg(any(test, target_os = "sumi"))]
+mod edit_timing;
 pub mod keyboard;
 mod layers;
 mod menu;

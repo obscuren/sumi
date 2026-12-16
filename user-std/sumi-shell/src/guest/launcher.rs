@@ -182,6 +182,9 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                             && matches!(k.code, 1 | 2)
                             && ready
                             && !scan
+                            && !dirty
+                            && pending.is_none()
+                            && link.outstanding.is_none()
                             && let Some((x, y)) = k.position
                         {
                             model.point(x, y, k.code == 2);
@@ -195,6 +198,16 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                             0x2b if k.value == 1 && k.mods == 0 => model.toggle_mode(),
                             0x65 if k.value == 1 => model.toggle_details(),
                             0x43 if k.value == 1 && k.mods == mods::SHIFT => model.toggle_details(),
+                            0x3b if k.value == 1
+                                && k.mods == 0
+                                && ready
+                                && !scan
+                                && !dirty
+                                && pending.is_none()
+                                && link.outstanding.is_none() =>
+                            {
+                                model.toggle_pin()
+                            }
                             0x51 => model.step(1),
                             0x52 => model.step(-1),
                             0x2a => model.backspace(),

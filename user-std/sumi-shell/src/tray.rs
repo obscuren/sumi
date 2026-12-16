@@ -8,11 +8,28 @@ pub struct Tray {
     pub(crate) rows: Vec<(u64, Item)>,
     pub(crate) hover: Option<u64>,
     pub(crate) confirm: Option<u64>,
+    context_hit: Option<Choice>,
+    context_press: Option<Choice>,
     pressed: Option<(u64, u16)>,
     revision: u64,
     shown: u64,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    Open,
+    Quit,
+}
+
 impl Tray {
+    // The host keeps both actions inside its own strip. Quit stays
+    // under the invoking icon and Open sits at the opposite end.
+    pub(crate) fn context(&self) -> Option<(i32, i32, &str)> {
+        let owner = self.confirm?;
+        let i = self.rows.iter().position(|p| p.0 == owner)?;
+        let quit = 2 + i as i32 * 26;
+        let open = if i < 3 { 106 } else { 2 };
+        Some((quit, open, &self.rows[i].1.label))
+    }
     pub fn display(&mut self, notice: Option<sumi_exchange::notice::Preview>) {
         self.reset();
         self.notice = notice;
@@ -56,22 +73,63 @@ impl Tray {
         self.shown = revision;
     }
     pub fn reset(&mut self) {
+        if self.confirm.is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.context_press = None;
+        self.context_hit = None;
         self.hover = None;
         self.pressed = None;
         self.confirm = None;
     }
     pub fn motion(&mut self, x: i32, y: i32) {
+        if let Some((quit, open, _)) = self.context() {
+            if !(0..super::TRAY_WIDTH as i32).contains(&x)
+                || !(0..super::HEIGHT as i32).contains(&y)
+            {
+                self.reset();
+                return;
+            }
+            self.context_hit = if !(4..26).contains(&y) {
+                None
+            } else if (quit..quit + 26).contains(&x) {
+                Some(Choice::Quit)
+            } else if (open..open + 52).contains(&x) {
+                Some(Choice::Open)
+            } else {
+                None
+            };
+            return;
+        }
         self.hover = if (2..158).contains(&x) && (4..26).contains(&y) && self.shown == self.revision
         {
             self.rows.get(((x - 2) / 26) as usize).map(|p| p.0)
         } else {
             None
         };
-        if self.hover != self.confirm {
-            self.confirm = None;
-        }
     }
     pub fn button(&mut self, button: u16, down: bool) -> Option<Message> {
+        if self.shown != self.revision {
+            self.pressed = None;
+            self.context_press = None;
+            return None;
+        }
+        if let Some(owner) = self.confirm {
+            if down {
+                self.context_press = self.context_hit.filter(|_| button == 1);
+                if self.context_press.is_none() {
+                    self.reset();
+                }
+                return None;
+            }
+            let choice = self.context_press.take()?;
+            let matched = button == 1 && self.context_hit == Some(choice);
+            self.reset();
+            return matched.then_some(match choice {
+                Choice::Quit => Message::Quit(owner),
+                Choice::Open => Message::Activate(owner),
+            });
+        }
         let hit = self.hover.map(|t| (t, button));
         if down {
             self.pressed = hit;
@@ -81,13 +139,14 @@ impl Tray {
         if hit != Some((token, b)) {
             return None;
         }
-        match (b, self.confirm.take()) {
-            (2, _) => {
+        match b {
+            2 => {
+                self.context_hit = Some(Choice::Quit);
                 self.confirm = Some(token);
+                self.revision = self.revision.wrapping_add(1);
                 None
             }
-            (1, Some(k)) if k == token => Some(Message::Quit(token)),
-            (1, None) => Some(Message::Activate(token)),
+            1 => Some(Message::Activate(token)),
             _ => None,
         }
     }
@@ -139,6 +198,7 @@ mod tests {
         t.motion(6, 7);
         assert!(t.button(2, true).is_none());
         assert!(t.button(2, false).is_none());
+        t.presented(t.revision());
         t.button(1, true);
         t.replace(vec![(2, item)]);
         t.motion(6, 7);
@@ -149,11 +209,14 @@ mod tests {
         assert_eq!(t.button(1, false), Some(Message::Activate(2)));
         t.button(2, true);
         t.button(2, false);
+        t.presented(t.revision());
         t.motion(-1, 30);
         assert_eq!(t.confirm, None);
+        t.presented(t.revision());
         t.motion(6, 7);
         t.button(2, true);
         t.button(2, false);
+        t.presented(t.revision());
         t.button(1, true);
         assert_eq!(t.button(1, false), Some(Message::Quit(2)));
     }

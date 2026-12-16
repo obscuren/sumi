@@ -335,3 +335,155 @@ fn an_unverifiable_subject_cannot_use_an_old_prompt_after_retry() {
     );
     assert_ne!(review(&mut p, &c, 3), id);
 }
+
+#[test]
+fn replacing_one_users_copy_cannot_invalidate_or_inherit_another_users_grants() {
+    // Even identical digest inputs must remain scoped to the authenticated UID.
+    let mut first = q();
+    let mut second = first.clone();
+    second.who.user += 1;
+    let mut a = policy();
+    let mut b = Policy::new(
+        second.who.user,
+        second.instance.session,
+        Some(Ledger::default()),
+    );
+    assert_eq!(
+        decide(&mut a, &first, Choice::Remember),
+        Response::Allowed(first.requested.clone())
+    );
+    assert_eq!(b.check(first.clone(), 3), Response::Denied);
+    assert_eq!(decide(&mut b, &second, Choice::Deny), Response::Denied);
+    assert!(!b.reset(first.who, None, |_| panic!()));
+    assert!(a.reset(first.who, None, |_| true));
+    first.who.installation = [42; 32];
+    first.interactive = false;
+    assert_eq!(a.check(first.clone(), 4), Response::Denied);
+    assert_eq!(b.check(second, 4), Response::Denied);
+    assert_eq!(b.list().unwrap().records().count(), 2);
+    first.interactive = true;
+    review(&mut a, &first, 5);
+}
+
+#[test]
+fn grouped_optional_review_fits_even_the_last_installation_and_background_cannot_join() {
+    use sumi_bundle::{
+        catalogue::{Location, MAX_ENTRIES, Origin},
+        installation::{MAX_INSTALLATIONS, Record, Registry},
+    };
+    let mut c = q();
+    c.requested.insert(Desktop);
+    c.declared.insert(Desktop);
+    c.ceiling.insert(Desktop);
+    // Exercise maximum-length directory and identity fields with all three
+    // stored rights, except the two missing from the pending review.
+    let mut ledger = Ledger::default();
+    let mut records = Vec::new();
+    for i in 0..MAX_INSTALLATIONS {
+        let mut who = c.who;
+        if i != 0 {
+            who.installation[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        }
+        let origin = if i < MAX_ENTRIES {
+            Origin::Home
+        } else {
+            Origin::System
+        };
+        let at = Location::new(origin, &format!("{i:0251}.app")).unwrap();
+        records.push((
+            at,
+            Record {
+                id: format!("{}.{}.c", "a".repeat(63), "b".repeat(62)),
+                installation: who.installation,
+                code: who.code,
+                manifest: c.manifest,
+            },
+        ));
+        for &scope in &c.requested {
+            if i != 0 {
+                ledger.choices.insert((who, scope), Decision::Deny);
+            }
+        }
+    }
+    let registry = Registry::restore(c.who.user, [7; 32], records.len() as u64, records).unwrap();
+    ledger
+        .choices
+        .insert((c.who, Geometry(None)), Decision::Allow);
+    let mut p = Policy::new(c.who.user, c.instance.session, Some(ledger));
+    let id = review(&mut p, &c, 0);
+    assert_eq!(p.pending(id).unwrap().1, &Rights::from([Overlay, Desktop]));
+    let mut background = c.clone();
+    background.interactive = false;
+    assert_eq!(p.check(background.clone(), 1), Response::Denied);
+    assert_eq!(p.check(c.clone(), 2), Response::Joined(id));
+    let dir = std::env::temp_dir().join(format!(
+        "appd-capacity-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let saved = p.answer(id, &c, Choice::Remember, 3, |next| {
+        store::save(&dir, &registry, next).is_ok()
+    });
+    let recovered = store::load(&dir, c.who.user);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(saved, Response::Allowed(c.requested.clone()));
+    let (registry, ledger) = recovered.unwrap().unwrap();
+    assert_eq!(registry.entries().count(), MAX_INSTALLATIONS);
+    assert_eq!(ledger.records().count(), MAX_RECORDS);
+    assert_eq!(p.list(), Some(&ledger));
+    assert_eq!(
+        p.check(background.clone(), 4),
+        Response::Allowed(c.requested.clone())
+    );
+    assert!(p.reset_scopes(c.who, &Rights::from([Overlay]), |_| true));
+    assert_eq!(p.check(background.clone(), 5), Response::Denied);
+    background.requested.remove(&Overlay);
+    assert_eq!(
+        p.check(background.clone(), 6),
+        Response::Allowed(background.requested)
+    );
+}
+
+#[test]
+fn stale_session_cannot_answer_a_new_review_with_the_same_number() {
+    let mut c = q();
+    let old = review(&mut policy(), &c, 1);
+    c.instance.session += 1;
+    let mut p = Policy::new(c.who.user, c.instance.session, Some(Ledger::default()));
+    let current = review(&mut p, &c, 2);
+    assert_eq!(current.number, old.number);
+    assert_eq!(
+        p.answer(old, &c, Choice::Remember, 3, |_| panic!()),
+        Response::Stale
+    );
+    assert_eq!(p.pending(current).unwrap().0, &c);
+    assert_eq!(
+        p.answer(current, &c, Choice::Once, 4, |_| panic!()),
+        Response::Allowed(c.requested)
+    );
+}
+
+#[test]
+fn pressure_refuses_the_whole_group_before_prompt_or_mutation() {
+    let c = q();
+    let mut ledger = Ledger::default();
+    for i in 0..MAX_RECORDS - 1 {
+        let mut other = c.who;
+        other.installation[..8].copy_from_slice(&((i / 3) as u64).to_le_bytes());
+        ledger.choices.insert(
+            (other, [Overlay, Desktop, Geometry(None)][i % 3]),
+            Decision::Allow,
+        );
+    }
+    let mut p = Policy::new(c.who.user, c.instance.session, Some(ledger.clone()));
+    let mut one = c.clone();
+    one.requested.remove(&Overlay);
+    let id = review(&mut p, &one, 1);
+    let recent = p.recent.clone();
+    assert_eq!(p.check(c, 2), Response::Busy);
+    assert_eq!(p.list(), Some(&ledger));
+    assert_eq!(p.recent, recent);
+    assert_eq!(p.reviews.len(), 1);
+    assert_eq!(p.pending(id), Some((&one, &one.requested)));
+}

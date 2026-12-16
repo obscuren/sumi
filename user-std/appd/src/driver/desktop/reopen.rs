@@ -1,5 +1,5 @@
 //! Restore authenticated terminals and explicitly opted-in installations.
-//! Never persist a direct client, document, shell job or command line.
+//! Only a nonce crosses sessions for private bookmarks. No file or command is saved here.
 use super::*;
 use appd::checkpoint::{Entry as Saved, Snapshot};
 use appd::settings::Settings;
@@ -16,8 +16,10 @@ pub(super) struct Attempts {
     snapshot: Snapshot,
     pending: Vec<(Ticket, Saved)>,
 }
-fn enabled() -> bool {
-    env("HOME").is_ok_and(|s| Settings::read(Path::new(&s)).reopen)
+pub(in crate::driver) fn settings() -> Settings {
+    env("HOME")
+        .map(|s| Settings::read(Path::new(&s)))
+        .unwrap_or_default()
 }
 impl Driver {
     pub(in crate::driver) fn save_terminals(&self) {
@@ -27,7 +29,8 @@ impl Driver {
         if self.access.policy.list().is_none() {
             return;
         }
-        let mut next = Snapshot::new(self.owner.uid, enabled());
+        let options = settings();
+        let mut next = Snapshot::new(self.owner.uid, options.reopen);
         if next.reopen {
             let until = deadline_after(500_000_000);
             let limit = slots();
@@ -76,7 +79,12 @@ impl Driver {
                     continue;
                 };
                 count += 1;
-                if next.record(record, count as u64, p, None).is_err() {
+                let bookmark = if options.documents {
+                    child.bookmark
+                } else {
+                    None
+                };
+                if next.record(record, count as u64, p, bookmark).is_err() {
                     return;
                 }
             }
@@ -86,7 +94,8 @@ impl Driver {
         let _ = next.save(&self.access.dir);
     }
     pub(super) fn restore_terminals(&mut self) {
-        if !enabled() || self.access.policy.list().is_none() {
+        let options = settings();
+        if !options.reopen || self.access.policy.list().is_none() {
             return;
         }
         let Some(d) = &self.desktop else { return };
@@ -111,7 +120,7 @@ impl Driver {
                 .filter(|(_, app)| app.installation != record.installation)
                 .flat_map(|(at, app)| {
                     snapshot
-                        .geometry_roles(app)
+                        .restore_roles(app, options.documents)
                         .into_iter()
                         .map(move |role| (at.clone(), app.clone(), role))
                 })

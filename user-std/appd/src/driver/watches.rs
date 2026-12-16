@@ -1,19 +1,32 @@
 //! One blocking Kura stream per application root. The broker owns all
 //! catalogue state. Workers can only signal that its choices are stale.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Default)]
-struct Dirty(AtomicBool);
+struct Dirty(AtomicU8);
 impl Dirty {
-    /// At most one wakeup is queued, even across simultaneous root changes.
+    const CLEAN: u8 = 0;
+    const RETRY: u8 = 1;
+    const QUEUED: u8 = 2;
+    /// Coalesce bursts. If notification fails, the next packet (including
+    /// Open) still sees the invalidation and a later change can retry.
     fn signal<E>(&self, wake: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
-        if !self.0.swap(true, Ordering::AcqRel) {
-            wake().inspect_err(|_| self.0.store(false, Ordering::Release))?;
+        if self.0.swap(Self::QUEUED, Ordering::AcqRel) != Self::QUEUED {
+            wake().inspect_err(|_| {
+                // A concurrent take may have drained the change already.
+                // Never clear a newer invalidation from the other worker.
+                let _ = self.0.compare_exchange(
+                    Self::QUEUED,
+                    Self::RETRY,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            })?;
         }
         Ok(())
     }
     fn take(&self) -> bool {
-        self.0.swap(false, Ordering::AcqRel)
+        self.0.swap(Self::CLEAN, Ordering::AcqRel) != Self::CLEAN
     }
 }
 
@@ -29,6 +42,32 @@ fn bursts_coalesce_but_changes_during_refresh_and_failed_wakes_retry() {
     changes.signal(|| Ok::<_, ()>(())).unwrap();
     assert!(changes.take());
     assert!(!changes.take());
+}
+
+#[test]
+fn notification_failure_cannot_resurrect_stale_choices() {
+    let changes = Dirty::default();
+    assert_eq!(changes.signal(|| Err(1)), Err(1));
+    assert!(changes.take());
+    assert!(!changes.take());
+    assert_eq!(
+        changes.signal(|| {
+            assert!(changes.take());
+            changes.signal(|| Ok::<_, u8>(())).unwrap();
+            Err(2)
+        }),
+        Err(2)
+    );
+    assert!(changes.take());
+    assert_eq!(changes.signal(|| Err(3)), Err(3));
+    let mut retried = false;
+    changes
+        .signal(|| {
+            retried = true;
+            Ok::<_, u8>(())
+        })
+        .unwrap();
+    assert!(retried && changes.take());
 }
 
 #[test]
@@ -111,7 +150,16 @@ mod guest {
             self.workers[index] = thread::Builder::new()
                 .stack_size(128 << 10)
                 .spawn(move || {
-                    let signal = || dirty.signal(|| port_queue(raw(&write), &Packet::default()));
+                    let signal = || {
+                        dirty.signal(|| {
+                            // Full means another user packet is already queued.
+                            // The broker drains invalidations before dispatching it.
+                            match port_queue(raw(&write), &Packet::default()) {
+                                Err(sumi_rt::Error::ShouldWait) => Ok(()),
+                                result => result,
+                            }
+                        })
+                    };
                     let mut stream = first;
                     loop {
                         if let Ok(mut watch) = stream {

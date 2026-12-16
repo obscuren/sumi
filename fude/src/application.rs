@@ -1,6 +1,7 @@
 //! Typed I2 commands. Only the shell started with the session's issuer
 //! can reach appd. The endpoint stays in this process.
 mod install;
+use sumi_exchange::association::{Operation as Handler, Request as Association};
 use sumi_exchange::program::{Message as Request, Program};
 use sumi_proto::app::{
     Instance, Intent,
@@ -13,7 +14,7 @@ const NONE: Instance = Instance {
     session: 0,
     serial: 0,
 };
-const USAGE: &str = "app list [--running] | refresh | install [--home|--system] PATH.app | remove [--home|--system] NAME | info [--home|--system] NAME | run [--home|--system] NAME | open NAME PATH | activate NAME [--instance ID] | quit NAME [--instance ID] | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE";
+const USAGE: &str = "app list [--running] | refresh | install [--home|--system] PATH.app | remove [--home|--system] NAME | info [--home|--system] NAME | run [--home|--system] NAME | open NAME PATH | default TYPE [--home|--system] NAME | default TYPE --clear | open --default TYPE PATH | activate NAME [--instance ID] | quit NAME [--instance ID] | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE";
 fn directory(s: &str) -> Result<String, String> {
     let s = s.strip_suffix(".app").unwrap_or(s);
     if s.is_empty()
@@ -243,7 +244,50 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                     }
                 }
             }
-            ["open", name, path] if !path.is_empty() => {
+            ["default", mime, rest @ ..] => {
+                if !sumi_exchange::association::valid(mime) {
+                    return Err("invalid media type".into());
+                }
+                let operation = if *rest == ["--clear"] {
+                    Handler::Clear
+                } else {
+                    let (home, name) = selection(rest)?;
+                    let p = self.lookup(name, home)?;
+                    if !p.available {
+                        return Err(describe(&p));
+                    }
+                    Handler::Set(p.id)
+                };
+                match self.ask(|serial, b| {
+                    Association {
+                        serial,
+                        operation,
+                        mime,
+                    }
+                    .encode(b)
+                })? {
+                    Reply::Answer(a) if a.result == Code::Reset => {
+                        out = format!("updated {mime}\n")
+                    }
+                    other => return Err(failure(other)),
+                }
+            }
+            ["open", "--default", mime, path] if !path.is_empty() => {
+                match self.ask(|serial, b| {
+                    Association {
+                        serial,
+                        operation: Handler::Open,
+                        mime,
+                    }
+                    .encode(b)
+                })? {
+                    Reply::Answer(a) if a.result == Code::Handled => {
+                        out = format!("{}\n", a.instance)
+                    }
+                    other => return Err(failure(other)),
+                }
+            }
+            ["open", name, path] if !path.is_empty() && !name.starts_with("--") => {
                 let directory = directory(name)?;
                 match self.ask(|serial, b| {
                     Open {
@@ -514,7 +558,11 @@ pub(crate) fn execute(
         return offline(args, home, cwd);
     };
     let mut document = match args {
-        [verb, _, path] if verb == "open" && !path.is_empty() => {
+        [verb, _, path] | [verb, _, _, path]
+            if verb == "open"
+                && !path.is_empty()
+                && (args.len() == 3 || args[1] == "--default") =>
+        {
             let input = std::path::Path::new(path);
             let path = if input.has_root() {
                 input.to_owned()
@@ -535,7 +583,9 @@ pub(crate) fn execute(
             failed = true;
             let h = Handle(issuer.channel.as_raw_handle());
             if let Some(file) = document.take() {
-                Open::decode(bytes, 1).map_err(|_| "invalid document request")?;
+                if Open::decode(bytes, 1).is_err() && Association::decode(bytes, 1).is_err() {
+                    return Err("invalid document request".into());
+                }
                 channel_write(h, bytes, &[Handle(file.as_raw_handle())])
                     .map_err(|_| "cannot send document")?;
                 let _ = file.into_raw_handle();
@@ -645,6 +695,22 @@ mod tests {
         ] {
             assert!(c.execute(&words(args)).is_err());
         }
+    }
+    #[test]
+    fn default_open_never_sends_the_selected_path() {
+        let mut c = Client {
+            serial: 0,
+            exchange: |bytes: &[u8]| {
+                assert!(bytes.starts_with(b"SAO1"));
+                assert!(bytes.ends_with(b"text/plain"));
+                assert!(!bytes.windows(6).any(|s| s == b"secret"));
+                Err("stop".into())
+            },
+        };
+        assert_eq!(
+            c.execute(&words(&["open", "--default", "text/plain", "/secret"])),
+            Err("stop".into())
+        );
     }
     #[test]
     fn document_request_requires_one_handle_and_sends_no_path() {

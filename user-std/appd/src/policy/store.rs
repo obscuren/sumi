@@ -13,7 +13,7 @@ use std::{
 };
 use sumi_bundle::{
     catalogue::{Location, Origin},
-    installation::{Record, Registry},
+    installation::{MAX_INSTALLATIONS, Record, Registry},
 };
 
 const MAGIC: &[u8; 8] = b"SABPOL\0\x01";
@@ -113,7 +113,7 @@ fn decode(bytes: &[u8], user: u32) -> io::Result<(Registry, Ledger)> {
     let namespace = r.bytes()?;
     let next = u64::from_le_bytes(r.bytes()?);
     let n = r.count()?;
-    if n > 2 * sumi_bundle::catalogue::MAX_ENTRIES {
+    if n > MAX_INSTALLATIONS {
         return Err(corrupt());
     }
     let mut records = Vec::with_capacity(n);

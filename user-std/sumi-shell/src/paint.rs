@@ -105,6 +105,18 @@ impl Tray {
         if self.quiet {
             b.canvas.fill(Rect::new(155, 6, 2, 18), rgb(theme.ink));
         }
+        if let Some((quit, open, label)) = self.context() {
+            let activate = Rect::new(open, 4, 52, 22);
+            let close = Rect::new(quit, 4, 26, 22);
+            let start = if open == 2 { 54 } else { 2 };
+            let caption = if quit - start >= 52 { start } else { quit + 26 };
+            b.label(Rect::new(caption, 4, 52, 22), label, false, true, false)?;
+            b.field(close, false, false);
+            b.label(close, "×", true, true, false)?;
+            b.field(activate, false, false);
+            b.label(activate, "Open", false, true, false)?;
+            return Ok(());
+        }
         for (i, (token, item)) in self.rows.iter().enumerate() {
             if self.hover.is_some() && self.hover != Some(*token) {
                 continue;
@@ -123,18 +135,7 @@ impl Tray {
                 }
             }
             if self.hover == Some(*token) {
-                let label = if self.confirm.is_some() {
-                    format!("Quit {}?", item.label)
-                } else {
-                    item.label.clone()
-                };
-                b.label(
-                    Rect::new(29, 5, 125, 20),
-                    &label,
-                    self.confirm.is_some(),
-                    false,
-                    false,
-                )?;
+                b.label(Rect::new(29, 5, 125, 20), &item.label, false, false, false)?;
             }
         }
         Ok(())
@@ -217,6 +218,16 @@ impl Launcher {
                 false,
                 false,
             )?;
+            if item.available {
+                let r = Rect::new(18, 218, 250, 28);
+                b.field(r, false, false);
+                let caption = if self.pinned(item.id) {
+                    "F2   Unpin from favourites"
+                } else {
+                    "F2   Pin to favourites"
+                };
+                b.label(r, caption, false, true, false)?;
+            }
             let hint = if self.chosen().is_some() {
                 "Enter   Open     Menu   Back"
             } else {
@@ -233,7 +244,12 @@ impl Launcher {
             if active {
                 b.canvas.fill(Rect::new(10, y, w - 20, 26), rgb(theme.ink));
             }
-            b.label(Rect::new(18, y, 192, 26), &item.title, true, false, active)?;
+            let title = if self.pinned(item.id) {
+                format!("• {}", item.title)
+            } else {
+                item.title.clone()
+            };
+            b.label(Rect::new(18, y, 192, 26), &title, true, false, active)?;
             b.label(
                 Rect::new(220, y, w - 240, 26),
                 &format!(

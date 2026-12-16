@@ -119,10 +119,15 @@ impl Snapshot {
     /// Discover eligible roles without exposing document identities or
     /// accepting the checkpoint as authority to launch the installation.
     pub fn geometry_roles(&self, app: &Record) -> Vec<u64> {
+        self.restore_roles(app, false)
+    }
+    /// Document references are opaque per-launch nonces. The client
+    /// must independently reopen and verify its own private file.
+    pub fn restore_roles(&self, app: &Record, documents: bool) -> Vec<u64> {
         self.entries
             .iter()
             .filter(|e| {
-                e.document.is_none()
+                (documents || e.document.is_none())
                     && e.installation == app.installation
                     && self.candidate(app, e.role, true, &[]).is_some()
             })

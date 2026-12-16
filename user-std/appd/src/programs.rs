@@ -21,6 +21,20 @@ pub fn confirmed_absent(list: &Catalogue, at: &Location) -> bool {
     list.online(at.origin) && !present(list, at)
 }
 
+/// Collect removals before allocation so adding a bundle and removing
+/// another in one scan also works at the installation limit.
+pub fn removals(
+    list: &Catalogue,
+    registry: &sumi_bundle::installation::Registry,
+    boot: &Location,
+) -> Vec<Location> {
+    registry
+        .entries()
+        .filter(|(at, _)| *at != boot && confirmed_absent(list, at))
+        .map(|(at, _)| at.clone())
+        .collect()
+}
+
 /// Include incomplete copies in ambiguity checks. A broken home copy
 /// must never silently redirect a bare open to the system installation.
 pub fn bare(

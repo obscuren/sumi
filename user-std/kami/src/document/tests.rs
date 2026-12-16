@@ -233,3 +233,46 @@ fn session_abort_at_prompt_or_after_vote_keeps_all_views() {
     assert!(app.model_mut(v.document).unwrap().dirty());
     assert_eq!(app.focused(), Some(v));
 }
+
+#[test]
+fn save_as_resumes_the_same_quit_without_replaying_discards() {
+    let mut app = App::default();
+    let mut files = Files::default();
+    let a = app.untitled(1).unwrap().document;
+    let b = app.untitled(1).unwrap().document;
+    edit(&mut app, a);
+    edit(&mut app, b);
+    let first = prompt(app.begin(Close::Quit).unwrap());
+    let second = prompt(app.decide(first, Decision::Discard, &mut files).unwrap());
+    files.pick = Some(Ok(7));
+    assert_eq!(app.decide_save_as(first, &mut files), Err(Error::Stale));
+    let done = ready(app.decide_save_as(second, &mut files).unwrap());
+    assert_eq!(files.files[&7], b"!");
+    assert_eq!(files.commits, 1);
+    assert!(app.model(a).unwrap().dirty());
+    assert!(!app.model(b).unwrap().dirty());
+    assert_eq!(app.commit(done), Ok(Close::Quit));
+}
+
+#[test]
+fn close_others_requires_a_live_view_and_only_affects_its_window() {
+    let mut app = App::default();
+    let keep = app.untitled(1).unwrap();
+    let shared = app.untitled(1).unwrap();
+    edit(&mut app, shared.document);
+    let sibling = app
+        .show(View {
+            window: 2,
+            ..shared
+        })
+        .unwrap();
+    assert_eq!(
+        app.begin(Close::Others(View { window: 2, ..keep })),
+        Err(Error::Stale)
+    );
+    let ticket = ready(app.begin(Close::Others(keep)).unwrap());
+    assert_eq!(app.commit(ticket), Ok(Close::Others(keep)));
+    assert_eq!(app.views(), &[keep, sibling]);
+    assert!(app.model(shared.document).unwrap().dirty());
+    assert_eq!(app.begin(Close::Others(keep)), Err(Error::Stale));
+}

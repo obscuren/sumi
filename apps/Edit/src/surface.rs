@@ -1,6 +1,6 @@
 use crate::{
     editor::syntax::{self, Kind},
-    workspace::{VIEW, Workspace},
+    workspace::Workspace,
 };
 use kami::{Canvas, Color, Environment, Rect};
 use sumi_gfx::text::{self, Face, Text};
@@ -30,7 +30,14 @@ impl Surface {
             self.left + ((col + self.cell / 2) / self.cell.max(1)) as usize,
         )
     }
-    pub fn paint(&mut self, w: &mut Workspace, env: &Environment, r: Rect, c: &mut Canvas<'_>) {
+    pub fn paint(
+        &mut self,
+        id: crate::editor::ViewId,
+        w: &mut Workspace,
+        env: &Environment,
+        r: Rect,
+        c: &mut Canvas<'_>,
+    ) {
         let t = env.theme;
         let size = t.mono_size;
         let scale = c.scale() as u32;
@@ -44,14 +51,14 @@ impl Surface {
         } else {
             6
         };
-        let (row, col) = w.buffer().position(VIEW);
-        let view = w.buffer().view(VIEW);
+        let (row, col) = w.buffer().position(id);
+        let view = w.buffer().view(id);
         let rows = (r.h / self.height).max(1);
         let cols = (r.w.saturating_sub(self.gutter) / self.cell).max(1);
         self.top = reveal(view.first_line, row, rows);
         self.left = reveal(view.first_column, col, cols);
         if let Ok(b) = w.docs.model_mut(w.active()) {
-            b.scroll(VIEW, self.top, self.left);
+            b.scroll(id, self.top, self.left);
         }
         let b = w.buffer();
         let selection = view.selection();

@@ -440,3 +440,107 @@ fn launcher_context_never_retargets_a_removed_installation() {
     l.reset();
     assert!(l.details().is_none());
 }
+
+#[test]
+fn task_restore_is_invalid_after_a_workspace_move_or_state_change() {
+    let mut bar = model(3);
+    bar.items[2].state = MINIMIZED;
+    let m = Menu::open(&bar, Target::Window(3)).unwrap();
+    assert_eq!(m.choose(&bar), Some(bar.manage(3, ACTIVATE, 0)));
+    bar.items[2].desktop = 1;
+    assert_eq!(m.choose(&bar), None);
+    bar.items[2].desktop = 2;
+    bar.items[2].state = sumi_proto::window::NORMAL;
+    assert_eq!(m.choose(&bar), None);
+}
+
+#[test]
+fn tray_confirmation_covers_other_icons_until_dismissed() {
+    use sumi_exchange::tray::Item;
+    let item = Item {
+        key: 1,
+        label: "App".into(),
+        icon: [0; 12],
+    };
+    let mut t = Tray::default();
+    t.replace(vec![(1, item.clone()), (2, item)]);
+    t.presented(t.revision());
+    t.motion(6, 7);
+    t.button(2, true);
+    t.button(2, false);
+    t.presented(t.revision());
+    t.motion(34, 7);
+    t.button(1, true);
+    assert_eq!(t.button(1, false), None);
+    assert_eq!(t.confirm, None);
+}
+
+#[test]
+fn favourites_follow_broker_keys_and_never_promote_a_reinstall() {
+    use sumi_exchange::program::Program;
+    let row = |id| Program {
+        id,
+        title: "Edit".into(),
+        bundle: "org.edit".into(),
+        directory: "Edit.app".into(),
+        available: id != 4,
+        home: id != 1,
+        problem: String::new(),
+    };
+    let mut l = Launcher::default();
+    l.refresh(vec![row(1), row(2)]);
+    l.point(14, 100, true);
+    l.point(26, 230, false);
+    assert!(l.pinned(2));
+    assert_eq!(l.chosen(), Some(2));
+    l.reset();
+    assert_eq!(l.visible().next().unwrap().1.id, 2);
+    assert_eq!(l.chosen(), None);
+    l.toggle_details();
+    l.toggle_pin();
+    assert!(!l.pinned(2));
+    assert_eq!(l.details().unwrap().id, 2);
+    l.toggle_pin();
+    l.refresh(vec![row(1), row(3), row(4)]);
+    assert!(!l.pinned(2) && !l.pinned(3));
+    l.toggle_pin();
+    assert!(l.selection(15).is_none());
+    l.point(14, 130, true);
+    l.toggle_pin();
+    assert!(!l.pinned(4));
+}
+
+#[test]
+fn tray_open_uses_the_confirmed_owner_even_over_another_icon() {
+    use sumi_exchange::tray::{Item, Message};
+    let mut t = Tray::default();
+    t.replace(
+        (1..=6)
+            .map(|key| {
+                (
+                    u64::from(key),
+                    Item {
+                        key,
+                        label: "Meter".into(),
+                        icon: [0; 12],
+                    },
+                )
+            })
+            .collect(),
+    );
+    for i in 0..6 {
+        t.presented(t.revision());
+        t.motion(6 + 26 * i, 7);
+        t.button(2, true);
+        t.button(2, false);
+        t.button(1, true);
+        assert_eq!(t.button(1, false), None);
+        t.presented(t.revision());
+        t.paint(&mut [0; 4800], &mut Default::default(), &Default::default())
+            .unwrap();
+        t.motion(if i < 3 { 140 } else { 6 }, 7);
+        t.button(1, true);
+        assert_eq!(t.button(1, false), Some(Message::Activate(i as u64 + 1)));
+        assert_eq!(t.button(1, false), None);
+    }
+}

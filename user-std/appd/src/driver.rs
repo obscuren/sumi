@@ -16,6 +16,7 @@ mod catalogue;
 use launch::Source;
 mod notices;
 mod optional;
+mod picker;
 mod programs;
 mod tray;
 mod watches;
@@ -49,6 +50,7 @@ struct Driver {
     launcher: Option<programs::Launcher>,
     watches: watches::Watches,
     tray: tray::Registry,
+    picker: Option<picker::Pending>,
     inbox: appd::notices::Inbox,
     app_opens: BTreeMap<u64, launch::Pending>,
     program_ticket: Option<(u64, u64, u64)>,
@@ -130,6 +132,7 @@ impl Driver {
             launcher: None,
             watches: Default::default(),
             tray: Default::default(),
+            picker: None,
             inbox: appd::notices::Inbox::new(generation),
             app_opens: Default::default(),
             program_ticket: None,
@@ -251,6 +254,7 @@ impl Driver {
         // and a failed send can retire a job. Drain those outcomes before
         // sleeping, even if nobody else sends a message.
         self.settle_restores();
+        self.settle_pick();
         self.settle_shells();
         self.tray.settle(&mut self.broker);
         if let Some(d) = &mut self.desktop {
@@ -297,8 +301,11 @@ impl Driver {
             {
                 self.cancel_optional();
             }
-            self.inbox
-                .protect(self.access.pending.is_some() || self.access.optional.is_some());
+            self.inbox.protect(
+                self.picker.is_some()
+                    || self.access.pending.is_some()
+                    || self.access.optional.is_some(),
+            );
             self.tray.notices(self.inbox.preview(clock_get()));
             let packet = match port_wait(
                 raw(&self.port),
@@ -306,6 +313,11 @@ impl Driver {
                     .deadline()
                     .unwrap_or(WAIT_FOREVER)
                     .min(self.inbox.deadline())
+                    .min(
+                        self.picker
+                            .as_ref()
+                            .map_or(WAIT_FOREVER, picker::Pending::deadline),
+                    )
                     .min(
                         self.desktop
                             .as_ref()
@@ -383,6 +395,42 @@ impl Driver {
             let mut lost = key & 1 == 1 || child.watch(raw(&self.port), false).is_err();
             match result {
                 Ok(Incoming::Lifecycle) => (),
+                Ok(Incoming::Publish(epoch, serial, name, data, reply)) if !lost => {
+                    self.save_copy(i, epoch, serial, name, data, reply)
+                }
+                Ok(Incoming::Pick(epoch, serial, reply)) if !lost => {
+                    self.pick(i, epoch, serial, reply)
+                }
+                Ok(Incoming::Root(q, reply)) if !lost => {
+                    use sumi_exchange::root::Request;
+                    use sumi_proto::window::admission::{Evidence, Purpose};
+                    match (q, reply) {
+                        (Request::Release { generation, launch }, None) => {
+                            if let Some(job) = self.children.get_mut(&i) {
+                                job.release_root((generation, launch));
+                            }
+                        }
+                        (Request::Create { epoch, serial }, Some(reply))
+                            if self.desktop.as_ref().is_some_and(|d| !d.locked)
+                                && self.broker.check_launch().is_ok()
+                                && self.access.entries.contains_key(&i)
+                                && self.broker.running().any(|(k, _, ready)| k == i && ready) =>
+                        {
+                            if let Some(job) = self.children.get_mut(&i) {
+                                let _ = job.add_root(
+                                    self.view,
+                                    Evidence {
+                                        purpose: Purpose::Open,
+                                        epoch,
+                                        serial,
+                                    },
+                                    reply,
+                                );
+                            }
+                        }
+                        _ => (),
+                    }
+                }
                 Ok(Incoming::Vote(stamp, q)) => {
                     lost |= self.session_vote(i, stamp, q)?;
                 }

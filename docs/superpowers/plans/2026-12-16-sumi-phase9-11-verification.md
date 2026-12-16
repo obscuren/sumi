@@ -63,6 +63,88 @@ catalogues, initial New delivery and abandoned document starts. The
 editor script also checks plain Fude launch and quit before opening an
 external document.
 
+## Follow-up to 7b0bf21d
+
+The first commit's revised `rev-apps-{arm,x}` and `rev-edit-{arm,x}` logs
+passed. Subsequent `reboot-{arm,x}` editor runs passed on both targets
+under the same conditions. The main and secondary editor windows shared
+one process. The test entered a comment in the second view and saved from
+the main window. On a read-only remount it compared the exact bytes,
+checked that a transient missing executable preserved private storage
+and that a changed manifest selected a different directory. It exercised
+named and default opens, rejection of a stale association before refresh,
+clearing and reassigning the default, two logout drains and a new QEMU
+process on the original disposable disk. Edit reopened without a document.
+The saved handler then opened the caller-selected file.
+
+Run `cargo xtask desktop-report target/a5/reboot-arm.log` and repeat with
+`reboot-x.log`. The two-window Edit process had these logged timings
+in microseconds, including both sizes. They measure read and conversion,
+then submission through display acknowledgement. They cannot establish
+key-to-paint latency, idle CPU or a release performance pass.
+
+| Target and process | Frames | Read median / p95 | Submit median / p95 | Sampled root job peak frames |
+| --- | ---: | ---: | ---: | ---: |
+| Arm 37 | 57 | 29,577 / 40,420 | 42,932 / 87,241 | 51,552 |
+| x86 36 | 59 | 14,277 / 101,174 | 20,800 / 23,126 | 52,176 |
+
+Each first boot peaked at three mapped roots, 12 handles, 1,036,800
+pixels, 1,014 buffer pages and 779 copy pages. Both logout drains
+returned every logged windowd counter to zero. This workload used
+Suzuri plus two views of Edit. Host coverage adds three roots of one
+owner, pressure and readmission, full registry replacement and separate
+users, grouped consent under pressure, per-view selections, inactive-tab
+menus, folder navigation, dirty close and session cancellation, stale
+task and tray actions, and launcher favourites.
+
+### Picker, user isolation and restore
+
+The `picker-{arm,x}` runs cancelled the first protected chooser, selected
+an external file on the second attempt and checked the saved private copy
+on remount. Both `users-{arm,x}` runs then installed Edit independently
+for the second user, rejected the first user's handler and verified
+different bytes under the same filename for both accounts.
+
+On those user runs, the first two-view Edit process had these timings.
+Reproduce with `cargo xtask desktop-report target/a5/users-arm.log` and
+the corresponding x86 log. The timer pairs the first delivered committed
+text in a group with the next accepted frame shown for that surface. It
+does not prove that the frame contains the edit or include keyboard
+delivery before windowd. TCG tail latency warrants follow-up.
+
+| Target | PID | Samples | Median µs | p95 µs |
+| --- | ---: | ---: | ---: | ---: |
+| Arm | 38 | 37 | 160,339 | 227,104 |
+| x86 | 37 | 44 | 105,345.5 | 208,968 |
+
+Two console `ps -a` captures of the hidden second user's editor showed
+3.6 M resident on Arm (PID 46) and 3.7 M on x86 (PID 45). CPU time
+remained at 0.32 s and 0.17 s, respectively, over approximately 10.7 s
+at 10 ms precision. These are short idle observations.
+
+The next tests exposed races. A repaint of the first Suzuri could start
+typing before the second was mapped. The login script now waits for two
+mappings and retains the pixel comparison. Restored clients can finish
+mapping in either order. The editor script now clicks Edit before typing.
+An x86 capture also showed Enter preceding the final character in a
+batched input. Kami now requests ordered input on main and additional
+roots and tests interleaved printable and control keys.
+
+The expanded `editor-check` passed on Arm in `ordered-arm.log` and x86
+in `export-x.log` (before the x86 input update). It requested a protected
+export with Super+S and checked the exported line in the shell. It also
+appended a distinct line after each restore, verified both on remount
+and checked that the replacement installation used separate storage.
+
+The follow-up host suite in `candidate-host.log` passed 905 tests, with
+one separately invoked SDK guest test excluded from this count. Strict
+Clippy passed in `candidate-lint.log`. Additional tests cover a printable
+key and Super shortcut in either order within one batch, plus a failed
+launcher wake racing a second root change. A full broker port already
+has a pending wake. Other notification failures retain the invalidation
+until the broker takes it. Both architecture prerequisite checks passed.
+The optional Doom source and local WAD configuration are absent.
+
 ## Evidence by milestone
 
 **A5 and B.** The checker copies a scaffold-built Sketch bundle and C
@@ -84,8 +166,7 @@ after a protected password prompt. The terminal sees both origins, a
 bare run fails, and removal of the running home copy allows a fresh
 system launch. Fude discovers the declared integer action, receives
 42 for 21 and resets geometry by installation identity. Still repeat
-replacement and grant invalidation across two users and check persistent
-associations. The first Arm action run raced an old terminal redraw.
+replacement and grant invalidation across two live user sessions. The first Arm action run raced an old terminal redraw.
 The runner now waits for each distinct mapping count before opening
 the next terminal. Both admin runs used these stricter assertions.
 
@@ -119,27 +200,30 @@ copy. The remount checks exact bytes of both files. Save uses the existing
 The text exchange client is gesture-bound. The Suzuri selection
 `suminine` was pasted into a Rust comment in Edit and verified on
 remount. A host test rejects acknowledgement if the responder refuses
-insertion. Still exercise two independently installed clients, rich transfer, failed moves, system picker, Open With, defaults,
-multi-window editing, folder and project navigation, deferred termination
-and slow storage. No project execution is enabled.
+insertion. The Rust client and broker support lazy opaque rich data with
+a plain fallback. Callers must mark secret fields and invalidate stale
+responders. Still exercise two independently installed exchange clients,
+rich transfer, failed moves, protected replacement and folder navigation in the guest,
+deferred termination under faults and slow storage. No project execution is enabled.
 
 **F.** The launcher shows installation origin and diagnostics. Inspect a
 row with secondary click, Menu or Shift+F10. A windowd test verifies inside
 routing and outside cancellation. The protected UI and shell fixtures
 passed on the boot display. The current editor uses a compact toolbar and
-tabs. The mockup's folder sidebar, project diagnostics and additional
-windows remain absent. Visual comparisons for mockups 01–10 and 13 are
+tabs. Folder navigation uses a panel. The mockup's sidebar and project
+diagnostics remain absent. Visual comparisons for mockups 01–10 and 13 are
 still due on the combined GPU branch.
 
 **G and H.** Restore requires both user preference and manifest opt-in.
 It checks installation identity and current rights without prompting.
-Only placements are saved. The editor test removes Edit from discovery,
+Placements can carry a nonce for a single opted-in private document.
+The app stores its own versioned bookmark. The editor test removes Edit from discovery,
 opens the launcher, and moves the bundle back during search. The result
 appears without a second search. Root watches invalidate the previous
 choices. Nested edits need refresh and launch-time validation. Recheck
 watch overflow and reconnection on a real service restart, changed display
-geometry, interrupted state publication, revoked access, document
-restoration and disk-full logout.
+geometry, interrupted state publication, revoked access, interrupted bookmark
+publication and disk-full logout.
 
 **I.** Service failure and console fallback ran on the boot display.
 GPU hot loss, the integrated startup matrix and Stage 6 missing, degraded
@@ -211,15 +295,15 @@ release pass.
 | L3 | Activity, visibility and lock | Inspector focus across seat changes |
 | L4 | Local command validation | Cross-client command denial and vanished targets |
 | L5 | Host generation and responder checks | Hidden worker and observer destruction races |
-| L6 | Dirty veto and shared model | Deferred two-window close and stale tokens |
+| L6 | Deferred votes, shared model and two guest views | Deferred two-window close and stale tokens |
 | L7 | Clean commit and job drain | Pending saves, cancellation and hung participant |
-| L8 | Opt-in placement and terminal reboot | Output replacement, expired access and crash loop |
+| L8 | Opt-in placement and Edit reboot | Output replacement, expired access and crash loop |
 | L9 | Typed protocol tests and live discovery | Filtered discovery, overflow and no replay |
 | L10 | External open, exact save and conflict tests | Batch refusal, picker cancellation and concurrent editing |
 | L11 | Fault and restart scripts | Compositor failure during deferred close |
-| M1 | Inside and outside editor selection | Guest multi-selection and inactive tab |
+| M1 | Inside and outside editor selection | Guest tree multi-selection and inactive tab |
 | M2 | Shift+F10 launcher details | Complete keyboard traversal and accessibility |
 | M3 | Command routing and stale choices | Live access removal during popup |
 | M4 | Host menu placement tests | All edges, scales and exhausted dialog slots |
 | M5 | Outside cancellation and logout | Lock, parent death and protected prompts with popup |
-| M6 | Launcher inspection and shell fixture | Favourites, frame, task and dead tray owner |
+| M6 | Launcher inspection, host task, pin and tray tests | Favourites, frame, task and dead tray owner |

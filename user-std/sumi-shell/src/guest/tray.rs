@@ -68,7 +68,9 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
                         if k.kind == MOTION && k.code == LEAVE {
                             state.reset();
                         } else if let Some((x, y)) = k.position {
-                            if state.notice.is_some() || k.kind == BUTTON && k.code == 3 {
+                            if state.notice.is_some()
+                                || state.confirm.is_none() && k.kind == BUTTON && k.code == 3
+                            {
                                 if k.kind == BUTTON
                                     && matches!(k.value, 0 | 1)
                                     && let Some(m) = state.notice_button(

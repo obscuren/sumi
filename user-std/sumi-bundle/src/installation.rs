@@ -6,6 +6,11 @@ use crate::{
     code::{Bound, CodeSet, Digest, Frozen},
 };
 use std::collections::BTreeMap;
+
+/// Both mutable catalogue roots plus the broker's independently pinned
+/// bootstrap record. The broker installs that record before discovery.
+pub const MAX_INSTALLATIONS: usize = 2 * MAX_ENTRIES + 1;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub installation: Digest,
@@ -47,7 +52,7 @@ impl Registry {
         next: u64,
         records: Vec<(Location, Record)>,
     ) -> Result<Self> {
-        if records.len() > 2 * MAX_ENTRIES || next < records.len() as u64 {
+        if records.len() > MAX_INSTALLATIONS || next < records.len() as u64 {
             return Err(Error::Limit);
         }
         let mut reg = Self::new(user, namespace)?;
@@ -82,7 +87,7 @@ impl Registry {
         if entry.source != set.source() {
             return Err(Error::Changed);
         }
-        if self.records.len() >= 2 * MAX_ENTRIES && !self.records.contains_key(&entry.location) {
+        if self.records.len() >= MAX_INSTALLATIONS && !self.records.contains_key(&entry.location) {
             return Err(Error::Limit);
         }
         self.next = self.next.checked_add(1).ok_or(Error::Limit)?;

@@ -1,4 +1,4 @@
-//! A session-owned, lazy text clipboard. The broker consumes a fresh
+//! A session-owned, lazy clipboard. The broker consumes a fresh
 //! operation-specific gesture on the focused window for every request.
 pub use sumi_exchange::{Error, Result};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10,6 +10,43 @@ pub enum Event {
     Cancelled,
 }
 
+/// A paste delivers one negotiated representation. Rich content is
+/// opaque, untrusted data, never a command, file grant or rendering request.
+pub enum Content<'a> {
+    Text(&'a str),
+    Rich(&'a [u8]),
+}
+
+/// Two representations of the same public selection. Each is bounded
+/// independently, and only the requested representation leaves the source.
+pub struct RichSelection<'a> {
+    plain: &'a str,
+    bytes: &'a [u8],
+}
+
+impl<'a> RichSelection<'a> {
+    /// Pass the source field's secrecy flag. Never export a secret field,
+    /// including its fallback text or length.
+    pub fn new(plain: &'a str, bytes: &'a [u8], secret: bool) -> Result<Self> {
+        use sumi_exchange::transfer::MAX_BYTES;
+        if secret {
+            return Err(Error::Denied);
+        }
+        if plain.is_empty() || bytes.is_empty() {
+            return Err(Error::Invalid);
+        }
+        if plain.len() > MAX_BYTES || bytes.len() > MAX_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(Self { plain, bytes })
+    }
+
+    /// Borrow the validated text fallback and opaque rich representation.
+    pub fn representations(&self) -> (&'a str, &'a [u8]) {
+        (self.plain, self.bytes)
+    }
+}
+
 #[cfg(any(test, target_os = "sumi"))]
 mod state {
     use super::*;
@@ -18,10 +55,26 @@ mod state {
         Gesture,
         admission::{Evidence, Purpose},
     };
+    pub(super) enum Request<'a> {
+        Plain(&'a str),
+        Rich(RichSelection<'a>),
+        Paste { prefer_rich: bool },
+    }
+
+    struct Offer {
+        text: String,
+        rich: Option<Vec<u8>>,
+    }
+
+    enum Pending {
+        Offer(Purpose, Offer),
+        Paste { prefer_rich: bool },
+    }
+
     #[derive(Default)]
     pub(super) struct State {
-        offered: Option<String>,
-        pending: Option<(Option<u64>, Purpose, String)>,
+        offered: Option<Offer>,
+        pending: Option<(Option<u64>, Pending)>,
         last: u64,
     }
 
@@ -31,7 +84,7 @@ mod state {
         }
         pub(super) fn invalidate(&mut self) {
             // Drain the old reply before accepting another operation.
-            if let Some((epoch, _, _)) = &mut self.pending {
+            if let Some((epoch, _)) = &mut self.pending {
                 *epoch = None
             }
         }
@@ -39,7 +92,7 @@ mod state {
             &mut self,
             g: &Gesture,
             op: Purpose,
-            text: &str,
+            request: Request<'_>,
             now: u64,
         ) -> Result<Message> {
             if self.pending.is_some() {
@@ -48,41 +101,80 @@ mod state {
             if g.epoch == 0 || g.serial <= self.last || now >= g.expires {
                 return Err(Error::Stale);
             }
-            if text.len() > MAX_BYTES {
-                return Err(Error::TooLarge);
-            }
-            match op {
-                Purpose::Copy | Purpose::Cut if !text.is_empty() => (),
-                Purpose::Paste if text.is_empty() => (),
+            let pending = match (op, request) {
+                (Purpose::Paste, Request::Paste { prefer_rich }) => Pending::Paste { prefer_rich },
+                (Purpose::Copy | Purpose::Cut, Request::Plain(text)) if !text.is_empty() => {
+                    if text.len() > MAX_BYTES {
+                        return Err(Error::TooLarge);
+                    }
+                    Pending::Offer(
+                        op,
+                        Offer {
+                            text: text.into(),
+                            rich: None,
+                        },
+                    )
+                }
+                (Purpose::Copy | Purpose::Cut, Request::Rich(s)) => {
+                    let (plain, bytes) = s.representations();
+                    Pending::Offer(
+                        op,
+                        Offer {
+                            text: plain.into(),
+                            rich: Some(bytes.into()),
+                        },
+                    )
+                }
                 _ => return Err(Error::Invalid),
-            }
-            self.pending = Some((Some(g.epoch), op, text.into()));
+            };
+            let rich = match &pending {
+                Pending::Offer(_, offer) => offer.rich.is_some(),
+                Pending::Paste { prefer_rich } => *prefer_rich,
+            };
+            self.pending = Some((Some(g.epoch), pending));
             self.last = g.serial;
-            Ok(Message::Input(Evidence {
+            let evidence = Evidence {
                 purpose: op,
                 epoch: g.epoch,
                 serial: g.serial,
-            }))
+            };
+            Ok(if rich {
+                Message::RichInput(evidence)
+            } else {
+                Message::Input(evidence)
+            })
         }
+
         pub(super) fn receive(
             &mut self,
             m: Message,
             focus: Option<u64>,
-            apply: impl FnOnce(&str) -> bool,
+            apply: impl FnOnce(Content<'_>) -> bool,
         ) -> Result<(Event, Option<Message>)> {
             use Message::*;
             Ok(match m {
                 Fetch(n) => (
                     Event::Idle,
-                    Some(self.offered.clone().map_or(Denied, |s| Data(n, s))),
+                    Some(
+                        self.offered
+                            .as_ref()
+                            .map_or(Denied, |s| Data(n, s.text.clone())),
+                    ),
+                ),
+                FetchRich(n) => (
+                    Event::Idle,
+                    Some(
+                        self.offered
+                            .as_ref()
+                            .and_then(|s| s.rich.as_ref())
+                            .map_or(Denied, |bytes| RichData(n, bytes.clone())),
+                    ),
                 ),
                 Offered(_) => {
-                    let Some((epoch, op @ (Purpose::Cut | Purpose::Copy), text)) =
-                        self.pending.take()
-                    else {
+                    let Some((epoch, Pending::Offer(op, offer))) = self.pending.take() else {
                         return Err(Error::Stale);
                     };
-                    self.offered = Some(text);
+                    self.offered = Some(offer);
                     let event = if op == Purpose::Copy {
                         Event::Copied
                     } else if epoch.is_some() && epoch == focus {
@@ -92,10 +184,14 @@ mod state {
                     };
                     (event, None)
                 }
-                Insert(n, s) => {
-                    if let Some((Some(epoch), Purpose::Paste, _)) = self.pending.take()
+                Insert(n, _) | InsertRich(n, _) => {
+                    if let Some((Some(epoch), Pending::Paste { prefer_rich })) = self.pending.take()
                         && Some(epoch) == focus
-                        && apply(&s)
+                        && match &m {
+                            Insert(_, text) => apply(Content::Text(text)),
+                            InsertRich(_, bytes) if prefer_rich => apply(Content::Rich(bytes)),
+                            _ => false,
+                        }
                     {
                         (Event::Inserted, Some(Accepted(n)))
                     } else {
@@ -119,6 +215,7 @@ pub use guest::Clipboard;
 #[cfg(target_os = "sumi")]
 mod guest {
     use super::*;
+    use state::Request;
     use std::os::sumi::{
         handle::{AsRawHandle, OwnedHandle},
         startup,
@@ -153,19 +250,31 @@ mod guest {
         pub fn handle(&self) -> Handle {
             Handle(self.endpoint.as_raw_handle())
         }
-        fn request(&mut self, g: &Gesture, op: Purpose, text: &str) -> Result<()> {
-            let m = self.state.begin(g, op, text, clock_get())?;
+        fn request(&mut self, g: &Gesture, op: Purpose, data: Request<'_>) -> Result<()> {
+            let m = self.state.begin(g, op, data, clock_get())?;
             channel::send(self.handle(), &m).inspect_err(|_| self.state.unsent())
         }
         pub fn copy(&mut self, g: &Gesture, text: &str) -> Result<()> {
-            self.request(g, Purpose::Copy, text)
+            self.request(g, Purpose::Copy, Request::Plain(text))
         }
         /// Keep the source until Event::Cut and recheck the selected range.
         pub fn cut(&mut self, g: &Gesture, text: &str) -> Result<()> {
-            self.request(g, Purpose::Cut, text)
+            self.request(g, Purpose::Cut, Request::Plain(text))
         }
         pub fn paste(&mut self, g: &Gesture) -> Result<()> {
-            self.request(g, Purpose::Paste, "")
+            self.request(g, Purpose::Paste, Request::Paste { prefer_rich: false })
+        }
+        pub fn copy_rich(&mut self, g: &Gesture, selection: RichSelection<'_>) -> Result<()> {
+            self.request(g, Purpose::Copy, Request::Rich(selection))
+        }
+        /// Keep the source until Event::Cut and recheck the selected range.
+        pub fn cut_rich(&mut self, g: &Gesture, selection: RichSelection<'_>) -> Result<()> {
+            self.request(g, Purpose::Cut, Request::Rich(selection))
+        }
+        /// Prefer opaque rich bytes, falling back to plain text when absent.
+        /// Handle the response through receive_typed.
+        pub fn paste_rich(&mut self, g: &Gesture) -> Result<()> {
+            self.request(g, Purpose::Paste, Request::Paste { prefer_rich: true })
         }
         /// Call on focus, selection or document changes before handling replies.
         pub fn invalidate(&mut self) {
@@ -177,6 +286,18 @@ mod guest {
             focus: Option<u64>,
             until: u64,
             apply: impl FnOnce(&str) -> bool,
+        ) -> Result<Event> {
+            self.receive_typed(focus, until, |content| match content {
+                Content::Text(text) => apply(text),
+                Content::Rich(_) => false,
+            })
+        }
+        /// Recheck the destination selection before accepting either type.
+        pub fn receive_typed(
+            &mut self,
+            focus: Option<u64>,
+            until: u64,
+            apply: impl FnOnce(Content<'_>) -> bool,
         ) -> Result<Event> {
             let (_, m) = channel::receive(self.handle(), Some(self.issuer), until)?;
             let (event, reply) = self.state.receive(m, focus, apply)?;
@@ -191,6 +312,7 @@ mod guest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use state::Request;
     use sumi_exchange::wire::Message::*;
     use sumi_proto::window::{Gesture, admission::Purpose};
     fn gesture(serial: u64) -> Gesture {
@@ -201,26 +323,125 @@ mod tests {
         }
     }
     #[test]
+    fn rich_selection_is_private_until_requested_and_keeps_a_plain_fallback() {
+        use sumi_exchange::transfer::MAX_BYTES;
+        let huge = vec![0; MAX_BYTES + 1];
+        assert!(matches!(
+            RichSelection::new("hidden", &huge, true),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            RichSelection::new("plain", &huge, false),
+            Err(Error::TooLarge)
+        ));
+        assert!(matches!(
+            RichSelection::new("", &[1], false),
+            Err(Error::Invalid)
+        ));
+        let selection = RichSelection::new("public", &[0, 255], false).unwrap();
+        let mut s = state::State::default();
+        assert!(matches!(
+            s.begin(&gesture(1), Purpose::Cut, Request::Rich(selection), 1),
+            Ok(RichInput(_))
+        ));
+        assert_eq!(
+            s.receive(FetchRich(2), None, |_| panic!()).unwrap().1,
+            Some(Denied)
+        );
+        s.invalidate();
+        assert_eq!(
+            s.receive(Offered(2), Some(1), |_| panic!()).unwrap().0,
+            Event::Cancelled
+        );
+        assert_eq!(
+            s.receive(Fetch(3), None, |_| panic!()).unwrap().1,
+            Some(Data(3, "public".into()))
+        );
+        assert_eq!(
+            s.receive(FetchRich(4), None, |_| panic!()).unwrap().1,
+            Some(RichData(4, vec![0, 255]))
+        );
+        s.begin(&gesture(2), Purpose::Copy, Request::Plain("replacement"), 2)
+            .unwrap();
+        s.receive(Offered(5), None, |_| panic!()).unwrap();
+        assert_eq!(
+            s.receive(FetchRich(6), None, |_| panic!()).unwrap().1,
+            Some(Denied)
+        );
+    }
+
+    #[test]
+    fn only_a_focused_rich_request_accepts_binary_and_can_fall_back_to_text() {
+        let mut s = state::State::default();
+        for (serial, request) in [
+            (1, Request::Paste { prefer_rich: false }),
+            (2, Request::Paste { prefer_rich: true }),
+        ] {
+            s.begin(&gesture(serial), Purpose::Paste, request, 1)
+                .unwrap();
+            if serial == 2 {
+                s.invalidate();
+            }
+            assert_eq!(
+                s.receive(InsertRich(serial, vec![255]), Some(1), |_| panic!()),
+                Ok((Event::Cancelled, Some(Cancelled)))
+            );
+        }
+        for (id, message) in [
+            (3, InsertRich(3, vec![255])),
+            (4, Insert(4, "plain".into())),
+        ] {
+            assert!(matches!(
+                s.begin(
+                    &gesture(id),
+                    Purpose::Paste,
+                    Request::Paste { prefer_rich: true },
+                    1
+                ),
+                Ok(RichInput(_))
+            ));
+            let result = s.receive(message, Some(1), |content| {
+                matches!(
+                    (id, content),
+                    (3, Content::Rich([255])) | (4, Content::Text("plain"))
+                )
+            });
+            assert_eq!(result, Ok((Event::Inserted, Some(Accepted(id)))));
+        }
+    }
+
+    #[test]
     fn unsent_request_does_not_replace_a_live_offer_or_stall_the_channel() {
         let mut s = state::State::default();
-        s.begin(&gesture(1), Purpose::Copy, "one", 1).unwrap();
+        s.begin(&gesture(1), Purpose::Copy, Request::Plain("one"), 1)
+            .unwrap();
         s.receive(Offered(2), None, |_| panic!()).unwrap();
-        s.begin(&gesture(2), Purpose::Copy, "two", 2).unwrap();
+        s.begin(&gesture(2), Purpose::Copy, Request::Plain("two"), 2)
+            .unwrap();
         s.unsent();
         assert_eq!(
             s.receive(Fetch(3), None, |_| panic!()),
             Ok((Event::Idle, Some(Data(3, "one".into()))))
         );
-        assert!(s.begin(&gesture(3), Purpose::Paste, "", 4).is_ok());
+        assert!(
+            s.begin(
+                &gesture(3),
+                Purpose::Paste,
+                Request::Paste { prefer_rich: false },
+                4
+            )
+            .is_ok()
+        );
     }
     #[test]
     fn only_a_current_ack_can_authorize_cut() {
         let mut s = state::State::default();
         assert_eq!(
-            s.begin(&gesture(1), Purpose::Cut, "text", 100),
+            s.begin(&gesture(1), Purpose::Cut, Request::Plain("text"), 100),
             Err(Error::Stale)
         );
-        s.begin(&gesture(1), Purpose::Cut, "text", 10).unwrap();
+        s.begin(&gesture(1), Purpose::Cut, Request::Plain("text"), 10)
+            .unwrap();
         assert_eq!(
             s.receive(Fetch(2), None, |_| panic!()),
             Ok((Event::Idle, Some(Denied)))
@@ -235,10 +456,11 @@ mod tests {
             Ok((Event::Idle, Some(Data(3, "text".into()))))
         );
         assert_eq!(
-            s.begin(&gesture(1), Purpose::Cut, "text", 11),
+            s.begin(&gesture(1), Purpose::Cut, Request::Plain("text"), 11),
             Err(Error::Stale)
         );
-        s.begin(&gesture(2), Purpose::Cut, "text", 12).unwrap();
+        s.begin(&gesture(2), Purpose::Cut, Request::Plain("text"), 12)
+            .unwrap();
         assert_eq!(
             s.receive(Offered(4), Some(1), |_| panic!()),
             Ok((Event::Cut, None))
@@ -253,11 +475,17 @@ mod tests {
         let mut s = state::State::default();
         let data = || Insert(2, "京都".into());
         for i in 1..=3 {
-            s.begin(&gesture(i), Purpose::Paste, "", 20).unwrap();
+            s.begin(
+                &gesture(i),
+                Purpose::Paste,
+                Request::Paste { prefer_rich: false },
+                20,
+            )
+            .unwrap();
             let (event, reply) = s
                 .receive(data(), Some(if i == 1 { 2 } else { 1 }), |text| {
                     assert_ne!(i, 1);
-                    assert_eq!(text, "京都");
+                    assert!(matches!(text, Content::Text("京都")));
                     i == 3
                 })
                 .unwrap();

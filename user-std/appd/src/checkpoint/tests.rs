@@ -134,3 +134,13 @@ fn failure_to_checkpoint_cannot_authorise_a_restore() {
     assert!(s.claim(&dir, &rec(), 4, true, &[]).is_err());
     assert_eq!(s, before);
 }
+
+#[test]
+fn geometry_opt_in_cannot_restore_an_application_bookmark() {
+    let s = snap();
+    assert!(!s.geometry_roles(&rec()).contains(&4));
+    assert!(s.restore_roles(&rec(), true).contains(&4));
+    let mut other = rec();
+    other.code = [19; 32];
+    assert!(s.restore_roles(&other, true).is_empty());
+}

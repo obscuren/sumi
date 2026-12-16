@@ -11,3 +11,4 @@ accepts = ["text/plain"]
 
 [lifecycle]
 restore_geometry = true
+restore_documents = true

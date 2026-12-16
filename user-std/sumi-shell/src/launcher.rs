@@ -12,6 +12,9 @@ pub struct Launcher {
     explicit: bool,
     stale: bool,
     details: Option<u64>,
+    // Broker keys live for one launcher connection. A reinstall gets a
+    // fresh key even if all the displayed metadata remains unchanged.
+    pins: std::collections::BTreeSet<u64>,
 }
 impl Launcher {
     pub const WIDTH: u32 = 448;
@@ -28,11 +31,36 @@ impl Launcher {
             self.current().map(|p| p.id)
         };
     }
+    pub fn pinned(&self, id: u64) -> bool {
+        self.pins.contains(&id)
+    }
+    pub fn toggle_pin(&mut self) {
+        let Some(id) = self.details().filter(|p| p.available).map(|p| p.id) else {
+            return;
+        };
+        if !self.pins.remove(&id) {
+            self.pins.insert(id);
+        }
+        // Keep the details and the prior launch eligibility on this same
+        // installation even though its position in the results changed.
+        let explicit = self.explicit;
+        self.filter();
+        if let Some(i) = self.matches.iter().position(|&i| self.all[i].id == id) {
+            self.selected = i;
+            self.explicit = explicit;
+            self.details = Some(id);
+        }
+    }
     pub fn point(&mut self, x: i32, y: i32, secondary: bool) {
-        if self.details.take().is_some()
-            || !(10..Self::WIDTH as i32 - 10).contains(&x)
-            || !(66..274).contains(&y)
-        {
+        if self.details.is_some() {
+            if !secondary && (18..268).contains(&x) && (218..246).contains(&y) {
+                self.toggle_pin();
+            } else {
+                self.details = None;
+            }
+            return;
+        }
+        if !(10..Self::WIDTH as i32 - 10).contains(&x) || !(66..274).contains(&y) {
             return;
         }
         let row = self
@@ -76,7 +104,12 @@ impl Launcher {
             .collect();
         self.matches.sort_by_cached_key(|&i| {
             let p = &self.all[i];
-            (rank(p), p.title.to_lowercase(), p.directory.clone())
+            (
+                rank(p),
+                !self.pins.contains(&p.id),
+                p.title.to_lowercase(),
+                p.directory.clone(),
+            )
         });
         self.selected = 0;
         self.explicit = false;
@@ -106,6 +139,8 @@ impl Launcher {
         let old = self.current().map(|p| p.id);
         let explicit = self.explicit;
         let stale = self.stale;
+        self.pins
+            .retain(|id| rows.iter().any(|p| p.available && p.id == *id));
         self.all = rows;
         self.filter();
         if let Some(id) = old {
