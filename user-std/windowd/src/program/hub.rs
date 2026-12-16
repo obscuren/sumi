@@ -40,6 +40,7 @@ struct Slot {
     barrier: Option<Barrier>,
 }
 pub(super) struct Hub {
+    limits: Limits,
     pool: windowd::budget::Copies,
     port: Handle,
     log: Handle,
@@ -65,8 +66,9 @@ pub(super) struct Hub {
     remembered: Vec<(u64, windowd::restore::Key)>,
 }
 impl Hub {
-    pub fn new(port: Handle, log: Handle, generation: u64) -> Self {
+    pub fn new(port: Handle, log: Handle, generation: u64, limits: Limits) -> Self {
         Self {
+            limits,
             pool: Default::default(),
             port,
             log,
@@ -163,7 +165,8 @@ impl Hub {
             {
                 return Err(BUSY);
             }
-            Limits::desktop().component(self.slots.iter().map(|s| s.component), profile)?;
+            self.limits
+                .component(self.slots.iter().map(|s| s.component), profile)?;
             self.seq = self
                 .seq
                 .checked_add(1)
@@ -259,7 +262,7 @@ impl Hub {
                 } else {
                     self.requested.ok_or(NOT_FOUND)?
                 };
-                Limits::desktop().admit(self.normal())?;
+                self.limits.admit(self.normal())?;
                 self.seq = self
                     .seq
                     .checked_add(1)
@@ -562,7 +565,7 @@ impl Hub {
         {
             return;
         }
-        if Limits::desktop().admit(self.normal()).is_err() {
+        if self.limits.admit(self.normal()).is_err() {
             let _ = debug_write(self.log, "application admission full");
             return;
         }

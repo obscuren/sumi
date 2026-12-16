@@ -1,5 +1,5 @@
-//! Compare against the last *presented* scene. Intermediate positions while
-//! a submission is frozen never occupied the screen and need no erase.
+//! Compare two snapshots. The previous FIFO submission determines output
+//! damage. The last writer of a particular slot determines its repair work.
 use super::render::Scene;
 use sumi_proto::screen::{Damage, MAX_RECTS, Rect};
 use sumi_proto::window::AttachedDesktop;

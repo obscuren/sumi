@@ -1834,8 +1834,8 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert_eq!(node.ns, [path]);
                 assert_eq!(node.parent.as_deref(), Some("init"));
                 assert!(node.grants.is_empty());
-                // Include both retained images, candidates and creator-side queues.
-                assert_eq!(exact(node.limits.frames), 11320);
+                // Include two seat images, both retained families and copy credits.
+                assert_eq!(exact(node.limits.frames), 13_570);
                 assert_eq!(exact(node.limits.kernel_bytes), 34 << 20);
                 holders += 1;
             } else {
@@ -3132,9 +3132,10 @@ fn consoles_fit_the_memory() {
         );
         assert_eq!(cap("consoles"), SUPERVISOR_FRAMES, "{name}");
         if matches!(name, "desktop.conf" | "terminal.conf") {
-            // Six 1920 × 1170 screens, two full-size borrow buffers,
-            // service overhead and at least twice the driver reserve.
-            assert!(cap("dispd") >= 6 * 2194 + 2 * 2250 + 1792);
+            // Six 1920 × 1170 screens plus service overhead. Borrowed
+            // VMOs are charged against the borrower's quota. The separate
+            // VirtIO backing is checked in xtask's generated profiles.
+            assert!(cap("dispd") >= 6 * 2194 + 1792);
             assert!(cap("devd") >= 4096);
         }
         let taken = sum

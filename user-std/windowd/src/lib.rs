@@ -1,5 +1,6 @@
-//! Single-flight desk compositor. The pending scene may change while the
-//! seat VMO is frozen. Only the matching acknowledgement advances history.
+//! Desktop compositor. Keep image contents separate from visible history:
+//! a leased writer may lag the display by more than one submission.
+use sumi_graphics::present::{Frame, MAX_SLOTS, Outcome, Pool};
 #[cfg(any(test, target_os = "sumi"))]
 pub mod budget;
 pub mod buffers;
@@ -38,11 +39,9 @@ pub const MAX_PAGES: u64 =
     (sumi_proto::window::MAX_WIDTH as u64 * sumi_proto::window::MAX_HEIGHT as u64 * 4)
         .div_ceil(4096);
 pub fn mapping_len(layout: &AttachedDesktop) -> Option<u64> {
-    let bytes = u64::from(layout.stride)
-        .checked_mul(u64::from(layout.height))?
-        .checked_mul(4)?;
-    (layout.stride >= layout.width && layout.width != 0 && bytes > 0 && bytes <= MAX_PAGES * 4096)
-        .then_some(bytes)
+    let bytes =
+        sumi_graphics::image::packed_bytes(layout.width, layout.height, layout.stride).ok()?;
+    (bytes <= MAX_PAGES * 4096).then_some(bytes)
 }
 
 #[derive(Default)]
@@ -54,8 +53,8 @@ pub struct Desk {
     controls: controls::Controls,
     spaces: spaces::Spaces,
     current: Option<SeatState>,
-    last: u64,
-    outstanding: Option<(u64, u64, Scene)>,
+    frames: Pool<Scene>,
+    contents: [Option<Scene>; MAX_SLOTS],
     presented: Option<Scene>,
     scene: Option<Scene>,
     suspended: bool,
@@ -78,7 +77,7 @@ impl Desk {
         self.scene.map_or((0, 0), |s| (s.x, s.y))
     }
     pub fn empty_presented(&self) -> bool {
-        self.outstanding.is_none() && self.presented.is_some_and(|s| s.layers.top().is_none())
+        self.frames.is_idle() && self.presented.is_some_and(|s| s.layers.top().is_none())
     }
     pub fn reset_grab(&mut self) {
         self.drag = None;
@@ -103,7 +102,7 @@ impl Desk {
         self.front() == Some(id) && self.scene.as_ref().is_some_and(|s| s.focused)
     }
     pub fn represented(&self, id: u64, commit: u64) -> bool {
-        self.outstanding.as_ref().is_some_and(|(_, _, s)| {
+        self.frames.latest().is_some_and(|(_, s)| {
             s.layers.visible(id)
                 && s.layers
                     .iter()
@@ -316,6 +315,8 @@ impl Desk {
         {
             return Err(BAD_MESSAGE);
         }
+        self.frames.advance(state.epoch).map_err(|_| BAD_MESSAGE)?;
+        self.contents.fill(None);
         self.reset_grab();
         self.spaces.reset();
         self.controls.cancel_chooser();
@@ -552,7 +553,7 @@ impl Desk {
     }
     #[cfg(feature = "desktop-tests")]
     pub fn idle(&self) -> bool {
-        self.outstanding.is_none()
+        self.frames.is_idle()
     }
     #[cfg(feature = "desktop-tests")]
     pub fn set_fixture(&mut self, rect: Option<Rect>) {
@@ -561,25 +562,51 @@ impl Desk {
         }
     }
 
+    pub fn with_pool(generation: u64, count: usize) -> Result<Self, Status> {
+        Ok(Self {
+            frames: Pool::new(generation, count).map_err(|_| BAD_MESSAGE)?,
+            ..Self::default()
+        })
+    }
+
+    pub fn next_slot(&self) -> Option<u8> {
+        self.frames.next_slot()
+    }
+
+    /// The original wire event implies both copy completion and release.
     pub fn shown(&mut self, msg: SeatShown) -> Result<bool, Status> {
-        let Some((id, epoch, scene)) = self.outstanding else {
-            return Err(BAD_MESSAGE);
+        let frame = self.frames.lookup(msg.submission).ok_or(BAD_MESSAGE)?;
+        let current = self.outcome(frame, msg.presented)?;
+        self.release(frame)?;
+        Ok(current)
+    }
+
+    pub fn release(&mut self, frame: Frame) -> Result<(), Status> {
+        self.frames.release(frame).map_err(|_| BAD_MESSAGE)
+    }
+
+    pub fn outcome(&mut self, frame: Frame, shown: bool) -> Result<bool, Status> {
+        let result = if shown {
+            Outcome::Committed
+        } else {
+            Outcome::Skipped
         };
-        if id != msg.submission {
-            return Err(BAD_MESSAGE);
-        }
-        self.outstanding = None;
-        if !self.accepts(epoch) {
+        let feedback = self
+            .frames
+            .feedback(frame, result)
+            .map_err(|_| BAD_MESSAGE)?;
+        if !feedback.current || !self.accepts(frame.epoch) {
             return Ok(false);
         }
-        if msg.presented {
-            self.presented = Some(scene);
+        if shown {
+            self.presented = Some(feedback.data);
         } else {
             // Unknown copy extent. Only a fresh seat epoch may resume.
             self.presented = None;
+            self.contents.fill(None);
             self.suspended = true;
         }
-        Ok(msg.presented)
+        Ok(shown)
     }
 
     pub fn paint(
@@ -587,25 +614,50 @@ impl Desk {
         layout: &AttachedDesktop,
         pixels: &mut [u32],
     ) -> Result<Option<SeatDamage>, Status> {
-        if self.suspended || self.outstanding.is_some() || self.current.is_none() {
+        self.paint_slot(layout, 0, pixels)
+    }
+
+    pub fn paint_slot(
+        &mut self,
+        layout: &AttachedDesktop,
+        slot: u8,
+        pixels: &mut [u32],
+    ) -> Result<Option<SeatDamage>, Status> {
+        if self.suspended || self.current.is_none() || !self.frames.writable(slot) {
             return Ok(None);
         }
-        let epoch = self.current.as_ref().ok_or(BAD_MESSAGE)?.epoch;
         if mapping_len(layout) != Some(pixels.len() as u64 * 4) {
             return Err(BAD_MESSAGE);
         }
         let scene = *self.scene.get_or_insert_with(|| Scene::center(layout));
-        if self.presented == Some(scene) {
+        // FIFO output damage compares against the previous submission.
+        // On a skipped presentation the consumer discards its dependants.
+        let prior = self.frames.latest().map(|(_, s)| *s).or(self.presented);
+        if prior == Some(scene) {
             return Ok(None);
         }
-        let history = self.presented;
+        let history = self.contents[slot as usize];
         #[cfg(feature = "desktop-tests")]
-        let history = if self.force_full { None } else { history };
-        let damage = damage::between(layout, history, scene);
+        let (prior, history) = if self.force_full {
+            (None, None)
+        } else {
+            (prior, history)
+        };
+        let damage = damage::between(layout, prior, scene);
         if damage.rects.is_empty() {
             return Ok(None);
         }
-        for &rect in &damage.rects {
+        let frame = self.frames.acquire(slot).map_err(|_| BAD_MESSAGE)?;
+        // Reconstruct from this slot's own contents, including damage the
+        // display already received through a different slot.
+        let repair;
+        let redraw = if history == prior {
+            &damage
+        } else {
+            repair = damage::between(layout, history, scene);
+            &repair
+        };
+        for &rect in &redraw.rects {
             scene.draw::<true>(
                 layout,
                 pixels,
@@ -615,11 +667,14 @@ impl Desk {
                 &self.fixture,
             );
         }
-        self.last = self.last.checked_add(1).ok_or(BAD_MESSAGE)?;
-        self.outstanding = Some((self.last, epoch, scene));
+        self.contents[slot as usize] = Some(scene);
+        // Local reservation is irrevocable. A failed channel send retires
+        // the attachment, never reusing an ambiguously delivered image.
+        self.frames.offer(frame, scene).map_err(|_| BAD_MESSAGE)?;
+        self.frames.accept(frame).map_err(|_| BAD_MESSAGE)?;
         Ok(Some(SeatDamage {
-            epoch,
-            submission: self.last,
+            epoch: frame.epoch,
+            submission: frame.submission,
             damage,
         }))
     }

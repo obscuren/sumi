@@ -1,8 +1,8 @@
-//! The registration reply transfers two handles. Its raw endpoint is the
+//! The registration reply transfers one or two VMOs and a channel. The channel is the
 //! lifetime token: if Server sheds the reply, it closes both, waking our
 //! peer-closed watch. Closing the bootstrap after success has no effect.
 use super::*;
-use dispd::seat::{Presentation, Target, acquire};
+use dispd::seat::{Presentation, Target, acquire_pool};
 use sumi_proto::{Stamp, window::*};
 
 // Port keys in [2^20,2^40) never overlap the fixed timers or borrow keys.
@@ -28,7 +28,8 @@ pub(super) struct Seat {
     key: u64,
     owner: Stamp,
     end: Owned,
-    pixels: Owned,
+    pixels: Vec<Owned>,
+    generation: u64,
     copy: Presentation,
     blocked: Option<u64>,
     retry: u64,
@@ -50,9 +51,18 @@ impl Seat {
         if info.stamp != self.owner || info.handles != 0 {
             return Err(BAD_MESSAGE);
         }
-        let msg = SeatDamage::decode(buf.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?)?;
-        let submitted = msg.epoch;
-        self.copy.submit(msg, w, h, epoch)?;
+        let wire = buf.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?;
+        let submitted = if self.pixels.len() == seat::SLOTS {
+            let frame = seat::Submit::decode(wire)?;
+            let e = frame.epoch;
+            self.copy.enqueue(frame, self.generation, w, h, epoch)?;
+            e
+        } else {
+            let msg = SeatDamage::decode(wire)?;
+            let e = msg.epoch;
+            self.copy.submit(msg, w, h, epoch)?;
+            e
+        };
         wait_async(self.end.0, SIG_READABLE | SIG_PEER_CLOSED, port, self.key)
             .map_err(from_error)?;
         Ok(submitted)
@@ -70,10 +80,68 @@ impl Display {
         if owner != info.stamp || owner.pid == 0 {
             return Err(from_error(Error::AccessDenied));
         }
-        if header.ordinal != AttachDesktop::OP {
-            return Err(UNSUPPORTED);
-        }
-        AttachDesktop::decode(msg)?;
+        // The small profile gives the seat one HD image's worth of
+        // pages. It supports the same pair at 1280x800. Explicitly
+        // negotiate v1 at HD before accepting a quota or any handles.
+        let pooled = || {
+            let bytes =
+                sumi_graphics::image::packed_bytes(self.width, self.info.height, self.width)
+                    .map_err(|_| BAD_MESSAGE)?;
+            let single = (u64::from(MAX_WIDTH) * u64::from(MAX_HEIGHT) * 4).div_ceil(4096);
+            Ok::<_, Status>(
+                bytes.div_ceil(4096) * seat::SLOTS as u64 <= single
+                    || !std::env::args().any(|arg| arg == "compact-seat"),
+            )
+        };
+        let count = match header.ordinal {
+            seat::Query::OP => {
+                let query = seat::Query::decode(msg)?;
+                if !handles.is_empty() {
+                    return Err(BAD_MESSAGE);
+                }
+                if query.min > seat::VERSION
+                    || query.max < seat::VERSION
+                    || !matches!(
+                        (
+                            self.format.red_shift,
+                            self.format.green_shift,
+                            self.format.blue_shift
+                        ),
+                        (16, 8, 0) | (0, 8, 16)
+                    )
+                    || self.width > MAX_WIDTH
+                    || self.info.height > MAX_HEIGHT
+                    || !pooled()?
+                {
+                    return Err(UNSUPPORTED);
+                }
+                let mut bytes = vec![0; 32];
+                let len = seat::Capabilities {
+                    version: seat::VERSION,
+                    slots: seat::SLOTS as u8,
+                    features: seat::FEATURES,
+                }
+                .encode(&mut bytes)?;
+                set_txid(&mut bytes, header.txid)?;
+                bytes.truncate(len);
+                return Ok(Reply {
+                    bytes,
+                    handles: vec![],
+                });
+            }
+            seat::Attach::OP => {
+                let attach = seat::Attach::decode(msg)?;
+                if !pooled()? {
+                    return Err(UNSUPPORTED);
+                }
+                attach.slots as usize
+            }
+            AttachDesktop::OP => {
+                AttachDesktop::decode(msg)?;
+                1
+            }
+            _ => return Err(UNSUPPORTED),
+        };
         let [quota] = handles else {
             return Err(BAD_MESSAGE);
         };
@@ -97,11 +165,17 @@ impl Display {
             blue_shift: self.format.blue_shift,
         };
         let mut bytes = vec![0; 64];
-        let len = layout.encode(&mut bytes)?;
+        let len = if count == seat::SLOTS {
+            seat::Attached::from_layout(&layout)?.encode(&mut bytes)?
+        } else {
+            layout.encode(&mut bytes)?
+        };
         set_txid(&mut bytes, header.txid)?;
         bytes.truncate(len);
-        let size = u64::from(self.width) * 4 * u64::from(self.info.height);
-        let [pixels, end, theirs, peer] = acquire(
+        let size = sumi_graphics::image::packed_bytes(layout.width, layout.height, layout.stride)
+            .map_err(|_| BAD_MESSAGE)?;
+        let (pixels, end, theirs) = acquire_pool(
+            count,
             || vmo_create_charged(*quota, size).map(Owned),
             |v| handle_duplicate(v.0, rights::READ).map(Owned),
             |v| {
@@ -121,6 +195,7 @@ impl Display {
             owner,
             end,
             pixels,
+            generation: layout.generation,
             copy: Presentation::default(),
             blocked: None,
             retry: 0,
@@ -128,7 +203,7 @@ impl Display {
         });
         Ok(Reply {
             bytes,
-            handles: vec![theirs.give(), peer.give()],
+            handles: theirs.into_iter().map(Owned::give).collect(),
         })
     }
     /// Server::dispatch writes the reply before returning. A failed write
@@ -204,7 +279,7 @@ impl Display {
             }
         }
         let state = self.state.desktop_state().unwrap();
-        let pixels = seat.pixels.0;
+        let pixels = seat.pixels[seat.copy.slot()].0;
         let result = seat.copy.step(
             &state,
             Target {
@@ -248,6 +323,7 @@ impl Display {
                 self.output.damage(r);
             }
             self.output.finish_frame(self.log, self.view, self.fb);
+            seat.copy.finished(clock_get());
         }
         match seat.copy.flush(
             &mut self.state,

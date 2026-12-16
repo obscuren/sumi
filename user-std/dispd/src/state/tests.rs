@@ -756,6 +756,149 @@ fn prompt_interrupts_a_submission_and_lost_button_is_reset() {
 }
 
 #[test]
+fn two_busy_images_survive_a_blocked_release_and_a_switch() {
+    use crate::seat::{Presentation, Target};
+    use sumi_proto::window::{SeatState, seat};
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 1);
+    let initial = s.pending_state().unwrap();
+    s.sent_state();
+    let mut copy = Presentation::default();
+    let epoch = initial.epoch;
+    let submit = |submission, slot| seat::Submit {
+        generation: 7,
+        epoch,
+        slot,
+        submission,
+        damage: screen::Damage {
+            rects: vec![screen::Rect {
+                x: 1,
+                y: 1,
+                w: 1,
+                h: 1,
+            }],
+        },
+    };
+    assert_eq!(
+        copy.enqueue(submit(1, 0), 6, W, H, epoch),
+        Err(sumi_proto::BAD_MESSAGE)
+    );
+    copy.enqueue(submit(1, 0), 7, W, H, epoch).unwrap();
+    assert_eq!(
+        copy.enqueue(submit(1, 1), 7, W, H, epoch),
+        Err(sumi_proto::BAD_MESSAGE)
+    );
+    assert_eq!(
+        copy.enqueue(submit(2, 0), 7, W, H, epoch),
+        Err(sumi_proto::BUSY)
+    );
+    copy.enqueue(submit(2, 1), 7, W, H, epoch).unwrap();
+    assert_eq!(
+        copy.enqueue(submit(3, 0), 7, W, H, epoch),
+        Err(sumi_proto::BUSY)
+    );
+    let mut scratch = vec![];
+    let mut fb = vec![0; W as usize * 2];
+    let target = Target {
+        fb: &mut fb,
+        visible_rows: 2,
+        pitch: W as usize,
+        width: W as usize,
+        scratch: &mut scratch,
+    };
+    assert!(
+        copy.step(
+            &initial,
+            target,
+            |_, data| {
+                data.fill(3);
+                Ok(())
+            },
+            || 19
+        )
+        .unwrap()
+    );
+    assert_eq!(fb[W as usize + 1], 0x03030303);
+    copy.completed.take().unwrap();
+    copy.finished(33);
+    let mut events = vec![];
+    let mut buf = [0; 2048];
+    assert!(
+        copy.flush(
+            &mut s,
+            &mut buf,
+            |msg| {
+                if !events.is_empty() {
+                    return Err("blocked");
+                }
+                events.push(msg.to_vec());
+                Ok(())
+            },
+            || "bad"
+        )
+        .is_err()
+    );
+    let first = seat::Outcome::decode(&events[0]).unwrap();
+    assert_eq!(
+        (
+            first.slot,
+            first.submission,
+            first.copy_ns,
+            first.backend_ns
+        ),
+        (0, 1, 19, 33)
+    );
+    assert_eq!(copy.slot(), 0);
+    s.switch(1, 2);
+    let covered = s.pending_state().unwrap();
+    assert!(!covered.enabled);
+    let mut deliver = |copy: &mut Presentation| {
+        copy.flush(
+            &mut s,
+            &mut buf,
+            |m| {
+                events.push(m.to_vec());
+                Ok(())
+            },
+            || "bad",
+        )
+        .unwrap();
+    };
+    deliver(&mut copy);
+    assert_eq!(copy.slot(), 1);
+    let target = Target {
+        fb: &mut [],
+        visible_rows: 0,
+        pitch: W as usize,
+        width: W as usize,
+        scratch: &mut scratch,
+    };
+    assert!(
+        copy.step(
+            &covered,
+            target,
+            |_, _| panic!("queued read after switch"),
+            || panic!("stale clock")
+        )
+        .unwrap()
+    );
+    assert!(copy.completed.is_none());
+    deliver(&mut copy);
+    deliver(&mut copy);
+    assert_eq!(events.len(), 5);
+    assert_eq!(SeatState::decode(&events[1]).unwrap().epoch, covered.epoch);
+    assert_eq!(seat::Release::decode(&events[2]).unwrap().submission, 1);
+    let skipped = seat::Outcome::decode(&events[3]).unwrap();
+    assert_eq!(
+        (skipped.submission, skipped.slot, skipped.epoch),
+        (2, 1, epoch)
+    );
+    assert!(!skipped.presented);
+    assert_eq!(seat::Release::decode(&events[4]).unwrap().submission, 2);
+}
+
+#[test]
 fn blocked_seat_preserves_state_and_exactly_one_outcome() {
     use crate::seat::Presentation;
     use sumi_proto::window::{SeatShown, SeatState};

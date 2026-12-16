@@ -629,6 +629,7 @@ pub fn launch(
             timeout.unwrap_or(180),
             &cmdline,
             large,
+            crate::guest::Guest::Arm,
         )?;
         eprintln!("xtask: ARM graphical login passed");
         return Ok(ExitCode::SUCCESS);

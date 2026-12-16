@@ -1,13 +1,17 @@
-//! Two split queues, one outstanding request. No client controls a descriptor.
+//! One independent request per queue. Only the driver controls descriptors.
+//! A transfer retains its backing through the dependent flush. Mode set,
+//! cursor upload and teardown are serialized with both queues idle.
 //! The process-lifetime DMA object also owns the ring and command page pins.
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
+use sumi_graphics::timeline::{Point, Timeline};
 use sumi_proto::device::{BARS, BarKind, DeviceInfo};
 use sumi_rt::driver::{DeviceHandles, Dma, Irq, Mmio, VirtioCommon};
 use sumi_rt::{
     Error, Handle, MAP_WRITE, SIG_SIGNALED, clock_get, deadline_after, debug_format, vm,
     vmo_create, wait_one,
 };
+use sumi_virtio::gpu::{self, Command, Request, Requests};
 use sumi_virtio::{
     common,
     pci::{Caps, Region},
@@ -16,9 +20,12 @@ use sumi_virtio::{
 };
 
 const SECOND: u64 = 1_000_000_000;
-// Up to 4096x2160 in discontiguous 4 KiB pages, one entry per page.
-const REQUEST_PAGES: usize = 34;
-const PAGES: usize = 2 + REQUEST_PAGES + 1;
+const CONTROL_PAGE: usize = 2;
+const REPLY_PAGE: usize = CONTROL_PAGE + gpu::CONTROL_PAGES;
+const CURSOR_PAGE: usize = REPLY_PAGE + 1;
+const PAGES: usize = CURSOR_PAGE + 1;
+pub const IRQ_KEY: u64 = 1;
+pub const COMMAND_TIMEOUT: u64 = 2 * SECOND;
 pub struct Transport<'a> {
     cfg: VirtioCommon<'a>,
     queues: [Queue<'a>; 2],
@@ -27,7 +34,9 @@ pub struct Transport<'a> {
     config: (&'a Mmio, u64),
     base: u64,
     pages: Vec<u64>,
-    seq: u64,
+    generation: u64,
+    timeline: Timeline,
+    requests: Requests,
     log: Handle,
 }
 struct Queue<'a> {
@@ -147,6 +156,11 @@ impl<'a> Transport<'a> {
         };
         let queues = [make(0, control)?, make(1, cursor)?];
         cfg.write8(common::DEVICE_STATUS, flags | status::DRIVER_OK)?;
+        // Each reset terminates the driver. New processes get fresh DMA
+        // pages and a new namespace for fences, even after rapid rebinds.
+        let mut seed = [0; 8];
+        sumi_rt::random_get(&mut seed)?;
+        let generation = u64::from_le_bytes(seed).max(1);
         Ok(Self {
             cfg,
             irq,
@@ -155,7 +169,9 @@ impl<'a> Transport<'a> {
             pages,
             queues,
             config,
-            seq: 0,
+            generation,
+            timeline: Timeline::new(generation).map_err(|_| Error::Invalid)?,
+            requests: Requests::default(),
             log,
         })
     }
@@ -171,90 +187,152 @@ impl<'a> Transport<'a> {
         sumi_virtio::reset(&self.cfg, clock_get, deadline_after(SECOND))
             .map_err(|_| Error::TimedOut)
     }
-    pub fn submit(&mut self, op: u32, body: &[u32]) -> Result<[u32; 12], Error> {
-        let cursor = op >= 0x300;
-        if body.len() > REQUEST_PAGES * PAGE / 4 - 6
-            || self.cfg.read8(common::DEVICE_STATUS)? & 0xc0 != 0
+    pub fn arm(&self, port: Handle) -> Result<(), Error> {
+        self.irq.arm(port, IRQ_KEY)
+    }
+
+    pub fn acknowledge(&self) -> Result<(), Error> {
+        self.irq.ack().map(|_| ())
+    }
+
+    pub fn deadline(&self) -> Option<u64> {
+        self.requests.deadline()
+    }
+
+    fn healthy(&self) -> Result<(), Error> {
+        if self.cfg.read8(common::DEVICE_STATUS)? & 0xc0 != 0 {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    /// Publish once. No reference into this request survives publication.
+    /// Any failure after publication requires reset, including notify errors.
+    pub fn start(&mut self, op: u32, body: &[u32], deadline: u64) -> Result<(), Error> {
+        let command = Command::new(op, body).map_err(|_| Error::Invalid)?;
+        self.healthy()?;
+        if clock_get() >= deadline {
+            return Err(Error::TimedOut);
+        }
+        let q = &mut self.queues[command.queue];
+        if !self.requests.available(command, q.ring.size()) {
+            return Err(Error::Invalid);
+        }
+        let point = self.timeline.issue().map_err(|_| Error::Invalid)?;
+        let header = command.header(point.value);
+        let control = command.queue == gpu::CONTROL;
+        let page = if control { CONTROL_PAGE } else { CURSOR_PAGE };
+        let request = (self.base as usize + page * PAGE) as *mut u32;
+        // SAFETY: Command::new checked the exact word count and page limit.
+        // This queue is idle. Both command ranges, the reply page and the
+        // two split rings are disjoint, aligned and pinned until reset.
+        unsafe {
+            request.copy_from_nonoverlapping(header.as_ptr(), header.len());
+            request
+                .add(header.len())
+                .copy_from_nonoverlapping(body.as_ptr(), body.len());
+        }
+        // Fixed storage also covers the worst-case fragmented mode attach.
+        let mut chain = [Buf {
+            addr: 0,
+            len: 0,
+            write: false,
+        }; gpu::CONTROL_PAGES + 1];
+        let mut left = command.bytes;
+        for (i, buf) in chain.iter_mut().take(left.div_ceil(PAGE)).enumerate() {
+            let len = left.min(PAGE);
+            *buf = Buf {
+                addr: self.pages[page + i],
+                len: len as u32,
+                write: false,
+            };
+            left -= len;
+        }
+        if control {
+            chain[command.descriptors() - 1] = Buf {
+                addr: self.pages[REPLY_PAGE],
+                len: PAGE as u32,
+                write: true,
+            };
+        }
+        let head = q
+            .ring
+            .add(&chain[..command.descriptors()])
+            .ok_or(Error::Invalid)?;
+        self.requests
+            .insert(Request {
+                command,
+                head,
+                generation: point.generation,
+                fence: point.value,
+                deadline,
+            })
+            .map_err(|_| Error::Invalid)?;
+        q.ring.publish();
+        fence(Ordering::SeqCst);
+        q.notify.write16(q.offset, command.queue as u16)
+    }
+
+    pub fn poll(&mut self, queue: usize) -> Result<Option<(Request, [u32; 12])>, Error> {
+        let ring = &mut self.queues[queue].ring;
+        let Some((head, len)) = ring.take_used_checked().map_err(|_| Error::Invalid)? else {
+            return Ok(None);
+        };
+        // One chain per queue. Reject a second used entry before the head
+        // can be recycled, including on the unfenced cursor queue.
+        if ring
+            .take_used_checked()
+            .map_err(|_| Error::Invalid)?
+            .is_some()
         {
             return Err(Error::Invalid);
         }
-        self.seq = self.seq.checked_add(1).ok_or(Error::Invalid)?;
-        let id = self.seq;
-        let header = [op, u32::from(!cursor), id as u32, (id >> 32) as u32, 0, 0];
-        let request = (self.base as usize + 2 * PAGE) as *mut u32;
-        let reply = (self.base as usize + (PAGES - 1) * PAGE) as *const u32;
-        // SAFETY: these private, page-aligned command bytes are separate from
-        // both queues and the response. No request is outstanding here.
-        unsafe {
-            request.copy_from_nonoverlapping(header.as_ptr(), 6);
-            request
-                .add(6)
-                .copy_from_nonoverlapping(body.as_ptr(), body.len());
-        }
-        let mut chain = Vec::new();
-        let mut left = (body.len() + 6) * 4;
-        for &addr in &self.pages[2..PAGES - 1] {
-            let len = left.min(PAGE);
-            chain.push(Buf {
-                addr,
-                len: len as u32,
-                write: false,
-            });
-            left -= len;
-            if left == 0 {
-                break;
+        self.healthy()?;
+        let mut out = [0u32; 12];
+        if queue == gpu::CONTROL {
+            let reply = (self.base as usize + REPLY_PAGE * PAGE) as *const u32;
+            for (i, word) in out.iter_mut().take(len as usize / 4).enumerate() {
+                // SAFETY: acquire of the only outstanding control chain
+                // returned its dedicated response page. Read <= 12 words.
+                *word = unsafe { reply.add(i).read_volatile() };
             }
         }
-        if !cursor {
-            chain.push(Buf {
-                addr: self.pages[PAGES - 1],
-                len: PAGE as u32,
-                write: true,
-            });
+        let request = self.requests.complete(queue, self.generation, head, len, &out)
+            .map_err(|_| {
+                let _ = debug_format(self.log, format_args!("invalid GPU completion queue {queue} head {head} response {:#x} bytes {len}", out[0]));
+                Error::Invalid
+            })?;
+        self.timeline
+            .complete(Point {
+                generation: request.generation,
+                value: request.fence,
+            })
+            .map_err(|_| Error::Invalid)?;
+        Ok(Some((request, out)))
+    }
+
+    /// Cold path only. Setup and teardown require exclusive access to both
+    /// queues. A normal present and visible cursor movement never wait here.
+    pub fn submit(&mut self, op: u32, body: &[u32]) -> Result<[u32; 12], Error> {
+        if self.deadline().is_some() {
+            return Err(Error::Invalid);
         }
-        let q = &mut self.queues[usize::from(cursor)];
-        let head = q.ring.add(&chain).ok_or(Error::Invalid)?;
-        q.ring.publish();
-        fence(Ordering::SeqCst);
-        q.notify.write16(q.offset, u16::from(cursor))?;
-        let until = deadline_after(2 * SECOND);
-        let len = loop {
-            if let Some((done, len)) = q.ring.take_used() {
-                if done != head {
-                    return Err(Error::Invalid);
+        let until = deadline_after(COMMAND_TIMEOUT);
+        self.start(op, body, until)?;
+        loop {
+            for queue in [gpu::CONTROL, gpu::CURSOR] {
+                if let Some((request, reply)) = self.poll(queue)? {
+                    if request.command.op != op {
+                        return Err(Error::Invalid);
+                    }
+                    return Ok(reply);
                 }
-                break len;
             }
-            // A stream of unrelated interrupts must not extend a deadline.
             if clock_get() >= until {
                 return Err(Error::TimedOut);
             }
             wait_one(self.irq.0, SIG_SIGNALED, until)?;
-            self.irq.ack()?;
-        };
-        let mut out = [0u32; 12];
-        if cursor {
-            return Ok(out);
+            self.acknowledge()?;
         }
-        let (expected, minimum) = if op == 0x100 {
-            (0x1101, 408)
-        } else {
-            (0x1100, 24)
-        };
-        if len < 24 || len > PAGE as u32 {
-            return Err(Error::Invalid);
-        }
-        for (i, word) in out.iter_mut().take(len as usize / 4).enumerate() {
-            // SAFETY: used-ring acquire returned this response to us.
-            *word = unsafe { reply.add(i).read_volatile() };
-        }
-        if out[0] != expected || len < minimum || out[1] & 1 == 0 || out[2..4] != header[2..4] {
-            let _ = debug_format(
-                self.log,
-                format_args!("command {op:#x} response {:#x} bytes {len}", out[0]),
-            );
-            return Err(Error::Invalid);
-        }
-        Ok(out)
     }
 }

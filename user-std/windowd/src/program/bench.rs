@@ -27,7 +27,8 @@ pub(super) struct Stream {
     read: u64,
     submitted: u64,
     copied: u64,
-    samples: Vec<[u64; 4]>,
+    submission: u64,
+    samples: Vec<[u64; 6]>,
 }
 
 impl Stream {
@@ -117,19 +118,32 @@ impl Stream {
             } else {
                 0
             };
+            self.submission = frame.submission;
             self.submitted = clock_get();
         }
     }
-    pub fn complete(&mut self, log: Handle, end: u64, desk: &mut Desk) {
-        if !self.active() || self.submitted == 0 {
+    pub fn complete(
+        &mut self,
+        log: Handle,
+        shown: &SeatShown,
+        backend: Option<u64>,
+        desk: &mut Desk,
+    ) {
+        if !self.active() || self.submitted == 0 || shown.submission != self.submission {
             return;
         }
+        let end = shown.time_ns;
+        // Keep the original four metrics comparable. Report an actual
+        // backend observation only when negotiated. Neither is vblank.
+        let completion = backend.unwrap_or(end);
         if self.count >= WARM {
             self.samples.push([
                 self.read,
                 self.submitted - self.received - self.read,
                 end.saturating_sub(self.submitted),
                 end.saturating_sub(self.received),
+                completion.saturating_sub(end),
+                completion.saturating_sub(self.received),
             ]);
         }
         self.submitted = 0;
@@ -145,14 +159,25 @@ impl Stream {
                     w * h * 4
                 ),
             );
-            for (i, key) in ["read", "compose", "submit", "input"].iter().enumerate() {
+            let keys = [
+                "read",
+                "compose",
+                "submit",
+                "input",
+                "backend",
+                "input_to_backend",
+            ];
+            let count = if backend.is_some() { keys.len() } else { 4 };
+            for (i, key) in keys[..count].iter().enumerate() {
                 self.samples.sort_unstable_by_key(|s| s[i]);
                 let _ = debug_format(
                     log,
                     format_args!(
-                        "bench {key} us p50={} p95={}",
+                        "bench {key} us p50={} p95={} p99={} max={}",
                         (self.samples[N / 2 - 1][i] + self.samples[N / 2][i]) / 2000,
-                        self.samples[N * 95 / 100 - 1][i] / 1000
+                        self.samples[(N * 95).div_ceil(100) - 1][i] / 1000,
+                        self.samples[(N * 99).div_ceil(100) - 1][i] / 1000,
+                        self.samples[N - 1][i] / 1000
                     ),
                 );
             }

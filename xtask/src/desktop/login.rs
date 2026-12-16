@@ -65,7 +65,15 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
             qemu::CORES,
         ))
     };
-    check_machine(cmd, &dir, &place.console, timeout, cmdline, large)
+    check_machine(
+        cmd,
+        &dir,
+        &place.console,
+        timeout,
+        cmdline,
+        large,
+        place.files.guest,
+    )
 }
 
 pub(crate) fn check_machine(
@@ -75,6 +83,7 @@ pub(crate) fn check_machine(
     timeout: u64,
     cmdline: &str,
     large: bool,
+    guest: crate::guest::Guest,
 ) -> Result<(), String> {
     let mut cmd = machine()?;
     let monitor = dir.join(MONITOR_SOCKET);
@@ -127,7 +136,7 @@ pub(crate) fn check_machine(
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
-            min: 91_008,
+            min: image::desktop_floor(true, guest),
             warn: None,
         },
         Await {
@@ -145,6 +154,16 @@ pub(crate) fn check_machine(
         Seen {
             tag: "logind",
             text: "5 session slots reserved",
+        },
+        Await {
+            tag: "windowd",
+            text: if large && image::compact_login(guest) {
+                "quota 2250 pages slots=1"
+            } else if large {
+                "quota 4500 pages slots=2"
+            } else {
+                "quota 2000 pages slots=2"
+            },
         },
         Await {
             tag: "dispd",

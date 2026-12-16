@@ -36,7 +36,7 @@ pub(crate) fn check(
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
-            min: 91_008,
+            min: image::desktop_floor(false, image.guest),
             warn: None,
         },
         Seen {

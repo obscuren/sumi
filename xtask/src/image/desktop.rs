@@ -5,7 +5,17 @@ use sumi_config::{Desktop, Grant, Restart};
 fn names(base: &str, path: &str) -> bool {
     base == "/" || path == base || path.strip_prefix(base).is_some_and(|s| s.starts_with('/'))
 }
-pub(super) fn check(text: &str, system: &str) -> Result<(), String> {
+#[cfg(test)]
+fn check(text: &str, system: &str) -> Result<(), String> {
+    check_profile(text, system, crate::guest::Guest::X86, false)
+}
+
+pub(super) fn check_profile(
+    text: &str,
+    system: &str,
+    guest: crate::guest::Guest,
+    gpu: bool,
+) -> Result<(), String> {
     let (mut config, second) = sumi_config::two_stage(text, system)
         .map_err(|e| format!("desktop service check: {e:?}"))?;
     config.nodes.extend(second.nodes);
@@ -32,8 +42,15 @@ pub(super) fn check(text: &str, system: &str) -> Result<(), String> {
             return Err(format!("invalid desktop service {}", n.name));
         }
     }
-    let gpu = crate::gpu::enabled();
-    let expected: &[&str] = if gpu {
+    let budget = super::DesktopBudget::new(true, guest, gpu);
+    if display.limits.frames != Some(sumi_config::Amount::Exact(budget.display))
+        || window.limits.frames != Some(sumi_config::Amount::Exact(budget.window))
+    {
+        return Err("unexpected graphical service frame limits".into());
+    }
+    let expected: &[&str] = if budget.compact() {
+        &["graphical", "compact-seat", "virtio-gpu"]
+    } else if gpu {
         &["graphical", "virtio-gpu"]
     } else {
         &["graphical"]

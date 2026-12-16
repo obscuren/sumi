@@ -167,7 +167,7 @@ pub fn configure(path: &str, data: &mut Vec<u8>) -> Result<(), String> {
 
 // Only extend the dispd section. Keep existing arguments (particularly
 // graphical, which must stay first) and all other service views intact.
-fn display_config(text: &str, virtio: bool, check: bool) -> Result<String, String> {
+pub(crate) fn display_config(text: &str, virtio: bool, check: bool) -> Result<String, String> {
     let mut out = String::new();
     let mut display = false;
     let mut args = false;

@@ -124,7 +124,7 @@ pub(super) fn check(
             tag: "job",
             text: "kernel heap,",
             // Same conservative 512 MiB image floor as consoles_fit_the_memory.
-            min: 91_008,
+            min: image::desktop_floor(false, image.guest),
             warn: None,
         },
         Seen {
@@ -273,9 +273,11 @@ pub(super) fn check(
             tag: "windowd",
             text: "private seat checks passed",
         });
+        // The standard profiles must actually negotiate the two-image
+        // attachment. A silent compatibility fallback is a regression here.
         steps.push(Await {
             tag: "windowd",
-            text: "desk ready",
+            text: "pages slots=2",
         });
     }
     steps.extend([

@@ -34,18 +34,26 @@ fn refused(
 }
 
 /// Queue 64 bare errors without reading. The next valid attach must
-/// allocate both objects, fail the reply write and shed this connection.
+/// allocate the images and channel, fail the write and shed the connection.
 /// Wait for peer closure before draining, or a race would permit success.
-fn saturated_reply(view: Handle, deadline: u64) -> Result<(), Error> {
+pub(super) fn saturated_reply(view: Handle, deadline: u64, pooled: bool) -> Result<(), Error> {
     use sumi_abi::{CHANNEL_QUEUE_MAX, SIG_WRITABLE};
     use sumi_rt::wait_one;
     let (ch, _) = ns::open(view, PATH, 0, deadline).map_err(|_| Error::AccessDenied)?;
-    let quota = quota_create(MAX_PAGES)?;
+    let slots = if pooled { seat::SLOTS } else { 1 };
+    let quota = quota_create(MAX_PAGES * slots as u64)?;
     let read = handle_duplicate(quota, rights::READ)?;
     let mut request = [0; 32];
-    let len = AttachDesktop {}
+    let len = if pooled {
+        seat::Attach {
+            version: seat::VERSION,
+            slots: slots as u8,
+        }
         .encode(&mut request)
-        .map_err(|_| Error::Invalid)?;
+    } else {
+        AttachDesktop {}.encode(&mut request)
+    }
+    .map_err(|_| Error::Invalid)?;
     for index in 0..=CHANNEL_QUEUE_MAX {
         sumi_proto::header::set_txid(&mut request, index as u32 + 1).map_err(|_| Error::Invalid)?;
         let handles = if index == CHANNEL_QUEUE_MAX {
@@ -83,11 +91,12 @@ fn saturated_reply(view: Handle, deadline: u64) -> Result<(), Error> {
 }
 
 pub(super) fn before(view: Handle, bootstrap: Handle, deadline: u64) -> Result<(), Error> {
-    saturated_reply(view, deadline)?;
+    saturated_reply(view, deadline, false)?;
     // Exercise the real transport. A refusal must leave registration free.
     for path in [
         "/svc/display",
         "/dev/kbd0",
+        "/dev/gpu0",
         "/admin/display/marks",
         "/admin/display/prompt",
     ] {
@@ -223,7 +232,13 @@ impl Diagnostics {
         false
     }
 
-    pub fn complete(&mut self, log: Handle, end: u64, desk: &mut Desk) {
+    pub fn complete(
+        &mut self,
+        log: Handle,
+        shown: &SeatShown,
+        backend: Option<u64>,
+        desk: &mut Desk,
+    ) {
         self.completed += 1;
         self.wakes = 0;
         self.since = sumi_rt::clock_get();
@@ -242,12 +257,12 @@ impl Diagnostics {
                 log,
                 format_args!(
                     "mouse receipt to copy {} us",
-                    end.saturating_sub(start) / 1000
+                    shown.time_ns.saturating_sub(start) / 1000
                 ),
             );
             self.measured = true;
         }
-        self.stream.complete(log, end, desk);
+        self.stream.complete(log, shown, backend, desk);
     }
     pub fn no_submission(&mut self, desk: &Desk) {
         // A clamped move may produce no visible change.

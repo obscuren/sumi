@@ -47,14 +47,53 @@ fn run(
     })?;
     #[cfg(feature = "desktop-tests")]
     checks::before(view, bootstrap, deadline)?;
-    let quota = quota_create(MAX_PAGES)?;
-    let monitor = handle_duplicate(quota, rights::READ)?;
     let mut buf = [0; 2048];
     let mut handles = [Handle(0); MSG_MAX_HANDLES];
     let mut request = [0; 32];
-    let n = AttachDesktop {}
+    let invalid = |_| Error::Invalid;
+    // Query before transferring a quota. Older dispd explicitly answers
+    // unknown bootstrap ordinals with UNSUPPORTED.
+    let n = seat::Query {
+        min: seat::VERSION,
+        max: seat::VERSION,
+    }
+    .encode(&mut request)
+    .map_err(invalid)?;
+    let query = call(
+        bootstrap,
+        &mut request[..n],
+        &[],
+        &mut buf,
+        &mut [],
+        deadline,
+    )?;
+    let wire = &buf[..query.bytes as usize];
+    let header = Header::decode(wire).map_err(invalid)?;
+    let count = if header.ordinal == seat::Query::OP
+        && header.status == sumi_proto::UNSUPPORTED
+        && wire.len() == sumi_proto::HEADER_LEN
+    {
+        1
+    } else {
+        seat::Capabilities::decode(wire).map_err(invalid)?.slots as usize
+    };
+    let pooled = count == seat::SLOTS;
+    #[cfg(feature = "desktop-tests")]
+    if pooled {
+        checks::saturated_reply(view, deadline, true)?;
+    }
+    let quota = quota_create(MAX_PAGES * count as u64)?;
+    let monitor = handle_duplicate(quota, rights::READ)?;
+    let n = if pooled {
+        seat::Attach {
+            version: seat::VERSION,
+            slots: seat::SLOTS as u8,
+        }
         .encode(&mut request)
-        .map_err(|_| Error::Invalid)?;
+    } else {
+        AttachDesktop {}.encode(&mut request)
+    }
+    .map_err(invalid)?;
     let reply = call(
         bootstrap,
         &mut request[..n],
@@ -65,38 +104,44 @@ fn run(
     )?;
     handle_close(bootstrap)?;
     let wire = &buf[..reply.bytes as usize];
-    let layout = AttachedDesktop::decode(wire).map_err(|_| {
+    let layout = if pooled {
+        seat::Attached::decode(wire).and_then(|a| a.layout())
+    } else {
+        AttachedDesktop::decode(wire)
+    }
+    .map_err(|_| {
         let _ = debug_format(
             log,
             format_args!("registration refused: {:?}", Header::decode(wire)),
         );
         Error::Invalid
     })?;
-    if reply.handles as usize != AttachedDesktop::HANDLES {
+    if reply.stamp != query.stamp || reply.handles as usize != count + 1 {
         return Err(Error::Invalid);
     }
-    let (vmo, end) = (handles[0], handles[1]);
+    let end = handles[count];
     #[cfg(feature = "desktop-tests")]
     checks::after(log, view, deadline)?;
     let len = mapping_len(&layout).ok_or(Error::Invalid)?;
     let pages = quota_used(monitor)?;
-    if pages != len.div_ceil(4096) {
+    handle_close(monitor)?;
+    if pages != len.div_ceil(4096) * count as u64 {
         return Err(Error::Invalid);
     }
-    let addr = vm::map_anywhere(vmo, len, MAP_WRITE)?;
-    handle_close(vmo)?;
-    // SAFETY: this is our checked, page-aligned, writable mapping until
-    // process exit. Only this thread writes it. dispd uses vmo_read.
-    let pixels =
-        unsafe { std::slice::from_raw_parts_mut(addr as usize as *mut u32, len as usize / 4) };
+    let mut addresses = [0; seat::SLOTS];
+    for (addr, &vmo) in addresses.iter_mut().zip(&handles[..count]) {
+        *addr = vm::map_anywhere(vmo, len, MAP_WRITE)?;
+        handle_close(vmo)?;
+    }
     let port = port_create()?;
-    let mut desk = Desk::default();
+    let mut desk = Desk::with_pool(layout.generation, count).map_err(invalid)?;
     let mut ready = false;
     let mut first = true;
     #[cfg(feature = "desktop-tests")]
     let mut diagnostics = checks::Diagnostics::default();
 
-    let mut hub = hub::Hub::new(port, log, layout.generation);
+    let limits = windowd::budget::Limits::for_seat(pages).map_err(invalid)?;
+    let mut hub = hub::Hub::new(port, log, layout.generation, limits);
     let mut server = sumi_rt::serve::Server::new(port, _outgoing.ok_or(Error::Invalid)?)?;
     let mut seat = SeatState {
         watch: None,
@@ -159,18 +204,73 @@ fn run(
                             let _ = debug_format(
                                 log,
                                 format_args!(
-                                    "desk ready {}x{} stride {} quota {pages} pages",
+                                    "desk ready {}x{} stride {} quota {pages} pages slots={count}",
                                     layout.width, layout.height, layout.stride
                                 ),
                             );
                             ready = true;
                         }
                     }
-                    SeatShown::OP if ready => {
-                        let shown = SeatShown::decode(msg).map_err(invalid)?;
-                        #[cfg(feature = "desktop-tests")]
-                        let end = shown.time_ns;
-                        let current = desk.shown(shown.clone()).map_err(invalid)?;
+                    seat::Release::OP if ready && pooled => {
+                        let r = seat::Release::decode(msg).map_err(invalid)?;
+                        desk.release(sumi_graphics::present::Frame {
+                            generation: r.generation,
+                            epoch: r.epoch,
+                            slot: r.slot,
+                            submission: r.submission,
+                        })
+                        .map_err(invalid)?;
+                    }
+                    op if ready
+                        && op
+                            == if pooled {
+                                seat::Outcome::OP
+                            } else {
+                                SeatShown::OP
+                            } =>
+                    {
+                        let (shown, current, _backend) = if pooled {
+                            let s = seat::Outcome::decode(msg).map_err(invalid)?;
+                            let current = desk
+                                .outcome(
+                                    sumi_graphics::present::Frame {
+                                        generation: s.generation,
+                                        epoch: s.epoch,
+                                        slot: s.slot,
+                                        submission: s.submission,
+                                    },
+                                    s.presented,
+                                )
+                                .map_err(invalid)?;
+                            #[cfg(feature = "desktop-tests")]
+                            if s.submission == 1 || s.submission.is_multiple_of(256) {
+                                let _ = debug_format(
+                                    log,
+                                    format_args!(
+                                        "seat generation={} epoch={} submission={} slot={} copy_ns={} backend_ns={}",
+                                        s.generation,
+                                        s.epoch,
+                                        s.submission,
+                                        s.slot,
+                                        s.copy_ns,
+                                        s.backend_ns
+                                    ),
+                                );
+                            }
+                            (
+                                SeatShown {
+                                    submission: s.submission,
+                                    presented: s.presented,
+                                    time_ns: s.copy_ns,
+                                },
+                                current,
+                                Some(s.backend_ns),
+                            )
+                        } else {
+                            let shown = SeatShown::decode(msg).map_err(invalid)?;
+                            let current = desk.shown(shown.clone()).map_err(invalid)?;
+                            (shown, current, None)
+                        };
                         hub.shown(&shown, current);
                         if current {
                             if first {
@@ -178,7 +278,7 @@ fn run(
                                 let _ = debug_write(log, "desk presented");
                             }
                             #[cfg(feature = "desktop-tests")]
-                            diagnostics.complete(log, end, &mut desk);
+                            diagnostics.complete(log, &shown, _backend, &mut desk);
                         }
                     }
                     SeatInput::OP if ready => {
@@ -223,12 +323,33 @@ fn run(
         hub.step(&mut desk, &layout, &seat);
         #[cfg(feature = "desktop-tests")]
         diagnostics.stream.next(&mut desk, &layout)?;
-        if let Some(frame) = desk.paint(&layout, pixels).map_err(invalid)? {
-            let n = frame.encode(&mut buf).map_err(invalid)?;
-            // One outstanding submission. A failed send retires this seat.
+        let Some(slot) = desk.next_slot() else {
+            continue;
+        };
+        // SAFETY: this is a checked mapping of the negotiated size. The
+        // lease is writable, no reference survives this call, and no
+        // further writes are made before the matching release.
+        let pixels = unsafe {
+            std::slice::from_raw_parts_mut(addresses[slot as usize] as *mut u32, len as usize / 4)
+        };
+        if let Some(frame) = desk.paint_slot(&layout, slot, pixels).map_err(invalid)? {
             #[cfg(feature = "desktop-tests")]
             diagnostics.stream.submit(&frame);
             hub.submitted(&frame, &desk);
+            let n = if pooled {
+                seat::Submit {
+                    generation: layout.generation,
+                    epoch: frame.epoch,
+                    slot,
+                    submission: frame.submission,
+                    damage: frame.damage,
+                }
+                .encode(&mut buf)
+            } else {
+                frame.encode(&mut buf)
+            }
+            .map_err(invalid)?;
+            // A failed send retires the entire attachment.
             channel_write(end, &buf[..n], &[])?;
             #[cfg(feature = "desktop-tests")]
             hub.barrier(true)?;

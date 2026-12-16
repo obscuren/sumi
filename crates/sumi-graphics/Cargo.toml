@@ -1,0 +1,8 @@
+[package]
+name = "sumi-graphics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Pure buffer negotiation, presentation ownership and fence tracking.
+# Device access and wire formats live in drivers and sumi-proto.

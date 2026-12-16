@@ -3,7 +3,7 @@
 //! the direction into the creator, including transferred handle metadata.
 //! The reply direction is bounded by the 12-entry outbox and the protocol.
 use sumi_proto::{NO_SPACE, Status};
-const SEAT: u64 = crate::MAX_PAGES;
+const SEAT: u64 = crate::MAX_PAGES * sumi_proto::window::seat::SLOTS as u64;
 const IMAGE: u64 =
     (sumi_proto::window::MAX_WIDTH as u64 * sumi_proto::window::MAX_HEIGHT as u64 * 4)
         .div_ceil(4096);
@@ -105,15 +105,31 @@ pub fn initial(c: Component, output: (u32, u32), size: (u32, u32)) -> Result<Geo
     Ok(g)
 }
 pub struct Limits {
+    seat: u64,
     pub pages: u64,
     pub kernel: u64,
 }
 impl Limits {
-    pub fn desktop() -> Self {
-        Self {
-            pages: 11320,
-            kernel: 34 << 20,
+    /// Compute admission against the measured quota charge. A smaller
+    /// seat never increases the number of admitted families or copies.
+    pub fn for_seat(seat: u64) -> Result<Self, Status> {
+        if !(1..=SEAT).contains(&seat) {
+            return Err(NO_SPACE);
         }
+        Ok(Self {
+            seat,
+            pages: seat
+                + SHELL_PAGES
+                + SERVICE_PAGES
+                + CLIENTS as u64 * (IMAGE + AUX)
+                + IMAGE
+                + 2 * AUX,
+            kernel: 34 << 20,
+        })
+    }
+    #[cfg(test)]
+    fn desktop() -> Self {
+        Self::for_seat(SEAT).unwrap()
     }
     pub fn component(
         &self,
@@ -132,7 +148,8 @@ impl Limits {
             return Err(NO_SPACE);
         }
         let total = live as u64 + 1;
-        if SEAT + SHELL_PAGES + SERVICE_PAGES + total * (IMAGE + AUX) + IMAGE + 2 * AUX > self.pages
+        if self.seat + SHELL_PAGES + SERVICE_PAGES + total * (IMAGE + AUX) + IMAGE + 2 * AUX
+            > self.pages
             || SERVICE_KERNEL + total * CREATOR_PER_APP > self.kernel
         {
             return Err(NO_SPACE);
@@ -245,6 +262,18 @@ mod tests {
         assert_eq!(short.admit(1), Err(NO_SPACE));
     }
     #[test]
+    fn smaller_seat_preserves_both_families_and_replacement_credits() {
+        for (used, needed) in [(2000, 11070), (2250, 11320), (4500, 13570)] {
+            let limits = Limits::for_seat(used).unwrap();
+            assert_eq!(limits.pages, needed);
+            assert_eq!(limits.admit(1), Ok(()));
+            assert_eq!(limits.admit(2), Err(NO_SPACE));
+        }
+        for invalid in [0, SEAT + 1, u64::MAX] {
+            assert!(Limits::for_seat(invalid).is_err());
+        }
+    }
+    #[test]
     fn two_children_can_progress_while_a_full_root_is_copying() {
         let pool = Copies::default();
         let other = pool.clone();
@@ -259,13 +288,20 @@ mod tests {
     }
     #[test]
     fn image_constraints_match_the_deployed_fixture() {
-        let conf = include_str!("../../../user/testconf/desktop-window.conf");
         let p = Limits::desktop();
-        assert!(conf.contains(&format!(
+        let limit = format!(
             "kernel_bytes:{}M frames:{} processes:1",
             p.kernel >> 20,
             p.pages
-        )));
+        );
+        for conf in [
+            include_str!("../../../user/testconf/desktop-window.conf"),
+            include_str!("../../../user/testconf/desktop-login.conf"),
+            include_str!("../../../user/testconf/desktop-terminal.conf"),
+        ] {
+            let service = conf.split_once("[service windowd]").unwrap().1;
+            assert!(service.split('[').next().unwrap().contains(&limit));
+        }
         const {
             assert!(5 * (IMAGE + AUX) * 4096 < 48 << 20);
             assert!(5 * (IMAGE + AUX) * 4096 * 2 < 128 << 20);
