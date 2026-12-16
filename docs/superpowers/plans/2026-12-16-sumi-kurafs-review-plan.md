@@ -86,17 +86,17 @@ Resume at [quota.rs](../../../crates/sumi-kurafs/src/quota.rs),
 Use [the independent quota tests](../../../crates/sumi-kurafs/src/tests/snapshot/quota.rs)
 and [writes and pressure](../specs/2026-12-15-sumi-kura-stage5-design.md#writes-and-pressure).
 
-- [ ] For each operation compare the initial charge, concurrent pending
+- [x] For each operation compare the initial charge, concurrent pending
   reservations, projected change, actual commit and reopened totals.
   Cover sparse growth, same-size overwrite under a manual point, clones,
   rename over an existing entry, unlink, truncation and history release.
   Reconcile live, charged history, automatic-only, catalogue and settling
   amounts with physical extents. Count detached work once.
-- [ ] Run below, at and above a limit. Check a fitting write, rejection
+- [x] Run below, at and above a limit. Check a fitting write, rejection
   without partial mutation, cancellation returning reservations, and
   recovery by shrinking an already over-limit home. Include a release
   that temporarily needs extra metadata and resumes after restart.
-- [ ] Separate the freeing margin, system reserve, volume guarantees
+- [x] Separate the freeing margin, system reserve, volume guarantees
   and service cap. Check ordinary growth stops in time for freeing work
   to complete and delegated service writes to stay within their cap.
   Under pressure verify protected history survives and blocked releases
@@ -380,3 +380,14 @@ and staging refusal cases separately drain the unpublished object and
 restore single ownership. The timing tests exercise pin protection and
 the persisted trim barrier. The fragmented reserve ceiling remains
 covered by the opt-in run below.
+
+**R2 pressure closeout at 3e3d5667.** Release full_pool_recovery
+with `-- --ignored --nocapture --test-threads=1` passed again in
+0.99 s. The fragmented 128/256 MiB simulators drained 999/1982 pages
+in 8/15 batches after restart, and both accepted the probe on batch
+zero. Refused restore retained all 32 points, the live bytes and the
+ring without a disk write. Root could not spend service space, scoped
+passwd could. Both wipe checks finished within retention (54/47 extra
+commits). The last-block and overcommit tests separate the freeing
+margin, system space and volume guarantees. service_cap_reopens_and_reduces_without_truncating
+covers the distinct service cap. R2 passed with no policy change.
