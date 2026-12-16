@@ -107,19 +107,19 @@ the namespace and bytes, and freeing work makes progress on a full pool.
 
 ## R3 · Lifetime, commit and maintenance
 
-- [ ] Trace data and metadata from allocation through tree publication,
+- [x] Trace data and metadata from allocation through tree publication,
   sharing, last reference, pending release and reuse. Check sparse data,
   split trees, snapshot drain, interrupted clone staging and detached
   ranges. Compare the retained roots and current allocation after restart.
-- [ ] Review representative existing simulator cuts around data flush,
+- [x] Review representative existing simulator cuts around data flush,
   root publication and acknowledgement. Before acknowledgement allow
   only a complete permitted state. After acknowledgement require every
   promised change. Keep the lost-acknowledgement negative control.
-- [ ] Recheck [purge and restart](../specs/2026-12-15-sumi-kura-purge-recovery.md)
+- [x] Recheck [purge and restart](../specs/2026-12-15-sumi-kura-purge-recovery.md)
   through quarantine, wipe, flush and release, including home removal
   and name reuse. An active or unreadable maintenance record must still
   stop ordinary mount. Check resumed work does not repeat completed effects.
-- [ ] Verify released service blocks are wiped on every copy before reuse.
+- [x] Verify released service blocks are wiped on every copy before reuse.
   Record the separately documented R15 limitation for uncommitted bytes
   in free space. Do not promise full media erasure.
 
@@ -282,3 +282,29 @@ and reopen agreed through overwrite, rename onto a file, over-limit
 truncate and unlink. The clone retained x, and removal resumed after
 reopen with zero final settling. No accounting correction indicated.
 See R6 for pressure and broader coverage before closing.
+
+### R3 review at 6e763413
+
+**Invariant and coverage.** Dirty data and split nodes publish via
+commit_as after bounded work. A tree flush precedes write_slot and its
+flush precedes acknowledgement. Shared clone counts and snapshot lists
+delay last-reference retirement. Pending ranges survive until ring expiry
+and service wipe completion. Check replay_every_write_flush_and_reply
+against the client model at every boundary, including the stale clean
+negative control. Check interrupted prefixes and detached unlink against
+retained allocations. The purge barrier validates replacement slots and
+guards, zeroes, flushes and reads back before clearing fences. Restart
+must keep ordinary mount out until completion. Long sweeps remain in R6.
+
+**Result.** The R1 ordinary release command repeated at 6e763413
+passed 276 engine (43.64 s) and 90 service tests (0.14 s). Default
+simulator fixtures passed both sides of publication, failed flushes,
+detached unlink replay, sparse splits, all three-cut orders and first
+reallocation, second power loss during clone cleanup, mixed home removal,
+purge reentry, unreadable positions and lost reply after reuse.
+crash_during_service_wipe_recovery expands every stripe and checks
+pending wipes across restart. No R3 correction indicated. R15 remains
+a confidentiality limit for uncommitted free-space bytes. This evidence
+covers logical release, not media sanitisation. Only the opted-in runs
+extend the cut/shortening seed counts and large-tree, damage, random
+operation, model, full-pool and recovery size bounds.
