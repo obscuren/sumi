@@ -33,6 +33,10 @@ pub(crate) fn check(
     let (menu, draft, command) = (shot("menu"), shot("draft"), shot("command"));
     let hello_png = shot("hello-c");
     let mut steps = vec![
+        Forbid {
+            tag: "windowd",
+            text: "client frame ",
+        },
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",

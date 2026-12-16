@@ -93,6 +93,45 @@ pub(super) fn launch(
     })
 }
 
+// This client has presented its first frame. Compare the same two
+// geometries in the same process, then leave diagnostics off until exit.
+fn frame_samples(steps: &mut Vec<qemu::Step<'_>>) {
+    let client = |text| Expect {
+        tag: "windowtest",
+        text,
+    };
+    steps.push(client("presented 1"));
+    for quiet in [false, true] {
+        if quiet {
+            steps.extend([
+                Monitor("sendkey u"),
+                Expect {
+                    tag: "windowd",
+                    text: "client frame timings disabled",
+                },
+                Forbid {
+                    tag: "windowd",
+                    text: "client frame ",
+                },
+            ]);
+        }
+        steps.extend([
+            Monitor("sendkey r"),
+            client("redraw 32 callbacks 480x300"),
+            Monitor("sendkey meta_l-left"),
+            client("resize callback 632x768"),
+            Monitor("sendkey r"),
+            client("redraw 32 callbacks 632x768"),
+            Monitor("sendkey meta_l-down"),
+            client("resize callback 480x300"),
+        ]);
+    }
+    steps.push(Allow {
+        tag: "windowd",
+        text: "client frame ",
+    });
+}
+
 // The large ARM walkthrough can reach the fifth login after 150 s under
 // parallel emulation. Keep per-step, idle and fault deadlines independent.
 pub(super) const WALKTHROUGH_TIMEOUT: u64 = 210;
@@ -679,6 +718,11 @@ pub(super) fn check(
                 text: "client frame 1 pid",
             },
             Monitor(&app_shots[4]),
+        ]);
+        if !large {
+            frame_samples(&mut steps);
+        }
+        steps.extend([
             Monitor("sendkey f4"),
             Expect {
                 tag: "windowtest",

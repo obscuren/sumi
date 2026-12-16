@@ -52,8 +52,16 @@ struct Work {
     _credit: crate::budget::Credit,
     source: Handle,
     candidate: Candidate,
-    started: u64,
 }
+
+#[derive(Default)]
+struct FrameTiming {
+    started: u64,
+    read_ns: u64,
+    submitted: u64,
+    size: (u32, u32, u64),
+}
+
 struct Live {
     pool: crate::budget::Copies,
     retry_pages: Option<u64>,
@@ -76,9 +84,7 @@ struct Live {
     input_epoch: u64,
     keyboard: crate::keyboard::Keyboard,
     lost: bool,
-    submitted: u64,
-    submitted_size: (u32, u32, u64),
-    read_ns: u64,
+    timing: Option<FrameTiming>,
 }
 impl Live {
     fn configure(&mut self, g: Geometry) -> Result<(), Error> {
@@ -227,11 +233,13 @@ impl Live {
                 let source = source.0;
                 self.offered = false;
                 self.redraw = false;
+                if let Some(t) = &mut self.timing {
+                    t.started = clock_get();
+                }
                 self.work = Some(Work {
                     _credit: credit,
                     source,
                     candidate,
-                    started: clock_get(),
                 });
             }
             Unregister::OP => self.state.unregister(Unregister::decode(msg)?.buffer)?,
@@ -504,9 +512,8 @@ impl Client {
             input_epoch: 0,
             keyboard: Default::default(),
             lost: false,
-            submitted: 0,
-            submitted_size: (0, 0, 0),
-            read_ns: 0,
+            timing: (std::env::args().nth(1).as_deref() == Some("--frame-timings"))
+                .then(FrameTiming::default),
         };
         let r = g.content;
         let configure = Configure {
@@ -1326,7 +1333,9 @@ impl Client {
                             alpha,
                         )
                         .map_err(|_| Error::Invalid)?;
-                        s.read_ns = clock_get().saturating_sub(work.started);
+                        if let Some(t) = &mut s.timing {
+                            t.read_ns = clock_get().saturating_sub(t.started);
+                        }
                         if let Some(p) = s.restore.take() {
                             desk.restore_membership(s.state.id, p);
                         }
@@ -1352,6 +1361,14 @@ impl Client {
         }
         s.flush()
     }
+    #[cfg(feature = "desktop-tests")]
+    pub fn silence_frames(&mut self) {
+        if let Some(s) = &mut self.live {
+            s.timing = None;
+            let _ = sumi_rt::debug_write(self.log, "client frame timings disabled");
+        }
+    }
+
     pub fn submitted(&mut self, frame: &SeatDamage, desk: &Desk) {
         if let Some(s) = &mut self.live
             && s.state
@@ -1359,10 +1376,12 @@ impl Client {
                 .is_some_and(|p| p.phase == Phase::Ready && desk.represented(s.state.id, p.commit))
         {
             s.state.submitted(frame.submission, frame.epoch);
-            // Geometry can change again before this submission is shown.
-            let r = s.state.geometry.content;
-            s.submitted_size = (r.w, r.h, s.state.serial);
-            s.submitted = clock_get();
+            if let Some(t) = &mut s.timing {
+                // Geometry can change again before this submission is shown.
+                let r = s.state.geometry.content;
+                t.size = (r.w, r.h, s.state.serial);
+                t.submitted = clock_get();
+            }
         }
     }
     pub fn shown(&mut self, msg: &SeatShown, current: bool) -> Result<(), Error> {
@@ -1374,19 +1393,21 @@ impl Client {
             if !current {
                 s.discard(HIDDEN)?;
             } else if let Some(done) = s.state.done(msg) {
-                let _ = debug_format(
-                    self.log,
-                    format_args!(
-                        "client frame {} pid {} read+convert={}us submit={}us size={}x{} serial={}",
-                        done.commit,
-                        self.binding.pid,
-                        s.read_ns / 1000,
-                        msg.time_ns.saturating_sub(s.submitted) / 1000,
-                        s.submitted_size.0,
-                        s.submitted_size.1,
-                        s.submitted_size.2
-                    ),
-                );
+                if let Some(t) = &s.timing {
+                    let _ = debug_format(
+                        self.log,
+                        format_args!(
+                            "client frame {} pid {} read+convert={}us submit={}us size={}x{} serial={}",
+                            done.commit,
+                            self.binding.pid,
+                            t.read_ns / 1000,
+                            msg.time_ns.saturating_sub(t.submitted) / 1000,
+                            t.size.0,
+                            t.size.1,
+                            t.size.2
+                        ),
+                    );
+                }
                 s.event(|b| done.encode(b))?;
             }
         }

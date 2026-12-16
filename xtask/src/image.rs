@@ -699,12 +699,17 @@ fn ramdisk_for(
             Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal | Ramdisk::DesktopControl
         ) && path == "etc/services.conf"
         {
-            data = desktop_profile(
+            let services = desktop_profile(
                 std::str::from_utf8(&data).map_err(|e| e.to_string())?,
                 which,
                 guest,
                 crate::gpu::enabled(),
-            )
+            );
+            data = if which == Ramdisk::Graphical && !local {
+                desktop::scripted_services(&services)
+            } else {
+                services
+            }
             .into_bytes();
         }
         if (crate::gpu::enabled() || crate::gpu::checking())
@@ -1008,7 +1013,7 @@ fn compile_with(
     let made_sys = system_data(root, which)?;
     let interactive = accounts == crate::accounts::Source::GraphicalOwner;
     let initrd = ramdisk(root, &programs, which, interactive, &made)?;
-    validate_desktop(which, &initrd, &made_sys, crate::guest::Guest::X86)?;
+    validate_desktop(which, &initrd, &made_sys, crate::guest::Guest::X86, interactive)?;
     let sys = sys_files(
         &sys_programs,
         &made_sys,
@@ -1047,6 +1052,7 @@ fn validate_desktop(
     initrd: &[u8],
     made_sys: &[(String, Vec<u8>)],
     guest: crate::guest::Guest,
+    local: bool,
 ) -> Result<(), String> {
     if which == Ramdisk::Graphical {
         let first = sumi_initrd::Archive::new(initrd)
@@ -1056,6 +1062,7 @@ fn validate_desktop(
             .find(|(path, _)| path == "etc/services.conf")
             .ok_or("missing system service configuration")?;
         desktop::check_profile(
+            !local,
             std::str::from_utf8(first).map_err(|e| e.to_string())?,
             std::str::from_utf8(second).map_err(|e| e.to_string())?,
             guest,
@@ -1139,7 +1146,7 @@ fn arm_contents(
     let made = made_files(root, crate::accounts::source(which, local))?;
     let initrd = ramdisk_for(root, &built.ramdisk, which, local, &made, guest)?;
     let made_sys = system_data(root, which)?;
-    validate_desktop(which, &initrd, &made_sys, crate::guest::Guest::Arm)?;
+    validate_desktop(which, &initrd, &made_sys, crate::guest::Guest::Arm, local)?;
     let game = doom
         .map(|game| crate::doom::image_files(root, game, guest))
         .transpose()?
@@ -1380,7 +1387,9 @@ mod tests {
                     );
                     let text = crate::gpu::display_config(&text, gpu, false).unwrap();
                     if graphical {
-                        desktop::check_profile(&text, &second, guest, gpu).unwrap();
+                        desktop::check_profile(false, &text, &second, guest, gpu).unwrap();
+                        let scripted = desktop::scripted_services(&text);
+                        desktop::check_profile(true, &scripted, &second, guest, gpu).unwrap();
                     }
                     let (mut config, late) = sumi_config::two_stage(&text, &second).unwrap();
                     config.nodes.extend(late.nodes);

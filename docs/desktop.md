@@ -177,6 +177,26 @@ file uses [the drawing library's parser](../user-std/sumi-gfx/src/appearance.rs)
 For example, `seal=972921` changes the shell accent on the next login.
 Malformed files use defaults. Protected forms retain their system style.
 
+## Frame diagnostics
+
+Ordinary graphical sessions deliver frame callbacks without writing a
+timing line for each frame. The window server accepts `--frame-timings`
+as a service startup argument. The isolated window walkthrough and
+test-account graphical image select it so scripts can wait for a particular
+presentation or resize. The interactive login profile and terminal fixture
+omit it. Errors, timeout reports and protocol timestamps are independent
+of this option.
+
+For a matched sample run `cargo xtask desktop --headless` at the default
+resolution. In the disposable walkthrough the foreground test client
+draws 32 consecutive frames, snaps left, draws 32 more and restores.
+The walkthrough repeats with timing disabled for that client. Look for
+`redraw 32 callbacks` and `resize callback` in the output. The client
+measures from just before commit to handling the matching FrameDone
+in guest microseconds. The two resize lines in each pass measure the
+resized frame after painting. These figures exclude input and paint time.
+The terminal walkthrough separately rejects any client frame timing line.
+
 ## Repeat the checks
 
 The scripted `--login --headless` and `cargo xtask test` graphical boots

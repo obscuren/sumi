@@ -134,6 +134,11 @@ remain the governing contracts.
 
 ## 3. Proposed Phase 9.11 — finish the desktop
 
+**16 December update.** The [9.11 design](../specs/2026-12-16-sumi-phase9-11-desktop-design.md)
+and [implementation plan](2026-12-16-sumi-phase9-11-desktop-plan.md) supersede the
+initial proposal below. They include Kami UI, context menus, Sumi Edit,
+dynamic launch and the 8 GiB desktop target.
+
 **Acceptance goal.** A developer builds an ordinary Rust `std` application
 for Sumi, packages a Sumi App Bundle (`.app`), and launches it through
 Fude or the launcher. It can exchange data, respond to user commands and
@@ -144,7 +149,7 @@ quit cleanly without a per-application change to the OS.
 | Cleanup · Frame diagnostics | On returning to desktop work after Kura, make per-frame timings opt-in. In `windowd::Client::shown` deliver the frame callback without a normal-session log write. Skip timing-only clock reads and bookkeeping while disabled. Preserve errors. Move `xtask/src/desktop.rs` frame assertions to explicit test diagnostics. Exercise continuous redraw and resize with logging off and on, check callback delivery and compare latency and serial output. |
 | A · General launch | Generalise the authenticated broker beyond Suzuri. Use one launch path for Fude, the launcher and other apps. Verify single and multiple instances, reopen, activation, clean exit, crash reporting and standalone ELF execution. |
 | B · Discovery and management | Make `/applications/Suzuri.app` and per-user installations browsable. Handle installation, replacement, removal, duplicate identities, default associations and grant invalidation. Support explicit refresh before live watches. Requires the Stage 4 views for installed apps. |
-| C · Window capacity | Replace the two-family cap with measured admission and per-app accounting. Exercise multiple windows per app, overlapping apps, workspace transfers, hidden windows and reclamation after crashes. Publish a capacity target from measurements on 512 MiB. |
+| C · Window capacity | Replace the two-family cap with measured admission and per-app accounting. Exercise multiple windows per app, overlapping apps, workspace transfers, hidden windows and reclamation after crashes. Publish a capacity target from measurements on 8 GiB. |
 | D · Permissions and programmability | Bring grouped approval, quiet denials, scoped revocation, background controls, shortcuts, inspection, window management, capture, automation and accessibility into authenticated sessions. Verify trusted stop controls and protected input against concurrent clients. |
 | E · Cross-application work | Exercise rich clipboard offers, drag and drop, file associations, Open With, Open and Save dialogs, document handoff and failed moves. Cover cancellation, dead providers and authority expiry on account change. |
 | F · Shell and visual completion | Finish window frames, icons, menus, launcher, switcher, bar, tray, notification actions, keyboard layout, session controls, shutdown and restart. Use the visual checklist below. |
@@ -206,7 +211,7 @@ independent client.
 | 10.4 | Devices | Inspect live hardware, driver identity, version, resources, restart policy, crash reports and logs. Open a failed device from a tray warning. Authorise supported restart and stop operations. |
 | 10.5 | Files | Browse, filter, inspect and open files and bundles. Use history, the address bar, folder tree, sidebar, Details, Icons and List views, associations, properties, permissions, Trash and shortcuts. Embed the linked Fude shell. |
 | 10.6 | File operations and Kura | Run cancellable jobs that survive closing Files. Use dual panes, undo, conflict decisions, custom actions, copy-on-write where supported, integrity data, earlier versions, comparison and restoration. Reuse Stage 5 M's shared recovery library for history, previews, diffs, plans and undo. |
-| 10.7 | Notes and documents | Edit text across documents and windows, find and replace, undo and redo, autosave, recover drafts and handle external changes. Reuse a public `sumi-document` provider for recent files, Kura versions and unsaved work at logout. |
+| 10.7 | Sumi Edit and documents | Extend the Rust editor begun in 9.11. Edit text across documents and windows, find and replace, undo and redo, autosave, recover drafts and handle external changes. Reuse a public `sumi-document` provider for recent files, Kura versions and unsaved work at logout. |
 | 10.8 | Notifications and extensions | Review history and actions in a notification centre. Manage tray utilities, background and startup apps, extensions and revocation. |
 | 10.9 | Scripting and SDK | Publish the Rust SDK, expanded C bindings, templates, bundle tools, examples and compatibility guidance. Extend typed actions (I2) with permission-scoped object queries, properties and event subscriptions (I3). |
 | 10.10 | Integration and release | Run the reference workflows with actual applications, live data and normal services. Review usability, visual fidelity, permissions, performance, persistence and recovery as one system. |
@@ -236,13 +241,18 @@ Support Trash, undo and user-defined actions. Display snapshot origin,
 date and integrity evidence. Verify restore and replacement failure on
 a disposable volume before enabling them on user data.
 
+**Editor decision, 16 December.** Sumi Edit replaces the planned Notes
+application. See the [Rust API study](../specs/2026-12-16-sumi-editor-app-review.md).
+The commands below assume the proposed Edit.app bundle name. Native Rust development
+through packaging and distribution on Sumi is a longer-term goal.
+
 **Scripting.** The following illustrates the intended workflow. The
 verbs, argument types and permissions need a design review.
 
 ```sh
-app run Notes
-app send Notes new-document
-app send Notes insert-text "Hello from Fude"
+app run Edit
+app send Edit new-document
+app send Edit insert-text "Hello from Fude"
 app send Files open ~/Documents
 app list --running
 ```
@@ -285,8 +295,8 @@ For every graphical milestone, check three things.
    the absence of fixture privileges in the production path.
 
 **Final walkthrough.** Sign in after a normal boot. Open Suzuri, Files and
-Notes together as in mockup 06. Navigate between workspaces, open a real
-document from Files in Notes, edit and save it, compare an earlier version,
+the editor together as in mockup 06. Navigate between workspaces, open a real
+document from Files in the editor, edit and save it, compare an earlier version,
 and use the linked shell in that folder. Change a preference, lock and
 unlock, then log out with an unsaved edit and exercise cancellation.
 Complete logout, switch users and verify isolation. Reboot and confirm

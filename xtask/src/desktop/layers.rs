@@ -45,6 +45,9 @@ pub(super) fn steps<'a>(steps: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4])
         Monitor("sendkey t"),
         desk("covered=true"),
         app("wedged reader mapped"),
+        // Disabling the optional trace must preserve the timeout report.
+        Monitor("sendkey u"),
+        desk("client frame timings disabled"),
         Monitor("sendkey f7"),
         desk("client pressure reset owed"),
         Within(6),

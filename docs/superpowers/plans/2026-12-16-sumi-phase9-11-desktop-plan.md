@@ -1,0 +1,300 @@
+# Phase 9.11 · Desktop implementation plan
+
+16 December 2026 · Planned · Branch `codex/phase9-11` · Base `ca0aeabc`
+
+[Design](../specs/2026-12-16-sumi-phase9-11-desktop-design.md) ·
+[Initial findings](2026-12-16-sumi-phase9-11-scope.md) ·
+[Release review](../../desktop-release.md) · [Runner guide](../../desktop.md)
+
+## Order and evidence
+
+Keep the roadmap letters for traceability. Start with 0, A1 and A2.
+A3–A5 deliver public launch and packaging. B and C both precede the
+multi-app checks in D and E. Start the basic menu in A3 and qualify it
+in C, D, E and F. H can follow B once the watch interface is stable.
+Run G after E and F, then I and J on the combined revisions.
+
+Each checkbox is a separately reviewable change. Start with a failing
+test or a recorded baseline, implement the smallest complete behaviour,
+run the indicated checks and commit with its tests and evidence. Record
+revision, architecture, accelerator, display path, guest memory, commands,
+observed result, skips and remaining issues. Keep raw logs, temporary
+pools and test accounts local to this checkout. No passing result is
+assumed from another branch. Stop a dependent change if a required
+guarantee is missing and record the interface work needed.
+
+### Shared work
+
+| Owner | Coordinate before touching | Integration evidence |
+| --- | --- | --- |
+| GPU | dispd, protocol exports, QEMU arguments, image setup, xtask desktop and ARM runners | Boot display and GPU path, hot loss, restart, seat switching, timings |
+| KuraFS | Code views, directory handles, watches, publication, storage errors, repair and rescue | Verified version binding, remount, overflow, interrupted saves, Stage 6 |
+| Desktop | appd, windowd, shell, public crates, Sumi Edit and desktop assertions | Test real accounts only through isolated fixtures and disposable disks |
+
+Use current interfaces while the other sessions proceed. Recheck overlap
+at integration. Keep graphical release pending during the storage review.
+Do not merge unrelated worktree edits or use a personal development pool.
+
+## 0 · Baseline and frame diagnostics
+
+- [x] **0.1 Inventory.** Record branch tips, runner defaults, available
+  tools and optional Doom assets. Run the host selection and desktop,
+  login and terminal boots below on the original guest profile. Count
+  frame lines and bytes. Capture repeatable continuous redraw and resize
+  samples from request to client completion. Keep input latency separate.
+- [x] **0.2 Opt in.** In `user-std/windowd/src/client.rs` gate diagnostic
+  work at read, conversion, submission and shown. Preserve protocol
+  timestamps, deadline clocks, callback delivery, discard and errors.
+  Enable explicit diagnostics for the eight frame-string expectations in
+  `xtask/src/desktop.rs` or replace them with client-observed assertions.
+  Compare identical workloads off/on, completion counts, median/p95 and
+  bytes. Default must emit zero client-frame lines. Inject an error and
+  confirm it remains visible.
+
+### 0.1 · Baseline evidence, 16 December 2026
+
+Source `110f390e` on `codex/phase9-11`, identical executable sources to
+`ca0aeabc`. Both doctor checks passed with Rust 1.98, nightly-2026-12-01,
+Clang 21 and QEMU 9.1.0. Optional Doom engine and WAD absent. All 221
+focused user-std library tests passed. Native AArch64, four virtual CPUs,
+TCG, 512 MiB, 1280×800 boot display, disposable accounts and disks.
+No GPU or KuraFS branch merged.
+
+| Original headless command | Result | windowd lines | Client frame lines | Frame bytes |
+| --- | --- | ---: | ---: | ---: |
+| `cargo xtask desktop --headless` | Pass | 622 | 191 | 18,465 |
+| `cargo xtask desktop --login --headless` | Pass | 1,335 | 1,269 | 125,690 |
+| `cargo xtask desktop --terminal --headless` | Pass | 845 | 824 | 81,682 |
+
+Count complete windowd log lines matching `client frame <number> pid`
+across each command including reboots. Strip ANSI colour escapes, keep
+timestamps, service tags and the newline. Local logs in `target/m0/base-*.log`.
+The original test exposes server timing only. Use 0.2's paired client
+samples for the comparison, since the base has no end-to-end sampler.
+
+### 0.2 · Frame diagnostics and callback evidence
+
+The earlier inventory counted eight frame-number assertions in
+`xtask/src/desktop.rs`. Additional waits use the dimensions and serial
+from the same line across the login, extension, fault, policy, shutdown
+and other desktop scripts. Keep the existing synchronisation by enabling
+`--frame-timings` in the isolated window fixture and test-account graphical
+profile. The owner profile rejects that argument. The terminal fixture
+uses the normal path and rejects any client frame trace. See the
+[operator guide](../../desktop.md#frame-diagnostics).
+
+The same isolated client rendered 32 frames at 480×300, snapped to
+632×768, drew 32 more frames and restored to 480×300. It repeated this
+sequence with timing disabled. The window transport verifies the single
+outstanding commit ID before delivering FrameDone. Each pass received
+64 redraw callbacks and two resize callbacks. The original fixture's
+geometry trace stays enabled across both passes. Count only the timing
+lines for this client during the measured interval, excluding initial map.
+
+| Guest | Trace | 480×300 p50 / p95 | 632×768 p50 / p95 | Snap / restore | Timing lines / bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AArch64 | On | 28,377 / 30,731 | 72,945 / 89,821 | 88,187 / 58,228 | 66 / 6,493 |
+| AArch64 | Off | 32,412 / 44,895 | 78,335 / 84,962 | 98,682 / 32,919 | 0 / 0 |
+| x86_64 | On | 21,529 / 22,668 | 63,536 / 128,193 | 64,219 / 43,109 | 66 / 6,434 |
+| x86_64 | Off | 31,957 / 38,335 | 84,985 / 192,178 | 128,472 / 35,478 | 0 / 0 |
+
+All times in guest microseconds from commit to client handling. Each
+resize is a single sample. These first paired runs used TCG, 512 MiB,
+four CPUs and the boot display. The on pass ran first and other builds
+or guests were active. The measurements demonstrate removal of serial
+output with intact callback delivery. They do not establish a latency
+improvement. Recheck under controlled load on the integrated GPU path.
+
+Verification on the changes following `ca5d7b2f` passed the 221 focused
+host tests and all 348 tests in `cargo test -p xtask -p sumi-config`.
+The three headless commands in 0.1 passed on both AArch64 and x86_64.
+Both terminal runs had zero timing lines. A further AArch64 walkthrough
+with tracing disabled on the deliberately stalled reader still reported
+its timeout and recovered. This additional fault assertion was introduced
+after the first two walkthroughs. Clippy on xtask tests completed with
+warnings in unchanged code. Full release regression remains in J.
+
+Read-only three-way file checks against GPU `51316725` resolved all
+three shared xtask files cleanly. KuraFS `858b8f8d` had no shared
+changes. Neither integration was built in this milestone.
+
+## A · Launch an ordinary Rust application
+
+- [ ] **A1 Static and dynamic verification.** Extend `sumi-bundle/src/{code,guest,installation}.rs`
+  and the loader handoff. Keep the existing static extraction strict.
+  Add a distinct bound executable and library view. Exercise static ELF,
+  sealed-runtime dynamic ELF and a private transitive library. Substitute
+  the executable, interpreter and each dependency between listing,
+  verification and loading. Assert original pinned bytes or refusal,
+  including missing libraries, unsafe links, unapproved late loads and
+  storage loss. Record the actual runtime identity on both architectures.
+- [ ] **A2 Shared broker.** Extract resolution and admission from
+  `appd/src/driver/desktop.rs` and `desktop/commands.rs`. Route the
+  launcher, Fude and authorised app requests through one operation.
+  Reuse `programs.rs` choices and instance tickets. Test simultaneous
+  opens, explicit instances, reopen, focus, direct ELF, denied launches
+  while locked, failed readiness, crash and clean quit. Prove an ordinary
+  client lacks terminal-only handles. Regress Suzuri, drafts and Doom.
+- [ ] **A3 Public Rust and context menu prototype.** Add `sumi` and
+  `kami` in the user-std workspace. Compile a console consumer without
+  GUI dependencies, a minimal Kami window and the existing C client.
+  Adapt `sumi-app` dispatch and `sumi-ui` retained controls. Test keyed
+  reconciliation, bindings, coalescing, focus, semantic roles, custom
+  drawing, worker completion after close and idle rendering. Implement
+  reusable menu presentation over `sumi-ui/src/command.rs`. Run M1–M3.
+- [ ] **A4 Host tooling.** Add the Cargo subcommand using existing target
+  selection and bundle parsing. Exercise `cargo sumi new`, `run` and
+  `bundle --release` in a temporary external crate. Check target ELF,
+  layout, resources and dependencies. Keep source and build metadata
+  outside the app. A run uses a disposable guest and normal admission.
+  Verify malformed packaging fails before publication.
+- [ ] **A5 Authenticated proof.** Launch an ordinary Rust bundle and a
+  dynamic test bundle through both user entry points. Use a catalogue
+  fixture for A. Compare lifecycle traces with the low-level C and direct
+  clients. Confirm no hardcoded sample identity or per-app launch branch.
+  B repeats without changing the image.
+
+## B · Install, remove and refresh
+
+- [ ] **B1 Catalogue.** Bind the authenticated catalogue to /applications
+  and ~/applications. Preserve trusted terminal bootstrap during migration.
+  Implement explicit refresh and discovery of valid copied bundles. Resolve
+  duplicates by origin and installation, never an arbitrary first match.
+  Show an actionable reason for incomplete or invalid entries.
+- [ ] **B2 Management.** Cover list, info, run, activate, quit, actions,
+  permissions and equivalent install/remove operations in Fude. Review
+  syntax against `fude/src/application.rs` before publishing. Exercise
+  administrative system installs, user installs without privilege, removal
+  while running, replacement, stale associations, grant invalidation and
+  two-user separation. Install the external A4 output after image assembly.
+
+## C · 8 GiB and window admission
+
+- [ ] **C1 Memory.** Audit `xtask/src/{qemu,arm_boot,desktop}.rs`, guest
+  memory maps, `kernel/src/mm/pmm.rs` and device address limits. Replace
+  duplicated desktop memory defaults with one 8 GiB selection. Preserve
+  intentionally small fixtures. Verify the QEMU command, reported usable
+  regions, allocations above 4 GiB, reserved holes, reboot and five text
+  logins on both architectures. Check device I/O with high memory.
+- [ ] **C2 Capacity.** Replace the two-client assumption in
+  `windowd/src/{budget,family}.rs`, hub slots and appd job accounting.
+  Separate app, root and transient limits. Track pages, handles, queues,
+  mapped surfaces and retained pixels at peak and after cleanup. Keep
+  shell reserves. Exercise multiple roots per app, three visible windows,
+  overlaps, hidden desktops, fullscreen, transfers, pressure refusal,
+  crash reclamation and readmission. Publish measured capacity by workload.
+  Run M4–M5, including dialog menus and exhausted popup reservations.
+
+## D · Permissions, actions and accessibility
+
+- [ ] **D1 Policy.** Connect appd access, optional requests, policy store
+  and consent to real session targets. Test grouped approval, quiet denial,
+  revocation, background limits, replacement, storage failure and account
+  changes. Test protected prompt input against competing clients.
+- [ ] **D2 Extensions.** Exercise shortcuts, inspection, window management,
+  capture, automation and accessibility with least privilege. Verify
+  trusted stop, revocation during actions, closed targets, secret fields,
+  overlays, login, lock and administration. Keep local commands private
+  unless explicitly exported. Run M3 and M5 with access revoked.
+
+## E · Exchange, public documents and Sumi Edit
+
+- [ ] **E1 Exchange.** Connect appd picker, files and exchange to two
+  independently installed clients. Cover text and rich offers, drag copy
+  and move, Open With, defaults, cancellation, dead providers, incomplete
+  destinations and account changes. Confirm source retention on failed moves.
+- [ ] **E2 Documents.** Add the Sumi document API and Kami DocumentApp.
+  Test cold open without a blank window, multiple opens, identity
+  deduplication, conflict detection, Save As, denied destination, failed
+  publication, shared dirty state, deferred quit, cancellation and logout.
+  A console test exercises the same provider without Kami.
+- [ ] **E3 Edit.app.** Package Rust std Sumi Edit using public crates and
+  A4 tooling. Implement the [editor slice](../specs/2026-12-16-sumi-phase9-11-desktop-design.md#5-documents-and-sumi-edit).
+  Test Unicode and multi-line edits, undo/redo, find/replace, tab reorder,
+  multi-window close, syntax highlighting, large files and M1–M5.
+  Verify folder browsing never enables project commands. Keep project
+  execution and the sample build simulation out of the shipped editor
+  pending the project design. Measure cold start, idle CPU and memory,
+  typing latency and interaction during slow I/O.
+
+## F · Shell and visual completion
+
+- [ ] **F1 Windows and shell.** Update windowd and `sumi-shell/src`
+  against [mockups 06–10](2026-12-15-sumi-kura-desktop-roadmap.md#5-visual-acceptance-checklist).
+  Check decorations, resize, maximise, title and focus, switcher,
+  workspace/task overflow, favourites, app and PATH search, reviewed
+  command drafts, tray and notification actions. Run M6. Keep destinations
+  tied to installed apps. Document visual deviations per mockup.
+- [ ] **F2 Protected UI.** Coordinate with GPU before editing dispd.
+  Check mockups 01–05 and 13, including full-output greeter, pointer,
+  keyboard layout, lock, switching, no console flash, F12 log, no-pool
+  state, shutdown and restart. Run login, faults and power checks.
+
+### Context menu acceptance
+
+| ID | Exercise | Required result |
+| --- | --- | --- |
+| M1 | Secondary click inside and outside text selection, on a multi-selected tree and inactive tab | Correct selection and target, no accidental activation or edit |
+| M2 | Menu key, Shift+F10, arrows, type-ahead, submenu, Enter and Escape | Keyboard-only use, accessible state, one invocation, focus restored |
+| M3 | Compare shortcuts, toolbar, menu bar and context menu. Change selection, permissions or close target before execution | Matching validation, disabled stops, stale request cancelled, no fallback to another document |
+| M4 | All screen edges, scaling, long labels, dialog, panel, nested list and exhausted child slot | Reachable rows, correct work-area placement, bounded fallback, no stuck grab |
+| M5 | Outside click, parent death, seat switch, lock, workspace change, logout, protected prompt | No click-through, leaked selection, retained authority or orphan popup |
+| M6 | Frame, task, launcher, favourites and tray, including dead icon owner | Correct window or installation and no shell authority granted to apps |
+
+## G–J · Persistence, live updates and qualification
+
+- [ ] **G Sessions.** Reboot on the same disposable disk. Check apps,
+  settings, grants, geometry and opt-in document restore. Change output
+  size, replace a bundle, revoke access and switch users. Check no
+  command replay. Fail state reads, fill disk during logout and interrupt
+  publication around rename. Inspect remounted state.
+- [ ] **H Watches.** Subscribe to Stage 5 changes on both roots. Cover
+  initial scan races, add, update, removal, event loss, overflow, restart
+  and bounded rescan. Repeat A1 replacement tests while delivering stale
+  launcher choices. Verify independent launch-time checks.
+- [ ] **I Recovery.** Run loss of GPU and fallback, broker and compositor
+  failure, service restart and all startup modes. Repeat with Stage 6
+  missing and degraded pools, rescue to independent console and normal
+  boot after recovery. Keep unavailable Stage 6 rows explicitly blocked.
+- [ ] **J Qualification.** On recorded combined revisions repeat each
+  [G1–G12](../specs/2026-12-14-sumi-phase9_1-graphical-api-design.md)
+  and [L1–L11](../specs/2026-12-14-sumi-phase9_1a-application-lifecycle-design.md)
+  case and M1–M6. Run a long session with repeated user changes, pressure,
+  redraw, input, logout drain and recovery. Compare median/p95 and peaks
+  against 0 and C. Repeat the external developer workflow with Sumi Edit,
+  Suzuri and an unrelated app. Attach per-case results, visual evidence,
+  regressions, missing assets and unresolved dependencies to the release
+  review. Keep Phase 10-only walkthroughs separate. Development startup
+  does not imply release approval.
+
+## Verification commands
+
+Existing entry points from the repository root. Start focused, then run
+the affected guest profiles on both architectures. Add new checks to the
+runner as each milestone lands. The planned Cargo plugin is not present
+on the base revision.
+
+```sh
+cargo xtask doctor --arch aarch64
+cargo xtask doctor --arch x86_64
+cargo test --manifest-path user-std/Cargo.toml -p sumi-ui -p sumi-app -p sumi-bundle -p appd -p windowd -p sumi-shell --lib
+cargo xtask desktop --headless
+cargo xtask desktop --terminal --headless
+cargo xtask desktop --login --headless
+cargo xtask desktop --faults --headless
+cargo xtask desktop --control --headless
+cargo xtask desktop-power
+cargo xtask shutdown-boot
+cargo xtask doom-boot
+cargo xtask test --all-arch --jobs 1
+```
+
+Append `--arch x86_64` or `--arch aarch64` to individual guest runs.
+Record optional Doom configuration and accelerator availability. Use the
+[architecture guide](../../arm64.md) for cross-guest and HVF requirements.
+
+| Milestone | Revision and guest | Evidence | Result |
+| --- | --- | --- | --- |
+| 0.1 | 110f390e · AArch64 | Baseline above, recorded in ca5d7b2f | Pass |
+| 0.2 | This change · AArch64 and x86_64 | Paired measurements and fault check above | Pass |
+| A–J | Pending | Add a row per check as work lands | Planned |
