@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Kokoro · Sumi desktop study</title>
+<link rel="stylesheet" href="sumi.css">
+<style>
+body{background:var(--desk)}
+.screen{width:100%;height:100dvh;min-height:570px}
+button,input{font:inherit;color:inherit;border:0}
+button{cursor:pointer;background:transparent;padding:5px 12px}
+button:hover,button:focus-visible,.primary{background:var(--selection);color:var(--selection-text)}
+.primary:hover{background:#333330}
+nav{display:flex;align-items:center;gap:6px;padding:8px 2%;background:#323332;color:#ecebe6}
+nav b{margin-right:auto;letter-spacing:1px}
+nav button[aria-current=true]{background:var(--face);color:var(--ink)}
+.stage{position:absolute;inset:48px 0 30px;margin:auto;max-width:1450px;max-height:850px}
+#source{left:5%;top:10%;width:61%;height:72%}
+#panel{right:6%;top:48%;transform:translateY(-50%);width:min(490px,46%);box-shadow:4px 5px 0 #26262433}
+#panel .title{height:28px}
+#panel .title button{margin-left:auto;padding:2px 8px}
+#panel .title button:hover{background:var(--seal)}
+.pad{padding:9px}
+.line{display:flex;align-items:center;gap:8px}
+.end{margin-left:auto}
+.field{height:42px;font-family:"Sumi UI",sans-serif;background:#f2f1eb;padding:11px;font-size:16px}
+input{background:transparent;outline:none;width:100%}
+.field:focus-within{box-shadow:inset 0 -2px var(--seal)}
+.choice{display:flex;align-items:center;width:100%;text-align:left;padding:9px;gap:12px}
+.choice b{font-size:15px}
+.choice svg{width:24px;height:24px}
+.sheet{background:#ecebe6;padding:14px;line-height:1.55;font-size:14px}
+.sheet p{margin:8px 0}
+.sheet h2{font-size:17px;font-weight:600}
+.tools{margin-top:9px;display:flex;gap:6px;justify-content:flex-end;align-items:center}
+table{width:100%;border-collapse:collapse;margin:8px 0;font-variant-numeric:tabular-nums}
+td,th{text-align:left;padding:5px;border-bottom:1px solid #bbb}
+td:last-child,th:last-child{text-align:right}
+.path{margin:4px;background:#ecebe6;padding:5px 10px}
+.item{display:flex;gap:9px;align-items:center;padding:6px 9px;width:100%;text-align:left}
+.item:before{content:'';width:10px;height:13px;border:1px solid currentColor;box-shadow:inset 0 -3px var(--seal)}
+.item.sel{color:white;background:var(--selection)}
+.item span{margin-left:auto}
+.termarea{padding:18px;font:14px/1.7 "Sumi Mono",monospace}
+code{font:13px "Sumi Mono",monospace;background:#dcdad3;padding:1px 3px}
+#panel[hidden]{display:none}
+@media(max-width:850px){
+nav{flex-wrap:wrap}nav b,.desks,.clock{display:none}
+#source{left:2%;top:3%;width:96%;height:55%}
+#panel{right:2%;top:auto;bottom:2%;transform:none;width:min(490px,96%)}
+.stage{top:72px}.screen{min-height:760px}.termarea{font-size:12px}
+}
+</style>
+<main class="screen">
+<nav><b>SUMI　/　Kokoro study</b>
+<button data-go="runner">01　Launcher</button><button data-go="files">02　Invoices</button>
+<button data-go="error">03　Terminal</button><button data-go="reset">Reset</button></nav>
+<div class="stage">
+<section id="source" class="win"></section>
+<section id="panel" class="win active" aria-live="polite"></section>
+</div>
+<div class="bar">
+<button class="bbtn start raised" data-go="runner"><img src="logo/sumi-logo-16.svg" alt="" width="16">Sumi</button>
+<span class="desks sunken"><span class="on">1</span><span>2</span><span>3</span><span>4</span></span>
+<button class="bbtn raised" data-go="desktop">Files</button>
+<button class="bbtn raised" data-go="terminal">Terminal</button>
+<button class="end bbtn raised" data-go="runner">Super + Space</button>
+<span class="clock sunken">jeff · Wed 16 Dec · 14:02</span>
+</div></main>
+<script>
+const source=document.querySelector('#source'), panel=document.querySelector('#panel')
+const seal='<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#b8432e"/><path d="M5 8v5a4 4 0 0 0 4 4h6a4 4 0 0 0 4-4V8M12 5v8" fill="none" stroke="#fff9ed" stroke-width="2.3"/></svg>'
+const invoices=[['North Paper.pdf', '84.70'],['Studio Ink.pdf','36.30']]
+let query="", terminal=false, created=false, selected=[true,true]
+const button=(go,label,style='raised')=>`<button class="${style}" data-go="${go}">${label}</button>`
+function render(state){
+  if(state==='reset'){created=false;selected=[true,true];state='desktop'}
+  if(['terminal','error','details'].includes(state)) terminal=true
+  if(['desktop','files','done'].includes(state)) terminal=false
+  if(state==='done') created=true
+  const rows=invoices.filter((_,i)=>selected[i])
+  const closed=['desktop','terminal','close'].includes(state)
+  document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-current',
+    !closed && b.dataset.go===(state==='runner'?'runner':terminal?'error':'files')))
+  source.classList.toggle('active',closed)
+  source.innerHTML=`<div class="title">${terminal?'Terminal — ~/src/notes':'Files — ~/Studio/December'}
+    <span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+    <div class="menubar"><span>File</span><span>Edit</span><span>View</span><span>${terminal?'Shell':'Go'}</span></div>`+
+    (terminal?`<div class="termarea sunken"><span class="c2">jeff@sumi</span> ~/src/notes $ cargo build<br>
+    <span class="c1">error[E0425]</span> · cannot find value<br>　<mark class="sel c15">‘titel’ in this scope</mark><br>
+    <span class="c4"> → src/main.rs:18:21</span><br><br>
+    17　let title = "Notes";<br>18　println!("{}", <span class="c1">titel</span>);<br>
+    <span class="c2">jeff@sumi</span> ~/src/notes $ <span class="cur"> </span></div>`:
+    `<div class="line"><b>　←　↑</b><div class="path sunken" style="flex:1">/home/jeff/Studio/December</div></div>
+    <div class="content sunken"><div class="item raised">Name<span>Size</span></div>
+    ${invoices.map(([name],i)=>`<button class="item ${selected[i]?'sel':''}" aria-pressed="${selected[i]}" data-file="${i}">${name}<span>${i?118:204} KB</span></button>`).join('')}
+    <div class="item">Print schedule.txt<span>3 KB</span></div>
+    <div class="item">Proofs.zip<span>18 MB</span></div>
+    <div class="item">Studio notes.txt<span>9 KB</span></div>
+    ${created?'<div class="item">Totals.ods<span>5 KB</span></div>':''}</div>
+    <div class="statusbar sunken">${created?6:5} items · ${rows.length} selected</div>`)
+  panel.hidden=closed
+  if(closed){panel.replaceChildren();return}
+  const runner=state==='runner'
+  panel.innerHTML=`<div class="title">${runner?seal+' Sumi　·　Super + Space':seal+' Kokoro'}${button('close','×','')}</div><div class="pad"></div>`
+  const body=panel.lastChild
+  const question=terminal?'Why did this build fail?':'Put the invoice totals in a spreadsheet.'
+  if(runner){
+    query=''
+    body.innerHTML=`<div class="field sunken line">⌕ <input aria-label="Launch or ask" placeholder="Open an app or ask a question…"></div>
+      <div class="content sunken"></div><div class="line" style="padding-top:8px">
+      <span id="hint"></span><span class="end">Esc　Close</span></div>`
+    const input=body.querySelector('input'), list=body.querySelector('.content')
+    function suggest(){
+      const text=input.value.trim().toLowerCase()
+      list.replaceChildren()
+      for(const [name,target] of [['Files','desktop'],['Terminal','terminal']]){
+        if(name.toLowerCase().startsWith(text))
+          list.insertAdjacentHTML('beforeend',button(target,`<b>${name}</b><span class="end">Open app</span>`,'choice'))
+      }
+      const app=list.childElementCount>0
+      list.insertAdjacentHTML('beforeend',button('ask',seal+'<b></b>','choice'))
+      list.lastElementChild.querySelector('b').textContent=text?'Ask Kokoro':question
+      list.firstElementChild.classList.add('primary')
+      body.querySelector('#hint').textContent=app?'Enter　Open '+list.firstElementChild.querySelector('b').textContent:
+        'Enter　Ask Kokoro with '+(terminal?'last build output':rows.length+' selected PDFs')
+    }
+    input.oninput=suggest
+    input.onkeydown=e=>{
+      if(e.key==='Enter')list.firstElementChild.click()
+    }
+    suggest()
+    input.focus()
+    return
+  }
+  if(state==='ask'){
+    query=panel.dataset.prompt||question
+    if(!/invoice|spreadsheet|total|build|error|fail/i.test(query) ||
+       (terminal?!/build|error|fail/i.test(query):!/invoice|spreadsheet|total/i.test(query))){
+      body.innerHTML=`<div class="sheet sunken"><h2></h2><p>This offline study has two scripted answers. Try this example for the current window.</p>
+      ${button('sample',question)}</div>`
+      body.querySelector('h2').textContent=query
+      return
+    }
+  }
+  body.innerHTML=`<div class="line" style="margin-bottom:9px">Using　<b>${terminal?'Terminal · last build output':'Files · '+rows.length+' selected PDFs'}</b>
+    ${button('runner','New request','end')}</div>`
+  if(terminal){
+    body.innerHTML+=`<div class="sheet sunken"><h2>${question}</h2>
+    <p>Line 18 prints <code>titel</code>, but line 17 defines <code>title</code>. Swap the last two letters.</p>
+    <b>src/main.rs　·　18</b>
+    ${state==='details'?'<p><code>− println!("{}", titel);</code></p><p><code>+ println!("{}", title);</code></p>':''}</div>
+    <div class="tools">Read only<span class="end"></span>${button('close','Close')}${button(state==='details'?'error':'details',state==='details'?'Hide change':'Show change','primary')}</div>`
+  }else if(!rows.length){
+    body.innerHTML+=`<div class="sheet">Select an invoice in Files to preview its total.</div>`
+  }else{
+    const done=created
+    body.innerHTML+=`<div class="sheet sunken"><h2>${done?'Created Totals.ods':question}</h2>
+    <p>${done?'The original PDFs are unchanged.':'Review the amounts before creating the file.'}</p>
+    <table><tr><th>Source</th><th>Page</th><th>EUR</th></tr>
+    ${rows.map(([name,sum])=>`<tr><td>${name}</td><td>1</td><td>${sum}</td></tr>`).join('')}
+    <tr><th>Total</th><td></td><th>${rows.length===2?'121.00':rows[0][1]}</th></tr></table>
+    <b>~/Studio/December/Totals.ods</b></div>
+    <div class="tools">${done?button('undo','Undo creation')+button('close','Done','primary'):
+    button('close','Cancel')+button('done','Create spreadsheet','primary')}</div>`
+  }
+  if(query && (terminal||!created) && state!=='done' && body.querySelector('h2'))body.querySelector('h2').textContent=query
+}
+function go(state){
+  if(state==='ask')panel.dataset.prompt=panel.querySelector('input').value.trim()
+  if(state==='sample'){query='';state=terminal?'error':'files'}
+  if(state!=='ask' && state!=='details')query=''
+
+  if(state==='undo'){created=false;state='files'}
+  render(state)
+}
+document.onclick=e=>{
+  const b=e.target.closest('button')
+  if(!b)return
+  if(b.dataset.file!==undefined){
+    const i=Number(b.dataset.file)
+    selected[i]=!selected[i]
+    const input=panel.querySelector('input')
+    const text=input?.value
+    render(panel.hidden||created?'close':input?'runner':'files')
+    if(input && !panel.hidden){
+      const next=panel.querySelector('input')
+      next.value=text
+      next.oninput()
+    }
+  }else go(b.dataset.go)
+}
+document.onkeydown=e=>{
+  if(e.key==='Escape')render('close')
+  if((e.metaKey||e.ctrlKey)&&e.code==='Space'){e.preventDefault();render('runner')}
+}
+render(location.hash.slice(1)||'runner')
+</script></html>

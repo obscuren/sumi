@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Sumi · Conversation layouts</title>
+<link rel="stylesheet" href="sumi.css">
+<style>
+.screen{width:100%;height:100dvh;min-height:540px;--lift:0px;--time:320ms}
+button,input{color:inherit;font:inherit;border:none;background:none}
+button{cursor:pointer;padding:4px 9px}
+button:hover,button:focus-visible{outline:1px solid currentColor;outline-offset:-2px}
+[hidden]{display:none!important}
+#desk{position:absolute;inset:var(--lift) 0 30px;transition:top var(--time) ease;overflow:hidden;background:var(--desk)}
+#workspace{max-width:1400px;height:100%;margin:auto;position:relative}
+#files{left:6%;top:9%;width:43%;height:76%}
+#paper{right:6%;width:48%;top:6%;height:87%}
+.content{overflow:auto}
+.pathbox{padding:5px 10px;background:#ecebe6}
+.entry{display:flex;align-items:center;gap:10px;width:100%;padding:7px;text-align:left}
+.entry:before{content:'';width:11px;height:14px;border:1px solid;box-shadow:inset 0 -3px var(--seal)}
+.entry.sel{background:var(--selection);color:white}
+.entry span,.push{margin-left:auto}
+#invoice{background:#f6f5ef;padding:5% 7%;font-size:14px;line-height:1.55}
+.flex{display:flex;align-items:center;gap:9px}
+#brand{font-size:21px;font-weight:600;letter-spacing:-.7px}
+#brand i{background:var(--seal);width:25px;height:25px;display:inline-block;clip-path:polygon(0 100%,0 0,40% 0,100% 100%,60% 100%,0 0,100% 0,100% 100%)}
+#invoice h2{margin:6% 0 3%;font-weight:400;font-size:25px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin-top:12px}
+td,th{border-bottom:1px solid #c9c8c3;padding:6px 0;text-align:right}
+td:first-child,th:first-child{text-align:left}
+#invoice small{color:#696861}
+#sheet{position:absolute;top:0;width:100%;background:#303130;color:#ecebe6;transform:translateY(-105%);transition:transform var(--time),height var(--time);height:var(--lift);border-bottom:3px solid #212221;overflow:hidden}
+.open{--lift:145px}
+.open.chat{--lift:clamp(280px,39vh,390px)}
+.open #sheet{transform:none}
+#inside{max-width:1140px;margin:auto;padding:12px 4%;display:flex;flex-direction:column;height:100%;gap:8px}
+header{color:#dad9d4;flex:none}
+header strong{font-size:16px}
+header button{color:#ecebe6}
+#body{display:grid;grid-template-columns:1fr 30%;gap:4%;min-height:0;flex:1}
+#thread{min-height:0;display:flex;flex-direction:column;gap:7px}
+#history{overflow:auto;flex:1;font-size:15px;line-height:1.4;scrollbar-width:thin}
+.turn{display:grid;grid-template-columns:65px 1fr;gap:3px 8px;padding:7px 0;border-top:1px solid #545552;overflow-wrap:anywhere}
+.turn b{font-size:13px;color:#b8b8b2}
+.turn b:last-of-type{color:#f39481}
+.turn div:first-of-type{color:#cccac5}
+aside{border-left:1px solid #666;padding:4px 0 0 20px;overflow:auto}
+aside strong{color:#bdbcba;letter-spacing:1.5px;font-size:11px}
+aside button{display:block;width:100%;text-align:left;padding:7px 0;border-bottom:1px solid #545552}
+aside button span{float:right;font-variant-numeric:tabular-nums}
+aside p{margin:10px 0;color:#cccac5}
+form{display:flex;background:#f5f4ed;color:var(--ink);padding:4px;border-left:4px solid var(--seal);flex:none}
+input{flex:1;min-width:0;padding:4px 8px;font-size:16px;outline:none}
+form button{font-weight:600;background:#494a47;color:#fff}
+#suggest{align-self:start;padding:2px 0;color:#dddcd7;text-decoration:underline;text-underline-offset:3px}
+#hint{font-size:12px;color:#cccac5}
+.float.open{--lift:0px}
+.float #sheet{width:min(490px,96%);left:50%;top:47%;transform:translate(-50%,-50%);height:148px;border:3px solid var(--face);box-shadow:0 0 0 1px var(--outline),5px 5px 0 #0002}
+.float:not(.open) #sheet{display:none}
+.float.chat #sheet{height:min(490px,82%)}
+.float #body{display:flex;flex-direction:column-reverse;gap:8px}
+.float aside{padding:0;border-left:0;display:flex;gap:10px;flex:none}
+.float aside :is(strong,p,span){display:none}
+.float aside button{width:auto}
+.float #thread{flex:1}
+.float #inside{padding:10px}
+.screen:not(.chat) :is(#history,aside){display:none}
+.screen:not(.chat) #body{display:block}
+.screen:not(.chat) #thread{gap:4px}
+.bar button.on{background:#474844;color:white}
+@media(max-width:780px){
+#files{width:75%;left:2%}#paper{right:2%;top:26%;width:65%;height:71%}
+#body{display:flex}aside,.clock,.optional{display:none}
+#thread{width:100%}.bar{gap:1px}.bbtn{padding:0 5px}
+#inside{padding:8px}#history{font-size:14px}.turn{grid-template-columns:51px 1fr}
+}
+@media(prefers-reduced-motion:reduce){.screen{--time:0ms}}
+</style>
+<main class="screen" id="screen">
+<div id="desk"><div id="workspace">
+<section class="win" id="files">
+<div class="title">Files — ~/Studio/December <span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="menubar"><span>File</span><span>Edit</span><span>View</span><span>Go</span></div>
+<div class="pathbox sunken">↑　 /home/jeff/Studio/December</div>
+<div class="content sunken">
+<div class="entry raised">Name<span>Size</span></div>
+<button class="entry sel" data-doc="0">North Paper.pdf<span>204 KB</span></button>
+<button class="entry sel" data-doc="1">Studio Ink.pdf<span>118 KB</span></button>
+<div class="entry">Print schedule.txt<span>3 KB</span></div>
+<div class="entry">Proofs.zip<span>18 MB</span></div>
+<div class="entry">Studio notes.txt<span>9 KB</span></div>
+</div><div class="statusbar sunken">5 items · 2 selected</div>
+</section>
+<section class="win active" id="paper">
+<div class="title"><i class="sq"></i><span id="filename"></span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="menubar"><span>File</span><span>View</span><span>Page</span></div>
+<div id="invoice" class="content sunken"></div>
+<div class="statusbar sunken">Page 1 of 1　 ·　 Fit width</div>
+</section>
+<section id="terminal" hidden class="win active" style="inset:12% 9% 12% 25%">
+<div class="title">Terminal — ~/Studio</div><div class="termarea sunken grid">jeff@sumi ~/Studio $ <span class="cur"> </span></div></section>
+</div></div>
+<section id="sheet" aria-label="Kokoro">
+<div id="inside">
+<header class="flex">
+<svg width="23" height="23" viewBox="0 0 24 24"><rect width="24" height="24" fill="#b8432e"/><path d="M5 8v5a4 4 0 0 0 4 4h6a4 4 0 0 0 4-4V8M12 5v8" fill="none" stroke="#fff9ed" stroke-width="2.3"/></svg>
+<strong id="name">Kokoro</strong>
+<button class="push" id="fresh">New</button><button id="hide">Hide　Esc</button></header>
+<div id="body">
+<div id="thread">
+<div id="history" role="log"></div>
+<form><input aria-label="Open or ask" autocomplete="off"><button id="send">Ask ↵</button></form>
+<button id="suggest"></button>
+</div>
+<aside><strong>IN THIS CONVERSATION</strong>
+<button data-doc="0">North Paper.pdf<span>€84.70</span></button>
+<button data-doc="1">Studio Ink.pdf<span>€36.30</span></button>
+<p>2 invoices · Page 1 of each</p>
+<p>Open either source below without changing the conversation.</p></aside>
+</div></div></section>
+<div class="bar">
+<button class="bbtn start raised" id="launcher"><img src="logo/sumi-logo-16.svg" width="16" alt="">Super + Space</button>
+<button class="bbtn raised optional" id="showFiles">Files</button>
+<span class="push optional">Compare layouts　</span>
+<button class="bbtn raised" id="topMode">Push down</button>
+<button class="bbtn raised" id="floatMode">Floating</button>
+<span class="clock sunken">jeff · Wed 16 Dec · 14:02</span>
+</div></main>
+<script>
+const $=id=>document.getElementById(id)
+const root=$('screen'), field=document.querySelector('input'), log=$('history')
+const examples=[
+  ['How much did we spend on these two invoices?', '€121.00 including VAT. North Paper billed €84.70 and Studio Ink billed €36.30.'],
+  ['And before tax?', '€100.00 before VAT. That’s €70.00 for paper and €30.00 for ink. The remaining €21.00 is VAT.'],
+  ['Which one cost more?', 'North Paper cost €48.40 more including VAT, or €40.00 more before tax.'],
+  ['When are they due?', 'North Paper is due 23 December and Studio Ink is due 30 December.']
+]
+let next=0
+function preview(i){
+  $('terminal').hidden=true
+  $('paper').hidden=false
+  const [name,number,due,item,net,tax,total]=i?
+    ['Studio Ink','SI-281','30','Black ink · 2 bottles','30.00','6.30','36.30']:
+    ['North Paper','NP-1042','23','A3 stock · 500 sheets','70.00','14.70','84.70']
+  $('filename').textContent='Preview — '+name+'.pdf'
+  $('invoice').innerHTML=`<div class="flex" id="brand"><i></i>${name}<small class="push">2026</small></div>
+    <h2>Invoice　${number}</h2><small>Bill to　 /　 Studio　 ·　 Due ${due} December 2026</small>
+    <table><tr><td>${item}</td><td>€${net}</td></tr><tr><td>VAT　21%</td><td>€${tax}</td></tr>
+    <tr><th>Amount due</th><th>€${total}</th></tr></table>`
+}
+document.querySelectorAll('[data-doc]').forEach(b=>b.onclick=()=>preview(+b.dataset.doc))
+function layout(floating){
+  root.classList.toggle('float',floating)
+  $('topMode').classList.toggle('on',!floating)
+  $('floatMode').classList.toggle('on',floating)
+  log.scrollTop=log.scrollHeight
+}
+function match(){
+  const q=field.value.trim().toLowerCase()
+  return q && ['Files','Terminal'].find(app=>app.toLowerCase().startsWith(q))
+}
+function update(){
+  const chat=!!log.childElementCount
+  root.classList.toggle('chat',chat)
+  $('name').textContent=chat?'Kokoro':'Sumi'
+  field.placeholder=chat?'Ask a follow-up…':'Open an app or ask about the two invoices…'
+  $('send').textContent=match()?'Open '+match()+' ↵':'Ask ↵'
+  $('suggest').textContent='Try　'+examples[next][0]
+  $('fresh').hidden=!chat
+  log.scrollTop=log.scrollHeight
+}
+function openSheet(show){
+  root.classList.toggle('open',show)
+  $('sheet').inert=!show
+  if(show){field.focus();log.scrollTop=log.scrollHeight}
+  else $('launcher').focus()
+}
+function answer(q){
+  const idx=[/spend|total|how much|sum/i,/before|without|excluding|net|vat|tax/i,/more|expensive|difference/i,/due|when/i]
+    .map(r=>r.test(q)).lastIndexOf(true)
+  const turn=document.createElement('div')
+  turn.className='turn'
+  turn.innerHTML='<b>You</b><div></div><b>Kokoro</b><div></div>'
+  turn.children[1].textContent=q
+  turn.children[3].textContent=idx<0?'This mockup has scripted replies. Try the suggested question below.':examples[idx][1]
+  log.append(turn)
+  if(idx>=0)next=(idx+1)%examples.length
+  field.value=''
+  update()
+  field.focus()
+}
+field.oninput=update
+document.querySelector('form').onsubmit=e=>{
+  e.preventDefault()
+  if(match()){
+    $('terminal').hidden=match()!=='Terminal'
+    $('paper').hidden=true
+    field.value=''
+    update()
+    openSheet(false)
+  }else if(field.value.trim())answer(field.value.trim())
+}
+$('suggest').onclick=()=>answer(examples[next][0])
+$('fresh').onclick=()=>{log.replaceChildren();next=0;field.value='';update();field.focus()}
+$('topMode').onclick=()=>layout(false)
+$('floatMode').onclick=()=>layout(true)
+$('showFiles').onclick=()=>{$('terminal').hidden=true;$('paper').hidden=true}
+$('hide').onclick=()=>openSheet(false)
+$('launcher').onclick=()=>openSheet(!root.classList.contains('open'))
+document.onkeydown=e=>{
+  if(e.key==='Escape')openSheet(false)
+  if((e.metaKey||e.ctrlKey)&&e.code==='Space'){e.preventDefault();$('launcher').click()}
+}
+$('sheet').ontransitionend=()=>log.scrollTop=log.scrollHeight
+preview(0)
+layout(location.hash==='#floating')
+openSheet(true)
+update()
+if(location.hash!=='#start'){answer(examples[0][0]);answer(examples[1][0])}
+</script></html>

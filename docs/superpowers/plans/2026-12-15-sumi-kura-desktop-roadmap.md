@@ -2,6 +2,9 @@
 
 **Discussion record and integration update · 15 December 2026**
 
+**Roadmap update · 16 December 2026.** Desktop and applications → GPU
+integration → network integration → [local intelligence](#6-local-intelligence-after-network-integration).
+
 The working desktop should match the supplied designs and support ordinary
 third-party applications. The owner authorized Stage 4 integration and
 graphical startup with Doom on a dedicated branch for review.
@@ -306,3 +309,28 @@ Physical multi-monitor support, fractional scaling, GPU acceleration and
 signed distribution remain separate decisions. The references describe
 the intended experience. Sample program names, unavailable hardware and
 illustrative log lines do not require fabricated entries in the system.
+
+## 6. Local intelligence after network integration
+
+Build an offline assistant that understands the current selection, calls
+explicitly exported application tools and can explain or undo supported
+local changes. Start with CPU inference, then demonstrate scoped context
+and a confirmed action across apps. See the [vision and milestones](../specs/2026-12-16-sumi-local-intelligence-vision.md).
+
+**Preferred desktop design.** Use the [interactive push-down and pop-out mockup](../specs/2026-12-06-desktop-mockups/21-kokoro-desktop.html#chat)
+as the interaction reference. Super+Space reveals a runner that expands
+above the usable desktop. Users can drag the split, pop the conversation
+out into a regular window and dock it again without losing their place.
+See the [interaction details](../specs/2026-12-16-sumi-local-intelligence-vision.md#preferred-design--push-down-runner-with-optional-pop-out).
+
+Carry these questions into the earlier plans as they are written.
+
+- **Desktop** — Preserve semantic controls, stable targets, focus and
+  selection changes, explicit action export and protected surfaces.
+- **GPU** — Review buffer lifetime, synchronization and resource accounting
+  for future compute alongside responsive presentation.
+- **Networking** — Keep local services offline by default where possible.
+  Separate inference from authorized downloads and outbound actions.
+
+Use the [interface review questions](../specs/2026-12-16-sumi-local-intelligence-vision.md#decisions-to-preserve-during-earlier-work)
+before settling those contracts. No earlier milestone depends on a model.
