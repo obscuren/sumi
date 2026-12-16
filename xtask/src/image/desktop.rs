@@ -32,7 +32,20 @@ pub(super) fn check(text: &str, system: &str) -> Result<(), String> {
             return Err(format!("invalid desktop service {}", n.name));
         }
     }
-    if display.args != ["graphical"]
+    let gpu = crate::gpu::enabled();
+    let expected: &[&str] = if gpu {
+        &["graphical", "virtio-gpu"]
+    } else {
+        &["graphical"]
+    };
+    for service in &config.nodes {
+        if service.ns.iter().any(|base| names(base, "/dev/gpu0"))
+            != (gpu && service.name == "dispd")
+        {
+            return Err(format!("unexpected scanout namespace for {}", service.name));
+        }
+    }
+    if display.args != expected
         || display.grants != [Grant::Framebuffer]
         || login.args != ["graphical"]
         || login.grants != [Grant::Job, Grant::App, Grant::IdentityAuthority]

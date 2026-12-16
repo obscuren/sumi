@@ -267,6 +267,12 @@ impl Display {
                 if !copy::present_rect(self.fb, fb_stride, fb_height, rows, stride, part, &g) {
                     return;
                 }
+                self.output.damage(screen::Rect {
+                    x: g.x + part.x * g.scale_x,
+                    y: g.y + part.y * g.scale_y,
+                    w: part.w * g.scale_x,
+                    h: part.h * g.scale_y,
+                });
             }
         }
     }
@@ -274,6 +280,7 @@ impl Display {
     /// Fills the whole framebuffer with `ANSI[0]`: the bars around a borrowed picture.
     pub(super) fn bars(&mut self) {
         let c = pixel(self.format, ANSI[0]);
+        self.output.full();
         self.fb.fill(c);
     }
 }

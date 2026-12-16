@@ -286,7 +286,7 @@ fn passed(code: Option<i32>, output: &str, cores: u32, blank: bool) -> bool {
 pub(crate) fn kernel(root: &Path, dir: &Path, check: bool) -> Result<std::path::PathBuf, String> {
     build_kernel(root, dir, check, None, false)
 }
-fn build_kernel(
+pub(crate) fn build_kernel(
     root: &Path,
     dir: &Path,
     check: bool,
@@ -416,7 +416,7 @@ pub fn launch_cpu(headless: bool) -> Result<&'static str, String> {
     }
 }
 
-fn machine(dir: &Path, cpu: &str, cores: u32) -> Result<Command, String> {
+pub(crate) fn machine(dir: &Path, cpu: &str, cores: u32) -> Result<Command, String> {
     let io = |e: std::io::Error| e.to_string();
     let firmware = qemu::firmware(Guest::Arm);
     fs::copy(firmware.join("edk2-arm-vars.fd"), dir.join("vars.fd")).map_err(io)?;
@@ -450,28 +450,29 @@ pub fn command(dir: &Path, cpu: &str, cores: u32, vars: &Path, esp: &Path) -> Co
             &cores.to_string(),
             "-serial",
             "stdio",
-            "-device",
-            "bochs-display,addr=0x1",
-            "-device",
-            "virtio-keyboard-pci,disable-legacy=on,addr=0x4",
-            "-device",
-            "virtio-mouse-pci,disable-legacy=on,addr=0x5",
-            "-nic",
-            "none",
-        ])
-        .args([
-            "-drive",
-            &format!(
-                "if=pflash,format=raw,readonly=on,file={}",
-                firmware.join("edk2-aarch64-code.fd").display()
-            ),
-            "-drive",
-            &format!("if=pflash,format=raw,file={}", vars.display()),
-            "-drive",
-            &format!("if=none,id=esp,format=raw,file=fat:rw:{}", esp.display()),
-            "-device",
-            "virtio-blk-pci,drive=esp,bootindex=0,disable-legacy=on,addr=0x3",
         ]);
+    crate::gpu::devices(&mut cmd, Guest::Arm);
+    cmd.args([
+        "-device",
+        "virtio-keyboard-pci,disable-legacy=on,addr=0x4",
+        "-device",
+        "virtio-mouse-pci,disable-legacy=on,addr=0x5",
+        "-nic",
+        "none",
+    ])
+    .args([
+        "-drive",
+        &format!(
+            "if=pflash,format=raw,readonly=on,file={}",
+            firmware.join("edk2-aarch64-code.fd").display()
+        ),
+        "-drive",
+        &format!("if=pflash,format=raw,file={}", vars.display()),
+        "-drive",
+        &format!("if=none,id=esp,format=raw,file=fat:rw:{}", esp.display()),
+        "-device",
+        "virtio-blk-pci,drive=esp,bootindex=0,disable-legacy=on,addr=0x3",
+    ]);
     cmd
 }
 

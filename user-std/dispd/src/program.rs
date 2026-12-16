@@ -74,6 +74,7 @@ mod consent;
 mod desktop;
 mod devices;
 mod login;
+mod output;
 mod prompt;
 
 use devices::{open_device, wall_clock};
@@ -189,6 +190,7 @@ struct Display {
     port: Handle,
     /// The framebuffer, mapped for life.
     fb: &'static mut [u32],
+    output: output::Output,
     info: FramebufferInfo,
     format: Format,
     /// The screen area: the framebuffer's width, its height less the row.
@@ -238,6 +240,7 @@ impl Display {
     }
 
     fn boot_screen(&mut self, counts: (u16, u16)) {
+        self.output.full();
         let _ = sumi_fbcon::Surface {
             pixels: self.fb,
             width: self.width as usize,
@@ -280,6 +283,12 @@ impl Display {
             c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
         }
         let stride = self.info.stride as usize;
+        self.output.damage(screen::Rect {
+            x: 0,
+            y: self.height,
+            w: self.width,
+            h: BAR,
+        });
         status::draw(
             &row,
             &mut self.cache,
@@ -292,6 +301,7 @@ impl Display {
 
     /// Fills the screen area with the terminal background.
     fn clear(&mut self) {
+        self.output.full();
         let (stride, w) = (self.info.stride as usize, self.width as usize);
         let bg = pixel(self.format, TERM_BG);
         let height = if self.state.front() == dispd::state::DESKTOP {
@@ -454,6 +464,9 @@ impl Display {
                 Action::Copy { screen, rects } => {
                     if let Some(p) = self.pixels.get(&screen) {
                         copy::copy_rects(self.fb, stride, &p.image(w, h), &rects);
+                        for &r in &rects {
+                            self.output.damage(r);
+                        }
                     }
                 }
                 Action::Clear => self.clear(),
@@ -857,6 +870,13 @@ fn run() -> u8 {
         log,
         format_args!("claimed the screen {}x{}", info.width, info.height),
     );
+    let (output, fb) = match output::Output::start(log, view, &info, fb) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("requested display unavailable: {e:?}"));
+            return 3;
+        }
+    };
     let height = info.height - BAR;
     let splash = boot.take("desk-splash");
     // Measuring writes a complete frame. Keep the kernel's logo in
@@ -901,6 +921,7 @@ fn run() -> u8 {
         view,
         port,
         fb,
+        output,
         info,
         format,
         width: info.width,
@@ -1033,6 +1054,7 @@ fn run() -> u8 {
                 if d.state.front() != dispd::state::DESKTOP {
                     d.clear();
                     if let Some(p) = d.pixels.get(&d.state.front()) {
+                        d.output.full();
                         copy::copy_rects(
                             d.fb,
                             d.info.stride as usize,
@@ -1052,6 +1074,7 @@ fn run() -> u8 {
             d.row();
             d.redraw_at = deadline_after(SECOND);
         }
+        let until = until.min(d.output.flush(log, view, d.fb));
         match port_wait(port, d.seat_deadline().min(until).min(d.redraw_at)) {
             Ok(p) if stop_asked(own, port, &p) => return 0,
             Ok(p) => handle(&mut d, &mut server, &p),

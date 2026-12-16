@@ -361,6 +361,36 @@ pub(super) fn check(
         },
         Monitor(&restored),
     ]);
+    if crate::gpu::enabled() {
+        steps.extend([
+            Seen {
+                tag: "gpu",
+                text: "presented 1 bytes",
+            },
+            Type("devctl restart gpu\n"),
+            Expect {
+                tag: "dispd",
+                text: "prompt on 1",
+            },
+            Type("sumi-test-password\n"),
+            Expect {
+                tag: "privd",
+                text: "devices.restart gpu for shelltest: granted (password)",
+            },
+            Await {
+                tag: "dispd",
+                text: "using boot display",
+            },
+            Await {
+                tag: "dispd",
+                text: "GPU reopened, restoring scanout",
+            },
+            Expect {
+                tag: "gpu",
+                text: "presented 1 bytes",
+            },
+        ]);
+    }
     if !control {
         steps.extend([
             // The mouse is still physically down across both switches and

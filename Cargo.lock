@@ -681,6 +681,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtio-gpu"
+version = "0.1.0"
+dependencies = [
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-virtio",
+]
+
+[[package]]
 name = "virtio-input"
 version = "0.1.0"
 dependencies = [

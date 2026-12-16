@@ -54,6 +54,7 @@ impl Display {
             return;
         };
         if view.draw(&mut self.cache, self.fb, self.info.stride as usize) {
+            self.output.full();
             view.arm(clock_get());
             self.say(format_args!("protected review shown"));
         }

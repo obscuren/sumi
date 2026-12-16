@@ -66,6 +66,7 @@ impl Display {
             return;
         };
         let stride = self.info.stride as usize;
+        self.output.full();
         adminbox::draw(
             &view,
             &mut self.cache,

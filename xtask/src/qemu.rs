@@ -230,6 +230,7 @@ fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) ->
         return cmd;
     }
     let mut cmd = Command::new(emulator(Guest::X86));
+    crate::gpu::devices(&mut cmd, Guest::X86);
     cmd.current_dir(root)
         .args([
             "-machine",
@@ -1245,10 +1246,14 @@ fn run_watched(
     let out = child.stdout.take().ok_or("qemu has no stdout")?;
     let (tx, rx) = mpsc::channel();
     // Ends when QEMU's stdout closes (it exited or was killed).
+    let pid = child.id();
     let echo = console.clone();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&line).trim_end().to_owned();
+            if crate::gpu::checking() && line.contains("scanout bench") {
+                crate::gpu::sample(pid, &line);
+            }
             echo.line(&line);
             if tx.send(strip_ansi(&line)).is_err() {
                 break;

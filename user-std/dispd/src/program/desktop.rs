@@ -243,6 +243,12 @@ impl Display {
                 );
             }
         }
+        if let Some(frame) = seat.copy.completed.take() {
+            for r in frame.rects {
+                self.output.damage(r);
+            }
+            self.output.finish_frame(self.log, self.view, self.fb);
+        }
         match seat.copy.flush(
             &mut self.state,
             &mut self.buf,

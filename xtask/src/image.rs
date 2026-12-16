@@ -442,11 +442,13 @@ const DESKTOP_CONFIG_FILES: &[(&str, &str)] = &[
 pub(crate) fn desktop_services(base: &str, which: Ramdisk) -> String {
     match which {
         Ramdisk::Graphical => {
-            let base = base
-                .replace("[service dispd]", "[service dispd]\nargs = graphical")
-                // Six HD console screens belong to dispd. Pixel loans and
-                // the F6 buffer are charged through their clients' quotas.
-                .replace("frames:19456 max_priority:24", "frames:16384 max_priority:24");
+            let mut base = base.replace("[service dispd]", "[service dispd]\nargs = graphical");
+            // Six HD consoles belong to dispd. Pixel loans and the F6 buffer
+            // use their clients' quotas. Only the GPU path also needs the
+            // full display allowance for the pinned scanout (2400 HD pages).
+            if !crate::gpu::enabled() {
+                base = base.replace("frames:19456 max_priority:24", "frames:16384 max_priority:24");
+            }
             format!(
                 "{base}\n{}",
                 include_str!("../../user/testconf/desktop-login.conf")
@@ -653,6 +655,11 @@ fn ramdisk_for(
                 which,
             )
             .into_bytes();
+        }
+        if (crate::gpu::enabled() || crate::gpu::checking())
+            && !matches!(which, Ramdisk::Services | Ramdisk::Kura)
+        {
+            crate::gpu::configure(path, &mut data)?;
         }
         if path == "etc/console.conf" {
             data = resolve_console_conf(&data, || image_zone(root))

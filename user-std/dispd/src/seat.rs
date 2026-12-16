@@ -11,6 +11,8 @@ pub struct Presentation {
     rect: usize,
     row: usize,
     pub owed: Option<SeatShown>,
+    /// Damage is handed to the display backend only after the last strip.
+    pub completed: Option<sumi_proto::screen::Damage>,
     /// Successful source reads and destination writes for this submission.
     pub read_bytes: u64,
     pub written_bytes: u64,
@@ -144,7 +146,7 @@ impl Presentation {
             }
         }
         let submission = work.submission;
-        self.work = None;
+        self.completed = self.work.take().filter(|_| current).map(|w| w.damage);
         self.owed = Some(SeatShown {
             submission,
             presented: current,
@@ -267,6 +269,7 @@ mod tests {
             assert_eq!(row, [42, 0, 0, 42, 42, 42]);
         }
         assert_eq!(&fb[18..], &[42; 6]);
+        assert_eq!(p.completed.take(), Some(frame().damage));
         assert_eq!(p.owed.take().unwrap().time_ns, 99);
         assert!(p.submit(frame(), 4, 3, 1).is_err());
         let mut next = frame();
@@ -294,6 +297,7 @@ mod tests {
                 || 99,
             )
             .unwrap();
+            assert!(p.completed.is_none());
         }
         assert_eq!(fb[1920 * 99 + 1], 42);
         assert!(!p.owed.unwrap().presented);

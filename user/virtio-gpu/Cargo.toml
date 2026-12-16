@@ -1,0 +1,18 @@
+[package]
+name = "virtio-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Modern PCI 2D scanout and cursor.
+
+[[bin]]
+name = "virtio-gpu"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../sumi-rt" }
+sumi-virtio = { path = "../../crates/sumi-virtio" }

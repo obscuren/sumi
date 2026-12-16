@@ -121,6 +121,7 @@ impl Display {
             self.width,
             self.info.height,
         ) {
+            self.output.full();
             self.state.login_painted();
             self.row();
             if self.phase != Some(phase) {

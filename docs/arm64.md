@@ -45,14 +45,16 @@ TCG and `host` for HVF. The supported core counts are one through four.
   memory ranges and PCI requester mapping before using the ITS. The
   framebuffer uses Bochs display. In the 1920×1200 mode the scanout has a
   2048-pixel stride. The padded length is a multiple of the 16 KiB HVF
-  host page size. Consumers must read the reported pitch. VirtIO GPU 2D
-  is separate future work.
+  host page size. Consumers must read the reported pitch.
+  [VirtIO GPU 2D](virtio-gpu.md) optionally takes over once userspace
+  starts. Bochs remains available for early boot, recovery and panic.
 - Kernel mappings stay in TTBR1. The user root in TTBR0 uses broadcast
   invalidation across cores. EL0 faults follow the shared VM, process,
   accounting and signal paths. CPU-local state includes FP and TLS.
 - The BSP owns the ITS collection. The disk at slot 2 and the keyboard
-  and mouse at slots 4 and 5 each have one exclusive MSI-X route. Slot 3
-  is the firmware boot disk. The hardware authority gates PCI IRQ creation.
+  and mouse at slots 4 and 5 each have one exclusive MSI-X route. The
+  optional GPU has one at slot 6. Slot 3 is the firmware boot disk. The
+  hardware authority gates PCI IRQ creation.
   The interrupt table serializes route lookup and teardown. CLEAR, DISCARD
   and SYNC retire a mapping before vector release. A separate range of
   1024 event identifiers per device rotates on rebind.
