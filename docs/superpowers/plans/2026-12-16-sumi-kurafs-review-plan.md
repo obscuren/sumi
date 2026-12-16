@@ -365,3 +365,18 @@ scan via kurafstest. R75 leaves service storage handles dead until
 the owning service restarts. Check disconnected clone leases, mixed
 home removal and stopped guest bytes. Both doctor commands passed on
 Rust 1.98 and QEMU 9.1.0, with optional Doom inputs absent.
+
+### R2 additional settlement evidence at 7ec0ed64
+
+The first oracle checked final charges but skipped intermediate detached
+roots. Added detached_and_settling_blocks_count_once_across_restart
+(debug engine filter passed in 2.34 s). On 180 sparse pages at the
+manual limit, reopen after each bounded unlink step, union all live and
+detached physical stripes and subtract them from the saved set. During
+manual removal the remaining held blocks equal the original difference
+less pending stripes. Settling adds exactly one catalogue charge until
+completion. The sequence stayed within retention. Existing lost-lease
+and staging refusal cases separately drain the unpublished object and
+restore single ownership. The timing tests exercise pin protection and
+the persisted trim barrier. The fragmented reserve ceiling remains
+covered by the opt-in run below.

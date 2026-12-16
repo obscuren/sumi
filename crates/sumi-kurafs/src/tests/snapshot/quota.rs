@@ -542,3 +542,76 @@ fn sparse_projection_through_replacement_and_release() {
     assert_eq!(p.volume_usage(v, p.last_commit()).unwrap().settling, 0);
     clean(&mut p, "settled");
 }
+
+#[test]
+fn detached_and_settling_blocks_count_once_across_restart() {
+    let mut p = fresh();
+    let (v, f) = add(&mut p, 1, VolumeKind::File);
+    deletion::sparse(&mut p, v, f, 0, 180);
+    let point = save(&mut p, v, 10);
+    let root = p.vol(v).unwrap().disk_root.unwrap();
+    let original = blocks(&mut p, v, root);
+    let limit = p.volume_usage(v, p.last_commit()).unwrap().charged();
+    p.set_limits(
+        v,
+        Limits {
+            limit,
+            ..Default::default()
+        },
+        S,
+    )
+    .unwrap();
+    p.unlink(v, ROOT_OBJ, b"a", S).unwrap();
+    p.commit(S).unwrap();
+    assert!(p.has_background_work());
+    for _ in 0..64 {
+        p = reopen(p);
+        let mut roots = vec![p.vol(v).unwrap().disk_root.unwrap()];
+        roots.extend(p.history.records.ranges.values().map(|w| w.root));
+        let mut live = BTreeSet::new();
+        for root in roots {
+            live.extend(blocks(&mut p, v, root));
+        }
+        let u = p.volume_usage(v, p.last_commit()).unwrap();
+        assert_eq!(u.live, live.len() as u64 * PAGE);
+        assert_eq!(u.history, original.difference(&live).count() as u64 * PAGE);
+        if !p.has_background_work() {
+            break;
+        }
+        p.commit(S).unwrap();
+    }
+    assert!(!p.has_background_work());
+    oracle(&mut p, v);
+    let root = p.vol(v).unwrap().disk_root.unwrap();
+    let live = blocks(&mut p, v, root);
+    p.remove_snapshot(point, 501, [181; 16], S).unwrap();
+    assert!(p.has_background_work());
+    // Stay within the keep so released addresses cannot be reused.
+    for _ in 0..32 {
+        p = reopen(p);
+        let (used, pending) = allocated(&p);
+        assert!(original.is_subset(&used));
+        let remaining = original
+            .difference(&live)
+            .filter(|a| !pending.contains(a))
+            .count() as u64
+            * PAGE;
+        let u = p.volume_usage(v, p.last_commit()).unwrap();
+        assert_eq!(u.draining, remaining);
+        assert_eq!(
+            u.settling,
+            remaining
+                + if p.has_background_work() {
+                    POINT_BYTES
+                } else {
+                    0
+                }
+        );
+        if !p.has_background_work() {
+            break;
+        }
+        p.commit(S).unwrap();
+    }
+    assert!(!p.has_background_work());
+    oracle(&mut p, v);
+}
