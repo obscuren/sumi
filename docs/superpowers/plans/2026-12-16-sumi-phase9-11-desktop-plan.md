@@ -42,7 +42,7 @@ Do not merge unrelated worktree edits or use a personal development pool.
   login and terminal boots below on the original guest profile. Count
   frame lines and bytes. Capture repeatable continuous redraw and resize
   samples from request to client completion. Keep input latency separate.
-- [ ] **0.2 Opt in.** In `user-std/windowd/src/client.rs` gate diagnostic
+- [x] **0.2 Opt in.** In `user-std/windowd/src/client.rs` gate diagnostic
   work at read, conversion, submission and shown. Preserve protocol
   timestamps, deadline clocks, callback delivery, discard and errors.
   Enable explicit diagnostics for the eight frame-string expectations in
@@ -71,6 +71,52 @@ across each command including reboots. Strip ANSI colour escapes, keep
 timestamps, service tags and the newline. Local logs in `target/m0/base-*.log`.
 The original test exposes server timing only. Use 0.2's paired client
 samples for the comparison, since the base has no end-to-end sampler.
+
+### 0.2 · Frame diagnostics and callback evidence
+
+The earlier inventory counted eight frame-number assertions in
+`xtask/src/desktop.rs`. Additional waits use the dimensions and serial
+from the same line across the login, extension, fault, policy, shutdown
+and other desktop scripts. Keep the existing synchronisation by enabling
+`--frame-timings` in the isolated window fixture and test-account graphical
+profile. The owner profile rejects that argument. The terminal fixture
+uses the normal path and rejects any client frame trace. See the
+[operator guide](../../desktop.md#frame-diagnostics).
+
+The same isolated client rendered 32 frames at 480×300, snapped to
+632×768, drew 32 more frames and restored to 480×300. It repeated this
+sequence with timing disabled. The window transport verifies the single
+outstanding commit ID before delivering FrameDone. Each pass received
+64 redraw callbacks and two resize callbacks. The original fixture's
+geometry trace stays enabled across both passes. Count only the timing
+lines for this client during the measured interval, excluding initial map.
+
+| Guest | Trace | 480×300 p50 / p95 | 632×768 p50 / p95 | Snap / restore | Timing lines / bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AArch64 | On | 28,377 / 30,731 | 72,945 / 89,821 | 88,187 / 58,228 | 66 / 6,493 |
+| AArch64 | Off | 32,412 / 44,895 | 78,335 / 84,962 | 98,682 / 32,919 | 0 / 0 |
+| x86_64 | On | 21,529 / 22,668 | 63,536 / 128,193 | 64,219 / 43,109 | 66 / 6,434 |
+| x86_64 | Off | 31,957 / 38,335 | 84,985 / 192,178 | 128,472 / 35,478 | 0 / 0 |
+
+All times in guest microseconds from commit to client handling. Each
+resize is a single sample. These first paired runs used TCG, 512 MiB,
+four CPUs and the boot display. The on pass ran first and other builds
+or guests were active. The measurements demonstrate removal of serial
+output with intact callback delivery. They do not establish a latency
+improvement. Recheck under controlled load on the integrated GPU path.
+
+Verification on the changes following `ca5d7b2f` passed the 221 focused
+host tests and all 348 tests in `cargo test -p xtask -p sumi-config`.
+The three headless commands in 0.1 passed on both AArch64 and x86_64.
+Both terminal runs had zero timing lines. A further AArch64 walkthrough
+with tracing disabled on the deliberately stalled reader still reported
+its timeout and recovered. This additional fault assertion was introduced
+after the first two walkthroughs. Clippy on xtask tests completed with
+warnings in unchanged code. Full release regression remains in J.
+
+Read-only three-way file checks against GPU `51316725` resolved all
+three shared xtask files cleanly. KuraFS `858b8f8d` had no shared
+changes. Neither integration was built in this milestone.
 
 ## A · Launch an ordinary Rust application
 
@@ -249,4 +295,6 @@ Record optional Doom configuration and accelerator availability. Use the
 
 | Milestone | Revision and guest | Evidence | Result |
 | --- | --- | --- | --- |
-| 0–J | Pending | Add a row per check as work lands | Planned |
+| 0.1 | 110f390e · AArch64 | Baseline above, recorded in ca5d7b2f | Pass |
+| 0.2 | This change · AArch64 and x86_64 | Paired measurements and fault check above | Pass |
+| A–J | Pending | Add a row per check as work lands | Planned |

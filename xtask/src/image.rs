@@ -648,10 +648,15 @@ fn ramdisk_for(
             Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal
         ) && path == "etc/services.conf"
         {
-            data = desktop_services(
+            let services = desktop_services(
                 std::str::from_utf8(&data).map_err(|e| e.to_string())?,
                 which,
-            )
+            );
+            data = if which == Ramdisk::Graphical && !local {
+                desktop::scripted_services(&services)
+            } else {
+                services
+            }
             .into_bytes();
         }
         if path == "etc/console.conf" {
@@ -950,7 +955,7 @@ fn compile_with(
     let made_sys = system_data(root, which)?;
     let interactive = accounts == crate::accounts::Source::GraphicalOwner;
     let initrd = ramdisk(root, &programs, which, interactive, &made)?;
-    validate_desktop(which, &initrd, &made_sys)?;
+    validate_desktop(which, &initrd, &made_sys, interactive)?;
     let sys = sys_files(
         &sys_programs,
         &made_sys,
@@ -988,6 +993,7 @@ fn validate_desktop(
     which: Ramdisk,
     initrd: &[u8],
     made_sys: &[(String, Vec<u8>)],
+    local: bool,
 ) -> Result<(), String> {
     if which == Ramdisk::Graphical {
         let first = sumi_initrd::Archive::new(initrd)
@@ -996,7 +1002,8 @@ fn validate_desktop(
         let (_, second) = made_sys.iter()
             .find(|(path, _)| path == "etc/services.conf")
             .ok_or("missing system service configuration")?;
-        desktop::check(
+        desktop::check_profile(
+            !local,
             std::str::from_utf8(first).map_err(|e| e.to_string())?,
             std::str::from_utf8(second).map_err(|e| e.to_string())?,
         )?;
@@ -1078,7 +1085,7 @@ fn arm_contents(
     let made = made_files(root, crate::accounts::source(which, local))?;
     let initrd = ramdisk_for(root, &built.ramdisk, which, local, &made, guest)?;
     let made_sys = system_data(root, which)?;
-    validate_desktop(which, &initrd, &made_sys)?;
+    validate_desktop(which, &initrd, &made_sys, local)?;
     let game = doom
         .map(|game| crate::doom::image_files(root, game, guest))
         .transpose()?

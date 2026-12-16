@@ -485,6 +485,17 @@ impl Hub {
             }
             return;
         }
+        // U in the disposable walkthrough switches the foreground fixture
+        // to the normal path for a matched redraw and resize sample.
+        if press(0x18) {
+            self.apply(|c| {
+                if Some(c.id) == front {
+                    c.silence_frames();
+                }
+                Ok(())
+            });
+            return;
+        }
         if press(0x3d) {
             self.apply(|c| {
                 if Some(c.id) == front {

@@ -5,7 +5,17 @@ use sumi_config::{Desktop, Grant, Restart};
 fn names(base: &str, path: &str) -> bool {
     base == "/" || path == base || path.strip_prefix(base).is_some_and(|s| s.starts_with('/'))
 }
-pub(super) fn check(text: &str, system: &str) -> Result<(), String> {
+/// Only test-account login, power and Doom scripts synchronise on
+/// windowd presentation logs. The owner profile must remain silent.
+pub(super) fn scripted_services(text: &str) -> String {
+    text.replacen(
+        "[service windowd]",
+        "[service windowd]\nargs = --frame-timings",
+        1,
+    )
+}
+
+pub(super) fn check_profile(scripted: bool, text: &str, system: &str) -> Result<(), String> {
     let (mut config, second) = sumi_config::two_stage(text, system)
         .map_err(|e| format!("desktop service check: {e:?}"))?;
     config.nodes.extend(second.nodes);
@@ -36,7 +46,11 @@ pub(super) fn check(text: &str, system: &str) -> Result<(), String> {
         || display.grants != [Grant::Framebuffer]
         || login.args != ["graphical"]
         || login.grants != [Grant::Job, Grant::App, Grant::IdentityAuthority]
-        || !window.args.is_empty()
+        || window
+            .args
+            .iter()
+            .map(String::as_str)
+            .ne(scripted.then_some("--frame-timings"))
         || !window.grants.is_empty()
         || window.desktop != Some(Desktop::Boot)
         || window.ns != ["/admin/display/desktop"]
@@ -92,6 +106,21 @@ mod tests {
             include_str!("../../../user/testconf/desktop-system.conf"),
             disk,
         )
+    }
+    fn check(text: &str, system: &str) -> Result<(), String> {
+        check_profile(false, text, system)
+    }
+    #[test]
+    fn only_scripted_login_accepts_frame_timings() {
+        let local = desktop_services(BASE, Ramdisk::Graphical);
+        let scripted = scripted_services(&local);
+        let late = system(Ramdisk::Graphical);
+        assert!(check_profile(true, &scripted, &late).is_ok());
+        assert!(check_profile(false, &scripted, &late).is_err());
+        assert!(check_profile(true, &local, &late).is_err());
+        assert!(
+            check_profile(true, &scripted.replace("--frame-timings", "--other"), &late).is_err()
+        );
     }
     #[test]
     fn only_authenticated_configuration_can_supply_the_private_desktop() {

@@ -39,6 +39,40 @@ struct Model {
     full: bool,
     custom: bool,
     change_shape: bool,
+    sample: Option<Sample>,
+}
+// One commit in flight. Time the entire commit-to-FrameDone path, not
+// the earlier buffer release or the server's copy acknowledgement.
+#[derive(Default)]
+struct Sample {
+    start: u64,
+    times: Vec<u64>,
+}
+impl Sample {
+    // After 32 back-to-back frames the runner snaps or restores the window.
+    // Wait for that configure before measuring the final resized commit.
+    fn complete(&mut self, h: Handle, (w, height): (u32, u32)) -> Result<bool> {
+        let us = (sumi_rt::clock_get() - self.start) / 1000;
+        if self.times.len() == 32 {
+            report(
+                h,
+                &format!("resize callback {w}x{height} commit-to-done us={us}"),
+            )?;
+            return Ok(true);
+        }
+        self.times.push(us);
+        if self.times.len() == 32 {
+            self.times.sort_unstable();
+            report(
+                h,
+                &format!(
+                    "redraw 32 callbacks {w}x{height} commit-to-done us p50={} p95={}",
+                    self.times[15], self.times[30]
+                ),
+            )?;
+        }
+        Ok(false)
+    }
 }
 impl Model {
     fn apply(&mut self, event: Event<Message>) {
@@ -67,6 +101,10 @@ impl Model {
                 WindowEvent::Input(input) if self.epoch == Some(input.epoch) => {
                     for e in input.events {
                         if e.kind == KEY && e.mods == 0 && e.value == 1 {
+                            if e.code == 0x15 && self.sample.is_none() {
+                                self.sample = Some(Sample::default());
+                                self.dirty = true;
+                            }
                             if e.code == 0x0d {
                                 self.try_gesture = true;
                             }
@@ -335,11 +373,20 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             }
             other => {
                 match &other {
-                    WindowEvent::Released(r) => {
+                    WindowEvent::Released(r) if model.sample.is_none() => {
                         report(h, &format!("released {} lease=0", r.commit))?
                     }
                     WindowEvent::FrameDone(done) => {
-                        report(h, &format!("presented {}", done.commit))?;
+                        if let Some(sample) = &mut model.sample {
+                            if sample.complete(h, model.size)? {
+                                model.sample = None;
+                            } else if sample.times.len() < 32 {
+                                model.alternate = !model.alternate;
+                                model.dirty = true;
+                            }
+                        } else {
+                            report(h, &format!("presented {}", done.commit))?;
+                        }
                         app.opened();
                     }
                     _ => {}
@@ -441,14 +488,19 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
                 report(h, "hold resize")?;
                 resume(h)?;
             }
+            if let Some(sample) = &mut model.sample {
+                sample.start = sumi_rt::clock_get();
+            }
             match frame.commit() {
                 Ok(commit) => {
                     model.dirty = false;
                     model.leases = 1;
-                    report(
-                        h,
-                        &format!("commit {commit} {}x{} lease=1", model.size.0, model.size.1),
-                    )?;
+                    if model.sample.is_none() {
+                        report(
+                            h,
+                            &format!("commit {commit} {}x{} lease=1", model.size.0, model.size.1),
+                        )?;
+                    }
                 }
                 Err(sumi_proto::UNAVAILABLE) if window.connected() => {
                     report(h, "obsolete frame refused")?;
