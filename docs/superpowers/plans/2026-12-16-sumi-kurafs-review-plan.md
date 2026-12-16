@@ -132,19 +132,19 @@ Compare [the recovery contract](../specs/2026-12-15-sumi-kura-stage5-m-restore-d
 with [history](../../../crates/sumi-kurafs-serve/src/tree/history.rs)
 and [recovery](../../../crates/sumi-kurafs-serve/src/tree/history/recovery.rs).
 
-- [ ] Repeat an exact restore with fresh operation IDs. Compare content,
+- [x] Repeat an exact restore with fresh operation IDs. Compare content,
   holes, preserved metadata and all planned effects under the safe metadata
   rules. For a true no-op require unchanged status and no new undo point.
   Track commit count and charge separately. Test replay of the same ID
   independently and retain a real change as a control.
-- [ ] When a former parent is now a file, compare direct lookup, selection
+- [x] When a former parent is now a file, compare direct lookup, selection
   by ID, saved-parent browsing and copy to a valid alternate directory.
   Record which routes the contract supports. Verify restored bytes and
   preserve the live file. Never write through it.
-- [ ] Verify cancellation, intervening edits, quota refusal and restart
+- [x] Verify cancellation, intervening edits, quota refusal and restart
   leave either the complete old state or the promised new state with
   its required undo. Reopen and verify undo from disk.
-- [ ] Repeat the nested read comparison in release mode. Use the same
+- [x] Repeat the nested read comparison in release mode. Use the same
   saved file, 32 reads per batch, home and nested handles, and 0 versus
   1,000 unrelated directories. Record repeated timings, median and range.
   Investigate repeatable scaling separately from correctness fixes.
@@ -336,3 +336,32 @@ tests::history passed 12 in 0.02 s, including two fresh file IDs with
 zero effects, charge delta, undo and commits, folder repeat, allocated
 zero versus hole and stale-plan refusal. Same-ID receipt replay and cold
 undo use dirty_preimage_survives_reopen_replay_and_second_restore.
+
+**Browsing follow-up at 46178e5a.** Run
+`cargo test --locked --offline --release -p sumi-kurafs-serve saved_read_cost -- --nocapture`.
+Seven sorted batches of 32 verified reads of the same saved leaf, µs
+(median in column four). The test passed in 0.37 s alongside other jobs.
+Absolute times are indicative.
+
+| Unrelated directories | Anchor | Samples | Median | Range |
+|---|---|---|---|---|
+| 0 | Home | 111,112,113,113,114,118,144 | 113 | 111–144 |
+| 0 | Nested | 126,126,126,126,127,127,133 | 126 | 126–133 |
+| 1000 | Home | 248,248,248,249,249,253,256 | 249 | 248–256 |
+| 1000 | Nested | 34891,36375,36772,52786,52994,57951,73219 | 52786 | 34891–73219 |
+
+Every browse calls entry_path, which searches from root one entry
+per page until finding the nested anchor. Defer optimisation separately.
+Revalidate the pinned path component by component with current search
+rights and final object identity before any fast path. Cover rename,
+replacement and revoked authority. Preserve the existing checks now.
+
+### R5 review at 46178e5a plus timing test
+
+An accepted write can still be dirty. Client sync waits for the daemon
+commit, and close answers queued syncs after closing the pool. Check
+NOTE_2 after restart, a failed held read and watch scan and a fresh
+scan via kurafstest. R75 leaves service storage handles dead until
+the owning service restarts. Check disconnected clone leases, mixed
+home removal and stopped guest bytes. Both doctor commands passed on
+Rust 1.98 and QEMU 9.1.0, with optional Doom inputs absent.

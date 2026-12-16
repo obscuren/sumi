@@ -846,3 +846,43 @@ fn exact_restore_distinguishes_holes_from_allocated_zeroes() {
     let next = fs.review_restore(&scope, &ask, [8; 16], NOW).unwrap();
     assert_eq!(next.report.phase, UNCHANGED);
 }
+
+#[test]
+fn saved_read_cost_by_anchor() {
+    use sumi_proto::kura::recovery::*;
+    for count in [0, 1000] {
+        let mut fs = world().fs;
+        let h = home(&mut fs);
+        for i in 0..count {
+            fs.mkdir(h, &format!("dir{i}"), 0o700, &test(), NOW)
+                .unwrap();
+            if i % 16 == 15 {
+                fs.commit(NOW).unwrap();
+            }
+        }
+        let d = fs.mkdir(h, "nested", 0o700, &test(), NOW).unwrap();
+        put(&mut fs, d, "leaf", &test(), b"one").unwrap();
+        let (a, _) = point(&mut fs, 21);
+        for (anchor, path) in [(h, "nested/leaf"), (d, "leaf")] {
+            let mut pin = None;
+            let mut q = Browse::history(path);
+            q.action = SELECT;
+            q.id = a.guid;
+            fs.browse(anchor, &test(), &q, &mut pin).unwrap();
+            q.action = READ;
+            let mut samples = [0; 7];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..32 {
+                    assert_eq!(
+                        fs.browse(anchor, &test(), &q, &mut pin).unwrap().data,
+                        b"one"
+                    );
+                }
+                *sample = start.elapsed().as_micros();
+            }
+            samples.sort();
+            std::println!("{count} dirs {path} 32 reads us {samples:?}");
+        }
+    }
+}
