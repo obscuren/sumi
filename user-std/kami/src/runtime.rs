@@ -762,6 +762,7 @@ mod guest {
         document: Option<super::DocumentHandler>,
         exports: Exports,
         pub(super) waiting_document: bool,
+        pub(super) session_ending: bool,
         untitled_request: Option<u64>,
         connection: Connection,
         port: OwnedHandle,
@@ -791,8 +792,10 @@ mod guest {
     impl Broker {
         fn remove_root(&mut self, key: u64) {
             if let Some(r) = self.roots.remove(&key) {
-                r.surface.destroy();
-                let _ = self.connection.release_root(r.lease);
+                r.surface.destroy(self.session_ending);
+                if !self.session_ending {
+                    let _ = self.connection.release_root(r.lease);
+                }
             }
         }
         pub(super) fn clear_roots(&mut self) {
@@ -1140,6 +1143,21 @@ mod guest {
             Ok(())
         }
 
+        // appd revokes leases before broadcasting the decision. Give the
+        // authenticated endpoint one read within the 500 ms exit grace.
+        pub(super) fn terminal_after_loss(&mut self, app: &mut Dispatcher<()>) -> bool {
+            self.session_ending = super::terminal_after_loss(app, || {
+                match self.connection.incoming(deadline_after(100_000_000)).ok()? {
+                    Incoming::Termination(message) => Some(message),
+                    Incoming::Work(_) => None,
+                }
+            });
+            if self.session_ending {
+                self.cancel();
+            }
+            self.session_ending
+        }
+
         pub(super) fn wait(
             &mut self,
             w: &mut Window,
@@ -1239,9 +1257,14 @@ mod guest {
                             if !app.session_message(message) {
                                 return Err(Error::Platform(sumi_proto::BAD_MESSAGE));
                             }
+                            use sumi_proto::app::termination::Step;
+                            self.session_ending =
+                                matches!(message.step, Step::Commit | Step::Force);
                         }
                     }
-                    self.arm()?;
+                    if !self.session_ending {
+                        self.arm()?;
+                    }
                 }
                 _ => return Err(Error::Platform(sumi_proto::BAD_MESSAGE)),
             }
@@ -1277,6 +1300,7 @@ mod guest {
                     let mut broker = Broker {
                         exports,
                         waiting_document: launch.reason == Intent::Documents,
+                        session_ending: false,
                         untitled_request: (launch.reason == Intent::Launch && document.is_some())
                             .then_some(launch.instance.ok_or(Error::NoWindow)?.serial),
                         document,
@@ -1340,6 +1364,7 @@ fn run(
         b.export = services.2;
     }
     let mut app = Dispatcher::<()>::new(launch);
+    const PEER_CLOSED: i32 = sumi_proto::from_error(sumi_rt::Error::PeerClosed);
     let mut config: Option<Configure> = None;
     let mut redraw = false;
     let mut active = false;
@@ -1366,7 +1391,12 @@ fn run(
                     }
                     closing = Closing::default();
                     scene.close();
-                    win.take().ok_or(Error::NoWindow)?.destroy()?;
+                    let window = win.take().ok_or(Error::NoWindow)?;
+                    retire_window(
+                        window,
+                        broker.as_ref().is_some_and(|b| b.session_ending),
+                        Window::destroy,
+                    )?;
                     app.destroyed()
                 }
                 Event::DesktopLost => {
@@ -1386,7 +1416,21 @@ fn run(
         if let Some(c) = &config
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
         {
-            auxiliary::draw(w, &mut scene, c, active, &mut redraw, &mut text)?;
+            if let Err(error) = auxiliary::draw(w, &mut scene, c, active, &mut redraw, &mut text) {
+                // A failed channel write can report PeerClosed before
+                // the next receive marks the window disconnected.
+                let peer_closed = matches!(error, Error::Platform(PEER_CLOSED));
+                if !w.connected() || peer_closed {
+                    if !broker
+                        .as_mut()
+                        .is_some_and(|b| b.terminal_after_loss(&mut app))
+                    {
+                        app.lost();
+                    }
+                    continue;
+                }
+                return Err(error);
+            }
             if let Some(b) = broker.as_mut() {
                 b.advertise_drops(&scene);
             }
@@ -1395,6 +1439,9 @@ fn run(
             match broker.wait(w, &mut app, &mut scene) {
                 Ok(None) => continue,
                 Ok(Some(event)) => Ok(event),
+                Err(_) if !w.connected() && broker.terminal_after_loss(&mut app) => {
+                    continue;
+                }
                 Err(error) => Err(error),
             }
         } else {
@@ -1755,4 +1802,95 @@ fn rich_cut_rechecks_both_representations_and_paste_requires_opt_in() {
             .unwrap()
             .insert(&mut plain, Content::Rich(&[7]))
     );
+}
+
+#[cfg(any(test, target_os = "sumi"))]
+fn terminal_after_loss(
+    app: &mut sumi::lifecycle::Dispatcher<()>,
+    incoming: impl FnOnce() -> Option<sumi_proto::app::termination::Message>,
+) -> bool {
+    use sumi_proto::app::termination::Step;
+    app.prepared()
+        && incoming().is_some_and(|message| {
+            matches!(message.step, Step::Commit | Step::Force) && app.session_message(message)
+        })
+}
+
+#[test]
+fn revoked_surface_preserves_only_a_matching_broker_decision() {
+    use sumi::{
+        Instance, Intent,
+        lifecycle::{Dispatcher, Event::*, Launch},
+    };
+    use sumi_proto::app::termination::{Attempt, Message, Reason, Step};
+    let instance = Instance {
+        session: 1,
+        serial: 3,
+    };
+    let message = |number, step| Message {
+        instance,
+        attempt: Attempt { session: 1, number },
+        step,
+    };
+    for (incoming, accepted) in [
+        (Some(message(1, Step::Commit)), true),
+        (Some(message(1, Step::Force)), true),
+        (Some(message(2, Step::Commit)), false),
+        (Some(message(1, Step::Abort)), false),
+        (None, false),
+    ] {
+        let mut app = Dispatcher::new(Launch {
+            reason: Intent::Launch,
+            instance: Some(instance),
+            window: 4,
+            generation: 1,
+        });
+        let mut closing = Closing::default();
+        let mut poll = |app: &mut Dispatcher<()>| next_event(app, &mut None, &mut closing);
+        while poll(&mut app).is_some() {}
+        app.opened();
+        assert!(matches!(poll(&mut app), Some(DidOpen(4))));
+        assert!(!terminal_after_loss(&mut app, || panic!("no ballot")));
+        assert!(app.session_message(message(1, Step::Prepare(Reason::Logout))));
+        assert!(matches!(poll(&mut app), Some(ShouldTerminate(_))));
+        assert_eq!(app.take_vote(), Some(message(1, Step::Ready)));
+        if !terminal_after_loss(&mut app, || incoming) {
+            app.lost();
+        }
+        if accepted {
+            assert!(matches!(poll(&mut app), Some(WillTerminate)));
+            assert!(matches!(poll(&mut app), Some(WillClose)));
+            app.destroyed();
+            assert!(matches!(poll(&mut app), Some(DidClose(4))));
+        } else {
+            assert!(matches!(poll(&mut app), Some(DesktopLost)));
+        }
+        assert!(app.ended());
+    }
+}
+
+#[cfg(any(test, target_os = "sumi"))]
+fn retire_window<W>(
+    window: W,
+    revoked: bool,
+    destroy: impl FnOnce(W) -> std::result::Result<(), i32>,
+) -> Result<()> {
+    // A session decision follows revocation. Drop the local handles and
+    // mappings without waiting for a reply on a revoked channel.
+    if !revoked {
+        destroy(window)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn revoked_window_does_not_depend_on_a_destroy_reply() {
+    let sink = Rc::new(());
+    let destroy = |_: Rc<()>| Err(sumi_proto::UNAVAILABLE);
+    assert!(retire_window(sink.clone(), true, destroy).is_ok());
+    assert_eq!(Rc::strong_count(&sink), 1);
+    assert!(matches!(
+        retire_window(sink.clone(), false, destroy),
+        Err(Error::Platform(sumi_proto::UNAVAILABLE))
+    ));
 }

@@ -153,6 +153,43 @@ pub(super) fn steps<'a>(
         glaze,
     ]);
     steps.extend(close);
+    // Once must leave neither a decision nor live access. Launching
+    // Sketch gates the next input on the exact permission row.
+    steps.extend([
+        Type(concat!(
+            "app permissions > rights",
+            " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
+            " && app run --system Sketch\n",
+        )),
+        sketch,
+    ]);
+    steps.extend(close);
+    // Change the manifest while the protected review owns input. If
+    // the write runs too early or too late, Remember would open Glaze
+    // and fail this check. Inspect decisions before refreshing too.
+    steps.extend([
+        Forbid {
+            tag: "windowd",
+            text: "size=380x190 serial=1",
+        },
+        Type(concat!(
+            "sleep 2 && echo >> Glaze.app/app.toml && echo done > changed & ",
+            "! app run Glaze && grep '^done$' changed && app permissions > rights",
+            " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
+            " && app refresh && app permissions > rights",
+            " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
+            " && app run --system Sketch\n",
+        )),
+        review,
+        Pause(7500),
+        Monitor("sendkey r"),
+        sketch,
+        Allow {
+            tag: "windowd",
+            text: "size=380x190 serial=1",
+        },
+    ]);
+    steps.extend(close);
     steps.extend(logout);
     [first, steps]
 }

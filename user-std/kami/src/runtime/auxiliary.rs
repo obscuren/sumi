@@ -88,9 +88,9 @@ impl Surface {
         Ok(true)
     }
 
-    pub(super) fn destroy(mut self) {
+    pub(super) fn destroy(mut self, revoked: bool) {
         self.scene.close();
-        let _ = self.window.destroy();
+        let _ = retire_window(self.window, revoked, Window::destroy);
     }
 }
 

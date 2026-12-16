@@ -322,6 +322,46 @@ leases and seat changes overlap windowd, boot tools and diagnostics.
 Reconcile those on integration and repeat seat, consent, drag and timing
 checks. The runs here still use the phase branch's boot display.
 
+### Follow-up to a42b4574
+
+**E3, G and L7–L8.** Both editor runs exercised the dead key and
+Escape before menu search. Arm passed in `accent-arm.log`. On x86
+the second login restored an untitled window (see
+`target/sumi/boots/apps-60907/restored.png`). Typing into it left a
+dirty document and logout timed out in `accent-x.log`. An unchanged
+retry restored new.txt and passed the reboot and byte comparisons
+in `accent-retry-x.log`. A separate case still needs a single input
+batch containing composition, dismissal and the next editor key.
+
+There is a race in the shutdown path. The broker revokes leases before
+broadcasting the final decision. Surface loss can therefore discard a
+ready ballot before Edit's WillTerminate callback writes its bookmark.
+The screenshot alone cannot establish which stage failed. A host test
+reproduces the missed callback under this ordering. Kami now gives a
+prepared client one bounded read on the authenticated application
+channel. Only a matching Commit or Force can trigger final callbacks.
+The read has a 100 ms deadline. The broker's 500 ms shared grace period
+and immediate revocation are unchanged. Once the broker commits or
+forces termination, Kami releases local window handles and mappings.
+It no longer waits for a destroy reply on a revoked channel. Ordinary
+closes still require the destroy reply. The lost-reply regression
+failed before that change.
+
+**D1 and G4.** After closing Glaze, the fourth application boot
+checks that Allow once left no remembered or live access. A background
+job then changes its manifest while a new review is pending. Remember
+must fail to start Glaze. The script checks the completed write and the
+permission row before and after refreshing the catalogue. Both checks
+must succeed to launch Sketch. This exercises a manifest edit with the
+same executable. Concurrent account changes, storage faults and
+replacement of a running executable remain separate cases.
+
+The expanded four-boot `applications-check` passed on both architectures
+in `pending-{arm,x}.log`. These guest builds preceded the Kami shutdown
+change. The focused host suite including that change passed 940 tests
+with one opt-in skip in `retire-host.log`. Strict lint passed in
+`retire-lint.log`.
+
 ## Evidence by milestone
 
 **A5 and B.** The checker copies a scaffold-built Sketch bundle and C
@@ -366,8 +406,8 @@ application, simultaneous transients and saturated event queues.
 **D.** Missing permissions have bounded explanations. Revocation invalidates
 pending reviews. The protected prompt and live overlay tests ran in the
 desktop fixture. The installed-app policy ceiling covers geometry, desktop
-and overlay. It does not expose the full D2 extension set. Test replacement
-during real consent, denial across accounts and persistence failures.
+and overlay. It does not expose the full D2 extension set. Test denial
+across accounts and persistence failures.
 
 **E.** [Sumi Edit](../../../apps/Edit/README.md) is a Rust std application.
 The editor check types Rust, saves hello.rs twice, closes, opens a single
@@ -458,7 +498,7 @@ release pass.
 | G1 | Shell and launcher | Independent tiler and shell role death |
 | G2 | Endpoint death and cleanup | Forgery and stale desktop IDs across restart |
 | G3 | Live overlay revocation | Installed geometry-only client privacy |
-| G4 | Grouped denial, scoped reset, reboot and replacement | Replacement during review and storage faults |
+| G4 | Grouped denial, scoped reset, reboot, Allow once and replacement during review | Storage faults and executable replacement |
 | G5 | Scoped single-file open and copy | Sibling escape and remembered access replacement |
 | G6 | Login, lock and administration | Competing capture, input and clipboard clients |
 | G7 | Pressure, occlusion and readmission | Concurrent writes, storms and queue exhaustion |
