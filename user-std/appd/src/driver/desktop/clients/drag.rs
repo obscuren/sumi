@@ -1,16 +1,7 @@
 use super::*;
-use sumi_exchange::transfer::Offer;
+pub(super) use appd::exchange::drag::Drag;
 use sumi_proto::window::admission::Evidence;
 
-#[derive(Clone, Copy)]
-pub(super) struct Drag {
-    pub(super) src: Peer,
-    pub(super) hover: Option<Peer>,
-    pub(super) until: u64,
-    launch: u64,
-    serial: u64,
-    offer: Offer,
-}
 type Jobs = BTreeMap<Instance, ChildJob>;
 
 impl Clients {
@@ -19,21 +10,21 @@ impl Clients {
         peer: Peer,
         child: &ChildJob,
         serial: u64,
+        operation: Operation,
     ) -> Result<(), Error> {
         self.end_drag();
         let launch = child.launch_id().ok_or(Error::PeerClosed)?;
-        let offer = self
-            .transfers
-            .offer(peer, Slot::Drag, vec![Format::Text], false)
-            .map_err(|_| Error::Invalid)?;
-        self.drag = Some(Drag {
-            src: peer,
-            hover: None,
-            until: deadline_after(30_000_000_000),
-            launch,
-            serial,
-            offer,
-        });
+        self.drag = Some(
+            Drag::begin(
+                &mut self.transfers,
+                peer,
+                launch,
+                serial,
+                operation,
+                deadline_after(30_000_000_000),
+            )
+            .map_err(|_| Error::Invalid)?,
+        );
         Ok(())
     }
     pub(super) fn end_drag(&mut self) {
@@ -54,6 +45,7 @@ impl Clients {
         let until = d.until.min(deadline_after(250_000_000));
         self.clients.iter().find_map(|(i, c)| {
             if c.peer == d.src
+                || (d.operation == Operation::Move && !c.move_support)
                 || clock_get() >= until
                 || (purpose == Purpose::Deliver && Some(c.peer) != d.hover)
             {
@@ -112,7 +104,7 @@ impl Clients {
         }
         let Ok(t) = self
             .transfers
-            .request(dst, d.offer, Format::Text, Operation::Copy, now)
+            .request(dst, d.offer, Format::Text, d.operation, now)
         else {
             return false;
         };

@@ -211,6 +211,44 @@ Watch tests drive the real retry loop with simulated disconnects and
 overflow. Only usable events reset the 50, 250 and 1000 ms retry sequence.
 Live fault injection remains open.
 
+### Follow-up to e8a5a837
+
+The stale-target follow-ups passed on both architectures in
+`refresh-{arm,x}.log` (editor) and `bound-{arm,x}.log` (applications).
+The separately invoked SDK test passed in `rev6-sdk.log`. Under concurrent
+test load, `cargo xtask desktop-report target/a5/refresh-arm.log` showed
+45 Edit samples for PID 38 with median/p95 167,449/261,241 µs. The x86
+repeat in `refresh-x.log` showed 42 for PID 36 with 118,924/311,979 µs.
+These measure the next shown frame as described below.
+
+**E1 and G8.** Both `applications-check` runs in `drag-{arm,x}.log`
+passed an installed Sketch to Paper text copy, a refused move, a retry
+with the same selection and a final copy of the removal receipt. The
+test requires two rich selections, four drop checks, successful client
+exits, a subsequent dynamic Glaze launch and an empty job after logout.
+These early runs checked message order. The receiver counted successful
+drops without keeping the text, so they cannot establish publication.
+
+Review found that a legacy receiver could exit on an unknown move
+message. The broker now requires explicit support before fetching the
+data. The extended runner tries a move over Suzuri and interrupts a
+second drag by switching to console 1 and releasing there. Unexpected
+deliveries fail the receiving fixture. Both `seat-{arm,x}.log` runs passed
+the Suzuri case, seat switch and Fude permissions listing.
+
+In the revised fixture, Sketch takes the text out of its model and
+advances the revision only after a matching publication receipt. Paper
+retains the text before confirming. It checks the original line before
+and after refusal and verifies all three retained lines at exit. Only
+the primary window participates. The broker cannot verify that another
+app is truthful or that data reached durable storage. File moves are
+outside this result. The host suite in `publish-host.log` passed 931
+tests, excluding the opt-in SDK test.
+Strict lint passed. Tests cover premature, duplicate, expired and
+mismatched receipts, changed and secret selections, refused publication,
+disconnect, logout, suspension and rebind. Live process death during
+publication remains open.
+
 ## Evidence by milestone
 
 **A5 and B.** The checker copies a scaffold-built Sketch bundle and C
@@ -268,8 +306,8 @@ The text exchange client is gesture-bound. The Suzuri selection
 remount. A host test rejects acknowledgement if the responder refuses
 insertion. The Rust client and broker support lazy opaque rich data with
 a plain fallback. Callers must mark secret fields and invalidate stale
-responders. Still exercise drag copy between installed apps,
-failed moves, protected replacement and folder navigation in the guest,
+responders. Still exercise provider death during a move,
+protected replacement and folder navigation in the guest,
 deferred termination under faults and slow storage. No project execution is enabled.
 
 **F.** The launcher shows installation origin and diagnostics. Inspect a
@@ -351,10 +389,10 @@ release pass.
 | G5 | Scoped single-file open and copy | Sibling escape and remembered access replacement |
 | G6 | Login, lock and administration | Competing capture, input and clipboard clients |
 | G7 | Pressure, occlusion and readmission | Concurrent writes, storms and queue exhaustion |
-| G8 | Compositor and display service loss | GPU unplug, scale change and seat switch during drag |
+| G8 | Service loss and seat switch during drag | GPU unplug, scale change and combined repeat |
 | G9 | Lock, logout, switch and drain | Stale selections and cross-session actions |
 | G10 | Rust, TCC and direct clients | Version negotiation and unsupported requests |
-| G11 | Coalesced launch, external document, typed send | Background stop and dirty logout |
+| G11 | Coalesced launch, external document, typed send | Background stop and hung logout |
 | G12 | Keyboard and menus | RTL, translation and accessibility review |
 | L1 | Rust and C lifecycle order | Short callback table on combined build |
 | L2 | Duplicate and explicit routing tests | Full instance matrix under concurrency |

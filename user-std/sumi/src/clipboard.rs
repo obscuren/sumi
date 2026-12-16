@@ -5,6 +5,11 @@ pub use sumi_exchange::{Error, Result};
 pub enum Event {
     Idle,
     Copied,
+    /// Recheck the original selection before removing it.
+    Moved,
+    Preview(bool),
+    /// Whether this destination published the incoming drop.
+    Dropped(bool),
     Cut,
     Inserted,
     Cancelled,
@@ -48,6 +53,8 @@ impl<'a> RichSelection<'a> {
 }
 
 #[cfg(any(test, target_os = "sumi"))]
+mod drag;
+#[cfg(any(test, target_os = "sumi"))]
 mod state {
     use super::*;
     use sumi_exchange::{transfer::MAX_BYTES, wire::Message};
@@ -76,17 +83,46 @@ mod state {
         offered: Option<Offer>,
         pending: Option<(Option<u64>, Pending)>,
         last: u64,
+        drag: Option<drag::Drag>,
+        preview: bool,
     }
 
     impl State {
         pub(super) fn unsent(&mut self) {
             self.pending = None;
         }
-        pub(super) fn invalidate(&mut self) {
+        pub(super) fn cancel_drag(&mut self) -> bool {
+            self.preview = false;
+            self.drag.take().is_some()
+        }
+        pub(super) fn invalidate(&mut self) -> bool {
             // Drain the old reply before accepting another operation.
             if let Some((epoch, _)) = &mut self.pending {
                 *epoch = None
             }
+            self.cancel_drag()
+        }
+        pub(super) fn begin_drag(
+            &mut self,
+            g: &Gesture,
+            text: &str,
+            moving: bool,
+            secret: bool,
+            now: u64,
+        ) -> Result<Message> {
+            if self.pending.is_some() || self.drag.is_some() {
+                return Err(Error::Unavailable);
+            }
+            if g.epoch == 0 || g.serial <= self.last || now >= g.expires {
+                return Err(Error::Stale);
+            }
+            let (drag, request) = drag::Drag::begin(g, text, moving, secret, now)?;
+            self.last = g.serial;
+            self.drag = Some(drag);
+            Ok(request)
+        }
+        pub(super) fn update_drag(&mut self, release: bool, now: u64) -> Result<Message> {
+            self.drag.as_mut().ok_or(Error::Stale)?.update(release, now)
         }
         pub(super) fn begin(
             &mut self,
@@ -95,7 +131,7 @@ mod state {
             request: Request<'_>,
             now: u64,
         ) -> Result<Message> {
-            if self.pending.is_some() {
+            if self.pending.is_some() || self.drag.is_some() {
                 return Err(Error::Unavailable);
             }
             if g.epoch == 0 || g.serial <= self.last || now >= g.expires {
@@ -145,13 +181,27 @@ mod state {
             })
         }
 
+        #[cfg(test)]
         pub(super) fn receive(
             &mut self,
             m: Message,
             focus: Option<u64>,
             apply: impl FnOnce(Content<'_>) -> bool,
         ) -> Result<(Event, Option<Message>)> {
+            self.receive_exchange(m, focus, 0, apply, |_, _| false)
+        }
+        pub(super) fn receive_exchange(
+            &mut self,
+            m: Message,
+            focus: Option<u64>,
+            now: u64,
+            apply: impl FnOnce(Content<'_>) -> bool,
+            drop_text: impl FnOnce(&str, bool) -> bool,
+        ) -> Result<(Event, Option<Message>)> {
             use Message::*;
+            if self.drag.as_ref().is_some_and(|d| !d.current(focus, now)) {
+                self.drag = None;
+            }
             Ok(match m {
                 Fetch(n) => (
                     Event::Idle,
@@ -198,9 +248,39 @@ mod state {
                         (Event::Cancelled, Some(Cancelled))
                     }
                 }
-                Primary(_) | Preview(_) => (Event::Idle, None),
-                DropText(..) => (Event::Idle, Some(Cancelled)),
+                Primary(_) => (Event::Idle, None),
+                Preview(on) => {
+                    self.preview = on;
+                    (Event::Preview(on), None)
+                }
+                DropText(id, ref text) | DropMove(id, ref text) => drag::drop_reply(
+                    std::mem::take(&mut self.preview),
+                    id,
+                    text,
+                    matches!(m, DropMove(..)),
+                    drop_text,
+                ),
+                FetchDrag(id) => {
+                    if let Some((reply, next)) = self.drag.take().and_then(|d| d.fetch(id, now)) {
+                        self.drag = next;
+                        (Event::Idle, Some(reply))
+                    } else {
+                        (Event::Idle, Some(Denied))
+                    }
+                }
+                Moved(serial, ticket) => {
+                    if self
+                        .drag
+                        .take()
+                        .is_some_and(|d| d.published(serial, ticket))
+                    {
+                        (Event::Moved, None)
+                    } else {
+                        (Event::Idle, None)
+                    }
+                }
                 Denied | Cancelled => {
+                    self.cancel_drag();
                     self.pending = None;
                     (Event::Cancelled, None)
                 }
@@ -250,6 +330,11 @@ mod guest {
         pub fn handle(&self) -> Handle {
             Handle(self.endpoint.as_raw_handle())
         }
+        /// Opt the endpoint into move messages before accepting moves
+        /// with receive_exchange. A drop still needs explicit publication.
+        pub fn enable_move_drops(&self) -> Result<()> {
+            channel::send(self.handle(), &Message::MoveSupport)
+        }
         fn request(&mut self, g: &Gesture, op: Purpose, data: Request<'_>) -> Result<()> {
             let m = self.state.begin(g, op, data, clock_get())?;
             channel::send(self.handle(), &m).inspect_err(|_| self.state.unsent())
@@ -278,7 +363,43 @@ mod guest {
         }
         /// Call on focus, selection or document changes before handling replies.
         pub fn invalidate(&mut self) {
-            self.state.invalidate()
+            if self.state.invalidate() {
+                let _ = channel::send(self.handle(), &Message::DragCancel);
+            }
+        }
+        /// Offer a public selection lazily. Invalidate on any selection, focus
+        /// or document change and before starting another operation. Keep the
+        /// source intact until Moved and recheck the selection then.
+        pub fn begin_drag(
+            &mut self,
+            g: &Gesture,
+            text: &str,
+            moving: bool,
+            secret: bool,
+        ) -> Result<()> {
+            let m = self
+                .state
+                .begin_drag(g, text, moving, secret, clock_get())?;
+            channel::send(self.handle(), &m).inspect_err(|_| {
+                self.state.cancel_drag();
+            })
+        }
+        fn update_drag(&mut self, release: bool) -> Result<()> {
+            self.state
+                .update_drag(release, clock_get())
+                .and_then(|m| channel::send(self.handle(), &m))
+                .inspect_err(|_| self.cancel_drag())
+        }
+        pub fn drag_motion(&mut self) -> Result<()> {
+            self.update_drag(false)
+        }
+        pub fn drag_release(&mut self) -> Result<()> {
+            self.update_drag(true)
+        }
+        pub fn cancel_drag(&mut self) {
+            if self.state.cancel_drag() {
+                let _ = channel::send(self.handle(), &Message::DragCancel);
+            }
         }
         /// Acknowledge insertion only if the responder accepts the text.
         pub fn receive(
@@ -299,10 +420,28 @@ mod guest {
             until: u64,
             apply: impl FnOnce(Content<'_>) -> bool,
         ) -> Result<Event> {
+            self.receive_exchange(focus, until, apply, |_, _| false)
+                .map(|event| match event {
+                    Event::Preview(_) | Event::Dropped(_) => Event::Idle,
+                    other => other,
+                })
+        }
+        /// A preview can target an unfocused window. Return true from
+        /// drop_text(text, moving) only after publication succeeds. For moves
+        /// this authorizes removal at the source.
+        pub fn receive_exchange(
+            &mut self,
+            focus: Option<u64>,
+            until: u64,
+            apply: impl FnOnce(Content<'_>) -> bool,
+            drop_text: impl FnOnce(&str, bool) -> bool,
+        ) -> Result<Event> {
             let (_, m) = channel::receive(self.handle(), Some(self.issuer), until)?;
-            let (event, reply) = self.state.receive(m, focus, apply)?;
+            let (event, reply) =
+                self.state
+                    .receive_exchange(m, focus, clock_get(), apply, drop_text)?;
             if let Some(m) = reply {
-                channel::send(self.handle(), &m)?;
+                channel::send(self.handle(), &m).inspect_err(|_| self.cancel_drag())?;
             }
             Ok(event)
         }

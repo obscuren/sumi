@@ -848,119 +848,183 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         let received = shot("rich-received");
         let reply = shot("plain-received");
         let verified = shot("rich-verified");
+        let dropped = shot("drag-confirmed");
+        let mut relay = vec![
+            Await {
+                tag: "dispd",
+                text: "protected form Entry",
+            },
+            Pause(500),
+            Type("shelltest\n"),
+            Secret(qemu::Protected("sumi-test-password\n")),
+            Expect {
+                tag: "logind",
+                text: "desktop session 1 verified",
+            },
+            Pause(700),
+            Await {
+                tag: "windowd",
+                text: "launcher shortcuts registered",
+            },
+            Monitor("sendkey meta_l-ret"),
+            Expect {
+                tag: "windowd",
+                text: "size=720x440 serial=1",
+            },
+            Pause(900),
+            Type(
+                "app permissions && app install /sys/share/test/Paper.app && app run --system Sketch\n",
+            ),
+            Expect {
+                tag: "windowd",
+                text: "size=400x200 serial=1",
+            },
+            Pause(900),
+            Monitor("sendkey meta_l-c"),
+            Pause(600),
+            Monitor("sendkey meta_l-spc"),
+            Pause(700),
+            Type("paper"),
+            Pause(500),
+            Monitor("sendkey shift-f10"),
+            Pause(400),
+            Monitor("sendkey f2"),
+            Pause(400),
+            Monitor("sendkey shift-f10"),
+            Pause(400),
+            Monitor("sendkey ret"),
+            Expect {
+                tag: "windowd",
+                text: "size=600x360 serial=1",
+            },
+            Pause(900),
+            Monitor("sendkey meta_l-v"),
+            Pause(750),
+            Monitor(&received),
+            Monitor("sendkey meta_l-c"),
+            Pause(600),
+            Monitor("sendkey meta_l-tab"),
+            Pause(650),
+            Monitor("sendkey meta_l-v"),
+            Pause(750),
+            Monitor(&reply),
+            Monitor("sendkey meta_l-c"),
+            Pause(600),
+            Monitor("sendkey meta_l-tab"),
+            Pause(650),
+            Monitor("sendkey meta_l-v"),
+            Pause(750),
+            Monitor(&verified),
+            Monitor("sendkey meta_l-tab"),
+            Pause(800),
+        ];
+        // Sketch is in front. Press in its left (copy) or right (move)
+        // half. First try a move over the exposed strip of Suzuri,
+        // which only understands copies. Its shell must survive to run
+        // Glaze. Interrupt a drag over Paper with a seat switch before
+        // the copy, refused move, successful move and removal proof.
+        for (i, moving) in [true, true, false, true, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            let reset = if i == 0 { 12 } else { 8 };
+            relay.extend((0..reset).map(|_| Monitor("mouse_move -110 -110")));
+            relay.extend([
+                Monitor("mouse_move 110 110"),
+                Monitor("mouse_move 40 110"),
+                Monitor("mouse_move 0 45"),
+            ]);
+            if moving {
+                relay.extend([Monitor("mouse_move 110 0"), Monitor("mouse_move 110 0")]);
+            }
+            relay.extend([
+                Pause(300),
+                Monitor("mouse_button 1"),
+                Pause(550),
+                Monitor("mouse_move 110 0"),
+                Monitor("mouse_move 110 0"),
+            ]);
+            if !moving {
+                relay.extend([Monitor("mouse_move 110 0"), Monitor("mouse_move 110 0")]);
+            }
+            if i == 0 {
+                relay.extend([Monitor("mouse_move 110 0"), Monitor("mouse_move 50 0")]);
+            }
+            if i == 1 {
+                relay.extend([
+                    Pause(550),
+                    Monitor("sendkey ctrl-alt-f1"),
+                    Expect {
+                        tag: "dispd",
+                        text: "front 1 matches its buffer",
+                    },
+                    Monitor("mouse_button 0"),
+                    Pause(450),
+                    Monitor("sendkey ctrl-alt-f6"),
+                    Expect {
+                        tag: "windowd",
+                        text: "desk presented",
+                    },
+                    Pause(950),
+                ]);
+            } else {
+                relay.extend([Pause(550), Monitor("mouse_button 0"), Pause(850)]);
+            }
+        }
+        relay.extend([
+            Monitor("sendkey meta_l-tab"),
+            Pause(750),
+            Monitor(&dropped),
+            Monitor("sendkey meta_l-esc"),
+            Pause(350),
+            Monitor("sendkey c"),
+            Expect {
+                tag: "windowd",
+                text: "retired launch",
+            },
+            Pause(750),
+            Monitor("sendkey meta_l-esc"),
+            Pause(350),
+            Monitor("sendkey c"),
+            Expect {
+                tag: "windowd",
+                text: "retired launch",
+            },
+            Pause(750),
+            // Failed receipt assertions kill the fixture broker. Require an
+            // independently installed dynamic client to start afterwards.
+            Type("app run Glaze\n"),
+            Expect {
+                tag: "windowd",
+                text: "size=380x190 serial=1",
+            },
+            Pause(600),
+            Monitor("sendkey meta_l-esc"),
+            Pause(350),
+            Monitor("sendkey c"),
+            Expect {
+                tag: "windowd",
+                text: "retired launch",
+            },
+            Pause(600),
+            Monitor("sendkey ctrl-alt-q"),
+            Expect {
+                tag: "dispd",
+                text: "protected form Confirm",
+            },
+            Monitor("sendkey ret"),
+            Expect {
+                tag: "logind",
+                text: "desktop session 1 logout committed",
+            },
+            Expect {
+                tag: "logind",
+                text: "desktop session 1 ended, job empty",
+            },
+        ]);
         qemu::run_until(
             reboot,
-            &[
-                Await {
-                    tag: "dispd",
-                    text: "protected form Entry",
-                },
-                Pause(500),
-                Type("shelltest\n"),
-                Secret(qemu::Protected("sumi-test-password\n")),
-                Expect {
-                    tag: "logind",
-                    text: "desktop session 1 verified",
-                },
-                Pause(700),
-                Await {
-                    tag: "windowd",
-                    text: "launcher shortcuts registered",
-                },
-                Monitor("sendkey meta_l-ret"),
-                Expect {
-                    tag: "windowd",
-                    text: "size=720x440 serial=1",
-                },
-                Pause(900),
-                Type("app install /sys/share/test/Paper.app && app run --system Sketch\n"),
-                Expect {
-                    tag: "windowd",
-                    text: "size=400x200 serial=1",
-                },
-                Pause(900),
-                Monitor("sendkey meta_l-c"),
-                Pause(600),
-                Monitor("sendkey meta_l-spc"),
-                Pause(700),
-                Type("paper"),
-                Pause(500),
-                Monitor("sendkey shift-f10"),
-                Pause(400),
-                Monitor("sendkey f2"),
-                Pause(400),
-                Monitor("sendkey shift-f10"),
-                Pause(400),
-                Monitor("sendkey ret"),
-                Expect {
-                    tag: "windowd",
-                    text: "size=420x210 serial=1",
-                },
-                Pause(900),
-                Monitor("sendkey meta_l-v"),
-                Pause(750),
-                Monitor(&received),
-                Monitor("sendkey meta_l-c"),
-                Pause(600),
-                Monitor("sendkey meta_l-tab"),
-                Pause(650),
-                Monitor("sendkey meta_l-v"),
-                Pause(750),
-                Monitor(&reply),
-                Monitor("sendkey meta_l-c"),
-                Pause(600),
-                Monitor("sendkey meta_l-tab"),
-                Pause(650),
-                Monitor("sendkey meta_l-v"),
-                Pause(750),
-                Monitor(&verified),
-                Monitor("sendkey meta_l-esc"),
-                Pause(350),
-                Monitor("sendkey c"),
-                Expect {
-                    tag: "windowd",
-                    text: "retired launch",
-                },
-                Pause(750),
-                Monitor("sendkey meta_l-esc"),
-                Pause(350),
-                Monitor("sendkey c"),
-                Expect {
-                    tag: "windowd",
-                    text: "retired launch",
-                },
-                Pause(750),
-                // Failed receipt assertions kill the fixture broker. Require an
-                // independently installed dynamic client to start afterwards.
-                Type("app run Glaze\n"),
-                Expect {
-                    tag: "windowd",
-                    text: "size=380x190 serial=1",
-                },
-                Pause(600),
-                Monitor("sendkey meta_l-esc"),
-                Pause(350),
-                Monitor("sendkey c"),
-                Expect {
-                    tag: "windowd",
-                    text: "retired launch",
-                },
-                Pause(600),
-                Monitor("sendkey ctrl-alt-q"),
-                Expect {
-                    tag: "dispd",
-                    text: "protected form Confirm",
-                },
-                Monitor("sendkey ret"),
-                Expect {
-                    tag: "logind",
-                    text: "desktop session 1 logout committed",
-                },
-                Expect {
-                    tag: "logind",
-                    text: "desktop session 1 ended, job empty",
-                },
-            ],
+            &relay,
             &crate::fail_on(&[
                 ("windowd", "desktop stopped"),
                 ("logind", "desktop broker disconnected"),

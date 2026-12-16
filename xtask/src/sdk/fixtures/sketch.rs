@@ -6,6 +6,7 @@ fn main() -> kami::Result<()> {
     let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = events.clone();
     let replied = State::new(false);
+    let selection = State::new((1u64, Some(String::from("sample"))));
     App::new("Sketch")
         .export(
             Method {
@@ -23,7 +24,12 @@ fn main() -> kami::Result<()> {
         .window("Sketch", move |_| {
             let reply = replied.clone();
             let received = replied.get();
-            let label = if received {
+            let removed = selection.get().1.is_none();
+            let source = selection.clone();
+            let remove = selection.clone();
+            let label = if removed {
+                "Move acknowledged"
+            } else if received {
                 "Paper replied"
             } else {
                 "Welcome to Sumi"
@@ -32,8 +38,34 @@ fn main() -> kami::Result<()> {
                 Text::new(label).padding(24),
                 Drawing::new("Sample selection", |_, _| {})
                     .autofocus(true)
+                    .on_text_drag(
+                        move |x, _| {
+                            use kami::DragOperation::*;
+                            let (revision, text) = source.get();
+                            let op = if text.is_none() || x < 160 {
+                                Copy
+                            } else {
+                                Move
+                            };
+                            kami::DragText::new(
+                                revision,
+                                text.unwrap_or_else(|| "removed".into()),
+                                op,
+                                false,
+                            )
+                        },
+                        move |revision| {
+                            let (current, text) = remove.get();
+                            assert_eq!(current, revision);
+                            assert_eq!(text.as_deref(), Some("sample"));
+                            remove.set((revision + 1, None));
+                        },
+                    )
                     .on_rich_clipboard(
                         move || {
+                            if removed {
+                                return None;
+                            }
                             let bytes = if received {
                                 vec![0, 255, 2]
                             } else {

@@ -25,6 +25,42 @@ impl ClipboardSelection {
         })
     }
 }
+/// The source chooses the operation. Only a published Move permits removal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DragOperation {
+    Copy,
+    Move,
+}
+
+/// Snapshot of the range under a primary press. Change the revision on
+/// every selection or document change, even if the bytes stay identical.
+#[derive(PartialEq, Eq)]
+pub struct DragText {
+    pub(crate) revision: u64,
+    pub(crate) text: String,
+    pub(crate) operation: DragOperation,
+}
+impl DragText {
+    /// Pass the actual field secrecy flag. The broker bounds the UTF-8 data.
+    pub fn new(
+        revision: u64,
+        text: String,
+        operation: DragOperation,
+        secret: bool,
+    ) -> Option<Self> {
+        (!secret && !text.is_empty()).then_some(Self {
+            revision,
+            text,
+            operation,
+        })
+    }
+}
+#[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
+pub(crate) struct DragActions {
+    pub select: Box<dyn Fn(i32, i32) -> Option<DragText>>,
+    pub remove: Box<dyn Fn(u64)>,
+}
+type DropText = Box<dyn Fn(&str, DragOperation) -> bool>;
 type RichHandler = Box<dyn Fn(&[u8]) -> bool>;
 
 // Executed only by the Sumi event loop and the host dispatcher tests.
@@ -57,6 +93,8 @@ pub struct View {
     pub(crate) draw: Option<Draw>,
     pub(crate) key_handler: Option<KeyHandler>,
     pub(crate) clipboard: Option<ClipboardActions>,
+    pub(crate) drag: Option<DragActions>,
+    pub(crate) drop_text: Option<DropText>,
     pub(crate) rich_handler: Option<RichHandler>,
     pub(crate) text_handler: Option<TextHandler>,
     pub(crate) context_point: Option<Box<dyn Fn(i32, i32)>>,
@@ -85,6 +123,8 @@ impl View {
             draw: None,
             key_handler: None,
             clipboard: None,
+            drag: None,
+            drop_text: None,
             rich_handler: None,
             text_handler: None,
             context_point: None,
@@ -192,9 +232,35 @@ impl View {
         self.context_point = Some(Box::new(handler));
         self
     }
+    /// Enable dragging from a Drawing in the primary window. The pure
+    /// selection callback receives local press coordinates and is called
+    /// again before removal. Remove only the supplied revision.
+    pub fn on_text_drag(
+        mut self,
+        select: impl Fn(i32, i32) -> Option<DragText> + 'static,
+        remove: impl Fn(u64) + 'static,
+    ) -> Self {
+        self.drag = Some(DragActions {
+            select: Box::new(select),
+            remove: Box::new(remove),
+        });
+        self
+    }
+    /// Attach to the root view of the primary window. This accepts drops
+    /// anywhere in its client area, including while another window has
+    /// focus. Validate untrusted text and return true only after publication.
+    /// For Move, true authorises the source to delete its original selection.
+    pub fn on_window_text_drop(
+        mut self,
+        publish: impl Fn(&str, DragOperation) -> bool + 'static,
+    ) -> Self {
+        self.drop_text = Some(Box::new(publish));
+        self
+    }
     pub(crate) fn interactive_canvas(&self) -> bool {
         self.kind == Kind::Canvas
             && (self.clipboard.is_some()
+                || self.drag.is_some()
                 || self.rich_handler.is_some()
                 || self.key_handler.is_some()
                 || self.text_handler.is_some()

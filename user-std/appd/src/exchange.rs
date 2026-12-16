@@ -141,3 +141,4 @@ mod tests {
         assert!(r.invoke(&reader, q).is_err());
     }
 }
+pub mod drag;

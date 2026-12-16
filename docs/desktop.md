@@ -169,6 +169,41 @@ For a file open, declare accepted types under `[files]` and register
 validates the supplied selection and updates the same model the window
 renders. The handler may reject the request before the first paint.
 
+### Exchange text between primary windows
+
+Super+C, Super+X and Super+V use the desktop clipboard. For a custom
+drawing, use `View::on_clipboard` and `View::on_text_checked`. To offer
+opaque bytes with a plain fallback, use `View::on_rich_clipboard` and
+`kami::ClipboardSelection::rich`. Accept rich data explicitly with
+`View::on_rich_paste`. Validate the entire untrusted payload before
+changing the document. Each representation is limited to 48 KiB.
+
+For a drag, attach `on_text_drag` to a `Drawing`. The selection callback
+receives the primary press in local coordinates. Return `None` outside
+the draggable selection. Supply the actual secrecy flag to
+`kami::DragText::new` and choose `kami::DragOperation::Copy` or
+`kami::DragOperation::Move`. Keep the callback free of side effects.
+Kami can call it again before supplying data and before removal. Change
+the revision whenever the selection changes. The removal callback must
+only remove the matching revision.
+
+Use `on_window_text_drop` on the root view to accept plain UTF-8 anywhere
+in the primary window's client area, even while the source retains focus.
+Return true only once the destination has published the data. Refuse a
+move if publication cannot complete synchronously. A failed transfer or
+lost confirmation can leave both copies. Users must trust the app they drag to.
+Offer only Copy if a false receipt would be unacceptable. The source
+cannot identify the destination. The broker authenticates the receipt but
+cannot verify the contents of another application's model.
+
+[Sketch](../xtask/src/sdk/fixtures/sketch.rs) and
+[Paper](../xtask/src/sdk/fixtures/paper.rs) exercise these APIs in
+`cargo xtask applications-check`. They use in-memory text. This path
+does not transfer file handles or delete files. A client using the
+lower-level Rust API must call `Clipboard::enable_move_drops` before
+accepting moves through `Clipboard::receive_exchange`. Older endpoints
+and Suzuri remain copy-only.
+
 ## Install and open an application
 
 Start Suzuri with Super+Enter. In Fude, use the path to a bundle already

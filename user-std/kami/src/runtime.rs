@@ -1,3 +1,5 @@
+#[cfg(any(test, target_os = "sumi"))]
+mod drag;
 use super::*;
 
 type Observer = Box<dyn FnMut(&sumi::lifecycle::Event<()>)>;
@@ -744,6 +746,10 @@ mod guest {
         focus: Option<u64>,
         key: Option<u16>,
         responder: Option<Responder>,
+        drag: Option<drag::Source>,
+        held: bool,
+        preview: Option<drag::Target>,
+        move_support: bool,
     }
 
     struct Root {
@@ -817,6 +823,14 @@ mod guest {
             Handle(self.port.as_raw_handle())
         }
 
+        pub(super) fn advertise_drops(&mut self, scene: &Scene) {
+            if !self.move_support
+                && let Some(clip) = &self.clipboard
+                && drag::Target::preview(scene).is_some()
+            {
+                self.move_support = clip.enable_move_drops().is_ok();
+            }
+        }
         fn arm_clipboard(&mut self) {
             if let Some(clip) = &self.clipboard
                 && wait_async(
@@ -835,6 +849,9 @@ mod guest {
                 clip.invalidate()
             }
             self.key = None;
+            self.drag = None;
+            self.held = false;
+            self.preview = None;
             self.responder = None;
         }
         pub(super) fn input(&mut self, wire: &Wire, scene: &Scene, prepared: bool) {
@@ -864,15 +881,72 @@ mod guest {
                     self.focus = f.focused.then_some(f.epoch);
                 }
                 Wire::Input(_) | Wire::Ordered(_) => {
-                    if let Some((epoch, key)) = press {
+                    use sumi_proto::window::{BUTTON, KEY, MOTION};
+                    let Some((epoch, events)) = batch else { return };
+                    if let Some((_, key)) = press {
                         self.cancel();
                         if self.focus == Some(epoch) && scene.popup.is_none() {
                             self.key = key;
+                            // Match only the last gesture-producing press. A
+                            // release already batched with it cannot start a drag.
+                            if let Some(e) = events.iter().rev().find(|e| {
+                                e.kind == BUTTON || e.kind == KEY && e.value == 1 && e.code < 0xe0
+                            }) && (e.kind, e.code, e.value, e.mods) == (BUTTON, 1, 1, 0)
+                                && let Some((x, y)) = e.position
+                            {
+                                self.drag = drag::Source::press(scene, x, y);
+                            }
+                        }
+                    } else if let Some(source) = &self.drag {
+                        let released = events
+                            .iter()
+                            .any(|e| (e.kind, e.code, e.value) == (BUTTON, 1, 0));
+                        if self.focus != Some(epoch) || !source.active(scene) {
+                            self.cancel();
+                        } else if self.held
+                            && let Some(clip) = &mut self.clipboard
+                        {
+                            let sent = if released {
+                                self.held = false;
+                                clip.drag_release()
+                            } else if events.iter().any(|e| e.kind == MOTION) {
+                                clip.drag_motion()
+                            } else {
+                                return;
+                            };
+                            if sent.is_err() {
+                                self.cancel();
+                            }
+                        } else if released {
+                            self.cancel()
                         }
                     }
                 }
+                Wire::Activity(a) if a.main_visibility != sumi_proto::window::VISIBLE => {
+                    self.cancel()
+                }
                 Wire::Text(_) | Wire::Close => self.cancel(),
                 Wire::Gesture(g) if Some(g.epoch) == self.focus => {
+                    if let Some(source) = &self.drag {
+                        self.gesture = None;
+                        let snapshot = &source.snapshot;
+                        if source.unchanged(scene)
+                            && let Some(clip) = &mut self.clipboard
+                            && clip
+                                .begin_drag(
+                                    g,
+                                    &snapshot.text,
+                                    snapshot.operation == DragOperation::Move,
+                                    false,
+                                )
+                                .is_ok()
+                        {
+                            self.held = true;
+                        } else {
+                            self.cancel();
+                        }
+                        return;
+                    }
                     let Some(key) = self.key.take() else { return };
                     if key == 22 {
                         if self.publishing.is_none()
@@ -950,17 +1024,54 @@ mod guest {
         }
         fn receive_clipboard(&mut self, scene: &mut Scene, prepared: bool) {
             use sumi::clipboard::Event;
-            if prepared {
+            // Fetch is lazy. Selection or secrecy can change after release
+            // without a pointer event or a rebuild of the scene.
+            if prepared
+                || self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|source| !source.unchanged(scene))
+            {
                 self.cancel()
             }
             let Some(clip) = &mut self.clipboard else {
                 return;
             };
             let target = self.responder.as_ref();
-            match clip.receive_typed(self.focus, deadline_after(TIMEOUT), |content| {
-                target.is_some_and(|t| t.insert(scene, content))
-            }) {
+            let preview = &mut self.preview;
+            let result = {
+                // One incoming message selects exactly one synchronous handler.
+                let ui = std::cell::RefCell::new(&mut *scene);
+                clip.receive_exchange(
+                    self.focus,
+                    deadline_after(TIMEOUT),
+                    |content| target.is_some_and(|t| t.insert(&mut ui.borrow_mut(), content)),
+                    |text, moving| {
+                        !prepared
+                            && preview
+                                .take()
+                                .is_some_and(|p| p.publish(&mut ui.borrow_mut(), text, moving))
+                    },
+                )
+            };
+            match result {
                 Ok(Event::Idle) => (),
+                Ok(Event::Preview(on)) => {
+                    self.preview = if on && !prepared {
+                        drag::Target::preview(scene)
+                    } else {
+                        None
+                    };
+                }
+                Ok(Event::Dropped(_)) => self.preview = None,
+                Ok(Event::Moved) => {
+                    if let Some(source) = self.drag.take()
+                        && !self.held
+                        && !prepared
+                    {
+                        source.moved(scene);
+                    }
+                }
                 Ok(event) => {
                     if let Some(t) = self.responder.take()
                         && event == Event::Cut
@@ -970,7 +1081,7 @@ mod guest {
                 }
                 Err(_) => {
                     self.clipboard = None;
-                    self.responder = None;
+                    self.cancel();
                 }
             }
             self.arm_clipboard();
@@ -1151,6 +1262,10 @@ mod guest {
                         focus: None,
                         key: None,
                         responder: None,
+                        drag: None,
+                        held: false,
+                        preview: None,
+                        move_support: false,
                         clipboard: sumi::clipboard::Clipboard::take(
                             session,
                             deadline_after(TIMEOUT),
@@ -1242,6 +1357,9 @@ fn run(
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
         {
             auxiliary::draw(w, &mut scene, c, active, &mut redraw, &mut text)?;
+            if let Some(b) = broker.as_mut() {
+                b.advertise_drops(&scene);
+            }
         }
         let event = if let Some(broker) = &mut broker {
             match broker.wait(w, &mut app, &mut scene) {
