@@ -233,11 +233,20 @@ the favourite. The refreshed catalogue must still verify the same
 installation and code. A missing, unavailable or replaced application
 loses its favourite. Select the result again after a key change.
 
-Use `app permissions` to see remembered and live scopes. In the
-authenticated Suzuri shell, `app reset Sketch geometry` clears the decision
-for the exact installation and narrows its live access. Other reset
-scopes are `overlay` and `desktop`. An ambiguous installation needs to
-be disambiguated before reset.
+In an authenticated Suzuri shell, `app permissions` shows remembered
+decisions in `allowed` and `denied` and currently active grants in `live`.
+A dash means no scopes in that column. For example, after remembering
+both requested permissions, the test application has this row while running.
+
+```text
+home Glaze.app allowed=geometry,desktop denied=- live=geometry,desktop
+```
+
+`app reset Glaze geometry` clears the geometry decision and revokes that
+scope on the running installation. Its desktop grant stays in effect.
+Reset accepts one of `geometry`, `desktop` or `overlay`. Fude refuses
+a reset if the list is incomplete or a name matches multiple installations.
+After changing a manifest, run `app refresh` and review permissions again.
 
 To open an existing UTF-8 file from Suzuri, use `app open Edit notes.txt`
 with an unambiguous installation. Edit receives a read-only connection
@@ -392,6 +401,7 @@ They use separate disks and never load `conf/accounts.local`.
 
 | Command | Scope |
 |---|---|
+| `cargo xtask applications-check --arch aarch64` | Install, launch, exchange, grouped consent, revocation and replacement across boots. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |
 | `cargo xtask desktop --headless` | Window server, isolated apps, widgets, optional permissions and shell replacement |

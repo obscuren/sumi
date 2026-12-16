@@ -249,6 +249,119 @@ mismatched receipts, changed and secret selections, refused publication,
 disconnect, logout, suspension and rebind. Live process death during
 publication remains open.
 
+### Follow-up to 0365034c
+
+The revised drag publication fixture passed `applications-check` on
+both targets (`publish-{arm,x}.log`). Both `drag-confirmed.png` captures
+show the two retained samples and the removal receipt. The previous
+counter-only runs remain evidence for message order.
+
+**B2, D1 and G.** The 8 GiB application fixture now uses two more boots
+of the same isolated disk. Both early runs (`rights-{arm,x}.log`) passed.
+The third boot adds essential geometry and desktop requests to the
+user-installed dynamic Glaze manifest. Deny records both scopes.
+A second launch fails with no new review. After resetting both scopes,
+Remember permits both. Fude checks the remembered and live columns,
+resets geometry during execution and checks that only desktop remains.
+After clean logout, the fourth boot verifies that decision before
+launch. The prompt asks only for geometry. After remembering it,
+a manifest change and refresh invalidate both grants even with the
+same path and executable. The last prompt asks for both scopes and
+Allow once launches Glaze. Both sessions drain their jobs.
+
+Fude host tests exercise those six permission rows and reject stale
+replies, missing and ambiguous targets and an unterminated list before
+reset. A simulated missing end marker previously allowed the reset.
+The client now uses the registry capacity and requires an explicit
+end marker. The first guest runs preceded this defensive check.
+The updated host suite passed 935 tests (`revoke-host.log`) with the
+external SDK test excluded. Strict lint passed in `revoke-lint.log`.
+Still inject replacement during consent, storage failures and concurrent
+user changes. The live column records broker grants and does not by
+itself demonstrate observer isolation.
+
+### Follow-up to c5bb2444
+
+Both final four-boot `applications-check` runs passed with the Fude
+list guard in `revoke-{arm,x}.log`. The updated policy captures show
+the grouped request, live reset, geometry alone after restart and both
+scopes after the manifest change.
+
+**E3 and M1–M5.** The expanded `editor-check` passed on both targets
+in `menu-{arm,x}.log`. Under `target/arm-boots/apps-44498` and
+`target/sumi/boots/apps-44723`, inspect `pointer-menu`, `range-menu`
+and `outside-dismissal` PNGs. The script selects a temporary marker by
+typing `se` and Enter in the pointer menu, right-clicks within it and
+dismisses the keyboard menu over New View. The first click must not
+open a second view. The next click must open one. Remount checks the
+exact document bytes after replacing the marker.
+
+The `row-menu` capture shows two selected files when the pointer targets
+the first. The `inactive-tab` and `inactive-closed` captures show
+copy.toml closing while picked.txt stays active. Export checks the
+picked text. These visual observations supplement the scripted checks.
+The guest runs above precede the layout fix. Host regressions reproduced
+physical letter search overriding committed text and composition keys
+acting on the popup. The updated dispatcher consumes paired edits once
+and uses committed Unicode for search. The keyboard layout changes were
+simulated in host tests. The suite passed 937 tests in `layout-host.log`
+with the external SDK guest test excluded. Strict lint passed.
+
+Both repeats in `layout-{arm,x}.log` passed, but ordinary letters can
+also pass through physical fallback. Review found the draw path disabled
+text mode during a popup. The revised surface switches text ownership
+through Off to clear any pending accent. A host test covers switching
+from text and non-text controls and back. The expanded guest script
+requires Escape to cancel an acute accent while keeping the menu open.
+The focused suite passed 938 tests with one opt-in skip in
+`accent-host.log` and strict lint passed in `accent-lint.log`.
+Windowd still maps the US layout in this checkout.
+
+The GPU branch moved to `d7a19953` during these checks. Its display
+leases and seat changes overlap windowd, boot tools and diagnostics.
+Reconcile those on integration and repeat seat, consent, drag and timing
+checks. The runs here still use the phase branch's boot display.
+
+### Follow-up to a42b4574
+
+**E3, G and L7–L8.** Both editor runs exercised the dead key and
+Escape before menu search. Arm passed in `accent-arm.log`. On x86
+the second login restored an untitled window (see
+`target/sumi/boots/apps-60907/restored.png`). Typing into it left a
+dirty document and logout timed out in `accent-x.log`. An unchanged
+retry restored new.txt and passed the reboot and byte comparisons
+in `accent-retry-x.log`. A separate case still needs a single input
+batch containing composition, dismissal and the next editor key.
+
+There is a race in the shutdown path. The broker revokes leases before
+broadcasting the final decision. Surface loss can therefore discard a
+ready ballot before Edit's WillTerminate callback writes its bookmark.
+The screenshot alone cannot establish which stage failed. A host test
+reproduces the missed callback under this ordering. Kami now gives a
+prepared client one bounded read on the authenticated application
+channel. Only a matching Commit or Force can trigger final callbacks.
+The read has a 100 ms deadline. The broker's 500 ms shared grace period
+and immediate revocation are unchanged. Once the broker commits or
+forces termination, Kami releases local window handles and mappings.
+It no longer waits for a destroy reply on a revoked channel. Ordinary
+closes still require the destroy reply. The lost-reply regression
+failed before that change.
+
+**D1 and G4.** After closing Glaze, the fourth application boot
+checks that Allow once left no remembered or live access. A background
+job then changes its manifest while a new review is pending. Remember
+must fail to start Glaze. The script checks the completed write and the
+permission row before and after refreshing the catalogue. Both checks
+must succeed to launch Sketch. This exercises a manifest edit with the
+same executable. Concurrent account changes, storage faults and
+replacement of a running executable remain separate cases.
+
+The expanded four-boot `applications-check` passed on both architectures
+in `pending-{arm,x}.log`. These guest builds preceded the Kami shutdown
+change. The focused host suite including that change passed 940 tests
+with one opt-in skip in `retire-host.log`. Strict lint passed in
+`retire-lint.log`.
+
 ## Evidence by milestone
 
 **A5 and B.** The checker copies a scaffold-built Sketch bundle and C
@@ -293,8 +406,8 @@ application, simultaneous transients and saturated event queues.
 **D.** Missing permissions have bounded explanations. Revocation invalidates
 pending reviews. The protected prompt and live overlay tests ran in the
 desktop fixture. The installed-app policy ceiling covers geometry, desktop
-and overlay. It does not expose the full D2 extension set. Test replacement
-during real consent, denial across accounts and persistence failures.
+and overlay. It does not expose the full D2 extension set. Test denial
+across accounts and persistence failures.
 
 **E.** [Sumi Edit](../../../apps/Edit/README.md) is a Rust std application.
 The editor check types Rust, saves hello.rs twice, closes, opens a single
@@ -385,7 +498,7 @@ release pass.
 | G1 | Shell and launcher | Independent tiler and shell role death |
 | G2 | Endpoint death and cleanup | Forgery and stale desktop IDs across restart |
 | G3 | Live overlay revocation | Installed geometry-only client privacy |
-| G4 | Protected review | Replacement, relogin and quiet denial matrix |
+| G4 | Grouped denial, scoped reset, reboot, Allow once and replacement during review | Storage faults and executable replacement |
 | G5 | Scoped single-file open and copy | Sibling escape and remembered access replacement |
 | G6 | Login, lock and administration | Competing capture, input and clipboard clients |
 | G7 | Pressure, occlusion and readmission | Concurrent writes, storms and queue exhaustion |
@@ -405,9 +518,9 @@ release pass.
 | L9 | Typed protocol tests and live discovery | Filtered discovery, overflow and no replay |
 | L10 | External open, exact save and conflict tests | Batch refusal, picker cancellation and concurrent editing |
 | L11 | Fault and restart scripts | Compositor failure during deferred close |
-| M1 | Text and tree selection, guest keyboard menu | Guest secondary click on range and inactive tab |
-| M2 | Shift+F10 launcher details | Complete keyboard traversal and accessibility |
+| M1 | Guest text range, multi-selected file tree and inactive tab | Repeat on combined display |
+| M2 | Shift+F10, keyboard selection and host layout tests | Guest composition and accessibility |
 | M3 | Command routing and stale choices | Live access removal during popup |
 | M4 | Local edges, two scales and nested scrolling | Compositor and exhausted dialog slots |
-| M5 | Outside cancellation and logout | Lock, parent death and protected prompts with popup |
+| M5 | Dismissal over a live toolbar button and logout | Lock, parent death and protected prompts with popup |
 | M6 | Launcher inspection, host task, pin and tray tests | Favourites, frame, task and dead tray owner |

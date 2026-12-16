@@ -423,7 +423,9 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                     None
                 };
                 let mut identity = None;
-                for index in 0..=1024 {
+                let limit = u16::try_from(sumi_bundle::installation::MAX_INSTALLATIONS)
+                    .map_err(|_| "permission list too large")?;
+                for index in 0..=limit {
                     match self.ask(|serial, b| {
                         Query {
                             serial,
@@ -432,6 +434,11 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                         .encode(b)
                     })? {
                         Reply::Answer(a) if a.result == Code::Stale => break,
+                        // Only the end marker proves we scanned for every
+                        // matching name. A truncated list may hide a duplicate.
+                        Reply::Record(_) if index == limit => {
+                            return Err("incomplete permission list".into());
+                        }
                         Reply::Record(bytes) => {
                             let r = Record::decode(&bytes).map_err(|_| "bad record")?;
                             if let Some((name, _)) = &reset {
@@ -631,6 +638,196 @@ mod tests {
     fn words(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
     }
+    use sumi_proto::app::permissions::{Identity, SIZE};
+
+    const GLAZE: Identity = Identity {
+        installation: [31; 32],
+        code: [57; 32],
+    };
+
+    fn permission_record(
+        serial: u64,
+        directory: &str,
+        id: Identity,
+        system: bool,
+        rights: (u16, u16, u16),
+    ) -> Vec<u8> {
+        let mut b = vec![0; SIZE];
+        let n = Record {
+            serial,
+            directory,
+            identity: id,
+            system,
+            allowed: rights.0,
+            denied: rights.1,
+            live: rights.2,
+        }
+        .encode(&mut b)
+        .unwrap();
+        b.truncate(n);
+        b
+    }
+
+    fn answer(serial: u64, result: Code) -> Vec<u8> {
+        let mut b = vec![0; SIZE];
+        let n = Answer {
+            serial,
+            instance: 0,
+            result,
+        }
+        .encode(&mut b)
+        .unwrap();
+        b.truncate(n);
+        b
+    }
+
+    #[test]
+    fn permission_rows_distinguish_remembered_decisions_from_live_grants() {
+        let both = GEOMETRY | BACKGROUND;
+        for (rights, expected) in [
+            ((0, both, 0), "allowed=- denied=geometry,desktop live=-"),
+            (
+                (both, 0, both),
+                "allowed=geometry,desktop denied=- live=geometry,desktop",
+            ),
+            (
+                (BACKGROUND, 0, BACKGROUND),
+                "allowed=desktop denied=- live=desktop",
+            ),
+            ((BACKGROUND, 0, 0), "allowed=desktop denied=- live=-"),
+            ((both, 0, 0), "allowed=geometry,desktop denied=- live=-"),
+            ((0, 0, 0), "allowed=- denied=- live=-"),
+        ] {
+            let mut c = Client {
+                serial: 0,
+                exchange: |bytes: &[u8]| {
+                    let q = Query::decode(bytes).unwrap();
+                    Ok(match q.op {
+                        Operation::List(0) => {
+                            permission_record(q.serial, "Glaze.app", GLAZE, false, rights)
+                        }
+                        Operation::List(1) => answer(q.serial, Code::Stale),
+                        _ => panic!("unexpected permission query"),
+                    })
+                },
+            };
+            assert_eq!(
+                c.execute(&words(&["permissions"])).unwrap(),
+                format!("home Glaze.app {expected}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn reset_uses_exact_installation_code_and_single_scope_without_retry() {
+        for (scope, bit, result) in [
+            ("geometry", GEOMETRY, Code::Reset),
+            ("desktop", BACKGROUND, Code::Reset),
+            ("overlay", OVERLAY, Code::Stale),
+        ] {
+            let mut c = Client {
+                serial: 0,
+                exchange: |bytes: &[u8]| {
+                    let q = Query::decode(bytes).unwrap();
+                    Ok(match (q.serial, q.op) {
+                        (1, Operation::List(0)) => {
+                            permission_record(1, "Glaze.app", GLAZE, false, (0, bit, 0))
+                        }
+                        (2, Operation::List(1)) => permission_record(
+                            2,
+                            "Other.app",
+                            Identity {
+                                installation: [12; 32],
+                                code: [13; 32],
+                            },
+                            true,
+                            (bit, 0, 0),
+                        ),
+                        (3, Operation::List(2)) => answer(3, Code::Stale),
+                        (4, Operation::Reset(id, mask)) => {
+                            assert_eq!((id, mask), (GLAZE, bit));
+                            answer(4, result)
+                        }
+                        _ => panic!("unexpected query or fallback"),
+                    })
+                },
+            };
+            let reply = c.execute(&words(&["reset", "Glaze", scope]));
+            assert_eq!(c.serial, 4);
+            if result == Code::Reset {
+                assert_eq!(reply, Ok(String::new()));
+            } else {
+                assert_eq!(reply, Err("Stale".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn reset_rejects_stale_records_duplicate_names_and_missing_targets() {
+        for (name, second, serial, error) in [
+            (
+                "Glaze.app",
+                "Other.app",
+                1,
+                "invalid broker reply, outcome unknown",
+            ),
+            ("Other.app", "Sketch.app", 2, "installation unavailable"),
+            ("Glaze.app", "Glaze.app", 2, "ambiguous installation"),
+        ] {
+            let mut c = Client {
+                serial: 0,
+                exchange: |bytes: &[u8]| {
+                    let q = Query::decode(bytes).unwrap();
+                    Ok(match q.op {
+                        Operation::List(0) => {
+                            permission_record(q.serial, name, GLAZE, false, (0, 0, 0))
+                        }
+                        Operation::List(1) => permission_record(
+                            serial,
+                            second,
+                            Identity {
+                                installation: [12; 32],
+                                ..GLAZE
+                            },
+                            true,
+                            (0, 0, 0),
+                        ),
+                        Operation::List(2) => answer(q.serial, Code::Stale),
+                        _ => panic!("unexpected reset"),
+                    })
+                },
+            };
+            assert_eq!(
+                c.execute(&words(&["reset", "Glaze", "geometry"])),
+                Err(error.into())
+            );
+        }
+    }
+
+    #[test]
+    fn reset_requires_a_complete_permission_list() {
+        let mut c = Client {
+            serial: 0,
+            exchange: |bytes: &[u8]| {
+                let q = Query::decode(bytes).unwrap();
+                let Operation::List(index) = q.op else {
+                    panic!("reset on an incomplete list")
+                };
+                Ok(permission_record(
+                    q.serial,
+                    &format!("App{index}.app"),
+                    Identity {
+                        installation: [(index >> 8) as u8 + 1; 32],
+                        code: [index as u8; 32],
+                    },
+                    false,
+                    (0, 0, 0),
+                ))
+            },
+        };
+        assert!(c.execute(&words(&["reset", "App0", "geometry"])).is_err());
+    }
+
     #[test]
     fn typed_arguments_are_data_and_text_cannot_control_the_terminal() {
         let mut c = Client {
