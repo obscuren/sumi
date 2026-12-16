@@ -37,7 +37,7 @@ Do not merge unrelated worktree edits or use a personal development pool.
 
 ## 0 · Baseline and frame diagnostics
 
-- [ ] **0.1 Inventory.** Record branch tips, runner defaults, available
+- [x] **0.1 Inventory.** Record branch tips, runner defaults, available
   tools and optional Doom assets. Run the host selection and desktop,
   login and terminal boots below on the original guest profile. Count
   frame lines and bytes. Capture repeatable continuous redraw and resize
@@ -50,6 +50,27 @@ Do not merge unrelated worktree edits or use a personal development pool.
   Compare identical workloads off/on, completion counts, median/p95 and
   bytes. Default must emit zero client-frame lines. Inject an error and
   confirm it remains visible.
+
+### 0.1 · Baseline evidence, 16 December 2026
+
+Source `110f390e` on `codex/phase9-11`, identical executable sources to
+`ca0aeabc`. Both doctor checks passed with Rust 1.98, nightly-2026-12-01,
+Clang 21 and QEMU 9.1.0. Optional Doom engine and WAD absent. All 221
+focused user-std library tests passed. Native AArch64, four virtual CPUs,
+TCG, 512 MiB, 1280×800 boot display, disposable accounts and disks.
+No GPU or KuraFS branch merged.
+
+| Original headless command | Result | windowd lines | Client frame lines | Frame bytes |
+| --- | --- | ---: | ---: | ---: |
+| `cargo xtask desktop --headless` | Pass | 622 | 191 | 18,465 |
+| `cargo xtask desktop --login --headless` | Pass | 1,335 | 1,269 | 125,690 |
+| `cargo xtask desktop --terminal --headless` | Pass | 845 | 824 | 81,682 |
+
+Count complete windowd log lines matching `client frame <number> pid`
+across each command including reboots. Strip ANSI colour escapes, keep
+timestamps, service tags and the newline. Local logs in `target/m0/base-*.log`.
+The original test exposes server timing only. Use 0.2's paired client
+samples for the comparison, since the base has no end-to-end sampler.
 
 ## A · Launch an ordinary Rust application
 
