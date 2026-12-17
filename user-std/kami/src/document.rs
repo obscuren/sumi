@@ -15,6 +15,14 @@ pub trait Model: Sized {
     fn dirty(&self) -> bool;
     fn saved(&mut self);
 }
+
+/// Models supporting edits during publication must remember the exact
+/// saved revision, even if a newer edit is already visible.
+pub trait Revisioned: Model {
+    fn revision(&self) -> u64;
+    fn mark_saved(&mut self, revision: u64);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DocumentId(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +178,63 @@ impl<M: Model, H> DocumentApp<M, H> {
         let model = M::load(file.version().bytes())?;
         self.add(window, Some(file), model)
     }
+    /// One result per grant, in request order. A refused item neither
+    /// rolls back earlier opens nor suppresses later ones.
+    pub fn open_batch(
+        &mut self,
+        window: u64,
+        provider: &mut impl Provider<Handle = H>,
+        handles: impl IntoIterator<Item = H>,
+    ) -> Vec<Result<View>> {
+        handles
+            .into_iter()
+            .map(|h| self.open(window, provider, h))
+            .collect()
+    }
+
+    /// After user confirmation, restore the last opened or committed
+    /// snapshot across all views. Keep the original conflict check intact.
+    pub fn revert(&mut self, id: DocumentId) -> Result<()> {
+        self.idle()?;
+        let entry = self.docs.get_mut(&id).ok_or(Error::Stale)?;
+        let file = entry.file.as_ref().ok_or(Error::Invalid)?;
+        entry.model = M::load(file.version().bytes())?;
+        Ok(())
+    }
+
+    /// Publish an already bound document while the caller continues editing.
+    /// The scope joins the writer before releasing the binding. Save As and
+    /// close decisions remain synchronous.
+    pub fn save_while(
+        &mut self,
+        id: DocumentId,
+        provider: &mut (impl Provider<Handle = H> + Send),
+        edit: impl FnOnce(&mut M),
+    ) -> Result<()>
+    where
+        M: Revisioned,
+        H: Send,
+    {
+        self.idle()?;
+        let entry = self.docs.get_mut(&id).ok_or(Error::Stale)?;
+        let file = entry.file.as_mut().ok_or(Error::Invalid)?;
+        let revision = entry.model.revision();
+        let bytes = entry.model.bytes();
+        if bytes.len() > sumi::document::LIMIT {
+            return Err(Error::TooLarge);
+        }
+        let snapshot = bytes.to_owned();
+        std::thread::scope(|scope| {
+            let writer = std::thread::Builder::new()
+                .spawn_scoped(scope, move || file.save(provider, &snapshot))
+                .map_err(|_| Error::Failed)?;
+            edit(&mut entry.model);
+            writer.join().map_err(|_| Error::Failed)?
+        })?;
+        entry.model.mark_saved(revision);
+        Ok(())
+    }
+
     fn add(&mut self, window: u64, file: Option<Document<H>>, model: M) -> Result<View> {
         let document = DocumentId(self.next()?);
         self.docs.insert(document, Entry { model, file });

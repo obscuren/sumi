@@ -3,6 +3,36 @@ use super::*;
 mod reopen;
 mod soak;
 
+// Keep the trusted field focused. A pasted byte or a shortcut routed as
+// text breaks the subsequent password check. A leaked launch or edit
+// must also fail the script before the password is submitted.
+fn challenge_prompt<'a>(pass: qemu::Step<'a>, response: qemu::Step<'a>) -> [qemu::Step<'a>; 9] {
+    use qemu::Step::*;
+    [
+        Forbid {
+            tag: "windowd",
+            text: "client frame 1 pid ",
+        },
+        Forbid {
+            tag: "windowd",
+            text: "edit_to_shown=",
+        },
+        Monitor("sendkey ctrl-v"),
+        Monitor("sendkey meta_l-ret"),
+        Pause(450),
+        pass,
+        response,
+        Allow {
+            tag: "windowd",
+            text: "edit_to_shown=",
+        },
+        Allow {
+            tag: "windowd",
+            text: "client frame 1 pid ",
+        },
+    ]
+}
+
 /// Validate every PPM used as evidence, including those read after reboot.
 /// Screendump removes stale output and checks the monitor response.
 fn snapshot(capture: &Path) -> qemu::Step<'_> {
@@ -278,11 +308,15 @@ pub(crate) fn check_machine(
         Secret(qemu::Protected("unfinished")),
         Monitor("sendkey f8"),
         Pause(450),
+    ]);
+    steps.extend(challenge_prompt(
         pass,
         Expect {
             tag: "logind",
             text: "desktop session 1 verified",
         },
+    ));
+    steps.extend([
         Pause(360),
         Monitor(&active),
         snapshot(&pixels),
@@ -520,11 +554,15 @@ pub(crate) fn check_machine(
             text: "protected form Entry",
         },
         Monitor(&locked),
+    ]);
+    steps.extend(challenge_prompt(
         pass,
         Expect {
             tag: "logind",
             text: "desktop session 1 verified",
         },
+    ));
+    steps.extend([
         Expect {
             tag: "windowd",
             text: "desk presented",
@@ -546,13 +584,15 @@ pub(crate) fn check_machine(
         },
         Pause(280),
         Monitor(&admin),
+    ]);
+    steps.extend(challenge_prompt(
         pass,
         Expect {
             tag: "privd",
             text: "processes.list  for shelltest: granted (password)",
         },
-        Pause(400),
-    ]);
+    ));
+    steps.extend([Pause(400)]);
     for ((key, started), (front, prompt, shell)) in keys.iter().zip(&starts).zip(&seats) {
         steps.extend([
             Monitor(key),
@@ -880,6 +920,25 @@ fn all_cells_drawn(word: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_shortcuts_must_stay_private_until_the_reply() {
+        use qemu::Step::*;
+        let reply = Expect {
+            tag: "logind",
+            text: "verified",
+        };
+        let mut steps = challenge_prompt(Secret(qemu::Protected("test")), reply).to_vec();
+        steps.retain(|step| !matches!(step, Pause(_)));
+        let ok = "  1.100 logind verified";
+        for leaked in [
+            "  1.000 windowd client frame 1 pid 42",
+            "  1.000 windowd edit_to_shown=23us",
+        ] {
+            assert!(qemu::replay(&steps, &[], &[leaked, ok]).is_err());
+            assert_eq!(qemu::replay(&steps, &[], &[ok, leaked]), Ok(true));
+        }
+    }
 
     #[test]
     fn clipboard_requires_ink_in_each_of_the_eight_cells() {

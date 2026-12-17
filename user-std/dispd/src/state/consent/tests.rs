@@ -459,3 +459,99 @@ fn permission_screen_keeps_trusted_row_and_pitch_untouched() {
         )
     }
 }
+
+#[test]
+fn login_admin_and_lock_exclude_competing_reviews_and_stale_shortcuts() {
+    use crate::keys::usage::{ENTER, LEFT_CTRL};
+    use sumi_proto::screen::login::{CAP, Kind, Message};
+    use sumi_proto::window::watch::AUTOMATE;
+
+    fn press(s: &mut State, time_ns: u64, code: u16) {
+        for value in [1, 0] {
+            s.input(&InputEvent {
+                time_ns,
+                ..event(input::KEY, code, value)
+            });
+        }
+    }
+
+    fn compete(s: &mut State, time_ns: u64) {
+        let private = s.desktop_state().unwrap();
+        assert!(private.foreground && !private.enabled && private.watch.is_none());
+        s.sent_state();
+        assert_eq!(s.review(review(), (9, 18)), Err(BUSY)); // Includes OVERLAY.
+        for op in [CAPTURE, AUTOMATE] {
+            assert_eq!(s.review_watch(56, watch_request(op), (8, 16)), Err(BUSY));
+        }
+        assert!(!s.reviewing());
+        assert!(s.pending_state().is_none());
+        // Ctrl+V must neither paste into the form nor reach the desktop.
+        for (code, value) in [(LEFT_CTRL, 1), (0x19, 1), (0x19, 0), (LEFT_CTRL, 0)] {
+            s.input(&InputEvent {
+                time_ns,
+                ..event(input::KEY, code, value)
+            });
+        }
+        assert!(s.take_input().is_none());
+    }
+
+    let mut s = start();
+    s.require_login();
+    assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+    s.require_visible_prompt();
+    s.login_painted();
+    compete(&mut s, 1);
+    for code in [4, ENTER, 5, ENTER] {
+        press(&mut s, 1, code);
+    }
+    let mut buf = [0; CAP];
+    let len = s.login_message(&mut buf).unwrap().unwrap();
+    assert_eq!(Message::decode(&buf[..len], 0).unwrap().name, "a");
+    let mut accepted = Message::signal(Kind::Accepted, 1);
+    accepted.name = "a";
+    accepted.ticket = [1; 16];
+    assert!(s.login_reply(accepted).unwrap());
+    s.replacement_painted();
+    assert!(s.replacement_displayed(2));
+
+    watch_form(&mut s);
+    s.end_review(Choice::Once);
+    s.replacement_painted();
+    assert!(s.replacement_displayed(6));
+    let live = s.pending_state().unwrap();
+    assert!(live.enabled && live.watch.is_some());
+    s.sent_state();
+    key(&mut s, 4, 1); // Still queued when the administrator takes the seat.
+    let ask = Asked {
+        program: "session 1".into(),
+        user: "a".into(),
+        action: "list processes".into(),
+    };
+    assert_eq!(s.prompt(9, &[1; 16], ask), OK);
+    assert!(s.desktop_state().unwrap().epoch > live.epoch);
+    assert!(s.prompt_displayed(9, 10));
+    key(&mut s, 4, 0);
+    press(&mut s, 10, ENTER); // Timestamp equals the acknowledgement.
+    compete(&mut s, 11);
+    assert_eq!(s.shown_box(DESKTOP).unwrap().typed, 0);
+
+    assert!(
+        s.login_reply(Message::signal(Kind::RequestLock, 1))
+            .unwrap()
+    );
+    assert!(s.shown_box(DESKTOP).is_none());
+    assert!(!s.prompt_displayed(9, 11));
+    compete(&mut s, 11);
+    s.login_message(&mut buf).unwrap().unwrap();
+    assert!(s.login_reply(Message::signal(Kind::Locked, 2)).unwrap());
+    s.replacement_painted();
+    assert!(s.replacement_displayed(12));
+    let phase = s.form().unwrap().phase;
+    s.login_drawn();
+    assert!(s.login_displayed(phase, 12));
+    press(&mut s, 12, 5);
+    compete(&mut s, 13);
+    press(&mut s, 14, 5);
+    assert_eq!(s.form().unwrap().dots, 1);
+    assert!(s.take_input().is_none());
+}

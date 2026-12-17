@@ -461,3 +461,25 @@ fn replacing_a_console_cancels_the_old_boxes_and_fences_password_input() {
     });
     assert_eq!(keys_to(&s.take(), 201), vec![(KEY_B, 1)]);
 }
+
+#[test]
+fn admin_box_rejects_shortcuts_without_releasing_the_next_key() {
+    let mut s = attached(true);
+    assert_eq!(s.prompt(7, &[0; 16], asked("list processes")), OK);
+    chord(&mut s, &[KEY_A]);
+    s.take();
+    for modifier in [usage::LEFT_SUPER, usage::LEFT_CTRL, usage::LEFT_ALT] {
+        for code in [ENTER, usage::KP_ENTER, ESCAPE, usage::BACKSPACE] {
+            chord(&mut s, &[modifier, code]);
+            let actions = s.take();
+            assert!(answers(&actions).is_empty(), "{modifier} {code}");
+            assert!(keys_to(&actions, 101).is_empty());
+            assert_eq!(typed(&s, 1), Some(1));
+        }
+    }
+    chord(&mut s, &[KEY_B]);
+    chord(&mut s, &[ENTER]);
+    let actions = s.take();
+    assert_eq!(answers(&actions), [(7, Some(b"ab".to_vec()))]);
+    assert!(keys_to(&actions, 101).is_empty());
+}

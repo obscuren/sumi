@@ -274,6 +274,11 @@ impl State {
         }
         let n = self.front;
         let held = self.mods.bits();
+        // A shell shortcut such as Super+Enter must not dismiss the
+        // trusted box and expose subsequent typing to the client.
+        if held & (mods::CTRL | mods::ALT | mods::SUPER) != 0 {
+            return;
+        }
         let Some(b) = slot(n).and_then(|i| self.screens[i].boxes.front_mut()) else {
             return;
         };
@@ -284,13 +289,11 @@ impl State {
             }
             usage::ESCAPE => self.close_box(n, Some(Answer::Cancelled)),
             usage::BACKSPACE => {
+                self.repeat_backspace = true;
                 b.typed.0.pop();
                 self.out.push(Action::Box { screen: n });
             }
             _ => {
-                if held & (mods::CTRL | mods::ALT | mods::SUPER) != 0 {
-                    return;
-                }
                 let shift = if held & mods::SHIFT != 0 {
                     Mods::SHIFT
                 } else {

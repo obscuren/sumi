@@ -665,9 +665,6 @@ impl State {
                 }
                 if boxed {
                     self.hold(e.code, None);
-                    if e.code == crate::keys::usage::BACKSPACE {
-                        self.repeat_backspace = true;
-                    }
                     self.box_key(e.code);
                     return;
                 }

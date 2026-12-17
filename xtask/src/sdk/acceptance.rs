@@ -895,6 +895,13 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     Monitor("sendkey c"),
                     Expect { tag: "windowd", text: "retired launch" },
                     Pause(500),
+                    // Require fresh input on Suzuri after the close. A
+                    // retirement and a terminal repaint alone are ambiguous.
+                    Type("echo ready\n"),
+                    Expect {
+                        tag: "windowd",
+                        text: "size=720x440 serial=1 edit_to_shown=",
+                    },
                     // Ask the administrator on an independent console for
                     // two snapshots of the quiescent, hidden guest editor.
                     Monitor("sendkey ctrl-alt-f1"),

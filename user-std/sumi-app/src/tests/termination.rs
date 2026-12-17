@@ -199,3 +199,118 @@ fn delegate_can_cancel_session_termination_without_quitting() {
     assert_eq!((h.asked, h.aborted), (1, 1));
     assert!(!d.ended());
 }
+
+#[derive(Default)]
+struct Draft(Vec<u8>);
+
+impl Delegate<Vec<u8>> for Draft {
+    fn notify(&mut self, e: Event<Vec<u8>>) {
+        match e {
+            Event::Source(edit) => self.0.extend(edit),
+            Event::WillClose => self.0.clear(),
+            _ => {}
+        }
+    }
+}
+
+fn editing(target: Launch, bytes: &[u8]) -> (Dispatcher<Vec<u8>>, Draft) {
+    let mut d = Dispatcher::new(target);
+    let mut draft = Draft::default();
+    while d.dispatch(&mut draft) {}
+    d.opened();
+    d.focus(true);
+    d.post(target, bytes.to_vec()).unwrap();
+    while d.dispatch(&mut draft) {}
+    (d, draft)
+}
+
+#[test]
+fn peer_cancellation_during_pending_save_retains_both_drafts() {
+    let peer = Instance { serial: 5, ..I };
+    let other = Launch {
+        instance: Some(peer),
+        window: 9,
+        ..L
+    };
+    let (mut a, mut first) = editing(L, b"notes");
+    let (mut b, mut second) = editing(other, b"pixels");
+    let for_peer = |step| Message {
+        instance: peer,
+        ..msg(1, step)
+    };
+    assert!(a.session_message(begin(1)));
+    assert!(b.session_message(for_peer(begin(1).step)));
+    let Some(Event::ShouldTerminate(save)) = a.poll() else {
+        panic!()
+    };
+    assert!(a.decide(save, Vote::Defer));
+    assert_eq!(a.take_vote(), Some(msg(1, Step::Pending)));
+    let Some(Event::ShouldTerminate(cancel)) = b.poll() else {
+        panic!()
+    };
+    assert!(b.decide(cancel, Vote::Cancel));
+    assert_eq!(b.take_vote(), Some(for_peer(Step::Cancel)));
+
+    // The session owner broadcasts Abort even to participants still saving.
+    assert!(a.session_message(msg(1, Step::Abort)));
+    assert!(b.session_message(for_peer(Step::Abort)));
+    for (d, draft, target) in [(&mut a, &mut first, L), (&mut b, &mut second, other)] {
+        assert_eq!(
+            d.poll(),
+            Some(Event::TerminationCancelled(begin(1).attempt))
+        );
+        assert_eq!(d.key_window(), Some(target.window));
+        d.post(target, vec![b'!']).unwrap();
+        while d.dispatch(draft) {}
+    }
+    assert_eq!(first.0, b"notes!");
+    assert_eq!(second.0, b"pixels!");
+
+    assert!(a.session_message(begin(2)));
+    let Some(Event::ShouldTerminate(retry)) = a.poll() else {
+        panic!()
+    };
+    assert!(!a.decide(save, Vote::Allow));
+    assert_eq!(a.take_vote(), None);
+    assert!(a.decide(retry, Vote::Allow));
+    assert_eq!(a.take_vote(), Some(msg(2, Step::Ready)));
+}
+
+#[test]
+fn deferred_close_loss_preserves_draft_and_rejects_reused_window_number() {
+    let (mut old, mut draft) = editing(L, b"unsaved");
+    assert!(old.set_responder(L.window, Some(7)));
+    while old.dispatch(&mut draft) {}
+    old.close();
+    let Some(Event::ShouldClose(token)) = old.poll() else {
+        panic!()
+    };
+    assert!(old.decide(token, Vote::Defer));
+    old.post(L, b"obsolete".to_vec()).unwrap();
+    old.lost();
+    assert_eq!(old.main_window(), None);
+    assert_eq!(old.key_window(), None);
+    assert_eq!(old.responder(), None);
+    assert_eq!(old.poll(), Some(Event::DesktopLost));
+    assert!(old.ended());
+    assert_eq!(old.poll(), None);
+
+    let next = Launch {
+        generation: L.generation + 1,
+        ..L
+    };
+    let mut replacement = Dispatcher::new(next);
+    while replacement.dispatch(&mut draft) {}
+    replacement.opened();
+    while replacement.dispatch(&mut draft) {}
+    replacement.close();
+    let Some(Event::ShouldClose(current)) = replacement.poll() else {
+        panic!()
+    };
+    assert!(!replacement.decide(token, Vote::Allow));
+    assert!(replacement.decide(current, Vote::Cancel));
+    assert_eq!(replacement.post(L, vec![1]), Err(vec![1]));
+    replacement.post(next, vec![b'!']).unwrap();
+    while replacement.dispatch(&mut draft) {}
+    assert_eq!(draft.0, b"unsaved!");
+}

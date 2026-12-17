@@ -13,6 +13,15 @@ use sumi_proto::{dir::publish::LIMIT, screen::mods};
 pub const VIEW: ViewId = ViewId(1);
 const MAX_TABS: usize = 8;
 pub const OPEN_PAGE: usize = 6;
+impl kami::document::Revisioned for Buffer {
+    fn revision(&self) -> u64 {
+        Buffer::revision(self)
+    }
+    fn mark_saved(&mut self, revision: u64) {
+        Buffer::mark_saved(self, revision);
+    }
+}
+
 impl Model for Buffer {
     fn load(bytes: &[u8]) -> Result<Self> {
         Ok(Self::new(

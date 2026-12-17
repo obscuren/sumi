@@ -28,7 +28,10 @@ pub(super) fn account_sessions() -> Vec<(String, String)> {
     (4..=15)
         .map(|n| {
             (
-                format!("desktop session {n} verified"),
+                format!(
+                    "desktop session {n} verified (uid {})",
+                    if n % 2 == 0 { 1001 } else { 1002 }
+                ),
                 format!("desktop session {n} ended, job empty"),
             )
         })
@@ -261,7 +264,10 @@ fn alternating_accounts_require_fresh_frames_and_a_full_drain_each_time() {
     for n in 4..=15 {
         log.extend([
             "dispd protected form Entry".to_string(),
-            format!("logind desktop session {n} verified"),
+            format!(
+                "logind desktop session {n} verified (uid {})",
+                if n % 2 == 0 { 1001 } else { 1002 }
+            ),
             "windowd launcher shortcuts registered".into(),
             "windowd capacity peak Usage { roots: 1, children: 0, mapped: 1,".into(),
             "windowd size=720x440 serial=1".into(),
@@ -280,6 +286,10 @@ fn alternating_accounts_require_fresh_frames_and_a_full_drain_each_time() {
     let lines: Vec<_> = log.iter().map(|line| format!("  1.100 {line}")).collect();
     let mut lines: Vec<_> = lines.iter().map(String::as_str).collect();
     assert_eq!(qemu::replay(&steps, &[], &lines), Ok(true));
+    let saved = lines[1];
+    lines[1] = "  1.100 logind desktop session 4 verified (uid 1002)";
+    assert_ne!(qemu::replay(&steps, &[], &lines), Ok(true));
+    lines[1] = saved;
     // Removing any event in the first session must stall the script.
     for i in 0..lines.len() / sessions.len() {
         let line = lines.remove(i);

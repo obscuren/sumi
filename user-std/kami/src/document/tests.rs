@@ -1,33 +1,48 @@
 use super::*;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
 use sumi::document::{Destination, Prior, StatReply, Version};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Text {
     bytes: Vec<u8>,
-    dirty: bool,
+    revision: u64,
+    saved: u64,
 }
 impl Model for Text {
     fn load(bytes: &[u8]) -> Result<Self> {
         std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
         Ok(Self {
             bytes: bytes.to_vec(),
-            dirty: false,
+            revision: 0,
+            saved: 0,
         })
     }
     fn bytes(&self) -> &[u8] {
         &self.bytes
     }
     fn dirty(&self) -> bool {
-        self.dirty
+        self.revision != self.saved
     }
     fn saved(&mut self) {
-        self.dirty = false;
+        self.saved = self.revision;
+    }
+}
+impl Revisioned for Text {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn mark_saved(&mut self, revision: u64) {
+        self.saved = revision;
     }
 }
 type App = DocumentApp<Text, u64>;
 fn edit(a: &mut App, id: DocumentId) {
     let m = a.model_mut(id).unwrap();
     m.bytes.push(b'!');
-    m.dirty = true;
+    m.revision += 1;
 }
 #[derive(Default)]
 struct Files {
@@ -35,6 +50,7 @@ struct Files {
     pick: Option<Result<u64>>,
     fail: bool,
     commits: usize,
+    rendezvous: Option<(Sender<()>, Receiver<()>)>,
 }
 fn stat(id: u64, bytes: &[u8]) -> StatReply {
     StatReply {
@@ -77,6 +93,10 @@ impl Provider for Files {
     ) -> Result<StatReply> {
         if self.snapshot(*id)?.as_ref().map(Version::prior) != prior {
             return Err(Error::Conflict);
+        }
+        if let Some((started, edited)) = self.rendezvous.take() {
+            started.send(()).unwrap();
+            edited.recv_timeout(TIMEOUT).unwrap();
         }
         if self.fail {
             return Err(Error::Failed);
@@ -306,4 +326,92 @@ fn close_others_requires_a_live_view_and_only_affects_its_window() {
     assert_eq!(app.views(), &[keep, sibling]);
     assert!(app.model(shared.document).unwrap().dirty());
     assert_eq!(app.begin(Close::Others(keep)), Err(Error::Stale));
+}
+
+#[test]
+fn batch_reports_each_refusal_and_focuses_the_last_success() {
+    let mut files = Files::default();
+    files.files.insert(1, b"one".to_vec());
+    files.files.insert(2, vec![255]);
+    files.files.insert(3, b"three".to_vec());
+    let mut app = App::default();
+    let results = app.open_batch(1, &mut files, [1, 4, 2, 3, 1]);
+    let first = results[0].unwrap();
+    let last = results[3].unwrap();
+    assert_eq!(
+        results,
+        [
+            Ok(first),
+            Err(Error::Denied),
+            Err(Error::Invalid),
+            Ok(last),
+            Ok(first)
+        ]
+    );
+    assert_eq!(app.views(), &[last, first]);
+    assert_eq!(app.model(last.document).unwrap().bytes(), b"three");
+}
+
+#[test]
+fn edits_during_publication_survive_failure_and_success() {
+    let mut files = Files::default();
+    files.files.insert(7, b"old".to_vec());
+    let mut app = App::default();
+    let id = app.open(1, &mut files, 7).unwrap().document;
+    edit(&mut app, id);
+    for fail in [true, false] {
+        files.fail = fail;
+        let (started_tx, started_rx) = channel();
+        let (edited_tx, edited_rx) = channel();
+        files.rendezvous = Some((started_tx, edited_rx));
+        let result = app.save_while(id, &mut files, |text| {
+            started_rx.recv_timeout(TIMEOUT).unwrap();
+            text.bytes.push(b'?');
+            text.revision += 1;
+            edited_tx.send(()).unwrap();
+        });
+        let model = app.model(id).unwrap();
+        assert!(model.dirty());
+        if fail {
+            assert_eq!(result, Err(Error::Failed));
+            assert_eq!(model.saved, 0);
+            assert_eq!(files.files[&7], b"old");
+        } else {
+            result.unwrap();
+            assert_eq!(model.saved, 2);
+            assert_eq!(files.files[&7], b"old!?");
+        }
+        assert_eq!(app.file(id).unwrap().version().bytes(), files.files[&7]);
+    }
+    app.save(id, &mut files).unwrap();
+    assert_eq!(files.files[&7], b"old!??");
+    assert!(!app.model(id).unwrap().dirty());
+}
+
+#[test]
+fn revert_restores_shared_committed_bytes_without_acknowledging_external_edits() {
+    let mut files = Files::default();
+    files.files.insert(7, b"old".to_vec());
+    let mut app = App::default();
+    let view = app.open(1, &mut files, 7).unwrap();
+    let id = view.document;
+    let sibling = app.show(View { window: 2, ..view }).unwrap();
+    edit(&mut app, id);
+    app.save(id, &mut files).unwrap();
+    edit(&mut app, id);
+    files.files.insert(7, b"external".to_vec());
+    let ticket = prompt(app.begin(Close::Quit).unwrap());
+    assert_eq!(app.revert(id), Err(Error::Busy));
+    assert_eq!(
+        app.decide(ticket, Decision::Save, &mut files),
+        Err(Error::Conflict)
+    );
+    assert_eq!(app.model(id).unwrap().bytes(), b"old!!");
+    app.revert(id).unwrap();
+    assert_eq!(app.views(), &[view, sibling]);
+    assert_eq!(app.model(id).unwrap().bytes(), b"old!");
+    assert!(!app.model(id).unwrap().dirty());
+    edit(&mut app, id);
+    assert_eq!(app.save(id, &mut files), Err(Error::Conflict));
+    assert_eq!(files.files[&7], b"external");
 }

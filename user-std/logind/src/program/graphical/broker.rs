@@ -316,7 +316,8 @@ impl Logind {
                 s.locked = false;
                 self.desk.stage = Stage::Open;
                 self.desk.until = WAIT_FOREVER;
-                self.say(format_args!("desktop session {number} verified"));
+                let uid = s.account.uid;
+                self.say(format_args!("desktop session {number} verified (uid {uid})"));
                 self.notify_desktop(Kind::Accepted);
             }
             (Stage::Linking, Kind::Linked | Kind::Refused) if m.serial == self.desk.serial => {
