@@ -211,22 +211,41 @@ pub(crate) fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
     machine_command(root, files, cores, false)
 }
 
+/// The x86 run path uses only the locked image selected for this boot.
+/// In particular, never fall back to the shared screenshot disk.
+pub(crate) fn run_command(root: &Path, disk: Option<&Path>) -> Command {
+    let mut cmd = boot_devices(root, &Files::shared(), CORES, true);
+    attach_disk(&mut cmd, Guest::X86, disk);
+    cmd
+}
+
+pub(crate) fn attach_disk(cmd: &mut Command, guest: Guest, disk: Option<&Path>) {
+    let Some(path) = disk else { return };
+    let slot = match guest {
+        Guest::X86 => 3,
+        Guest::Arm => 2,
+    };
+    cmd.args([
+        "-drive",
+        &format!("if=none,id=disk0,format=raw,file={}", Files::arg(path)),
+        "-device",
+        &format!("virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x{slot}"),
+    ]);
+}
+
 /// [`base_command`], where a reset restarts the machine instead if `allow_reset`.
 fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Command {
+    let mut cmd = boot_devices(root, files, cores, allow_reset);
+    attach_disk(&mut cmd, files.guest, Some(&files.disk));
+    cmd
+}
+
+fn boot_devices(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Command {
     if files.guest == crate::guest::Guest::Arm {
         let mut cmd = crate::arm_boot::command(root, files.cpu, cores, &files.vars, &files.esp);
         if !allow_reset {
             cmd.arg("-no-reboot");
         }
-        cmd.args([
-            "-drive",
-            &format!(
-                "if=none,id=disk0,format=raw,file={}",
-                Files::arg(&files.disk)
-            ),
-            "-device",
-            "virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x2",
-        ]);
         return cmd;
     }
     let mut cmd = Command::new(emulator(Guest::X86));
@@ -264,8 +283,7 @@ fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) ->
             "-drive",
             &format!("if=pflash,format=raw,file={}", Files::arg(&files.vars)),
         ])
-        // The ESP as an IDE disk that the firmware boots first, and the virtio disk always at
-        // 00:03.0, without the legacy interface (modern virtio only).
+        // The ESP as an IDE disk that the firmware boots first.
         .args([
             "-drive",
             &format!(
@@ -273,18 +291,7 @@ fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) ->
                 Files::arg(&files.esp)
             ),
         ])
-        .args(["-device", "ide-hd,drive=esp,bootindex=0"])
-        .args([
-            "-drive",
-            &format!(
-                "if=none,id=disk0,format=raw,file={}",
-                Files::arg(&files.disk)
-            ),
-        ])
-        .args([
-            "-device",
-            "virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x3",
-        ]);
+        .args(["-device", "ide-hd,drive=esp,bootindex=0"]);
     cmd
 }
 
@@ -1729,6 +1736,53 @@ mod tests {
             },
         ] {
             assert!(invalid.matches(image, image).is_err());
+        }
+    }
+
+    #[test]
+    fn startup_disk_is_optional_and_independent_of_the_esp() {
+        let root = Path::new("/test");
+        let data = root.join("run/disk.img");
+        for disk in [None, Some(data.as_path())] {
+            let mut arm = crate::arm_boot::command(
+                root,
+                "max",
+                CORES,
+                Path::new("vars.fd"),
+                Path::new("esp"),
+            );
+            attach_disk(&mut arm, Guest::Arm, disk);
+            for (cmd, slot) in [(arm, 2), (run_command(root, disk), 3)] {
+                let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+                assert!(args.iter().any(|arg| arg.starts_with("if=none,id=esp,")));
+                assert!(!args.iter().any(|arg| arg.contains(DISK_IMAGE)));
+                let drives: Vec<_> = args
+                    .iter()
+                    .copied()
+                    .filter(|arg| {
+                        arg.starts_with("if=none,") && !arg.starts_with("if=none,id=esp,")
+                    })
+                    .collect();
+                let devices: Vec<_> = args
+                    .iter()
+                    .copied()
+                    .filter(|arg| arg.starts_with("virtio-blk-pci,") && !arg.contains("drive=esp,"))
+                    .collect();
+                if disk.is_some() {
+                    assert_eq!(
+                        drives,
+                        ["if=none,id=disk0,format=raw,file=/test/run/disk.img"]
+                    );
+                    assert_eq!(
+                        devices,
+                        [format!(
+                            "virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x{slot}"
+                        )]
+                    );
+                } else {
+                    assert!(drives.is_empty() && devices.is_empty());
+                }
+            }
         }
     }
 

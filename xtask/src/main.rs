@@ -436,30 +436,11 @@ fn run() -> Result<ExitCode, String> {
         }
         "run" => {
             let (which, cmdline) = run_profile(console, cmdline);
-            let image = image::build(&root, &cmdline, false, which)?;
-            // A rebuild rewrites sealed sys. Keep that operation local to this checkout
-            // and hold the disk lock from before the sync until QEMU exits.
-            let _disk_lock = kura::lock_run_disk(&root)?;
-            let (disk, message) = kura::keep_run_disk(&root, kura::now_ns(), image.seed())?;
-            if let Some(message) = message {
-                eprintln!("{message}");
-            }
-            // `/sys` into the kept disk, every other volume (the homes) as it is (R92).
-            if let Some(sys) = image.sys() {
-                let r = kura::sync_sys(&disk, sys, kura::now_ns())?;
-                println!(
-                    "xtask: {}: /sys synced ({} written, {} removed, {} kept)",
-                    kura::RUN_DISK,
-                    r.written,
-                    r.removed,
-                    r.kept
-                );
-            }
-            let files = Files {
-                disk,
-                ..Files::shared()
-            };
-            let success = qemu::run(&root, &files, headless, timeout)?;
+            image::build(&root, &cmdline, false, which)?;
+            let path = kura::run_disk_path(&root);
+            let (_disk_lock, disk) = kura::lock_run_disk(&path)?;
+            let cmd = qemu::run_command(&root, disk);
+            let success = qemu::run_machine(cmd, headless, timeout)?;
             Ok(if success {
                 ExitCode::SUCCESS
             } else {

@@ -583,7 +583,6 @@ pub fn launch(
         image::limine_conf(&boot_args, None),
     )
     .map_err(io)?;
-    let seed = image::seed_of(&initrd)?;
     // Separate interactive and automated account sets. Never refresh an x86 disk.
     let state = match (build_only, headless, console) {
         (true, _, _) => dir.join("build"),
@@ -600,34 +599,36 @@ pub fn launch(
     } else {
         kura::run_disk_path(&state)
     };
-    let _lock = kura::lock_disk(&disk)?;
-    let (disk, message) = if fresh {
-        kura::make_image(&disk, kura::RUN_DISK_BYTES, true, kura::now_ns(), &seed)?;
-        (disk, None)
+    // Only explicit build output and disposable scripted boots may be
+    // populated here. Ordinary boots attach the source exactly as found.
+    let (_lock, selected) = if build_only || fresh {
+        let lock = kura::lock_disk(&disk)?;
+        let seed = image::seed_of(&initrd)?;
+        if fresh {
+            kura::make_image(&disk, kura::RUN_DISK_BYTES, true, kura::now_ns(), &seed)?;
+        } else {
+            let (_, message) = kura::keep_disk(disk.clone(), kura::now_ns(), &seed)?;
+            if let Some(message) = message {
+                eprintln!("{message}");
+            }
+        }
+        let synced = kura::sync_sys(&disk, &sys, kura::now_ns())?;
+        println!(
+            "xtask: ARM system at {} ({} written, {} kept)",
+            disk.display(),
+            synced.written,
+            synced.kept
+        );
+        if build_only {
+            return Ok(ExitCode::SUCCESS);
+        }
+        (lock, Some(disk.as_path()))
     } else {
-        kura::keep_disk(disk, kura::now_ns(), &seed)?
+        kura::lock_run_disk(&disk)?
     };
-    if let Some(message) = message {
-        eprintln!("{message}")
-    }
-    let synced = kura::sync_sys(&disk, &sys, kura::now_ns())?;
-    println!(
-        "xtask: ARM system at {} ({} written, {} kept)",
-        disk.display(),
-        synced.written,
-        synced.kept
-    );
-    if build_only {
-        return Ok(ExitCode::SUCCESS);
-    }
     let make = || {
         let mut cmd = machine(&dir, cpu, 4)?;
-        cmd.args([
-            "-drive",
-            &format!("if=none,id=data,format=raw,file={}", disk.display()),
-            "-device",
-            "virtio-blk-pci,drive=data,disable-legacy=on,addr=0x2",
-        ]);
+        qemu::attach_disk(&mut cmd, Guest::Arm, selected);
         Ok::<_, String>(cmd)
     };
     if let Some(lines) = fude {

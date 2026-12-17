@@ -784,10 +784,23 @@ pub fn run_disk_path(root: &Path) -> PathBuf {
     root.join(RUN_DISK)
 }
 
-/// Takes `run/disk.img.lock` under `root` exclusively, as `lock_esp` takes the ESP's lock; held
-/// until the file is dropped.
-pub fn lock_run_disk(root: &Path) -> Result<File, String> {
-    lock_disk(&run_disk_path(root))
+/// Take the run image lock until QEMU exits, including when the device
+/// is absent. Only the guest may inspect the image or resume maintenance
+/// once the startup key has been sampled.
+pub fn lock_run_disk(disk: &Path) -> Result<(File, Option<&Path>), String> {
+    let lock = lock_disk(disk)?;
+    let inspect = |e| format!("cannot inspect {}: {e}", disk.display());
+    let info = match fs::symlink_metadata(disk) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((lock, None)),
+        Err(e) => return Err(inspect(e)),
+        // A dangling link is a host configuration error.
+        Ok(m) if m.is_symlink() => fs::metadata(disk).map_err(inspect)?,
+        Ok(m) => m,
+    };
+    if !info.is_file() || disk.to_str().is_none_or(|s| s.contains([',', ':'])) {
+        return Err(format!("invalid QEMU image path {}", disk.display()));
+    }
+    Ok((lock, Some(disk)))
 }
 
 pub fn lock_disk(disk: &Path) -> Result<File, String> {
@@ -857,14 +870,8 @@ fn legacy_disk(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Makes sure `run/disk.img` under `root` is a Kura disk of this version: kept if it is one;
-/// renamed to `run/disk.img.old` only for a recognized [`legacy_disk`],
-/// and a new [`RUN_DISK_BYTES`] disk made, seeded with `seed` (the image
-/// `run` boots: decision C6). It is the owner's only persistent data, so nothing is lost
-/// unasked: a disk that did not open for another reason (a read or permission error, damage) is
-/// left as it is, and an existing `run/disk.img.old` is never replaced; both are an error that
-/// says what to move. The path, and the message to print if the disk was replaced. Call with
-/// [`lock_run_disk`] held.
+/// Exercise legacy build image handling against synthetic run paths.
+#[cfg(test)]
 pub fn keep_run_disk(
     root: &Path,
     now_ns: u64,
@@ -873,6 +880,7 @@ pub fn keep_run_disk(
     keep_disk(run_disk_path(root), now_ns, seed)
 }
 
+/// Prepare a scratch build image only. Never call on a boot source.
 pub fn keep_disk(
     path: PathBuf,
     now_ns: u64,
@@ -1744,6 +1752,51 @@ mod tests {
     }
 
     #[test]
+    fn startup_disk_stays_missing_and_locked() {
+        let root = temp_dir("missing-startup");
+        let disk = run_disk_path(&root);
+        let (guard, selected) = lock_run_disk(&disk).unwrap();
+        assert_eq!(selected, None);
+        assert!(!disk.exists());
+        let other = File::open(disk.with_extension("img.lock")).unwrap();
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(guard);
+        other.try_lock().unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn startup_disk_is_passed_through_even_when_blank_damaged_or_legacy() {
+        let root = temp_dir("existing-startup");
+        let disk = run_disk_path(&root);
+        fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        for bytes in [
+            vec![0; SECTOR],
+            b"truncated".to_vec(),
+            b"SUMI".repeat(1 << 20),
+        ] {
+            fs::write(&disk, &bytes).unwrap();
+            let (_guard, selected) = lock_run_disk(&disk).unwrap();
+            assert_eq!(selected, Some(disk.as_path()));
+            assert!(fs::read(&disk).unwrap() == bytes);
+            assert!(!disk.with_extension("img.old").exists());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn startup_disk_errors_are_distinct_from_absence() {
+        let root = temp_dir("broken-startup");
+        let disk = run_disk_path(&root);
+        fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("missing.img", &disk).unwrap();
+        assert!(lock_run_disk(&disk).is_err());
+        assert!(disk.is_symlink());
+        assert!(!disk.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn worktrees_never_sync_sys_into_another_checkout() {
         let root = Path::new("/x/os/.worktrees/w");
         assert_eq!(run_disk_path(root), root.join("run/disk.img"));
@@ -1767,6 +1820,11 @@ mod tests {
             disk.write(offset, &torn).unwrap();
             disk.flush().unwrap();
             let before = fs::read(&path).unwrap();
+            {
+                let (_lock, selected) = lock_run_disk(&path).unwrap();
+                assert_eq!(selected, Some(path.as_path()));
+                assert!(fs::read(&path).unwrap() == before);
+            }
             assert!(check_image(&path).is_err());
             assert!(sync_sys(&path, &[], 2).is_err());
             assert!(keep_run_disk(&root, 2, &seed()).is_err());
