@@ -1,0 +1,235 @@
+# KuraFS Stage 6 · Implementation plan
+
+17 December 2026 · Phase 10 · Planned against `c6c61824`
+
+Read the [design](../specs/2026-12-17-sumi-kura-stage6-design.md),
+[format contract](../specs/2026-12-17-sumi-kura-stage6-format.md),
+[recovery contract](../specs/2026-12-17-sumi-kura-stage6-recovery.md)
+and [qualification matrix](2026-12-17-sumi-kura-stage6-qualification.md)
+together. I, R and C identifiers below name matrix rows. All work is pending.
+The [R6 handoff](2026-12-16-sumi-kurafs-review-plan.md#r6-verification-and-stage-6-handoff)
+is the regression floor.
+
+**Owner hold.** Do not launch long tests, including broad performance runs,
+extended fault campaigns, full guest suites or endurance runs, until explicitly
+authorized. Build harnesses and use short focused fixtures independently.
+Keep each outstanding result marked held. Never schedule an automatic run.
+
+## Working order
+
+Use A through N as the integration order. Each checkbox is a reviewable
+increment, not permission to commit. First capture a failing fixture or a
+measured baseline. Make the smallest change that satisfies it and verify
+the result independently. Give shared protocol, dependency, runner and image
+edits one owner at a time. Use isolated synthetic accounts and separate
+disposable images per architecture and case. Protect `run/disk.img`, personal
+pools and credentials. Preserve earlier test controls and evidence.
+
+A precedes format changes. B and C provide writable fixtures. D is the
+authority boundary for E and F. G can use C and D without relocation.
+Build a bounded dispatch primitive in E for F and G, then integrate them
+in H. Design the event and client contracts in D before exposing them in I.
+J can prototype against read-only fixtures after D. K and L require J.
+M integrates J–L with provisioning. N needs all earlier evidence.
+
+For each step run the smallest matching crate and test filter in the
+[matrix runner inventory](2026-12-17-sumi-kura-stage6-qualification.md#runner-inventory).
+Use `sumi-kurafs` for engine cases, `sumi-kurafs-serve` and `sumi-proto`
+for policy and wire cases, the user-std manifest for guest service and
+command host tests, and `xtask` for image and runner fixtures. Add exact
+test names to the evidence as they land. Run affected short guest checks
+where available. Separate development evidence from full qualification.
+
+## 6A · Baseline and independent oracles · C03, C04, C06
+
+- [ ] Pin the unmodified baseline, compiler, emulator, firmware, disk
+  geometry and workload recipes. Record small baseline samples before
+  changing the engine. Preserve the baseline revision for held measurements.
+- [ ] Extend `crates/sumi-kurafs/src/tests/pool.rs` and `sim.rs` with
+  physical stripe reads, attempted writes, dropped flushes, replacement
+  devices and second cuts. Make an intentionally lost acknowledgement
+  fail the independent client model. Keep the existing negative control.
+- [ ] Define matched read, write, namespace, mount and foreground latency
+  benchmarks. Instrument bytes read on open, peak memory and maintenance
+  queue depth. Freeze budgets only after paired baseline evidence exists.
+
+Exit with a reproducible fixture recipe and a demonstrated failing control.
+Do not gate short development work on unauthorized campaigns.
+
+## 6B · Format and admission · I01, I04
+
+- [ ] Add old, new, mixed, malformed and unsupported golden fixtures in
+  `format`, `volume.rs`, `ring.rs` and `purge`. Trace zero writes on refusal.
+- [ ] Pin version and bit assignments, field offsets, bounds and record
+  identifiers. Resolve paired quarantine ledger placement and interrupted
+  update handling before fixing geometry. Check all arithmetic at limits.
+- [ ] Update formatting, opening, offline diagnostics and xtask image probes
+  together. Test both maintenance guards before any selection. Require
+  explicit new-image creation. Keep ordinary new-format writers disabled
+  until allocation and accounting agree in C.
+
+Exit when every reader diagnoses unsupported media without fallback,
+refresh or reformat, and fresh test fixtures round-trip.
+
+## 6C · Duplication, quota and reserve · I01, I08
+
+- [ ] Force a write where only one stripe fits. Extend `chunks.rs`,
+  `alloc.rs`, `data.rs` and `store.rs` for disjoint DUP data. Preserve
+  inline and sparse behavior and the 4 KiB and 128 KiB extent shapes.
+- [ ] Update `quota.rs`, `space.rs`, `pool/projection.rs`, sharing,
+  service release and purge. Reconcile physical costs independently for
+  clones, snapshots, staged work and rollback. Verify every service copy.
+- [ ] Measure and bound emergency capacity independently of the freeing
+  margin and delegated reserve. Test fragmented and nearly full pools.
+  Wire service defaults through host and guest volume creation.
+
+Exit with atomic refusal, matching physical counts and a successful
+freeing operation under pressure. No downgrade on insufficient space.
+
+## 6D · Read-only evidence and health model · I03, I04, I06
+
+- [ ] Reproduce a writable check repairing a bad twin. Split observation
+  from repair in `check.rs` and `check/history.rs`. Trace no writes on
+  diagnosis, including queued side effects and mount-time cleanup.
+- [ ] Walk both stripes, every retained map, pending and detached holders.
+  Reject inconsistent ownership, blind reuse and uncertain authority.
+  Keep unreadable subtrees explicit. Compare against the physical oracle.
+- [ ] Define generation-bound findings, private event fields, pool states
+  and a read-only query interface. Distinguish missing history from success.
+
+Exit with diagnostic fixtures for all five states and unchanged source
+images, including stopped and maintenance-active cases.
+
+## 6E · Deferred repair · I02, I03, C02
+
+- [ ] Verify a read returns correct bytes before the first repair write.
+  Add a bounded queue and cooperative step in `user-std/kurafsd/src`.
+  Cover duplicate requests, queue pressure and service restart.
+- [ ] Revalidate the destination, exact source checksum, current retained
+  ownership and guards under publication serialization. Test stale work
+  after overwrite, purge, rewind, object reuse and policy change.
+- [ ] Inject cuts around repair, flush and reread. Verify independently.
+  Reject aliases as fallback and require consent for different bytes.
+
+Exit when a failed or uncertain repair never destroys the verified source
+or reports a successful repair without proof.
+
+## 6F · Quarantine and relocation · I09, C02
+
+- [ ] Simulate persistent and transient faults. Test exclusion after reboot,
+  earlier-root selection, ledger exhaustion and disagreement.
+- [ ] Reserve a replacement, verify every required range, publish safely
+  and retain old maps. Refuse uncertain relocation. Cut before and after
+  each ledger and mapping transition, including recovery itself.
+- [ ] Audit bootstrap, purge and service-retirement interactions. A retired
+  region cannot satisfy an outstanding wipe. Preserve stopped sources.
+
+Exit when no reopened allocator reuses excluded space and all historical
+readers see their own mappings or explicit damage.
+
+## 6G · Explicit protection conversion · I08, I10
+
+- [ ] Add authorized policy changes and separate conversion preview,
+  start, pause, resume and cancel. Show actual coverage, cost and holds.
+- [ ] Convert bounded live batches with atomic progress. Exercise both
+  directions, concurrent writes, cross-policy clones, policy reversal,
+  snapshots and quota failure. Verify existing history independently.
+
+Exit with truthful partial progress after interruption and no implicit
+rewrite of retained versions.
+
+## 6H · Scheduler and scrub · I05, I06, I11
+
+- [ ] Integrate E–G and scrub with the service dispatch loop. Cap work
+  per turn and measure foreground fairness under sustained maintenance.
+- [ ] Use a fake clock for seven-day idle preference, fourteen-day progress,
+  invalid time, restart, missed periods and manual scrub. Exercise priority
+  local checks and escalation after further damage.
+- [ ] Persist cut identity and conservative coverage. Revisit changed
+  allocations and old maps. Test cancellation, concurrent deletion,
+  checkpoint loss, shutdown and second interruption.
+
+Exit when neither stale progress nor a partial pass can certify a changed
+generation and background work eventually advances.
+
+## 6I · Integrity protocol, status and notices · I07
+
+- [ ] Add bounded, versioned requests in `crates/sumi-proto` and policy
+  checks in `crates/sumi-kurafs-serve`. Test malformed messages, stale
+  pagination, revoked access, cross-owner paths and service isolation.
+- [ ] Implement `INTEGRITY`, status, check, scrub and protection controls
+  in the service and boot-resident `user-std/tools/src/bin/kura.rs`.
+  Verify status does not scan and check cannot repair.
+- [ ] Integrate private events, immediate alerts, login delivery and retry
+  with `privd` and `logind` where applicable. Force ring wrap, notice
+  pressure, missing history and inability to persist diagnostics.
+
+Exit with matching owner, stranger, admin and service observations across
+restart. No raw private paths in public output.
+
+## 6J · Independent rescue startup · R01, I04
+
+- [ ] Inventory both architecture entry paths, early input and boot image
+  dependencies in `xtask` and `user/init`. Prove held Shift is observed
+  before automatic pool mutation, including host-side image refresh.
+- [ ] Boot the minimal console and Fude without installed services or a
+  usable pool. Restrict raw devices to storage authority. Test absent,
+  blank, busy, stopped and degraded disks and failed early services.
+- [ ] Add menu navigation, reasoned disabled actions, target-bound
+  confirmation and independent read-only inspection. Exercise cancellation.
+
+Exit when keyboard recovery and automatic fallback reach an interactive
+console without a full scan, installed system, network or credentials.
+
+## 6K · File recovery and export · R04
+
+- [ ] Implement scoped destination access in recovery only. Reject aliases
+  and device swaps. Exercise KuraFS preservation and FAT32 name collisions,
+  size limits, metadata loss, full media and failed final flush.
+- [ ] Verify exported contents independently. Test partial artifact and
+  damage report pairing, interrupted copies, bulk continuation and failure
+  to write the report. Compare source bytes before and after export.
+
+Exit with both destination formats independently readable and no incomplete
+artifact advertised as a verified file.
+
+## 6L · Trial boot and rewind · R02, R03
+
+- [ ] Separate selected restore, one-shot sealed-system selection and pool
+  rewind. Test incompatible system schemas, failed trial, successful trial
+  and explicit permanent selection. Preserve current home state on trial.
+- [ ] Preview only eligible roots, offer export, validate confirmation
+  against current identity and use the existing slot invalidation order.
+  Test stale twins, purge boundaries, lost acknowledgements and second cuts.
+
+Exit when trial failure leaves the prior default available and no rewind
+can reintroduce a purged or ineligible root.
+
+## 6M · Provisioning and installation · R05, R06
+
+- [ ] Define trusted media verification and payload compatibility fixtures.
+  Reject missing, corrupt and wrong-architecture sources before writing.
+- [ ] Replace `seed_of` credential dependency in `xtask/src/image.rs` and
+  `xtask/src/kura.rs`. Integrate console creation with `accountd`. Inspect
+  final ESP and boot module. Test interrupted setup and missing live accounts.
+- [ ] Exercise preserving reinstall and separately confirmed erase-and-install.
+  Cut through staging, activation and initial account publication. Verify
+  preservation of user files, service state and compatible snapshots.
+
+Exit through the full R06 keyboard journey on both targets. No recreation
+of a lost administrator on an existing installation.
+
+## 6N · Qualification and closeout · R07, C01–C06, all rows
+
+- [ ] Audit the matrix against implemented test names and candidate identity.
+  Record held work explicitly. Run long campaigns only after authorization.
+- [ ] Exercise architecture exchange, stopped-image oracles, original
+  Phase 10 reboot and copy tests, both recovery journeys and all negative
+  controls. Preserve evidence per case and investigate intermittent failures.
+- [ ] Compare measured budgets and review severity dispositions. Update
+  invariants, operator guidance and the Phase 10 handoff with demonstrated
+  guarantees and residual limits. Keep physical qualification separate.
+
+Close only after required evidence, including the authorized 24-hour run,
+is complete. The optional 72-hour extension needs separate authorization.
+No format freeze follows from closure.

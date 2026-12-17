@@ -1,0 +1,177 @@
+# KuraFS Stage 6 disk format and compatibility
+
+17 December 2026 · Decisions Q1, Q7, Q9, Q19–Q23, Q26, Q34. This is a
+design for the next writer. The baseline at `c6c61824` still writes
+`0x0001_0005`. Apply [K1–K11](../../invariants.md), the
+[Stage 5 layout](2026-12-15-sumi-kura-stage5-layout.md) and the
+[purge interlock](2026-12-15-sumi-kura-purge-recovery.md) throughout.
+The policy and safety rules below are required. The proposed encoding
+and relocation algorithm are builder choices subject to fixture review.
+
+## Compatibility boundary
+
+Create fresh development pools. No in-place upgrade or implicit
+reformat on open, recovery, image refresh or a failed compatibility
+check. Incompatible revisions remain permissible until v2. Each requires
+a distinct identifier, explicit diagnosis and old/new refusal tests.
+Do not relabel an existing pool. An unsupported disk is never blank.
+
+The proposed encoding bumps `FORMAT_VERSION` to `0x0001_0006` and requires
+pool incompatibility bit 0 in every newly written slot. Verify that
+the bit remains unassigned before encoding. Update the writer, readers,
+purge recovery and offline checker together. Round-trip labels, both
+rings and maintenance records on both architectures. Reject inconsistent
+revision declarations, unknown mandatory features, invalid profiles,
+noncanonical lengths, overflow and impossible ranges before mutation.
+Preserve existing unknown read-only feature restrictions. Neither an
+older fallback slot nor a request to rewind permits ignoring an unsupported
+active format. Check both maintenance fences before selecting any root.
+
+Keep 4 KiB blocks, little-endian fields, BLAKE3-256, logical addresses,
+96-byte block pointers and the existing 1- or 32-block data extent
+shapes. Never persist host pointers, enum layout or native-width sizes.
+Pin exact record IDs, byte offsets, maxima, zero padding and malformed
+fixtures in the codec change before enabling creation. Audit every
+independent decoder, including stopped-image tools.
+
+## Volume policy and placement
+
+The proposed `TY_VOLUME` extension follows the warning field in
+[volume.rs](../../../crates/sumi-kurafs/src/volume.rs). At
+`o = 1 + name_length`, store `copies` at `o+305` as a byte (1 or 2),
+sixteen bytes total for the extension with seven zero bytes followed by
+a nonzero monotonic u64 policy generation. Total length is
+`322 + name_length`. Reject wrap. Keep the volume ID allocator item
+unchanged. Capture policy identity for staged work and check it again
+at publication. Only authorized administration can change policy.
+
+* New account and persistent service volumes default to two copies.
+  Apply the same rule to host provisioning and guest creation. Ordinary
+  homes, sealed system content and disposable storage default to one.
+* SYSTEM and META remain DUP. Small inline data inherits metadata
+  protection. Holes have no allocation. DATA accepts SINGLE or DUP.
+  The chunk map in **each referring root** determines actual redundancy.
+  Never infer it from today's volume policy or edit a shared mapping
+  merely to change a policy.
+* Extend [chunk placement](../../../crates/sumi-kurafs/src/chunks.rs)
+  to reserve both full stripes together. Prefer opposite halves, require
+  non-overlap and preserve space for future DUP metadata. Count only
+  eligible physical runs after excluding holds, retired regions and
+  reserves. Separation on one disk cannot survive whole-device loss.
+* Require the selected policy for newly materialized data. A clone into
+  a stricter policy must materialize insufficiently protected extents
+  before publication or refuse. Preserve the stronger protection of
+  already shared bytes. On insufficient room return NoSpace without
+  publishing partial file changes or silently weakening protection.
+
+## Conversion and accounting
+
+A policy change governs future writes. An explicit conversion rewrites
+live extents by copy-on-write, including an explicit downgrade before
+reclaiming surplus copies. Keep prior snapshot and retained-root maps
+intact. Revalidate object generation, source pointer, policy and holders
+before replacing each batch. Changed objects require a fresh comparison.
+Persist progress with the same commit as the replacements. Interrupted
+or cancelled work leaves completed batches valid. Report coverage from
+actual mappings and verify the final live set before claiming completion.
+A policy reversal invalidates stale conversion work.
+
+Extend [reservations](../../../crates/sumi-kurafs/src/alloc.rs) to track
+SINGLE and DUP data separately. Charge allocated blocks multiplied by
+stripe count and block size, once per physical allocation under the
+existing Stage 5 holder and history rules. For example, a 32-block DUP
+extent costs 256 KiB before metadata. One extra snapshot reference adds
+no new data allocation. Preserve exemptions, manual catalogue costs,
+dead-list settlement, detached trees and pending release. Count new and
+old allocations during conversion until eligible release. Reconcile
+independently against every mapped stripe, including unused capacity
+inside allocated chunks. Keep logical length separate from charges.
+
+Reserve bounded emergency capacity exclusively for approved recovery
+operations. Persist the configured physical block budget and account
+for outstanding recovery reservations across restart. Exclude it from
+ordinary growth, conversion and delegated spending. Preserve the freeing
+margin and delegated reserve independently. Prove a suitable temporary
+allocation actually fits before starting. On exhaustion leave the source
+intact and report incomplete recovery. Size the budget using measured
+small-pool and fragmented relocation cases before enabling the writer.
+
+## Persistent records
+
+Proposed storage uses checksummed DUP metadata with distinct item types
+and bounded pages. The table specifies semantic fields. Each job binds
+to a pool UUID and unique operation ID. A commit number alone can be
+reused after rewind. Bind progress to root identity and map generation
+as well. Reject duplicate keys, invalid transitions and out-of-range
+cursors. Progress can never authorize storage mutation on its own.
+
+| Record | Identity and content | Restart rule |
+|---|---|---|
+| Integrity | Volume UUID, object identity, data generation, length, verified coverage, last complete verification time, repair outcome and damage ranges with expected checksum | Ignore stale positive evidence. Preserve unresolved findings until verified or retired with the object. |
+| Scrub | Run ID, retained root and map identities, phase, tree key, stripe index, verified work, changes requiring revisit, completion time | Resume only proven coverage. Revisit changed and newly reachable allocations and both stripes. Restart uncertain sections. |
+| Conversion | Volume, policy generation, target count, object and extent cursor, completed work and outstanding work | Recheck actual mappings and revisit concurrent changes. |
+| Repair or relocation | Device UUID, old mapping, extent identity, expected checksum, destination reservation, phase and verification result | Rebuild authority from current ownership before retry. Never trust a cached good source. |
+| Device quarantine | Device UUID, physical start and length, incident identity, reason, recurrence evidence and retirement state | Apply exclusions before allocation, including after rewind. Uncertain exclusions prohibit writes. |
+
+Bound range tracking by coalescing or conservatively downgrading coverage
+to unknown. Never discard unresolved damage as a successful verification.
+Retain the private bounded Stage 5 event and notice schema separately.
+The event ring can wrap without clearing a finding. Do not copy private
+file bytes or credentials into job records. Include auxiliary records
+in purge and service-retirement review.
+
+A scrub establishes coverage for an identified cut. Include retained
+maps, detached work and allocation reconciliation. Distinguish later
+changes in status. Keep checkpoint writes from indefinitely extending
+the same pass. Avoid a mandatory full history walk merely to show the
+recovery menu. Bound memory by paging work and measuring geometry-sized
+structures separately at 1 TiB.
+
+## Repair, quarantine and relocation
+
+1. Fence against purge, conversion and conflicting publication. Establish
+   complete retained ownership including old maps, blind slots, uncertain
+   bitmap holds and detached work. An unreadable root or inconsistent
+   holder list cannot authorize repair, wipe, reuse or free.
+2. On confirmed localized damage, read an independent source and verify
+   the exact expected bytes against the trusted parent. Recheck identity
+   under serialization. K1 allows overwriting only the bad copy with
+   exactly those bytes. Flush and independently reread before recording
+   success. A shared physical address provides no independent fallback.
+3. On repeated failure, durably exclude the affected device range before
+   resuming allocation. Preserve all references. Distinguish hardware
+   quarantine from Stage 5 pending wipe. A failed service wipe remains
+   outstanding even if the device range is permanently retired.
+4. Proposed relocation uses a fresh stripe for a whole affected chunk.
+   Reserve and verify every required allocated range against its trusted
+   checksum, flush, then publish the replacement mapping through normal
+   copy-on-write commit ordering. Serialize or restart on intervening
+   writes. Cover bootstrap maps too. Refuse any mapping change whose
+   consumers cannot be enumerated or whose valid contents cannot be
+   reconstructed. Never patch immutable historical roots.
+5. Old roots continue to resolve their own maps. Preserve the old stripe
+   and every associated hold until all references expire safely. Report
+   residual degraded history. A quarantined range remains excluded even
+   after its last reference disappears. Never report a purge complete
+   if a required physical copy could not be overwritten and flushed.
+
+The exclusion list must survive selection of an earlier root. Proposed
+implementation uses a separate paired device ledger outside rewindable
+trees, with reserved geometry, generation, checksum, pool and device
+identity, and bounded capacity. Both copies must agree before writable
+open. Persist additions to both and flush before resuming allocation.
+On disagreement, exhaustion or loss, stop mutation and preserve the
+source. Specify recovery for interrupted ledger publication and prove
+non-overlap with labels, rings and both maintenance fences before fixing
+offsets. Never clear a quarantine by aging out history.
+
+## Evidence required before integration
+
+Use golden previous/new images, unsupported and mixed declarations,
+stripe aliasing and wrong-profile fixtures. Compare physical usage to
+the independent oracle under sparse writes, sharing, downgrade, quota
+refusal, conversion and purge. Inject lost acknowledgements and cuts
+around reservation, each ledger write, destination flush, map publication
+and release, then cut again during recovery. Rewind across a quarantine
+and verify no allocation intersects it. Check stopped images on both
+architectures. Long campaigns remain on hold until explicitly authorized.

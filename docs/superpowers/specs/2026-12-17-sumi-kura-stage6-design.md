@@ -1,0 +1,216 @@
+# KuraFS Stage 6 · Integrity and recovery
+
+17 December 2026 · Phase 10 · Design decisions Q1–Q34
+
+This is the implementation contract for the development filesystem. The owner
+settled the numbered choices. Mechanisms and example commands below are
+engineering proposals where those choices leave room. No Stage 6 result is
+claimed here. The baseline is `c6c61824`, including the
+[filesystem review](../plans/2026-12-16-sumi-kurafs-review-plan.md#r6-verification-and-stage-6-handoff).
+
+| Read alongside | Responsibility |
+| --- | --- |
+| [Disk format](2026-12-17-sumi-kura-stage6-format.md) | Representation, allocation, compatibility and durable transitions |
+| [Recovery](2026-12-17-sumi-kura-stage6-recovery.md) | Startup, authority, failure handling and recovery actions |
+| [Implementation plan](../plans/2026-12-17-sumi-kura-stage6-plan.md) | Dependencies, work boundaries and regression checks |
+| [Qualification matrix](../plans/2026-12-17-sumi-kura-stage6-qualification.md) | Evidence needed to close Phase 10 |
+
+## Scope and precedence
+
+Keep [K1–K11](../../invariants.md#16-kura-phase-10), the
+[original design](2026-12-11-sumi-phase10-kurafs-design.md), the
+[Stage 5 layout](2026-12-15-sumi-kura-stage5-layout.md) and the
+[purge protocol](2026-12-15-sumi-kura-purge-recovery.md). This stage
+supersedes immediate repair on read, the single-copy-only data policy and
+the shell-only recovery experience. It adds recovery-only access to a
+second disk. Keep the console and storage service usable without the desktop.
+
+General second pools, device adoption, send, mirrors across devices, the
+update service and serial rescue stay in Phase 10b. Defer encryption,
+the graphical installer and Files integration. Reinstallation from trusted
+media and initial console provisioning are in scope. A checksum establishes
+agreement with an expected value. It cannot authenticate installation media.
+
+## Q1, Q19–Q23, Q26, Q34 · Protection and capacity
+
+Keep two metadata copies. Use a volume policy of `copies=1` or `copies=2`
+for newly allocated file data. Inline payload inherits the tree's protection.
+Default `service/accountd` and persistent `service/NAME` state to two.
+Homes, sealed system content, ordinary volumes and disposable data default
+to one. Explicitly classify service storage at provisioning. A shared
+`var` directory is insufficient evidence of service ownership. Copies on
+one device improve recovery from local damage. Device loss still needs
+an independent backup.
+
+| Operation | Guarantee |
+| --- | --- |
+| Allocate | Reserve all required stripes and transition costs before mutation. Refuse insufficient capacity without silently reducing protection. |
+| Account | Show logical size, physical charge, protection overhead and available space separately. Preserve Stage 5 sharing, automatic exemptions, manual history, pending holds and settlement. |
+| Change policy | Require administrative authority. Show existing coverage separately from policy. Rewriting an extent uses the new policy. |
+| Convert | Explicit resumable job in either direction. Report progress, remaining cost and pinned historical copies. Do not silently rewrite snapshots or discard their sole good copy. |
+| Quarantine | Persist suspect regions outside allocatable space. Revalidate every reference before relocation. Keep an unresolved finding when relocation is unsafe. |
+| Reserve | Carve out bounded recovery capacity separately from the freeing margin, delegated reserve and volume guarantees. Only validated recovery work can spend it. |
+
+Size the reserve from measured transition costs before enabling recovery writes.
+Refuse work that cannot fit. Never borrow the freeing margin to finish a job.
+Use fresh disposable pools for this incompatible revision. Until v2,
+incompatible changes remain permitted. No v1 freeze or release-candidate
+promise. Never silently convert or erase an existing disk.
+
+## Q2–Q4 · From a failed read to a verified repair
+
+1. Verify the requested unit against the trusted parent before exposing bytes.
+   Try its independent twin on failure. Return verified bytes immediately when
+   available. Record the failed replica separately. With no verified source,
+   return `IO` for the affected range and preserve access to independent ranges.
+2. Enqueue a bounded finding keyed by pool, retained root, volume incarnation,
+   object, data generation, logical range, birth, expected checksum and bad
+   replica as applicable. Preserve structural identities even without a path.
+   Coalesce repeats. On overflow mark coverage incomplete and schedule rescan.
+3. For file recovery, search permitted retained versions for independent bytes
+   matching **the entire damaged verification unit** against its expected
+   checksum. A shared pointer offers no second source. A name match, matching
+   length or a valid checksum for different bytes cannot authorize repair.
+   Offer differing content through explicit restore with fresh authority.
+4. Serialize with publication. Recheck both maintenance guards, root selection,
+   old maps, complete retained ownership, source bytes, destination identity,
+   current damage and exclusive access to the write. Never use a diagnostic
+   record as write authority. Drop stale requests and re-evaluate changed
+   mappings. Unreadable roots, inconsistent owners and uncertain writes
+   prevent mutation. Retain blind slots and uncertain bitmap holds.
+5. For K1 in-place repair, write only the bad copy with exactly the bytes
+   named by its parent. Flush and independently reread from storage. Preserve
+   the source. Report success only after verification. Reopen and re-evaluate
+   after uncertain completion. Never publish speculative success.
+6. On failed verification stop repeated in-place writes. Prioritize a local
+   check, expand to a full scrub if further damage appears, quarantine
+   recurring faults and attempt safe relocation. Multiple regions warrant a
+   persistent device warning. Safety takes priority over completing a repair.
+
+A 128 KiB extent with one expected digest has 128 KiB verification granularity.
+Do not claim to know which 4 KiB page failed. Holes have defined zero contents.
+A verified cache hit cannot prove a second physical copy was read. Retain
+generation-specific executable handles and invalidate stale integrity evidence
+on content changes. A repair that restores identical bytes leaves user content
+and its modification time unchanged.
+
+| Q3 pool state | Permitted operation |
+| --- | --- |
+| Healthy | Normal service with no known outstanding fault. Show coverage and last scrub separately. |
+| Degraded | Localized faults. Continue safe independent service, report affected ranges and pending work. |
+| Read-only | A trustworthy view exists but mutation is unsafe. Expose only validated content. |
+| Stopped | No safe view or maintenance forbids selection. No ordinary open, browse, repair, rewind or allocation. |
+| Unavailable | No usable device. Bound requests and preserve uncertainty across reconnect. |
+
+Re-evaluate after each transition. Clear a finding only with matching evidence.
+A restart, trimmed log or missing record cannot improve health. Reopen through
+the ordinary guard checks before restoring write access. Loss of required
+system or account state can require recovery even with a readable pool.
+
+## Q6–Q8, Q24 · Online maintenance
+
+| Surface | Contract |
+| --- | --- |
+| `kura status [PATH]` | Read recorded evidence with scope, age, coverage, active work and uncertainty. No implicit scan. |
+| `kura check` | Strictly read-only diagnosis. No repair, log append, checkpoint, allocation or timestamp write to the source. |
+| `kura scrub` | Administrator starts online verification with safe deferred repairs. Support progress, pause, resume and cancel. |
+| `kura set copies=2 VOLUME` and `kura protect VOLUME` | Proposed separate policy change and conversion interfaces. Preview cost and confirm a reduction. |
+
+The existing [checker](../../../crates/sumi-kurafs/src/check.rs) can repair
+during writable checks. Split observation from mutation. An observation
+must distinguish a bad twin from a completed repair. Supply a write-denying
+disk adapter for offline inspection. Online diagnostic requests cannot
+enqueue writes as a side effect. Compare independent physical read counts
+with logical units verified.
+
+Scrub every reachable data and metadata copy, old mappings, retained slots,
+history, snapshots, staged and detached work, allocation and pending state.
+Recompute allocation independently and reconcile ownership. Exclude unused
+payload. Do not certify a tree whose descendants were inaccessible. Separate
+**scan completed** from **all findings resolved**.
+
+Use a cooperative scheduler in `kurafsd`. Service critical safety work
+first, then queued repairs, ordinary requests, scrub and conversion, then
+optional housekeeping. Bound bytes, requests, elapsed work and memory per
+turn. Guarantee foreground opportunities under repair load and maintenance
+progress under sustained foreground work. Yield outside publication. Pause
+at safe boundaries for purge, shutdown and cancellation. Do not hold an
+unbounded list of paths or pin all history indefinitely.
+
+Schedule seven days after the last successful scrub. Prefer idle windows.
+At fourteen days make low-priority progress even on a busy machine. Use
+monotonic timing for dispatch and validated wall time for persisted age.
+For missing evidence, schedule initial verification. For invalid or regressed
+time, advertise unknown age and allow manual and paced background work.
+Coalesce overdue requests. Failed scans cannot reset the success clock.
+
+Bind progress to a validated coverage set. Persist completed work only after
+verification. Revalidate identities and revisit changed or newly allocated
+units before certifying them. If coverage cannot be reconciled, restart the
+affected portion conservatively. Report the generation covered and pending
+changes separately. Exclude self-generated progress churn from the completion
+criterion while checking its records on read. Restart and cancellation leave
+incomplete evidence visibly incomplete.
+
+## Q9–Q10 · Integrity evidence and privacy
+
+Expose `INTEGRITY` through the file service on a currently authorized
+handle. Bind responses and bounded detail pages to the same incarnation,
+generation and evidence revision. Restart pagination on change. Recheck
+authority on follow-up actions. Include time validity, coverage, expected
+protection, known failures, repair outcome and permitted restore candidates.
+
+| File result | Minimum evidence |
+| --- | --- |
+| Unknown | Evidence unavailable, inconsistent or stale |
+| Never verified | Known generation with no completed verification |
+| Partially verified | Verified subset of current contents |
+| Verified | All content of this generation verified with no outstanding content failure |
+| Damaged | Known unresolved unreadable range, even if other bytes verify |
+| Repaired and verified | Repair reread succeeded and full current content is verified |
+
+Report replica health separately. A file can be readable with reduced
+redundancy. Coalesce ordinary successful reads. Keep bounded per-file
+summaries and durable unresolved range evidence separately from the
+diagnostic ring. If detail capacity runs out, retain an incomplete marker
+and require rechecking. Never infer clean from eviction. Avoid writes on
+every read and per-block timestamp tables.
+
+Reuse the Stage 5 private event sequence, 10,000-record ring, separate
+notice queue and acknowledgement protocol. Preserve time validity, owner
+isolation, coalescing, dropped counts and retry. Never place raw private
+paths or contents in public diagnostics. Resolve paths under current rights.
+Keep health reporting possible in memory when persistent writes are unsafe.
+
+| Event | Audience |
+| --- | --- |
+| Successful scheduled scrub or corrected metadata | Private history and status |
+| Repaired user contents | Owner notice and administrative history |
+| Unrecoverable file | Immediate private owner notice and administrative alert |
+| Repeated corruption | Persistent administrative warning |
+| Read-only transition | System-wide warning without private details |
+| Unsafe startup | Recovery console |
+
+Deliver pending notices after authenticated login. An administrator may see
+pool findings without inheriting access to private files or service storage.
+Preserve F1 and K9 in normal operation. No new raw disk handle for the CLI.
+
+## Q5, Q11–Q18, Q25 · Recovery
+
+Hold Shift at startup for a local text menu and advanced shell. Boot the
+same independent set automatically when the installed system cannot safely
+start. The [recovery contract](2026-12-17-sumi-kura-stage6-recovery.md)
+covers temporary system selection, explicit whole-pool rewind, KuraFS and
+FAT32 export, partial files, trusted-media reinstall, erase and install,
+target confirmation and first administrator provisioning. Retire the ESP
+credential copy. Never synthesize missing accounts on an existing pool.
+
+## Q27–Q34 · Completion
+
+Require both architectures, cross-architecture exchange, measured budgets,
+1 TiB geometry, fault injection, real console journeys, independent evidence
+and severity triage per the [matrix](../plans/2026-12-17-sumi-kura-stage6-qualification.md).
+**All long tests are on hold until the owner explicitly authorizes them.**
+A held required test remains outstanding. The 24-hour endurance run is
+required for final qualification and the 72-hour extension is optional.
+Physical-device claims need separate hardware evidence.
