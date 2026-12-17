@@ -61,6 +61,8 @@ mod pool;
 pub mod purge;
 pub mod quota;
 pub mod recovery;
+mod repair;
+pub use repair::RepairStatus;
 mod ring;
 mod snapshot;
 mod space;

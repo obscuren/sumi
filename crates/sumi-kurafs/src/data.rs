@@ -390,7 +390,7 @@ impl<D: Disk> Pool<D> {
         buf: &mut [u8],
     ) -> Result<usize, Error> {
         self.usable()?;
-        self.read_in(vol.into(), obj, offset, buf)
+        self.read_in(vol.into(), None, obj, offset, buf)
     }
 
     /// Read bytes from a pinned cut, even while the live object is dirty or gone.
@@ -402,17 +402,19 @@ impl<D: Disk> Pool<D> {
         buf: &mut [u8],
     ) -> Result<usize, Error> {
         let view = self.saved_view(reader)?;
-        self.read_in(view, obj, offset, buf)
+        self.read_in(view, Some(reader.id().number), obj, offset, buf)
     }
     fn read_in(
         &mut self,
         view: crate::snapshot::View,
+        snapshot: Option<u64>,
         obj: ObjId,
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, Error> {
         let vol = view.vol;
-        let size = self.file_inode_in(view, obj)?.size;
+        let inode = self.file_inode_in(view, obj)?;
+        let size = inode.size;
         let left = size.saturating_sub(offset);
         let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
         let Some(out) = buf.get_mut(..n).filter(|o| !o.is_empty()) else {
@@ -430,6 +432,30 @@ impl<D: Disk> Pool<D> {
             }
             copy_overlap(out, offset, 0, &v);
         }
+        let identity = if crate::format::STAGE6 && !self.store.is_read_only() {
+            let volume = match snapshot {
+                Some(number) => {
+                    self.history
+                        .catalogue
+                        .rows
+                        .get(&(vol.0, number))
+                        .ok_or(Error::NotFound)?
+                        .volume
+                }
+                None => self.vol(vol)?.uuid,
+            };
+            Some(crate::FileRange {
+                volume,
+                object: obj,
+                owner: inode.uid,
+                data_generation: inode.data_gen,
+                offset: 0,
+                length: size,
+                snapshot,
+            })
+        } else {
+            None
+        };
         // The extents that may hold [offset, end): from the start of offset's window.
         let mut from = extent_key(obj, offset - offset % WINDOW);
         let to = extent_key(obj, end);
@@ -446,7 +472,14 @@ impl<D: Disk> Pool<D> {
                 // `k.off < MAX_FILE`: no overflow.
                 covered = k.off + u64::from(p.blocks) * PAGE;
                 if covered > offset {
-                    let bytes = self.read_extent(vol, obj, &p)?;
+                    let file = identity.map(|id| crate::FileRange {
+                        offset: k.off,
+                        ..id
+                    });
+                    let bytes = self
+                        .store
+                        .read_for(&p, file)
+                        .map_err(|e| in_vol(e, vol, Some(obj)))?;
                     copy_overlap(out, offset, k.off, &bytes);
                 }
             }

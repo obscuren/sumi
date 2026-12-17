@@ -27,6 +27,18 @@ pub struct Cut {
     pub pool_root: BlockPtr,
 }
 
+impl Cut {
+    pub(crate) fn of<D: Disk>(pool: &Pool<D>) -> Result<Self, Error> {
+        Ok(Self {
+            pool: pool.uuid(),
+            device: pool.selected_device()?.uuid,
+            commit: pool.last_commit(),
+            chunk_root: written_root(&pool.chunk_tree)?,
+            pool_root: written_root(&pool.pool_tree)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     Open(OpenError),
@@ -239,13 +251,7 @@ pub fn diagnose(disk: &mut impl Disk) -> Diagnosis {
         // twin is the evidence that this cut has lost redundancy.
         missing_twin =
             (0..RING_SLOTS).any(|pos| pool.ring.counted(0, pos) != pool.ring.counted(1, pos));
-        cut = Some(Cut {
-            pool: pool.uuid(),
-            device: pool.selected_device().map_err(Failure::Inspect)?.uuid,
-            commit: pool.last_commit(),
-            chunk_root: written_root(&pool.chunk_tree).map_err(Failure::Inspect)?,
-            pool_root: written_root(&pool.pool_tree).map_err(Failure::Inspect)?,
-        });
+        cut = Some(Cut::of(&pool).map_err(Failure::Inspect)?);
         pool.check().map_err(Failure::Inspect)
     })();
 

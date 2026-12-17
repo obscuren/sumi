@@ -774,6 +774,7 @@ impl<D: Disk> Pool<D> {
         // makes (R32): the rebuilt chunks', then those of every chunk changed.
         pool.reserve_rebuilt(rebuilt);
         pool.reserve_freed_pages();
+        pool.bind_repairs(true);
         Ok(pool)
     }
 
@@ -1472,6 +1473,7 @@ impl<D: Disk> Pool<D> {
         self.freed_pages = 0;
         self.space_rebuilt = None;
         self.after_durable();
+        self.bind_repairs(false);
         self.policy.changed();
         Ok(k)
     }
