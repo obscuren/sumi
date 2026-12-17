@@ -18,6 +18,30 @@ const ENSO: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
+// Matching uses the same lowercase strings as Launcher::filter. Map back
+// by scalar count because lowercase can expand a character (e.g. İ).
+fn matched_bytes(name: &str, query: &str) -> Option<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    let lower = name.to_lowercase();
+    let offset = lower.find(query)?;
+    let first = lower[..offset].chars().count();
+    let limit = first + query.chars().count();
+    let mut chars = 0;
+    let mut start = 0;
+    for (i, ch) in name.char_indices() {
+        if chars <= first {
+            start = i;
+        }
+        chars += ch.to_lowercase().count();
+        if chars >= limit {
+            return Some(start..i + ch.len_utf8());
+        }
+    }
+    None
+}
+
 struct Brush<'a, 'p> {
     canvas: Canvas<'p>,
     text: &'a mut Text,
@@ -44,11 +68,24 @@ impl Brush<'_, '_> {
         invert: bool,
     ) -> Result<(), Error> {
         let face = if bold { Face::Title } else { Face::Ui };
+        self.draw_label(r, s, face, center, invert, None)
+    }
+    fn draw_label(
+        &mut self,
+        r: Rect,
+        s: &str,
+        face: Face,
+        center: bool,
+        invert: bool,
+        emphasis: Option<std::ops::Range<usize>>,
+    ) -> Result<(), Error> {
         let shape = |s| layout_primary(s, face, self.theme.ui_size, 1);
         let mut line = shape(s)?;
+        let mut visible = s.len();
         if line.width() > r.w {
             let available = r.w.saturating_sub(shape("…")?.width());
-            line = shape(&format!("{}…", &s[..line.prefix(available)]))?;
+            visible = line.prefix(available);
+            line = shape(&format!("{}…", &s[..visible]))?;
         }
         let x = r.x
             + if center {
@@ -57,17 +94,36 @@ impl Brush<'_, '_> {
                 0
             };
         let y = r.y + (r.h as i32 - line.height() as i32) / 2;
+        let color = Color::rgb(if invert {
+            self.theme.paper
+        } else {
+            self.theme.ink
+        });
         self.canvas.with_clip(r, |c| {
-            self.text.draw(
-                c,
-                (x, y),
-                &line,
-                Color::rgb(if invert {
-                    self.theme.paper
-                } else {
-                    self.theme.ink
-                }),
-            )
+            self.text.draw(c, (x, y), &line, color)?;
+            if let Some(span) = emphasis.filter(|m| m.start < visible) {
+                // Use the painted line's grapheme boundaries, including for
+                // a partial cluster match. Keep the ellipsis unmarked.
+                let edge = |byte| {
+                    (0..=line.width())
+                        .find(|&w| line.prefix(w) >= byte)
+                        .unwrap_or(line.width())
+                };
+                let first_end = edge(span.start + 1);
+                let before = line.prefix(first_end.saturating_sub(1));
+                let left = edge(before);
+                let right = edge(span.end.min(visible));
+                c.fill(
+                    Rect::new(
+                        x + left as i32,
+                        y + line.baseline() as i32 + 2,
+                        right - left,
+                        1,
+                    ),
+                    color,
+                );
+            }
+            Ok(())
         })
     }
 }
@@ -236,6 +292,7 @@ impl Launcher {
             b.label(Rect::new(18, 260, w - 36, 28), hint, true, false, false)?;
             return Ok(());
         }
+        let query = self.query.trim().to_lowercase();
         let mut empty = true;
         for (row, (index, item)) in self.visible().enumerate() {
             empty = false;
@@ -244,29 +301,51 @@ impl Launcher {
             if active {
                 b.canvas.fill(Rect::new(10, y, w - 20, 26), rgb(theme.ink));
             }
-            let title = if self.pinned(item.id) {
-                format!("• {}", item.title)
+            b.field(Rect::new(18, y + 3, 20, 20), false, false);
+            if item.available {
+                b.canvas
+                    .outline(Rect::new(21, y + 8, 14, 10), rgb(theme.ink));
+                b.canvas.fill(Rect::new(22, y + 10, 12, 1), rgb(theme.ink));
             } else {
-                item.title.clone()
+                b.canvas.fill(Rect::new(27, y + 7, 2, 8), rgb(theme.ink));
+                b.canvas.fill(Rect::new(27, y + 17, 2, 2), rgb(theme.ink));
+            }
+            let pin = if self.pinned(item.id) { "• " } else { "" };
+            let origin = if item.home { "Home  " } else { "System  " };
+            let source = if !item.available {
+                if item.problem.is_empty() {
+                    "Unavailable"
+                } else {
+                    &item.problem
+                }
+            } else if matched_bytes(&item.title, &query).is_none()
+                && matched_bytes(&item.directory, &query).is_none()
+                && matched_bytes(&item.bundle, &query).is_some()
+            {
+                &item.bundle
+            } else {
+                &item.directory
             };
-            b.label(Rect::new(18, y, 192, 26), &title, true, false, active)?;
-            b.label(
-                Rect::new(220, y, w - 240, 26),
-                &format!(
-                    "{}  {}",
-                    if item.home { "Home" } else { "System" },
-                    if item.available {
-                        &item.directory
-                    } else if item.problem.is_empty() {
-                        "Unavailable"
-                    } else {
-                        &item.problem
-                    }
+            for (rect, prefix, name, face) in [
+                (
+                    Rect::new(44, y, 166, 26),
+                    pin,
+                    item.title.as_str(),
+                    Face::Title,
                 ),
-                false,
-                false,
-                active,
-            )?;
+                (Rect::new(220, y, w - 240, 26), origin, source, Face::Ui),
+            ] {
+                let emphasis = matched_bytes(name, &query)
+                    .map(|m| m.start + prefix.len()..m.end + prefix.len());
+                b.draw_label(
+                    rect,
+                    &format!("{prefix}{name}"),
+                    face,
+                    false,
+                    active,
+                    emphasis,
+                )?;
+            }
         }
         if empty {
             b.label(
@@ -534,4 +613,13 @@ impl Bar {
         }
         Ok(())
     }
+}
+
+#[test]
+fn lowercase_offsets_follow_source_characters() {
+    assert_eq!(matched_bytes("İnTeRn", "te"), Some(3..5));
+    assert_eq!(matched_bytes("İnTeRn", "\u{307}"), Some(0..2));
+    assert_eq!(matched_bytes("Key", "ey"), Some(3..5));
+    assert_eq!(matched_bytes("ΟΣ", "ς"), Some(2..4));
+    assert_eq!(matched_bytes("Editor", ""), None);
 }

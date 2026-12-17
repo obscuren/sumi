@@ -199,6 +199,10 @@ impl Live {
             return Err(sumi_proto::UNAVAILABLE);
         }
         match h.ordinal {
+            SetTitle::OP if features & FEATURE_TITLE != 0 => {
+                // Publication rebuilds the caption and damages the outer frame.
+                self.title = SetTitle::decode(msg)?.title;
+            }
             SetShape::OP if features & FEATURE_SHAPE != 0 && self.state.geometry.role == 0 => {
                 let q = SetShape::decode(msg)?;
                 if self.resize_at.is_some() || self.covered {

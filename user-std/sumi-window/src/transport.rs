@@ -204,6 +204,7 @@ impl Window {
                 | FEATURE_FAMILY
                 | FEATURE_SHAPE
                 | FEATURE_ACTIVITY
+                | FEATURE_TITLE
                 | FEATURE_FULLSCREEN
                 | FEATURE_INPUT
                 | desktop::FEATURE_DESKTOP
@@ -819,6 +820,19 @@ impl Window {
         };
         self.desktop_call(|b| q.encode(b))
     }
+    /// Update the next published frame's caption. Older peers keep the initial title.
+    pub fn set_title(&mut self, title: &str) -> Result<()> {
+        if self.welcome.features & FEATURE_TITLE == 0 {
+            return Ok(());
+        }
+        let mut buf = [0; 160];
+        let n = SetTitle {
+            title: title.into(),
+        }
+        .encode(&mut buf)?;
+        self.request(&mut buf[..n], None).map(drop)
+    }
+
     pub fn input_supported(&self) -> bool {
         self.welcome.features & FEATURE_INPUT != 0
     }

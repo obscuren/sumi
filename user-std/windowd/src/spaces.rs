@@ -12,6 +12,13 @@ use sumi_proto::{
     window::{FULLSCREEN, MAXIMIZED, NORMAL, SNAP_LEFT, SNAP_RIGHT},
 };
 mod manage;
+pub(super) enum Command {
+    Place(u8),
+    Select(u16, bool),
+}
+impl Command {
+    pub(super) const MINIMIZE: Self = Self::Select(0x10, false);
+}
 struct Entry {
     id: u64,
     desktop: u8,
@@ -381,16 +388,30 @@ impl Spaces {
             return true;
         }
         let shift = e.mods & mods::SHIFT != 0;
-        let mode = match (e.code, shift) {
-            (0x50, false) => SNAP_LEFT,
-            (0x4f, false) => SNAP_RIGHT,
-            (0x52, false) => MAXIMIZED,
-            (0x51, false) => NORMAL,
-            (9, true) => FULLSCREEN,
-            (0x1e..=0x21, _) | (0x4f | 0x50, true) | (0x10 | 0x2b, false) => 0,
+        let command = match (e.code, shift) {
+            (0x50, false) => Command::Place(SNAP_LEFT),
+            (0x4f, false) => Command::Place(SNAP_RIGHT),
+            (0x52, false) => Command::Place(MAXIMIZED),
+            (0x51, false) => Command::Place(NORMAL),
+            (9, true) => Command::Place(FULLSCREEN),
+            (0x1e..=0x21, _) | (0x4f | 0x50, true) | (0x10 | 0x2b, false) => {
+                Command::Select(e.code, shift)
+            }
             _ => return false,
         };
         *word |= bit;
+        self.apply(s, l, command, grab, out);
+        true
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        s: &mut Scene,
+        l: &AttachedDesktop,
+        command: Command,
+        grab: &mut Grab,
+        out: &mut Vec<(u64, Routing)>,
+    ) {
         let key = |s: &Scene| {
             s.layers
                 .top()
@@ -400,22 +421,25 @@ impl Spaces {
         let old = key(s);
         let captured = matches!(grab, Grab::Client(_));
         *grab = Grab::None;
-        if mode != 0 {
-            if let Some(id) = old
-                && let Some(layer) = s.layers.top_mut()
-                && let Some(g) = self.place(layer, l, mode)
-            {
-                out.push((
-                    id,
-                    Routing {
-                        geometry: Some(g),
-                        ..Default::default()
-                    },
-                ));
+        match command {
+            Command::Place(mode) => {
+                if let Some(id) = old
+                    && let Some(layer) = s.layers.top_mut()
+                    && let Some(g) = self.place(layer, l, mode)
+                {
+                    out.push((
+                        id,
+                        Routing {
+                            geometry: Some(g),
+                            ..Default::default()
+                        },
+                    ));
+                }
             }
-        } else {
-            self.select(e.code, shift, old);
-            self.rebuild(s);
+            Command::Select(code, shift) => {
+                self.select(code, shift, old);
+                self.rebuild(s);
+            }
         }
         let new = key(s);
         if old != new || captured {
@@ -431,7 +455,6 @@ impl Spaces {
                 }
             }
         }
-        true
     }
 }
 impl Desk {

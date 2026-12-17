@@ -328,3 +328,72 @@ fn startup_fullscreen_remembers_the_unmapped_normal_window() {
     empty.remember_normal(77, normal);
     assert_eq!(empty.request_fullscreen(&l, 77, false), Ok(normal));
 }
+
+#[test]
+fn frame_buttons_require_matching_release_and_share_keyboard_placement() {
+    let (mut d, l) = mapped();
+    let mut seat = vec![0; (l.stride * l.height) as usize];
+    let geometry = |d: &Desk| d.scene.unwrap().layers.top().unwrap().image.geometry;
+    let original = geometry(&d);
+    let click = |d: &mut Desk, offset, value| {
+        let r = geometry(d).outer();
+        let s = d.scene.as_mut().unwrap();
+        s.x = r.x + r.w - offset;
+        s.y = r.y + 16;
+        d.seat_input(&l, &batch(1, &[(BUTTON, 1, value)]))
+    };
+    click(&mut d, 36, 1);
+    click(&mut d, 36, 0);
+    assert_eq!(geometry(&d), original);
+    d.scene.as_mut().unwrap().y = 300;
+    let f = d.paint(&l, &mut seat).unwrap().unwrap();
+    ack(&mut d, f, true);
+    let r = original.outer();
+    let pixel = |offset: u32, y: u32| seat[((r.y + y) * l.stride + r.x + r.w - offset) as usize];
+    let ink = pixel(16, 15); // centre of the original close cross
+    assert_eq!(pixel(36, 11), ink);
+    assert_eq!(pixel(56, 19), ink);
+    assert_ne!(pixel(36, 15), ink);
+    assert_ne!(pixel(56, 15), ink);
+    click(&mut d, 36, 1);
+    click(&mut d, 56, 0);
+    assert_eq!(geometry(&d), original);
+    for mode in [MAXIMIZED, NORMAL] {
+        let before = geometry(&d);
+        click(&mut d, 36, 1);
+        assert_eq!(geometry(&d), before);
+        let routes = click(&mut d, 36, 0);
+        assert_eq!(geometry(&d).mode, mode);
+        assert!(
+            routes
+                .iter()
+                .any(|(id, r)| *id == 9 && r.geometry == Some(geometry(&d)))
+        );
+        assert!(routes.iter().all(|(_, r)| r.actions.is_empty()));
+        let f = d.paint(&l, &mut seat).unwrap().unwrap();
+        ack(&mut d, f, true);
+    }
+    assert_eq!(geometry(&d), original);
+    click(&mut d, 56, 1);
+    let routes = click(&mut d, 56, 0);
+    assert_eq!(d.front(), None);
+    assert!(
+        routes
+            .iter()
+            .any(|(id, r)| *id == 9 && matches!(r.actions.as_slice(), [Action::Focus(false)]))
+    );
+    chord(&mut d, &l, 0x2b, false);
+    assert_eq!(geometry(&d), original);
+    assert!(d.focused(9));
+}
+
+#[test]
+fn legacy_frame_offers_minimize_without_unsupported_resize_policy() {
+    use crate::state::Hit;
+    let (d, _) = super::interaction::mapped();
+    let g = d.scene.unwrap().layers.top().unwrap().image.geometry;
+    let r = g.outer();
+    assert_eq!(g.hit(r.x + r.w - 16, r.y + 16), Hit::Close);
+    assert_eq!(g.hit(r.x + r.w - 36, r.y + 16), Hit::Minimize);
+    assert_eq!(g.hit(r.x + r.w - 56, r.y + 16), Hit::Title);
+}

@@ -78,6 +78,7 @@ pub(crate) struct Action {
     pub invoke: Box<dyn Fn(Option<Id>)>,
 }
 pub struct View {
+    pub(crate) window_title: Option<String>,
     pub(crate) kind: Kind,
     pub(crate) label: String,
     pub(crate) key: Option<Id>,
@@ -106,9 +107,22 @@ pub struct View {
     pub(crate) tab: Option<Id>,
 }
 impl View {
+    /// On the root view, update the window caption. Omitting this modifier
+    /// leaves the previous caption in place. Titles may be visible to desktop
+    /// observers. Keep private paths and document contents out of them.
+    pub fn window_title(mut self, title: impl Into<String>) -> Self {
+        use sumi_proto::window::{MAX_TITLE_BYTES, title_char};
+        let mut title = title.into();
+        title.retain(title_char);
+        title.truncate(title.floor_char_boundary(MAX_TITLE_BYTES));
+        self.window_title = Some(title);
+        self
+    }
+
     fn new(kind: Kind) -> Self {
         Self {
             kind,
+            window_title: None,
             label: String::new(),
             key: None,
             padding: 0,

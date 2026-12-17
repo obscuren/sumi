@@ -119,8 +119,20 @@ pub(super) fn draw(
             Err(sumi_proto::UNAVAILABLE) if w.connected() => false,
             result => result?,
         }
-        && let Some(mut frame) = w.frame()
     {
+        // Wait for the previous frame to retire before changing its caption.
+        if scene.title_changed
+            && let Some(title) = scene.window_title()
+        {
+            match w.set_title(title) {
+                Ok(()) => scene.title_changed = false,
+                Err(sumi_proto::BUSY) if w.connected() => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let Some(mut frame) = w.frame() else {
+            return Ok(());
+        };
         let width = c.width * u32::from(c.scale);
         let mut canvas = Canvas::new(
             frame.pixels(),

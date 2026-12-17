@@ -556,3 +556,57 @@ fn tray_open_uses_the_confirmed_owner_even_over_another_icon() {
         assert_eq!(t.button(1, false), None);
     }
 }
+
+#[test]
+fn launcher_marks_visible_matches_and_repaints_replaced_rows() {
+    use sumi_exchange::program::Program;
+    let mut launcher = Launcher::default();
+    let mut program = Program {
+        id: 1,
+        title: "İnTeRn".into(),
+        directory: "Other.app".into(),
+        bundle: "org.test".into(),
+        home: false,
+        available: true,
+        problem: String::new(),
+    };
+    launcher.refresh(vec![program.clone()]);
+    let mut pixels = vec![0; (Launcher::WIDTH * Launcher::HEIGHT) as usize];
+    let mut text = Default::default();
+    let theme = Default::default();
+    launcher.paint(&mut pixels, &mut text, &theme).unwrap();
+    let row = |pixels: &[u32]| pixels[66 * 448..92 * 448].to_vec();
+    let plain = row(&pixels);
+    let changes = |pixels: &[u32]| {
+        row(pixels)
+            .iter()
+            .zip(&plain)
+            .enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i % 448))
+            .collect::<Vec<_>>()
+    };
+    launcher.insert(" tE ");
+    launcher.paint(&mut pixels, &mut text, &theme).unwrap();
+    let diff = changes(&pixels);
+    assert!(!diff.is_empty() && diff.iter().all(|x| (44..210).contains(x)));
+    launcher.reset();
+    launcher.insert("other");
+    launcher.paint(&mut pixels, &mut text, &theme).unwrap();
+    let diff = changes(&pixels);
+    assert!(!diff.is_empty() && diff.iter().all(|x| (220..428).contains(x)));
+    launcher.reset();
+    launcher.insert("te");
+    program.id = 2;
+    program.title = "Renamed".into();
+    launcher.refresh(vec![program.clone()]);
+    launcher.paint(&mut pixels, &mut text, &theme).unwrap();
+    assert_eq!(launcher.chosen(), None);
+    assert!(changes(&pixels).iter().any(|x| (220..428).contains(x)));
+    program.id = 3;
+    program.available = false;
+    program.problem = "Broken".into();
+    launcher.refresh(vec![program]);
+    launcher.paint(&mut pixels, &mut text, &theme).unwrap();
+    assert!(changes(&pixels).iter().any(|x| (18..38).contains(x)));
+    assert_eq!(launcher.chosen(), None);
+}

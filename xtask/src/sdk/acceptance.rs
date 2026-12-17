@@ -174,6 +174,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     ]);
     let before = shot("before-watch");
     let after = shot("after-watch");
+    let maximized = shot("maximized");
+    let normal_frame = shot("normal-frame");
     let pointer_menu = shot("pointer-menu");
     let range_menu = shot("range-menu");
     let outside = shot("outside-dismissal");
@@ -211,6 +213,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let restored = shot("restored");
     if editor {
         steps.extend([
+            Seen { tag: "windowd", text: "desk ready 1280x800" },
             Type("mkdir documents; echo picked > documents/one.txt\n"),
             Pause(700),
             Type("echo reopen=on > .sumi-desktop; echo documents=on >> .sumi-desktop\n"),
@@ -258,6 +261,36 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 text: "size=800x600 serial=1",
             },
             Pause(1000),
+            // Exercise the same placement path as the keyboard using the
+            // actual frame buttons. Restore the original pointer for M1.
+            Monitor("mouse_move 110 -26"),
+        ]);
+        steps.extend((0..5).map(|_| Monitor("mouse_move 110 0")));
+        steps.extend([
+            Monitor("mouse_move 42 0"),
+            Monitor("mouse_button 1"),
+            Pause(150),
+            Monitor("mouse_button 0"),
+            Expect { tag: "windowd", text: "size=1272x738 serial=2" },
+            Pause(450),
+            Monitor(&maximized),
+            Monitor("mouse_move 110 -80"),
+        ]);
+        steps.extend((0..2).map(|_| Monitor("mouse_move 110 0")));
+        steps.extend([
+            Monitor("mouse_move 46 0"),
+            Monitor("mouse_button 1"),
+            Pause(150),
+            Monitor("mouse_button 0"),
+            Expect { tag: "windowd", text: "size=800x600 serial=3" },
+            Pause(450),
+            Monitor(&normal_frame),
+            Monitor("mouse_move -110 80"),
+        ]);
+        steps.extend((0..8).map(|_| Monitor("mouse_move -110 0")));
+        steps.extend([
+            Monitor("mouse_move -88 26"),
+            Pause(300),
             // Start at the Suzuri endpoint (166,122). Select the temporary
             // marker through the editor's context menu. A failed command
             // or lost range leaves the marker in the remounted file.

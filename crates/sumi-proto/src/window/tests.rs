@@ -584,3 +584,32 @@ fn fullscreen_is_opt_in_and_requires_window_states() {
         assert!(RequestFullscreen::decode(&b[..n]).is_err());
     }
 }
+
+#[test]
+fn title_updates_are_negotiated_and_bounded() {
+    for features in [0, FEATURE_TITLE] {
+        assert_eq!(
+            Hello {
+                major: MAJOR,
+                minor: MINOR,
+                features
+            }
+            .negotiate(1)
+            .unwrap()
+            .features,
+            features
+        );
+    }
+    let mut b = [0; 256];
+    let q = SetTitle {
+        title: "é".repeat(64),
+    };
+    let n = q.encode(&mut b).unwrap();
+    crate::header::set_txid(&mut b, 1).unwrap();
+    assert_eq!(SetTitle::decode(&b[..n]).unwrap(), q);
+    b[n - 2..n].copy_from_slice(b"\nx");
+    assert!(SetTitle::decode(&b[..n]).is_err());
+    for title in ["é".repeat(65), "spoof\u{202e}".into()] {
+        assert!(SetTitle { title }.encode(&mut b).is_err());
+    }
+}

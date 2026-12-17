@@ -587,8 +587,17 @@ impl Desk {
             if routes.last().is_none_or(|(last, _)| *last != id) {
                 routes.push((id, Routing::default()))
             }
-            self.grab
-                .route(scene, layout, e, &mut routes.last_mut().unwrap().1);
+            if let Some(command) =
+                self.grab
+                    .route(scene, layout, e, &mut routes.last_mut().unwrap().1)
+                && self
+                    .presented
+                    .as_ref()
+                    .is_some_and(|shown| shown.layers.visible(id))
+            {
+                self.spaces
+                    .apply(scene, layout, command, &mut self.grab, &mut routes);
+            }
             if old != key(scene) {
                 self.held = [0; 4];
             }

@@ -356,3 +356,16 @@ fn fifo_damage_and_reused_images_independently_match_full_draws() {
     }
     assert!(d.frames.is_idle());
 }
+
+#[test]
+fn new_caption_with_identical_pixels_invalidates_the_decoration() {
+    let (mut d, l) = super::interaction::mapped();
+    let previous = d.scene.unwrap();
+    let mut image = previous.layers.top().unwrap().image;
+    image.commit += 1;
+    let pixels = d.store[&image.surface].pixels.clone();
+    d.publish(&l, image, "* Notes", pixels).unwrap();
+    assert_eq!(d.store[&image.surface].title, "* Notes");
+    let damage = crate::damage::between(&l, Some(previous), d.scene.unwrap());
+    assert!(damage.rects.contains(&image.geometry.outer()));
+}

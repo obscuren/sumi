@@ -9,6 +9,13 @@ the same edits with their own caret, selection and scroll position. Changing
 tabs changes the document in all views. Use the main window for commands
 and file operations. Project execution is disabled.
 
+Each title bar shows the active filename. An asterisk marks unsaved
+changes. Additional windows include a view number. The same titles
+appear in the taskbar. The root view sets its caption with Kami’s
+`window_title` modifier. Treat the caption as public to authorised
+desktop observers. Keep directory paths and document contents private.
+Peers without title updates keep the original launch title.
+
 ## Build and exercise
 
 From the repository root with the [desktop prerequisites](../../docs/desktop.md)

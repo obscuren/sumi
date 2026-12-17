@@ -116,6 +116,39 @@ cancelled votes and session abort. Both editor guests also verified
 cold external open, Save As, logout cancellation and exact bytes after
 remount. See `multi-edit-{arm,x}.log` and `frame-{arm,x}.log`.
 
+### Window controls and Edit following 06e3edf0
+
+The `frame-{arm,x}.log` editor runs passed with VirtIO at 1280×800.
+The first launch mapped an 800×600 editor. Clicking maximise produced
+1272×738 at serial 2 and restoring returned to 800×600 at serial 3.
+The subsequent menu, clipboard and document steps still passed. Host
+tests also check minimise, release outside the pressed button and
+legacy clients without resize policy.
+
+In `target/arm-boots/apps-18557` and `target/sumi/boots/apps-18587`,
+compare `after-watch.png`, `normal-frame.png`, `range-menu.png` and
+`second.png`. The launcher underlines the matching label and directory,
+the title changes on edit and the second task identifies its view.
+The three-root peak after maximising was 1,255,536 pixels, 1,227 buffer
+pages and 917 copy pages. The 1,036,800-pixel result above was the
+earlier `multi-edit` workload without maximising. These counters retain
+individual peaks across different points in the run.
+
+| Edit sample | Arm | x86 |
+| --- | ---: | ---: |
+| First root admission to first shown frame | 115 ms | 86 ms |
+| First two-view job, PID 38, samples | 91 | 81 |
+| Edit to next shown frame, median / p95 µs | 40,094 / 55,263 | 52,972 / 145,922 |
+| Hidden guest Edit, PID 46, resident | 3.7 M | 3.8 M |
+| CPU time before and after about 10.5 seconds | 0.26 s both | 0.14 s both |
+
+Use `cargo xtask desktop-report target/j911/frame-arm.log` and the
+corresponding x86 log. The first interval starts at the second root's
+admission alongside the terminal. It excludes earlier launcher and
+verification work. The edit interval starts at committed text delivery
+and the next frame may be unrelated. Idle observations use the two
+`ps -a` screenshots at 10 ms precision. TCG tests ran concurrently.
+
 ### Visual review of the integrated baseline
 
 A review of 88 saved frames from both architectures compared the

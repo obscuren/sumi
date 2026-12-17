@@ -135,12 +135,20 @@ impl Scene {
                             };
                             continue;
                         }
-                        Hit::Close => {
-                            let (a, b) = (right - 7, v - 7);
-                            if (4..14).contains(&a)
-                                && (4..14).contains(&b)
-                                && (a.abs_diff(b) <= 1 || (a + b).abs_diff(17) <= 1)
-                            {
+                        button @ (Hit::Close | Hit::Minimize | Hit::Maximize | Hit::Restore) => {
+                            let (a, b) = ((right - 7) % 20, v - 7);
+                            let ink = match button {
+                                Hit::Minimize => b >= 12,
+                                Hit::Maximize => a == 4 || a == 13 || b <= 5 || b == 13,
+                                Hit::Restore if a >= 7 && b >= 7 => {
+                                    a == 7 || a == 13 || b <= 8 || b == 13
+                                }
+                                Hit::Restore => {
+                                    a <= 10 && b <= 10 && (a == 4 || a == 10 || b <= 5 || b == 10)
+                                }
+                                _ => a.abs_diff(b) <= 1 || (a + b).abs_diff(17) <= 1,
+                            };
+                            if (4..14).contains(&a) && (4..14).contains(&b) && ink {
                                 theme.ink
                             } else if a == 17 || b == 0 {
                                 theme.light
@@ -162,7 +170,7 @@ impl Scene {
                                 theme.pressed
                             }
                         }
-                        Hit::Title if u >= 29 && right >= 32 => {
+                        Hit::Title if u >= 29 && right >= 12 + 20 * g.frame_buttons() => {
                             if let Some(alpha) = title.coverage(u - 29, v) {
                                 let blend = |a: u8, b: u8| {
                                     ((u32::from(a) * (255 - alpha) + u32::from(b) * alpha) / 255)

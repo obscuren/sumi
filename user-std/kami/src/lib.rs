@@ -117,6 +117,8 @@ impl Controls {
 /// Move this ticket to a worker and deliver it with the result on the UI thread.
 pub struct Work(Arc<()>);
 pub struct Scene {
+    title: Option<String>,
+    title_changed: bool,
     build: Box<dyn Fn(&Environment) -> View>,
     env: Rc<Environment>,
     dirty: Rc<Cell<bool>>,
@@ -138,6 +140,8 @@ pub struct Scene {
 impl Scene {
     pub fn new(build: impl Fn(&Environment) -> View + 'static) -> Self {
         Self {
+            title: None,
+            title_changed: false,
             build: Box::new(build),
             env: Appearance::new(1).snapshot(),
             dirty: Rc::new(Cell::new(true)),
@@ -156,6 +160,10 @@ impl Scene {
             command_press: None,
             secondary: None,
         }
+    }
+    /// Last caption requested by the root view, if any.
+    pub fn window_title(&self) -> Option<&str> {
+        self.title.as_deref()
     }
     pub fn work(&self) -> Work {
         Work(self.generation.clone())
@@ -191,14 +199,17 @@ impl Scene {
             let dirty = Rc::new(Cell::new(false));
             let mut controls = Controls::default();
             let mut tree = Tree::new(1, Kind::Column)?;
+            let mut title = None;
             state::track(&dirty, || {
+                let mut root = (self.build)(&self.env);
+                title = root.window_title.take();
                 controls.add(
                     &self.commands,
                     &self.controls,
                     &mut tree,
                     &mut self.next,
                     (1, 0),
-                    (self.build)(&self.env),
+                    root,
                 )
             })?;
             tree.retain_controls(&self.tree);
@@ -227,6 +238,10 @@ impl Scene {
             self.history
                 .retain(|&id, _| tree.value(id).is_some() && tree.value(id) == self.tree.value(id));
             self.tree = tree;
+            if title.is_some() && self.title != title {
+                self.title = title;
+                self.title_changed = true;
+            }
             self.controls = controls;
             self.dirty = dirty;
             self.popup = None;
@@ -306,4 +321,20 @@ impl Scene {
         self.secondary = None;
         self.tree.reset()
     }
+}
+
+#[test]
+fn root_title_sanitizes_and_only_changed_captions_need_delivery() {
+    let mut scene =
+        Scene::new(|_| Text::new("x").window_title(format!("a\n\u{202e}{}", "é".repeat(100))));
+    scene.update(300, 200, 1).unwrap();
+    assert_eq!(
+        scene.window_title().unwrap(),
+        format!("a{}", "é".repeat(63))
+    );
+    assert!(scene.title_changed);
+    scene.title_changed = false;
+    scene.change_document();
+    scene.update(300, 200, 1).unwrap();
+    assert!(!scene.title_changed);
 }

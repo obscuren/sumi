@@ -2,6 +2,7 @@
 //! geometry, so reversing at a screen edge never changes the grab offset.
 use crate::{
     render::Scene,
+    spaces::Command,
     state::{Geometry, Hit},
 };
 use sumi_proto::{
@@ -62,10 +63,8 @@ impl Grab {
         layout: &AttachedDesktop,
         e: &ScreenInput,
         out: &mut Routing,
-    ) {
-        let Some(image) = scene.layers.top_mut().map(|l| &mut l.image) else {
-            return;
-        };
+    ) -> Option<Command> {
+        let image = &mut scene.layers.top_mut()?.image;
         let (x, y) = (scene.x, scene.y);
         let g = &mut image.geometry;
         let hit = g.pick(x, y, e.mods == sumi_proto::screen::mods::SUPER);
@@ -123,10 +122,21 @@ impl Grab {
                     }
                 }
                 Self::Frame { part, button, .. } if e.code == *button => {
-                    if *part == Hit::Close && hit == Hit::Close {
-                        out.actions.push(Action::Close);
-                    }
+                    let matched = *part == hit;
                     *self = Self::None;
+                    if matched {
+                        match hit {
+                            Hit::Close => out.actions.push(Action::Close),
+                            Hit::Minimize => return Some(Command::MINIMIZE),
+                            Hit::Maximize => {
+                                return Some(Command::Place(sumi_proto::window::MAXIMIZED));
+                            }
+                            Hit::Restore => {
+                                return Some(Command::Place(sumi_proto::window::NORMAL));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 _ => {}
             },
@@ -139,7 +149,7 @@ impl Grab {
                     ..
                 } => {
                     if start.mode != sumi_proto::window::NORMAL {
-                        return;
+                        return None;
                     }
                     let shift = |base: u32, at: u32, from: u32, min: u32, max: u32| {
                         (i64::from(base) + i64::from(at) - i64::from(from))
@@ -169,7 +179,7 @@ impl Grab {
                             c.w = shift(r.w, x, px, 160, maxw.min(layout.width - r.x - mx));
                             c.h = shift(r.h, y, py, 100, maxh.min(layout.height - r.y - mx));
                         }
-                        _ => {}
+                        _ => return None,
                     }
                     out.geometry = Some(*g);
                 }
@@ -179,5 +189,6 @@ impl Grab {
             },
             _ => {}
         }
+        None
     }
 }

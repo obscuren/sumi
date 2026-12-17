@@ -44,10 +44,10 @@ impl Field for bool {
 }
 impl Field for String {
     fn put(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        w.str16(self, 128)
+        w.str16(self, MAX_TITLE_BYTES)
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
-        Ok(r.str16(128)?.into())
+        Ok(r.str16(MAX_TITLE_BYTES)?.into())
     }
 }
 impl Field for Damage {
@@ -248,7 +248,17 @@ pub const FEATURES: u64 = FEATURE_ALPHA
     | desktop::FEATURE_DESKTOP
     | desktop::FEATURE_WORKSPACE
     | watch::FEATURE_WATCH
-    | FEATURE_ORDERED;
+    | FEATURE_ORDERED
+    | FEATURE_TITLE;
+
+/// Replace the surface caption on its next image publication.
+pub const FEATURE_TITLE: u64 = 2048;
+pub const MAX_TITLE_BYTES: usize = 128;
+pub fn title_char(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+message!(SetTitle,0x1226,false,0,{title:String},v=>v.title.chars().all(title_char));
 pub const FEATURE_FULLSCREEN: u64 = 32;
 message!(RequestFullscreen,0x1212,false,0,{enabled:bool},_v=>true);
 

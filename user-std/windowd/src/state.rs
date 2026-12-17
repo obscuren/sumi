@@ -20,6 +20,9 @@ pub enum Hit {
     Title,
     Border,
     Close,
+    Maximize,
+    Restore,
+    Minimize,
     Grip,
     Content,
 }
@@ -60,6 +63,16 @@ impl Geometry {
             h: r.h + 32,
         }
     }
+    // Child windows and shell surfaces have no independent workspace entry.
+    pub(crate) fn frame_buttons(self) -> u32 {
+        if self.relative.is_some() || self.role != 0 {
+            1
+        } else if self.policy {
+            3
+        } else {
+            2
+        }
+    }
     pub fn hit(self, x: u32, y: u32) -> Hit {
         let r = self.outer();
         let (x, y) = (x.wrapping_sub(r.x), y.wrapping_sub(r.y));
@@ -69,11 +82,21 @@ impl Geometry {
             Hit::Content
         } else if x >= r.w - 16 && y >= r.h - 16 {
             Hit::Grip
-        } else if (r.w - 25..r.w - 7).contains(&x) && (7..25).contains(&y) {
-            Hit::Close
         } else if x < 4 || x >= r.w - 4 || y < 4 || y >= r.h - 4 {
             Hit::Border
         } else if y < 28 {
+            let right = r.w - x - 1;
+            if (7..25).contains(&y) && right >= 7 {
+                let slot = (right - 7) / 20;
+                if slot < self.frame_buttons() && (right - 7) % 20 < 18 {
+                    return match slot {
+                        0 => Hit::Close,
+                        1 if self.policy && self.mode == MAXIMIZED => Hit::Restore,
+                        1 if self.policy => Hit::Maximize,
+                        _ => Hit::Minimize,
+                    };
+                }
+            }
             Hit::Title
         } else {
             Hit::Content

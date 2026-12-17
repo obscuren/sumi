@@ -509,8 +509,11 @@ impl Ui {
                 reset.set(ui.model.borrow_mut().reset_view(id).is_ok());
             }
             let w = ui.model.borrow();
+            let caption = caption(w.title(w.active()), w.buffer().dirty(), slot);
             if !reset.get() || w.panel != Panel::None {
-                return Text::new("Finish the dialog in Sumi Edit").padding(12);
+                return Text::new("Finish the dialog in Sumi Edit")
+                    .padding(12)
+                    .window_title(caption);
             }
             let doc = w.active();
             let title = short(w.title(doc), 48);
@@ -554,7 +557,9 @@ impl Ui {
             .read_only(w.buffer().read_only())
             .autofocus(true)
             .key(900);
-            Column::new((Text::new(title).grow(0), area)).padding(6)
+            Column::new((Text::new(title).grow(0), area))
+                .padding(6)
+                .window_title(caption)
         })
     }
     fn view(&self, env: &Environment) -> View {
@@ -706,8 +711,31 @@ impl Ui {
                 move |_| invoke.update(|w| w.command(&c)),
             );
         }
-        root
+        root.window_title(caption(w.title(w.active()), w.buffer().dirty(), VIEW.0))
     }
+}
+fn caption(name: &str, dirty: bool, slot: u64) -> String {
+    use sumi_proto::window::MAX_TITLE_BYTES;
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut title = if slot == VIEW.0 {
+        String::new()
+    } else {
+        format!("View {slot} · ")
+    };
+    if dirty {
+        title.push_str("* ");
+    }
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let suffix = " — Sumi Edit";
+    for cluster in name.graphemes(true) {
+        if title.len() + cluster.len() + "…".len() + suffix.len() > MAX_TITLE_BYTES {
+            title.push('…');
+            break;
+        }
+        title.push_str(cluster);
+    }
+    title.push_str(suffix);
+    title
 }
 fn short(s: &str, n: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
