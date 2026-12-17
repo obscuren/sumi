@@ -99,6 +99,51 @@ fn safe_writes(disk: &mut SimDisk, excluded: u64) {
 }
 
 #[test]
+fn purge_review_refuses_claimed_data_or_metadata_before_confirmation() {
+    use crate::chunks::ChunkKind;
+    for data in [false, true] {
+        let (mut disk, _, free) = fixture();
+        install(&mut disk, &hold(free));
+        let mut pool = Pool::open(disk, Mode::ReadWrite).unwrap();
+        let [_, end] = scratch_bounds(&pool.label).unwrap();
+        let v = pool.volume("v").unwrap().unwrap();
+        let f = pool.lookup(v, ROOT_OBJ, b"a").unwrap().unwrap();
+        let old = pool.file_reference(v, f, 0).unwrap().unwrap().0;
+        // Put only one class of the wipe set in the reserve. The
+        // quarantine itself touches neither the file nor its metadata.
+        let mut trial = pool.trial();
+        let kind = ChunkKind::Data;
+        if data {
+            trial.store.space_mut().begin_emergency(kind).unwrap();
+        }
+        trial
+            .replace_extent(v, f, 0, old, kind, &[7; BLOCK])
+            .unwrap();
+        if data {
+            trial.store.space_mut().end_emergency();
+        } else {
+            trial.store.space_mut().begin_emergency(kind).unwrap();
+        }
+        trial.commit(3).unwrap();
+        let writes = trial.into_disk().into_writes();
+        let mut disk = pool.into_disk();
+        for (off, bytes) in writes {
+            disk.write(off, &bytes).unwrap();
+        }
+        disk.flush().unwrap();
+
+        let mut pool = Pool::open(disk, Mode::ReadWrite).unwrap();
+        pool.disk_mut().start_attempts();
+        let review = inspect(pool.disk_mut(), "v", "a").unwrap();
+        assert_eq!(review.data.range(end..).next().is_some(), data);
+        assert_eq!(review.metadata.range(end..).next().is_some(), !data);
+        assert_eq!(pool.review_purge("v", "a"), Err(Error::ReadOnly));
+        assert_eq!(purge(&mut pool, &review), Err(Error::ReadOnly));
+        only_reads(pool.disk_mut());
+    }
+}
+
+#[test]
 fn an_excluded_wipe_refuses_before_staging_or_guard_writes() {
     let (mut disk, target, _) = fixture();
     install(&mut disk, &hold(target));

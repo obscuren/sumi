@@ -487,7 +487,13 @@ impl<D: Disk> Pool<D> {
                 self.failed = true;
                 return Err(Error::ReadOnly);
             }
-            if r.data.union(&r.metadata).any(|&at| map.excluded(at, 1)) {
+            // Even a healthy recovery claim is outside the manifest's
+            // wipe range. Refuse before asking for confirmation.
+            let [lo, hi] = scratch_bounds(&self.label)?;
+            if r.data
+                .union(&r.metadata)
+                .any(|&at| at <= lo || at >= hi || map.excluded(at, 1))
+            {
                 return Err(Error::ReadOnly);
             }
         }
