@@ -11,10 +11,10 @@ impl Clients {
         child: &ChildJob,
         serial: u64,
         operation: Operation,
+        tagged: bool,
     ) -> Result<(), Error> {
         self.end_drag();
-        let launch = child.launch_id().ok_or(Error::PeerClosed)?;
-        self.drag = Some(
+        let Some(mut drag) = child.launch_id().and_then(|launch| {
             Drag::begin(
                 &mut self.transfers,
                 peer,
@@ -23,11 +23,32 @@ impl Clients {
                 operation,
                 deadline_after(30_000_000_000),
             )
-            .map_err(|_| Error::Invalid)?,
-        );
+            .ok()
+        }) else {
+            return self.send(
+                peer,
+                if tagged {
+                    Clip::DragCancelled(serial)
+                } else {
+                    Clip::Denied
+                },
+            );
+        };
+        drag.tagged = tagged;
+        self.drag = Some(drag);
         Ok(())
     }
+    // Even a copy source waits for the fetch if no destination accepts.
+    // Never echo a source's own DragCancel into its next operation.
     pub(super) fn end_drag(&mut self) {
+        if let Some(d) = self.drag
+            && let Some(reply) = d.cancellation()
+        {
+            let _ = self.send(d.src, reply);
+        }
+        self.clear_drag()
+    }
+    pub(super) fn clear_drag(&mut self) {
         if let Some(d) = self.drag.take() {
             if self.pending.is_some_and(|p| p.ticket.offer == d.offer) {
                 self.cancel()
@@ -111,7 +132,7 @@ impl Clients {
         if !matches!(self.transfers.fetch(t),Ok((src,_)) if src==d.src) {
             return false;
         }
-        let until = d.until.min(deadline_after(2_000_000_000));
+        let until = d.until.min(now.saturating_add(2_000_000_000));
         self.pending = Some(Pending {
             src: d.src,
             dst,
@@ -120,6 +141,6 @@ impl Clients {
             delivered: false,
         });
         self.drag.as_mut().unwrap().until = until;
-        self.send(d.src, Clip::FetchDrag(t.serial)).is_ok()
+        self.send(d.src, d.fetch(t.serial)).is_ok()
     }
 }

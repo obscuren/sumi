@@ -37,6 +37,38 @@ pub struct Relative {
     pub role: u8,
     pub modal: bool,
 }
+/// Check the root's single slot before charging the shared pool. Only
+/// the authenticated panel lease may use the dedicated popup reserve.
+#[cfg(any(test, target_os = "sumi"))]
+pub(crate) struct Parent {
+    pub id: u64,
+    pub geometry: Geometry,
+    pub occupied: bool,
+    pub panel: bool,
+}
+
+#[cfg(any(test, target_os = "sumi"))]
+impl Parent {
+    pub fn reserve(
+        self,
+        pool: &crate::budget::Copies,
+        seq: u32,
+        req: &CreateChild,
+        screen: (u32, u32),
+    ) -> Result<(u64, Geometry, Option<Reservation>), Status> {
+        if self.occupied {
+            return Err(sumi_proto::BUSY);
+        }
+        let (id, geometry) = attach(self.id, self.geometry, seq, req, screen)?;
+        let credit = if self.panel {
+            None
+        } else {
+            Some(pool.transient()?)
+        };
+        Ok((id, geometry, credit))
+    }
+}
+
 pub fn attach(
     root: u64,
     g: Geometry,

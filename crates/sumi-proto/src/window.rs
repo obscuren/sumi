@@ -80,6 +80,22 @@ pub struct LocalInput {
 pub const KEY: u16 = 1;
 pub const MOTION: u16 = 2;
 pub const BUTTON: u16 = 3;
+
+impl LocalInput {
+    /// Clear both dead-key state and visible preedit before dispatching
+    /// a possible responder change. A popup may activate on button release.
+    pub fn ends_composition(&self) -> bool {
+        use crate::screen::mods::SHIFT;
+        match (self.kind, self.code, self.value) {
+            (BUTTON, 1 | 2, _) => true,
+            // Enter, Tab, Menu and Shift+F10.
+            (KEY, 0x28 | 0x2b | 0x65, 1) => true,
+            (KEY, 0x43, 1) => self.mods & SHIFT != 0,
+            _ => false,
+        }
+    }
+}
+
 impl Field for Vec<LocalInput> {
     fn put(&self, w: &mut Writer<'_>) -> Result<(), Status> {
         require((1..=MAX_INPUTS).contains(&self.len()))?;

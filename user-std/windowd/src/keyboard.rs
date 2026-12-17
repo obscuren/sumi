@@ -22,6 +22,11 @@ impl Keyboard {
     }
     fn key(&mut self, e: &LocalInput) -> Option<(u8, String)> {
         use sumi_proto::screen::mods;
+        // A text-mode change cannot arrive between events of one batch.
+        if e.ends_composition() {
+            self.accent = None;
+            return None;
+        }
         if e.kind != KEY || !matches!(e.value, 1 | 2) {
             return None;
         }

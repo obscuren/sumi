@@ -7,6 +7,8 @@ pub enum Event {
     Copied,
     /// Recheck the original selection before removing it.
     Moved,
+    /// A source drag ended without authorising removal.
+    DragEnded,
     Preview(bool),
     /// Whether this destination published the incoming drop.
     Dropped(bool),
@@ -200,7 +202,16 @@ mod state {
         ) -> Result<(Event, Option<Message>)> {
             use Message::*;
             if self.drag.as_ref().is_some_and(|d| !d.current(focus, now)) {
-                self.drag = None;
+                let expired = self.drag.take().unwrap();
+                match m {
+                    DragCancelled(serial) | Moved(serial, _) if expired.matches(serial) => {
+                        return Ok((Event::DragEnded, None));
+                    }
+                    FetchSelection(serial, id) if expired.matches(serial) => {
+                        return Ok((Event::DragEnded, Some(Refused(id))));
+                    }
+                    _ => {}
+                }
             }
             Ok(match m {
                 Fetch(n) => (
@@ -208,7 +219,7 @@ mod state {
                     Some(
                         self.offered
                             .as_ref()
-                            .map_or(Denied, |s| Data(n, s.text.clone())),
+                            .map_or(Refused(n), |s| Data(n, s.text.clone())),
                     ),
                 ),
                 FetchRich(n) => (
@@ -217,7 +228,7 @@ mod state {
                         self.offered
                             .as_ref()
                             .and_then(|s| s.rich.as_ref())
-                            .map_or(Denied, |bytes| RichData(n, bytes.clone())),
+                            .map_or(Refused(n), |bytes| RichData(n, bytes.clone())),
                     ),
                 ),
                 Offered(_) => {
@@ -245,7 +256,7 @@ mod state {
                     {
                         (Event::Inserted, Some(Accepted(n)))
                     } else {
-                        (Event::Cancelled, Some(Cancelled))
+                        (Event::Cancelled, Some(Refused(n)))
                     }
                 }
                 Primary(_) => (Event::Idle, None),
@@ -260,28 +271,40 @@ mod state {
                     matches!(m, DropMove(..)),
                     drop_text,
                 ),
-                FetchDrag(id) => {
-                    if let Some((reply, next)) = self.drag.take().and_then(|d| d.fetch(id, now)) {
-                        self.drag = next;
-                        (Event::Idle, Some(reply))
-                    } else {
-                        (Event::Idle, Some(Denied))
+                // A legacy fetch has no gesture binding. Never supply the
+                // current selection in response to an unidentified press.
+                FetchDrag(id) => (Event::Idle, Some(Refused(id))),
+                FetchSelection(serial, id) => {
+                    if !self.drag.as_ref().is_some_and(|d| d.matches(serial)) {
+                        return Ok((Event::Idle, Some(Refused(id))));
+                    }
+                    match self.drag.take().and_then(|d| d.fetch(id, now)) {
+                        Some((reply, next)) => {
+                            self.drag = next;
+                            let event = if self.drag.is_some() {
+                                Event::Idle
+                            } else {
+                                Event::DragEnded
+                            };
+                            (event, Some(reply))
+                        }
+                        None => (Event::DragEnded, Some(Refused(id))),
                     }
                 }
-                Moved(serial, ticket) => {
-                    if self
-                        .drag
-                        .take()
-                        .is_some_and(|d| d.published(serial, ticket))
-                    {
-                        (Event::Moved, None)
-                    } else {
-                        (Event::Idle, None)
+                DragCancelled(serial) | Moved(serial, _) => {
+                    if !self.drag.as_ref().is_some_and(|d| d.matches(serial)) {
+                        return Ok((Event::Idle, None));
+                    }
+                    let drag = self.drag.take().unwrap();
+                    match m {
+                        Moved(_, ticket) if drag.published(serial, ticket) => (Event::Moved, None),
+                        _ => (Event::DragEnded, None),
                     }
                 }
                 Denied | Cancelled => {
-                    self.cancel_drag();
-                    self.pending = None;
+                    if self.pending.take().is_none() {
+                        return Ok((Event::Idle, None));
+                    }
                     (Event::Cancelled, None)
                 }
                 _ => return Err(Error::Invalid),
@@ -485,7 +508,7 @@ mod tests {
         ));
         assert_eq!(
             s.receive(FetchRich(2), None, |_| panic!()).unwrap().1,
-            Some(Denied)
+            Some(Refused(2))
         );
         s.invalidate();
         assert_eq!(
@@ -505,7 +528,7 @@ mod tests {
         s.receive(Offered(5), None, |_| panic!()).unwrap();
         assert_eq!(
             s.receive(FetchRich(6), None, |_| panic!()).unwrap().1,
-            Some(Denied)
+            Some(Refused(6))
         );
     }
 
@@ -523,7 +546,7 @@ mod tests {
             }
             assert_eq!(
                 s.receive(InsertRich(serial, vec![255]), Some(1), |_| panic!()),
-                Ok((Event::Cancelled, Some(Cancelled)))
+                Ok((Event::Cancelled, Some(Refused(serial))))
             );
         }
         for (id, message) in [
@@ -583,7 +606,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             s.receive(Fetch(2), None, |_| panic!()),
-            Ok((Event::Idle, Some(Denied)))
+            Ok((Event::Idle, Some(Refused(2))))
         );
         s.invalidate();
         assert_eq!(
@@ -631,12 +654,12 @@ mod tests {
             if i == 3 {
                 assert_eq!((event, reply), (Event::Inserted, Some(Accepted(2))))
             } else {
-                assert_eq!((event, reply), (Event::Cancelled, Some(Cancelled)))
+                assert_eq!((event, reply), (Event::Cancelled, Some(Refused(2))))
             }
         }
         assert_eq!(
             s.receive(data(), Some(1), |_| panic!()),
-            Ok((Event::Cancelled, Some(Cancelled)))
+            Ok((Event::Cancelled, Some(Refused(2))))
         );
     }
 }

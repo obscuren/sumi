@@ -108,3 +108,76 @@ fn popup_switches_text_owner_and_resets_pending_accents() -> Result<()> {
     assert_eq!(TextMode::wanted(&plain), Off);
     Ok(())
 }
+
+#[test]
+fn popup_dismissal_returns_the_next_batched_edit_to_the_editor() -> Result<()> {
+    for enter in [false, true] {
+        let output = Rc::new(std::cell::RefCell::new(String::new()));
+        let log = output.clone();
+        let mut scene = Scene::new(move |_| {
+            let text = log.clone();
+            let command = log.clone();
+            Drawing::new("Editor", |_, _| {})
+                .on_text(move |s| text.borrow_mut().push_str(s))
+                .context_menu(|m| m.command(Command::Open))
+                .on_command(
+                    Command::Open,
+                    |_| true,
+                    move |_| command.borrow_mut().push('|'),
+                )
+        });
+        scene.update(300, 200, 1)?;
+        assert!(scene.keyboard_menu());
+        let mut events = vec![LocalInput {
+            mods: mods::ALT,
+            ..key(0x34)
+        }];
+        if enter {
+            events.push(key(0x28));
+        } else {
+            for value in [1, 0] {
+                events.push(LocalInput {
+                    kind: sumi_proto::window::BUTTON,
+                    position: Some((299, 1)),
+                    value,
+                    ..key(1)
+                });
+            }
+        }
+        let index = events.len() as u8;
+        events.push(key(8));
+        scene.dispatch_input(
+            events,
+            vec![edit(0, PREEDIT, "´"), edit(index, COMMIT_TEXT, "e")],
+        )?;
+        assert!(scene.menu_rows().is_empty());
+        assert_eq!(&*output.borrow(), if enter { "|e" } else { "e" });
+    }
+    Ok(())
+}
+
+#[test]
+fn enter_clears_visible_preedit_before_backspace_edits_committed_text() -> Result<()> {
+    let value = State::new(String::new());
+    let field = value.clone();
+    let mut scene = Scene::new(move |_| TextEditor::new(field.binding()).key(1));
+    scene.update(300, 200, 1)?;
+    let id = scene.id(1).unwrap();
+    scene.focus(id)?;
+    scene.dispatch_input(vec![key(4)], vec![edit(0, COMMIT_TEXT, "a")])?;
+    let caret = scene.tree.caret_x(id, &scene.env).unwrap();
+    scene.dispatch_input(
+        vec![LocalInput {
+            mods: mods::ALT,
+            ..key(0x34)
+        }],
+        vec![edit(0, PREEDIT, "´")],
+    )?;
+    assert!(scene.tree.caret_x(id, &scene.env).unwrap() > caret);
+    scene.dispatch_input(vec![key(0x28)], vec![])?;
+    assert_eq!(scene.tree.caret_x(id, &scene.env), Some(caret));
+    assert_eq!(value.get(), "a");
+    scene.dispatch_input(vec![key(0x2a)], vec![])?;
+    assert_eq!(value.get(), "");
+    Ok(())
+}

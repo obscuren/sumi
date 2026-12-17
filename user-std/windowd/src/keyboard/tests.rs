@@ -169,3 +169,48 @@ fn gesture_rejects_reuse_expiry_repeat_other_connection_and_old_focus() {
         .is_err()
     );
 }
+
+#[test]
+fn responder_changes_end_composition_before_the_next_batched_key() {
+    let mut k = Keyboard::default();
+    k.set_text(true);
+    for boundary in [
+        LocalInput {
+            kind: BUTTON,
+            position: Some((20, 30)),
+            ..key(1, 1, 0)
+        },
+        LocalInput {
+            kind: BUTTON,
+            position: Some((20, 30)),
+            ..key(2, 1, 0)
+        },
+        LocalInput {
+            kind: BUTTON,
+            position: Some((20, 30)),
+            ..key(1, 0, 0)
+        },
+        key(0x28, 1, 0),
+        key(0x65, 1, 0),
+        key(0x43, 1, mods::SHIFT),
+        key(0x2b, 1, 0),
+    ] {
+        let edits = k.edits(&[key(0x34, 1, mods::ALT), boundary.clone(), key(8, 1, 0)]);
+        assert_eq!(
+            edits,
+            [
+                Edit {
+                    index: 0,
+                    kind: PREEDIT,
+                    text: "´".into()
+                },
+                Edit {
+                    index: 2,
+                    kind: COMMIT_TEXT,
+                    text: "e".into()
+                },
+            ],
+            "{boundary:?}"
+        );
+    }
+}

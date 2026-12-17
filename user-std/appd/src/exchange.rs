@@ -5,6 +5,7 @@ use crate::Owner;
 use sumi_exchange::{
     Error, Peer, Result,
     semantics::{Mirror, Request, Scope, Snapshot, Surface, Synthetic},
+    transfer::Ticket,
 };
 use sumi_proto::Stamp;
 pub fn authenticate(session: u64, expected: Owner, stamp: &Stamp) -> Result<Peer> {
@@ -142,3 +143,55 @@ mod tests {
     }
 }
 pub mod drag;
+
+#[derive(Clone, Copy)]
+pub struct Pending {
+    pub src: Peer,
+    pub dst: Peer,
+    pub ticket: Ticket,
+    pub until: u64,
+    pub delivered: bool,
+}
+
+impl Pending {
+    pub fn refused(self, peer: Peer, ticket: u64) -> bool {
+        ticket == self.ticket.serial && peer == if self.delivered { self.dst } else { self.src }
+    }
+
+    /// A queued message alone is no proof that either endpoint is still open.
+    pub fn live(self, now: u64, open: impl Fn(Peer) -> bool) -> bool {
+        now < self.until && open(self.src) && open(self.dst)
+    }
+}
+
+#[cfg(test)]
+mod protected_tests {
+    use sumi_exchange::{
+        Peer,
+        transfer::{Format, Gesture, Session, Slot},
+    };
+
+    #[test]
+    fn lock_revokes_primary_until_a_fresh_selection() {
+        let mut s = Session::new(8, 3).unwrap();
+        let src = Peer {
+            session: 8,
+            uid: 3,
+            app: 5,
+            pid: 7,
+        };
+        let dst = Peer {
+            app: 9,
+            pid: 11,
+            ..src
+        };
+        s.primary(true);
+        s.offer(src, Slot::Primary, vec![Format::Text], false)
+            .unwrap();
+        s.suspend();
+        assert!(s.paste(dst, Gesture::Middle, false, 1).is_err());
+        s.offer(src, Slot::Primary, vec![Format::Text], false)
+            .unwrap();
+        assert!(s.paste(dst, Gesture::Middle, false, 2).is_ok());
+    }
+}

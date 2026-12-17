@@ -149,7 +149,8 @@ impl Tree {
         self.mark(self.nodes[&id].clip);
         Ok(text)
     }
-    pub(super) fn cancel_preedit(&mut self) {
+    /// Clear the focused field's composition without changing selection or pointer capture.
+    pub fn cancel_preedit(&mut self) {
         if let Some(id) = self.focus
             && let Some(n) = self.nodes.get_mut(&id)
             && !n.field.composition.is_empty()

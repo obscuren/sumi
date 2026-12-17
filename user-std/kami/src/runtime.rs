@@ -1097,6 +1097,12 @@ mod guest {
                     };
                 }
                 Ok(Event::Dropped(_)) => self.preview = None,
+                Ok(Event::DragEnded) => {
+                    // A copy or refusal ends only its matching drag. It
+                    // never authorizes deleting the source selection.
+                    self.held = false;
+                    self.drag = None;
+                }
                 Ok(Event::Moved) => {
                     if let Some(source) = self.drag.take()
                         && !self.held
@@ -1656,6 +1662,9 @@ impl Scene {
                     }));
                 }
                 continue;
+            }
+            if e.ends_composition() {
+                self.tree.cancel_preedit();
             }
             match (e.kind, e.position) {
                 (KEY, _) if e.value > 0 => self.key(e.code, e.mods, e.value != 1),

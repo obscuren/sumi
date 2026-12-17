@@ -45,9 +45,9 @@ impl Drag {
             serial: g.serial,
         };
         let request = if moving {
-            Message::MoveInput(proof)
+            Message::DragMove(proof)
         } else {
-            Message::Input(proof)
+            Message::DragCopy(proof)
         };
         Ok((
             Self {
@@ -91,6 +91,10 @@ impl Drag {
         Some((Message::Data(ticket, text), self.moving.then_some(self)))
     }
 
+    pub(super) fn matches(&self, serial: u64) -> bool {
+        self.proof.serial == serial
+    }
+
     pub(super) fn published(&self, serial: u64, ticket: u64) -> bool {
         self.proof.serial == serial
             && matches!(self.phase, Phase::AwaitingPublication(id) if ticket == id)
@@ -107,7 +111,7 @@ pub(super) fn drop_reply(
     let ok =
         armed && id != 0 && !text.is_empty() && text.len() <= MAX_BYTES && publish(text, moving);
     let reply = if !ok {
-        Message::Cancelled
+        Message::Refused(id)
     } else if moving {
         Message::Published(id)
     } else {
@@ -151,9 +155,9 @@ mod tests {
         assert_eq!(
             m,
             if moving {
-                MoveInput(proof)
+                DragMove(proof)
             } else {
-                Input(proof)
+                DragCopy(proof)
             }
         );
         assert_eq!(s.update_drag(false, 2), Ok(DragMotion));
@@ -180,12 +184,15 @@ mod tests {
             Err(Error::Stale)
         );
         s.begin_drag(&g, "text", true, false, 1).unwrap();
-        assert_eq!(receive(&mut s, FetchDrag(6), Some(3), 2).1, Some(Denied));
+        assert_eq!(
+            receive(&mut s, FetchSelection(5, 6), Some(3), 2).1,
+            Some(Refused(6))
+        );
         assert_eq!(s.begin_drag(&g, "text", true, false, 3), Err(Error::Stale));
         let mut s = released(true);
         assert_eq!(
-            receive(&mut s, FetchDrag(8), Some(3), DRAG_NS + 1).1,
-            Some(Denied)
+            receive(&mut s, FetchSelection(5, 8), Some(3), DRAG_NS + 1).1,
+            Some(Refused(8))
         );
     }
 
@@ -202,31 +209,89 @@ mod tests {
             Some(Data(6, "clip".into()))
         );
         assert_eq!(
-            receive(&mut s, FetchDrag(7), Some(3), 6).1,
-            Some(Data(7, "drag".into()))
+            receive(&mut s, FetchSelection(5, 7), Some(3), 6),
+            (Event::DragEnded, Some(Data(7, "drag".into())))
         );
         assert_eq!(receive(&mut s, Moved(5, 7), Some(3), 7).0, Event::Idle);
-        assert_eq!(receive(&mut s, FetchDrag(8), Some(3), 8).1, Some(Denied));
+        assert_eq!(
+            receive(&mut s, FetchSelection(5, 8), Some(3), 8).1,
+            Some(Refused(8))
+        );
+    }
+
+    #[test]
+    fn old_publication_cannot_discard_a_new_drag() {
+        let mut s = released(true);
+        assert!(s.invalidate());
+        s.begin_drag(&gesture(6), "next", true, false, 4).unwrap();
+        assert_eq!(receive(&mut s, Moved(5, 7), Some(3), 5).0, Event::Idle);
+        assert_eq!(s.update_drag(true, 6), Ok(DragRelease));
+        for msg in [FetchDrag(7), FetchSelection(5, 7)] {
+            assert_eq!(
+                receive(&mut s, msg, Some(3), 7),
+                (Event::Idle, Some(Refused(7)))
+            );
+        }
+        assert_eq!(receive(&mut s, DragCancelled(5), Some(3), 8).0, Event::Idle);
+        assert_eq!(
+            receive(&mut s, FetchSelection(6, 8), Some(3), 9).1,
+            Some(Data(8, "next".into()))
+        );
+        for msg in [Moved(5, 8), DragCancelled(5), Denied, Cancelled] {
+            assert_eq!(receive(&mut s, msg, Some(3), 10).0, Event::Idle);
+        }
+        assert_eq!(receive(&mut s, Moved(6, 8), Some(3), 11).0, Event::Moved);
+    }
+
+    #[test]
+    fn refusal_before_fetch_releases_copy_and_move_but_never_a_later_cut() {
+        for moving in [false, true] {
+            for release in [false, true] {
+                let mut s = State::default();
+                s.begin_drag(&gesture(5), "selection", moving, false, 1)
+                    .unwrap();
+                if release {
+                    s.update_drag(true, 2).unwrap();
+                }
+                assert_eq!(
+                    receive(&mut s, DragCancelled(5), Some(3), 3).0,
+                    Event::DragEnded
+                );
+                s.begin_drag(&gesture(6), "next", moving, false, 4).unwrap();
+                s.invalidate();
+                s.begin(&gesture(7), Purpose::Cut, Request::Plain("clip"), 5)
+                    .unwrap();
+                assert_eq!(receive(&mut s, DragCancelled(6), Some(3), 6).0, Event::Idle);
+                assert_eq!(receive(&mut s, Offered(10), Some(3), 7).0, Event::Cut);
+            }
+        }
     }
 
     #[test]
     fn only_a_current_exact_publication_can_remove_once() {
         let mut early = released(true);
-        assert_eq!(receive(&mut early, Moved(5, 7), Some(3), 4).0, Event::Idle);
+        assert_eq!(
+            receive(&mut early, Moved(5, 7), Some(3), 4).0,
+            Event::DragEnded
+        );
         for (msg, focus, now, invalidate, expected) in [
             (Moved(5, 7), Some(3), 5, false, Event::Moved),
-            (Moved(4, 7), Some(3), 5, false, Event::Idle),
-            (Moved(5, 8), Some(3), 5, false, Event::Idle),
-            (Moved(5, 7), Some(4), 5, false, Event::Idle),
-            (Moved(5, 7), None, 5, false, Event::Idle),
-            (Moved(5, 7), Some(3), TRANSFER_NS + 4, false, Event::Idle),
+            (Moved(5, 8), Some(3), 5, false, Event::DragEnded),
+            (Moved(5, 7), Some(4), 5, false, Event::DragEnded),
+            (Moved(5, 7), None, 5, false, Event::DragEnded),
+            (
+                Moved(5, 7),
+                Some(3),
+                TRANSFER_NS + 4,
+                false,
+                Event::DragEnded,
+            ),
             (Moved(5, 7), Some(3), 5, true, Event::Idle),
-            (Cancelled, Some(3), 5, false, Event::Cancelled),
-            (Denied, Some(3), 5, false, Event::Cancelled),
+            (DragCancelled(5), Some(3), 5, false, Event::DragEnded),
         ] {
             let mut s = released(true);
             assert_eq!(
-                receive(&mut s, FetchDrag(7), Some(3), 4).1,
+                receive(&mut s, FetchSelection(5, 7), Some(3), 4).1,
                 Some(Data(7, "drag".into()))
             );
             if invalidate {
@@ -244,17 +309,17 @@ mod tests {
     fn only_one_armed_and_published_drop_is_acknowledged() {
         let mut s = State::default();
         let drop_move = || DropMove(8, "drag".into());
-        assert_eq!(receive(&mut s, drop_move(), None, 1).1, Some(Cancelled));
+        assert_eq!(receive(&mut s, drop_move(), None, 1).1, Some(Refused(8)));
         assert_eq!(
             receive(&mut s, Preview(true), None, 2).0,
             Event::Preview(true)
         );
         s.invalidate();
-        assert_eq!(receive(&mut s, drop_move(), None, 3).1, Some(Cancelled));
+        assert_eq!(receive(&mut s, drop_move(), None, 3).1, Some(Refused(8)));
         s.begin(&gesture(1), Purpose::Cut, Request::Plain("clip"), 4)
             .unwrap();
         for (msg, moving, ok, reply) in [
-            (drop_move(), true, false, Cancelled),
+            (drop_move(), true, false, Refused(8)),
             (drop_move(), true, true, Published(8)),
             (DropText(8, "drag".into()), false, true, Accepted(8)),
         ] {
@@ -270,7 +335,7 @@ mod tests {
                 },
             );
             assert_eq!(result, Ok((Event::Dropped(ok), Some(reply))));
-            assert_eq!(receive(&mut s, drop_move(), None, 7).1, Some(Cancelled));
+            assert_eq!(receive(&mut s, drop_move(), None, 7).1, Some(Refused(8)));
             receive(&mut s, Preview(false), None, 8);
         }
         assert_eq!(receive(&mut s, Offered(9), Some(3), 9).0, Event::Cut);

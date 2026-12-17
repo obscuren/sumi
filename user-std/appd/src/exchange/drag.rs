@@ -8,6 +8,7 @@ use sumi_exchange::{
 
 #[derive(Clone, Copy)]
 pub struct Drag {
+    pub tagged: bool,
     pub src: Peer,
     pub hover: Option<Peer>,
     pub until: u64,
@@ -33,6 +34,7 @@ impl Drag {
             operation == Operation::Move,
         )?;
         Ok(Self {
+            tagged: false,
             src,
             hover: None,
             until,
@@ -41,6 +43,18 @@ impl Drag {
             offer,
             operation,
         })
+    }
+
+    pub fn fetch(&self, ticket: u64) -> Message {
+        if self.tagged {
+            Message::FetchSelection(self.serial, ticket)
+        } else {
+            Message::FetchDrag(ticket)
+        }
+    }
+
+    pub fn cancellation(&self) -> Option<Message> {
+        self.tagged.then_some(Message::DragCancelled(self.serial))
     }
 
     pub fn drop_text(&self, id: u64, text: String) -> Message {
@@ -132,6 +146,74 @@ mod tests {
             Some(Moved(17, t.serial))
         );
         assert_eq!(d.finish(&mut s, DST, t, &receipt, 4), None);
+    }
+
+    #[test]
+    fn replies_follow_the_source_protocol_and_transfer_ticket() {
+        use crate::exchange::Pending;
+        for op in [Operation::Copy, Operation::Move] {
+            let (_, mut drag, ticket) = start(op);
+            assert_eq!(drag.cancellation(), None);
+            assert_eq!(drag.fetch(ticket.serial), FetchDrag(ticket.serial));
+            drag.tagged = true;
+            assert_eq!(drag.cancellation(), Some(DragCancelled(17)));
+            assert_eq!(drag.fetch(ticket.serial), FetchSelection(17, ticket.serial));
+            for delivered in [true, false] {
+                let pending = Pending {
+                    src: SRC,
+                    dst: DST,
+                    ticket,
+                    until: drag.until,
+                    delivered,
+                };
+                let expected = if delivered { DST } else { SRC };
+                assert!(pending.refused(expected, ticket.serial));
+                assert!(!pending.refused(expected, ticket.serial + 1));
+                assert!(!pending.refused(if delivered { SRC } else { DST }, ticket.serial));
+            }
+        }
+    }
+
+    #[test]
+    fn queued_replies_require_live_endpoints_and_an_unexpired_transfer() {
+        use crate::exchange::Pending;
+        for delivered in [false, true] {
+            for (closed, now) in [(Some(SRC), 3), (Some(DST), 3), (None, 100)] {
+                let (mut s, d, t) = start(Operation::Move);
+                if delivered {
+                    deliver(&mut s, t);
+                }
+                let pending = Pending {
+                    src: SRC,
+                    dst: DST,
+                    ticket: t,
+                    until: d.until,
+                    delivered,
+                };
+                assert!(pending.live(3, |_| true));
+                assert!(!pending.live(now, |peer| Some(peer) != closed));
+                s.cancel(DST, t).unwrap();
+                assert_eq!(d.finish(&mut s, DST, t, &Published(t.serial), 4), None);
+
+                let mut next = Drag::begin(&mut s, SRC, 42, 18, Operation::Move, 200).unwrap();
+                s.hover(next.offer, DST).unwrap();
+                next.hover = Some(DST);
+                s.gesture(DST, Gesture::Drop, 101).unwrap();
+                let retry = s
+                    .request(DST, next.offer, Format::Text, Operation::Move, 101)
+                    .unwrap();
+                s.deliver_bytes(SRC, retry, Format::Text, b"retry".to_vec(), 102)
+                    .unwrap();
+                assert_eq!(
+                    next.finish(&mut s, DST, retry, &Published(t.serial), 103),
+                    None
+                );
+                assert_eq!(
+                    next.finish(&mut s, DST, retry, &Published(retry.serial), 104),
+                    Some(Moved(18, retry.serial))
+                );
+            }
+        }
     }
 
     #[test]

@@ -383,3 +383,125 @@ fn three_roots_of_one_owner_survive_independent_close_and_reclaim_on_loss() {
         assert!(d.front().is_none());
     }
 }
+
+#[test]
+fn full_dialog_pool_preserves_panel_popup_and_reopens_a_released_slot() {
+    use crate::budget::{Copies, Limits, initial};
+    use sumi_proto::window::admission::Component;
+    let limits = Limits::desktop();
+    let pool = Copies::new(limits);
+    let mut d = Desk::default();
+    let l = AttachedDesktop {
+        width: 1024,
+        height: 690,
+        stride: 1024,
+        ..layout()
+    };
+    let screen = (l.width, l.height);
+    d.state(state(1, true)).unwrap();
+    let map = |desk: &mut Desk, surface, geometry: Geometry| {
+        let c = geometry.content;
+        desk.publish(
+            &l,
+            Image {
+                surface,
+                commit: 1,
+                geometry,
+            },
+            "test",
+            vec![0; (c.w * c.h) as usize],
+        )
+        .unwrap();
+    };
+    let g = Geometry::new(screen, 320, 200).unwrap();
+    let root = |id, occupied| Parent {
+        id,
+        geometry: g,
+        occupied,
+        panel: false,
+    };
+    let mut dialogs = vec![];
+    for id in 1..=limits.roots as u64 {
+        limits.admit(dialogs.len()).unwrap();
+        map(&mut d, id, g);
+        let req = CreateChild {
+            parent: id,
+            modal: true,
+            ..child(DIALOG)
+        };
+        let (surface, geometry, credit) = root(id, false).reserve(&pool, 1, &req, screen).unwrap();
+        map(&mut d, surface, geometry);
+        dialogs.push((surface, credit.unwrap()));
+    }
+    let id = limits.roots as u64;
+    let req = CreateChild {
+        parent: id,
+        ..child(POPUP)
+    };
+    assert!(matches!(
+        root(id, true).reserve(&pool, 2, &req, screen),
+        Err(sumi_proto::BUSY)
+    ));
+    assert!(d.focused(dialogs.last().unwrap().0));
+    assert!(matches!(d.grab, Grab::None));
+    assert!(matches!(pool.transient(), Err(sumi_proto::NO_SPACE)));
+
+    let panel = initial(Component::Panel, screen, (160, 30)).unwrap();
+    map(&mut d, 9, panel);
+    let menu = CreateChild {
+        y: 0,
+        ..child(POPUP)
+    };
+    let (popup, geometry, credit) = Parent {
+        id: 9,
+        geometry: panel,
+        occupied: false,
+        panel: true,
+    }
+    .reserve(&pool, 1, &menu, screen)
+    .unwrap();
+    assert!(credit.is_none());
+    map(&mut d, popup, geometry);
+    assert_eq!(d.store.len(), 2 * limits.roots + 2);
+    assert!(d.focused(popup));
+    let c = geometry.content;
+    d.input(
+        &l,
+        &batch(
+            1,
+            &[
+                (REL, 0, -2000),
+                (REL, 1, -2000),
+                (REL, 0, c.x as i32 + 5),
+                (REL, 1, c.y as i32 + 5),
+                (sumi_proto::input::BUTTON, 1, 1),
+            ],
+        ),
+    );
+    assert!(matches!(d.grab, Grab::Client(_)));
+    d.remove_surface(9);
+    assert!(matches!(d.grab, Grab::None));
+    assert_eq!(d.retained_pixels(popup), 0);
+
+    let (old, lease) = dialogs.pop().unwrap();
+    d.remove_surface(old);
+    // The client still owns the credit until its endpoint is retired.
+    assert!(matches!(
+        root(id, false).reserve(&pool, 2, &req, screen),
+        Err(sumi_proto::NO_SPACE)
+    ));
+    drop(lease);
+    let (new, geometry, credit) = root(id, false).reserve(&pool, 2, &req, screen).unwrap();
+    assert_ne!(old, new);
+    map(&mut d, new, geometry);
+    assert!(d.focused(new));
+    assert!(matches!(pool.transient(), Err(sumi_proto::NO_SPACE)));
+    for id in 1..=limits.roots as u64 {
+        d.remove_surface(id);
+    }
+    drop((dialogs, credit));
+    assert!(d.store.is_empty() && d.front().is_none());
+    let _all: Vec<_> = (0..limits.transients)
+        .map(|_| pool.transient().unwrap())
+        .collect();
+}

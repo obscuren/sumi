@@ -423,7 +423,10 @@ impl Session {
         }
         self.requests.retain(|_, p| p.destination != peer)
     }
+    /// Only the explicit clipboard survives protection. Keep the primary
+    /// selection preference, but require a new offer after unlocking.
     pub fn suspend(&mut self) {
+        self.clear(Slot::Primary);
         self.clear(Slot::Drag);
         self.gesture = None;
         self.requests.clear()

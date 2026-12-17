@@ -17,7 +17,6 @@ impl<H> Outbox<H> {
             blocked: None,
         }
     }
-    #[cfg(target_os = "sumi")]
     pub fn usage(&self) -> (usize, usize) {
         (
             self.pending.len(),
@@ -102,6 +101,41 @@ mod tests {
         assert!(q.is_empty() && q.deadline().is_none());
         drop(q);
         assert_eq!(closed.get(), 0);
+    }
+    #[test]
+    fn saturated_queue_reopens_admission_before_input_and_drains_in_order() {
+        let mut q = Outbox::new();
+        for i in 0..MAX {
+            q.push(vec![i as u8], Some(i)).unwrap();
+        }
+        assert_eq!(q.push(vec![99], None), Err(Error::NoMemory));
+        let mut sent = vec![];
+        for (now, remaining) in [(0, MAX), (RETRY_NS, 6), (2 * RETRY_NS, 3)] {
+            q.flush(now, |bytes, handle| {
+                if sent.len() == MAX - remaining {
+                    return Err(Error::ShouldWait);
+                }
+                sent.push((bytes[0], handle.copied()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(q.usage(), (remaining, remaining));
+            assert_eq!(q.can_admit(), remaining < 7);
+            assert_eq!(q.can_input(), remaining < 4);
+        }
+        q.push(vec![42], None).unwrap();
+        assert!(!q.can_input());
+        q.flush(3 * RETRY_NS, |bytes, handle| {
+            sent.push((bytes[0], handle.copied()));
+            Ok(())
+        })
+        .unwrap();
+        let mut expected: Vec<_> = (0..MAX).map(|i| (i as u8, Some(i))).collect();
+        expected.push((42, None));
+        assert_eq!(sent, expected);
+        assert_eq!(q.usage(), (0, 0));
+        assert_eq!(q.deadline(), None);
+        assert!(q.can_input() && q.can_admit());
     }
     #[test]
     fn blocked_or_disconnected_peer_drops_all_unsent_handles() {

@@ -48,6 +48,14 @@ pub enum Message {
     Moved(u64, u64),
     /// Endpoint understands DropMove. No grant or acceptance is implied.
     MoveSupport,
+    /// Opt in to gesture-bound fetch and cancellation replies.
+    DragCopy(Evidence),
+    DragMove(Evidence),
+    /// Original press serial and broker transfer ticket.
+    FetchSelection(u64, u64),
+    DragCancelled(u64),
+    /// Negative response to one broker transfer ticket.
+    Refused(u64),
 }
 const MAX_WIRE: usize = MAX + 32;
 fn get<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
@@ -158,16 +166,24 @@ impl Message {
             Published(_) => 37,
             Moved(..) => 38,
             MoveSupport => 39,
+            DragCopy(q) | DragMove(q) if q.purpose != Purpose::Drag || q.serial == 0 => {
+                return Err(Error::Invalid);
+            }
+            DragCopy(_) => 40,
+            DragMove(_) => 41,
+            FetchSelection(..) => 42,
+            DragCancelled(_) => 43,
+            Refused(_) => 44,
         });
         match self {
             Start(n) | Fetch(n) | FetchRich(n) | Offered(n) | Accepted(n) | Selected(n)
-            | FetchDrag(n) | Published(n) => {
+            | FetchDrag(n) | Published(n) | DragCancelled(n) | Refused(n) => {
                 if *n == 0 {
                     return Err(Error::Invalid);
                 }
                 b.extend(n.to_le_bytes())
             }
-            FetchPrimary(id, v) | Moved(id, v) => {
+            FetchPrimary(id, v) | Moved(id, v) | FetchSelection(id, v) => {
                 if *id == 0 || *v == 0 {
                     return Err(Error::Invalid);
                 }
@@ -192,7 +208,9 @@ impl Message {
                 b.extend(n.to_le_bytes());
                 write_bytes(&mut b, bytes)?;
             }
-            Input(q) | RichInput(q) | MoveInput(q) => b.extend(&q.encode(Binding::default())[52..]),
+            Input(q) | RichInput(q) | MoveInput(q) | DragCopy(q) | DragMove(q) => {
+                b.extend(&q.encode(Binding::default())[52..])
+            }
             Document(s) | Save(s) => write_bytes(&mut b, s.as_bytes())?,
             Data(n, s) | Insert(n, s) | DropText(n, s) | DropMove(n, s) => {
                 if *n == 0 {
@@ -232,7 +250,7 @@ impl Message {
             6 => Denied,
             7 => Applied,
             8 => Cancelled,
-            9 | 31 | 35 => {
+            9 | 31 | 35 | 40 | 41 => {
                 let mut buf = Evidence {
                     purpose: sumi_proto::window::admission::Purpose::Active,
                     epoch: 0,
@@ -241,11 +259,16 @@ impl Message {
                 .encode(Binding::default());
                 buf[52..].copy_from_slice(&get::<18>(&mut b)?);
                 let proof = Evidence::decode(&buf).map_err(|_| Error::Invalid)?;
-                if tag == 35 {
+                if matches!(tag, 35 | 40 | 41) {
                     if proof.purpose != Purpose::Drag {
                         return Err(Error::Invalid);
                     }
-                    MoveInput(proof)
+                    match tag {
+                        35 => MoveInput(proof),
+                        _ if proof.serial == 0 => return Err(Error::Invalid),
+                        40 => DragCopy(proof),
+                        _ => DragMove(proof),
+                    }
                 } else if tag == 31 {
                     RichInput(proof)
                 } else {
@@ -290,6 +313,9 @@ impl Message {
             37 => Published(number(&mut b)?),
             38 => Moved(number(&mut b)?, number(&mut b)?),
             39 => MoveSupport,
+            42 => FetchSelection(number(&mut b)?, number(&mut b)?),
+            43 => DragCancelled(number(&mut b)?),
+            44 => Refused(number(&mut b)?),
             _ => return Err(Error::Invalid),
         };
         if !b.is_empty() {
@@ -386,6 +412,19 @@ mod tests {
             Published(2),
             Moved(8, 2),
             MoveSupport,
+            DragCopy(Evidence {
+                purpose: Purpose::Drag,
+                epoch: 7,
+                serial: 8,
+            }),
+            DragMove(Evidence {
+                purpose: Purpose::Drag,
+                epoch: 7,
+                serial: 8,
+            }),
+            FetchSelection(8, 2),
+            DragCancelled(8),
+            Refused(2),
             End,
         ] {
             let mut b = msg.encode().unwrap();
@@ -403,8 +442,15 @@ mod tests {
         };
         assert!(MoveInput(paste).encode().is_err());
         let mut forged = Input(paste).encode().unwrap();
-        forged[4] = 35;
-        assert!(Message::decode(&forged).is_err());
+        for tag in [35, 40, 41] {
+            forged[4] = tag;
+            assert!(Message::decode(&forged).is_err());
+        }
+        assert!(DragCopy(paste).encode().is_err());
+        assert!(DragMove(paste).encode().is_err());
+        assert!(FetchSelection(0, 2).encode().is_err());
+        assert!(DragCancelled(0).encode().is_err());
+        assert!(Refused(0).encode().is_err());
         assert!(Published(0).encode().is_err());
         assert!(Moved(8, 0).encode().is_err());
         assert!(Data(1, "x".repeat(MAX + 1)).encode().is_err());

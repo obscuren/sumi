@@ -615,17 +615,14 @@ impl Client {
                         s.mapped && !s.closing && !s.covered && (s.focused || panel) && seat.enabled
                     })
                     .ok_or(sumi_proto::UNAVAILABLE)?;
-                if self.child.is_some() {
-                    return Err(BUSY);
-                }
                 let seq = self.sequence.checked_add(1).ok_or(sumi_proto::NO_SPACE)?;
-                let (id, g) = crate::family::attach(
-                    self.id,
-                    parent.state.geometry,
-                    seq,
-                    &req,
-                    (l.width, l.height),
-                )?;
+                let (id, g, credit) = crate::family::Parent {
+                    id: self.id,
+                    geometry: parent.state.geometry,
+                    occupied: self.child.is_some(),
+                    panel,
+                }
+                .reserve(&self.pool, seq, &req, (l.width, l.height))?;
                 let mut child = Box::new(Client {
                     component: None,
                     permit: 0,
@@ -633,11 +630,7 @@ impl Client {
                     supplied: None,
                     panel_click_until: 0,
                     panel_child: false,
-                    _transient: if panel {
-                        None
-                    } else {
-                        Some(self.pool.transient()?)
-                    },
+                    _transient: credit,
                     pool: self.pool.clone(),
                     binding: self.binding,
                     id,

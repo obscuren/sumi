@@ -3,9 +3,10 @@
 //! replacement. Offset zero is the clipboard, the rest belong to Fude.
 use super::*;
 use appd::admission::shell::{Event, Listener};
+use appd::exchange::Pending;
 use sumi_exchange::{
     Peer,
-    transfer::{Format, Gesture, Operation, Payload, Session, Slot, Ticket as Transfer},
+    transfer::{Format, Gesture, Operation, Payload, Session, Slot},
     wire::{Message as Clip, channel},
 };
 use sumi_proto::window::admission::Purpose;
@@ -32,14 +33,6 @@ impl Client {
     fn send(&self, m: Clip) -> Result<(), Error> {
         channel::send(raw(&self.exchange), &m).map_err(|_| Error::PeerClosed)
     }
-}
-#[derive(Clone, Copy)]
-struct Pending {
-    src: Peer,
-    dst: Peer,
-    ticket: Transfer,
-    until: u64,
-    delivered: bool,
 }
 pub(in crate::driver) struct Clients {
     clients: BTreeMap<Instance, Client>,
@@ -150,10 +143,35 @@ impl Clients {
             .ok_or(Error::PeerClosed)?
             .send(msg)
     }
+    fn live(&self, pending: Pending) -> bool {
+        pending.live(clock_get(), |peer| {
+            self.clients.values().any(|c| {
+                c.peer == peer
+                    && matches!(
+                        wait_one(raw(&c.exchange), SIG_PEER_CLOSED, 0),
+                        Err(Error::TimedOut)
+                    )
+            })
+        })
+    }
+    fn fail_pending(&mut self) {
+        if self
+            .pending
+            .is_some_and(|p| p.ticket.offer.slot == Slot::Drag)
+        {
+            self.end_drag()
+        } else {
+            self.cancel()
+        }
+    }
     fn cancel(&mut self) {
         if let Some(p) = self.pending.take() {
             let _ = self.transfers.cancel(p.dst, p.ticket);
-            let _ = self.send(p.dst, Clip::Cancelled);
+            // Preview(false) clears drop targets. A delivered paste already
+            // has its reply queued, so a second reply could cancel a retry.
+            if p.ticket.offer.slot != Slot::Drag && !p.delivered {
+                let _ = self.send(p.dst, Clip::Cancelled);
+            }
         }
     }
     pub(in crate::driver) fn retire(&mut self, i: Instance) {
@@ -192,8 +210,9 @@ impl Clients {
     }
     pub(super) fn lock(&mut self, locked: bool, broker: &Broker) -> Result<(), Error> {
         if locked {
-            self.cancel();
             self.end_drag();
+            self.cancel();
+            self.selection = None;
             self.transfers.suspend();
         }
         for (&i, c) in &mut self.clients {
@@ -254,7 +273,12 @@ impl Clients {
         if protected {
             self.end_drag();
             self.cancel();
-            return self.send(peer, Clip::Denied).err().map(|_| i);
+            let reply = match m {
+                Clip::DragCopy(q) | Clip::DragMove(q) => Clip::DragCancelled(q.serial),
+                Clip::Input(_) | Clip::RichInput(_) | Clip::MoveInput(_) => Clip::Denied,
+                _ => return None,
+            };
+            return self.send(peer, reply).err().map(|_| i);
         }
         if !c.terminal && matches!(m, Clip::Selected(_)) {
             return c.send(Clip::Denied).err().map(|_| i);
@@ -270,7 +294,8 @@ impl Clients {
     ) -> Result<(), Error> {
         use Clip::*;
         let rich = matches!(m, RichInput(_));
-        let moving = matches!(m, MoveInput(_));
+        let moving = matches!(m, MoveInput(_) | DragMove(_));
+        let tagged = matches!(m, DragCopy(_) | DragMove(_));
         match m {
             Selected(v) => {
                 let q = sumi_proto::window::admission::Evidence {
@@ -302,11 +327,11 @@ impl Clients {
             }
             DragCancel => {
                 if self.drag.is_some_and(|d| d.src == peer) {
-                    self.end_drag()
+                    self.clear_drag()
                 }
                 Ok(())
             }
-            Input(q) | RichInput(q) | MoveInput(q) => {
+            Input(q) | RichInput(q) | MoveInput(q) | DragCopy(q) | DragMove(q) => {
                 if moving && q.purpose != Purpose::Drag {
                     return self.send(peer, Denied);
                 }
@@ -324,7 +349,14 @@ impl Clients {
                     return self.send(peer, Denied);
                 }
                 if child.exchange(q, deadline_after(500_000_000)).is_err() {
-                    return self.send(peer, Denied);
+                    return self.send(
+                        peer,
+                        if tagged {
+                            DragCancelled(q.serial)
+                        } else {
+                            Denied
+                        },
+                    );
                 }
                 match q.purpose {
                     Purpose::Drag => self.begin_drag(
@@ -336,6 +368,7 @@ impl Clients {
                         } else {
                             Operation::Copy
                         },
+                        tagged,
                     ),
                     Purpose::Copy | Purpose::Cut => {
                         if self
@@ -425,6 +458,12 @@ impl Clients {
                         return Ok(());
                     }
                 }
+                // Readability may race closure. Check both endpoints after
+                // the potentially blocking lease query, before forwarding.
+                if !self.live(p) {
+                    self.fail_pending();
+                    return Ok(());
+                }
                 let (format, bytes) = match data {
                     Data(_, text) => (Format::Text, text.into_bytes()),
                     RichData(_, bytes) => (Format::Rich, bytes),
@@ -435,11 +474,7 @@ impl Clients {
                     self.transfers
                         .deliver_bytes(peer, p.ticket, format, bytes, clock_get())
                 else {
-                    if drop {
-                        self.end_drag()
-                    } else {
-                        self.cancel()
-                    }
+                    self.fail_pending();
                     return Ok(());
                 };
                 let Payload::Bytes(bytes) = d.payload else {
@@ -458,12 +493,13 @@ impl Clients {
                         Insert(id, text)
                     }
                 };
-                self.pending = Some(Pending {
-                    delivered: true,
-                    ..p
-                });
                 if self.send(p.dst, insert).is_err() {
-                    self.cancel()
+                    self.fail_pending()
+                } else {
+                    self.pending = Some(Pending {
+                        delivered: true,
+                        ..p
+                    });
                 }
                 Ok(())
             }
@@ -475,23 +511,18 @@ impl Clients {
                     if p.ticket.offer.slot == Slot::Drag {
                         // A queued receipt can outlive its endpoint. Fail closed
                         // even if the close notification hasn't been dispatched.
-                        let live = self.clients.values().any(|c| {
-                            c.peer == peer
-                                && matches!(
-                                    wait_one(raw(&c.exchange), SIG_PEER_CLOSED, 0),
-                                    Err(Error::TimedOut)
-                                )
-                        });
+                        self.pending = None;
                         if p.delivered
-                            && live
+                            && self.live(p)
                             && let Some(d) = self.drag
                             && let Some(reply) =
                                 d.finish(&mut self.transfers, peer, p.ticket, &m, clock_get())
                         {
                             let _ = self.send(d.src, reply);
+                            self.clear_drag()
+                        } else {
+                            self.end_drag()
                         }
-                        self.pending = None;
-                        self.end_drag()
                     } else if p.delivered && matches!(m, Accepted(_)) {
                         self.pending = None;
                         let _ = self.transfers.finish(peer, p.ticket, true, clock_get());
@@ -499,24 +530,23 @@ impl Clients {
                 }
                 Ok(())
             }
+            Refused(id) => {
+                if self.pending.is_some_and(|p| p.refused(peer, id)) {
+                    self.fail_pending()
+                }
+                Ok(())
+            }
             Denied | Cancelled => {
+                // Older clients cannot correlate refusals. Only accept one
+                // from the expected responder, never a tagged drag source.
                 if self.pending.is_some_and(|p| {
-                    if p.ticket.offer.slot == Slot::Drag {
-                        p.dst == peer || p.src == peer
-                    } else if p.delivered {
-                        p.dst == peer
-                    } else {
-                        p.src == peer
-                    }
+                    p.refused(peer, p.ticket.serial)
+                        && (p.delivered
+                            || !self
+                                .drag
+                                .is_some_and(|d| d.offer == p.ticket.offer && d.tagged))
                 }) {
-                    if self
-                        .pending
-                        .is_some_and(|p| p.ticket.offer.slot == Slot::Drag)
-                    {
-                        self.end_drag()
-                    } else {
-                        self.cancel()
-                    }
+                    self.fail_pending()
                 }
                 Ok(())
             }
