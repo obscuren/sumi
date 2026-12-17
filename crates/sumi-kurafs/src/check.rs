@@ -20,15 +20,16 @@
 //!    id counter) with the file data of their `TY_EXTENT` items, and every removed volume's
 //!    tree (`TY_DEAD_VOLUME`) from that root's own cursor on (below).
 //!    - Every copy of every metadata block is read and checked against the checksum in its
-//!      parent ([`Store::read_all`]); a bad copy with a good twin is rewritten from it and its
-//!      address listed in `repaired` once. A read-only pool rewrites nothing: such a block is
-//!      still listed, and it does not make the report unclean (a good copy is there).
+//!      parent ([`Store::read_all`]). Revision 6 reports each failed replica without
+//!      writing or scheduling a rewrite. A bad twin makes the report unclean even
+//!      when verified bytes are available. Revision 5 lists repairable addresses
+//!      in `repaired` and rewrites them on writable pools.
 //!    - A node is checked as every tree read checks it (btree.rs "Damage"): the pointer's kind,
 //!      block count and level (one below its parent's, so levels strictly decrease and no walk
 //!      goes deeper than `MAX_HEIGHT`: a node pointing at itself or an ancestor is damage, not a
 //!      loop), the header, the decode, and its keys within the bounds the parent's separators
 //!      give it.
-//!    - The newest root's file data (SINGLE) is read and checked against its `TY_EXTENT`
+//!    - The newest root's file data is read and checked against its `TY_EXTENT`
 //!      pointer. An older root's data is reached (counted below) but not read.
 //!    - Revisit shared metadata with the bounds of each view. Consecutive slots
 //!      publishing identical trees and feature state need only one walk.
@@ -38,15 +39,15 @@
 //!    - Bitmap pages are a cache, never damage (R20): every root's are reached (they are in
 //!      the recomputed set); only the newest root's are read (a bad copy with a good twin
 //!      repaired as above), and not after a rebuild (below). One that does not read is not in
-//!      `damaged`: the bitmap in memory is right (read at open, or rebuilt), and in read-write
-//!      mode its chunk is marked changed so the next commit writes the page again, with one
+//!      `damaged`. Revision 6 reports the faulty replicas separately. Only the
+//!      revision 5 writable check schedules another write of the page, with one
 //!      `Freeing` metadata block reserved per page (a chunk whose reservation does not fit is
 //!      left as it is: the next read-write open rebuilds it).
 //!    - `blocks_verified` counts the distinct blocks read and checked (a 32-block extent is 32),
 //!      not their copies.
 //! 3. **The pending lists** (`TY_PENDING`) of the newest root, then the comparison (below).
 //!
-//! Repairs are flushed at the end (read-write). They allocate nothing.
+//! The revision 5 writable check flushes its repairs at the end.
 //!
 //! # Damage, named once
 //!
@@ -179,7 +180,7 @@ use crate::format::{
 use crate::pool::{Pool, written_root};
 use crate::ring::{COPIES, RING_SLOTS, read_ring};
 use crate::space::{bitmap_bytes, decode_pending, decode_ptr, pages};
-use crate::store::Store;
+use crate::store::{ReplicaFault, Store};
 use crate::volume::{Catalogue, Named, Volumes, named_tree, tree_id};
 use crate::{DamageKind, Disk, DiskError, Error, Event, ObjId, ROOT_OBJ};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -190,6 +191,17 @@ use alloc::vec::Vec;
 
 mod history;
 
+const FINDING_LIMIT: usize = 256;
+
+/// Observation of a physical replica in one retained root. This is
+/// evidence for a new check and never authorizes a repair on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaFinding {
+    pub commit: u64,
+    pub pointer: BlockPtr,
+    pub fault: ReplicaFault,
+}
+
 /// What [`Pool::check`] found (module header). Bitmap pages are a cache and never in `damaged`.
 /// In read-only mode a chunk whose bitmap could not be read at open holds only what open marks:
 /// it is left out of `leaked`, `doubly_used`, `free_recorded` and `free_recomputed` (R20).
@@ -197,9 +209,14 @@ mod history;
 pub struct CheckReport {
     /// Distinct blocks read and checked against their checksum (not copies).
     pub blocks_verified: u64,
-    /// Blocks (logical addresses, ascending) with a bad copy and a good one: rewritten from it,
-    /// unless the pool is read-only.
+    /// Revision 5 reports repairs (would repair on read-only opens).
+    /// Revision 6 diagnosis never repairs or reports a repair.
     pub repaired: Vec<u64>,
+    /// Failed physical reads and checksum mismatches, including a bad
+    /// replica whose twin still supplied the requested bytes.
+    pub replica_faults: Vec<ReplicaFinding>,
+    /// More observations than the bounded report can describe.
+    pub faults_truncated: bool,
     /// What could not be read, named once.
     pub damaged: Vec<DamagedItem>,
     /// Free blocks as the pool records them (read-only: not counting a chunk without a
@@ -220,6 +237,8 @@ impl CheckReport {
     /// Nothing damaged, nothing leaked or used twice, and the free counts agree.
     pub fn is_clean(&self) -> bool {
         self.damaged.is_empty()
+            && self.replica_faults.is_empty()
+            && !self.faults_truncated
             && self.leaked == 0
             && self.doubly_used == 0
             && self.next_obj_behind == 0
@@ -396,6 +415,8 @@ struct Walk {
     doubly: u64,
     verified: u64,
     repaired: BTreeSet<u64>,
+    faults: BTreeMap<(u64, u8), ReplicaFinding>,
+    faults_truncated: bool,
     damaged: Vec<DamagedItem>,
     /// The items in `damaged`, to report each once.
     named: BTreeSet<ItemKey>,
@@ -433,6 +454,8 @@ impl Walk {
             doubly: 0,
             verified: 0,
             repaired: BTreeSet::new(),
+            faults: BTreeMap::new(),
+            faults_truncated: false,
             damaged: Vec::new(),
             named: BTreeSet::new(),
         }
@@ -542,7 +565,27 @@ impl Walk {
         first: bool,
     ) -> Result<Result<Vec<u8>, DamageKind>, Error> {
         let c = store.read_all(ptr)?;
-        if first {
+        if crate::format::STAGE6 && self.read_data {
+            for fault in c.faults.into_iter().flatten() {
+                let key = (ptr.addr, fault.replica);
+                if self.faults.contains_key(&key) {
+                    continue;
+                }
+                if self.faults.len() == FINDING_LIMIT {
+                    self.faults_truncated = true;
+                    break;
+                }
+                self.faults.insert(
+                    key,
+                    ReplicaFinding {
+                        commit: self.commit,
+                        pointer: *ptr,
+                        fault,
+                    },
+                );
+            }
+        }
+        if first && (!crate::format::STAGE6 || c.bytes.is_ok()) {
             self.verified = self.verified.saturating_add(u64::from(ptr.blocks));
         }
         // An evicted node can encounter a newly failed twin on a later
@@ -1204,7 +1247,7 @@ impl<D: Disk> Pool<D> {
         let mut skip = self.unread_bitmaps.clone();
         skip.extend(self.store.space().held());
         let (leaked, doubly, free_recomputed, free_recorded) = w.compare(&self.store, &skip);
-        if !self.store.is_read_only() {
+        if !crate::format::STAGE6 && !self.store.is_read_only() {
             if !w.repaired.is_empty() {
                 self.store.flush()?;
             }
@@ -1224,6 +1267,8 @@ impl<D: Disk> Pool<D> {
         Ok(CheckReport {
             blocks_verified: w.verified,
             repaired: w.repaired.iter().copied().collect(),
+            replica_faults: w.faults.into_values().collect(),
+            faults_truncated: w.faults_truncated,
             damaged: w.damaged,
             free_recorded,
             free_recomputed,
@@ -1541,6 +1586,63 @@ mod detectors {
         })
         .unwrap();
         m
+    }
+
+    #[cfg(feature = "stage6-fixtures")]
+    #[test]
+    fn bounded_replica_report_coalesces_shared_faults_before_truncating() {
+        use crate::allocator::Purpose;
+        use crate::sim::SimDisk;
+        use crate::{BLOCK, MIN_POOL_BYTES};
+        let m = ChunkMap::for_pool(MIN_POOL_BYTES / BLOCK as u64, 256).unwrap();
+        let mut store = Store::new(SimDisk::new(MIN_POOL_BYTES), m).unwrap();
+        let mut walk = Walk::new(256, true);
+        let mut pointers = Vec::new();
+        for _ in 0..=FINDING_LIMIT / 2 {
+            pointers.push(
+                store
+                    .write_new(
+                        ChunkKind::Meta,
+                        &[1; BLOCK],
+                        1,
+                        0,
+                        KIND_NODE,
+                        Purpose::Normal,
+                    )
+                    .unwrap(),
+            );
+        }
+        store.flush().unwrap();
+        let last = pointers.pop().unwrap();
+        for ptr in pointers.iter().chain([&last]) {
+            for at in store
+                .chunks()
+                .locate(ptr.addr, 1)
+                .unwrap()
+                .into_iter()
+                .flatten()
+            {
+                store.disk_mut().corrupt(at * BLOCK as u64, &[1]);
+            }
+        }
+        for _ in 0..2 {
+            for ptr in &pointers {
+                assert_eq!(
+                    walk.block(&mut store, ptr, true).unwrap(),
+                    Err(DamageKind::Checksum)
+                );
+            }
+            assert_eq!(walk.faults.len(), FINDING_LIMIT);
+            assert!(!walk.faults_truncated);
+        }
+        let prior = walk.faults.clone();
+        assert_eq!(
+            walk.block(&mut store, &last, true).unwrap(),
+            Err(DamageKind::Checksum)
+        );
+        assert_eq!(walk.faults, prior);
+        assert!(walk.faults_truncated);
+        assert_eq!(walk.verified, 0);
     }
 
     /// A pointer to the block at logical address 300, whose checksum is `sum`.

@@ -670,6 +670,22 @@ fn one_good_metadata_twin_suffices_for_sharing() {
     install(&mut p, v, &[snapshot(root, 1)]);
     let at = copies(&p, &root)[0];
     p.disk_mut().corrupt(at * PAGE, &[1]);
+    if STAGE6 {
+        let before = allocated(&p);
+        let writes = p.disk_mut().writes();
+        for _ in 0..2 {
+            let report = p.check().unwrap();
+            assert!(!report.is_clean());
+            assert!(report.repaired.is_empty() && report.damaged.is_empty());
+            assert_eq!(report.replica_faults.len(), 1);
+            assert_eq!(report.replica_faults[0].pointer, root);
+            assert_eq!(report.replica_faults[0].fault.physical, at);
+            assert_eq!(p.disk_mut().writes(), writes);
+        }
+        p.rebuild_space().unwrap();
+        assert_eq!(allocated(&p), before);
+        return;
+    }
     assert!(clean(&mut p, "twin").repaired.contains(&root.addr));
     assert!(clean(&mut p, "healed").repaired.is_empty());
     exact(&mut p);

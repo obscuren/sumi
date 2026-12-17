@@ -236,6 +236,58 @@ fn populated() -> (Pool<SimDisk>, VolId, Files) {
     (p, v, files)
 }
 
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn checking_a_writable_pool_observes_without_writing() {
+    use crate::sim::Attempt;
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    let v = p
+        .create_volume("service", [1; 16], VolumeKind::Service, ROOT, S)
+        .unwrap();
+    let o = p
+        .create(v, ROOT_OBJ, b"record", ObjKind::File, ROOT, S)
+        .unwrap();
+    p.write(v, o, 0, &[7; BLOCK], S).unwrap();
+    p.commit(S).unwrap();
+    let ptr = p.file_reference(v, o, 0).unwrap().unwrap().0;
+    let physical = copies(&p, &ptr);
+    let at = physical[1];
+    smash(&mut p, at);
+    let disk_image = p.disk_mut().image().to_vec();
+    let state = space_state(&p);
+    p.take_events();
+    for _ in 0..2 {
+        p.disk_mut().start_attempts();
+        let report = p.check().unwrap();
+        let ops = p.disk_mut().take_attempts();
+        assert!(
+            ops.iter().all(|op| matches!(op, Attempt::Read(..))),
+            "{ops:?}"
+        );
+        for &copy in &physical {
+            assert!(ops.contains(&Attempt::Read(copy * PAGE, BLOCK)));
+        }
+        assert_eq!(p.disk_mut().image(), disk_image);
+        assert!(p.take_events().is_empty());
+        assert_eq!(space_state(&p), state);
+        assert!(!report.is_clean());
+        assert!(report.repaired.is_empty());
+        assert_eq!(
+            report.replica_faults,
+            vec![crate::ReplicaFinding {
+                commit: p.last_commit(),
+                pointer: ptr,
+                fault: crate::ReplicaFault {
+                    replica: 1,
+                    physical: at,
+                    what: DamageKind::Checksum,
+                },
+            }]
+        );
+        assert!(!report.faults_truncated);
+    }
+}
+
 #[test]
 fn metadata_damage_is_repaired() {
     let (mut p, v, files) = populated();
@@ -264,6 +316,35 @@ fn metadata_damage_is_repaired() {
     // Read-only: listed, not rewritten, and the pool is clean (a good copy of each is left).
     let mut q = Pool::open(SimDisk::from_image(image), Mode::ReadOnly).unwrap();
     let w0 = q.disk_mut().writes();
+    if crate::format::STAGE6 {
+        let expected = |report: &CheckReport| {
+            assert!(!report.is_clean());
+            assert!(report.repaired.is_empty() && report.damaged.is_empty());
+            assert_eq!(
+                report
+                    .replica_faults
+                    .iter()
+                    .map(|f| f.pointer.addr)
+                    .collect::<Vec<_>>(),
+                want
+            );
+        };
+        expected(&q.check().unwrap());
+        assert_eq!(q.disk_mut().writes(), w0);
+        let before = p.disk_mut().writes();
+        p.take_events();
+        let first = p.check().unwrap();
+        expected(&first);
+        assert_eq!(p.check().unwrap(), first);
+        assert_eq!(p.disk_mut().writes(), before);
+        assert!(p.take_events().is_empty());
+        let mut p = reopen(p, Mode::ReadWrite);
+        expected(&p.check().unwrap());
+        for (o, _) in &files {
+            assert_eq!(contents(&mut p, v, *o).unwrap(), body(o.0, 600));
+        }
+        return;
+    }
     let r = clean(&mut q, "read-only");
     assert_eq!(r.repaired, want);
     assert_eq!(q.disk_mut().writes(), w0, "a read-only check writes");
@@ -781,7 +862,19 @@ fn unreadable_bitmaps_are_rebuilt() {
     // the check leaves that chunk out and names no damage (R20).
     let mut q = Pool::open(SimDisk::from_image(image), Mode::ReadOnly).unwrap();
     assert!(!q.take_events().contains(&Event::SpaceRebuilt));
-    clean(&mut q, "read-only, the page unreadable");
+    if crate::format::STAGE6 {
+        let report = q.check().unwrap();
+        assert!(report.damaged.is_empty() && report.repaired.is_empty());
+        assert_eq!(report.replica_faults.len(), 2);
+        assert!(report.replica_faults.iter().all(|f| f.pointer == page));
+        assert_eq!(
+            report.leaked + report.doubly_used + report.next_obj_behind,
+            0
+        );
+        assert_eq!(report.free_recorded, report.free_recomputed);
+    } else {
+        clean(&mut q, "read-only, the page unreadable");
+    }
     for &o in &files {
         contents(&mut q, v, o).unwrap();
     }
@@ -872,10 +965,16 @@ fn a_refused_rebuild_never_shortens_the_keep() {
     );
 
     // The single-page repair can fit even when the full rebuild cannot.
-    // Reinject the fault on the current page before testing open.
-    let page = data_bitmap_page(&mut p, v, files[1].1);
-    for at in copies(&p, &page) {
-        smash(&mut p, at);
+    // Damage any replacement page. Reapplying the XOR to an unchanged
+    // page would undo the fault that a read-only check left in place.
+    let current = data_bitmap_page(&mut p, v, files[1].1);
+    for at in copies(&p, &current) {
+        if current != page {
+            smash(&mut p, at);
+        }
+        let mut bytes = [0; BLOCK];
+        p.disk_mut().read(at * PAGE, &mut bytes).unwrap();
+        assert_ne!(blake3::hash(&bytes).as_bytes(), &current.checksum);
     }
     let mut p = reopen(p, Mode::ReadWrite);
     assert!(p.take_events().contains(&Event::SpaceRebuilt));
@@ -1002,6 +1101,28 @@ fn a_bitmap_page_gone_bad_is_no_damage() {
     for at in copies(&q, &page) {
         q.disk_mut().corrupt(at * PAGE + 100, &[0x5A; 16]);
     }
+    if crate::format::STAGE6 {
+        for at in copies(&p, &page) {
+            smash(&mut p, at);
+        }
+        for pool in [&mut p, &mut q] {
+            let state = space_state(pool);
+            pool.disk_mut().start_attempts();
+            let report = pool.check().unwrap();
+            assert!(report.repaired.is_empty() && report.damaged.is_empty());
+            assert_eq!(report.replica_faults.len(), 2);
+            assert!(report.replica_faults.iter().all(|f| f.pointer == page));
+            assert!(!report.is_clean());
+            assert_eq!(space_state(pool), state);
+            assert!(
+                pool.disk_mut()
+                    .take_attempts()
+                    .iter()
+                    .all(|op| matches!(op, crate::sim::Attempt::Read(..)))
+            );
+        }
+        return;
+    }
     clean(&mut q, "read-only, the page gone bad");
 
     // Read-write: no damage, and the next commit writes the page again.
@@ -1103,6 +1224,34 @@ fn unreadable_is_not_corrupt() {
         .unwrap();
     let at = copies(&p, &leaf);
     p.disk_mut().fail_reads(at[0] * PAGE, PAGE);
+    if crate::format::STAGE6 {
+        for (mut pool, replica) in [
+            (
+                Pool::open(
+                    SimDisk::from_image(p.disk_mut().image().to_vec()),
+                    Mode::ReadOnly,
+                )
+                .unwrap(),
+                1,
+            ),
+            (p, 0),
+        ] {
+            pool.disk_mut().fail_reads(at[replica] * PAGE, PAGE);
+            let before = pool.disk_mut().writes();
+            for _ in 0..2 {
+                let r = pool.check().unwrap();
+                assert!(!r.is_clean());
+                assert!(r.repaired.is_empty() && r.damaged.is_empty());
+                assert_eq!(r.replica_faults.len(), 1);
+                let found = r.replica_faults[0];
+                assert_eq!(found.pointer, leaf);
+                assert_eq!(found.fault.physical, at[replica]);
+                assert_eq!(found.fault.what, DamageKind::Unreadable);
+                assert_eq!(pool.disk_mut().writes(), before);
+            }
+        }
+        return;
+    }
     let r = clean(&mut p, "one copy a disk error");
     assert_eq!(r.repaired, vec![leaf.addr]);
     let r = clean(&mut p, "repaired");

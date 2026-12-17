@@ -1,7 +1,7 @@
-//! The block store: chunk placement, allocation and its margin, DUP writes, verified reads that
-//! repair. A 64 MiB pool: 16 384 blocks, the data region 256..16 128 (15 872 blocks, 62 chunks
-//! of 256), its halves split at 8 192; the margin is max(64, min(15 872 × 3 / 100, 1 << 20)) =
-//! 476 blocks.
+//! The block store covers chunk placement, allocation and its margin, DUP writes,
+//! verified reads and legacy repair. These tests use a raw 64 MiB map of 16 384
+//! blocks with the data region 256..16 128 (15 872 blocks, 62 chunks of 256).
+//! Its halves split at 8 192. The margin is 476 blocks.
 
 use crate::allocator::{Purpose, margin_for};
 use crate::chunks::{Chunk, ChunkKind, ChunkMap, DATA_START};
@@ -22,6 +22,10 @@ const SLOTS: u64 = (DATA_END - DATA_START) / CB;
 
 use ChunkKind::{Data, Meta, System};
 use Purpose::{Freeing, Normal};
+
+#[cfg(feature = "stage6-fixtures")]
+#[path = "observation.rs"]
+mod observation;
 
 fn store() -> Store<SimDisk> {
     Store::new(
@@ -109,12 +113,18 @@ fn bad_copy_is_repaired_from_the_other() {
     };
     s.disk_mut()
         .corrupt(a * BLOCK as u64 + 3 * 4096 + 17, &[0x5A; 3]);
-    assert_ne!(raw(&mut s, a, 4), bytes);
+    let bad = raw(&mut s, a, 4);
+    assert_ne!(bad, bytes);
     assert_eq!(s.read(&ptr).unwrap(), bytes);
-    assert_eq!(s.take_events(), vec![Event::Repaired { addr: ptr.addr }]);
-    assert_eq!(raw(&mut s, a, 4), bytes, "copy 0 is whole again");
+    if crate::format::STAGE6 {
+        assert!(s.take_events().is_empty());
+        assert_eq!(raw(&mut s, a, 4), bad);
+    } else {
+        assert_eq!(s.take_events(), vec![Event::Repaired { addr: ptr.addr }]);
+        assert_eq!(raw(&mut s, a, 4), bytes, "copy 0 is whole again");
+    }
     assert_eq!(raw(&mut s, b, 4), bytes);
-    // Once repaired, nothing more to do.
+    // Both formats can read again. Only the legacy writer has repaired copy 0.
     assert_eq!(s.read(&ptr).unwrap(), bytes);
     assert!(s.take_events().is_empty());
 }
@@ -159,10 +169,17 @@ fn read_error_falls_back_to_the_other_copy() {
     };
     let range = |p: u64| (p * BLOCK as u64, (p + 2) * BLOCK as u64);
     s.disk_mut().bad = vec![range(a)];
+    let writes = s.disk().disk.writes();
     assert_eq!(s.read(&ptr).unwrap(), bytes);
-    assert_eq!(s.take_events(), vec![Event::Repaired { addr: ptr.addr }]);
+    if crate::format::STAGE6 {
+        assert!(s.take_events().is_empty());
+        assert_eq!(s.disk().disk.writes(), writes);
+    } else {
+        assert_eq!(s.take_events(), vec![Event::Repaired { addr: ptr.addr }]);
+        assert_eq!(s.disk().disk.writes(), writes + 1);
+    }
     s.disk_mut().bad.clear();
-    assert_eq!(raw(&mut s, a, 2), bytes, "copy 0 rewritten");
+    assert_eq!(raw(&mut s, a, 2), bytes);
     // Both copies unreadable: the disk's error, not damage.
     s.disk_mut().bad = vec![range(a), range(b)];
     assert_eq!(s.read(&ptr), Err(Error::Disk(DiskError::Io)));

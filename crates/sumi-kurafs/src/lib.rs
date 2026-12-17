@@ -69,7 +69,7 @@ mod volume;
 #[cfg(test)]
 mod tests;
 
-pub use check::{CheckReport, DamagedItem};
+pub use check::{CheckReport, DamagedItem, ReplicaFinding};
 pub use dir::{DirEntry, DirPage};
 pub use disk::{Disk, DiskError, Partition};
 pub use format::history::{Guid, Kind as SnapshotKind};
@@ -80,6 +80,7 @@ pub use snapshot::{
     CleanEntry, CleanPlan, Edit, HoldToken, Outcome, Removal, Retention, SavedSet, SnapshotId,
     SnapshotInfo, SnapshotReader, SnapshotRequest,
 };
+pub use store::ReplicaFault;
 pub use volume::VolumeInfo;
 
 /// The size of a block, the unit the pool is laid out and checksummed in.
@@ -155,8 +156,8 @@ pub enum DamageKind {
     Decode,
     /// The tree it belongs to is shaped wrongly (too deep, keys out of order, ...).
     Tree,
-    /// Every copy failed with a disk error (the disk could not read it); not corruption (R9).
-    /// The check reports it; a read answers `Error::Disk`.
+    /// A physical read failed. For a whole unit, every copy failed to read
+    /// (R9). The caller receives `Error::Disk` when no copy could be read.
     Unreadable,
 }
 

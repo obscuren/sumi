@@ -4,9 +4,9 @@
 //! - [`Store::write_new`] allocates 1..=32 contiguous blocks in one chunk of the kind asked for,
 //!   writes each copy (two for SYSTEM and META, one or two for DATA) and returns the pointer with the
 //!   BLAKE3 checksum of the bytes.
-//! - [`Store::read`] reads copy 0 and checks it. On a mismatch or a disk error it reads copy 1;
-//!   if that one checks, copy 0 is rewritten with its bytes (no flush: the next commit's covers
-//!   it) and [`Event::Repaired`] is recorded with the logical address. A pointer the map cannot
+//! - [`Store::read`] verifies copy 0, falling back to copy 1 on a mismatch or disk error.
+//!   Stage 6 never rewrites data on read. The legacy writer repairs a bad first copy from
+//!   a verified second copy and records [`Event::Repaired`]. A pointer the map cannot
 //!   place is `Damaged(Decode)`; no copy that checks is `Damaged(Checksum)`, unless no copy
 //!   could be read at all, which is the disk's error.
 //! - [`Store::write_block`] writes one block at a pool block, outside the chunks: the labels
@@ -22,7 +22,7 @@
 
 use crate::allocator::{Alloc, Purpose};
 use crate::chunks::{ChunkKind, ChunkMap};
-use crate::format::{BlockPtr, CSUM_BLAKE3, PTR_BLOCKS_MAX};
+use crate::format::{BlockPtr, CSUM_BLAKE3, PTR_BLOCKS_MAX, STAGE6};
 use crate::{BLOCK, Damage, DamageKind, Disk, DiskError, Error, Event};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -267,8 +267,7 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
-    /// The bytes `ptr` points to, verified against its checksum; a bad first copy is repaired
-    /// from a good second one (module header).
+    /// Return the first copy that verifies against the parent checksum.
     pub(crate) fn read(&mut self, ptr: &BlockPtr) -> Result<Vec<u8>, Error> {
         let damaged = |what| {
             Error::Damaged(Damage {
@@ -295,7 +294,7 @@ impl<D: Disk> Store<D> {
             let off = off.ok_or_else(|| damaged(DamageKind::Decode))?;
             match self.disk.read(off, &mut buf) {
                 Ok(()) if blake3::hash(&buf).as_bytes() == &ptr.checksum => {
-                    if copy > 0 {
+                    if !STAGE6 && copy > 0 {
                         self.repair(offsets[0], &buf, ptr.addr);
                     }
                     return Ok(buf);
@@ -312,81 +311,85 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// The check's read (Task 9): every copy of `ptr`'s blocks is read and checked against its
-    /// checksum, not only the first. A copy that does not check (a bad checksum, or a disk error
-    /// other than `Gone`) is bad; with no good copy the block is `Checksum` if a copy read wrong,
-    /// `Unreadable` if every copy was a disk error (R9); when another copy checks, every bad copy is rewritten with its
-    /// bytes (no flush), and [`Event::Repaired`] is recorded once if every rewrite went through;
-    /// a read-only store rewrites nothing. A `Gone` disk is the error; the damage is in
-    /// [`Copies`].
-    pub(crate) fn read_all(&mut self, ptr: &BlockPtr) -> Result<Copies, Error> {
+    /// Inspect every replica directly, even when copy zero is good. A lost
+    /// device stops the check. Individual read failures remain distinct from
+    /// bad checksums, including when a verified twin makes the unit readable.
+    fn inspect_replicas(&mut self, ptr: &BlockPtr) -> Result<Copies, Error> {
+        let invalid = |what| Copies {
+            bytes: Err(what),
+            repaired: false,
+            faults: [None; 2],
+        };
         if ptr.csum_alg != CSUM_BLAKE3 {
-            return Ok(Copies {
-                bytes: Err(DamageKind::Decode),
-                repaired: false,
-            });
+            return Ok(invalid(DamageKind::Decode));
         }
         let placed = match self.alloc.chunks().locate(ptr.addr, ptr.blocks) {
             Ok(p) => p,
-            Err(what) => {
-                return Ok(Copies {
-                    bytes: Err(what),
-                    repaired: false,
-                });
-            }
+            Err(what) => return Ok(invalid(what)),
         };
-        let mut good: Option<Vec<u8>> = None;
-        let mut bad: Vec<u64> = Vec::new();
-        let mut bad_sum = false;
+        let mut good = None;
+        let mut faults = [None; 2];
         let mut buf = vec![0u8; usize::from(ptr.blocks) * BLOCK];
-        for phys in placed.into_iter().flatten() {
-            let Some(off) = byte_offset(phys) else {
-                return Ok(Copies {
-                    bytes: Err(DamageKind::Decode),
-                    repaired: false,
-                });
+        for (i, start) in placed.into_iter().enumerate() {
+            let Some(physical) = start else { continue };
+            let Some(off) = byte_offset(physical) else {
+                return Ok(invalid(DamageKind::Decode));
             };
-            match self.disk.read(off, &mut buf) {
+            let what = match self.disk.read(off, &mut buf) {
                 Ok(()) if blake3::hash(&buf).as_bytes() == &ptr.checksum => {
                     if good.is_none() {
                         good = Some(buf.clone());
                     }
+                    continue;
                 }
                 Err(DiskError::Gone) => return Err(Error::Disk(DiskError::Gone)),
-                Ok(()) => {
-                    bad_sum = true;
-                    bad.push(off);
-                }
-                Err(_) => bad.push(off),
-            }
+                Ok(()) => DamageKind::Checksum,
+                Err(_) => DamageKind::Unreadable,
+            };
+            faults[i] = Some(ReplicaFault {
+                replica: i as u8,
+                physical,
+                what,
+            });
         }
-        let Some(bytes) = good else {
+        let bytes = good.ok_or_else(|| {
             // Every copy a disk error: not corruption (R9, R21).
-            let what = if bad_sum {
+            if faults
+                .iter()
+                .flatten()
+                .any(|f| f.what == DamageKind::Checksum)
+            {
                 DamageKind::Checksum
             } else {
                 DamageKind::Unreadable
-            };
-            return Ok(Copies {
-                bytes: Err(what),
-                repaired: false,
-            });
-        };
-        if bad.is_empty() {
-            return Ok(Copies {
-                bytes: Ok(bytes),
-                repaired: false,
-            });
+            }
+        });
+        Ok(Copies {
+            bytes,
+            repaired: false,
+            faults,
+        })
+    }
+
+    /// Only the legacy writer repairs during a check. Stage 6 always
+    /// returns the original evidence, even on a writable store.
+    pub(crate) fn read_all(&mut self, ptr: &BlockPtr) -> Result<Copies, Error> {
+        let mut observed = self.inspect_replicas(ptr)?;
+        if STAGE6 || observed.faults == [None; 2] {
+            return Ok(observed);
         }
+        let Ok(bytes) = &observed.bytes else {
+            return Ok(observed);
+        };
         if self.read_only {
-            return Ok(Copies {
-                bytes: Ok(bytes),
-                repaired: true,
-            });
+            // Revision 5 lists a repairable address even in read-only mode.
+            observed.repaired = true;
+            return Ok(observed);
         }
         let mut all = true;
-        for off in bad {
-            match self.disk.write(off, &bytes) {
+        for fault in observed.faults.iter().flatten() {
+            let off = byte_offset(fault.physical).ok_or(Error::Invalid)?;
+            match self.disk.write(off, bytes) {
                 Ok(()) => {}
                 Err(DiskError::Gone) => return Err(Error::Disk(DiskError::Gone)),
                 Err(_) => all = false,
@@ -395,10 +398,8 @@ impl<D: Disk> Store<D> {
         if all {
             self.events.push(Event::Repaired { addr: ptr.addr });
         }
-        Ok(Copies {
-            bytes: Ok(bytes),
-            repaired: all,
-        })
+        observed.repaired = all;
+        Ok(observed)
     }
 
     /// Rewrites copy 0 with `good`; records the repair if the write went through. A read-only
@@ -425,13 +426,27 @@ impl<D: Disk> Store<D> {
     }
 }
 
+/// One failed read of the entire verification unit at a particular replica.
+/// This observation by itself never authorizes a repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaFault {
+    /// Index in the chunk's stripe array, zero or one.
+    pub replica: u8,
+    /// First physical block of this replica, relative to the pool.
+    pub physical: u64,
+    /// Checksum mismatch or failed device read.
+    pub what: DamageKind,
+}
+
 /// What [`Store::read_all`] found.
 pub(crate) struct Copies {
     /// The bytes if a copy checks; else how the block is bad: `Checksum` when a copy read with
     /// the wrong checksum and none with the right one, `Unreadable` when every copy was a disk
     /// error, `Decode` for a pointer the map cannot place or with an unknown checksum algorithm.
     pub(crate) bytes: Result<Vec<u8>, DamageKind>,
-    /// A copy was bad and another good: rewritten from it (in read-only mode only found).
+    /// Faults by replica before any legacy repair. Empty for an invalid pointer.
+    pub(crate) faults: [Option<ReplicaFault>; 2],
+    /// Legacy repairs and repairable addresses. Always false in Stage 6.
     pub(crate) repaired: bool,
 }
 
