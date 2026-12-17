@@ -210,6 +210,36 @@ unreadable checkpoints, injected StorageFull during a partial write
 and interrupted replacement either side of rename. Filling a live
 guest volume during logout remains open.
 
+### E3 and G following bb88ff7b
+
+Run the two SDK guest commands above. Both `hd-{arm,x}.log` runs
+reassembled the disposable firmware image after logout, kept the
+Kura disk and restored Edit on a 1920×1200 desktop after a 1280×800
+session. The windowd test covers the reverse change, including
+clamping and snap. The appd tests reload revoked policy independently
+of bookmark claims and reject extra terminal commands in both the
+wire format and a checksummed checkpoint.
+
+The eighth boot in `quota-{arm,x}.log` passed on both architectures.
+The fixture limits the disposable desktop state volume to its current
+physical charge and fills spare metadata space. After logout, the
+runner remounts the disk and checks the original 56 bytes and object
+identity. A separate empty file in the test home records StorageFull
+with a terminal to save. Only the application-check build writes it.
+The xtask SimDisk tests separately cut power after staging, after
+rename before commit and after commit, checking old, old and new
+contents on remount. These are simulated cuts, not guest power loss.
+
+Run `cargo test --manifest-path apps/Edit/Cargo.toml -- --nocapture`.
+Edit tests cover graphemes, multiline replace, history, large buffers,
+syntax, tabs, shared views and menu targeting. The folder browser
+exposes no build action. The guest measurements above cover first
+presentation, idle and text delivery. In `slow-host.log`, input through
+layout took 875 µs in one debug sample while a worker held a desktop
+export open. The test also cancels close and checks that late replies
+leave a new Save As panel intact. This measures the editor callback
+boundary only. Private file operations remain synchronous.
+
 ## Earlier standalone results and reproducibility
 
 Development results on `codex/phase9-11`, changes following `e081f74f`.

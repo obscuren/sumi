@@ -146,3 +146,75 @@ fn fail_closed_on_invalid_or_transient_geometry() {
     }
     assert!(example().restore(&l, 0).is_none());
 }
+
+#[test]
+fn saved_window_reflows_on_a_smaller_seat_with_the_same_output_id() {
+    use crate::{Desk, state::Image};
+    let old = AttachedDesktop {
+        generation: 1,
+        width: 1920,
+        height: 1200,
+        stride: 1920,
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+    };
+    let mut desk = Desk::default();
+    let mut geometry = Geometry::new((old.width, old.height), 800, 600).unwrap();
+    geometry.policy = true;
+    geometry.content.x = 1104;
+    geometry.content.y = 588;
+    desk.publish(
+        &old,
+        Image {
+            surface: 9,
+            commit: 1,
+            geometry,
+        },
+        "Edit",
+        vec![0; 800 * 600],
+    )
+    .unwrap();
+    let saved = desk.saved(9).unwrap();
+    assert_eq!(
+        saved.seat(&old).unwrap().geometry(geometry, false).unwrap(),
+        geometry
+    );
+
+    let new = AttachedDesktop {
+        generation: 2,
+        width: 1280,
+        height: 800,
+        stride: 1280,
+        ..old
+    };
+    let mut fresh = Geometry::new((new.width, new.height), 480, 300).unwrap();
+    fresh.policy = true;
+    let placed = saved.seat(&new).unwrap();
+    assert_eq!(placed.output.id, saved.output);
+    assert_eq!(
+        placed.geometry(fresh, false).unwrap().outer(),
+        Rect {
+            x: 472,
+            y: 168,
+            w: 808,
+            h: 632
+        }
+    );
+    let snapped = Saved {
+        mode: SNAP_RIGHT,
+        ..saved
+    }
+    .seat(&new)
+    .unwrap();
+    assert_eq!(
+        snapped.geometry(fresh, false).unwrap().outer(),
+        Rect {
+            x: 640,
+            y: 0,
+            w: 640,
+            h: 800
+        }
+    );
+    assert_eq!(snapped.geometry(fresh, true), placed.geometry(fresh, false));
+}

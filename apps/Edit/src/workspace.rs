@@ -49,6 +49,7 @@ pub struct Workspace {
     pub docs: DocumentApp<Buffer, File>,
     pub tabs: Tabs<DocumentId>,
     pub panel: Panel,
+    pub picker_generation: std::rc::Rc<()>,
     pub status: String,
     pub folder: PrivateFolder,
     pub files: Vec<PrivateEntry>,
@@ -180,6 +181,8 @@ impl Workspace {
         Ok(())
     }
     fn picker(&mut self, panel: Panel) {
+        // Reopening Save As on the same revision is a new interaction.
+        self.picker_generation = Default::default();
         self.panel = panel;
         self.page = 0;
         // An unavailable listing must not abandon a pending dirty close.

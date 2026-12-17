@@ -31,6 +31,8 @@ impl Driver {
         }
         let options = settings();
         let mut next = Snapshot::new(self.owner.uid, options.reopen);
+        #[cfg(feature = "application-check")]
+        let mut recorded_terminal = false;
         if next.reopen {
             let until = deadline_after(500_000_000);
             let limit = slots();
@@ -51,6 +53,10 @@ impl Driver {
                 if next.record(&d.record, count as u64, p, None).is_err() {
                     return;
                 }
+            }
+            #[cfg(feature = "application-check")]
+            {
+                recorded_terminal = count != 0;
             }
             // Preserve the two-terminal fixture. The large profile shares
             // five slots, with terminal sessions taking priority.
@@ -91,7 +97,17 @@ impl Driver {
         }
         // A failed publish keeps the previous durable record. Permission
         // decisions and the current setting are checked again on login.
-        let _ = next.save(&self.access.dir);
+        let _result = next.save(&self.access.dir);
+        // Desktop appd has no debug log. Only the disposable image leaves
+        // a witness in the separate home volume after a real quota refusal.
+        #[cfg(feature = "application-check")]
+        if recorded_terminal
+            && _result.is_err_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
+            && let Ok(home) = env("HOME")
+        {
+            let _ = std::fs::File::create_new(Path::new(&home).join(".sumi-checkpoint-full"))
+                .and_then(|f| f.sync_all());
+        }
     }
     pub(super) fn restore_terminals(&mut self) {
         let options = settings();

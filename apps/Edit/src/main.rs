@@ -54,21 +54,25 @@ impl Ui {
         let bytes = model.text().as_bytes().to_vec();
         let ui = self.clone();
         let revision = model.revision();
+        let picker = w.picker_generation.clone();
         w.status = "Awaiting desktop approval".into();
         self.changed();
         Some(kami::Export {
-            name,
+            name: name.clone(),
             bytes,
             completed: Box::new(move |ok| {
                 let mut w = ui.model.borrow_mut();
-                if w.panel != Panel::Save(id, None)
+                if !Rc::ptr_eq(&picker, &w.picker_generation)
+                    || w.panel != Panel::Save(id, None)
                     || w.docs.model(id).is_none_or(|b| b.revision() != revision)
                 {
                     return;
                 }
                 if ok {
-                    w.panel = Panel::None;
-                    w.status = "Copy saved in ~/documents".into();
+                    if ui.name.get() == name {
+                        w.panel = Panel::None;
+                    }
+                    w.status = format!("Copy saved in ~/documents/{name}");
                 } else {
                     w.status = "Copy unconfirmed. Check ~/documents before retrying".into();
                 }

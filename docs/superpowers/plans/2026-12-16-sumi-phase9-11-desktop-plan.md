@@ -403,7 +403,7 @@ See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#
   deduplication, conflict detection, Save As, denied destination, failed
   publication, shared dirty state, deferred quit, cancellation and logout.
   A console test exercises the same provider without Kami.
-- [ ] **E3 Edit.app.** Package Rust std Sumi Edit using public crates and
+- [x] **E3 Edit.app.** Package Rust std Sumi Edit using public crates and
   A4 tooling. Implement the [editor slice](../specs/2026-12-16-sumi-phase9-11-desktop-design.md#5-documents-and-sumi-edit).
   Test Unicode and multi-line edits, undo/redo, find/replace, tab reorder,
   multi-window close, syntax highlighting, large files and M1–M5.
@@ -438,7 +438,7 @@ See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#
 
 ## G–J · Persistence, live updates and qualification
 
-- [ ] **G Sessions.** Reboot on the same disposable disk. Check apps,
+- [x] **G Sessions.** Reboot on the same disposable disk. Check apps,
   settings, grants, geometry and opt-in document restore. Change output
   size, replace a bundle, revoke access and switch users. Check no
   command replay. Fail state reads, fill disk during logout and interrupt

@@ -739,7 +739,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     )?;
     if editor {
         if memory == crate::desktop_memory::Memory::EightGiB {
-            // Recover on the same disk without reassembling or reseeding it.
+            // Change the firmware display mode on the disposable ESP only.
+            // Reuse the same Kura disk, account records and saved placements.
+            image::assemble(root, &image, "sumi.boot=graphical", Some((1920, 1200)), &files)?;
             let mut reboot = qemu::headless_command(root, &files, qemu::CORES);
             reboot
                 .arg("-monitor")
@@ -750,6 +752,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             let idle_after = shot("idle-after");
             let mut resume = boot_checks(memory, crate::gpu::enabled());
             resume.extend([
+                Seen { tag: "windowd", text: "desk ready 1920x1200" },
                 Await {
                     tag: "dispd",
                     text: "protected form Entry",

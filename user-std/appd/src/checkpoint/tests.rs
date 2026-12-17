@@ -271,3 +271,100 @@ fn logout_rename_is_the_boundary_for_late_restore_completions() {
     assert_eq!(Snapshot::load(&dir, 8).unwrap(), Some(disabled));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn saved_document_does_not_restore_revoked_access_on_next_login() {
+    use crate::policy::{Check, Choice, Ledger, Policy, Response, Rights, Scope, Subject, store};
+    use sumi_bundle::{
+        catalogue::{Location, Origin},
+        installation::Registry,
+    };
+    use sumi_proto::app::Instance;
+
+    let dir = std::env::temp_dir().join(format!("sumi-revoke-reopen-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let app = rec();
+    let at = Location::new(Origin::Home, "Notebook.app").unwrap();
+    let registry = Registry::restore(8, [6; 32], 1, vec![(at.clone(), app.clone())]).unwrap();
+    let save = |ledger: &Ledger| store::save(&dir, &registry, ledger).is_ok();
+    let rights = Rights::from([Scope::Overlay]);
+    let mut check = Check {
+        who: Subject {
+            user: 8,
+            installation: app.installation,
+            code: app.code,
+        },
+        manifest: app.manifest,
+        instance: Instance {
+            session: 1,
+            serial: 1,
+        },
+        requested: rights.clone(),
+        declared: rights.clone(),
+        ceiling: rights.clone(),
+        interactive: true,
+    };
+    let mut policy = Policy::new(8, 1, Some(Ledger::default()));
+    let Response::Review(id) = policy.check(check.clone(), 1) else {
+        panic!("expected review")
+    };
+    assert_eq!(
+        policy.answer(id, &check, Choice::Remember, 2, save),
+        Response::Allowed(rights)
+    );
+    snap().save(&dir).unwrap();
+    assert!(policy.reset(check.who, Some(Scope::Overlay), save));
+
+    let (registry, ledger) = store::load(&dir, 8).unwrap().unwrap();
+    let app = registry.get(&at).unwrap();
+    let mut restored = Snapshot::load(&dir, 8).unwrap().unwrap();
+    assert_eq!(restored.restore_roles(app, true), [4]);
+    // restore_installed claims the bookmark before noninteractive admission.
+    let entry = restored.claim(&dir, app, 4, true, &[]).unwrap().unwrap();
+    assert_eq!(entry.document, Some([7; 32]));
+    check.instance.session = 2;
+    check.interactive = false;
+    assert_eq!(
+        Policy::new(8, 2, Some(ledger)).check(check, 3),
+        Response::Denied
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn terminal_reopen_rejects_resealed_command_payloads() {
+    use sumi_exchange::restore::State;
+    let dir = std::env::temp_dir().join(format!("sumi-terminal-reopen-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut snapshot = Snapshot::new(8, true);
+    snapshot.record(&rec(), 1, frame(), None).unwrap();
+    snapshot.save(&dir).unwrap();
+    let mut login = Snapshot::load(&dir, 8).unwrap().unwrap();
+    let saved = login.claim_terminal(&dir, &rec(), 1).unwrap().unwrap();
+    assert_eq!(saved.document, None);
+    let state = State {
+        role: saved.role,
+        placement: saved.placement,
+    };
+    let mut wire = state.encode().unwrap().to_vec();
+    assert_eq!(
+        State::decode(&wire),
+        Some(State {
+            role: 1,
+            placement: frame()
+        })
+    );
+    let command = b"echo replay\n";
+    wire.extend(command);
+    assert!(State::decode(&wire).is_none());
+    let mut bytes = std::fs::read(dir.join(NAME)).unwrap();
+    bytes.truncate(bytes.len() - 32);
+    bytes.extend(command);
+    seal(&mut bytes);
+    std::fs::write(dir.join(NAME), bytes).unwrap();
+    assert_eq!(
+        Snapshot::load(&dir, 8).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

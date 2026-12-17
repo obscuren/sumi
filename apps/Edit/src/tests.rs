@@ -670,6 +670,12 @@ fn export_never_clears_dirty_and_a_late_reply_cannot_dismiss_another_panel() {
     (q.completed)(false);
     assert!(ui.model.borrow().buffer().dirty());
     let q = ui.export().unwrap();
+    ui.name.set("next.txt".into());
+    (q.completed)(true);
+    assert_eq!(ui.model.borrow().panel, Panel::Save(id, None));
+    assert_eq!(ui.name.get(), "next.txt");
+    assert!(ui.model.borrow().status.contains("document.txt"));
+    let q = ui.export().unwrap();
     ui.model.borrow_mut().panel = Panel::Find;
     (q.completed)(true);
     assert_eq!(ui.model.borrow().panel, Panel::Find);
@@ -905,4 +911,94 @@ fn captions_hide_parent_directories_and_bound_unicode_names() {
     );
     let title = caption(&format!("private/{}", "🦊".repeat(80)), true, 3);
     assert!(title.len() <= 128 && title.ends_with("… — Sumi Edit"));
+}
+
+#[test]
+#[cfg(unix)]
+fn slow_export_allows_input_and_cannot_dismiss_a_reopened_save_panel() {
+    use kami::document::Close;
+    use std::{io::Write, sync::mpsc, time::Instant};
+    use sumi::lifecycle::Attempt;
+
+    let dir = std::env::temp_dir().join(format!("edit-export-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (ui, mut scene) = launch();
+    ui.update(|w| {
+        *w = Workspace::preview(dir.clone());
+        Ok(())
+    });
+    scene.update(800, 600, 1).unwrap();
+    scene.commit_text("snapshot");
+    let id = ui.model.borrow().active();
+    let save_panel = |scene: &mut Scene| {
+        scene.update(800, 600, 1).unwrap();
+        scene.key(22, mods::CTRL, false);
+        scene.update(800, 600, 1).unwrap();
+        scene.commit_text("document.txt");
+        scene.update(800, 600, 1).unwrap();
+    };
+    save_panel(&mut scene);
+    let kami::Export {
+        name,
+        bytes,
+        completed,
+    } = ui.export().unwrap();
+    // Stand in for the desktop publisher. Hold the write across the UI
+    // actions deterministically, without relying on a scheduler race.
+    let path = dir.join(name);
+    let (started, ready) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        started.send(()).unwrap();
+        gate.recv().unwrap();
+        file.write_all(&bytes).unwrap();
+        file.sync_all().unwrap();
+        path
+    });
+    ready.recv().unwrap();
+    ui.update(Workspace::dismiss);
+    scene.update(800, 600, 1).unwrap();
+    scene.invoke(Command::New).unwrap();
+    scene.update(800, 600, 1).unwrap();
+    let start = Instant::now();
+    scene.commit_text("still typing");
+    scene.update(800, 600, 1).unwrap();
+    eprintln!(
+        "Edit host input through layout during blocked export {:?}",
+        start.elapsed()
+    );
+    assert_eq!(ui.model.borrow().buffer().text(), "still typing");
+    let attempt = Attempt {
+        session: 1,
+        number: 2,
+    };
+    {
+        let mut w = ui.model.borrow_mut();
+        w.request_close(
+            Close::Session(attempt),
+            Box::new(|_| panic!("cancelled vote")),
+        );
+        assert!(matches!(w.panel, Panel::Confirm(_)));
+        w.abort(attempt);
+        w.switch(id).unwrap();
+    }
+    ui.changed();
+    scene.update(800, 600, 1).unwrap();
+    save_panel(&mut scene);
+    release.send(()).unwrap();
+    let path = writer.join().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"snapshot");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    completed(true);
+    let w = ui.model.borrow();
+    assert_eq!(w.panel, Panel::Save(id, None));
+    assert_eq!(ui.name.get(), "document.txt");
+    assert!(
+        w.tabs
+            .keys()
+            .iter()
+            .all(|&id| w.docs.model(id).unwrap().dirty())
+    );
 }
