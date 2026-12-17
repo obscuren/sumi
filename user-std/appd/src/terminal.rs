@@ -280,6 +280,61 @@ mod tests {
         assert!(!choice.matches(&other, [7; 32]));
     }
     #[test]
+    fn queued_launcher_requests_cannot_follow_replacements_across_a_watch_rescan() {
+        use crate::programs::Book;
+        use sumi_bundle::catalogue::Location;
+        use sumi_proto::app::control::ResultCode as Code;
+
+        let at = Location::new(Origin::Home, "Notes.app").unwrap();
+        let data = include_str!("../../sumi-bundle/fixtures/Notes.app/app.toml");
+        let original = Entry::parse(at.clone(), data.as_bytes()).unwrap();
+        let updated = Entry::parse(at, data.replace("1.0", "1.1").as_bytes()).unwrap();
+        let owner = Owner {
+            uid: 7,
+            app: 2,
+            pid: 3,
+        };
+        let session = crate::Session::<()>::new(6, 7).unwrap();
+        let code = [1; 32];
+        for (replacement, digest) in [(&original, [2; 32]), (&updated, code)] {
+            let mut route = Route::new(owner, Role::Launcher).unwrap();
+            let mut book = Book::default();
+            let old = book
+                .publish(vec![(&original, Some(code), Some([3; 32]))], vec![])
+                .unwrap()[0]
+                .id;
+            let mut deliver = |book: &Book, serial, id| {
+                let packet = Message::Open(serial, id).encode().unwrap();
+                session
+                    .receive_program(&mut route, book, owner, &packet, None)
+                    .unwrap()
+                    .1
+            };
+
+            // Before the watch fires, submit must compare the delivered
+            // choice against the freshly parsed manifest and pinned code.
+            let Selection::Ordinary(choice) = deliver(&book, 1, old).unwrap() else {
+                panic!()
+            };
+            assert!(choice.matches(&original, code));
+            assert!(!choice.matches(replacement, digest));
+
+            book.invalidate();
+            assert_eq!(deliver(&book, 2, old), Err(Code::Stale));
+            let new = book
+                .publish(vec![(replacement, Some(digest), Some([4; 32]))], vec![])
+                .unwrap()[0]
+                .id;
+            assert_eq!(deliver(&book, 3, old), Err(Code::Stale));
+            let Selection::Ordinary(current) = deliver(&book, 4, new).unwrap() else {
+                panic!()
+            };
+            assert!(current.matches(replacement, digest));
+            assert_eq!(current.installation, Some([4; 32]));
+        }
+    }
+
+    #[test]
     fn panel_is_launch_only_and_issuer_checks_replay_and_peer() {
         let owner = Owner {
             uid: 7,

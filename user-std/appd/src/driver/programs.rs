@@ -105,7 +105,7 @@ impl Driver {
         match selection {
             Ok(Selection::Scan) => {
                 l.invalidated = false;
-                self.list_programs(raw(&l.h), &mut l.book, serial)?;
+                self.list_programs(raw(&l.h), &mut l.book, serial, Some(&stamp))?;
             }
             Ok(Selection::Ordinary(choice)) => {
                 let ticket = {

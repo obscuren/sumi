@@ -35,8 +35,10 @@ Add `--large` for 1920×1200 instead of 1280×800. The scripted
 
 The graphical login and the five console logins share the same account
 service. Enter your username, press Enter, type the password and press
-Enter again. The greeter uses the US keyboard layout and accepts Tab
-and pointer clicks.
+Enter again. The greeter accepts Tab and pointer clicks. F8 or the layout
+button switches between US QWERTY and US Dvorak. Switching preserves
+the username and focus but discards a partial password. A fresh login
+or lock starts in US QWERTY. This selector affects the greeter only.
 
 The greeter owns the display until login completes. Ctrl+Alt+F1 through
 F5 switch to text consoles. Ctrl+Alt+F6 returns to the graphical session.
@@ -234,6 +236,14 @@ unrelated installation can change the launch key without removing
 the favourite. The refreshed catalogue must still verify the same
 installation and code. A missing, unavailable or replaced application
 loses its favourite. Select the result again after a key change.
+
+Launcher results marked PATH are command suggestions. Select one
+and press Enter to review its absolute path in Suzuri. Edit the line
+and press Enter there to run it. Suggestions cannot become favourites.
+If names collide, use the arrows to choose a row explicitly. The
+launcher scans one directory page per session PATH root with a shared
+limit of 128 candidate names and 250 ms. Results can be incomplete.
+Use Tab to enter a command directly for review.
 
 In an authenticated Suzuri shell, `app permissions` shows remembered
 decisions in `allowed` and `denied` and currently active grants in `live`.

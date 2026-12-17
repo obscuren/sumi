@@ -610,3 +610,59 @@ fn launcher_marks_visible_matches_and_repaints_replaced_rows() {
     assert!(changes(&pixels).iter().any(|x| (18..38).contains(x)));
     assert_eq!(launcher.chosen(), None);
 }
+
+#[test]
+fn path_rows_only_offer_review_and_cannot_retarget_after_refresh() {
+    use sumi_exchange::program::{Message, Program};
+    let mut l = Launcher::default();
+    let command = |name: &str| Program::command(1, "/bin", name).unwrap();
+    l.refresh(vec![command("echo")]);
+    assert!(l.visible().next().is_none());
+    l.terminal = true;
+    l.refresh(vec![command("echo")]);
+    l.insert("ec");
+    assert_eq!(l.chosen(), None);
+    assert_eq!(
+        l.selection(4),
+        Some(Message::Terminal(4, Some("/bin/echo".into())))
+    );
+    l.toggle_details();
+    l.toggle_pin();
+    assert!(l.details().is_none() && !l.pinned(1 << 32));
+    l.refresh(vec![command("echo2")]);
+    assert_eq!(l.selection(5), None);
+    l.step(1);
+    assert_eq!(
+        l.selection(6),
+        Some(Message::Terminal(6, Some("/bin/echo2".into())))
+    );
+}
+
+#[test]
+fn same_named_bundle_and_command_require_an_explicit_choice() {
+    use sumi_exchange::program::{Message, Program};
+    let mut l = Launcher::default();
+    l.terminal = true;
+    l.refresh(vec![
+        Program::command(1, "/bin", "edit").unwrap(),
+        Program {
+            id: 42,
+            title: "Edit".into(),
+            directory: "Edit.app".into(),
+            bundle: "org.edit".into(),
+            home: false,
+            available: true,
+            problem: String::new(),
+        },
+    ]);
+    l.insert("edit");
+    assert_eq!(l.selection(1), None);
+    l.point(20, 66, false);
+    assert_eq!(l.selection(2), Some(Message::Open(2, 42)));
+    l.point(20, 92, true);
+    assert!(l.details().is_none());
+    assert_eq!(
+        l.selection(3),
+        Some(Message::Terminal(3, Some("/bin/edit".into())))
+    );
+}

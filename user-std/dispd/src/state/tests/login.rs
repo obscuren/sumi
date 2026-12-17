@@ -564,3 +564,66 @@ fn reader_loss_cannot_forward_typing_through_a_visible_logout_or_link_form() {
         }
     }
 }
+
+#[test]
+fn layout_switch_fences_typing_and_maps_both_fields() {
+    let mut s = login();
+    s.login_painted();
+    // F8, then a queued key before the new label is visible.
+    type_in(&mut s, &[0x41, 4]);
+    assert_eq!(s.form().unwrap().name, "");
+    assert!(!s.login_displayed(Phase::Entry, 5));
+    s.login_painted();
+    type_in(&mut s, &[0x05, usage::ENTER]);
+    chord(&mut s, &[usage::LEFT_SHIFT, 0x14]);
+    type_in(&mut s, &[0x34, usage::ENTER]);
+    let mut buf = [0; CAP];
+    let len = s.login_message(&mut buf).unwrap().unwrap();
+    let m = Message::decode(&buf[..len], 0).unwrap();
+    assert_eq!(m.name, "x");
+    assert_eq!(m.secret, b"\"-");
+    assert!(s.take_input().is_none());
+    assert!(accept(&mut s, 1, "x"));
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x0f]);
+    s.login_message(&mut buf).unwrap().unwrap();
+    assert!(s.login_reply(Message::signal(Kind::Locked, 2)).unwrap());
+    s.login_painted();
+    type_in(&mut s, &[0x05, usage::ENTER]);
+    let len = s.login_message(&mut buf).unwrap().unwrap();
+    let m = Message::decode(&buf[..len], 0).unwrap();
+    assert_eq!(m.name, "x");
+    assert_eq!(m.secret, b"b");
+}
+
+#[test]
+fn pointer_layout_change_clears_password_and_expires() {
+    let mut s = login();
+    s.login_painted();
+    type_in(&mut s, &[4, usage::ENTER, 5]);
+    s.input(&InputEvent {
+        kind: input::REL,
+        code: 0,
+        ..mouse(-60)
+    });
+    s.input(&InputEvent {
+        kind: input::REL,
+        code: 1,
+        ..mouse(126)
+    });
+    s.input(&mouse(1));
+    assert_eq!(s.form().unwrap().layout, "us");
+    s.input(&mouse(0));
+    let f = s.form().unwrap();
+    assert_eq!(f.layout, "us-dvorak");
+    assert_eq!(f.name, "a");
+    assert!(f.password);
+    assert_eq!(f.dots, 0);
+    s.login_painted();
+    type_in(&mut s, &[5]);
+    assert_eq!(s.form().unwrap().dots, 1);
+    s.poll_login(s.login_deadline().unwrap());
+    let f = s.form().unwrap();
+    assert_eq!(f.layout, "us");
+    assert_eq!(f.dots, 0);
+    assert!(s.take_input().is_none());
+}

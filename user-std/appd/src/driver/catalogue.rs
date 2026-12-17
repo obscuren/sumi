@@ -165,7 +165,12 @@ impl Driver {
         self.persist(old)
     }
 
-    fn refresh(&mut self, book: &mut appd::programs::Book, serial: u64) -> Result<Vec<u8>, Code> {
+    fn refresh(
+        &mut self,
+        book: &mut appd::programs::Book,
+        serial: u64,
+        launcher: Option<&Stamp>,
+    ) -> Result<Vec<u8>, Code> {
         let until = deadline_after(STARTUP);
         if self.desktop.is_some() {
             for (index, origin) in [Origin::System, Origin::Home].into_iter().enumerate() {
@@ -248,7 +253,19 @@ impl Driver {
                 until,
             );
         }
-        let items = book.publish(rows, invalid).map_err(|_| Code::Failed)?;
+        let mut items = book.publish(rows, invalid).map_err(|_| Code::Failed)?;
+        if let Some(who) = launcher
+            && self.desktop.is_some()
+        {
+            commands(
+                self.view,
+                who,
+                &mut items,
+                until.min(deadline_after(250_000_000)),
+            );
+        }
+        let (items, _) =
+            sumi_exchange::program::Program::bounded_list(items).map_err(|_| Code::Failed)?;
         Request::List(serial, items)
             .encode()
             .map_err(|_| Code::Failed)
@@ -259,12 +276,78 @@ impl Driver {
         h: Handle,
         book: &mut appd::programs::Book,
         serial: u64,
+        launcher: Option<&Stamp>,
     ) -> Result<(), Error> {
-        match self.refresh(book, serial) {
+        match self.refresh(book, serial, launcher) {
             Ok(packet) => channel_write(h, &packet, &[]),
             Err(code) => {
                 book.invalidate();
                 Self::answer_to(h, serial, 0, code)
+            }
+        }
+    }
+}
+
+// Optional, metadata-only hints. One directory page per trusted root,
+// bounded stat calls and a single absolute deadline across all roots.
+// A missing or slow PATH directory cannot fail the bundle catalogue.
+fn commands(
+    view: Handle,
+    who: &Stamp,
+    items: &mut Vec<sumi_exchange::program::Program>,
+    until: u64,
+) {
+    use sumi_exchange::program::{COUNT, Program};
+    use sumi_proto::{HEADER_LEN, dir, kind};
+    use sumi_rt::{call, file, ns};
+    if Program::truncated(items) || items.len() >= COUNT {
+        return;
+    }
+    let mut remaining = 128;
+    let mut reply = vec![0; HEADER_LEN + 10 + dir::READ_DIR_MAX];
+    for path in sumi_config::session_view::COMMAND_PATH.split(':') {
+        if clock_get() >= until {
+            break;
+        }
+        let Ok((h, _)) = ns::open(view, path, dir::DIRECTORY, until) else {
+            continue;
+        };
+        let root = own(h);
+        let mut req = [0; HEADER_LEN + 8];
+        let Ok(n) = (dir::ReadDir { cursor: 0 }).encode(&mut req) else {
+            continue;
+        };
+        let Ok(info) = call(raw(&root), &mut req[..n], &[], &mut reply, &mut [], until) else {
+            continue;
+        };
+        let Ok(page) = dir::ReadDirReply::decode(&reply[..info.bytes as usize]) else {
+            continue;
+        };
+        for e in page.entries.into_iter().take(256) {
+            if remaining == 0 || items.len() >= COUNT || clock_get() >= until {
+                return;
+            }
+            if e.kind != kind::FILE || items.iter().any(|r| r.is_command() && r.title == e.name) {
+                continue;
+            }
+            let Some(row) = Program::command(items.len() as u32 + 1, path, e.name) else {
+                continue;
+            };
+            remaining -= 1;
+            let Ok((h, k)) = ns::open(raw(&root), e.name, 0, until) else {
+                continue;
+            };
+            let node = own(h);
+            if k != kind::FILE {
+                continue;
+            }
+            let Ok(stat) = file::stat_full(raw(&node), until) else {
+                continue;
+            };
+            if stat.kind == kind::FILE
+                && appd::programs::executable(who, stat.uid, stat.gid, stat.mode)
+            {
+                items.push(row);
             }
         }
     }

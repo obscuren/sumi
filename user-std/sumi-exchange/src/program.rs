@@ -53,6 +53,50 @@ pub fn valid_draft(line: &str) -> bool {
     !line.trim().is_empty() && line.len() <= 128 && line.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 impl Program {
+    // Book allocates nonzero low words. Zero reserves a display-only
+    // slot, outside both the Open and installation preference domains.
+    pub fn is_command(&self) -> bool {
+        self.id as u32 == 0
+    }
+
+    pub fn command(slot: u32, directory: &str, name: &str) -> Option<Self> {
+        let row = Self {
+            id: u64::from(slot) << 32,
+            title: name.into(),
+            directory: directory.into(),
+            available: true,
+            home: false,
+            bundle: String::new(),
+            problem: String::new(),
+        };
+        row.draft()?;
+        Some(row)
+    }
+
+    pub fn draft(&self) -> Option<String> {
+        if !self.is_command()
+            || self.id == 0
+            || !self.available
+            || self.home
+            || !self.bundle.is_empty()
+            || !self.problem.is_empty()
+            || !matches!(
+                self.directory.as_str(),
+                "/bin" | "/usr/local/bin" | "/usr/bin"
+            )
+            || self.title.is_empty()
+            || self.title.starts_with('.')
+            || !self
+                .title
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+        {
+            return None;
+        }
+        let line = format!("{}/{}", self.directory, self.title);
+        valid_draft(&line).then_some(line)
+    }
+
     /// SP02 retains the full 64-bit key for Open. Only the broker assigns
     /// these connection-local numbers. The high word identifies a verified
     /// installation for display preferences only. Zero means no continuity.
@@ -62,7 +106,7 @@ impl Program {
 
     pub fn favourite(&self) -> Option<u32> {
         let tag = (self.id >> 32) as u32;
-        (self.available && tag != 0).then_some(tag)
+        (!self.is_command() && self.available && tag != 0).then_some(tag)
     }
 
     /// A bounded list ends in this diagnostic when additional rows were omitted.
@@ -74,7 +118,9 @@ impl Program {
 
     fn append(&self, b: &mut Vec<u8>) -> Result<()> {
         let p = self;
-        if p.id == 0
+        if p.is_command() {
+            p.draft().ok_or(Error::Invalid)?;
+        } else if p.id == 0
             || p.title.is_empty()
             || (p.bundle.is_empty() && p.problem.is_empty())
             || (p.available && !p.problem.is_empty())
@@ -110,6 +156,13 @@ impl Program {
             offsets.push(b.len());
             p.append(&mut b)?;
             if offsets.len() > COUNT || b.len() > MAX {
+                // Optional PATH hints follow the complete bundle list.
+                // Never displace a bundle or diagnostic to fit a hint.
+                if p.is_command() {
+                    let retained = offsets.len() - 1;
+                    items.truncate(retained);
+                    return Ok((items, retained));
+                }
                 for (i, &offset) in offsets.iter().enumerate().rev() {
                     if i >= COUNT {
                         continue;
@@ -163,7 +216,7 @@ impl Message {
                 b.push(line.len() as u8);
                 b.extend(line.as_bytes());
             }
-            Self::Open(_, id) if *id != 0 => {
+            Self::Open(_, id) if *id as u32 != 0 => {
                 b.push(2);
                 b.extend(id.to_le_bytes());
             }
@@ -407,5 +460,61 @@ fn application_open_has_no_target_commands_or_issuer_operations() {
         .encode(&mut bad[12..])
         .unwrap();
         assert!(ApplicationOpen::decode(&bad[..12 + n]).is_err());
+    }
+}
+
+#[test]
+fn commands_are_never_installation_keys_or_shell_syntax() {
+    for name in [
+        "",
+        "..",
+        "a/b",
+        "echo x",
+        "echo;id",
+        "$(id)",
+        "a\nb",
+        &"x".repeat(124),
+    ] {
+        assert!(Program::command(1, "/bin", name).is_none());
+    }
+    assert!(Program::command(1, "/tmp", "demo").is_none());
+    let mut row = Program::command(1, "/usr/local/bin", "c++").unwrap();
+    assert_eq!(row.favourite(), None);
+    assert!(Message::Open(1, row.id).encode().is_err());
+    let frame = Message::List(1, vec![row.clone()]);
+    assert_eq!(Message::decode(&frame.encode().unwrap()), Ok(frame));
+    row.bundle = "org.fake".into();
+    assert!(Message::List(1, vec![row]).encode().is_err());
+}
+
+#[test]
+fn command_hints_never_displace_catalogue_rows() {
+    for length in [5, 240] {
+        let mut rows = Vec::new();
+        for id in 1..=COUNT {
+            let item = Program {
+                id: id as u64,
+                title: "a".repeat(length),
+                bundle: "org.test".into(),
+                directory: "Test.app".into(),
+                available: true,
+                home: false,
+                problem: String::new(),
+            };
+            rows.push(item);
+            if Message::List(1, rows.clone()).encode().is_err() {
+                rows.pop();
+                break;
+            }
+        }
+        let expected = rows.clone();
+        let count = rows.len();
+        for id in 1..=16 {
+            rows.push(Program::command(id, "/bin", &"x".repeat(120)).unwrap());
+        }
+        let (actual, retained) = Program::bounded_list(rows).unwrap();
+        assert_eq!(&actual[..count], &expected);
+        assert!(retained < count + 16);
+        assert!(Message::List(1, actual).encode().is_ok());
     }
 }

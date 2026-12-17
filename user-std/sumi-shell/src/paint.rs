@@ -236,7 +236,7 @@ impl Launcher {
                 if self.drafting {
                     "Type a command for Fude…"
                 } else {
-                    "Search applications…"
+                    "Search programs…"
                 }
             } else {
                 &self.query
@@ -302,7 +302,9 @@ impl Launcher {
                 b.canvas.fill(Rect::new(10, y, w - 20, 26), rgb(theme.ink));
             }
             b.field(Rect::new(18, y + 3, 20, 20), false, false);
-            if item.available {
+            if item.is_command() {
+                b.label(Rect::new(18, y + 3, 20, 20), ">_", true, true, false)?;
+            } else if item.available {
                 b.canvas
                     .outline(Rect::new(21, y + 8, 14, 10), rgb(theme.ink));
                 b.canvas.fill(Rect::new(22, y + 10, 12, 1), rgb(theme.ink));
@@ -311,7 +313,13 @@ impl Launcher {
                 b.canvas.fill(Rect::new(27, y + 17, 2, 2), rgb(theme.ink));
             }
             let pin = if self.pinned(item.id) { "• " } else { "" };
-            let origin = if item.home { "Home  " } else { "System  " };
+            let origin = if item.is_command() {
+                "PATH  "
+            } else if item.home {
+                "Home  "
+            } else {
+                "System  "
+            };
             let source = if !item.available {
                 if item.problem.is_empty() {
                     "Unavailable"
@@ -353,7 +361,7 @@ impl Launcher {
                 if self.drafting {
                     "Review and press Enter in Suzuri to run."
                 } else {
-                    "No matching applications"
+                    "No matching programs"
                 },
                 false,
                 true,
@@ -366,6 +374,10 @@ impl Launcher {
             Rect::new(14, 278, w - 28, 22),
             if self.drafting {
                 "Tab   Programs         Enter   Edit in Suzuri"
+            } else if self.eligible().is_some_and(|p| p.is_command()) {
+                "↑ ↓   Select         Enter   Review in Suzuri"
+            } else if self.terminal && self.chosen().is_none() {
+                "↑ ↓   Choose a program         Tab   Command"
             } else if self.terminal {
                 "↑ ↓   Select         Enter   Open         Tab   Command"
             } else if self.chosen().is_some() {

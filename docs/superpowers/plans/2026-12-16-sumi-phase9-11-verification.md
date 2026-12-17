@@ -240,6 +240,34 @@ export open. The test also cancels close and checks that late replies
 leave a new Save As panel intact. This measures the editor callback
 boundary only. Private file operations remain synchronous.
 
+### D2 and launcher and login checks following 2e3af034
+
+The integrated `desk-normal-{arm,x}.log` runs exercised the isolated
+extension clients. A tiler lost management and shortcut access while
+keeping geometry. An overlay lost drawing access, a scoped reader
+invoked Save without input access, trusted stop invalidated a capture
+tile and broker loss ended automation. The installed-app ceiling
+described under D1 stays in place. These checks exercise extensions
+through dedicated clients without granting them to every installation.
+
+The new windowd host test connects real dispd state transitions to
+windowd after approved capture or automation. Login, lock and an
+administrator prompt each discard queued input, refuse competing
+review and reject old and current epochs. Other tests cover closed
+targets, password redaction, clipboard revocation, expired picks and
+private commands. Kami M3 and M5 recheck access on Enter and release,
+then discard pending input on reset and close. Simultaneous guest
+attacks during a live prompt remain part of J.
+
+Both `paths-{arm,x}.log` runs passed the login command above. Compare
+`dvorak.png`, `path-result.png` and `path-draft.png` in the graphical
+login output directories. The guest types the account with US Dvorak,
+starts a password and switches back before authentication. The launcher
+finds fude and opens an editable draft. The test appends arguments,
+submits the command and verifies its output before exiting. Host tests
+cover stale PATH rows, command and app name collisions and both manifest
+and code replacement before, during and after catalogue invalidation.
+
 ## Earlier standalone results and reproducibility
 
 Development results on `codex/phase9-11`, changes following `e081f74f`.

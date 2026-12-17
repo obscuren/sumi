@@ -119,9 +119,7 @@ mod tests {
         }
     }
     fn pair() -> (Desk, SeatState, ReadTile) {
-        let l = layout();
-        let mut d = Desk::with_pool(l.generation, 2).unwrap();
-        let state = SeatState {
+        pair_with(SeatState {
             epoch: 5,
             enabled: true,
             foreground: true,
@@ -131,7 +129,11 @@ mod tests {
                 target: 8,
                 operation: CAPTURE,
             }),
-        };
+        })
+    }
+    fn pair_with(state: SeatState) -> (Desk, SeatState, ReadTile) {
+        let l = layout();
+        let mut d = Desk::with_pool(l.generation, 2).unwrap();
         d.state(state.clone()).unwrap();
         for id in [8, 7] {
             let mut geometry = Geometry::new((1280, 800), 240, 160).unwrap();
@@ -149,11 +151,12 @@ mod tests {
             )
             .unwrap();
         }
+        let epoch = state.epoch;
         (
             d,
             state,
             ReadTile {
-                epoch: 5,
+                epoch,
                 target: 8,
                 revision: 0,
                 x: 180,
@@ -266,5 +269,152 @@ mod tests {
         s.watch = None;
         d.state(s).unwrap();
         assert!(d.tile(7, 3, &q).is_err());
+    }
+    use dispd::{
+        keys::usage,
+        state::{Asked, Config, State},
+    };
+    use sumi_proto::{
+        BUSY, OK,
+        screen::login::{CAP, Kind, Message},
+    };
+
+    fn chord(s: &mut State, keys: &[u16]) {
+        let mut keyboard = sumi_input::Keys::new();
+        for &code in keys {
+            s.input(&keyboard.event(code, true, 10));
+        }
+        for &code in keys.iter().rev() {
+            s.input(&keyboard.event(code, false, 10));
+        }
+    }
+
+    fn show_login(s: &mut State) {
+        let phase = s.form().unwrap().phase;
+        s.login_drawn();
+        assert!(s.login_displayed(phase, 1));
+    }
+
+    fn signed_in() -> State {
+        let mut s = State::new(Config {
+            width: 1280,
+            height: 770,
+            full_height: 800,
+            crash_key: false,
+            log_frames: false,
+        });
+        s.require_login();
+        s.register_desktop().unwrap();
+        assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+        chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+        show_login(&mut s);
+        for key in [4, usage::ENTER, 5, usage::ENTER] {
+            chord(&mut s, &[key]);
+        }
+        assert!(s.login_message(&mut [0; CAP]).unwrap().is_some());
+        let mut accepted = Message::signal(Kind::Accepted, 1);
+        accepted.name = "a";
+        accepted.ticket = [101; 16];
+        assert!(s.login_reply(accepted).unwrap());
+        s
+    }
+
+    fn request(operation: u8) -> ReviewWatch {
+        ReviewWatch {
+            session: 33,
+            number: 4,
+            watch: Watch {
+                generation: 3,
+                owner: 7,
+                target: 8,
+                operation,
+            },
+            requester: "org.sumi.reader".into(),
+            destination: "org.sumi.editor".into(),
+        }
+    }
+
+    #[test]
+    fn protected_transitions_revoke_live_capture_and_automation() {
+        enum Screen {
+            Login,
+            Lock,
+            Admin,
+        }
+        for operation in [CAPTURE, AUTOMATE] {
+            for screen in [Screen::Login, Screen::Lock, Screen::Admin] {
+                let mut s = signed_in();
+                s.review_watch(55, request(operation), (8, 16)).unwrap();
+                s.review_view().unwrap().arm(5);
+                chord(&mut s, &[0x12]); // Allow once.
+                let live = s.pending_state().unwrap();
+                assert_eq!(live.watch, Some(request(operation).watch));
+                s.sent_state();
+                let (mut d, _, q) = pair_with(live);
+                present(&mut d);
+                let action = Perform {
+                    target: q.target,
+                    epoch: q.epoch,
+                    command: 42,
+                };
+                if operation == CAPTURE {
+                    assert_eq!(d.tile(7, 3, &q).unwrap().pixels, vec![0xff000008; 6]);
+                } else {
+                    d.synthetic(7, 3, &action, 42).unwrap();
+                }
+                chord(&mut s, &[4]); // Queue ordinary input before the takeover.
+                match screen {
+                    Screen::Login => {
+                        assert!(s.login_reply(Message::signal(Kind::Ended, 1)).unwrap());
+                        assert!(!s.form().unwrap().locked);
+                        show_login(&mut s);
+                    }
+                    Screen::Lock => {
+                        chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x0f]);
+                        let locking = s.pending_state().unwrap();
+                        assert!(!locking.enabled && locking.watch.is_none());
+                        d.state(locking).unwrap();
+                        s.sent_state();
+                        assert!(s.login_message(&mut [0; CAP]).unwrap().is_some());
+                        assert!(s.login_reply(Message::signal(Kind::Locked, 2)).unwrap());
+                        assert!(s.form().unwrap().locked);
+                        show_login(&mut s);
+                    }
+                    Screen::Admin => {
+                        assert_eq!(
+                            s.prompt(
+                                41,
+                                &[101; 16],
+                                Asked {
+                                    program: "session 1".into(),
+                                    user: "a".into(),
+                                    action: "list processes".into()
+                                }
+                            ),
+                            OK
+                        );
+                        assert!(s.shown_box(6).is_some());
+                    }
+                }
+                let private = s.pending_state().unwrap();
+                assert!(private.foreground && !private.enabled && private.watch.is_none());
+                let epoch = private.epoch;
+                d.state(private).unwrap();
+                s.sent_state();
+                chord(&mut s, &[5]);
+                assert!(s.take_input().is_none());
+                for op in [CAPTURE, AUTOMATE] {
+                    assert_eq!(s.review_watch(56, request(op), (8, 16)), Err(BUSY));
+                }
+                // Neither queued requests nor a client guessing the new epoch can proceed.
+                for epoch in [q.epoch, epoch] {
+                    assert_eq!(d.tile(7, 3, &ReadTile { epoch, ..q }), Err(UNAVAILABLE));
+                    assert_eq!(
+                        d.synthetic(7, 3, &Perform { epoch, ..action }, 42),
+                        Err(UNAVAILABLE)
+                    );
+                }
+            }
+        }
     }
 }

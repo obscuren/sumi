@@ -386,7 +386,7 @@ See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#
   and consent to real session targets. Test grouped approval, quiet denial,
   revocation, background limits, replacement, storage failure and account
   changes. Test protected prompt input against competing clients.
-- [ ] **D2 Extensions.** Exercise shortcuts, inspection, window management,
+- [x] **D2 Extensions.** Exercise shortcuts, inspection, window management,
   capture, automation and accessibility with least privilege. Verify
   trusted stop, revocation during actions, closed targets, secret fields,
   overlays, login, lock and administration. Keep local commands private

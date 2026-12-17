@@ -338,3 +338,39 @@ mod tests {
         assert_ne!(replaced >> 32, list(&mut book, 3, 4, true) >> 32);
     }
 }
+
+/// Display filter only. Fude resolves the reviewed absolute path under
+/// the user's own credentials when they actually submit the line.
+pub fn executable(who: &sumi_proto::Stamp, uid: u32, gid: u32, mode: u16) -> bool {
+    let Some(groups) = who.groups.get(..who.ngroups as usize) else {
+        return false;
+    };
+    let bit = if who.uid == uid {
+        0o100
+    } else if who.gid == gid || groups.contains(&gid) {
+        0o010
+    } else {
+        0o001
+    };
+    mode & bit != 0 && mode & 0o6000 == 0
+}
+
+#[test]
+fn command_permissions_use_one_class_and_never_grant_a_book_key() {
+    let mut who = sumi_proto::Stamp {
+        uid: 3,
+        gid: 4,
+        ngroups: 1,
+        ..Default::default()
+    };
+    who.groups[0] = 5;
+    assert!(!executable(&who, 3, 4, 0o011));
+    assert!(executable(&who, 7, 5, 0o010));
+    assert!(!executable(&who, 7, 4, 0o001));
+    assert!(executable(&who, 7, 8, 0o001));
+    assert!(!executable(&who, 7, 8, 0o4755));
+    for root in sumi_config::session_view::COMMAND_PATH.split(':') {
+        let row = Program::command(1, root, "demo").unwrap();
+        assert!(Book::default().select(row.id).is_none());
+    }
+}

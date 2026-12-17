@@ -77,9 +77,9 @@ pub fn draw(
     .logo();
     let x = (width - 380) / 2;
     let y = height / 2 - 18;
-    p.rect(x + 3, y + 3, 380, 178, BEVEL_SHADOW);
-    p.rect(x, y, 380, 178, OUTLINE);
-    p.bevel(x + 1, y + 1, 378, 176, true);
+    p.rect(x + 3, y + 3, 380, 190, BEVEL_SHADOW);
+    p.rect(x, y, 380, 190, OUTLINE);
+    p.bevel(x + 1, y + 1, 378, 188, true);
     p.rect(x + 3, y + 3, 374, 24, TITLE_ACTIVE);
     p.rect(x + 10, y + 11, 8, 8, SEAL);
     let title = if matches!(
@@ -173,8 +173,21 @@ pub fn draw(
             Phase::Refused => "Login incorrect",
             _ => "",
         };
-        p.text(x + 22, y + 134, status, INK, FACE, 230);
+        p.text(
+            x + 22,
+            y + if entry { 164 } else { 134 },
+            status,
+            INK,
+            FACE,
+            330,
+        );
         if entry {
+            let layout = match form.layout {
+                "us-dvorak" => "F8 Layout: US Dvorak",
+                _ => "F8 Layout: US QWERTY",
+            };
+            p.bevel(x + 22, y + 128, 220, 32, true);
+            p.text(x + 32, y + 134, layout, INK, FACE, 200);
             let label = if form.locked { "Unlock" } else { "Log in" };
             p.rect(x + 260, y + 128, 98, 32, INK);
             p.bevel(x + 262, y + 130, 94, 28, true);

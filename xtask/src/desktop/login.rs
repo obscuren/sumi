@@ -133,6 +133,9 @@ pub(crate) fn check_machine(
         shot("active"),
     );
     let pass = Secret(qemu::Protected("sumi-test-password\n"));
+    let path_result = shot("path-result");
+    let path_draft = shot("path-draft");
+    let dvorak = shot("dvorak");
     let terminal = shot("suzuri");
     let launcher = dir.join("login-launcher.ppm");
     let original = dir.join("original.ppm");
@@ -242,7 +245,15 @@ pub(crate) fn check_machine(
         },
         Monitor("sendkey ctrl-alt-f6"),
         Pause(300),
-        Type("shelltest\n"),
+        // The physical keys spell shelltest under US Dvorak. Switching
+        // back with a partial password must discard it and preserve focus.
+        Monitor("sendkey f8"),
+        Pause(450),
+        Type(";jdppkd;k\n"),
+        Monitor(&dvorak),
+        Secret(qemu::Protected("unfinished")),
+        Monitor("sendkey f8"),
+        Pause(450),
         pass,
         Expect {
             tag: "logind",
@@ -251,8 +262,34 @@ pub(crate) fn check_machine(
         Pause(360),
         Monitor(&active),
         snapshot(&pixels),
-        Monitor("sendkey meta_l-ret"),
+        // A PATH result supplies editable text only. If the launcher already
+        // executed the line, the suffix is not a valid command by itself.
         Await {
+            tag: "windowd",
+            text: "launcher shortcuts registered",
+        },
+        Monitor("sendkey meta_l-spc"),
+        Pause(900),
+        Type("fude"),
+        Pause(450),
+        Monitor(&path_result),
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(750),
+        Monitor(&path_draft),
+        Type(" -c 'echo reviewed > pathcheck'\n"),
+        Pause(500),
+        Type("grep '^reviewed$' pathcheck && exit\n"),
+        Expect {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Pause(700),
+        Monitor("sendkey meta_l-ret"),
+        Expect {
             tag: "windowd",
             text: "size=720x440 serial=1",
         },

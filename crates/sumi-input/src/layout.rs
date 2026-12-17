@@ -1,6 +1,6 @@
 //! Keyboard layouts: compiled-in tables of HID usage (keyboard page 7) to characters, and the
-//! modifier bits that choose among a key's characters. Only `us` exists in phase 7 (spec §6.2
-//! point 5); `console.conf`'s `keyboard` names one. Here rather than in `sumi-term` because
+//! modifier bits that choose among a key's characters. The default is US QWERTY.
+//! The protected greeter also offers US Dvorak. Here rather than in `sumi-term` because
 //! `dispd`'s admin box (plan 7d Task 5) reads a password with it and has no terminal.
 
 /// The modifier keys held, as bits (left and right keys of a kind are one bit).
@@ -53,10 +53,11 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The layout called `name` (`us`), if there is one.
+    /// The layout called `name` (`us` or `us-dvorak`), if there is one.
     pub fn by_name(name: &str) -> Option<&'static Layout> {
         match name {
             "us" => Some(&US),
+            "us-dvorak" => Some(&US_DVORAK),
             _ => None,
         }
     }
@@ -133,3 +134,66 @@ static US: Layout = Layout {
     name: "us",
     table: us_table(),
 };
+
+// ANSI US Dvorak, in physical row order. Move whole entries so that
+// Shift follows the character. Digits, grave and backslash stay put.
+const fn dvorak_table() -> [Entry; TABLE_LEN] {
+    let us = us_table();
+    let mut t = us;
+    let keys = b"-=qwertyuiop[]asdfghjkl;'zxcvbnm,./";
+    let chars = b"[]',.pyfgcrl/=aoeuidhtns-;qjkxbmwvz";
+    let mut usage = [0; 128];
+    let mut i = 0;
+    while i < TABLE_LEN {
+        if let Some(c) = us[i].plain {
+            usage[c as usize] = i;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while i < keys.len() {
+        t[usage[keys[i] as usize]] = us[usage[chars[i] as usize]];
+        i += 1;
+    }
+    t
+}
+
+static US_DVORAK: Layout = Layout {
+    name: "us-dvorak",
+    table: dvorak_table(),
+};
+
+#[test]
+fn us_dvorak_printable_keys_in_physical_row_order() {
+    let layout = Layout::by_name("us-dvorak").unwrap();
+    let rows = [
+        (
+            &[0x35, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46][..],
+            "`1234567890[]",
+            "~!@#$%^&*(){}",
+        ),
+        (
+            &[20, 26, 8, 21, 23, 28, 24, 12, 18, 19, 47, 48, 49],
+            "',.pyfgcrl/=\\",
+            "\"<>PYFGCRL?+|",
+        ),
+        (
+            &[4, 22, 7, 9, 10, 11, 13, 14, 15, 51, 52],
+            "aoeuidhtns-",
+            "AOEUIDHTNS_",
+        ),
+        (
+            &[29, 27, 6, 25, 5, 17, 16, 54, 55, 56, 44],
+            ";qjkxbmwvz ",
+            ":QJKXBMWVZ ",
+        ),
+    ];
+    for (codes, plain, shifted) in rows {
+        for (mods, expected) in [(Mods::NONE, plain), (Mods::SHIFT, shifted)] {
+            assert_eq!(codes.len(), expected.len());
+            for (&code, c) in codes.iter().zip(expected.chars()) {
+                assert_eq!(layout.char_for(code, mods), Some(c));
+            }
+        }
+    }
+}

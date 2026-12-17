@@ -28,7 +28,7 @@ impl Launcher {
         self.details = if self.details.is_some() || self.stale {
             None
         } else {
-            self.current().map(|p| p.id)
+            self.current().filter(|p| !p.is_command()).map(|p| p.id)
         };
     }
     pub fn pinned(&self, id: u64) -> bool {
@@ -66,12 +66,12 @@ impl Launcher {
         let row = self
             .visible()
             .nth(((y - 66) / 26) as usize)
-            .map(|(i, p)| (i, p.id));
-        if let Some((index, id)) = row {
+            .map(|(i, p)| (i, p.id, p.is_command()));
+        if let Some((index, id, command)) = row {
             self.selected = index;
             self.explicit = true;
             self.stale = false;
-            self.details = secondary.then_some(id);
+            self.details = (secondary && !command).then_some(id);
         }
     }
     fn filter(&mut self) {
@@ -106,6 +106,7 @@ impl Launcher {
             let p = &self.all[i];
             (
                 rank(p),
+                p.is_command(),
                 !self.pins.contains(&p.id),
                 p.title.to_lowercase(),
                 p.directory.clone(),
@@ -128,15 +129,20 @@ impl Launcher {
             return valid_draft(&self.query)
                 .then(|| Message::Terminal(serial, Some(self.query.clone())));
         }
-        self.chosen().map(|id| Message::Open(serial, id))
+        let row = self.eligible()?;
+        if row.is_command() {
+            return Some(Message::Terminal(serial, Some(row.draft()?)));
+        }
+        Some(Message::Open(serial, row.id))
     }
     pub fn reset(&mut self) {
         self.drafting = false;
         self.query.clear();
         self.filter();
     }
-    pub fn refresh(&mut self, rows: Vec<Program>) {
-        let old = self.current().map(|p| p.id);
+    pub fn refresh(&mut self, mut rows: Vec<Program>) {
+        rows.retain(|p| !p.is_command() || (self.terminal && p.draft().is_some()));
+        let old = self.current().map(|p| (p.id, p.draft()));
         let explicit = self.explicit;
         let stale = self.stale;
         // Only a favourite can follow a rotated key. Never carry the
@@ -161,8 +167,12 @@ impl Launcher {
             .collect();
         self.all = rows;
         self.filter();
-        if let Some(id) = old {
-            if let Some(i) = self.matches.iter().position(|&i| self.all[i].id == id) {
+        if let Some((id, draft)) = old {
+            if let Some(i) = self
+                .matches
+                .iter()
+                .position(|&i| self.all[i].id == id && self.all[i].draft() == draft)
+            {
                 self.selected = i;
                 self.explicit = explicit;
                 self.stale = stale;
@@ -198,6 +208,9 @@ impl Launcher {
         self.matches.get(self.selected).map(|&i| &self.all[i])
     }
     pub fn chosen(&self) -> Option<u64> {
+        self.eligible().filter(|p| !p.is_command()).map(|p| p.id)
+    }
+    pub(crate) fn eligible(&self) -> Option<&Program> {
         let p = self.current()?;
         if self.stale
             || !p.available
@@ -211,7 +224,7 @@ impl Launcher {
         {
             return None;
         }
-        Some(p.id)
+        Some(p)
     }
     pub fn visible(&self) -> impl Iterator<Item = (usize, &Program)> {
         self.matches

@@ -13,6 +13,7 @@ use sumi_proto::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+const LAYOUT_KEY: u16 = 0x41; // F8
 const IDLE: u64 = 60_000_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,6 +33,7 @@ pub enum Phase {
     ForceConfirm,
 }
 pub struct Form<'a> {
+    pub layout: &'static str,
     pub name: &'a str,
     pub phase: Phase,
     pub dots: usize,
@@ -41,6 +43,7 @@ pub struct Form<'a> {
 }
 pub(super) struct Gate {
     pointer: Option<(u32, u32)>,
+    layout: &'static Layout,
     pressed: Option<u8>,
     serial: u64,
     phase: Phase,
@@ -61,6 +64,7 @@ impl Gate {
     fn new() -> Self {
         Self {
             pointer: None,
+            layout: Layout::by_name("us").unwrap(),
             pressed: None,
             serial: 0,
             phase: Phase::Offline,
@@ -86,6 +90,7 @@ impl Gate {
             self.request(Kind::Lock, Phase::Locking);
             return;
         }
+        self.layout = Layout::by_name("us").unwrap();
         self.phase = phase;
         self.pressed = None;
         self.secret.zeroize();
@@ -167,6 +172,20 @@ impl Gate {
         self.until = Some(now.saturating_add(IDLE));
         match code {
             usage::ESCAPE => self.enter(Phase::Entry),
+            LAYOUT_KEY if held == 0 => {
+                // Keep focus on the same field. Discard a partial password
+                // and fence input until the new mapping is visible.
+                self.secret.zeroize();
+                self.layout = Layout::by_name(if self.layout.name() == "us" {
+                    "us-dvorak"
+                } else {
+                    "us"
+                })
+                .unwrap();
+                self.pressed = None;
+                self.armed = false;
+                self.visible_since = None;
+            }
             0x2b if self.user.is_none() => self.password = !self.password,
             usage::ENTER | usage::KP_ENTER => {
                 if self.user.is_none() && self.name.is_empty() {
@@ -194,7 +213,7 @@ impl Gate {
                 } else {
                     Mods::NONE
                 };
-                if let Some(c) = Layout::by_name("us").and_then(|l| l.char_for(code, shift))
+                if let Some(c) = self.layout.char_for(code, shift)
                     && !c.is_control()
                     && s.len() + c.len_utf8() <= max
                 {
@@ -243,6 +262,7 @@ impl State {
     pub fn form(&self) -> Option<Form<'_>> {
         let g = self.gate.as_ref()?;
         (self.front == DESKTOP && g.phase != Phase::Open && g.dirty).then(|| Form {
+            layout: g.layout.name(),
             name: g.user.as_deref().unwrap_or(&g.name),
             phase: g.phase,
             dots: g.secret.chars().count(),
@@ -320,6 +340,7 @@ impl State {
         let hit = match (x.saturating_sub(left), y.saturating_sub(top)) {
             (108..358, 46..72) if g.user.is_none() => Some(0),
             (108..358, 82..108) => Some(1),
+            (22..242, 128..160) => Some(3),
             (260..358, 128..160) => Some(2),
             _ => None,
         };
@@ -335,6 +356,7 @@ impl State {
             (input::BUTTON, 1, 0) if g.pressed.take() == hit => match hit {
                 Some(0) => g.password = false,
                 Some(1) => g.password = true,
+                Some(3) => g.key(LAYOUT_KEY, 0, e.time_ns),
                 Some(2) => {
                     g.password = true;
                     g.key(usage::ENTER, 0, e.time_ns);

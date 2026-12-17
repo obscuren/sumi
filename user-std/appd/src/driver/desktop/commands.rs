@@ -150,7 +150,7 @@ impl Shell {
                 return reply(serial, Code::Denied);
             }
             return match request {
-                ProgramRequest::Scan(_) => d.list_programs(h, &mut self.book, serial),
+                ProgramRequest::Scan(_) => d.list_programs(h, &mut self.book, serial, None),
                 ProgramRequest::Open(_, id) => {
                     let Some(choice) = self.book.select(id) else {
                         return reply(serial, Code::Stale);
