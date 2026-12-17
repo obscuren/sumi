@@ -9,7 +9,7 @@
 //!   a pool's blocks, and are **not a stable API** (R28): they change with the format, and only
 //!   [`Pool`] and the types it takes and gives are the engine's interface.
 //! - `chunks`, `alloc.rs` (`allocator`), `store`: the block store: the chunk map, allocation
-//!   with a freeing margin, metadata written twice, reads that verify and repair.
+//!   with a freeing margin, duplicated metadata, verified reads and deferred repair.
 //! - `btree`: the copy-on-write B-tree every tree of the pool is.
 //! - `pool`, `volume`, `object`, `dir`, `data`: commits and the ring of kept roots, volumes,
 //!   objects, directories and file data.

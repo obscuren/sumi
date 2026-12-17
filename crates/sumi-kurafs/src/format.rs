@@ -44,9 +44,9 @@ pub const NODE_MAGIC: [u8; 4] = *b"KRND";
 pub mod history;
 pub mod ledger;
 
-/// Changing Cargo features on a normal build must never opt real disks
-/// into the new format. Until 6F only the engine's unit fixtures can do so.
-pub(crate) const STAGE6: bool = cfg!(all(test, feature = "stage6-fixtures"));
+/// Every linked tool and guest uses revision 6. Only a unit-test build
+/// with default features disabled can still run the revision 5 fixtures.
+pub(crate) const STAGE6: bool = cfg!(any(not(test), feature = "stage6-fixtures"));
 
 /// Development layout revision. This is separate from the KuraFS product version.
 pub const FORMAT_VERSION: u32 = if STAGE6 { 0x0001_0006 } else { 0x0001_0005 };

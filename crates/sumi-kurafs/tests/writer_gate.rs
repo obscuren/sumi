@@ -1,10 +1,11 @@
-//! An integration test links the same library as a tool or guest, even
-//! when the opt-in unit fixtures are enabled in the same cargo invocation.
+//! The linked engine has exactly one writer, independent of unit-test features.
+#[path = "support/activation.rs"]
+mod activation;
 use sumi_kurafs::{FormatOptions, Pool, format::FORMAT_VERSION, sim::SimDisk};
 
 #[test]
-fn normal_library_never_opts_into_the_experimental_writer() {
-    assert_eq!(FORMAT_VERSION, 0x0001_0005);
+fn linked_engine_always_formats_revision_six() {
+    assert_eq!(FORMAT_VERSION, 0x0001_0006);
     let pool = Pool::format(
         SimDisk::new(sumi_kurafs::MIN_POOL_BYTES),
         &FormatOptions {
@@ -15,5 +16,5 @@ fn normal_library_never_opts_into_the_experimental_writer() {
     )
     .unwrap();
     let disk = pool.into_disk();
-    assert_eq!(&disk.image()[8..12], &0x0001_0005u32.to_le_bytes());
+    assert_eq!(&disk.image()[8..12], &0x0001_0006u32.to_le_bytes());
 }

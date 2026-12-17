@@ -16,7 +16,7 @@ check. Incompatible revisions remain permissible until v2. Each requires
 a distinct identifier, explicit diagnosis and old/new refusal tests.
 Do not relabel an existing pool. An unsupported disk is never blank.
 
-The experimental fixture encoding bumps `FORMAT_VERSION` to `0x0001_0006` and requires
+The development writer sets `FORMAT_VERSION` to `0x0001_0006` and requires
 pool incompatibility bit 0 in every newly written slot. Verify that
 the bit remains unassigned before encoding. Update the writer, readers,
 purge recovery and offline checker together. Round-trip labels, both
@@ -34,13 +34,22 @@ Pin exact record IDs, byte offsets, maxima, zero padding and malformed
 fixtures in the codec change before enabling creation. Audit every
 independent decoder, including stopped-image tools.
 
-### 6B fixture boundary
+### 6F writer activation
 
-Only engine unit tests built with `stage6-fixtures` select revision 6.
-Tools, guests and the separately linked integration test keep revision 5
-even with that Cargo feature enabled. Neither reader upgrades a label.
-Revision 6 is an isolated development fixture until the 6F activation gate.
-In particular its policy fields describe intent while 6C adds placement.
+All linked libraries, host tools and guests use revision 6. Unit tests
+also default to revision 6. Run legacy unit tests with
+`--no-default-features`. Cargo features cannot select the old writer
+in a tool or guest. No in-place upgrade exists. Create a fresh disposable
+image explicitly and keep existing development pools separate.
+
+The [activation test](../../../crates/sumi-kurafs/tests/support/activation.rs)
+uses a disposable 32 MiB disk through the public engine API. It locates
+both service replicas by their durable bytes, verifies read-only
+diagnosis and a deferred repair, drops the acknowledged repair write,
+checks both ledger pages and reopens for live relocation. It tests
+retained reads, surviving replicas, denied admissions and excluded
+addresses by observing disk calls. This is short host evidence.
+Guest journeys and long qualification remain outstanding.
 
 For a partition of N blocks the two ledger pages occupy blocks 76 and
 N−77, immediately inside the two maintenance guards. Exclude both pages
@@ -77,15 +86,16 @@ and before resuming destructive work.
 Focused checks use disposable fixtures only.
 
 ```sh
-cargo test --locked --offline -p sumi-kurafs --lib -- format_revision_and_required_slot_bytes volume_policy_ previous_revision_labels
-cargo test --locked --offline -p sumi-kurafs --features stage6-fixtures --lib -- format_revision_and_required_slot_bytes volume_policy_ stage6_admission both_clear_fences required_feature_must_appear
-cargo test --locked --offline -p sumi-kurafs --features stage6-fixtures --test writer_gate
+cargo test --locked --offline -p sumi-kurafs --no-default-features --lib -- format_revision_and_required_slot_bytes volume_policy_ previous_revision_labels
+cargo test --locked --offline -p sumi-kurafs --lib -- format_revision_and_required_slot_bytes volume_policy_ stage6_admission both_clear_fences required_feature_must_appear
+cargo test --locked --offline -p sumi-kurafs --test writer_gate
+cargo test --locked --offline -p sumi-kurafs --no-default-features --test writer_gate
 cargo test --locked --offline -p xtask -- revisions_are_refused missing_gpt_signatures legacy_recognition
 ```
 
 ## Volume policy and placement
 
-The fixture `TY_VOLUME` extension follows the warning field in
+The revision 6 `TY_VOLUME` extension follows the warning field in
 [volume.rs](../../../crates/sumi-kurafs/src/volume.rs). At
 `o = 1 + name_length`, store `copies` at `o+305` as a byte (1 or 2),
 sixteen bytes total for the extension with seven zero bytes followed by
