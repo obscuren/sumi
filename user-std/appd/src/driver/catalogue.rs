@@ -239,6 +239,15 @@ impl Driver {
                 (&d.entry, Some(d.record.code), Some(d.record.installation)),
             );
         }
+        #[cfg(feature = "application-check")]
+        if self.desktop.is_some() {
+            self.watches.probe.check(
+                self.view,
+                &applications_path(Origin::Home)?,
+                &mut invalid,
+                until,
+            );
+        }
         let items = book.publish(rows, invalid).map_err(|_| Code::Failed)?;
         Request::List(serial, items)
             .encode()

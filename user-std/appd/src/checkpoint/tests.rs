@@ -208,3 +208,66 @@ fn interrupted_logout_and_failed_completion_keep_the_last_published_attempt() {
     assert_eq!(snapshot, durable);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_checkpoint_never_falls_back_to_an_identical_staged_copy() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("sumi-checkpoint-read-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut snapshot = snap();
+    snapshot.save(&dir).unwrap();
+    let token = snapshot.claim(&dir, &rec(), 4, true, &[]).unwrap().unwrap();
+    let before = snapshot.clone();
+    let live = dir.join(NAME);
+    let staging = dir.join("reopen.new");
+    fs::rename(&live, &staging).unwrap();
+    assert_eq!(Snapshot::load(&dir, 8).unwrap(), None);
+    // Opening a directory succeeds on Unix, but reading it fails.
+    fs::create_dir(&live).unwrap();
+    assert_eq!(
+        Snapshot::load(&dir, 8).unwrap_err().kind(),
+        ErrorKind::IsADirectory
+    );
+    assert!(snapshot.claim(&dir, &rec(), 4, true, &[]).is_err());
+    assert!(snapshot.stable(&dir, token).is_err());
+    assert_eq!(snapshot, before);
+    assert_eq!(fs::read(staging).unwrap(), before.encode().unwrap());
+    assert!(live.is_dir());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn logout_rename_is_the_boundary_for_late_restore_completions() {
+    use std::{fs, io::Write};
+    let dir = std::env::temp_dir().join(format!("sumi-checkpoint-publish-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut snapshot = snap();
+    snapshot.save(&dir).unwrap();
+    let token = snapshot.claim(&dir, &rec(), 4, true, &[]).unwrap().unwrap();
+    let before = snapshot.clone();
+    let disabled = Snapshot::new(8, false);
+    let bytes = disabled.encode().unwrap();
+    let staging = dir.join("reopen.new");
+    let err = crate::policy::store::publish_with(&dir, NAME, "reopen.new", |file| {
+        file.write_all(&bytes[..bytes.len() / 2])?;
+        Err(ErrorKind::StorageFull.into())
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::StorageFull);
+    assert!(!staging.exists());
+    assert_eq!(Snapshot::load(&dir, 8).unwrap(), Some(before.clone()));
+
+    // Stop immediately before and after the namespace switch, without
+    // assuming the writer saw a successful final directory sync.
+    let mut file = File::create(&staging).unwrap();
+    file.write_all(&bytes).unwrap();
+    file.sync_all().unwrap();
+    assert_eq!(Snapshot::load(&dir, 8).unwrap(), Some(before.clone()));
+    fs::rename(&staging, dir.join(NAME)).unwrap();
+    assert!(snapshot.stable(&dir, token).is_err());
+    assert!(snapshot.claim(&dir, &rec(), 4, true, &[]).is_err());
+    assert_eq!(snapshot, before);
+    assert_eq!(Snapshot::load(&dir, 8).unwrap(), Some(disabled));
+    fs::remove_dir_all(dir).unwrap();
+}

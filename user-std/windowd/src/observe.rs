@@ -162,6 +162,11 @@ impl Observer {
         fields: u8,
         selected: Option<u64>,
     ) -> Result<Windows, Status> {
+        // The click may already be queued when pick permission is revoked.
+        // Retaining geometry access does not authorise revealing the selection.
+        if !self.grants.pick {
+            return self.event(generation, CANCELLED, vec![]);
+        }
         let mut items = desk.enumerate(self.grants, fields);
         items.retain(|i| Some(i.id) == selected);
         self.event(

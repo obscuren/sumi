@@ -2,7 +2,10 @@
 use crate::{MONITOR_SOCKET, boot_files, guest::Guest, image, kura, qemu, std_toolchain};
 use std::{fs, path::Path, time::Duration};
 
+mod fault;
 mod policy;
+mod profile;
+use profile::boot_checks;
 
 static ENABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub(crate) fn enabled() -> bool {
@@ -144,24 +147,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let system = shot("system");
     let captures = ["rust-fude", "c-fude", "rust-launcher", "c-launcher"].map(shot);
     let memory = crate::desktop_memory::selected();
-    let mut steps = vec![ExpectAtLeast {
-        tag: "job",
-        text: "kernel heap,",
-        min: memory.minimum_frames(),
-        warn: None,
-    }];
-    if memory == crate::desktop_memory::Memory::EightGiB {
-        steps.extend([
-            Seen {
-                tag: "pmm",
-                text: "high frame above 4 GiB verified",
-            },
-            Await {
-                tag: "virtio-blk",
-                text: "queue and headers above 4 GiB",
-            },
-        ]);
-    }
+    let mut steps = boot_checks(memory, crate::gpu::enabled());
     steps.extend([
         Await {
             tag: "dispd",
@@ -376,7 +362,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             // Only a successful cold New lets the shell send the quit.
             // Fail a pin without removing the installation. Recovery must
             // keep both saves in the same private directory on remount.
-            Type("mv Edit.app/bin/Edit held && app refresh && ! app run Edit && mv held Edit.app/bin/Edit && app run Edit && sleep 1 && app quit Edit\n"),
+            Type("mv Edit.app/bin/Edit held && app refresh && ! app run Edit && mv held Edit.app/bin/Edit && app run Edit && sleep 1 && app activate Edit && app quit Edit\n"),
             Expect {
                 tag: "windowd",
                 text: "size=800x600 serial=1",
@@ -659,7 +645,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 Type("app actions Sketch && app send Sketch double 21 && app reset Sketch geometry\n"),
                 Pause(1300),
                 Monitor(&action),
-                Type("app send Sketch double 21 && app reset Sketch geometry && app run Glaze\n"),
+                Type("app list --running > live && grep ' Sketch[.]app foreground ready$' live && app send Sketch double 21 && app reset Sketch geometry && app run Glaze\n"),
                 Expect {
                     tag: "windowd",
                     text: "size=380x190 serial=1",
@@ -729,7 +715,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             let guest_edit = shot("guest-edit");
             let idle_before = shot("idle-before");
             let idle_after = shot("idle-after");
-            let mut resume = vec![
+            let mut resume = boot_checks(memory, crate::gpu::enabled());
+            resume.extend([
                 Await {
                     tag: "dispd",
                     text: "protected form Entry",
@@ -746,7 +733,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     text: "size=800x600 serial=1",
                 },
                 Pause(1400),
-            ];
+            ]);
             focus_editor(&mut resume);
             resume.extend([
                     Monitor(&after_reboot),
@@ -1093,15 +1080,17 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         ]);
         let (denied, live) = (shot("policy-denied"), shot("policy-live"));
         let (saved, replaced) = (shot("policy-saved"), shot("policy-replaced"));
-        let [review, restore] = policy::steps(&denied, &live, &saved, &replaced);
-        for (steps, timeout) in [(relay, 85), (review, 120), (restore, 120)] {
+        let [review, guest_policy, restore] = policy::steps(&denied, &live, &saved, &replaced);
+        let run = |steps: &[qemu::Step<'_>], timeout| {
             let mut reboot = qemu::headless_command(root, &files, qemu::CORES);
             reboot
                 .arg("-monitor")
                 .arg(format!("unix:{},server,nowait", monitor.display()));
+            let mut verified = boot_checks(memory, crate::gpu::enabled());
+            verified.extend_from_slice(steps);
             qemu::run_until(
                 reboot,
-                &steps,
+                &verified,
                 &crate::fail_on(&[
                     ("windowd", "desktop stopped"),
                     ("logind", "desktop broker disconnected"),
@@ -1111,8 +1100,12 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 Duration::from_secs(timeout),
                 Some(&monitor),
                 &qemu::Console::live(),
-            )?;
+            )
+        };
+        for (steps, timeout) in [(relay, 85), (review, 120), (guest_policy, 120), (restore, 120)] {
+            run(&steps, timeout)?;
         }
+        fault::check(&disk, |steps| run(steps, 100))?;
     }
     kura::check_sys_files(&disk, &sys)
 }

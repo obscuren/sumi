@@ -181,7 +181,7 @@ pub fn save(dir: &Path, registry: &Registry, ledger: &Ledger) -> io::Result<()> 
 pub(crate) fn publish(dir: &Path, name: &str, temporary: &str, bytes: &[u8]) -> io::Result<()> {
     publish_with(dir, name, temporary, |file| file.write_all(bytes))
 }
-fn publish_with(
+pub(crate) fn publish_with(
     dir: &Path,
     name: &str,
     temporary: &str,

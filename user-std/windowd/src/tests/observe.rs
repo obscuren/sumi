@@ -256,6 +256,7 @@ fn filtered_revisions_do_not_reveal_title_or_pid_changes() {
 fn overflow_requires_a_new_snapshot_and_pick_obeys_current_grants() {
     let (mut d, _) = mapped();
     let mut o = observer();
+    o.grants.pick = true;
     o.query(&d, 1, &sub()).unwrap();
     let id = d.window_at(143, 140);
     assert_eq!(id, Some(9));
@@ -271,4 +272,32 @@ fn overflow_requires_a_new_snapshot_and_pick_obeys_current_grants() {
     o.revoke(Grants::default());
     assert_eq!(o.changes(&d, 1, true).unwrap().unwrap().reason, RESYNC);
     assert!(o.query(&d, 1, &sub()).is_err());
+}
+
+#[test]
+fn queued_pick_cancels_when_only_pick_authority_is_revoked() {
+    use sumi_proto::input::BUTTON;
+    let (mut d, l) = mapped();
+    let mut o = observer();
+    o.grants.pick = true;
+    o.check(
+        1,
+        &Observe {
+            query: PICK,
+            ..sub()
+        },
+    )
+    .unwrap();
+    d.start_pick(27, GEOMETRY).unwrap();
+    d.input(&l, &super::batch(1, &[(BUTTON, 1, 1), (BUTTON, 1, 0)]));
+    o.revoke(Grants {
+        fields: GEOMETRY,
+        ..Default::default()
+    });
+    let (fields, id) = d.controls.answers.remove(&27).unwrap();
+    assert_eq!(id, Some(9));
+    let answer = o.pick(&d, 1, fields, id).unwrap();
+    assert_eq!(answer.reason, CANCELLED);
+    assert!(answer.items.is_empty());
+    assert_eq!(o.query(&d, 1, &sub()).unwrap().unwrap().items[0].id, 9);
 }

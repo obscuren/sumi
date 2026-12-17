@@ -135,6 +135,9 @@ fn an_invalidated_choice_is_dead_even_when_the_rescan_finds_identical_bytes() {
     assert!(book.select(current).is_some());
 }
 
+#[cfg(all(target_os = "sumi", feature = "application-check"))]
+mod probe;
+
 #[cfg(target_os = "sumi")]
 pub(super) use guest::Watches;
 
@@ -155,6 +158,8 @@ mod guest {
 
     #[derive(Default)]
     pub(crate) struct Watches {
+        #[cfg(feature = "application-check")]
+        pub(crate) probe: super::probe::Probe,
         dirty: Arc<Dirty>,
         workers: [Option<JoinHandle<()>>; 2],
     }
@@ -221,7 +226,11 @@ mod guest {
 
     const SECOND: u64 = 1_000_000_000;
 
-    fn reopen(view: Handle, path: &str, invalidate: impl Fn() -> bool) -> Result<Watch, Status> {
+    pub(super) fn reopen(
+        view: Handle,
+        path: &str,
+        invalidate: impl Fn() -> bool,
+    ) -> Result<Watch, Status> {
         match Watch::open(view, path, deadline_after(SECOND)) {
             Err(NOT_FOUND) => {
                 // A new user's applications directory can be absent. Watch

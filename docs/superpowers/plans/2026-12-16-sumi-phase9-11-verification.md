@@ -4,7 +4,116 @@
 [Design](../specs/2026-12-16-sumi-phase9-11-desktop-design.md) ·
 [Operator guide](../../desktop.md)
 
-## Scope and reproducibility
+## Combined desktop checks on 17 December
+
+The Phase 9.11 worktree advanced to main `5cc9875c`, including Kura
+through `1ce004d4` and Stage 1 graphics through `43c35858`. The first
+desktop fixes are in `8d4ea4dd`. These development checks used TCG,
+four CPUs, one 1280×800 output and disposable images. The log names
+below are relative to the local `target/j911` directory. Run each
+command with ARCH set to `aarch64` and `x86_64`.
+
+```sh
+cargo xtask applications-check --arch ARCH --gpu virtio
+cargo xtask editor-check --arch ARCH --gpu virtio
+cargo xtask desktop --arch ARCH --gpu virtio --login --headless --timeout 450
+cargo xtask desktop --arch ARCH --gpu virtio --faults --headless --timeout 450
+cargo test -p xtask --test cargo_sumi external_build_bundle_run -- --ignored
+```
+
+### C1 and the integrated baseline
+
+Both live application commands used `-m 8G -smp 4`. The x86 and Arm
+command builders use the same desktop memory setting. The explicit
+512 MiB case and the small non-desktop default remain covered by
+`memory_request_matches_machine_size`. The kernel accepts only usable
+regions, checks the reserved map and touches a high frame. The PMM
+tests include a large gap, partial words and reserved frames.
+
+| Graphical login | Usable regions | Root job frames | Last lock frames | Text seats |
+| --- | ---: | ---: | ---: | --- |
+| Arm | 7 | 2,045,929 | 1,795 | 1–5 |
+| x86 | 12 | 2,042,543 | 1,870 | 1–5 |
+
+Both `login-{arm,x}.log` runs passed across two boots. Each guest
+reported a high allocation and VirtIO block queue and headers above
+4 GiB. Normal disk reads, writes and remounts worked. Region counts
+depend on the boot map. The application and editor scripts now check
+the frame floor, high memory and device evidence on every 8 GiB boot.
+With VirtIO selected they require binding and import and reject
+unplanned fallback. A replay test removes each piece of evidence.
+
+Both `faults-{arm,x}.log` runs passed the reader timeout and service
+failure paths. Both `tag-edit-{arm,x}.log` runs passed the two-boot
+editor workflow. `sdk.log` passed the external Rust build, bundle and
+run on both architectures. The host checks for the first increment
+passed 977 tests with the external test run separately. Coverage
+includes a saturated transient pool with shell reserve, grab cleanup,
+queue recovery, pending accents at popup and Enter boundaries,
+selection cleanup on lock and stale drag replies across retries.
+
+### Visual review of the integrated baseline
+
+A review of 88 saved frames from both architectures compared the
+1280×800 fixtures to the 1920×1200 references. These observations
+precede subsequent shell changes. Local examples are under
+`target/arm-boots/apps-91862`, `target/sumi/boots/apps-91920`,
+`target/sumi/aarch64/login` and `target/sumi/boots/graphical`.
+
+| Mockup | Evidence and gaps |
+| --- | --- |
+| 01–02 | Boot log and trusted status row visible. Splash handoff, console flash, failure and missing-pool scenes unverified. |
+| 03 | Greeter, lock, focus and refusal shown. No layout selector, pointer or shutdown button in these frames. |
+| 04–05 | Console 1 shell and prompt history visible. Independent login scenes for the other four seats still needed. |
+| 06 | Overlap, focus and tasks visible. Only close appeared in frames and two Edit windows had the same title. |
+| 07–08 | No menu or switcher captures in this set. |
+| 09 | Range menu shows focus, bevels and disabled commands. Complete font and widget comparison pending. |
+| 10 | Live result, origin, launch and pin hints visible. Missing icon and match emphasis. PATH search and command drafts need separate captures. |
+| 13 | Protected administration shows identity of the account, action and keyboard hints. Framed controls and app identity absent. |
+
+### B2 and storage failure cases
+
+On the changes following `8d4ea4dd`, both `multi-{arm,x}.log` runs
+passed seven boots each. Both architectures used the same disk within
+a run. The first boot installed an external Rust bundle after image
+assembly, checked the running list, typed action and scoped reset, and
+installed the system copy from a separate administrator prompt. It
+checked ambiguous names and removed a running home copy. Four terminals
+and Sketch reached five mapped roots, 20 handles, 1,347,200 pixels,
+1,319 buffer pages and 389 copy pages. The next launch failed and
+closing one terminal allowed a new launch.
+
+The second boot exercised rich and plain exchange and drag receipts.
+The next three boots checked grouped denial, grant, partial revocation,
+a different user's independent install, denial and removal, and the
+first user's surviving decision. The second account could see the
+system installation and could not remove it. Replacement invalidated
+the grant, including a change during review. The editor workflow
+covers explicit activation and quit, rejection of a stale default
+handler, selection of the replacement and remount of saved documents.
+
+The guest account also opened an extra test stream on its home catalogue
+and left it unread through 33 creates. The regular workers kept running.
+Recovery required overflow, scan and acknowledgement, invalidation
+across a simulated disconnect and a real new registration with the
+same names and Kura object IDs. This exercises the production retry loop.
+A restart of the entire storage service remains unverified.
+
+Between boots five and six, the runner obstructed the policy staging
+name in the offline disposable image. Remember had to fail, the
+permission list and another launch had to fail closed, and no new
+window or second review could appear. The runner compared all durable
+policy bytes before removing the same obstruction. Boot seven required
+a new protected decision, successful launch and both remembered grants.
+
+The focused suite passed 981 tests with one opt-in SDK test excluded.
+Strict lint passed for xtask and the affected session crates. The host
+suite includes revocation between a window pick and its reply,
+unreadable checkpoints, injected StorageFull during a partial write
+and interrupted replacement either side of rename. Filling a live
+guest volume during logout remains open.
+
+## Earlier standalone results and reproducibility
 
 Development results on `codex/phase9-11`, changes following `e081f74f`.
 These runs span implementation iterations. They do not qualify a frozen

@@ -401,7 +401,7 @@ They use separate disks and never load `conf/accounts.local`.
 
 | Command | Scope |
 |---|---|
-| `cargo xtask applications-check --arch aarch64` | Install, launch, exchange, grouped consent, revocation and replacement across boots. Repeat with `x86_64` |
+| `cargo xtask applications-check --arch aarch64` | Seven boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement and policy write failure. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |
 | `cargo xtask desktop --headless` | Window server, isolated apps, widgets, optional permissions and shell replacement |

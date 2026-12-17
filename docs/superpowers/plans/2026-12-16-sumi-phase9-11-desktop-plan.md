@@ -1,6 +1,6 @@
 # Phase 9.11 · Desktop implementation plan
 
-16 December 2026 · Planned · Branch `codex/phase9-11` · Base `ca0aeabc`
+16 December 2026 · In progress · Branch `codex/phase9-11` · Base `ca0aeabc`
 
 [Design](../specs/2026-12-16-sumi-phase9-11-desktop-design.md) ·
 [Initial findings](2026-12-16-sumi-phase9-11-scope.md) ·
@@ -349,12 +349,14 @@ The authenticated login and dynamic application cases remain in A5.
 
 ## B · Install, remove and refresh
 
+See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#combined-desktop-checks-on-17-december) for both architectures.
+
 - [x] **B1 Catalogue.** Bind the authenticated catalogue to /applications
   and ~/applications. Preserve trusted terminal bootstrap during migration.
   Implement explicit refresh and discovery of valid copied bundles. Resolve
   duplicates by origin and installation, never an arbitrary first match.
   Show an actionable reason for incomplete or invalid entries.
-- [ ] **B2 Management.** Cover list, info, run, activate, quit, actions,
+- [x] **B2 Management.** Cover list, info, run, activate, quit, actions,
   permissions and equivalent install/remove operations in Fude. Review
   syntax against `fude/src/application.rs` before publishing. Exercise
   administrative system installs, user installs without privilege, removal
@@ -363,7 +365,7 @@ The authenticated login and dynamic application cases remain in A5.
 
 ## C · 8 GiB and window admission
 
-- [ ] **C1 Memory.** Audit `xtask/src/{qemu,arm_boot,desktop}.rs`, guest
+- [x] **C1 Memory.** Audit `xtask/src/{qemu,arm_boot,desktop}.rs`, guest
   memory maps, `kernel/src/mm/pmm.rs` and device address limits. Replace
   duplicated desktop memory defaults with one 8 GiB selection. Preserve
   intentionally small fixtures. Verify the QEMU command, reported usable
