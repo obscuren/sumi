@@ -17,6 +17,8 @@ pub(crate) struct Queue {
     cut: Option<Cut>,
     pending: VecDeque<ReplicaFinding>,
     rescan: bool,
+    // A drained queue can still invalidate a suspended proof on this cut.
+    epoch: u64,
     // A worker must never transfer a proof between two mounts, even if
     // both show an identical cut, pointer, request and pool identity.
     session: Option<Arc<()>>,
@@ -40,6 +42,7 @@ impl Queue {
         file: Option<FileRange>,
     ) {
         let Some(cut) = self.cut else { return };
+        self.epoch = self.epoch.saturating_add(1);
         // Check for duplicates even at capacity. Keep the FIFO position and
         // the latest reason when a read error turns into a checksum failure.
         if let Some(prior) = self.pending.iter_mut().find(|f| {
@@ -94,7 +97,11 @@ impl Queue {
         self.rescan
     }
 
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
     pub(crate) fn require_rescan(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
         self.rescan = true;
     }
 }

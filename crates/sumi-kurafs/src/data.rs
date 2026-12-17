@@ -647,7 +647,7 @@ impl<D: Disk> Pool<D> {
 
     /// Only newly materialized bytes follow the current policy. Reads and
     /// releases of older extents must follow their actual chunk mapping.
-    fn data_kind(&self, vol: VolId) -> Result<ChunkKind, Error> {
+    pub(crate) fn data_kind(&self, vol: VolId) -> Result<ChunkKind, Error> {
         match self.vol(vol)?.room.copies {
             1 => Ok(ChunkKind::Data),
             2 if crate::format::STAGE6 => Ok(ChunkKind::DataDup),

@@ -6,6 +6,8 @@ pub use preview::Preview;
 mod record;
 pub use record::Conversion;
 pub(crate) use record::TY_CONVERSION;
+mod worker;
+pub use worker::{ConversionProgress, ConversionWorker};
 mod control;
 pub use control::ConversionAction;
 

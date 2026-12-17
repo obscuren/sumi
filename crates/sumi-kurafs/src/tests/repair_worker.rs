@@ -2,6 +2,7 @@
 //! the final repair. Check durable bytes independently of the worker's result.
 #![cfg(feature = "stage6-fixtures")]
 
+mod conversion;
 mod evacuation;
 mod fallback;
 mod quarantine;

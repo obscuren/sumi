@@ -80,10 +80,14 @@ impl<D: Disk> Pool<D> {
         }
         let mut view = self.trial();
         view.store.set_read_only(true);
-        finish(view.conversion_coverage(v))
+        finish(view.conversion_coverage(v, false))
     }
 
-    async fn conversion_coverage(&mut self, v: VolId) -> Result<Preview, Error> {
+    pub(super) async fn conversion_coverage(
+        &mut self,
+        v: VolId,
+        verify: bool,
+    ) -> Result<Preview, Error> {
         let policy = self.copy_policy(v)?;
         if policy.volume == [0; 16]
             || self
@@ -230,6 +234,13 @@ impl<D: Disk> Pool<D> {
                     .any(|at| map.excluded(at, u64::from(ptr.blocks)))
                 {
                     add(&mut out.excluded_extents, 1)?;
+                }
+                if verify {
+                    checkpoint().await;
+                    let observed = self.store.inspect_replicas(&ptr, None)?;
+                    if observed.faults.iter().any(Option::is_some) || observed.bytes.is_err() {
+                        return Err(Error::Busy);
+                    }
                 }
                 if copies != policy.copies {
                     out.first.get_or_insert((file, ptr));
