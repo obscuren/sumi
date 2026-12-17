@@ -92,11 +92,15 @@ executable = "bin/glaze"
     Ok(files)
 }
 
-fn editor_files(root: &Path, guest: Guest) -> Result<Vec<image::SysFile>, String> {
+fn editor_files(root: &Path, guest: Guest, slow: bool) -> Result<Vec<image::SysFile>, String> {
     let project = root.join("apps/Edit");
     let tools = std_toolchain::ensure_for(root, guest)?;
-    let out = project.join("target");
-    let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)
+    let out = project.join(if slow { "target/slow-storage" } else { "target" });
+    let mut build = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out);
+    if slow {
+        build.args(["--features", "slow-storage-test"]);
+    }
+    let status = build
         .args(["--bin", "Edit", "--locked"])
         .status()
         .map_err(|e| e.to_string())?;
@@ -130,8 +134,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     // Supply sources and a packaged app as ordinary files, outside both catalogue roots.
     let mut sys = image.sys().ok_or("missing test sys volume")?.to_vec();
     let memory = crate::desktop_memory::selected();
+    let slow = editor && std::env::var("SUMI_EDIT_SLOW_IO").as_deref() == Ok("1");
     if editor {
-        sys.extend(editor_files(root, guest)?);
+        sys.extend(editor_files(root, guest, slow)?);
     }
     if !editor || memory == crate::desktop_memory::Memory::EightGiB {
         sys.extend(fixtures(root, guest, &dir, editor)?);
@@ -353,7 +358,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(600),
             Monitor(&save),
             Type("hello.rs\n"),
-            Pause(900),
+            Pause(if slow { 150 } else { 900 }),
             Monitor(&saved),
             Type("// saved twice\n"),
             Pause(500),
@@ -811,7 +816,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     Type("restored after reboot\n"),
                     Pause(500),
                     Monitor("sendkey ctrl-s"),
-                    Pause(1300),
+                    // Race the first delayed write with a window close.
+                    Pause(if slow { 150 } else { 1300 }),
                     Monitor("sendkey meta_l-esc"),
                     Pause(300),
                     Monitor("sendkey c"),
@@ -979,6 +985,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             b"hello.rs",
             b"// other view\n// after cancel\nfn main() {\n    // hello from suminine\n}\n// saved twice\n",
         )?;
+        if slow && verify_saved(&disk, b".edit-overlap", b"edited")? != original {
+            return Err("typing during save was not observed in the original installation".into());
+        }
         let recovered = verify_saved(
             &disk,
             b"copy.toml",

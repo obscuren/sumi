@@ -7,6 +7,9 @@ use sumi::{
     lifecycle::{Attempt, Vote},
 };
 
+mod publication;
+pub use publication::{PreparedSave, SaveResult};
+
 /// Implement on an editor or another document model. Only successful
 /// publication may advance the saved revision.
 pub trait Model: Sized {
@@ -86,6 +89,7 @@ impl Pending {
     }
 }
 struct Entry<M, H> {
+    writer: std::sync::Weak<()>,
     model: M,
     file: Option<Document<H>>,
 }
@@ -164,7 +168,13 @@ impl<M: Model, H> DocumentApp<M, H> {
         handle: H,
     ) -> Result<View> {
         self.idle()?;
-        let file = Document::open(provider, handle)?;
+        self.open_loaded(window, Document::open(provider, handle)?)
+    }
+
+    /// Install a worker-loaded file on the UI thread. Deduplicate against
+    /// the current views, including files opened while the read was pending.
+    pub fn open_loaded(&mut self, window: u64, file: Document<H>) -> Result<View> {
+        self.idle()?;
         if let Some(id) = self.find(file.identity()) {
             let existing = self
                 .views
@@ -197,6 +207,7 @@ impl<M: Model, H> DocumentApp<M, H> {
     pub fn revert(&mut self, id: DocumentId) -> Result<()> {
         self.idle()?;
         let entry = self.docs.get_mut(&id).ok_or(Error::Stale)?;
+        entry.available()?;
         let file = entry.file.as_ref().ok_or(Error::Invalid)?;
         entry.model = M::load(file.version().bytes())?;
         Ok(())
@@ -217,6 +228,7 @@ impl<M: Model, H> DocumentApp<M, H> {
     {
         self.idle()?;
         let entry = self.docs.get_mut(&id).ok_or(Error::Stale)?;
+        entry.available()?;
         let file = entry.file.as_mut().ok_or(Error::Invalid)?;
         let revision = entry.model.revision();
         let bytes = entry.model.bytes();
@@ -237,7 +249,14 @@ impl<M: Model, H> DocumentApp<M, H> {
 
     fn add(&mut self, window: u64, file: Option<Document<H>>, model: M) -> Result<View> {
         let document = DocumentId(self.next()?);
-        self.docs.insert(document, Entry { model, file });
+        self.docs.insert(
+            document,
+            Entry {
+                model,
+                file,
+                writer: Default::default(),
+            },
+        );
         self.show(View { window, document })
     }
     /// Attach another view or focus an existing one.
@@ -269,6 +288,7 @@ impl<M: Model, H> DocumentApp<M, H> {
         pick: bool,
     ) -> Result<()> {
         let entry = self.docs.get(&id).ok_or(Error::Stale)?;
+        entry.available()?;
         if pick || entry.file.is_none() {
             let file =
                 Document::save_as(provider, entry.file.as_ref(), entry.model.bytes(), |key| {

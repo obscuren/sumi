@@ -92,6 +92,30 @@ pub enum File {
 }
 
 impl Document<File> {
+    /// Carry the same compare-and-publish precondition to a writer thread.
+    /// No selected connection or unbounded read-only contents may escape.
+    pub fn private_snapshot(&self) -> Result<Self> {
+        let File::Private(handle) = &self.handle else {
+            return Err(Error::Denied);
+        };
+        if self.uncertain {
+            return Err(Error::Uncertain);
+        }
+        if self.version.bytes.len() > super::LIMIT {
+            return Err(Error::TooLarge);
+        }
+        Ok(Self {
+            handle: File::Private(handle.snapshot_handle()),
+            name: self.name.clone(),
+            version: Version {
+                id: self.version.id,
+                mtime_ns: self.version.mtime_ns,
+                bytes: self.version.bytes.clone(),
+            },
+            uncertain: false,
+        })
+    }
+
     /// Record the last verified private version for opt-in session restore.
     /// Keep the opaque bytes in this installation's private storage.
     /// Dirty editor state is outside the document provider.
@@ -113,6 +137,12 @@ impl Document<File> {
 #[derive(Default)]
 pub struct Files(PrivateFiles);
 impl Files {
+    /// An independent provider for background operations. A pending
+    /// destination belongs only to the provider that received it.
+    pub fn worker(&self) -> Self {
+        Self(self.0.worker())
+    }
+
     /// Unix previews only. Use a private, stable test directory. This
     /// adapter cannot guard against concurrent path substitution and
     /// permits only exclusive creation when saving.

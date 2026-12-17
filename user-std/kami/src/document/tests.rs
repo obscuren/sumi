@@ -415,3 +415,96 @@ fn revert_restores_shared_committed_bytes_without_acknowledging_external_edits()
     assert_eq!(app.save(id, &mut files), Err(Error::Conflict));
     assert_eq!(files.files[&7], b"external");
 }
+
+#[cfg(unix)]
+mod background {
+    use super::{Close, Decision, Document, DocumentApp, Error, Model, Text, prompt, ready};
+    use std::fs;
+    use sumi::{
+        document::selected::{File, Files},
+        lifecycle::Attempt,
+    };
+    type App = DocumentApp<Text, File>;
+
+    fn preview(label: &str) -> (App, Files, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("kami-{label}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        (App::default(), Files::for_preview(path.clone()), path)
+    }
+
+    #[test]
+    fn only_the_published_revision_is_saved_and_loaded_files_deduplicate() {
+        let (mut app, mut files, root) = preview("revision");
+        let id = app.launch(1).unwrap().document;
+        let model = app.model_mut(id).unwrap();
+        model.bytes.push(b'a');
+        model.revision = 1;
+        files.choose("unrelated").unwrap();
+        let mut writer = files.worker();
+        let job = app.prepare_save(id, true, None).unwrap();
+        assert_eq!(app.finish_save(job.run(&mut writer)), Err(Error::Cancelled));
+        assert!(!root.join("unrelated").exists());
+        writer.choose("draft").unwrap();
+        let job = app.prepare_save(id, true, None).unwrap();
+        assert!(matches!(app.prepare_save(id, true, None), Err(Error::Busy)));
+        let handle = std::thread::spawn(move || job.run(&mut writer));
+        let model = app.model_mut(id).unwrap();
+        model.bytes.push(b'b');
+        model.revision = 2;
+        app.finish_save(handle.join().unwrap()).unwrap();
+        assert_eq!(fs::read(root.join("draft")).unwrap(), b"a");
+        let loaded = Document::open(&mut files, Files::file("draft").unwrap()).unwrap();
+        assert_eq!(app.open_loaded(1, loaded).unwrap().document, id);
+        assert_eq!(app.views().len(), 1);
+        assert_eq!(app.model(id).unwrap().bytes, b"ab");
+        assert_eq!(app.model(id).unwrap().saved, 1);
+        assert!(app.model(id).unwrap().dirty());
+
+        // Losing a prepared task on thread creation cannot lose a binding.
+        drop(app.prepare_save(id, false, None).unwrap());
+        let job = app.prepare_save(id, false, None).unwrap();
+        assert_eq!(app.revert(id), Err(Error::Busy));
+        assert_eq!(app.finish_save(job.run(&mut files)), Err(Error::Denied));
+        assert_eq!(app.file(id).unwrap().version().bytes(), b"a");
+        assert!(app.model(id).unwrap().dirty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn aborted_close_and_reused_ids_reject_late_results() {
+        let (mut app, mut files, root) = preview("late");
+        let view = app.launch(1).unwrap();
+        let id = view.document;
+        app.model_mut(id).unwrap().revision = 1;
+        let attempt = Attempt {
+            session: 1,
+            number: 1,
+        };
+        let ticket = prompt(app.begin(Close::Session(attempt)).unwrap());
+        files.choose("draft").unwrap();
+        let job = app.prepare_save(id, true, Some(ticket)).unwrap();
+        let result = job.run(&mut files);
+        assert!(app.abort_session(attempt));
+        let next = prompt(app.begin(Close::Tab(view)).unwrap());
+        assert_eq!(app.finish_save(result), Err(Error::Stale));
+        assert!(app.model(id).unwrap().dirty());
+        assert!(app.file(id).is_none());
+        let job = app.prepare_save(id, true, Some(next)).unwrap();
+        files.choose("second").unwrap();
+        let result = job.run(&mut files);
+        let done = ready(app.decide(next, Decision::Discard, &mut files).unwrap());
+        app.commit(done).unwrap();
+        let mut other = App::default();
+        assert_eq!(other.launch(1).unwrap(), view);
+        other.model_mut(id).unwrap().revision = 1;
+        assert_eq!(
+            prompt(other.begin(Close::Session(attempt)).unwrap()),
+            ticket
+        );
+        assert!(other.abort_session(attempt));
+        assert_eq!(prompt(other.begin(Close::Tab(view)).unwrap()), next);
+        assert_eq!(other.finish_save(result), Err(Error::Stale));
+        assert!(other.file(id).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

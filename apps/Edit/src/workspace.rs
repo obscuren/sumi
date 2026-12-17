@@ -10,6 +10,8 @@ use sumi::document::{
 };
 use sumi_proto::{dir::publish::LIMIT, screen::mods};
 
+mod io;
+
 pub const VIEW: ViewId = ViewId(1);
 const MAX_TABS: usize = 8;
 pub const OPEN_PAGE: usize = 6;
@@ -69,6 +71,7 @@ pub struct Workspace {
     reply: Option<kami::CloseReply>,
     before_close: Option<DocumentId>,
     provider: Files,
+    io: Option<io::Operation>,
     initial: Option<View>,
     clipboard: String,
 }
@@ -274,8 +277,7 @@ impl Workspace {
                     return Err(Error::Busy);
                 }
                 let file = File::Private(self.folder.file(name)?);
-                let view = self.docs.open(1, &mut self.provider, file)?;
-                self.switch(view.document)
+                self.load(Some(file))
             }
             _ => Err(Error::Stale),
         }
@@ -295,11 +297,14 @@ impl Workspace {
         {
             return Err(Error::Busy);
         }
-        self.receive_file(File::Selected(selected))
+        // Selected already owns a verified snapshot. The launch protocol
+        // requires a synchronous success or refusal for that transfer.
+        let file = sumi::document::Document::open(&mut self.provider, File::Selected(selected))?;
+        self.receive_file(file)
     }
     pub fn resume(&mut self) -> Result<()> {
-        if let Some(file) = self.provider.resume()? {
-            self.receive_file(file)?;
+        if std::env::var_os("SUMI_PRIVATE_BOOKMARK").is_some() {
+            self.load(None)?;
         }
         Ok(())
     }
@@ -310,7 +315,7 @@ impl Workspace {
             .filter(|file| !file.is_selected() && !self.buffer().dirty());
         sumi::document::selected::remember(doc)
     }
-    fn receive_file(&mut self, file: File) -> Result<()> {
+    fn receive_file(&mut self, file: sumi::document::Document<File>) -> Result<()> {
         let starter = self.initial.filter(|v| {
             self.tabs.keys() == [v.document]
                 && self.docs.file(v.document).is_none()
@@ -318,7 +323,7 @@ impl Workspace {
                 && !self.buffer().dirty()
                 && !self.buffer().can_redo()
         });
-        let target = self.docs.open(1, &mut self.provider, file)?;
+        let target = self.docs.open_loaded(1, file)?;
         self.initial = None;
         if let Some(view) = starter {
             let Progress::Ready(ticket) = self.docs.begin(Close::Tab(view))? else {
@@ -344,7 +349,7 @@ impl Workspace {
     }
     pub fn dismiss(&mut self) -> Result<()> {
         match self.panel {
-            Panel::Save(_, Some(t)) | Panel::Confirm(t) => self.resolve(t, Decision::Cancel, false),
+            Panel::Save(_, Some(t)) | Panel::Confirm(t) => self.resolve(t, Decision::Cancel),
             Panel::Waiting => Err(Error::Busy),
             _ => {
                 self.panel = Panel::None;
@@ -356,16 +361,15 @@ impl Workspace {
         let Panel::Save(id, ticket) = self.panel else {
             return Err(Error::Stale);
         };
-        self.provider.choose_in(&self.folder, name)?;
-        if let Some(t) = ticket {
-            return self.resolve(t, Decision::Save, true);
-        }
-        self.docs.save_as(id, &mut self.provider)?;
-        self.panel = Panel::None;
-        self.status = "Saved in app storage".into();
-        Ok(())
+        self.folder.file(name)?;
+        self.queue_save(id, Some(name.to_owned()), ticket)
     }
     pub fn request_close(&mut self, close: Close, reply: kami::CloseReply) {
+        if !self.can_close_tab() {
+            self.close_after_save(close, reply);
+            return;
+        }
+        self.abandon_io();
         match self.docs.begin(close) {
             Ok(progress) => {
                 self.reply = Some(reply);
@@ -377,7 +381,9 @@ impl Workspace {
         }
     }
     pub fn abort(&mut self, attempt: sumi::lifecycle::Attempt) {
+        self.abort_waiting_close(attempt);
         if self.docs.abort_session(attempt) {
+            self.abandon_io();
             self.reply = None;
             self.panel = Panel::None;
             self.status = "Session termination cancelled".into();
@@ -391,9 +397,11 @@ impl Workspace {
             return false;
         };
         match c {
-            Command::Save | Command::SaveAs => !model.read_only(),
-            Command::Close => true,
-            Command::Custom(name) if name == "kami.close-others" => self.tabs.keys().len() > 1,
+            Command::Save | Command::SaveAs => !model.read_only() && self.io.is_none(),
+            Command::Close => self.can_close_tab(),
+            Command::Custom(name) if name == "kami.close-others" => {
+                self.can_close_tab() && self.tabs.keys().len() > 1
+            }
             _ => false,
         }
     }
@@ -404,8 +412,7 @@ impl Workspace {
         self.status.clear();
         match c {
             Command::Save if !self.needs_destination(id) => {
-                self.docs.save(id, &mut self.provider)?;
-                self.status = format!("Saved {}", self.title(id));
+                self.queue_save(id, None, None)?;
             }
             Command::Save | Command::SaveAs => self.picker(Panel::Save(id, None)),
             Command::Close | Command::Custom(_) => {
@@ -418,6 +425,7 @@ impl Workspace {
                 } else {
                     Close::Others(view)
                 };
+                self.abandon_io();
                 let progress = self.docs.begin(close)?;
                 self.before_close = Some(self.active());
                 self.finish(progress)?;
@@ -484,14 +492,13 @@ impl Workspace {
             self.picker(Panel::Save(self.active(), Some(t)));
             return Ok(());
         }
-        self.resolve(t, choice, false)
+        if choice == Decision::Save {
+            return self.queue_save(self.active(), None, Some(t));
+        }
+        self.resolve(t, choice)
     }
-    fn resolve(&mut self, t: Ticket, choice: Decision, pick: bool) -> Result<()> {
-        let progress = if pick {
-            self.docs.decide_save_as(t, &mut self.provider)
-        } else {
-            self.docs.decide(t, choice, &mut self.provider)
-        };
+    fn resolve(&mut self, t: Ticket, choice: Decision) -> Result<()> {
+        let progress = self.docs.decide(t, choice, &mut self.provider);
         match progress {
             Ok(p) => self.finish(p),
             Err(e) => {
@@ -527,6 +534,7 @@ impl Workspace {
             return false;
         }
         match c {
+            Command::Open => self.io.is_none(),
             Command::New => self.tabs.keys().len() < MAX_TABS,
             Command::Cut | Command::Copy => !self.buffer().selected(VIEW).is_empty(),
             Command::Paste => !self.clipboard.is_empty(),
@@ -584,6 +592,10 @@ impl Workspace {
                 self.report(Error::TooLarge);
             } else {
                 let accepted = b.insert(view, text);
+                #[cfg(all(feature = "slow-storage-test", target_os = "sumi"))]
+                if accepted {
+                    self.note_input();
+                }
                 self.status.clear();
                 return accepted;
             }
@@ -604,6 +616,12 @@ impl Workspace {
     }
     pub fn key_at(&mut self, view: ViewId, key: u16, m: u16) -> bool {
         use Motion::*;
+        if key == 0x29 && m == 0 && self.io.is_some() {
+            if let Err(e) = self.cancel_io() {
+                self.report(e);
+            }
+            return true;
+        }
         let control = m & mods::CTRL != 0;
         if control && matches!(key, 0x4b | 0x4e) && !self.modal() {
             let right = key == 0x4e;

@@ -1,3 +1,5 @@
+mod background;
+pub use background::Background;
 #[cfg(any(test, target_os = "sumi"))]
 mod drag;
 #[cfg(test)]
@@ -109,6 +111,7 @@ pub struct Export {
 }
 type ExportHandler = Box<dyn Fn() -> Option<Export>>;
 pub struct App {
+    background: Option<background::Prepare>,
     export: Option<ExportHandler>,
     #[cfg(target_os = "sumi")]
     extra: Option<Extra>,
@@ -125,6 +128,7 @@ impl App {
         Self {
             #[cfg(target_os = "sumi")]
             extra: None,
+            background: None,
             export: None,
             name: name.into(),
             size: (400, 200),
@@ -166,6 +170,14 @@ impl App {
         handler: impl Fn(sumi::document::selected::Selected) -> sumi::document::Result<()> + 'static,
     ) -> Self {
         self.document = Some(Box::new(handler));
+        self
+    }
+    /// Take one pending operation on the UI thread between event batches.
+    /// Return None when idle. While work runs the loop continues to serve
+    /// input without calling prepare. Update reactive state in the completion
+    /// to refresh views. A later registration replaces the previous one.
+    pub fn on_background(mut self, prepare: impl Fn() -> Option<Background> + 'static) -> Self {
+        self.background = Some(Box::new(prepare));
         self
     }
     /// Super+S requests a copy of the active document under a proposed
@@ -248,7 +260,7 @@ impl App {
                 self.size,
                 self.closing,
                 self.document,
-                (self.exports, self.extra, self.export),
+                (self.exports, self.extra, self.export, self.background),
             )
         }
         #[cfg(not(target_os = "sumi"))]
@@ -724,10 +736,7 @@ fn delayed_cut_and_paste_never_target_a_replacement_selection_or_document() {
 #[cfg(target_os = "sumi")]
 mod guest {
     use super::*;
-    use std::os::sumi::{
-        handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
-        startup,
-    };
+    use std::os::sumi::{handle::IntoRawHandle, startup};
     use sumi::{
         Intent,
         lifecycle::{
@@ -736,8 +745,7 @@ mod guest {
         },
     };
     use sumi_rt::{
-        Handle, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, deadline_after, port_create,
-        port_wait, wait_async,
+        Handle, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, deadline_after, wait_async,
     };
     use sumi_window::{Event as Wire, Window};
 
@@ -765,7 +773,7 @@ mod guest {
         pub(super) session_ending: bool,
         untitled_request: Option<u64>,
         connection: Connection,
-        port: OwnedHandle,
+        pub(super) events: background::Events,
         window_armed: bool,
         gesture: Option<sumi_proto::window::Gesture>,
         picker: Option<sumi::lifecycle::activation::Picker>,
@@ -810,6 +818,7 @@ mod guest {
                 && self.roots.len() < 2
                 && let Some(gesture) = self.gesture.take()
                 && let Some(key) = self.extra_key.checked_add(1)
+                && key != u64::MAX // Reserved for Inbox completions.
                 && let Ok((end, lease)) = self.connection.reserve_root(&gesture)
             {
                 match Window::connect_ordered(Handle(end.into_raw_handle()), &extra.title, 600, 400)
@@ -853,7 +862,7 @@ mod guest {
         }
 
         fn port(&self) -> Handle {
-            Handle(self.port.as_raw_handle())
+            self.events.port()
         }
 
         pub(super) fn advertise_drops(&mut self, scene: &Scene) {
@@ -1180,11 +1189,13 @@ mod guest {
                 self.window_armed = true;
             }
             let retry = self.roots.values().any(|r| r.surface.needs_pump());
-            let packet = match port_wait(self.port(), if retry { 0 } else { WAIT_FOREVER }) {
+            let key = match self.events.wait(if retry { 0 } else { WAIT_FOREVER }) {
+                Ok(Some(key)) => key,
+                Ok(None) => return Ok(None),
                 Err(sumi_rt::Error::TimedOut) if retry => return Ok(None),
-                other => other?,
+                Err(error) => return Err(error.into()),
             };
-            match packet.key {
+            match key {
                 WINDOW => self.window_armed = false,
                 PICKER => {
                     if let Some(p) = self.picker.take()
@@ -1300,8 +1311,6 @@ mod guest {
                     // assigns its own generation for surface activity.
                     launch.generation = generation;
                     launch.window = id;
-                    // SAFETY: port_create returns a fresh owned port.
-                    let port = unsafe { OwnedHandle::from_raw_handle(port_create()?.0) };
                     let session = launch.instance.ok_or(Error::NoWindow)?.session;
                     let mut broker = Broker {
                         exports,
@@ -1311,7 +1320,7 @@ mod guest {
                             .then_some(launch.instance.ok_or(Error::NoWindow)?.serial),
                         document,
                         connection,
-                        port,
+                        events: background::Events::new()?,
                         window_armed: false,
                         gesture: None,
                         picker: None,
@@ -1352,6 +1361,22 @@ mod guest {
     }
 }
 
+// Keep every direct transport error inside this boundary. The dispatcher
+// must deliver DesktopLost and close the scene before another worker pump.
+#[cfg(any(test, target_os = "sumi"))]
+fn direct_event<T>(
+    app: &mut sumi::lifecycle::Dispatcher<()>,
+    read: impl FnOnce() -> Result<Option<T>>,
+) -> Option<T> {
+    match read() {
+        Ok(event) => event,
+        Err(_) => {
+            app.lost();
+            None
+        }
+    }
+}
+
 #[cfg(target_os = "sumi")]
 fn run(
     title: &str,
@@ -1360,7 +1385,12 @@ fn run(
     size: (u32, u32),
     mut closing: Closing,
     document: Option<DocumentHandler>,
-    services: (Exports, Option<Extra>, Option<ExportHandler>),
+    services: (
+        Exports,
+        Option<Extra>,
+        Option<ExportHandler>,
+        Option<background::Prepare>,
+    ),
 ) -> Result<()> {
     use sumi::lifecycle::{Dispatcher, Event};
     use sumi_proto::window::{Configure, VISIBLE};
@@ -1369,6 +1399,12 @@ fn run(
     if let Some(b) = broker.as_mut() {
         b.export = services.2;
     }
+    let mut direct = if broker.is_none() && services.3.is_some() {
+        Some(background::Events::new()?)
+    } else {
+        None
+    };
+    let mut direct_armed = false;
     let mut app = Dispatcher::<()>::new(launch);
     const PEER_CLOSED: i32 = sumi_proto::from_error(sumi_rt::Error::PeerClosed);
     let mut config: Option<Configure> = None;
@@ -1415,6 +1451,14 @@ fn run(
         if app.ended() {
             return Ok(());
         }
+        // Prepared sessions stay frozen until cancellation or exit.
+        if !app.prepared()
+            && let Some(prepare) = &services.3
+            && let Some(events) = broker.as_mut().map(|b| &mut b.events).or(direct.as_mut())
+            && events.pump(prepare)
+        {
+            continue;
+        }
         if let Some(b) = broker.as_mut() {
             b.pump(services.1.as_ref(), app.prepared());
         }
@@ -1451,7 +1495,25 @@ fn run(
                 Err(error) => Err(error),
             }
         } else {
-            w.wait().map_err(Error::from)
+            let Some(event) = direct_event(&mut app, || {
+                let Some(events) = &mut direct else {
+                    return w.wait().map(Some).map_err(Error::from);
+                };
+                if let Some(event) = w.poll()? {
+                    return Ok(Some(event));
+                }
+                if !direct_armed {
+                    w.arm(events.port(), 1)?;
+                    direct_armed = true;
+                }
+                if events.wait(sumi_rt::WAIT_FOREVER)?.is_some() {
+                    direct_armed = false;
+                }
+                Ok(None)
+            }) else {
+                continue;
+            };
+            Ok(event)
         };
         if let (Some(broker), Ok(wire)) = (&mut broker, &event) {
             broker.input(wire, &scene, app.prepared());

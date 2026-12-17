@@ -361,6 +361,10 @@ impl Ui {
         };
         let row = match w.panel {
             Panel::None => return None,
+            Panel::Waiting if w.has_io() => Row::new((
+                Text::new("Saving…"),
+                self.button("Cancel", Workspace::cancel_io),
+            )),
             Panel::Waiting => Row::new(vec![Text::new("Waiting for session termination…")]),
             Panel::Confirm(_) => Row::new((
                 Text::new("Save changes before closing?"),
@@ -775,11 +779,19 @@ fn main() -> kami::Result<()> {
     let cancel = ui.clone();
     let open = ui.clone();
     let export = ui.clone();
+    let worker = ui.clone();
     let mut app = App::new("Sumi Edit")
         .size(900, 600)
         .additional_window(ui.views.clone(), "Sumi Edit", move |slot| views.extra(slot))
         .on_document(move |selected| open.receive(selected))
         .on_export(move || export.export())
+        .on_background(move || {
+            let (token, work) = worker.model.borrow_mut().take_io()?;
+            let ui = worker.clone();
+            Some(kami::Background::new(work, move |result| {
+                ui.update(|w| w.complete_io(token, result));
+            }))
+        })
         .on_close(move |token, reply| {
             use kami::document::Close;
             let scope = token

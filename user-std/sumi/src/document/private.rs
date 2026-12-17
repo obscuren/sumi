@@ -32,6 +32,16 @@ pub struct PrivateFile {
     name: String,
 }
 
+impl PrivateFile {
+    pub(super) fn snapshot_handle(&self) -> Self {
+        Self {
+            expected: self.expected,
+            folder: self.folder.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
 impl PrivateFolder {
     /// Relative breadcrumb for display. Navigation accepts one segment at a time.
     pub fn path(&self) -> &str {
@@ -94,6 +104,13 @@ impl Default for PrivateFiles {
     }
 }
 impl PrivateFiles {
+    pub(super) fn worker(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            chosen: None,
+        }
+    }
+
     #[cfg(unix)]
     pub(super) fn for_preview(root: PathBuf) -> Self {
         Self { root, chosen: None }

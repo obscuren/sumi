@@ -6,6 +6,13 @@ publish = false
 
 [workspace]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
+
+[features]
+# Disposable editor-check guest only.
+slow-storage-test = []
+
 [dependencies]
 sumi = { path = "../../user-std/sumi" }
 kami = { path = "../../user-std/kami" }

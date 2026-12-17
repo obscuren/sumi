@@ -574,6 +574,7 @@ fn create_folder_save_navigate_and_reopen_from_private_storage() {
     assert_eq!(ui.name.get(), "hello.rs");
     click(&mut scene, 64);
     scene.key(0x28, 0, false);
+    finish_io(&ui);
     scene.update(800, 600, 1).unwrap();
     assert_eq!(scene.focused(), scene.id(10001));
     assert_eq!(
@@ -590,6 +591,7 @@ fn create_folder_save_navigate_and_reopen_from_private_storage() {
     assert_eq!(ui.model.borrow().folder.path(), "samples");
     assert!(scene.invoke(Command::Custom("edit.build".into())).is_err());
     click(&mut scene, 70);
+    finish_io(&ui);
     assert_eq!(ui.model.borrow().buffer().text(), "fn main() {}");
     assert_eq!(ui.model.borrow().panel, Panel::None);
     std::fs::remove_file(dir.join("samples/hello.rs")).unwrap();
@@ -621,6 +623,7 @@ fn keyboard_save_preserves_default_root_for_plain_and_external_launch() {
         scene.update(800, 600, 1).unwrap();
         scene.commit_text(name);
         scene.key(0x28, 0, false);
+        finish_io(&ui);
         scene.update(800, 600, 1).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), expected);
         assert_eq!(ui.model.borrow().panel, Panel::None);
@@ -792,6 +795,7 @@ fn private_tree_preserves_range_targets_clicked_row_and_rejects_stale_choices() 
     assert_eq!(scene.focused(), Some(tree));
     scene.key(0x43, mods::SHIFT, false);
     scene.key(0x28, 0, false);
+    finish_io(&ui);
     scene.update(800, 600, 1).unwrap();
     assert_eq!(ui.model.borrow().buffer().text(), "b.txt");
     assert_eq!(scene.window_title(), Some("b.txt — Sumi Edit"));
@@ -1001,4 +1005,169 @@ fn slow_export_allows_input_and_cannot_dismiss_a_reopened_save_panel() {
             .iter()
             .all(|&id| w.docs.model(id).unwrap().dirty())
     );
+}
+
+// Host scenes have no kernel port. Drive the same UI / worker boundary
+// explicitly, always releasing the model borrow before the worker runs.
+fn finish_io(ui: &Ui) {
+    let (token, work) = ui.model.borrow_mut().take_io().unwrap();
+    let result = std::thread::spawn(work).join().unwrap();
+    ui.update(|w| w.complete_io(token, Some(result)));
+}
+
+#[test]
+#[cfg(unix)]
+fn publication_preserves_later_input_and_does_not_target_a_replacement_tab() {
+    let dir = std::env::temp_dir().join(format!("edit-worker-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut w = Workspace::preview(dir.clone());
+    let original = w.active();
+    w.input("snapshot");
+    w.command(&Command::Save).unwrap();
+    w.save_copy("copy.txt").unwrap();
+    let (token, work) = w.take_io().unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        wait.recv().unwrap();
+        work()
+    });
+    assert!(w.input(" + new edits"));
+    assert!(!w.enabled(&Command::Save));
+    assert!(!w.enabled(&Command::Close));
+    assert_eq!(w.command(&Command::Close), Err(sumi::document::Error::Busy));
+    w.command(&Command::New).unwrap();
+    let current = w.active();
+    w.input("other");
+    release.send(()).unwrap();
+    w.complete_io(token, Some(writer.join().unwrap())).unwrap();
+    assert_eq!(std::fs::read(dir.join("copy.txt")).unwrap(), b"snapshot");
+    assert_eq!(w.active(), current);
+    assert_eq!(w.buffer().text(), "other");
+    assert!(w.buffer().dirty());
+    w.switch(original).unwrap();
+    assert_eq!(w.buffer().text(), "snapshot + new edits");
+    assert!(w.buffer().dirty());
+    w.command(&Command::Undo).unwrap();
+    assert!(!w.buffer().dirty());
+
+    w.command(&Command::Open).unwrap();
+    let entry = w.files[0].clone();
+    w.choose_entry(&entry).unwrap();
+    let (late, load) = w.take_io().unwrap();
+    let result = load();
+    w.command(&Command::Close).unwrap();
+    assert_eq!(w.active(), current);
+    w.complete_io(late, Some(result)).unwrap();
+    assert_eq!(w.tabs.keys(), &[current]);
+    assert_eq!(w.buffer().text(), "other");
+    std::fs::remove_file(dir.join("copy.txt")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn cancelling_or_failing_a_dirty_close_preserves_the_draft_and_replies_once() {
+    use kami::document::Close;
+    let dir = std::env::temp_dir().join(format!("edit-cancel-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut w = Workspace::preview(dir.clone());
+    w.input("draft");
+    let votes = Rc::new(RefCell::new(Vec::new()));
+    for attempt in 0..4 {
+        let v = votes.clone();
+        w.request_close(
+            Close::Quit,
+            Box::new(move |allow| v.borrow_mut().push(allow)),
+        );
+        w.answer(Decision::Save).unwrap();
+        w.save_copy("draft.txt").unwrap();
+        let (token, work) = w.take_io().unwrap();
+        match attempt {
+            0 => {
+                w.cancel_io().unwrap();
+                let result = work();
+                assert!(matches!(result, Err(sumi::document::Error::Cancelled)));
+                w.complete_io(token, Some(result)).unwrap();
+                assert!(!dir.join("draft.txt").exists());
+            }
+            1 => {
+                drop(work);
+                assert!(w.complete_io(token, None).is_err());
+            }
+            2 => {
+                std::fs::write(dir.join("draft.txt"), "competing").unwrap();
+                assert!(w.complete_io(token, Some(work())).is_err());
+                assert_eq!(std::fs::read(dir.join("draft.txt")).unwrap(), b"competing");
+                std::fs::remove_file(dir.join("draft.txt")).unwrap();
+            }
+            _ => {
+                let result = work();
+                w.cancel_io().unwrap();
+                w.complete_io(token, Some(result)).unwrap();
+                assert_eq!(std::fs::read(dir.join("draft.txt")).unwrap(), b"draft");
+            }
+        }
+        assert_eq!(votes.borrow().len(), attempt + 1);
+        assert_eq!(w.buffer().dirty(), attempt < 3);
+    }
+    assert_eq!(*votes.borrow(), [false, false, false, true]);
+    std::fs::remove_file(dir.join("draft.txt")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn quit_during_save_waits_and_rechecks_the_current_revision() {
+    use kami::document::Close;
+    let dir = std::env::temp_dir().join(format!("edit-deferred-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for case in ["clean", "edited", "failed", "cancelled", "aborted"] {
+        let mut w = Workspace::preview(dir.clone());
+        w.input("snapshot");
+        w.command(&Command::Save).unwrap();
+        w.save_copy(case).unwrap();
+        let (token, work) = w.take_io().unwrap();
+        let votes = Rc::new(RefCell::new(Vec::new()));
+        let v = votes.clone();
+        let attempt = sumi::lifecycle::Attempt {
+            session: 8,
+            number: 7,
+        };
+        let request = if case == "aborted" {
+            Close::Session(attempt)
+        } else {
+            Close::Quit
+        };
+        w.request_close(request, Box::new(move |allow| v.borrow_mut().push(allow)));
+        assert!(votes.borrow().is_empty());
+        match case {
+            "edited" => {
+                assert!(w.input(" later"));
+            }
+            "failed" => {
+                std::fs::write(dir.join(case), "competing").unwrap();
+            }
+            "cancelled" => w.cancel_io().unwrap(),
+            "aborted" => w.abort(attempt),
+            _ => (),
+        }
+        let result = w.complete_io(token, Some(work()));
+        assert_eq!(result.is_err(), case == "failed");
+        if case == "edited" {
+            assert!(votes.borrow().is_empty());
+            assert!(matches!(w.panel, Panel::Confirm(_)));
+            w.answer(Decision::Cancel).unwrap();
+            assert_eq!(w.buffer().text(), "snapshot later");
+        }
+        if case == "aborted" {
+            assert!(votes.borrow().is_empty());
+            assert_eq!(w.panel, Panel::None);
+        } else {
+            assert_eq!(*votes.borrow(), [case == "clean"]);
+        }
+        if case != "cancelled" {
+            std::fs::remove_file(dir.join(case)).unwrap();
+        }
+    }
+    std::fs::remove_dir(dir).unwrap();
 }
