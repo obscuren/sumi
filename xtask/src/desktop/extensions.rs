@@ -63,6 +63,9 @@ pub(super) fn steps<'a>(
         app("tiler lost management and shortcut, kept geometry"),
         app("success=true frames=0 kernel_bytes=0"),
         Pause(250),
+    ]);
+    check_console_return(s);
+    s.extend([
         Monitor("sendkey f4"),
         app("success=true frames=0 kernel_bytes=0"),
         Pause(200),

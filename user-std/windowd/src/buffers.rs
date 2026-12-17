@@ -125,6 +125,64 @@ mod tests {
         assert_eq!(c.finish(), Err(BAD_MESSAGE));
     }
     #[test]
+    fn concurrent_pixel_updates_preserve_positions_and_private_copy() {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+        // Model the VMO read callback with safe byte loads. A writer may
+        // change red while blue and green identify the source pixel.
+        let r = rect();
+        let source: Vec<_> = (0..r.w * r.h)
+            .flat_map(|i| [i as u8, (i >> 8) as u8, 1, 0xff])
+            .map(AtomicU8::new)
+            .collect();
+        let mut candidate = Candidate::new(r).unwrap();
+        let copy = |dst: &mut [u8], at: usize| {
+            let strip = &source[at..at + dst.len()];
+            for (byte, src) in dst.iter_mut().zip(strip) {
+                *byte = src.load(Relaxed);
+            }
+        };
+        let done = candidate
+            .step(F, |off, bytes| {
+                assert_eq!(off, 0);
+                // Fix one old pixel and a new second strip independently
+                // of which thread runs first during the rest of this read.
+                copy(&mut bytes[..4], 0);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        for red in source[2..].iter().step_by(4).rev() {
+                            red.store(2, Relaxed);
+                        }
+                    });
+                    copy(&mut bytes[4..], 4);
+                });
+                Ok(())
+            })
+            .unwrap();
+        assert!(!done);
+        assert!(
+            candidate
+                .step(F, |off, bytes| {
+                    copy(bytes, off as usize);
+                    Ok(())
+                })
+                .unwrap()
+        );
+        for byte in &source {
+            byte.store(0, Relaxed);
+        }
+        let pixels = candidate.finish().unwrap();
+        assert_eq!(pixels.len(), (r.w * r.h) as usize);
+        for (i, pixel) in pixels.into_iter().enumerate() {
+            let expected = |red| F.pixel(red, (i >> 8) as u8, i as u8);
+            match i {
+                0 => assert_eq!(pixel, expected(1)),
+                1..STRIP_PIXELS => assert!(pixel == expected(1) || pixel == expected(2)),
+                _ => assert_eq!(pixel, expected(2)),
+            }
+        }
+    }
+    #[test]
     fn conversion_ignores_x_and_does_not_alias_the_source() {
         let mut src = [0x12, 0x34, 0x56, 0xff].repeat(257 * 100);
         let mut c = Candidate::new(rect()).unwrap();

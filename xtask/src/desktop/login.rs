@@ -220,6 +220,13 @@ pub(crate) fn check_machine(
     let admin = shot("admin");
     let listing = shot("shell-apps");
     let resumed = shot("resumed");
+    let before_menu = dir.join("before-lock-menu.ppm");
+    let lock_menu = dir.join("lock-menu.ppm");
+    let menu_row = dir.join("lock-menu-row.ppm");
+    let after_menu = dir.join("after-lock-menu.ppm");
+    // Super+Escape centres the 202×210 frame menu above the 30px panel.
+    // Sample the plain right side of its Window heading (FACE_PRESSED).
+    let (mx, my) = if large { (859, 480) } else { (539, 280) };
     let empty = dir.join("empty.ppm");
     let hello = shot("hello");
     let clean = dir.join("clean.ppm");
@@ -280,7 +287,12 @@ pub(crate) fn check_machine(
     );
     steps.extend([
         Monitor(&entry),
-        Type("shelltest\n"),
+        // The greeter starts the pointer at output centre. Only the click
+        // changes fields here. Without it Enter would just focus Password.
+        Type("shelltest"),
+        Monitor("mouse_move 0 76"),
+        Monitor("mouse_button 1"),
+        Monitor("mouse_button 0"),
         Secret(qemu::Protected("wrong\n")),
         Await {
             tag: "dispd",
@@ -548,6 +560,32 @@ pub(crate) fn check_machine(
             text: "size=720x440 serial=1",
         },
         Pause(720),
+        snapshot(&before_menu),
+        Monitor("sendkey meta_l-esc"),
+        Within(4),
+        Screendump {
+            capture: &lock_menu,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Solid([0xbd, 0xbc, 0xb7]),
+                from: (0, 0),
+                to: (mx + 120, my + 4),
+                alternate: None,
+                size: (1, 1),
+            }),
+        },
+        // Move the highlight to Minimise and wait for TITLE_ACTIVE.
+        Monitor("sendkey down"),
+        Within(4),
+        Screendump {
+            capture: &menu_row,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Solid([0x4a, 0x4a, 0x47]),
+                from: (0, 0),
+                to: (mx + 5, my + 65),
+                alternate: None,
+                size: (1, 1),
+            }),
+        },
         Monitor("sendkey ctrl-alt-l"),
         Expect {
             tag: "dispd",
@@ -574,6 +612,19 @@ pub(crate) fn check_machine(
         Pause(300),
     ]);
     steps.extend([
+        // The entire menu footprint must be restored before any input
+        // can dismiss it. The command then proves the terminal has focus.
+        Within(4),
+        Screendump {
+            capture: &after_menu,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Screenshot(&before_menu),
+                from: (mx, my),
+                to: (mx, my),
+                alternate: None,
+                size: (202, 210),
+            }),
+        },
         Type("ps -a"),
         Pause(240),
         Monitor(&resumed),

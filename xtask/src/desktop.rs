@@ -14,6 +14,23 @@ pub(super) use faults::faults;
 use image::Ramdisk;
 use qemu::Step::*;
 
+// Require fresh presentation on both seats after a shell job retires.
+// Use ordered expectations since these markers recur throughout the walk.
+fn check_console_return(steps: &mut Vec<qemu::Step<'_>>) {
+    steps.extend([
+        Monitor("sendkey ctrl-alt-f1"),
+        Expect {
+            tag: "dispd",
+            text: "front 1 matches its buffer",
+        },
+        Monitor("sendkey ctrl-alt-f6"),
+        Expect {
+            tag: "windowd",
+            text: "desk presented",
+        },
+    ]);
+}
+
 /// A frame log can precede presentation. Wait for the exposed lower right
 /// face of the centred 448×304 launcher before sending it any input.
 fn launcher_face(capture: &Path, large: bool) -> qemu::Step<'_> {
@@ -1149,12 +1166,21 @@ pub(super) fn check(
                 tag: "appd",
                 text: "switcher registered",
             },
+        ]);
+        check_console_return(&mut steps);
+        steps.extend([
+            // The lone app redraws once on return. A further frame must
+            // follow keyboard input to the restored focus.
+            Expect {
+                tag: "windowtest",
+                text: "presented 2",
+            },
             Monitor(&bar_png),
             Monitor(&bar_ppm),
             Monitor("sendkey a"),
             Expect {
                 tag: "windowtest",
-                text: "presented 2",
+                text: "presented 3",
             },
             Monitor("sendkey d"),
             Expect {
@@ -1189,6 +1215,7 @@ pub(super) fn check(
                 text: "one live window button after switch",
             },
         ]);
+        check_console_return(&mut steps);
         // Physical input, including a clamped move to the bottom-left.
         for _ in 0..12 {
             steps.push(Monitor("mouse_move -110 110"));
@@ -1294,6 +1321,9 @@ pub(super) fn check(
                 tag: "appd",
                 text: "replacement launcher bound",
             },
+        ]);
+        check_console_return(&mut steps);
+        steps.extend([
             Monitor("sendkey meta_l-spc"),
             Expect {
                 tag: "appd",
