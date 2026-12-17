@@ -781,6 +781,7 @@ impl Walk {
         r: &Root,
         i: usize,
         lists: &mut Vec<List>,
+        pool_uuid: [u8; 16],
     ) -> Result<(), Error> {
         let newest = i == 0;
         self.root = i;
@@ -902,6 +903,14 @@ impl Walk {
                         table.push((k, v, r.pool.addr));
                     }
                 }
+                crate::protection::TY_CONVERSION
+                    if crate::format::STAGE6
+                        && r.history & crate::format::history::POLICY_RO != 0 =>
+                {
+                    if let Err(what) = records.add_conversion(k, &v, r.commit) {
+                        self.pool_item(what);
+                    }
+                }
                 crate::format::history::TY_STAGE
                     if r.history & crate::format::history::CLONE_RO != 0
                         && records.stage.is_none() =>
@@ -972,6 +981,9 @@ impl Walk {
         if r.history != 0 {
             match Volumes::load(&table) {
                 Ok(vs) => {
+                    if let Err(what) = records.validate_conversions(pool_uuid, &vs) {
+                        self.pool_item(what);
+                    }
                     if r.history & crate::pool::KNOWN_RO_COMPAT != 0
                         && let Err(what) = records.validate_work(&catalogue, &vs, r.commit)
                     {
@@ -1828,7 +1840,8 @@ impl<D: Disk> Pool<D> {
             } else {
                 latest
             };
-            w.walk_root(&mut self.store, root, i, &mut lists).await?;
+            w.walk_root(&mut self.store, root, i, &mut lists, self.label.pool_uuid)
+                .await?;
             i += group.len();
         }
         let oldest = self.ring.oldest().unwrap_or(0);

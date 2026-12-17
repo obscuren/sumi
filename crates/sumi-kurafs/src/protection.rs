@@ -3,6 +3,12 @@
 mod preview;
 pub use preview::Preview;
 
+mod record;
+pub use record::Conversion;
+pub(crate) use record::TY_CONVERSION;
+mod control;
+pub use control::ConversionAction;
+
 use crate::{
     Disk, Error, Mode, Pool, VolId,
     allocator::{Need, Purpose},
@@ -32,7 +38,7 @@ impl<D: Disk> Pool<D> {
 
     /// The caller must authorize administration of this volume and bind
     /// any reduction confirmation to this pool and the observed policy.
-    /// A successful change publishes just the policy, never a conversion.
+    /// A change retires any old job and never initiates a conversion.
     pub fn set_copy_policy(
         &mut self,
         v: VolId,
@@ -78,6 +84,9 @@ impl<D: Disk> Pool<D> {
             p.store
                 .space_mut()
                 .reserve_quiet(Need::call(0, 0), Purpose::Normal)?;
+            if p.history.records.conversions.contains_key(&v.0) {
+                p.stage_conversion(v, None, Purpose::Normal)?;
+            }
             let vol = p.vol_mut(v)?;
             vol.room.copies = copies;
             vol.room.policy_generation = generation;

@@ -626,6 +626,15 @@ impl<D: Disk> Pool<D> {
         if found.is_some() {
             return Err(Error::Exists);
         }
+        if self
+            .history
+            .records
+            .conversions
+            .values()
+            .any(|job| job.volume == uuid)
+        {
+            return Err(Error::Invalid);
+        }
         if self.ro_compat & crate::format::history::SNAPSHOT_RO != 0
             && (uuid == [0; 16]
                 || self.history.records.reserved_id(uuid)
@@ -742,7 +751,7 @@ impl<D: Disk> Pool<D> {
     pub fn remove_volume(&mut self, vol: VolId) -> Result<(), Error> {
         self.writable()?;
         self.check_attached(vol)?;
-        if self.stage_on(vol) {
+        if self.stage_on(vol) || self.history.records.conversions.contains_key(&vol.0) {
             return Err(Error::Busy);
         }
         if self.has_history(vol) {

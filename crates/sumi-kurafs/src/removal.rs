@@ -32,7 +32,8 @@ impl<D: Disk> Pool<D> {
     }
     pub fn prepare_home(&mut self, vol: VolId, uid: u32, now: u64) -> Result<(), Error> {
         self.writable()?;
-        if !self.pending_homes()?.is_empty()
+        if self.history.records.conversions.contains_key(&vol.0)
+            || !self.pending_homes()?.is_empty()
             || self.has_history(vol)
             || self.changing_membership(vol)
         {

@@ -927,6 +927,12 @@ impl<D: Disk> Pool<D> {
                             TY_RANGE | TY_REMOVAL if slot.ro_compat & WORK_RO != 0 => {
                                 records.add_work(*k, v).map_err(w)?
                             }
+                            crate::protection::TY_CONVERSION
+                                if STAGE6
+                                    && slot.ro_compat & crate::format::history::POLICY_RO != 0 =>
+                            {
+                                records.add_conversion(*k, v, slot.commit).map_err(w)?;
+                            }
                             TY_STAGE
                                 if slot.ro_compat & CLONE_RO != 0 && records.stage.is_none() =>
                             {
@@ -956,6 +962,9 @@ impl<D: Disk> Pool<D> {
         // Volume trees are covered by the bitmaps. Check the ancestor path
         // of a persisted removal before a writer can act on its cursor.
         self.vols = Volumes::load(&volumes)?;
+        records
+            .validate_conversions(self.uuid(), &self.vols)
+            .map_err(|_| bad(root))?;
         if self.mode == Mode::ReadWrite {
             self.vols.validate_cursors(&mut self.store)?;
         }

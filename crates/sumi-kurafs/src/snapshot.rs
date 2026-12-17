@@ -119,6 +119,7 @@ impl History {
 
 #[derive(Default, Clone)]
 pub(crate) struct Records {
+    pub(crate) conversions: BTreeMap<u64, crate::protection::Conversion>,
     pub(crate) recoveries: BTreeMap<Guid, crate::recovery::ResultRow>,
     ledger: timing::Ledger,
     results: BTreeMap<Guid, journal::Receipt>,

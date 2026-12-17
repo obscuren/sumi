@@ -249,6 +249,37 @@ the same pass. Avoid a mandatory full history walk merely to show the
 recovery menu. Bound memory by paging work and measuring geometry-sized
 structures separately at 1 TiB.
 
+### Revision 6 conversion jobs
+
+Use one [pool item](../../../crates/sumi-kurafs/src/protection/record.rs)
+per converting volume under key `(volume ID, 36, 0)`. Require the policy
+read-only compatibility bit (16) and exactly 136 bytes.
+
+| Bytes | Contents |
+| --- | --- |
+| 0, 1, 2 | Version 1, target copies (1 or 2), paused flag (0 or 1) |
+| 3..8 | Zero |
+| 8..24, 24..40, 40..56 | Pool, volume and operation UUIDs |
+| 56..88 | Original selection digest |
+| 88..96, 96..104 | Policy generation and start commit |
+| 104..112, 112..120 | Last replaced object and logical byte offset |
+| 120..128, 128..136 | Completed extents and their full logical block bytes |
+
+Integers from offset 88 are little-endian u64. Compute BLAKE3-256 over
+the ASCII bytes `KuraFS conversion v1`, pool and device UUIDs, little-endian
+u64 commit, then encoded pool and chunk root pointers, in that order.
+Bind the operation to the exact preview before starting. Reject aliases,
+a missing or detached volume and inconsistent policies in every root.
+A new cursor has zero object, offset and counts. Count one replacement
+per publication, including padding once per extent. A cursor can outlive
+the file it describes. Measure outstanding work from current mappings.
+The cursor cannot authorize sharing, replacement or a claim of completion.
+
+Pause and resume update the item. Cancel and policy reversal remove it
+without undoing published data. A reversal publishes the new policy and
+removal in the same commit. A change to a lower copy count and a later
+conversion to that count each require their own confirmation.
+
 ## Repair, quarantine and relocation
 
 1. Fence against purge, conversion and conflicting publication. Establish
