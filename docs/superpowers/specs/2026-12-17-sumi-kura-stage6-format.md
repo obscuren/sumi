@@ -50,9 +50,20 @@ pins the byte layout, including its 72-byte header, up to 124 sorted
 32-byte exclusions and final BLAKE3 seal. Start at generation one with
 empty exclusions. Bind both pages to the label pool and the single device
 agreed by the counting slots before deduplication. Recheck that identity
-against the selected chunk tree. Until allocator exclusion is integrated,
-even a valid nonempty ledger permits inspection only. A torn page or
-mismatched pair stops writable admission and destructive replay.
+against the selected chunk tree. A torn page, mismatched pair, full ledger
+or exhausted generation stops writable admission and destructive replay.
+A matching nonempty pair requires proven ownership, readable bitmaps and
+commit space before releasing due extents. Keep historical stripes readable
+and exclude both stripes of each affected chunk from new allocations.
+
+Revision 6 binds purge review and replay to BLAKE3 of the canonical sealed
+first ledger page after verifying the pair. The manifest header stores this
+digest at bytes 80..112, followed by zero padding. Revision 5 retains zeros
+from byte 80 onward. Any change to the ledger invalidates the selection.
+Staging and both manifest copies avoid excluded regions and holes in retired
+chunks. A required wipe touching an excluded range prevents publication.
+Recheck the ledger and the projected root before activating either guard
+and before resuming destructive work.
 
 Focused checks use disposable fixtures only.
 

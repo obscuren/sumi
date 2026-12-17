@@ -8,9 +8,10 @@ use crate::{
     data::decode_extent,
     dir::{check_name, decode_entry},
     format::{
-        BlockPtr, FORMAT_VERSION, Key, Label, Node, STAGE6, Slot, TY_CLONE, TY_DIR_ENTRY,
-        TY_EXTENT, TY_INLINE, TY_INODE,
+        BlockPtr, DeviceEntry, FORMAT_VERSION, Key, Label, Node, STAGE6, Slot, TY_CLONE,
+        TY_DIR_ENTRY, TY_EXTENT, TY_INLINE, TY_INODE,
         history::{Kind, Shared, clear_fence, fence_blocks},
+        ledger::{Device, Ledger},
     },
     object::Inode,
     pool::{KNOWN_RO_COMPAT, supports_incompat},
@@ -36,13 +37,46 @@ const MAX_INSPECT: u64 = 512 << 20;
 type Items = BTreeMap<Key, Vec<u8>>;
 type Blocks = BTreeSet<u64>;
 
-struct Source<'a, D>(&'a mut D);
+/// A mounted purge review reads the pair repeatedly, including through
+/// old-root opens. Remember any loss of the original evidence even if an
+/// intermediate layer translates the error or a later retry succeeds.
+struct Source<'a, D> {
+    disk: &'a mut D,
+    expected: Option<[(u64, blake3::Hash); 2]>,
+    lost: bool,
+}
+impl<'a, D> Source<'a, D> {
+    fn new(disk: &'a mut D) -> Self {
+        Self {
+            disk,
+            expected: None,
+            lost: false,
+        }
+    }
+    fn watch(&mut self, device: Device, ledger: &Ledger) -> Result<(), Error> {
+        let [first, last] = device.pages().map_err(|_| Error::Invalid)?;
+        let evidence = |at| {
+            let bytes = ledger.encode(device, at).map_err(|_| Error::Invalid)?;
+            Ok::<_, Error>((at * BLOCK as u64, blake3::hash(&bytes)))
+        };
+        self.expected = Some([evidence(first)?, evidence(last)?]);
+        Ok(())
+    }
+}
 impl<D: Disk> Disk for Source<'_, D> {
     fn size(&self) -> u64 {
-        self.0.size()
+        self.disk.size()
     }
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        self.0.read(off, buf)
+        let result = self.disk.read(off, buf);
+        if let Some(pair) = &self.expected
+            && let Some((_, expected)) = pair.iter().find(|(at, _)| *at == off)
+            && (result.is_err() || blake3::hash(buf) != *expected)
+        {
+            self.lost = true;
+            return result.and(Err(DiskError::Io));
+        }
+        result
     }
     fn write(&mut self, _: u64, _: &[u8]) -> Result<(), DiskError> {
         Err(DiskError::Io)
@@ -59,8 +93,22 @@ fn read(d: &mut impl Disk, at: u64) -> Result<[u8; BLOCK], Error> {
     Ok(b)
 }
 
+/// Bind the whole matching pair via its canonical first page. The
+/// generation alone cannot distinguish two different sets of holds.
+fn ledger_digest(label: &Label, entry: &DeviceEntry, ledger: &Ledger) -> Result<[u8; 32], Error> {
+    let device = Device {
+        pool: label.pool_uuid,
+        device: entry.uuid,
+        blocks: entry.blocks,
+    };
+    let [first, _] = device.pages().map_err(|_| Error::Invalid)?;
+    let bytes = ledger.encode(device, first).map_err(|_| Error::Invalid)?;
+    Ok(*blake3::hash(&bytes).as_bytes())
+}
+
 #[derive(Eq, PartialEq)]
 struct Census {
+    ledger: [u8; 32],
     pool: Guid,
     roots: BTreeSet<u64>,
     digest: [u8; 32],
@@ -126,16 +174,17 @@ fn census(d: &mut impl Disk) -> Result<Census, Error> {
     if commits.is_empty() {
         return Err(Error::Invalid);
     }
-    if STAGE6 {
+    let ledger = if STAGE6 {
         let device = common_device.ok_or(Error::Invalid)?;
         let ledger = crate::pool::read_ledger(d, &label, device, Mode::ReadWrite)?;
-        // Destructive maintenance needs its own exclusion proof.
-        if !ledger.exclusions.is_empty() || ledger.generation != 1 {
-            return Err(Error::ReadOnly);
-        }
-        hash.update(&ledger.generation.to_le_bytes());
-    }
+        let digest = ledger_digest(&label, &device, &ledger)?;
+        hash.update(&digest);
+        digest
+    } else {
+        [0; 32]
+    };
     Ok(Census {
+        ledger,
         pool: label.pool_uuid,
         roots: commits.into_keys().collect(),
         digest: *hash.finalize().as_bytes(),
@@ -172,6 +221,7 @@ pub struct Review {
     pub saved_data: BTreeMap<u64, crate::quota::Membership>,
     pub live_data: Blocks,
     pub selection: [u8; 32],
+    ledger: [u8; 32],
     data: Blocks,
     metadata: Blocks,
     retained: Blocks,
@@ -477,6 +527,14 @@ impl Review {
 /// are examined even when the name has already disappeared. No data
 /// returned by this function is sufficient to issue a disk write.
 pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review, Error> {
+    inspect_source(&mut Source::new(disk), volume, path)
+}
+
+fn inspect_source(
+    mut disk: &mut Source<'_, impl Disk>,
+    volume: &str,
+    path: &str,
+) -> Result<Review, Error> {
     if path.is_empty() || path.len() > 160 || path.chars().any(char::is_control) {
         return Err(Error::InvalidName);
     }
@@ -484,7 +542,6 @@ pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review,
     for part in &parts {
         check_name(part.as_bytes())?;
     }
-    let mut disk = Source(disk);
     let initial = census(&mut disk)?;
     let mut p = Pool::open(&mut disk, Mode::ReadOnly).map_err(|_| Error::Invalid)?;
     let report = p.check()?;
@@ -511,6 +568,7 @@ pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review,
         owners: BTreeSet::new(),
         points: BTreeMap::new(),
         selection: [0; 32],
+        ledger: initial.ledger,
         shared_blocks: 0,
         saved_data: BTreeMap::new(),
         live_data: Blocks::new(),

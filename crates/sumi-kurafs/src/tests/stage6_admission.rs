@@ -200,8 +200,8 @@ fn purge_scratch_preserves_ledgers_and_replay_checks_them_first() {
     only_reads(&mut replay);
     replay.write(a * PAGE, &before[0]).unwrap();
     replay.flush().unwrap();
-    // So does a matching, nonempty pair, even though read-only opens
-    // of the candidate image are permitted.
+    // A replacement pair can agree internally while disagreeing with
+    // the ledger bound to the interrupted operation.
     let ledger = Ledger {
         generation: 2,
         exclusions: vec![Exclusion {

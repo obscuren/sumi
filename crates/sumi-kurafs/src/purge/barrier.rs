@@ -3,7 +3,7 @@
 //! every normal open refuses the pool. Reentry reads both immutable
 //! manifests from disk and re-proves exclusion against the final root.
 use super::*;
-use crate::{SECTOR, format::rd64, quota::Trial};
+use crate::{SECTOR, chunks::ChunkMap, format::rd64, quota::Trial};
 use alloc::vec;
 type Block = [u8; BLOCK];
 const LAST: usize = BLOCK - SECTOR;
@@ -60,6 +60,20 @@ fn allocated<D: Disk>(p: &Pool<D>) -> Result<Blocks, Error> {
         }
     }
     Ok(out)
+}
+
+/// Extend the same bounded physical set used for staging and both
+/// manifests. A free position on either stripe of a retired chunk is
+/// unavailable. A required wipe has its own check against actual exclusions.
+fn hold_quarantine(map: &ChunkMap, used: &mut Blocks) {
+    for e in &map.ledger().exclusions {
+        used.extend(e.start..e.start + e.blocks);
+    }
+    for c in map.iter().filter(|c| map.retired(c.index)) {
+        for &at in c.used_stripes() {
+            used.extend(at..at + map.chunk_blocks());
+        }
+    }
 }
 
 /// Exclusive boundaries for manifests, staging and wiping. Stop at
@@ -168,12 +182,13 @@ struct Manifest<'a> {
 }
 impl<'a> Manifest<'a> {
     fn parse(label: &'a Label, mark: Marker, pages: &'a [Block]) -> Result<Self, Error> {
+        const HEADER_END: usize = if STAGE6 { 112 } else { 80 };
         let header = pages.first().ok_or(Error::Invalid)?;
         let count = usize::try_from(rd64(header, 72)).map_err(invalid)?;
         if header[..16] != label.pool_uuid
             || count > MAX_WIPE
             || pages.len() != BASE + (count * 8).div_ceil(BLOCK)
-            || header[80..].iter().any(|&x| x != 0)
+            || header[HEADER_END..].iter().any(|&x| x != 0)
         {
             return Err(Error::Invalid);
         }
@@ -271,12 +286,10 @@ impl<'a> Manifest<'a> {
         }
         Ok((original, published))
     }
-    // A read-only reopen under the proposed ring is independent of the
-    // planner. Check both replicas, the receipt, allocation and all trees.
-    fn prove(&self, d: &mut impl Disk) -> Result<(), Error> {
+    // Revision 6 reserves header bytes 80..112 for the ledger fixed by
+    // the review. Check writable admission independently of the overlay.
+    fn check_ledger(&self, d: &mut impl Disk) -> Result<(), Error> {
         if STAGE6 {
-            // The overlay below is read-only. Check writable admission against
-            // the actual ledger before allowing even one replay write.
             let slot = Slot::decode(&self.pages[1]).map_err(invalid)?;
             let [device] = slot.devices.as_slice() else {
                 return Err(Error::Invalid);
@@ -288,10 +301,16 @@ impl<'a> Manifest<'a> {
                 return Err(Error::Invalid);
             }
             let ledger = crate::pool::read_ledger(d, self.label, *device, Mode::ReadWrite)?;
-            if !ledger.exclusions.is_empty() || ledger.generation != 1 {
+            if self.pages[0][80..112] != ledger_digest(self.label, device, &ledger)? {
                 return Err(Error::ReadOnly);
             }
         }
+        Ok(())
+    }
+    // A read-only reopen under the proposed ring is independent of the
+    // planner. Check both replicas, the receipt, allocation and all trees.
+    fn prove(&self, d: &mut impl Disk) -> Result<(), Error> {
+        self.check_ledger(d)?;
         let mut image = Trial::new(d);
         let n = self.label.pool_blocks;
         for at in fence_blocks(n) {
@@ -302,7 +321,11 @@ impl<'a> Manifest<'a> {
                 put(&mut image, slot_block(n, copy, pos), self.final_slot(pos))?;
             }
         }
-        let mut p = Pool::open(image, Mode::ReadOnly).map_err(invalid)?;
+        // A post-purge reopen must have room before any due releases.
+        let (mut p, publication_room) = Pool::open_for_inspection(image).map_err(invalid)?;
+        if !publication_room {
+            return Err(Error::NoSpace);
+        }
         let check = p.check()?;
         if !check.is_clean()
             || !check.repaired.is_empty()
@@ -313,17 +336,30 @@ impl<'a> Manifest<'a> {
         {
             return Err(Error::Invalid);
         }
-        let used = allocated(&p)?;
-        if !self.wipe.is_disjoint(&used)
-            || self
-                .mark
-                .location
-                .iter()
-                .any(|&at| used.range(at..at + self.mark.pages).next().is_some())
+        let map = p.store.chunks();
+        let mut used = allocated(&p)?;
+        if !self.wipe.is_disjoint(&used) {
+            return Err(Error::Invalid);
+        }
+        if STAGE6 {
+            if self.pages[0][80..112]
+                != ledger_digest(self.label, p.selected_device()?, map.ledger())?
+                || self.wipe.iter().any(|&at| map.excluded(at, 1))
+            {
+                return Err(Error::ReadOnly);
+            }
+            hold_quarantine(map, &mut used);
+        }
+        if self
+            .mark
+            .location
+            .iter()
+            .any(|&at| used.range(at..at + self.mark.pages).next().is_some())
         {
             return Err(Error::Invalid);
         }
-        Ok(())
+        drop(p);
+        self.check_ledger(d)
     }
     fn finish(&self, d: &mut impl Disk, count: usize) -> Result<(), Error> {
         let (old, new) = self.ring(d)?;
@@ -417,9 +453,43 @@ impl<D: Disk> Pool<D> {
         {
             return Err(Error::Busy);
         }
-        let r = inspect(self.store.disk_mut(), volume, path)?;
+        if STAGE6
+            && (crate::pool::checked_header(self.store.disk_mut()) != Ok(self.label)
+                || self.confirm_ledger(Mode::ReadWrite).is_err())
+        {
+            self.failed = true;
+            return Err(Error::ReadOnly);
+        }
+        let r = if STAGE6 {
+            let device = Device {
+                pool: self.label.pool_uuid,
+                device: self.selected_device()?.uuid,
+                blocks: self.label.pool_blocks,
+            };
+            let ledger = self.store.chunks().ledger().clone();
+            let mut source = Source::new(self.store.disk_mut());
+            source.watch(device, &ledger)?;
+            let result = inspect_source(&mut source, volume, path);
+            if source.lost {
+                self.failed = true;
+                return Err(Error::ReadOnly);
+            }
+            result?
+        } else {
+            inspect(self.store.disk_mut(), volume, path)?
+        };
         if r.newest != self.last || r.pool != self.uuid() {
             return Err(Error::Busy);
+        }
+        if STAGE6 {
+            let map = self.store.chunks();
+            if r.ledger != ledger_digest(&self.label, self.selected_device()?, map.ledger())? {
+                self.failed = true;
+                return Err(Error::ReadOnly);
+            }
+            if r.data.union(&r.metadata).any(|&at| map.excluded(at, 1)) {
+                return Err(Error::ReadOnly);
+            }
         }
         Ok(r)
     }
@@ -438,6 +508,13 @@ impl<D: Disk> Pool<D> {
         }
         let vol = self.volume(volume)?.ok_or(Error::NotFound)?;
         let mut used = allocated(self)?;
+        let wipe: Blocks = review.data.union(&review.metadata).copied().collect();
+        if wipe.len() > MAX_WIPE || !wipe.is_subset(&used) {
+            return Err(Error::Invalid);
+        }
+        if STAGE6 {
+            hold_quarantine(self.store.chunks(), &mut used);
+        }
         let label = pool_label(self.store.disk_mut())?;
         let n = label.pool_blocks;
         let [lo, hi] = scratch_bounds(&label)?;
@@ -448,10 +525,6 @@ impl<D: Disk> Pool<D> {
             return Err(Error::NoSpace);
         }
         let mut overlay = trial.into_disk();
-        let wipe: Blocks = review.data.union(&review.metadata).copied().collect();
-        if wipe.len() > MAX_WIPE || !wipe.is_subset(&used) {
-            return Err(Error::Invalid);
-        }
         let mut pages = vec![[0; BLOCK]; BASE + (wipe.len() * 8).div_ceil(BLOCK)];
         let (fixed, ranges) = pages
             .split_first_chunk_mut::<BASE>()
@@ -462,6 +535,9 @@ impl<D: Disk> Pool<D> {
         header[32..40].copy_from_slice(&u64::from(actor).to_le_bytes());
         header[40..72].copy_from_slice(&request_hash);
         header[72..80].copy_from_slice(&(wipe.len() as u64).to_le_bytes());
+        if STAGE6 {
+            header[80..112].copy_from_slice(&review.ledger);
+        }
         for (b, at) in ranges
             .as_flattened_mut()
             .as_chunks_mut::<8>()
@@ -509,6 +585,20 @@ impl<D: Disk> Pool<D> {
         if !m.ring(disk)?.0 {
             return Err(Error::Busy);
         }
+        // The entire trial ran on an isolated overlay. Revalidate under
+        // serialization before issuing even the first real staging write.
+        if STAGE6
+            && (crate::pool::checked_header(disk) != Ok(label) || m.check_ledger(disk).is_err())
+        {
+            self.failed = true;
+            return Err(Error::ReadOnly);
+        }
+        // From the first real staging write a failed flush, readback or
+        // ledger check must stop the revision 6 writer. Only reload after
+        // successful completion can restore its authority.
+        if STAGE6 {
+            self.failed = true;
+        }
         for (off, data) in writes {
             let at = off / BLOCK as u64;
             if at > lo && at < hi {
@@ -541,6 +631,9 @@ pub struct Authorized<'a> {
     pub request_hash: [u8; 32],
     pub now: u64,
 }
+
+#[cfg(all(test, feature = "stage6-fixtures"))]
+mod quarantine_tests;
 
 #[cfg(all(test, feature = "stage6-fixtures"))]
 #[test]
