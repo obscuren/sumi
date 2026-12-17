@@ -219,7 +219,9 @@ pub enum Event {
     SpaceHeld { chunk: u64 },
     /// A released extent of a service volume came due, but its zero write or the flush after it
     /// failed: it stays pending with its wipe flag (never freed unzeroed) and is tried again at
-    /// the next commit or open (R26). `addr` is its first logical block.
+    /// the next commit or open (R26). A permanent quarantine also blocks
+    /// the wipe and raises this event once per extent per mount.
+    /// `addr` is its first logical block.
     WipeFailed { addr: u64 },
     /// Shortening the keep did not go through: after the writes that are durable, a root below
     /// the floor still counts, because a picked copy refused its write (the zeros, or the newest

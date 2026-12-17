@@ -234,7 +234,9 @@ pub(crate) struct Alloc {
     pending_at: BTreeMap<u64, (u16, u64)>,
     /// The pending extents (by address) whose every copy is overwritten with zeros before they
     /// are made free: a service volume's blocks (Task 6).
-    wipe: BTreeSet<u64>,
+    /// One volatile flag per pending wipe records whether quarantine
+    /// already queued a warning this mount. Release removes both together.
+    wipe: BTreeMap<u64, bool>,
     /// Chunks whose bit vector changed, or that were made or given back, since the last
     /// [`Alloc::take_changed`].
     changed: BTreeSet<u64>,
@@ -310,7 +312,7 @@ impl Alloc {
             spaces,
             pending: BTreeMap::new(),
             pending_at: BTreeMap::new(),
-            wipe: BTreeSet::new(),
+            wipe: BTreeMap::new(),
             changed: BTreeSet::new(),
             held: BTreeSet::new(),
             logging: false,
@@ -518,13 +520,25 @@ impl Alloc {
         freed_in: u64,
     ) -> Result<(), Error> {
         self.release(addr, blocks, freed_in)?;
-        self.wipe.insert(addr);
+        self.wipe.insert(addr, false);
         Ok(())
     }
 
     /// Whether the pending extent at `addr` is to be wiped before it is made free.
     pub(crate) fn wipes(&self, addr: u64) -> bool {
-        self.wipe.contains(&addr)
+        self.wipe.contains_key(&addr)
+    }
+
+    /// Only call after a ledger exclusion blocked this pending wipe.
+    /// The caller still reports an unexpected missing entry.
+    pub(crate) fn mark_blocked_wipe_warned(&mut self, addr: u64) -> bool {
+        self.wipe
+            .get_mut(&addr)
+            .is_none_or(|warned| !core::mem::replace(warned, true))
+    }
+
+    pub(crate) fn blocked_wipe_warned(&self, addr: u64) -> bool {
+        self.wipe.get(&addr) == Some(&true)
     }
 
     /// Frees a pending extent for reuse. `Invalid` (a caller's bug) unless `addr..addr +

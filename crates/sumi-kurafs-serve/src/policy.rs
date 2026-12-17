@@ -114,25 +114,9 @@ impl<D: Disk> Fs<D> {
         if self.pool.dirty() {
             return Ok(true);
         }
-        let mut damage = false;
-        let mut shortened = false;
-        for e in self.pool.take_events() {
-            if matches!(e, sumi_kurafs::Event::KeepShortened { .. }) {
-                shortened = true;
-            } else {
-                damage = true;
-            }
-        }
-        if damage {
-            self.pool
-                .diagnostic(sumi_kurafs::Reason::Damage, now)
-                .map_err(crate::status)?;
-        }
-        if shortened {
-            self.pool
-                .diagnostic(sumi_kurafs::Reason::Shortened, now)
-                .map_err(crate::status)?;
-        }
+        self.pool
+            .record_pending_diagnostics(now)
+            .map_err(crate::status)?;
         let random = self.random_id;
         let result = self
             .pool

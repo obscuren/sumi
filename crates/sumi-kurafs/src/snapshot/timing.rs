@@ -903,6 +903,48 @@ impl<D: Disk> Pool<D> {
         self.commit(now)?;
         Ok(true)
     }
+    /// Consume service diagnostics before the next calendar decision.
+    pub fn record_pending_diagnostics(&mut self, now: u64) -> Result<(), Error> {
+        self.writable()?;
+        if self.dirty() {
+            return Err(Error::Busy);
+        }
+        let mut damage = false;
+        let mut shortened = false;
+        let events = self.take_events();
+        for e in &events {
+            if matches!(e, crate::Event::KeepShortened { .. }) {
+                shortened = true;
+            } else {
+                damage = true;
+            }
+        }
+        if damage && let Err(error) = self.diagnostic(Reason::Damage, now) {
+            // A refused reservation cannot consume the only notification
+            // for a blocked wipe. Keep it until the next idle tick.
+            let space = self.store.space();
+            let before = self.events.len();
+            self.events.extend(events.into_iter().filter(
+                |e| matches!(e, crate::Event::WipeFailed { addr } if space.blocked_wipe_warned(*addr)),
+            ));
+            // Normal reservations can remain unavailable while clock
+            // changes and expiry still have room in the freeing margin.
+            // A failed commit always stops the writer.
+            if self.events.len() > before
+                && error == Error::NoSpace
+                && !self.is_failed()
+                && !self.dirty()
+            {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        if shortened {
+            self.diagnostic(Reason::Shortened, now)?;
+        }
+        Ok(())
+    }
+
     pub fn diagnostic(&mut self, reason: Reason, now: u64) -> Result<(), Error> {
         if !matches!(
             reason,

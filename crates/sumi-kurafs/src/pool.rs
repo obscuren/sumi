@@ -1933,7 +1933,7 @@ impl<D: Disk> Pool<D> {
             .range(..=(oldest, u64::MAX))
             .map(|(&(freed_in, addr), &blocks)| (freed_in, addr, blocks))
             .collect();
-        let mut stuck: BTreeSet<u64> = BTreeSet::new();
+        let mut stuck = BTreeMap::new();
         if self.mode == Mode::ReadWrite {
             let mut zeroed = Vec::new();
             for &(_, addr, blocks) in &due {
@@ -1944,7 +1944,7 @@ impl<D: Disk> Pool<D> {
                     Ok(()) => zeroed.push((addr, blocks)),
                     Err(e) if e == gone => return Err(e),
                     Err(_) => {
-                        stuck.insert(addr);
+                        stuck.insert(addr, blocks);
                     }
                 }
             }
@@ -1956,24 +1956,34 @@ impl<D: Disk> Pool<D> {
                                 Ok(()) => {}
                                 Err(e) if e == gone => return Err(e),
                                 Err(_) => {
-                                    stuck.insert(addr);
+                                    stuck.insert(addr, blocks);
                                 }
                             }
                         }
                     }
                     Ok(()) => {}
                     Err(e) if e == gone => return Err(e),
-                    Err(_) => stuck.extend(zeroed.into_iter().map(|(addr, _)| addr)),
+                    Err(_) => stuck.extend(zeroed),
                 }
             }
-            for &addr in &stuck {
+            for (&addr, &blocks) in &stuck {
+                // A diagnostic commit also tries every due wipe. Repeating
+                // the same quarantine warning here would keep that loop
+                // alive indefinitely. Actual I/O failures still report
+                // each retry, and every failed wipe stays in the stuck set.
+                if STAGE6
+                    && self.store.writable_copies(addr, blocks) == Err(Error::ReadOnly)
+                    && !self.store.space_mut().mark_blocked_wipe_warned(addr)
+                {
+                    continue;
+                }
                 self.events.push(Event::WipeFailed { addr });
             }
         }
         for (freed_in, addr, blocks) in due {
             // An extent of a chunk held fully used stays pending (R25, alloc.rs). `make_free`
             // refuses nothing else of the pending set; what it did refuse would stay pending.
-            if stuck.contains(&addr)
+            if stuck.contains_key(&addr)
                 || (self.mode == Mode::ReadOnly
                     && self.store.space().wipes(addr)
                     && self.store.writable_copies(addr, blocks).is_err())

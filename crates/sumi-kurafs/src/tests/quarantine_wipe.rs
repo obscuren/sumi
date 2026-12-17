@@ -58,8 +58,7 @@ fn assert_pending(p: &Pool<SimDisk>, cut: u64, ptr: BlockPtr) {
     }
 }
 
-#[test]
-fn excluded_tail_of_second_stripe_prevents_either_wipe_and_keeps_the_whole_extent_pending() {
+fn blocked_wipe() -> (SimDisk, u64, BlockPtr, [u64; 2]) {
     let (mut p, cut, ptr) = retired();
     let stripes = p
         .store
@@ -99,6 +98,13 @@ fn excluded_tail_of_second_stripe_prevents_either_wipe_and_keeps_the_whole_exten
         disk.flush().unwrap();
     }
 
+    (disk, cut, ptr, stripes)
+}
+
+#[test]
+fn excluded_tail_of_second_stripe_prevents_either_wipe_and_keeps_the_whole_extent_pending() {
+    let (mut disk, cut, ptr, stripes) = blocked_wipe();
+    let failed = Event::WipeFailed { addr: ptr.addr };
     for mode in [Mode::ReadOnly, Mode::ReadWrite, Mode::ReadOnly] {
         disk.start_attempts();
         let mut p = Pool::open(disk, mode).unwrap();
@@ -137,7 +143,7 @@ fn excluded_tail_of_second_stripe_prevents_either_wipe_and_keeps_the_whole_exten
                     .take(6)
                     .all(|root| p.kept_roots().iter().any(|r| r.commit == root.commit))
             );
-            assert!(p.take_events().contains(&failed));
+            assert!(!p.take_events().contains(&failed));
             assert_pending(&p, cut, ptr);
         }
         disk = p.into_disk();
@@ -188,4 +194,82 @@ fn unknown_flag_on_a_pending_service_wipe_refuses_open_before_any_write() {
     let ops = disk.take_attempts();
     assert!(!ops.is_empty());
     assert!(ops.iter().all(|op| matches!(op, Attempt::Read(..))));
+}
+
+#[test]
+fn idle_history_ticks_report_a_blocked_wipe_once_and_keep_the_hold() {
+    let (disk, cut, ptr, _) = blocked_wipe();
+    let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+    let start = p.last_commit();
+    let now = 1_800_000_000_000_000_000;
+    let mut timer = crate::Cadence::default();
+    for tick in 0..4 {
+        let mono = tick * 60_000_000_000;
+        p.record_pending_diagnostics(now + mono).unwrap();
+        assert_eq!(
+            p.schedule(&mut timer, Some(now + mono), mono, || Err(Error::Invalid)),
+            Ok(None)
+        );
+        assert_eq!(p.last_commit(), start + 1);
+        assert_eq!(p.dropped_diagnostics(), 0);
+        assert_eq!(
+            p.events_since(0)
+                .filter(|a| a.reason == crate::Reason::Damage)
+                .count(),
+            1
+        );
+        assert_pending(&p, cut, ptr);
+    }
+    let mut p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert_pending(&p, cut, ptr);
+    assert_eq!(
+        p.events_since(0)
+            .filter(|a| a.reason == crate::Reason::Damage)
+            .count(),
+        1
+    );
+    // There may be many foreground commits before the next timer tick.
+    // The fresh mount queues a single warning for the still-pending hold.
+    for i in 1..=10 {
+        p.commit(now + 600_000_000_000 + i).unwrap();
+    }
+    assert_pending(&p, cut, ptr);
+    assert_eq!(p.take_events(), [Event::WipeFailed { addr: ptr.addr }]);
+}
+
+#[test]
+fn declined_diagnostic_does_not_consume_the_blocked_wipe_warning() {
+    let (disk, cut, ptr, _) = blocked_wipe();
+    let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+    let start = p.last_commit();
+    let mut timer = crate::Cadence::default();
+    for now in 1..=3 {
+        // Keep ordinary reservations blocked across calendar transitions.
+        p.store.space_mut().protect(DEVICE.blocks);
+        assert_eq!(p.record_pending_diagnostics(now), Ok(()));
+        assert_eq!(p.last_commit(), start + u64::from(now > 1));
+        assert_eq!(
+            p.schedule(&mut timer, Some(now), now, || Err(Error::Invalid)),
+            Ok((now == 1).then_some(crate::Reason::InvalidTime))
+        );
+        assert_pending(&p, cut, ptr);
+    }
+    p.store.space_mut().protect(0);
+    p.record_pending_diagnostics(4).unwrap();
+    p.record_pending_diagnostics(5).unwrap();
+    assert_eq!(p.last_commit(), start + 2);
+    assert_eq!(
+        p.events_since(0).map(|a| a.reason).collect::<Vec<_>>(),
+        [crate::Reason::InvalidTime, crate::Reason::Damage]
+    );
+    assert_pending(&p, cut, ptr);
+}
+
+#[test]
+fn an_uncertain_diagnostic_commit_still_stops_the_writer() {
+    let (disk, _, _, _) = blocked_wipe();
+    let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+    p.disk_mut().fail_flush_after(0);
+    assert!(p.record_pending_diagnostics(1).is_err());
+    assert!(p.is_failed());
 }
