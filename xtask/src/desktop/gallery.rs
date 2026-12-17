@@ -4,6 +4,8 @@ pub(super) fn steps<'a>(
     shots: &'a [String; 3],
     png: &'a [String; 3],
     controls: &'a str,
+    dutch: &'a str,
+    rtl: &'a str,
 ) {
     for (i, key, msg) in [
         (0, "sendkey w", "gallery presented scale=1 revision=1"),
@@ -44,6 +46,51 @@ pub(super) fn steps<'a>(
         },
         Pause(180),
         Monitor(controls),
+    ]);
+    // Focus Save in English, switch language without moving focus, then
+    // invoke it. Exercise the secret control on a separate page.
+    for (key, text) in [
+        ("sendkey k", "gallery presented scale=1 revision=8"),
+        ("sendkey tab", "gallery presented scale=1 revision=9"),
+        ("sendkey n", "gallery presented scale=1 revision=10"),
+    ] {
+        s.extend([
+            Monitor(key),
+            Expect {
+                tag: "windowtest",
+                text,
+            },
+        ]);
+    }
+    s.extend([
+        Pause(180),
+        Monitor(dutch),
+        Monitor("sendkey r"),
+        Expect {
+            tag: "windowtest",
+            text: "gallery presented scale=1 revision=11",
+        },
+        Pause(180),
+        Monitor(rtl),
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "windowtest",
+            text: "gallery presented scale=1 revision=12",
+        },
+        Monitor("sendkey i"),
+        Expect {
+            tag: "windowtest",
+            text: "gallery presented scale=1 revision=13",
+        },
+        Monitor("sendkey f"),
+        Expect {
+            tag: "windowtest",
+            text: "translated controls activated and secret snapshot unchanged",
+        },
+        Expect {
+            tag: "windowtest",
+            text: "gallery presented scale=1 revision=14",
+        },
         Monitor("sendkey f4"),
         Expect {
             tag: "windowtest",

@@ -247,6 +247,7 @@ pub(super) fn check(
     let programs_png = format!("screendump {} -f png", dir.join("programs.png").display());
     let filtered_png = format!("screendump {} -f png", dir.join("filtered.png").display());
     let tray_png = format!("screendump {} -f png", dir.join("tray.png").display());
+    let quiet_png = format!("screendump {} -f png", dir.join("quiet.png").display());
     let notice_png = format!("screendump {} -f png", dir.join("notice.png").display());
     let bar_png = format!("screendump {} -f png", dir.join("bar.png").display());
     let bar_ppm = format!("screendump {}", bar_path.display());
@@ -281,6 +282,14 @@ pub(super) fn check(
     let menu = format!(
         "screendump {} -f png",
         dir.join("window-menu.png").display()
+    );
+    let dutch = format!(
+        "screendump {} -f png",
+        dir.join("gallery-buttons-nl.png").display()
+    );
+    let rtl = format!(
+        "screendump {} -f png",
+        dir.join("gallery-rtl.png").display()
     );
     let controls = format!("screendump {} -f png", dir.join("controls.png").display());
     let gallery_paths =
@@ -818,7 +827,14 @@ pub(super) fn check(
         layers::steps(&mut steps, &layer_shots);
         policy::steps(&mut steps, &policy_shots, large, &menu);
         extensions::steps(&mut steps, &extension_paths, dimensions);
-        gallery::steps(&mut steps, &gallery_shots, &gallery_png, &controls);
+        gallery::steps(
+            &mut steps,
+            &gallery_shots,
+            &gallery_png,
+            &controls,
+            &dutch,
+            &rtl,
+        );
         steps.extend([
             Await {
                 tag: "appd",
@@ -1438,6 +1454,21 @@ pub(super) fn check(
                 text: "notice replaced with completed progress",
             },
             Monitor(&notice_png),
+            Monitor("mouse_button 4"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "quiet mode hid completed notice",
+            },
+            Monitor(&quiet_png),
+            Monitor("mouse_button 4"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "leaving quiet mode restored completed notice",
+            },
             Monitor("mouse_button 1"),
             Pause(100),
             Monitor("mouse_button 0"),

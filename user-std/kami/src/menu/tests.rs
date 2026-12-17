@@ -257,3 +257,56 @@ fn translated_buttons_keep_focus_shortcuts_and_accessible_targets() -> Result<()
     assert_eq!(saves.get(), 3);
     Ok(())
 }
+
+#[test]
+fn nested_keyboard_save_rechecks_access_before_dispatch_without_parent_fallback() -> Result<()> {
+    use sumi_proto::screen::mods;
+    // Access can change without rebuilding the scene or changing its focus.
+    let allowed = Rc::new(Cell::new(true));
+    let calls = Rc::new(Cell::new(0));
+    let access = allowed.clone();
+    let saves = calls.clone();
+    let mut scene = Scene::new(move |_| {
+        let access = access.clone();
+        let saves = saves.clone();
+        Row::new((
+            Button::new("Document", || panic!("Enter leaked through the menu"))
+                .key(1)
+                .context_menu(|m| {
+                    m.command(Command::Open)
+                        .submenu("More", |m| m.submenu("File", |m| m.command(Command::Save)))
+                })
+                .on_command(
+                    Command::Save,
+                    move |_| access.get(),
+                    move |_| saves.set(saves.get() + 1),
+                ),
+        ))
+        .on_command(Command::Save, |_| true, |_| panic!("retargeted to parent"))
+    });
+    scene.update(160, 48, 2)?;
+    let document = scene.id(1).unwrap();
+    scene.focus(document)?;
+    for (open, modifiers, revoke) in [(0x43, mods::SHIFT, true), (0x65, 0, false)] {
+        allowed.set(true);
+        scene.key(open, modifiers, false);
+        assert!(scene.menu_rows()[1].focused);
+        scene.key(0x4f, 0, false); // Right
+        scene.key(0x4f, 0, false);
+        assert_eq!(scene.menu_path(), ["More", "File"]);
+        scene.key(0x29, 0, false); // Escape returns to the parent submenu.
+        assert_eq!(scene.menu_path(), ["More"]);
+        scene.key(0x28, 0, false);
+        assert_eq!(scene.menu_path(), ["More", "File"]);
+        let save = &scene.menu_rows()[0];
+        assert!(save.focused && save.enabled);
+        allowed.set(!revoke);
+        scene.key(0x28, 0, true);
+        assert_eq!(scene.menu_path(), ["More", "File"]);
+        scene.key(0x28, 0, false);
+        assert!(scene.menu_rows().is_empty());
+        assert_eq!(scene.focused(), Some(document));
+        assert_eq!(calls.get(), usize::from(!revoke));
+    }
+    Ok(())
+}

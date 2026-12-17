@@ -4,6 +4,9 @@
 #[path = "gallery/editor.rs"]
 mod editor;
 #[cfg(any(test, target_os = "sumi"))]
+#[path = "gallery/locale.rs"]
+mod locale;
+#[cfg(any(test, target_os = "sumi"))]
 #[path = "gallery/paint.rs"]
 mod paint;
 #[cfg(any(test, target_os = "sumi"))]
@@ -142,6 +145,7 @@ fn run() -> Result<(), sumi_proto::Status> {
     let mut style = Appearance::new(generation);
     let mut text = Text::default();
     let mut controls = widgets::Controls::new();
+    let mut pages: Option<locale::Pages> = None;
     let mut scale = 1;
     let mut revision = 1;
     let mut config = None;
@@ -160,6 +164,23 @@ fn run() -> Result<(), sumi_proto::Status> {
             Event::Input(input) if focus == Some(input.epoch) => {
                 for k in input.events {
                     if k.kind != KEY || k.value != 1 || k.mods != 0 {
+                        continue;
+                    }
+                    if let Some(page) = &mut pages {
+                        if !page.key(k.code).map_err(|_| BAD_MESSAGE)? {
+                            continue;
+                        }
+                        revision += 1;
+                        dirty = true;
+                        if k.code == 0x09 {
+                            report("translated controls activated and secret snapshot unchanged")?;
+                        }
+                        continue;
+                    }
+                    if k.code == 0x0e {
+                        pages = Some(locale::Pages::new(generation, window));
+                        dirty = true;
+                        revision += 1;
                         continue;
                     }
                     if controls.key(k.code) {
@@ -234,7 +255,10 @@ fn run() -> Result<(), sumi_proto::Status> {
         {
             let w = c.width * u32::from(c.scale);
             let h = c.height * u32::from(c.scale);
-            if controls.visible {
+            if let Some(page) = &mut pages {
+                page.render(f.pixels(), w, h, scale, &mut text)
+                    .map_err(|_| BAD_MESSAGE)?;
+            } else if controls.visible {
                 controls
                     .render(f.pixels(), w, h, scale, &style.snapshot(), &mut text)
                     .map_err(|_| BAD_MESSAGE)?;

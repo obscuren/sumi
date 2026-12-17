@@ -84,8 +84,14 @@ pub(in crate::fixture) fn exercise(
                 let mut hovered = false;
                 let mut updated = false;
                 let mut replacement = 0;
-                let mut displayed = false;
-                let mut opened = false;
+                enum Notice {
+                    Waiting,
+                    Displayed,
+                    Quiet,
+                    Restored,
+                    Opened,
+                }
+                let mut notice = Notice::Waiting;
                 let mut confirmed = false;
                 loop {
                     let (count, hover, confirm, id, progress) = next()?;
@@ -103,17 +109,33 @@ pub(in crate::fixture) fn exercise(
                         replacement = id;
                         let _ = debug_write(log, "tray owner reopened and replaced item");
                     }
-                    if progress == 100 && !displayed {
-                        require(updated)?;
-                        displayed = true;
-                        let _ = debug_write(log, "notice replaced with completed progress");
-                    }
-                    if displayed && id != replacement && !opened {
-                        opened = true;
-                        let _ = debug_write(log, "notice invoked live action");
+                    // Reports follow FrameDone. Meter posts exactly one completed
+                    // item, so it must survive both middle clicks without a repost.
+                    match (&notice, progress) {
+                        (Notice::Waiting, 100) => {
+                            require(updated && id == replacement)?;
+                            notice = Notice::Displayed;
+                            let _ = debug_write(log, "notice replaced with completed progress");
+                        }
+                        (Notice::Displayed, 255) => {
+                            require(id == replacement)?;
+                            notice = Notice::Quiet;
+                            let _ = debug_write(log, "quiet mode hid completed notice");
+                        }
+                        (Notice::Quiet, 100) => {
+                            require(id == replacement)?;
+                            notice = Notice::Restored;
+                            let _ =
+                                debug_write(log, "leaving quiet mode restored completed notice");
+                        }
+                        (Notice::Restored, _) if id != replacement => {
+                            notice = Notice::Opened;
+                            let _ = debug_write(log, "notice invoked live action");
+                        }
+                        _ => (),
                     }
                     if confirm && !confirmed {
-                        require(opened)?;
+                        require(matches!(notice, Notice::Opened))?;
                         confirmed = true;
                         let _ = debug_write(log, "tray quit confirmation shown");
                     }
