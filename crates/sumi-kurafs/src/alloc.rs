@@ -666,7 +666,7 @@ impl Alloc {
 
     /// The free blocks only `Freeing` allocations may take.
     pub(crate) fn margin(&self) -> u64 {
-        margin_for(self.map.data_region_blocks())
+        margin_for(self.map.gross_region_blocks())
     }
 
     /// What is reserved for the next commit: [`COMMIT_RESERVE`] metadata blocks and what the
@@ -688,7 +688,7 @@ impl Alloc {
         self.margin().max(self.meta_floor)
     }
     pub(crate) fn protect(&mut self, blocks: u64) {
-        self.system = self.map.data_region_blocks().div_ceil(50);
+        self.system = self.map.gross_region_blocks().div_ceil(50);
         self.guarantees = blocks;
     }
     pub(crate) fn can_protect(&self, pledged: u64, unspent: u64, need: Need) -> bool {

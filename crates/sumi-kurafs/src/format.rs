@@ -50,6 +50,16 @@ pub(crate) const STAGE6: bool = cfg!(all(test, feature = "stage6-fixtures"));
 
 /// Development layout revision. This is separate from the KuraFS product version.
 pub const FORMAT_VERSION: u32 = if STAGE6 { 0x0001_0006 } else { 0x0001_0005 };
+
+/// One fresh DUP data chunk and one fresh DUP metadata chunk. A pool's
+/// emergency budget is fixed at creation and common to all retained maps.
+pub(crate) fn emergency_blocks(chunk_blocks: u64) -> Result<u64, Error> {
+    if STAGE6 {
+        chunk_blocks.checked_mul(4).ok_or(Error::Invalid)
+    } else {
+        Ok(0)
+    }
+}
 /// Block checksum algorithm: BLAKE3 of all the block's bytes.
 pub const CSUM_BLAKE3: u8 = 1;
 
@@ -286,6 +296,12 @@ impl Label {
         b[28..36].copy_from_slice(&self.pool_blocks.to_le_bytes());
         b[36..44].copy_from_slice(&self.chunk_blocks.to_le_bytes());
         b[44..52].copy_from_slice(&self.created_ns.to_le_bytes());
+        // Canonical label comparison on admission checks both the budget and
+        // all remaining padding. Invalid chunk geometry never admits a map.
+        if STAGE6 && self.version == FORMAT_VERSION {
+            let blocks = emergency_blocks(self.chunk_blocks).unwrap_or(0);
+            b[52..60].copy_from_slice(&blocks.to_le_bytes());
+        }
         seal(&mut b);
         b
     }

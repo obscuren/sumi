@@ -60,7 +60,11 @@ pub(super) fn commit(p: &mut Pool<SimDisk>, t: &mut u64) -> Vec<Event> {
 
 /// A 32 MiB pool with one file volume, committed.
 pub(super) fn pool(t: &mut u64) -> (Pool<SimDisk>, VolId) {
-    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    pool_with_size(t, POOL)
+}
+
+fn pool_with_size(t: &mut u64, bytes: u64) -> (Pool<SimDisk>, VolId) {
+    let mut p = Pool::format(SimDisk::new(bytes), &opts(0)).unwrap();
     let v = p
         .create_volume("space", [5; 16], VolumeKind::File, ROOT, *t)
         .unwrap();
@@ -1077,11 +1081,7 @@ fn refused_write_shortens_the_keep() {
         .create(v, ROOT_OBJ, b"probe", ObjKind::File, ROOT, t)
         .unwrap();
     commit(&mut p, &mut t);
-    // DUP-aware placement can stop one bitmap reservation short of a lasting
-    // shortage. Cross the next metadata page boundary for that layout.
-    let pages = if crate::format::STAGE6 { 16 } else { 3 };
-    let data = body(9, pages * PAGE);
-    let call = Need::call(pages, 0);
+    let call = Need::call(3, 0);
     let room = |p: &Pool<SimDisk>| {
         let (room, margin) = p.store.space().room();
         let room = room.unwrap();
@@ -1102,10 +1102,16 @@ fn refused_write_shortens_the_keep() {
     assert_eq!(room(&p), (false, true), "after {made} files");
     // A transient refusal from dirty bitmap pages alone must not trigger R18.
     let (left, margin) = p.store.space().room();
-    assert!(
-        left.unwrap().meta + p.freed_pages()
-            < call.meta + margin + p.store.space().system_blocks().div_ceil(2)
-    );
+    let left = left.unwrap();
+    let fresh = left.meta + p.freed_pages();
+    let floor = margin + p.store.space().system_blocks().div_ceil(2);
+    // Size the actual probe to cross the fresh-commit limit, even if the
+    // bitmap rewrites were the only reason three pages no longer fit.
+    let pages = (3..=128)
+        .find(|&n| fresh < Need::call(n, 0).meta + floor)
+        .expect("sustained metadata pressure");
+    assert!(left.data >= pages + margin + p.store.space().system_blocks());
+    let data = body(9, pages * PAGE);
     let pending = p.store.space().pending_by_kind();
     assert!(pending.meta > 100, "{pending:?}");
     assert_eq!(p.store.space().pressure(), Kinds::default());
@@ -1147,8 +1153,10 @@ fn a_release_reserves_its_bitmap_writes() {
     // blocks with everything else pending. After the release the bitmap pages the next commit
     // rewrites are reserved, quietly, as `Freeing`: one per page of each chunk whose bitmap
     // changed since the last metadata phase (that phase's own blocks, and the release's).
+    // Keep 30 ordinary chunk places for the same single-commit cut.
     let mut t = S;
-    let (mut p, v) = pool(&mut t);
+    let extra = crate::format::emergency_blocks(256).unwrap() * PAGE;
+    let (mut p, v) = pool_with_size(&mut t, POOL + extra);
     let cb = p.store.chunks().chunk_blocks();
     let per = pages(cb);
     let data_chunks = |p: &Pool<SimDisk>| p.store.chunks().count(ChunkKind::Data);

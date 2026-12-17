@@ -125,6 +125,34 @@ allocation actually fits before starting. On exhaustion leave the source
 intact and report incomplete recovery. Size the budget using measured
 small-pool and fragmented relocation cases before enabling the writer.
 
+### 6C emergency capacity
+
+Revision 6 stores the recovery budget as a little-endian 64-bit count
+of physical blocks at label bytes 52–59. Bytes 60–4063 stay zero.
+Require exactly four times the label chunk size. Both label copies
+must agree whenever both pass their checksums. Revision 5 keeps the
+whole padding area zero.
+
+For a pool of N blocks and chunk size C, reserve the interval
+`[N − 256 − 4C, N − 256)`. This leaves a contiguous pair for a fresh DUP
+data chunk and a second pair for DUP metadata. Exclude the interval from
+ordinary map validation and placement, purge manifests, staging and
+wiping. Compute the freeing margin and delegated system allowance on
+the original data region. Count the reserve in pool overhead and report
+it separately. Available physical bytes include unused positions on
+both stripes of an allocated DUP chunk.
+
+On the minimum 32 MiB pool, a 128 KiB replacement with its metadata
+reservation and commit allowance requires four new 256-block stripes
+when no suitable runs remain inside existing chunks. That is 1,024
+physical blocks (4 MiB). The [placement fixture](../../../crates/sumi-kurafs/src/tests/emergency.rs)
+checks both a fresh and a fragmented allocator with alternating holes.
+This bounds the first replacement step. It does not guarantee completion
+of an arbitrary evacuation. The fixture has no emergency borrower yet,
+so no claim can outlive a restart. Before activation, 6F must persist
+any outstanding recovery claim and check the shape, exclusions and
+actual transition cost again before using that space.
+
 ## Persistent records
 
 Proposed storage uses checksummed DUP metadata with distinct item types

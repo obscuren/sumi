@@ -1861,7 +1861,9 @@ fn format_revision_and_required_slot_bytes() {
         assert_eq!(&label[8..12], &version.to_le_bytes());
         assert_eq!(&label[12..28], &[0x11; 16]);
         assert_eq!(&label[28..36], &POOL_BLOCKS.to_le_bytes());
-        assert!(label[52..4064].iter().all(|&b| b == 0));
+        let reserve = if experimental { 1024u64 } else { 0 };
+        assert_eq!(&label[52..60], &reserve.to_le_bytes());
+        assert!(label[60..4064].iter().all(|&b| b == 0));
         assert_eq!(&label[4064..], blake3::hash(&label[..4064]).as_bytes());
     }
     for copy in 0..COPIES {
@@ -1877,4 +1879,42 @@ fn format_revision_and_required_slot_bytes() {
     assert_eq!(items(&mut reopened).get(&tkey(1)).unwrap(), b"x");
     drop(reopened);
     assert_only_reads(&mut disk);
+}
+
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn emergency_capacity_survives_reopen_and_malformed_budgets_stop_writes() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let before = p.capacity(0).unwrap();
+    assert_eq!(before.emergency_reserve, 1024 * BLOCK as u64);
+    assert_eq!(
+        before.system_reserve,
+        (POOL_BLOCKS - 512).div_ceil(50) * BLOCK as u64
+    );
+    assert_eq!(before.available + before.overhead, before.total);
+    assert!(before.overhead >= before.emergency_reserve);
+    let mut disk = p.into_disk();
+    let mut reopened = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+    assert_eq!(reopened.capacity(0).unwrap(), before);
+    drop(reopened);
+    let mut good = [0; BLOCK];
+    disk.read(0, &mut good).unwrap();
+    for at in [0, (POOL_BLOCKS - 1) * BLOCK as u64] {
+        for blocks in [0u64, 1023, 1025, u64::MAX] {
+            let mut label = good;
+            label[52..60].copy_from_slice(&blocks.to_le_bytes());
+            let seal = blake3::hash(&label[..4064]);
+            label[4064..].copy_from_slice(seal.as_bytes());
+            disk.write(at, &label).unwrap();
+            disk.flush().unwrap();
+            disk.start_attempts();
+            assert!(matches!(
+                Pool::open(&mut disk, Mode::ReadWrite),
+                Err(OpenError::Damaged(_))
+            ));
+            assert_only_reads(&mut disk);
+        }
+        disk.write(at, &good).unwrap();
+        disk.flush().unwrap();
+    }
 }

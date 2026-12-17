@@ -62,11 +62,16 @@ fn allocated<D: Disk>(p: &Pool<D>) -> Result<Blocks, Error> {
     Ok(out)
 }
 
-/// Exclusive boundaries for manifests and staging. In revision 6 each
-/// ledger occupies the block immediately inward from its purge guard.
-fn scratch_bounds(n: u64) -> [u64; 2] {
+/// Exclusive boundaries for manifests, staging and wiping. Stop at
+/// the emergency region even if all its blocks appear unused.
+fn scratch_bounds(label: &Label) -> Result<[u64; 2], Error> {
+    let n = label.pool_blocks;
     let [lo, hi] = fence_blocks(n);
-    if STAGE6 { [lo + 1, hi - 1] } else { [lo, hi] }
+    if !STAGE6 {
+        return Ok([lo, hi]);
+    }
+    let (_, end) = crate::chunks::ChunkMap::for_pool(n, label.chunk_blocks)?.data_region();
+    Ok([lo + 1, end.min(hi - 1)])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,7 +109,7 @@ impl Marker {
             pages: rd64(b, LAST + 24),
             digest: b[LAST + 32..LAST + 64].try_into().map_err(invalid)?,
         };
-        let [a, z] = scratch_bounds(l.pool_blocks);
+        let [a, z] = scratch_bounds(l)?;
         if m.generation == 0
             || !(BASE as u64..=MAX_PAGES as u64).contains(&m.pages)
             || m.location[0] <= a
@@ -131,8 +136,8 @@ impl Marker {
         Ok(bytes)
     }
 }
-fn free_pair(n: u64, len: u64, used: &Blocks) -> Result<[u64; 2], Error> {
-    let [lo, hi] = scratch_bounds(n);
+fn free_pair(label: &Label, len: u64, used: &Blocks) -> Result<[u64; 2], Error> {
+    let [lo, hi] = scratch_bounds(label)?;
     let mut a = lo + 1;
     let mut next = || {
         let mut count = 0;
@@ -204,7 +209,7 @@ impl<'a> Manifest<'a> {
         }
         let mut wipe = Blocks::new();
         let data = data.as_flattened();
-        let [lo, hi] = scratch_bounds(label.pool_blocks);
+        let [lo, hi] = scratch_bounds(label)?;
         for i in 0..count {
             let at = rd64(data, 8 * i);
             if at <= lo
@@ -432,7 +437,7 @@ impl<D: Disk> Pool<D> {
         let mut used = allocated(self)?;
         let label = pool_label(self.store.disk_mut())?;
         let n = label.pool_blocks;
-        let [lo, hi] = scratch_bounds(n);
+        let [lo, hi] = scratch_bounds(&label)?;
         let mut trial = self.trial();
         let generation = rebuild::stage(&mut trial, vol, &request)?;
         let usage = trial.volume_usage(vol, generation)?;
@@ -493,7 +498,7 @@ impl<D: Disk> Pool<D> {
         }
         let mark = Marker {
             generation,
-            location: free_pair(n, length, &used)?,
+            location: free_pair(&label, length, &used)?,
             pages: length,
             digest: *blake3::hash(pages.as_flattened()).as_bytes(),
         };
@@ -532,4 +537,40 @@ pub struct Authorized<'a> {
     pub op: Guid,
     pub request_hash: [u8; 32],
     pub now: u64,
+}
+
+#[cfg(all(test, feature = "stage6-fixtures"))]
+#[test]
+fn emergency_blocks_cannot_hold_manifests_or_wipes() {
+    let n = MIN_POOL_BYTES / BLOCK as u64;
+    let label = Label {
+        version: FORMAT_VERSION,
+        pool_uuid: [1; 16],
+        pool_blocks: n,
+        chunk_blocks: 256,
+        created_ns: 0,
+    };
+    let end = n - 256 - 1024;
+    let [a, z] = scratch_bounds(&label).unwrap();
+    assert_eq!(z, end);
+    let len = BASE as u64;
+    let mut used: Blocks = (a + 1..end - 2 * len).collect();
+    assert_eq!(
+        free_pair(&label, len, &used),
+        Ok([end - 2 * len, end - len])
+    );
+    used.insert(end - 1);
+    assert_eq!(free_pair(&label, len, &used), Err(Error::NoSpace));
+    let mark = Marker {
+        generation: 1,
+        location: [end - 2 * len, end - len + 1],
+        pages: len,
+        digest: [0; 32],
+    };
+    let at = fence_blocks(n)[0];
+    let encoded = mark.block(label.pool_uuid, at);
+    assert!(matches!(
+        Marker::parse(&label, at, &encoded),
+        Err(Error::Invalid)
+    ));
 }

@@ -688,7 +688,7 @@ impl Walk {
         }
         let map = store.chunks();
         let size = map.pool_blocks();
-        let mut layout = ChunkMap::new(size, self.cb)?;
+        let mut layout = ChunkMap::for_pool(size, self.cb)?;
         for (k, v) in chunks.leaves.into_iter().flatten() {
             match k.ty {
                 TY_CHUNK if k.off == 0 => {

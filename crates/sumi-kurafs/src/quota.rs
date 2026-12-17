@@ -74,6 +74,9 @@ pub struct Capacity {
     pub overhead: u64,
     pub available: u64,
     pub system_reserve: u64,
+    /// Physical bytes withheld from every ordinary allocation, included
+    /// in overhead and reported separately from the other guarantees.
+    pub emergency_reserve: u64,
     pub guarantees: u64,
     pub freeing_meta: u64,
 }
@@ -245,6 +248,7 @@ impl<D: Disk> Pool<D> {
             } * PAGE,
             pending: self.store.space().pending_physical() * PAGE,
             system_reserve: self.store.space().system_blocks() * PAGE,
+            emergency_reserve: crate::format::emergency_blocks(self.label.chunk_blocks)? * PAGE,
             guarantees: self.policy.guarantees.values().sum::<u64>() * PAGE,
             freeing_meta: self.store.space().meta_margin() * 2 * PAGE,
             ..Default::default()

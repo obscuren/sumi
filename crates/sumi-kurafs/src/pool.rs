@@ -543,7 +543,7 @@ impl<D: Disk> Pool<D> {
             .checked_sub(DATA_START + DATA_TAIL)
             .ok_or(Error::Invalid)?;
         let chunk_blocks = chunk_blocks_for(region);
-        let mut store = Store::new(disk, ChunkMap::new(n, chunk_blocks)?)?;
+        let mut store = Store::new(disk, ChunkMap::for_pool(n, chunk_blocks)?)?;
         let label = Label {
             version: FORMAT_VERSION,
             pool_uuid: opts.pool_uuid,
@@ -666,7 +666,7 @@ impl<D: Disk> Pool<D> {
                 return Err(open_damaged(block));
             }
         }
-        let map = ChunkMap::new(n, label.chunk_blocks).map_err(|_| open_damaged(0))?;
+        let map = ChunkMap::for_pool(n, label.chunk_blocks).map_err(|_| open_damaged(0))?;
         let found = read_ring(&mut disk, n).map_err(OpenError::Disk)?;
         let newest = found.ring.newest().ok_or(OpenError::NoSuchRoot)?;
         let chosen = at.unwrap_or(newest.commit);

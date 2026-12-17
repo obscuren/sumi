@@ -7,7 +7,8 @@
 //! Each chunk has a kind and a profile: SYSTEM (the chunk tree) and META (the other trees) are
 //! DUP, two copies on the one device, far apart. DATA may be SINGLE or, from revision 6,
 //! DUP. Each copy is a stripe of `chunk_blocks` physical blocks inside the data region
-//! (pool blocks `DATA_START .. pool_blocks - DATA_TAIL`), no two overlapping.
+//! (pool blocks from `DATA_START` to the emergency reserve before `DATA_TAIL`),
+//! no two overlapping. Revision 5 has no emergency reserve.
 //!
 //! Placement rules (pinned by Task 3):
 //! - DUP puts stripe 0 in the first half of the data region and stripe 1 in the second half
@@ -119,7 +120,20 @@ pub(crate) struct ChunkMap {
 }
 
 impl ChunkMap {
-    /// An empty map for a pool of `pool_blocks` blocks. `Invalid` unless `chunk_blocks` is a
+    /// The geometry every root of a formatted pool must respect.
+    pub(crate) fn for_pool(pool_blocks: u64, chunk_blocks: u64) -> Result<ChunkMap, Error> {
+        let mut map = Self::new(pool_blocks, chunk_blocks)?;
+        // Keep the entire contiguous reserve out of placement, accounting
+        // and validation of mappings read from disk, including older roots.
+        map.data_end = map
+            .data_end
+            .checked_sub(crate::format::emergency_blocks(chunk_blocks)?)
+            .filter(|&end| end > DATA_START)
+            .ok_or(Error::Invalid)?;
+        Ok(map)
+    }
+
+    /// Raw geometry before excluding emergency capacity. `Invalid` unless `chunk_blocks` is a
     /// power of two in `CHUNK_MIN..=CHUNK_MAX`, the data region is not empty and the pool's
     /// size in bytes fits a `u64`.
     pub(crate) fn new(pool_blocks: u64, chunk_blocks: u64) -> Result<ChunkMap, Error> {
@@ -160,6 +174,11 @@ impl ChunkMap {
 
     pub(crate) fn data_region_blocks(&self) -> u64 {
         self.data_end - self.data_start
+    }
+
+    /// Size the freeing and delegated reserves independently of recovery capacity.
+    pub(crate) fn gross_region_blocks(&self) -> u64 {
+        self.pool_blocks - DATA_TAIL - DATA_START
     }
 
     pub(crate) fn get(&self, index: u64) -> Option<&Chunk> {
@@ -407,3 +426,7 @@ fn room(free: &[(u64, u64)], len: u64) -> u64 {
 #[cfg(test)]
 #[path = "tests/chunks.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/emergency.rs"]
+mod emergency;
