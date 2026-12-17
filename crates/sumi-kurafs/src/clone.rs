@@ -32,11 +32,14 @@ pub struct CloneBudget {
 }
 
 /// Authority for one in-progress copy. Dropping this token cancels the
-/// copy. Each step validates the source generation before using its next
-/// page of pointers. A token never survives a remount.
+/// copy. Each step checks the source revision and the volume's original
+/// copy policy before using its next page of pointers. A token never
+/// survives a remount. A prefix found on restart goes to cleanup.
 pub struct CloneSession {
     pin: Arc<()>,
     revision: Stat,
+    policy_generation: u64,
+    copies: u8,
     source: ObjId,
     vol: VolId,
     dir: ObjId,
@@ -235,11 +238,15 @@ impl<D: Disk> Pool<D> {
         if self.history.records.stage.is_some() {
             return Err(Error::Busy);
         }
+        let room = &self.vol(vol)?.room;
+        let (policy_generation, copies) = (room.policy_generation, room.copies);
         let pin = Arc::new(());
         self.history.lease = Arc::downgrade(&pin);
         Ok(CloneSession {
             pin,
             revision,
+            policy_generation,
+            copies,
             vol,
             source,
             dir,
@@ -297,7 +304,13 @@ impl<D: Disk> Pool<D> {
         admit: impl FnOnce(CloneBudget) -> Result<(), Error>,
     ) -> Result<Option<ObjId>, Error> {
         let v = c.vol;
-        if self.stat(v, c.source)? != c.revision {
+        // A private prefix may contain weaker extents than this batch.
+        // A policy reversal also invalidates the original admission.
+        let room = &self.vol(v)?.room;
+        if room.policy_generation != c.policy_generation
+            || room.copies != c.copies
+            || self.stat(v, c.source)? != c.revision
+        {
             return Err(Error::Busy);
         }
         let cookie = self.clone_destination(v, c.dir, &c.name)?;
@@ -389,7 +402,7 @@ impl<D: Disk> Pool<D> {
             }
             // Older source extents may predate a stricter policy. A
             // reference-only clone cannot supply a missing second copy.
-            if self.vol(v)?.room.copies == 2
+            if c.copies == 2
                 && self
                     .store
                     .chunks()

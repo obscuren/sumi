@@ -487,3 +487,100 @@ fn replay_batches(recover: bool) {
     assert_eq!(p.lookup(v, ROOT_OBJ, b"copy").unwrap().is_some(), !recover);
     std::println!("clone cut recoveries {cases}, cleanup={recover}");
 }
+
+#[cfg(feature = "stage6-fixtures")]
+mod policy {
+    use super::*;
+    use crate::sim::Attempt;
+
+    fn change(p: &mut P, v: VolId, copies: u8) {
+        let volume = p.vol_mut(v).unwrap();
+        volume.room.copies = copies;
+        volume.room.policy_generation += 1;
+        volume.dirty = true;
+        p.commit(S).unwrap();
+    }
+
+    fn reject(p: &mut P, v: VolId, job: &mut CloneSession) {
+        let before = p.last_commit();
+        let reserved = p.store.space().reserved();
+        p.disk_mut().start_attempts();
+        let mut admitted = false;
+        let result = p.advance_clone(job, S, |_| {
+            admitted = true;
+            Ok(())
+        });
+        assert_eq!(result, Err(Error::Busy));
+        assert!(!admitted);
+        assert!(
+            p.disk_mut()
+                .take_attempts()
+                .iter()
+                .all(|op| matches!(op, Attempt::Read(..)))
+        );
+        assert_eq!(p.last_commit(), before);
+        assert_eq!(p.store.space().reserved(), reserved);
+        assert_eq!(p.lookup(v, ROOT_OBJ, b"copy"), Ok(None));
+        assert_eq!(p.advance_clone(job, S, |_| panic!()), Err(Error::Invalid));
+        assert!(!p.is_failed());
+    }
+
+    #[test]
+    fn clone_policy_change_or_reversal_invalidates_a_staged_prefix() {
+        for reverse in [false, true] {
+            let mut p = fresh();
+            let (v, f) = add(&mut p, 1, VolumeKind::File);
+            sparse(&mut p, v, f, 0, 1);
+            change(&mut p, v, 2);
+            sparse(&mut p, v, f, 2 * PAGE, 16);
+            change(&mut p, v, 1);
+            let first = p.file_reference(v, f, 0).unwrap().unwrap().0;
+            let last = p.file_reference(v, f, 32 * PAGE).unwrap().unwrap().0;
+            assert_eq!(copies(&p, &first).len(), 1);
+            assert_eq!(copies(&p, &last).len(), 2);
+
+            // The only weak extent is in the invisible prefix. A check
+            // of just the remaining items would admit this clone.
+            let mut job = p.begin_clone(v, f, ROOT_OBJ, b"copy", ROOT, S).unwrap();
+            assert_eq!(p.advance_clone(&mut job, S, |_| Ok(())), Ok(None));
+            assert_eq!(p.file_reference(v, f, 0), Ok(Some((first, 2))));
+            change(&mut p, v, 2);
+            if reverse {
+                change(&mut p, v, 1);
+            }
+            reject(&mut p, v, &mut job);
+            assert!(p.has_background_work());
+            assert_eq!(p.file_reference(v, f, 0), Ok(Some((first, 2))));
+            assert_eq!(p.file_reference(v, f, 32 * PAGE), Ok(Some((last, 1))));
+            let mut p = reopen(p);
+            drain(&mut p, 40);
+            assert_eq!(p.lookup(v, ROOT_OBJ, b"copy"), Ok(None));
+            assert_eq!(p.file_reference(v, f, 0), Ok(Some((first, 1))));
+            assert_eq!(p.file_reference(v, f, 32 * PAGE), Ok(Some((last, 1))));
+            clean(&mut p, "stale clone prefix reaped");
+        }
+    }
+
+    #[test]
+    fn clone_policy_checked_before_first_batch_and_stronger_bytes_stay_shared() {
+        let mut p = fresh();
+        let (v, f) = add(&mut p, 1, VolumeKind::File);
+        change(&mut p, v, 2);
+        sparse(&mut p, v, f, 0, 1);
+        let mut job = p.begin_clone(v, f, ROOT_OBJ, b"copy", ROOT, S).unwrap();
+        let ptr = p.file_reference(v, f, 0).unwrap().unwrap().0;
+        // Simulate an inconsistent in-memory target. Refuse even
+        // before publication advances the policy generation.
+        p.vol_mut(v).unwrap().room.copies = 1;
+        reject(&mut p, v, &mut job);
+        assert!(!p.has_background_work());
+        change(&mut p, v, 1);
+        let g = p.clone_file(v, f, ROOT_OBJ, b"copy", ROOT, S).unwrap();
+        let mut p = reopen(p);
+        assert_eq!(copies(&p, &ptr).len(), 2);
+        for id in [f, g] {
+            assert_eq!(p.file_reference(v, id, 0), Ok(Some((ptr, 2))));
+        }
+        clean(&mut p, "stronger shared data");
+    }
+}
