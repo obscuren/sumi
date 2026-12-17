@@ -256,6 +256,26 @@ Specify where device identity is obtained before using it to validate
 the ledger. If it comes from a selected root, keep selection provisional
 and read-only until identity agrees. Preserve both guard checks first.
 
+### Revision 6 fixture retirement after a failed repair
+
+A failed write, failed flush or lost device stops the session immediately.
+No retirement writes follow an uncertain write or flush. After an
+acknowledged flush, a failed direct readback triggers one more read of
+that same complete replica under the same ownership proof. Two failed
+readbacks confirm recurrence for that physical range. A successful retry
+does not authorize retirement or turn the original result into success.
+In all of these cases stop the writer and require fresh admission.
+
+Persist the full checksummed unit, with the prior ledger generation as
+the incident identifier, two observations and the final failure reason.
+Recheck both maintenance guards, the device identity and the exact prior
+ledger pair. Validate the complete new pair before writing. Write, flush
+and read back the low page, then the high page. Verify the pair again.
+Any interruption requires admission from disk. An intact old pair keeps
+its prior exclusions, an intact new pair applies the new exclusion and
+any disagreement stops mutation. The last available record or generation
+can persist a hold but cannot authorize further allocation.
+
 ## Evidence required before integration
 
 Use golden previous/new images, unsupported and mixed declarations,

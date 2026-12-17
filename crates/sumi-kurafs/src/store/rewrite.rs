@@ -10,6 +10,9 @@ use alloc::vec;
 pub(crate) enum Rewrite {
     /// The failed replica is durable and verified by a fresh read.
     Verified(Option<ReplicaFault>),
+    /// The write and flush were acknowledged, but the same physical
+    /// range failed two direct reads. Only the ledger may be updated.
+    Repeated(DamageKind),
     /// The target already verified. Nothing was written.
     AlreadyGood(Option<ReplicaFault>),
     /// No independent source supplied the bytes. Nothing was written.
@@ -61,7 +64,6 @@ impl<D: Disk> Store<D> {
                 let Some(bytes) = crate::check::finish(plan.read(self))? else {
                     return Ok(Rewrite::NoSource);
                 };
-                self.write_verified_replica(ptr, target, &bytes)?;
                 // The twin may have failed since the original observation.
                 // Keep its finding even when retained bytes repaired this copy.
                 let other = observed
@@ -69,7 +71,7 @@ impl<D: Disk> Store<D> {
                     .into_iter()
                     .flatten()
                     .find(|f| f.replica != bad.replica);
-                return Ok(Rewrite::Verified(other));
+                return self.write_verified_replica(ptr, target, &bytes, other);
             }
             Err(what) => return Err(crate::pool::damaged(ptr.addr, what)),
         };
@@ -85,8 +87,7 @@ impl<D: Disk> Store<D> {
         if a.abs_diff(b) < u64::from(ptr.blocks) {
             return Err(Error::Invalid);
         }
-        self.write_verified_replica(ptr, target, &bytes)?;
-        Ok(Rewrite::Verified(None))
+        self.write_verified_replica(ptr, target, &bytes, None)
     }
 
     #[cfg(test)]
@@ -101,7 +102,8 @@ impl<D: Disk> Store<D> {
         ptr: &BlockPtr,
         target: u64,
         bytes: &[u8],
-    ) -> Result<(), Error> {
+        other: Option<ReplicaFault>,
+    ) -> Result<Rewrite, Error> {
         if bytes.len() != usize::from(ptr.blocks) * BLOCK
             || blake3::hash(bytes).as_bytes() != &ptr.checksum
         {
@@ -111,11 +113,27 @@ impl<D: Disk> Store<D> {
         let mut readback = vec![0; bytes.len()];
         self.disk.write(off, bytes).map_err(Error::Disk)?;
         self.flush()?;
-        self.disk.read(off, &mut readback).map_err(Error::Disk)?;
-        if readback != bytes || blake3::hash(&readback).as_bytes() != &ptr.checksum {
-            return Err(crate::pool::damaged(ptr.addr, DamageKind::Checksum));
+        let mut verify = || match self.disk.read(off, &mut readback) {
+            Ok(()) if readback == bytes && blake3::hash(&readback).as_bytes() == &ptr.checksum => {
+                Ok(None)
+            }
+            Ok(()) => Ok(Some(DamageKind::Checksum)),
+            Err(crate::DiskError::Io) => Ok(Some(DamageKind::Unreadable)),
+            Err(e) => Err(Error::Disk(e)),
+        };
+        let Some(first) = verify()? else {
+            return Ok(Rewrite::Verified(other));
+        };
+        // One independent local check. A later good read does not
+        // retroactively acknowledge the repair, or justify retirement.
+        if let Some(what) = verify()? {
+            return Ok(Rewrite::Repeated(what));
         }
-        Ok(())
+        Err(if first == DamageKind::Unreadable {
+            Error::Disk(crate::DiskError::Io)
+        } else {
+            crate::pool::damaged(ptr.addr, first)
+        })
     }
 }
 
@@ -264,6 +282,61 @@ mod tests {
         }
 
         #[test]
+        fn transient_readback_neither_certifies_repair_nor_retires_the_target() {
+            struct Blink {
+                disk: SimDisk,
+                written: Option<u64>,
+                failures: u32,
+            }
+            impl Disk for Blink {
+                fn size(&self) -> u64 {
+                    self.disk.size()
+                }
+                fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+                    self.disk.read(off, buf)?;
+                    if self.written == Some(off) && self.failures == 0 {
+                        self.failures += 1;
+                        return Err(DiskError::Io);
+                    }
+                    Ok(())
+                }
+                fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+                    self.written = Some(off);
+                    self.disk.write(off, buf)
+                }
+                fn flush(&mut self) -> Result<(), DiskError> {
+                    self.disk.flush()
+                }
+            }
+            let (mut original, ptr, bad) = fixture(ChunkKind::DataDup, 1);
+            let [target, twin] = offsets(&original, &ptr);
+            original.disk_mut().corrupt(target, &[1]);
+            original.disk_mut().start_attempts();
+            let map = original.chunks().clone();
+            let mut s = Store::new(
+                Blink {
+                    disk: original.into_disk(),
+                    written: None,
+                    failures: 0,
+                },
+                map,
+            )
+            .unwrap();
+            assert_eq!(s.rewrite_twin(&ptr, bad), Err(Error::Disk(DiskError::Io)));
+            assert_eq!(
+                s.disk_mut().disk.take_attempts(),
+                [
+                    Read(target, BLOCK),
+                    Read(twin, BLOCK),
+                    Write(target, BLOCK),
+                    Flush,
+                    Read(target, BLOCK),
+                    Read(target, BLOCK)
+                ]
+            );
+        }
+
+        #[test]
         fn write_flush_and_readback_failures_never_claim_success_or_touch_the_source() {
             for case in ["cut", "refused", "flush", "lost", "unreadable"] {
                 let (mut s, ptr, bad) = fixture(ChunkKind::Meta, 1);
@@ -277,33 +350,33 @@ mod tests {
                     Write(target, BLOCK),
                 ];
                 let io = Error::Disk(DiskError::Io);
-                let error = match case {
+                let outcome = match case {
                     "cut" => {
                         d.arm_cut_after(0);
-                        Error::Disk(DiskError::Gone)
+                        Err(Error::Disk(DiskError::Gone))
                     }
                     "refused" => {
                         d.fail_writes(target, PAGE);
-                        io
+                        Err(io)
                     }
                     "flush" => {
                         d.fail_flush_after(0);
                         expected.push(Flush);
-                        io
+                        Err(io)
                     }
                     _ => {
                         // Acknowledged, but the device never installed the bytes.
                         d.lose_next_write_at = Some(target);
-                        expected.extend([Flush, Read(target, BLOCK)]);
+                        expected.extend([Flush, Read(target, BLOCK), Read(target, BLOCK)]);
                         if case == "unreadable" {
                             d.fail_reads(target, PAGE);
-                            io
+                            Ok(Rewrite::Repeated(DamageKind::Unreadable))
                         } else {
-                            crate::pool::damaged(ptr.addr, DamageKind::Checksum)
+                            Ok(Rewrite::Repeated(DamageKind::Checksum))
                         }
                     }
                 };
-                assert_eq!(s.rewrite_twin(&ptr, bad), Err(error), "{case}");
+                assert_eq!(s.rewrite_twin(&ptr, bad), outcome, "{case}");
                 assert_eq!(s.disk_mut().take_attempts(), expected, "{case}");
                 let start = source as usize;
                 assert_eq!(&s.disk().image()[start..start + BLOCK], &[0x6a; BLOCK]);

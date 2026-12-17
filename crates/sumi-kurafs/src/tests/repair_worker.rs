@@ -3,6 +3,7 @@
 #![cfg(feature = "stage6-fixtures")]
 
 mod fallback;
+mod quarantine;
 mod stale;
 
 use super::pool::{S, copies, opts};
@@ -247,7 +248,21 @@ fn failed_repair_stops_the_session_and_leaves_a_verified_source_after_power_loss
             .iter()
             .filter(|op| matches!(op, Attempt::Write(..)))
             .collect();
-        assert_eq!(writes, [&Attempt::Write(job.target, BLOCK)], "{fault}");
+        let mut expected = std::vec![Attempt::Write(job.target, BLOCK)];
+        if fault == "lost write" {
+            let device = crate::format::ledger::Device {
+                pool: opts(0).pool_uuid,
+                device: opts(0).device_uuid,
+                blocks: MIN_POOL_BYTES / PAGE,
+            };
+            expected.extend(
+                device
+                    .pages()
+                    .unwrap()
+                    .map(|at| Attempt::Write(at * PAGE, BLOCK)),
+            );
+        }
+        assert_eq!(writes, expected.iter().collect::<Vec<_>>(), "{fault}");
         assert_eq!(job.durable(job.source), CONTENT);
         let (retry, attempts) = job.step();
         assert_eq!(retry, Err(Error::Failed));

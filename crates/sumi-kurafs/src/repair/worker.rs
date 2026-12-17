@@ -198,6 +198,34 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
+    /// Record the full unit. A checksum for 128 KiB cannot identify a
+    /// particular bad sector. The incident is the ledger transition.
+    fn retire_replica(&mut self, request: Request, what: crate::DamageKind) -> Result<(), Error> {
+        use crate::format::ledger::{Device, Exclusion, Reason, publish};
+        if checked_header(self.store.disk_mut()) != Ok(self.label) {
+            return Err(Error::ReadOnly);
+        }
+        let device = Device {
+            pool: self.label.pool_uuid,
+            device: self.selected_device()?.uuid,
+            blocks: self.label.pool_blocks,
+        };
+        let current = self.store.chunks().ledger().clone();
+        let entry = Exclusion {
+            start: request.finding.fault.physical,
+            blocks: u64::from(request.finding.pointer.blocks),
+            incident: current.generation,
+            occurrences: 2,
+            reason: match what {
+                crate::DamageKind::Unreadable => Reason::Io,
+                crate::DamageKind::Checksum => Reason::Checksum,
+                _ => return Err(Error::Invalid),
+            },
+        };
+        publish::append(self.store.disk_mut(), device, &current, entry)?;
+        Ok(())
+    }
+
     fn complete_repair(
         &mut self,
         request: Request,
@@ -238,6 +266,19 @@ impl<D: Disk> Pool<D> {
                 } else {
                     Ok(RepairProgress::AlreadyGood)
                 }
+            }
+            Ok(Rewrite::Repeated(what)) => {
+                // Both readbacks followed an acknowledged flush and the
+                // original proof is still serialized. Stop the writer even
+                // on a successfully published hold. Only a fresh admission
+                // may use the changed allocator, or retry a different job.
+                self.failed = true;
+                self.retire_replica(request, what)?;
+                Err(if what == crate::DamageKind::Unreadable {
+                    Error::Disk(crate::DiskError::Io)
+                } else {
+                    crate::pool::damaged(f.pointer.addr, what)
+                })
             }
             Ok(Rewrite::NoSource) => {
                 self.store.repairs.require_rescan();

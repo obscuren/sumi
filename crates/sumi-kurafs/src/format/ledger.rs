@@ -17,6 +17,8 @@ use crate::{
 };
 use alloc::vec::Vec;
 
+pub(crate) mod publish;
+
 const HEADER: usize = 72;
 const ENTRY: usize = 32;
 pub const CAPACITY: usize = (SUM_AT - HEADER) / ENTRY;
