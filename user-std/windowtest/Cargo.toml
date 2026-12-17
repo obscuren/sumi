@@ -16,6 +16,7 @@ sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-abi = { path = "../../crates/sumi-abi" }
 
 [target.'cfg(target_os = "sumi")'.dependencies]
+sumi = { path = "../sumi" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 
 [lints.rust]

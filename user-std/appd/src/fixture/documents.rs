@@ -1,5 +1,5 @@
 //! The isolated UID-zero issuer owns this disposable Kura directory.
-//! Only the two approved read handles cross into the bundled client.
+//! Only the three approved read handles cross into the bundled client.
 use super::*;
 use appd::picker::{Failure, SaveAs, select};
 pub(super) fn exercise(
@@ -42,16 +42,14 @@ pub(super) fn exercise(
     let moved = format!("{path}/Moved.txt");
     fs::rename(&second, &moved).map_err(err)?;
     fs::write(&second, b"unapproved replacement").map_err(err)?;
-    let third = format!("{path}/Third.txt");
-    fs::write(&third, b"third file").map_err(err)?;
-    let other = select(
-        view,
-        raw(&folder()?),
-        "org.sumi.notes",
-        ["First.txt", "Third.txt"],
-    )
-    .map_err(err)?
-    .ok_or("missing other selection")?;
+    let pick_extra = |name: &str, bytes: &[u8]| {
+        fs::write(format!("{path}/{name}"), bytes).map_err(err)?;
+        select(view, raw(&folder()?), "org.sumi.notes", ["First.txt", name])
+            .map_err(err)?
+            .ok_or("missing other selection".to_owned())
+    };
+    let other = pick_extra("Third.txt", b"third file")?;
+    let running = pick_extra("Fourth.txt", b"fourth file")?;
     issuer_test(
         log,
         view,
@@ -59,10 +57,12 @@ pub(super) fn exercise(
         parent,
         "Notes.app",
         false,
-        Some([document, other]),
+        Some([document, other, running]),
     )?;
-    fs::remove_file(&third).map_err(err)?;
-    let _ = debug_write(log, "two document opens and reopen handled by one instance");
+    for name in ["Third.txt", "Fourth.txt"] {
+        fs::remove_file(format!("{path}/{name}")).map_err(err)?;
+    }
+    let _ = debug_write(log, "third document and reopen handled by same instance");
     require(fs::read(&second).map_err(err)? == b"unapproved replacement")?;
     fs::remove_file(&second).map_err(err)?;
     fs::rename(&moved, &second).map_err(err)?;

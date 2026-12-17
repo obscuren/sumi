@@ -449,11 +449,20 @@ pub(super) fn bar(log: Handle, view: Handle, parent: Handle) -> Check<()> {
     let new = switcher()?;
     receive(&new.0, 1)?;
     let _ = debug_write(log, "switcher replaced while cycling");
+    // Leave the bottom edge unclaimed until the next preview. The runner
+    // waits for the snapped client's full-height frame before cycling.
+    stop(next)?;
     require(receive(&new.0, 2)? == preview)?;
     let _ = debug_write(log, "switcher repeated preview");
     require(receive(&new.0, 3)? == preview)?;
     let _ = debug_write(log, "switcher activated preview on modifier release");
     stop(new)?;
+    let mut next = start()?;
+    expect(
+        &mut next.0,
+        [1, 2, 1, 0],
+        "bar rebound with active application",
+    )?;
     expect(
         &mut next.0,
         [1, 1, 1, 0],

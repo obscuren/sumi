@@ -930,8 +930,13 @@ pub(super) fn check(
             },
             Pause(150),
             Monitor("sendkey 2"),
-            // Select a second, distinct file before the issuer queues
-            // both opens and the bare launch on the same connection.
+            // Approve two more files separately before starting the client.
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey 2"),
             Expect {
                 tag: "dispd",
                 text: "protected review shown",
@@ -940,7 +945,11 @@ pub(super) fn check(
             Monitor("sendkey 2"),
             Expect {
                 tag: "appd",
-                text: "two document opens and reopen handled by one instance",
+                text: "first two documents handled by one instance",
+            },
+            Expect {
+                tag: "appd",
+                text: "third document and reopen handled by same instance",
             },
             Expect {
                 tag: "appd",
@@ -1194,6 +1203,17 @@ pub(super) fn check(
                 tag: "windowtest",
                 text: "presented 3",
             },
+            // Follow one client's configure serials. Its frame consumes
+            // 8×32 pixels and the mapped panel reserves 30 more rows.
+            Monitor("sendkey meta_l-left"),
+            Expect {
+                tag: "windowd",
+                text: if large {
+                    "size=952x1138 serial=2"
+                } else {
+                    "size=632x738 serial=2"
+                },
+            },
             Monitor("sendkey d"),
             Expect {
                 tag: "appd",
@@ -1209,6 +1229,14 @@ pub(super) fn check(
                 tag: "appd",
                 text: "switcher replaced while cycling",
             },
+            Expect {
+                tag: "windowd",
+                text: if large {
+                    "size=952x1168 serial=3"
+                } else {
+                    "size=632x768 serial=3"
+                },
+            },
             Pause(920),
             Monitor("sendkey meta_l-tab 1250"),
             Expect {
@@ -1219,6 +1247,24 @@ pub(super) fn check(
             Expect {
                 tag: "appd",
                 text: "switcher activated preview on modifier release",
+            },
+            Expect {
+                tag: "windowd",
+                text: if large {
+                    "size=952x1138 serial=4"
+                } else {
+                    "size=632x738 serial=4"
+                },
+            },
+            // Panel FrameDone can race the resized client's commit.
+            Await {
+                tag: "appd",
+                text: "bar rebound with active application",
+            },
+            Monitor("sendkey meta_l-down"),
+            Expect {
+                tag: "windowd",
+                text: "size=480x300 serial=5",
             },
             Pause(150),
             Monitor("sendkey f4"),
@@ -1632,6 +1678,15 @@ pub(super) fn check(
                 },
                 Pause(200),
                 Monitor("sendkey b"),
+                Expect {
+                    tag: "appd",
+                    text: "installed Snow subscribed to geometry",
+                },
+                Monitor("sendkey f5"),
+                Expect {
+                    tag: "appd",
+                    text: "private bookmark rejected replacement after reboot",
+                },
                 Expect {
                     tag: "appd",
                     text: "running overlay lost only the reset permission",

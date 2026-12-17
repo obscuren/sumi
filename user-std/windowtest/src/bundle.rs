@@ -208,6 +208,41 @@ fn tray(mut c: Connection, start: Launch) -> Result<(), Error> {
     }
     Ok(())
 }
+// The first two launches precede reboot. Only the third launch receives
+// the extra Reopen before live permission reset.
+fn remembered_document() -> Result<(), Error> {
+    use std::fs;
+    use sumi::document::{Document, selected::Files};
+    const PATH: &str = "/data/remembered.txt";
+    const TOKEN: &str = "/data/bookmark";
+    let mut files = Files::default();
+    if !std::path::Path::new(TOKEN)
+        .try_exists()
+        .map_err(|_| Error::Invalid)?
+    {
+        fs::write(PATH, b"remembered").map_err(|_| Error::Invalid)?;
+        let file = Files::file("remembered.txt").map_err(|_| Error::Invalid)?;
+        let doc = Document::open(&mut files, file).map_err(|_| Error::Invalid)?;
+        fs::write(TOKEN, doc.bookmark().map_err(|_| Error::Invalid)?)
+            .map_err(|_| Error::Invalid)?;
+    }
+    Ok(())
+}
+fn reject_replacement() -> Result<(), Error> {
+    use std::fs;
+    use sumi::document::{Document, Error::Stale, selected::Files};
+    let mut files = Files::default();
+    let token = fs::read("/data/bookmark").map_err(|_| Error::Invalid)?;
+    let handle = files.restore(&token).map_err(|_| Error::Invalid)?;
+    let path = "/data/remembered.txt";
+    fs::rename(path, "/data/old.txt").map_err(|_| Error::Invalid)?;
+    // Equal bytes and a different object, with the old object still live.
+    fs::write(path, b"remembered").map_err(|_| Error::Invalid)?;
+    check(matches!(Document::open(&mut files, handle), Err(Stale)))?;
+    check(matches!(files.restore(&token), Err(Stale)))?;
+    check(fs::read(path).map_err(|_| Error::Invalid)? == b"remembered")
+}
+
 pub fn run() -> Result<(), Error> {
     use std::os::sumi::startup;
     let mut names = startup::names();
@@ -250,6 +285,9 @@ pub fn run() -> Result<(), Error> {
             check(previous == exe.as_bytes())?
         }
         fs::write(path, exe.as_bytes()).map_err(|_| Error::Invalid)?;
+        if exe == "bin/snow" {
+            remembered_document()?;
+        }
         if exe == "bin/notes" {
             check(fs::read("/resources/icon").map_err(|_| Error::Invalid)? == b"original")?;
             check(
@@ -293,7 +331,10 @@ pub fn run() -> Result<(), Error> {
         check(w.role(BACKGROUND, 0, 0) == Err(sumi_proto::UNAVAILABLE))?;
         check(w.observe(LIST, TITLES | GEOMETRY, 0, 0) == Err(sumi_proto::UNAVAILABLE))?;
         if snow {
-            w.observe(LIST, GEOMETRY, 0, 0)
+            for field in [IDENTITY, INSPECT] {
+                check(w.observe(LIST, GEOMETRY | field, 0, 0) == Err(sumi_proto::UNAVAILABLE))?;
+            }
+            w.observe(SUBSCRIBE, GEOMETRY, 0, 0)
                 .map_err(|_| Error::Invalid)?;
             w.role(OVERLAY, 20, 20).map_err(|_| Error::Invalid)?;
         } else {
@@ -332,7 +373,7 @@ pub fn run() -> Result<(), Error> {
         optional(window.as_mut().ok_or(Error::Invalid)?, &c, until)?;
     }
     let deliveries: &[Intent] = if first == Intent::Documents {
-        &[first, first, Intent::Reopen]
+        &[first, first, first, Intent::Reopen]
     } else {
         &[first, Intent::Reopen]
     };
@@ -346,10 +387,11 @@ pub fn run() -> Result<(), Error> {
                     let Some(f) = work.transfer.as_ref() else {
                         return Reply::Failed;
                     };
-                    let payload: &[u8] = if index == 0 {
-                        b"only the second file"
-                    } else {
-                        b"third file"
+                    let payload: &[u8] = match index {
+                        0 => b"only the second file",
+                        1 => b"third file",
+                        2 => b"fourth file",
+                        _ => return Reply::Failed,
                     };
                     use std::os::sumi::handle::AsRawHandle;
                     let h = sumi_rt::Handle(f.as_raw_handle());
@@ -378,7 +420,17 @@ pub fn run() -> Result<(), Error> {
         match c.receive(until) {
             Ok(work) => {
                 check(work.intent == Intent::Reopen && work.transfer.is_none())?;
+                reject_replacement()?;
+                let revision = snow_neighbour(w, until)?;
+                c.complete(work.request, Reply::Handled)?;
+                let work = c.receive(until)?;
+                check(work.intent == Intent::Reopen && work.transfer.is_none())?;
+                let reset = next_windows(w, until)?;
+                check(
+                    reset.reason == RESYNC && reset.items.is_empty() && reset.revision > revision,
+                )?;
                 check(w.observe(LIST, GEOMETRY, 0, 0) == Err(sumi_proto::UNAVAILABLE))?;
+                check(w.observe(SUBSCRIBE, GEOMETRY, 0, 0) == Err(sumi_proto::UNAVAILABLE))?;
                 w.role(OVERLAY, 30, 30).map_err(|_| Error::Invalid)?;
                 c.complete(work.request, Reply::Handled)?;
             }
@@ -390,4 +442,50 @@ pub fn run() -> Result<(), Error> {
         w.destroy().map_err(|_| Error::Invalid)?;
     }
     Ok(())
+}
+
+fn next_windows(
+    w: &mut sumi_window::Window,
+    until: u64,
+) -> Result<sumi_proto::window::desktop::Windows, Error> {
+    while sumi_rt::clock_get() < until {
+        match w.poll().map_err(|_| Error::Invalid)? {
+            Some(sumi_window::Event::Windows(v)) => return Ok(v),
+            Some(_) => (),
+            None => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+    Err(Error::TimedOut)
+}
+
+/// Reboot fixture only. The runner starts a client after Snow registers.
+fn snow_neighbour(w: &mut sumi_window::Window, until: u64) -> Result<u64, Error> {
+    use sumi_proto::window::{desktop::*, watch::ReadTile};
+    let initial = next_windows(w, until)?;
+    check(initial.reason == SNAPSHOT && initial.items.is_empty())?;
+    let change = next_windows(w, until)?;
+    check(change.reason == UPDATE && change.revision > initial.revision)?;
+    let [item] = &change.items[..] else {
+        return Err(Error::Invalid);
+    };
+    check(item.fields() == GEOMETRY && item.visible && item.id != w.identity().1)?;
+    let tile = ReadTile {
+        epoch: 1,
+        target: item.id,
+        revision: 0,
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+    };
+    check(w.capture(tile).map(drop) == Err(sumi_proto::UNAVAILABLE))?;
+    w.observe(UNSUBSCRIBE, GEOMETRY, 0, 0)
+        .map_err(|_| Error::Invalid)?;
+    w.observe(SUBSCRIBE, GEOMETRY, 0, 0)
+        .map_err(|_| Error::Invalid)?;
+    let fresh = next_windows(w, until)?;
+    check(
+        fresh.reason == SNAPSHOT && fresh.items == change.items && fresh.revision > change.revision,
+    )?;
+    Ok(fresh.revision)
 }

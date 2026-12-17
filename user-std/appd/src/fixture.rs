@@ -33,7 +33,7 @@ fn issuer_test(
     parent: Handle,
     name: &'static str,
     reset: bool,
-    documents: Option<[std::os::sumi::handle::OwnedHandle; 2]>,
+    documents: Option<[std::os::sumi::handle::OwnedHandle; 3]>,
 ) -> Result<(), String> {
     use sumi_proto::app::control::{Answer, Open, ResultCode, SIZE};
     use sumi_rt::{
@@ -43,11 +43,10 @@ fn issuer_test(
     let (local, remote) = channel_create().map_err(err)?;
     let (local, remote) = (own(local), own(remote));
     let worker = std::thread::spawn(move || -> Result<(), String> {
-        let mut b = [0; SIZE];
-        // Queue both opens and a bare launch before collecting any replies.
-        let last = if documents.is_some() { 4 } else { 3 };
+        let last = if documents.is_some() { 5 } else { 3 };
         let mut files = documents.into_iter().flatten();
-        for serial in 1..=last {
+        let mut send = |serial| -> Result<(), String> {
+            let mut b = [0; SIZE];
             let document = if serial == 1 { None } else { files.next() };
             let n = Open {
                 serial,
@@ -68,9 +67,15 @@ fn issuer_test(
             } else {
                 channel_write(raw(&remote), &b[..n], &[]).map_err(err)?;
             }
+            Ok(())
+        };
+        // Pipeline the first two opens before reading either reply.
+        for serial in 1..=3 {
+            send(serial)?;
         }
         let mut first = None;
         for id in 1..=last {
+            let mut b = [0; SIZE];
             wait_one(
                 raw(&remote),
                 SIG_READABLE | SIG_PEER_CLOSED,
@@ -95,8 +100,16 @@ fn issuer_test(
                 }
                 _ => require(a.result == ResultCode::Handled && first == Some(a.instance))?,
             }
+            if id == 3 && last == 5 {
+                // Both documents have been handled by the same ready client.
+                // Submit a third document while running, then a bare launch.
+                let _ = debug_write(log, "first two documents handled by one instance");
+                send(4)?;
+                send(5)?;
+            }
         }
         if reset {
+            let _ = debug_write(log, "installed Snow subscribed to geometry");
             revoke(raw(&remote), first.ok_or("no instance")?)?;
         }
         Ok(())
@@ -107,10 +120,7 @@ fn issuer_test(
         .join()
         .map_err(|_| "issuer thread failed".to_owned())??;
     result.map_err(err)?;
-    let _ = debug_write(
-        log,
-        "issuer missing bundle refused and two launches coalesced",
-    );
+    let _ = debug_write(log, "issuer missing bundle refused and requests coalesced");
     Ok(())
 }
 fn revoke(h: Handle, instance: u64) -> Result<(), String> {
@@ -146,7 +156,26 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
         }
     }
     let index = index.ok_or("no Snow record")?;
-    for (serial, expected) in [(20, GEOMETRY | OVERLAY), (23, OVERLAY)] {
+    let reopen = |serial, b: &mut [u8]| -> Result<(), String> {
+        let n = Open {
+            serial,
+            target: instance,
+            directory: "Snow.app",
+            intent: Intent::Reopen,
+        }
+        .encode(b)
+        .map_err(err)?;
+        let n = exchange(b, n)?;
+        let answer = Answer::decode(&b[..n]).map_err(err)?;
+        require(
+            answer.serial == serial
+                && answer.instance == instance
+                && answer.result == ResultCode::Handled,
+        )
+    };
+    // Snow verifies the newly mapped neighbour before the permission reset.
+    reopen(20, &mut b)?;
+    for (serial, expected) in [(21, GEOMETRY | OVERLAY), (24, OVERLAY)] {
         let n = Query {
             serial,
             op: Operation::List(index),
@@ -162,10 +191,10 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
                 && r.live == expected
                 && r.denied == 0,
         )?;
-        if serial == 20 {
-            for (number, expected) in [(21, ResultCode::Stale), (22, ResultCode::Reset)] {
+        if serial == 21 {
+            for (number, expected) in [(22, ResultCode::Stale), (23, ResultCode::Reset)] {
                 let mut id = r.identity;
-                if number == 21 {
+                if number == 22 {
                     id.code[0] ^= 1
                 }
                 let mut buf = [0; SIZE];
@@ -181,19 +210,7 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
             }
         }
     }
-    let n = Open {
-        serial: 24,
-        target: instance,
-        directory: "Snow.app",
-        intent: Intent::Reopen,
-    }
-    .encode(&mut b)
-    .map_err(err)?;
-    let n = exchange(&mut b, n)?;
-    let answer = Answer::decode(&b[..n]).map_err(err)?;
-    require(
-        answer.serial == 24 && answer.instance == instance && answer.result == ResultCode::Handled,
-    )
+    reopen(25, &mut b)
 }
 // init launches this isolated disposable test issuer as UID zero.
 fn checkpoint() -> Result<(), String> {
@@ -250,7 +267,10 @@ fn restored(root: Handle) -> Result<bool, String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    require(fs::read(dir.join(format!("state-{state}/identity"))).map_err(err)? == b"bin/snow")?;
+    let private = dir.join(format!("state-{state}"));
+    require(fs::read(private.join("identity")).map_err(err)? == b"bin/snow")?;
+    require(fs::read(private.join("remembered.txt")).map_err(err)? == b"remembered")?;
+    require(private.join("bookmark").is_file())?;
     let set = pin_static(root, entry, 8 << 20, until).map_err(err)?;
     require(rec.manifest == set.source() && rec.code == set.digest())?;
     let rights = Rights::from([Scope::Overlay, Scope::Geometry(None)]);
@@ -471,6 +491,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
         let _ = debug_write(log, "Kura policy recovered for verified overlay");
         trigger::wait_for_reset(outgoing)?;
         issuer_test(log, view, raw(&root), parent, "Snow.app", true, None)?;
+        let _ = debug_write(log, "private bookmark rejected replacement after reboot");
         let _ = debug_write(log, "running overlay lost only the reset permission");
         return Ok(());
     }
