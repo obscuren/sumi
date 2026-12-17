@@ -167,6 +167,8 @@ impl Launcher {
             .collect();
         self.all = rows;
         self.filter();
+        // A temporary empty list cannot count as a fresh user selection.
+        self.stale = stale;
         if let Some((id, draft)) = old {
             if let Some(i) = self
                 .matches
@@ -175,7 +177,6 @@ impl Launcher {
             {
                 self.selected = i;
                 self.explicit = explicit;
-                self.stale = stale;
             } else {
                 self.stale = true;
             }

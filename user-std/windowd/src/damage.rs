@@ -38,7 +38,9 @@ pub(super) fn between(l: &AttachedDesktop, old: Option<Scene>, new: Scene) -> Da
         }
     }
     if old.menu != new.menu {
-        add(&mut rects, full, crate::menu::Menu::bounds(l));
+        for menu in [old.menu, new.menu].into_iter().flatten() {
+            add(&mut rects, full, menu.bounds);
+        }
     }
     if old.cursor() != new.cursor() || old.buttons != new.buttons || old.picking != new.picking {
         add(&mut rects, full, old.cursor());

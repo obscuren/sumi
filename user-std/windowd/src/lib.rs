@@ -436,16 +436,58 @@ impl Desk {
                 self.spaces.consume(e.code);
                 continue;
             }
+            match (e.kind, e.code) {
+                (REL, 0 | 1) if self.pointer.mode == sumi_proto::window::RELATIVE => (),
+                (REL, 0) => scene.x = scene.x.saturating_add_signed(e.value).min(layout.width - 1),
+                (REL, 1) => {
+                    scene.y = scene
+                        .y
+                        .saturating_add_signed(e.value)
+                        .min(layout.height - 1)
+                }
+                _ => {}
+            }
+            // A panel or tray drag owns its release until capture ends.
+            if self.pointer.capture.is_some()
+                && e.kind == sumi_proto::input::KEY
+                && e.code == 0x29
+                && e.value == 1
+                && e.mods == sumi_proto::screen::mods::SUPER
+            {
+                self.spaces.consume(e.code);
+                continue;
+            }
+            // A menu consumes releases. If focus and client capture did
+            // not already reset the input epoch, retire outstanding presses.
+            let finish_input = |scene: &Scene,
+                                lost_capture: bool,
+                                held: &mut [u64; 4],
+                                routes: &mut Vec<(u64, Routing)>| {
+                if old != key(scene) || lost_capture {
+                    *held = [0; 4];
+                } else if scene.menu.is_some() && *held != [0; 4] {
+                    *held = [0; 4];
+                    if let Some(id) = old {
+                        routes.push((
+                            id,
+                            Routing {
+                                actions: vec![Action::Focus(true)],
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
+            };
             if self
                 .spaces
                 .shortcut(scene, layout, e, &mut self.grab, &mut routes)
             {
-                if old != key(scene)
-                    || scene.menu.is_some()
-                    || captured && matches!(self.grab, Grab::None)
-                {
-                    self.held = [0; 4];
-                }
+                finish_input(
+                    scene,
+                    captured && matches!(self.grab, Grab::None),
+                    &mut self.held,
+                    &mut routes,
+                );
                 continue;
             }
             if let Some(action) = self.controls.shortcut(e) {
@@ -466,14 +508,6 @@ impl Desk {
                 }
             }
             match (e.kind, e.code) {
-                (REL, 0 | 1) if self.pointer.mode == sumi_proto::window::RELATIVE => (),
-                (REL, 0) => scene.x = scene.x.saturating_add_signed(e.value).min(layout.width - 1),
-                (REL, 1) => {
-                    scene.y = scene
-                        .y
-                        .saturating_add_signed(e.value)
-                        .min(layout.height - 1)
-                }
                 (BUTTON, 1..=3) => {
                     let bit = 1 << (e.code - 1);
                     match e.value {
@@ -596,11 +630,9 @@ impl Desk {
                     .is_some_and(|shown| shown.layers.visible(id))
             {
                 self.spaces
-                    .apply(scene, layout, command, &mut self.grab, &mut routes);
+                    .apply(scene, layout, command, None, &mut self.grab, &mut routes);
             }
-            if old != key(scene) {
-                self.held = [0; 4];
-            }
+            finish_input(scene, false, &mut self.held, &mut routes);
         }
         routes
     }

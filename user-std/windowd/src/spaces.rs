@@ -14,6 +14,8 @@ use sumi_proto::{
 mod manage;
 pub(super) enum Command {
     Place(u8),
+    FrameMenu,
+    MoveNext,
     Select(u16, bool),
 }
 impl Command {
@@ -151,6 +153,13 @@ impl Spaces {
         }
         s.focused = s.layers.top().is_some();
     }
+    fn move_family(&mut self, front: Option<u64>, desktop: u8) {
+        for w in &mut self.history {
+            if Some(w.normal.owner(w.id)) == front {
+                w.desktop = desktop;
+            }
+        }
+    }
     fn select(&mut self, key: u16, shift: bool, front: Option<u64>) {
         let front = front.map(|id| self.root(id));
         match (key, shift) {
@@ -160,13 +169,7 @@ impl Spaces {
                     return;
                 }
                 if shift {
-                    for w in self
-                        .history
-                        .iter_mut()
-                        .filter(|w| Some(w.normal.owner(w.id)) == front)
-                    {
-                        w.desktop = n;
-                    }
+                    self.move_family(front, n);
                 } else {
                     self.current = n;
                 }
@@ -276,13 +279,30 @@ impl Spaces {
         out: &mut Vec<(u64, Routing)>,
     ) -> bool {
         if e.kind != KEY {
-            if s.menu.is_some() {
-                if e.kind == sumi_proto::input::BUTTON && e.value == 1 {
-                    s.menu = None;
+            let Some(menu) = s.menu.as_mut() else {
+                return false;
+            };
+            let choice = match (e.kind, e.code, e.value) {
+                (REL, 0 | 1, _) => {
+                    menu.point(s.x, s.y);
+                    None
                 }
-                return true;
+                (BUTTON, 1, 1) => menu.button(s.x, s.y, true),
+                (BUTTON, _, 1) => Some(0),
+                (BUTTON, 1..=3, 0) => {
+                    s.buttons &= !(1 << (e.code - 1));
+                    if e.code == 1 {
+                        menu.button(s.x, s.y, false)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(choice) = choice {
+                self.menu_action(s, l, choice, grab, out);
             }
-            return false;
+            return true;
         }
         if e.code >= 256 {
             return s.menu.is_some();
@@ -300,45 +320,8 @@ impl Spaces {
                 return true;
             }
             *word |= bit;
-            let id = menu.id;
-            let Some(choice) = menu.choose(e.code) else {
-                return true;
-            };
-            s.menu = None;
-            if s.layers.top().map(|l| l.image.surface) != Some(id) {
-                return true;
-            }
-            match choice {
-                6 | 0x1b => out.push((
-                    id,
-                    Routing {
-                        actions: vec![if choice == 6 {
-                            Action::Close
-                        } else {
-                            Action::Dismiss
-                        }],
-                        ..Default::default()
-                    },
-                )),
-                0x11 => {
-                    self.select(0x10, false, Some(id));
-                    self.rebuild(s);
-                }
-                9 | 0x15 => {
-                    if let Some(layer) = s.layers.top_mut()
-                        && let Some(g) =
-                            self.place(layer, l, if choice == 9 { FULLSCREEN } else { NORMAL })
-                    {
-                        out.push((
-                            id,
-                            Routing {
-                                geometry: Some(g),
-                                ..Default::default()
-                            },
-                        ));
-                    }
-                }
-                _ => {}
+            if let Some(choice) = menu.choose(e.code) {
+                self.menu_action(s, l, choice, grab, out);
             }
             return true;
         }
@@ -379,7 +362,7 @@ impl Spaces {
                     ));
                 }
                 *grab = Grab::None;
-                s.menu = Some(crate::menu::Menu { id, selected: 0 });
+                s.menu = Some(crate::menu::Menu::new(id, l, self.bottom, None));
             }
             return true;
         }
@@ -400,8 +383,48 @@ impl Spaces {
             _ => return false,
         };
         *word |= bit;
-        self.apply(s, l, command, grab, out);
+        self.apply(s, l, command, None, grab, out);
         true
+    }
+
+    fn menu_action(
+        &mut self,
+        s: &mut Scene,
+        l: &AttachedDesktop,
+        choice: u16,
+        grab: &mut Grab,
+        out: &mut Vec<(u64, Routing)>,
+    ) {
+        let Some(menu) = s.menu.take() else {
+            return;
+        };
+        let id = menu.id;
+        if s.layers.top().map(|layer| layer.image.surface) != Some(id) {
+            return;
+        }
+        let command = match choice {
+            6 | 0x1b => {
+                out.push((
+                    id,
+                    Routing {
+                        actions: vec![if choice == 6 {
+                            Action::Close
+                        } else {
+                            Action::Dismiss
+                        }],
+                        ..Default::default()
+                    },
+                ));
+                return;
+            }
+            0x11 => Command::MINIMIZE,
+            9 => Command::Place(FULLSCREEN),
+            0x15 => Command::Place(NORMAL),
+            0x10 => Command::Place(MAXIMIZED),
+            0x1a => Command::MoveNext,
+            _ => return,
+        };
+        self.apply(s, l, command, Some(id), grab, out);
     }
 
     pub(super) fn apply(
@@ -409,6 +432,7 @@ impl Spaces {
         s: &mut Scene,
         l: &AttachedDesktop,
         command: Command,
+        menu_target: Option<u64>,
         grab: &mut Grab,
         out: &mut Vec<(u64, Routing)>,
     ) {
@@ -419,11 +443,25 @@ impl Spaces {
                 .map(|w| w.image.surface)
         };
         let old = key(s);
+        // A keyboard menu can target the top layer without giving it focus.
+        let target = menu_target.or(old);
         let captured = matches!(grab, Grab::Client(_));
         *grab = Grab::None;
         match command {
+            Command::MoveNext => {
+                self.move_family(
+                    target.map(|id| self.root(id)),
+                    self.current % self.count + 1,
+                );
+                self.rebuild(s);
+            }
+            Command::FrameMenu => {
+                if let Some(id) = target {
+                    s.menu = Some(crate::menu::Menu::new(id, l, self.bottom, Some((s.x, s.y))));
+                }
+            }
             Command::Place(mode) => {
-                if let Some(id) = old
+                if let Some(id) = target
                     && let Some(layer) = s.layers.top_mut()
                     && let Some(g) = self.place(layer, l, mode)
                 {
@@ -437,7 +475,7 @@ impl Spaces {
                 }
             }
             Command::Select(code, shift) => {
-                self.select(code, shift, old);
+                self.select(code, shift, target);
                 self.rebuild(s);
             }
         }

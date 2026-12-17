@@ -197,7 +197,21 @@ pub(crate) fn check_machine(
     let starts: Vec<_> = (1..=5)
         .map(|i| format!("shelltest logged in on {i} (session {})", i + 1))
         .collect();
-    let mut steps = vec![
+    let seats: Vec<_> = (1..=5)
+        .map(|n| {
+            (
+                format!("front {n} matches its buffer"),
+                shot(&format!("console-{n}-login")),
+                shot(&format!("console-{n}-shell")),
+            )
+        })
+        .collect();
+    // Reject even a brief text-seat takeover before the first greeter.
+    let mut steps: Vec<_> = seats
+        .iter()
+        .map(|(text, _, _)| Forbid { tag: "dispd", text })
+        .collect();
+    steps.extend([
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
@@ -228,6 +242,13 @@ pub(crate) fn check_machine(
             tag: "dispd",
             text: "protected form Entry",
         },
+    ]);
+    steps.extend(
+        seats
+            .iter()
+            .map(|(text, _, _)| Allow { tag: "dispd", text }),
+    );
+    steps.extend([
         Monitor(&entry),
         Type("shelltest\n"),
         Secret(qemu::Protected("wrong\n")),
@@ -244,7 +265,10 @@ pub(crate) fn check_machine(
             text: "front 1 matches its buffer",
         },
         Monitor("sendkey ctrl-alt-f6"),
-        Pause(300),
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
         // The physical keys spell shelltest under US Dvorak. Switching
         // back with a partial password must discard it and preserve focus.
         Monitor("sendkey f8"),
@@ -467,7 +491,7 @@ pub(crate) fn check_machine(
         Pause(430),
         Type("exit\n"),
         Pause(550),
-    ];
+    ]);
     // Open a third terminal from the panel after the search result has exited.
     steps.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
     steps.extend([
@@ -529,17 +553,23 @@ pub(crate) fn check_machine(
         },
         Pause(400),
     ]);
-    for (key, started) in keys.iter().zip(&starts) {
+    for ((key, started), (front, prompt, shell)) in keys.iter().zip(&starts).zip(&seats) {
         steps.extend([
             Monitor(key),
+            Expect {
+                tag: "dispd",
+                text: front,
+            },
             Pause(300),
+            Monitor(prompt),
             Type("shelltest\n"),
             pass,
             Expect {
                 tag: "logind",
                 text: started,
             },
-            Pause(200),
+            Pause(400),
+            Monitor(shell),
         ]);
     }
     steps.extend([

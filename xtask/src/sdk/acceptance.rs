@@ -176,6 +176,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let after = shot("after-watch");
     let maximized = shot("maximized");
     let normal_frame = shot("normal-frame");
+    let frame_menu = shot("frame-menu");
     let pointer_menu = shot("pointer-menu");
     let range_menu = shot("range-menu");
     let outside = shot("outside-dismissal");
@@ -773,6 +774,30 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             focus_editor(&mut resume);
             resume.extend([
                     Monitor(&after_reboot),
+                    // The compositor owns title-bar context menus in both modes.
+                    // From (835,550) to (276,96) on the restored title bar.
+                    Monitor("mouse_move -110 -110"),
+                    Monitor("mouse_move -110 -110"),
+                    Monitor("mouse_move -110 -110"),
+                    Monitor("mouse_move -110 -110"),
+                    Monitor("mouse_move -110 0"),
+                    Monitor("mouse_move -9 -14"),
+                    Monitor("mouse_button 2"),
+                    Pause(160),
+                    Monitor("mouse_button 0"),
+                    Pause(450),
+                    Monitor(&frame_menu),
+                    Monitor("sendkey m"),
+                    Expect { tag: "windowd", text: "size=1912x1138 serial=2" },
+                    Pause(450),
+                    Monitor("mouse_move 0 -80"),
+                    Monitor("mouse_button 2"),
+                    Pause(160),
+                    Monitor("mouse_button 0"),
+                    Pause(450),
+                    Monitor("sendkey r"),
+                    Expect { tag: "windowd", text: "size=800x600 serial=3" },
+                    Pause(450),
                     Monitor("sendkey ctrl-end"),
                     Pause(300),
                     Type("restored after reboot\n"),

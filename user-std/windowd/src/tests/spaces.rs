@@ -397,3 +397,194 @@ fn legacy_frame_offers_minimize_without_unsupported_resize_policy() {
     assert_eq!(g.hit(r.x + r.w - 36, r.y + 16), Hit::Minimize);
     assert_eq!(g.hit(r.x + r.w - 56, r.y + 16), Hit::Title);
 }
+
+#[test]
+fn frame_menu_selects_the_clicked_window_and_consumes_pointer_input() {
+    let (mut d, l) = mapped();
+    let mut image = d.scene.unwrap().layers.top().unwrap().image;
+    image.surface = 10;
+    image.geometry.content.y += 120;
+    d.publish(&l, image, "Other", vec![0; 480 * 300]).unwrap();
+    assert!(d.focused(10));
+    let (x, y) = d.pointer();
+    let open = batch(1, &[(BUTTON, 2, 1), (BUTTON, 2, 0)]);
+    present_menu_target(&mut d, &l);
+    let routes = d.input(&l, &open);
+    assert!(d.menu_open() && d.focused(9));
+    assert!(
+        routes
+            .iter()
+            .flat_map(|(_, r)| &r.actions)
+            .all(|a| matches!(a, Action::Focus(_)))
+    );
+    // Close is the fourth row after the header.
+    let click = batch(
+        1,
+        &[(REL, 0, 20), (REL, 1, 115), (BUTTON, 1, 1), (BUTTON, 1, 0)],
+    );
+    let routes = d.input(&l, &click);
+    assert_eq!(d.pointer(), (x + 20, y + 115));
+    assert!(!d.menu_open());
+    assert_eq!(
+        routes
+            .iter()
+            .flat_map(|(id, r)| r.actions.iter().map(move |a| (*id, a)))
+            .filter(|(_, a)| matches!(a, Action::Close))
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        [9]
+    );
+    assert!(
+        routes
+            .iter()
+            .all(|(_, r)| r.actions.iter().all(|a| !matches!(a, Action::Input(_))))
+    );
+}
+
+#[test]
+fn frame_menu_cancels_drag_outside_click_and_target_loss() {
+    let (mut d, l) = mapped();
+    present_menu_target(&mut d, &l);
+    d.input(
+        &l,
+        &batch(1, &[(BUTTON, 2, 1), (REL, 0, 23), (BUTTON, 2, 0)]),
+    );
+    assert!(!d.menu_open());
+    let open = batch(1, &[(BUTTON, 2, 1), (BUTTON, 2, 0)]);
+    d.input(&l, &open);
+    assert!(d.menu_open());
+    let routes = d.input(
+        &l,
+        &batch(
+            1,
+            &[(REL, 0, -60), (REL, 1, 60), (BUTTON, 1, 1), (BUTTON, 1, 0)],
+        ),
+    );
+    assert!(!d.menu_open());
+    assert!(routes.iter().all(|(_, r)| r.actions.is_empty()));
+    d.input(&l, &batch(1, &[(REL, 1, -60)]));
+    d.input(&l, &open);
+    assert!(d.menu_open());
+    d.remove_surface(9);
+    assert!(!d.menu_open());
+}
+
+fn present_menu_target(d: &mut Desk, l: &AttachedDesktop) {
+    let mut seat = vec![0; (l.stride * l.height) as usize];
+    let f = d.paint(l, &mut seat).unwrap().unwrap();
+    ack(d, f, true);
+}
+
+#[test]
+fn frame_menu_maximises_and_moves_beyond_four_workspaces() {
+    let (mut d, l) = mapped();
+    d.set_desktops(6).unwrap();
+    chord(&mut d, &l, 0x29, false);
+    let actions = d.input(&l, &batch(1, &[(KEY, 0x10, 1), (KEY, 0x10, 0)]));
+    assert_eq!(actions[0].1.geometry.unwrap().mode, MAXIMIZED);
+    for desktop in 1..=5 {
+        chord(&mut d, &l, 0x29, false);
+        let actions = d.input(&l, &batch(1, &[(KEY, 0x1a, 1), (KEY, 0x1a, 0)]));
+        assert!(matches!(
+            actions[0].1.actions.as_slice(),
+            [Action::Focus(false)]
+        ));
+        assert_eq!(d.front(), None);
+        chord(&mut d, &l, 0x2b, false);
+        assert!(d.focused(9));
+        assert_eq!(d.desktop(), desktop + 1);
+    }
+}
+
+#[test]
+fn frame_menu_requires_matching_release_for_close() {
+    let (mut d, l) = mapped();
+    present_menu_target(&mut d, &l);
+    let press = batch(
+        1,
+        &[
+            (BUTTON, 2, 1),
+            (BUTTON, 2, 0),
+            (REL, 0, 20),
+            (REL, 1, 115),
+            (BUTTON, 1, 1),
+        ],
+    );
+    let actions = d.input(&l, &press);
+    assert!(d.menu_open());
+    assert!(actions.iter().all(|(_, r)| r.actions.is_empty()));
+    let actions = d.input(&l, &batch(1, &[(REL, 1, 26), (BUTTON, 1, 0)]));
+    assert!(!d.menu_open());
+    assert!(actions.iter().all(|(_, r)| r.actions.is_empty()));
+}
+
+#[test]
+fn keyboard_menu_keeps_its_target_after_a_desktop_click() {
+    let (mut d, l) = mapped();
+    present_menu_target(&mut d, &l);
+    d.input(
+        &l,
+        &batch(
+            1,
+            &[
+                (REL, 0, -900),
+                (REL, 1, -600),
+                (BUTTON, 1, 1),
+                (BUTTON, 1, 0),
+            ],
+        ),
+    );
+    assert!(!d.focused(9));
+    chord(&mut d, &l, 0x29, false);
+    assert!(d.menu_open());
+    let actions = d.input(&l, &batch(1, &[(KEY, 0x10, 1), (KEY, 0x10, 0)]));
+    assert!(
+        actions
+            .iter()
+            .any(|(id, r)| *id == 9 && r.geometry.is_some_and(|g| g.mode == MAXIMIZED))
+    );
+    assert!(!d.focused(9));
+    assert!(actions.iter().all(|(_, r)| r.actions.is_empty()));
+}
+
+#[test]
+fn menu_resets_held_keys_before_swallowing_releases() {
+    for keyboard in [false, true] {
+        for release_inside in [false, true] {
+            let (mut d, l) = mapped();
+            present_menu_target(&mut d, &l);
+            let press = batch(1, &[(KEY, 4, 1)]);
+            let release = batch(1, &[(KEY, 4, 0)]);
+            let sent = |r: &[(u64, Routing)]| {
+                r.iter().any(|(id, r)| {
+                    *id == 9 && r.actions.iter().any(|a| matches!(a, Action::Input(_)))
+                })
+            };
+            assert!(sent(&d.input(&l, &press)));
+            let open = if keyboard {
+                chord(&mut d, &l, 0x29, false)
+            } else {
+                d.input(&l, &batch(1, &[(BUTTON, 2, 1), (BUTTON, 2, 0)]))
+            };
+            assert!(d.menu_open() && d.focused(9));
+            assert_eq!(
+                open.iter()
+                    .filter(
+                        |(id, r)| *id == 9 && matches!(r.actions.as_slice(), [Action::Focus(true)])
+                    )
+                    .count(),
+                1
+            );
+            if release_inside {
+                assert!(!sent(&d.input(&l, &release)));
+            }
+            d.input(&l, &batch(1, &[(KEY, 0x29, 1), (KEY, 0x29, 0)]));
+            assert!(!d.menu_open() && d.focused(9));
+            if !release_inside {
+                assert!(!sent(&d.input(&l, &release)));
+            }
+            assert!(sent(&d.input(&l, &press)));
+            assert!(sent(&d.input(&l, &release)));
+        }
+    }
+}

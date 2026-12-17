@@ -134,6 +134,33 @@ fn tray_and_panel_receive_clicks_without_changing_the_key_window() {
         assert_eq!(received, [(1, 24), (0, -26)]);
         assert_eq!(d.pointer.hover, None);
         assert!(d.focused(9));
+        // The passive owner must see its release even if Super+Esc
+        // arrives during the drag. The next click belongs to the app.
+        d.scene.as_mut().unwrap().y = l.height - 6;
+        d.input(&l, &batch(1, &[(BUTTON, 1, 1)]));
+        assert_eq!(d.pointer.capture, Some((id, 1)));
+        let mut menu = batch(1, &[(KEY, 0x29, 1), (KEY, 0x29, 0)]);
+        menu.input.events[0].mods = sumi_proto::screen::mods::SUPER;
+        assert!(d.input(&l, &menu).is_empty());
+        assert!(!d.menu_open());
+        let release = d.input(&l, &batch(1, &[(BUTTON, 1, 0)]));
+        assert_eq!(release[0].0, id);
+        assert!(d.pointer.capture.is_none());
+        let scene = d.scene.as_mut().unwrap();
+        let c = scene.layers.top().unwrap().image.geometry.content;
+        scene.x = c.x + 10;
+        scene.y = c.y + 10;
+        d.pointer.peers.insert(9);
+        let app = d.input(
+            &l,
+            &batch(1, &[(REL, 0, 1), (BUTTON, 1, 1), (BUTTON, 1, 0)]),
+        );
+        assert_eq!(d.pointer.hover, Some(9));
+        assert!(app.iter().all(|(target, _)| *target == 9));
+        assert!(app.iter().any(|(_, r)| r.actions.iter().any(
+            |a| matches!(a, Action::Input(v) if v.iter().any(|i| i.kind == BUTTON && i.value == 1))
+        )));
+        d.pointer.peers.remove(&9);
     }
     d.manage(&l, g, 7, &operation(SET_STATE, FULLSCREEN))
         .unwrap();

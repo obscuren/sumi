@@ -54,6 +54,12 @@ pub(super) enum Grab {
         y: u32,
         start: Geometry,
     },
+    Context {
+        id: u64,
+        part: Hit,
+        x: u32,
+        y: u32,
+    },
     Client(u8),
 }
 impl Grab {
@@ -80,7 +86,7 @@ impl Grab {
                             out.send(e, pos);
                         }
                     }
-                    Self::Frame { .. } => {}
+                    Self::Frame { .. } | Self::Context { .. } => {}
                     Self::None => {
                         let focus = hit != Hit::Desk;
                         if scene.focused != focus {
@@ -101,6 +107,13 @@ impl Grab {
                         } else if hit == Hit::Content {
                             *self = Self::Client(bit);
                             out.send(e, pos);
+                        } else if e.code == 2 && focus {
+                            *self = Self::Context {
+                                id: image.surface,
+                                part: hit,
+                                x,
+                                y,
+                            };
                         } else if e.code == 1 {
                             *self = Self::Frame {
                                 part: hit,
@@ -119,6 +132,13 @@ impl Grab {
                     out.send(e, pos);
                     if *mask == 0 {
                         *self = Self::None;
+                    }
+                }
+                Self::Context { id, part, .. } if e.code == 2 => {
+                    let matched = *id == image.surface && *part == hit;
+                    *self = Self::None;
+                    if matched {
+                        return Some(Command::FrameMenu);
                     }
                 }
                 Self::Frame { part, button, .. } if e.code == *button => {
@@ -141,6 +161,9 @@ impl Grab {
                 _ => {}
             },
             (MOTION, _, _) => match *self {
+                Self::Context { x: px, y: py, .. } if px.abs_diff(x) > 4 || py.abs_diff(y) > 4 => {
+                    *self = Self::None
+                }
                 Self::Frame {
                     part,
                     x: px,

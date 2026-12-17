@@ -1,17 +1,86 @@
-//! Run after the unlinked console check. The same account, display and
-//! four shell components stay live across every cycle.
+//! Exercise one live desktop after the unlinked console check, then
+//! optionally alternate accounts on the same display after logout.
 use super::*;
 const CYCLES: usize = 6;
-pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
-    let snap = if large {
+const DRAINED: &str = concat!(
+    "capacity drained Usage { roots: 0, children: 0, mapped: 0, ",
+    "handles: 0, queued: 0, pixels: 0, buffer_pages: 0, copy_pages: 0 }",
+);
+
+fn snap(large: bool) -> &'static str {
+    if large {
         "size=952x1138 serial=2"
     } else {
         "size=632x738 serial=2"
-    };
-    let frame = |text| Expect {
+    }
+}
+
+fn frame(text: &'static str) -> qemu::Step<'static> {
+    Expect {
         tag: "windowd",
         text,
-    };
+    }
+}
+
+// The console used session 3. Keep the numbered expectations alive for
+// the entire script so a previous login cannot satisfy a later one.
+pub(super) fn account_sessions() -> Vec<(String, String)> {
+    (4..=15)
+        .map(|n| {
+            (
+                format!("desktop session {n} verified"),
+                format!("desktop session {n} ended, job empty"),
+            )
+        })
+        .collect()
+}
+
+pub(super) fn account_changes(sessions: &[(String, String)], large: bool) -> Vec<qemu::Step<'_>> {
+    let mut steps = Vec::new();
+    for (i, (verified, ended)) in sessions.iter().enumerate() {
+        steps.extend([
+            Expect {
+                tag: "dispd",
+                text: "protected form Entry",
+            },
+            Type(if i % 2 == 0 { "guest\n" } else { "shelltest\n" }),
+            Secret(qemu::Protected("sumi-test-password\n")),
+            Expect {
+                tag: "logind",
+                text: verified,
+            },
+            frame("launcher shortcuts registered"),
+            Pause(460),
+            Monitor("sendkey meta_l-ret"),
+            frame("capacity peak Usage { roots: 1, children: 0, mapped: 1,"),
+            frame("size=720x440 serial=1"),
+            Pause(460),
+            Type("soak"),
+            frame("size=720x440 serial=1 edit_to_shown="),
+            Monitor("sendkey meta_l-left"),
+            frame(snap(large)),
+            Pause(230),
+            Monitor("sendkey meta_l-down"),
+            frame("size=720x440 serial=3"),
+            Pause(250),
+            // Leave Suzuri running through confirmation.
+            Monitor("sendkey ctrl-alt-q"),
+            Expect {
+                tag: "dispd",
+                text: "protected form Confirm",
+            },
+            Monitor("sendkey ret"),
+            frame(DRAINED),
+            Expect {
+                tag: "logind",
+                text: ended,
+            },
+        ]);
+    }
+    steps
+}
+
+pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
     let mut steps = Vec::new();
     for text in ["size=720x440", "size=952x", "size=632x"] {
         steps.push(Allow {
@@ -33,7 +102,7 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
             Monitor("sendkey meta_l-2"),
             Pause(260),
             Monitor("sendkey meta_l-left"),
-            frame(snap),
+            frame(snap(large)),
             Pause(230),
             Monitor("sendkey meta_l-down"),
             frame("size=720x440 serial=3"),
@@ -89,10 +158,7 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
         Pause(380),
     ]);
     steps.extend(close);
-    steps.push(frame(concat!(
-        "capacity drained Usage { roots: 0, children: 0, mapped: 0, ",
-        "handles: 0, queued: 0, pixels: 0, buffer_pages: 0, copy_pages: 0 }",
-    )));
+    steps.push(frame(DRAINED));
     // Cold idle is 1721/1740 pages. Leave room for retained glyphs and
     // broker collections, well below a surviving terminal's footprint.
     steps.extend([
@@ -176,4 +242,48 @@ fn overflow_guards_stay_active_until_a_surviving_terminal_answers() {
     );
     assert_eq!(qemu::replay(&steps, &[], &[edited]), Ok(false));
     assert_eq!(qemu::replay(&steps, &[], &[edited, retired]), Ok(true));
+}
+
+#[test]
+fn alternating_accounts_require_fresh_frames_and_a_full_drain_each_time() {
+    let sessions = account_sessions();
+    let mut steps = account_changes(&sessions, false);
+    steps.retain(|step| !matches!(step, Pause(_) | Within(_)));
+    let users: Vec<_> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Type(user) if user.ends_with('\n') => Some(*user),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users, ["guest\n", "shelltest\n"].repeat(6));
+    let mut log = Vec::new();
+    for n in 4..=15 {
+        log.extend([
+            "dispd protected form Entry".to_string(),
+            format!("logind desktop session {n} verified"),
+            "windowd launcher shortcuts registered".into(),
+            "windowd capacity peak Usage { roots: 1, children: 0, mapped: 1,".into(),
+            "windowd size=720x440 serial=1".into(),
+            "windowd size=720x440 serial=1 edit_to_shown=200us".into(),
+            "windowd size=632x738 serial=2".into(),
+            "windowd size=720x440 serial=3".into(),
+            "dispd protected form Confirm".into(),
+            concat!(
+                "windowd capacity drained Usage { roots: 0, children: 0, mapped: 0, ",
+                "handles: 0, queued: 0, pixels: 0, buffer_pages: 0, copy_pages: 0 }"
+            )
+            .into(),
+            format!("logind desktop session {n} ended, job empty"),
+        ]);
+    }
+    let lines: Vec<_> = log.iter().map(|line| format!("  1.100 {line}")).collect();
+    let mut lines: Vec<_> = lines.iter().map(String::as_str).collect();
+    assert_eq!(qemu::replay(&steps, &[], &lines), Ok(true));
+    // Removing any event in the first session must stall the script.
+    for i in 0..lines.len() / sessions.len() {
+        let line = lines.remove(i);
+        assert_ne!(qemu::replay(&steps, &[], &lines), Ok(true), "{line}");
+        lines.insert(i, line);
+    }
 }

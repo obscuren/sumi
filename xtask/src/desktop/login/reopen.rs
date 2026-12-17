@@ -308,6 +308,14 @@ pub(super) fn check(
             text: "desktop session 2 ended, job empty",
         },
     ]);
+    let sessions;
+    let timeout = if std::env::var("SUMI_LOGIN_SOAK").as_deref() == Ok("1") {
+        sessions = soak::account_sessions();
+        steps.extend(soak::account_changes(&sessions, large));
+        timeout
+    } else {
+        timeout.min(105)
+    };
     qemu::run_until(
         cmd,
         &steps,
@@ -319,7 +327,7 @@ pub(super) fn check(
             ("init", "desktop state unavailable"),
         ]),
         false,
-        Duration::from_secs(timeout.min(105)),
+        Duration::from_secs(timeout),
         Some(&monitor),
         console,
     )?;

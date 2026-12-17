@@ -192,7 +192,7 @@ impl Scene {
                 }
             }
             if let Some(menu) = self.menu {
-                let b = crate::menu::Menu::bounds(l);
+                let b = menu.bounds;
                 if let Some(part) = span(r, b, y) {
                     for x in part {
                         row[x] = pack(menu.color(x as u32, y, b));

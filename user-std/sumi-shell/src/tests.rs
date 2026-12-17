@@ -437,6 +437,11 @@ fn launcher_context_never_retargets_a_removed_installation() {
     assert_eq!(l.chosen(), Some(1));
     l.toggle_details();
     assert_eq!(l.details().unwrap().id, 1);
+    l.refresh(vec![]);
+    l.refresh(vec![row(3)]);
+    assert!(l.selection(5).is_none());
+    l.step(1);
+    assert_eq!(l.chosen(), Some(3));
     l.reset();
     assert!(l.details().is_none());
 }

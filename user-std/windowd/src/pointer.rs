@@ -200,7 +200,7 @@ impl Pointer {
         grab: &Grab,
         out: &mut Vec<(u64, Routing)>,
     ) -> bool {
-        if e.kind != REL || matches!(grab, Grab::Frame { .. }) {
+        if e.kind != REL || matches!(grab, Grab::Frame { .. } | Grab::Context { .. }) {
             return false;
         }
         let top = s.layers.top();

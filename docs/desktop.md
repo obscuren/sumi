@@ -56,6 +56,8 @@ the log. Switch back to F6 to continue.
 | Snap, maximise or restore | Super with an arrow key. The square title bar button toggles maximise and restore on resizable windows. |
 | Toggle fullscreen | Super+Shift+F |
 | Minimise | Super+M or the line button in the title bar |
+| Window menu | Right-click the title bar or press Super+Esc. Use the arrows and Enter or click a row. Escape cancels. |
+| Move to the next workspace | Window menu, then W. The last workspace wraps to the first. |
 | Close a window | Super+Esc then C |
 | Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. |
 | Copy or paste a terminal selection | Super+C or Super+V |
@@ -420,6 +422,7 @@ They use separate disks and never load `conf/accounts.local`.
 | `cargo xtask desktop --faults --headless` | Supervision, stalled services, loss of display and console recovery |
 | `cargo xtask desktop --control --headless` | Console-only comparison |
 | `cargo xtask doom-boot` | Fude in Suzuri, the menu shortcut and the text console with test accounts |
+| `SUMI_LOGIN_SOAK=1 cargo xtask desktop --login --headless --timeout 450` | After the second boot, alternate the two test accounts for 12 more sessions. Check each terminal redraw, snap, restore, logout and resource drain. |
 | `cargo xtask shutdown-boot` | Refusal, cancellation, reboot and an unsynced file read back after power-off |
 | `cargo xtask desktop-power` | Session menu, Fude countdown, warm restart, second login and power-off |
 | `cargo xtask test --jobs 4` | Full project regression |

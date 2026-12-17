@@ -337,19 +337,47 @@ fn inspector_does_not_deactivate_document_app_and_responder_is_local() {
     log.0.clear();
     assert!(d.activity(&a));
     drain(&mut d, &mut log, false);
-    assert!(
-        log.0
-            .windows(3)
-            .any(|s| s == [WillResignActive, DidResignKey(2), DidResignActive])
+    assert_eq!(
+        log.0,
+        [
+            WillResignActive,
+            DidResignKey(2),
+            DidResignActive,
+            VisibilityChanged(1, OFF_DESK),
+            VisibilityChanged(2, OFF_DESK),
+        ]
     );
-    assert!(!d.active());
-    assert_eq!(d.responder(), None);
+    // Lock while away leaves the same off-desk state. Neither a fresh
+    // hidden snapshot nor a delayed pre-lock one may reactivate the app.
     a.serial += 1;
+    assert!(d.activity(&a));
     a.key = 2;
     a.child_visibility = VISIBLE;
     a.main_visibility = VISIBLE;
+    let stale = Activity { serial: 2, ..a };
+    assert!(!d.activity(&stale));
+    assert_eq!(d.main_window(), Some(1));
+    assert_eq!(d.key_window(), None);
+    assert!(!d.active());
+    assert_eq!(d.responder(), None);
+    assert_eq!(d.poll(), None);
+    a.serial += 1;
     assert!(d.activity(&a));
+    assert_eq!(d.main_window(), Some(1));
+    assert_eq!(d.key_window(), Some(2));
     assert_eq!(d.responder(), Some(52));
+    log.0.clear();
+    drain(&mut d, &mut log, true);
+    assert_eq!(
+        log.0,
+        [
+            WillBecomeActive,
+            DidBecomeKey(2),
+            DidBecomeActive,
+            VisibilityChanged(1, VISIBLE),
+            VisibilityChanged(2, VISIBLE),
+        ]
+    );
     a.serial += 1;
     a.key = 1;
     a.child = 0;
@@ -399,4 +427,102 @@ fn fullscreen_callback_tracks_configures_once_in_both_paths() {
             .collect::<Vec<_>>();
         assert_eq!(states, vec![(1, true), (1, false)]);
     }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn hidden_worker_completion_is_delivered_on_the_ui_thread_without_reentry() {
+    use notifications::Center;
+    use std::{cell::RefCell, thread};
+
+    let mut d = running();
+    d.focus(true);
+    assert!(d.activity(&Activity {
+        generation: L.generation,
+        serial: 1,
+        main: L.window,
+        key: 0,
+        child: 0,
+        main_visibility: OFF_DESK,
+        child_visibility: OFF_DESK,
+    }));
+    while d.poll().is_some() {}
+
+    let ui = thread::current().id();
+    let center = Center::default();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let _listener = center
+        .observe(&seen, move |seen, value, center| {
+            assert_eq!(thread::current().id(), ui);
+            seen.borrow_mut().push(*value);
+            if *value == 7 {
+                center.post(8).unwrap();
+                assert!(!center.deliver_one());
+            }
+        })
+        .unwrap();
+
+    // The port inbox is Sumi-only. Transfer just the owned result here.
+    let worker = thread::spawn(move || {
+        assert_ne!(thread::current().id(), ui);
+        (L, 7)
+    });
+    let (target, result) = worker.join().unwrap();
+    d.post(target, result).unwrap();
+    let Some(Event::Source(value)) = d.poll() else {
+        panic!("missing hidden completion")
+    };
+    center.post(value).unwrap();
+    assert!(center.deliver_one());
+    assert_eq!(*seen.borrow(), [7]);
+    assert!(center.deliver_one());
+    assert_eq!(*seen.borrow(), [7, 8]);
+    assert!(!center.deliver_one());
+    assert!(!d.active());
+    assert_eq!(d.poll(), None);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn worker_finishing_after_target_destruction_cannot_notify_a_live_subscription() {
+    use notifications::Center;
+    use std::{sync::mpsc, thread};
+
+    let mut d = running();
+    let center = Center::default();
+    let target = Rc::new(());
+    let _listener = center
+        .observe(&target, |_, _, _| panic!("late notification"))
+        .unwrap();
+    let (finish, wait) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        wait.recv().unwrap();
+        (L, 9)
+    });
+    d.close();
+    drain(&mut d, &mut Log::default(), true);
+    d.destroyed();
+    drop(target);
+    finish.send(()).unwrap();
+    let (launch, result) = worker.join().unwrap();
+    assert_eq!(d.post(launch, result), Err(9));
+    assert_eq!(d.poll(), Some(Event::DidClose(L.window)));
+    assert_eq!(d.poll(), Some(Event::LastWindowClosed));
+    center.post(result).unwrap();
+    assert!(center.deliver_one());
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn ui_dispatch_and_observation_stay_thread_local_even_for_sendable_messages() {
+    // Inference becomes ambiguous if either type ever implements Send or Sync.
+    trait ThreadLocal<Marker> {
+        fn check() {}
+    }
+    impl<T> ThreadLocal<()> for T {}
+    impl<T: Send> ThreadLocal<u8> for T {}
+    impl<T: Sync> ThreadLocal<u16> for T {}
+
+    <Dispatcher<u32> as ThreadLocal<_>>::check();
+    <notifications::Center<u32> as ThreadLocal<_>>::check();
 }
