@@ -529,6 +529,27 @@ pub(crate) fn read_label<D: Disk>(disk: &mut D) -> Result<Label, OpenError> {
     Ok(primary)
 }
 
+/// Recheck the label, geometry and both maintenance guards before selecting slots.
+pub(crate) fn checked_header(disk: &mut impl Disk) -> Result<Label, OpenError> {
+    let label = read_label(disk)?;
+    let n = label.pool_blocks;
+    let bytes = n.checked_mul(BLOCK as u64).ok_or(open_damaged(0))?;
+    if bytes < MIN_POOL_BYTES || disk.size() < bytes {
+        return Err(open_damaged(0));
+    }
+    // Fail closed on a torn, foreign or non-clear maintenance record.
+    // No root selection, repair, release or rewind may precede this check.
+    for block in fence_blocks(n) {
+        let mut fence = [0; BLOCK];
+        disk.read(block * BLOCK as u64, &mut fence)
+            .map_err(OpenError::Disk)?;
+        if fence != clear_fence(label.pool_uuid, block) {
+            return Err(open_damaged(block));
+        }
+    }
+    Ok(label)
+}
+
 impl<D: Disk> Pool<D> {
     /// Makes a new, empty pool on `disk`, which is the pool's own range (a `Partition`): its
     /// size, a multiple of `BLOCK` of at least `MIN_POOL_BYTES`, else `Invalid`. Writes commit 0
@@ -650,22 +671,8 @@ impl<D: Disk> Pool<D> {
     }
 
     fn open_inner(mut disk: D, at: Option<u64>, mode: Mode) -> Result<Pool<D>, OpenError> {
-        let label = read_label(&mut disk)?;
+        let label = checked_header(&mut disk)?;
         let n = label.pool_blocks;
-        let bytes = n.checked_mul(BLOCK as u64).ok_or(open_damaged(0))?;
-        if bytes < MIN_POOL_BYTES || disk.size() < bytes {
-            return Err(open_damaged(0));
-        }
-        // Fail closed on a torn, foreign or non-clear maintenance record.
-        // No root selection, repair, release or rewind may precede this check.
-        for block in fence_blocks(n) {
-            let mut fence = [0; BLOCK];
-            disk.read(block * BLOCK as u64, &mut fence)
-                .map_err(OpenError::Disk)?;
-            if fence != clear_fence(label.pool_uuid, block) {
-                return Err(open_damaged(block));
-            }
-        }
         let map = ChunkMap::for_pool(n, label.chunk_blocks).map_err(|_| open_damaged(0))?;
         let found = read_ring(&mut disk, n).map_err(OpenError::Disk)?;
         let newest = found.ring.newest().ok_or(OpenError::NoSuchRoot)?;

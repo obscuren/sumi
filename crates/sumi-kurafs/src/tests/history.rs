@@ -535,6 +535,18 @@ fn retired(case: &str) -> (TestPool, BlockPtr, BlockPtr, BlockPtr) {
     (p, leaf, data, list)
 }
 
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn repair_proof_denies_the_inspection_only_history_feature() {
+    // These synthetic legacy rows intentionally use HISTORY_RO even for
+    // valid trees. They can support diagnosis but cannot authorize repair.
+    for case in ["saved", "draining"] {
+        let (p, _, data, _) = retired(case);
+        let mut view = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
+        assert_eq!(view.verify_ownership(&data), Err(crate::Error::ReadOnly));
+    }
+}
+
 #[test]
 fn saved_and_draining_allocations_survive_bitmap_loss() {
     for case in ["saved", "draining"] {

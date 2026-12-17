@@ -189,6 +189,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod authority;
 mod history;
 mod layout;
 mod steps;
@@ -796,6 +797,13 @@ impl Walk {
             checkpoint().await;
             self.pool_item(h.what);
         }
+        // A partial map may still contain the device and every bootstrap
+        // stripe. A missing leaf could conceal a second physical owner.
+        if crate::format::STAGE6 && (!chunks.hurt.is_empty() || chunks.missing_shared) {
+            self.uncertain = true;
+            self.pool_item(DamageKind::Tree);
+            return Ok(());
+        }
         let map = store.chunks();
         let items = chunks.leaves.into_iter().flatten();
         let layout = if let (Some(slot), Some(bootstrap)) = (&r.slot, &self.layout) {
@@ -1396,8 +1404,8 @@ impl Walk {
 
 impl<D: Disk> Pool<D> {
     /// Verifies everything the kept roots reach, names what cannot be read and compares the
-    /// allocation with what is needed (module header). `Invalid` with changes not committed or
-    /// on a failed pool; `Disk(Gone)` when the disk is gone. A read-only pool writes nothing.
+    /// allocation with what is needed (module header). Returns `Invalid` for uncommitted changes,
+    /// `Failed` for a failed pool and `Disk(Gone)` for a lost disk. A read-only pool writes nothing.
     pub fn check(&mut self) -> Result<CheckReport, Error> {
         finish(self.check_inner())
     }

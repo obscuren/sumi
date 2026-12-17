@@ -9,6 +9,7 @@ mod gpt;
 mod history;
 mod pool;
 mod recovery;
+mod repair_authority;
 mod snapshot;
 mod soak;
 mod space;
