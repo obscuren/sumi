@@ -59,7 +59,9 @@
 //!    `DIRTY_COMMIT_BLOCKS`) or a `SYNC` came: every `SYNC` drained is answered with that one
 //!    commit's result (none needed when nothing changed), and `IO` whenever the pool has
 //!    failed (`decide::sync_status`: what was written may be lost). A timer is armed at
-//!    `Fs::next_commit_at`.
+//!    `Fs::next_commit_at` or the earliest pending maintenance deadline.
+//!    After the drain's replies, one bounded repair step may run. No
+//!    repair runs after a stop request or a failed commit.
 //! 5. **Failure** (§7.4). A pool that failed (a failed commit, `commit {n} failed: {error}`, or
 //!    a disk error or `Gone` in any call: library rule) is logged; the replies already made are
 //!    sent, and it exits with 5. `restart = always` reopens the pool at its last commit;
@@ -95,6 +97,7 @@ mod conn;
 mod decide;
 #[cfg(target_os = "sumi")]
 mod device;
+mod maintenance;
 mod open;
 mod versions;
 
@@ -119,6 +122,7 @@ mod program {
     use crate::blk::{BlkDisk, open_blk0};
     use crate::conn::{self, Kurafsd};
     use crate::decide::{NoPool, TestArgs, no_pool, sync_status, test_args};
+    use crate::maintenance::Repairs;
     use crate::open::OPENS_PER_APP;
     use crate::versions::VersionStore;
 
@@ -293,8 +297,8 @@ mod program {
     }
 
     impl Cadence {
-        /// Wake for the next commit (wall time) or clone expiry (monotonic).
-        fn arm(&mut self, k: &Kurafsd, at: Option<u64>) {
+        /// Wake for the next commit (wall time), expiry or maintenance (monotonic).
+        fn arm(&mut self, k: &Kurafsd, at: Option<u64>, repairs: &Repairs) {
             let commit = at.map(|t| clock_get().saturating_add(t.saturating_sub(now())));
             let Some(deadline) = commit
                 .into_iter()
@@ -310,6 +314,7 @@ mod program {
                         .map(|s| s.touched.saturating_add(300_000_000_000))
                 }))
                 .chain(Some(self.next_history))
+                .chain(repairs.deadline(k.fs.pool().repair_status().pending))
                 .min()
             else {
                 return;
@@ -606,8 +611,9 @@ mod program {
             commits: 0,
         };
         let mut history = sumi_kurafs::Cadence::default();
+        let mut repairs = Repairs::default();
         loop {
-            cadence.arm(&k, k.fs.next_commit_at());
+            cadence.arm(&k, k.fs.next_commit_at(), &repairs);
             let packet = match port_wait(port, WAIT_FOREVER) {
                 Ok(p) => p,
                 Err(e) => {
@@ -634,6 +640,7 @@ mod program {
                 }
             }
             if stopping {
+                drop(repairs);
                 return close(&mut k, &mut server);
             }
             let now_mono = clock_get();
@@ -664,21 +671,32 @@ mod program {
                 let _ = debug_write(log, "the pool failed; stopping (a restart reopens it)");
                 return ExitCode::from(5);
             }
+            if let Some(n) = stop {
+                let _ = debug_format(log, format_args!("stopping after commit {n} (test)"));
+                return ExitCode::SUCCESS;
+            }
+            // Foreground replies are now out. Never run a repair inside a
+            // recovery publication, while closing, or before answering SYNC.
+            let pending = k.fs.pool().repair_status().pending;
+            if repairs
+                .turn(pending, clock_get, |worker, budget| {
+                    worker.step(k.fs.pool_mut(), budget)
+                })
+                .is_err()
+                || k.fs.pool().is_failed()
+            {
+                let _ = debug_write(log, "repair failed, stopping for a checked reopen");
+                return ExitCode::from(5);
+            }
             let mono = clock_get();
             // Re-evaluate the ordinary UTC policy on provisioning, even if the
             // initial scan has finished. Dirty state still defers the cut.
-            if stop.is_none()
-                && (std::mem::take(&mut k.home_created) || mono >= cadence.next_history)
-            {
+            if std::mem::take(&mut k.home_created) || mono >= cadence.next_history {
                 let t = now();
                 let more = k.fs.history_tick(&mut history, t, mono).unwrap_or(false);
                 // Yield between decisions. Slow down on refusal and idle.
                 cadence.next_history =
                     mono.saturating_add(if more { 250_000_000 } else { 60_000_000_000 });
-            }
-            if let Some(n) = stop {
-                let _ = debug_format(log, format_args!("stopping after commit {n} (test)"));
-                return ExitCode::SUCCESS;
             }
         }
     }
