@@ -39,7 +39,7 @@ pub(super) fn bootstrap(n: u64, cb: u64, slot: &Slot) -> Result<ChunkMap, Damage
 
 /// Decode the independently verified chunk tree. Every SYSTEM entry must
 /// agree with its bootstrap copy, even entries unused by the current walk.
-pub(super) fn decode(
+pub(super) async fn decode(
     n: u64,
     cb: u64,
     slot: &Slot,
@@ -50,6 +50,7 @@ pub(super) fn decode(
     let mut matched = false;
     let mut map = ChunkMap::for_pool(n, cb).map_err(|_| DamageKind::Decode)?;
     for (key, value) in items {
+        super::checkpoint().await;
         if key.ty == TY_CHUNK && key.off == 0 {
             let chunk = decode_chunk(key.obj, &value)?;
             if chunk.kind == ChunkKind::System && bootstrap.get(chunk.index) != Some(&chunk) {
@@ -188,7 +189,8 @@ mod tests {
     fn require_the_same_system_chunks_and_both_stripes_in_each_direction() {
         let s = slot();
         let boot = bootstrap(N, CB, &s).unwrap();
-        let read = |items: Vec<_>| decode(N, CB, &s, &boot, items.into_iter());
+        let read =
+            |items: Vec<_>| crate::check::finish(decode(N, CB, &s, &boot, items.into_iter()));
         let valid = read(vec![item(SYSTEM), device_item(), item(META)]).unwrap();
         assert_eq!(valid.get(1), Some(&SYSTEM));
         assert_eq!(valid.get(2), Some(&META));
@@ -223,7 +225,8 @@ mod tests {
     fn require_one_canonical_device_and_reject_unknown_chunk_tree_items() {
         let s = slot();
         let boot = bootstrap(N, CB, &s).unwrap();
-        let read = |items: Vec<_>| decode(N, CB, &s, &boot, items.into_iter());
+        let read =
+            |items: Vec<_>| crate::check::finish(decode(N, CB, &s, &boot, items.into_iter()));
         let bad = Err(DamageKind::Decode);
         assert_eq!(read(vec![item(SYSTEM), item(META)]), bad);
         assert_eq!(

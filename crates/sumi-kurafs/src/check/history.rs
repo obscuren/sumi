@@ -55,17 +55,21 @@ impl Holders {
 }
 
 impl Walk {
-    pub(super) fn history<D: Disk>(
+    pub(super) async fn history<D: Disk>(
         &mut self,
         store: &mut Store<D>,
         catalogue: &Catalogue,
         holders: &mut Holders,
     ) -> Result<(), Error> {
         let mut cuts: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
-        holders.exceptions = catalogue.spans.clone();
+        for (&addr, span) in &catalogue.spans {
+            super::checkpoint().await;
+            holders.exceptions.insert(addr, span.clone());
+        }
         // Walk every saved tree before considering any list. View numbers
         // are local to the volume, ordered by strictly increasing cut.
         for (&(id, number), s) in &catalogue.rows {
+            super::checkpoint().await;
             if s.drain.is_some() {
                 continue;
             }
@@ -78,25 +82,30 @@ impl Walk {
                 name: format!("#{id}@{number}"),
                 root: s.root,
             };
-            self.volume(store, &saved, self.root == 0, Some(holders), None)?;
+            self.volume(store, &saved, self.root == 0, Some(holders), None)
+                .await?;
         }
         self.view = 0;
         let mut claims = BTreeMap::new();
         for (&(id, number), s) in &catalogue.rows {
+            super::checkpoint().await;
             if s.list.is_null() {
                 continue;
             }
             let mut out = TreeOut::default();
             self.list = Some((id, number));
-            self.tree(store, DEAD_TREE, &s.list, Exp::ROOT, None, 0, &mut out)?;
+            self.tree(store, DEAD_TREE, &s.list, Exp::ROOT, None, 0, &mut out)
+                .await?;
             self.list = None;
             if s.drain.is_some() && out.leaves.iter().all(Vec::is_empty) {
                 self.pool_item(DamageKind::Tree);
             }
             for h in &out.hurt {
+                super::checkpoint().await;
                 self.pool_item(h.what);
             }
             for (k, v) in out.leaves.into_iter().flatten() {
+                super::checkpoint().await;
                 let Ok(entry) = Retained::decode(k, &v) else {
                     self.pool_item(DamageKind::Decode);
                     continue;
@@ -119,6 +128,7 @@ impl Walk {
             self.pool_item(DamageKind::Tree);
         }
         for (&addr, e) in &catalogue.spans {
+            super::checkpoint().await;
             if !holders
                 .observed
                 .get(&(e.volume, addr))
@@ -131,6 +141,7 @@ impl Walk {
             }
         }
         for (&(id, addr), span) in &holders.observed {
+            super::checkpoint().await;
             let active = cuts.get(&id).map_or(&[][..], Vec::as_slice);
             let start = active.partition_point(|(cut, _)| *cut < span.ptr.birth);
             let end = match (span.live, claims.remove(&(id, addr))) {
@@ -180,6 +191,7 @@ impl Walk {
             }
         }
         for ((id, _), (_, e, draining)) in claims {
+            super::checkpoint().await;
             let ptr = e.ptr;
             if !draining
                 || cuts.get(&id).is_some_and(|rows| {
@@ -203,8 +215,8 @@ impl Walk {
                 Meet::Again => false,
             };
             let damage = match owner {
-                Owner::Tree(tree) => self.node(store, tree, &ptr, Exp::ROOT, first)?.err(),
-                Owner::Data(_) if first && self.data => self.block(store, &ptr, first)?.err(),
+                Owner::Tree(tree) => self.node(store, tree, &ptr, Exp::ROOT, first).await?.err(),
+                Owner::Data(_) if first && self.data => self.block(store, &ptr, first).await?.err(),
                 _ => None,
             };
             if let Some(what) = damage {

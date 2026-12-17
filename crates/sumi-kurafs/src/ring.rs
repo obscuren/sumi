@@ -344,12 +344,20 @@ pub(crate) struct Found {
 /// (`Io`) or is not valid is no slot; a position that reads in neither copy is blind (R12); any
 /// other disk error ends the read.
 pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found, DiskError> {
+    crate::check::finish(read_ring_steps(disk, pool_blocks))
+}
+
+pub(crate) async fn read_ring_steps<D: Disk>(
+    disk: &mut D,
+    pool_blocks: u64,
+) -> Result<Found, DiskError> {
     let mut ring = Ring::new();
     let mut valid = Vec::new();
     let mut buf = [0u8; BLOCK];
     let mut unread = [[false; RING_SLOTS]; COPIES];
     for copy in 0..COPIES {
         for pos in 0..RING_SLOTS {
+            crate::check::checkpoint().await;
             let off = slot_block(pool_blocks, copy, pos)
                 .checked_mul(BLOCK as u64)
                 .ok_or(DiskError::OutOfRange)?;

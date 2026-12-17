@@ -70,7 +70,7 @@ mod volume;
 #[cfg(test)]
 mod tests;
 
-pub use check::{CheckReport, DamagedItem, FileRange, ReplicaFinding};
+pub use check::{CheckReport, CheckSteps, DamagedItem, FileRange, ReplicaFinding};
 pub use dir::{DirEntry, DirPage};
 pub use disk::{Disk, DiskError, Partition};
 pub use format::history::{Guid, Kind as SnapshotKind};

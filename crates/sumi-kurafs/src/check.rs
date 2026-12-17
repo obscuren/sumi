@@ -178,7 +178,7 @@ use crate::format::{
     TY_SNAPSHOT, TY_SPACE, TY_VOLUME, TY_VOLUME_NAME,
 };
 use crate::pool::{Pool, written_root};
-use crate::ring::{COPIES, RING_SLOTS, read_ring};
+use crate::ring::{COPIES, RING_SLOTS, read_ring_steps};
 use crate::space::{bitmap_bytes, decode_pending, decode_ptr, pages};
 use crate::store::{ReplicaFault, Store};
 use crate::volume::{Catalogue, Named, Volumes, named_tree, tree_id};
@@ -191,6 +191,9 @@ use alloc::vec::Vec;
 
 mod history;
 mod layout;
+mod steps;
+pub use steps::CheckSteps;
+pub(crate) use steps::{checkpoint, finish};
 
 const FINDING_LIMIT: usize = 256;
 
@@ -429,6 +432,8 @@ struct Walk {
     latest: u64,
     /// Read this root's file data.
     data: bool,
+    /// Highest verified live key per selected volume, excluding detached and saved trees.
+    last_objects: BTreeMap<u64, u64>,
     seen: BTreeMap<u64, Seen>,
     /// At most 1 MiB of verified node payloads for a single metadata walk.
     /// No file contents, I/O failures or cross-walk entries.
@@ -473,6 +478,7 @@ impl Walk {
             commit: 0,
             latest: 0,
             data: false,
+            last_objects: BTreeMap::new(),
             seen: BTreeMap::new(),
             verified_nodes: VecDeque::new(),
             bits: BTreeMap::new(),
@@ -584,12 +590,13 @@ impl Walk {
     }
 
     /// Reads every copy of the block `ptr` names. Count distinct blocks once.
-    fn block<D: Disk>(
+    async fn block<D: Disk>(
         &mut self,
         store: &mut Store<D>,
         ptr: &BlockPtr,
         first: bool,
     ) -> Result<Result<Vec<u8>, DamageKind>, Error> {
+        checkpoint().await;
         // meet() has already checked that a reachable retained mapping
         // agrees with the selected owner. Read through the referring map.
         let c = if crate::format::STAGE6 {
@@ -631,7 +638,7 @@ impl Walk {
     }
 
     /// The node `ptr` names in tree `tree`, with every check of a tree read.
-    fn node<D: Disk>(
+    async fn node<D: Disk>(
         &mut self,
         store: &mut Store<D>,
         tree: u64,
@@ -651,7 +658,7 @@ impl Walk {
         {
             return Ok(decode_node(bytes, ptr, tree, exp.lo, exp.hi));
         }
-        let bytes = match self.block(store, ptr, first)? {
+        let bytes = match self.block(store, ptr, first).await? {
             Ok(bytes) => bytes,
             Err(what) => return Ok(Err(what)),
         };
@@ -672,7 +679,7 @@ impl Walk {
 
     /// Walks the subtree of `ptr` in tree `tree`, from `cursor` on for a dead tree.
     #[allow(clippy::too_many_arguments)]
-    fn tree<D: Disk>(
+    async fn tree<D: Disk>(
         &mut self,
         store: &mut Store<D>,
         tree: u64,
@@ -682,6 +689,7 @@ impl Walk {
         depth: usize,
         out: &mut TreeOut,
     ) -> Result<(), Error> {
+        checkpoint().await;
         let owner = self
             .list
             .map_or(Owner::Tree(tree), |(v, n)| Owner::List(v, n));
@@ -693,7 +701,7 @@ impl Walk {
             }
             Meet::Again => false,
         };
-        let node = match self.node(store, tree, ptr, exp, first)? {
+        let node = match self.node(store, tree, ptr, exp, first).await? {
             Ok(node) if depth < MAX_HEIGHT => node,
             got => {
                 if let Some(s) = self.seen.get_mut(&ptr.addr) {
@@ -736,7 +744,16 @@ impl Walk {
                         lo: Some(*lo),
                         hi,
                     };
-                    self.tree(store, tree, child, exp, from, depth + 1, out)?;
+                    alloc::boxed::Box::pin(self.tree(
+                        store,
+                        tree,
+                        child,
+                        exp,
+                        from,
+                        depth + 1,
+                        out,
+                    ))
+                    .await?;
                 }
             }
         }
@@ -745,7 +762,7 @@ impl Walk {
 
     /// Walks one kept root. Read its own chunk table before interpreting
     /// any volume address through the selected pool's mapping.
-    fn walk_root<D: Disk>(
+    async fn walk_root<D: Disk>(
         &mut self,
         store: &mut Store<D>,
         r: &Root,
@@ -773,14 +790,16 @@ impl Walk {
             }
         }
         let mut chunks = TreeOut::default();
-        self.tree(store, CHUNK_TREE, &r.chunk, Exp::ROOT, None, 0, &mut chunks)?;
+        self.tree(store, CHUNK_TREE, &r.chunk, Exp::ROOT, None, 0, &mut chunks)
+            .await?;
         for h in &chunks.hurt {
+            checkpoint().await;
             self.pool_item(h.what);
         }
         let map = store.chunks();
         let items = chunks.leaves.into_iter().flatten();
         let layout = if let (Some(slot), Some(bootstrap)) = (&r.slot, &self.layout) {
-            match layout::decode(size, self.cb, slot, bootstrap, items) {
+            match layout::decode(size, self.cb, slot, bootstrap, items).await {
                 Ok(map) => map,
                 Err(what) => {
                     self.uncertain = true;
@@ -791,6 +810,7 @@ impl Walk {
         } else {
             let mut layout = ChunkMap::for_pool(size, self.cb)?;
             for (k, v) in items {
+                checkpoint().await;
                 match k.ty {
                     TY_CHUNK if k.off == 0 => {
                         if crate::space::decode_chunk(k.obj, &v)
@@ -807,14 +827,17 @@ impl Walk {
             layout
         };
         for p in chunks.nodes {
+            checkpoint().await;
             if layout.get(p.addr / self.cb) != map.get(p.addr / self.cb) {
                 self.uncertain = true;
             }
         }
         self.layout = Some(layout);
         let mut out = TreeOut::default();
-        self.tree(store, POOL_TREE, &r.pool, Exp::ROOT, None, 0, &mut out)?;
+        self.tree(store, POOL_TREE, &r.pool, Exp::ROOT, None, 0, &mut out)
+            .await?;
         for h in &out.hurt {
+            checkpoint().await;
             self.pool_item(h.what);
         }
         let mut vols = Vec::new();
@@ -822,6 +845,7 @@ impl Walk {
         let mut catalogue = Catalogue::default();
         let mut records = crate::snapshot::Records::default();
         for (k, v) in out.leaves.into_iter().flatten() {
+            checkpoint().await;
             match k.ty {
                 TY_SPACE => match decode_ptr(&v) {
                     Ok(p) if p.kind == KIND_BITMAP && p.blocks == 1 && p.level == 0 => {
@@ -829,7 +853,7 @@ impl Walk {
                             self.meet(store.chunks(), &p, Owner::Bitmap(k.obj, k.off))
                             && ((newest && !self.stale_bitmaps)
                                 || (crate::format::STAGE6 && self.read_data))
-                            && self.block(store, &p, true)?.is_err()
+                            && self.block(store, &p, true).await?.is_err()
                             && newest
                         {
                             self.bad_pages.insert(k.obj);
@@ -961,9 +985,10 @@ impl Walk {
                 newest,
                 tracked.then_some(&mut holders),
                 Some(&records),
-            )?;
+            )
+            .await?;
         }
-        self.history(store, &catalogue, &mut holders)?;
+        self.history(store, &catalogue, &mut holders).await?;
         if self.uncertain {
             self.pool_item(DamageKind::Tree);
         }
@@ -972,7 +997,7 @@ impl Walk {
 
     /// Count data references in this view even if another root already
     /// verified their bytes. Clone records sort before all ordinary objects.
-    fn volume<D: Disk>(
+    async fn volume<D: Disk>(
         &mut self,
         store: &mut Store<D>,
         n: &Named,
@@ -1002,9 +1027,20 @@ impl Walk {
         };
         let tree = tree_id(id)?;
         let mut out = TreeOut::default();
-        self.tree(store, tree, &root, Exp::ROOT, cursor, 0, &mut out)?;
+        self.tree(store, tree, &root, Exp::ROOT, cursor, 0, &mut out)
+            .await?;
         if cursor.is_some() && !out.cursor_found && out.hurt.is_empty() {
             self.pool_item(DamageKind::Tree);
+        }
+        // Observe the verified tree directly. A second lookup through the
+        // live cache could hide damage and enqueue a foreground repair.
+        if crate::format::STAGE6
+            && newest
+            && name.is_some()
+            && self.view == 0
+            && let Some((key, _)) = out.leaves.last().and_then(|leaf| leaf.last())
+        {
+            self.last_objects.insert(id, key.obj);
         }
         // Detached and privately staged extents still contribute to the
         // live table. A saved root always supplies its own table instead.
@@ -1017,7 +1053,8 @@ impl Walk {
         if let Some(records) = records {
             for (_, work) in records.ranges.range((id, 0)..=(id, u64::MAX)) {
                 let mut part = TreeOut::default();
-                self.tree(store, tree, &work.root, Exp::ROOT, None, 0, &mut part)?;
+                self.tree(store, tree, &work.root, Exp::ROOT, None, 0, &mut part)
+                    .await?;
                 if part.leaves.iter().all(Vec::is_empty) {
                     self.pool_item(DamageKind::Tree);
                 }
@@ -1028,6 +1065,7 @@ impl Walk {
         }
         if let Some(h) = holders.as_deref_mut() {
             for ptr in &out.nodes {
+                checkpoint().await;
                 h.record(id, self.view, *ptr);
             }
         }
@@ -1039,6 +1077,7 @@ impl Walk {
             let mut file = None;
             let mut identity = None;
             for (k, v) in leaves.into_iter().flatten() {
+                checkpoint().await;
                 // An invalid inode is damage even if all file contents are
                 // inline and there is no extent to expose a missing owner.
                 let named = work.is_none() && name.is_some();
@@ -1150,7 +1189,7 @@ impl Walk {
                             if let Meet::New = self.meet(store.chunks(), &p, Owner::Data(id))
                                 && self.data
                             {
-                                if let Err(what) = self.block(store, &p, true)? {
+                                if let Err(what) = self.block(store, &p, true).await? {
                                     bad.push((k.obj, what));
                                 }
                                 if let Some((uuid, object, inode)) = &identity
@@ -1198,13 +1237,15 @@ impl Walk {
             self.pool_item(DamageKind::Tree);
         }
         match name {
-            Some(name) if newest => self.name_damage(name, &entries, &out.hurt, &bad),
+            Some(name) if newest => self.name_damage(name, &entries, &out.hurt, &bad).await,
             _ => {
                 let label = name.cloned().unwrap_or_else(|| format!("#{id}"));
                 for h in &out.hurt {
+                    checkpoint().await;
                     self.item(&label, None, None, h.what);
                 }
                 for &(o, what) in &bad {
+                    checkpoint().await;
                     self.item(&label, None, Some(o), what);
                 }
             }
@@ -1213,16 +1254,22 @@ impl Walk {
     }
 
     /// Names the damage of a live volume's tree in the newest root (module header).
-    fn name_damage(
+    async fn name_damage(
         &mut self,
         volume: &str,
         entries: &[(u64, Vec<u8>, u64)],
         hurt: &[Hurt],
         bad: &[(u64, DamageKind)],
     ) {
+        if bad.is_empty() && hurt.is_empty() {
+            return;
+        }
         let mut kids: BTreeMap<u64, Vec<(&[u8], u64)>> = BTreeMap::new();
+        let mut led = BTreeSet::from([ROOT_OBJ.0]);
         for (d, name, o) in entries {
+            checkpoint().await;
             kids.entry(*d).or_default().push((name, *o));
+            led.insert(*o);
         }
         // Paths from the root directory, each directory once, shortest first.
         let mut paths: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
@@ -1230,11 +1277,13 @@ impl Walk {
         let mut todo = VecDeque::from([ROOT_OBJ.0]);
         let mut walked = BTreeSet::new();
         while let Some(d) = todo.pop_front() {
+            checkpoint().await;
             if !walked.insert(d) {
                 continue;
             }
             let base = paths.get(&d).cloned().unwrap_or_default();
             for &(name, o) in kids.get(&d).map(Vec::as_slice).unwrap_or(&[]) {
+                checkpoint().await;
                 if paths.contains_key(&o) {
                     continue;
                 }
@@ -1250,27 +1299,26 @@ impl Walk {
             }
         }
         // What a readable entry leads to, and the root directory.
-        let mut led: BTreeSet<u64> = entries.iter().map(|e| e.2).collect();
-        led.insert(ROOT_OBJ.0);
         for h in hurt {
+            checkpoint().await;
             let from = h.lo.map_or(0, |k| k.obj);
             let to = h.hi.map_or(u64::MAX, |k| k.obj);
-            let objs: Vec<u64> = if from <= to {
-                led.range(from..=to)
-                    .copied()
-                    .filter(|&o| span_meets(o, h.lo, h.hi))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if objs.is_empty() {
-                self.item(volume, None, None, h.what);
+            let mut found = false;
+            if from <= to {
+                for &o in led.range(from..=to) {
+                    checkpoint().await;
+                    if span_meets(o, h.lo, h.hi) {
+                        found = true;
+                        self.item(volume, paths.get(&o).cloned(), Some(o), h.what);
+                    }
+                }
             }
-            for o in objs {
-                self.item(volume, paths.get(&o).cloned(), Some(o), h.what);
+            if !found {
+                self.item(volume, None, None, h.what);
             }
         }
         for &(o, what) in bad {
+            checkpoint().await;
             self.item(volume, paths.get(&o).cloned(), Some(o), what);
         }
     }
@@ -1279,7 +1327,7 @@ impl Walk {
     /// no kept root at or after the commit that released it; those not released yet
     /// (`freed_in > oldest`, or still in the allocator's pending set `still`: a wipe that
     /// failed, R26, or a chunk held, R25) are recomputed.
-    fn pending(
+    async fn pending(
         &mut self,
         map: &ChunkMap,
         lists: &[List],
@@ -1289,6 +1337,7 @@ impl Walk {
         let mut at: BTreeMap<u64, u16> = BTreeMap::new();
         for (freed_in, extents) in lists {
             for &(addr, blocks, _) in extents {
+                checkpoint().await;
                 let end = addr.saturating_add(u64::from(blocks));
                 let lo = addr.saturating_sub(u64::from(PTR_BLOCKS_MAX));
                 for (&a, &n) in at.range(lo..end) {
@@ -1309,7 +1358,11 @@ impl Walk {
 
     /// Recorded against recomputed over the chunks of the map but those in `skip` (read-only:
     /// no bitmap read at open, R20): (leaked, doubly used, free recomputed, free recorded).
-    fn compare<D: Disk>(&self, store: &Store<D>, skip: &BTreeSet<u64>) -> (u64, u64, u64, u64) {
+    async fn compare<D: Disk>(
+        &self,
+        store: &Store<D>,
+        skip: &BTreeSet<u64>,
+    ) -> (u64, u64, u64, u64) {
         let map = store.chunks();
         let cb = map.chunk_blocks();
         let zeros = vec![0u8; bitmap_bytes(cb)];
@@ -1318,6 +1371,7 @@ impl Walk {
         let mut free = map.device_free();
         let mut recorded = store.free_blocks();
         for c in map.iter() {
+            checkpoint().await;
             let rec = store.space().bitmap(c.index).unwrap_or(&[]);
             if skip.contains(&c.index) {
                 let used: u64 = rec.iter().map(|x| u64::from(x.count_ones())).sum();
@@ -1345,14 +1399,33 @@ impl<D: Disk> Pool<D> {
     /// allocation with what is needed (module header). `Invalid` with changes not committed or
     /// on a failed pool; `Disk(Gone)` when the disk is gone. A read-only pool writes nothing.
     pub fn check(&mut self) -> Result<CheckReport, Error> {
+        finish(self.check_inner())
+    }
+
+    /// Drive the same diagnosis in bounded units, holding this view for
+    /// the lifetime of the cursor. Dropping the cursor cancels the walk.
+    /// In revision 6 one unit reads at most two physical copies of one
+    /// extent (256 KiB combined), one metadata pair or one slot. Legacy
+    /// read-only checks may also descend one tree path per unit. Budgets
+    /// bound disk work, not elapsed time or the memory for the report.
+    /// Legacy writable checks can repair and must finish synchronously.
+    pub fn check_steps(&mut self) -> Result<CheckSteps<'_>, Error> {
+        self.usable()?;
+        if !crate::format::STAGE6 && !self.store.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
+        Ok(CheckSteps::new(self.check_inner()))
+    }
+
+    async fn check_inner(&mut self) -> Result<CheckReport, Error> {
         self.usable()?;
         if self.uncommitted() {
             return Err(Error::Invalid);
         }
-        let w = self.walk_all(true)?;
+        let w = self.walk_all(true).await?;
         let mut skip = self.unread_bitmaps.clone();
         skip.extend(self.store.space().held());
-        let (leaked, doubly, free_recomputed, free_recorded) = w.compare(&self.store, &skip);
+        let (leaked, doubly, free_recomputed, free_recorded) = w.compare(&self.store, &skip).await;
         if !crate::format::STAGE6 && !self.store.is_read_only() {
             if !w.repaired.is_empty() {
                 self.store.flush()?;
@@ -1362,11 +1435,19 @@ impl<D: Disk> Pool<D> {
             }
         }
         let mut next_obj_behind = 0u64;
-        for v in self.vols.live.values_mut() {
+        for (&id, v) in &mut self.vols.live {
+            checkpoint().await;
             // A tree that does not read is named by the walk; here it counts as not behind.
-            if let Ok(Some(k)) = v.tree.last_key(&mut self.cache, &mut self.store)
-                && k.obj >= v.next_obj
-            {
+            let last = if crate::format::STAGE6 {
+                w.last_objects.get(&id).copied()
+            } else {
+                v.tree
+                    .last_key(&mut self.cache, &mut self.store)
+                    .ok()
+                    .flatten()
+                    .map(|k| k.obj)
+            };
+            if last.is_some_and(|obj| obj >= v.next_obj) {
                 next_obj_behind += 1;
             }
         }
@@ -1396,7 +1477,7 @@ impl<D: Disk> Pool<D> {
         if self.uncommitted() {
             return Err(Error::Invalid);
         }
-        let w = self.walk_all(false)?;
+        let w = finish(self.walk_all(false))?;
         if w.unreadable || self.ring.blind() {
             return Err(Error::Disk(DiskError::Io));
         }
@@ -1461,7 +1542,7 @@ impl<D: Disk> Pool<D> {
         &mut self,
         chunks: &BTreeSet<u64>,
     ) -> Result<Option<Need>, Error> {
-        let w = self.walk_all(false)?;
+        let w = finish(self.walk_all(false))?;
         if !w.proven() || self.ring.blind() {
             for &chunk in chunks {
                 self.store.space_mut().hold(chunk);
@@ -1543,7 +1624,7 @@ impl<D: Disk> Pool<D> {
     /// The kept roots at or below the pool's, newest first (module header, step 1), and the
     /// kept commits whose slot no longer reads, with how: `Unreadable` when every ring copy
     /// that counts and holds it failed with `Io`, else `Checksum` (R25).
-    fn roots(&mut self) -> Result<(Vec<Root>, Vec<Missing>), Error> {
+    async fn roots(&mut self) -> Result<(Vec<Root>, Vec<Missing>), Error> {
         let mut out = vec![Root {
             slot: None,
             commit: self.last,
@@ -1561,8 +1642,9 @@ impl<D: Disk> Pool<D> {
             .collect();
         let mut missing = Vec::new();
         if crate::format::STAGE6 || !older.is_empty() {
-            let found =
-                read_ring(self.store.disk_mut(), self.label.pool_blocks).map_err(Error::Disk)?;
+            let found = read_ring_steps(self.store.disk_mut(), self.label.pool_blocks)
+                .await
+                .map_err(Error::Disk)?;
             if crate::format::STAGE6 {
                 let bad = || crate::pool::damaged(0, DamageKind::Tree);
                 let current = found.slots.get(&self.last).ok_or_else(bad)?;
@@ -1623,7 +1705,7 @@ impl<D: Disk> Pool<D> {
             .rev()
             .map(|(_, slot)| Root::from(slot))
             .collect();
-        let w = self.walk_roots(&roots, &[], false)?;
+        let w = finish(self.walk_roots(&roots, &[], false))?;
         // A shared view requires complete evidence, including readable ring
         // slots. A plain volume can still open with local read errors. Blind
         // slots hold release (R12) and unprovable rebuilds hold chunks (R25).
@@ -1638,7 +1720,7 @@ impl<D: Disk> Pool<D> {
         // In every format reject conflicting owners, ambiguous mappings and
         // reachable blocks marked free. A leak alone cannot cause reuse.
         let skip = missing.iter().copied().collect();
-        if w.doubly != 0 || w.uncertain || w.compare(&self.store, &skip).1 != 0 {
+        if w.doubly != 0 || w.uncertain || finish(w.compare(&self.store, &skip)).1 != 0 {
             return Err(crate::pool::damaged(0, DamageKind::Tree));
         }
         Ok(())
@@ -1646,12 +1728,12 @@ impl<D: Disk> Pool<D> {
 
     /// Walks the retained roots and pending lists. A full revision 6 diagnosis
     /// reads the data reachable only through historical roots as well.
-    fn walk_all(&mut self, read_data: bool) -> Result<Walk, Error> {
-        let (roots, missing) = self.roots()?;
-        self.walk_roots(&roots, &missing, read_data)
+    async fn walk_all(&mut self, read_data: bool) -> Result<Walk, Error> {
+        let (roots, missing) = self.roots().await?;
+        self.walk_roots(&roots, &missing, read_data).await
     }
 
-    fn walk_roots(
+    async fn walk_roots(
         &mut self,
         roots: &[Root],
         missing: &[Missing],
@@ -1685,7 +1767,7 @@ impl<D: Disk> Pool<D> {
             } else {
                 latest
             };
-            w.walk_root(&mut self.store, root, i, &mut lists)?;
+            w.walk_root(&mut self.store, root, i, &mut lists).await?;
             i += group.len();
         }
         let oldest = self.ring.oldest().unwrap_or(0);
@@ -1694,7 +1776,8 @@ impl<D: Disk> Pool<D> {
             &lists,
             oldest,
             self.store.space().pending(),
-        );
+        )
+        .await;
         Ok(w)
     }
 }
@@ -1762,7 +1845,7 @@ mod detectors {
         for _ in 0..2 {
             for ptr in &pointers {
                 assert_eq!(
-                    walk.block(&mut store, ptr, true).unwrap(),
+                    finish(walk.block(&mut store, ptr, true)).unwrap(),
                     Err(DamageKind::Checksum)
                 );
             }
@@ -1771,7 +1854,7 @@ mod detectors {
         }
         let prior = walk.faults.clone();
         assert_eq!(
-            walk.block(&mut store, &last, true).unwrap(),
+            finish(walk.block(&mut store, &last, true)).unwrap(),
             Err(DamageKind::Checksum)
         );
         assert_eq!(walk.faults, prior);
@@ -1852,12 +1935,12 @@ mod detectors {
     fn a_block_in_two_pending_lists() {
         let m = map();
         let mut w = walk(9, 0);
-        w.pending(
+        finish(w.pending(
             &m,
             &[(5, vec![(300, 1, 0)]), (6, vec![(300, 1, 0)])],
             0,
             &BTreeMap::new(),
-        );
+        ));
         assert_eq!(w.doubly, 1);
     }
 
@@ -1867,12 +1950,12 @@ mod detectors {
         // Met by commit 9's root, then released by commit 9: the root still reaches it.
         let mut w = walk(9, 0);
         w.meet(&m, &ptr(1), super::Owner::Tree(2));
-        w.pending(&m, &[(9, vec![(300, 1, 0)])], 0, &BTreeMap::new());
+        finish(w.pending(&m, &[(9, vec![(300, 1, 0)])], 0, &BTreeMap::new()));
         assert_eq!(w.doubly, 1);
         // Released by commit 10, after the last root that reached it: fine.
         let mut w = walk(9, 0);
         w.meet(&m, &ptr(1), super::Owner::Tree(2));
-        w.pending(&m, &[(10, vec![(300, 1, 0)])], 0, &BTreeMap::new());
+        finish(w.pending(&m, &[(10, vec![(300, 1, 0)])], 0, &BTreeMap::new()));
         assert_eq!(w.doubly, 0);
     }
 

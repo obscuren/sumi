@@ -1141,6 +1141,7 @@ fn a_failed_pool_answers_failed() {
     assert_eq!(p.test_get(&tkey(1)), Err(Error::Failed));
     assert_eq!(p.test_put(tkey(3), b"x"), Err(Error::Failed));
     assert_eq!(p.check(), Err(Error::Failed));
+    assert!(matches!(p.check_steps(), Err(Error::Failed)));
     assert_eq!(p.volumes(), Err(Error::Failed));
     assert_eq!(p.last_commit(), 1);
     assert_eq!(commits(&p), vec![0, 1]);

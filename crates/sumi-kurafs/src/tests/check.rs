@@ -340,6 +340,131 @@ fn checking_a_writable_pool_observes_without_writing() {
 }
 
 #[test]
+fn stepped_diagnosis_limits_reads_and_resumes_without_replay() {
+    use crate::{DiskError, sim::Attempt};
+    use core::cell::Cell;
+    struct Observed<'a> {
+        disk: &'a mut SimDisk,
+        reads: &'a Cell<(usize, usize)>,
+    }
+    impl Disk for Observed<'_> {
+        fn size(&self) -> u64 {
+            self.disk.size()
+        }
+        fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+            let (n, bytes) = self.reads.get();
+            self.reads.set((n + 1, bytes + buf.len()));
+            self.disk.read(off, buf)
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), DiskError> {
+            panic!("diagnosis attempted to write");
+        }
+        fn flush(&mut self) -> Result<(), DiskError> {
+            panic!("diagnosis attempted to flush");
+        }
+    }
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    let v = p
+        .create_volume("service", [1; 16], VolumeKind::Service, ROOT, S)
+        .unwrap();
+    let o = p
+        .create(v, ROOT_OBJ, b"record", ObjKind::File, ROOT, S)
+        .unwrap();
+    let data = vec![3; BIG as usize * BLOCK];
+    p.write(v, o, 0, &data, S).unwrap();
+    p.commit(S).unwrap();
+    let ptr = p.file_reference(v, o, 0).unwrap().unwrap().0;
+    let physical = copies(&p, &ptr);
+    p.write(v, o, 0, &[9; BLOCK], 2 * S).unwrap();
+    if crate::format::STAGE6 {
+        let mut dirty = p.check_steps().unwrap();
+        assert_eq!(dirty.step(1), Err(Error::Invalid));
+    } else {
+        assert!(matches!(p.check_steps(), Err(Error::ReadOnly)));
+    }
+    p.commit(2 * S).unwrap();
+    if crate::format::STAGE6 {
+        assert_eq!(physical.len(), 2);
+        smash(&mut p, physical[1]);
+        p.store.disk_mut().start_attempts();
+        {
+            let mut walk = p.check_steps().unwrap();
+            let report = (0..5000).find_map(|_| walk.step(1).unwrap()).unwrap();
+            assert_eq!(report.replica_faults[0].pointer, ptr);
+        }
+        assert!(
+            p.store
+                .disk_mut()
+                .take_attempts()
+                .iter()
+                .all(|op| matches!(op, Attempt::Read(..)))
+        );
+    }
+    let mut disk = p.into_disk();
+    let expected = Pool::open(&mut disk, Mode::ReadOnly)
+        .unwrap()
+        .check()
+        .unwrap();
+    if crate::format::STAGE6 {
+        assert_eq!(expected.replica_faults[0].pointer, ptr);
+    }
+    let reads = Cell::new((0usize, 0usize));
+    for budget in [1, 7, 64] {
+        disk.start_attempts();
+        let mut view = Pool::open(
+            Observed {
+                disk: &mut disk,
+                reads: &reads,
+            },
+            Mode::ReadOnly,
+        )
+        .unwrap();
+        let mut walk = view.check_steps().unwrap();
+        let mut turns = 0;
+        loop {
+            turns += 1;
+            assert!(turns < 5000, "walk did not make progress");
+            reads.set((0, 0));
+            let result = walk.step(budget).unwrap();
+            let (ops, bytes) = reads.get();
+            let depth = if crate::format::STAGE6 {
+                1
+            } else {
+                crate::format::MAX_HEIGHT
+            };
+            assert!(ops <= budget * 2 * depth, "{ops}");
+            assert!(bytes <= budget * 2 * BIG as usize * BLOCK, "{bytes}");
+            if let Some(report) = result {
+                assert_eq!(report, expected);
+                break;
+            }
+        }
+        assert!(turns > 1);
+        assert_eq!(walk.step(1), Err(Error::Invalid));
+        drop(walk);
+        drop(view);
+        let ops = disk.take_attempts();
+        assert!(ops.iter().all(|op| matches!(op, Attempt::Read(..))));
+        if crate::format::STAGE6 {
+            for at in &physical {
+                assert_eq!(
+                    ops.iter()
+                        .filter(|op| **op == Attempt::Read(*at * PAGE, data.len()))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+    let mut p = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+    {
+        let mut cancelled = p.check_steps().unwrap();
+        assert_eq!(cancelled.step(1), Ok(None));
+    }
+    assert_eq!(p.check().unwrap(), expected);
+}
+
+#[test]
 fn metadata_damage_is_repaired() {
     let (mut p, v, files) = populated();
     let mut nodes: BTreeMap<u64, BlockPtr> = BTreeMap::new();
