@@ -1470,7 +1470,7 @@ impl<D: Disk> Pool<D> {
         Ok(CheckSteps::new(self.check_inner()))
     }
 
-    async fn check_inner(&mut self) -> Result<CheckReport, Error> {
+    pub(crate) async fn check_inner(&mut self) -> Result<CheckReport, Error> {
         self.usable()?;
         if self.uncommitted() {
             return Err(Error::Invalid);
@@ -1553,6 +1553,8 @@ impl<D: Disk> Pool<D> {
                 .reserve_quiet(more, Purpose::Freeing)?;
             self.space_rebuilt = Some(need);
         }
+        // A reconstruction supersedes the captured allocator state.
+        self.invalidate_scrub();
         let r = self.replace_bits(&w, &all);
         self.settled(r)
     }

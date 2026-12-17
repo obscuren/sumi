@@ -513,6 +513,8 @@ impl<D: Disk> Pool<D> {
             return Err(Error::Busy);
         }
         let vol = self.volume(volume)?.ok_or(Error::NotFound)?;
+        // Purge can destroy blocks independently of ordinary release.
+        self.invalidate_scrub();
         let mut used = allocated(self)?;
         let wipe: Blocks = review.data.union(&review.metadata).copied().collect();
         if wipe.len() > MAX_WIPE || !wipe.is_subset(&used) {

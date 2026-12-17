@@ -91,8 +91,14 @@ impl<D: Disk> Store<D> {
     where
         D: Clone,
     {
+        self.map_reader(|disk| disk)
+    }
+    pub(crate) fn map_reader<T: Disk>(&self, wrap: impl FnOnce(D) -> T) -> Store<T>
+    where
+        D: Clone,
+    {
         Store {
-            disk: self.disk.clone(),
+            disk: wrap(self.disk.clone()),
             alloc: self.alloc.clone(),
             events: Vec::new(),
             repairs: Default::default(),

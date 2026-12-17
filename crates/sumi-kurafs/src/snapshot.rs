@@ -112,6 +112,11 @@ pub(crate) struct History {
 }
 
 impl History {
+    /// A maintenance reader owns no application snapshot handles.
+    /// Its own cut pin or revalidation protects it across yields.
+    pub(crate) fn discard_reader_pins(&mut self) {
+        self.pins.clear();
+    }
     pub(crate) fn pinned(&self) -> bool {
         self.pins.values().any(|v| Arc::strong_count(v) > 1)
     }

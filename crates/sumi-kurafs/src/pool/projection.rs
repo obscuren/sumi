@@ -13,6 +13,10 @@ impl<D: Disk> Pool<D> {
     ) -> Pool<T> {
         Pool {
             policy: self.policy.for_trial(),
+            // Project the same releases without extending the hold.
+            // Shortening in a trial invalidates only its own weak link.
+            scrub: self.scrub.clone(),
+            saved_slots: Default::default(),
             store: f(&mut self.store),
             cache: self.cache.clone(),
             chunk_tree: self.chunk_tree.clone(),
@@ -49,6 +53,13 @@ impl<D: Disk> Pool<D> {
 }
 
 impl<D: Disk + Clone> Pool<D> {
+    pub(crate) fn scan_view<T: Disk>(&mut self, wrap: impl FnOnce(D) -> T) -> Pool<T> {
+        let mut view = self.view_with(|s| s.map_reader(wrap));
+        view.mode = Mode::ReadOnly;
+        view.history.discard_reader_pins();
+        view
+    }
+
     /// A repair must cancel before reading again if the writer changes
     /// cut or session. The view pins no root. Its read-only disk clone
     /// must refer to the same serialized device.
@@ -56,7 +67,9 @@ impl<D: Disk + Clone> Pool<D> {
         if self.uncommitted() || self.space_rebuilt.is_some() {
             return Err(Error::Busy);
         }
-        self.checked_read_view()
+        let mut view = self.checked_read_view()?;
+        view.history.discard_reader_pins();
+        Ok(view)
     }
 
     /// Capture the accepted state for the duration of a single recovery

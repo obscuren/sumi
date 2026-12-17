@@ -348,7 +348,14 @@ pub struct Usage {
     pub pending_blocks: u64,
 }
 
+mod journal;
 mod projection;
+mod scrub_pin;
+pub(crate) use journal::Slots;
+
+/// A volatile hold for one online check. Validate against the same
+/// writer before every step, including the step that accepts the result.
+pub(crate) struct ScrubPin(alloc::sync::Arc<scrub_pin::Cut>);
 
 /// An open pool.
 pub struct Pool<D: Disk> {
@@ -362,6 +369,8 @@ pub struct Pool<D: Disk> {
     pub(crate) history: crate::snapshot::History,
     pub(crate) label: Label,
     mode: Mode,
+    scrub: alloc::sync::Weak<scrub_pin::Cut>,
+    saved_slots: Slots,
     /// What the rings hold on disk.
     pub(crate) ring: Ring,
     /// The newest durable root: what the trees were read from or last committed as.
@@ -611,6 +620,8 @@ impl<D: Disk> Pool<D> {
         };
         let mut pool = Pool {
             policy: Default::default(),
+            scrub: Default::default(),
+            saved_slots: Default::default(),
             store,
             cache,
             chunk_tree,
@@ -711,6 +722,8 @@ impl<D: Disk> Pool<D> {
         let time = kept.iter().map(|h| h.time_ns).max().unwrap_or(slot.time_ns);
         let mut pool = Pool {
             policy: Default::default(),
+            scrub: Default::default(),
+            saved_slots: Default::default(),
             store,
             cache: NodeCache::new(),
             chunk_tree: Tree::open(CHUNK_TREE, slot.chunk_root),
@@ -1329,6 +1342,8 @@ impl<D: Disk> Pool<D> {
             history,
             label,
             mode,
+            scrub,
+            saved_slots,
             ring,
             last,
             last_slot,
@@ -1363,6 +1378,8 @@ impl<D: Disk> Pool<D> {
         self.history = history;
         self.label = label;
         self.mode = mode;
+        self.scrub = scrub;
+        self.saved_slots = saved_slots;
         self.ring = ring;
         self.last = last;
         self.last_slot = last_slot;
@@ -1548,6 +1565,7 @@ impl<D: Disk> Pool<D> {
                 let mut refused = 0;
                 for copy in 0..COPIES {
                     let block = slot_block(pool_blocks, copy, pos);
+                    self.save_scrub_slot(block)?;
                     match self.store.write_block(block, &bytes) {
                         Ok(()) => landed.push((copy, pos)),
                         Err(Error::Disk(DiskError::Io)) => {
@@ -1959,6 +1977,7 @@ impl<D: Disk> Pool<D> {
     /// lost extents are written again at the next commit with what they still hold. A read-only
     /// pool writes nothing (it never reuses a block either). Only a gone disk is an error.
     fn release_upto(&mut self, oldest: u64) -> Result<(), Error> {
+        let oldest = self.scrub_release_limit(oldest);
         let gone = Error::Disk(DiskError::Gone);
         let due: Vec<(u64, u64, u16)> = self
             .store
@@ -2050,6 +2069,7 @@ impl<D: Disk> Pool<D> {
     /// next commit to try again (R26); the roots whose slots did take them are gone. Only a gone
     /// disk is an error.
     fn shorten_keep(&mut self) -> Result<bool, Error> {
+        self.invalidate_scrub();
         let kept = self.ring.kept();
         let floor = kept
             .len()
