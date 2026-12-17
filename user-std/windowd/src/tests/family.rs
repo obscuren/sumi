@@ -3,6 +3,7 @@ use crate::{
     family::*,
     state::{Geometry, Image},
 };
+use sumi_proto::input::{BUTTON, KEY};
 use sumi_proto::window::*;
 #[test]
 fn only_the_panel_may_anchor_a_bounded_popup_above_its_own_edge() {
@@ -446,6 +447,65 @@ fn full_dialog_pool_preserves_panel_popup_and_reopens_a_released_slot() {
     assert!(matches!(d.grab, Grab::None));
     assert!(matches!(pool.transient(), Err(sumi_proto::NO_SPACE)));
 
+    // The compositor menu needs no extra child, even over a modal dialog.
+    let dialog = dialogs.last().unwrap().0;
+    let mut open = batch(1, &[(KEY, 0x29, 1), (KEY, 0x29, 0)]);
+    open.input.events[0].mods = sumi_proto::screen::mods::SUPER;
+    assert!(d.input(&l, &open).is_empty());
+    let close = d.input(&l, &batch(1, &[(KEY, 6, 1), (KEY, 6, 0)]));
+    assert_eq!(close.len(), 1);
+    assert_eq!(close[0].0, dialog);
+    assert!(matches!(close[0].1.actions.as_slice(), [Action::Close]));
+
+    let release = [(BUTTON, 1, 0), (KEY, 6, 0)];
+    let c = d
+        .scene
+        .unwrap()
+        .layers
+        .top()
+        .unwrap()
+        .image
+        .geometry
+        .content;
+    d.input(
+        &l,
+        &batch(
+            1,
+            &[
+                (REL, 0, -2000),
+                (REL, 1, -2000),
+                (REL, 0, c.x as i32 + 8),
+                (REL, 1, c.y as i32 + 8),
+            ],
+        ),
+    );
+    for enabled in [true, false] {
+        let epoch = open.epoch;
+        d.input(&l, &batch(epoch, &[(BUTTON, 1, 1)]));
+        assert!(matches!(d.grab, Grab::Client(_)));
+        d.input(&l, &open);
+        assert!(matches!(d.grab, Grab::None));
+        assert_eq!(d.scene.unwrap().menu.unwrap().id, dialog);
+        assert!(matches!(pool.transient(), Err(sumi_proto::NO_SPACE)));
+        // A fresh epoch can replace the active seat directly or disable
+        // delivery until the desktop is restored.
+        d.state(state(epoch + 1, enabled)).unwrap();
+        assert!(!d.menu_open());
+        assert!(matches!(d.grab, Grab::None));
+        assert!(d.input(&l, &batch(epoch, &[(KEY, 6, 1)])).is_empty());
+        if !enabled {
+            assert!(d.input(&l, &batch(epoch + 1, &[(KEY, 6, 1)])).is_empty());
+            d.state(state(epoch + 2, true)).unwrap();
+        }
+        open.epoch = d.current.as_ref().unwrap().epoch;
+        assert!(
+            d.input(&l, &batch(open.epoch, &release))
+                .iter()
+                .all(|(_, r)| r.actions.is_empty())
+        );
+        assert!(d.focused(dialog));
+    }
+
     let panel = initial(Component::Panel, screen, (160, 30)).unwrap();
     map(&mut d, 9, panel);
     let menu = CreateChild {
@@ -468,7 +528,7 @@ fn full_dialog_pool_preserves_panel_popup_and_reopens_a_released_slot() {
     d.input(
         &l,
         &batch(
-            1,
+            open.epoch,
             &[
                 (REL, 0, -2000),
                 (REL, 1, -2000),
@@ -504,4 +564,73 @@ fn full_dialog_pool_preserves_panel_popup_and_reopens_a_released_slot() {
     let _all: Vec<_> = (0..limits.transients)
         .map(|_| pool.transient().unwrap())
         .collect();
+}
+
+#[test]
+fn popup_outside_press_and_parent_loss_never_pass_a_release_to_a_survivor() {
+    for outside in [true, false] {
+        let (mut d, l) = super::interaction::mapped();
+        let g = d.scene.unwrap().layers.top().unwrap().image.geometry;
+        let mut map = |surface, geometry: Geometry| {
+            let c = geometry.content;
+            d.publish(
+                &l,
+                Image {
+                    surface,
+                    commit: 1,
+                    geometry,
+                },
+                "popup test",
+                vec![0; (c.w * c.h) as usize],
+            )
+            .unwrap();
+        };
+        map(10, g);
+        let req = CreateChild {
+            parent: 10,
+            x: 0,
+            y: 0,
+            ..child(POPUP)
+        };
+        let (popup, geometry) = attach(10, g, 1, &req, (l.width, l.height)).unwrap();
+        map(popup, geometry);
+        let c = g.content;
+        let x = if outside { c.w - 8 } else { 8 };
+        d.input(
+            &l,
+            &batch(
+                1,
+                &[
+                    (REL, 0, -2000),
+                    (REL, 1, -2000),
+                    (REL, 0, (c.x + x) as i32),
+                    (REL, 1, (c.y + 8) as i32),
+                ],
+            ),
+        );
+        let press = batch(1, &[(BUTTON, 1, 1)]);
+        let routes = d.input(&l, &press);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].0, popup);
+        if outside {
+            assert!(matches!(routes[0].1.actions.as_slice(), [Action::Dismiss]));
+            assert!(matches!(d.grab, Grab::None));
+            d.remove_surface(popup);
+        } else {
+            assert!(matches!(routes[0].1.actions.as_slice(), [Action::Input(_)]));
+            assert!(matches!(d.grab, Grab::Client(_)));
+            d.remove_surface(10);
+        }
+        let survivor = if outside { 10 } else { 9 };
+        assert_eq!(d.retained_pixels(popup), 0);
+        assert!(d.focused(survivor));
+        assert!(matches!(d.grab, Grab::None));
+        let up = batch(1, &[(BUTTON, 1, 0)]);
+        assert!(d.input(&l, &up).iter().all(|(_, r)| r.actions.is_empty()));
+        let fresh = d.input(&l, &press);
+        assert_eq!(fresh[0].0, survivor);
+        assert!(matches!(fresh[0].1.actions.as_slice(), [Action::Input(_)]));
+        d.input(&l, &up);
+        assert!(matches!(d.grab, Grab::None));
+    }
 }

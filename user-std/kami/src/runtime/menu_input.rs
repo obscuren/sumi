@@ -181,3 +181,98 @@ fn enter_clears_visible_preedit_before_backspace_edits_committed_text() -> Resul
     assert_eq!(value.get(), "");
     Ok(())
 }
+
+fn popup_button(value: i32) -> LocalInput {
+    LocalInput {
+        kind: sumi_proto::window::BUTTON,
+        position: Some((10, 10)),
+        value,
+        ..key(1)
+    }
+}
+
+#[test]
+fn m3_popup_rechecks_access_on_enter_and_pointer_release() -> Result<()> {
+    let allowed = Rc::new(Cell::new(true));
+    let calls = Rc::new(Cell::new(0));
+    let permit = allowed.clone();
+    let hits = calls.clone();
+    let mut scene = Scene::new(move |_| {
+        let permit = permit.clone();
+        let hits = hits.clone();
+        Column::new(
+            Button::new("Target", || panic!("input leaked to button"))
+                .key(1)
+                .context_menu(|m| m.command(Command::Open))
+                .on_command(
+                    Command::Open,
+                    move |_| permit.get(),
+                    move |_| hits.set(hits.get() + 1),
+                ),
+        )
+        .on_command(
+            Command::Open,
+            |_| panic!("disabled command fell through to parent"),
+            |_| panic!("parent ran"),
+        )
+    });
+    // Clamp the single row over the button.
+    scene.update(220, 24, 1)?;
+    scene.focus(scene.id(1).unwrap())?;
+    for pointer in [false, true] {
+        for revoke in [true, false] {
+            allowed.set(true);
+            scene.dispatch_input(vec![key(0x65)], vec![])?;
+            assert!(scene.menu_rows()[0].enabled);
+            let activate = if pointer {
+                scene.dispatch_input(vec![popup_button(1)], vec![])?;
+                popup_button(0)
+            } else {
+                key(0x28)
+            };
+            let before = calls.get();
+            allowed.set(!revoke);
+            scene.dispatch_input(vec![activate], vec![])?;
+            assert!(scene.menu_rows().is_empty());
+            assert_eq!(calls.get(), before + usize::from(!revoke));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn m5_reset_and_close_disarm_popup_before_late_input() -> Result<()> {
+    for close in [false, true] {
+        let mut scene = Scene::new(|_| {
+            Button::new("Target", || panic!("input leaked to button"))
+                .key(1)
+                .context_menu(|m| m.command(Command::Open))
+                .on_command(Command::Open, |_| true, |_| panic!("stale popup ran"))
+        });
+        scene.update(220, 24, 1)?;
+        scene.focus(scene.id(1).unwrap())?;
+        scene.dispatch_input(vec![key(0x65), popup_button(1)], vec![])?;
+        assert!(scene.menu_rows()[0].enabled);
+        if close {
+            scene.close();
+        } else {
+            // Focus loss/reset during lock or protected takeover.
+            scene.cancel();
+        }
+        assert!(scene.menu_rows().is_empty());
+        let repeat = LocalInput {
+            value: 2,
+            ..key(0x28)
+        };
+        let release = LocalInput {
+            value: 0,
+            ..key(0x28)
+        };
+        scene.dispatch_input(vec![popup_button(0), repeat, release], vec![])?;
+        if close {
+            scene.dispatch_input(vec![key(0x65), key(0x28)], vec![])?;
+            assert!(scene.menu_rows().is_empty());
+        }
+    }
+    Ok(())
+}

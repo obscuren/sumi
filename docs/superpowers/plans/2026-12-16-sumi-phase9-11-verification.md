@@ -52,6 +52,70 @@ includes a saturated transient pool with shell reserve, grab cleanup,
 queue recovery, pending accents at popup and Enter boundaries,
 selection cleanup on lock and stale drag replies across retries.
 
+### Admission, consent and documents following 6d04e1c2
+
+The following checks combine host state-machine tests with real guest
+workflows. The menu, device loss and access tests here qualify the
+individual behaviours. J still requires a repeat on a frozen release
+candidate.
+
+**C2.** Both login fixtures reached five terminals with 20 handles,
+1,584,000 pixels, 1,550 buffer pages and 310 copy pages. The mixed
+workload above exercised refusal and readmission. In the editor runs
+a terminal plus two views in one editor job reached three mapped roots,
+12 handles, 1,036,800 pixels and 1,014 buffer pages. The sampled reply
+queues were empty. Final drain reports showed zero roots, children,
+mappings, handles, queued replies, retained pixels and buffer and copy
+pages. The separate outbox regression fills all 12 slots and checks
+ordered recovery. Fullscreen, hidden workspaces, overlapping roots,
+owner loss and readmission run in windowd's management, family and
+budget tests.
+
+M4 covers scaled edge clamping and nested scrolling in Kami. At full
+dialog capacity the compositor can still address the modal dialog and
+the panel can acquire its reserved slot. M5 replaces the seat epoch
+with and without an intervening disabled state. It checks stale keys,
+parent death, outside clicks, a fresh click on the survivor and grab
+cleanup. Kami checks reset and close on a held popup item. These
+interruptions use host events. The guest editor checks dismissal over
+a real toolbar and logout cancellation. A live protected prompt over
+each menu type remains part of the J repeat.
+
+**D1.** The seven-boot fixture checks two accounts and a real failed
+Remember. Both normal desktop runs also logged optional geometry with
+gesture replay refused, background discovery, grant recovery and
+revocation of just one scope on a live overlay. The background policy
+tests check quiet retries and rate limiting. The protected display
+test starts with active automation, then requests consent. It checks
+that competing clients cannot take over, stale presses and releases
+cannot vote and input stays private through the replacement frame.
+A separate Kami test revokes command access between opening a menu and
+Enter or pointer release. It verifies there is no parent fallback.
+The general installed application ceiling still covers only geometry,
+desktop and overlay. D2 remains open.
+
+**E1.** Installed Sketch and Paper negotiate rich and plain data.
+The destination refuses a move, receives the same source again, then
+publishes it. Another copy checks the source changed only after that
+receipt. The guest also switches seats mid-drag. Broker tests disconnect
+each endpoint after delivery, expire and replace offers, log out and
+reject mismatched receipts. An accepted copy now clears silently.
+Only a matching move publication produces a removal reply. The editor
+uses explicit Fude handler selection and a per-user default. It checks
+stale associations and a second account with no inherited handler.
+Provider death during delivery is a host test.
+
+**E2.** The console regression uses the same selected-file provider
+as Edit without a graphical dependency. An occupied name conflicts,
+a vanished folder denies publication and each choice is consumed once.
+The successful private copy has a new identity and leaves the original
+bytes intact. The fault provider distinguishes definite failure from a
+lost reply. The appd and Kami tests cover coalesced cold open, identity
+deduplication, two views sharing a dirty document, deferred quit,
+cancelled votes and session abort. Both editor guests also verified
+cold external open, Save As, logout cancellation and exact bytes after
+remount. See `multi-edit-{arm,x}.log` and `frame-{arm,x}.log`.
+
 ### Visual review of the integrated baseline
 
 A review of 88 saved frames from both architectures compared the

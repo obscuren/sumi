@@ -515,10 +515,12 @@ impl Clients {
                         if p.delivered
                             && self.live(p)
                             && let Some(d) = self.drag
-                            && let Some(reply) =
-                                d.finish(&mut self.transfers, peer, p.ticket, &m, clock_get())
                         {
-                            let _ = self.send(d.src, reply);
+                            if let Some(reply) =
+                                d.finish(&mut self.transfers, peer, p.ticket, &m, clock_get())
+                            {
+                                let _ = self.send(d.src, reply);
+                            }
                             self.clear_drag()
                         } else {
                             self.end_drag()

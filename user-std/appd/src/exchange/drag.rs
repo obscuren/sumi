@@ -64,6 +64,8 @@ impl Drag {
         }
     }
 
+    /// Return the complete source reply. Copy sources already ended at fetch.
+    /// The caller clears the drag without sending a second notification.
     pub fn finish(
         &self,
         session: &mut Session,
@@ -73,12 +75,12 @@ impl Drag {
         now: u64,
     ) -> Option<Message> {
         if self.hover != Some(peer) || self.offer != ticket.offer || now >= self.until {
-            return None;
+            return self.cancellation();
         }
         let accepted = match receipt {
             Message::Published(id) if *id == ticket.serial => self.operation == Operation::Move,
             Message::Accepted(id) if *id == ticket.serial => self.operation == Operation::Copy,
-            _ => return None,
+            _ => return self.cancellation(),
         };
         match session.finish(peer, ticket, accepted, now) {
             Ok(Finish::Remove { source, offer })
@@ -88,7 +90,8 @@ impl Drag {
             {
                 Some(Message::Moved(self.serial, ticket.serial))
             }
-            _ => None,
+            Ok(Finish::Keep) if accepted && self.operation == Operation::Copy => None,
+            _ => self.cancellation(),
         }
     }
 }
@@ -242,6 +245,28 @@ mod tests {
         let (mut s, d, t) = start(Operation::Move);
         deliver(&mut s, t);
         assert_eq!(d.finish(&mut s, DST, t, &Published(t.serial), 100), None);
+    }
+
+    #[test]
+    fn tagged_receipts_send_only_the_expected_source_reply() {
+        for op in [Operation::Copy, Operation::Move] {
+            for published in [false, true] {
+                let (mut s, mut d, t) = start(op);
+                d.tagged = true;
+                deliver(&mut s, t);
+                let receipt = if published {
+                    Published(t.serial)
+                } else {
+                    Accepted(t.serial)
+                };
+                let expected = match (op, published) {
+                    (Operation::Copy, false) => None,
+                    (Operation::Move, true) => Some(Moved(17, t.serial)),
+                    _ => Some(DragCancelled(17)),
+                };
+                assert_eq!(d.finish(&mut s, DST, t, &receipt, 3), expected);
+            }
+        }
     }
 
     #[test]

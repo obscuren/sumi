@@ -73,24 +73,126 @@ fn single_file_page_never_offers_a_second_selection() {
     assert!(labels.contains(&NEXT));
     assert!(!labels.contains(&OPEN[2]));
 }
-fn watch_form(s: &mut State) {
-    let q = ReviewWatch {
+fn watch_request(operation: u8) -> ReviewWatch {
+    ReviewWatch {
         session: 33,
         number: 4,
         watch: Watch {
-            operation: CAPTURE,
+            operation,
             generation: 2,
             owner: 7,
             target: 8,
         },
         requester: "org.sumi.reader".into(),
         destination: "org.sumi.editor".into(),
-    };
-    s.review_watch(55, q, (8, 16)).unwrap();
+    }
+}
+fn watch_form(s: &mut State) {
+    s.review_watch(55, watch_request(CAPTURE), (8, 16)).unwrap();
     assert!(s.watch().is_none());
     s.take();
     s.sent_state();
     s.review_view().unwrap().arm(5);
+}
+#[test]
+fn permission_review_excludes_competing_clients_and_fences_seat_input() {
+    use sumi_proto::window::watch::AUTOMATE;
+
+    let mut s = start();
+    s.require_visible_prompt();
+    s.review_watch(55, watch_request(AUTOMATE), (8, 16))
+        .unwrap();
+    s.review_view().unwrap().arm(5);
+    key(&mut s, 0x12, 1);
+    key(&mut s, 0x12, 0);
+    s.replacement_painted();
+    assert!(s.replacement_displayed(11));
+    let live = s.pending_state().unwrap();
+    assert!(live.enabled);
+    assert_eq!(live.watch, Some(watch_request(AUTOMATE).watch));
+    s.sent_state();
+    s.take();
+
+    let send = |s: &mut State, time_ns, kind, code, value| {
+        s.input(&InputEvent {
+            time_ns,
+            kind,
+            code,
+            value,
+        });
+    };
+    send(&mut s, 12, input::BUTTON, 1, 1);
+    assert_eq!(s.take_input().unwrap().epoch, live.epoch);
+    send(&mut s, 13, input::REL, 0, 3);
+
+    let mut request = review();
+    request.token.number = 5;
+    let token = request.token;
+    s.review(request, (9, 18)).unwrap();
+    let private = s.pending_state().unwrap();
+    assert!(private.epoch > live.epoch && !private.enabled && private.watch.is_none());
+    s.sent_state();
+    assert!(s.take_input().is_none());
+
+    assert_eq!(
+        s.review_watch(56, watch_request(CAPTURE), (8, 16)),
+        Err(BUSY)
+    );
+    assert_eq!(s.review(review(), (9, 18)), Err(BUSY));
+    assert_eq!(
+        s.picker(
+            Pick {
+                token: review().token,
+                app: "Editor",
+                first: "one.txt",
+                purpose: Purpose::Replace,
+            },
+            (9, 18)
+        ),
+        Err(BUSY)
+    );
+    s.stop_owner(55);
+    let form = s.review_view().unwrap();
+    form.arm(20);
+    let button = form.buttons[2];
+    let dx = (button.x + 8) as i32 - form.x as i32;
+    let dy = (button.y + 8) as i32 - form.y as i32;
+    send(&mut s, 20, input::KEY, 0x12, 1);
+    send(&mut s, 21, input::KEY, 0x12, 0);
+    send(&mut s, 22, input::REL, 0, dx);
+    send(&mut s, 23, input::REL, 1, dy);
+    assert_eq!(s.review_view().unwrap().hit(), Some(Choice::Once));
+    // The press belonged to the old desktop epoch.
+    send(&mut s, 24, input::BUTTON, 1, 0);
+    assert!(s.reviewing());
+    assert!(s.pending_state().is_none());
+    assert!(s.take_input().is_none());
+
+    send(&mut s, 25, input::KEY, 7, 1);
+    let answers: Vec<_> = s
+        .take()
+        .into_iter()
+        .filter(|a| matches!(a, Action::Consent { .. }))
+        .collect();
+    assert_eq!(
+        answers,
+        [Action::Consent {
+            token,
+            choice: Choice::Deny
+        }]
+    );
+    let restored = s.pending_state().unwrap();
+    assert!(restored.epoch > private.epoch && restored.enabled && restored.watch.is_none());
+    s.sent_state();
+    send(&mut s, 26, input::REL, 0, 1);
+    s.replacement_painted();
+    send(&mut s, 27, input::REL, 0, 1);
+    assert!(s.replacement_displayed(28));
+    send(&mut s, 28, input::REL, 0, 1);
+    send(&mut s, 29, input::KEY, 7, 0);
+    assert!(s.take_input().is_none());
+    send(&mut s, 30, input::REL, 0, 1);
+    assert_eq!(s.take_input().unwrap().epoch, restored.epoch);
 }
 #[test]
 fn denial_and_remember_never_start_capture() {

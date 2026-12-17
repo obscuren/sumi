@@ -3,6 +3,7 @@ struct Console {
     stat: StatReply,
     bytes: Vec<u8>,
     calls: usize,
+    fail: bool,
     lose_reply: bool,
 }
 
@@ -23,6 +24,9 @@ impl Provider for Console {
         self.calls += 1;
         if prior != Some(self.read(&mut ())?.1.prior()) {
             return Err(Error::Conflict);
+        }
+        if self.fail {
+            return Err(Error::Failed);
         }
         self.bytes = bytes.to_owned();
         self.stat.size = bytes.len() as u64;
@@ -46,11 +50,16 @@ fn console_can_publish_and_detect_changes_even_at_same_size_and_timestamp() {
         },
         bytes: b"one".to_vec(),
         calls: 0,
+        fail: true,
         lose_reply: false,
     };
     assert!(matches!(Document::open(&mut p, ()), Err(Error::Invalid)));
     p.stat.file_id = 1;
     let mut d = Document::open(&mut p, ()).unwrap();
+    assert_eq!(d.save(&mut p, b"two"), Err(Error::Failed));
+    assert_eq!(p.bytes, b"one");
+    assert_eq!(d.version().bytes(), b"one");
+    p.fail = false;
     d.save(&mut p, b"two").unwrap();
     p.bytes = b"six".to_vec();
     assert_eq!(d.save(&mut p, b"new"), Err(Error::Conflict));
@@ -68,7 +77,7 @@ fn console_can_publish_and_detect_changes_even_at_same_size_and_timestamp() {
     p.lose_reply = true;
     assert_eq!(d.save(&mut p, b"committed"), Err(Error::Uncertain));
     assert_eq!(d.save(&mut p, b"retry"), Err(Error::Uncertain));
-    assert_eq!(p.calls, 4);
+    assert_eq!(p.calls, 5);
     assert_eq!(p.bytes, b"committed");
 }
 
@@ -163,4 +172,44 @@ fn invalid_or_changed_selections_never_reach_the_editor() {
         Selected::capture(|| Ok(stat), |_| Err(Error::Failed)),
         Err(Error::Failed)
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn console_save_as_uses_edits_provider_and_consumes_each_choice() {
+    use selected::{File, Files, Selected};
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("sumi-console-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let original = root.join("original");
+    fs::write(&original, b"before").unwrap();
+    let selected = Selected::read(fs::File::open(&original).unwrap()).unwrap();
+    let mut files = Files::for_preview(root.clone());
+    let source = Document::open(&mut files, File::Selected(selected)).unwrap();
+    let save_as = |files: &mut Files| Document::save_as(files, Some(&source), b"after", |_| false);
+
+    files.choose("original").unwrap();
+    assert!(matches!(save_as(&mut files), Err(Error::Conflict)));
+    assert!(matches!(save_as(&mut files), Err(Error::Cancelled)));
+
+    // The chosen folder disappears before publication. Never fall back to the root.
+    let folder = files.create_folder(&Default::default(), "folder").unwrap();
+    files.choose_in(&folder, "copy").unwrap();
+    fs::remove_dir(root.join("folder")).unwrap();
+    assert!(matches!(save_as(&mut files), Err(Error::Denied)));
+    assert!(matches!(save_as(&mut files), Err(Error::Cancelled)));
+    assert!(!root.join("copy").exists());
+    assert!(source.is_selected());
+    assert_eq!(source.version().bytes(), b"before");
+
+    files.choose("copy").unwrap();
+    let saved = save_as(&mut files).unwrap();
+    assert!(!saved.is_selected());
+    assert_ne!(saved.identity(), source.identity());
+    let reopened = Document::open(&mut files, Files::file("copy").unwrap()).unwrap();
+    assert_eq!(reopened.identity(), saved.identity());
+    assert_eq!(reopened.version().bytes(), b"after");
+    assert_eq!(fs::read(original).unwrap(), b"before");
+    fs::remove_dir_all(root).unwrap();
 }

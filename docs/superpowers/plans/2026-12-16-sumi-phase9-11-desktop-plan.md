@@ -164,8 +164,8 @@ changes. Neither integration was built in this milestone.
 
 See the [case ledger, measurements and open work](2026-12-16-sumi-phase9-11-verification.md).
 Both architectures passed the installed Rust and dynamic C checks.
-B1 is verified. B2 through J have partial coverage. Keep the remaining boxes open until
-the corresponding end-to-end exercises pass.
+On 16 December B1 was verified and B2 through J had partial coverage.
+See the [combined results](2026-12-16-sumi-phase9-11-verification.md#combined-desktop-checks-on-17-december) for subsequent checks.
 
 ### A1 · Verified runtime evidence, 16 December 2026
 
@@ -371,7 +371,7 @@ See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#
   intentionally small fixtures. Verify the QEMU command, reported usable
   regions, allocations above 4 GiB, reserved holes, reboot and five text
   logins on both architectures. Check device I/O with high memory.
-- [ ] **C2 Capacity.** Replace the two-client assumption in
+- [x] **C2 Capacity.** Replace the two-client assumption in
   `windowd/src/{budget,family}.rs`, hub slots and appd job accounting.
   Separate app, root and transient limits. Track pages, handles, queues,
   mapped surfaces and retained pixels at peak and after cleanup. Keep
@@ -382,7 +382,7 @@ See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#
 
 ## D · Permissions, actions and accessibility
 
-- [ ] **D1 Policy.** Connect appd access, optional requests, policy store
+- [x] **D1 Policy.** Connect appd access, optional requests, policy store
   and consent to real session targets. Test grouped approval, quiet denial,
   revocation, background limits, replacement, storage failure and account
   changes. Test protected prompt input against competing clients.
@@ -394,11 +394,11 @@ See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#
 
 ## E · Exchange, public documents and Sumi Edit
 
-- [ ] **E1 Exchange.** Connect appd picker, files and exchange to two
+- [x] **E1 Exchange.** Connect appd picker, files and exchange to two
   independently installed clients. Cover text and rich offers, drag copy
   and move, Open With, defaults, cancellation, dead providers, incomplete
   destinations and account changes. Confirm source retention on failed moves.
-- [ ] **E2 Documents.** Add the Sumi document API and Kami DocumentApp.
+- [x] **E2 Documents.** Add the Sumi document API and Kami DocumentApp.
   Test cold open without a blank window, multiple opens, identity
   deduplication, conflict detection, Save As, denied destination, failed
   publication, shared dirty state, deferred quit, cancellation and logout.
