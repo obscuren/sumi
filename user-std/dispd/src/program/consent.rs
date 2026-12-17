@@ -54,15 +54,16 @@ impl Display {
             return;
         };
         if view.draw(&mut self.cache, self.fb, self.info.stride as usize) {
-            view.arm(clock_get());
-            self.say(format_args!("protected review shown"));
+            self.output.full();
+            if view.needs_arm() {
+                self.review_pending = self.state.desktop_state().map(|s| s.epoch);
+            }
         }
     }
     pub(super) fn consent_reply(&mut self, server: &Server, token: Token, mut choice: Choice) {
-        let Some(p) = self.review.take() else { return };
-        if p.token != token {
+        let Some(p) = self.review.take_if(|p| p.token == token) else {
             return;
-        }
+        };
         if self.state.front() != dispd::state::DESKTOP
             || !self.state.has_desktop()
             || clock_get() >= p.until

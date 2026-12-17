@@ -56,7 +56,11 @@ impl Access {
         }
         match h.ordinal {
             READ_DIR | file::STAT | file::READ => None,
-            MKDIR
+            // The same directory can already create, write and rename.
+            // Compare-and-publish checks the prior version in one turn.
+            super::publish::PUBLISH
+            | super::publish::STAGE
+            | MKDIR
             | UNLINK
             | RENAME
             | SET_MODE
@@ -92,7 +96,14 @@ mod tests {
         for op in [file::GET_SNAPSHOT, file::GET_SLICE, file::GET_VMO, 0xff] {
             assert_eq!(f.intercept(Header::new(op), &[], 0), Some(DENIED))
         }
-        for op in [file::WRITE, file::READ, MKDIR, RENAME] {
+        for op in [
+            file::WRITE,
+            file::READ,
+            MKDIR,
+            RENAME,
+            super::super::publish::PUBLISH,
+            super::super::publish::STAGE,
+        ] {
             assert_eq!(f.intercept(Header::new(op), &[], 0), None)
         }
     }
@@ -118,6 +129,8 @@ mod tests {
             RENAME,
             UNLINK,
             MKDIR,
+            super::super::publish::PUBLISH,
+            super::super::publish::STAGE,
             file::GET_SNAPSHOT,
         ] {
             assert_eq!(child.intercept(Header::new(op), &[], 0), Some(DENIED))

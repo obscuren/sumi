@@ -10,6 +10,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod gpu;
 pub mod pci;
 pub mod queue;
 

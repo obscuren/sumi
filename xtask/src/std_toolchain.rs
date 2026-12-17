@@ -131,6 +131,9 @@ pub fn ensure_for(root: &Path, guest: crate::guest::Guest) -> Result<Toolchain, 
         crate::guest::Guest::X86 => "target/sumi/toolchain",
         crate::guest::Guest::Arm => "target/sumi/aarch64/toolchain",
     });
+    // GPU checks and desktop boots have separate image locks but share
+    // this sysroot. Serialize construction before checking the stamp.
+    let _build = crate::lock_dir(parent.with_file_name("toolchain-lock"))?;
     let name = format!("{nightly}-{hash:016x}");
     let copy = parent.join(&name);
     let toolchain = Toolchain {
@@ -329,6 +332,20 @@ impl Fnv {
 /// release, without debuginfo, into `target/user-std` (position-independent, linked by
 /// `user-std.ld`); the caller adds what to build.
 fn cargo_build(root: &Path, toolchain: &Toolchain) -> Command {
+    build_command(
+        root,
+        toolchain,
+        Path::new("user-std/Cargo.toml"),
+        &toolchain.guest.cargo_dir("target/user-std"),
+    )
+}
+
+pub(crate) fn build_command(
+    root: &Path,
+    toolchain: &Toolchain,
+    manifest: &Path,
+    output: &Path,
+) -> Command {
     let script = root.join(OVERLAY).join("user-std.ld");
     let mut cmd = Command::new("rustup");
     cmd.current_dir(root)
@@ -344,9 +361,10 @@ fn cargo_build(root: &Path, toolchain: &Toolchain) -> Command {
             "{OVERLAY}/{}-unknown-sumi.json",
             toolchain.guest.name()
         ))
-        .args(["--manifest-path", "user-std/Cargo.toml"])
+        .arg("--manifest-path")
+        .arg(manifest)
         .arg("--target-dir")
-        .arg(toolchain.guest.cargo_dir("target/user-std"))
+        .arg(output)
         .env("RUSTC", toolchain.rustc())
         // Position-independent programs (the target's `pie`) pack the relative relocations
         // their start applies (`DT_RELR`), as `sumi-rt`'s do (phase 7.5b Task 3).
@@ -379,6 +397,9 @@ pub fn build(
     image: crate::image::Ramdisk,
 ) -> Result<PathBuf, String> {
     let mut cmd = cargo_build(root, toolchain);
+    if crate::sdk::acceptance::enabled() && packages.contains(&("appd", "appd")) {
+        cmd.args(["--features", "appd/application-check"]);
+    }
     if image == crate::image::Ramdisk::Desktop && packages.contains(&("windowd", "windowd")) {
         cmd.args(["--features", "windowd/desktop-tests,dispd/desktop-tests,appd/desktop-tests"]);
     }

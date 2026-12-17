@@ -197,6 +197,7 @@ message!(AttachedDesktop, 0x840, false, 2, {
     && v.red_shift != v.green_shift
     && v.red_shift != v.blue_shift
     && v.green_shift != v.blue_shift);
+pub mod seat;
 pub mod watch;
 message!(SeatState, 0x841, true, 0, {
     epoch: u64, foreground: bool, enabled: bool, watch:Option<watch::Watch>

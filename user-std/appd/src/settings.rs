@@ -4,6 +4,7 @@
 pub struct Settings {
     pub primary: bool,
     pub reopen: bool,
+    pub documents: bool,
 }
 /// Take one bounded snapshot per authenticated login. No component
 /// receives a directory handle or unparsed home data.
@@ -28,6 +29,7 @@ impl Settings {
         }
         let mut primary = None;
         let mut reopen = None;
+        let mut documents = None;
         for l in std::str::from_utf8(b).ok()?.lines().map(str::trim) {
             if l.is_empty() || l.starts_with('#') {
                 continue;
@@ -39,6 +41,7 @@ impl Settings {
                 _ => return None,
             };
             match k.trim() {
+                "documents" if documents.is_none() => documents = Some(value),
                 "reopen" if reopen.is_none() => reopen = Some(value),
                 "primary" if primary.is_none() => primary = Some(value),
                 _ => return None,
@@ -47,6 +50,7 @@ impl Settings {
         Some(Self {
             primary: primary.unwrap_or_default(),
             reopen: reopen.unwrap_or_default(),
+            documents: reopen == Some(true) && documents == Some(true),
         })
     }
     pub fn read(home: &std::path::Path) -> Self {
@@ -68,11 +72,22 @@ mod tests {
             Settings::parse(b"reopen=on\nprimary=off"),
             Some(Settings {
                 primary: false,
+                documents: false,
                 reopen: true
             })
         );
         assert_eq!(Settings::parse(b"reopen=off\nreopen=on"), None);
         assert!(!Settings::parse(b"primary=on").unwrap().reopen);
+    }
+    #[test]
+    fn private_documents_require_both_settings() {
+        assert!(!Settings::parse(b"documents=on").unwrap().documents);
+        assert!(
+            Settings::parse(b"reopen=on\ndocuments=on")
+                .unwrap()
+                .documents
+        );
+        assert!(Settings::parse(b"reopen=on\ndocuments=on\ndocuments=on").is_none());
     }
     #[test]
     fn primary_sharing_requires_one_explicit_setting() {

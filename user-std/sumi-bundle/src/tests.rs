@@ -148,7 +148,11 @@ fn elf(tag: u8) -> Box<[u8]> {
 fn approval_is_bound_to_the_actual_frozen_executable_and_library_set() {
     let n = notes();
     let exe = || ("bin/notes".to_owned(), elf(1));
-    let lib = |v| ("lib/draw.so".to_owned(), elf(v));
+    let lib = |v| {
+        let mut b = elf(v);
+        b[16] = 3;
+        ("lib/draw.so".to_owned(), b)
+    };
     let ready = CodeSet::verify(&n, [exe()]).unwrap();
     let digest = ready.digest();
     assert_eq!(ready.into_static(n.source, digest).unwrap()[512], 1);
@@ -209,6 +213,25 @@ fn approved_manifest_and_minimal_launch_defaults() {
     assert!(m.lifecycle.single_instance && m.permissions.optional.is_empty());
 }
 #[test]
+fn geometry_restore_requires_an_explicit_boolean() {
+    assert!(
+        !Manifest::parse(NOTES.as_bytes())
+            .unwrap()
+            .lifecycle
+            .restore_geometry
+    );
+    let with = |value| {
+        let text = NOTES.replace(
+            "[lifecycle]",
+            &format!("[lifecycle]\nrestore_geometry = {value}"),
+        );
+        Manifest::parse(text.as_bytes())
+    };
+    assert!(with("true").unwrap().lifecycle.restore_geometry);
+    assert!(!with("false").unwrap().lifecycle.restore_geometry);
+    assert!(with("'true'").is_err());
+}
+#[test]
 fn invalid_manifests_are_refused_before_discovery() {
     for (old, new) in [
         ("org.sumi.notes", "one"),
@@ -259,4 +282,58 @@ fn essential_unknown_blocks_launch_optional_unknown_stays_unavailable() {
         Manifest::parse(format!("{NOTES}\n[permissions.essential]\nhotkey = \"again\"").as_bytes())
             .is_err()
     );
+}
+
+mod runtime;
+
+#[test]
+fn registry_fits_both_catalogue_roots_and_the_boot_record_at_once() {
+    use crate::installation::Registry;
+    let mut entry = notes();
+    let code = CodeSet::verify(&entry, [("bin/notes".into(), elf(1))]).unwrap();
+    let mut registry = Registry::new(1, [9; 32]).unwrap();
+    entry.location = Location::new(System, "Boot.app").unwrap();
+    let (boot, _) = registry.install(&entry, &code).unwrap();
+    let mut other = Registry::new(2, [9; 32]).unwrap();
+    assert_ne!(other.install(&entry, &code).unwrap().0, boot);
+    for origin in [System, Home] {
+        for i in 0..MAX_ENTRIES {
+            entry.location = Location::new(origin, &format!("App{i}.app")).unwrap();
+            assert!(registry.install(&entry, &code).unwrap().1.is_none());
+        }
+    }
+    let old = registry.get(&entry.location).unwrap().clone();
+    let (replacement, retired) = registry.install(&entry, &code).unwrap();
+    assert_eq!(retired, Some(old.clone()));
+    assert_ne!(replacement, old.installation);
+    let at = entry.location.clone();
+    entry.location = Location::new(Home, "New.app").unwrap();
+    let issuer = registry.issuer();
+    assert_eq!(registry.install(&entry, &code), Err(Error::Limit));
+    assert_eq!(registry.issuer(), issuer);
+    assert_eq!(registry.remove(&at).unwrap().installation, replacement);
+    let (fresh, prior) = registry.install(&entry, &code).unwrap();
+    assert!(prior.is_none());
+    assert_ne!(fresh, replacement);
+}
+
+#[test]
+fn document_reopen_is_explicit_and_needs_a_single_document_instance() {
+    let source = "[application]\nid=\"org.test.edit\"\nname=\"Editor\"\nversion=\"1.0.0\"\nexecutable=\"bin/Edit\"\n";
+    assert!(
+        !Manifest::parse(source.as_bytes())
+            .unwrap()
+            .lifecycle
+            .restore_documents
+    );
+    let settings = "[lifecycle]\nrestore_documents=true\nrestore_geometry=true\n";
+    assert!(Manifest::parse(format!("{source}{settings}").as_bytes()).is_err());
+    let full = format!("{source}[files]\naccepts=[\"text/plain\"]\n{settings}");
+    assert!(
+        Manifest::parse(full.as_bytes())
+            .unwrap()
+            .lifecycle
+            .restore_documents
+    );
+    assert!(Manifest::parse(format!("{full}single_instance=false\n").as_bytes()).is_err());
 }

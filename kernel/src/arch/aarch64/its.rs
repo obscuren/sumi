@@ -9,7 +9,10 @@ use sumi_abi::{Error, MsiInfo};
 const ITS: usize = 0x0808_0000;
 const PAGE: usize = 65536;
 const EVENTS: usize = 1024;
-const DEVICES: [u16; 3] = [0x10, 0x20, 0x28];
+const DEVICES: [u16; 4] = [0x10, 0x20, 0x28, 0x30];
+// The disk, two input functions and GPU fill the one page reserved for ITTs.
+const ITT_BYTES: usize = 16 * EVENTS;
+const _: () = assert!(DEVICES.len() * ITT_BYTES <= PAGE);
 const VALID: u64 = 1 << 63;
 const FIRST: u32 = 8192;
 
@@ -23,15 +26,15 @@ struct Controller {
     queue: usize,
     writer: usize,
     target: u64,
-    active: [Option<(u8, u32)>; 3],
-    next: [u32; 3],
+    active: [Option<(u8, u32)>; DEVICES.len()],
+    next: [u32; DEVICES.len()],
 }
 static STATE: IrqSpinLock<Controller> = IrqSpinLock::new(Controller {
     queue: 0,
     writer: 0,
     target: 0,
-    active: [None; 3],
-    next: [0; 3],
+    active: [None; DEVICES.len()],
+    next: [0; DEVICES.len()],
 });
 fn read(reg: usize) -> u64 {
     // SAFETY: callers select aligned registers of the discovered controller.
@@ -127,7 +130,7 @@ pub(super) fn init(redistributor: usize) {
     state.target = target;
     state.command(9, 0, 0, VALID | target);
     for (i, bdf) in DEVICES.into_iter().enumerate() {
-        let itt = page(5) + (i * 16 * EVENTS) as u64;
+        let itt = page(5) + (i * ITT_BYTES) as u64;
         state.command(8, bdf, u64::from(EVENTS.ilog2() - 1), VALID | itt);
     }
     state.sync();
@@ -137,6 +140,7 @@ pub(crate) fn validate(bdf: u16) -> Result<(), Error> {
     let device = match bdf {
         0x10 => 0x1042,
         0x20 | 0x28 => 0x1052,
+        0x30 => 0x1050,
         _ => return Err(Error::Invalid),
     };
     if pci::config_read(bdf.into(), 0, 4)? != (device << 16 | 0x1af4) || STATE.lock().queue == 0 {

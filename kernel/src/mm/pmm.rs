@@ -63,6 +63,46 @@ pub fn init(kept: Option<u64>) -> usize {
         alloc.reserve(k, FRAME_SIZE);
     }
     let free = alloc.free_frames();
+    // Exercise the real map before publishing it. Leave next-fit at the high
+    // word so subsequent boot allocations also use high memory when available.
+    if let Some(frame) = alloc.alloc_at_or_above((1 << 32) + FRAME_SIZE) {
+        for entry in boot::memory_map() {
+            if entry.kind != boot::memmap::USABLE {
+                assert!(
+                    !alloc.manages_any(entry.base, entry.length),
+                    "pmm: reserved map overlap"
+                );
+            }
+        }
+        assert!(frame > 1 << 32 && alloc.is_allocated(frame));
+        assert_eq!(alloc.free_frames(), free - 1);
+        assert!(
+            regions
+                .iter()
+                .any(|r| r.start <= frame && frame + FRAME_SIZE <= r.start.saturating_add(r.len))
+        );
+        assert!(frame < bitmap_phys || frame >= bitmap_phys + bytes);
+        assert_ne!(Some(frame), kept);
+        let ptr = (boot::hhdm_offset() + frame) as *mut u64;
+        // SAFETY: this newly allocated frame belongs exclusively to this
+        // probe, and the HHDM maps usable RAM writable on both architectures.
+        unsafe {
+            ptr.write_volatile(0xa55a_3cc3_dead_beef);
+            assert_eq!(ptr.read_volatile(), 0xa55a_3cc3_dead_beef);
+            ptr.write_volatile(0);
+        }
+        alloc.free(frame).expect("pmm: high frame release");
+        assert!(!alloc.is_allocated(frame));
+        assert_eq!(alloc.free_frames(), free);
+        assert!(
+            (0..bytes.div_ceil(FRAME_SIZE))
+                .all(|i| alloc.is_allocated(bitmap_phys + i * FRAME_SIZE))
+        );
+        if let Some(k) = kept {
+            assert!(alloc.is_allocated(k));
+        }
+        crate::klog::kok!(tag: "pmm", "high frame above 4 GiB verified, {n} usable regions");
+    }
     *PMM.lock() = Some(alloc);
     free
 }

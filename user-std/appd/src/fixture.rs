@@ -496,6 +496,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     fs::write(&executable, fs::read(&exe).map_err(err)?).map_err(err)?;
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).map_err(err)?;
     issuer_test(log, view, raw(&root), parent, "Map.app", false, None)?;
+    let _ = debug_write(log, "application open handled and replay denied");
     let _ = debug_write(log, "optional geometry accepted and gesture replay refused");
     documents::exercise(log, view, raw(&root), parent)?;
     editor::exercise(log, view, parent).map_err(|why| format!("editor {why}"))?;

@@ -5,6 +5,7 @@ mod evidence;
 mod extensions;
 mod faults;
 mod gallery;
+mod graphics;
 mod layers;
 pub(super) mod login;
 mod policy;
@@ -12,6 +13,22 @@ pub(super) mod terminal;
 pub(super) use faults::faults;
 use image::Ramdisk;
 use qemu::Step::*;
+
+/// A frame log can precede presentation. Wait for the exposed lower right
+/// face of the centred 448×304 launcher before sending it any input.
+fn launcher_face(capture: &Path, large: bool) -> qemu::Step<'_> {
+    let center = if large { (960, 600) } else { (640, 400) };
+    Screendump {
+        capture,
+        wait_for: Some(qemu::PixelMatch {
+            reference: qemu::PixelSource::Solid([0xc9, 0xc8, 0xc3]),
+            from: (0, 0),
+            to: (center.0 + 216, center.1 + 144),
+            alternate: None,
+            size: (1, 1),
+        }),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch(
@@ -64,7 +81,7 @@ pub(super) fn launch(
         return Ok(ExitCode::SUCCESS);
     }
     if terminal && headless {
-        terminal::check(&place, &image, large, timeout.unwrap_or(90))?;
+        terminal::check(&place, &image, large, timeout.unwrap_or(WALKTHROUGH_TIMEOUT))?;
         eprintln!("xtask: {name} passed");
         return Ok(ExitCode::SUCCESS);
     }
@@ -132,8 +149,9 @@ fn frame_samples(steps: &mut Vec<qemu::Step<'_>>) {
     });
 }
 
-// The large ARM walkthrough can reach the fifth login after 150 s under
-// parallel emulation. Keep per-step, idle and fault deadlines independent.
+// Shared wall clock for the multi-application walkthroughs. A busy TCG
+// host can take over 120 s to reach logout while the guest is making
+// progress. Per-step, idle, reboot and fault deadlines are independent.
 pub(super) const WALKTHROUGH_TIMEOUT: u64 = 210;
 pub(super) fn check(
     place: &Place,
@@ -163,7 +181,7 @@ pub(super) fn check(
             tag: "job",
             text: "kernel heap,",
             // Same conservative 512 MiB image floor as consoles_fit_the_memory.
-            min: 91_008,
+            min: image::desktop_floor(false, image.guest),
             warn: None,
         },
         Seen {
@@ -257,9 +275,11 @@ pub(super) fn check(
         .each_ref()
         .map(|p| format!("screendump {} -f png", p.with_extension("png").display()));
     let extension_paths = ["perch", "perch-right", "tile"].map(|s| dir.join(format!("{s}.ppm")));
-    let extension_shots = extension_paths
-        .each_ref()
-        .map(|p| format!("screendump {}", p.display()));
+    let dimensions = if large {
+        MEASURE_RESOLUTION
+    } else {
+        (1280, 800)
+    };
     let policy_shots = policy_paths
         .each_ref()
         .map(|p| format!("screendump {}", p.display()));
@@ -312,14 +332,16 @@ pub(super) fn check(
             tag: "windowd",
             text: "private seat checks passed",
         });
+        // The standard profiles must actually negotiate the two-image
+        // attachment. A silent compatibility fallback is a regression here.
         steps.push(Await {
             tag: "windowd",
-            text: "desk ready",
+            text: "pages slots=2",
         });
     }
     steps.extend([
         Type("shelltest\n"),
-        Type("sumi-test-password\n"),
+        Secret(qemu::Protected("sumi-test-password\n")),
         Expect {
             tag: "logind",
             text: "shelltest logged in on 1",
@@ -331,6 +353,9 @@ pub(super) fn check(
         Pause(400),
         Monitor(&login),
     ]);
+    if let Some(case) = crate::gpu::stress_case() {
+        return graphics::stress(place, image, &steps, large, timeout, case);
+    }
     if !control {
         steps.extend([
             Monitor("sendkey ctrl-alt-f6"),
@@ -360,12 +385,24 @@ pub(super) fn check(
             Pause(200),
             Await {
                 tag: "dispd",
-                text: "seat copy read=1848 wrote=1848",
+                text: if crate::gpu::enabled() {
+                    "slot=0 read=0 wrote=0"
+                } else {
+                    "seat copy read=1848 wrote=1848"
+                },
             },
             Monitor("mouse_move 80 36"),
             Expect {
                 tag: "windowd",
-                text: "mouse receipt to copy",
+                text: if crate::gpu::enabled() {
+                    "mouse receipt to ready"
+                } else {
+                    "mouse receipt to copy"
+                },
+            },
+            Expect {
+                tag: "windowd",
+                text: "mouse receipt to backend",
             },
             Monitor(&shots[0]),
             Monitor("sendkey f6"),
@@ -400,6 +437,40 @@ pub(super) fn check(
         },
         Monitor(&restored),
     ]);
+    if crate::gpu::enabled() {
+        steps.extend([
+            Seen {
+                tag: "gpu",
+                text: "presented 1 bytes",
+            },
+            Type("devctl restart gpu\n"),
+            Expect {
+                tag: "dispd",
+                text: "prompt on 1",
+            },
+            Secret(qemu::Protected("sumi-test-password\n")),
+            Expect {
+                tag: "privd",
+                text: "devices.restart gpu for shelltest: granted (password)",
+            },
+            Await {
+                tag: "dispd",
+                text: "using boot display",
+            },
+            Await {
+                tag: "dispd",
+                text: "GPU reopened, restoring scanout",
+            },
+            Expect {
+                tag: "gpu",
+                text: "presented 1 bytes",
+            },
+            Expect {
+                tag: "dispd",
+                text: "GPU recovery verified",
+            },
+        ]);
+    }
     if !control {
         steps.extend([
             // The mouse is still physically down across both switches and
@@ -409,7 +480,7 @@ pub(super) fn check(
                 tag: "dispd",
                 text: "prompt on 1",
             },
-            Type("sumi-test-password\n"),
+            Secret(qemu::Protected("sumi-test-password\n")),
             Expect {
                 tag: "privd",
                 text: "devices.restart i8042 for shelltest: granted (password)",
@@ -428,7 +499,7 @@ pub(super) fn check(
                     tag: "dispd",
                     text: "prompt on 1",
                 },
-                Type("sumi-test-password\n"),
+                Secret(qemu::Protected("sumi-test-password\n")),
                 Expect {
                     tag: "privd",
                     text: "devices.restart mouse for shelltest: granted (password)",
@@ -719,7 +790,7 @@ pub(super) fn check(
         ]);
         layers::steps(&mut steps, &layer_shots);
         policy::steps(&mut steps, &policy_shots, large, &menu);
-        extensions::steps(&mut steps, &extension_shots);
+        extensions::steps(&mut steps, &extension_paths, dimensions);
         gallery::steps(&mut steps, &gallery_shots, &gallery_png, &controls);
         steps.extend([
             Await {
@@ -738,7 +809,13 @@ pub(super) fn check(
             Monitor("sendkey f5"),
             Monitor("sendkey meta_l-2"),
             Monitor("sendkey d"),
+            // appd can answer before the protected view is replaced.
+            // Wait for both signals before sending ordinary input.
             Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Await {
                 tag: "appd",
                 text: "protected review Deny",
             },
@@ -752,6 +829,10 @@ pub(super) fn check(
             Monitor("mouse_button 1"),
             Monitor("mouse_button 0"),
             Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Await {
                 tag: "appd",
                 text: "protected review Once",
             },
@@ -787,12 +868,21 @@ pub(super) fn check(
                 text: "size=320x200 serial=1",
             },
             Pause(200),
+            // Map asks appd to open Notes from an unmodified Enter press.
+            Monitor("sendkey ret"),
+            // Notes handles New without presenting a frame. Map validates
+            // the reply and rejects replay before processing the next key.
+            Pause(500),
             Monitor("sendkey j"),
             Expect {
                 tag: "dispd",
                 text: "protected review shown",
             },
             Monitor("sendkey o"),
+            Expect {
+                tag: "appd",
+                text: "application open handled and replay denied",
+            },
             Expect {
                 tag: "appd",
                 text: "optional geometry accepted and gesture replay refused",
@@ -1351,7 +1441,7 @@ pub(super) fn check(
                         tag: console,
                         text: "echo off",
                     },
-                    Type("sumi-test-password\n"),
+                    Secret(qemu::Protected("sumi-test-password\n")),
                     Within(10),
                     Expect {
                         tag: "logind",
@@ -1485,11 +1575,6 @@ pub(super) fn check(
             Some(&monitor),
             &place.console,
         )?;
-        let dimensions = if large {
-            MEASURE_RESOLUTION
-        } else {
-            (1280, 800)
-        };
         check_trusted_row(
             &fs::read(watch_path).map_err(|e| e.to_string())?,
             dimensions,

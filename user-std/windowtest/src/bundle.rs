@@ -33,6 +33,24 @@ fn optional(w: &mut sumi_window::Window, c: &Connection, until: u64) -> Result<(
             break g;
         }
     };
+    // A real Open gesture can start a different ordinary bundle. The
+    // broker must report its target's reply and reject reuse of the proof.
+    for expected in [ResultCode::Handled, ResultCode::Denied] {
+        let open = c.open_application(gesture.clone(), "Notes.app")?;
+        sumi_rt::wait_one(
+            open.handle(),
+            sumi_rt::SIG_READABLE | sumi_rt::SIG_PEER_CLOSED,
+            until,
+        )?;
+        let answer = open.finish()?;
+        check(answer.result == expected)?;
+        check((answer.instance != 0) == (expected == ResultCode::Handled))?;
+    }
+    let gesture = loop {
+        if let sumi_window::Event::Gesture(g) = w.wait().map_err(|_| Error::Invalid)? {
+            break g;
+        }
+    };
     let ask = |rights| -> Result<ResultCode, Error> {
         let r = c.request_access(gesture.clone(), rights)?;
         sumi_rt::wait_one(

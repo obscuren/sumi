@@ -456,9 +456,11 @@ pub(crate) mod entry {
         let image = boot.take("sys");
         let tty = boot.take("tty:job").or_else(|| boot.take("tty"));
         let ctl = boot.take("ctl");
-        if let Some(h) = boot.take("direct") {
-            crate::gui::install(h);
-        }
+        crate::gui::install(
+            boot.take("direct"),
+            boot.take("application"),
+            boot.take("window"),
+        );
         let mut fds = Table::new();
         // Every `fd:N` and `fd:N:file` (phase 7.6 spec §5.5.4), each below `MAX_FDS`: the
         // table has room for each.

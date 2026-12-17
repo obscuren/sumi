@@ -4,11 +4,22 @@ use super::*;
 
 const START_NS: u64 = 10_000_000_000;
 
+// init can spend up to SYSTEM_WAIT_NS opening /sys before it can process
+// the queued start request. Bound the wait for the trusted greeter separately.
+const LOGIN_WAIT_NS: u64 = 30_000_000_000;
+
+#[derive(Clone, Copy)]
+enum Deadline {
+    Seat(u64),
+    Login(u64),
+    SeatAfterLogin(u64),
+}
+
 #[derive(Default)]
 pub(super) struct Startup {
     available: bool,
     requested: bool,
-    deadline: Option<u64>,
+    deadline: Option<Deadline>,
 }
 
 impl State {
@@ -19,18 +30,46 @@ impl State {
         }
     }
 
+    /// Only the graphical boot splash waits for logind. Send the one-shot
+    /// request immediately, just as on a boot without the protected form.
+    pub fn supervise_login_boot(&mut self, now: u64) {
+        self.startup.requested = true;
+        self.startup.deadline = Some(Deadline::Login(now.saturating_add(LOGIN_WAIT_NS)));
+    }
+
+    /// The first accepted Ready on the private login link starts the seat
+    /// clock. A late or repeated signal cannot revive or extend the request.
+    pub fn login_service_ready(&mut self, now: u64) {
+        if let Some(Deadline::Login(until)) = self.startup.deadline
+            && now < until
+        {
+            self.startup.deadline = Some(Deadline::SeatAfterLogin(now.saturating_add(START_NS)));
+        }
+    }
+
+    pub fn login_service_gone(&mut self) {
+        if matches!(
+            self.startup.deadline,
+            Some(Deadline::Login(_) | Deadline::SeatAfterLogin(_))
+        ) {
+            self.cancel_start();
+        }
+    }
+
     pub(super) fn want_desktop(&mut self, now: u64) {
         if self.has_desktop() {
             self.cancel_start();
             self.switch(DESKTOP, now);
         } else if self.startup.available && self.startup.deadline.is_none() {
-            self.startup.deadline = Some(now.saturating_add(START_NS));
+            self.startup.deadline = Some(Deadline::Seat(now.saturating_add(START_NS)));
             self.startup.requested = true;
         }
     }
 
     pub fn start_deadline(&self) -> Option<u64> {
-        self.startup.deadline
+        self.startup.deadline.map(|d| match d {
+            Deadline::Seat(t) | Deadline::Login(t) | Deadline::SeatAfterLogin(t) => t,
+        })
     }
 
     pub fn take_start(&mut self) -> bool {
@@ -57,7 +96,12 @@ impl State {
             self.cancel_start();
             return Err(sumi_proto::UNAVAILABLE);
         }
-        if !self.has_desktop() {
+        // The admin box owns keyboard input. Registration can finish
+        // in the same drain as the prompt, before its first draw.
+        if matches!(self.startup.deadline, Some(Deadline::Login(_)))
+            || !self.has_desktop()
+            || self.boxed(self.front)
+        {
             return Ok(false);
         }
         self.cancel_start();

@@ -11,6 +11,7 @@ pub struct Menu {
     pub(crate) selected: usize,
     pub(crate) offset: usize,
     desktop: u8,
+    task: Option<(u64, u8)>,
     pressed: Option<usize>,
 }
 impl Menu {
@@ -20,6 +21,7 @@ impl Menu {
         let mut rows = Vec::new();
         let title = |i: &Item| bar.label(i);
         let desktop = bar.workspace.desktop;
+        let mut task = None;
         let heading = match target {
             Target::Start => {
                 if bar.terminal {
@@ -55,6 +57,7 @@ impl Menu {
             }
             Target::Window(id) => {
                 let i = bar.item(id)?;
+                task = Some((id, i.state));
                 let mut add =
                     |s: &str, op, val| rows.push((s.to_string(), bar.manage(id, op, val)));
                 if i.state == MINIMIZED {
@@ -87,6 +90,7 @@ impl Menu {
             offset: 0,
             pressed: None,
             desktop,
+            task,
         })
     }
     /// Keep a fixed popup size. A long context title can be read with
@@ -133,6 +137,17 @@ impl Menu {
     pub fn choose(&self, bar: &Bar) -> Option<Action> {
         let action = &self.rows.get(self.selected)?.1;
         if bar.workspace.desktop != self.desktop {
+            return None;
+        }
+        if let Some((id, state)) = self.task
+            && bar.item(id)?.state != state
+        {
+            return None;
+        }
+        if let Action::Manage(q) = action
+            && (q.generation != bar.workspace.generation
+                || matches!(q.operation, MOVE_TO | SWITCH) && q.value > bar.workspace.count)
+        {
             return None;
         }
         if let Action::Manage(q) = action

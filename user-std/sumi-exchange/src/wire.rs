@@ -4,7 +4,7 @@ use super::{
     Error, Peer, Result,
     semantics::{MAX, Request, Snapshot, Surface, Synthetic},
 };
-use sumi_proto::window::admission::{Binding, Evidence};
+use sumi_proto::window::admission::{Binding, Evidence, Purpose};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Message {
     Start(u64),
@@ -35,6 +35,19 @@ pub enum Message {
     Preview(bool),
     FetchDrag(u64),
     DropText(u64, String),
+    /// Offer rich bytes alongside plain text or prefer them on paste.
+    RichInput(Evidence),
+    FetchRich(u64),
+    RichData(u64, Vec<u8>),
+    InsertRich(u64, Vec<u8>),
+    MoveInput(Evidence),
+    DropMove(u64, String),
+    /// Destination confirms successful publication for this fetch ticket.
+    Published(u64),
+    /// Broker confirms the original move gesture and its fetch ticket.
+    Moved(u64, u64),
+    /// Endpoint understands DropMove. No grant or acceptance is implied.
+    MoveSupport,
 }
 const MAX_WIRE: usize = MAX + 32;
 fn get<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
@@ -50,22 +63,25 @@ fn number(b: &mut &[u8]) -> Result<u64> {
     }
     Ok(n)
 }
-fn read_text(b: &mut &[u8]) -> Result<String> {
+fn read_bytes<'a>(b: &mut &'a [u8]) -> Result<&'a [u8]> {
     let len = u16::from_le_bytes(get(b)?) as usize;
     if len > MAX {
         return Err(Error::TooLarge);
     }
-    let bytes = b.split_off(..len).ok_or(Error::Invalid)?;
+    b.split_off(..len).ok_or(Error::Invalid)
+}
+fn read_text(b: &mut &[u8]) -> Result<String> {
+    let bytes = read_bytes(b)?;
     Ok(std::str::from_utf8(bytes)
         .map_err(|_| Error::Invalid)?
         .into())
 }
-fn write_text(b: &mut Vec<u8>, s: &str) -> Result<()> {
+fn write_bytes(b: &mut Vec<u8>, s: &[u8]) -> Result<()> {
     if s.len() > MAX {
         return Err(Error::TooLarge);
     }
     b.extend((s.len() as u16).to_le_bytes());
-    b.extend(s.as_bytes());
+    b.extend(s);
     Ok(())
 }
 fn request(b: &mut &[u8]) -> Result<Request> {
@@ -132,15 +148,26 @@ impl Message {
             Preview(true) => 28,
             FetchDrag(_) => 29,
             DropText(..) => 30,
+            RichInput(_) => 31,
+            FetchRich(_) => 32,
+            RichData(..) => 33,
+            InsertRich(..) => 34,
+            MoveInput(q) if q.purpose != Purpose::Drag => return Err(Error::Invalid),
+            MoveInput(_) => 35,
+            DropMove(..) => 36,
+            Published(_) => 37,
+            Moved(..) => 38,
+            MoveSupport => 39,
         });
         match self {
-            Start(n) | Fetch(n) | Offered(n) | Accepted(n) | Selected(n) | FetchDrag(n) => {
+            Start(n) | Fetch(n) | FetchRich(n) | Offered(n) | Accepted(n) | Selected(n)
+            | FetchDrag(n) | Published(n) => {
                 if *n == 0 {
                     return Err(Error::Invalid);
                 }
                 b.extend(n.to_le_bytes())
             }
-            FetchPrimary(id, v) => {
+            FetchPrimary(id, v) | Moved(id, v) => {
                 if *id == 0 || *v == 0 {
                     return Err(Error::Invalid);
                 }
@@ -158,14 +185,21 @@ impl Message {
                 }
                 write_request(&mut b, s.request)
             }
-            Input(q) => b.extend(&q.encode(Binding::default())[52..]),
-            Document(s) | Save(s) => write_text(&mut b, s)?,
-            Data(n, s) | Insert(n, s) | DropText(n, s) => {
+            RichData(n, bytes) | InsertRich(n, bytes) => {
+                if *n == 0 || bytes.is_empty() {
+                    return Err(Error::Invalid);
+                }
+                b.extend(n.to_le_bytes());
+                write_bytes(&mut b, bytes)?;
+            }
+            Input(q) | RichInput(q) | MoveInput(q) => b.extend(&q.encode(Binding::default())[52..]),
+            Document(s) | Save(s) => write_bytes(&mut b, s.as_bytes())?,
+            Data(n, s) | Insert(n, s) | DropText(n, s) | DropMove(n, s) => {
                 if *n == 0 {
                     return Err(Error::Invalid);
                 }
                 b.extend(n.to_le_bytes());
-                write_text(&mut b, s)?;
+                write_bytes(&mut b, s.as_bytes())?;
             }
             _ => {}
         }
@@ -176,7 +210,8 @@ impl Message {
         if b.len() > MAX_WIRE || get::<4>(&mut b)? != *b"SX01" {
             return Err(Error::Invalid);
         }
-        let msg = match get::<1>(&mut b)?[0] {
+        let tag = get::<1>(&mut b)?[0];
+        let msg = match tag {
             1 => Start(number(&mut b)?),
             2 => return Snapshot::decode(b).map(Publish),
             3 => Inspect,
@@ -197,7 +232,7 @@ impl Message {
             6 => Denied,
             7 => Applied,
             8 => Cancelled,
-            9 => {
+            9 | 31 | 35 => {
                 let mut buf = Evidence {
                     purpose: sumi_proto::window::admission::Purpose::Active,
                     epoch: 0,
@@ -205,7 +240,17 @@ impl Message {
                 }
                 .encode(Binding::default());
                 buf[52..].copy_from_slice(&get::<18>(&mut b)?);
-                Input(Evidence::decode(&buf).map_err(|_| Error::Invalid)?)
+                let proof = Evidence::decode(&buf).map_err(|_| Error::Invalid)?;
+                if tag == 35 {
+                    if proof.purpose != Purpose::Drag {
+                        return Err(Error::Invalid);
+                    }
+                    MoveInput(proof)
+                } else if tag == 31 {
+                    RichInput(proof)
+                } else {
+                    Input(proof)
+                }
             }
             10 => Document(read_text(&mut b)?),
             11 => Save(read_text(&mut b)?),
@@ -228,6 +273,23 @@ impl Message {
             28 => Preview(true),
             29 => FetchDrag(number(&mut b)?),
             30 => DropText(number(&mut b)?, read_text(&mut b)?),
+            32 => FetchRich(number(&mut b)?),
+            33 | 34 => {
+                let id = number(&mut b)?;
+                let bytes = read_bytes(&mut b)?;
+                if bytes.is_empty() {
+                    return Err(Error::Invalid);
+                }
+                if tag == 33 {
+                    RichData(id, bytes.into())
+                } else {
+                    InsertRich(id, bytes.into())
+                }
+            }
+            36 => DropMove(number(&mut b)?, read_text(&mut b)?),
+            37 => Published(number(&mut b)?),
+            38 => Moved(number(&mut b)?, number(&mut b)?),
+            39 => MoveSupport,
             _ => return Err(Error::Invalid),
         };
         if !b.is_empty() {
@@ -296,6 +358,14 @@ mod tests {
             Save("draft".into()),
             Data(14, "café".into()),
             Fetch(22),
+            RichInput(Evidence {
+                purpose: sumi_proto::window::admission::Purpose::Paste,
+                epoch: 7,
+                serial: 8,
+            }),
+            FetchRich(23),
+            RichData(23, vec![0, 255]),
+            InsertRich(23, vec![0, 255]),
             Primary(false),
             Primary(true),
             Selected(9),
@@ -307,6 +377,15 @@ mod tests {
             Preview(false),
             FetchDrag(7),
             DropText(1, "copy".into()),
+            MoveInput(Evidence {
+                purpose: Purpose::Drag,
+                epoch: 7,
+                serial: 8,
+            }),
+            DropMove(2, "move".into()),
+            Published(2),
+            Moved(8, 2),
+            MoveSupport,
             End,
         ] {
             let mut b = msg.encode().unwrap();
@@ -317,6 +396,22 @@ mod tests {
             b.push(0);
             assert!(Message::decode(&b).is_err())
         }
+        let paste = Evidence {
+            purpose: Purpose::Paste,
+            epoch: 7,
+            serial: 8,
+        };
+        assert!(MoveInput(paste).encode().is_err());
+        let mut forged = Input(paste).encode().unwrap();
+        forged[4] = 35;
+        assert!(Message::decode(&forged).is_err());
+        assert!(Published(0).encode().is_err());
+        assert!(Moved(8, 0).encode().is_err());
         assert!(Data(1, "x".repeat(MAX + 1)).encode().is_err());
+        assert!(RichData(0, vec![1]).encode().is_err());
+        assert!(RichData(1, vec![]).encode().is_err());
+        assert!(InsertRich(1, vec![0; MAX + 1]).encode().is_err());
+        let max = RichData(1, vec![255; MAX]);
+        assert_eq!(Message::decode(&max.encode().unwrap()), Ok(max));
     }
 }

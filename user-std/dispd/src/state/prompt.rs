@@ -92,11 +92,77 @@ pub(super) struct Asking {
     typed: Password,
 }
 
+/// A withdrawal can race the last upload of a password box. Only a
+/// completion after repainting its replacement may restore ordinary input.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum Reveal {
+    #[default]
+    Initial,
+    NeedsPaint,
+    Painted,
+    Visible(u64),
+}
+
 impl State {
-    pub(super) fn cancel_desktop_boxes(&mut self) {
-        while self.boxed(super::DESKTOP) {
-            self.close_box(super::DESKTOP, Some(Answer::Cancelled));
+    pub(super) fn hide_private_input(&mut self) {
+        if self.require_prompt_ack {
+            self.reveal = Reveal::NeedsPaint;
         }
+    }
+
+    pub fn replacement_painted(&mut self) {
+        if matches!(self.reveal, Reveal::NeedsPaint) {
+            self.reveal = Reveal::Painted;
+        }
+    }
+
+    pub fn replacement_displayed(&mut self, now: u64) -> bool {
+        if !self.output_blocked && matches!(self.reveal, Reveal::Painted) {
+            self.reveal = Reveal::Visible(now);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn awaiting_replacement(&self, time: u64) -> bool {
+        match self.reveal {
+            Reveal::Initial => false,
+            Reveal::NeedsPaint | Reveal::Painted => true,
+            Reveal::Visible(at) => time <= at,
+        }
+    }
+
+    pub(super) fn cancel_all_boxes(&mut self) {
+        for n in SLOTS {
+            self.cancel_boxes(n);
+        }
+    }
+
+    pub(super) fn cancel_desktop_boxes(&mut self) {
+        self.cancel_boxes(super::DESKTOP);
+    }
+    pub(super) fn cancel_boxes(&mut self, n: u8) {
+        while self.boxed(n) {
+            self.close_box(n, Some(Answer::Cancelled));
+        }
+    }
+
+    pub fn require_visible_prompt(&mut self) {
+        self.require_prompt_ack = true;
+        self.visible_prompt = None;
+    }
+    pub fn prompt_id(&self) -> Option<u64> {
+        Some(self.screen(self.front)?.boxes.front()?.id)
+    }
+    pub fn prompt_displayed(&mut self, id: u64, now: u64) -> bool {
+        if !self.output_blocked
+            && self.prompt_id() == Some(id)
+            && self.visible_prompt.map(|p| p.0) != Some(id)
+        {
+            self.visible_prompt = Some((id, now));
+            return true;
+        }
+        false
     }
 
     /// Whether a box is shown on screen `n`.
@@ -180,7 +246,9 @@ impl State {
     /// Screen `n`'s first box is shown (`first`: it had none before).
     fn show_box(&mut self, n: u8, first: bool) {
         if self.config.log_frames {
-            self.out.push(Action::Log(format!("prompt on {n}")));
+            if !self.require_prompt_ack {
+                self.out.push(Action::Log(format!("prompt on {n}")));
+            }
             if first {
                 self.out.push(Action::Log(format!(
                     "screen {n} mark {}",
@@ -197,6 +265,13 @@ impl State {
 
     /// A press (or Backspace's repeat) for the box in front.
     pub(super) fn box_key(&mut self, code: u16) {
+        if self.require_prompt_ack
+            && !self
+                .visible_prompt
+                .is_some_and(|(id, at)| self.prompt_id() == Some(id) && self.last_ns > at)
+        {
+            return;
+        }
         let n = self.front;
         let held = self.mods.bits();
         let Some(b) = slot(n).and_then(|i| self.screens[i].boxes.front_mut()) else {
@@ -239,6 +314,10 @@ impl State {
         let Some(done) = self.screens[i].boxes.pop_front() else {
             return;
         };
+        if n == self.front {
+            self.visible_prompt = None;
+            self.hide_private_input();
+        }
         if let Some(answer) = answer {
             self.out.push(Action::Answer {
                 id: done.id,
@@ -260,6 +339,12 @@ impl State {
         if n != self.front {
             return;
         }
+        self.redraw_front();
+    }
+
+    pub(super) fn redraw_front(&mut self) {
+        let n = self.front;
+        let Some(i) = slot(n) else { return };
         let whole = self.whole();
         let screen = &self.screens[i];
         match (&screen.borrow, screen.conn) {

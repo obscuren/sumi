@@ -145,3 +145,70 @@ fn atomic_private_replacement_never_recovers_staging_bytes() {
     assert!(load(&dir, 9).is_err());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn full_store_reclaims_only_absent_records_before_issuing_a_new_generation() {
+    use crate::{policy::Policy, programs::removals};
+    use sumi_bundle::catalogue::{Catalogue, MAX_ENTRIES};
+    let (registry, ledger) = example();
+    let (old, saved) = registry.entries().next().unwrap();
+    let who = ledger.records().next().unwrap().0;
+    let boot = Location::new(Origin::System, "Suzuri.app").unwrap();
+    let mut records = vec![(old.clone(), saved.clone())];
+    let record = |index: usize| {
+        let mut r = saved.clone();
+        r.installation[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        r
+    };
+    records.push((boot.clone(), record(1)));
+    let mut list = Catalogue::default();
+    let manifest = include_bytes!("../../../../sumi-bundle/fixtures/Notes.app/app.toml").as_slice();
+    for origin in [Origin::System, Origin::Home] {
+        let mut names = Vec::new();
+        for index in 0..MAX_ENTRIES {
+            let name = format!("App{index}.app");
+            if origin == Origin::System || index > 0 {
+                records.push((Location::new(origin, &name).unwrap(), record(records.len())));
+            }
+            names.push(name);
+        }
+        // Keep rejected manifests and valid manifests with unresolved code.
+        list.refresh(
+            origin,
+            names.iter().enumerate().map(|(i, name)| {
+                Ok((
+                    name.as_str(),
+                    if i == 1 {
+                        b"invalid".as_slice()
+                    } else {
+                        manifest
+                    },
+                ))
+            }),
+        )
+        .unwrap();
+    }
+    let next = records.len() as u64;
+    let full = Registry::restore(who.user, [2; 32], next, records).unwrap();
+    let bytes = encode(&full, &ledger).unwrap();
+    let (mut current, ledger) = decode(&bytes, who.user).unwrap();
+    assert_eq!(current.entries().count(), MAX_INSTALLATIONS);
+    assert_eq!(removals(&list, &current, &boot), vec![old.clone()]);
+    let mut policy = Policy::new(who.user, 1, Some(ledger));
+    current.remove(old).unwrap();
+    assert!(policy.reset(who, None, |l| encode(&current, l).is_ok()));
+    let mut records: Vec<_> = current
+        .entries()
+        .map(|(at, r)| (at.clone(), r.clone()))
+        .collect();
+    let added = Location::new(Origin::Home, "App0.app").unwrap();
+    records.push((added.clone(), record(MAX_INSTALLATIONS)));
+    let updated = Registry::restore(who.user, [2; 32], next + 1, records).unwrap();
+    let bytes = encode(&updated, policy.list().unwrap()).unwrap();
+    let (restored, grants) = decode(&bytes, who.user).unwrap();
+    assert!(grants.choices.is_empty());
+    assert!(restored.get(old).is_none());
+    assert_ne!(restored.get(&added).unwrap().installation, who.installation);
+    assert_eq!(restored.get(&boot), full.get(&boot));
+    assert!(removals(&list, &restored, &boot).is_empty());
+}

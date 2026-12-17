@@ -1,23 +1,122 @@
 //! Bounded F6 presentation. All reads are from a charged object to private
 //! scratch. The only slice borrowed from the display is the destination.
-use sumi_proto::window::{SeatDamage, SeatShown, SeatState, contained};
+use sumi_proto::window::{SeatDamage, SeatShown, SeatState, contained, seat};
 use sumi_proto::{BAD_MESSAGE, BUSY, Status};
 
 pub const STRIP_BYTES: usize = 256 * 1024;
+#[derive(Clone, Copy)]
+struct Loan {
+    generation: u64,
+    epoch: u64,
+    slot: u8,
+}
+
 #[derive(Default)]
 pub struct Presentation {
     last: u64,
+    // At most one active copy and one queued image. A slot stays busy
+    // through the successful write of its release, including backpressure.
+    loan: Option<Loan>,
+    queued: Option<seat::Submit>,
+    outcome_sent: bool,
+    direct_done: bool,
+    backend_ns: u64,
     work: Option<SeatDamage>,
     rect: usize,
     row: usize,
     pub owed: Option<SeatShown>,
+    /// Damage is handed to the display backend only after the last strip.
+    pub completed: Option<sumi_proto::screen::Damage>,
     /// Successful source reads and destination writes for this submission.
     pub read_bytes: u64,
     pub written_bytes: u64,
+    #[cfg(feature = "desktop-tests")]
+    pub copy_started_ns: u64,
+    #[cfg(feature = "desktop-tests")]
+    pub read_calls: u64,
+    #[cfg(feature = "desktop-tests")]
+    pub copy_epoch: u64,
 }
 
 impl Presentation {
-    /// One replaceable state, one non-droppable outcome, one bounded input
+    /// A complete CPU-published image can be loaned without reading
+    /// any source pixels. The outstanding work stays here through the
+    /// driver reply, including a concurrent seat withdrawal.
+    pub fn direct(
+        &self,
+        state: &SeatState,
+    ) -> Option<(crate::scanout::Frame, sumi_proto::screen::Rect)> {
+        let loan = self.loan?;
+        let work = self.work.as_ref()?;
+        if !state.enabled
+            || state.watch.is_some()
+            || state.epoch != loan.epoch
+            || self.rect != 0
+            || self.row != 0
+        {
+            return None;
+        }
+        let mut iter = work.damage.rects.iter();
+        let mut r = *iter.next()?;
+        for next in iter {
+            let right = (r.x + r.w).max(next.x + next.w);
+            let bottom = (r.y + r.h).max(next.y + next.h);
+            r.x = r.x.min(next.x);
+            r.y = r.y.min(next.y);
+            r.w = right - r.x;
+            r.h = bottom - r.y;
+        }
+        Some((
+            crate::scanout::Frame {
+                generation: loan.generation,
+                epoch: loan.epoch,
+                slot: loan.slot,
+                submission: work.submission,
+            },
+            r,
+        ))
+    }
+    pub fn retire_direct(
+        &mut self,
+        frame: crate::scanout::Frame,
+        shown: bool,
+        ready: u64,
+        now: u64,
+    ) -> Result<(), Status> {
+        let loan = self.loan.ok_or(BAD_MESSAGE)?;
+        let work = self.work.as_ref().ok_or(BAD_MESSAGE)?;
+        if (loan.generation, loan.epoch, loan.slot, work.submission)
+            != (frame.generation, frame.epoch, frame.slot, frame.submission)
+        {
+            return Err(BAD_MESSAGE);
+        }
+        self.work = None;
+        self.owed = Some(SeatShown {
+            submission: frame.submission,
+            presented: shown,
+            time_ns: if shown { ready.max(1) } else { 0 },
+        });
+        self.finished(now);
+        self.direct_done = shown;
+        Ok(())
+    }
+    pub fn waiting_for_backend(&self) -> bool {
+        self.owed
+            .as_ref()
+            .is_some_and(|s| s.presented && self.backend_ns == 0)
+    }
+    pub fn backend_lost(&mut self) {
+        if let Some(s) = self.owed.as_mut()
+            && !self.outcome_sent
+        {
+            self.direct_done = false;
+            s.presented = false;
+            s.time_ns = 0;
+            self.backend_ns = 0;
+        }
+    }
+
+    /// One replaceable state, ordered completion and release, one input
     /// batch. A failed input write cancels held input via a newer epoch.
     pub fn flush<E>(
         &mut self,
@@ -26,15 +125,84 @@ impl Presentation {
         mut send: impl FnMut(&[u8]) -> Result<(), E>,
         invalid: impl Fn() -> E,
     ) -> Result<(), E> {
+        self.flush_ready(state, buf, &mut send, invalid, true)
+    }
+
+    /// Even during DMA, publish newer state and drain bounded input.
+    /// No outcome or release can cross the outstanding reader.
+    pub fn flush_ready<E>(
+        &mut self,
+        state: &mut crate::state::State,
+        buf: &mut [u8],
+        mut send: impl FnMut(&[u8]) -> Result<(), E>,
+        invalid: impl Fn() -> E,
+        ready: bool,
+    ) -> Result<(), E> {
         if let Some(msg) = state.pending_state() {
             let n = msg.encode(buf).map_err(|_| invalid())?;
             send(&buf[..n])?;
             state.sent_state();
         }
-        if let Some(msg) = &self.owed {
-            let n = msg.encode(buf).map_err(|_| invalid())?;
-            send(&buf[..n])?;
+        if ready && let Some(msg) = &self.owed {
+            if let Some(Loan {
+                generation,
+                epoch,
+                slot,
+            }) = self.loan
+            {
+                let submission = msg.submission;
+                if self.direct_done {
+                    // A validated direct completion retired the last DMA
+                    // reader. One atomic write conveys both independent
+                    // facts. Neither is consumed if the channel is full.
+                    let n = seat::DirectDone {
+                        generation,
+                        epoch,
+                        slot,
+                        submission,
+                        ready_ns: msg.time_ns,
+                        backend_ns: self.backend_ns,
+                        released_ns: self.backend_ns,
+                    }
+                    .encode(buf)
+                    .map_err(|_| invalid())?;
+                    send(&buf[..n])?;
+                    self.direct_done = false;
+                } else {
+                    if !self.outcome_sent {
+                        let event = seat::Outcome {
+                            generation,
+                            epoch,
+                            slot,
+                            submission,
+                            presented: msg.presented,
+                            copy_ns: msg.time_ns,
+                            backend_ns: self.backend_ns,
+                        };
+                        let n = event.encode(buf).map_err(|_| invalid())?;
+                        send(&buf[..n])?;
+                        self.outcome_sent = true;
+                    }
+                    let n = seat::Release {
+                        generation,
+                        epoch,
+                        slot,
+                        submission,
+                    }
+                    .encode(buf)
+                    .map_err(|_| invalid())?;
+                    send(&buf[..n])?;
+                    self.outcome_sent = false;
+                }
+                self.loan = None;
+            } else {
+                let n = msg.encode(buf).map_err(|_| invalid())?;
+                send(&buf[..n])?;
+            }
             self.owed = None;
+            if let Some(next) = self.queued.take() {
+                self.begin_loan(next);
+            }
         }
         if let Some(msg) = state.take_input() {
             let n = msg.encode(buf).map_err(|_| invalid())?;
@@ -63,12 +231,83 @@ impl Presentation {
             return Err(BAD_MESSAGE);
         }
         self.last = frame.submission;
+        self.begin(frame);
+        Ok(())
+    }
+
+    pub fn enqueue(
+        &mut self,
+        frame: seat::Submit,
+        generation: u64,
+        width: u32,
+        height: u32,
+        current: u64,
+    ) -> Result<(), Status> {
+        if generation == 0
+            || frame.generation != generation
+            || frame.epoch == 0
+            || frame.epoch > current
+            || frame.submission <= self.last
+            || frame.slot as usize >= seat::SLOTS
+            || !contained(&frame.damage, width, height)
+        {
+            return Err(BAD_MESSAGE);
+        }
+        if self.queued.is_some()
+            || self.loan.is_some_and(|p| p.slot == frame.slot)
+            || (self.loan.is_none() && (self.work.is_some() || self.owed.is_some()))
+        {
+            return Err(BUSY);
+        }
+        self.last = frame.submission;
+        if self.loan.is_some() {
+            self.queued = Some(frame);
+        } else {
+            self.begin_loan(frame);
+        }
+        Ok(())
+    }
+
+    fn begin_loan(&mut self, frame: seat::Submit) {
+        self.loan = Some(Loan {
+            generation: frame.generation,
+            epoch: frame.epoch,
+            slot: frame.slot,
+        });
+        self.begin(SeatDamage {
+            epoch: frame.epoch,
+            submission: frame.submission,
+            damage: frame.damage,
+        });
+    }
+
+    pub fn slot(&self) -> usize {
+        self.loan.map_or(0, |p| p.slot as usize)
+    }
+
+    /// The copy clock and backend completion are separate observations.
+    /// Retries preserve the original timestamps.
+    pub fn finished(&mut self, now: u64) {
+        if let Some(shown) = self.owed.as_ref().filter(|s| s.presented)
+            && self.backend_ns == 0
+        {
+            self.backend_ns = now.max(shown.time_ns);
+        }
+    }
+
+    fn begin(&mut self, frame: SeatDamage) {
+        self.backend_ns = 0;
         self.read_bytes = 0;
         self.written_bytes = 0;
+        #[cfg(feature = "desktop-tests")]
+        {
+            self.read_calls = 0;
+            self.copy_started_ns = 0;
+            self.copy_epoch = frame.epoch;
+        }
         self.work = Some(frame);
         self.rect = 0;
         self.row = 0;
-        Ok(())
     }
     pub fn active(&self) -> bool {
         self.work.is_some()
@@ -81,13 +320,17 @@ impl Presentation {
         state: &SeatState,
         target: Target<'_>,
         mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Status>,
-        now: impl FnOnce() -> u64,
+        now: impl Fn() -> u64,
     ) -> Result<bool, Status> {
         let Some(work) = self.work.as_ref() else {
             return Ok(false);
         };
         let current = work.epoch == state.epoch && state.enabled;
         if current {
+            #[cfg(feature = "desktop-tests")]
+            if self.rect == 0 && self.row == 0 {
+                self.copy_started_ns = now();
+            }
             let r = work.damage.rects[self.rect];
             let Target {
                 fb,
@@ -117,6 +360,12 @@ impl Presentation {
             let bytes = unsafe {
                 std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<u8>(), len * 4)
             };
+            #[cfg(feature = "desktop-tests")]
+            let mut read = |offset, bytes: &mut [u8]| {
+                read(offset, bytes)?;
+                self.read_calls += 1;
+                Ok::<_, Status>(())
+            };
             if span == width && visible != 0 {
                 read((start * width * 4) as u64, bytes)?;
                 self.read_bytes += bytes.len() as u64;
@@ -144,7 +393,7 @@ impl Presentation {
             }
         }
         let submission = work.submission;
-        self.work = None;
+        self.completed = self.work.take().filter(|_| current).map(|w| w.damage);
         self.owed = Some(SeatShown {
             submission,
             presented: current,
@@ -163,20 +412,25 @@ pub struct Target<'a> {
 
 /// Keep registration ownership separate from the lifetime of the raw seat.
 /// Losing any acquisition drops all earlier resources, including the pair.
-pub fn acquire<H, E>(
-    create: impl FnOnce() -> Result<H, E>,
-    reader: impl FnOnce(&H) -> Result<H, E>,
-    writer: impl FnOnce(&H) -> Result<H, E>,
+pub fn acquire_pool<H, E>(
+    count: usize,
+    mut create: impl FnMut() -> Result<H, E>,
+    mut reader: impl FnMut(&H) -> Result<H, E>,
+    mut writer: impl FnMut(&H) -> Result<H, E>,
     pair: impl FnOnce() -> Result<(H, H), E>,
     watch: impl FnOnce(&H) -> Result<(), E>,
-) -> Result<[H; 4], E> {
-    let original = create()?;
-    let read = reader(&original)?;
-    let write = writer(&original)?;
-    drop(original);
+) -> Result<(Vec<H>, H, Vec<H>), E> {
+    let mut reads = Vec::with_capacity(count);
+    let mut writes = Vec::with_capacity(count + 1);
+    for _ in 0..count {
+        let vmo = create()?;
+        reads.push(reader(&vmo)?);
+        writes.push(writer(&vmo)?);
+    }
     let (our, their) = pair()?;
     watch(&our)?;
-    Ok([read, our, write, their])
+    writes.push(their);
+    Ok((reads, our, writes))
 }
 
 #[cfg(test)]
@@ -263,10 +517,13 @@ mod tests {
         );
         assert_eq!((p.read_bytes, p.written_bytes), (24, 24));
         assert_eq!(reads, [(4, 8), (20, 8), (36, 8)]);
+        #[cfg(feature = "desktop-tests")]
+        assert_eq!((p.copy_started_ns, p.read_calls, p.copy_epoch), (99, 3, 1));
         for row in fb.chunks(6).take(3) {
             assert_eq!(row, [42, 0, 0, 42, 42, 42]);
         }
         assert_eq!(&fb[18..], &[42; 6]);
+        assert_eq!(p.completed.take(), Some(frame().damage));
         assert_eq!(p.owed.take().unwrap().time_ns, 99);
         assert!(p.submit(frame(), 4, 3, 1).is_err());
         let mut next = frame();
@@ -294,6 +551,7 @@ mod tests {
                 || 99,
             )
             .unwrap();
+            assert!(p.completed.is_none());
         }
         assert_eq!(fb[1920 * 99 + 1], 42);
         assert!(!p.owed.unwrap().presented);
@@ -301,7 +559,7 @@ mod tests {
     #[test]
     fn every_acquisition_failure_rolls_back() {
         use std::{cell::Cell, rc::Rc};
-        for fail in 0..=5 {
+        for fail in 0..=8 {
             let counter = Rc::new(());
             let stage = Cell::new(0);
             let get = || {
@@ -313,14 +571,15 @@ mod tests {
                     Ok(counter.clone())
                 }
             };
-            let result = acquire(
+            let result = acquire_pool(
+                2,
                 get,
                 |_| get(),
                 |_| get(),
                 || Ok((get()?, counter.clone())),
                 |_| get().map(drop),
             );
-            assert_eq!(result.is_ok(), fail == 5);
+            assert_eq!(result.is_ok(), fail == 8);
             drop(result);
             assert_eq!(Rc::strong_count(&counter), 1);
         }

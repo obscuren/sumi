@@ -39,6 +39,48 @@ fn check_file(f: &OwnedHandle) -> Result<(), Error> {
     crate::files::confine(raw(f), sumi_proto::dir::Access::ReadOnly, until)
 }
 impl Driver {
+    pub(super) fn describe(
+        &self,
+        h: Handle,
+        serial: u64,
+        target: Instance,
+        index: u16,
+    ) -> Result<(), Error> {
+        if !self
+            .broker
+            .running()
+            .any(|(i, _, ready)| i == target && ready)
+        {
+            return Self::answer_to(h, serial, 0, Code::Stale);
+        }
+        let Some(method) = self
+            .actions
+            .exports
+            .get(&target)
+            .and_then(|e| e.discover(Caller::User).nth(index as usize))
+        else {
+            return Self::answer_to(h, serial, 0, Code::Unsupported);
+        };
+        let action = self
+            .access
+            .entries
+            .get(&target)
+            .and_then(|e| e.manifest.actions.get(&method.name))
+            .ok_or(Error::Invalid)?;
+        send(
+            h,
+            Message {
+                serial,
+                target,
+                body: Body::Description {
+                    method: method.clone(),
+                    label: action.description.clone(),
+                },
+            },
+            None,
+        )
+    }
+
     pub(super) fn action_command(
         &mut self,
         m: Message,
@@ -84,36 +126,7 @@ impl Driver {
                     },
                 )
             }
-            Body::Describe(index) => {
-                if !self
-                    .broker
-                    .running()
-                    .any(|(i, _, ready)| i == target && ready)
-                {
-                    return self.answer(serial, 0, Code::Stale);
-                }
-                let Some(method) = self
-                    .actions
-                    .exports
-                    .get(&target)
-                    .and_then(|e| e.discover(Caller::User).nth(index as usize))
-                else {
-                    return self.answer(serial, 0, Code::Unsupported);
-                };
-                let action = self
-                    .access
-                    .entries
-                    .get(&target)
-                    .and_then(|e| e.manifest.actions.get(&method.name))
-                    .ok_or(Error::Invalid)?;
-                reply(
-                    target,
-                    Body::Description {
-                        method: method.clone(),
-                        label: action.description.clone(),
-                    },
-                )
-            }
+            Body::Describe(index) => self.describe(self.issuer, serial, target, index),
             Body::Cancel(original) => {
                 let id = self
                     .pending
@@ -130,48 +143,63 @@ impl Driver {
                 }
             }
             Body::Send { directory, call } => {
-                if target.session != 0 && target.session != self.generation {
-                    return self.answer(serial, 0, Code::Stale);
-                }
-                if let Some(f) = &doc
-                    && check_file(f).is_err()
-                {
-                    return self.answer(serial, 0, Code::Denied);
-                }
-                let (tx, rx) = sumi_rt::channel_create()?;
-                let tx = own(tx);
-                let open = Open {
-                    serial,
-                    target: target.serial,
-                    directory: &directory,
-                    intent: Intent::Action,
+                let ticket = match self.start_action(serial, target, directory, call, doc) {
+                    Ok(t) => t,
+                    Err(e) => return self.answer(serial, 0, e),
                 };
-                let mut method = None;
-                let ticket =
-                    match self.submit(open, Some(own(rx)), Some((&call, &mut method)), None) {
-                        Ok(t) => t,
-                        Err(e) => return self.answer(serial, 0, e),
-                    };
-                let id = ticket.id;
-                let msg = Message {
-                    serial: id,
-                    target: ticket.instance,
-                    body: Body::Invoke {
-                        caller: Caller::User,
-                        call,
-                    },
-                };
-                self.pending.insert(id, (serial, ticket.instance.serial));
-                self.actions
-                    .calls
-                    .insert(id, (ticket.instance, method.ok_or(Error::Invalid)?));
-                if send(raw(&tx), msg, doc).is_err() {
-                    self.broker.cancel(id);
-                }
+                self.pending
+                    .insert(ticket.id, (serial, ticket.instance.serial));
                 Ok(())
             }
             _ => Err(Error::Invalid),
         }
+    }
+    /// Both issuer routes use Caller::User. Keep the reply on the originating
+    /// channel, even when two shells have the same local request serial.
+    pub(super) fn start_action(
+        &mut self,
+        serial: u64,
+        target: Instance,
+        directory: String,
+        call: Call,
+        doc: Option<OwnedHandle>,
+    ) -> Result<Ticket, Code> {
+        if target.session != 0 && target.session != self.generation {
+            return Err(Code::Stale);
+        }
+        if let Some(f) = &doc
+            && check_file(f).is_err()
+        {
+            return Err(Code::Denied);
+        }
+        let (tx, rx) = sumi_rt::channel_create().map_err(|_| Code::Failed)?;
+        let tx = own(tx);
+        let open = Open {
+            serial,
+            target: target.serial,
+            directory: &directory,
+            intent: Intent::Action,
+        };
+        let mut method = None;
+        let ticket = self.submit(open, Some(own(rx)), Source::Action(&call, &mut method))?;
+        let id = ticket.id;
+        let msg = Message {
+            serial: id,
+            target: ticket.instance,
+            body: Body::Invoke {
+                caller: Caller::User,
+                call,
+            },
+        };
+
+        self.actions
+            .calls
+            .insert(id, (ticket.instance, method.ok_or(Code::Failed)?));
+        if send(raw(&tx), msg, doc).is_err() {
+            self.broker.cancel(id);
+        }
+
+        Ok(ticket)
     }
     pub(super) fn check_exports(&mut self) {
         for (&id, (i, method)) in &self.actions.calls {
@@ -249,18 +277,31 @@ impl Driver {
         instance: u64,
         code: Code,
     ) -> Result<(), Error> {
-        let action = self.actions.calls.remove(&id);
-        let response = self.actions.replies.remove(&id);
-        if serial == 0 {
+        self.actions
+            .finish(Some(self.issuer), id, serial, instance, code)
+    }
+}
+impl Actions {
+    pub(super) fn finish(
+        &mut self,
+        to: Option<Handle>,
+        id: u64,
+        serial: u64,
+        instance: u64,
+        code: Code,
+    ) -> Result<(), Error> {
+        let action = self.calls.remove(&id);
+        let response = self.replies.remove(&id);
+        let Some(to) = to.filter(|_| serial != 0) else {
             return Ok(());
-        }
+        };
         if action.is_some() && code == Code::Handled {
             let Some((mut m, d)) = response else {
-                return self.answer(serial, instance, Code::Uncertain);
+                return Driver::answer_to(to, serial, instance, Code::Uncertain);
             };
             m.serial = serial;
-            return send(self.issuer, m, d);
+            return send(to, m, d);
         }
-        self.answer(serial, instance, code)
+        Driver::answer_to(to, serial, instance, code)
     }
 }

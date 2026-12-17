@@ -5,6 +5,11 @@
 
 static SumiWindow *window;
 static int failed, loss;
+#ifdef SUMI_CHECK_ORDER
+static const unsigned order[] = {1, 2, 3, 4, 7, 8, 9, 10, 11, 12};
+static size_t observed;
+#define ORDER_COUNT (sizeof order / sizeof order[0])
+#endif
 static void ready(SumiApplication *app, void *ctx) {
     (void)ctx;
     window = sumi_window_create(app, "Hello", 400, 200);
@@ -26,6 +31,10 @@ static void event(SumiApplication *app, const SumiEvent *e, void *ctx) {
     case SUMI_DID_OPEN: case SUMI_SHOULD_CLOSE: case SUMI_WILL_CLOSE:
     case SUMI_DID_CLOSE: case SUMI_LAST_WINDOW_CLOSED:
     case SUMI_SHOULD_TERMINATE: case SUMI_WILL_TERMINATE:
+#ifdef SUMI_CHECK_ORDER
+        if (observed >= ORDER_COUNT || order[observed] != e->kind) failed = 1;
+        else ++observed;
+#endif
         printf("%u\n", e->kind);
         fflush(stdout);
         break;
@@ -71,7 +80,7 @@ static int loop(void) {
     }
     return sumi_application_release(app) || s != SUMI_DONE || !deferred;
 }
-int main(int argc, char **argv) {
+static int run(int argc, char **argv) {
     SumiApplicationDelegate d = {0};
     union {
         SumiApplicationDelegate alignment;
@@ -92,4 +101,12 @@ int main(int argc, char **argv) {
     memcpy(short_table, &d, sizeof storage.bytes);
     short_table[sizeof storage.bytes - 1] = 0xff;
     return sumi_application_run((const SumiApplicationDelegate *)short_table, NULL) || failed;
+}
+
+int main(int argc, char **argv) {
+    int result = run(argc, argv);
+#ifdef SUMI_CHECK_ORDER
+    if (!loss && observed != ORDER_COUNT) return 6;
+#endif
+    return result;
 }

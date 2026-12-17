@@ -1,0 +1,237 @@
+# Stage 1 graphics measurements
+
+CPU rendering, one logical output and two independent display protocols.
+[Operation and memory budgets](virtio-gpu.md#stage-1-architecture) and
+[the acceptance matrix](superpowers/plans/2026-12-16-sumi-graphics.md#test-matrix-and-commands)
+describe the supported configurations. See the [integrated results](graphics-validation.md)
+for the 8 GiB desktop, compact regression and final release checks.
+
+## Decision
+
+Keep the existing automatic selection. Use `--gpu virtio` to opt into
+the direct transfer path. On ARM HVF the full desktop and moving
+surfaces benefited substantially from eliminating the intermediate seat
+copy. **Cursor-only throughput and CPU cost remain a blocker for making
+VirtIO the default.** The current desktop uses a software cursor. This
+result does not measure a hardware cursor plane. Applications still draw
+on the CPU and submit retained content.
+
+An operator can select `--gpu bochs` on either architecture, `--gpu vga`
+on Q35 or omit the option. These routes use the same seat leases with
+bounded CPU copies. Switching display profiles leaves storage unchanged.
+No changes to kernel scheduling, virtual memory, driver privileges or
+the public application protocol were required.
+
+## Comparison method
+
+The reference is `51316725`. The development series used the branch
+through `28fd1fa0` plus the pool implementation under test. The second
+also checked for an already queued release before choosing another
+image. This permits reuse of a current resource while keeping the other
+one available immediately. The reference guest used the old graphics
+code with the matching workload and timing markers. Each series alternated
+five reference and five candidate runs per workload. The raw series
+that encountered a concurrent toolchain construction error was set aside
+in full and repeated after serializing that construction.
+
+The host ran QEMU 11.1.4 with four guest CPUs, ARM virt, HVF, host CPU,
+VirtIO 2D and a 1280×800 desktop with 512 MiB of RAM. Runs within a
+comparison were serial. Other development tests shared the Mac, so
+compare within each series. The CPU sample is the host QEMU process
+time difference in 10 ms ticks divided by completions. It includes all
+virtual CPUs and the device model. Rates are uncapped synthetic work
+rates. No refresh clock, input-to-photon timing or physical GPU is
+available in these observations.
+
+### Desktop
+
+The table gives medians of five runs in the second series. F9 repaints
+the full scene and F8 updates damage. Each case runs four warmups and
+60 measured frames. The arrow goes from the reference to the candidate.
+The two rightmost columns separate the original guest input diagnostic
+from the actual candidate backend completion. The reference clock stops
+at CPU copy end. Direct dispatch has no such copy, so the corresponding
+field marks readiness to send. The full loop still needs an acknowledgement
+to advance. The rate divides 60 by the elapsed seconds up to the
+last copy or dispatch readiness. The reference lacks a separate
+backend percentile.
+
+| Damage policy and moving surface | 60-frame rate/s | QEMU CPU µs/frame | Input to copy or ready p95 µs | Input to backend p95 µs |
+| --- | ---: | ---: | ---: | ---: |
+| Full, pointer only | 28 → 199 | 66,833 → 11,167 | 40,330 → 2,923 | 4,283 |
+| Full, 480×300 | 32 → 189 | 64,000 → 12,333 | 34,495 → 3,393 | 4,620 |
+| Full, 800×600 | 30 → 114 | 69,000 → 21,333 | 34,302 → 6,850 | 8,399 |
+| Incremental, pointer only | 311 → 199 | 5,000 → 7,833 | 2,532 → 2,132 | 3,967 |
+| Incremental, 480×300 | 43 → 157 | 38,000 → 13,500 | 22,875 → 3,982 | 5,618 |
+| Incremental, 800×600 | 23 → 112 | 69,333 → 20,500 | 43,361 → 7,552 | 9,698 |
+
+The first series had the same direction for all six rates. Incremental
+pointer throughput fell from 494 to 271 and CPU rose from 3,833 to
+8,333 µs. A stable resource avoids most selection commands and full
+flushes. The latest traced mixed run issued 30 selections through the
+first 1,005 direct completions. Reuse alone did not remove the pointer
+regression. Small updates still pay for channel traffic, wakeups and
+ordered result and release. A separate measurement of those costs is
+needed before attributing the remainder to any one of them.
+
+A third five-pair series combined the direct completion and release
+into a single message after both conditions were met. For incremental
+pointer updates the median changed from 261 to 207 frames/s and
+from 5,000 to 8,667 µs of CPU. Candidate input to backend p95 was
+4,077 µs. The same series measured 39 → 132 frames/s at 480×300
+and 19 → 100 at 800×600. Combining the messages retained the benefit
+on larger updates while the pointer-only blocker remained. Comparison
+across these series is sensitive to other host workloads.
+
+### Raw device loops
+
+These measurements bypass the desktop and use the private presentation
+path. An earlier sample exceeded the 10% investigation threshold. The
+repeat series still showed lower rates, with smaller differences. No
+display default is inferred from these numbers.
+
+| Loop | Series | Completions/s | QEMU CPU µs/completion |
+| --- | --- | ---: | ---: |
+| 120 full frames | First | 1,376 → 1,223 | 833 → 917 |
+| 1,024 patches | First | 2,394 → 1,979 | 527 → 635 |
+| 120 full frames | Repeat | 1,135 → 1,075 | 1,083 → 1,083 |
+| 1,024 patches | Repeat | 1,938 → 1,808 | 664 → 693 |
+
+### Sustained mixed work
+
+F11 mixes pointer-only motion, 93×61, 480×300 and 800×600 updates,
+text, scrolling, video-like damage and whole frames. Each run samples
+1,000 completions after warmup, with 690 source reads. Each latency
+below is in microseconds from synthetic input receipt to backend
+completion. The last column counts samples above 16,666,667 ns.
+A single run on each configuration illustrates the spread. TCG results
+reflect emulation on this host and cannot rank physical processors.
+
+| Guest and output | Completions/s | QEMU CPU µs/frame | p50 | p95 | p99 | Maximum | Over budget |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ARM HVF VirtIO | 222 | 10,540 | 2,675 | 4,826 | 7,270 | 8,632 | 0 |
+| ARM TCG VirtIO | 117 | 20,250 | 5,346 | 12,957 | 20,409 | 36,717 | 42 |
+| ARM HVF Bochs | 102 | 18,090 | 6,230 | 31,080 | 38,768 | 46,703 | 212 |
+| x86 TCG VirtIO | 292 | 11,390 | 1,383 | 6,677 | 17,561 | 18,390 | 22 |
+
+The longest measured submission-to-backend intervals were 5.77 ms on
+ARM HVF VirtIO and 23.68 ms on ARM TCG VirtIO. These include IPC and
+execution. The x86 sample predates that extra clock. In both traced
+VirtIO cases the job reached two outstanding leases and finished with
+1,005 offers, admissions, completions and releases including warmups
+and initial paint. No stale or skipped outcomes were recorded. Sampled
+direct frames reported zero seat reads and zero CPU bytes written by
+`dispd`. The workload's historical `seat_bytes` field counts logical
+damage. Actual host transfers and resource switches have separate
+driver counters.
+
+## Evidence and reproduction
+
+Use [the full command matrix](superpowers/plans/2026-12-16-sumi-graphics.md#test-matrix-and-commands)
+and the [disposable stress exercises](virtio-gpu.md#reproducible-stage-1-exercises).
+The recorded guest timeout for desktop checks was 335 seconds, with 390
+seconds for pressure and power. Preserve the actual launcher command,
+revision, dirty paths, tool versions, start and stop times and exit
+result in each run's `meta` next to `run.log`. Local run records are in
+`target/graphics-evidence/{51316725,stage1}/<case>/1/`. The logs and
+synthetic screenshots are ignored build output. Never use a personal
+disk or an interactive session for captures.
+
+~~~sh
+python3 -B -m unittest discover -s xtask/scripts
+runs=target/graphics-evidence/stage1
+python3 xtask/scripts/graphics-report.py --group pair-hvf-virtio-reuse "$runs"
+python3 xtask/scripts/graphics-report.py --group pair-hvf-virtio-direct "$runs"
+python3 xtask/scripts/graphics-report.py --group raw-hvf-virtio-reuse "$runs"
+python3 xtask/scripts/graphics-report.py --single "$runs/verified-v3-smoke/1"
+~~~
+
+The offline report checks the actual guest backend, mode, accelerator,
+sample counts, ordered CPU markers, monotonic percentiles and matching
+revisions within each side. Its comparison input uses alternating
+`pair-{ref,new}-<series>-<n>/1` or `raw-{ref,new}-<series>-<n>/1`
+directories. A new measurement needs its own series. A recovery in the
+measurement window invalidates a direct benchmark. Historical logs with
+no device clock cannot supply a backend percentile. Each desktop group
+reports the stopping point for `input_p95_us` under `input_clock` for
+each side. When one side ends at copy and the other at readiness, that
+percentage describes the change in preparation time. Only
+`input_to_backend_p95_us` includes the backend completion.
+
+### Correlation and limits
+
+* Application events carry a surface and commit number. The submitted
+  scene associates contributors with a generation, epoch and submission.
+  Test traces use the guest monotonic clock in nanoseconds. A send
+  timestamp taken after the syscall can follow receipt on another core.
+* Copied submissions sample first strip, last strip, VMO read count and
+  bytes copied, backend completion and release receipt. Direct samples
+  replace the strip clocks with dispatch readiness, transfer, optional
+  selection and flush. They distinguish the driver's own pool generation
+  from the seat generation. The first submission and every 256th
+  submission are sampled. A recovered reader carries its old identity
+  and retirement time. An abandoned attachment gets no release.
+* The oldest interval starts at submission and includes queueing and
+  backend execution. A frame over 16.667 ms misses a synthetic 60 Hz
+  budget. Hardware vblank, physical presentation and input-to-photon
+  timing remain unknown. ARM and x86 TCG results describe these virtual
+  machines on this host.
+* The first v3 ARM HVF mixed run completed 1,000 measured frames at
+  202/s and 11,200 µs of host CPU per completion. Input to backend was
+  3,004 / 6,126 / 7,803 / 9,441 µs at p50 / p95 / p99 / maximum.
+  The oldest submission took 6.61 ms. All 1,005 loans including setup
+  retired with no skips or stale completions. A sequential workload
+  reused one slot. The separate withheld-reply test required the second
+  image to be admitted before the first reply.
+
+A separate ARM HVF Bochs run captured 16 reads and 4,096,000 copied
+bytes for its first full frame. Submission 256 read and wrote 26,492
+bytes in 82 reads. The script verifies matching generation, slot,
+copy end, backend completion and release before reporting these rows.
+
+On x86 VirtIO with the explicit 8 GiB setting both HD login boots
+reported 2,059,116 root frames and five session slots. Both negotiated
+a 1,920-pixel seat stride and two slots totalling 4,500 pages. The
+first boot used slot 1 on submission 168 and the remount used it on
+submission 3. This test precedes integration of the five-app profile.
+
+### Terminal resize under memory pressure
+
+The 512 MiB x86 VirtIO terminal test reproduced a resize failure on
+`28fd1fa0` and the candidate. A temporary diagnostic boot showed a
+4,456,448-byte allocation refusal in `windowd`. The service had used
+6,966 of 13,570 frames. Its parent had claimed 90,953 of 90,979
+frames including reservations, leaving only 26 for a 1,088-frame
+request. The root's free-frame sample alone hid that limit.
+
+Leaving debug sections out of the disposable x86 terminal boot copy
+preserves the full host build. The diagnostic boot had 93,148
+root frames. A trial without debug sections had 95,455. The guest retained both
+slots and completed the resize. The walkthrough waits for actual
+borrower pixels, terminal visibility and launcher presentation before
+sending input. The two sibling fixtures expose different strips so
+both frames must appear in one capture regardless of stacking order.
+
+### Ownership and resource checks
+
+| Boundary | Check |
+| --- | --- |
+| Image and ownership | Seed `0xab183ef7` drives 100,000 transitions each at depths one through three. Reader and waiter state are compared against an independent model. |
+| Incremental desktop | Seed `0x7d2539a5` drives 600 scene changes. The test compares repaired images, visible pixels and padding against full reconstruction. |
+| Allocation and IPC | Host tests unwind each partial pool. The guest fills the bootstrap reply queue, observes peer close and checks the original quota returns to zero. A short VMO in each slot must fail mapping before the real pool is admitted. |
+| Mode and seat | The disposable mode fixture checks 100 changes and 100 console transitions. The old quota must read zero after each replacement. A second allocation failure restores the previous size in a new generation. |
+| Device loss | Twenty successful restart cycles use fresh guests to respect the supervisor budget. A separate exhaustion test runs through all attempts. Disconnect after publication quarantines a reader until a private replacement completes. |
+| Versions | The archived reference image was booted with every proper subset of the three replacement services, then with both directions of v2/v3 seat negotiation. Ten ARM HVF VirtIO runs checked full image contents and excluded direct imports on incompatible combinations. |
+| Shutdown | Blocked transfer, driver crash and failed rebind each reached clean storage shutdown with orderly graphics service exits. The test fixture also reported supervisor timeouts for `windowtest` and `appd`. These results cover the graphics stop order only. |
+
+Use [the seat budget](virtio-gpu.md#memory-and-compatibility) for image
+pages. The kernel-byte budget separately bounds three creator-paid
+queues per application, handle metadata and service allocations. Private
+strip scratch is bounded at 256 KiB. The driver keeps the two rings, a
+34-page control area for up to 8,640 backing entries, one reply page
+and one cursor command page. The optional 64×64 cursor image is four
+additional pages. Device pins retain the existing guest pages. Count
+their driver records separately from the VMO charge. A barrier retires
+the old device import before the next generation is allocated. Report
+sampled job peaks as observations, never as a replacement for the
+quota calculation or a proof that every interleaving was exercised.

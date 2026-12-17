@@ -26,10 +26,21 @@ pub(crate) fn check(
         )
     };
     let (first, second, restored) = (shot("first"), shot("second"), shot("restored"));
+    let launcher = dir.join("terminal-launcher.ppm");
+    let center = if large { (960, 600) } else { (640, 400) };
+    let siblings = dir.join("siblings.ppm");
+    let title = dir.join("first-title.ppm");
+    let switched = dir.join("first-switched.ppm");
+    let exposed = dir.join("first-exposed.ppm");
+    let returned = dir.join("first-returned.ppm");
     let pixels = dir.join("loan.ppm");
     let resized = dir.join("loan-resized.ppm");
-    let before = format!("screendump {}", pixels.display());
-    let after = format!("screendump {}", resized.display());
+    let original = (100, 108, 720, 440);
+    let tiled = if large {
+        (4, 28, 952, 1168)
+    } else {
+        (4, 28, 632, 768)
+    };
     let (menu, draft, command) = (shot("menu"), shot("draft"), shot("command"));
     let hello_png = shot("hello-c");
     let mut steps = vec![
@@ -40,7 +51,7 @@ pub(crate) fn check(
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
-            min: 91_008,
+            min: image::desktop_floor(false, image.guest),
             warn: None,
         },
         Seen {
@@ -62,7 +73,11 @@ pub(crate) fn check(
         },
         Await {
             tag: "windowd",
-            text: "desk ready",
+            text: if large {
+                "desk ready 1920x1200 stride 1920 quota 4500 pages slots=2"
+            } else {
+                "desk ready 1280x800 stride 1280 quota 2000 pages slots=2"
+            },
         },
         Seen {
             tag: "dispd",
@@ -71,6 +86,10 @@ pub(crate) fn check(
         Await {
             tag: "appd",
             text: "first Suzuri ready",
+        },
+        Seen {
+            tag: "appd",
+            text: "bound runtime passed",
         },
         Pause(350),
         Type("echo one > /tmp/first\n"),
@@ -91,6 +110,10 @@ pub(crate) fn check(
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
         Pause(400),
         Monitor(&first),
+        Screendump {
+            capture: &title,
+            wait_for: None,
+        },
         // Clamp the pointer to the origin, then select the eight glyphs at (108,116).
         Monitor("mouse_move -110 -110"),
         Monitor("mouse_move -110 -110"),
@@ -129,8 +152,8 @@ pub(crate) fn check(
             tag: "appd",
             text: "borrower presenting",
         },
-        Pause(240),
-        Monitor(&before),
+        Within(4),
+        capture_sample(&pixels, original),
         Monitor("sendkey ctrl-alt-f1"),
         Expect {
             tag: "dispd",
@@ -147,8 +170,8 @@ pub(crate) fn check(
         },
         Pause(250),
         Monitor("sendkey meta_l-left"),
-        Pause(450),
-        Monitor(&after),
+        Within(4),
+        capture_sample(&resized, tiled),
         Monitor("sendkey meta_l-backspace"),
         Pause(450),
         Type("./borrowtest stuck\n"),
@@ -157,11 +180,27 @@ pub(crate) fn check(
             text: "borrower stuck",
         },
         Monitor("sendkey meta_l-tab"),
-        Pause(300),
+        // Focus changes before the covering frame has been replaced.
+        // Match the active title because selection can invert the text.
+        Within(4),
+        Screendump {
+            capture: &switched,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Screenshot(&title),
+                from: (100, 87),
+                to: (100, 87),
+                alternate: None,
+                size: (212, 17),
+            }),
+        },
         Type("echo alive > unaffected\n"),
         Expect {
             tag: "appd",
             text: "other terminal still responsive",
+        },
+        Screendump {
+            capture: &exposed,
+            wait_for: None,
         },
         Monitor("sendkey meta_l-tab"),
         Pause(350),
@@ -177,6 +216,20 @@ pub(crate) fn check(
         Expect {
             tag: "appd",
             text: "second Suzuri drained",
+        },
+        // At HD the tiled terminal completely covers the first one.
+        // Its process can drain before the first window becomes visible.
+        // Wait for the original eight glyphs before sending any keys.
+        Within(4),
+        Screendump {
+            capture: &returned,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Screenshot(&exposed),
+                from: (108, 116),
+                to: (108, 116),
+                alternate: None,
+                size: (64, 19),
+            }),
         },
         Type("echo back > /tmp/return\n"),
         Expect {
@@ -299,6 +352,26 @@ pub(crate) fn check(
             text: "verified rl client",
         },
         Pause(300),
+        Type("./rusthello kami > kami && echo ok > kamiok\n"),
+        Expect {
+            tag: "appd",
+            text: "attached kami client",
+        },
+        Pause(600),
+        Monitor("sendkey tab"),
+        Pause(220),
+        Monitor("sendkey shift-f10"),
+        Pause(250),
+        Monitor("sendkey ret"),
+        Pause(300),
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "verified kami client",
+        },
+        Pause(300),
         Type("./sc > static && echo ok > staticok\n"),
         Expect {
             tag: "appd",
@@ -349,7 +422,8 @@ pub(crate) fn check(
             text: "panel terminal drained",
         },
         Monitor("sendkey meta_l-spc"),
-        Pause(440),
+        Within(4),
+        launcher_face(&launcher, large),
         Type("suz"),
         Pause(350),
         Monitor("sendkey ret"),
@@ -364,9 +438,21 @@ pub(crate) fn check(
             text: "catalogue terminal drained",
         },
         Monitor("sendkey meta_l-spc"),
-        Pause(420),
+        Within(4),
+        launcher_face(&launcher, large),
         Monitor("sendkey tab"),
-        Pause(200),
+        // The first glyph of Command draft replaces Programs here.
+        Within(4),
+        Screendump {
+            capture: &launcher,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Solid([0x26, 0x26, 0x24]),
+                from: (0, 0),
+                to: (center.0 - 209, center.1 - 136),
+                alternate: None,
+                size: (1, 1),
+            }),
+        },
         Type("echo reviewed > draft"),
         Pause(300),
         Monitor(&command),
@@ -397,6 +483,19 @@ pub(crate) fn check(
         Expect {
             tag: "appd",
             text: "two direct siblings visible",
+        },
+        // Only the wider child reaches x=440. Only the taller child
+        // reaches y=324. Check both strips in the same captured frame.
+        Within(4),
+        Screendump {
+            capture: &siblings,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Solid([0x30, 0x4b, 0x61]),
+                from: (0, 0),
+                to: (440, 228),
+                alternate: None,
+                size: (1, 1),
+            }),
         },
         Monitor("sendkey meta_l-esc"),
         Pause(250),
@@ -440,21 +539,52 @@ pub(crate) fn check(
         Some(&monitor),
         &place.console,
     )?;
-    check_pixels(&pixels, 100, 108, 720, 440)?;
-    let (w, h) = if large { (952, 1168) } else { (632, 768) };
-    check_pixels(&resized, 4, 28, w, h)
+    let bytes = std::fs::read(siblings).map_err(|e| e.to_string())?;
+    let (width, height, rgb) = qemu::ppm(&bytes)?;
+    let at = (324 * width + 340) * 3;
+    if width <= 340 || height <= 324 || rgb[at..at + 3] != [0x6a, 0x40, 0x4a] {
+        return Err("missing taller sibling at (340,324)".into());
+    }
+    check_pixels(&pixels, original)?;
+    check_pixels(&resized, tiled)
 }
 
-fn check_pixels(path: &Path, x: usize, y: usize, w: usize, h: usize) -> Result<(), String> {
+type Content = (usize, usize, usize, usize);
+
+fn sample_layout((x, y, w, h): Content) -> (usize, usize, usize) {
+    let scale = (w / 320).min(h / 200);
+    let left = x + (w - scale * 320) / 2;
+    let top = y + (h - scale * 200) / 2;
+    (left, top, scale)
+}
+
+// A newly tiled window may still show the previous buffer. Wait for
+// the last scaled pixel of the fourth acknowledged sample in its new
+// position. Keep the border, scale and interior checks on that capture.
+fn capture_sample(capture: &Path, content: Content) -> qemu::Step<'_> {
+    let (left, top, scale) = sample_layout(content);
+    let last = 12_u8.wrapping_add((319_u16 ^ 199) as u8);
+    Screendump {
+        capture,
+        wait_for: Some(qemu::PixelMatch {
+            reference: qemu::PixelSource::Solid([0x20, last, 255 - last]),
+            from: (0, 0),
+            to: (left + scale * 320 - 1, top + scale * 200 - 1),
+            alternate: None,
+            size: (1, 1),
+        }),
+    }
+}
+
+fn check_pixels(path: &Path, content: Content) -> Result<(), String> {
+    let (x, y, w, h) = content;
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let (width, height, p) = qemu::ppm(&bytes)?;
     let stride = width;
     if stride < x + w || height < y + h {
         return Err("short borrow capture".into());
     }
-    let scale = (w / 320).min(h / 200);
-    let left = x + (w - scale * 320) / 2;
-    let top = y + (h - scale * 200) / 2;
+    let (left, top, scale) = sample_layout(content);
     let pixel = |x: usize, y: usize| {
         let i = 3 * (y * stride + x);
         &p[i..i + 3]

@@ -4,7 +4,6 @@
 use super::*;
 use crate::consent::Prompt;
 use appd::policy::{Check, Choice, Response, Review, Rights, Scope, store};
-use sumi_bundle::catalogue::Entry;
 use sumi_proto::{
     app::{consent as wire, permissions::Request},
     window::admission::{CONFIRM, PROVE},
@@ -29,10 +28,6 @@ fn answer(i: Instance, q: Request, h: OwnedHandle, result: Code) {
         let _ = channel_write(raw(&h), &b[..n], &[]);
     }
 }
-fn current(root: Handle, e: &Entry, check: &Check) -> bool {
-    pin_static(root, e, 8 << 20, deadline_after(STARTUP))
-        .is_ok_and(|set| set.digest() == check.who.code && set.source() == check.manifest)
-}
 impl Driver {
     fn apply(&mut self, i: Instance, q: Request) -> Code {
         if self
@@ -54,7 +49,8 @@ impl Driver {
         i: Instance,
         q: Request,
     ) -> Result<Option<(Check, Review, Prompt)>, Code> {
-        if self.access.pending.is_some() || self.access.optional.is_some() {
+        if self.picker.is_some() || self.access.pending.is_some() || self.access.optional.is_some()
+        {
             return Err(Code::Busy);
         }
         if !self
@@ -68,14 +64,13 @@ impl Driver {
         let entry = self.access.entries.get(&i).ok_or(Code::Stale)?;
         let options = &entry.manifest.permissions.optional;
         let mut requested = Rights::new();
-        let mut explanations = Vec::new();
         for (bit, name, scope) in [
             (wire::OVERLAY, "overlay", Scope::Overlay),
             (wire::BACKGROUND, "desktop", Scope::Desktop),
             (wire::GEOMETRY, "geometry", Scope::Geometry(None)),
         ] {
             if q.rights & bit != 0 {
-                explanations.push(options.get(name).ok_or(Code::Denied)?.as_str());
+                options.get(name).ok_or(Code::Denied)?;
                 requested.insert(scope);
             }
         }
@@ -96,14 +91,15 @@ impl Driver {
             requested,
             interactive: true,
         };
-        if !current(self.root, entry, &check) {
+        if !self.current(entry, &check) {
             return Err(Code::Stale);
         }
         match self.access.policy.check(check.clone(), clock_get()) {
             Response::Allowed(_) => Ok(None),
             Response::Review(id) => {
                 let (_, missing) = self.access.policy.pending(id).ok_or(Code::Stale)?;
-                let explanation = explanations.join(" · ");
+                let explanation =
+                    appd::policy::review::explanation(missing, options).ok_or(Code::Failed)?;
                 let r = wire::Review {
                     token: wire::Token {
                         session: id.session,
@@ -184,7 +180,7 @@ impl Driver {
             .access
             .entries
             .get(&i)
-            .is_some_and(|e| current(self.root, e, &check))
+            .is_some_and(|e| self.current(e, &check))
         {
             match self
                 .access

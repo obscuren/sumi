@@ -1,9 +1,21 @@
-//! The registration reply transfers two handles. Its raw endpoint is the
+//! The registration reply transfers one or two VMOs and a channel. The channel is the
 //! lifetime token: if Server sheds the reply, it closes both, waking our
 //! peer-closed watch. Closing the bootstrap after success has no effect.
 use super::*;
-use dispd::seat::{Presentation, Target, acquire};
+use dispd::scanout::{Event as Completion, Reader};
+use dispd::seat::{Presentation, Target, acquire_pool};
+use sumi_graphics::image::{
+    CPU_READ, CPU_WRITE, Format as PixelFormat, Image as Buffer, SeatPath, TRANSFER, seat_path,
+};
 use sumi_proto::{Stamp, window::*};
+
+#[cfg(feature = "desktop-tests")]
+pub(super) struct Changing {
+    owner: Stamp,
+    previous: (u32, u32),
+    size: (u32, u32),
+    until: u64,
+}
 
 // Port keys in [2^20,2^40) never overlap the fixed timers or borrow keys.
 // Never reuse a key, even following failed setup.
@@ -28,7 +40,18 @@ pub(super) struct Seat {
     key: u64,
     owner: Stamp,
     end: Owned,
-    pixels: Owned,
+    pixels: Vec<Owned>,
+    generation: u64,
+    size: (u32, u32),
+    direct: bool,
+    submitted: Option<(dispd::scanout::Frame, u64)>,
+    samples: u64,
+    #[cfg(feature = "desktop-tests")]
+    can_resize: bool,
+    #[cfg(feature = "desktop-tests")]
+    resize: Option<seat::Resize>,
+    #[cfg(feature = "desktop-tests")]
+    hold_reply_until: Option<u64>,
     copy: Presentation,
     blocked: Option<u64>,
     retry: u64,
@@ -50,9 +73,32 @@ impl Seat {
         if info.stamp != self.owner || info.handles != 0 {
             return Err(BAD_MESSAGE);
         }
-        let msg = SeatDamage::decode(buf.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?)?;
-        let submitted = msg.epoch;
-        self.copy.submit(msg, w, h, epoch)?;
+        let wire = buf.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?;
+        #[cfg(feature = "desktop-tests")]
+        if self.can_resize && Header::decode(wire)?.ordinal == seat::Resize::OP {
+            let resize = seat::Resize::decode(wire)?;
+            if self.resize.is_some()
+                || resize.generation != self.generation
+                || resize.epoch != epoch
+                || self.copy.active()
+                || self.copy.owed.is_some()
+            {
+                return Err(BAD_MESSAGE);
+            }
+            self.resize = Some(resize);
+            return Ok(epoch);
+        }
+        let submitted = if self.pixels.len() == seat::SLOTS {
+            let frame = seat::Submit::decode(wire)?;
+            let e = frame.epoch;
+            self.copy.enqueue(frame, self.generation, w, h, epoch)?;
+            e
+        } else {
+            let msg = SeatDamage::decode(wire)?;
+            let e = msg.epoch;
+            self.copy.submit(msg, w, h, epoch)?;
+            e
+        };
         wait_async(self.end.0, SIG_READABLE | SIG_PEER_CLOSED, port, self.key)
             .map_err(from_error)?;
         Ok(submitted)
@@ -70,15 +116,85 @@ impl Display {
         if owner != info.stamp || owner.pid == 0 {
             return Err(from_error(Error::AccessDenied));
         }
-        if header.ordinal != AttachDesktop::OP {
-            return Err(UNSUPPORTED);
-        }
-        AttachDesktop::decode(msg)?;
+        // The small profile gives the seat one HD image's worth of
+        // pages. It supports the same pair at 1280x800. Explicitly
+        // negotiate v1 at HD before accepting a quota or any handles.
+        let pooled = || {
+            let bytes =
+                sumi_graphics::image::packed_bytes(self.width, self.info.height, self.width)
+                    .map_err(|_| BAD_MESSAGE)?;
+            let single = (u64::from(MAX_WIDTH) * u64::from(MAX_HEIGHT) * 4).div_ceil(4096);
+            Ok::<_, Status>(
+                bytes.div_ceil(4096) * seat::SLOTS as u64 <= single
+                    || !std::env::args().any(|arg| arg == "compact-seat"),
+            )
+        };
+        // Advertise the service protocol across Query and Attach even
+        // when the current device link is replaced between the calls.
+        let test_resize = cfg!(feature = "desktop-tests")
+            && !self.graphical
+            && matches!(&self.output, output::Output::Virtio { .. });
+        let (version, count) = match header.ordinal {
+            seat::Query::OP => {
+                let query = seat::Query::decode(msg)?;
+                if !handles.is_empty() {
+                    return Err(BAD_MESSAGE);
+                }
+                let caps = query.negotiate(test_resize).ok_or(UNSUPPORTED)?;
+                if !matches!(
+                    (
+                        self.format.red_shift,
+                        self.format.green_shift,
+                        self.format.blue_shift
+                    ),
+                    (16, 8, 0) | (0, 8, 16)
+                ) || self.width > MAX_WIDTH
+                    || self.info.height > MAX_HEIGHT
+                    || !pooled()?
+                {
+                    return Err(UNSUPPORTED);
+                }
+                let mut bytes = vec![0; 32];
+                let len = caps.encode(&mut bytes)?;
+                set_txid(&mut bytes, header.txid)?;
+                bytes.truncate(len);
+                return Ok(Reply {
+                    bytes,
+                    handles: vec![],
+                });
+            }
+            seat::Attach::OP => {
+                let attach = seat::Attach::decode(msg)?;
+                if !pooled()? {
+                    return Err(UNSUPPORTED);
+                }
+                (attach.version, attach.slots as usize)
+            }
+            AttachDesktop::OP => {
+                AttachDesktop::decode(msg)?;
+                (1, 1)
+            }
+            _ => return Err(UNSUPPORTED),
+        };
         let [quota] = handles else {
             return Err(BAD_MESSAGE);
         };
         if self.seat.is_some() {
             return Err(sumi_proto::BUSY);
+        }
+        let size = (self.width, self.info.height);
+        #[cfg(feature = "desktop-tests")]
+        let mut size = size;
+        #[cfg(feature = "desktop-tests")]
+        if let Some(changing) = &self.changing {
+            if owner != changing.owner
+                || count != seat::SLOTS
+                || version != seat::DIRECT_VERSION
+                || !test_resize
+            {
+                return Err(BAD_MESSAGE);
+            }
+            size = changing.size;
         }
         let key = FIRST_KEY + self.seat_seq;
         if key >= BORROW_KEYS {
@@ -89,21 +205,58 @@ impl Display {
         random_get(&mut seed).map_err(from_error)?;
         let layout = AttachedDesktop {
             generation: u64::from_le_bytes(seed).max(1),
-            width: self.width,
-            height: self.info.height,
-            stride: self.width,
+            width: size.0,
+            height: size.1,
+            stride: size.0,
             red_shift: self.format.red_shift,
             green_shift: self.format.green_shift,
             blue_shift: self.format.blue_shift,
         };
         let mut bytes = vec![0; 64];
-        let len = layout.encode(&mut bytes)?;
+        let len = if count == seat::SLOTS {
+            seat::Attached::from_layout(&layout)?.encode(&mut bytes)?
+        } else {
+            layout.encode(&mut bytes)?
+        };
         set_txid(&mut bytes, header.txid)?;
         bytes.truncate(len);
-        let size = u64::from(self.width) * 4 * u64::from(self.info.height);
-        let [pixels, end, theirs, peer] = acquire(
-            || vmo_create_charged(*quota, size).map(Owned),
-            |v| handle_duplicate(v.0, rights::READ).map(Owned),
+        let size = sumi_graphics::image::packed_bytes(layout.width, layout.height, layout.stride)
+            .map_err(|_| BAD_MESSAGE)?;
+        let format = if self.format.red_shift == 16 {
+            PixelFormat::Bgrx
+        } else {
+            PixelFormat::Rgbx
+        };
+        let image = |usage| {
+            Buffer::linear(layout.width, layout.height, layout.stride, format, usage)
+                .map_err(|_| BAD_MESSAGE)
+        };
+        let source = image(CPU_READ | CPU_WRITE | TRANSFER)?;
+        let target = image(CPU_WRITE | TRANSFER)?;
+        let direct = version == seat::DIRECT_VERSION
+            && count == seat::SLOTS
+            && seat_path(&source, &target, self.output.capable()).map_err(|_| UNSUPPORTED)?
+                == SeatPath::Direct;
+        let rights = if direct {
+            rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE
+        } else {
+            rights::READ
+        };
+        #[cfg(feature = "desktop-tests")]
+        let inject = self.changing.as_ref().is_some_and(|c| c.previous != c.size)
+            && std::env::args().any(|a| a == "rollback-scanout");
+        #[cfg(feature = "desktop-tests")]
+        let mut first = true;
+        let pool = acquire_pool(
+            count,
+            || {
+                #[cfg(feature = "desktop-tests")]
+                if inject && !std::mem::take(&mut first) {
+                    return Err(Error::NoMemory);
+                }
+                vmo_create_charged(*quota, size).map(Owned)
+            },
+            |v| handle_duplicate(v.0, rights).map(Owned),
             |v| {
                 handle_duplicate(
                     v.0,
@@ -113,14 +266,65 @@ impl Display {
             },
             || channel_create().map(|(a, b)| (Owned(a), Owned(b))),
             |ch| wait_async(ch.0, SIG_READABLE | SIG_PEER_CLOSED, self.port, key),
-        )
-        .map_err(from_error)?;
+        );
+        // The small test mode has no CPU copy destination. Validate both
+        // device imports before transferring any writable handle. On a
+        // known refusal, unwind these charges before rebuilding the old mode.
+        #[cfg(feature = "desktop-tests")]
+        let pool = pool.and_then(|parts| {
+            if self.output.small() {
+                if !direct || parts.0.len() != seat::SLOTS {
+                    return Err(Error::NoMemory);
+                }
+                let vm = [parts.0[0].0, parts.0[1].0];
+                match self.output.import(
+                    layout.generation,
+                    (layout.width, layout.height),
+                    vm,
+                    self.log,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(Error::NoMemory),
+                    Err(e) => {
+                        self.output.lost(self.log, e);
+                        return Err(Error::Invalid);
+                    }
+                }
+            }
+            Ok(parts)
+        });
+        #[cfg(feature = "desktop-tests")]
+        if matches!(pool, Err(Error::NoMemory))
+            && let Some(c) = &mut self.changing
+            && c.previous != c.size
+        {
+            // acquire_pool dropped every partial handle. Retry the original
+            // layout exactly once using the same authorized quota.
+            self.output
+                .change_mode(c.previous == (640, 480))
+                .map_err(from_error)?;
+            c.size = c.previous;
+            let _ = debug_write(self.log, "GPU mode rollback after allocation refusal");
+            return self.attach_desktop(owner, info, header, msg, handles);
+        }
+        let (pixels, end, theirs) = pool.map_err(from_error)?;
 
         self.seat = Some(Seat {
             key,
             owner,
             end,
             pixels,
+            generation: layout.generation,
+            size: (layout.width, layout.height),
+            direct,
+            submitted: None,
+            samples: 0,
+            #[cfg(feature = "desktop-tests")]
+            can_resize: test_resize && version == seat::DIRECT_VERSION,
+            #[cfg(feature = "desktop-tests")]
+            resize: None,
+            #[cfg(feature = "desktop-tests")]
+            hold_reply_until: None,
             copy: Presentation::default(),
             blocked: None,
             retry: 0,
@@ -128,13 +332,28 @@ impl Display {
         });
         Ok(Reply {
             bytes,
-            handles: vec![theirs.give(), peer.give()],
+            handles: theirs.into_iter().map(Owned::give).collect(),
         })
     }
     /// Server::dispatch writes the reply before returning. A failed write
     /// closes its handles synchronously. Do not expose a failed registration,
     /// even to a key already queued in the same drain.
     pub(super) fn finish_registration(&mut self) {
+        #[cfg(feature = "desktop-tests")]
+        if let Some(seat) = &self.seat
+            && self.changing.is_some()
+        {
+            if !matches!(
+                wait_one(seat.end.0, SIG_PEER_CLOSED, 0),
+                Err(Error::TimedOut)
+            ) {
+                self.retire();
+            } else {
+                self.changing = None;
+                self.state.input_lost();
+            }
+            return;
+        }
         if let Some(seat) = &self.seat
             && !self.state.has_desktop()
             && (!matches!(
@@ -147,7 +366,10 @@ impl Display {
     }
 
     fn retire(&mut self) {
-        if self.seat.take().is_some() {
+        let retiring = self.seat.take().is_some();
+        #[cfg(feature = "desktop-tests")]
+        let retiring = self.changing.take().is_some() || retiring;
+        if retiring {
             if self.state.has_desktop() {
                 self.state.retire_desktop();
                 if self.graphical {
@@ -169,25 +391,314 @@ impl Display {
             self.retire();
             return;
         }
-        match seat.read(
-            &mut self.buf,
-            self.port,
-            self.width,
-            self.info.height,
-            epoch,
-        ) {
-            Ok(frame) => self.state.received_frame(frame),
+        match seat.read(&mut self.buf, self.port, seat.size.0, seat.size.1, epoch) {
+            Ok(frame) => {
+                self.state.received_frame(frame);
+                #[cfg(feature = "desktop-tests")]
+                if seat.submitted.is_some()
+                    && (seat.hold_reply_until.is_some()
+                        || std::env::args().any(|a| a == "fail-stuck"))
+                {
+                    let _ = debug_write(self.log, "accepted second image before driver reply");
+                }
+            }
             Err(_) => self.retire(),
         }
     }
     /// Run one strip only after draining switch and prompt work. A zero
     /// timeout polls the port before the next strip. A quiet seat never polls.
     pub(super) fn seat_deadline(&self) -> u64 {
+        #[cfg(feature = "desktop-tests")]
+        if let Some(changing) = &self.changing {
+            return changing.until;
+        }
         match &self.seat {
+            #[cfg(feature = "desktop-tests")]
+            Some(s) if s.hold_reply_until.is_some() => {
+                s.hold_reply_until.unwrap().min(if s.blocked.is_some() {
+                    s.retry
+                } else {
+                    WAIT_FOREVER
+                })
+            }
             Some(s) if s.blocked.is_some() => s.retry,
-            Some(s) if s.copy.active() => 0,
+            Some(s) if s.submitted.is_some() && !self.output.busy() => {
+                if self.state.shutting_down() {
+                    WAIT_FOREVER
+                } else {
+                    s.submitted.unwrap().1.saturating_add(5 * SECOND)
+                }
+            }
+            Some(s) if s.copy.active() && !self.output.busy() => 0,
             _ => WAIT_FOREVER,
         }
+    }
+    pub(super) fn flush_control(&mut self) {
+        let Some(seat) = self.seat.as_mut() else {
+            return;
+        };
+        let now = clock_get();
+        if let Some(since) = seat.blocked {
+            if now.saturating_sub(since) >= BLOCKED_NS {
+                self.retire();
+                return;
+            }
+            if now < seat.retry {
+                return;
+            }
+        }
+        match seat.copy.flush_ready(
+            &mut self.state,
+            &mut self.buf,
+            |b| channel_write(seat.end.0, b, &[]),
+            || Error::Invalid,
+            false,
+        ) {
+            Ok(()) => seat.blocked = None,
+            Err(Error::ShouldWait | Error::NoMemory) => {
+                seat.blocked.get_or_insert(now);
+                seat.retry = deadline_after(RESEND_NS);
+            }
+            Err(_) => self.retire(),
+        }
+    }
+
+    fn discard_receipts(&mut self) {
+        self.login_pending = None;
+        self.review_pending = None;
+        self.box_pending = None;
+        self.phase = None;
+    }
+    pub(super) fn advance_output(&mut self) {
+        if self.output.take_return(&mut self.fb) {
+            // The first private completion is a blank proof, never a
+            // credential acknowledgement from the previous head.
+            self.discard_receipts();
+        }
+        let live = self.seat.as_ref().and_then(|seat| {
+            let state = self.state.desktop_state()?;
+            #[cfg(feature = "desktop-tests")]
+            if seat.resize.is_some() {
+                return None;
+            }
+            (state.enabled && state.watch.is_none() && !self.state.stopping() && seat.direct)
+                .then_some((seat.generation, state.epoch))
+        });
+        // An opt-in fixture withholds consumption, never the hardware
+        // barrier. Preserve the wake until revocation or a bounded timeout.
+        #[cfg(feature = "desktop-tests")]
+        if let Some(s) = &mut self.seat
+            && let Some(until) = s.hold_reply_until
+        {
+            if live.is_some() && clock_get() < until {
+                return;
+            }
+            s.hold_reply_until = None;
+        }
+        let notified = std::mem::take(&mut self.output_woke);
+        match self.output.advance(live, notified) {
+            Ok(Some(Completion::Retired(Reader::Desktop(f), presented))) => {
+                if let Some(s) = self.seat.as_mut().filter(|s| s.generation == f.generation) {
+                    let now = clock_get();
+                    let shown = presented && live == Some((f.generation, f.epoch));
+                    let Some((_, at)) = s.submitted.take().filter(|(sent, _)| *sent == f) else {
+                        self.retire();
+                        return;
+                    };
+                    if s.copy.retire_direct(f, shown, at, now).is_err() {
+                        self.retire();
+                        return;
+                    }
+                    s.samples += 1;
+                    if self.settings.test_log_frames
+                        && (s.samples == 1 || f.submission.is_multiple_of(256))
+                    {
+                        let _ = debug_format(
+                            self.log,
+                            format_args!(
+                                "direct generation={} epoch={} submission={} slot={} read={} wrote={} ready_ns={} done_ns={} presented={}",
+                                f.generation,
+                                f.epoch,
+                                f.submission,
+                                f.slot,
+                                s.copy.read_bytes,
+                                s.copy.written_bytes,
+                                at,
+                                now,
+                                shown
+                            ),
+                        );
+                    }
+                }
+            }
+            Ok(Some(Completion::Retired(Reader::Private, _))) => {
+                if let Some(s) = &mut self.seat
+                    && s.copy.waiting_for_backend()
+                {
+                    s.copy.finished(clock_get());
+                }
+                if self.state.output_restored() {
+                    self.discard_receipts();
+                    // Report recovery only after the actual restored view
+                    // has replaced the private blank and can receive input.
+                    self.recovering_output = true;
+                    // A fresh SetMode and private presentation prove the old
+                    // driver can no longer read the quarantined attachment.
+                    if let Some(s) = &mut self.seat
+                        && let Some((frame, at)) = s.submitted.take()
+                    {
+                        if s.copy.retire_direct(frame, false, at, clock_get()).is_err() {
+                            self.retire();
+                            return;
+                        }
+                        #[cfg(feature = "desktop-tests")]
+                        let _ = debug_format(
+                            self.log,
+                            format_args!(
+                                "recovered generation={} epoch={} submission={} slot={} ready_ns={} retired_ns={}",
+                                frame.generation,
+                                frame.epoch,
+                                frame.submission,
+                                frame.slot,
+                                at,
+                                clock_get()
+                            ),
+                        );
+                        let _ = debug_write(self.log, "GPU reader retired after recovery");
+                    }
+                } else {
+                    self.arm_displayed();
+                }
+            }
+            Ok(Some(Completion::Blank)) => {
+                // The driver has stopped selecting the previous resource.
+                // Never use an old private console or password as a backdrop.
+                self.fb.fill(0);
+                self.output.full();
+                #[cfg(feature = "desktop-tests")]
+                if !self.graphical
+                    && std::env::args()
+                        .any(|a| matches!(a.as_str(), "fail-detach" | "fail-unref" | "fail-unpin"))
+                    && let Err(e) = self.output.release_pool(None)
+                {
+                    // Evict the idle import at the first console barrier.
+                    self.output.lost(self.log, e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => self.output.lost(self.log, e),
+        }
+        if let Err(e) = self
+            .output
+            .release_pool(self.seat.as_ref().map(|s| s.generation))
+        {
+            self.output.lost(self.log, e);
+        }
+        if self.output.take_loss(&mut self.fb) {
+            self.discard_receipts();
+            self.state.output_lost();
+            if self
+                .seat
+                .as_ref()
+                .is_some_and(|s| s.size != (self.width, self.info.height))
+            {
+                // A failed direct publish may have transferred ownership.
+                // Never issue a release without a completed read. A small
+                // fixture attachment cannot be reused with the boot stride.
+                self.retire();
+            } else if let Some(s) = &mut self.seat {
+                s.copy.backend_lost();
+            }
+            #[cfg(feature = "desktop-tests")]
+            if self.changing.is_some() {
+                self.retire();
+            }
+        }
+        #[cfg(feature = "desktop-tests")]
+        self.change_mode();
+    }
+    #[cfg(feature = "desktop-tests")]
+    fn change_mode(&mut self) {
+        if self
+            .changing
+            .as_ref()
+            .is_some_and(|c| clock_get() >= c.until)
+        {
+            self.retire();
+        }
+        if self.output.busy() {
+            return;
+        }
+        let enabled = self
+            .state
+            .desktop_state()
+            .is_some_and(|s| s.enabled && s.watch.is_none())
+            && !self.state.stopping();
+        if self.output.small() && !enabled {
+            self.retire();
+            if let Err(e) = self.output.change_mode(false) {
+                self.output.lost(self.log, e);
+            }
+            return;
+        }
+        let Some(old) = self.seat.as_mut() else {
+            return;
+        };
+        let Some(req) = old.resize.take() else { return };
+        let small = !self.output.small();
+        let size = if small {
+            (640, 480)
+        } else {
+            (self.width, self.info.height)
+        };
+        if !enabled
+            || self.graphical
+            || size != (req.width, req.height)
+            || self
+                .state
+                .desktop_state()
+                .is_none_or(|s| s.epoch != req.epoch)
+        {
+            self.retire();
+            return;
+        }
+        // Unsupported backends negotiate the current geometry again.
+        let size = if old.direct && self.output.capable() {
+            match self.output.try_mode(small) {
+                Ok(true) => size,
+                Ok(false) => old.size,
+                Err(e) => {
+                    self.output.lost(self.log, e);
+                    self.retire();
+                    return;
+                }
+            }
+        } else {
+            old.size
+        };
+        // The peer checks the old quota before it accepts the replacement.
+        old.pixels.clear();
+        let event = seat::Reconfigure {
+            generation: old.generation,
+            epoch: req.epoch,
+            width: size.0,
+            height: size.1,
+        };
+        let Ok(n) = event.encode(&mut self.buf) else {
+            self.retire();
+            return;
+        };
+        if channel_write(old.end.0, &self.buf[..n], &[]).is_err() {
+            self.retire();
+            return;
+        }
+        self.changing = Some(Changing {
+            owner: old.owner,
+            previous: old.size,
+            size,
+            until: deadline_after(5 * SECOND),
+        });
+        self.seat = None;
     }
     pub(super) fn pump_seat(&mut self) {
         let Some(seat) = self.seat.as_mut() else {
@@ -203,8 +714,72 @@ impl Display {
                 return;
             }
         }
+        if let Some((_, at)) = seat.submitted {
+            // A failed reader cannot return credit until the new session
+            // proves retirement. Bound the writer wait even if rebind fails.
+            // After the final shutdown notice the supervisor owns the
+            // bounded stop order. Keep the uncertain loan quarantined
+            // without waking the producer or racing its STOP with a close.
+            if !self.state.shutting_down() && now.saturating_sub(at) >= 5 * SECOND {
+                self.retire();
+            } else {
+                self.flush_control();
+            }
+            return;
+        }
         let state = self.state.desktop_state().unwrap();
-        let pixels = seat.pixels.0;
+        if seat.direct
+            && !self.state.stopping()
+            && self.output.capable()
+            && let Some((frame, damage)) = seat.copy.direct(&state)
+        {
+            let handles = [seat.pixels[0].0, seat.pixels[1].0];
+            seat.submitted = Some((frame, now));
+            match self
+                .output
+                .submit(frame, seat.size, handles, damage, self.log)
+            {
+                Ok(true) => {
+                    #[cfg(feature = "desktop-tests")]
+                    if frame.submission == 1
+                        && !self.graphical
+                        && std::env::args().any(|a| a == "delay-scanout")
+                    {
+                        seat.hold_reply_until = Some(deadline_after(1400 * MS));
+                        let _ = debug_write(self.log, "holding first driver reply");
+                    }
+                    #[cfg(feature = "desktop-tests")]
+                    if frame.submission == 1
+                        && !self.graphical
+                        && std::env::args().any(|a| a == "disconnect-scanout")
+                    {
+                        // Drop the reply deliberately after publication. This
+                        // never runs in an interactive or production image.
+                        self.output.lost(self.log, Error::PeerClosed);
+                    }
+                    self.flush_control();
+                    return;
+                }
+                Ok(false) => {
+                    seat.submitted = None;
+                    #[cfg(feature = "desktop-tests")]
+                    if self.output.small() {
+                        self.retire();
+                        if let Err(e) = self.output.change_mode(false) {
+                            self.output.lost(self.log, e);
+                        }
+                        return;
+                    }
+                    seat.direct = false;
+                    let _ = debug_write(self.log, "GPU import unsupported, using private copy");
+                }
+                Err(e) => {
+                    self.output.lost(self.log, e);
+                    return;
+                }
+            }
+        }
+        let pixels = seat.pixels[seat.copy.slot()].0;
         let result = seat.copy.step(
             &state,
             Target {
@@ -215,7 +790,7 @@ impl Display {
                     self.info.height as usize
                 },
                 pitch: self.info.stride as usize,
-                width: self.width as usize,
+                width: seat.size.0 as usize,
                 scratch: &mut self.scratch,
             },
             |off, b| vmo_read(pixels, off, b).map(|_| ()).map_err(from_error),
@@ -225,12 +800,30 @@ impl Display {
             self.retire();
             return;
         }
-        // At most two samples per test seat. Count actual reads in step,
-        // independently of the compositor's requested damage.
+        // Preserve the original full and partial byte checks. Correlate
+        // sampled copies with the scene and release in test images.
         if self.settings.test_log_frames
             && result == Ok(true)
             && let Some(shown) = seat.copy.owed.as_ref().filter(|s| s.presented)
         {
+            #[cfg(feature = "desktop-tests")]
+            if shown.submission == 1 || shown.submission.is_multiple_of(256) {
+                let _ = debug_format(
+                    self.log,
+                    format_args!(
+                        "copy generation={} epoch={} submission={} slot={} start_ns={} copy_ns={} reads={} read={} wrote={}",
+                        seat.generation,
+                        seat.copy.copy_epoch,
+                        shown.submission,
+                        seat.copy.slot(),
+                        seat.copy.copy_started_ns,
+                        shown.time_ns,
+                        seat.copy.read_calls,
+                        seat.copy.read_bytes,
+                        seat.copy.written_bytes
+                    ),
+                );
+            }
             let partial = seat.copy.read_bytes <= 4096;
             if shown.submission == 1 || (partial && !seat.sampled_partial) {
                 seat.sampled_partial |= partial;
@@ -241,6 +834,21 @@ impl Display {
                         seat.copy.read_bytes, seat.copy.written_bytes
                     ),
                 );
+            }
+        }
+        if let Some(frame) = seat.copy.completed.take() {
+            for r in frame.rects {
+                self.output.damage(r);
+            }
+            self.output.finish_frame(self.log, self.view, self.fb);
+            if self.output.busy() {
+                self.flush_control();
+                return;
+            }
+            if !self.output.safe() {
+                seat.copy.backend_lost();
+            } else {
+                seat.copy.finished(clock_get());
             }
         }
         match seat.copy.flush(

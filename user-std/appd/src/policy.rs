@@ -1,10 +1,14 @@
 //! Consent decisions never depend on an app's display strings. Only the
 //! broker constructs requests from verified manifests and caller grants.
+pub mod review;
 pub mod store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use sumi_bundle::code::Digest;
 use sumi_proto::app::Instance;
-const MAX_RECORDS: usize = 1024;
+// store persists three independent decisions per registered installation:
+// overlay, desktop, and geometry. Both counts are encoded as u16.
+const MAX_RECORDS: usize = 3 * sumi_bundle::installation::MAX_INSTALLATIONS;
+const _: () = assert!(MAX_RECORDS <= u16::MAX as usize);
 const MAX_REVIEWS: usize = 8;
 const WINDOW: u64 = 30_000_000_000;
 pub type Rights = BTreeSet<Scope>;
@@ -149,6 +153,28 @@ impl Policy {
     pub fn list(&self) -> Option<&Ledger> {
         self.choices.as_ref()
     }
+    /// None selects scratch data in the disposable fixture only. Even
+    /// apps requesting no extra rights need a durable installation on login.
+    pub fn data_root<'a>(
+        &self,
+        desktop: bool,
+        directory: &'a std::path::Path,
+    ) -> Result<Option<&'a std::path::Path>, Response> {
+        match (&self.choices, desktop) {
+            (Some(_), _) => Ok(Some(directory)),
+            (None, false) => Ok(None),
+            (None, true) => Err(Response::Storage),
+        }
+    }
+
+    /// The driver has one protected prompt. Drop a pending review when
+    /// its installation cannot be verified, without altering saved choices.
+    pub fn cancel_subject(&mut self, who: Subject) -> bool {
+        let before = self.reviews.len();
+        self.reviews.retain(|_, p| p.check.who != who);
+        self.reviews.len() != before
+    }
+
     pub fn pending(&self, id: Review) -> Option<(&Check, &Rights)> {
         self.reviews.get(&id).map(|p| (&p.check, &p.missing))
     }
@@ -195,6 +221,12 @@ impl Policy {
         }
         if !q.interactive {
             return Response::Denied;
+        }
+        // Every offered choice, including a remembered denial, must fit.
+        // A successful ledger change supersedes other pending reviews, so
+        // their missing scopes do not need additional reservations here.
+        if choices.choices.len() + missing.len() > MAX_RECORDS {
+            return Response::Busy;
         }
         self.reviews.retain(|_, p| p.expires > now);
         if let Some((&id, _)) = self.reviews.iter().find(|(_, p)| p.check == q) {

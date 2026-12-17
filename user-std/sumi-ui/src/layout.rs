@@ -105,6 +105,9 @@ impl Tree {
             size.h = size.h.max(h * n.rows.len().min(8) as u32);
             self.nodes.get_mut(&id).unwrap().line_height = h;
         }
+        let inset = u32::from(self.nodes[&id].padding) * 2;
+        size.w = (size.w + inset).min(MAX_SIZE);
+        size.h = (size.h + inset).min(MAX_SIZE);
         self.nodes.get_mut(&id).unwrap().preferred = size;
         Ok(())
     }
@@ -137,7 +140,8 @@ impl Tree {
         self.mark(viewport);
         self.snapshot = tag;
         self.needs_layout = false;
-        self.reset();
+        // Geometry changes invalidate a press, not an active composition.
+        self.pressed = None;
         Ok(())
     }
     fn arrange(&mut self, id: Id, r: Rect, parent: Rect, gap: u32, rtl: bool) {
@@ -145,6 +149,13 @@ impl Tree {
         if !n.visible {
             return;
         }
+        let pad = u32::from(n.padding);
+        let r = Rect::new(
+            r.x + pad as i32,
+            r.y + pad as i32,
+            r.w.saturating_sub(2 * pad),
+            r.h.saturating_sub(2 * pad),
+        );
         let area = clip(parent, r);
         n.rect = r;
         n.clip = area;

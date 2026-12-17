@@ -569,6 +569,58 @@ fn first_f6_requests_once_and_never_steals_a_console_on_restart() {
 }
 
 #[test]
+fn splash_acknowledges_the_log_without_repainting_over_it() {
+    let mut s = state(true);
+    s.supervise_desktop(true, 0);
+    assert!(s.take_start());
+    assert_eq!(s.attach(112, LOG_SCREEN, ticket(LOG_SCREEN)), OK);
+    s.damage(112, &[s.whole()]);
+    let first = s.take_for_display(true);
+    assert!(first.iter().any(|a| matches!(a, Action::Copy { .. })));
+    assert!(first.contains(&Action::Check { screen: LOG_SCREEN }));
+    assert!(sent(&first, 112, &Event::Shown));
+    for count in 1..=1024 {
+        s.unseen(112, count);
+        s.damage(112, &[s.whole()]);
+        let actions = s.take_for_display(true);
+        assert!(sent(&actions, 112, &Event::Shown));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Copy { .. } | Action::Row))
+        );
+    }
+    // A non-splash launch and a cancelled splash both show fresh damage.
+    for splash in [false, true] {
+        if splash {
+            s.cancel_start();
+        }
+        s.damage(112, &[s.whole()]);
+        assert!(
+            s.take_for_display(splash)
+                .iter()
+                .any(|a| matches!(a, Action::Copy { .. }))
+        );
+    }
+}
+
+#[test]
+fn shutdown_during_a_splash_keeps_the_log_despite_late_registration() {
+    let mut s = state(false);
+    s.supervise_desktop(true, 0);
+    assert!(s.take_start());
+    assert!(s.splash_visible());
+    s.going_down(1);
+    assert_eq!(s.attach(101, 1, ticket(1)), OK);
+    assert_eq!(s.front(), LOG_SCREEN);
+    assert!(!s.splash_visible());
+    assert_eq!(s.start_deadline(), None);
+    s.register_desktop().unwrap();
+    assert_eq!(s.poll_start(2), Ok(false));
+    assert_eq!(s.front(), LOG_SCREEN);
+}
+
+#[test]
 fn boot_deadline_escape_disconnect_and_function_keys_cancel_foregrounding() {
     for case in 0..5 {
         let mut s = attached(false);
@@ -756,6 +808,149 @@ fn prompt_interrupts_a_submission_and_lost_button_is_reset() {
 }
 
 #[test]
+fn two_busy_images_survive_a_blocked_release_and_a_switch() {
+    use crate::seat::{Presentation, Target};
+    use sumi_proto::window::{SeatState, seat};
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 1);
+    let initial = s.pending_state().unwrap();
+    s.sent_state();
+    let mut copy = Presentation::default();
+    let epoch = initial.epoch;
+    let submit = |submission, slot| seat::Submit {
+        generation: 7,
+        epoch,
+        slot,
+        submission,
+        damage: screen::Damage {
+            rects: vec![screen::Rect {
+                x: 1,
+                y: 1,
+                w: 1,
+                h: 1,
+            }],
+        },
+    };
+    assert_eq!(
+        copy.enqueue(submit(1, 0), 6, W, H, epoch),
+        Err(sumi_proto::BAD_MESSAGE)
+    );
+    copy.enqueue(submit(1, 0), 7, W, H, epoch).unwrap();
+    assert_eq!(
+        copy.enqueue(submit(1, 1), 7, W, H, epoch),
+        Err(sumi_proto::BAD_MESSAGE)
+    );
+    assert_eq!(
+        copy.enqueue(submit(2, 0), 7, W, H, epoch),
+        Err(sumi_proto::BUSY)
+    );
+    copy.enqueue(submit(2, 1), 7, W, H, epoch).unwrap();
+    assert_eq!(
+        copy.enqueue(submit(3, 0), 7, W, H, epoch),
+        Err(sumi_proto::BUSY)
+    );
+    let mut scratch = vec![];
+    let mut fb = vec![0; W as usize * 2];
+    let target = Target {
+        fb: &mut fb,
+        visible_rows: 2,
+        pitch: W as usize,
+        width: W as usize,
+        scratch: &mut scratch,
+    };
+    assert!(
+        copy.step(
+            &initial,
+            target,
+            |_, data| {
+                data.fill(3);
+                Ok(())
+            },
+            || 19
+        )
+        .unwrap()
+    );
+    assert_eq!(fb[W as usize + 1], 0x03030303);
+    copy.completed.take().unwrap();
+    copy.finished(33);
+    let mut events = vec![];
+    let mut buf = [0; 2048];
+    assert!(
+        copy.flush(
+            &mut s,
+            &mut buf,
+            |msg| {
+                if !events.is_empty() {
+                    return Err("blocked");
+                }
+                events.push(msg.to_vec());
+                Ok(())
+            },
+            || "bad"
+        )
+        .is_err()
+    );
+    let first = seat::Outcome::decode(&events[0]).unwrap();
+    assert_eq!(
+        (
+            first.slot,
+            first.submission,
+            first.copy_ns,
+            first.backend_ns
+        ),
+        (0, 1, 19, 33)
+    );
+    assert_eq!(copy.slot(), 0);
+    s.switch(1, 2);
+    let covered = s.pending_state().unwrap();
+    assert!(!covered.enabled);
+    let mut deliver = |copy: &mut Presentation| {
+        copy.flush(
+            &mut s,
+            &mut buf,
+            |m| {
+                events.push(m.to_vec());
+                Ok(())
+            },
+            || "bad",
+        )
+        .unwrap();
+    };
+    deliver(&mut copy);
+    assert_eq!(copy.slot(), 1);
+    let target = Target {
+        fb: &mut [],
+        visible_rows: 0,
+        pitch: W as usize,
+        width: W as usize,
+        scratch: &mut scratch,
+    };
+    assert!(
+        copy.step(
+            &covered,
+            target,
+            |_, _| panic!("queued read after switch"),
+            || panic!("stale clock")
+        )
+        .unwrap()
+    );
+    assert!(copy.completed.is_none());
+    deliver(&mut copy);
+    deliver(&mut copy);
+    assert_eq!(events.len(), 5);
+    assert_eq!(SeatState::decode(&events[1]).unwrap().epoch, covered.epoch);
+    assert_eq!(seat::Release::decode(&events[2]).unwrap().submission, 1);
+    let skipped = seat::Outcome::decode(&events[3]).unwrap();
+    assert_eq!(
+        (skipped.submission, skipped.slot, skipped.epoch),
+        (2, 1, epoch)
+    );
+    assert!(!skipped.presented);
+    assert_eq!(seat::Release::decode(&events[4]).unwrap().submission, 2);
+}
+
+#[test]
 fn blocked_seat_preserves_state_and_exactly_one_outcome() {
     use crate::seat::Presentation;
     use sumi_proto::window::{SeatShown, SeatState};
@@ -924,4 +1119,183 @@ fn in_band_reset_cannot_invoke_a_shortcut_or_confirm_a_prompt() {
     }
     assert_eq!(s.shown_box(1).unwrap().typed, 1);
     assert!(s.take().is_empty());
+}
+
+#[test]
+fn no_direct_release_until_reader_proof_even_after_a_switch() {
+    use crate::seat::Presentation;
+    use sumi_proto::window::{SeatState, seat};
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 1);
+    let current = s.pending_state().unwrap();
+    s.sent_state();
+    let epoch = current.epoch;
+    let mut p = Presentation::default();
+    let submit = |submission, slot| seat::Submit {
+        generation: 5,
+        epoch,
+        slot,
+        submission,
+        damage: screen::Damage {
+            rects: vec![
+                screen::Rect {
+                    x: 3,
+                    y: 1,
+                    w: 2,
+                    h: 2,
+                },
+                screen::Rect {
+                    x: 1,
+                    y: 4,
+                    w: 2,
+                    h: 1,
+                },
+            ],
+        },
+    };
+    p.enqueue(submit(1, 0), 5, W, H, epoch).unwrap();
+    let (f, damage) = p.direct(&current).unwrap();
+    assert_eq!(
+        damage,
+        screen::Rect {
+            x: 1,
+            y: 1,
+            w: 4,
+            h: 4
+        }
+    );
+    p.enqueue(submit(2, 1), 5, W, H, epoch).unwrap();
+    s.switch(1, 2);
+    assert!(p.direct(&s.desktop_state().unwrap()).is_none());
+    let mut events = vec![];
+    let mut buf = [0; 2048];
+    let mut flush = |p: &mut Presentation, ready| {
+        p.flush_ready(
+            &mut s,
+            &mut buf,
+            |b| {
+                events.push(b.to_vec());
+                Ok(())
+            },
+            || (),
+            ready,
+        )
+    };
+    flush(&mut p, false).unwrap();
+    assert!(
+        p.retire_direct(
+            crate::scanout::Frame {
+                epoch: epoch + 1,
+                ..f
+            },
+            false,
+            15,
+            20
+        )
+        .is_err()
+    );
+    flush(&mut p, false).unwrap();
+    p.retire_direct(f, false, 15, 21).unwrap();
+    assert!(p.retire_direct(f, false, 15, 21).is_err());
+    assert_eq!(p.slot(), 0);
+    flush(&mut p, true).unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(!SeatState::decode(&events[0]).unwrap().enabled);
+    assert!(!seat::Outcome::decode(&events[1]).unwrap().presented);
+    assert_eq!(seat::Release::decode(&events[2]).unwrap().slot, 0);
+    assert_eq!((p.slot(), p.read_bytes, p.written_bytes), (1, 0, 0));
+}
+
+#[test]
+fn button_released_during_output_loss_is_not_stuck() {
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 0);
+    s.sent_state();
+    s.input(&mouse(1));
+    s.output_lost();
+    s.input(&mouse(0));
+    assert!(s.take_input().is_none());
+    assert!(s.output_restored());
+    s.sent_state();
+    s.replacement_painted();
+    s.replacement_displayed(5);
+    s.input(&mouse(1));
+    s.input(&mouse(0));
+    assert_eq!(s.take_input().unwrap().input.events.len(), 2);
+}
+
+#[test]
+fn shutdown_during_a_lost_reader_keeps_the_log_through_rebind() {
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 0);
+    s.output_lost();
+    s.going_down(1);
+    assert!(s.output_restored());
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    assert_eq!(s.front(), LOG_SCREEN);
+    assert!(!s.desktop_state().unwrap().enabled);
+}
+
+#[test]
+fn direct_success_retries_one_atomic_packet_with_explicit_release_and_no_copy_time() {
+    use crate::seat::Presentation;
+    use sumi_proto::window::seat;
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 1);
+    let current = s.pending_state().unwrap();
+    s.sent_state();
+    let mut p = Presentation::default();
+    let epoch = current.epoch;
+    let submit = |submission, slot| seat::Submit {
+        generation: 42,
+        epoch,
+        submission,
+        slot,
+        damage: screen::Damage {
+            rects: vec![s.whole()],
+        },
+    };
+    p.enqueue(submit(1, 0), 42, W, H, epoch).unwrap();
+    let (frame, _) = p.direct(&current).unwrap();
+    p.enqueue(submit(2, 1), 42, W, H, epoch).unwrap();
+    p.retire_direct(frame, true, 15, 21).unwrap();
+    let mut buf = [0; 128];
+    let mut original = Vec::new();
+    assert_eq!(
+        p.flush(
+            &mut s,
+            &mut buf,
+            |b| {
+                original.extend_from_slice(b);
+                Err(BUSY)
+            },
+            || BAD_MESSAGE
+        ),
+        Err(BUSY)
+    );
+    assert_eq!(p.slot(), 0);
+    let mut packets = vec![];
+    p.flush(
+        &mut s,
+        &mut buf,
+        |b| {
+            packets.push(b.to_vec());
+            Ok(())
+        },
+        || BAD_MESSAGE,
+    )
+    .unwrap();
+    assert_eq!(packets, [original]);
+    let d = seat::DirectDone::decode(&packets[0]).unwrap();
+    assert_eq!(
+        (d.generation, d.epoch, d.submission, d.slot),
+        (42, epoch, 1, 0)
+    );
+    assert_eq!((d.ready_ns, d.backend_ns, d.released_ns), (15, 21, 21));
+    assert!(seat::Outcome::decode(&packets[0]).is_err());
+    assert_eq!(p.slot(), 1);
 }

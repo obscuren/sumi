@@ -66,6 +66,10 @@ impl Popup {
                             }
                             (KEY, 0x4f, 1 | 2, _) => self.menu.turn(1),
                             (KEY, 0x50, 1 | 2, _) => self.menu.turn(-1),
+                            (KEY, 0x4a, 1, _) => self.menu.step(-(self.menu.selected as i32)),
+                            (KEY, 0x4d, 1, _) => self
+                                .menu
+                                .step(self.menu.rows.len() as i32 - 1 - self.menu.selected as i32),
                             (KEY, 0x51, 1 | 2, _) => self.menu.step(1),
                             (KEY, 0x52, 1 | 2, _) => self.menu.step(-1),
                             (MOTION, _, _, Some((x, y))) => self.menu.hover(x, y),

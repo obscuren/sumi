@@ -116,9 +116,27 @@ impl Snapshot {
                 && e.document.is_none_or(|id| !opened.contains(&id))
         })
     }
-    /// A terminal has no document or command payload. A document entry
-    /// must never be treated as an empty launch by the session adapter.
-    pub fn claim_terminal(
+    /// Discover eligible roles without exposing document identities or
+    /// accepting the checkpoint as authority to launch the installation.
+    pub fn geometry_roles(&self, app: &Record) -> Vec<u64> {
+        self.restore_roles(app, false)
+    }
+    /// Document references are opaque per-launch nonces. The client
+    /// must independently reopen and verify its own private file.
+    pub fn restore_roles(&self, app: &Record, documents: bool) -> Vec<u64> {
+        self.entries
+            .iter()
+            .filter(|e| {
+                (documents || e.document.is_none())
+                    && e.installation == app.installation
+                    && self.candidate(app, e.role, true, &[]).is_some()
+            })
+            .map(|e| e.role)
+            .collect()
+    }
+    /// Geometry-only restore must never convert a document entry into
+    /// an empty launch. Persist the attempt before returning placement.
+    pub fn claim_geometry(
         &mut self,
         dir: &Path,
         app: &Record,
@@ -132,8 +150,30 @@ impl Snapshot {
         }
         self.claim(dir, app, role, true, &[])
     }
-    /// Persist the attempt before handing it to the launcher. Even a
-    /// process that crashes immediately consumes its retry allowance.
+    /// A terminal has no document or command payload. A document entry
+    /// must never be treated as an empty launch by the session adapter.
+    pub fn claim_terminal(
+        &mut self,
+        dir: &Path,
+        app: &Record,
+        role: u64,
+    ) -> io::Result<Option<Entry>> {
+        self.claim_geometry(dir, app, role)
+    }
+    // appd is the single writer for this account. A failed sync after
+    // rename can leave disk ahead of memory. Never publish another claim
+    // or completion from stale state, even if the requested role matches.
+    fn transition(&mut self, dir: &Path, next: Self) -> io::Result<()> {
+        if Self::load(dir, self.user)?.as_ref() != Some(self) {
+            return Err(bad());
+        }
+        next.save(dir)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Claim only from a saved snapshot. Persist the attempt before
+    /// handing it to the launcher. An immediate crash still consumes a retry.
     pub fn claim(
         &mut self,
         dir: &Path,
@@ -155,8 +195,7 @@ impl Snapshot {
         slot.attempt = next.last;
         slot.failures += 1;
         let result = *slot;
-        next.save(dir)?;
-        *self = next;
+        self.transition(dir, next)?;
         Ok(Some(result))
     }
     pub fn stable(&mut self, dir: &Path, entry: Entry) -> io::Result<()> {
@@ -171,9 +210,7 @@ impl Snapshot {
             .ok_or_else(bad)?;
         slot.attempt = 0;
         slot.failures = 0;
-        next.save(dir)?;
-        *self = next;
-        Ok(())
+        self.transition(dir, next)
     }
     fn encode(&self) -> io::Result<Vec<u8>> {
         let mut b = MAGIC.to_vec();
@@ -278,4 +315,67 @@ impl Snapshot {
         file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
         Self::decode(&bytes, user).map(Some)
     }
+}
+
+#[test]
+fn geometry_roles_exclude_documents_wrong_generations_and_exhausted_attempts() {
+    let record = Record {
+        installation: [1; 32],
+        code: [2; 32],
+        manifest: [3; 32],
+        id: "org.sumi.example".into(),
+    };
+    let placement = Placement {
+        x: 10,
+        y: 12,
+        width: 420,
+        height: 240,
+        desktop: 1,
+        output: 1,
+        mode: NORMAL,
+        prior: NORMAL,
+        minimized: false,
+    };
+    let mut s = Snapshot::new(9, true);
+    for role in 1..=5 {
+        s.record(&record, role, placement, None).unwrap();
+    }
+    s.record(&record, 6, placement, Some([4; 32])).unwrap();
+    assert_eq!(s.geometry_roles(&record), vec![1, 2, 3, 4, 5]);
+    assert!(
+        s.geometry_roles(&Record {
+            installation: [5; 32],
+            ..record.clone()
+        })
+        .is_empty()
+    );
+    assert!(
+        s.geometry_roles(&Record {
+            code: [5; 32],
+            ..record.clone()
+        })
+        .is_empty()
+    );
+    assert!(
+        s.geometry_roles(&Record {
+            manifest: [5; 32],
+            ..record.clone()
+        })
+        .is_empty()
+    );
+    let dir = std::env::temp_dir().join(format!("sumi-geometry-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    assert!(s.claim_geometry(&dir, &record, 6).unwrap().is_none());
+    assert!(s.claim_geometry(&dir, &record, 1).is_err());
+    s.save(&dir).unwrap();
+    for _ in 0..LIMIT {
+        let saved = s.claim_geometry(&dir, &record, 1).unwrap().unwrap();
+        assert_eq!(saved.placement, placement);
+        s = Snapshot::load(&dir, 9).unwrap().unwrap();
+    }
+    assert_eq!(s.geometry_roles(&record), vec![2, 3, 4, 5]);
+    s.reopen = false;
+    assert!(s.geometry_roles(&record).is_empty());
+    std::fs::remove_file(dir.join(NAME)).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

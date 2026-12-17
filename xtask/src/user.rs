@@ -1549,6 +1549,14 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
     build_for(root, ktest, ramdisk, crate::guest::Guest::X86)
 }
 
+const GPU: Program = Program {
+    package: "virtio-gpu",
+    bin: "virtio-gpu",
+    toolchain: Toolchain::Stable,
+    embed: None,
+    place: Some((Where::Boot, "bin/virtio-gpu", In::All)),
+};
+
 const INPUT: Program = Program {
     package: "virtio-input",
     bin: "virtio-input",
@@ -1563,6 +1571,7 @@ fn programs_for(guest: crate::guest::Guest) -> impl Iterator<Item = &'static Pro
         .iter()
         .filter(move |p| !arm || p.bin != "i8042")
         .chain(arm.then_some(&INPUT))
+        .chain(crate::gpu::enabled().then_some(&GPU))
 }
 
 pub fn check_c(root: &Path, guest: crate::guest::Guest) -> Result<Built, String> {
@@ -1946,6 +1955,14 @@ fn build_stable(
     if ramdisk == Ramdisk::Desktop && programs.iter().any(|p| p.package == "init") {
         cmd.args(["--features", "init/desktop-tests"]);
     }
+    if ramdisk == Ramdisk::Desktop && programs.iter().any(|p| p.package == "virtio-gpu") {
+        let feature = if crate::gpu::inject_driver() {
+            "virtio-gpu/desktop-tests"
+        } else {
+            "virtio-gpu/scanout-trace"
+        };
+        cmd.args(["--features", feature]);
+    }
     let mut packages: Vec<&str> = programs.iter().map(|p| p.package).collect();
     packages.sort_unstable();
     packages.dedup();
@@ -2248,7 +2265,7 @@ mod tests {
         ];
         let named = conf_programs("/boot/bin/");
         assert!(named.len() > 15, "{named:?}");
-        for p in PROGRAMS.iter().chain([&INPUT]) {
+        for p in PROGRAMS.iter().chain([&INPUT, &GPU]) {
             let Some((place, path, _)) = p.place else {
                 continue;
             };
@@ -2273,7 +2290,7 @@ mod tests {
             let path = format!("bin/{name}");
             let p = PROGRAMS
                 .iter()
-                .chain([&INPUT])
+                .chain([&INPUT, &GPU])
                 .find(|p| matches!(p.place, Some((_, at, _)) if at == path))
                 .unwrap_or_else(|| panic!("{name}: no program"));
             assert!(matches!(p.place, Some((Where::Boot, _, _))), "{name}");

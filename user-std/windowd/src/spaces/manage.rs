@@ -4,6 +4,34 @@ use super::*;
 use crate::observe::Grants;
 use sumi_proto::{BUSY, UNAVAILABLE, window::desktop::*};
 impl Desk {
+    /// Only windowd's private admission connection selects this surface.
+    /// Use normal activation policy for workspace, minimization and modal children.
+    pub fn reopen_bound(
+        &mut self,
+        l: &AttachedDesktop,
+        generation: u64,
+        target: u64,
+    ) -> Result<(), Status> {
+        self.manage(
+            l,
+            Grants {
+                operations: (1 << ACTIVATE) | (1 << SWITCH),
+                ..Default::default()
+            },
+            generation,
+            &Manage {
+                generation,
+                operation: ACTIVATE,
+                target,
+                value: 0,
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
+        )
+    }
+
     pub fn manage(
         &mut self,
         l: &AttachedDesktop,

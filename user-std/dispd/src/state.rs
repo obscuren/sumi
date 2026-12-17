@@ -279,8 +279,13 @@ pub struct State {
     startup: startup::Startup,
     consent: Option<Consent>,
     front: u8,
-    /// The user has pressed a switch key: screen 1 attaching no longer comes forward (R97).
-    user_switched: bool,
+    /// A switch key or shutdown disabled automatic console 1 selection (R97).
+    suppress_auto_switch: bool,
+    shutting_down: bool,
+    require_prompt_ack: bool,
+    visible_prompt: Option<(u64, u64)>,
+    reveal: prompt::Reveal,
+    output_blocked: bool,
     mods: Modifiers,
     /// Keys held: the screen that got the press, or `None` if no screen did (one of
     /// `dispd`'s own keys, or a key whose screen was switched away from and got its release).
@@ -309,7 +314,12 @@ impl State {
             startup: Default::default(),
             consent: None,
             front: LOG_SCREEN,
-            user_switched: false,
+            suppress_auto_switch: false,
+            shutting_down: false,
+            require_prompt_ack: false,
+            visible_prompt: None,
+            reveal: prompt::Reveal::default(),
+            output_blocked: false,
             mods: Modifiers::default(),
             held: BTreeMap::new(),
             blocked_keys: Default::default(),
@@ -417,7 +427,7 @@ impl State {
     /// screen or `conn` is a screen already. A screen attached while in front gets `Front`
     /// (once the program has the reply: the caller writes the reply before carrying out
     /// [`State::take`]'s actions). Screen 1 attaching is then shown, as a switch shows it,
-    /// unless the user has switched since `dispd` started (R97).
+    /// unless a user switch, shutdown or foreground prompt prevents it (R97).
     pub fn attach(&mut self, conn: u64, n: u8, ticket: Ticket) -> Status {
         if !screen::valid_screen(n) {
             return NOT_FOUND;
@@ -433,6 +443,9 @@ impl State {
             conn: Some(conn),
             ticket,
             check: in_front && self.config.log_frames,
+            // A zero-ticket prompt belongs to the foreground slot, even
+            // when the log producer has not yet attached to that slot.
+            boxes: core::mem::take(&mut self.screens[i].boxes),
             ..Screen::default()
         };
         if in_front {
@@ -440,7 +453,11 @@ impl State {
                 conn,
                 event: Event::Front,
             });
-        } else if n == 1 && self.front == LOG_SCREEN && !self.user_switched {
+        } else if n == 1
+            && self.front == LOG_SCREEN
+            && !self.suppress_auto_switch
+            && !self.boxed(self.front)
+        {
             self.switch(1, self.last_ns);
         }
         OK
@@ -451,6 +468,7 @@ impl State {
     pub fn detach(&mut self, conn: u64) -> Option<u8> {
         let n = self.screen_of(conn)?;
         self.end_borrow(n, Ended::ConsoleGone);
+        self.cancel_boxes(n);
         self.screens[slot(n)?] = Screen::default();
         for owner in self.held.values_mut() {
             if *owner == Some(n) {
@@ -521,9 +539,24 @@ impl State {
     /// An input event from the keyboard or the mouse.
     pub fn input(&mut self, e: &InputEvent) {
         self.last_ns = e.time_ns;
+        let blocked = self.output_blocked || self.awaiting_replacement(e.time_ns);
         let boxed = self.boxed(self.front) || self.reviewing();
         if e.kind != input::KEY {
-            if self.front == DESKTOP && self.protected() {
+            let login = self.front == DESKTOP && self.protected();
+            if (blocked || login)
+                && e.kind == input::BUTTON
+                && e.value == 0
+                && (1..=3).contains(&e.code)
+            {
+                // Consume releases from the previous owner without routing them.
+                let bit = 1 << (e.code - 1);
+                self.buttons_down &= !bit;
+                self.buttons_owned &= !bit;
+            }
+            if blocked {
+                return;
+            }
+            if login {
                 self.login_pointer(e);
                 return;
             }
@@ -586,7 +619,7 @@ impl State {
                     self.hold(e.code, None);
                     match own {
                         Own::Switch(n) => {
-                            self.user_switched = true;
+                            self.suppress_auto_switch = true;
                             self.cancel_start();
                             self.switch(n, e.time_ns)
                         }
@@ -594,6 +627,10 @@ impl State {
                         Own::TakeBack => self.take_back(),
                         Own::Crash => self.out.push(Action::Crash),
                     }
+                    return;
+                }
+                if blocked {
+                    self.hold(e.code, None);
                     return;
                 }
                 // The device event can be queued during splash and read
@@ -606,7 +643,7 @@ impl State {
                 {
                     self.hold(e.code, None);
                     self.cancel_start();
-                    self.user_switched = true;
+                    self.suppress_auto_switch = true;
                     self.switch(12, e.time_ns);
                     self.out.push(Action::Log("boot log selected".into()));
                     return;
@@ -727,15 +764,35 @@ impl State {
         }
     }
 
-    /// Shows screen `n` (see the module docs).
+    /// The shutdown log takes priority even when already selected
+    /// underneath a splash. A late registration may not reclaim it.
     pub fn going_down(&mut self, now: u64) {
+        self.shutting_down = true;
+        self.cancel_review();
+        self.cancel_all_boxes();
+        self.suppress_auto_switch = true;
+        self.cancel_start();
         self.switch(LOG_SCREEN, now);
     }
+
+    /// Only the final notice commits the system to supervised teardown.
+    pub fn shutting_down(&self) -> bool {
+        self.shutting_down
+    }
+
+    /// Shows screen `n` (see the module docs).
     fn switch(&mut self, n: u8, time_ns: u64) {
+        if self.shutting_down && n != LOG_SCREEN {
+            return;
+        }
         if n == self.front || slot(n).is_none() || (n == DESKTOP && !self.has_desktop()) {
             return;
         }
+        if self.boxed(self.front) || self.front == DESKTOP && self.protected() {
+            self.hide_private_input();
+        }
         self.cancel_review();
+        self.visible_prompt = None;
         let old = self.front;
         // Presents not copied yet are not copied over the next screen: their `Presented` waits
         // for `Regained`, with the latest buffer shown then.
@@ -895,7 +952,24 @@ impl State {
     /// damage (copied for the screen in front, `Shown` for every screen that sent some).
     /// Consecutive inputs for one screen go in one `Input` of at most 64 events.
     pub fn take(&mut self) -> Vec<Action> {
-        let hidden = self.row_hidden();
+        self.take_for_display(false)
+    }
+
+    /// The splash must yield to any trusted foreground interaction.
+    pub fn splash_visible(&self) -> bool {
+        self.start_deadline().is_some()
+            && self.front != DESKTOP
+            && !self.stopping()
+            && !self.boxed(self.front)
+            && !self.reviewing()
+    }
+
+    /// The splash covers the log, but its producer still needs Shown to
+    /// return its buffer. On cancellation the display restores the whole
+    /// latest console. Keep the diagnostic copy for a pending pixel check.
+    pub fn take_for_display(&mut self, splash: bool) -> Vec<Action> {
+        let covered = splash && self.front == LOG_SCREEN && self.splash_visible();
+        let hidden = covered || self.row_hidden();
         let mut out: Vec<Action> = Vec::with_capacity(self.out.len());
         for action in self.out.drain(..) {
             if hidden && action == Action::Row {
@@ -954,7 +1028,7 @@ impl State {
             let Some(conn) = screen.conn else { continue };
             // A borrowed screen's own damage is answered, never copied: its buffer waits.
             if n == self.front && screen.borrow.is_none() {
-                if !rects.is_empty() {
+                if !rects.is_empty() && (!covered || due) {
                     out.push(Action::Copy { screen: n, rects });
                 }
                 if due {

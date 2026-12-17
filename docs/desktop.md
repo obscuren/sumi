@@ -97,13 +97,193 @@ A locked or busy desktop can decline shutdown. Unlock it and try again.
 Once the service stop begins, the log screen shows progress. Let Sumi
 close Kura and power off. Closing the QEMU window yourself cuts power.
 
+## Build a Rust application from the host
+
+Start in the Sumi checkout with the same prerequisites as
+`cargo xtask desktop --terminal --headless`. Build the Cargo plugin and
+put its directory on your shell's search path. The generated crate uses
+local paths to this checkout's Sumi and Kami libraries. Keep the checkout
+in place while working on the app.
+
+```sh
+cargo build -p xtask --bin cargo-sumi
+export PATH="$PWD/target/debug:$PATH"
+cd "$(mktemp -d)"
+cargo sumi new Sketch
+cd Sketch
+cargo sumi run
+cargo sumi bundle --release
+```
+
+Edit `src/main.rs` to change the [Kami window](../user-std/kami/examples/hello.rs).
+Choose a unique reverse-domain ID in `app.toml` before distributing the
+bundle. Keep the executable at `bin/<Cargo package name>`. Project names
+start with an ASCII letter, end with a letter or digit and may contain
+hyphens or underscores. The limit is 63 characters.
+
+Both commands build an optimized static PIE for the native guest by default.
+Pass `--arch aarch64` or `--arch x86_64` to either. As with other Cargo
+builds, use trusted projects and dependencies. Build scripts execute on
+the host. Only the resulting application runs in the disposable guest.
+
+`cargo sumi run` boots a fresh test desktop, submits the app through appd
+and waits for the application window to close. Use `cargo sumi run --headless`
+to request the normal window close automatically. Personal accounts and
+Kura disks are outside this run. The temporary guest data disappears
+after the run. The project and build cache remain on the host.
+
+`cargo sumi bundle --release` prints the path to the completed directory,
+for example `target/aarch64-unknown-sumi/release/Sketch.app`. It includes
+`app.toml`, the executable, the declared icon and files under `resources/`.
+The guest reads these assets under `/resources`. Keep sources, hidden
+files, links and Cargo metadata out of the resource tree. The packager
+allows 256 resource entries and 16 MiB of assets. The main executable
+must fit appd's 8 MiB launch limit. Rebuilding replaces the previous
+output for the same application only after validation. If you change
+the application ID, move the old output aside first.
+
+### Register commands and actions
+
+In Kami, `App::command` registers a local UI command. For an operation
+that a shell may invoke, declare a typed action in the bundle manifest
+and register the matching method with `App::export`. For example, the
+[Sketch acceptance client](../xtask/src/sdk/fixtures/sketch.rs) declares
+
+```toml
+[actions.double]
+description = "Double an integer"
+arguments = ["integer"]
+result = "integer"
+caller = "user"
+```
+
+With this version of Sketch running, `app actions Sketch` lists the
+export. In the authenticated Suzuri shell, `app send Sketch double 21`
+prints `42`. Use `str=21` when an action expects text. A scalar string
+result can contain up to 4096 UTF-8 bytes. If delivery is uncertain,
+check what happened before repeating the command. Use the lower-level
+activation API for actions carrying document handles.
+
+For a file open, declare accepted types under `[files]` and register
+`App::on_document`. The [Edit implementation](../apps/Edit/src/main.rs)
+validates the supplied selection and updates the same model the window
+renders. The handler may reject the request before the first paint.
+
+### Exchange text between primary windows
+
+Super+C, Super+X and Super+V use the desktop clipboard. For a custom
+drawing, use `View::on_clipboard` and `View::on_text_checked`. To offer
+opaque bytes with a plain fallback, use `View::on_rich_clipboard` and
+`kami::ClipboardSelection::rich`. Accept rich data explicitly with
+`View::on_rich_paste`. Validate the entire untrusted payload before
+changing the document. Each representation is limited to 48 KiB.
+
+For a drag, attach `on_text_drag` to a `Drawing`. The selection callback
+receives the primary press in local coordinates. Return `None` outside
+the draggable selection. Supply the actual secrecy flag to
+`kami::DragText::new` and choose `kami::DragOperation::Copy` or
+`kami::DragOperation::Move`. Keep the callback free of side effects.
+Kami can call it again before supplying data and before removal. Change
+the revision whenever the selection changes. The removal callback must
+only remove the matching revision.
+
+Use `on_window_text_drop` on the root view to accept plain UTF-8 anywhere
+in the primary window's client area, even while the source retains focus.
+Return true only once the destination has published the data. Refuse a
+move if publication cannot complete synchronously. A failed transfer or
+lost confirmation can leave both copies. Users must trust the app they drag to.
+Offer only Copy if a false receipt would be unacceptable. The source
+cannot identify the destination. The broker authenticates the receipt but
+cannot verify the contents of another application's model.
+
+[Sketch](../xtask/src/sdk/fixtures/sketch.rs) and
+[Paper](../xtask/src/sdk/fixtures/paper.rs) exercise these APIs in
+`cargo xtask applications-check`. They use in-memory text. This path
+does not transfer file handles or delete files. A client using the
+lower-level Rust API must call `Clipboard::enable_move_drops` before
+accepting moves through `Clipboard::receive_exchange`. Older endpoints
+and Suzuri remain copy-only.
+
+## Install and open an application
+
+Start Suzuri with Super+Enter. In Fude, use the path to a bundle already
+on the guest. The example assumes a copy in the current directory.
+
+```sh
+app install Edit.app
+app list
+app info --home Edit
+app run --home Edit
+```
+
+Install copies files into `~/applications` and refuses an occupied name.
+Use `app remove --home Edit` to remove that installation. This leaves its
+private data in place. The system location is `/applications`. The
+`--system` option selects that location and still requires write access.
+For example, in the applications-check fixture, use
+`sudo fude -c 'app install --system /sys/share/test/Sketch.app'` for a trusted
+bundle at that location. The admin shell manages files only. Use
+`app refresh` after a manual copy or a change inside a bundle. If two
+installations share a name, specify the origin for info, run and removal.
+The launcher shows the origin. Right-click a result or use Shift+F10
+to inspect it. Enter launches the selected result. F2 in the details
+view toggles a favourite for the current launcher connection. An
+unrelated installation can change the launch key without removing
+the favourite. The refreshed catalogue must still verify the same
+installation and code. A missing, unavailable or replaced application
+loses its favourite. Select the result again after a key change.
+
+In an authenticated Suzuri shell, `app permissions` shows remembered
+decisions in `allowed` and `denied` and currently active grants in `live`.
+A dash means no scopes in that column. For example, after remembering
+both requested permissions, the test application has this row while running.
+
+```text
+home Glaze.app allowed=geometry,desktop denied=- live=geometry,desktop
+```
+
+`app reset Glaze geometry` clears the geometry decision and revokes that
+scope on the running installation. Its desktop grant stays in effect.
+Reset accepts one of `geometry`, `desktop` or `overlay`. Fude refuses
+a reset if the list is incomplete or a name matches multiple installations.
+After changing a manifest, run `app refresh` and review permissions again.
+
+To open an existing UTF-8 file from Suzuri, use `app open Edit notes.txt`
+with an unambiguous installation. Edit receives a read-only connection
+to that file. Save creates a copy in Edit's private storage. The Open
+panel browses private folders. Super+O in the main window requests a
+protected file selection in `~/documents`.
+
+Fude can remember a handler by its declared media type. For example,
+
+```sh
+app default text/plain --home Edit
+app open --default text/plain notes.txt
+app default text/plain --clear
+```
+
+The explicit type comes from the caller. The preference selects one verified
+installation, carries no file permission and is stored separately from
+grants. A replacement needs a new selection. A failed verification blocks
+the open. The original selection can work again once identical code is
+verified under the same installation. Up to 64 types can be remembered
+per user.
+
+Use `cargo xtask desktop-report LOG` to summarise a desktop serial log.
+Frame timings cover client read and conversion, then submission to the
+display acknowledgement. Samples are grouped by process, which can own
+several windows. The report treats clock reversals over 10 ms as separate
+segments and reports only observed resource peaks and drains.
+
+See the [editor guide](../apps/Edit/README.md) for keys and test commands.
+
 ## Try an application
 
 Suzuri is an ordinary Rust application in a **Sumi App Bundle**.
 The broker opens `/boot/applications/Suzuri.app` in its private view.
 Fude in a terminal cannot browse `/boot`. Use the `app` commands below.
 The system-wide [bundle directory](hierarchy.md) `/applications` is mounted.
-The broker still pins the boot copy of Suzuri until installation support lands.
+The broker still pins the boot copy of Suzuri as the trusted bootstrap terminal.
 See [its manifest](../user-std/suzuri/Suzuri.app/app.toml),
 [the event loop](../user-std/suzuri/src/client.rs) and
 [the delegate client](../user-std/windowtest/src/application.rs).
@@ -118,8 +298,11 @@ app permissions
 app run Suzuri
 ```
 
-The desktop currently admits **two ordinary top-level window families**
-alongside the four shell roles. The last command opens a second
+The 8 GiB graphical login profile admits five ordinary applications
+alongside the shell. Its window budget allows six roots in total. The
+small fixture keeps two families. Use
+`SUMI_DESKTOP_MEMORY_MIB=512 cargo xtask desktop --login --headless`
+to select the small profile. The last Fude command opens a second
 terminal. Type `exit` there to return
 to the first one. To compile and run a standalone graphical executable,
 use the [C Hello source](../user/c/window/hello.c) included in the
@@ -161,18 +344,31 @@ both Doom boots. Use `SUMI_DOOM_CONF=none` to omit them.
 
 ## Preferences
 
-The optional home file `~/.sumi-desktop` accepts these independent
-settings. Both default to off.
+The optional home file `~/.sumi-desktop` accepts these settings. All default to off.
 
 ```ini
 primary=on
 reopen=on
+documents=on
 ```
 
 Primary selection permits middle-click paste between terminals.
-Reopen restores up to two verified terminal placements at the next
-login after normal logout. Shell commands, scrollback and existing
-processes are never restored. The optional `~/.sumi-appearance`
+Reopen restores up to five verified placements after normal logout.
+Terminals have priority. Installed apps can opt in with
+`restore_geometry = true` under `[lifecycle]` in their manifest. The
+small profile restores up to two terminals. Shell commands, scrollback and existing
+processes are never restored.
+
+Document restore also requires `documents=on` and a single-instance
+document handler with `restore_documents = true` alongside
+`restore_geometry = true`. Set both preferences before launch.
+Sumi Edit keeps one clean active private file bookmark in its own
+storage. The session record holds a matching nonce. Turning off
+document restore skips placements carrying such a nonce. A stale
+bookmark cannot reopen a changed file. See the [Edit guide](../apps/Edit/README.md)
+for restore limits and protected export to an existing `~/documents`.
+
+The optional `~/.sumi-appearance`
 file uses [the drawing library's parser](../user-std/sumi-gfx/src/appearance.rs).
 For example, `seal=972921` changes the shell accent on the next login.
 Malformed files use defaults. Protected forms retain their system style.
@@ -205,6 +401,7 @@ They use separate disks and never load `conf/accounts.local`.
 
 | Command | Scope |
 |---|---|
+| `cargo xtask applications-check --arch aarch64` | Install, launch, exchange, grouped consent, revocation and replacement across boots. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |
 | `cargo xtask desktop --headless` | Window server, isolated apps, widgets, optional permissions and shell replacement |

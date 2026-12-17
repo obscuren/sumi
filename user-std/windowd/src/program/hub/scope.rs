@@ -133,9 +133,9 @@ impl Handler for Dispatch<'_> {
             let status = self.set_appearance(conn, b, info).err().unwrap_or(OK);
             return (h.txid != 0).then(|| Reply::status(&h, status));
         }
-        use sumi_proto::window::placement::{READ, RESTORE};
+        use sumi_proto::window::placement::{READ, REOPEN, RESTORE};
         if let Ok(h) = Header::decode(b)
-            && matches!(h.ordinal, READ | RESTORE)
+            && matches!(h.ordinal, READ | RESTORE | REOPEN)
         {
             for &end in handles {
                 let _ = handle_close(end);

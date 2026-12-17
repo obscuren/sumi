@@ -8,6 +8,7 @@ pub(super) fn check(
     console: &Console,
     timeout: u64,
     large: bool,
+    seat: &str,
 ) -> Result<(), String> {
     let monitor = dir.join(MONITOR_SOCKET);
     cmd.arg("-monitor")
@@ -15,13 +16,24 @@ pub(super) fn check(
     let shot = |f: &str| format!("screendump {}", dir.join(f).display());
     let choice = format!("{} -f png", shot("console-access.png"));
     let direct = format!("{} -f png", shot("console-client.png"));
-    let source = shot("hello-source.ppm");
-    let sent = shot("hello-sent.ppm");
-    let moved = shot("hello-moved.ppm");
-    let reset = shot("default-appearance.ppm");
+    let source = dir.join("hello-source.ppm");
+    let sent = dir.join("hello-sent.ppm");
+    let moved = dir.join("hello-moved.ppm");
+    let reset = dir.join("default-appearance.ppm");
     let boot_log = format!("{} -f png", shot("boot-log.png"));
-    let first = shot("restored.ppm");
-    let other = shot("switched.ppm");
+    let first = dir.join("restored.ppm");
+    let other = dir.join("switched.ppm");
+    let original = dir.join("separate.ppm");
+    // Process startup order is unconstrained on remount. A submitted
+    // window can still be blank while its shell starts. Wait for the
+    // prompt pixels before switching, then verify both distinct positions.
+    let prompt = qemu::PixelMatch {
+        reference: qemu::PixelSource::Screenshot(&original),
+        from: (108, 116),
+        to: (108, 116),
+        alternate: Some((12, 36)),
+        size: (144, 19),
+    };
     let image = format!("{} -f png", shot("restored.png"));
     let mut steps = Vec::new();
     steps.extend([
@@ -37,6 +49,10 @@ pub(super) fn check(
         Await {
             tag: "console1",
             text: "session handed to /admin/login",
+        },
+        Await {
+            tag: "windowd",
+            text: seat,
         },
         Pause(460),
         Monitor(&boot_log),
@@ -63,16 +79,38 @@ pub(super) fn check(
                 "size=632x738"
             },
         },
+        // The snapped window can cover the normal one before its first
+        // presentation. Require both mappings before switching between them.
+        Await {
+            tag: "windowd",
+            text: "capacity peak Usage { roots: 2, children: 0, mapped: 2,",
+        },
+        Pause(900),
+        Within(6),
+        Screendump {
+            capture: &first,
+            wait_for: Some(prompt),
+        },
+        Monitor(&image),
+        Monitor("sendkey meta_l-tab"),
+        // Await also remembers a normal frame shown before the switch.
+        Within(6),
         Await {
             tag: "windowd",
             text: "size=720x440",
         },
-        Pause(900),
-        Monitor(&first),
-        Monitor(&image),
-        Monitor("sendkey meta_l-tab"),
         Pause(650),
-        Monitor(&other),
+        Within(6),
+        Screendump {
+            capture: &other,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Complement {
+                    reference: &original,
+                    previous: &first,
+                },
+                ..prompt
+            }),
+        },
         Type("echo reopen=off > .sumi-desktop\n"),
         Pause(300),
         Type("echo invalid > .sumi-appearance\n"),
@@ -110,7 +148,7 @@ pub(super) fn check(
             text: "size=632x",
         },
         Pause(1300),
-        Monitor(&reset),
+        snapshot(&reset),
         // A console with no authenticated user cannot be selected.
         Monitor("sendkey ctrl-alt-g"),
         Expect {
@@ -180,13 +218,13 @@ pub(super) fn check(
         },
         Pause(600),
         Monitor(&direct),
-        Monitor(&source),
+        snapshot(&source),
         Monitor("sendkey meta_l-shift-2"),
         Pause(450),
-        Monitor(&sent),
+        snapshot(&sent),
         Monitor("sendkey meta_l-2"),
         Pause(450),
-        Monitor(&moved),
+        snapshot(&moved),
         Monitor("sendkey meta_l-shift-1"),
         Pause(250),
         Monitor("sendkey meta_l-1"),

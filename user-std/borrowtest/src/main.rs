@@ -251,7 +251,14 @@ fn run(mode: &str, tty: Handle) -> Result<(), String> {
 /// endpoint, bundle identity or special access.
 fn direct(name: &str) -> Result<(), sumi_proto::Status> {
     use sumi_window::{Event, Window};
-    let mut window = Window::direct("Direct child", 320, 200)?;
+    // The sibling fixture waits for two visible frames. Keep one strip
+    // of each exposed regardless of which child maps first.
+    let (width, height) = match name {
+        "left" => (352, 200),
+        "right" => (320, 232),
+        _ => (320, 200),
+    };
+    let mut window = Window::direct("Direct child", width, height)?;
     use sumi_proto::{UNAVAILABLE, window::desktop::*};
     if window.role(PANEL, 0, 0) != Err(UNAVAILABLE)
         || window.role(BACKGROUND, 0, 0) != Err(UNAVAILABLE)

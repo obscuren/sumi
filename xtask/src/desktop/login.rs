@@ -3,6 +3,15 @@ use super::*;
 mod reopen;
 mod soak;
 
+/// Validate every PPM used as evidence, including those read after reboot.
+/// Screendump removes stale output and checks the monitor response.
+fn snapshot(capture: &Path) -> qemu::Step<'_> {
+    Screendump {
+        capture,
+        wait_for: None,
+    }
+}
+
 pub(crate) fn launch(
     root: &Path,
     headless: bool,
@@ -51,7 +60,12 @@ pub(crate) fn launch(
             ExitCode::FAILURE
         });
     }
-    check(&place, timeout.unwrap_or(120), cmdline, large)?;
+    check(
+        &place,
+        timeout.unwrap_or(WALKTHROUGH_TIMEOUT),
+        cmdline,
+        large,
+    )?;
     eprintln!("xtask: {name} passed");
     Ok(ExitCode::SUCCESS)
 }
@@ -65,7 +79,15 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
             qemu::CORES,
         ))
     };
-    check_machine(cmd, &dir, &place.console, timeout, cmdline, large)
+    check_machine(
+        cmd,
+        &dir,
+        &place.console,
+        timeout,
+        cmdline,
+        large,
+        place.files.guest,
+    )
 }
 
 pub(crate) fn check_machine(
@@ -75,11 +97,24 @@ pub(crate) fn check_machine(
     timeout: u64,
     cmdline: &str,
     large: bool,
+    guest: crate::guest::Guest,
 ) -> Result<(), String> {
     let mut cmd = machine()?;
     let monitor = dir.join(MONITOR_SOCKET);
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
+    let seat = if large && image::compact_login(guest) {
+        "desk ready 1920x1200 stride 1920 quota 2250 pages slots=1"
+    } else if large {
+        "desk ready 1920x1200 stride 1920 quota 4500 pages slots=2"
+    } else {
+        "desk ready 1280x800 stride 1280 quota 2000 pages slots=2"
+    };
+    let resized = if large {
+        "size=952x1138 serial=2"
+    } else {
+        "size=632x738 serial=2"
+    };
     let initial = if cmdline == "sumi.boot=graphical" {
         "desktop waiting desk-splash"
     } else {
@@ -99,26 +134,62 @@ pub(crate) fn check_machine(
     );
     let pass = Secret(qemu::Protected("sumi-test-password\n"));
     let terminal = shot("suzuri");
-    let original = format!("screendump {}", dir.join("original.ppm").display());
-    let copied = format!("screendump {}", dir.join("copied.ppm").display());
+    let launcher = dir.join("login-launcher.ppm");
+    let original = dir.join("original.ppm");
+    let copied = dir.join("copied.ppm");
     let second = shot("second");
     let pixels = dir.join("session.ppm");
-    let capture = format!("screendump {}", pixels.display());
     let other = shot("other");
     let primary = shot("primary");
-    let separate = format!("screendump {}", dir.join("separate.ppm").display());
-    let ppm = |name: &str| format!("screendump {}", dir.join(format!("{name}.ppm")).display());
-    let before = ppm("before");
-    let hover = ppm("hover");
-    let cancel = ppm("cancel");
-    let dropped = ppm("dropped");
+    let separate = dir.join("separate.ppm");
+    let before = dir.join("before.ppm");
+    let snapped = dir.join("snapped.ppm");
+    let switched = dir.join("switched-drag.ppm");
+    let source = dir.join("source.ppm");
+    let hover = dir.join("hover.ppm");
+    let preview = dir.join("preview.ppm");
+    let word_at = |to| qemu::PixelMatch {
+        reference: qemu::PixelSource::Screenshot(&original),
+        from: (108, 116),
+        to,
+        alternate: None,
+        size: (64, 19),
+    };
+    let active_title = |to| qemu::PixelMatch {
+        reference: qemu::PixelSource::Screenshot(&original),
+        from: (100, 87),
+        to,
+        alternate: None,
+        size: (212, 17),
+    };
+    // Suzuri draws TERM_FG, inverting every RGB component on selection.
+    // These ink samples only gate capture. Compare the full word below.
+    let ink_at = |to, selected| {
+        let ink = [211u8, 210, 205];
+        qemu::PixelMatch {
+            reference: qemu::PixelSource::Solid(if selected { ink.map(|v| !v) } else { ink }),
+            from: (0, 0),
+            to,
+            alternate: None,
+            size: (1, 1),
+        }
+    };
+    let indicator = qemu::PixelMatch {
+        reference: qemu::PixelSource::Solid([184, 67, 46]),
+        from: (0, 0),
+        to: (5, 60),
+        alternate: None,
+        size: (1, 1),
+    };
+    let cancel = dir.join("cancel.ppm");
+    let dropped = dir.join("dropped.ppm");
     let drag = shot("drag");
     let admin = shot("admin");
     let listing = shot("shell-apps");
     let resumed = shot("resumed");
-    let empty = format!("screendump {}", dir.join("empty.ppm").display());
+    let empty = dir.join("empty.ppm");
     let hello = shot("hello");
-    let clean = format!("screendump {}", dir.join("clean.ppm").display());
+    let clean = dir.join("clean.ppm");
     let keys: Vec<_> = (1..=5).map(|i| format!("sendkey ctrl-alt-f{i}")).collect();
     let starts: Vec<_> = (1..=5)
         .map(|i| format!("shelltest logged in on {i} (session {})", i + 1))
@@ -127,7 +198,7 @@ pub(crate) fn check_machine(
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
-            min: 91_008,
+            min: image::desktop_floor(true, guest),
             warn: None,
         },
         Await {
@@ -145,6 +216,10 @@ pub(crate) fn check_machine(
         Seen {
             tag: "logind",
             text: "5 session slots reserved",
+        },
+        Await {
+            tag: "windowd",
+            text: seat,
         },
         Await {
             tag: "dispd",
@@ -175,7 +250,7 @@ pub(crate) fn check_machine(
         },
         Pause(360),
         Monitor(&active),
-        Monitor(&capture),
+        snapshot(&pixels),
         Monitor("sendkey meta_l-ret"),
         Await {
             tag: "windowd",
@@ -192,7 +267,13 @@ pub(crate) fn check_machine(
         Pause(250),
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
         Pause(450),
-        Monitor(&original),
+        // The clear and printf can finish on separate frames. Wait for
+        // the final 'e' of "suminine" before taking the reference.
+        Within(4),
+        Screendump {
+            capture: &original,
+            wait_for: Some(ink_at((170, 124), false)),
+        },
         Monitor("mouse_move -110 -110"),
         Monitor("mouse_move -110 -110"),
         Monitor("mouse_move -110 -110"),
@@ -207,10 +288,23 @@ pub(crate) fn check_machine(
         Monitor("sendkey meta_l-c"),
         Pause(300),
         Monitor("sendkey meta_l-spc"),
-        Pause(460),
+        Within(6),
+        Expect {
+            tag: "windowd",
+            text: "size=448x304 serial=1",
+        },
+        Within(6),
+        launcher_face(&launcher, large),
         Type("suz"),
         Pause(300),
         Monitor("sendkey ret"),
+        // A repaint of the first Suzuri has the same size. Wait for
+        // both mappings before accepting a terminal frame.
+        Within(12),
+        Await {
+            tag: "windowd",
+            text: "capacity peak Usage { roots: 2, children: 0, mapped: 2,",
+        },
         Expect {
             tag: "windowd",
             text: "size=720x440 serial=1",
@@ -221,7 +315,11 @@ pub(crate) fn check_machine(
         Pause(330),
         Monitor("sendkey ret"),
         Pause(350),
-        Monitor(&copied),
+        Within(4),
+        Screendump {
+            capture: &copied,
+            wait_for: Some(word_at((300, 116))),
+        },
         Monitor(&second),
         // Select just "sumi" in the second window. The clipboard remains
         // "suminine". Switch back and paste from both independent offers.
@@ -242,52 +340,88 @@ pub(crate) fn check_machine(
         Monitor("sendkey meta_l-v"),
         Pause(330),
         Monitor(&primary),
-        Monitor(&separate),
+        Within(4),
+        Screendump {
+            capture: &separate,
+            wait_for: Some(word_at((332, 116))),
+        },
         Monitor("sendkey ctrl-c"),
         Pause(300),
         Monitor("sendkey meta_l-left"),
         Expect {
             tag: "windowd",
-            text: if large {
-                "size=952x1138 serial=2"
-            } else {
-                "size=632x738 serial=2"
-            },
+            text: resized,
         },
-        Pause(500),
+        // The snapped window covers the old title. Observe both focus
+        // changes before typing so the old frame cannot satisfy the next wait.
+        Within(6),
+        Screendump {
+            capture: &snapped,
+            wait_for: Some(active_title((4, 7))),
+        },
         Type("printf '\\033[2J\\033[H'\n"),
         Pause(360),
         Type("echo "),
         Monitor("sendkey meta_l-tab"),
-        Pause(470),
+        Within(6),
+        Screendump {
+            capture: &switched,
+            wait_for: Some(active_title((100, 87))),
+        },
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
-        Pause(460),
+        // The source cells must already contain the word before selection.
+        Within(4),
+        Screendump {
+            capture: &source,
+            wait_for: Some(word_at((108, 116))),
+        },
         Monitor("mouse_move -24 -21"),
         Monitor("mouse_button 1"),
         Monitor("mouse_move 56 0"),
         Monitor("mouse_button 0"),
         Pause(300),
-        Monitor(&before),
+        // A second mouse-down before the selection is visible can
+        // change the selection instead of starting the drag.
+        Within(4),
+        Screendump {
+            capture: &before,
+            wait_for: Some(ink_at((114, 127), true)),
+        },
         Monitor("mouse_move -48 0"),
         Monitor("mouse_button 1"),
         Pause(240),
         Monitor("mouse_move -82 -46"),
         Pause(340),
         Monitor(&drag),
-        Monitor(&hover),
+        // The target may still be painting when the mouse reaches it.
+        // Never replay the drag or cancel before its preview is visible.
+        Within(4),
+        Screendump {
+            capture: &hover,
+            wait_for: Some(indicator),
+        },
         Monitor("sendkey esc"),
         Pause(230),
         Monitor("mouse_button 0"),
         Pause(330),
-        Monitor(&cancel),
+        snapshot(&cancel),
         Monitor("mouse_move 82 46"),
         Monitor("mouse_button 1"),
         Pause(240),
         Monitor("mouse_move -82 -46"),
-        Pause(300),
+        Within(4),
+        Screendump {
+            capture: &preview,
+            wait_for: Some(indicator),
+        },
         Monitor("mouse_button 0"),
-        Pause(520),
-        Monitor(&dropped),
+        // The recipient may submit intervening frames after release.
+        // Wait for the eight cells on screen, without replaying input.
+        Within(2),
+        Screendump {
+            capture: &dropped,
+            wait_for: Some(word_at((204, 36))),
+        },
         Monitor("sendkey meta_l-tab"),
         Pause(440),
         Monitor("sendkey ctrl-c"),
@@ -305,6 +439,13 @@ pub(crate) fn check_machine(
         Monitor("mouse_button 1"),
         Pause(100),
         Monitor("mouse_button 0"),
+        // The panel routes Return only after the menu is presented. A
+        // delayed frame must not deliver the key to the terminal behind it.
+        Within(6),
+        Expect {
+            tag: "windowd",
+            text: "size=240x252 serial=1",
+        },
         Pause(380),
         Monitor("sendkey ret"),
         Expect {
@@ -403,7 +544,7 @@ pub(crate) fn check_machine(
     steps.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
     steps.extend([
         Pause(240),
-        Monitor(&clean),
+        snapshot(&clean),
         Monitor("sendkey meta_l-ret"),
         Expect {
             tag: "windowd",
@@ -416,7 +557,7 @@ pub(crate) fn check_machine(
         Monitor("sendkey ret"),
         Pause(350),
         Monitor(&other),
-        Monitor(&empty),
+        snapshot(&empty),
         Type("ps -a\n"),
         Expect {
             tag: "privd",
@@ -607,7 +748,7 @@ pub(crate) fn check_machine(
         Ok(out)
     };
     let word = cells("original.ppm", 108)?;
-    if word.iter().all(|v| *v == word[0]) || word != cells("copied.ppm", 300)? {
+    if !all_cells_drawn(&word) || word != cells("copied.ppm", 300)? {
         return Err("clipboard text did not reach second shell".into());
     }
     let both = cells("separate.ppm", 300)?;
@@ -629,6 +770,7 @@ pub(crate) fn check_machine(
     for (name, preview, delivered) in [
         ("hover", true, false),
         ("cancel", false, false),
+        ("preview", true, false),
         ("dropped", false, true),
     ] {
         let bytes = std::fs::read(dir.join(format!("{name}.ppm"))).map_err(|e| e.to_string())?;
@@ -652,5 +794,40 @@ pub(crate) fn check_machine(
             }
         }
     }
-    reopen::check(machine()?, dir, console, timeout, large)
+    reopen::check(machine()?, dir, console, timeout, large, seat)
+}
+
+fn all_cells_drawn(word: &[u8]) -> bool {
+    let (rgb, tail) = word.as_chunks::<3>();
+    let (rows, extra) = rgb.as_chunks::<64>();
+    tail.is_empty()
+        && extra.is_empty()
+        && rows.len() == 19
+        && (0..64).step_by(8).all(|x| {
+            let first = rows[0][x];
+            rows.iter()
+                .any(|row| row[x..x + 8].iter().any(|&pixel| pixel != first))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_requires_ink_in_each_of_the_eight_cells() {
+        let mut pixels = [50u8, 51, 50].repeat(64 * 19);
+        assert!(!all_cells_drawn(&pixels));
+        for col in 0..8 {
+            assert!(!all_cells_drawn(&pixels));
+            let ink = 3 * (18 * 64 + col * 8 + 7);
+            pixels[ink..ink + 3].copy_from_slice(&[244, 241, 238]);
+        }
+        assert!(all_cells_drawn(&pixels));
+        // A uniformly tinted selection still contains no glyph.
+        for row in pixels.as_chunks_mut::<{ 64 * 3 }>().0 {
+            row[3 * 24..3 * 32].copy_from_slice(&[215, 187, 153].repeat(8));
+        }
+        assert!(!all_cells_drawn(&pixels));
+    }
 }

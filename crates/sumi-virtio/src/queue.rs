@@ -38,6 +38,12 @@ pub struct Buf {
     pub write: bool,
 }
 
+/// A device returned an invalid head or advanced past the entire ring.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidUsed;
+
+pub type Used = (u16, u32);
+
 /// A split virtqueue over one page of memory that the device reaches at `phys`.
 ///
 /// Its lifetime is the page's borrow: the page must stay mapped (and pinned) while the device
@@ -163,25 +169,39 @@ impl<'a> SplitQueue<'a> {
     /// cannot keep the caller here.
     pub fn take_used(&mut self) -> Option<(u16, u32)> {
         for _ in 0..self.size {
-            let used_idx: u16 = self.read(self.used + 2);
-            if used_idx == self.last_used {
-                return None;
-            }
-            // The entry is read after the index that published it.
-            fence(Ordering::Acquire);
-            let slot = usize::from(self.last_used & (self.size - 1));
-            let id: u32 = self.read(self.used + 4 + USED_ELEM_LEN * slot);
-            let len: u32 = self.read(self.used + 8 + USED_ELEM_LEN * slot);
-            self.last_used = self.last_used.wrapping_add(1);
-            if let Ok(head) = u16::try_from(id)
-                && head < self.size
-                && self.chain_len[usize::from(head)] != 0
-            {
-                self.free(head);
-                return Some((head, len));
+            if let Ok(entry) = self.next_used(false) {
+                return entry;
             }
         }
         None
+    }
+
+    /// Consume exactly one entry. A driver relying on fences must stop
+    /// using the queue on error, before any descriptor head can be reused.
+    pub fn take_used_checked(&mut self) -> Result<Option<Used>, InvalidUsed> {
+        self.next_used(true)
+    }
+
+    fn next_used(&mut self, strict: bool) -> Result<Option<Used>, InvalidUsed> {
+        let used_idx: u16 = self.read(self.used + 2);
+        if used_idx == self.last_used {
+            return Ok(None);
+        }
+        if strict && used_idx.wrapping_sub(self.last_used) > self.size {
+            return Err(InvalidUsed);
+        }
+        // The entry is read after the index that published it.
+        fence(Ordering::Acquire);
+        let slot = usize::from(self.last_used & (self.size - 1));
+        let id: u32 = self.read(self.used + 4 + USED_ELEM_LEN * slot);
+        let len: u32 = self.read(self.used + 8 + USED_ELEM_LEN * slot);
+        self.last_used = self.last_used.wrapping_add(1);
+        let head = u16::try_from(id).map_err(|_| InvalidUsed)?;
+        if head >= self.size || self.chain_len[usize::from(head)] == 0 {
+            return Err(InvalidUsed);
+        }
+        self.free(head);
+        Ok(Some((head, len)))
     }
 
     /// Puts the chain starting at `head` (in flight) back on the free list.
@@ -511,6 +531,24 @@ mod tests {
         let used_idx: u16 = Device::read(&q, q.used_phys() + 2);
         assert_eq!(avail_idx, total as u16);
         assert_eq!(used_idx, total as u16);
+    }
+
+    #[test]
+    fn strict_consumer_reports_invalid_chains_and_overruns() {
+        let mut mem = page();
+        let mut q = SplitQueue::new(4, &mut mem.0, PHYS);
+        let mut dev = Device::new();
+        let head = q.add(&[buf(0, 4, false)]).unwrap();
+        q.publish();
+        assert_eq!(q.take_used_checked(), Ok(None));
+        dev.complete(&q, head.into(), 0);
+        dev.complete(&q, head.into(), 0);
+        assert_eq!(q.take_used_checked(), Ok(Some((head, 0))));
+        assert_eq!(q.take_used_checked(), Err(InvalidUsed));
+        for _ in 0..5 {
+            dev.complete(&q, head.into(), 0);
+        }
+        assert_eq!(q.take_used_checked(), Err(InvalidUsed));
     }
 
     #[test]

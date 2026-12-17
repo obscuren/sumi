@@ -42,6 +42,15 @@ impl Tree {
         self.invalidate();
         Ok(())
     }
+    pub fn highlight(&mut self, id: Id, keys: &[Id]) -> Result<(), Error> {
+        let n = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
+        if n.kind != Kind::List || keys.len() > 256 {
+            return Err(Error::Invalid);
+        }
+        n.highlighted = Some(keys.iter().copied().collect());
+        self.mark(self.nodes[&id].clip);
+        Ok(())
+    }
     pub fn chosen(&self, id: Id) -> Option<Id> {
         self.nodes.get(&id)?.chosen
     }
@@ -174,7 +183,10 @@ impl Tree {
                                 break;
                             }
                             let y = r.y + offset as i32;
-                            let selected = n.chosen == Some(*key);
+                            let selected = n
+                                .highlighted
+                                .as_ref()
+                                .map_or(n.chosen == Some(*key), |set| set.contains(key));
                             if selected {
                                 c.fill(
                                     Rect::new(r.x, y, r.w, n.line_height),

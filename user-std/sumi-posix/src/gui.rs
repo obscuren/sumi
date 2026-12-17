@@ -1,15 +1,31 @@
-//! Single-reader, direct application ABI. The main thread owns the
+//! Single-reader, single-window application ABI. The main thread owns the
 //! dispatcher and transport. No C callback runs under a Rust borrow.
 use alloc::{boxed::Box, collections::VecDeque};
+use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicU64, Ordering};
 use sumi_app::{Dispatcher, Event, Launch, Token, Vote};
 use sumi_proto::{BAD_MESSAGE, BUSY, Status, UNAVAILABLE, app::Intent};
 use sumi_rt::Handle;
 use sumi_window::{Event as Wire, Window};
 
-static DIRECT: AtomicU64 = AtomicU64::new(0);
-pub(crate) fn install(h: Handle) {
-    DIRECT.store(h.0, Ordering::Release)
+mod broker;
+use broker::{Broker, Owned};
+
+static APPLICATION: AtomicU64 = AtomicU64::new(0);
+static SURFACE: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn install(direct: Option<Handle>, application: Option<Handle>, window: Option<Handle>) {
+    match (direct, application, window) {
+        (Some(h), None, None) => SURFACE.store(h.0, Ordering::Release),
+        (None, Some(a), Some(w)) => {
+            APPLICATION.store(a.0, Ordering::Relaxed);
+            SURFACE.store(w.0, Ordering::Release);
+        }
+        _ => {
+            for h in [direct, application, window].into_iter().flatten() {
+                drop(Owned(h));
+            }
+        }
+    }
 }
 type Result<T> = core::result::Result<T, Status>;
 #[repr(C)]
@@ -31,7 +47,8 @@ struct Record {
 const _: () = assert!(core::mem::size_of::<Record>() == 64);
 struct Bridge {
     app: Dispatcher<()>,
-    request: Option<Handle>,
+    request: Option<Owned>,
+    broker: Option<Broker>,
     window: Option<Window>,
     shown: bool,
     draw: bool,
@@ -46,27 +63,32 @@ struct Bridge {
     painted: bool,
     close_pending: bool,
 }
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        if let Some(h) = self.request.take() {
-            let _ = sumi_rt::handle_close(h);
-        }
-    }
-}
 impl Bridge {
     fn new() -> Result<Self> {
-        let h = DIRECT.swap(0, Ordering::AcqRel);
+        let h = SURFACE.swap(0, Ordering::AcqRel);
         if h == 0 {
             return Err(UNAVAILABLE);
         }
+        let request = Some(Owned(Handle(h)));
+        let (broker, launch) = match APPLICATION.swap(0, Ordering::AcqRel) {
+            0 => (
+                None,
+                Launch {
+                    reason: Intent::Direct,
+                    instance: None,
+                    generation: 0,
+                    window: 0,
+                },
+            ),
+            a => {
+                let (broker, launch) = Broker::start(Owned(Handle(a)))?;
+                (Some(broker), launch)
+            }
+        };
         Ok(Self {
-            app: Dispatcher::new(Launch {
-                reason: Intent::Direct,
-                instance: None,
-                generation: 0,
-                window: 0,
-            }),
-            request: Some(Handle(h)),
+            app: Dispatcher::new(launch),
+            request,
+            broker,
             window: None,
             shown: false,
             draw: false,
@@ -86,15 +108,29 @@ impl Bridge {
         if !matches!(self.pending, Some((2, _))) {
             return Err(BUSY);
         }
-        let w = Window::direct_from(self.request.take().ok_or(BUSY)?, title, r.width, r.height)?;
+        let request = self.request.take().ok_or(BUSY)?;
+        let h = request.0;
+        core::mem::forget(request);
+        let connect = if self.broker.is_some() {
+            Window::connect
+        } else {
+            Window::direct_from
+        };
+        let w = connect(h, title, r.width, r.height)?;
         let (g, id) = w.identity();
-        if !self.app.attach_direct(g, id) {
+        let attached = if self.broker.is_some() {
+            self.app.attach_brokered(g, id)
+        } else {
+            self.app.attach_direct(g, id)
+        };
+        if !attached {
             return Err(BAD_MESSAGE);
         }
         self.window = Some(w);
         Ok(())
     }
     fn lost(&mut self) {
+        self.broker = None;
         self.window = None;
         self.draw = false;
         self.queue.clear();
@@ -226,9 +262,28 @@ impl Bridge {
                     Err(status) => return Err(status),
                 }
             }
-            let result = if wait { w.wait().map(Some) } else { w.poll() };
+            let result = if let Some(broker) = &mut self.broker {
+                match broker.next(w, &mut self.app, wait) {
+                    Ok(ControlFlow::Continue(())) => continue,
+                    Ok(ControlFlow::Break(event)) => Ok(event),
+                    Err(status) => Err(status),
+                }
+            } else if wait {
+                w.wait().map(Some)
+            } else {
+                w.poll()
+            };
             match result {
-                Ok(Some(e)) => self.input(e),
+                Ok(Some(e)) => {
+                    let first = self.serial == 0 && matches!(e, Wire::Configure(_));
+                    self.input(e);
+                    if first
+                        && let Some(broker) = &self.broker
+                        && broker.register().is_err()
+                    {
+                        self.lost();
+                    }
+                }
                 Ok(None) => return Ok(0),
                 Err(_) => self.lost(),
             }

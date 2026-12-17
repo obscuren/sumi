@@ -4,7 +4,7 @@ use super::{Desk, Layer};
 use sumi_proto::{BAD_MESSAGE, Status, UNAVAILABLE, window::watch::*};
 
 impl Desk {
-    fn watched_layer(
+    pub(crate) fn watched_layer(
         &self,
         owner: u64,
         generation: u64,
@@ -39,7 +39,17 @@ impl Desk {
                 .ok_or(UNAVAILABLE)
         };
         root(owner)?;
-        root(target)
+        let target_layer = root(target)?;
+        // The store only retains the newest copy. Never substitute that
+        // copy for the revision in the last successful, protected frame.
+        let shown = self.presented.as_ref().ok_or(UNAVAILABLE)?;
+        if !shown.layers.visible(target)
+            || !shown.layers.iter().any(|l| l.image.surface == owner)
+            || !shown.layers.iter().any(|l| *l == target_layer)
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(target_layer)
     }
     pub fn tile(&self, owner: u64, generation: u64, q: &ReadTile) -> Result<Tile, Status> {
         let layer = self.watched_layer(owner, generation, q.target, q.epoch, CAPTURE)?;
@@ -97,8 +107,8 @@ mod tests {
     use super::*;
     use crate::state::{Geometry, Image};
     use sumi_proto::window::{AttachedDesktop, SeatState};
-    fn pair() -> (Desk, SeatState, ReadTile) {
-        let l = AttachedDesktop {
+    fn layout() -> AttachedDesktop {
+        AttachedDesktop {
             generation: 3,
             width: 1280,
             height: 800,
@@ -106,8 +116,11 @@ mod tests {
             red_shift: 16,
             green_shift: 8,
             blue_shift: 0,
-        };
-        let mut d = Desk::default();
+        }
+    }
+    fn pair() -> (Desk, SeatState, ReadTile) {
+        let l = layout();
+        let mut d = Desk::with_pool(l.generation, 2).unwrap();
         let state = SeatState {
             epoch: 5,
             enabled: true,
@@ -150,9 +163,44 @@ mod tests {
             },
         )
     }
+    fn present(d: &mut Desk) {
+        let f = d
+            .paint(&layout(), &mut vec![0; 1280 * 800])
+            .unwrap()
+            .unwrap();
+        d.shown(sumi_proto::window::SeatShown {
+            submission: f.submission,
+            presented: true,
+            time_ns: 55,
+        })
+        .unwrap();
+    }
+    #[test]
+    fn unpublished_replacement_cannot_be_read_through_the_last_presentation() {
+        let (mut d, _, q) = pair();
+        let l = layout();
+        assert_eq!(d.tile(7, 3, &q), Err(UNAVAILABLE));
+        present(&mut d);
+        assert_eq!(d.tile(7, 3, &q).unwrap().revision, 2);
+        d.publish(
+            &l,
+            Image {
+                surface: 8,
+                commit: 3,
+                geometry: Geometry::new((1280, 800), 240, 160).unwrap(),
+            },
+            "private",
+            vec![0xfeed; 240 * 160],
+        )
+        .unwrap();
+        assert_eq!(d.tile(7, 3, &q), Err(UNAVAILABLE));
+        present(&mut d);
+        assert_eq!(d.tile(7, 3, &q).unwrap().revision, 3);
+    }
     #[test]
     fn overlapped_content_never_reads_the_neighbour() {
-        let (d, _, q) = pair();
+        let (mut d, _, q) = pair();
+        present(&mut d);
         assert_eq!(
             d.tile(7, 3, &q),
             Ok(Tile {
@@ -182,10 +230,24 @@ mod tests {
             command: 42,
         };
         assert!(d.synthetic(7, 3, &action, 42).is_err());
+        let old = d
+            .paint(&layout(), &mut vec![0; 1280 * 800])
+            .unwrap()
+            .unwrap();
         s.epoch += 1;
         s.watch.as_mut().unwrap().operation = AUTOMATE;
         d.state(s.clone()).unwrap();
         let action = Perform { epoch: 6, ..action };
+        assert!(
+            !d.shown(sumi_proto::window::SeatShown {
+                submission: old.submission,
+                presented: true,
+                time_ns: 777,
+            })
+            .unwrap()
+        );
+        assert!(d.synthetic(7, 3, &action, 42).is_err());
+        present(&mut d);
         assert!(d.tile(7, 3, &ReadTile { epoch: 6, ..q }).is_err());
         assert!(d.synthetic(7, 3, &action, 0).is_err());
         assert_eq!(

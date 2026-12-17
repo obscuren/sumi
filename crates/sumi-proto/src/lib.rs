@@ -45,6 +45,7 @@ pub mod path;
 pub mod power;
 pub mod privilege;
 pub mod rtc;
+pub mod scanout;
 pub mod screen;
 pub mod sessions;
 pub mod startup;

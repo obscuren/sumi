@@ -1,0 +1,19 @@
+[package]
+name = "kami"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi = { path = "../sumi" }
+sumi-ui = { path = "../sumi-ui" }
+sumi-window = { path = "../sumi-window" }
+sumi-gfx = { path = "../sumi-gfx" }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

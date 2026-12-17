@@ -28,6 +28,8 @@
 
 extern crate alloc;
 
+#[cfg(any(test, target_os = "sumi"))]
+mod activation;
 pub mod calls;
 #[cfg(all(target_os = "sumi", feature = "dso"))]
 mod dlstart;

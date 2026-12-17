@@ -25,6 +25,78 @@ fn accept(s: &mut State, serial: u64, name: &str) -> bool {
     s.login_reply(m).unwrap()
 }
 
+fn splash() -> State {
+    let mut s = state(false);
+    s.require_login();
+    s.supervise_login_boot(0);
+    assert!(s.take_start());
+    assert!(!s.take_start());
+    assert!(s.splash_visible());
+    s
+}
+
+#[test]
+fn slow_login_boot_accepts_both_orders_without_renewing_the_seat_deadline() {
+    const READY: u64 = 24_000_000_000;
+    for seat_first in [true, false] {
+        let mut s = splash();
+        assert_eq!(s.start_deadline(), Some(30_000_000_000));
+        if seat_first {
+            s.register_desktop().unwrap();
+        }
+        assert_eq!(s.poll_start(READY - 1), Ok(false));
+        assert_eq!(s.front(), LOG_SCREEN);
+        assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+        s.login_service_ready(READY);
+        s.login_service_ready(READY + 1);
+        assert_eq!(s.start_deadline(), Some(READY + 10_000_000_000));
+        if !seat_first {
+            assert_eq!(s.poll_start(READY + 2), Ok(false));
+            s.register_desktop().unwrap();
+        }
+        assert_eq!(s.poll_start(READY + 3), Ok(true));
+        assert_eq!(s.front(), DESKTOP);
+        assert!(s.protected());
+        assert!(!s.desktop_state().unwrap().enabled);
+        assert_eq!(s.start_deadline(), None);
+    }
+}
+
+#[test]
+fn expired_or_cancelled_login_boot_never_selects_a_late_seat() {
+    for case in 0..9 {
+        let mut s = splash();
+        match case {
+            0 => {
+                let t = s.start_deadline().unwrap();
+                s.login_service_ready(t);
+                assert!(s.poll_start(t).is_err());
+            }
+            1 => {
+                s.login_service_ready(4);
+                let t = s.start_deadline().unwrap();
+                s.login_service_ready(t);
+                assert!(s.poll_start(t).is_err());
+            }
+            2 => chord(&mut s, &[usage::ESCAPE]),
+            3 => chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1]),
+            4 => s.device_lost(),
+            5 => s.going_down(1),
+            6 => s.cancel_start(), // no system
+            7 => s.login_service_gone(),
+            _ => {
+                s.login_service_ready(4);
+                s.login_service_gone();
+            }
+        }
+        s.login_service_ready(31_000_000_000);
+        s.register_desktop().unwrap();
+        assert_eq!(s.start_deadline(), None);
+        assert_eq!(s.poll_start(31_000_000_001), Ok(false));
+        assert_ne!(s.front(), DESKTOP);
+    }
+}
+
 #[test]
 fn no_typing_before_paint_and_no_event_or_secret_survives_loss() {
     for case in 0..4 {
@@ -193,4 +265,302 @@ fn lock_resets_the_epoch_and_only_the_same_account_can_return() {
     assert!(s.shown_box(6).is_some());
     s.prompt_gone(42);
     assert!(s.desktop_state().unwrap().enabled);
+}
+
+#[test]
+fn password_upload_cannot_arm_a_reset_name_field() {
+    let mut s = login();
+    s.login_painted();
+    type_in(&mut s, &[4, usage::ENTER, 5]);
+    let phase = s.form().unwrap().phase;
+    let sent = s.desktop_state().unwrap().epoch;
+    assert_eq!(s.form().unwrap().dots, 1);
+    s.login_drawn();
+    type_in(&mut s, &[usage::ESCAPE]);
+    assert_eq!(s.desktop_state().unwrap().epoch, sent);
+    assert_eq!(s.form().unwrap().phase, phase);
+    assert!(!s.form().unwrap().password);
+    assert!(!s.login_displayed(phase, 1));
+    type_in(&mut s, &[6]);
+    assert_eq!(s.form().unwrap().name, "");
+    s.login_drawn();
+    assert!(s.login_displayed(phase, 2));
+    type_in(&mut s, &[7]);
+    assert_eq!(s.form().unwrap().name, "d");
+}
+
+#[test]
+fn login_completion_does_not_consume_newer_input_or_queued_typing() {
+    let mut s = login();
+    let phase = s.form().unwrap().phase;
+    s.login_drawn();
+    assert!(s.login_displayed(phase, 5));
+    s.input(&InputEvent {
+        time_ns: 4,
+        ..key(4, 1)
+    });
+    s.input(&InputEvent {
+        time_ns: 5,
+        ..key(4, 0)
+    });
+    assert!(s.form().is_none());
+    type_in(&mut s, &[4]);
+    assert_eq!(s.form().unwrap().name, "a");
+    s.login_drawn();
+    type_in(&mut s, &[5]);
+    assert!(s.login_displayed(phase, 9));
+    assert_eq!(s.form().unwrap().name, "ab");
+    s.output_lost();
+    assert!(!s.login_displayed(phase, 10));
+    assert!(!s.desktop_state().unwrap().enabled);
+    assert_eq!(s.form().unwrap().name, "");
+    assert!(s.output_restored());
+    assert!(!s.output_restored());
+    assert!(!s.desktop_state().unwrap().enabled);
+}
+
+#[test]
+fn display_loss_locks_an_authenticated_session_before_reconnect() {
+    let mut s = login();
+    s.login_painted();
+    type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+    s.login_message(&mut [0; CAP]).unwrap().unwrap();
+    assert!(accept(&mut s, 1, "a"));
+    assert!(s.desktop_state().unwrap().enabled);
+    let prompt = Asked {
+        program: "session 1".into(),
+        user: "a".into(),
+        action: "list processes".into(),
+    };
+    assert_eq!(s.prompt(9, &[101; 16], prompt), OK);
+    type_in(&mut s, &[4]);
+    assert_eq!(s.shown_box(6).unwrap().typed, 1);
+    s.output_lost();
+    assert!(s.shown_box(6).is_none());
+    assert!(s.protected());
+    assert!(!s.desktop_state().unwrap().enabled);
+    type_in(&mut s, &[6]);
+    assert!(s.take_input().is_none());
+    let mut b = [0; CAP];
+    let n = s.login_message(&mut b).unwrap().unwrap();
+    assert_eq!(Message::decode(&b[..n], 0).unwrap().kind, Kind::Lock);
+    assert!(s.output_restored());
+    assert!(!s.desktop_state().unwrap().enabled);
+}
+
+#[test]
+fn late_link_and_logout_replies_cannot_unlock_after_display_loss() {
+    for restored_first in [false, true] {
+        for (key, answer) in [
+            (0x0a, Kind::Linked),
+            (0x0a, Kind::Refused),
+            (0x14, Kind::Refused),
+        ] {
+            let mut s = login();
+            let mut b = [0; CAP];
+            s.login_painted();
+            type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+            s.login_message(&mut b).unwrap().unwrap();
+            assert!(accept(&mut s, 1, "a"));
+            chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, key]);
+            s.login_painted();
+            type_in(&mut s, &[if key == 0x0a { 0x27 } else { usage::ENTER }]);
+            s.login_message(&mut b).unwrap().unwrap();
+            s.output_lost();
+            if restored_first {
+                assert!(s.output_restored())
+            }
+            assert!(s.login_reply(Message::signal(answer, 2)).unwrap());
+            if !restored_first {
+                assert!(s.output_restored())
+            }
+            assert!(s.protected());
+            assert!(!s.desktop_state().unwrap().enabled);
+            let n = s.login_message(&mut b).unwrap().unwrap();
+            assert_eq!(Message::decode(&b[..n], 0).unwrap().kind, Kind::Lock);
+            assert!(s.login_reply(Message::signal(Kind::Locked, 3)).unwrap());
+            assert!(s.protected());
+        }
+    }
+}
+
+#[test]
+fn mouse_release_on_lock_form_clears_the_previous_owners_press() {
+    let mut s = login();
+    let mut b = [0; CAP];
+    s.login_painted();
+    type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+    s.login_message(&mut b).unwrap().unwrap();
+    assert!(accept(&mut s, 1, "a"));
+    s.input(&mouse(1));
+    s.output_lost();
+    s.login_message(&mut b).unwrap().unwrap();
+    assert!(s.login_reply(Message::signal(Kind::Locked, 2)).unwrap());
+    assert!(s.output_restored());
+    s.login_painted();
+    s.replacement_painted();
+    s.replacement_displayed(5);
+    s.input(&mouse(0));
+    type_in(&mut s, &[5, usage::ENTER]);
+    s.login_message(&mut b).unwrap().unwrap();
+    assert!(accept(&mut s, 3, "a"));
+    s.sent_state();
+    s.replacement_painted();
+    s.replacement_displayed(9);
+    s.input(&mouse(1));
+    s.input(&mouse(0));
+    assert_eq!(s.take_input().unwrap().input.events.len(), 2);
+}
+
+#[test]
+fn server_transitions_cancel_private_forms_before_reset() {
+    use sumi_proto::app::consent::{Choice, GEOMETRY, Review, Token};
+    for kind in [
+        Kind::RequestLogout,
+        Kind::RequestLock,
+        Kind::Shutdown,
+        Kind::Ended,
+    ] {
+        for review in [true, false] {
+            let mut s = login();
+            s.login_painted();
+            type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+            s.login_message(&mut [0; CAP]).unwrap().unwrap();
+            assert!(accept(&mut s, 1, "a"));
+            let expected = if review {
+                let token = Token {
+                    session: 33,
+                    number: 4,
+                };
+                s.review(
+                    Review {
+                        token,
+                        rights: GEOMETRY,
+                        system: false,
+                        code: [1; 32],
+                        name: "Test",
+                        id: "org.sumi.test",
+                        explanation: "Follow the active window",
+                    },
+                    (8, 16),
+                )
+                .unwrap();
+                s.review_view().unwrap().arm(5);
+                assert_eq!(s.interaction_deadline(50, Some(10)), 10);
+                Action::Consent {
+                    token,
+                    choice: Choice::Cancel,
+                }
+            } else {
+                let ask = Asked {
+                    program: "session 1".into(),
+                    user: "a".into(),
+                    action: "list processes".into(),
+                };
+                assert_eq!(s.prompt(9, &[101; 16], ask), OK);
+                type_in(&mut s, &[4]);
+                assert_eq!(s.shown_box(6).unwrap().typed, 1);
+                Action::Answer {
+                    id: 9,
+                    answer: Answer::Cancelled,
+                }
+            };
+            s.take();
+            assert!(s.login_reply(Message::signal(kind, 1)).unwrap());
+            // The old consent reply is still queued while a private
+            // upload owns the framebuffer. Its expired timer must not
+            // cause repeated port polls ahead of the display deadline.
+            assert_eq!(s.interaction_deadline(50, Some(10)), 50);
+            assert_eq!(s.take().iter().filter(|a| **a == expected).count(), 1);
+            assert!(s.review_view().is_none() && s.shown_box(6).is_none());
+            if kind == Kind::RequestLogout {
+                s.login_painted();
+                type_in(&mut s, &[usage::ESCAPE]);
+                assert!(s.desktop_state().unwrap().enabled);
+            } else if kind == Kind::RequestLock {
+                s.login_message(&mut [0; CAP]).unwrap().unwrap();
+                assert!(s.login_reply(Message::signal(Kind::Locked, 2)).unwrap());
+                s.login_painted();
+                type_in(&mut s, &[5, usage::ENTER]);
+                s.login_message(&mut [0; CAP]).unwrap().unwrap();
+                assert!(accept(&mut s, 3, "a"));
+                assert!(s.desktop_state().unwrap().enabled);
+                type_in(&mut s, &[0x12]);
+                assert!(!s.take().iter().any(|a| matches!(a, Action::Consent { .. })));
+            }
+        }
+    }
+}
+
+#[test]
+fn expired_link_reveals_a_new_desktop_epoch() {
+    let mut s = login();
+    s.login_painted();
+    type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+    s.login_message(&mut [0; CAP]).unwrap().unwrap();
+    assert!(accept(&mut s, 1, "a"));
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x0a]);
+    let hidden = s.pending_state().unwrap();
+    assert!(!hidden.enabled);
+    s.sent_state();
+    s.login_painted();
+    s.take();
+    s.poll_login(s.login_deadline().unwrap());
+    assert!(!s.protected());
+    let restored = s.pending_state().unwrap();
+    assert!(restored.enabled && restored.epoch > hidden.epoch);
+    assert!(s.take().contains(&Action::Clear));
+}
+
+#[test]
+fn reader_loss_cannot_forward_typing_through_a_visible_logout_or_link_form() {
+    const KEY_A: u16 = 4;
+    let losses: [fn(&mut State); 3] = [
+        State::disconnected,
+        |s| s.reset_reader(true),
+        |s| s.reset_reader(false),
+    ];
+    for loss in losses {
+        for (code, refused) in [(0x14, false), (0x0a, false), (0x0a, true)] {
+            let mut s = login();
+            s.login_painted();
+            type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+            s.login_message(&mut [0; CAP]).unwrap().unwrap();
+            assert!(accept(&mut s, 1, "a"));
+            s.require_visible_prompt();
+            chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, code]);
+            s.login_painted();
+            s.replacement_painted();
+            assert!(s.replacement_displayed(1));
+            if refused {
+                type_in(&mut s, &[0x27]);
+                s.login_message(&mut [0; CAP]).unwrap().unwrap();
+                assert!(s.login_reply(Message::signal(Kind::Refused, 2)).unwrap());
+                s.login_painted();
+                s.replacement_painted();
+                assert!(s.replacement_displayed(2));
+            }
+            assert!(s.protected());
+            s.take();
+            s.sent_state();
+            loss(&mut s);
+            assert!(s.pending_state().unwrap().enabled);
+            s.sent_state();
+            chord(&mut s, &[KEY_A]);
+            assert!(s.take_input().is_none());
+            assert!(s.take().contains(&Action::Clear));
+            assert!(!s.replacement_displayed(8));
+            s.replacement_painted();
+            assert!(s.replacement_displayed(9));
+            chord(&mut s, &[KEY_A]);
+            assert!(s.take_input().is_none());
+            for value in [1, 0] {
+                s.input(&InputEvent {
+                    time_ns: 10,
+                    ..key(KEY_A, value)
+                });
+            }
+            assert_eq!(s.take_input().unwrap().input.events.len(), 2);
+        }
+    }
 }

@@ -122,10 +122,22 @@ impl Guest {
 /// Remove only top-level options. Subcommand option values can themselves be flags.
 pub fn options(
     mut args: impl Iterator<Item = String>,
-) -> Result<(Option<Guest>, Vec<String>), String> {
+) -> Result<(Option<Guest>, crate::gpu::Gpu, Vec<String>), String> {
+    let mut gpu = None;
     let mut guest = None;
     let mut rest = Vec::new();
     while let Some(arg) = args.next() {
+        if arg == "--gpu" || arg.starts_with("--gpu=") {
+            if gpu.is_some() {
+                return Err("--gpu specified twice".into());
+            }
+            let value = match arg.strip_prefix("--gpu=") {
+                Some(v) => v.to_owned(),
+                None => args.next().ok_or("--gpu needs auto, virtio, bochs or vga")?,
+            };
+            gpu = Some(crate::gpu::Gpu::parse(&value)?);
+            continue;
+        }
         let value = if arg == "--arch" {
             args.next().ok_or("--arch needs a value")?
         } else if let Some(value) = arg.strip_prefix("--arch=") {
@@ -134,6 +146,7 @@ pub fn options(
             let takes = matches!(
                 arg.as_str(),
                 "--cmdline"
+                    | "--cpu"
                     | "--after"
                     | "--timeout"
                     | "--from"
@@ -155,14 +168,14 @@ pub fn options(
     if rest.is_empty() {
         rest.push("run".into());
     }
-    Ok((guest, rest))
+    Ok((guest, gpu.unwrap_or_default(), rest))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn parse(args: &str) -> Result<(Option<Guest>, Vec<String>), String> {
-        options(args.split_whitespace().map(str::to_owned))
+        options(args.split_whitespace().map(str::to_owned)).map(|(guest, _, args)| (guest, args))
     }
     #[test]
     fn host_probe() {

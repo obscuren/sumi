@@ -55,12 +55,19 @@ fn schema() -> u16 {
 pub struct Lifecycle {
     pub single_instance: bool,
     pub background: bool,
+    /// Allow a fresh, payload-free launch at the saved placement when
+    /// the authenticated user also opts into session reopening.
+    pub restore_geometry: bool,
+    /// Revalidate one private document in the restored installation.
+    pub restore_documents: bool,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
             single_instance: true,
             background: false,
+            restore_geometry: false,
+            restore_documents: false,
         }
     }
 }
@@ -162,6 +169,13 @@ impl Manifest {
             !relative_path(v) || v.starts_with("bin/") || v.starts_with("lib/") || v == "app.toml"
         }) {
             return Err(Error::Invalid("icon"));
+        }
+        if self.lifecycle.restore_documents
+            && (!self.lifecycle.restore_geometry
+                || !self.lifecycle.single_instance
+                || self.files.accepts.is_empty())
+        {
+            return Err(Error::Invalid("lifecycle.restore_documents"));
         }
         let p = &self.permissions;
         if self.actions.len() > MAX_ITEMS

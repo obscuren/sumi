@@ -17,6 +17,13 @@ impl<H> Outbox<H> {
             blocked: None,
         }
     }
+    #[cfg(target_os = "sumi")]
+    pub fn usage(&self) -> (usize, usize) {
+        (
+            self.pending.len(),
+            self.pending.iter().filter(|(_, h)| h.is_some()).count(),
+        )
+    }
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }

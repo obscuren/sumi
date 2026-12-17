@@ -18,6 +18,8 @@ pub(super) struct Scene {
     pub marker: u8,
     #[cfg(feature = "desktop-tests")]
     pub tile: Option<Rect>,
+    #[cfg(feature = "desktop-tests")]
+    pub tile_revision: u64,
 }
 
 #[cfg(feature = "desktop-tests")]

@@ -62,6 +62,7 @@ const KEY_RETRY: u64 = 4;
 const KEY_RESEND: u64 = 5;
 /// Its lifecycle channel (shutdown spec §6.5).
 const KEY_LIFECYCLE: u64 = 7;
+const KEY_SCANOUT: u64 = 8;
 /// A borrow's channels: its control channel's key is `BORROW_KEYS + 2·k`, its input
 /// channel's the next (below the server's keys).
 const BORROW_KEYS: u64 = 1 << 40;
@@ -74,6 +75,7 @@ mod consent;
 mod desktop;
 mod devices;
 mod login;
+mod output;
 mod prompt;
 
 use devices::{open_device, wall_clock};
@@ -152,6 +154,8 @@ struct BorrowIo {
     palette: Box<[u32; 256]>,
     /// Whether a failed read was logged (once a borrow).
     read_failed: bool,
+    /// The one-shot control wake is held until an output reader retires.
+    deferred: bool,
 }
 
 impl BorrowIo {
@@ -189,6 +193,7 @@ struct Display {
     port: Handle,
     /// The framebuffer, mapped for life.
     fb: &'static mut [u32],
+    output: output::Output,
     info: FramebufferInfo,
     format: Format,
     /// The screen area: the framebuffer's width, its height less the row.
@@ -219,6 +224,14 @@ struct Display {
     borrows: BTreeMap<u64, BorrowIo>,
     borrow_seq: u64,
     seat: Option<desktop::Seat>,
+    output_woke: bool,
+    recovering_output: bool,
+    row_pending: bool,
+    login_pending: Option<(u64, dispd::state::Phase)>,
+    review_pending: Option<u64>,
+    box_pending: Option<u64>,
+    #[cfg(feature = "desktop-tests")]
+    changing: Option<desktop::Changing>,
     login: Option<login::Link>,
     graphical: bool,
     phase: Option<dispd::state::Phase>,
@@ -238,6 +251,7 @@ impl Display {
     }
 
     fn boot_screen(&mut self, counts: (u16, u16)) {
+        self.output.full();
         let _ = sumi_fbcon::Surface {
             pixels: self.fb,
             width: self.width as usize,
@@ -250,6 +264,41 @@ impl Display {
             },
         }
         .splash(counts.0, counts.1);
+    }
+
+    /// Only completion of the private upload for this particular epoch
+    /// makes a newly painted credential form or consent view interactive.
+    fn arm_displayed(&mut self) {
+        if !self.output.needs_restore() && self.output.safe() {
+            if self.state.replacement_displayed(clock_get())
+                && std::mem::take(&mut self.recovering_output)
+            {
+                let _ = debug_write(self.log, "GPU recovery verified");
+            }
+        }
+        let epoch = self.state.desktop_state().map(|s| s.epoch);
+        if let Some((sent, phase)) = self.login_pending.take()
+            && epoch == Some(sent)
+            && self.state.login_displayed(phase, clock_get())
+        {
+            if self.phase != Some(phase) {
+                self.phase = Some(phase);
+                self.say(format_args!("protected form {phase:?}"));
+            }
+        }
+        if let Some(sent) = self.review_pending.take()
+            && epoch == Some(sent)
+            && let Some(view) = self.state.review_view()
+        {
+            view.arm(clock_get());
+            self.say(format_args!("protected review shown"));
+        }
+        if let Some(id) = self.box_pending.take()
+            && self.state.prompt_displayed(id, clock_get())
+            && self.settings.test_log_frames
+        {
+            self.say(format_args!("prompt on {}", self.state.front()));
+        }
     }
 
     /// Unix seconds now.
@@ -271,6 +320,11 @@ impl Display {
 
     /// Draws the trusted row on consoles and during protected interaction.
     fn row(&mut self) {
+        if self.output.private_busy() {
+            self.row_pending = true;
+            return;
+        }
+        self.row_pending = false;
         if self.state.row_hidden() {
             return;
         }
@@ -280,6 +334,12 @@ impl Display {
             c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
         }
         let stride = self.info.stride as usize;
+        self.output.damage(screen::Rect {
+            x: 0,
+            y: self.height,
+            w: self.width,
+            h: BAR,
+        });
         status::draw(
             &row,
             &mut self.cache,
@@ -292,6 +352,7 @@ impl Display {
 
     /// Fills the screen area with the terminal background.
     fn clear(&mut self) {
+        self.output.full();
         let (stride, w) = (self.info.stride as usize, self.width as usize);
         let bg = pixel(self.format, TERM_BG);
         let height = if self.state.front() == dispd::state::DESKTOP {
@@ -430,14 +491,14 @@ impl Display {
     }
 
     /// Carries out what the state asks, in order.
-    fn act(&mut self, server: &Server) {
+    fn act(&mut self, server: &Server, splash: bool) {
         let (w, h) = (self.width, self.height);
         let stride = self.info.stride as usize;
         let mut buf = vec![0u8; 2048];
         let borrows = &self.borrows;
         self.outbox
             .retry(&mut |c, e| write_event(server, borrows, &mut buf, c, e));
-        for action in self.state.take() {
+        for action in self.state.take_for_display(splash) {
             match action {
                 Action::Send { conn, event } => {
                     let borrows = &self.borrows;
@@ -454,6 +515,9 @@ impl Display {
                 Action::Copy { screen, rects } => {
                     if let Some(p) = self.pixels.get(&screen) {
                         copy::copy_rects(self.fb, stride, &p.image(w, h), &rects);
+                        for &r in &rects {
+                            self.output.damage(r);
+                        }
                     }
                 }
                 Action::Clear => self.clear(),
@@ -494,6 +558,7 @@ impl Display {
             }
         }
         self.draw_review();
+        self.state.replacement_painted();
         if self.outbox.owes() && !self.resend_armed {
             let armed = timer_set(self.resend, deadline_after(RESEND_NS))
                 .and_then(|()| wait_async(self.resend, SIG_SIGNALED, self.port, KEY_RESEND));
@@ -672,8 +737,8 @@ impl Handler for Display {
     fn closed(&mut self, conn: u64) {
         self.state.stop_owner(conn);
         if self.review.as_ref().is_some_and(|p| p.conn == conn) {
+            self.state.review_caller_gone();
             self.review = None;
-            self.state.cancel_review();
         }
         if self.access.remove(&conn) == Some(Access::Prompt) {
             self.prompts_gone(conn);
@@ -727,6 +792,7 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
         return;
     }
     match packet.key {
+        KEY_SCANOUT => d.output_woke = true,
         login::KEY => d.login_event(),
         // A `STOP` was dealt with by the loop; anything else on it is dropped there too.
         KEY_LIFECYCLE => {}
@@ -857,6 +923,13 @@ fn run() -> u8 {
         log,
         format_args!("claimed the screen {}x{}", info.width, info.height),
     );
+    let (output, fb) = match output::Output::start(log, view, &info, fb) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("requested display unavailable: {e:?}"));
+            return 3;
+        }
+    };
     let height = info.height - BAR;
     let splash = boot.take("desk-splash");
     // Measuring writes a complete frame. Keep the kernel's logo in
@@ -901,6 +974,7 @@ fn run() -> u8 {
         view,
         port,
         fb,
+        output,
         info,
         format,
         width: info.width,
@@ -946,6 +1020,14 @@ fn run() -> u8 {
         borrows: BTreeMap::new(),
         borrow_seq: 0,
         seat: None,
+        output_woke: false,
+        recovering_output: false,
+        row_pending: false,
+        login_pending: None,
+        review_pending: None,
+        box_pending: None,
+        #[cfg(feature = "desktop-tests")]
+        changing: None,
         login: None,
         graphical: std::env::args().nth(1).as_deref() == Some("graphical"),
         phase: None,
@@ -987,12 +1069,17 @@ fn run() -> u8 {
     if splash.is_none() {
         d.row();
     }
+    d.output.install(port);
+    d.state.require_visible_prompt();
     d.arm_minute();
     let first = splash.or_else(|| boot.take("desk-boot"));
     let mut progress = splash;
     let mut counts = (0, 0);
+    let mut drawn = None;
     let mut startup = first.or_else(|| boot.take("desk-f6"));
-    if startup.is_some() {
+    if splash.is_some() && d.graphical {
+        d.state.supervise_login_boot(clock_get());
+    } else if startup.is_some() {
         d.state.supervise_desktop(first.is_some(), clock_get());
     }
 
@@ -1008,7 +1095,9 @@ fn run() -> u8 {
                 close(&[h]);
             }
         }
-        if let Some(h) = progress {
+        if let Some(h) = progress
+            && !d.output.private_busy()
+        {
             let mut msg = [0u8; 4];
             let mut info = MsgInfo::default();
             while channel_read(h, &mut msg, &mut [], &mut info).is_ok() {
@@ -1024,8 +1113,17 @@ fn run() -> u8 {
                     );
                 }
             }
-            if d.state.start_deadline().is_some() {
-                d.boot_screen(counts);
+            if d.state.splash_visible() {
+                // A port wake is not damage. In particular, waiting for the
+                // system volume can take thousands of IPC turns. Redraw if
+                // another writer dirtied the backing or progress changed.
+                if drawn != Some(counts) || d.output.needs_restore() {
+                    d.boot_screen(counts);
+                    drawn = Some(counts);
+                }
+            } else if d.state.start_deadline().is_some() {
+                // A foreground prompt takes precedence over boot progress.
+                drawn = None;
             } else {
                 close(&[h]);
                 progress = None;
@@ -1033,6 +1131,7 @@ fn run() -> u8 {
                 if d.state.front() != dispd::state::DESKTOP {
                     d.clear();
                     if let Some(p) = d.pixels.get(&d.state.front()) {
+                        d.output.full();
                         copy::copy_rects(
                             d.fb,
                             d.info.stride as usize,
@@ -1045,12 +1144,16 @@ fn run() -> u8 {
                 }
             }
         }
-        let until = d.review.as_ref().map_or(WAIT_FOREVER, |p| p.until);
-        let until = until.min(d.state.login_deadline().unwrap_or(WAIT_FOREVER));
-        let until = until.min(d.state.start_deadline().unwrap_or(WAIT_FOREVER));
         if clock_get() >= d.redraw_at {
             d.row();
             d.redraw_at = deadline_after(SECOND);
+        }
+        let display = d.output.flush(log, view, d.fb);
+        let until = d
+            .state
+            .interaction_deadline(display, d.review.as_ref().map(|p| p.until));
+        if !d.output.busy() && d.output.safe() {
+            d.arm_displayed();
         }
         match port_wait(port, d.seat_deadline().min(until).min(d.redraw_at)) {
             Ok(p) if stop_asked(own, port, &p) => return 0,
@@ -1068,7 +1171,7 @@ fn run() -> u8 {
                 Err(_) => break,
             }
         }
-        if d.review.as_ref().is_some_and(|p| clock_get() >= p.until) {
+        if d.state.reviewing() && d.review.as_ref().is_some_and(|p| clock_get() >= p.until) {
             d.state.cancel_review();
         }
         d.state.poll_login(clock_get());
@@ -1078,7 +1181,16 @@ fn run() -> u8 {
             Err(_) => d.say(format_args!("desktop startup timed out")),
             _ => {}
         }
-        d.act(&server);
+        d.advance_output();
+        if d.output.busy() {
+            d.flush_control();
+            continue;
+        }
+        d.resume_controls();
+        if d.row_pending {
+            d.row();
+        }
+        d.act(&server, progress.is_some());
         let attached = d.state.has_desktop();
         d.pump_seat();
         if d.state.protected() && d.state.front() == dispd::state::DESKTOP {
@@ -1087,8 +1199,8 @@ fn run() -> u8 {
             d.phase = None;
         }
         // A failed send can restore the console without another wake.
-        if attached && !d.state.has_desktop() {
-            d.act(&server);
+        if attached && !d.state.has_desktop() && !d.output.busy() {
+            d.act(&server, progress.is_some());
         }
     }
 }

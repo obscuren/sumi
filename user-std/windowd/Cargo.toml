@@ -16,6 +16,7 @@ bench = false
 desktop-tests = []
 
 [dependencies]
+sumi-graphics = { path = "../../crates/sumi-graphics" }
 sumi-gfx = { path = "../sumi-gfx" }
 sumi-input = { path = "../../crates/sumi-input" }
 sumi-font = { path = "../../crates/sumi-font" }

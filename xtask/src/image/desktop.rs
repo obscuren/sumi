@@ -8,6 +8,13 @@ fn names(base: &str, path: &str) -> bool {
 /// Only test-account login, power and Doom scripts synchronise on
 /// windowd presentation logs. The owner profile must remain silent.
 pub(super) fn scripted_services(text: &str) -> String {
+    if text.contains("[service windowd]\nargs = --desktop-capacity") {
+        return text.replacen(
+            "args = --desktop-capacity",
+            "args = --desktop-capacity --frame-timings",
+            1,
+        );
+    }
     text.replacen(
         "[service windowd]",
         "[service windowd]\nargs = --frame-timings",
@@ -15,7 +22,13 @@ pub(super) fn scripted_services(text: &str) -> String {
     )
 }
 
-pub(super) fn check_profile(scripted: bool, text: &str, system: &str) -> Result<(), String> {
+pub(super) fn check_profile(
+    scripted: bool,
+    text: &str,
+    system: &str,
+    budget: super::DesktopBudget,
+    gpu: bool,
+) -> Result<(), String> {
     let (mut config, second) = sumi_config::two_stage(text, system)
         .map_err(|e| format!("desktop service check: {e:?}"))?;
     config.nodes.extend(second.nodes);
@@ -42,15 +55,44 @@ pub(super) fn check_profile(scripted: bool, text: &str, system: &str) -> Result<
             return Err(format!("invalid desktop service {}", n.name));
         }
     }
-    if display.args != ["graphical"]
+    let capacity = budget.expanded.then_some("--desktop-capacity");
+    if display.limits.frames != Some(sumi_config::Amount::Exact(budget.display))
+        || window.limits.frames != Some(sumi_config::Amount::Exact(budget.window))
+        || window.limits.kernel_bytes
+            != Some(sumi_config::Amount::Exact(if budget.expanded {
+                94 << 20
+            } else {
+                34 << 20
+            }))
+        || login.limits.frames != Some(sumi_config::Amount::Exact(65_536 + budget.clients))
+    {
+        return Err("unexpected graphical service limits".into());
+    }
+    let expected: &[&str] = if budget.compact() {
+        &["graphical", "compact-seat", "virtio-gpu"]
+    } else if gpu {
+        &["graphical", "virtio-gpu"]
+    } else {
+        &["graphical"]
+    };
+    for service in &config.nodes {
+        if service.ns.iter().any(|base| names(base, "/dev/gpu0"))
+            != (gpu && service.name == "dispd")
+        {
+            return Err(format!("unexpected scanout namespace for {}", service.name));
+        }
+    }
+    if display.args != expected
         || display.grants != [Grant::Framebuffer]
-        || login.args != ["graphical"]
-        || login.grants != [Grant::Job, Grant::App, Grant::IdentityAuthority]
-        || window
+        || login
             .args
             .iter()
             .map(String::as_str)
-            .ne(scripted.then_some("--frame-timings"))
+            .ne(std::iter::once("graphical").chain(capacity))
+        || login.grants != [Grant::Job, Grant::App, Grant::IdentityAuthority]
+        || window.args.iter().map(String::as_str).ne(capacity
+            .into_iter()
+            .chain(scripted.then_some("--frame-timings")))
         || !window.grants.is_empty()
         || window.desktop != Some(Desktop::Boot)
         || window.ns != ["/admin/display/desktop"]
@@ -107,19 +149,28 @@ mod tests {
             disk,
         )
     }
+    fn profile(scripted: bool, text: &str, system: &str) -> Result<(), String> {
+        let budget = super::super::DesktopBudget::new(
+            true,
+            crate::guest::Guest::X86,
+            false,
+            crate::desktop_memory::Memory::Low,
+        );
+        check_profile(scripted, text, system, budget, false)
+    }
     fn check(text: &str, system: &str) -> Result<(), String> {
-        check_profile(false, text, system)
+        profile(false, text, system)
     }
     #[test]
     fn only_scripted_login_accepts_frame_timings() {
         let local = desktop_services(BASE, Ramdisk::Graphical);
         let scripted = scripted_services(&local);
         let late = system(Ramdisk::Graphical);
-        assert!(check_profile(true, &scripted, &late).is_ok());
-        assert!(check_profile(false, &scripted, &late).is_err());
-        assert!(check_profile(true, &local, &late).is_err());
+        assert!(profile(true, &scripted, &late).is_ok());
+        assert!(profile(false, &scripted, &late).is_err());
+        assert!(profile(true, &local, &late).is_err());
         assert!(
-            check_profile(true, &scripted.replace("--frame-timings", "--other"), &late).is_err()
+            profile(true, &scripted.replace("--frame-timings", "--other"), &late).is_err()
         );
     }
     #[test]

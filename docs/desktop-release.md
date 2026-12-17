@@ -154,6 +154,23 @@ not distinguish retained capacity from a leak over longer sessions.
 Logout independently required zero processes, threads, kernel bytes
 and frames in the retiring job.
 
+## Graphics regression tests
+
+The [display tests](virtio-gpu.md#reproducible-stage-1-exercises)
+exercise direct and copied seats on disposable images. The HD x86 VirtIO
+login reserves two images at the default 8 GiB. Keep the 512 MiB case to check the
+single-image fallback and the five console reservations. The same quota
+and pitch expectations apply on remount.
+
+```sh
+cargo xtask desktop --headless --login --large --arch x86_64 --gpu virtio --timeout 450
+SUMI_DESKTOP_MEMORY_MIB=512 cargo xtask desktop --headless --login --large --arch x86_64 --gpu virtio --timeout 335
+```
+
+Capture checks wait for the drag indicator, dropped text and restored
+prompt pixels without replaying the input. The final comparison still
+requires both the snapped and normal terminal prompts.
+
 ## Walkthrough and appearance
 
 The [authenticated boot](../xtask/src/desktop/login.rs) uses two users.

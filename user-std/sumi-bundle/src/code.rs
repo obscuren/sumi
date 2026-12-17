@@ -2,6 +2,8 @@
 //! The caller keeps each original immutable handle until process creation.
 use crate::{Error, MAX_ITEMS, Result, catalogue::Entry, relative_path};
 use std::collections::BTreeMap;
+mod runtime;
+pub use runtime::Bound;
 pub type Digest = [u8; 32];
 pub const MAX_CODE_BYTES: u64 = 32 << 20;
 const BLOCK: usize = 16384;
@@ -28,12 +30,13 @@ pub struct CodeSet<F> {
     digest: Digest,
     source: Digest,
     dynamic: bool,
+    resolved: bool,
 }
 fn append(h: &mut blake3::Hasher, part: &[u8]) {
     h.update(&(part.len() as u64).to_le_bytes());
     h.update(part);
 }
-fn inspect<F: Frozen>(f: &F) -> Result<bool> {
+fn headers<F: Frozen>(f: &F) -> Result<Vec<u8>> {
     let mut header = [0; 64];
     f.read_exact(0, &mut header)?;
     let length = sumi_elf::headers_len(&header).map_err(|_| Error::Invalid("ELF header"))?;
@@ -42,9 +45,7 @@ fn inspect<F: Frozen>(f: &F) -> Result<bool> {
     }
     let mut bytes = vec![0; length];
     f.read_exact(0, &mut bytes)?;
-    let image =
-        sumi_elf::parse_headers(&bytes, f.size()).map_err(|_| Error::Invalid("ELF image"))?;
-    Ok(image.interp)
+    Ok(bytes)
 }
 impl<F: Frozen> CodeSet<F> {
     pub fn verify(entry: &Entry, objects: impl IntoIterator<Item = (String, F)>) -> Result<Self> {
@@ -72,7 +73,15 @@ impl<F: Frozen> CodeSet<F> {
         let mut block = vec![0; BLOCK];
         let mut dynamic = false;
         for (path, f) in &sorted {
-            let interp = inspect(f)?;
+            let head = headers(f)?;
+            let parse = if path == &main {
+                sumi_elf::parse_headers
+            } else {
+                sumi_elf::parse_library
+            };
+            let interp = parse(&head, f.size())
+                .map_err(|_| Error::Invalid("ELF image"))?
+                .interp;
             if path == &main {
                 dynamic = interp
             } else if interp {
@@ -95,6 +104,7 @@ impl<F: Frozen> CodeSet<F> {
             source: entry.source,
             digest: *hasher.finalize().as_bytes(),
             dynamic,
+            resolved: false,
         })
     }
     pub fn source(&self) -> Digest {

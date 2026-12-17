@@ -12,7 +12,7 @@ pub(super) const KEY: u64 = 1 << 63;
 pub(super) struct Pending {
     pub(super) ticket: Ticket,
     entry: Entry,
-    program: Program,
+    program: sumi_bundle::code::Bound<Program>,
     id: Review,
     prompt: Prompt,
     check: Check,
@@ -117,8 +117,9 @@ impl Driver {
         &mut self,
         ticket: Ticket,
         entry: Entry,
-        program: Program,
+        program: sumi_bundle::code::Bound<Program>,
         intent: Intent,
+        placement: Option<appd::checkpoint::Entry>,
     ) -> Result<(), Error> {
         let r = self.registry.get(&entry.location).ok_or(Error::Invalid)?;
         let requested = scopes(&entry)?;
@@ -133,22 +134,25 @@ impl Driver {
             declared: requested.clone(),
             requested,
             ceiling: Rights::from([Scope::Overlay, Scope::Desktop, Scope::Geometry(None)]),
-            interactive: matches!(intent, Intent::Launch | Intent::New | Intent::Documents),
+            interactive: placement.is_none()
+                && matches!(intent, Intent::Launch | Intent::New | Intent::Documents),
         };
         match self.access.policy.check(check.clone(), clock_get()) {
-            Response::Allowed(rights) => self.launch(ticket, entry, program, mask(&rights)?),
+            Response::Allowed(rights) => {
+                self.launch(ticket, entry, program, mask(&rights)?, placement)
+            }
             Response::Review(id)
-                if self.access.pending.is_none() && self.access.optional.is_none() =>
+                if placement.is_none()
+                    && self.picker.is_none()
+                    && self.access.pending.is_none()
+                    && self.access.optional.is_none() =>
             {
                 let (_, missing) = self.access.policy.pending(id).ok_or(Error::Invalid)?;
-                let explanation = entry
-                    .manifest
-                    .permissions
-                    .essential
-                    .values()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" · ");
+                let explanation = appd::policy::review::explanation(
+                    missing,
+                    &entry.manifest.permissions.essential,
+                )
+                .ok_or(Error::AccessDenied)?;
                 let q = wire::Review {
                     token: wire::Token {
                         session: id.session,
@@ -202,8 +206,7 @@ impl Driver {
             Ok(wire::Choice::Deny) => Choice::Deny,
             _ => Choice::Cancel,
         };
-        let current = pin_static(self.root, &entry, 8 << 20, deadline_after(STARTUP))
-            .is_ok_and(|set| set.digest() == check.who.code && set.source() == check.manifest);
+        let current = self.current(&entry, &check);
         let mut result = Outcome::Cancelled;
         if current {
             let response = self
@@ -216,7 +219,7 @@ impl Driver {
                 Response::Allowed(rights) => {
                     if let Ok(bits) = mask(&rights)
                         && self.broker.hold(ticket, deadline_after(STARTUP)).is_ok()
-                        && self.launch(ticket, entry, program, bits).is_ok()
+                        && self.launch(ticket, entry, program, bits, None).is_ok()
                     {
                         return;
                     }
@@ -238,8 +241,9 @@ impl Driver {
         &mut self,
         ticket: Ticket,
         entry: Entry,
-        program: Program,
+        program: sumi_bundle::code::Bound<Program>,
         bits: u16,
+        placement: Option<appd::checkpoint::Entry>,
     ) -> Result<(), Error> {
         let r = self.registry.get(&entry.location).ok_or(Error::Invalid)?;
         let subject = Subject {
@@ -248,10 +252,17 @@ impl Driver {
             code: r.code,
         };
         let until = deadline_after(STARTUP);
-        let data = self.access.policy.list().map(|_| self.access.dir.as_path());
+        let data = self
+            .access
+            .policy
+            .data_root(self.desktop.is_some(), &self.access.dir)
+            .map_err(|_| Error::AccessDenied)?;
+        let root = self
+            .applications(entry.location.origin, until)
+            .map_err(|_| Error::AccessDenied)?;
         let (narrow, scratch) = crate::files::view(
             self.view,
-            self.root,
+            root.as_ref().map(raw).unwrap_or(self.root),
             &entry.location.directory,
             data,
             &subject.installation,
@@ -262,7 +273,24 @@ impl Driver {
             Some(sumi_proto::app::Event::Context(Intent::Login))
         ))
         .then_some((self.view, bits));
-        let mut child = ChildJob::start(
+        let (exchange, clipboard) = if self.desktop.is_some() && window.is_some() {
+            let (a, b) = sumi_rt::channel_create()?;
+            (Some(own(a)), Some(own(b)))
+        } else {
+            (None, None)
+        };
+        let mut bookmark = None;
+        if window.is_some()
+            && self.desktop.is_some()
+            && entry.manifest.lifecycle.restore_documents
+            && desktop::reopen::settings().documents
+        {
+            let mut id = [0; 32];
+            if random_get(&mut id).is_ok() && id != [0; 32] {
+                bookmark = Some(id);
+            }
+        }
+        let mut child = ChildJob::interactive(
             self.parent,
             program,
             &entry.manifest.application.executable,
@@ -270,9 +298,18 @@ impl Driver {
             window,
             ticket,
             &mut self.broker,
+            Interactive {
+                clipboard,
+                bookmark,
+                previous: bookmark.and_then(|_| placement.and_then(|p| p.document)),
+                placement: placement.map(|p| p.placement),
+            },
         )?;
         child.scratch = Some(scratch);
         child.watch(raw(&self.port), true)?;
+        if let (Some(d), Some(end)) = (&mut self.desktop, exchange) {
+            d.clients.attach_application(&child, raw(&self.port), end)?;
+        }
         self.access.live.insert(
             ticket.instance,
             (subject, if window.is_some() { bits } else { 0 }),

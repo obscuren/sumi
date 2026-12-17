@@ -207,7 +207,7 @@ impl Console {
 /// The QEMU command shared by every mode (machine, serial, firmware, the ESP and the virtio
 /// disk), for a machine with `cores` cores booting from `files`. A reset ends QEMU
 /// (`-no-reboot`), so a kernel that resets the machine never boots twice by accident.
-fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
+pub(crate) fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
     machine_command(root, files, cores, false)
 }
 
@@ -230,6 +230,7 @@ fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) ->
         return cmd;
     }
     let mut cmd = Command::new(emulator(Guest::X86));
+    crate::gpu::devices(&mut cmd, Guest::X86);
     cmd.current_dir(root)
         .args([
             "-machine",
@@ -237,7 +238,7 @@ fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) ->
             "-cpu",
             "max",
             "-m",
-            "512M",
+            crate::desktop_memory::selected().qemu(),
             "-smp",
             &cores.to_string(),
             // Multi-threaded TCG: the vCPUs run truly in parallel on host threads, so races
@@ -546,6 +547,12 @@ pub enum Step<'a> {
     /// Send this command to the QEMU monitor (HMP) once the steps before it are met; the
     /// run needs a monitor socket. Consecutive commands go [`MONITOR_GAP`] apart.
     Monitor(&'a str),
+    /// Capture a fresh PPM. If requested, repeat only this command until
+    /// the specified pixels match or the step or run deadline expires.
+    Screendump {
+        capture: &'a Path,
+        wait_for: Option<PixelMatch<'a>>,
+    },
     /// Type this text on the QEMU monitor once the steps before it are met: one `sendkey` a
     /// character ([`type_keys`]: printable ASCII and `\n` for Return), each held
     /// [`TYPE_HOLD_MS`] and [`TYPE_GAP`] apart (plan 7d Task 4, ruling L26).
@@ -584,6 +591,114 @@ pub enum Step<'a> {
     Forbid { tag: &'a str, text: &'a str },
     /// Ends the `Forbid` window with the same `(tag, text)`; met as soon as it is reached.
     Allow { tag: &'a str, text: &'a str },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelMatch<'a> {
+    pub reference: PixelSource<'a>,
+    pub from: (usize, usize),
+    pub to: (usize, usize),
+    pub alternate: Option<(usize, usize)>,
+    pub size: (usize, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelSource<'a> {
+    Screenshot(&'a Path),
+    Complement {
+        reference: &'a Path,
+        previous: &'a Path,
+    },
+    Solid([u8; 3]),
+}
+
+impl PixelMatch<'_> {
+    /// The previous capture can show either target, or both. Wait for
+    /// any missing region rather than accepting the same region twice.
+    fn complements(
+        &self,
+        reference: &[u8],
+        previous: &[u8],
+        capture: &[u8],
+    ) -> Result<bool, String> {
+        let left = Self {
+            alternate: None,
+            ..*self
+        };
+        let right = Self {
+            to: self.alternate.ok_or("missing alternate pixel target")?,
+            ..left
+        };
+        let a = left.matches(reference, previous)?;
+        let b = right.matches(reference, previous)?;
+        let x = left.matches(reference, capture)?;
+        let y = right.matches(reference, capture)?;
+        Ok((a || b) && (x || y) && (a || x) && (b || y))
+    }
+
+    fn matches(&self, reference: &[u8], capture: &[u8]) -> Result<bool, String> {
+        if let Some(to) = self.alternate {
+            let first = PixelMatch {
+                alternate: None,
+                ..*self
+            };
+            let second = PixelMatch { to, ..first };
+            return Ok(first.matches(reference, capture)? | second.matches(reference, capture)?);
+        }
+        if let PixelSource::Solid(rgb) = self.reference {
+            let (w, h, actual) = ppm(capture)?;
+            let (x, y) = self.to;
+            if self.size != (1, 1) || x >= w || y >= h {
+                return Err("invalid single-pixel comparison".into());
+            }
+            let at = 3 * (y * w + x);
+            return Ok(actual[at..at + 3] == rgb);
+        }
+        let (w, h, expected) = ppm(reference)?;
+        let (cw, ch, actual) = ppm(capture)?;
+        let (width, height) = self.size;
+        if (w, h) != (cw, ch)
+            || width == 0
+            || height == 0
+            || [self.from, self.to].iter().any(|&(x, y)| {
+                x.checked_add(width).is_none_or(|right| right > w)
+                    || y.checked_add(height).is_none_or(|bottom| bottom > h)
+            })
+        {
+            return Err(format!(
+                "invalid pixel comparison for {w}x{h} and {cw}x{ch}"
+            ));
+        }
+        Ok((0..height).all(|row| {
+            let start = |(x, y)| 3 * ((y + row) * w + x);
+            let a = start(self.from);
+            let b = start(self.to);
+            expected[a..a + 3 * width] == actual[b..b + 3 * width]
+        }))
+    }
+}
+
+fn check_screendump(
+    capture: &Path,
+    wait_for: Option<PixelMatch<'_>>,
+    answer: &str,
+) -> Result<bool, String> {
+    if !answer.trim().is_empty() {
+        return Err(format!("screendump failed: {}", answer.trim()));
+    }
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
+    let pixels = read(capture)?;
+    match wait_for {
+        Some(check) => match check.reference {
+            PixelSource::Screenshot(path) => check.matches(&read(path)?, &pixels),
+            PixelSource::Complement {
+                reference,
+                previous,
+            } => check.complements(&read(reference)?, &read(previous)?, &pixels),
+            PixelSource::Solid(_) => check.matches(&[], &pixels),
+        },
+        None => ppm(&pixels).map(|_| true),
+    }
 }
 
 /// The `sendkey` commands that type `text`: one a character, held [`TYPE_HOLD_MS`], or the
@@ -664,7 +779,7 @@ pub struct Monitor {
     stream: std::os::unix::net::UnixStream,
 }
 
-/// How long [`Monitor::connect`] waits for QEMU to open its socket, and a command for its
+/// How long [`Monitor::connect_within`] waits for QEMU to open its socket, and a command for its
 /// answer.
 const MONITOR_WAIT: Duration = Duration::from_secs(10);
 
@@ -683,13 +798,7 @@ pub const TYPE_GAP: Duration = Duration::from_millis(50);
 const MONITOR_PROMPT: &str = "(qemu) ";
 
 impl Monitor {
-    /// Connects to the monitor at `path`, retrying until QEMU has opened it (for up to 10 s),
-    /// and reads its greeting.
-    pub fn connect(path: &Path) -> Result<Monitor, String> {
-        Self::connect_within(path, MONITOR_WAIT)
-    }
-
-    /// [`Monitor::connect`], waiting up to `wait` for the socket.
+    /// Allow up to `wait` for the monitor socket and its greeting.
     fn connect_within(path: &Path, wait: Duration) -> Result<Monitor, String> {
         let deadline = Instant::now() + wait;
         let stream = loop {
@@ -705,27 +814,32 @@ impl Monitor {
             }
         };
         let mut monitor = Monitor { stream };
-        monitor.until_prompt()?;
+        monitor.until_prompt(deadline)?;
         Ok(monitor)
     }
 
     /// Sends `command` (one line) and returns the monitor's answer, up to its next prompt
     /// (ANSI stripped; the echoed command included).
-    pub fn command(&mut self, command: &str) -> Result<String, String> {
+    fn command_until(&mut self, command: &str, deadline: Instant) -> Result<String, String> {
         use std::io::Write;
         if command.contains(['\n', '\r']) {
             return Err(format!("a monitor command is one line: {command:?}"));
         }
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or("monitor timed out")?;
+        self.stream
+            .set_write_timeout(Some(left))
+            .map_err(|e| format!("monitor: {e}"))?;
         self.stream
             .write_all(format!("{command}\n").as_bytes())
             .map_err(|e| format!("monitor: cannot send {command:?}: {e}"))?;
-        self.until_prompt()
+        self.until_prompt(deadline)
     }
 
-    /// Reads until the prompt (for up to 10 s); what came before it.
-    fn until_prompt(&mut self) -> Result<String, String> {
+    /// Reads until the prompt or the command's deadline.
+    fn until_prompt(&mut self, deadline: Instant) -> Result<String, String> {
         use std::io::Read;
-        let deadline = Instant::now() + MONITOR_WAIT;
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
@@ -1064,6 +1178,9 @@ impl<'a> Script<'a> {
     fn monitor_commands(&self) -> Option<Result<Vec<String>, String>> {
         match self.steps.get(self.next) {
             Some(Step::Monitor(command)) => Some(Ok(vec![command.to_string()])),
+            Some(Step::Screendump { capture, .. }) => {
+                Some(Ok(vec![format!("screendump {}", capture.display())]))
+            }
             Some(Step::Secret(Protected(text))) => Some(type_keys(text).map_err(|_| "invalid protected input".to_string())),
             Some(Step::Type(text)) => Some(
                 type_keys(text).map_err(|c| format!("step {}: no key types {c:?}", self.next + 1)),
@@ -1223,7 +1340,7 @@ pub const QUIET: Quiet = Quiet {
 
 /// [`run_until`] with its own [`Quiet`].
 #[allow(clippy::too_many_arguments)]
-fn run_watched(
+pub(crate) fn run_watched(
     mut cmd: Command,
     script: &[Step],
     fail_on: &[(&str, &str)],
@@ -1245,10 +1362,33 @@ fn run_watched(
     let out = child.stdout.take().ok_or("qemu has no stdout")?;
     let (tx, rx) = mpsc::channel();
     // Ends when QEMU's stdout closes (it exited or was killed).
+    let pid = child.id();
+    let args = cmd
+        .get_args()
+        .filter_map(|s| s.to_str())
+        .collect::<Vec<_>>();
+    let device = if args.iter().any(|s| s.starts_with("virtio-gpu-pci,")) {
+        "virtio"
+    } else if args.iter().any(|s| s.starts_with("bochs-display,")) {
+        "bochs"
+    } else {
+        "vga"
+    };
+    if let Some(accel) = args.windows(2).find(|a| a[0] == "-accel") {
+        let accel = accel[1].split(',').next().unwrap_or_default();
+        eprintln!("xtask: graphics device={device} accel={accel}");
+    }
     let echo = console.clone();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&line).trim_end().to_owned();
+            if (crate::gpu::checking() && line.contains("scanout bench"))
+                || (line.contains("windowd")
+                    && (line.contains("bench ") || line.contains("stress mixed "))
+                    && (line.ends_with(" begin") || line.contains(" frames=")))
+            {
+                crate::gpu::sample(pid, &line);
+            }
             echo.line(&line);
             if tx.send(strip_ansi(&line)).is_err() {
                 break;
@@ -1274,7 +1414,7 @@ fn run_watched(
     let mut within: Option<(Instant, u64, usize)> = None;
     // A `NotWithin` step's bound: (not before, its seconds, the step it bounds).
     let mut not_within: Option<(Instant, u64, usize)> = None;
-    let result = loop {
+    let result = 'watch: loop {
         if let Some(pause) = script.take_pause() {
             next_send = next_send.max(Instant::now() + pause);
             continue;
@@ -1307,43 +1447,68 @@ fn run_watched(
             };
             let gap = script.monitor_gap();
             let secret = matches!(script.steps.get(script.next), Some(Step::Secret(_)));
-            let mut failed = None;
+            let dump = match script.steps[script.next] {
+                Step::Screendump { capture, wait_for } => Some((capture, wait_for)),
+                _ => None,
+            };
+            let until = within.map_or(deadline, |(at, _, _)| at.min(deadline));
             for command in &commands {
                 let command = command.as_str();
                 // Each command its gap ([`MONITOR_GAP`], or [`TYPE_GAP`] for a typed key)
                 // after the last; none waits after itself, so a `NotWithin` step's clock starts
                 // as the last key goes.
+                if dump.is_some() && next_send >= until {
+                    break 'watch Err("timed out waiting for screen pixels".into());
+                }
                 std::thread::sleep(next_send.saturating_duration_since(Instant::now()));
+                if let Some((path, _)) = dump {
+                    // A missing or failed HMP write must never reuse an old image.
+                    if let Err(e) = std::fs::remove_file(path)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        break 'watch Err(format!("cannot remove {}: {e}", path.display()));
+                    }
+                }
+                let now = Instant::now();
+                let wait = if dump.is_some() {
+                    MONITOR_WAIT.min(until.saturating_duration_since(now))
+                } else {
+                    MONITOR_WAIT
+                };
                 let sent = match (&mut connected, monitor) {
-                    (Some(m), _) => m.command(command),
-                    (None, Some(path)) => Monitor::connect(path).and_then(|mut m| {
-                        let answer = m.command(command);
+                    (Some(m), _) => m.command_until(command, now + wait),
+                    (None, Some(path)) => Monitor::connect_within(path, wait).and_then(|mut m| {
+                        let answer = m.command_until(command, now + wait);
                         connected = Some(m);
                         answer
                     }),
                     (None, None) => Err("a Monitor step, but no monitor socket".into()),
                 };
-                match sent {
-                    Ok(answer) => {
-                        // The monitor echoes the command as it is typed (redrawn per
-                        // keystroke): its answer is what follows the last echo.
-                        let answer = answer
-                            .rsplit_once(command)
-                            .map_or(answer.as_str(), |(_, a)| a);
-                        if !secret {
-                            console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
+                let answer = match sent {
+                    Ok(answer) => answer,
+                    Err(_) if secret => break 'watch Err("protected input failed".into()),
+                    Err(e) => break 'watch Err(e),
+                };
+                // The monitor echoes the command as it is typed (redrawn per
+                // keystroke): its answer is what follows the last echo.
+                let answer = answer
+                    .rsplit_once(command)
+                    .map_or(answer.as_str(), |(_, a)| a);
+                if !secret {
+                    console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
+                }
+                last_sent = Instant::now();
+                next_send = last_sent + gap;
+                if let Some((path, wait_for)) = dump {
+                    match check_screendump(path, wait_for, answer) {
+                        Err(e) => break 'watch Err(e),
+                        Ok(_) if Instant::now() >= until => {
+                            break 'watch Err("timed out waiting for screen pixels".into());
                         }
-                        last_sent = Instant::now();
-                        next_send = last_sent + gap;
-                    }
-                    Err(e) => {
-                        failed = Some(if secret { "protected input failed".into() } else { e });
-                        break;
+                        Ok(false) => continue 'watch,
+                        Ok(true) => {}
                     }
                 }
-            }
-            if let Some(e) = failed {
-                break Err(e);
             }
             script.sent();
             continue;
@@ -1489,6 +1654,83 @@ pub fn ppm(ppm: &[u8]) -> Result<(usize, usize, &[u8]), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_wait_compares_every_rgb_byte_at_the_requested_offsets() {
+        let check = PixelMatch {
+            reference: PixelSource::Screenshot(Path::new("original.ppm")),
+            alternate: None,
+            from: (0, 0),
+            to: (1, 0),
+            size: (2, 2),
+        };
+        let reference = b"P6\n3 2\n255\nabcdef...ghijkl...";
+        let capture = b"P6\n3 2\n255\n---abcdef---ghijkl";
+        assert_eq!(check.matches(reference, reference), Ok(false));
+        assert_eq!(check.matches(reference, capture), Ok(true));
+        let either = PixelMatch {
+            alternate: Some((0, 0)),
+            ..check
+        };
+        assert_eq!(either.matches(reference, reference), Ok(true));
+        assert_eq!(either.matches(reference, capture), Ok(true));
+        for (one, two) in [(reference, capture), (capture, reference)] {
+            assert_eq!(either.complements(reference, one, one), Ok(false));
+            assert_eq!(either.complements(reference, one, two), Ok(true));
+        }
+        let mut wrong = *capture;
+        *wrong.last_mut().unwrap() ^= 1;
+        assert_eq!(check.matches(reference, &wrong), Ok(false));
+    }
+
+    #[test]
+    fn pixel_wait_rejects_bad_images_and_rectangles() {
+        let check = PixelMatch {
+            reference: PixelSource::Screenshot(Path::new("original.ppm")),
+            alternate: None,
+            from: (0, 0),
+            to: (0, 0),
+            size: (1, 1),
+        };
+        let image = b"P6\n1 1\n255\nabc";
+        let solid = PixelMatch {
+            reference: PixelSource::Solid(*b"abc"),
+            ..check
+        };
+        assert_eq!(solid.matches(&[], image), Ok(true));
+        assert_eq!(solid.matches(&[], b"P6\n1 1\n255\nxyz"), Ok(false));
+        assert!(
+            PixelMatch {
+                to: (0, 1),
+                ..solid
+            }
+            .matches(&[], image)
+            .is_err()
+        );
+        assert!(check.matches(image, b"P6\n2 1\n255\nabcdef").is_err());
+        assert!(check.matches(image, b"P6\n1 1\n255\nab").is_err());
+        assert!(check.matches(b"", image).is_err());
+        for invalid in [
+            PixelMatch {
+                size: (0, 1),
+                ..check
+            },
+            PixelMatch {
+                size: (1, 2),
+                ..check
+            },
+            PixelMatch {
+                from: (1, 0),
+                ..check
+            },
+            PixelMatch {
+                to: (0, usize::MAX),
+                ..check
+            },
+        ] {
+            assert!(invalid.matches(image, image).is_err());
+        }
+    }
 
     #[test]
     fn each_boot_directory_has_its_own_files() {
@@ -2336,11 +2578,12 @@ mod tests {
             }
             commands
         });
-        let mut m = Monitor::connect(&path).unwrap();
-        let answer = m.command("info status").unwrap();
+        let mut m = Monitor::connect_within(&path, MONITOR_WAIT).unwrap();
+        let mut command = |text| m.command_until(text, Instant::now() + MONITOR_WAIT);
+        let answer = command("info status").unwrap();
         assert!(answer.contains("VM status: running"), "{answer:?}");
-        assert!(m.command("info status").unwrap().contains("running"));
-        assert!(m.command("two\nlines").is_err());
+        assert!(command("info status").unwrap().contains("running"));
+        assert!(command("two\nlines").is_err());
         drop(m);
         assert_eq!(qemu.join().unwrap(), ["info status", "info status"]);
         let _ = std::fs::remove_dir_all(&dir);

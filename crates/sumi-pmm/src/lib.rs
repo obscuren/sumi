@@ -119,18 +119,53 @@ impl<'a> FrameAllocator<'a> {
         let start = (self.hint / 64) as usize;
         for step in 0..self.plane {
             let w = (start + step) % self.plane;
-            let free_bits = !self.bitmap[w];
-            if free_bits != 0 {
-                let b = u64::from(free_bits.trailing_zeros());
-                let i = w as u64 * 64 + b;
-                debug_assert!(i < self.frames, "pmm: padding bit {i} was free");
-                self.bitmap[w] |= 1 << b;
-                self.free -= 1;
-                self.hint = i + 1;
-                return Some((self.base + i) * FRAME_SIZE);
+            if let Some(addr) = self.take_word(w, 0) {
+                return Some(addr);
             }
         }
         None
+    }
+
+    /// Take the lowest free frame starting at or above a physical byte address.
+    /// Like alloc, advance the next-fit hint on success. Never wrap to lower frames.
+    pub fn alloc_at_or_above(&mut self, addr: u64) -> Option<u64> {
+        let first = addr.div_ceil(FRAME_SIZE).saturating_sub(self.base);
+        if first >= self.frames {
+            return None;
+        }
+        let start = (first / 64) as usize;
+        self.take_word(start, first % 64)
+            .or_else(|| (start + 1..self.plane).find_map(|w| self.take_word(w, 0)))
+    }
+
+    fn take_word(&mut self, w: usize, skip: u64) -> Option<u64> {
+        let free_bits = !self.bitmap[w] & (u64::MAX << skip);
+        if free_bits == 0 {
+            return None;
+        }
+        let b = u64::from(free_bits.trailing_zeros());
+        let i = w as u64 * 64 + b;
+        debug_assert!(i < self.frames, "pmm: padding bit {i} was free");
+        self.bitmap[w] |= 1 << b;
+        self.free -= 1;
+        self.hint = i + 1;
+        Some((self.base + i) * FRAME_SIZE)
+    }
+
+    /// Does any managed frame, including a reservation, overlap this byte range?
+    pub fn manages_any(&self, start: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let first = (start / FRAME_SIZE).max(self.base);
+        let last = start
+            .saturating_add(len)
+            .div_ceil(FRAME_SIZE)
+            .min(self.base + self.frames);
+        (first..last).any(|f| {
+            let i = f - self.base;
+            self.bitmap[self.plane + (i / 64) as usize] & (1 << (i % 64)) != 0
+        })
     }
 
     pub fn free(&mut self, addr: u64) -> Result<(), FreeError> {
@@ -194,6 +229,48 @@ mod tests {
         }
         v.sort();
         v
+    }
+
+    #[test]
+    fn high_probe_seeds_next_fit_across_a_large_reserved_gap() {
+        let boundary = 1u64 << 32;
+        let high = boundary + 1024 * FRAME_SIZE;
+        let regions = [r(FRAME_SIZE, FRAME_SIZE), r(high, FRAME_SIZE)];
+        let (mut storage, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut storage);
+        assert_eq!(a.alloc_at_or_above(boundary), Some(high));
+        a.free(high).unwrap();
+        assert_eq!(a.alloc(), Some(high));
+        assert_eq!(a.alloc(), Some(FRAME_SIZE));
+        assert_eq!(a.alloc(), None);
+    }
+
+    #[test]
+    fn high_frames_skip_holes_reservations_and_low_bits_in_the_same_word() {
+        let boundary = 1u64 << 32;
+        let regions = [
+            r(boundary - 3 * FRAME_SIZE, 2 * FRAME_SIZE),
+            r(boundary + FRAME_SIZE, 3 * FRAME_SIZE),
+        ];
+        let (mut storage, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut storage);
+        assert!(!a.manages_any(boundary - FRAME_SIZE, 2 * FRAME_SIZE));
+        assert!(a.manages_any(boundary, FRAME_SIZE + 1));
+        assert!(!a.manages_any(boundary + FRAME_SIZE, 0));
+        assert_eq!(a.free(boundary), Err(FreeError::NotManaged));
+        let kept = boundary + FRAME_SIZE;
+        a.reserve(kept, 1);
+        let before = a.free_frames();
+        let high = a.alloc_at_or_above(boundary).unwrap();
+        assert_eq!(high, kept + FRAME_SIZE);
+        assert_eq!(a.free_frames(), before - 1);
+        assert_eq!(a.alloc_at_or_above(high + 1), Some(high + FRAME_SIZE));
+        assert_eq!(a.alloc_at_or_above(boundary), None);
+        assert_eq!(a.alloc_at_or_above(u64::MAX), None);
+        assert_eq!(a.alloc(), Some(boundary - 3 * FRAME_SIZE));
+        a.free(high).unwrap();
+        assert_eq!(a.alloc_at_or_above(boundary), Some(high));
+        assert!(a.is_allocated(kept));
     }
 
     #[test]

@@ -17,6 +17,9 @@ name = "fude"
 path = "src/main.rs"
 
 [dependencies]
+sumi-exchange = { path = "../user-std/sumi-exchange" }
+sumi-bundle = { path = "../user-std/sumi-bundle" }
+sumi-elf = { path = "../crates/sumi-elf" }
 sumi-proto = { path = "../crates/sumi-proto" }
 brush-core = { path = "../third_party/brush/brush-core" }
 brush-builtins = { path = "../third_party/brush/brush-builtins" }

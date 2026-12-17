@@ -438,30 +438,132 @@ const DESKTOP_CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/policy.conf", "user/testconf/policy.conf"),
 ];
 
-/// Read the optional service only for the image that contains its binary.
-pub(crate) fn desktop_services(base: &str, which: Ramdisk) -> String {
-    match which {
-        Ramdisk::Graphical => {
-            let base = base
-                .replace("[service dispd]", "[service dispd]\nargs = graphical")
-                // Six HD console screens belong to dispd. Pixel loans and
-                // the F6 buffer are charged through their clients' quotas.
-                .replace("frames:19456 max_priority:24", "frames:16384 max_priority:24");
-            format!(
-                "{base}\n{}",
-                include_str!("../../user/testconf/desktop-login.conf")
-            )
-        }
-        Ramdisk::Terminal => format!(
-            "{base}\n{}",
-            include_str!("../../user/testconf/desktop-terminal.conf")
-        ),
-        Ramdisk::Desktop => format!(
-            "{base}\n{}",
-            include_str!("../../user/testconf/desktop-window.conf")
-        ),
-        _ => base.to_owned(),
+/// The graph with authenticated login reserves an additional 3,072 pages
+/// for the session. On the smaller x86 VirtIO image the remaining 2,250
+/// seat pages cover two normal images or one HD image. The conservative
+/// profile retains the same clients, copy credits and restart reserves.
+#[derive(Clone, Copy)]
+struct DesktopBudget {
+    expanded: bool,
+    display: u64,
+    window: u64,
+    clients: u64,
+}
+impl DesktopBudget {
+    fn active(graphical: bool, guest: crate::guest::Guest) -> Self {
+        Self::new(
+            graphical,
+            guest,
+            crate::gpu::enabled(),
+            crate::desktop_memory::selected(),
+        )
     }
+
+    fn new(
+        graphical: bool,
+        guest: crate::guest::Guest,
+        virtio: bool,
+        memory: crate::desktop_memory::Memory,
+    ) -> Self {
+        let compact = memory == crate::desktop_memory::Memory::Low
+            && graphical
+            && virtio
+            && guest == crate::guest::Guest::X86;
+        let expanded = graphical && memory == crate::desktop_memory::Memory::EightGiB;
+        Self {
+            expanded,
+            display: if virtio { 17_920 } else { 16_384 },
+            window: if compact {
+                11_320
+            } else if expanded {
+                27_000
+            } else {
+                13_570
+            },
+            clients: if expanded {
+                36_352
+            } else if graphical {
+                10_056
+            } else {
+                6_984
+            },
+        }
+    }
+
+    fn compact(self) -> bool {
+        self.window == 11_320
+    }
+
+    fn floor(self) -> u64 {
+        // Five console slots, log screen, devd and the other jobs' margin.
+        let fixed = 5 * 5120 + 7168 + 4096 + 16_384;
+        (fixed + self.display + self.window + self.clients).max(91_008)
+    }
+}
+
+pub(crate) fn desktop_floor(graphical: bool, guest: crate::guest::Guest) -> u64 {
+    DesktopBudget::active(graphical, guest)
+        .floor()
+        .max(crate::desktop_memory::selected().minimum_frames())
+}
+
+pub(crate) fn compact_login(guest: crate::guest::Guest) -> bool {
+    DesktopBudget::active(true, guest).compact()
+}
+
+/// The inventory reader uses the plain profile. Guest-specific changes
+/// below affect quotas and flags only, never the program list.
+pub(crate) fn desktop_services(base: &str, which: Ramdisk) -> String {
+    let budget = DesktopBudget::new(
+        which == Ramdisk::Graphical,
+        crate::guest::Guest::X86,
+        false,
+        crate::desktop_memory::Memory::Low,
+    );
+    desktop_profile(base, which, budget)
+}
+
+fn desktop_profile(base: &str, which: Ramdisk, budget: DesktopBudget) -> String {
+    let extra = match which {
+        Ramdisk::Graphical => include_str!("../../user/testconf/desktop-login.conf"),
+        Ramdisk::Terminal => include_str!("../../user/testconf/desktop-terminal.conf"),
+        Ramdisk::Desktop => include_str!("../../user/testconf/desktop-window.conf"),
+        Ramdisk::DesktopControl => "",
+        _ => return base.to_owned(),
+    };
+    let graphical = which == Ramdisk::Graphical;
+    let mut base = base.replace(
+        "frames:16384 max_priority:24",
+        &format!("frames:{} max_priority:24", budget.display),
+    );
+    if graphical {
+        let args = if budget.compact() {
+            "graphical compact-seat"
+        } else {
+            "graphical"
+        };
+        base = base.replace(
+            "[service dispd]",
+            &format!("[service dispd]\nargs = {args}"),
+        );
+    }
+    let extra = if budget.expanded {
+        extra
+            .replace(
+                "[service windowd]",
+                "[service windowd]\nargs = --desktop-capacity",
+            )
+            .replace(
+                "kernel_bytes:34M frames:13570",
+                &format!("kernel_bytes:94M frames:{}", budget.window),
+            )
+    } else {
+        extra.replace(
+            "frames:13570 processes:1",
+            &format!("frames:{} processes:1", budget.window),
+        )
+    };
+    format!("{base}\n{extra}")
 }
 
 const DESKTOP_SYSTEM: &str = "user/testconf/desktop-system.conf";
@@ -469,8 +571,29 @@ const DESKTOP_SYSTEM: &str = "user/testconf/desktop-system.conf";
 /// Use exactly the same generated service text for assembly and the
 /// program inventory check. Only the isolated image gets test clients.
 pub(crate) fn service_text(src: &str, text: &str, which: Ramdisk) -> String {
+    service_profile(src, text, which, crate::desktop_memory::selected())
+}
+
+fn service_profile(
+    src: &str,
+    text: &str,
+    which: Ramdisk,
+    memory: crate::desktop_memory::Memory,
+) -> String {
     match (src, which) {
         ("user/testconf/desktop.conf", _) => desktop_services(text, which),
+        (DESKTOP_SYSTEM, Ramdisk::Graphical)
+            if memory == crate::desktop_memory::Memory::EightGiB =>
+        {
+            text.replace(
+                "[service logind]",
+                "[service logind]\nargs = graphical --desktop-capacity",
+            )
+            .replace(
+                "kernel_bytes:24M frames:65536",
+                "kernel_bytes:52M frames:101888",
+            )
+        }
         (DESKTOP_SYSTEM, Ramdisk::Graphical) => text
             .replace("[service logind]", "[service logind]\nargs = graphical")
             // Increase the aggregate cap by exactly the unreserved
@@ -577,6 +700,9 @@ fn kernel_cargo(
     if ktest {
         cmd.args(["--features", "ktest"]);
     }
+    if crate::desktop_memory::selected() == crate::desktop_memory::Memory::EightGiB {
+        cmd.args(["--features", "desktop-capacity"]);
+    }
     Ok((cmd, programs.ramdisk, programs.sys))
 }
 
@@ -645,12 +771,13 @@ fn ramdisk_for(
         let mut data = fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
         if matches!(
             which,
-            Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal
+            Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal | Ramdisk::DesktopControl
         ) && path == "etc/services.conf"
         {
-            let services = desktop_services(
+            let services = desktop_profile(
                 std::str::from_utf8(&data).map_err(|e| e.to_string())?,
                 which,
+                DesktopBudget::active(which == Ramdisk::Graphical, guest),
             );
             data = if which == Ramdisk::Graphical && !local {
                 desktop::scripted_services(&services)
@@ -658,6 +785,11 @@ fn ramdisk_for(
                 services
             }
             .into_bytes();
+        }
+        if (crate::gpu::enabled() || crate::gpu::checking())
+            && !matches!(which, Ramdisk::Services | Ramdisk::Kura)
+        {
+            crate::gpu::configure(path, &mut data)?;
         }
         if path == "etc/console.conf" {
             data = resolve_console_conf(&data, || image_zone(root))
@@ -758,6 +890,54 @@ fn only_the_shutdown_boot_delays_kura_commits() {
     );
 }
 impl Image {
+    /// Extend only the disposable terminal image. The application is never
+    /// part of the checkout's system volume or an interactive login image.
+    pub(crate) fn sdk_bundle(
+        &mut self,
+        name: &str,
+        entries: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let mut out = Writer::new();
+        let mut changed = false;
+        for entry in sumi_initrd::Archive::new(&self.initrd).entries() {
+            let entry = entry.map_err(|e| format!("{e:?}"))?;
+            let path = entry.path();
+            if path == "etc/services.conf" {
+                let config = std::str::from_utf8(entry.data).map_err(|e| e.to_string())?;
+                if config.matches("\nargs = terminal\n").count() != 1 {
+                    return Err("expected terminal test service".into());
+                }
+                let config = config.replace("\nargs = terminal\n", "\nargs = sdk\n");
+                changed = true;
+                out.add_file(path, config.as_bytes())
+            } else if matches!(entry.kind, sumi_initrd::EntryKind::Dir) {
+                out.add_dir(path)
+            } else {
+                out.add_file(path, entry.data)
+            }
+            .map_err(|e| format!("{path}: {e:?}"))?;
+        }
+        if !changed {
+            return Err("missing SDK test services".into());
+        }
+        let mut dirs = BTreeSet::new();
+        for (file, bytes) in entries {
+            let path = format!("applications/{name}.app/{file}");
+            for (end, _) in path.match_indices('/') {
+                let dir = &path[..end];
+                if dirs.insert(dir.to_owned()) {
+                    out.add_dir(dir).map_err(|e| format!("{dir}: {e:?}"))?;
+                }
+            }
+            out.add_file(&path, &bytes)
+                .map_err(|e| format!("{path}: {e:?}"))?;
+        }
+        self.initrd = out.finish();
+        self.initrd
+            .resize(self.initrd.len().next_multiple_of(PAGE), 0);
+        Ok(())
+    }
+
     /// Reuse the compiled login system. Change just the first-stage service arguments.
     pub fn shutdown_test(&self) -> Result<Self, String> {
         let mut out = Writer::new();
@@ -943,19 +1123,36 @@ fn compile_with(
     // the file, so the copies cost no space or time.)
     let images = root.join("target/sumi/images");
     fs::create_dir_all(&images).map_err(|e| format!("cannot create {}: {e}", images.display()))?;
+    // Limine keeps the x86 ELF resident. DWARF alone can consume the
+    // headroom for a second HD seat image during a terminal resize.
+    // Keep the full build for the debugger and use a distinct boot copy
+    // so compiling the other concurrent test images cannot replace it.
+    let terminal = !ktest && which == Ramdisk::Terminal;
     let kernel = images.join(if ktest {
         "sumi-kernel.ktest"
+    } else if terminal {
+        "sumi-kernel.terminal"
     } else {
         "sumi-kernel"
     });
     remove_file(&kernel)?;
     let built = root.join("target/kernel/x86_64-unknown-none/release/sumi-kernel");
-    fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
+    if terminal {
+        let objcopy = crate::doctor::LlvmTools::find()?
+            .ar
+            .with_file_name("llvm-objcopy");
+        run(Command::new(objcopy)
+            .arg("--strip-debug")
+            .arg(&built)
+            .arg(&kernel))?;
+    } else {
+        fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
+    }
     let made = made_files(root, accounts)?;
     let made_sys = system_data(root, which)?;
     let interactive = accounts == crate::accounts::Source::GraphicalOwner;
     let initrd = ramdisk(root, &programs, which, interactive, &made)?;
-    validate_desktop(which, &initrd, &made_sys, interactive)?;
+    validate_desktop(which, &initrd, &made_sys, crate::guest::Guest::X86, interactive)?;
     let sys = sys_files(
         &sys_programs,
         &made_sys,
@@ -993,6 +1190,7 @@ fn validate_desktop(
     which: Ramdisk,
     initrd: &[u8],
     made_sys: &[(String, Vec<u8>)],
+    guest: crate::guest::Guest,
     local: bool,
 ) -> Result<(), String> {
     if which == Ramdisk::Graphical {
@@ -1006,6 +1204,8 @@ fn validate_desktop(
             !local,
             std::str::from_utf8(first).map_err(|e| e.to_string())?,
             std::str::from_utf8(second).map_err(|e| e.to_string())?,
+            DesktopBudget::active(true, guest),
+            crate::gpu::enabled(),
         )?;
     }
     Ok(())
@@ -1085,7 +1285,7 @@ fn arm_contents(
     let made = made_files(root, crate::accounts::source(which, local))?;
     let initrd = ramdisk_for(root, &built.ramdisk, which, local, &made, guest)?;
     let made_sys = system_data(root, which)?;
-    validate_desktop(which, &initrd, &made_sys, local)?;
+    validate_desktop(which, &initrd, &made_sys, crate::guest::Guest::Arm, local)?;
     let game = doom
         .map(|game| crate::doom::image_files(root, game, guest))
         .transpose()?
@@ -1310,34 +1510,113 @@ mod tests {
     }
 
     #[test]
-    fn graphical_caps_preserve_five_console_slots_and_the_frame_margin() {
+    fn desktop_caps_preserve_five_console_slots_and_the_frame_margin() {
+        use crate::desktop_memory::Memory;
+        for memory in [Memory::Low, Memory::EightGiB] {
+            check_desktop_caps(memory);
+        }
+    }
+
+    fn check_desktop_caps(memory: crate::desktop_memory::Memory) {
+        use crate::desktop_memory::Memory;
         use sumi_config::Amount;
         let base = include_str!("../../user/testconf/desktop.conf");
-        let text = desktop_services(base, Ramdisk::Graphical);
-        let second = service_text(DESKTOP_SYSTEM, include_str!("../../user/testconf/desktop-system.conf"), Ramdisk::Graphical);
-        let (mut config, late) = sumi_config::two_stage(&text, &second).unwrap();
-        config.nodes.extend(late.nodes);
-        let node = |name: &str| config.nodes.iter().find(|n| n.name == name).unwrap();
-        let frames = |name: &str| match node(name).limits.frames {
-            Some(Amount::Exact(n)) => n,
-            _ => panic!("expected a fixed cap for {name}"),
-        };
-        let login = &node("logind").limits;
-        let desktop = frames("logind") - 65536;
-        assert_eq!(desktop, 10056);
-        assert!(frames("dispd") >= 6 * 2194 + 1792);
-        assert_eq!(frames("dispd") + desktop, 19456 + 6984);
-        assert_eq!(node("dispd").limits.reserve_frames, Some(Amount::Exact(4096)));
-        assert_eq!(login.kernel_bytes, Some(Amount::Exact(52 << 20)));
-        assert_eq!(login.reserve_frames, Some(Amount::Exact(12648)));
-        assert_eq!(login.reserve_kernel_bytes, Some(Amount::Exact(7 << 20)));
-        let total = desktop
-            + frames("devd")
-            + frames("dispd")
-            + frames("windowd")
-            + frames("logscreen")
-            + (1..=5).map(|i| frames(&format!("console{i}"))).sum::<u64>();
-        assert!(total + 16384 <= 91008);
+        for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
+            for gpu in [false, true] {
+                for which in [Ramdisk::Graphical, Ramdisk::Terminal, Ramdisk::Desktop] {
+                    let graphical = which == Ramdisk::Graphical;
+                    let budget = DesktopBudget::new(graphical, guest, gpu, memory);
+                    let text = desktop_profile(base, which, budget);
+                    let second = service_profile(
+                        DESKTOP_SYSTEM,
+                        include_str!("../../user/testconf/desktop-system.conf"),
+                        which,
+                        memory,
+                    );
+                    let text = crate::gpu::display_config(&text, gpu, false).unwrap();
+                    if graphical {
+                        desktop::check_profile(false, &text, &second, budget, gpu).unwrap();
+                        let scripted = desktop::scripted_services(&text);
+                        desktop::check_profile(true, &scripted, &second, budget, gpu).unwrap();
+                    }
+                    let (mut config, late) = sumi_config::two_stage(&text, &second).unwrap();
+                    config.nodes.extend(late.nodes);
+                    let node = |name: &str| config.nodes.iter().find(|n| n.name == name).unwrap();
+                    let frames = |name: &str| match node(name).limits.frames {
+                        Some(Amount::Exact(n)) => n,
+                        _ => panic!("expected a fixed cap for {name}"),
+                    };
+                    let small = graphical
+                        && guest == crate::guest::Guest::X86
+                        && gpu
+                        && memory == Memory::Low;
+                    let expanded = graphical && memory == Memory::EightGiB;
+                    let cap = if small {
+                        11_320
+                    } else if expanded {
+                        27_000
+                    } else {
+                        13_570
+                    };
+                    assert_eq!(frames("windowd"), cap);
+                    assert_eq!(
+                        node("windowd").limits.kernel_bytes,
+                        Some(Amount::Exact(if expanded { 94 << 20 } else { 34 << 20 }))
+                    );
+                    assert_eq!(
+                        node("windowd")
+                            .args
+                            .iter()
+                            .any(|a| a == "--desktop-capacity"),
+                        expanded
+                    );
+                    assert_eq!(
+                        node("dispd").args.iter().any(|a| a == "compact-seat"),
+                        small
+                    );
+                    assert_eq!(frames("dispd"), budget.display);
+                    assert!(frames("dispd") >= 6 * 2194 + 1792 + if gpu { 2400 } else { 0 });
+                    assert_eq!(
+                        node("dispd").limits.reserve_frames,
+                        Some(Amount::Exact(4096))
+                    );
+                    let clients = if graphical {
+                        let login = &node("logind").limits;
+                        assert_eq!(login.kernel_bytes, Some(Amount::Exact(52 << 20)));
+                        assert_eq!(login.reserve_frames, Some(Amount::Exact(12648)));
+                        assert_eq!(login.reserve_kernel_bytes, Some(Amount::Exact(7 << 20)));
+                        frames("logind") - 65536
+                    } else {
+                        frames("appd")
+                            + if which == Ramdisk::Desktop {
+                                frames("windowtest")
+                            } else {
+                                0
+                            }
+                    };
+                    assert_eq!(clients, budget.clients);
+                    let total = clients
+                        + frames("devd")
+                        + frames("dispd")
+                        + frames("windowd")
+                        + frames("logscreen")
+                        + (1..=5).map(|i| frames(&format!("console{i}"))).sum::<u64>();
+                    assert!(total + 16_384 <= budget.floor());
+                    assert!(
+                        budget.floor()
+                            <= if memory == Memory::EightGiB {
+                                7 * 1024 * 1024 * 1024 / 4096
+                            } else if guest == crate::guest::Guest::Arm {
+                                96_000
+                            } else if gpu {
+                                93_000
+                            } else {
+                                94_000
+                            }
+                    );
+                }
+            }
+        }
     }
 
     /// The paths of `files`, in order.

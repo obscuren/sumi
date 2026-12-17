@@ -1,4 +1,4 @@
-//! Kernel heap: a fixed, eagerly mapped region of 64 MiB, handed out by size-class slabs over a
+//! Kernel heap: a fixed, eagerly mapped region of one or two 64 MiB extents, handed out by size-class slabs over a
 //! buddy allocator, so that every allocation and free takes a bounded number of steps however
 //! users fragment it (invariant L7).
 //!
@@ -111,13 +111,16 @@ use crate::object::job::Job;
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
 
 pub const HEAP_START: u64 = 0xFFFF_E000_0000_0000;
-pub const HEAP_SIZE: u64 = 64 << 20;
+// Grow the number of independent order-14 blocks, never the buddy
+// depth. The worst-case allocation and free still take 31 steps.
+const EXTENTS: usize = if cfg!(feature = "desktop-capacity") { 2 } else { 1 };
+pub const HEAP_SIZE: u64 = (EXTENTS as u64) << 26;
 
 /// A slab page, and the unit of the buddy allocator.
 const PAGE: usize = 4096;
 /// Pages in the region.
 const PAGES: usize = HEAP_SIZE as usize / PAGE;
-/// The highest buddy order: one block of `PAGE << TOP` bytes, the whole region.
+/// The highest buddy order: one block of `PAGE << TOP` bytes per extent.
 const TOP: usize = 14;
 const ORDERS: usize = TOP + 1;
 /// The smallest size class; class `c` holds objects of `SMALLEST << c` bytes.
@@ -126,7 +129,7 @@ const CLASSES: usize = 8;
 /// The largest size class.
 const LARGEST: usize = SMALLEST << (CLASSES - 1);
 
-const _: () = assert!(PAGE << TOP == HEAP_SIZE as usize);
+const _: () = assert!((PAGE << TOP) * EXTENTS == HEAP_SIZE as usize);
 // Buddy blocks are aligned to their size as addresses only if the region is.
 const _: () = assert!(HEAP_START.is_multiple_of(HEAP_SIZE));
 // A page link (its number plus one) fits a `u16`, and so does a slab page's object count (at
@@ -1104,7 +1107,9 @@ pub fn init() {
         let mut heap = HEAP.lock();
         assert_eq!(heap.base, 0, "heap: init called twice");
         heap.base = HEAP_START as usize;
-        heap.give_pages(0, TOP);
+        for extent in 0..EXTENTS {
+            heap.give_pages(extent << TOP, TOP);
+        }
     }
     kok!(tag: "heap", "{} MiB at {:#x}", HEAP_SIZE >> 20, HEAP_START);
 }

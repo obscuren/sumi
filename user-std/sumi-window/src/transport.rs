@@ -134,6 +134,23 @@ impl Window {
     }
     /// Takes an owned request channel already removed from bootstrap.
     pub fn direct_from(request_channel: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
+        Self::direct_open(request_channel, title, w, h, false)
+    }
+    /// Direct admission with text edits interleaved with their physical keys.
+    #[cfg(feature = "std")]
+    pub fn direct_ordered(title: &str, w: u32, h: u32) -> Result<Self> {
+        let hnd = sumi_rt::bootstrap()
+            .take("direct")
+            .ok_or(sumi_proto::UNAVAILABLE)?;
+        Self::direct_open(hnd, title, w, h, true)
+    }
+    fn direct_open(
+        request_channel: Handle,
+        title: &str,
+        w: u32,
+        h: u32,
+        ordered: bool,
+    ) -> Result<Self> {
         let startup = Owned(request_channel);
         let request = direct::open();
         channel_write(startup.0, &request, &[]).map_err(from_error)?;
@@ -155,7 +172,7 @@ impl Window {
         }
         let raw = endpoint.0;
         core::mem::forget(endpoint);
-        Self::connect(raw, title, w, h)
+        Self::open(raw, title, w, h, false, ordered)
     }
     /// Takes ownership of a reserved endpoint, including on failure.
     pub fn connect(endpoint: Handle, title: &str, w: u32, h: u32) -> Result<Self> {

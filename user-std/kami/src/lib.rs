@@ -1,0 +1,309 @@
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
+//! Declarative, UI-thread owned windows for Sumi.
+pub mod document;
+pub use document::DocumentApp;
+mod menu;
+mod runtime;
+mod state;
+mod view;
+pub use menu::{Menu, MenuKey, MenuRow};
+pub use runtime::{App, CloseReply, Export, WindowRequest};
+pub use state::{Binding, State};
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::Arc};
+pub use sumi_gfx::{Canvas, Color, Rect, appearance::Snapshot as Environment};
+use sumi_gfx::{appearance::Appearance, text::Text as Fonts};
+pub use sumi_ui::{
+    Direction, Edit, Id,
+    command::{Command, Reject, Schema, Shortcut, Spec},
+    semantics,
+};
+use sumi_ui::{Kind, Node, Tree};
+pub use view::*;
+pub mod prelude {
+    pub use crate::{
+        App, Binding, Button, Column, Command, Dialog, Direction, DocumentApp, Drawing, Edit,
+        FileTree, Menu, MenuKey, Row, Scene, Scroll, Split, State, Tab, Text, TextEditor, View,
+    };
+}
+#[derive(Debug)]
+pub enum Error {
+    Control(sumi_ui::Error),
+    Platform(i32),
+    NoWindow,
+    Host,
+}
+impl From<sumi_ui::Error> for Error {
+    fn from(e: sumi_ui::Error) -> Self {
+        Self::Control(e)
+    }
+}
+impl From<i32> for Error {
+    fn from(e: i32) -> Self {
+        Self::Platform(e)
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Default)]
+struct History {
+    undo: Vec<String>,
+    redo: Vec<String>,
+}
+#[derive(Default)]
+struct Controls {
+    views: BTreeMap<Id, View>,
+    paths: BTreeMap<(Id, bool, u64), Id>,
+}
+impl Controls {
+    fn add(
+        &mut self,
+        commands: &sumi_ui::command::Commands,
+        old: &Controls,
+        tree: &mut Tree,
+        next: &mut Id,
+        (parent, index): (Id, usize),
+        mut v: View,
+    ) -> Result<()> {
+        let path = (parent, v.key.is_some(), v.key.unwrap_or(index as u64));
+        if self.paths.contains_key(&path) {
+            return Err(sumi_ui::Error::Identity.into());
+        }
+        let id = if let Some(&id) = old
+            .paths
+            .get(&path)
+            .filter(|id| v.compatible(&old.views[id]))
+        {
+            id
+        } else {
+            *next = next.checked_add(1).ok_or(sumi_ui::Error::Limit)?;
+            *next
+        };
+        self.paths.insert(path, id);
+        if let Some(command) = &v.toolbar {
+            v.label = commands
+                .get(command)
+                .ok_or(sumi_ui::Error::Invalid)?
+                .label()
+                .to_owned();
+        }
+        tree.add(
+            parent,
+            Node::new(id, v.kind)
+                .interactive_canvas(v.interactive_canvas())
+                .label(&v.label)
+                .grow(v.grow)
+                .padding(v.padding),
+        )?;
+        if let Some(b) = &v.field {
+            tree.set_value(id, &b.get())?;
+        }
+        if let Some(selection) = &v.selected {
+            tree.items(
+                id,
+                &v.rows
+                    .iter()
+                    .map(|(i, l)| (*i, l.as_str()))
+                    .collect::<Vec<_>>(),
+            )?;
+            tree.highlight(id, &selection.get())?;
+        }
+        for (i, child) in std::mem::take(&mut v.children).into_iter().enumerate() {
+            self.add(commands, old, tree, next, (id, i), child)?;
+        }
+        self.views.insert(id, v);
+        Ok(())
+    }
+}
+/// Move this ticket to a worker and deliver it with the result on the UI thread.
+pub struct Work(Arc<()>);
+pub struct Scene {
+    build: Box<dyn Fn(&Environment) -> View>,
+    env: Rc<Environment>,
+    dirty: Rc<Cell<bool>>,
+    controls: Controls,
+    tree: Tree,
+    next: Id,
+    size: (u32, u32, u8),
+    fonts: Fonts,
+    generation: Arc<()>,
+    closed: bool,
+    history: BTreeMap<Id, History>,
+    clipboard: String,
+    commands: sumi_ui::command::Commands,
+    popup: Option<menu::Popup>,
+    redraw: bool,
+    command_press: Option<menu::Press>,
+    secondary: Option<(Id, i32, i32)>,
+}
+impl Scene {
+    pub fn new(build: impl Fn(&Environment) -> View + 'static) -> Self {
+        Self {
+            build: Box::new(build),
+            env: Appearance::new(1).snapshot(),
+            dirty: Rc::new(Cell::new(true)),
+            controls: Controls::default(),
+            tree: Tree::new(1, Kind::Column).unwrap(),
+            next: 1,
+            size: (0, 0, 1),
+            fonts: Fonts::default(),
+            generation: Arc::new(()),
+            closed: false,
+            history: BTreeMap::new(),
+            clipboard: String::new(),
+            commands: menu::defaults(),
+            popup: None,
+            redraw: false,
+            command_press: None,
+            secondary: None,
+        }
+    }
+    pub fn work(&self) -> Work {
+        Work(self.generation.clone())
+    }
+    pub fn complete(&self, work: Work, apply: impl FnOnce()) -> bool {
+        if self.closed || !Arc::ptr_eq(&self.generation, &work.0) {
+            return false;
+        }
+        apply();
+        true
+    }
+    pub fn change_document(&mut self) {
+        self.generation = Arc::new(());
+        self.cancel();
+        self.history.clear();
+        self.dirty.set(true)
+    }
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.cancel();
+        self.dirty = Rc::new(Cell::new(false))
+    }
+    pub fn environment(&mut self, env: Rc<Environment>) {
+        self.env = env;
+        self.dirty.set(true)
+    }
+    pub fn update(&mut self, w: u32, h: u32, scale: u8) -> Result<bool> {
+        if self.closed {
+            return Ok(false);
+        }
+        let rebuild = self.dirty.get();
+        if rebuild {
+            let dirty = Rc::new(Cell::new(false));
+            let mut controls = Controls::default();
+            let mut tree = Tree::new(1, Kind::Column)?;
+            state::track(&dirty, || {
+                controls.add(
+                    &self.commands,
+                    &self.controls,
+                    &mut tree,
+                    &mut self.next,
+                    (1, 0),
+                    (self.build)(&self.env),
+                )
+            })?;
+            tree.retain_controls(&self.tree);
+            let request = controls.views.iter().find(|(id, v)| {
+                v.autofocus
+                    && (tree.focused().is_none()
+                        || self.controls.views.get(id).is_none_or(|old| !old.autofocus))
+            });
+            if let Some((&id, _)) = request {
+                tree.focus(id)?;
+            } else if self.controls.views.is_empty()
+                && let Some((&id, _)) = controls.views.iter().find(|(_, v)| v.interactive_canvas())
+            {
+                tree.focus(id)?;
+            }
+            tree.layout(w, h, scale, &self.env)?;
+            // A rebind may retire an editor even when the caller reused a key.
+            if self
+                .controls
+                .views
+                .iter()
+                .any(|(id, v)| v.field.is_some() && !controls.views.contains_key(id))
+            {
+                self.generation = Arc::new(());
+            }
+            self.history
+                .retain(|&id, _| tree.value(id).is_some() && tree.value(id) == self.tree.value(id));
+            self.tree = tree;
+            self.controls = controls;
+            self.dirty = dirty;
+            self.popup = None;
+            self.command_press = None;
+            self.secondary = None;
+        } else if self.size != (w, h, scale) {
+            self.tree.layout(w, h, scale, &self.env)?;
+            self.cancel();
+        }
+        self.size = (w, h, scale);
+        let damage = self.tree.take_damage().is_some();
+        Ok(std::mem::take(&mut self.redraw) || rebuild || damage)
+    }
+    pub fn paint(&mut self, c: &mut Canvas<'_>, active: bool) -> Result<()> {
+        self.tree
+            .paint(c, &mut self.fonts, &self.env, active, |id, r, c| {
+                if let Some(draw) = &self.controls.views[&id].draw {
+                    draw(r, c)
+                }
+            })?;
+        if let Some(menu) = &self.popup {
+            menu.paint(c, &mut self.fonts, &self.env)?
+        }
+        Ok(())
+    }
+    pub fn tree(&self) -> &Tree {
+        &self.tree
+    }
+    pub fn id(&self, key: Id) -> Option<Id> {
+        self.controls
+            .views
+            .iter()
+            .find(|(_, v)| v.key == Some(key))
+            .map(|(&id, _)| id)
+    }
+    pub fn focus(&mut self, id: Id) -> Result<()> {
+        self.dismiss();
+        Ok(self.tree.focus(id)?)
+    }
+    pub fn focused(&self) -> Option<Id> {
+        self.tree.focused()
+    }
+    pub fn selection(&self, id: Id) -> Option<&str> {
+        self.tree.selection(id)
+    }
+    pub fn edit(&mut self, e: Edit<'_>) -> Result<()> {
+        if self.closed {
+            return Err(Error::NoWindow);
+        }
+        self.dismiss();
+        let id = self.focused().ok_or(sumi_ui::Error::Inactive)?;
+        let v = &self.controls.views[&id];
+        let binding = v.field.as_ref().ok_or(sumi_ui::Error::Invalid)?;
+        if v.readonly && !matches!(e, Edit::Move(..) | Edit::SelectAll) {
+            return Err(sumi_ui::Error::Inactive.into());
+        }
+        let before = binding.get();
+        if self.tree.value(id) != Some(&before) {
+            return Err(sumi_ui::Error::Inactive.into());
+        }
+        self.tree.edit(e)?;
+        let after = self.tree.value(id).unwrap();
+        if before != after {
+            let h = self.history.entry(id).or_default();
+            if h.undo.len() >= 64 {
+                h.undo.remove(0);
+            }
+            h.undo.push(before);
+            h.redo.clear();
+            binding.set(after.to_owned());
+        }
+        Ok(())
+    }
+    pub fn cancel(&mut self) {
+        self.dismiss();
+        self.command_press = None;
+        self.secondary = None;
+        self.tree.reset()
+    }
+}
