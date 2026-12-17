@@ -2,6 +2,8 @@
 //! recovery. Only reads on a published writable view can enqueue work.
 
 pub(crate) mod queue;
+mod worker;
+pub use worker::{RepairProgress, RepairWorker};
 
 use crate::{Disk, Pool, format::STAGE6, health::Cut};
 

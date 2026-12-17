@@ -2,11 +2,10 @@
 //! Keep just one cut for all pending observations and no file contents.
 
 use crate::{FileRange, ReplicaFault, ReplicaFinding, format::BlockPtr, health::Cut};
-use alloc::collections::VecDeque;
+use alloc::{collections::VecDeque, sync::Arc};
 
 const LIMIT: usize = 64;
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Request {
     pub cut: Cut,
@@ -18,6 +17,9 @@ pub(crate) struct Queue {
     cut: Option<Cut>,
     pending: VecDeque<ReplicaFinding>,
     rescan: bool,
+    // A worker must never transfer a proof between two mounts, even if
+    // both show an identical cut, pointer, request and pool identity.
+    session: Option<Arc<()>>,
 }
 
 impl Queue {
@@ -59,7 +61,23 @@ impl Queue {
         }
     }
 
-    #[cfg(test)]
+    pub(crate) fn session(&mut self) -> Arc<()> {
+        self.session.get_or_insert_with(|| Arc::new(())).clone()
+    }
+
+    pub(crate) fn owns(&self, session: &Arc<()>) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, session))
+    }
+
+    pub(crate) fn front(&self) -> Option<Request> {
+        Some(Request {
+            cut: self.cut?,
+            finding: *self.pending.front()?,
+        })
+    }
+
     pub(crate) fn pop(&mut self) -> Option<Request> {
         Some(Request {
             cut: self.cut?,

@@ -62,7 +62,7 @@ pub mod purge;
 pub mod quota;
 pub mod recovery;
 mod repair;
-pub use repair::RepairStatus;
+pub use repair::{RepairProgress, RepairStatus, RepairWorker};
 mod ring;
 mod snapshot;
 mod space;

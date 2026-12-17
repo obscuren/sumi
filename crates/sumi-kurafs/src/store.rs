@@ -27,6 +27,9 @@ use crate::{BLOCK, Damage, DamageKind, Disk, DiskError, Error, Event};
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod rewrite;
+pub(crate) use rewrite::Rewrite;
+
 /// The pool's disk, its chunks and their allocation state.
 pub(crate) struct Store<D: Disk> {
     disk: D,

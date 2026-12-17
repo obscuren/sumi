@@ -1,0 +1,229 @@
+//! Run one deferred repair across foreground dispatch turns. A job owns
+//! its read-only view. Every turn checks that the original queue, cut and
+//! head still match. No publication lock or writable handle spans turns.
+
+use super::queue::Request;
+use crate::{
+    Disk, Error, Event, ObjKind, Pool, VolId,
+    data::{decode_extent, extent_key},
+    format::{KIND_DATA, STAGE6},
+    health::Cut,
+    pool::{checked_header, read_ledger},
+    snapshot::View,
+    store::Rewrite,
+};
+use alloc::{boxed::Box, sync::Arc};
+use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
+
+/// No outcome other than Verified represents an acknowledged physical repair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepairProgress {
+    Idle,
+    Checking,
+    Stale,
+    Blocked,
+    AlreadyGood,
+    NoSource,
+    Verified,
+}
+
+struct Job {
+    session: Arc<()>,
+    request: Request,
+    proof: Pin<Box<dyn Future<Output = Result<bool, Error>>>>,
+}
+
+/// A single ongoing repair. Dropping the worker cancels its proof and
+/// leaves the request queued. The next worker starts from fresh evidence.
+#[derive(Default)]
+pub struct RepairWorker {
+    job: Option<Job>,
+}
+
+impl RepairWorker {
+    /// Advance up to 64 proof checkpoints, then at most one serialized
+    /// repair and readback. The disk clone must provide a read handle to
+    /// the same backing device, as for Pool::recovery_read_view.
+    pub fn step<D: Disk + Clone + 'static>(
+        &mut self,
+        pool: &mut Pool<D>,
+        budget: usize,
+    ) -> Result<RepairProgress, Error> {
+        pool.writable()?;
+        if !(1..=crate::CheckSteps::MAX_BUDGET).contains(&budget) {
+            return Err(Error::Invalid);
+        }
+        let head = pool.store.repairs.front();
+        if let Some(job) = &self.job
+            && (head != Some(job.request)
+                || !pool.store.repairs.owns(&job.session)
+                || pool.uncommitted())
+        {
+            self.job = None;
+            return Ok(RepairProgress::Stale);
+        }
+        let Some(request) = head else {
+            return Ok(RepairProgress::Idle);
+        };
+        if !STAGE6 || pool.uncommitted() || pool.has_background_work() {
+            return Ok(RepairProgress::Blocked);
+        }
+        if self.job.is_none() {
+            let mut view = match pool.repair_read_view() {
+                Ok(view) => view,
+                Err(Error::Busy) => return Ok(RepairProgress::Blocked),
+                Err(e) => return Err(e),
+            };
+            self.job = Some(Job {
+                session: pool.store.repairs.session(),
+                request,
+                proof: Box::pin(async move {
+                    view.repair_authority(&request.finding.pointer).await?;
+                    match view.confirm_file(request) {
+                        Ok(()) => Ok(true),
+                        Err(Error::Busy | Error::NotFound) => Ok(false),
+                        Err(e) => Err(e),
+                    }
+                }),
+            });
+        }
+        let job = self.job.as_mut().ok_or(Error::Invalid)?;
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..budget {
+            if let Poll::Ready(result) = job.proof.as_mut().poll(&mut cx) {
+                self.job = None;
+                // From this point through flush and readback the original
+                // pool is exclusively borrowed. No yield or foreground work.
+                pool.store.repairs.pop();
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        pool.store.repairs.require_rescan();
+                        return Ok(RepairProgress::Stale);
+                    }
+                    Err(e) => {
+                        // This was an ownership or admission failure on an
+                        // unchanged cut. No more mutations until a checked
+                        // reopen, even if the foreground is still active.
+                        pool.failed = true;
+                        return if matches!(e, Error::Disk(crate::DiskError::Gone)) {
+                            Err(e)
+                        } else {
+                            Ok(RepairProgress::Blocked)
+                        };
+                    }
+                }
+                return pool.complete_repair(request);
+            }
+        }
+        Ok(RepairProgress::Checking)
+    }
+}
+
+impl<D: Disk> Pool<D> {
+    /// Bind an observation from a file read to the exact published file
+    /// version. The ownership walk has checked the trees independently.
+    fn confirm_file(&mut self, request: Request) -> Result<(), Error> {
+        let f = request.finding;
+        if Cut::of(self)? != request.cut || f.commit != self.last_commit() {
+            return Err(Error::Busy);
+        }
+        let Some(file) = f.file else {
+            return if f.pointer.kind == KIND_DATA {
+                Err(Error::Busy)
+            } else {
+                Ok(())
+            };
+        };
+        let id = self
+            .vols
+            .live
+            .iter()
+            .find_map(|(&id, v)| (v.uuid == file.volume).then_some(id))
+            .ok_or(Error::Busy)?;
+        let root = match file.snapshot {
+            None => None,
+            Some(number) => {
+                let s = self
+                    .history
+                    .catalogue
+                    .rows
+                    .get(&(id, number))
+                    .ok_or(Error::Busy)?;
+                if s.drain.is_some() || s.volume != file.volume {
+                    return Err(Error::Busy);
+                }
+                Some(s.root)
+            }
+        };
+        let view = View {
+            vol: VolId(id),
+            root,
+        };
+        let inode = self.view_inode(view, file.object)?;
+        if inode.kind != ObjKind::File
+            || inode.data_gen != file.data_generation
+            || inode.size != file.length
+            || inode.uid != file.owner
+            || file.offset >= inode.size
+        {
+            return Err(Error::Busy);
+        }
+        let bytes = self
+            .view_get(view, &extent_key(file.object, file.offset))?
+            .ok_or(Error::Busy)?;
+        if decode_extent(file.offset, &bytes) != Ok(f.pointer) {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    fn complete_repair(&mut self, request: Request) -> Result<RepairProgress, Error> {
+        let f = request.finding;
+        let device = *self.selected_device()?;
+        if Cut::of(self)? != request.cut
+            || self.uncommitted()
+            || self.ring.blind()
+            || self.space_rebuilt.is_some()
+            || !self.store.space().held().is_empty()
+            || checked_header(self.store.disk_mut()) != Ok(self.label)
+            || read_ledger(
+                self.store.disk_mut(),
+                &self.label,
+                device,
+                crate::Mode::ReadWrite,
+            )
+            .is_err()
+        {
+            self.failed = true;
+            return Ok(RepairProgress::Blocked);
+        }
+        match self.store.rewrite_twin(&f.pointer, f.fault) {
+            Ok(Rewrite::Verified) => {
+                self.events.push(Event::Repaired {
+                    addr: f.pointer.addr,
+                });
+                Ok(RepairProgress::Verified)
+            }
+            Ok(Rewrite::AlreadyGood(other)) => {
+                if let Some(new_fault) = other {
+                    self.store.repairs.observe(f.pointer, new_fault, f.file);
+                }
+                Ok(RepairProgress::AlreadyGood)
+            }
+            Ok(Rewrite::NoSource) => {
+                self.store.repairs.require_rescan();
+                Ok(RepairProgress::NoSource)
+            }
+            Err(e) => {
+                // In doubt, prohibit all further mutations until reopen.
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+}

@@ -11,6 +11,7 @@ mod history;
 mod pool;
 mod recovery;
 mod repair_authority;
+mod repair_worker;
 mod snapshot;
 mod soak;
 mod space;
