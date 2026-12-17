@@ -508,3 +508,71 @@ mod background {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn shared_document_close_votes_reach_the_last_window_dispatcher_once() {
+    use sumi::lifecycle::{Dispatcher, Event, Launch};
+
+    let mut files = Files::default();
+    let mut app = App::default();
+    let first = app.launch(1).unwrap();
+    let second = app.show(View { window: 2, ..first }).unwrap();
+    edit(&mut app, first.document);
+
+    // Closing the extra view must not trigger the last window's dirty prompt.
+    let detach = ready(app.begin(Close::Window(second.window)).unwrap());
+    app.commit(detach).unwrap();
+    assert_eq!(app.views(), &[first]);
+
+    let mut dispatcher = Dispatcher::<()>::new(Launch {
+        reason: sumi::Intent::Direct,
+        instance: None,
+        generation: 1,
+        window: first.window,
+    });
+    while dispatcher.poll().is_some() {}
+    dispatcher.opened();
+    assert_eq!(dispatcher.poll(), Some(Event::DidOpen(first.window)));
+    let close = Close::Window(first.window);
+    let ask = |d: &mut Dispatcher<()>, app: &mut App| {
+        d.close();
+        let Some(Event::ShouldClose(token)) = d.poll() else {
+            panic!()
+        };
+        let progress = app.begin(close).unwrap();
+        assert!(d.decide(token, progress.vote()));
+        d.close();
+        assert_eq!(d.poll(), None);
+        (token, prompt(progress))
+    };
+    let (old, cancelled) = ask(&mut dispatcher, &mut app);
+    let result = app.decide(cancelled, Decision::Cancel, &mut files).unwrap();
+    assert!(dispatcher.decide(old, result.vote()));
+    assert_eq!(dispatcher.poll(), None);
+    assert!(app.model(first.document).unwrap().dirty());
+
+    let (token, retry) = ask(&mut dispatcher, &mut app);
+    assert!(!dispatcher.decide(old, Vote::Allow));
+    assert_eq!(
+        app.decide(cancelled, Decision::Discard, &mut files),
+        Err(Error::Stale)
+    );
+    files.pick = Some(Ok(7));
+    let saved = app.decide(retry, Decision::Save, &mut files).unwrap();
+    assert_eq!(files.commits, 1);
+    assert_eq!(files.files[&7], b"!");
+    assert!(dispatcher.decide(token, saved.vote()));
+    assert_eq!(dispatcher.poll(), Some(Event::WillClose));
+    assert_eq!(app.commit(ready(saved)), Ok(close));
+    dispatcher.destroyed();
+    assert_eq!(dispatcher.poll(), Some(Event::DidClose(first.window)));
+    assert_eq!(dispatcher.poll(), Some(Event::LastWindowClosed));
+    dispatcher.default_action(&Event::LastWindowClosed);
+    let Some(Event::ShouldTerminate(quit)) = dispatcher.poll() else {
+        panic!()
+    };
+    assert!(dispatcher.decide(quit, Vote::Allow));
+    assert_eq!(dispatcher.poll(), Some(Event::WillTerminate));
+    assert!(dispatcher.ended());
+    assert!(app.views().is_empty());
+}

@@ -157,7 +157,7 @@ fn run() -> Result<(), sumi_proto::Status> {
     )
     .map_err(from_error)?;
     channel_read(report, &mut gate, &mut [], &mut info).map_err(from_error)?;
-    if !(1..=11).contains(&gate[0]) {
+    if !(1..=11).contains(&gate[0]) && gate[0] != 13 {
         return Err(BAD_MESSAGE);
     }
     channel_write(
@@ -217,7 +217,7 @@ fn run() -> Result<(), sumi_proto::Status> {
         window.exercise_limits()?;
         channel_write(report, b"pressure checks passed", &[]).map_err(from_error)?;
     }
-    if gate[0] == 7 {
+    if matches!(gate[0], 7 | 13) {
         if !matches!(window.wait()?, Event::Configure(_)) {
             return Err(BAD_MESSAGE);
         }
@@ -226,7 +226,17 @@ fn run() -> Result<(), sumi_proto::Status> {
         paint(frame.pixels(), (w, h), false);
         frame.commit()?;
         while !matches!(window.wait()?, Event::FrameDone(_)) {}
-        channel_write(report, b"wedged", &[]).map_err(from_error)?;
+        let message: &[u8] = if gate[0] == 13 {
+            window.set_shape(&sumi_proto::window::SetShape {
+                bare: true,
+                whole: true,
+                regions: Vec::new(),
+            })?;
+            b"wedged bare"
+        } else {
+            b"wedged"
+        };
+        channel_write(report, message, &[]).map_err(from_error)?;
         let blocked = sumi_rt::port_create().map_err(from_error)?;
         loop {
             sumi_rt::port_wait(blocked, sumi_rt::WAIT_FOREVER).map_err(from_error)?;

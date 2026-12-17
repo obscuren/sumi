@@ -18,6 +18,7 @@ pub const REMEMBERED: u32 = 0x1310;
 pub const PET: u32 = 0x1311;
 pub const TILER: u32 = 0x1312;
 pub const GALLERY: u32 = 0x1313;
+pub const WEDGED_BARE: u32 = 0x131b;
 pub const CONTROL: &str = "/test/window-control";
 pub const BASIC: &str = "/test/window";
 #[cfg(test)]

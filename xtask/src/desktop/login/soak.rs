@@ -46,6 +46,17 @@ pub(super) fn account_changes(sessions: &[(String, String)], large: bool) -> Vec
                 tag: "dispd",
                 text: "protected form Entry",
             },
+            // A shortcut at the greeter must not launch anything in the
+            // next account. Also catch a delayed second terminal at logout.
+            Forbid {
+                tag: "windowd",
+                text: "capacity peak Usage { roots: 1,",
+            },
+            Forbid {
+                tag: "windowd",
+                text: "capacity peak Usage { roots: 2,",
+            },
+            Monitor("sendkey meta_l-ret"),
             Type(if i % 2 == 0 { "guest\n" } else { "shelltest\n" }),
             Secret(qemu::Protected("sumi-test-password\n")),
             Expect {
@@ -54,6 +65,20 @@ pub(super) fn account_changes(sessions: &[(String, String)], large: bool) -> Vec
             },
             frame("launcher shortcuts registered"),
             Pause(460),
+            // Drain fresh serial evidence through a seat round trip. A
+            // pause by itself does not consume output under the guard.
+            Monitor("sendkey ctrl-alt-f12"),
+            Expect {
+                tag: "dispd",
+                text: "front 12 matches its buffer",
+            },
+            Monitor("sendkey ctrl-alt-f6"),
+            frame("desk presented"),
+            Allow {
+                tag: "windowd",
+                text: "capacity peak Usage { roots: 1,",
+            },
+            Pause(200),
             Monitor("sendkey meta_l-ret"),
             frame("capacity peak Usage { roots: 1, children: 0, mapped: 1,"),
             frame("size=720x440 serial=1"),
@@ -77,6 +102,10 @@ pub(super) fn account_changes(sessions: &[(String, String)], large: bool) -> Vec
             Expect {
                 tag: "logind",
                 text: ended,
+            },
+            Allow {
+                tag: "windowd",
+                text: "capacity peak Usage { roots: 2,",
             },
         ]);
     }
@@ -269,6 +298,8 @@ fn alternating_accounts_require_fresh_frames_and_a_full_drain_each_time() {
                 if n % 2 == 0 { 1001 } else { 1002 }
             ),
             "windowd launcher shortcuts registered".into(),
+            "dispd front 12 matches its buffer".into(),
+            "windowd desk presented".into(),
             "windowd capacity peak Usage { roots: 1, children: 0, mapped: 1,".into(),
             "windowd size=720x440 serial=1".into(),
             "windowd size=720x440 serial=1 edit_to_shown=200us".into(),
@@ -286,6 +317,16 @@ fn alternating_accounts_require_fresh_frames_and_a_full_drain_each_time() {
     let lines: Vec<_> = log.iter().map(|line| format!("  1.100 {line}")).collect();
     let mut lines: Vec<_> = lines.iter().map(String::as_str).collect();
     assert_eq!(qemu::replay(&steps, &[], &lines), Ok(true));
+    // A delayed greeter shortcut must fail before the deliberate launch,
+    // or when a second root appears alongside the real terminal.
+    for (index, extra) in [
+        (3, "  1.100 windowd capacity peak Usage { roots: 1,"),
+        (7, "  1.100 windowd capacity peak Usage { roots: 2,"),
+    ] {
+        lines.insert(index, extra);
+        assert!(qemu::replay(&steps, &[], &lines).is_err());
+        lines.remove(index);
+    }
     let saved = lines[1];
     lines[1] = "  1.100 logind desktop session 4 verified (uid 1002)";
     assert_ne!(qemu::replay(&steps, &[], &lines), Ok(true));

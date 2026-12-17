@@ -6,7 +6,7 @@ mod soak;
 // Keep the trusted field focused. A pasted byte or a shortcut routed as
 // text breaks the subsequent password check. A leaked launch or edit
 // must also fail the script before the password is submitted.
-fn challenge_prompt<'a>(pass: qemu::Step<'a>, response: qemu::Step<'a>) -> [qemu::Step<'a>; 9] {
+fn challenge_prompt<'a>(pass: qemu::Step<'a>, response: qemu::Step<'a>) -> [qemu::Step<'a>; 11] {
     use qemu::Step::*;
     [
         Forbid {
@@ -18,6 +18,8 @@ fn challenge_prompt<'a>(pass: qemu::Step<'a>, response: qemu::Step<'a>) -> [qemu
             text: "edit_to_shown=",
         },
         Monitor("sendkey ctrl-v"),
+        Monitor("sendkey meta_l-v"),
+        Monitor("sendkey meta_l-spc"),
         Monitor("sendkey meta_l-ret"),
         Pause(450),
         pass,

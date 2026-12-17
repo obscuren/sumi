@@ -86,6 +86,43 @@ pub(crate) fn faults(place: &Place, image: &image::Image, timeout: u64) -> Resul
             text: "success=false frames=0",
         },
         Pause(350),
+        // The probe acknowledges its frameless shape before it stops
+        // reading. Require keyboard recovery while the job is still alive.
+        Monitor("sendkey q"),
+        Expect {
+            tag: "windowtest",
+            text: "frameless reader mapped",
+        },
+        Forbid {
+            tag: "windowtest",
+            text: "stopping frameless reader",
+        },
+        Monitor("sendkey ctrl-alt-f1"),
+        front("front 1 matches"),
+        Monitor("sendkey ctrl-alt-f2"),
+        front("front 2 matches"),
+        Monitor("sendkey ctrl-alt-f3"),
+        front("front 3 matches"),
+        Monitor("sendkey ctrl-alt-f4"),
+        front("front 4 matches"),
+        Monitor("sendkey ctrl-alt-f5"),
+        front("front 5 matches"),
+        Monitor("sendkey ctrl-alt-f6"),
+        desk("desk presented"),
+        Allow {
+            tag: "windowtest",
+            text: "stopping frameless reader",
+        },
+        Within(8),
+        Expect {
+            tag: "windowtest",
+            text: "stopping frameless reader",
+        },
+        Expect {
+            tag: "windowtest",
+            text: "success=false frames=0 kernel_bytes=0",
+        },
+        Pause(300),
         Monitor("sendkey p"),
         Within(8),
         Expect {
@@ -112,6 +149,16 @@ pub(crate) fn faults(place: &Place, image: &image::Image, timeout: u64) -> Resul
         Monitor("sendkey ctrl-alt-f6"),
         desk("desk presented"),
         desk("client frame 2 pid"),
+        // Exercise the same pending vote on direct compositor death, with
+        // the original stall client still present and the display intact.
+        Monitor("sendkey d"),
+        desk("client frame 1 pid"),
+        Monitor("sendkey n"),
+        Monitor("sendkey f4"),
+        Expect {
+            tag: "windowtest",
+            text: "draft close deferred",
+        },
         Monitor("sendkey shift-f9"),
         init("desktop hang armed pid"),
         Monitor("sendkey ctrl-alt-f1"),
@@ -128,6 +175,15 @@ pub(crate) fn faults(place: &Place, image: &image::Image, timeout: u64) -> Resul
         init("desktop hang stopped pid"),
         init("windowd crashed"),
         desk("desk ready"),
+        // The controller can finish before or after the new desktop starts.
+        Await {
+            tag: "windowtest",
+            text: "desktop lost draft retained stale vote and target refused",
+        },
+        Await {
+            tag: "windowtest",
+            text: "deferred client killed and drained",
+        },
         Pause(450),
         Monitor("sendkey ctrl-alt-f6"),
         desk("desk presented"),
@@ -141,6 +197,16 @@ pub(crate) fn faults(place: &Place, image: &image::Image, timeout: u64) -> Resul
             tag: "windowtest",
             text: "draft close deferred",
         },
+        // Await searches the whole log. Require fresh evidence for the
+        // cascading failure even when cleanup races the restart messages.
+        SeenAfter {
+            tag: "windowtest",
+            text: "desktop lost draft retained stale vote and target refused",
+        },
+        SeenAfter {
+            tag: "windowtest",
+            text: "deferred client killed and drained",
+        },
         Monitor("sendkey ctrl-alt-f11"),
         Expect {
             tag: "fb",
@@ -149,14 +215,6 @@ pub(crate) fn faults(place: &Place, image: &image::Image, timeout: u64) -> Resul
         init("dispd crashed"),
         front("claimed the screen"),
         desk("desk ready"),
-        Await {
-            tag: "windowtest",
-            text: "desktop lost draft retained stale vote and target refused",
-        },
-        Await {
-            tag: "windowtest",
-            text: "deferred client killed and drained",
-        },
         Pause(650),
         Monitor("sendkey ctrl-alt-f6"),
         desk("desk presented"),

@@ -591,6 +591,7 @@ impl Hub {
             (0x3e, LAUNCH),
             (0x16, SLOW),
             (0x17, WEDGED),
+            (0x14, WEDGED_BARE),
             (0x1d, KILL_READ),
             (0x1b, KILL_SUBMITTED),
             (0x13, PRESSURE),

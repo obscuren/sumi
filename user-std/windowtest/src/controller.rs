@@ -189,6 +189,7 @@ fn launch(
         ALPHA => 8,
         PRESSURE => 6,
         WEDGED => 7,
+        WEDGED_BARE => 13,
         DELEGATE | REMEMBERED => 4,
         SLOW => 5,
         TRANSFER => 2,
@@ -294,7 +295,7 @@ fn launch(
             },
         );
         channel_write(h, &bytes, &[])?;
-    } else if mode == WEDGED {
+    } else if matches!(mode, WEDGED | WEDGED_BARE) {
         wait_one(
             report,
             SIG_READABLE | SIG_PEER_CLOSED,
@@ -302,15 +303,23 @@ fn launch(
         )?;
         let mut info = MsgInfo::default();
         channel_read(report, &mut buf, &mut [], &mut info)?;
-        if !binding.matches(&info.stamp) || &buf[..info.bytes as usize] != b"wedged" {
+        let (expected, ready): (&[u8], &str) = if mode == WEDGED_BARE {
+            (b"wedged bare", "frameless reader mapped")
+        } else {
+            (b"wedged", "wedged reader mapped")
+        };
+        if !binding.matches(&info.stamp) || &buf[..info.bytes as usize] != expected {
             return Err(Error::Invalid);
         }
-        let _ = debug_write(log, "wedged reader mapped");
+        let _ = debug_write(log, ready);
         if !matches!(
             port_wait(port, deadline_after(3_000_000_000)),
             Err(Error::TimedOut)
         ) {
             return Err(Error::Invalid);
+        }
+        if mode == WEDGED_BARE {
+            let _ = debug_write(log, "stopping frameless reader");
         }
         job_kill(job.0)?;
         if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
@@ -390,7 +399,7 @@ fn launch(
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
-    if status.success() == (kill || loss || mode == WEDGED) {
+    if status.success() == (kill || loss || matches!(mode, WEDGED | WEDGED_BARE)) {
         let _ = debug_format(
             log,
             format_args!("unexpected exit pid {} status={status:?}", p.pid),
@@ -429,6 +438,20 @@ pub fn main() -> ExitCode {
         }
     }
 }
+
+// A sibling can lose its control channel before the deferred client
+// reports loss. Give that client the same bounded drain on either exit path.
+fn wait_for_loss_report() -> Result<(), Error> {
+    let until = deadline_after(TIMEOUT);
+    while LOSS_PENDING.load(Ordering::Acquire) {
+        if sumi_rt::clock_get() >= until {
+            return Err(Error::TimedOut);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
     let (control, _) = ns::open_wait(view, CONTROL, 0, deadline_after(TIMEOUT))
         .map_err(|_| Error::AccessDenied)?;
@@ -446,13 +469,7 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
         let mut info = MsgInfo::default();
         if let Err(e) = channel_read(control, &mut buf, &mut [], &mut info) {
             if e == Error::PeerClosed {
-                let until = deadline_after(TIMEOUT);
-                while LOSS_PENDING.load(Ordering::Acquire) {
-                    if sumi_rt::clock_get() >= until {
-                        return Err(Error::TimedOut);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+                wait_for_loss_report()?;
             }
             return Err(e);
         }
@@ -481,6 +498,7 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
                 | KILL_SUBMITTED
                 | PRESSURE
                 | WEDGED
+                | WEDGED_BARE
                 | TRANSFER
                 | HOLD
                 | EARLY
@@ -505,7 +523,9 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
                     launch(log, view, parent, port, base, mode, &prev)
                 };
                 if let Err(e) = supervise() {
-                    if e != Error::PeerClosed {
+                    if e == Error::PeerClosed {
+                        let _ = wait_for_loss_report();
+                    } else {
                         let _ = debug_format(log, format_args!("controller stopped {e:?}"));
                     }
                     std::process::exit(1);
