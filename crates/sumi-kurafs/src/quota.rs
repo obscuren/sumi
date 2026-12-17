@@ -182,6 +182,10 @@ pub(crate) struct Trial<'a> {
     writes: BTreeMap<u64, Vec<u8>>,
 }
 impl<'a> Trial<'a> {
+    pub(crate) fn take_writes(&mut self) -> BTreeMap<u64, Vec<u8>> {
+        core::mem::take(&mut self.writes)
+    }
+
     pub(crate) fn into_writes(self) -> BTreeMap<u64, Vec<u8>> {
         self.writes
     }
@@ -288,7 +292,7 @@ impl<D: Disk> Pool<D> {
         Ok(out)
     }
 
-    fn measure(&mut self, v: VolId) -> Result<VolumeUsage, Error> {
+    pub(crate) fn measure(&mut self, v: VolId) -> Result<VolumeUsage, Error> {
         let mut u = VolumeUsage {
             revision: self.last,
             limits: self.limits(v)?,

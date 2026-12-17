@@ -42,7 +42,9 @@ impl Repairs {
                 self.worker = Some(worker);
                 STEP_NS
             }
-            RepairProgress::Verified | RepairProgress::AlreadyGood => STEP_NS,
+            RepairProgress::Verified | RepairProgress::Relocated | RepairProgress::AlreadyGood => {
+                STEP_NS
+            }
             RepairProgress::Idle
             | RepairProgress::Stale
             | RepairProgress::Blocked

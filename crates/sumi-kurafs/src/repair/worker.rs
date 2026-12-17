@@ -19,7 +19,8 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
-/// No outcome other than Verified represents an acknowledged physical repair.
+/// Verified confirms an exact in-place repair. Relocated publishes a
+/// fresh live extent and leaves every historical hold intact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepairProgress {
     Idle,
@@ -29,6 +30,7 @@ pub enum RepairProgress {
     AlreadyGood,
     NoSource,
     Verified,
+    Relocated,
 }
 
 enum Proof {
@@ -251,7 +253,18 @@ impl<D: Disk> Pool<D> {
             .excluded(f.fault.physical, u64::from(f.pointer.blocks))
         {
             self.store.repairs.require_rescan();
-            return Ok(RepairProgress::Blocked);
+            let Some(file) = f.file.filter(|f| f.snapshot.is_none()) else {
+                return Ok(RepairProgress::Blocked);
+            };
+            return match self.evacuate_live(file, f.pointer, source) {
+                Ok(_) => Ok(RepairProgress::Relocated),
+                Err(Error::Busy | Error::NoSpace) if !self.failed => Ok(RepairProgress::Blocked),
+                Err(Error::NotFound) if !self.failed => Ok(RepairProgress::NoSource),
+                Err(e) => {
+                    self.failed = true;
+                    Err(e)
+                }
+            };
         }
         match self.store.rewrite_replica(&f.pointer, f.fault, source) {
             Ok(outcome @ (Rewrite::Verified(other) | Rewrite::AlreadyGood(other))) => {

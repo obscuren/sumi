@@ -115,7 +115,10 @@ fn repeated_failed_readback_retires_the_whole_replica_across_power_loss() {
             (job.target / PAGE, len as u64 / PAGE)
         );
         assert_eq!(entry.reason, reason);
-        assert!(entry.occurrences >= 2);
+        assert_eq!(
+            (entry.occurrences, entry.incident),
+            (2, ledger.generation - 1)
+        );
         let source = job.source as usize;
         assert_eq!(&after.image()[source..source + len], body.as_slice());
 
@@ -129,8 +132,14 @@ fn repeated_failed_readback_retires_the_whole_replica_across_power_loss() {
         assert_eq!(read, body);
         reads_only(&job.disk.borrow_mut().take_attempts());
         let (retry, ops) = job.finish();
-        assert_eq!(retry, Ok(RepairProgress::Blocked));
-        reads_only(&ops);
+        assert_eq!(retry, Ok(RepairProgress::Relocated));
+        assert!(
+            writes(&ops)
+                .iter()
+                .all(|&(at, n)| at + n as u64 <= job.target || at >= job.target + len as u64)
+        );
+        assert_eq!(job.pool.read(job.vol, job.file, 0, &mut read), Ok(len));
+        assert_eq!(read, body);
         assert!(job.pool.repair_status().needs_rescan);
     }
 }

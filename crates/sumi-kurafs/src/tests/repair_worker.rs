@@ -2,6 +2,7 @@
 //! the final repair. Check durable bytes independently of the worker's result.
 #![cfg(feature = "stage6-fixtures")]
 
+mod evacuation;
 mod fallback;
 mod quarantine;
 mod stale;
@@ -452,8 +453,10 @@ fn quarantined_target_forbids_rewrite_but_keeps_verified_twin_readable() {
     assert_eq!(job.pool.read(job.vol, job.file, 0, &mut read), Ok(BLOCK));
     assert_eq!(read, CONTENT);
     let (progress, ops) = job.finish();
-    reads_only(&ops);
-    assert_eq!(progress, Ok(RepairProgress::Blocked));
+    assert_eq!(progress, Ok(RepairProgress::Relocated));
+    assert!(!ops.iter().any(
+        |op| matches!(op,Attempt::Write(at,len) if *at<=job.target && job.target<*at+*len as u64)
+    ));
     assert!(job.pool.repair_status().needs_rescan);
     assert!(!job.pool.is_failed());
     assert_eq!(job.durable(job.source), CONTENT);

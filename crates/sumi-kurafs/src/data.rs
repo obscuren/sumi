@@ -72,6 +72,8 @@
 //! whose blocks the allocator does not hold as allocated, not pending, in a DATA chunk, is not
 //! released: it leaks (the check finds it), and the pool goes on.
 
+mod replace;
+
 use crate::Event;
 use crate::allocator::{Need, Purpose};
 use crate::chunks::ChunkKind;

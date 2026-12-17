@@ -216,6 +216,8 @@
 //! change fails the pool (`settled`). A failed pool's disk holds the last commit that returned
 //! `Ok`, or the one that failed if its slot went through: the owner reopens it.
 
+mod replacement;
+
 use crate::allocator::{Need, Purpose};
 use crate::btree::{NodeCache, NodeRef, Tree};
 use crate::chunks::{CHUNK_MAX, CHUNK_MIN, Chunk, ChunkKind, ChunkMap, DATA_START, DATA_TAIL};
@@ -1477,7 +1479,13 @@ impl<D: Disk> Pool<D> {
         if wrote {
             self.store.flush()?;
         }
-        let k = self.write_slot(n, time)?;
+        self.publish_trees(n, time, false)
+    }
+
+    /// The new trees are durable. Publish the slot, then release only
+    /// what the surviving roots no longer need.
+    fn publish_trees(&mut self, n: u64, time: u64, verify: bool) -> Result<u64, Error> {
+        let k = self.write_slot(n, time, verify)?;
 
         // Commit k is durable: nothing from here on fails it, or the pool (R26).
         self.last = k;
@@ -1513,7 +1521,7 @@ impl<D: Disk> Pool<D> {
     /// is deaf for the rest of the session (R30). Any other error ends it. Returns the number
     /// that became durable, which the ring then holds in the copies that took it; every recent
     /// position a number it tried falls on stops being blind (R12).
-    fn write_slot(&mut self, n: u64, time: u64) -> Result<u64, Error> {
+    fn write_slot(&mut self, n: u64, time: u64, verify: bool) -> Result<u64, Error> {
         let pool_blocks = self.label.pool_blocks;
         let mut k = n;
         for _ in 0..RING_ATTEMPTS {
@@ -1545,6 +1553,22 @@ impl<D: Disk> Pool<D> {
             }
             if !landed.is_empty() {
                 self.store.flush()?;
+                // For a verified replacement, confirm every acknowledged
+                // slot before retiring any prior reader. On disagreement
+                // the new root may already be durable. Stop and reopen.
+                if verify {
+                    let mut observed = alloc::vec![0;BLOCK];
+                    for &(copy, pos) in &landed {
+                        let at = slot_block(pool_blocks, copy, pos) * BLOCK as u64;
+                        self.store
+                            .disk_mut()
+                            .read(at, &mut observed)
+                            .map_err(Error::Disk)?;
+                        if observed != bytes {
+                            return Err(Error::Disk(DiskError::Io));
+                        }
+                    }
+                }
                 let held = Held {
                     commit: k,
                     time_ns: time,
