@@ -103,7 +103,9 @@ and its modification time unchanged.
 | Unavailable | No usable device. Bound requests and preserve uncertainty across reconnect. |
 
 Re-evaluate after each transition. Clear a finding only with matching evidence.
-A restart, trimmed log or missing record cannot improve health. Reopen through
+A restart, trimmed log or missing record cannot improve health. When a
+failure cannot be persisted, surface incomplete evidence on reopen. A
+previous clean record proves only the cut and time it names. Reopen through
 the ordinary guard checks before restoring write access. Loss of required
 system or account state can require recovery even with a readable pool.
 
@@ -117,8 +119,12 @@ system or account state can require recovery even with a readable pool.
 | `kura set copies=2 VOLUME` and `kura protect VOLUME` | Proposed separate policy change and conversion interfaces. Preview cost and confirm a reduction. |
 
 The existing [checker](../../../crates/sumi-kurafs/src/check.rs) can repair
-during writable checks. Split observation from mutation. An observation
-must distinguish a bad twin from a completed repair. Supply a write-denying
+during writable checks. Split observation from mutation. The existing read paths in
+[store.rs](../../../crates/sumi-kurafs/src/store.rs) can repair on a normal
+read and on a full-copy check. Disable both paths before admitting Stage 6
+writes, including during mount and host refresh. Read-only diagnosis must
+also suppress bitmap rewrites, repair events and deferred write requests.
+An observation must distinguish a bad twin from a completed repair. Supply a write-denying
 disk adapter for offline inspection. Online diagnostic requests cannot
 enqueue writes as a side effect. Compare independent physical read counts
 with logical units verified.
@@ -127,7 +133,11 @@ Scrub every reachable data and metadata copy, old mappings, retained slots,
 history, snapshots, staged and detached work, allocation and pending state.
 Recompute allocation independently and reconcile ownership. Exclude unused
 payload. Do not certify a tree whose descendants were inaccessible. Separate
-**scan completed** from **all findings resolved**.
+**scan completed** from **all findings resolved**. A completed scan with
+unresolved damage must show the finding and last attempt separately.
+Throttle retries after error or cancellation, even when fourteen days
+overdue. Keep manual scrub available. An unresolved fault must neither
+reset the success clock nor start a tight loop.
 
 Use a cooperative scheduler in `kurafsd`. Service critical safety work
 first, then queued repairs, ordinary requests, scrub and conversion, then
@@ -146,7 +156,13 @@ Coalesce overdue requests. Failed scans cannot reset the success clock.
 
 Bind progress to a validated coverage set. Persist completed work only after
 verification. Revalidate identities and revisit changed or newly allocated
-units before certifying them. If coverage cannot be reconciled, restart the
+units before certifying them. Fix the pass boundary at a specific durable
+cut. For each checkpoint either keep the requisite roots safely pinned
+within a measured bound or invalidate coverage lost to root retirement.
+Do not let pins obstruct a required release indefinitely. After interruption
+use current reachability to retain only proven coverage. Track newer writes
+as a separate backlog so continuous writers cannot prevent a pass ending.
+If the change log overflows, invalidate affected coverage and rescan. If coverage cannot be reconciled, restart the
 affected portion conservatively. Report the generation covered and pending
 changes separately. Exclude self-generated progress churn from the completion
 criterion while checking its records on read. Restart and cancellation leave

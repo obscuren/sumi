@@ -25,7 +25,12 @@ edits one owner at a time. Use isolated synthetic accounts and separate
 disposable images per architecture and case. Protect `run/disk.img`, personal
 pools and credentials. Preserve earlier test controls and evidence.
 
-A precedes format changes. B and C provide writable fixtures. D is the
+A precedes format changes. B and C provide isolated fixtures.
+Keep writer activation separate from the format bump. B–E use disposable
+test-only writers until strict duplication, ownership and deferred repair
+are in place. F must enforce ledger exclusion before enabling general
+writes. Existing development pools stay on the old writer or refuse
+incompatible media. Do not mix the two writers on one pool. D is the
 authority boundary for E and F. G can use C and D without relocation.
 Build a bounded dispatch primitive in E for F and G, then integrate them
 in H. Design the event and client contracts in D before exposing them in I.
@@ -66,7 +71,7 @@ Do not gate short development work on unauthorized campaigns.
 - [ ] Update formatting, opening, offline diagnostics and xtask image probes
   together. Test both maintenance guards before any selection. Require
   explicit new-image creation. Keep ordinary new-format writers disabled
-  until allocation and accounting agree in C.
+  until the activation checks after F.
 
 Exit when every reader diagnoses unsupported media without fallback,
 refresh or reformat, and fresh test fixtures round-trip.
@@ -88,6 +93,10 @@ freeing operation under pressure. No downgrade on insufficient space.
 
 ## 6D · Read-only evidence and health model · I03, I04, I06
 
+- [ ] Give the walker each retained root's own validated bootstrap and
+  map. Include data reachable only through older roots and their bitmap
+  copies. Bound work across steps. Keep distinct physical replica reads
+  even for logically shared bytes and preserve conflicting-map refusal.
 - [ ] Reproduce a writable check repairing a bad twin. Split observation
   from repair in `check.rs` and `check/history.rs`. Trace no writes on
   diagnosis, including queued side effects and mount-time cleanup.
@@ -118,6 +127,10 @@ or reports a successful repair without proof.
 
 - [ ] Simulate persistent and transient faults. Test exclusion after reboot,
   earlier-root selection, ledger exhaustion and disagreement.
+- [ ] Prove that a changed second stripe at a retained logical address
+  still fails ownership validation. Test live evacuation to fresh logical
+  addresses with shared, frozen and historical holders. Reconcile physical
+  exclusions with old bitmaps and scratch allocations after rewind.
 - [ ] Reserve a replacement, verify every required range, publish safely
   and retain old maps. Refuse uncertain relocation. Cut before and after
   each ledger and mapping transition, including recovery itself.
@@ -125,7 +138,10 @@ or reports a successful repair without proof.
   region cannot satisfy an outstanding wipe. Preserve stopped sources.
 
 Exit when no reopened allocator reuses excluded space and all historical
-readers see their own mappings or explicit damage.
+readers see their own mappings or explicit damage. Before activating the writer, exercise B–F together
+on a disposable image, including restart on a damaged duplicate. Require
+no inline repair, no allocation in an excluded region and zero attempted
+writes on every denied admission. Keep host refresh off recovery sources.
 
 ## 6G · Explicit protection conversion · I08, I10
 
@@ -172,6 +188,8 @@ restart. No raw private paths in public output.
 - [ ] Inventory both architecture entry paths, early input and boot image
   dependencies in `xtask` and `user/init`. Prove held Shift is observed
   before automatic pool mutation, including host-side image refresh.
+  Cover both host launchers, guest purge resume, failed normal startup
+  teardown and error paths that formerly prevented guest launch.
 - [ ] Boot the minimal console and Fude without installed services or a
   usable pool. Restrict raw devices to storage authority. Test absent,
   blank, busy, stopped and degraded disks and failed early services.
@@ -198,6 +216,9 @@ artifact advertised as a verified file.
 - [ ] Separate selected restore, one-shot sealed-system selection and pool
   rewind. Test incompatible system schemas, failed trial, successful trial
   and explicit permanent selection. Preserve current home state on trial.
+- [ ] Establish the boundary between rewindable state and consumed trial
+  or provisioning authority with M before enabling rewind. Exercise roots
+  that predate a trial, consumption, first account or installation change.
 - [ ] Preview only eligible roots, offer export, validate confirmation
   against current identity and use the existing slot invalidation order.
   Test stale twins, purge boundaries, lost acknowledgements and second cuts.

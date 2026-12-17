@@ -142,13 +142,20 @@ structures separately at 1 TiB.
    resuming allocation. Preserve all references. Distinguish hardware
    quarantine from Stage 5 pending wipe. A failed service wipe remains
    outstanding even if the device range is permanently retired.
-4. Proposed relocation uses a fresh stripe for a whole affected chunk.
-   Reserve and verify every required allocated range against its trusted
-   checksum, flush, then publish the replacement mapping through normal
-   copy-on-write commit ordering. Serialize or restart on intervening
-   writes. Cover bootstrap maps too. Refuse any mapping change whose
-   consumers cannot be enumerated or whose valid contents cannot be
-   reconstructed. Never patch immutable historical roots.
+4. Evacuate live content by copy-on-write to **fresh logical addresses**
+   backed by unaffected physical runs. Do not change a stripe in place
+   in a newer map while an older root reaches the old mapping. The
+   [ownership walk](../../../crates/sumi-kurafs/src/check.rs) requires the
+   maps to agree at every reachable shared address. Preserve its changed
+   second-stripe rejection test. Exclude the affected chunk from new
+   allocations, including free holes within it. Reserve before copying,
+   verify each source and destination, flush, then publish the replacement
+   pointers and holder accounting in one ordinary commit per bounded batch.
+   Revalidate under serialization. Leave pinned snapshots and old roots
+   intact. If shared holders, bootstrap paths or a damaged ancestor cannot
+   be rewritten safely, report incomplete evacuation and keep their holds.
+   A whole-stripe remap would need a separate proof for every reader,
+   checker, purge and rewind path before it could be considered.
 5. Old roots continue to resolve their own maps. Preserve the old stripe
    and every associated hold until all references expire safely. Report
    residual degraded history. A quarantined range remains excluded even
@@ -164,6 +171,22 @@ On disagreement, exhaustion or loss, stop mutation and preserve the
 source. Specify recovery for interrupted ledger publication and prove
 non-overlap with labels, rings and both maintenance fences before fixing
 offsets. Never clear a quarantine by aging out history.
+
+Treat device exclusions as an overlay on **every** allocator, including
+old-root reopen, bitmap reconstruction, scratch manifests and recovery
+reserves. Subtract the union of excluded and already allocated ranges
+once. Historical free counts may predate the overlay. Report raw and
+usable free capacity separately. Before allowing writes on a rewound
+view, reconstruct these holds even for excluded addresses its map calls
+free. On a ledger fault prohibit writable admission and destructive replay.
+Do not start a ledger change during active purge or a purge while ledger
+publication is unresolved. A newly discovered failure that prevents a
+required wipe keeps maintenance stopped.
+
+Admission must be decidable without trusting a root selected for writing.
+Specify where device identity is obtained before using it to validate
+the ledger. If it comes from a selected root, keep selection provisional
+and read-only until identity agrees. Preserve both guard checks first.
 
 ## Evidence required before integration
 
