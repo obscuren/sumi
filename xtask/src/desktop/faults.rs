@@ -135,6 +135,12 @@ pub(crate) fn faults(place: &Place, image: &image::Image, timeout: u64) -> Resul
         desk("client frame 1 pid"),
         Monitor("sendkey a"),
         desk("client frame 2 pid"),
+        Monitor("sendkey n"),
+        Monitor("sendkey f4"),
+        Expect {
+            tag: "windowtest",
+            text: "draft close deferred",
+        },
         Monitor("sendkey ctrl-alt-f11"),
         Expect {
             tag: "fb",
@@ -143,6 +149,14 @@ pub(crate) fn faults(place: &Place, image: &image::Image, timeout: u64) -> Resul
         init("dispd crashed"),
         front("claimed the screen"),
         desk("desk ready"),
+        Await {
+            tag: "windowtest",
+            text: "desktop lost draft retained stale vote and target refused",
+        },
+        Await {
+            tag: "windowtest",
+            text: "deferred client killed and drained",
+        },
         Pause(650),
         Monitor("sendkey ctrl-alt-f6"),
         desk("desk presented"),

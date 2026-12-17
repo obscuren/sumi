@@ -415,6 +415,82 @@ mod application {
         assert_eq!(count.get(), 0);
     }
     #[test]
+    fn neighbour_presents_during_resize_pressure_and_all_copy_credits_return() {
+        use crate::budget::{Copies, Limits};
+
+        let pool = Copies::new(Limits::fixture());
+        let pages = |w: u32, h: u32| (u64::from(w) * u64::from(h) * 4).div_ceil(4096);
+        let capacity = pages(MAX_WIDTH, MAX_HEIGHT) + 2 * pages(480, 300);
+        let reserve = |r: Rect| pool.reserve(pages(r.w, r.h));
+        let mut neighbour = surface();
+        let mut resizing = Surface::new(2, geometry());
+        let mut old = resizing.register(&buffer(), Ok).unwrap().buffer;
+        // Leave just enough room for both copies at the larger size.
+        let load = pool
+            .reserve(capacity - pages(800, 600) - pages(480, 300))
+            .unwrap();
+        for id in 1..=64 {
+            let (w, h) = if id % 2 == 1 { (800, 600) } else { (480, 300) };
+            resizing.geometry = Geometry::new((1280, 770), w, h).unwrap();
+            resizing.serial += 1;
+            let req = RegisterBuffer {
+                width: w,
+                height: h,
+                ..buffer()
+            };
+            let current = resizing.register(&req, Ok).unwrap().buffer;
+            let spare = resizing.register(&req, Ok).unwrap().buffer;
+            assert_eq!(resizing.register(&req, |_| panic!()), Err(NO_SPACE));
+            let mut frame = Commit {
+                buffer: current,
+                serial: resizing.serial - 1,
+                ..commit(id)
+            };
+            assert_eq!(
+                resizing.accept::<()>(&frame, 1, |_| panic!()),
+                Err(UNAVAILABLE)
+            );
+            frame.serial += 1;
+            let (_, busy) = resizing.accept(&frame, 1, reserve).unwrap();
+            assert_eq!(resizing.unregister(current), Err(BUSY));
+
+            let (_, copy) = neighbour.accept(&commit(id), 1, reserve).unwrap();
+            if w == 800 {
+                assert!(!pool.available(1));
+            }
+            drop(copy);
+            assert_eq!(
+                neighbour.release(),
+                Some(Released {
+                    buffer: 1,
+                    commit: id
+                })
+            );
+            assert_eq!(neighbour.release(), None);
+            assert!(neighbour.submitted(1000 + id, 1));
+            assert_eq!(neighbour.done(&shown(1000 + id)).unwrap().commit, id);
+
+            drop(busy);
+            assert_eq!(
+                resizing.release(),
+                Some(Released {
+                    buffer: current,
+                    commit: id
+                })
+            );
+            assert_eq!(resizing.release(), None);
+            assert!(resizing.submitted(2000 + id, 1));
+            assert_eq!(resizing.done(&shown(2000 + id)).unwrap().commit, id);
+            resizing.unregister(old).unwrap();
+            resizing.unregister(spare).unwrap();
+            old = current;
+        }
+        resizing.unregister(old).unwrap();
+        neighbour.unregister(1).unwrap();
+        drop(load);
+        assert!(pool.available(capacity));
+    }
+    #[test]
     fn refusal_precedes_copy_and_commit_id_consumption() {
         let mut s = surface();
         for (c, error) in [

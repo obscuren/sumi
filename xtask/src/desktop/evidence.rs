@@ -64,6 +64,7 @@ pub(super) fn verify(text: &str) -> Result<(), String> {
                 require(&format!(
                     "activity key=0 main={window} responder=0 starts={count} visible=3"
                 ))?;
+                require(&format!("hidden worker complete {mode} {count}"))?;
                 require(&format!(
                     "activity key={window} main={window} responder=1 starts={} visible=1",
                     count + 1
@@ -73,6 +74,7 @@ pub(super) fn verify(text: &str) -> Result<(), String> {
             require(&format!("released {id} lease=0"))?;
             require(&format!("presented {id}"))?;
         }
+        require("late worker rejected")?;
         require("close allowed last-window quit")?;
     }
     Ok(())
@@ -99,6 +101,7 @@ mod tests {
                     add(&format!(
                         "activity key=0 main={pid} responder=0 starts={count} visible=3"
                     ));
+                    add(&format!("hidden worker complete {mode} {count}"));
                     add(&format!(
                         "activity key={pid} main={pid} responder=1 starts={} visible=1",
                         count + 1
@@ -108,6 +111,7 @@ mod tests {
                 add(&format!("released {id} lease=0"));
                 add(&format!("presented {id}"));
             }
+            add("late worker rejected");
             add("close allowed last-window quit");
         }
         text
@@ -117,6 +121,8 @@ mod tests {
         let good = example();
         verify(&good).unwrap();
         for bad in [
+            good.replace("27 hidden worker complete", "27 hidden worker missing"),
+            good.replace("28 late worker rejected", "28 late worker accepted"),
             good.replace("28 presented 2", "27 presented 2"),
             good.replace("presented 4", ""),
             good.replace("client 28", "client 27"),

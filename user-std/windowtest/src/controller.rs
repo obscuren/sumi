@@ -3,6 +3,7 @@
 use std::os::sumi::handle::{FromRawHandle, OwnedHandle};
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, PROCESS_RUNNING};
 use sumi_proto::window::fixture::*;
 use sumi_proto::{Header, OK, window::*};
@@ -12,6 +13,9 @@ use sumi_rt::{
     handle_close, handle_duplicate, job_create, job_kill, job_list, job_usage, ns, port_create,
     port_wait, process_info, quota_create, wait_async, wait_one,
 };
+// Only the deferred-close fault keeps this disposable controller alive
+// across loss of its launch channel. Set before publishing readiness.
+static LOSS_PENDING: AtomicBool = AtomicBool::new(false);
 const TIMEOUT: u64 = 8_000_000_000;
 fn owned(h: Handle) -> OwnedHandle {
     // SAFETY: all callers give a fresh handle or move their last reference.
@@ -266,6 +270,7 @@ fn launch(
             held = Some((session, surface, ends));
         }
     }
+    let mut loss = false;
     if kill {
         let h = handle[1];
         wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline_after(TIMEOUT))?;
@@ -324,7 +329,15 @@ fn launch(
             | PET
             | TILER
     ) {
-        supervise_client(log, report, port, binding, mode, job.0)?;
+        loss = supervise_client(log, report, port, binding, mode, job.0)?;
+        if loss {
+            wait_one(control, SIG_PEER_CLOSED, deadline_after(TIMEOUT))?;
+            if !matches!(wait_one(proc, SIG_EXITED, 0), Err(Error::TimedOut)) {
+                return Err(Error::Invalid);
+            }
+            job_kill(job.0)?;
+            wait_one(proc, SIG_EXITED, deadline_after(TIMEOUT))?;
+        }
     } else if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
         return Err(Error::PeerClosed);
     }
@@ -344,8 +357,10 @@ fn launch(
             }
         }
     }
-    command(control, EXIT, binding, &mut [])?;
-    *previous.lock().unwrap() = Some(binding);
+    if !loss {
+        command(control, EXIT, binding, &mut [])?;
+        *previous.lock().unwrap() = Some(binding);
+    }
     if let Some((_, _, ends)) = &held {
         for h in ends {
             wait_one(*h, SIG_PEER_CLOSED, deadline_after(TIMEOUT))?;
@@ -375,7 +390,7 @@ fn launch(
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
-    if status.success() == (kill || mode == WEDGED) {
+    if status.success() == (kill || loss || mode == WEDGED) {
         let _ = debug_format(
             log,
             format_args!("unexpected exit pid {} status={status:?}", p.pid),
@@ -392,6 +407,10 @@ fn launch(
             usage.kernel_bytes
         ),
     );
+    if loss {
+        let _ = debug_write(log, "deferred client killed and drained");
+        LOSS_PENDING.store(false, Ordering::Release);
+    }
     Ok(())
 }
 
@@ -425,7 +444,18 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
         wait_one(control, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)?;
         let mut buf = [0; 52];
         let mut info = MsgInfo::default();
-        channel_read(control, &mut buf, &mut [], &mut info)?;
+        if let Err(e) = channel_read(control, &mut buf, &mut [], &mut info) {
+            if e == Error::PeerClosed {
+                let until = deadline_after(TIMEOUT);
+                while LOSS_PENDING.load(Ordering::Acquire) {
+                    if sumi_rt::clock_get() >= until {
+                        return Err(Error::TimedOut);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            return Err(e);
+        }
         let mode = Header::decode(&buf).map_err(|_| Error::Invalid)?.ordinal;
         if mode == sumi_proto::app::consent::REVIEW
             && info.bytes == 52
@@ -493,7 +523,8 @@ fn supervise_client(
     binding: Binding,
     mode: u32,
     job: Handle,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
+    let mut deferred = false;
     let mut high = (0, 0);
     let mut resume = WAIT_FOREVER;
     let mut exited = false;
@@ -504,8 +535,13 @@ fn supervise_client(
         if !exited {
             match port_wait(port, resume) {
                 Ok(p) if p.key == 1 => exited = true,
+                Ok(p) if p.key == 2 && deferred => {
+                    // The client surface and control channels may close in either order.
+                    resume = deadline_after(TIMEOUT);
+                    continue;
+                }
                 Ok(p) if p.key == 3 => {}
-                Err(Error::TimedOut) if resume != WAIT_FOREVER => {
+                Err(Error::TimedOut) if !deferred && resume != WAIT_FOREVER => {
                     channel_write(report, &[1], &[])?;
                     resume = WAIT_FOREVER;
                     continue;
@@ -522,7 +558,7 @@ fn supervise_client(
                     return Err(Error::PeerClosed);
                 }
                 return if close && (worker || matches!(mode, GALLERY | PET | TILER)) {
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err(Error::Invalid)
                 };
@@ -537,6 +573,16 @@ fn supervise_client(
         match text {
             "hold first" if mode == SLOW => resume = deadline_after(3_000_000_000),
             "hold resize" if mode == SLOW => resume = deadline_after(1_650_000_000),
+            "draft close deferred" if mode == DELEGATE && worker && !close => {
+                if LOSS_PENDING.swap(true, Ordering::AcqRel) {
+                    return Err(Error::Invalid);
+                }
+                deferred = true;
+            }
+            "desktop lost draft retained stale vote and target refused" if deferred && !close => {
+                let _ = debug_format(log, format_args!("client {} {text}", binding.pid));
+                return Ok(true);
+            }
             "worker complete" => worker = true,
             "extension disconnected" if matches!(mode, PET | TILER) => close = true,
             "close allowed last-window quit" => close = true,

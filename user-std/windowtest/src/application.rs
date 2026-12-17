@@ -10,10 +10,18 @@ type Result<T> = std::result::Result<T, Status>;
 mod inspector;
 enum Message {
     Window(WindowEvent),
-    Worker(String),
+    Worker(Completion),
+}
+enum Completion {
+    Started(String),
+    Hidden(u32),
+    Late,
 }
 #[derive(Default)]
 struct Model {
+    draft: String,
+    deferred: Option<Token>,
+    lost: bool,
     editing: bool,
     preedit: String,
     inserted: String,
@@ -31,6 +39,7 @@ struct Model {
     closing: bool,
     terminated: bool,
     worker: bool,
+    hidden_completion: Option<u32>,
     leases: u8,
     failed: bool,
     launches: u8,
@@ -80,7 +89,15 @@ impl Model {
             Event::WillFinishLaunching(_) => self.launches += 1,
             Event::DidFinishLaunching(_) => self.launches += 1,
             Event::Ready => self.failed |= self.launches != 2,
-            Event::Source(Message::Worker(text)) => self.worker = text == "complete",
+            Event::Source(Message::Worker(result)) => match result {
+                Completion::Started(text) => self.worker = text == "complete",
+                Completion::Hidden(count) => {
+                    if !self.active && self.exposed == Some(false) && self.activations == count {
+                        self.hidden_completion = Some(count);
+                    }
+                }
+                Completion::Late => self.failed = true,
+            },
             Event::DidResize {
                 serial,
                 width,
@@ -104,6 +121,9 @@ impl Model {
                             if e.code == 0x15 && self.sample.is_none() {
                                 self.sample = Some(Sample::default());
                                 self.dirty = true;
+                            }
+                            if e.code == 0x11 {
+                                self.draft.push('n');
                             }
                             if e.code == 0x0d {
                                 self.try_gesture = true;
@@ -152,7 +172,7 @@ impl Model {
             },
             Event::WillClose => self.closing = true,
             Event::WillTerminate => self.terminated = true,
-            Event::DesktopLost => self.failed = true,
+            Event::DesktopLost => self.lost = true,
             _ => {}
         }
     }
@@ -167,7 +187,11 @@ impl Delegate<Message> for Model {
     fn notify(&mut self, event: Event<Message>) {
         self.apply(event)
     }
-    fn should_close(&mut self, _: Token) -> Vote {
+    fn should_close(&mut self, token: Token) -> Vote {
+        if self.draft == "n" {
+            self.deferred = Some(token);
+            return Vote::Defer;
+        }
         Vote::Allow
     }
 }
@@ -225,9 +249,19 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
         ),
     )?;
     let (inbox, sender) = Inbox::new().map_err(from_error)?;
+    let probe = matches!(mode, 1 | 4);
+    let (finish, requests) = std::sync::mpsc::sync_channel(4);
     let worker = std::thread::Builder::new()
         .stack_size(128 * 1024)
-        .spawn(move || sender.send(String::from("complete")))
+        .spawn(move || {
+            sender.send((target, Completion::Started(String::from("complete"))))?;
+            if probe {
+                while let Ok(request) = requests.recv() {
+                    sender.send((target, request))?;
+                }
+            }
+            Ok(())
+        })
         .map_err(|_| BAD_MESSAGE)?;
     let mut armed = false;
     let mut hold = slow;
@@ -280,10 +314,18 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
                         continue;
                     }
                     Wake::Ready(_) => return Err(BAD_MESSAGE),
-                    Wake::Message(msg) => {
-                        app.post(target, Message::Worker(msg))
+                    Wake::Message((launch, msg)) => {
+                        let startup = matches!(msg, Completion::Started(_));
+                        app.post(launch, Message::Worker(msg))
                             .map_err(|_| BAD_MESSAGE)?;
                         drain(&mut app, &mut model, delegate);
+                        if !startup {
+                            if let Some(count) = model.hidden_completion.take() {
+                                let entry = if delegate { "delegate" } else { "loop" };
+                                report(h, &format!("hidden worker complete {entry} {count}"))?;
+                            }
+                            continue;
+                        }
                         report(h, "worker complete")?;
                         WindowEvent::Redraw
                     }
@@ -292,6 +334,30 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             Err(e) => {
                 app.lost();
                 drain(&mut app, &mut model, delegate);
+                if let Some(token) = model.deferred {
+                    if e != from_error(sumi_rt::Error::PeerClosed)
+                        || !model.lost
+                        || model.failed
+                        || model.closing
+                        || model.terminated
+                        || model.draft != "n"
+                        || !app.ended()
+                        || app.main_window().is_some()
+                        || app.decide(token, Vote::Allow)
+                        || app
+                            .post(target, Message::Window(WindowEvent::Redraw))
+                            .is_ok()
+                    {
+                        return Err(BAD_MESSAGE);
+                    }
+                    report(
+                        h,
+                        "desktop lost draft retained stale vote and target refused",
+                    )?;
+                    // Stay alive until the controller kills the job.
+                    resume(h)?;
+                    return Err(BAD_MESSAGE);
+                }
                 return Err(e);
             }
         };
@@ -301,6 +367,7 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
         {
             report(h, "pressure epoch observed")?;
         }
+        let close = matches!(event, WindowEvent::Close);
         match event {
             WindowEvent::Close => app.close(),
             WindowEvent::Configure(c) => {
@@ -357,6 +424,11 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
                 if app.main_window() != Some(id) || model.active != app.active() {
                     return Err(BAD_MESSAGE);
                 }
+                if probe && a.child == 0 && a.main_visibility == sumi_app::OFF_DESK {
+                    finish
+                        .try_send(Completion::Hidden(model.activations))
+                        .map_err(|_| BAD_MESSAGE)?;
+                }
                 if a.child != 0 || a.serial > 1 {
                     report(
                         h,
@@ -396,6 +468,9 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             }
         }
         drain(&mut app, &mut model, delegate);
+        if close && model.deferred.is_some() && !model.closing && !model.failed {
+            report(h, "draft close deferred")?;
+        }
         if std::mem::take(&mut model.composed) {
             if model.failed {
                 return Err(BAD_MESSAGE);
@@ -446,6 +521,25 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             window.destroy()?;
             app.destroyed();
             drain(&mut app, &mut model, delegate);
+            // Release the last result only after its original window is gone.
+            if probe {
+                finish.try_send(Completion::Late).map_err(|_| BAD_MESSAGE)?;
+                let until = deadline_after(3_000_000_000);
+                loop {
+                    match inbox.wait(until).map_err(from_error)? {
+                        Wake::Ready(_) | Wake::Message((_, Completion::Hidden(_))) => continue,
+                        Wake::Message((launch, Completion::Late)) if launch == target => {
+                            if app.post(launch, Message::Worker(Completion::Late)).is_ok() {
+                                return Err(BAD_MESSAGE);
+                            }
+                            report(h, "late worker rejected")?;
+                            break;
+                        }
+                        _ => return Err(BAD_MESSAGE),
+                    }
+                }
+            }
+            drop(finish);
             worker
                 .join()
                 .map_err(|_| BAD_MESSAGE)?

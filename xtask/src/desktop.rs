@@ -530,18 +530,20 @@ pub(super) fn check(
                 text: "bundle replacement and both entry points passed",
             },
         ]);
-        for (start, ready, images, drags) in [
+        for (start, ready, images, drags, hidden) in [
             (
                 "sendkey f5",
                 "loop ready generation=",
                 &app_shots,
                 &drag_shots,
+                ["hidden worker complete loop 1", "hidden worker complete loop 2"],
             ),
             (
                 "sendkey d",
                 "delegate ready generation=",
                 &delegate_shots,
                 &delegate_drags,
+                ["hidden worker complete delegate 1", "hidden worker complete delegate 2"],
             ),
         ] {
             steps.extend([
@@ -572,6 +574,10 @@ pub(super) fn check(
                 Expect {
                     tag: "dispd",
                     text: "front 12 matches its buffer",
+                },
+                Await {
+                    tag: "windowtest",
+                    text: hidden[0],
                 },
                 Monitor("sendkey meta_l-f6"),
                 Expect {
@@ -651,6 +657,10 @@ pub(super) fn check(
                 Expect {
                     tag: "dispd",
                     text: "front 12 matches its buffer",
+                },
+                Await {
+                    tag: "windowtest",
+                    text: hidden[1],
                 },
                 Monitor("sendkey meta_l-f6"),
                 Expect {
