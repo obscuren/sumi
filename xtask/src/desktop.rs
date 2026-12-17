@@ -905,6 +905,10 @@ pub(super) fn check(
             Monitor("sendkey 2"),
             Expect {
                 tag: "appd",
+                text: "selected object survived name replacement",
+            },
+            Expect {
+                tag: "appd",
                 text: "selected file delivered without its parent",
             },
             Expect {
@@ -1356,6 +1360,10 @@ pub(super) fn check(
             Expect {
                 tag: "appd",
                 text: "tray item withdrawn after owner exit",
+            },
+            Expect {
+                tag: "appd",
+                text: "live private action denied, background quit and stale target passed",
             },
             Expect {
                 tag: "appd",

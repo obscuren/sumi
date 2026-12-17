@@ -37,7 +37,16 @@ pub(super) fn exercise(
     require(pick()?.is_none())?;
     let _ = debug_write(log, "picker cancellation passed");
     let document = pick()?.ok_or("missing selection")?;
+    // Replace the name after approval. The client must still read the
+    // selected object, and the replacement remains private to this fixture.
+    let moved = format!("{path}/Moved.txt");
+    fs::rename(&second, &moved).map_err(err)?;
+    fs::write(&second, b"unapproved replacement").map_err(err)?;
     issuer_test(log, view, root, parent, "Notes.app", false, Some(document))?;
+    require(fs::read(&second).map_err(err)? == b"unapproved replacement")?;
+    fs::remove_file(&second).map_err(err)?;
+    fs::rename(&moved, &second).map_err(err)?;
+    let _ = debug_write(log, "selected object survived name replacement");
     let _ = debug_write(log, "selected file delivered without its parent");
     let begin = || SaveAs::begin(view, folder()?, "org.sumi.notes", "Saved.txt", 5).map_err(err);
     let save = || begin()?.ok_or("missing save confirmation".to_owned());

@@ -20,7 +20,9 @@ fn exchange(h: Handle, buf: &mut [u8], n: usize) -> Result<usize, String> {
     Ok(info.bytes as usize)
 }
 fn run(h: Handle) -> Result<(), String> {
-    let issue = |serial, target, body, expected| -> Result<Option<Message>, String> {
+    let issue = |serial, target, body, expected: Option<Code>| -> Result<Option<Message>, String> {
+        // List returns a running entry or Stale at the end of enumeration.
+        let listing = matches!(body, Body::List(_));
         let mut buf = vec![0; MAX];
         let n = Message {
             serial,
@@ -31,7 +33,7 @@ fn run(h: Handle) -> Result<(), String> {
         .map_err(err)?;
         let n = exchange(h, &mut buf, n).map_err(|why| format!("action {serial} {why}"))?;
         if let Ok(a) = Answer::decode(&buf[..n]) {
-            if a.serial != serial || Some(a.result) != expected {
+            if a.serial != serial || Some(a.result) != expected.or(listing.then_some(Code::Stale)) {
                 return Err(format!("action {serial} unexpected {a:?}"));
             }
             return Ok(None);
@@ -74,23 +76,24 @@ fn run(h: Handle) -> Result<(), String> {
             && matches!(desc.body,Body::Description{method,label} if method.name=="double"&&label=="Double an integer"),
     )?;
     issue(6, id, Body::Describe(1), Some(Code::Unsupported))?;
-    issue(7, id, send("ignored", vec![]), Some(Code::Unsupported))?;
+    issue(7, id, send("new-document", vec![]), Some(Code::Denied))?;
+    issue(8, id, send("ignored", vec![]), Some(Code::Unsupported))?;
     let stale = Instance {
         session: if id.session == 1 { 2 } else { 1 },
         ..id
     };
     issue(
-        8,
+        9,
         stale,
         send("double", vec![Value::Integer(-7)]),
         Some(Code::Stale),
     )?;
     let second =
-        issue(9, id, send("double", vec![Value::Integer(-7)]), None)?.ok_or("no second result")?;
+        issue(10, id, send("double", vec![Value::Integer(-7)]), None)?.ok_or("no second result")?;
     require(second.target == id && second.body == Body::Result(Value::Integer(-14)))?;
     let mut b = [0; sumi_proto::app::control::SIZE];
     let n = Open {
-        serial: 10,
+        serial: 11,
         target: id.serial,
         directory: NAME,
         intent: Intent::Quit,
@@ -99,7 +102,28 @@ fn run(h: Handle) -> Result<(), String> {
     .map_err(err)?;
     let n = exchange(h, &mut b, n)?;
     let a = Answer::decode(&b[..n]).map_err(err)?;
-    require(a.serial == 10 && a.instance == id.serial && a.result == Code::Handled)
+    require(a.serial == 11 && a.instance == id.serial && a.result == Code::Handled)?;
+
+    // Quit acknowledgement can precede exit. Keep the issuer alive so that
+    // session teardown cannot account for the disappearance of Meter.
+    let until = deadline_after(STARTUP);
+    let mut serial = 12;
+    while let Some(entry) = issue(serial, AUTO, Body::List(0), None)? {
+        require(entry.target == id && entry.body == running.body)?;
+        if clock_get() >= until {
+            return Err("Meter still running after quit".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        serial += 1;
+    }
+    issue(serial + 1, id, Body::Describe(0), Some(Code::Stale))?;
+    issue(
+        serial + 2,
+        id,
+        send("double", vec![Value::Integer(21)]),
+        Some(Code::Stale),
+    )?;
+    Ok(())
 }
 /// Exercise the real shell in two fresh jobs with empty file views.
 /// Only one receives the private issuer, even though both have the same uid.
@@ -234,6 +258,10 @@ caller="public"
     drop(local);
     worker.join().map_err(|_| "action worker failed")??;
     result.map_err(err)?;
+    let _ = debug_write(
+        log,
+        "live private action denied, background quit and stale target passed",
+    );
     shell(log, view, root, parent, false)?;
     shell(log, view, root, parent, true)?;
     fs::remove_file(executable).map_err(err)?;

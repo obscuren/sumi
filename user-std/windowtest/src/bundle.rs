@@ -83,12 +83,20 @@ fn actions(mut c: Connection, start: Launch, until: u64) -> Result<(), Error> {
     c.register_actions(
         &d,
         Intent::Quit.bit() | Intent::Reopen.bit(),
-        vec![Method {
-            name: "double".into(),
-            arguments: vec![Type::Integer],
-            result: Type::Integer,
-            policy: Caller::User,
-        }],
+        vec![
+            Method {
+                name: "double".into(),
+                arguments: vec![Type::Integer],
+                result: Type::Integer,
+                policy: Caller::User,
+            },
+            Method {
+                name: "new-document".into(),
+                arguments: vec![],
+                result: Type::Unit,
+                policy: Caller::Private,
+            },
+        ],
     )?;
     let mut count = 0;
     loop {
@@ -221,6 +229,11 @@ pub fn run() -> Result<(), Error> {
         "/etc",
     ] {
         check(fs::read_dir(path).is_err())?;
+    }
+    // A denied directory listing alone does not establish that known
+    // device names are absent from this application view.
+    for path in ["/dev/blk0", "/dev/kbd0", "/dev/mouse0"] {
+        check(fs::File::open(path).is_err())?;
     }
     let exe = std::env::args().next().ok_or(Error::Invalid)?;
     if exe.starts_with("bin/") {

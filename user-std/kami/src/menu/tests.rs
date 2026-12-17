@@ -166,3 +166,94 @@ fn m3_revalidation_that_invalidates_origin_cannot_dispatch() -> Result<()> {
     assert!(scene.menu_rows().is_empty());
     Ok(())
 }
+
+#[test]
+fn translated_buttons_keep_focus_shortcuts_and_accessible_targets() -> Result<()> {
+    use sumi_proto::screen::mods;
+    use sumi_ui::semantics::{PRESS, Publisher, Role, Surface};
+
+    let labels = [
+        ("en", "save", "Save"),
+        ("ar", "save", "حفظ التغييرات"),
+        ("en", "cancel", "Cancel"),
+        ("ar-EG", "cancel", "إلغاء"),
+    ];
+    let saves = Rc::new(Cell::new(0));
+    let calls = saves.clone();
+    let mut scene = Scene::new(move |env| {
+        let save = calls.clone();
+        let shortcut = calls.clone();
+        Row::new((
+            Button::new(env.locale.text("save", &labels), move || {
+                save.set(save.get() + 1)
+            })
+            .key(10)
+            .on_command(
+                Command::Save,
+                |_| true,
+                move |_| shortcut.set(shortcut.get() + 1),
+            ),
+            Button::new(env.locale.text("cancel", &labels), || {
+                panic!("wrong target")
+            })
+            .key(20),
+        ))
+    });
+    let mut publisher = Publisher::new(Surface {
+        session: 1,
+        generation: 1,
+        window: 1,
+    });
+    scene.update(480, 80, 2)?;
+    let save = scene.id(10).unwrap();
+    let cancel = scene.id(20).unwrap();
+    let english = scene.tree().bounds(save).unwrap();
+    assert!(english.x < scene.tree().bounds(cancel).unwrap().x);
+    scene.key(0x2b, 0, false);
+    assert_eq!(scene.focused(), Some(save));
+    let old = publisher
+        .publish(scene.tree())
+        .unwrap()
+        .request(save, PRESS)
+        .unwrap();
+
+    let mut appearance = Appearance::new(1);
+    appearance.update(1, 2, "locale=ar-EG").unwrap();
+    scene.environment(appearance.snapshot());
+    scene.update(480, 80, 2)?;
+    assert_eq!(scene.id(10), Some(save));
+    assert_eq!(scene.id(20), Some(cancel));
+    assert_eq!(scene.focused(), Some(save));
+    let right = scene.tree().bounds(save).unwrap();
+    let left = scene.tree().bounds(cancel).unwrap();
+    assert!(right.w > english.w);
+    assert!(left.x + left.w as i32 <= right.x);
+    let snapshot = publisher.publish(scene.tree()).unwrap();
+    assert!(snapshot.validate(old).is_err());
+    for (id, label, rect) in [(save, "حفظ التغييرات", right), (cancel, "إلغاء", left)]
+    {
+        let node = snapshot.nodes.iter().find(|n| n.id == id).unwrap();
+        assert_eq!(node.role, Role::Button);
+        assert_eq!(node.label, label);
+        assert_eq!(node.focused, id == save);
+        assert!(snapshot.request(id, PRESS).is_ok());
+        let b = node.bounds;
+        assert_eq!(
+            (b.x as i32, b.y as i32, b.w, b.h),
+            (rect.x, rect.y, rect.w, rect.h)
+        );
+        assert_eq!(scene.tree().hit(rect.x, rect.y), Some(id));
+    }
+
+    scene.key(0x2b, 0, false);
+    assert_eq!(scene.focused(), Some(cancel));
+    scene.key(0x2b, mods::SHIFT, false);
+    assert_eq!(scene.focused(), Some(save));
+    scene.key(0x16, mods::CTRL, false);
+    assert_eq!(saves.get(), 1);
+    scene.key(0x28, 0, false);
+    assert_eq!(saves.get(), 2);
+    click(&mut scene, right.x + 1, right.y + 1)?;
+    assert_eq!(saves.get(), 3);
+    Ok(())
+}

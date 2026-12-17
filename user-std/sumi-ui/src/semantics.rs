@@ -167,6 +167,45 @@ mod tests {
         assert_eq!(after.nodes[1].role, Role::Secret);
     }
     #[test]
+    fn rtl_secret_focus_exposes_only_the_translated_label_during_composition() {
+        use crate::Edit;
+
+        let (mut tree, mut publisher) = setup();
+        let mut appearance = Appearance::new(1);
+        appearance.update(1, 2, "locale=ar-EG").unwrap();
+        let env = appearance.snapshot();
+        let label = env
+            .locale
+            .text("password", &[("ar", "password", "كلمة المرور")]);
+        tree.set_label(2, label).unwrap();
+        tree.layout(200, 150, 2, &env).unwrap();
+        let snapshot = publisher.publish(&tree).unwrap();
+        assert!(snapshot.request(2, PRESS).is_err());
+        let focus = Synthetic {
+            caller: Peer {
+                session: 1,
+                uid: 0,
+                app: 2,
+                pid: 3,
+            },
+            request: snapshot.request(2, FOCUS).unwrap(),
+        };
+        assert_eq!(publisher.receive(&mut tree, focus), Ok(None));
+        let focused = publisher.publish(&tree).unwrap();
+        let field = focused.nodes.iter().find(|n| n.id == 2).unwrap();
+        assert!(field.focused);
+        assert_eq!(field.label, "كلمة المرور");
+        assert_eq!(field.role, Role::Secret);
+        assert_eq!(field.value, None);
+        let before = focused.encode().unwrap();
+        for edit in [Edit::Preedit("س"), Edit::Insert("سر خاص"), Edit::SelectAll] {
+            tree.edit(edit).unwrap();
+            assert_eq!(publisher.publish(&tree).unwrap().encode().unwrap(), before);
+        }
+        assert_eq!(tree.selection(2), None);
+        assert_eq!(tree.take_secret(2).unwrap(), "سر خاص");
+    }
+    #[test]
     fn stale_synthetic_input_is_not_dispatched() {
         let (mut t, mut p) = setup();
         let request = p.publish(&t).unwrap().request(3, PRESS).unwrap();
