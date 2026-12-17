@@ -17,6 +17,14 @@ the original review below describe older builds.
 `--console` selects the text profile. Use the [desktop guide](desktop.md)
 for disposable images. Keep test accounts and grants isolated.
 
+The [full suite](superpowers/plans/2026-12-16-sumi-phase9-11-verification.md#full-suite-on-the-integrated-branch)
+passed on `aa7bda27` with QEMU 11.1.4, including the Kura exchange and
+HVF checks. Optional Doom was unavailable. Later targeted runs on both
+architectures covered hidden worker delivery, desktop loss during a
+deferred close, shell replacement and frame menu dismissal across lock.
+F2 is complete with the visual differences recorded in the ledger.
+Stage 6 rescue and final qualification remain open.
+
 ### Remaining release work
 
 | Area | Evidence on the integration | Remaining checks |

@@ -373,7 +373,7 @@ verification against a 2,000 ms budget). All three passed on
 That repeat failed fude-term at 3,169 ms and timed out checking a
 dropped pixel during a large VGA drag. The first x86 run passed
 fude-term and the large VGA retry passed the drag. The separate
-passes leave a clean aggregate run outstanding.
+passes left a clean aggregate run outstanding until the full suite below.
 
 ### Independent clients and the public SDK
 
@@ -407,6 +407,148 @@ The retirement check does not independently identify Sketch. Inspect `alongside.
 `target/r10/target/sumi/boots/apps-81754`. The opt-in external build
 and bundle test passed on both architectures (`sdk.log`).
 
+### Follow-up on QEMU 11.1.4
+
+The earlier Phase 9.11 runs used Homebrew QEMU 9.1.0. Git excludes
+`third_party-fetched/`, so the new worktree initially used the fallback
+on PATH. Copying main's local QEMU installation with matching firmware
+and ROMs restored the configuration in the [architecture guide](../../arm64.md).
+Both `cargo xtask doctor --arch ARCH` checks reported 11.1.4.
+The optional Doom engine and WAD were absent in this worktree.
+
+The following paired guest logs are under `target/j911` with `-arm.log` and `-x.log`
+suffixes. Normal desktop profiles used VirtIO, TCG, four CPUs and 8 GiB.
+
+* `dc4cead4` passed 651 focused host tests and strict lint. The
+  `q11-edit` runs passed the post-close check for a fresh terminal edit
+  after launch retirement. The `q11-soak` runs exposed early submission
+  of the administrator prompt on Super+Enter. A host test reproduced
+  this. The fix consumes modified Enter, Escape and Backspace and
+  arms repeat only for accepted Backspace. Both `box` runs passed the
+  login command with `SUMI_LOGIN_SOAK=1`, including Ctrl+V and
+  Super+Enter at login, lock and administration. Both completed
+  sessions 4–15 with alternating authenticated UIDs 1001 and 1002,
+  fresh terminal edits, snap, restore, zero tracked resources and
+  empty jobs. A replay rejects a correct session number with the
+  wrong UID. The display state tests separately checked competing
+  review, capture and automation requests and stale input.
+* `07b58ee8` passed 656 focused host tests and strict lint. Both
+  `live12` desktop runs checked an overlay losing drawing while
+  retaining geometry, denied pixel reads and unsubscribe across a
+  confirmed move. The tiler rejected an obsolete generation locally
+  before using the current one. The session owner waited for two
+  deferred votes before releasing the helper's cancellation. The
+  writer held an unpublished file open. Both apps retained their
+  edited drafts, rejected stale votes and committed on retry. The
+  forced run left only the unpublished file and drained processes,
+  threads, frames and kernel bytes to zero. A host regression also
+  covers a rejected Backspace repeating after Super is released.
+* `aa7bda27` passed 609 focused host tests and strict lint. Both
+  `live13` desktop runs replaced the selected path before delivery.
+  The client read the approved object and could not open a sibling
+  or raw disk, keyboard or mouse devices. The live Meter issuer
+  distinguished private, unsupported and exported actions. It waited
+  for the background process to leave the list after quitting and
+  rejected both discovery and invocation on the retired target.
+  Host checks exercised translated Arabic layout at 2×, mirrored hit
+  targets, keyboard actions and a stable redacted accessibility snapshot.
+
+* `aae449eb` passed 616 focused tests and strict lint.
+  The resize test interleaves two clients across 64 cycles and exhausts
+  the copy budget. It verifies neighbour progress, release accounting
+  and return to baseline. Both `hidden14` runs delivered two worker
+  completions through the Sumi port while hidden in each Rust dispatch
+  mode. Each rejected the final completion after destroying its window.
+  Both `loss14` fault runs crashed dispd with a deferred close pending.
+  The resulting windowd exit left the draft intact. The client refused
+  both the old vote and the stale target. The controller killed the
+  surviving process and verified zero job usage. Direct windowd
+  termination was a separate step.
+
+The editor and desktop scripts used the commands above. Use the
+`--login` command with the soak variable for the `box` runs. The
+initial editor and desktop runs preceded the later fixture additions.
+These results do not imply that every test ran on one revision.
+
+### Combined shell and application checks
+
+`9f060e3a` passed 617 focused host tests and strict Clippy.
+The `public15` desktop and `menu15` login runs preceded only the
+host-only concurrent copy test. All other tracked files matched.
+Use the normal commands above with VirtIO on each architecture.
+The `hd15` repeats add `--large` to login. Both sizes passed on both
+architectures. The pointer moved from the centre into the password
+field and a click changed focus before the refusal check. F8 exercised
+Dvorak and the return to US layout with partial input.
+
+The frame menu was open with Minimise highlighted when the desk locked.
+The runner compared the entire 202×210 region before opening and after
+unlock, before sending the next command. See `lock-menu-row.ppm` and
+`after-lock-menu.ppm` in `target/j15/target/sumi/aarch64/login`,
+`target/j911/hd15-arm-captures` and the `graphical` and `graphical-hd`
+directories in `target/j15/target/sumi/boots`. The standard login
+directories contain the later `soak15` captures.
+
+Both `soak15` runs reached session 15 and drained the final job.
+Both targets passed `terminal15`, `control15`, `faults15`, `mixed15`,
+`loss15` and `disconnect15` with the corresponding switches or
+stress variables above and a 450 second timeout. The `apps15` and
+`edit15` runs passed the applications and editor checks on both targets.
+The external Rust workflow built, bundled and ran Sketch on both
+guests in `external15-both.log`.
+
+```sh
+cargo xtask applications-check --arch ARCH --gpu virtio
+cargo xtask editor-check --arch ARCH --gpu virtio
+cargo test -p xtask --test cargo_sumi external_build_bundle_run -- --ignored --exact
+```
+
+The `public15` runs measured 32 commit-to-FrameDone callbacks per cell.
+Values are guest median / p95 in microseconds. The full suite was
+running concurrently. These are development samples.
+
+| Guest and trace | 480×300 | 632×768 |
+| --- | ---: | ---: |
+| Arm on | 13,271 / 13,899 | 32,732 / 36,263 |
+| Arm off | 12,709 / 14,127 | 31,811 / 33,360 |
+| x86 on | 17,702 / 18,132 | 52,112 / 54,187 |
+| x86 off | 17,481 / 18,052 | 52,057 / 53,010 |
+
+All four trace-on p95 values were below the milestone 0 samples above.
+Windowd's highest sampled frame counts were 6,034 on Arm and 6,042
+on x86. Both five-terminal samples matched C2 with 20 handles,
+1,584,000 pixels, 1,550 buffer pages and 310 copy pages.
+The HD editor runs reached 2,492,656 pixels, 2,435 buffer pages and
+2,125 copy pages with two mapped roots. This differs from the earlier
+three-root C2 workload.
+
+Both `pressure15` and `power15` profiles passed with their own budgets.
+Together with the no-pool diagnostic, console checks, authenticated
+power policy and visual differences below, this closes F2. It leaves
+Kura Stage 6 rescue in I and the broader combined review in J.
+
+### Full suite on the integrated branch
+
+```sh
+CARGO_BUILD_JOBS=4 cargo xtask test --all-arch --jobs 1
+```
+
+At `aa7bda27` this command exited 0 in the dedicated Git worktree.
+See `target/j911/full13.log`. Both architectures passed, including
+the two graphical sizes, no-pool diagnostic and pressure checks.
+The cross-architecture Kura disk exchange passed from x86 to Arm
+and back. HVF passed services, login and reopen at both sizes and
+desktop power. One x86 account check took 891 ms, above its 800 ms
+warning threshold and below the 2,000 ms bound. Both targets skipped
+optional Doom. This run closes the aggregate failure described above.
+It predates the new worker, resize, shell and login checks, which ran
+separately on both targets.
+
+The first isolated attempt exceeded the QEMU monitor socket path
+limit. A shorter archive lacked Git metadata for the build identity
+and ignore checks. The final run kept the checkout unchanged until
+completion. The separate guest runs used their own images and disks.
+
 ### J · Graphical and lifecycle cases
 
 The logs cover successive development builds. Repeat all cases on one
@@ -419,29 +561,29 @@ Open items indicate limits of the cited evidence.
 
 | Case | Observed | Still to demonstrate |
 | --- | --- | --- |
-| G1 | Desk replaced the bar, switcher during cycling and launcher. The tiler moved a window and lost its shortcut and management rights. | Audit public requests and verify focus, work area and console recovery after killing each component. |
-| G2 | Desk refused an unauthorised Hello and a transferred helper. Death revoked both endpoints. Faults killed a client with a submission outstanding. | Host probes reject forged stamps and an obsolete generation with a reused ID. The pick distinguishes identical titles by admitted PID. Repeat with live replacement. |
-| G3 | Desk's pet followed an edge, could not read title or process, and lost drawing while retaining geometry. Host checked filtered revisions and capture authority. | A geometry-only host observer is denied pixels and receives no updates after unsubscribe. Repeat live with an installed observer. |
-| G4 | Apps exercised denial and replacement. Desk checked Once, Kura policy recovery and live revocation. Host checked combined review and failed saves. | Count prompts across a zero-extra launch, a combined review, relaunch, a one-extra update and publisher change. |
-| G5 | Desk delivered a file without parent or sibling access and cancelled a picker. Host refused links and checked revoked restore. | Raw devices, remembered-file substitution, whole-home and traditional launches. |
+| G1 | Public15 returned to console 1 and back after bar, switcher, launcher and tiler changes. The same client redrew on keyboard input. Host windowd management tests checked focus, the 30-pixel reservation and full height on detach. | Exact work-area checks were on the host. A geometry subscription survives tiler management withdrawal until exit. |
+| G2 | Live pick distinguishes same-title clients by admitted PID. Desk refused an unauthorised Hello and a transferred helper. Death revoked both endpoints. Faults killed a client with a submission outstanding. The tiler rejected an obsolete generation locally in live12. Host tests use a reused ID. | Exercise a reused ID across live replacement. |
+| G3 | The pet in live12 lost drawing, kept geometry, could not read title, process or pixels and saw no updates after unsubscribe across a confirmed move. Host tests checked revisions and capture authority. | Exercise that sequence with the installed variant. |
+| G4 | Apps checked grouped review, denial, relaunch and replacement. Desk checked Once, Kura policy recovery and live revocation. Host policy tests checked a silent narrowed launch, one added right, changed code and failed saves. | Signed publisher continuity is unavailable. Count prompts for the entire sequence in one run. |
+| G5 | In live13 the selected path was replaced before delivery. The client read the approved file. Sibling, block, keyboard and mouse opens failed. Desk cancelled a picker. Host denied links and revoked restore. | Repeat substitution for a remembered file. Broad launch scopes remain withheld. |
 | G6 | Login exercised administrator refusal and cancellation. Host denied capture and automation at login, lock and administration, and checked primary revocation. Desk rejected stale capture. | Run overlay, clipboard, capture, automation and shortcut attempts against protected screens. |
-| G7 | Desk refused obsolete frames. Faults checked pressure and rollback. Host checked occlusion and queue saturation. Both mixed runs completed and released all 1,005 admissions. | Correlate malformed sizes, concurrent writes, resize storms, neighbour progress and baseline recovery under load. |
+| G7 | Host checked malformed sizes, occlusion, queue saturation and two-client resize pressure. The real strip conversion read an atomic test source during concurrent colour updates. Faults checked pressure and rollback. Mixed stress checked releases. | The host test models the VMO read callback. Kernel-level overlap was not measured. |
 | G8 | Login switched during a drag. Faults restarted windowd and dispd. Stress loss and disconnect passed. Host checked scale and output removal. | Live unplug and scale change, hung frameless client and keyboard recovery with all consoles intact. |
-| G9 | Login locked and drained successive sessions. Host checked direct target expiry across lock and sessions, plus primary revocation. | Exercise unlinked denial and try every stale action, selection, instance, token and handle after login. |
-| G10 | Terminal ran TCC and Rust clients in both dispatch modes and delivered one C disconnect. | The only implemented minor is 0. A simulated 1.1 offer falls back to 1.0. Required missing features fail. The C check rejects a second window and continues with the first. |
-| G11 | Desk coalesced launches, exercised typed Fude commands, background discovery and quit. Edit opened an external file and cancelled logout. Host refused private exports. | Race actual document opens, stop a background app and issue a denied action from a live client. |
-| G12 | Desk checked keyboard and semantic Save. Apps exercised drag refusal. Host checked protected edits, independent primary and quiet mode. | Translated and RTL workflows, accessibility review and end-to-end redaction, cancelled drop and quiet delivery. |
-| L1 | Terminal verified attach, exit and exact callback sequence in Rust and C delegate and loop variants. The C delegate run uses truncated storage in `user/c/window/check.c`. | Repeat on the frozen build. Sequence checks alone cannot detect every out-of-bounds read. |
-| L2 | Desk coalesced two launches and refused a missing bundle. Host checked direct siblings, admission and tray-only paths. | Run every §4.3 combination with concurrent opens, startup failure and explicit routing. Count windows, handlers and connections. |
-| L3 | Desk switched F6 to F1 and back with an inspector. The responder went from 2 to 0 and back to 2 with one additional activation. Host checked exact inspector transitions and rejected stale updates while off desk. | Include lock in that sequence and check for stale keys. |
-| L4 | Desk verified keyboard and semantic Save. Host rejected private exports and invalid scopes. | Repeat with Files in Phase 10. Include vanished destinations and live denial of private commands. |
-| L5 | Host removed and added observers, reposted during delivery, rejected reentry and discarded worker results for dead targets and old generations. | Host checks now cover completion while hidden and UI thread ownership. Repeat through the Sumi port inbox. |
+| G9 | Login tried an unlinked console client before and after lock and mapped a linked one. Host tests checked session reuse, console and UID matching and primary revocation. The box runs checked alternating UIDs and cleanup. | Repeat every stale action, selection, instance, token and handle after login in a single guest scenario. |
+| G10 | Terminal15 ran TCC and Rust clients in both dispatch modes and delivered one C disconnect. A host offer of 1.1 negotiated 1.0 and required missing features failed. C rejected a second window and continued with the first. | Only minor 0 ships. |
+| G11 | Desk exercised coalescing and typed Fude commands. Live13 checked private command refusal and Meter exit, then rejected discovery and invocation. Edit opened an external file and cancelled logout. | Race actual document opens in the guest. |
+| G12 | Desk checked keyboard and semantic Save. Apps exercised drag refusal. Host tests checked Arabic layout, mirrored hit targets, redacted accessibility state, independent primary and quiet mode. | Repeat translated workflows, redaction and quiet delivery end to end. |
+| L1 | Terminal15 verified attach, exit and callback order in Rust and C delegates and loops. The C delegate uses truncated storage in `user/c/window/check.c`. | Sequence checks cannot detect every invalid read. |
+| L2 | Host appd tests submit two opens before readiness, then a third and Reopen. They check payload order, one startup, sibling isolation, explicit routing and loss during startup. Desk coalesced launches. | Repeat the combined sequence and count connections and handlers in the guest. |
+| L3 | Desk switched F6 to F1 and back with an inspector. The responder went from 2 to 0 and back to 2 with one additional activation. Host tests included lock and rejected stale visible keys off desk. | Combine lock with the inspector in the guest. |
+| L4 | Desk verified keyboard and semantic Save. Host rejected private exports and invalid scopes. Live13 denied private commands and refused requests after exit. | Files integration belongs to Phase 10. |
+| L5 | Host tests cover observer removal, reposting, reentry, thread ownership and stale generations. Both hidden14 runs checked hidden and late completion through the port inbox. | Callback mutations were checked on the host. |
 | L6 | Edit opened two views. Desk exercised last-window quit and a windowless tray owner. Host checked deferred cancellation and stale votes. | Two host views share one decision on retry, reject the old ticket and save once. Repeat in visible background mode. |
-| L7 | Desk cancelled and reopened both windows, committed both participants and forced a blocked participant to drain. Host preserved pending saves and queued work on cancellation. | Combine a pending save with peer cancellation in the guest and verify retained bytes and forced cleanup without hooks. |
+| L7 | Live12 combined a pending save and peer cancellation. Both drafts survived and committed on retry. Force skipped publication and drained both jobs. Host preserved queued work on cancellation. | No claim of durability for unpublished bytes. |
 | L8 | Desk revalidated a checkpoint after reboot. Host covered scale, removal, opt-in, revoked access, malformed state, crash loops and terminal replay. | Edit changed output on reboot. Draft recovery is deferred to 10.7. Recheck expired access in a live restore. |
 | L9 | Desk exercised typed exports. Host checked filtered discovery, authority, result type and no retry on uncertain completion. | I3 object watches and write access belong to Phase 10. Catalogue watches cover a different interface. |
-| L10 | Edit opened and saved documents. Desk cancelled a picker and preserved a competing writer. Host checked failed Save As and dirty state. | Mixed batch refusal, concurrent editing during save, revert, recovery and Kura history rights. |
-| L11 | Faults killed windowd and clients. Host invalidated deferred votes and queued work on desktop loss. | Crash during a deferred close, confirm model survival, reject old tokens and IDs, then kill the app and measure service cleanup. |
+| L10 | Edit opened and saved documents. Desk cancelled a picker and preserved a competing writer. Host tests cover failed Save As, mixed batches, editing during save and revert. | Edit still saves synchronously. Draft recovery and Kura history rights remain separate. |
+| L11 | Both loss14 runs preserved a draft through desktop loss during deferred close, refused stale votes and targets and verified zero job usage after forced termination. | The deferred case uses cascading loss. Direct windowd termination was tested separately. |
 
 ### M1–M6 · Context menus
 
@@ -451,7 +593,7 @@ Open items indicate limits of the cited evidence.
 | M2 | Shift+F10, keyboard selection and Escape run in the guest. Host tests exercise type-ahead, submenu movement, disabled rows and focus restoration. |
 | M3 | Kami revalidates the target on Enter and pointer release. Shared command tests cover access changes and prevent fallback after invalidation. |
 | M4 | Placement tests cover the edges and scaling. The dialog test exhausts popup capacity and checks fallback. |
-| M5 | Seat loss during a drag, popup reset, parent loss, close and protected transitions are covered across separate tests. A simultaneous guest popup and competing protected request is still a release exercise. |
+| M5 | Menu15 and hd15 opened a frame menu, highlighted Minimise, locked, unlocked and compared the full menu footprint before further input. Soak15 repeated this on both guests. Host tests cover drag, parent loss, close and protected transitions separately. |
 | M6 | The compositor targets the clicked window and requires a matching release. Shell tests cover task movement, launcher replacement, favourites, tray owner removal and stale notification clicks. |
 
 ### Visual follow-up to the integrated baseline

@@ -420,7 +420,7 @@ See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#
   workspace/task overflow, favourites, app and PATH search, reviewed
   command drafts, tray and notification actions. Run M6. Keep destinations
   tied to installed apps. Document visual deviations per mockup.
-- [ ] **F2 Protected UI.** Coordinate with GPU before editing dispd.
+- [x] **F2 Protected UI.** Coordinate with GPU before editing dispd.
   Check mockups 01–05 and 13, including full-output greeter, pointer,
   keyboard layout, lock, switching, no console flash, F12 log, no-pool
   state, shutdown and restart. Run login, faults and power checks.
@@ -502,7 +502,7 @@ Record optional Doom configuration and accelerator availability. Use the
 | A4 | This change · AArch64 and x86_64 | 474 host tests and external Cargo walkthrough on both guests | Pass |
 | A5–E3 | Both architectures | [Integration results and prior runs](2026-12-16-sumi-phase9-11-verification.md) | Pass |
 | F1 | Both architectures | Frame menus, workspace, launcher and visual checks in the ledger | Pass with visual differences |
-| F2 | Both architectures | Login, consoles, faults and authenticated power | Partial, rescue and protected screen checks open |
+| F2 | Both architectures | [Greeter, pointer, lock, consoles, faults and authenticated power](2026-12-16-sumi-phase9-11-verification.md#combined-shell-and-application-checks) | Pass, Stage 6 rescue tracked in I |
 | G–H | Both architectures | Remounts, logout failure, catalogue and storage restart | Pass |
 | I | Both architectures | GPU fallback and service failures | Blocked on Stage 6 rescue |
 | J | Both architectures | [Per-case evidence and gaps](2026-12-16-sumi-phase9-11-verification.md#j--graphical-and-lifecycle-cases) | Partial, release pending |
