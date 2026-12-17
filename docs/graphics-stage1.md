@@ -3,7 +3,8 @@
 CPU rendering, one logical output and two independent display protocols.
 [Operation and memory budgets](virtio-gpu.md#stage-1-architecture) and
 [the acceptance matrix](superpowers/plans/2026-12-16-sumi-graphics.md#test-matrix-and-commands)
-describe the supported configurations.
+describe the supported configurations. See the [integrated results](graphics-validation.md)
+for the 8 GiB desktop, compact regression and final release checks.
 
 ## Decision
 
@@ -51,9 +52,11 @@ The two rightmost columns separate the original guest input diagnostic
 from the actual candidate backend completion. The reference clock stops
 at CPU copy end. Direct dispatch has no such copy, so the corresponding
 field marks readiness to send. The full loop still needs an acknowledgement
-to advance. The reference lacks a separate backend percentile.
+to advance. The rate divides 60 by the elapsed seconds up to the
+last copy or dispatch readiness. The reference lacks a separate
+backend percentile.
 
-| Damage policy and moving surface | Completions/s | QEMU CPU µs/frame | Input to copy or ready p95 µs | Input to backend p95 µs |
+| Damage policy and moving surface | 60-frame rate/s | QEMU CPU µs/frame | Input to copy or ready p95 µs | Input to backend p95 µs |
 | --- | ---: | ---: | ---: | ---: |
 | Full, pointer only | 28 → 199 | 66,833 → 11,167 | 40,330 → 2,923 | 4,283 |
 | Full, 480×300 | 32 → 189 | 64,000 → 12,333 | 34,495 → 3,393 | 4,620 |
@@ -73,9 +76,9 @@ needed before attributing the remainder to any one of them.
 
 A third five-pair series combined the direct completion and release
 into a single message after both conditions were met. For incremental
-pointer updates the median changed from 261 to 207 completions/s and
+pointer updates the median changed from 261 to 207 frames/s and
 from 5,000 to 8,667 µs of CPU. Candidate input to backend p95 was
-4,077 µs. The same series measured 39 → 132 completions/s at 480×300
+4,077 µs. The same series measured 39 → 132 frames/s at 480×300
 and 19 → 100 at 800×600. Combining the messages retained the benefit
 on larger updates while the pointer-only blocker remained. Comparison
 across these series is sensitive to other host workloads.

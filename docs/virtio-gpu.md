@@ -322,8 +322,10 @@ The ARM HVF VirtIO pressure script exercises a slow system mount at
 reboot. Before suppressing covered log damage, the driver had reported
 7,168 full-screen updates before desktop registration. On the repeat
 it stayed below the first 256-frame reporting threshold. This measures
-avoided work. The time to mount the volume still counts against the
-unchanged startup deadline.
+avoided work. At that checkpoint, mount time consumed the seat
+registration budget. The [integrated startup checks](graphics-validation.md#login-restoration-and-startup)
+now allow up to 30 seconds for the login service to signal readiness
+before the 10-second registration deadline starts.
 
 For the 800×600 incremental workload in the two merged runs, p95 from
 input to backend completion was 34.069 ms on x86 and 41.774 ms on HVF.

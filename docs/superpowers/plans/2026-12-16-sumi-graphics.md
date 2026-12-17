@@ -1,6 +1,6 @@
 # Sumi graphics subsystem · implementation and acceptance plan
 
-**16 December 2026 · Stage 1 in progress · Stage 2 deferred**
+**17 December 2026 · Stage 1 release checks passed · Stage 2 deferred**
 
 Baseline `codex/virtio-gpu-2d` at `51316725`, one commit above the ARM64/HVF integration at `ca0aeabc`. Checkmarks record completed work. Partial items stay open. The two stages have separate acceptance criteria.
 
@@ -11,7 +11,7 @@ Baseline `codex/virtio-gpu-2d` at `51316725`, one commit above the ARM64/HVF int
 
 The [display architecture](../../virtio-gpu.md#stage-1-architecture) now includes leased images, asynchronous private uploads, direct transfers, protected transitions and driver recovery. The [evidence ledger](../../graphics-stage1.md) distinguishes implementation checkpoints from final qualification. Keep the existing automatic selection until the cursor-only regression is resolved.
 
-Finish Stage 1 independently. Stage 2 has its own prerequisites, hardware decision and authorization. Stage 1 can ship independently and remains the recovery and compatibility path after Stage 2.
+Stage 2 has its own prerequisites, hardware decision and authorization. Stage 1 can ship independently and remains the recovery and compatibility path after Stage 2.
 
 [Design brief](#design-brief) · [Stage 1](#stage-1) · [Stage 1 release checklist](#stage-1-release-checklist) · [Stage 2](#stage-2) · [Execution and handoff](#execution-and-handoff)
 
@@ -82,6 +82,11 @@ Current tests found a faster raw VirtIO full-frame fill on ARM TCG and slower sm
 
 - [x] Start from a clean, isolated descendant of the GPU commit. Record the base, toolchains, QEMU executable and firmware, machine, RAM, CPU, display and accelerator. Recheck changes to `windowd`, `dispd` and image configuration before each integration. Keep changes to shared files in small commits. Use disposable guest disks, accounts and test packages only.
 - [ ] Run the Stage 1 matrix below against the unchanged baseline first. Save serial logs, PPM checksums, pixel counts, quota high-water marks and timing distributions under ignored `target/graphics-evidence/<revision>/<case>/<run>/`. Keep production credentials and private screen contents out of the evidence.
+
+  **Historical exception** · All 83 reference cases were recorded.
+  Only the seven pixel and panic cases ran before development. The
+  remaining 76 ran against the same archived revision later. The order
+  cannot be recovered. See [the baseline results](../../graphics-validation.md#reproducing-the-results).
 - [x] Add failing tests for reuse before release, completion after a seat switch, a lost notification, an old frame arriving after lock and a buffer one generation behind the latest damage. Reproduce the one-outstanding-frame limitation with a deliberately delayed backend.
 - [x] Introduce one small `no_std` and `alloc` compatible library for shared checked image arithmetic, capability negotiation and pure state transitions. Keep serialization in `sumi-proto`, syscalls in adapters, device code in drivers and UI drawing in the existing `user-std/sumi-gfx`. Use a deterministic clock and a fake backend in host tests. Avoid new mandatory services.
 - [x] Add correlated test records for client commit, scene snapshot, seat submission, copy start/end, queue wait, transfer, flush, reported presentation, release and recovery. Use generation and submission IDs. Record clock domain and missing stages. Enable detailed tracing only in test builds.
@@ -217,7 +222,7 @@ Use a generation-scoped timeline with nonzero, increasing point values. In Stage
 - [x] Support end-to-end reconfiguration in the disposable desktop fixture with a new attachment, renegotiated image count and pitch, bounded geometry, corrected pointer bounds and a new full frame. Exercise 1280×800, 640×480 and restoration, plus the 1920×1200 padded case. If the desktop cannot fit a requested mode, refuse it cleanly and test the smaller mode at the driver boundary. Legacy fixed-mode displays advertise their single mode. No new settings UI.
 - [x] Separate virtual host-resize notification from authority to change the desktop mode. Reassert the current mode when required. For hardware adapters reserve output IDs, connection generation, refresh rate, optional plane capabilities and a test-only configuration operation. A fake second output must exercise hot-unplug and stale-event handling without changing desktop layout policy.
 - [x] Kill the driver after each resource operation and with both slots busy. Fail waiters exactly once, fall back to a safe current CPU image or private recovery frame, keep control responsive, retry with bounded backoff and follow existing restart limits. Rebind fresh resources and repaint fully before switching back. Clear the recovery head and verify it independently. Do not reuse stale VMO or fence IDs.
-- [ ] Kill and restart `windowd` and `dispd` independently. Verify registration rollback, release after a dead writer, no unexpected supervisor capability grant, lock on loss and complete job cleanup. On shutdown stop submissions first, safely retire device access and honour the existing service and storage order. Test shutdown during a blocked frame, a GPU crash and failed rebind.
+- [x] Kill and restart `windowd` and `dispd` independently. Verify registration rollback, release after a dead writer, no unexpected supervisor capability grant, lock on loss and complete job cleanup. On shutdown stop submissions first, safely retire device access and honour the existing service and storage order. Test shutdown during a blocked frame, a GPU crash and failed rebind.
 
 **Gate** · Deliberate panic still produces the kernel page without userspace. Verify boot, restart, recovery and both head contents with pixels, including a supported test-only panic after handoff if a safe mechanism exists. Record the latter separately if unavailable. Inject a stuck command, lost IRQ, device reset, stale fence, channel overflow, failed allocation and restart exhaustion. No unbounded waits, release-before-retire or blank recovery loop.
 
@@ -226,7 +231,7 @@ Use a generation-scoped timeline with nonzero, increasing point values. In Stage
 **Areas** · `xtask/src/{gpu,desktop,qemu}.rs` and their existing test modules, `user-std/windowd/src/program/{bench,checks}.rs`, `user-std/dispd/src/program/output/check.rs`, `docs/{invariants,virtio-gpu,desktop-release}.md`. Update the implementation and user documentation only during execution.
 
 - [x] Extend the current GPU and desktop checks with event counters, deterministic failures, pixel oracles and machine-readable timing results. Keep injection behind test features in disposable images. Compare the selected backend against the requested backend. Fail a benchmark if it silently ran a recovery path.
-- [ ] Record frames offered, admitted, completed, displayed where measurable, skipped and released. Count VMO reads and bytes, CPU copies and conversions, transferred areas, descriptor kicks, interrupts, wait times, allocations, pins, queue high-water marks and idle wakeups. Measure input to copy, input to backend completion and, where available, input to visible refresh separately. Report throughput in the appropriate unit.
+- [x] Record frames offered, admitted, completed, displayed where measurable, skipped and released. Count VMO reads and bytes, CPU copies and conversions, transferred areas, descriptor kicks, interrupts, wait times, allocations, pins, queue high-water marks and idle wakeups. Measure input to copy, input to backend completion and, where available, input to visible refresh separately. Report throughput in the appropriate unit.
 - [x] Run serial, alternating baseline and candidate on the same host, QEMU, guest CPU and image configuration. Use at least five measured runs per comparison with warmup. Keep the current 60-frame desktop cases and raw 120-full-frame and 1,024-patch loops for continuity. Add a sustained run with at least 1,000 completions for p99. Include cursor-only, 93×61, 480×300 and 800×600 motion, text, mixed damage, whole frames, scrolling, video-like updates and idle.
 - [x] Report median, p95, p99, worst-case queue age, missed deadlines and host QEMU CPU per completed frame with sampling resolution. Separate steady state from shader or allocation warmup in later stages. Compare identical completion points. Keep synthetic uncapped rates separate from monitor refresh. Do not interpret ARM TCG versus x86 TCG as a hardware ranking.
 - [x] First optimize avoidable copies and synchronous waits. For a remaining bottleneck isolate `vmo_read` by row count and size, ARM byte-wise user-copy, IPC, address-space switches, rendering and device time. Changes to `kernel/src/arch/aarch64/{uaccess,paging}.rs` require separate measured work with permission, fault-fixup, page-boundary and multicore TLB tests. Do not add a general kernel optimization project to this stage.
@@ -268,11 +273,14 @@ cargo xtask desktop-power --arch "$arch" --gpu "$gpu"
 
 #### Stage 1 release checklist
 
-- [ ] All host, full guest and seven explicit display combinations pass their applicable checks. Verify invalid CLI combinations, malformed peers, early boot, handoff, panic, desktop and input, switch, modes, fallback, recovery, pressure, logout, reboot and shutdown. Test default, legacy-only and version-mixed profiles.
-- [ ] No pixel, padding, stale epoch, input-routing or protection failures. After warmup, stress at least 100 mode and seat transitions and 20 driver-loss cycles across fresh test boots as required by restart limits. Account for all outstanding operations, pins, charges and handle counts. Confirm no growing resource trend and zero residual retired-job resources.
-- [ ] Two-slot overlap is demonstrated under delayed completion. No allocation, import or pin per steady-state frame. No busy loop on idle or blocked output. No intermediate CPU seat copy on the eligible VirtIO path. The protected and incompatible paths preserve correctness and fairness.
+See [the integrated validation record](../../graphics-validation.md) for
+the tested revision, reruns, measured limits and the opt-in rollout.
+
+- [x] All host, full guest and seven explicit display combinations pass their applicable checks. Verify invalid CLI combinations, malformed peers, early boot, handoff, panic, desktop and input, switch, modes, fallback, recovery, pressure, logout, reboot and shutdown. Test default, legacy-only and version-mixed profiles.
+- [x] No pixel, padding, stale epoch, input-routing or protection failures. After warmup, stress at least 100 mode and seat transitions and 20 driver-loss cycles across fresh test boots as required by restart limits. Account for all outstanding operations, pins, charges and handle counts. Confirm no growing resource trend and zero residual retired-job resources.
+- [x] Two-slot overlap is demonstrated under delayed completion. No allocation, import or pin per steady-state frame. No busy loop on idle or blocked output. No intermediate CPU seat copy on the eligible VirtIO path. The protected and incompatible paths preserve correctness and fairness.
 - [x] Compare against the recorded baseline. Investigate a repeatable regression above 10% in median CPU per completion, throughput or p95 latency on like-for-like workloads. This is a proposed investigation threshold. Reproduce noisy results with alternating serial runs. Resolve material regressions or keep the affected path opt-in with a named blocker. Do not select a new default based on a single benchmark.
-- [ ] Produce a manifest of commands, build revisions, seeds, logs, screenshots of test patterns, memory tables, timings, limitations and unsupported capabilities. Each commit remains bootable or keeps its unfinished path behind negotiation. Roll back by selecting the old protocol or existing linear output without changing disks or app data.
+- [x] Produce a manifest of commands, build revisions, seeds, logs, screenshots of test patterns, memory tables, timings, limitations and unsupported capabilities. Each commit remains bootable or keeps its unfinished path behind negotiation. Roll back by selecting the old protocol or existing linear output without changing disks or app data.
 
 **Stop after Stage 1.** Keep Mesa, Vulkan, render-device access, physical board changes and accelerated compositor code out of the Stage 1 change set. The handoff consists of the tested contracts, reference images, mock device fixtures, memory ledger and performance baseline.
 
