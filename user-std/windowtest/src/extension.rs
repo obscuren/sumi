@@ -66,6 +66,19 @@ pub fn run(end: Handle, h: Handle, pet: bool) -> Result<()> {
                     }))?;
                     if pet {
                         denied(w.manage(&tile(generation, target)))?;
+                        // An observer receives no watch epoch. Even a well-formed
+                        // first-tile request for the visible target must fail.
+                        let read = sumi_proto::window::watch::ReadTile {
+                            epoch: 1,
+                            target,
+                            revision: 0,
+                            x: 0,
+                            y: 0,
+                            w: 1,
+                            h: 1,
+                        };
+                        denied(w.capture(read).map(drop))?;
+                        report(h, "pet denied pixel read")?;
                         position(&mut w, i)?;
                         if !w.prepare(serial)? {
                             return Err(BAD_MESSAGE);
@@ -89,7 +102,10 @@ pub fn run(end: Handle, h: Handle, pet: bool) -> Result<()> {
                         report(h, "pet tracked window edge")?;
                     } else {
                         denied(position(&mut w, i))?;
+                        w.observe(UNSUBSCRIBE, GEOMETRY, 0, 0)?;
                         report(h, "pet lost drawing, kept geometry")?;
+                        verify_unsubscribe(&mut w, i)?;
+                        report(h, "pet verified unsubscribe across window move")?;
                         break;
                     }
                 } else if moved {
@@ -104,6 +120,11 @@ pub fn run(end: Handle, h: Handle, pet: bool) -> Result<()> {
                 }
             }
             Event::Shortcut(s) if !pet && s.action == 7 && target != 0 && !moved => {
+                let other = if generation == 1 { 2 } else { generation - 1 };
+                if w.manage(&tile(other, target)) != Err(BAD_MESSAGE) {
+                    return Err(BAD_MESSAGE);
+                }
+                report(h, "tiler API rejected mismatched generation")?;
                 w.manage(&tile(generation, target))?;
                 moved = true;
             }
@@ -123,6 +144,46 @@ pub fn run(end: Handle, h: Handle, pet: bool) -> Result<()> {
     }
     w.destroy()?;
     report(h, "extension disconnected")
+}
+// LIST remains available after withdrawal. Wait for the runner's move
+// and a second snapshot beyond it so a queued UPDATE cannot pass as silence.
+fn verify_unsubscribe(w: &mut Window, before: &Item) -> Result<()> {
+    let deadline = sumi_rt::deadline_after(10_000_000_000);
+    let mut changed = false;
+    while sumi_rt::clock_get() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        w.observe(LIST, GEOMETRY, 0, 0)?;
+        loop {
+            match w.poll()? {
+                None if sumi_rt::clock_get() >= deadline => return Err(BAD_MESSAGE),
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Some(event) => match event {
+                    Event::Windows(v) => {
+                        let [item] = v.items.as_slice() else {
+                            return Err(BAD_MESSAGE);
+                        };
+                        if v.reason != SNAPSHOT || item.fields() != GEOMETRY || item.id != before.id
+                        {
+                            return Err(BAD_MESSAGE);
+                        }
+                        if changed {
+                            return Ok(());
+                        }
+                        changed = (item.x, item.y, item.w, item.h)
+                            != (before.x, before.y, before.w, before.h);
+                        break;
+                    }
+                    Event::Input(_)
+                    | Event::Gesture(_)
+                    | Event::Text(_)
+                    | Event::Shortcut(_)
+                    | Event::Close => return Err(BAD_MESSAGE),
+                    _ => (),
+                },
+            }
+        }
+    }
+    Err(BAD_MESSAGE)
 }
 fn tile(generation: u64, target: u64) -> Manage {
     Manage {

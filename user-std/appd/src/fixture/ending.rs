@@ -73,6 +73,21 @@ fn prepare(h: Handle, serial: u64, kind: Kind, id: u64) -> Check<Attempt> {
     }
     Err("missing prepare result".into())
 }
+fn data_dir(name: &str) -> Check<std::path::PathBuf> {
+    use appd::policy::store;
+    let dir = std::path::Path::new(store::DIRECTORY).join("0");
+    let (registry, _) = store::load(&dir, 0)
+        .map_err(err)?
+        .ok_or("missing session registry")?;
+    let at = Location::new(Origin::Home, name).map_err(err)?;
+    let rec = registry.get(&at).ok_or("missing participant")?;
+    let id = rec
+        .installation
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    Ok(dir.join(format!("state-{id}")))
+}
 fn sequence(log: Handle, issuer: Handle, control: Handle, force: bool) -> Check<()> {
     let writer = launch(issuer, 1, "Writer.app", ResultCode::Handled)?;
     let helper = launch(issuer, 2, "Helper.app", ResultCode::Handled)?;
@@ -95,10 +110,43 @@ fn sequence(log: Handle, issuer: Handle, control: Handle, force: bool) -> Check<
     require(launch(issuer, 4, "Writer.app", ResultCode::Handled)? == writer)?;
     require(launch(issuer, 5, "Helper.app", ResultCode::Handled)? == helper)?;
     let _ = debug_write(log, "logout cancelled and both windows reopened");
-    let new = prepare(control, 5, Kind::Shutdown, writer)?;
-    require(new.session == attempt.session && new.number > attempt.number)?;
-    send(control, 6, Kind::Commit, Some(new))?;
-    require(next(control)? == Frame::request(6, Kind::Finished, Some(new)))
+    // Release Helper's simulated Cancel button only once the broker has
+    // observed Writer's outstanding save. Neither app gets owner authority.
+    let button = data_dir("Helper.app")?.join("cancel");
+    require(!button.try_exists().map_err(err)?)?;
+    send(control, 5, Kind::Logout, None)?;
+    let peer = loop {
+        let report = next(control)?;
+        require(report.serial == 5 && report.kind == Kind::Progress)?;
+        require(
+            report.blockers.len() == 2
+                && report.blockers.contains(&writer)
+                && report.blockers.contains(&helper),
+        )?;
+        if report.pending == 2 {
+            break report.attempt.ok_or("missing peer attempt")?;
+        }
+    };
+    require(peer.session == attempt.session && peer.number > attempt.number)?;
+    fs::write(&button, b"cancel").map_err(err)?;
+    require(next(control)? == Frame::request(5, Kind::Cancelled, Some(peer)))?;
+    fs::remove_file(button).map_err(err)?;
+    require(launch(issuer, 6, "Writer.app", ResultCode::Handled)? == writer)?;
+    require(launch(issuer, 7, "Helper.app", ResultCode::Handled)? == helper)?;
+    require(
+        !data_dir("Writer.app")?
+            .join("saved")
+            .try_exists()
+            .map_err(err)?,
+    )?;
+    let _ = debug_write(
+        log,
+        "peer cancelled pending save and both drafts survived stale votes",
+    );
+    let new = prepare(control, 6, Kind::Shutdown, writer)?;
+    require(new.session == attempt.session && new.number > peer.number)?;
+    send(control, 7, Kind::Commit, Some(new))?;
+    require(next(control)? == Frame::request(7, Kind::Finished, Some(new)))
 }
 pub(super) fn exercise(
     log: Handle,
@@ -123,34 +171,43 @@ pub(super) fn exercise(
     for force in [false, true] {
         let (issuer, launches) = pair()?;
         let (session, owner) = pair()?;
+        let limits = sumi_rt::job_info(parent).map_err(err)?;
+        let jobs = own(sumi_rt::job_create(parent, &limits, 0).map_err(err)?);
         let worker = std::thread::spawn(move || sequence(log, raw(&launches), raw(&owner), force));
-        let result = crate::driver::serve_session(raw(&issuer), root, view, parent, Some(session));
+        let result =
+            crate::driver::serve_session(raw(&issuer), root, view, raw(&jobs), Some(session));
         drop(issuer);
         worker.join().map_err(|_| "session owner panic")??;
         result.map_err(err)?;
-        use appd::policy::store;
-        let dir = std::path::Path::new(store::DIRECTORY).join("0");
-        let (registry, _) = store::load(&dir, 0)
-            .map_err(err)?
-            .ok_or("missing session registry")?;
+        let until = deadline_after(3_000_000_000);
+        loop {
+            let u = sumi_rt::job_usage(raw(&jobs)).map_err(err)?;
+            if u.processes == 0 && u.threads == 0 && u.frames == 0 && u.kernel_bytes == 0 {
+                break;
+            }
+            if clock_get() >= until {
+                return Err("ending jobs still charged".into());
+            }
+            std::thread::yield_now();
+        }
+        if force {
+            let _ = debug_write(log, "ending jobs drained to zero after force");
+        }
         for name in ["Writer.app", "Helper.app"] {
-            let at = Location::new(Origin::Home, name).map_err(err)?;
-            let rec = registry.get(&at).ok_or("missing participant")?;
-            let id = rec
-                .installation
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let data = dir.join(format!("state-{id}"));
+            let data = data_dir(name)?;
             if force && name == "Writer.app" {
                 require(!data.join("ended").try_exists().map_err(err)?)?;
+                require(!data.join("saved").try_exists().map_err(err)?)?;
+                require(fs::read(data.join("saving")).map_err(err)? == b"revision 1")?;
+                fs::remove_file(data.join("saving")).map_err(err)?;
                 continue;
             }
             let expected = if force { b"forced" } else { b"commit" };
             require(fs::read(data.join("ended")).map_err(err)? == expected)?;
             fs::remove_file(data.join("ended")).map_err(err)?;
             if name == "Writer.app" {
-                require(fs::read(data.join("saved")).map_err(err)? == b"revision 1")?
+                require(fs::read(data.join("saved")).map_err(err)? == b"revision 1 edited")?;
+                fs::remove_file(data.join("saved")).map_err(err)?;
             }
         }
         let _ = debug_write(

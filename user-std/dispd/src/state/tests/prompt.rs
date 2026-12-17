@@ -477,6 +477,13 @@ fn admin_box_rejects_shortcuts_without_releasing_the_next_key() {
             assert_eq!(typed(&s, 1), Some(1));
         }
     }
+    // Releasing Super first must not turn a rejected press into deletion.
+    s.input(&key(usage::LEFT_SUPER, 1));
+    s.input(&key(usage::BACKSPACE, 1));
+    s.input(&key(usage::LEFT_SUPER, 0));
+    s.input(&key(usage::BACKSPACE, 2));
+    s.input(&key(usage::BACKSPACE, 0));
+    assert_eq!(typed(&s, 1), Some(1));
     chord(&mut s, &[KEY_B]);
     chord(&mut s, &[ENTER]);
     let actions = s.take();

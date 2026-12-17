@@ -1371,7 +1371,15 @@ pub(super) fn check(
             },
             Expect {
                 tag: "appd",
+                text: "peer cancelled pending save and both drafts survived stale votes",
+            },
+            Expect {
+                tag: "appd",
                 text: "saved revision and committed both participants",
+            },
+            Expect {
+                tag: "appd",
+                text: "ending jobs drained to zero after force",
             },
             Expect {
                 tag: "appd",
