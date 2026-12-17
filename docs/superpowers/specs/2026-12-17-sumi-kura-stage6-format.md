@@ -149,9 +149,9 @@ For a pool of N blocks and chunk size C, reserve the interval
 data chunk and a second pair for DUP metadata. Exclude the interval from
 ordinary map validation and placement, purge manifests, staging and
 wiping. Compute the freeing margin and delegated system allowance on
-the original data region. Count the reserve in pool overhead and report
-it separately. Available physical bytes include unused positions on
-both stripes of an allocated DUP chunk.
+the original data region. Count unspent recovery space in overhead and
+report the full budget separately. Available physical bytes include
+unused positions on both stripes of eligible ordinary DUP chunks.
 
 On the minimum 32 MiB pool, a 128 KiB replacement with its metadata
 reservation and commit allowance requires four new 256-block stripes
@@ -159,10 +159,45 @@ when no suitable runs remain inside existing chunks. That is 1,024
 physical blocks (4 MiB). The [placement fixture](../../../crates/sumi-kurafs/src/tests/emergency.rs)
 checks both a fresh and a fragmented allocator with alternating holes.
 This bounds the first replacement step. It does not guarantee completion
-of an arbitrary evacuation. The fixture has no emergency borrower yet,
-so no claim can outlive a restart. Before activation, 6F must persist
-any outstanding recovery claim and check the shape, exclusions and
-actual transition cost again before using that space.
+of an arbitrary evacuation.
+
+### 6F recovery claims
+
+Only a verified live evacuation that ran out of ordinary space may
+try the reserve. Let B be the first block of the reserved interval.
+A complete chunk descriptor in the published chunk tree records the
+claim, using the existing item encoding and a fresh logical index.
+
+| Kind | First stripe | Second stripe |
+| --- | --- | --- |
+| SINGLE data | B | unused, encoded as zero |
+| DUP data | B | B + 2C |
+| DUP metadata | B + C | B + 3C |
+
+No other mapping can cross into the reserve. Both data forms use B
+and cannot coexist. Check all required stripes for overlaps and device
+exclusions before borrowing. An earlier claim of the same kind can
+supply unused positions only if every stripe is still healthy. Ordinary
+allocation, including freeing operations, skips every claim on reopen.
+The existing SYSTEM chunks must have room for this publication and
+the next commit reserve. A claim cannot force a SYSTEM successor to
+consume ordinary space needed for freeing operations.
+
+Build the transaction in a private overlay. Check the real placement,
+volume limit, bootstrap and metadata requirements before writing. Flush
+and read back every new data and metadata range, then publish the new
+root and read back each acknowledged slot before release. A failed
+verification stops the writer. On restart a selected root owns exactly
+the claims its map contains. An interrupted, unpublished allocation
+confers no rights on a retry. Each prior root still resolves its own
+mappings. Its reachable blocks stay held until normal release.
+
+Report claimed physical stripes as a subset of the fixed reserve.
+Exclude all their free positions from both ordinary capacity figures.
+Charge used positions normally so that live, held and pending bytes
+are counted once. The [pressure tests](../../../crates/sumi-kurafs/src/tests/repair_worker/evacuation/emergency.rs)
+cover reboot, one excluded block on each stripe, refusal and an
+interrupted write followed by a fresh retry.
 
 ## Persistent records
 

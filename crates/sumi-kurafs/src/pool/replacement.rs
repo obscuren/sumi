@@ -14,6 +14,20 @@ impl<D: Disk> Pool<D> {
         from: BlockPtr,
         source: Option<&Source>,
     ) -> Result<u64, Error> {
+        match self.evacuate_trial(file, from, source, false) {
+            // No writes from a refused trial. Never retry a failed publication.
+            Err(Error::NoSpace) if !self.failed => self.evacuate_trial(file, from, source, true),
+            other => other,
+        }
+    }
+
+    fn evacuate_trial(
+        &mut self,
+        file: FileRange,
+        from: BlockPtr,
+        source: Option<&Source>,
+        emergency: bool,
+    ) -> Result<u64, Error> {
         self.writable()?;
         if !STAGE6
             || self.policy.preview
@@ -68,8 +82,12 @@ impl<D: Disk> Pool<D> {
         let n = self.next_commit()?;
         let time = self.time;
         let mut trial = self.trial();
+        if emergency {
+            trial.store.space_mut().begin_emergency(kind)?;
+        }
         let to = trial.replace_extent(vol, file.object, file.offset, from, kind, &bytes)?;
         trial.materialise()?;
+        trial.store.space_mut().end_emergency();
         trial.store.space_mut().set_logging(false);
         if cap != 0 && trial.measure(vol)?.charged() > prior.max(cap) {
             return Err(Error::NoSpace);
@@ -113,7 +131,7 @@ impl<D: Disk> Pool<D> {
         if !store_events.is_empty() || !events.is_empty() {
             return Err(Error::Busy);
         }
-        self.validate_placement(&writes)?;
+        self.validate_placement(&writes, space.chunks(), emergency)?;
         // From here to successful slot publication any failure stops the
         // session. Staging never overwrites the source or a retained owner.
         let result = self.write_replacement(&writes);
@@ -139,7 +157,12 @@ impl<D: Disk> Pool<D> {
 
     /// Verify the physical write set against the original allocation.
     /// A bit set in that image includes pending and historical holds.
-    fn validate_placement(&self, writes: &BTreeMap<u64, Vec<u8>>) -> Result<(), Error> {
+    fn validate_placement(
+        &self,
+        writes: &BTreeMap<u64, Vec<u8>>,
+        planned: &crate::chunks::ChunkMap,
+        emergency: bool,
+    ) -> Result<(), Error> {
         let map = self.store.chunks();
         let (lo, hi) = map.data_region();
         let mut end = lo;
@@ -155,10 +178,24 @@ impl<D: Disk> Pool<D> {
             {
                 return Err(Error::Invalid);
             }
-            end = at
-                .checked_add(blocks)
-                .filter(|&b| b <= hi)
+            end = at.checked_add(blocks).ok_or(Error::Invalid)?;
+            // Each write must lie wholly inside one eligible stripe of
+            // the new map. A borrower may use only the committed SYSTEM
+            // allowance and its canonical recovery stripes.
+            let (&start, &index) = planned
+                .stripes
+                .range(..=at)
+                .next_back()
                 .ok_or(Error::Invalid)?;
+            let chunk = planned.get(index).ok_or(Error::Invalid)?;
+            let eligible = match (emergency, chunk.kind) {
+                (false, _) => end <= hi,
+                (true, ChunkKind::System) => map.get(index) == Some(chunk),
+                (true, _) => planned.is_claim(chunk),
+            };
+            if !eligible || end - start > planned.chunk_blocks() || planned.retired(index) {
+                return Err(Error::Invalid);
+            }
             for pos in at..end {
                 if let Some((&start, &index)) = map.stripes.range(..=pos).next_back()
                     && pos - start < map.chunk_blocks()

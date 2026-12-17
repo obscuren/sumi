@@ -6,9 +6,9 @@
 //!
 //! Each chunk has a kind and a profile: SYSTEM (the chunk tree) and META (the other trees) are
 //! DUP, two copies on the one device, far apart. DATA may be SINGLE or, from revision 6,
-//! DUP. Each copy is a stripe of `chunk_blocks` physical blocks inside the data region
-//! (pool blocks from `DATA_START` to the emergency reserve before `DATA_TAIL`),
-//! no two overlapping. Revision 5 has no emergency reserve.
+//! DUP. Each copy occupies a disjoint stripe of `chunk_blocks` physical blocks.
+//! Ordinary stripes run from `DATA_START` up to the reserve before `DATA_TAIL`.
+//! Only recovery claims may use the reserve. Revision 5 has no reserve.
 //!
 //! Placement rules (pinned by Task 3):
 //! - DUP puts stripe 0 in the first half of the data region and stripe 1 in the second half
@@ -31,6 +31,7 @@ use crate::{BLOCK, DamageKind, Error};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+mod emergency_claim;
 mod exclusions;
 
 /// The first pool block of the data region (label A and ring A lie below it).
@@ -129,8 +130,8 @@ impl ChunkMap {
     /// The geometry every root of a formatted pool must respect.
     pub(crate) fn for_pool(pool_blocks: u64, chunk_blocks: u64) -> Result<ChunkMap, Error> {
         let mut map = Self::new(pool_blocks, chunk_blocks)?;
-        // Keep the entire contiguous reserve out of placement, accounting
-        // and validation of mappings read from disk, including older roots.
+        // Exclude the whole reserve from ordinary placement and capacity.
+        // Only canonical recovery mappings can use it in any root.
         map.data_end = map
             .data_end
             .checked_sub(crate::format::emergency_blocks(chunk_blocks)?)
@@ -251,10 +252,13 @@ impl ChunkMap {
         if chunk.profile == PROFILE_SINGLE && chunk.stripes[1] != 0 {
             return Err(bad);
         }
+        // The entire canonical mapping is the durable recovery claim.
+        // Never allow an ordinary mapping to straddle the reserve.
+        let claim = self.is_claim(&chunk);
         let mut mine: Vec<(u64, u64)> = Vec::with_capacity(2);
         for &s in chunk.used_stripes() {
             let end = s.checked_add(cb).ok_or(bad)?;
-            if s < self.data_start || end > self.data_end {
+            if s < self.data_start || (end > self.data_end && !claim) {
                 return Err(bad);
             }
             mine.push((s, end));
@@ -327,7 +331,8 @@ impl ChunkMap {
         let cb = self.chunk_blocks;
         let mut free = Vec::new();
         let mut at = self.data_start;
-        for &s in self.stripes.keys() {
+        // Claims in the emergency tail never contribute ordinary places.
+        for (&s, _) in self.stripes.range(..self.data_end) {
             if s > at {
                 free.push((at, s));
             }
@@ -361,14 +366,7 @@ impl ChunkMap {
             return Err(Error::Invalid);
         }
         let cb = self.chunk_blocks;
-        let index = match self.chunks.last_key_value() {
-            Some((&last, _)) => last.checked_add(1).ok_or(Error::NoSpace)?,
-            None => 1,
-        };
-        index
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(cb))
-            .ok_or(Error::NoSpace)?;
+        let index = self.next_index()?;
         let (start, end) = (self.data_start, self.data_end);
         // The halves meet on a chunk boundary, so stripes stay on a grid of chunks.
         let mid = start + (end - start) / 2 / cb * cb;

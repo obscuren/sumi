@@ -68,7 +68,15 @@ impl Pool<Trial<'_>> {
             total: 1,
             shared: u64::from(count > 1),
         };
-        self.reserve_volume(vol, need, releases, Purpose::Normal)?;
+        // The isolated emergency allocator has no access to ordinary
+        // DATA or META. Spend only its recovery budget, without requiring
+        // the ordinary freeing margin a second time inside that budget.
+        let purpose = if self.store.space().using_emergency() {
+            Purpose::Freeing
+        } else {
+            Purpose::Normal
+        };
+        self.reserve_volume(vol, need, releases, purpose)?;
         if from.blocks == BIG && !self.store.space().big_fits_for(kind, BIG) {
             return Err(Error::NoSpace);
         }

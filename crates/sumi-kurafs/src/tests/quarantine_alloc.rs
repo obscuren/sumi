@@ -202,3 +202,89 @@ fn existing_meta_space_cannot_replace_the_last_system_chunk() {
         }
     }
 }
+
+#[test]
+fn the_only_ordinary_meta_chunk_survives_an_emergency_claim() {
+    for kind in [ChunkKind::Data, ChunkKind::DataDup] {
+        let mut a = reopen(retained(ChunkKind::Meta), &[(4 * CB, 4 * CB + 1)]);
+        a.new_chunk(ChunkKind::System).unwrap();
+        let free = a.free_blocks();
+        let raw = a.raw_physical_free();
+        a.begin_emergency(kind).unwrap();
+        let data = a.alloc(kind, BIG, Purpose::Freeing).unwrap();
+        let meta = a.alloc(ChunkKind::Meta, 1, Purpose::Freeing).unwrap();
+        a.end_emergency();
+        assert!(a.chunks().claimed(data / CB));
+        assert!(a.chunks().claimed(meta / CB));
+        assert!(a.return_empty_chunks().is_empty());
+        assert_eq!(a.free_blocks(), free);
+        assert_eq!(a.raw_physical_free(), raw);
+        let mut next = a.clone();
+        next.begin_emergency(kind).unwrap();
+        let second = next.alloc(kind, BIG, Purpose::Freeing).unwrap();
+        assert_eq!(second, data + u64::from(BIG));
+        assert_eq!(
+            next.alloc(ChunkKind::Meta, 1, Purpose::Freeing),
+            Ok(meta + 1)
+        );
+        next.end_emergency();
+        assert_eq!(next.free_blocks(), free);
+        let other = if kind == ChunkKind::Data {
+            ChunkKind::DataDup
+        } else {
+            ChunkKind::Data
+        };
+        assert_eq!(a.begin_emergency(other), Err(Error::NoSpace));
+        assert!(!a.using_emergency());
+    }
+}
+
+#[test]
+fn emergency_publication_cannot_spend_the_next_system_reserve() {
+    // The remaining two places can fund a metadata pair for freeing
+    // calls. A SYSTEM successor would take both and strand the margin.
+    let mut a = reopen(
+        retained(ChunkKind::Meta),
+        &[(5 * CB, 12 * CB), (13 * CB, 20 * CB), (21 * CB, 27 * CB)],
+    );
+    a.add_chunk(Chunk {
+        index: 2,
+        kind: ChunkKind::System,
+        profile: PROFILE_DUP,
+        stripes: [CB, 12 * CB],
+    })
+    .unwrap();
+    let mut bits = [0; 32];
+    bits[..((CB - COMMIT_RESERVE) / 8) as usize].fill(0xff);
+    a.load_bitmap(1, &bits).unwrap();
+    a.load_bitmap(2, &bits).unwrap();
+    assert_eq!(a.map.free_extents(), [(3 * CB, 5 * CB)]);
+    assert_eq!(a.free_by_kind().system, COMMIT_RESERVE);
+    assert!(a.left(HELD, None).unwrap().meta >= a.meta_margin());
+    a.begin_emergency(ChunkKind::DataDup).unwrap();
+    a.reserve(
+        Need {
+            dup: 1,
+            ..Default::default()
+        },
+        Purpose::Freeing,
+    )
+    .unwrap();
+    let mut enough = a.clone();
+    assert_eq!(
+        a.alloc(ChunkKind::System, 1, Purpose::Freeing),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(a.free_by_kind().system, COMMIT_RESERVE);
+    a.end_emergency();
+    assert!(a.left(HELD, None).unwrap().meta >= a.meta_margin());
+    // An extra SYSTEM hole is sufficient, with the full margin intact.
+    bits[0] &= !1;
+    enough.load_bitmap(2, &bits).unwrap();
+    enough
+        .alloc(ChunkKind::System, 1, Purpose::Freeing)
+        .unwrap();
+    enough.end_emergency();
+    assert_eq!(enough.free_by_kind().system, COMMIT_RESERVE);
+    assert!(enough.left(HELD, None).unwrap().meta >= enough.meta_margin());
+}

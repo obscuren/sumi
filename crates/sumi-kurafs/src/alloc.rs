@@ -224,6 +224,9 @@ fn bitmap_bytes(chunk_blocks: u64) -> usize {
 #[derive(Debug, Clone)]
 pub(crate) struct Alloc {
     map: ChunkMap,
+    /// Only true in an isolated replacement trial. Ordinary reservations,
+    /// freeing and reopened pools must never spend the recovery budget.
+    emergency: bool,
     meta_floor: u64,
     system: u64,
     guarantees: u64,
@@ -315,6 +318,7 @@ impl Alloc {
             wipe: BTreeMap::new(),
             changed: BTreeSet::new(),
             held: BTreeSet::new(),
+            emergency: false,
             logging: false,
             log: BTreeMap::new(),
             reserved: HELD,
@@ -327,6 +331,50 @@ impl Alloc {
             #[cfg(test)]
             overruns: 0,
         }
+    }
+
+    fn usable_for_placement(&self, index: u64) -> bool {
+        if self.map.retired(index) {
+            return false;
+        }
+        !STAGE6
+            || self.map.get(index).is_some_and(|c| {
+                c.kind == ChunkKind::System || self.map.is_claim(c) == self.emergency
+            })
+    }
+
+    /// The caller discards the entire overlay on refusal. Reuse an existing
+    /// claim only for the same kind and never once its stripes are retired.
+    pub(crate) fn begin_emergency(&mut self, data: ChunkKind) -> Result<(), Error> {
+        if self.emergency || !STAGE6 || self.map.ledger().exclusions.is_empty() || !data.is_data() {
+            return Err(Error::ReadOnly);
+        }
+        for kind in [data, ChunkKind::Meta] {
+            if let Some(old) = self
+                .map
+                .iter()
+                .find(|c| c.kind == kind && self.map.is_claim(c))
+                .copied()
+            {
+                if self.map.retired(old.index) {
+                    return Err(Error::NoSpace);
+                }
+                continue;
+            }
+            let c = self.map.claim(kind)?;
+            self.add_chunk(c).map_err(|_| Error::Invalid)?;
+            self.changed.insert(c.index);
+        }
+        self.emergency = true;
+        Ok(())
+    }
+
+    pub(crate) fn end_emergency(&mut self) {
+        self.emergency = false;
+    }
+
+    pub(crate) fn using_emergency(&self) -> bool {
+        self.emergency
     }
 
     pub(crate) fn chunks(&self) -> &ChunkMap {
@@ -345,6 +393,9 @@ impl Alloc {
     /// Makes a chunk of `kind` where [`ChunkMap::place`] puts it; returns its index. The
     /// margin is the caller's ([`Alloc::alloc`] checks it).
     pub(crate) fn new_chunk(&mut self, kind: ChunkKind) -> Result<u64, Error> {
+        if self.emergency {
+            return Err(Error::NoSpace);
+        }
         let chunk = self.map.place(kind)?;
         self.map.insert(chunk).map_err(|_| Error::NoSpace)?;
         self.spaces
@@ -366,6 +417,15 @@ impl Alloc {
             return Err(Error::Invalid);
         }
         let n = u64::from(blocks);
+        // A recovery claim must leave the *next* SYSTEM publication in
+        // existing chunks. Otherwise its successor could consume the two
+        // ordinary places needed for a freeing reservation.
+        if self.emergency
+            && kind == ChunkKind::System
+            && self.free_by_kind().system < COMMIT_RESERVE + n
+        {
+            return Err(Error::NoSpace);
+        }
         // Enforce the batch ceiling before changing any allocation bitmap.
         if self.batch {
             let (drawn, reserved) = match kind {
@@ -386,7 +446,9 @@ impl Alloc {
         let found = self
             .spaces
             .iter()
-            .filter(|(index, s)| s.kind == kind && s.used + n <= cb && !self.map.retired(**index))
+            .filter(|(index, s)| {
+                s.kind == kind && s.used + n <= cb && self.usable_for_placement(**index)
+            })
             .find_map(|(&index, s)| s.find(n, cb).map(|off| (index, off)));
         let (index, off) = match found {
             Some(at) => {
@@ -654,10 +716,14 @@ impl Alloc {
         let in_chunks: u64 = self
             .spaces
             .iter()
-            .filter(|(index, _)| !self.map.retired(**index))
+            .filter(|(index, _)| self.usable_for_placement(**index))
             .map(|(_, s)| cb.saturating_sub(s.used))
             .sum();
-        in_chunks + self.map.device_free()
+        if self.emergency {
+            in_chunks
+        } else {
+            in_chunks + self.map.device_free()
+        }
     }
 
     /// Capacity reports physical bytes. A free DUP position occupies two
@@ -681,7 +747,9 @@ impl Alloc {
             + self
                 .spaces
                 .iter()
-                .filter(|(index, _)| raw || !self.map.retired(**index))
+                .filter(|(index, _)| {
+                    !self.map.claimed(**index) && (raw || !self.map.retired(**index))
+                })
                 .map(|(_, s)| {
                     let copies = if s.kind.profile() == PROFILE_DUP {
                         2
@@ -908,7 +976,7 @@ impl Alloc {
             .iter()
             .filter(|(index, s)| {
                 s.pending != 0
-                    && !self.map.retired(**index)
+                    && self.usable_for_placement(**index)
                     && (s.kind == kind || (!s.kind.is_data() && !kind.is_data()))
             })
             .map(|(_, s)| s.pending)
@@ -965,7 +1033,7 @@ impl Alloc {
         let in_chunk = self.spaces.iter().any(|(&index, s)| {
             s.kind == kind
                 && s.used + n <= cb
-                && !self.map.retired(index)
+                && self.usable_for_placement(index)
                 && s.find(n, cb).is_some()
         });
         if in_chunk {
@@ -997,7 +1065,7 @@ impl Alloc {
             system: 0,
         };
         for (&index, s) in &self.spaces {
-            if self.map.retired(index) {
+            if !self.usable_for_placement(index) {
                 continue;
             }
             let f = cb.saturating_sub(s.used);
@@ -1029,6 +1097,18 @@ impl Alloc {
     fn rooms(&self, r: Need, made: Option<ChunkKind>) -> Option<Need> {
         let cb = self.map.chunk_blocks();
         let mut free = self.free_by_kind();
+        if self.emergency {
+            // Neither ordinary margins nor an unplaced promise can fund
+            // this trial. SYSTEM nodes must fit their existing chunks.
+            if free.system < COMMIT_RESERVE || made.is_some() {
+                return None;
+            }
+            return Some(Need {
+                data: free.data,
+                dup: free.dup,
+                meta: free.meta,
+            });
+        }
         let mut places: u64 = self
             .map
             .free_extents()
@@ -1227,7 +1307,14 @@ impl Alloc {
             .collect();
         let mut out = Vec::new();
         for (index, kind) in empty {
-            if !kind.is_data() && self.map.count(kind) <= 1 {
+            // A recovery META claim cannot substitute for the ordinary
+            // META chunk that keeps freeing operations possible.
+            if !kind.is_data()
+                && !self.map.claimed(index)
+                && !self.map.iter().any(|other| {
+                    other.index != index && other.kind == kind && !self.map.is_claim(other)
+                })
+            {
                 continue;
             }
             self.map.remove(index);

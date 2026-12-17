@@ -1,5 +1,6 @@
 //! A retired replica can only be replaced through a new live logical pointer.
 use super::*;
+mod emergency;
 use crate::{
     SnapshotKind, SnapshotRequest,
     format::{

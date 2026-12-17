@@ -79,9 +79,12 @@ pub struct Capacity {
     /// Bytes named by the device ledger. May overlap live allocations or the emergency reserve.
     pub quarantined: u64,
     pub system_reserve: u64,
-    /// Physical bytes withheld from every ordinary allocation, included
-    /// in overhead and reported separately from the other guarantees.
+    /// Physical budget withheld from ordinary allocations. This includes
+    /// claimed stripes, whose live and pending charges are reported normally.
     pub emergency_reserve: u64,
+    /// Full physical stripes committed to recovery mappings, including
+    /// any unused positions. A subset of emergency_reserve.
+    pub emergency_claimed: u64,
     pub guarantees: u64,
     pub freeing_meta: u64,
 }
@@ -272,6 +275,13 @@ impl<D: Disk> Pool<D> {
             pending: self.store.space().pending_physical() * PAGE,
             system_reserve: self.store.space().system_blocks() * PAGE,
             emergency_reserve: crate::format::emergency_blocks(self.label.chunk_blocks)? * PAGE,
+            emergency_claimed: self
+                .store
+                .chunks()
+                .iter()
+                .filter(|c| self.store.chunks().is_claim(c))
+                .map(|c| c.used_stripes().len() as u64 * self.label.chunk_blocks * PAGE)
+                .sum(),
             guarantees: self.policy.guarantees.values().sum::<u64>() * PAGE,
             freeing_meta: self.store.space().meta_margin() * 2 * PAGE,
             ..Default::default()

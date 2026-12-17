@@ -1400,7 +1400,7 @@ impl Walk {
             let rec = store.space().bitmap(c.index).unwrap_or(&[]);
             if skip.contains(&c.index) {
                 let used: u64 = rec.iter().map(|x| u64::from(x.count_ones())).sum();
-                if !map.retired(c.index) {
+                if !map.retired(c.index) && !map.is_claim(c) {
                     recorded = recorded.saturating_sub(cb.saturating_sub(used));
                 }
                 continue;
@@ -1417,7 +1417,7 @@ impl Walk {
             }
             // Compare all ownership bits, even when no new allocation
             // may consume the unused positions in this chunk.
-            if !map.retired(c.index) {
+            if !map.retired(c.index) && !map.is_claim(c) {
                 free += cb.saturating_sub(used);
             }
         }
