@@ -4,6 +4,8 @@ use crate::{
     BLOCK, DamageKind, Disk, DiskError, Error, ObjKind, Pool, SnapshotKind, VolId, VolumeKind,
     allocator::{Need, Purpose},
     btree::Tree,
+    check::{checkpoint, finish},
+    chunks::{ChunkKind, ChunkMap},
     format::{
         BlockPtr, KIND_DATA, Node, TY_CLONE, TY_EXTENT, TY_INODE,
         history::{DEAD_TREE, POLICY_RO, Retained, Shared},
@@ -18,6 +20,18 @@ use alloc::{
 };
 
 const PAGE: u64 = BLOCK as u64;
+const BATCH: usize = 32;
+
+/// The pointer's own chunk decides its charge even after a policy change.
+fn bytes(map: &ChunkMap, p: BlockPtr) -> u64 {
+    let single = p.kind == KIND_DATA
+        && !(crate::format::STAGE6
+            && map
+                .get(p.addr / map.chunk_blocks())
+                .is_some_and(|c| c.kind == ChunkKind::DataDup));
+    u64::from(p.blocks) * PAGE * if single { 1 } else { 2 }
+}
+
 /// Two copies at half fill of a 405-byte point and a 61-byte binding,
 /// rounded up to the next half block.
 pub const POINT_BYTES: u64 = 2048;
@@ -303,6 +317,12 @@ impl<D: Disk> Pool<D> {
     }
 
     pub(crate) fn measure(&mut self, v: VolId) -> Result<VolumeUsage, Error> {
+        finish(self.measure_steps(v))
+    }
+
+    /// Count one tree node at a time. Only the completed result may be
+    /// installed in the usage cache or used for quota admission.
+    pub(crate) async fn measure_steps(&mut self, v: VolId) -> Result<VolumeUsage, Error> {
         let mut u = VolumeUsage {
             revision: self.last,
             limits: self.limits(v)?,
@@ -318,36 +338,19 @@ impl<D: Disk> Pool<D> {
             .ranges
             .range((v.0, 0)..=(v.0, u64::MAX))
         {
+            if u.jobs.is_multiple_of(BATCH) {
+                checkpoint().await;
+            }
             roots.push(w.root);
             u.jobs += 1;
         }
         u.jobs += usize::from(self.stage_on(v));
-        // A policy change can leave differently protected extents in the
-        // same volume. Charge each pointer from the actual physical map.
-        // Keep only DUP data indexes while the walker borrows the store.
-        let cb = self.store.chunks().chunk_blocks();
-        let dup: BTreeSet<_> = if crate::format::STAGE6 {
-            self.store
-                .chunks()
-                .iter()
-                .filter(|chunk| chunk.kind == crate::chunks::ChunkKind::DataDup)
-                .map(|chunk| chunk.index)
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
-        let bytes = |p: BlockPtr| {
-            let single = p.kind == KIND_DATA && !dup.contains(&(p.addr / cb));
-            u64::from(p.blocks) * PAGE * if single { 1 } else { 2 }
-        };
         let mut duplicates = 0u64;
         for root in roots {
-            Tree::open(tree_id(v.0)?, root).walk(
-                &mut self.cache,
-                &mut self.store,
-                &mut |ptr, node| {
+            Tree::open(tree_id(v.0)?, root)
+                .walk_steps(&self.cache, &mut self.store, &mut |ptr, node, map| {
                     let bad = damaged(ptr.addr, DamageKind::Decode);
-                    u.live += bytes(*ptr);
+                    u.live += bytes(map, *ptr);
                     if let Node::Leaf { items, .. } = node.ok_or(bad)? {
                         for (k, b) in items {
                             match k.ty {
@@ -362,6 +365,7 @@ impl<D: Disk> Pool<D> {
                                     u.live = u
                                         .live
                                         .checked_add(bytes(
+                                            map,
                                             crate::data::decode_extent(k.off, b)
                                                 .map_err(|_| bad)?,
                                         ))
@@ -370,7 +374,7 @@ impl<D: Disk> Pool<D> {
                                 TY_CLONE => {
                                     let s = Shared::decode(*k, b).map_err(|_| bad)?;
                                     duplicates = duplicates
-                                        .checked_add(bytes(s.ptr) * u64::from(s.count - 1))
+                                        .checked_add(bytes(map, s.ptr) * u64::from(s.count - 1))
                                         .ok_or(bad)?;
                                 }
                                 _ => {}
@@ -378,20 +382,24 @@ impl<D: Disk> Pool<D> {
                         }
                     }
                     Ok(())
-                },
-            )?;
+                })
+                .await?;
         }
         u.live = u.live.checked_sub(duplicates).ok_or(Error::Invalid)?;
         let mut cuts = Cuts::default();
         let mut sums = BTreeMap::<(u64, u64), u64>::new();
         let mut exceptional = Vec::new();
         let catalogue = &self.history.catalogue;
-        for (&(_, number), s) in self
+        for (i, (&(_, number), s)) in self
             .history
             .catalogue
             .rows
             .range((v.0, 0)..=(v.0, u64::MAX))
+            .enumerate()
         {
+            if i.is_multiple_of(BATCH) {
+                checkpoint().await;
+            }
             if s.drain.is_none() {
                 cuts.active.insert(s.cut, number);
                 u.unique.insert(number, 0);
@@ -409,10 +417,8 @@ impl<D: Disk> Pool<D> {
             if s.list.is_null() {
                 continue;
             }
-            Tree::open(DEAD_TREE, s.list).walk(
-                &mut self.cache,
-                &mut self.store,
-                &mut |p, node| {
+            Tree::open(DEAD_TREE, s.list)
+                .walk_steps(&self.cache, &mut self.store, &mut |p, node, map| {
                     let bad = damaged(p.addr, DamageKind::Decode);
                     if let Node::Leaf { items, .. } = node.ok_or(bad)? {
                         for (k, b) in items {
@@ -421,18 +427,19 @@ impl<D: Disk> Pool<D> {
                                 return Err(bad);
                             }
                             if let Some(span) = catalogue.spans.get(&e.ptr.addr) {
-                                exceptional.push((&span.cuts, e.retired, bytes(e.ptr)));
+                                exceptional.push((&span.cuts, e.retired, bytes(map, e.ptr)));
                                 continue;
                             }
                             let sum = sums.entry((e.ptr.birth, e.retired - 1)).or_default();
-                            *sum = sum.checked_add(bytes(e.ptr)).ok_or(bad)?;
+                            *sum = sum.checked_add(bytes(map, e.ptr)).ok_or(bad)?;
                         }
                     }
                     Ok(())
-                },
-            )?;
+                })
+                .await?;
         }
         for (span, retired, n) in exceptional {
+            checkpoint().await;
             let intervals: Vec<_> = span
                 .0
                 .iter()
@@ -441,7 +448,10 @@ impl<D: Disk> Pool<D> {
                 .collect();
             cuts.account(&intervals, n, &mut u);
         }
-        for (interval, n) in sums {
+        for (i, (interval, n)) in sums.into_iter().enumerate() {
+            if i.is_multiple_of(BATCH) {
+                checkpoint().await;
+            }
             cuts.account(&[interval], n, &mut u);
         }
         Ok(u)

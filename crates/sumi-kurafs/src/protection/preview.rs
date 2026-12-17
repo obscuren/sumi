@@ -102,7 +102,7 @@ impl<D: Disk> Pool<D> {
         // Prove the current map, all retained owners and the exact shared
         // counts before taking any deductions. Only metadata is read here.
         self.repair_authority(&cut.pool_root, None).await?;
-        let usage = self.measure(v)?;
+        let usage = self.measure_steps(v).await?;
         let mut out = Preview {
             cut,
             policy,

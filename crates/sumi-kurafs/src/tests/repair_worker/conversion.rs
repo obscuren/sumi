@@ -76,6 +76,105 @@ fn pointer(pool: &mut Pool<Shared>, v: VolId, file: ObjId) -> BlockPtr {
 }
 
 #[test]
+fn quota_steps_read_one_node_at_a_time_and_can_be_cancelled() {
+    use core::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let (mut pool, v, file) = fresh(2);
+    // Force several leaves in both the live tree and the retained list.
+    for i in 1..96 {
+        pool.write(v, file, 2 * i * PAGE, &CONTENT, S).unwrap();
+        if i % 8 == 7 {
+            pool.commit(S).unwrap();
+        }
+    }
+    let saved = pool
+        .create_snapshot_set(
+            SnapshotRequest {
+                members: &[v],
+                principal: 7,
+                set: [4; 16],
+                kind: SnapshotKind::Manual,
+                label: b"",
+                utc_ns: Some(S),
+                bucket: 0,
+            },
+            S,
+            || Ok([5; 16]),
+        )
+        .unwrap()
+        .members[0];
+    for i in 0..64 {
+        pool.write(v, file, 2 * i * PAGE, &[17; BLOCK], S).unwrap();
+        if i % 8 == 7 {
+            pool.commit(S).unwrap();
+        }
+    }
+    let commit = pool.last_commit();
+    let disk = pool.disk_mut().disk.clone();
+    disk.borrow_mut().start_attempts();
+    let expected = pool.measure(v).unwrap();
+    let baseline = disk.borrow_mut().take_attempts();
+    reads_only(&baseline);
+    assert!(baseline.len() > 8);
+    assert_eq!(expected.logical, 191 * PAGE);
+    assert!(expected.live > 96 * 2 * PAGE);
+    assert!(expected.history > 64 * 2 * PAGE);
+    assert_eq!(expected.unique[&saved.number], expected.history);
+
+    // Cancel late in the scan, then retry from scratch. Every physical read
+    // must reoccur in the same order, always outside the writable store.
+    let mut cx = Context::from_waker(Waker::noop());
+    for cancel in [true, false] {
+        let mut view = pool.repair_read_view().unwrap();
+        let mut task = pin!(view.measure_steps(v));
+        let mut trace = Vec::new();
+        for turn in 0..1000 {
+            disk.borrow_mut().start_attempts();
+            let result = task.as_mut().poll(&mut cx);
+            let ops = disk.borrow_mut().take_attempts();
+            // The first stripe of each metadata page is good in this image.
+            assert!(ops.len() <= 1, "read {} pages in one poll", ops.len());
+            trace.extend(ops);
+            if cancel && trace.len() + 1 == baseline.len() {
+                assert!(result.is_pending());
+                break;
+            }
+            if let Poll::Ready(usage) = result {
+                assert!(!cancel);
+                assert_eq!(usage, Ok(expected.clone()));
+                assert_eq!(trace, baseline);
+                break;
+            }
+            assert!(turn < 999, "measurement stalled");
+        }
+        assert_eq!(pool.last_commit(), commit);
+        assert!(baseline.starts_with(&trace));
+    }
+    assert_eq!(pool.volume_usage(v, commit), Ok(expected));
+
+    // The full preflight must use the stepped measurement too. Other
+    // proof polls can read more than one node, including a header pair.
+    start(&mut pool, v, 1);
+    let mut worker = ConversionWorker::default();
+    for _ in 0..65536 {
+        disk.borrow_mut().start_attempts();
+        let progress = worker.step(&mut pool, v, 1).unwrap();
+        let ops = disk.borrow_mut().take_attempts();
+        if progress != P::Checking {
+            assert!(matches!(progress, P::Converted(_)));
+            return;
+        }
+        reads_only(&ops);
+        assert!(ops.len() < baseline.len(), "unbounded quota poll");
+    }
+    panic!("worker never left the proof phase");
+}
+
+#[test]
 fn shared_extent_converts_one_mapping_per_commit_in_both_directions() {
     for target in [1, 2] {
         let (mut pool, v, file) = fresh(3 - target);
