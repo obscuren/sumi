@@ -9,20 +9,21 @@ use alloc::vec;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rewrite {
     /// The failed replica is durable and verified by a fresh read.
-    Verified,
+    Verified(Option<ReplicaFault>),
     /// The target already verified. Nothing was written.
     AlreadyGood(Option<ReplicaFault>),
-    /// No independent twin supplied the bytes. Nothing was written.
+    /// No independent source supplied the bytes. Nothing was written.
     NoSource,
 }
 
 impl<D: Disk> Store<D> {
     /// A finding selects a candidate, never the address to write. Do not
     /// release publication serialization between this check and readback.
-    pub(crate) fn rewrite_twin(
+    pub(crate) fn rewrite_replica(
         &mut self,
         ptr: &BlockPtr,
         bad: ReplicaFault,
+        source: Option<&crate::repair::fallback::Source>,
     ) -> Result<Rewrite, Error> {
         if !STAGE6 || self.is_read_only() || !self.space().held().is_empty() {
             return Err(Error::ReadOnly);
@@ -47,7 +48,26 @@ impl<D: Disk> Store<D> {
         let observed = self.inspect_replicas(ptr, None)?;
         let bytes = match observed.bytes {
             Ok(bytes) => bytes,
-            Err(DamageKind::Checksum | DamageKind::Unreadable) => return Ok(Rewrite::NoSource),
+            Err(DamageKind::Checksum | DamageKind::Unreadable) => {
+                let Some(plan) = source else {
+                    return Ok(Rewrite::NoSource);
+                };
+                // The authority walk checked every holder. Independently
+                // re-read up to one window of source extents now, without
+                // returning to the dispatcher until verified or refused.
+                let Some(bytes) = crate::check::finish(plan.read(self))? else {
+                    return Ok(Rewrite::NoSource);
+                };
+                self.write_verified_replica(ptr, target, &bytes)?;
+                // The twin may have failed since the original observation.
+                // Keep its finding even when retained bytes repaired this copy.
+                let other = observed
+                    .faults
+                    .into_iter()
+                    .flatten()
+                    .find(|f| f.replica != bad.replica);
+                return Ok(Rewrite::Verified(other));
+            }
             Err(what) => return Err(crate::pool::damaged(ptr.addr, what)),
         };
         if observed.faults.get(index) == Some(&None) {
@@ -62,7 +82,13 @@ impl<D: Disk> Store<D> {
         if a.abs_diff(b) < u64::from(ptr.blocks) {
             return Err(Error::Invalid);
         }
-        self.write_verified_replica(ptr, target, &bytes)
+        self.write_verified_replica(ptr, target, &bytes)?;
+        Ok(Rewrite::Verified(None))
+    }
+
+    #[cfg(test)]
+    fn rewrite_twin(&mut self, ptr: &BlockPtr, bad: ReplicaFault) -> Result<Rewrite, Error> {
+        self.rewrite_replica(ptr, bad, None)
     }
 
     /// The caller has just confirmed this target is faulty and independent
@@ -72,7 +98,7 @@ impl<D: Disk> Store<D> {
         ptr: &BlockPtr,
         target: u64,
         bytes: &[u8],
-    ) -> Result<Rewrite, Error> {
+    ) -> Result<(), Error> {
         if bytes.len() != usize::from(ptr.blocks) * BLOCK
             || blake3::hash(bytes).as_bytes() != &ptr.checksum
         {
@@ -86,7 +112,7 @@ impl<D: Disk> Store<D> {
         if readback != bytes || blake3::hash(&readback).as_bytes() != &ptr.checksum {
             return Err(crate::pool::damaged(ptr.addr, DamageKind::Checksum));
         }
-        Ok(Rewrite::Verified)
+        Ok(())
     }
 }
 
@@ -164,7 +190,7 @@ mod tests {
                     };
                     s.disk_mut().corrupt(target + len as u64 - 1, &[1]);
                     s.disk_mut().start_attempts();
-                    assert_eq!(s.rewrite_twin(&ptr, fault), Ok(Rewrite::Verified));
+                    assert_eq!(s.rewrite_twin(&ptr, fault), Ok(Rewrite::Verified(None)));
                     assert_eq!(
                         s.disk_mut().take_attempts(),
                         [

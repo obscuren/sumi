@@ -1,6 +1,7 @@
 //! Deferred repair requests. No observation authorizes mutation or certifies
 //! recovery. Only reads on a published writable view can enqueue work.
 
+pub(crate) mod fallback;
 pub(crate) mod queue;
 mod worker;
 pub use worker::{RepairProgress, RepairWorker};

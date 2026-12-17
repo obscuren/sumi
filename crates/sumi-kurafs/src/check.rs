@@ -410,6 +410,7 @@ struct Walk {
     cb: u64,
     /// Verify file contents during diagnosis, including revision 6 history.
     read_data: bool,
+    search: Option<crate::repair::fallback::Search>,
     view: u64,
     allow_clones: bool,
     layout: Option<ChunkMap>,
@@ -466,6 +467,7 @@ impl Walk {
         Walk {
             cb,
             read_data,
+            search: None,
             view: 0,
             allow_clones: false,
             layout: None,
@@ -1079,6 +1081,7 @@ impl Walk {
         }
         let mut entries = Vec::new();
         let mut bad = Vec::new();
+        let mut candidate = self.search.as_ref().and_then(|s| s.begin(n));
         let mut claims = BTreeMap::new();
         for (work, leaves) in core::iter::once((None, out.leaves)).chain(ranges) {
             let mut last_end = None;
@@ -1099,6 +1102,9 @@ impl Walk {
                         Err(what) if crate::format::STAGE6 => bad.push((k.obj, what)),
                         Ok(inode) if inode.kind == crate::ObjKind::File => {
                             file = Some(k.obj);
+                            if named && let Some(src) = &mut candidate {
+                                src.inode(k.obj, &inode);
+                            }
                             if crate::format::STAGE6
                                 && self.read_data
                                 && named
@@ -1180,6 +1186,9 @@ impl Walk {
                             }
                             last_end =
                                 Some((k.obj, k.off + u64::from(p.blocks) * crate::BLOCK as u64));
+                            if named && let Some(src) = &mut candidate {
+                                src.extent(k.obj, k.off, p);
+                            }
                             if let Some((claim, objects)) = claims.get_mut(&p.addr) {
                                 if claim.ptr != p
                                     || !objects.insert(k.obj)
@@ -1230,6 +1239,14 @@ impl Walk {
                     _ => bad.push((k.obj, DamageKind::Decode)),
                 }
             }
+        }
+        if let (Some(search), Some(src)) = (&mut self.search, candidate)
+            && out.hurt.is_empty()
+            && !out.missing_shared
+            && bad.is_empty()
+            && !self.uncertain
+        {
+            search.consider(store, src).await?;
         }
         if let Some(s) = stage
             && (s.count != staged
@@ -1713,7 +1730,7 @@ impl<D: Disk> Pool<D> {
             .rev()
             .map(|(_, slot)| Root::from(slot))
             .collect();
-        let w = finish(self.walk_roots(&roots, &[], false))?;
+        let w = finish(self.walk_roots(&roots, &[], false, None))?;
         // A shared view requires complete evidence, including readable ring
         // slots. A plain volume can still open with local read errors. Blind
         // slots hold release (R12) and unprovable rebuilds hold chunks (R25).
@@ -1738,7 +1755,7 @@ impl<D: Disk> Pool<D> {
     /// reads the data reachable only through historical roots as well.
     async fn walk_all(&mut self, read_data: bool) -> Result<Walk, Error> {
         let (roots, missing) = self.roots().await?;
-        self.walk_roots(&roots, &missing, read_data).await
+        self.walk_roots(&roots, &missing, read_data, None).await
     }
 
     async fn walk_roots(
@@ -1746,8 +1763,10 @@ impl<D: Disk> Pool<D> {
         roots: &[Root],
         missing: &[Missing],
         read_data: bool,
+        search: Option<crate::repair::fallback::Search>,
     ) -> Result<Walk, Error> {
         let mut w = Walk::new(self.store.chunks().chunk_blocks(), read_data);
+        w.search = search;
         w.stale_bitmaps = self.space_rebuilt.is_some();
         w.blind_root = self.ring.blind();
         for &(_, what) in missing {

@@ -2,6 +2,9 @@
 //! the final repair. Check durable bytes independently of the worker's result.
 #![cfg(feature = "stage6-fixtures")]
 
+mod fallback;
+mod stale;
+
 use super::pool::{S, copies, opts};
 use super::volume::ROOT;
 use crate::{

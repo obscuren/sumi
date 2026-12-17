@@ -173,7 +173,7 @@ fn zero_from(pages: &mut BTreeMap<u64, Vec<u8>>, size: u64) {
 
 /// Copies into `out` (file bytes from `at`) the part of `src` (file bytes from `src_at`) that
 /// overlaps it.
-fn copy_overlap(out: &mut [u8], at: u64, src_at: u64, src: &[u8]) {
+pub(crate) fn copy_overlap(out: &mut [u8], at: u64, src_at: u64, src: &[u8]) {
     let lo = at.max(src_at);
     let hi = at
         .saturating_add(out.len() as u64)

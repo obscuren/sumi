@@ -2,7 +2,7 @@
 //! its read-only view. Every turn checks that the original queue, cut and
 //! head still match. No publication lock or writable handle spans turns.
 
-use super::queue::Request;
+use super::{fallback::Source, queue::Request};
 use crate::{
     Disk, Error, Event, ObjKind, Pool, VolId,
     data::{decode_extent, extent_key},
@@ -31,10 +31,15 @@ pub enum RepairProgress {
     Verified,
 }
 
+enum Proof {
+    Stale,
+    Current(Option<Source>),
+}
+
 struct Job {
     session: Arc<()>,
     request: Request,
-    proof: Pin<Box<dyn Future<Output = Result<bool, Error>>>>,
+    proof: Pin<Box<dyn Future<Output = Result<Proof, Error>>>>,
 }
 
 /// A single ongoing repair. Dropping the worker cancels its proof and
@@ -82,10 +87,25 @@ impl RepairWorker {
                 session: pool.store.repairs.session(),
                 request,
                 proof: Box::pin(async move {
-                    view.repair_authority(&request.finding.pointer).await?;
-                    match view.confirm_file(request) {
-                        Ok(()) => Ok(true),
-                        Err(Error::Busy | Error::NotFound) => Ok(false),
+                    let f = request.finding;
+                    let identity = match f.file {
+                        Some(file) => {
+                            let mut volumes =
+                                view.vols.live.iter().filter(|(_, v)| v.uuid == file.volume);
+                            let Some((&id, _)) = volumes.next() else {
+                                return Ok(Proof::Stale);
+                            };
+                            if volumes.next().is_some() {
+                                return Ok(Proof::Stale);
+                            }
+                            Some((id, file))
+                        }
+                        None => None,
+                    };
+                    let fallback = view.repair_authority(&f.pointer, identity).await?;
+                    match view.confirm_file(request, identity.map(|(id, _)| id)) {
+                        Ok(()) => Ok(Proof::Current(fallback)),
+                        Err(Error::Busy | Error::NotFound) => Ok(Proof::Stale),
                         Err(e) => Err(e),
                     }
                 }),
@@ -100,8 +120,10 @@ impl RepairWorker {
                 // pool is exclusively borrowed. No yield or foreground work.
                 pool.store.repairs.pop();
                 match result {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(Proof::Current(source)) => {
+                        return pool.complete_repair(request, source.as_ref());
+                    }
+                    Ok(Proof::Stale) => {
                         pool.store.repairs.require_rescan();
                         return Ok(RepairProgress::Stale);
                     }
@@ -117,7 +139,6 @@ impl RepairWorker {
                         };
                     }
                 }
-                return pool.complete_repair(request);
             }
         }
         Ok(RepairProgress::Checking)
@@ -127,7 +148,7 @@ impl RepairWorker {
 impl<D: Disk> Pool<D> {
     /// Bind an observation from a file read to the exact published file
     /// version. The ownership walk has checked the trees independently.
-    fn confirm_file(&mut self, request: Request) -> Result<(), Error> {
+    fn confirm_file(&mut self, request: Request, id: Option<u64>) -> Result<(), Error> {
         let f = request.finding;
         if Cut::of(self)? != request.cut || f.commit != self.last_commit() {
             return Err(Error::Busy);
@@ -139,12 +160,7 @@ impl<D: Disk> Pool<D> {
                 Ok(())
             };
         };
-        let id = self
-            .vols
-            .live
-            .iter()
-            .find_map(|(&id, v)| (v.uuid == file.volume).then_some(id))
-            .ok_or(Error::Busy)?;
+        let id = id.ok_or(Error::Busy)?;
         let root = match file.snapshot {
             None => None,
             Some(number) => {
@@ -182,7 +198,11 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
-    fn complete_repair(&mut self, request: Request) -> Result<RepairProgress, Error> {
+    fn complete_repair(
+        &mut self,
+        request: Request,
+        source: Option<&Source>,
+    ) -> Result<RepairProgress, Error> {
         let f = request.finding;
         let device = *self.selected_device()?;
         if Cut::of(self)? != request.cut
@@ -202,18 +222,19 @@ impl<D: Disk> Pool<D> {
             self.failed = true;
             return Ok(RepairProgress::Blocked);
         }
-        match self.store.rewrite_twin(&f.pointer, f.fault) {
-            Ok(Rewrite::Verified) => {
-                self.events.push(Event::Repaired {
-                    addr: f.pointer.addr,
-                });
-                Ok(RepairProgress::Verified)
-            }
-            Ok(Rewrite::AlreadyGood(other)) => {
+        match self.store.rewrite_replica(&f.pointer, f.fault, source) {
+            Ok(outcome @ (Rewrite::Verified(other) | Rewrite::AlreadyGood(other))) => {
                 if let Some(new_fault) = other {
                     self.store.repairs.observe(f.pointer, new_fault, f.file);
                 }
-                Ok(RepairProgress::AlreadyGood)
+                if matches!(outcome, Rewrite::Verified(_)) {
+                    self.events.push(Event::Repaired {
+                        addr: f.pointer.addr,
+                    });
+                    Ok(RepairProgress::Verified)
+                } else {
+                    Ok(RepairProgress::AlreadyGood)
+                }
             }
             Ok(Rewrite::NoSource) => {
                 self.store.repairs.require_rescan();

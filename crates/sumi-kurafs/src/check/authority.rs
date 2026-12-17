@@ -9,6 +9,10 @@ use crate::{
     pool::{self, damaged, written_root},
     ring::read_ring_steps,
 };
+use crate::{
+    FileRange,
+    repair::fallback::{Search, Source},
+};
 use alloc::collections::{BTreeMap, BTreeSet};
 
 impl<D: Disk> Pool<D> {
@@ -17,12 +21,16 @@ impl<D: Disk> Pool<D> {
     /// read-only revision 6 inspection at the newest cut. This only tests
     /// ownership. It neither examines the data nor grants a write token.
     pub fn verify_ownership(&mut self, ptr: &BlockPtr) -> Result<(), Error> {
-        finish(self.repair_authority(ptr))
+        finish(self.repair_authority(ptr, None)).map(|_| ())
     }
 
     /// The caller must serialize publication and revalidate the physical
     /// source and destination before any write. Never cache this result.
-    pub(crate) async fn repair_authority(&mut self, ptr: &BlockPtr) -> Result<(), Error> {
+    pub(crate) async fn repair_authority(
+        &mut self,
+        ptr: &BlockPtr,
+        file: Option<(u64, FileRange)>,
+    ) -> Result<Option<Source>, Error> {
         self.usable()?;
         if !STAGE6 || !self.store.is_read_only() || self.uncommitted() {
             return Err(Error::Invalid);
@@ -36,7 +44,8 @@ impl<D: Disk> Pool<D> {
         }
         let slots = self.authority_slots().await?;
         let roots: alloc::vec::Vec<_> = slots.values().rev().map(Root::from).collect();
-        let w = self.walk_roots(&roots, &[], false).await?;
+        let search = Search::start(&mut self.store, *ptr, file).await?;
+        let w = self.walk_roots(&roots, &[], false, search).await?;
         if w.unreadable || !w.bad_pages.is_empty() {
             return Err(Error::Disk(DiskError::Io));
         }
@@ -58,7 +67,7 @@ impl<D: Disk> Pool<D> {
         if self.authority_slots().await? != slots {
             return Err(Error::Busy);
         }
-        Ok(())
+        Ok(w.search.and_then(|s| s.found))
     }
 
     async fn authority_slots(&mut self) -> Result<BTreeMap<u64, Slot>, Error> {
