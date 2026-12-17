@@ -2,7 +2,7 @@
 //! scan. Querying a [`Diagnosis`] never opens the image or reads another byte.
 //! The observations name one cut. They grant no authority to mutate it.
 use crate::{
-    BLOCK, CheckReport, DamageKind, Disk, DiskError, Error, Guid, Mode, OpenError, Pool,
+    BLOCK, CheckReport, DamageKind, Disk, DiskError, Error, Guid, OpenError, Pool,
     format::{BlockPtr, KIND_DATA, Label, STAGE6, Slot},
     pool::written_root,
     ring::{RECENT_SLOTS, RING_SLOTS, recent_pos, slot_block},
@@ -244,9 +244,12 @@ pub fn diagnose(disk: &mut impl Disk) -> Diagnosis {
     let mut cut = None;
     let mut restricted = true;
     let mut missing_twin = false;
+    let mut quarantined = false;
     let mut result = (|| {
-        let mut pool = Pool::open(&mut source, Mode::ReadOnly).map_err(Failure::Open)?;
-        restricted = pool.inspection_restricted().map_err(Failure::Inspect)?;
+        let (mut pool, publication_room) =
+            Pool::open_for_inspection(&mut source).map_err(Failure::Open)?;
+        restricted = pool.inspection_restricted().map_err(Failure::Inspect)? || !publication_room;
+        quarantined = !pool.store.chunks().ledger().exclusions.is_empty();
         // An erased slot reads like an unused one. Its surviving counting
         // twin is the evidence that this cut has lost redundancy.
         missing_twin =
@@ -274,7 +277,7 @@ pub fn diagnose(disk: &mut impl Disk) -> Diagnosis {
             Ok(report) => classify(
                 report,
                 restricted,
-                source.damaged_header || source.failures != 0,
+                source.damaged_header || source.failures != 0 || quarantined,
             ),
             Err(_) => State::Stopped,
         }

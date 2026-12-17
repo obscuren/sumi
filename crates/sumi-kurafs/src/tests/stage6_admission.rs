@@ -67,7 +67,7 @@ fn format_seals_both_ledgers_and_every_counting_copy() {
 }
 
 #[test]
-fn interrupted_ledger_publication_and_quarantine_stop_rewind() {
+fn interrupted_ledger_publication_stops_rewind_until_both_copies_agree() {
     let mut p = fresh();
     p.commit(2).unwrap();
     let mut d = p.into_disk();
@@ -85,10 +85,64 @@ fn interrupted_ledger_publication_and_quarantine_stop_rewind() {
         d.write(at * PAGE, &updated.encode(DEVICE, at).unwrap())
             .unwrap();
         d.flush().unwrap();
-        rejects_writes(&mut d);
+        if at == DEVICE.pages().unwrap()[0] {
+            rejects_writes(&mut d);
+        }
     }
-    // A verified, nonempty ledger allows inspection, never mutation until 6F.
-    Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    let mut blind = SimDisk::from_image(d.image().to_vec());
+    for copy in 0..2 {
+        blind.fail_reads(slot_block(DEVICE.blocks, copy, RING_SLOTS - 1) * PAGE, PAGE);
+    }
+    rejects_writes(&mut blind);
+    d.start_attempts();
+    let mut p = Pool::open_at(&mut d, 0, Mode::ReadWrite).unwrap();
+    assert_eq!(p.store.chunks().ledger(), &updated);
+    p.test_put(
+        Key {
+            obj: 42,
+            ty: TY_TEST,
+            off: 0,
+        },
+        b"after rewind",
+    )
+    .unwrap();
+    let next = p.commit(3).unwrap();
+    let mut p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(p.last_commit(), next);
+    assert_eq!(p.store.chunks().ledger(), &updated);
+    assert!(p.check().unwrap().is_clean());
+    for op in d.take_attempts() {
+        if let Attempt::Write(off, len) = op {
+            assert!(off + len as u64 <= DATA_START * PAGE || off >= (DATA_START + 1) * PAGE);
+        }
+    }
+}
+
+#[test]
+fn exhausted_exclusions_or_generation_never_admit_writers() {
+    let mut p = fresh();
+    p.commit(2).unwrap();
+    let mut d = p.into_disk();
+    for (generation, count) in [(u64::MAX, 0), (2, crate::format::ledger::CAPACITY)] {
+        let q = Ledger {
+            generation,
+            exclusions: (0..count as u64)
+                .map(|i| Exclusion {
+                    start: DATA_START + i,
+                    blocks: 1,
+                    incident: i + 1,
+                    occurrences: 2,
+                    reason: Reason::Io,
+                })
+                .collect(),
+        };
+        for at in DEVICE.pages().unwrap() {
+            d.write(at * PAGE, &q.encode(DEVICE, at).unwrap()).unwrap();
+            d.flush().unwrap();
+        }
+        rejects_writes(&mut d);
+        Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    }
 }
 
 #[test]
@@ -260,5 +314,205 @@ fn old_bitmaps_do_not_restore_excluded_free_space() {
             assert_eq!(out, [0x84; BLOCK]);
         }
     }
+    only_reads(&mut d);
+}
+
+#[test]
+fn a_retired_bootstrap_without_replacement_space_refuses_even_rewind() {
+    let mut p = fresh();
+    p.commit(2).unwrap();
+    let (lo, hi) = p.store.chunks().data_region();
+    let mut d = p.into_disk();
+    let ledger = Ledger {
+        generation: 2,
+        exclusions: vec![Exclusion {
+            start: lo,
+            blocks: hi - lo,
+            incident: 9,
+            occurrences: 2,
+            reason: Reason::Io,
+        }],
+    };
+    for at in DEVICE.pages().unwrap() {
+        d.write(at * PAGE, &ledger.encode(DEVICE, at).unwrap())
+            .unwrap();
+        d.flush().unwrap();
+    }
+    rejects_writes(&mut d);
+    let view = Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    assert_eq!(view.usage().free_blocks, 0);
+}
+
+// A successful initial load cannot stand in for the later ownership proof.
+struct FadingBitmap {
+    disk: SimDisk,
+    offsets: [u64; 2],
+    good: usize,
+    attempts: usize,
+}
+impl Disk for FadingBitmap {
+    fn size(&self) -> u64 {
+        self.disk.size()
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        if self.offsets.contains(&off) {
+            self.attempts += 1;
+            if self.attempts > self.good {
+                return Err(DiskError::Io);
+            }
+        }
+        self.disk.read(off, buf)
+    }
+    fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+        self.disk.write(off, buf)
+    }
+    fn flush(&mut self) -> Result<(), DiskError> {
+        self.disk.flush()
+    }
+}
+
+#[test]
+fn quarantine_requires_readable_bitmaps_at_load_and_during_proof() {
+    let owner = Owner {
+        uid: 7,
+        gid: 7,
+        mode: 0o700,
+    };
+    let mut p = fresh();
+    let v = p
+        .create_volume("v", [19; 16], VolumeKind::File, owner, 1)
+        .unwrap();
+    let obj = p
+        .create(v, ROOT_OBJ, b"a", ObjKind::File, owner, 1)
+        .unwrap();
+    p.write(v, obj, 0, &[7; BLOCK], 1).unwrap();
+    let chosen = p.commit(2).unwrap();
+    let ptr = p.file_reference(v, obj, 0).unwrap().unwrap().0;
+    let item = p
+        .test_read(&space_key(ptr.addr / p.store.chunks().chunk_blocks(), 0))
+        .unwrap()
+        .unwrap();
+    let bitmap = decode_ptr(&item).unwrap();
+    let offsets = p
+        .store
+        .chunks()
+        .locate(bitmap.addr, 1)
+        .unwrap()
+        .map(|b| b.unwrap() * PAGE);
+    p.commit(3).unwrap();
+    let at = p.store.chunks().free_extents()[0].0;
+    let ledger = Ledger {
+        generation: 2,
+        exclusions: vec![Exclusion {
+            start: at,
+            blocks: 1,
+            incident: 7,
+            occurrences: 2,
+            reason: Reason::Io,
+        }],
+    };
+    let mut d = p.into_disk();
+    for at in DEVICE.pages().unwrap() {
+        d.write(at * PAGE, &ledger.encode(DEVICE, at).unwrap())
+            .unwrap();
+        d.flush().unwrap();
+    }
+    for good in [0, 1] {
+        for rewind in [false, true] {
+            let mut reader = FadingBitmap {
+                disk: SimDisk::from_image(d.image().to_vec()),
+                offsets,
+                good,
+                attempts: 0,
+            };
+            reader.disk.start_attempts();
+            let refused = if rewind {
+                Pool::open_at(&mut reader, chosen, Mode::ReadWrite).is_err()
+            } else {
+                Pool::open(&mut reader, Mode::ReadWrite).is_err()
+            };
+            assert!(reader.attempts >= good + 2);
+            assert!(refused, "{good} prior reads, rewind {rewind}");
+            only_reads(&mut reader.disk);
+        }
+    }
+}
+
+#[test]
+fn diagnosis_cannot_borrow_space_from_the_release_after_admission() {
+    // Replace a group of pool items until its still-pending versions
+    // leave less than a commit's room in the sole META chunk.
+    let mut p = fresh();
+    let mut tight = false;
+    for round in 1..=16 {
+        for obj in 1..=48 {
+            p.test_put(
+                Key {
+                    obj,
+                    ty: TY_TEST,
+                    off: 0,
+                },
+                &[round; 960],
+            )
+            .unwrap();
+        }
+        p.commit(round as u64).unwrap();
+        let map = p.store.chunks();
+        let meta = map
+            .iter()
+            .find(|c| c.kind == ChunkKind::Meta)
+            .unwrap()
+            .index;
+        let used: u64 = p
+            .store
+            .space()
+            .bitmap(meta)
+            .unwrap()
+            .iter()
+            .map(|b| u64::from(b.count_ones()))
+            .sum();
+        assert_eq!(map.count(ChunkKind::Meta), 1);
+        if map.chunk_blocks() - used < crate::allocator::COMMIT_RESERVE {
+            tight = true;
+            break;
+        }
+    }
+    assert!(tight);
+    // Idle slots let earlier roots expire without replacing the allocation
+    // trees. The open-time release is needed to recover the pending room.
+    for n in 1..=80 {
+        p.commit(n * 10_000_000_000).unwrap();
+    }
+    let exclusions = p
+        .store
+        .chunks()
+        .free_extents()
+        .into_iter()
+        .map(|(start, end)| Exclusion {
+            start,
+            blocks: end - start,
+            incident: start,
+            occurrences: 2,
+            reason: Reason::Io,
+        })
+        .collect();
+    let ledger = Ledger {
+        generation: 2,
+        exclusions,
+    };
+    let mut d = p.into_disk();
+    for at in DEVICE.pages().unwrap() {
+        d.write(at * PAGE, &ledger.encode(DEVICE, at).unwrap())
+            .unwrap();
+        d.flush().unwrap();
+    }
+    d.start_attempts();
+    assert!(Pool::open(&mut d, Mode::ReadWrite).is_err());
+    let view = Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    assert!(view.store.space().publication_room());
+    assert_eq!(
+        crate::health::diagnose(&mut d).state(),
+        crate::health::State::ReadOnly
+    );
     only_reads(&mut d);
 }

@@ -287,7 +287,10 @@ impl<'a> Manifest<'a> {
             {
                 return Err(Error::Invalid);
             }
-            crate::pool::read_ledger(d, self.label, *device, Mode::ReadWrite)?;
+            let ledger = crate::pool::read_ledger(d, self.label, *device, Mode::ReadWrite)?;
+            if !ledger.exclusions.is_empty() || ledger.generation != 1 {
+                return Err(Error::ReadOnly);
+            }
         }
         let mut image = Trial::new(d);
         let n = self.label.pool_blocks;

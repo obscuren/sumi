@@ -1737,10 +1737,14 @@ impl<D: Disk> Pool<D> {
             .map(|(_, slot)| Root::from(slot))
             .collect();
         let w = finish(self.walk_roots(&roots, &[], false, None))?;
-        // A shared view requires complete evidence, including readable ring
-        // slots. A plain volume can still open with local read errors. Blind
-        // slots hold release (R12) and unprovable rebuilds hold chunks (R25).
-        if roots.iter().any(|r| r.history != 0) {
+        // A quarantined or shared view requires complete evidence. Do not
+        // rewind on a speculative count of available SYSTEM or META space
+        // from a missing bitmap. Unaffected legacy views keep R12 and R25.
+        let quarantined = !self.store.chunks().ledger().exclusions.is_empty();
+        if quarantined && (!missing.is_empty() || !w.bad_pages.is_empty()) {
+            return Err(Error::ReadOnly);
+        }
+        if quarantined || roots.iter().any(|r| r.history != 0) {
             if w.unreadable || self.ring.blind() {
                 return Err(Error::Disk(DiskError::Io));
             }

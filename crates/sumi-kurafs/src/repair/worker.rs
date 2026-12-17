@@ -8,7 +8,7 @@ use crate::{
     data::{decode_extent, extent_key},
     format::{KIND_DATA, STAGE6},
     health::Cut,
-    pool::{checked_header, read_ledger},
+    pool::checked_header,
     snapshot::View,
     store::Rewrite,
 };
@@ -204,22 +204,25 @@ impl<D: Disk> Pool<D> {
         source: Option<&Source>,
     ) -> Result<RepairProgress, Error> {
         let f = request.finding;
-        let device = *self.selected_device()?;
         if Cut::of(self)? != request.cut
             || self.uncommitted()
             || self.ring.blind()
             || self.space_rebuilt.is_some()
             || !self.store.space().held().is_empty()
             || checked_header(self.store.disk_mut()) != Ok(self.label)
-            || read_ledger(
-                self.store.disk_mut(),
-                &self.label,
-                device,
-                crate::Mode::ReadWrite,
-            )
-            .is_err()
+            || self.confirm_ledger(crate::Mode::ReadWrite).is_err()
         {
             self.failed = true;
+            return Ok(RepairProgress::Blocked);
+        }
+        // Retirement forbids even an exact in-place rewrite. Keep the
+        // finding unresolved until a fresh allocation can replace it.
+        if self
+            .store
+            .chunks()
+            .excluded(f.fault.physical, u64::from(f.pointer.blocks))
+        {
+            self.store.repairs.require_rescan();
             return Ok(RepairProgress::Blocked);
         }
         match self.store.rewrite_replica(&f.pointer, f.fault, source) {

@@ -1,7 +1,7 @@
 //! Offline inspection on disposable images, including the open and teardown.
 use super::*;
 use crate::{
-    BLOCK, FormatOptions, MIN_POOL_BYTES, ObjKind, Owner, ROOT_OBJ, VolumeKind,
+    BLOCK, FormatOptions, MIN_POOL_BYTES, Mode, ObjKind, Owner, ROOT_OBJ, VolumeKind,
     format::history::fence_blocks,
     ring::{RING_SLOTS, slot_block},
     sim::{Attempt, SimDisk},
@@ -184,7 +184,7 @@ fn both_blind_copies_prevent_a_clean_diagnosis() {
 
 #[cfg(feature = "stage6-fixtures")]
 #[test]
-fn unsupported_history_and_nonempty_exclusions_restrict_an_intact_view() {
+fn unsupported_history_restricts_and_verified_quarantine_degrades_an_intact_view() {
     use crate::{
         chunks::DATA_START,
         format::{
@@ -227,7 +227,7 @@ fn unsupported_history_and_nonempty_exclusions_restrict_an_intact_view() {
             .unwrap();
     }
     d.flush().unwrap();
-    let r = inspect(&mut d, State::ReadOnly);
+    let r = inspect(&mut d, State::Degraded);
     assert!(!r.complete());
 }
 

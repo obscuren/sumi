@@ -129,6 +129,10 @@ fn census(d: &mut impl Disk) -> Result<Census, Error> {
     if STAGE6 {
         let device = common_device.ok_or(Error::Invalid)?;
         let ledger = crate::pool::read_ledger(d, &label, device, Mode::ReadWrite)?;
+        // Destructive maintenance needs its own exclusion proof.
+        if !ledger.exclusions.is_empty() || ledger.generation != 1 {
+            return Err(Error::ReadOnly);
+        }
         hash.update(&ledger.generation.to_le_bytes());
     }
     Ok(Census {

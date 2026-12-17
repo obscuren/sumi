@@ -261,13 +261,29 @@ impl<D: Disk> Store<D> {
         })
     }
 
-    fn write_copies(&mut self, addr: u64, blocks: u16, bytes: &[u8]) -> Result<(), Error> {
+    /// Preflight every replica before touching even the first one.
+    pub(crate) fn writable_copies(
+        &self,
+        addr: u64,
+        blocks: u16,
+    ) -> Result<[Option<u64>; 2], Error> {
         let copies = self
             .alloc
             .chunks()
             .locate(addr, blocks)
             .map_err(|_| Error::Invalid)?;
-        for phys in copies.into_iter().flatten() {
+        if copies
+            .iter()
+            .flatten()
+            .any(|&at| self.chunks().excluded(at, u64::from(blocks)))
+        {
+            return Err(Error::ReadOnly);
+        }
+        Ok(copies)
+    }
+
+    fn write_copies(&mut self, addr: u64, blocks: u16, bytes: &[u8]) -> Result<(), Error> {
+        for phys in self.writable_copies(addr, blocks)?.into_iter().flatten() {
             let off = byte_offset(phys).ok_or(Error::Invalid)?;
             self.disk.write(off, bytes).map_err(Error::Disk)?;
         }

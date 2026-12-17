@@ -373,3 +373,74 @@ fn a_reader_cannot_start_a_repair() {
     assert!(job.disk.borrow_mut().take_attempts().is_empty());
     assert_eq!(job.pool.repair_status().pending, 1);
 }
+
+#[test]
+fn a_new_ledger_generation_alone_invalidates_a_repair() {
+    use crate::format::ledger::{Device, Ledger};
+    let mut job = queued();
+    let device = Device {
+        pool: opts(0).pool_uuid,
+        device: opts(0).device_uuid,
+        blocks: MIN_POOL_BYTES / PAGE,
+    };
+    let pages = device.pages().unwrap();
+    let read = (0..5000).any(|_| {
+        let (progress, ops) = job.step();
+        assert_eq!(progress, Ok(RepairProgress::Checking));
+        ops.contains(&Attempt::Read(pages[1] * PAGE, BLOCK))
+    });
+    assert!(read);
+    let next = Ledger {
+        generation: 2,
+        exclusions: Vec::new(),
+    };
+    for at in pages {
+        job.disk
+            .borrow_mut()
+            .write(at * PAGE, &next.encode(device, at).unwrap())
+            .unwrap();
+        job.disk.borrow_mut().flush().unwrap();
+    }
+    let (progress, ops) = job.finish();
+    reads_only(&ops);
+    assert_eq!(progress, Ok(RepairProgress::Blocked));
+    assert!(job.pool.is_failed());
+}
+
+#[test]
+fn quarantined_target_forbids_rewrite_but_keeps_verified_twin_readable() {
+    use crate::format::ledger::{Device, Exclusion, Ledger, Reason};
+    let mut job = queued();
+    let device = Device {
+        pool: opts(0).pool_uuid,
+        device: opts(0).device_uuid,
+        blocks: MIN_POOL_BYTES / PAGE,
+    };
+    let next = Ledger {
+        generation: 2,
+        exclusions: std::vec![Exclusion {
+            start: job.target / PAGE,
+            blocks: 1,
+            incident: 7,
+            occurrences: 2,
+            reason: Reason::Io,
+        }],
+    };
+    let mut disk = job.pool.into_disk();
+    for at in device.pages().unwrap() {
+        disk.write(at * PAGE, &next.encode(device, at).unwrap())
+            .unwrap();
+        disk.flush().unwrap();
+    }
+    job.pool = Pool::open(disk, Mode::ReadWrite).unwrap();
+    let mut read = [0; BLOCK];
+    assert_eq!(job.pool.read(job.vol, job.file, 0, &mut read), Ok(BLOCK));
+    assert_eq!(read, CONTENT);
+    let (progress, ops) = job.finish();
+    reads_only(&ops);
+    assert_eq!(progress, Ok(RepairProgress::Blocked));
+    assert!(job.pool.repair_status().needs_rescan);
+    assert!(!job.pool.is_failed());
+    assert_eq!(job.durable(job.source), CONTENT);
+    assert_ne!(job.durable(job.target), CONTENT);
+}

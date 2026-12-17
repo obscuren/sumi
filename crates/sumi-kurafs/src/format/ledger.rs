@@ -68,6 +68,10 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    pub(crate) fn exhausted(&self) -> bool {
+        self.exclusions.len() >= CAPACITY || self.generation == u64::MAX
+    }
+
     pub fn encode(&self, device: Device, at: u64) -> Result<Page, DamageKind> {
         if !device.pages()?.contains(&at)
             || self.generation == 0

@@ -168,3 +168,37 @@ fn exclusions_crossing_stripe_edges_reduce_device_space_only_once() {
         1
     );
 }
+
+#[test]
+fn existing_meta_space_cannot_replace_the_last_system_chunk() {
+    for spare in 0..=2 {
+        let map = ChunkMap::for_pool(MIN_POOL_BYTES / BLOCK as u64, CB).unwrap();
+        let (_, end) = map.data_region();
+        let mut a = reopen(
+            retained(ChunkKind::System),
+            &[(4 * CB, 20 * CB + 1), (21 * CB + spare * CB, end)],
+        );
+        a.add_chunk(Chunk {
+            index: 2,
+            kind: ChunkKind::Meta,
+            profile: ChunkKind::Meta.profile(),
+            stripes: [CB, 3 * CB],
+        })
+        .unwrap();
+        assert_eq!(a.free_by_kind().system, 0);
+        assert_eq!(a.free_by_kind().meta, CB);
+        let need = Need {
+            meta: 1,
+            ..Need::default()
+        };
+        if spare < 2 {
+            assert_eq!(a.reserve(need, Purpose::Freeing), Err(Error::NoSpace));
+        } else {
+            a.reserve(need, Purpose::Freeing).unwrap();
+            assert_ne!(
+                a.alloc(ChunkKind::System, 1, Purpose::Freeing).unwrap() / CB,
+                1
+            );
+        }
+    }
+}

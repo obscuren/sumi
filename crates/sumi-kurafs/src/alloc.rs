@@ -742,6 +742,11 @@ impl Alloc {
         r
     }
 
+    /// Check the commit reserve before opening a quarantined view for mutation.
+    pub(crate) fn publication_room(&self) -> bool {
+        self.map.ledger().exclusions.is_empty() || self.left(HELD, None).is_some()
+    }
+
     pub(crate) fn fits_normal(&self, need: Need) -> bool {
         let Some(total) = self.reserved.plus(need) else {
             return false;
@@ -881,12 +886,18 @@ impl Alloc {
         }
     }
 
-    /// The pending blocks in chunks of `kind`'s class: metadata (META and SYSTEM) or DATA.
+    /// Count only pending space the allocator could use after shortening
+    /// history. In particular a retired chunk with a blocked service wipe
+    /// stays charged but cannot justify dropping a single root.
     fn pending_in(&self, kind: ChunkKind) -> u64 {
         self.spaces
-            .values()
-            .filter(|s| s.kind == kind || (!s.kind.is_data() && !kind.is_data()))
-            .map(|s| s.pending)
+            .iter()
+            .filter(|(index, s)| {
+                s.pending != 0
+                    && !self.map.retired(**index)
+                    && (s.kind == kind || (!s.kind.is_data() && !kind.is_data()))
+            })
+            .map(|(_, s)| s.pending)
             .sum()
     }
 
@@ -1024,7 +1035,16 @@ impl Alloc {
         }
         // A SYSTEM chunk without a commit's room in it may need a successor (two places).
         if free.system < COMMIT_RESERVE {
-            places = places.saturating_sub(2);
+            if !self.map.ledger().exclusions.is_empty() {
+                // A retired SYSTEM chunk cannot host the next chunk tree.
+                // Neither a META hole nor a single stripe can replace it.
+                if self.map.count(ChunkKind::System) >= crate::format::BOOTSTRAP_MAX {
+                    return None;
+                }
+                places = places.checked_sub(2)?;
+            } else {
+                places = places.saturating_sub(2);
+            }
         }
         let new_meta = r.meta.saturating_sub(free.meta).div_ceil(cb);
         let new_data = r.data.saturating_sub(free.data).div_ceil(cb);

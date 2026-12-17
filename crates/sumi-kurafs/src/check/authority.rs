@@ -100,7 +100,7 @@ impl<D: Disk> Pool<D> {
             return Err(Error::Busy);
         }
         // Apply writable ledger policy without ever opening writable.
-        pool::read_ledger(self.store.disk_mut(), &header, device, Mode::ReadWrite)?;
+        self.confirm_ledger(Mode::ReadWrite)?;
         Ok(found.slots)
     }
 }

@@ -42,6 +42,9 @@ impl<D: Disk> Store<D> {
         if target != bad.physical {
             return Err(Error::Invalid);
         }
+        if self.chunks().excluded(target, u64::from(ptr.blocks)) {
+            return Err(Error::ReadOnly);
+        }
 
         // Re-read both replicas, even if the first one verifies. A transient
         // read error may have cleared since the observation was queued.

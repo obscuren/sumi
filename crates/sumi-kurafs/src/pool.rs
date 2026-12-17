@@ -275,8 +275,7 @@ pub(crate) fn features_match(union: u64, intersection: u64, known: u64, required
 }
 
 /// Check both pages against the independently validated device identity.
-/// Until allocator exclusions are enforced, even a correctly published
-/// quarantine must stop writable open, rewind and destructive maintenance.
+/// A matching pair is usable only while retirement can still advance.
 pub(crate) fn read_ledger(
     disk: &mut impl Disk,
     label: &Label,
@@ -300,7 +299,7 @@ pub(crate) fn read_ledger(
     };
     let ledger =
         Ledger::decode_pair(device, &read(a)?, &read(b)?).map_err(|why| damaged(a, why))?;
-    if mode == Mode::ReadWrite && !ledger.exclusions.is_empty() {
+    if mode == Mode::ReadWrite && ledger.exhausted() {
         return Err(Error::ReadOnly);
     }
     Ok(ledger)
@@ -660,17 +659,23 @@ impl<D: Disk> Pool<D> {
 
     /// Opens the pool on `disk` at its newest root.
     pub fn open(disk: D, mode: Mode) -> Result<Pool<D>, OpenError> {
-        Self::open_inner(disk, None, mode)
+        Self::open_inner(disk, None, mode).map(|(pool, _)| pool)
     }
 
     /// Opens the pool on `disk` at kept root `commit` (`NoSuchRoot` if no slot that counts holds
     /// it).
     /// In `ReadWrite` this is a rewind: the newer roots are dropped from the disk first.
     pub fn open_at(disk: D, commit: u64, mode: Mode) -> Result<Pool<D>, OpenError> {
-        Self::open_inner(disk, Some(commit), mode)
+        Self::open_inner(disk, Some(commit), mode).map(|(pool, _)| pool)
     }
 
-    fn open_inner(mut disk: D, at: Option<u64>, mode: Mode) -> Result<Pool<D>, OpenError> {
+    /// Return the same publication-space decision used for admission,
+    /// before the inspection view releases due extents in memory.
+    pub(crate) fn open_for_inspection(disk: D) -> Result<(Pool<D>, bool), OpenError> {
+        Self::open_inner(disk, None, Mode::ReadOnly)
+    }
+
+    fn open_inner(mut disk: D, at: Option<u64>, mode: Mode) -> Result<(Pool<D>, bool), OpenError> {
         let label = checked_header(&mut disk)?;
         let n = label.pool_blocks;
         let mut map = ChunkMap::for_pool(n, label.chunk_blocks).map_err(|_| open_damaged(0))?;
@@ -747,11 +752,18 @@ impl<D: Disk> Pool<D> {
         if slot.ro_compat & CLONE_RO != 0 {
             pool.store.space_mut().shared_floor();
         }
+        let publication_room = pool.store.space().publication_room();
         if mode == Mode::ReadWrite {
+            if !publication_room {
+                return Err(open_damaged(0));
+            }
             pool.validate_ownership_before_write(&found.slots, &unreadable)
                 .map_err(open_err)?;
         }
         pool.install_policy().map_err(open_err)?;
+        if mode == Mode::ReadWrite {
+            pool.confirm_ledger(mode).map_err(open_err)?;
+        }
         pool.store.set_read_only(mode == Mode::ReadOnly);
         if mode == Mode::ReadWrite && chosen < newest.commit {
             pool.drop_newer(chosen).map_err(open_err)?;
@@ -775,7 +787,7 @@ impl<D: Disk> Pool<D> {
         pool.reserve_rebuilt(rebuilt);
         pool.reserve_freed_pages();
         pool.bind_repairs(true);
-        Ok(pool)
+        Ok((pool, publication_room))
     }
 
     /// Rebuilds the chunk map and the allocation from the root `slot` names (module header).
@@ -1216,10 +1228,23 @@ impl<D: Disk> Pool<D> {
             if found.conflicting_roots || found.common_device != Some(device) {
                 return Err(damaged(0, DamageKind::Decode));
             }
-            let ledger = read_ledger(self.store.disk_mut(), &self.label, device, Mode::ReadOnly)?;
-            return Ok(!ledger.exclusions.is_empty());
+            self.confirm_ledger(Mode::ReadOnly)?;
+            return Ok(self.store.chunks().ledger().exhausted());
         }
         Ok(false)
+    }
+
+    /// Reject even a well-formed replacement pair if the ongoing proof or
+    /// allocation used a different generation or different physical holds.
+    pub(crate) fn confirm_ledger(&mut self, mode: Mode) -> Result<(), Error> {
+        if STAGE6 {
+            let device = *self.selected_device()?;
+            let ledger = read_ledger(self.store.disk_mut(), &self.label, device, mode)?;
+            if &ledger != self.store.chunks().ledger() {
+                return Err(Error::ReadOnly);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn selected_device(&self) -> Result<&DeviceEntry, Error> {
@@ -1949,6 +1974,9 @@ impl<D: Disk> Pool<D> {
             // An extent of a chunk held fully used stays pending (R25, alloc.rs). `make_free`
             // refuses nothing else of the pending set; what it did refuse would stay pending.
             if stuck.contains(&addr)
+                || (self.mode == Mode::ReadOnly
+                    && self.store.space().wipes(addr)
+                    && self.store.writable_copies(addr, blocks).is_err())
                 || self.store.space().is_held(addr)
                 || self.store.make_free(addr, blocks).is_err()
             {
@@ -2158,6 +2186,9 @@ impl<D: Disk> Pool<D> {
     }
 }
 
+#[cfg(all(test, feature = "stage6-fixtures"))]
+#[path = "tests/quarantine_wipe.rs"]
+mod quarantine_wipe;
 #[cfg(all(test, feature = "stage6-fixtures"))]
 #[path = "tests/stage6_admission.rs"]
 mod stage6_admission;
