@@ -971,6 +971,7 @@ impl<D: Disk> Pool<D> {
         let need = Need {
             meta: 10 * (u64::from(d.root.level) + 1) + 2 * crate::format::MAX_HEIGHT as u64,
             data: 0,
+            dup: 0,
         };
         if let Err(e) = self.reserve(need, Purpose::Freeing) {
             if e != Error::NoSpace {

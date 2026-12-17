@@ -980,7 +980,7 @@ impl<D: Disk> Pool<D> {
                     .store
                     .chunks()
                     .get(index)
-                    .is_some_and(|c| c.kind == ChunkKind::Data)
+                    .is_some_and(|c| c.kind.is_data())
                 {
                     unreadable.push(index);
                 }
@@ -1541,6 +1541,7 @@ impl<D: Disk> Pool<D> {
         let more = Need {
             meta: need.saturating_sub(self.freed_pages),
             data: 0,
+            dup: 0,
         };
         if more.meta > 0
             && self
@@ -1871,7 +1872,7 @@ impl<D: Disk> Pool<D> {
                     continue;
                 }
                 match self.store.zero(addr, blocks) {
-                    Ok(()) => zeroed.push(addr),
+                    Ok(()) => zeroed.push((addr, blocks)),
                     Err(e) if e == gone => return Err(e),
                     Err(_) => {
                         stuck.insert(addr);
@@ -1880,9 +1881,20 @@ impl<D: Disk> Pool<D> {
             }
             if !zeroed.is_empty() {
                 match self.store.flush() {
+                    Ok(()) if STAGE6 => {
+                        for (addr, blocks) in zeroed {
+                            match self.store.verify_zero(addr, blocks) {
+                                Ok(()) => {}
+                                Err(e) if e == gone => return Err(e),
+                                Err(_) => {
+                                    stuck.insert(addr);
+                                }
+                            }
+                        }
+                    }
                     Ok(()) => {}
                     Err(e) if e == gone => return Err(e),
-                    Err(_) => stuck.extend(zeroed),
+                    Err(_) => stuck.extend(zeroed.into_iter().map(|(addr, _)| addr)),
                 }
             }
             for &addr in &stuck {

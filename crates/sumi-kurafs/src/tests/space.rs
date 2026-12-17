@@ -38,7 +38,7 @@ fn reopen(p: Pool<SimDisk>) -> Pool<SimDisk> {
 }
 
 fn need(meta: u64, data: u64) -> Need {
-    Need { meta, data }
+    Need { meta, data, dup: 0 }
 }
 
 /// Commits at `*t`, then moves `*t` on by [`STEP`]; returns the commit's events. The commit
@@ -1055,7 +1055,7 @@ fn commits_draw_below_the_margin() {
 #[test]
 fn refused_write_shortens_the_keep() {
     // R18. A full pool; a quarter of its files go (spread out, so no DATA chunk empties) and
-    // their blocks come free. Then empty files, a commit each, while a 3-page write would still
+    // their blocks come free. Then empty files, a commit each, while a probe write would still
     // fit: the metadata the commits replace waits for the keep, until the metadata room is gone.
     // The write is refused, with nothing changed, and raises the metadata pressure; the next
     // commit shortens the keep, so the pending metadata comes free; the same write then goes
@@ -1077,8 +1077,11 @@ fn refused_write_shortens_the_keep() {
         .create(v, ROOT_OBJ, b"probe", ObjKind::File, ROOT, t)
         .unwrap();
     commit(&mut p, &mut t);
-    let data = body(9, 3 * PAGE);
-    let call = Need::call(3, 0);
+    // DUP-aware placement can stop one bitmap reservation short of a lasting
+    // shortage. Cross the next metadata page boundary for that layout.
+    let pages = if crate::format::STAGE6 { 16 } else { 3 };
+    let data = body(9, pages * PAGE);
+    let call = Need::call(pages, 0);
     let room = |p: &Pool<SimDisk>| {
         let (room, margin) = p.store.space().room();
         let room = room.unwrap();
@@ -1097,6 +1100,12 @@ fn refused_write_shortens_the_keep() {
         assert!(!events.contains(&Event::KeepShortened { floor: 4 }));
     }
     assert_eq!(room(&p), (false, true), "after {made} files");
+    // A transient refusal from dirty bitmap pages alone must not trigger R18.
+    let (left, margin) = p.store.space().room();
+    assert!(
+        left.unwrap().meta + p.freed_pages()
+            < call.meta + margin + p.store.space().system_blocks().div_ceil(2)
+    );
     let pending = p.store.space().pending_by_kind();
     assert!(pending.meta > 100, "{pending:?}");
     assert_eq!(p.store.space().pressure(), Kinds::default());

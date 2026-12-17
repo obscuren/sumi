@@ -506,6 +506,7 @@ impl<D: Disk> Pool<D> {
         let need = Need {
             meta: (plan.len() as u64 * 2 + 1) * (2 * MAX_HEIGHT as u64 + 1),
             data: 0,
+            dup: 0,
         };
         // Failed admission must not request a shorter keep.
         self.store
@@ -651,6 +652,7 @@ impl<D: Disk> Pool<D> {
                 Need {
                     meta: 0,
                     data: need.data,
+                    dup: need.dup,
                 },
                 Purpose::Normal,
             );

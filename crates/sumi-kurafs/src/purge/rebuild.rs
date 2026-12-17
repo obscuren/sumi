@@ -120,6 +120,7 @@ pub(super) fn stage<D: Disk>(
         Need {
             meta: estimate,
             data: 0,
+            dup: 0,
         },
         Purpose::Normal,
     )?;

@@ -462,6 +462,7 @@ impl<D: Disk> Pool<D> {
             Need {
                 meta: POOL_PATHS,
                 data: 0,
+                dup: 0,
             },
             Purpose::Freeing,
         )?;
@@ -620,7 +621,11 @@ impl<D: Disk> Pool<D> {
             if limit == 1 && meta > SHARED_STEP_META {
                 return Err(Error::Invalid);
             }
-            let need = Need { meta, data: 0 };
+            let need = Need {
+                meta,
+                data: 0,
+                dup: 0,
+            };
             if limit == 1 {
                 match self.reserve(need, Purpose::Freeing) {
                     Ok(()) => break,

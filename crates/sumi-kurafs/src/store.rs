@@ -2,7 +2,7 @@
 //! and reads them back verified (spec §5.2 items 1 and 6, §8.1).
 //!
 //! - [`Store::write_new`] allocates 1..=32 contiguous blocks in one chunk of the kind asked for,
-//!   writes each copy (two for SYSTEM and META, one for DATA) and returns the pointer with the
+//!   writes each copy (two for SYSTEM and META, one or two for DATA) and returns the pointer with the
 //!   BLAKE3 checksum of the bytes.
 //! - [`Store::read`] reads copy 0 and checks it. On a mismatch or a disk error it reads copy 1;
 //!   if that one checks, copy 0 is rewritten with its bytes (no flush: the next commit's covers
@@ -173,6 +173,26 @@ impl<D: Disk> Store<D> {
         }
         let zeros = vec![0u8; usize::from(blocks) * BLOCK];
         self.write_copies(addr, blocks, &zeros)
+    }
+
+    /// Read each physical target after the zero flush. No fallback or
+    /// cached copy can attest that a different stripe was overwritten.
+    pub(crate) fn verify_zero(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
+        let stripes = self
+            .alloc
+            .chunks()
+            .locate(addr, blocks)
+            .map_err(|_| Error::Invalid)?;
+        let mut bytes = vec![0u8; usize::from(blocks) * BLOCK];
+        for at in stripes.into_iter().flatten() {
+            self.disk
+                .read(byte_offset(at).ok_or(Error::Invalid)?, &mut bytes)
+                .map_err(Error::Disk)?;
+            if bytes.iter().any(|&b| b != 0) {
+                return Err(Error::Disk(DiskError::Io));
+            }
+        }
+        Ok(())
     }
 
     /// See [`Alloc::make_free`].

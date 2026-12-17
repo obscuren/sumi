@@ -494,7 +494,9 @@ impl Walk {
         // If a reachable mapping changed, this walk cannot prove ownership.
         if ptr.birth > self.commit
             || map.locate(ptr.addr, ptr.blocks).is_err()
-            || map.get(index).is_none_or(|c| c.kind != expected)
+            || map.get(index).is_none_or(|c| {
+                c.kind != expected && !(expected == ChunkKind::Data && c.kind.is_data())
+            })
             || self
                 .layout
                 .as_ref()
@@ -1259,6 +1261,7 @@ impl<D: Disk> Pool<D> {
             let more = Need {
                 meta: need - have,
                 data: 0,
+                dup: 0,
             };
             self.store
                 .space_mut()
@@ -1279,7 +1282,11 @@ impl<D: Disk> Pool<D> {
             // A chunk held fully used keeps its page as it is (R25, alloc.rs).
             let held = self.store.chunks().iter().any(|c| c.index == index)
                 && !self.store.space().held().contains(&index);
-            let need = Need { meta: per, data: 0 };
+            let need = Need {
+                meta: per,
+                data: 0,
+                dup: 0,
+            };
             if held
                 && self
                     .store
@@ -1337,6 +1344,7 @@ impl<D: Disk> Pool<D> {
         Need {
             meta: pages(self.store.chunks().chunk_blocks()).saturating_mul(chunks as u64),
             data: 0,
+            dup: 0,
         }
     }
 
@@ -1370,6 +1378,7 @@ impl<D: Disk> Pool<D> {
         self.chunk_tree.is_dirty()
             || self.pool_tree.is_dirty()
             || r.data > 0
+            || r.dup > 0
             || r.meta > own
             || self.vols.live.values().any(|v| {
                 v.dirty

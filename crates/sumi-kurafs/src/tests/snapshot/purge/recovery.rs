@@ -270,9 +270,17 @@ impl Manifest {
 
 #[test]
 fn durable_manifest_restart_of_saved_data_and_inline_replacement() {
+    manifest_restart_with_copies(1);
+    if crate::format::STAGE6 {
+        manifest_restart_with_copies(2);
+    }
+}
+
+fn manifest_restart_with_copies(count: u8) {
     use crate::purge::{Authorized, resume};
     let mut p = fresh();
     let (v, f) = add(&mut p, 1, VolumeKind::File);
+    p.vol_mut(v).unwrap().room.copies = count;
     p.write(v, f, 0, &[0x76; BLOCK], S).unwrap();
     let keep = p
         .create(v, ROOT_OBJ, b"sibling", ObjKind::File, ROOT, S)
@@ -281,6 +289,7 @@ fn durable_manifest_restart_of_saved_data_and_inline_replacement() {
     let original = save(&mut p, v, 22);
     let ptr = p.file_extents(v, f).unwrap()[0].1;
     let at = copies(&p, &ptr);
+    assert_eq!(at.len(), usize::from(count));
     p.unlink(v, ROOT_OBJ, b"a", S).unwrap();
     let f = p.create(v, ROOT_OBJ, b"a", ObjKind::File, ROOT, S).unwrap();
     p.write(v, f, 0, b"inline-private", S).unwrap();

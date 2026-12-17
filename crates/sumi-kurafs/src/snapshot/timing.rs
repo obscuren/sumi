@@ -413,6 +413,7 @@ impl<D: Disk> Pool<D> {
             Need {
                 meta: p.meta,
                 data: 0,
+                dup: 0,
             },
             if p.mark.is_some()
                 || p.event.is_some_and(|a| a.reason == Reason::Warning)

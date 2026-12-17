@@ -5,8 +5,8 @@
 //! used, so logical block 0 is never a real block and stays the null address.
 //!
 //! Each chunk has a kind and a profile: SYSTEM (the chunk tree) and META (the other trees) are
-//! DUP, two copies on the one device, far apart; DATA is SINGLE. A chunk's copies are its
-//! stripes: each a run of `chunk_blocks` physical blocks of the pool, inside the data region
+//! DUP, two copies on the one device, far apart. DATA may be SINGLE or, from revision 6,
+//! DUP. Each copy is a stripe of `chunk_blocks` physical blocks inside the data region
 //! (pool blocks `DATA_START .. pool_blocks - DATA_TAIL`), no two overlapping.
 //!
 //! Placement rules (pinned by Task 3):
@@ -18,12 +18,12 @@
 //!   handing every block to data is never entered.
 //!
 //! Free room is the complement of all stripes in the data region; a new stripe goes at the
-//! start of the first free extent that fits (in its half), so chunks stay packed. A DATA chunk
+//! start of the first free extent that fits (in its half), so chunks stay packed. A SINGLE chunk
 //! goes in the half with more free room, so on a pool filled with data the room kept for META
 //! lies in both halves and its copies stay far apart.
 
 use crate::format::{
-    CHUNK_DATA, CHUNK_META, CHUNK_SYSTEM, PROFILE_DUP, PROFILE_SINGLE, PTR_BLOCKS_MAX,
+    CHUNK_DATA, CHUNK_META, CHUNK_SYSTEM, PROFILE_DUP, PROFILE_SINGLE, PTR_BLOCKS_MAX, STAGE6,
 };
 use crate::{BLOCK, DamageKind, Error};
 use alloc::collections::BTreeMap;
@@ -38,7 +38,8 @@ pub(crate) const CHUNK_MIN: u64 = 256;
 /// The largest chunk, in blocks (1 GiB).
 pub(crate) const CHUNK_MAX: u64 = 262_144;
 
-/// What a chunk holds; the values are the on-disk `CHUNK_*` numbers.
+/// Allocation classes. Both DATA classes share an on-disk kind number,
+/// but take space from separate chunks and reservations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ChunkKind {
     /// The chunk tree (DUP).
@@ -47,6 +48,8 @@ pub(crate) enum ChunkKind {
     Meta = 2,
     /// File data (SINGLE).
     Data = 3,
+    /// File data (DUP). Never encode its discriminant as a disk kind.
+    DataDup,
 }
 
 impl ChunkKind {
@@ -60,10 +63,22 @@ impl ChunkKind {
         }
     }
 
-    /// The profile chunks of this kind have: DUP for SYSTEM and META, SINGLE for DATA.
+    pub(crate) fn is_data(self) -> bool {
+        matches!(self, Self::Data | Self::DataDup)
+    }
+
+    pub(crate) fn disk_kind(self) -> u8 {
+        match self {
+            Self::System => CHUNK_SYSTEM,
+            Self::Meta => CHUNK_META,
+            Self::Data | Self::DataDup => CHUNK_DATA,
+        }
+    }
+
+    /// The profile is part of the allocation class.
     pub(crate) fn profile(self) -> u8 {
         match self {
-            ChunkKind::System | ChunkKind::Meta => PROFILE_DUP,
+            ChunkKind::System | ChunkKind::Meta | ChunkKind::DataDup => PROFILE_DUP,
             ChunkKind::Data => PROFILE_SINGLE,
         }
     }
@@ -177,7 +192,7 @@ impl ChunkMap {
             .checked_add(1)
             .and_then(|n| n.checked_mul(cb))
             .ok_or(bad)?;
-        if chunk.profile != chunk.kind.profile() {
+        if chunk.profile != chunk.kind.profile() || (!STAGE6 && chunk.kind == ChunkKind::DataDup) {
             return Err(bad);
         }
         if chunk.profile == PROFILE_SINGLE && chunk.stripes[1] != 0 {
@@ -280,6 +295,9 @@ impl ChunkMap {
     /// map is not changed. Its index is one above the highest in use. `NoSpace` when the device
     /// has no room for it (or, for DATA, none left for a META chunk after it).
     pub(crate) fn place(&self, kind: ChunkKind) -> Result<Chunk, Error> {
+        if !STAGE6 && kind == ChunkKind::DataDup {
+            return Err(Error::Invalid);
+        }
         let cb = self.chunk_blocks;
         let index = match self.chunks.last_key_value() {
             Some((&last, _)) => last.checked_add(1).ok_or(Error::NoSpace)?,
@@ -293,6 +311,11 @@ impl ChunkMap {
         // The halves meet on a chunk boundary, so stripes stay on a grid of chunks.
         let mid = start + (end - start) / 2 / cb * cb;
         let free = self.free_extents();
+        // Each stripe takes one whole place. A DUP data allocation must
+        // also leave a pair for the next metadata allocation.
+        if kind == ChunkKind::DataDup && room(&free, cb) < 4 {
+            return Err(Error::NoSpace);
+        }
         let stripes = if kind.profile() == PROFILE_DUP {
             match (
                 first_fit(&free, start, mid, cb),
@@ -334,9 +357,19 @@ impl ChunkMap {
 
 /// The start of the first run of `len` free blocks inside `lo..hi`.
 fn first_fit(free: &[(u64, u64)], lo: u64, hi: u64, len: u64) -> Option<u64> {
-    free.iter().find_map(|&(a, b)| {
-        let (a, b) = (a.max(lo), b.min(hi));
-        (b > a && b - a >= len).then_some(a)
+    free.iter().find_map(|&(start, end)| {
+        let (a, b) = (start.max(lo), end.min(hi));
+        if b <= a || b - a < len {
+            return None;
+        }
+        // A pre-existing off-grid run straddling the midpoint can lose
+        // *two* whole places if split there. In the upper half, taking
+        // its far end consumes exactly one, as reservation assumes.
+        if STAGE6 && !(a - start).is_multiple_of(len) {
+            Some(b - len)
+        } else {
+            Some(a)
+        }
     })
 }
 
@@ -370,3 +403,7 @@ fn carve(free: &[(u64, u64)], at: u64, len: u64) -> Vec<(u64, u64)> {
 fn room(free: &[(u64, u64)], len: u64) -> u64 {
     free.iter().map(|&(a, b)| (b - a) / len).sum()
 }
+
+#[cfg(test)]
+#[path = "tests/chunks.rs"]
+mod tests;

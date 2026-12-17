@@ -80,6 +80,8 @@ pub struct SimDisk {
     reads: Vec<u64>,
     #[cfg(test)]
     attempts: Option<Vec<Attempt>>,
+    #[cfg(test)]
+    pub(crate) lose_next_write_at: Option<u64>,
     /// The number of writes after which the disk is gone, once armed.
     cut_at: Option<u64>,
     gone: bool,
@@ -112,6 +114,8 @@ impl SimDisk {
             reads: Vec::new(),
             #[cfg(test)]
             attempts: None,
+            #[cfg(test)]
+            lose_next_write_at: None,
             cut_at: None,
             gone: false,
             bad: BTreeSet::new(),
@@ -378,6 +382,14 @@ impl Disk for SimDisk {
                 .is_some()
         {
             return Err(DiskError::Io);
+        }
+        #[cfg(test)]
+        if self.lose_next_write_at == Some(off) {
+            // A lying device acknowledges the write without changing any
+            // bytes. Keep the attempt visible, but never replay the data.
+            self.lose_next_write_at = None;
+            self.writes += 1;
+            return Ok(());
         }
         #[cfg(test)]
         if let Some(trace) = &mut self.trace {

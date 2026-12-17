@@ -163,6 +163,7 @@ impl<D: Disk> Pool<D> {
             Need {
                 meta: META,
                 data: 0,
+                dup: 0,
             },
             if freeing {
                 Purpose::Freeing

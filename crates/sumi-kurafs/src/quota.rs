@@ -208,10 +208,6 @@ impl Disk for Trial<'_> {
     }
 }
 
-fn bytes(p: BlockPtr) -> u64 {
-    u64::from(p.blocks) * PAGE * if p.kind == KIND_DATA { 1 } else { 2 }
-}
-
 impl<D: Disk> Pool<D> {
     pub fn limits(&self, v: VolId) -> Result<Limits, Error> {
         let r = &self.vol(v)?.room;
@@ -242,7 +238,11 @@ impl<D: Disk> Pool<D> {
         let mut out = Capacity {
             revision,
             total: self.label.pool_blocks * PAGE,
-            available: self.store.free_blocks() * PAGE,
+            available: if crate::format::STAGE6 {
+                self.store.space().physical_free()
+            } else {
+                self.store.free_blocks()
+            } * PAGE,
             pending: self.store.space().pending_physical() * PAGE,
             system_reserve: self.store.space().system_blocks() * PAGE,
             guarantees: self.policy.guarantees.values().sum::<u64>() * PAGE,
@@ -285,6 +285,24 @@ impl<D: Disk> Pool<D> {
             u.jobs += 1;
         }
         u.jobs += usize::from(self.stage_on(v));
+        // A policy change can leave differently protected extents in the
+        // same volume. Charge each pointer from the actual physical map.
+        // Keep only DUP data indexes while the walker borrows the store.
+        let cb = self.store.chunks().chunk_blocks();
+        let dup: BTreeSet<_> = if crate::format::STAGE6 {
+            self.store
+                .chunks()
+                .iter()
+                .filter(|chunk| chunk.kind == crate::chunks::ChunkKind::DataDup)
+                .map(|chunk| chunk.index)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let bytes = |p: BlockPtr| {
+            let single = p.kind == KIND_DATA && !dup.contains(&(p.addr / cb));
+            u64::from(p.blocks) * PAGE * if single { 1 } else { 2 }
+        };
         let mut duplicates = 0u64;
         for root in roots {
             Tree::open(tree_id(v.0)?, root).walk(

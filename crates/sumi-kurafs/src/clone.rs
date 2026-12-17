@@ -189,6 +189,7 @@ impl<D: Disk> Pool<D> {
         let need = Need {
             meta: 8 * H + 4,
             data: 0,
+            dup: 0,
         };
         if let Err(e) = self.reserve_volume(s.vol, need, Default::default(), Purpose::Freeing) {
             if e != Error::NoSpace {
@@ -354,6 +355,7 @@ impl<D: Disk> Pool<D> {
                 Need {
                     meta: 4 * (2 * H + 1) + 4 * height * limit as u64 + 2,
                     data: 0,
+                    dup: 0,
                 },
                 0,
             )?;
@@ -384,6 +386,18 @@ impl<D: Disk> Pool<D> {
                 || self.store.space().is_logged(p.addr, p.blocks)
             {
                 return Err(damaged(p.addr, DamageKind::Tree));
+            }
+            // Older source extents may predate a stricter policy. A
+            // reference-only clone cannot supply a missing second copy.
+            if self.vol(v)?.room.copies == 2
+                && self
+                    .store
+                    .chunks()
+                    .locate(p.addr, p.blocks)
+                    .map_err(|why| damaged(p.addr, why))?[1]
+                    .is_none()
+            {
+                return Err(Error::Invalid);
             }
             let n = count(self.vget(v, &key(p.addr))?, p)?
                 .checked_add(1)
