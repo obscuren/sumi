@@ -579,6 +579,171 @@ fn unnamed(volume: &str) -> Vec<DamagedItem> {
     }]
 }
 
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn retained_only_data_and_bitmap_replicas_are_observed() {
+    use crate::sim::Attempt;
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    let v = p
+        .create_volume("service", [1; 16], VolumeKind::Service, ROOT, S)
+        .unwrap();
+    let o = p
+        .create(v, ROOT_OBJ, b"record", ObjKind::File, ROOT, S)
+        .unwrap();
+    p.write(v, o, 0, &[7; BLOCK], S).unwrap();
+    let old = p.commit(S).unwrap();
+    let data = p.file_reference(v, o, 0).unwrap().unwrap().0;
+    let bitmap = data_bitmap_page(&mut p, v, o);
+    p.write(v, o, 0, &[9; BLOCK], 2 * S).unwrap();
+    p.commit(2 * S).unwrap();
+    assert_ne!(p.file_reference(v, o, 0).unwrap().unwrap().0, data);
+    assert_ne!(data_bitmap_page(&mut p, v, o), bitmap);
+    let mut physical = Vec::new();
+    for ptr in [data, bitmap] {
+        let stripes = copies(&p, &ptr);
+        assert_eq!(stripes.len(), 2);
+        physical.extend_from_slice(&stripes);
+        smash(&mut p, stripes[1]);
+    }
+    let mut disk = p.into_disk();
+    disk.start_attempts();
+    let mut q = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+    let report = q.check().unwrap();
+    let mut out = [0; BLOCK];
+    assert_eq!(q.read(v, o, 0, &mut out).unwrap(), BLOCK);
+    assert_eq!(out, [9; BLOCK]);
+    drop(q);
+    let ops = disk.take_attempts();
+    assert!(ops.iter().all(|op| matches!(op, Attempt::Read(..))));
+    for at in physical {
+        assert!(
+            ops.contains(&Attempt::Read(at * PAGE, BLOCK)),
+            "omitted replica {at}"
+        );
+    }
+    assert!(!report.is_clean() && report.repaired.is_empty());
+    assert_eq!(report.replica_faults.len(), 2);
+    for ptr in [data, bitmap] {
+        assert!(
+            report
+                .replica_faults
+                .iter()
+                .any(|f| f.commit == old && f.pointer == ptr && f.fault.replica == 1)
+        );
+    }
+}
+
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn identical_tree_shortcut_cannot_admit_a_future_birth() {
+    use crate::{
+        OpenError,
+        format::Slot,
+        ring::{COPIES, RING_SLOTS, recent_pos, slot_block},
+        sim::Attempt,
+    };
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    p.commit(S).unwrap();
+    p.test_put(tkey(1), b"newer").unwrap();
+    p.commit(2 * S).unwrap();
+    let n = p.label.pool_blocks;
+    let mut disk = p.into_disk();
+    let mut bytes = [0; BLOCK];
+    disk.read(slot_block(n, 0, recent_pos(2)) * PAGE, &mut bytes)
+        .unwrap();
+    let mut newer = Slot::decode(&bytes).unwrap();
+    assert_eq!(newer.pool_root.birth, 2);
+    newer.commit = 1;
+    newer.time_ns = S;
+    let mut changed = 0;
+    for copy in 0..COPIES {
+        for pos in 0..RING_SLOTS {
+            let at = slot_block(n, copy, pos) * PAGE;
+            disk.read(at, &mut bytes).unwrap();
+            if Slot::decode(&bytes).is_ok_and(|s| s.commit == 1) {
+                disk.write(at, &newer.encode().unwrap()).unwrap();
+                changed += 1;
+            }
+        }
+    }
+    assert!(changed >= 2);
+    disk.flush().unwrap();
+    disk.start_attempts();
+    let mut view = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+    let report = view.check().unwrap();
+    assert!(!report.is_clean() && !report.damaged.is_empty());
+    drop(view);
+    assert!(matches!(
+        Pool::open(&mut disk, Mode::ReadWrite),
+        Err(OpenError::Damaged(_))
+    ));
+    assert!(
+        disk.take_attempts()
+            .iter()
+            .all(|op| matches!(op, Attempt::Read(..)))
+    );
+}
+
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn older_slot_cannot_borrow_the_current_bootstrap() {
+    use crate::{
+        OpenError,
+        format::Slot,
+        ring::{COPIES, RING_SLOTS, slot_block},
+        sim::Attempt,
+    };
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    // Two idle commits share a tree but must each authenticate its bootstrap.
+    p.commit(S).unwrap();
+    p.commit(2 * S).unwrap();
+    let n = p.label.pool_blocks;
+    let image = p.into_disk().image().to_vec();
+    for change_all in [false, true] {
+        let mut disk = SimDisk::from_image(image.clone());
+        let mut changed = 0;
+        for copy in 0..COPIES {
+            if !change_all && copy != 1 {
+                continue;
+            }
+            for pos in 0..RING_SLOTS {
+                let off = slot_block(n, copy, pos) * PAGE;
+                let mut bytes = [0; BLOCK];
+                disk.read(off, &mut bytes).unwrap();
+                if let Ok(mut slot) = Slot::decode(&bytes)
+                    && slot.commit == 1
+                {
+                    slot.bootstrap[0].stripes[1] += 1;
+                    disk.write(off, &slot.encode().unwrap()).unwrap();
+                    changed += 1;
+                }
+            }
+        }
+        assert!(changed > 0);
+        disk.flush().unwrap();
+        disk.start_attempts();
+        if change_all {
+            let mut view = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+            let report = view.check().unwrap();
+            assert!(!report.is_clean() && !report.damaged.is_empty());
+        } else {
+            assert!(matches!(
+                Pool::open(&mut disk, Mode::ReadOnly),
+                Err(OpenError::Damaged(_))
+            ));
+        }
+        assert!(matches!(
+            Pool::open(&mut disk, Mode::ReadWrite),
+            Err(OpenError::Damaged(_))
+        ));
+        assert!(
+            disk.take_attempts()
+                .iter()
+                .all(|op| matches!(op, Attempt::Read(..)))
+        );
+    }
+}
+
 #[test]
 fn damage_only_older_roots_reach_is_named_by_volume() {
     let (mut p, v, files) = populated();
@@ -757,6 +922,34 @@ fn reopen_ro_then<T>(p: &mut Pool<SimDisk>, f: impl FnOnce(&mut Pool<SimDisk>) -
     f(&mut q)
 }
 
+/// A replacement bitmap restores current accounting. A retained slot may
+/// still name the damaged page until the last such slot ages out.
+pub(super) fn check_rebuilt(p: &mut Pool<SimDisk>, page: BlockPtr, last: u64, what: &str) {
+    if !crate::format::STAGE6
+        || !p
+            .kept_roots()
+            .iter()
+            .any(|h| (page.birth..=last).contains(&h.commit))
+    {
+        clean(p, what);
+        return;
+    }
+    let report = p.check().unwrap();
+    assert_eq!(report.replica_faults.len(), 2, "{what}");
+    for (i, f) in report.replica_faults.iter().enumerate() {
+        assert_eq!(f.pointer, page);
+        assert_eq!(f.fault.replica as usize, i);
+        assert!((page.birth..=last).contains(&f.commit));
+    }
+    assert!(report.damaged.is_empty() && report.repaired.is_empty());
+    assert_eq!(
+        report.doubly_used + report.leaked + report.next_obj_behind,
+        0
+    );
+    assert_eq!(report.free_recorded, report.free_recomputed);
+    assert!(!report.is_clean() && !report.faults_truncated);
+}
+
 #[test]
 fn unreadable_bitmaps_are_rebuilt() {
     let mut t = S;
@@ -826,7 +1019,8 @@ fn unreadable_bitmaps_are_rebuilt() {
     }
     let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
     assert!(q.take_events().contains(&Event::SpaceRebuilt));
-    clean(&mut q, "rebuilt at open, the page a disk error");
+    let last = q.last_commit();
+    check_rebuilt(&mut q, page, last, "rebuilt at open, the page a disk error");
 
     let mut p = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadWrite).unwrap();
     assert!(p.take_events().contains(&Event::SpaceRebuilt));
@@ -836,7 +1030,7 @@ fn unreadable_bitmaps_are_rebuilt() {
         p.store.space().reserved().meta,
         COMMIT_RESERVE + pages(p.store.chunks().chunk_blocks()) + p.freed_pages()
     );
-    clean(&mut p, "rebuilt at open");
+    check_rebuilt(&mut p, page, last, "rebuilt at open");
     p.commit(t).unwrap();
     t += 10 * S;
     assert_eq!(
@@ -844,17 +1038,16 @@ fn unreadable_bitmaps_are_rebuilt() {
         0,
         "the rebuilt bitmaps' commit drew more than reserved"
     );
-    // The bad page is no longer the newest root's; the older kept roots still reach it, and a
-    // bitmap page is a cache, never damage (R20): clean after every commit.
-    clean(&mut p, "one commit on");
+    // Current accounting is sound. Older roots still reach the bad page.
+    check_rebuilt(&mut p, page, last, "one commit on");
     let mut p = reopen(p, Mode::ReadWrite);
     assert!(!p.take_events().contains(&Event::SpaceRebuilt));
-    clean(&mut p, "one commit on, reopened");
+    check_rebuilt(&mut p, page, last, "one commit on, reopened");
     for c in 0..70 {
         p.commit(t).unwrap();
         t += 10 * S;
         if c < 5 || c % 10 == 9 {
-            clean(&mut p, &format!("{} commits on", c + 2));
+            check_rebuilt(&mut p, page, last, &format!("{} commits on", c + 2));
         }
     }
 
@@ -1067,9 +1260,10 @@ fn open_rebuild_reserves_after_the_release() {
         p.store.space().reserved().meta,
         COMMIT_RESERVE + per + p.freed_pages()
     );
-    clean(&mut p, "rebuilt at open");
+    let last = p.last_commit();
+    check_rebuilt(&mut p, page, last, "rebuilt at open");
     commit(&mut p, &mut t);
-    clean(&mut p, "one commit on");
+    check_rebuilt(&mut p, page, last, "one commit on");
 }
 
 /// The newest root's bitmap page of the chunk holding `o`'s first extent.

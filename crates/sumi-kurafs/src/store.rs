@@ -314,7 +314,11 @@ impl<D: Disk> Store<D> {
     /// Inspect every replica directly, even when copy zero is good. A lost
     /// device stops the check. Individual read failures remain distinct from
     /// bad checksums, including when a verified twin makes the unit readable.
-    fn inspect_replicas(&mut self, ptr: &BlockPtr) -> Result<Copies, Error> {
+    pub(crate) fn inspect_replicas(
+        &mut self,
+        ptr: &BlockPtr,
+        layout: Option<&ChunkMap>,
+    ) -> Result<Copies, Error> {
         let invalid = |what| Copies {
             bytes: Err(what),
             repaired: false,
@@ -323,7 +327,8 @@ impl<D: Disk> Store<D> {
         if ptr.csum_alg != CSUM_BLAKE3 {
             return Ok(invalid(DamageKind::Decode));
         }
-        let placed = match self.alloc.chunks().locate(ptr.addr, ptr.blocks) {
+        let map = layout.unwrap_or_else(|| self.alloc.chunks());
+        let placed = match map.locate(ptr.addr, ptr.blocks) {
             Ok(p) => p,
             Err(what) => return Ok(invalid(what)),
         };
@@ -374,7 +379,7 @@ impl<D: Disk> Store<D> {
     /// Only the legacy writer repairs during a check. Stage 6 always
     /// returns the original evidence, even on a writable store.
     pub(crate) fn read_all(&mut self, ptr: &BlockPtr) -> Result<Copies, Error> {
-        let mut observed = self.inspect_replicas(ptr)?;
+        let mut observed = self.inspect_replicas(ptr, None)?;
         if STAGE6 || observed.faults == [None; 2] {
             return Ok(observed);
         }

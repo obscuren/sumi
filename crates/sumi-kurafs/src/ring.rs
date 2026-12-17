@@ -324,6 +324,8 @@ fn once_each(copies: Vec<(usize, usize, Held)>) -> Vec<Held> {
 /// of every kept root, from the first copy that counts (ring A first).
 pub(crate) struct Found {
     pub(crate) ring: Ring,
+    /// Two counting slots disagree about the trees of the same cut.
+    pub(crate) conflicting_roots: bool,
     pub(crate) slots: BTreeMap<u64, Slot>,
     /// Requirements from all counting copies, including those omitted
     /// from `slots` when another copy of the same commit was seen first.
@@ -393,7 +395,8 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
     }
     // What this read put is no write of this session's.
     ring.cursor = None;
-    let mut slots = BTreeMap::new();
+    let mut conflicting_roots = false;
+    let mut slots = BTreeMap::<u64, Slot>::new();
     let mut incompat = 0;
     let mut common_incompat = u64::MAX;
     let mut common_device = None;
@@ -413,11 +416,27 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
                 } else if common_device != device {
                     common_device = None;
                 }
+                // A retained cut cannot have two different address spaces.
+                // Keep checking feature unions even on disagreement.
+                if STAGE6
+                    && slots.get(&slot.commit).is_some_and(|prior| {
+                        prior.chunk_root != slot.chunk_root
+                            || prior.pool_root != slot.pool_root
+                            || prior.bootstrap != slot.bootstrap
+                            || prior.time_ns != slot.time_ns
+                            || (prior.ro_compat ^ slot.ro_compat)
+                                & crate::format::history::HISTORY_BITS
+                                != 0
+                    })
+                {
+                    conflicting_roots = true;
+                }
                 slots.entry(slot.commit).or_insert(slot);
             }
         }
     }
     Ok(Found {
+        conflicting_roots,
         ring,
         common_device,
         common_incompat: if slots.is_empty() { 0 } else { common_incompat },

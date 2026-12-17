@@ -683,6 +683,9 @@ impl<D: Disk> Pool<D> {
             return Err(OpenError::Unsupported);
         }
         if STAGE6 {
+            if found.conflicting_roots {
+                return Err(open_damaged(0));
+            }
             let device = found.common_device.ok_or(open_damaged(0))?;
             read_ledger(&mut disk, &label, device, mode).map_err(open_err)?;
         }
@@ -1184,6 +1187,13 @@ impl<D: Disk> Pool<D> {
     /// The pool's UUID, from its label (what [`Pool::format`] was given).
     pub fn uuid(&self) -> [u8; 16] {
         self.label.pool_uuid
+    }
+
+    pub(crate) fn selected_device(&self) -> Result<&DeviceEntry, Error> {
+        match self.devices.as_slice() {
+            [device] => Ok(device),
+            _ => Err(damaged(0, DamageKind::Decode)),
+        }
     }
 
     pub fn usage(&self) -> Usage {

@@ -576,9 +576,10 @@ fn saved_and_draining_allocations_survive_bitmap_loss() {
         assert!(p.check().unwrap().doubly_used > 0);
         p.rebuild_space().unwrap();
         allocation_matches(&p, &reached, case);
-        clean(&mut p, case);
+        let last = p.last_commit();
+        super::check::check_rebuilt(&mut p, page, last, case);
         let mut q = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
-        clean(&mut q, "read-only, missing data bitmap");
+        super::check::check_rebuilt(&mut q, page, last, "read-only, missing data bitmap");
     }
 }
 
