@@ -963,6 +963,87 @@ fn a_bad_volume_id_counter_is_named_by_the_check() {
 }
 
 #[test]
+fn volume_policy_layout_and_reopen() {
+    use crate::format::{Key, STAGE6, TY_VOLUME};
+    use crate::volume::decode_volume_item;
+
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let key = |obj| Key {
+        obj,
+        ty: TY_VOLUME,
+        off: 0,
+    };
+    for (name, kind, expected) in [
+        ("sys", VolumeKind::Sealed, 1),
+        ("home/user", VolumeKind::File, 1),
+        ("service/accountd", VolumeKind::Service, 2),
+        ("service/other", VolumeKind::Service, 2),
+    ] {
+        let v = p
+            .create_volume(name, [name.len() as u8; 16], kind, ROOT, S)
+            .unwrap();
+        p.commit(2 * S).unwrap();
+        p = reopen(p);
+        let item = p.test_read(&key(v.0)).unwrap().unwrap();
+        let base = 306 + name.len();
+        let suffix = [expected, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let room = &p.vol(v).unwrap().room;
+        assert_eq!(room.policy_generation, 1);
+        assert_eq!(room.copies, if STAGE6 { expected } else { 1 });
+        if STAGE6 {
+            assert_eq!(item[base..], suffix);
+            assert!(decode_volume_item(&key(v.0), &item[..base]).is_err());
+        } else {
+            assert_eq!(item.len(), base);
+            let mut extended = item;
+            extended.extend_from_slice(&suffix);
+            assert!(decode_volume_item(&key(v.0), &extended).is_err());
+        }
+    }
+    assert_eq!(p.test_read(&key(0)).unwrap().unwrap(), 5u64.to_le_bytes());
+}
+
+#[test]
+#[cfg(feature = "stage6-fixtures")]
+fn volume_policy_rejects_malformed_and_preserves_nondefault() {
+    use crate::format::{Key, TY_VOLUME};
+    use crate::volume::decode_volume_item;
+
+    let (mut p, v) = two_files();
+    let key = Key {
+        obj: v.0,
+        ty: TY_VOLUME,
+        off: 0,
+    };
+    let mut item = p.test_read(&key).unwrap().unwrap();
+    let base = 306 + "home/test".len();
+    for (at, byte) in [(0, 0), (0, 3), (1, 1), (7, 1), (8, 0)] {
+        let mut bad = item.clone();
+        bad[base + at] = byte;
+        assert!(matches!(
+            decode_volume_item(&key, &bad),
+            Err(DamageKind::Decode)
+        ));
+    }
+    let generation = 0x0102_0304_0506_0708_u64;
+    item[base] = 2;
+    item[base + 8..].copy_from_slice(&generation.to_le_bytes());
+    let vol = p.vol_mut(v).unwrap();
+    vol.room.copies = 2;
+    vol.room.policy_generation = generation;
+    vol.dirty = true;
+    p.commit(5 * S).unwrap();
+    let mut p = reopen(p);
+    let room = &p.vol(v).unwrap().room;
+    assert_eq!((room.copies, room.policy_generation), (2, generation));
+    p.create(v, ROOT_OBJ, b"c", ObjKind::File, ROOT, 6 * S)
+        .unwrap();
+    p.commit(7 * S).unwrap();
+    let mut p = reopen(p);
+    assert_eq!(p.test_read(&key).unwrap().unwrap()[base..], item[base..]);
+}
+
+#[test]
 fn named_tree_agrees_with_load() {
     use crate::format::{Key, TY_DEAD_VOLUME, TY_VOLUME};
     use crate::volume::{Volumes, named_tree};

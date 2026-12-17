@@ -44,8 +44,12 @@ pub const NODE_MAGIC: [u8; 4] = *b"KRND";
 pub mod history;
 pub mod ledger;
 
+/// Changing Cargo features on a normal build must never opt real disks
+/// into the new format. Until 6F only the engine's unit fixtures can do so.
+pub(crate) const STAGE6: bool = cfg!(all(test, feature = "stage6-fixtures"));
+
 /// Development layout revision. This is separate from the KuraFS product version.
-pub const FORMAT_VERSION: u32 = 0x0001_0005;
+pub const FORMAT_VERSION: u32 = if STAGE6 { 0x0001_0006 } else { 0x0001_0005 };
 /// Block checksum algorithm: BLAKE3 of all the block's bytes.
 pub const CSUM_BLAKE3: u8 = 1;
 

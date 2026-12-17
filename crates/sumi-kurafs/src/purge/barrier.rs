@@ -62,6 +62,13 @@ fn allocated<D: Disk>(p: &Pool<D>) -> Result<Blocks, Error> {
     Ok(out)
 }
 
+/// Exclusive boundaries for manifests and staging. In revision 6 each
+/// ledger occupies the block immediately inward from its purge guard.
+fn scratch_bounds(n: u64) -> [u64; 2] {
+    let [lo, hi] = fence_blocks(n);
+    if STAGE6 { [lo + 1, hi - 1] } else { [lo, hi] }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Marker {
     generation: u64,
@@ -97,7 +104,7 @@ impl Marker {
             pages: rd64(b, LAST + 24),
             digest: b[LAST + 32..LAST + 64].try_into().map_err(invalid)?,
         };
-        let [a, z] = fence_blocks(l.pool_blocks);
+        let [a, z] = scratch_bounds(l.pool_blocks);
         if m.generation == 0
             || !(BASE as u64..=MAX_PAGES as u64).contains(&m.pages)
             || m.location[0] <= a
@@ -125,7 +132,7 @@ impl Marker {
     }
 }
 fn free_pair(n: u64, len: u64, used: &Blocks) -> Result<[u64; 2], Error> {
-    let [lo, hi] = fence_blocks(n);
+    let [lo, hi] = scratch_bounds(n);
     let mut a = lo + 1;
     let mut next = || {
         let mut count = 0;
@@ -180,6 +187,11 @@ impl<'a> Manifest<'a> {
             }
             let s = Slot::decode(b).map_err(invalid)?;
             if s.encode()? != *b
+                || STAGE6
+                    && (s.devices != slot.devices
+                        || !supports_incompat(s.incompat, s.incompat)
+                        || s.ro_compat & !KNOWN_RO_COMPAT != 0
+                        || s.compat != 0)
                 || s.commit >= slot.commit
                 || pos < RECENT_SLOTS && recent_pos(s.commit) != pos
             {
@@ -192,7 +204,7 @@ impl<'a> Manifest<'a> {
         }
         let mut wipe = Blocks::new();
         let data = data.as_flattened();
-        let [lo, hi] = fence_blocks(label.pool_blocks);
+        let [lo, hi] = scratch_bounds(label.pool_blocks);
         for i in 0..count {
             let at = rd64(data, 8 * i);
             if at <= lo
@@ -257,6 +269,21 @@ impl<'a> Manifest<'a> {
     // A read-only reopen under the proposed ring is independent of the
     // planner. Check both replicas, the receipt, allocation and all trees.
     fn prove(&self, d: &mut impl Disk) -> Result<(), Error> {
+        if STAGE6 {
+            // The overlay below is read-only. Check writable admission against
+            // the actual ledger before allowing even one replay write.
+            let slot = Slot::decode(&self.pages[1]).map_err(invalid)?;
+            let [device] = slot.devices.as_slice() else {
+                return Err(Error::Invalid);
+            };
+            if !supports_incompat(slot.incompat, slot.incompat)
+                || slot.ro_compat & !KNOWN_RO_COMPAT != 0
+                || slot.compat != 0
+            {
+                return Err(Error::Invalid);
+            }
+            crate::pool::read_ledger(d, self.label, *device, Mode::ReadWrite)?;
+        }
         let mut image = Trial::new(d);
         let n = self.label.pool_blocks;
         for at in fence_blocks(n) {
@@ -405,7 +432,7 @@ impl<D: Disk> Pool<D> {
         let mut used = allocated(self)?;
         let label = pool_label(self.store.disk_mut())?;
         let n = label.pool_blocks;
-        let [lo, hi] = fence_blocks(n);
+        let [lo, hi] = scratch_bounds(n);
         let mut trial = self.trial();
         let generation = rebuild::stage(&mut trial, vol, &request)?;
         let usage = trial.volume_usage(vol, generation)?;
@@ -449,7 +476,10 @@ impl<D: Disk> Pool<D> {
                 return Err(Error::Invalid);
             }
             if at <= lo || at >= hi {
-                if at == 0 || at == lo || at == hi || at >= n - 1 || data.len() != BLOCK {
+                let [guard_lo, guard_hi] = fence_blocks(n);
+                // Only complete slot images may be omitted from staging.
+                let slot = (1..guard_lo).contains(&at) || (guard_hi + 1..n - 1).contains(&at);
+                if !slot || data.len() != BLOCK {
                     return Err(Error::Invalid);
                 }
                 continue;

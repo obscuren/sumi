@@ -229,6 +229,10 @@ use crate::format::{
     Key, Label, Node, POOL_TREE, Slot, TY_CHUNK, TY_DEAD_VOLUME, TY_DEVICE, TY_PENDING,
     TY_SNAPSHOT, TY_SPACE, TY_VOLUME, TY_VOLUME_NAME,
 };
+use crate::format::{
+    STAGE6,
+    ledger::{Device, Ledger},
+};
 use crate::ring::{
     COPIES, Held, KEEP_FLOOR, RECENT_SLOTS, RING_ATTEMPTS, RING_SLOTS, Ring, read_ring, recent_pos,
     slot_block,
@@ -256,9 +260,9 @@ pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO
     | crate::format::history::TIME_RO
     | crate::snapshot::spans::PURGE_RO
     | crate::recovery::RECOVERY_RO;
-/// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
-const KNOWN_INCOMPAT: u64 = 0;
-const REQUIRED_INCOMPAT: u64 = 0;
+/// Revision 6 requires bit 0 on every slot. No earlier revision understands it.
+const REQUIRED_INCOMPAT: u64 = if STAGE6 { 1 } else { 0 };
+const KNOWN_INCOMPAT: u64 = REQUIRED_INCOMPAT;
 
 /// All declared features must be known and every counting copy must
 /// declare every feature required by the label revision.
@@ -268,6 +272,38 @@ pub(crate) fn supports_incompat(union: u64, intersection: u64) -> bool {
 
 pub(crate) fn features_match(union: u64, intersection: u64, known: u64, required: u64) -> bool {
     union & !known == 0 && intersection & required == required
+}
+
+/// Check both pages against the independently validated device identity.
+/// Until allocator exclusions are enforced, even a correctly published
+/// quarantine must stop writable open, rewind and destructive maintenance.
+pub(crate) fn read_ledger(
+    disk: &mut impl Disk,
+    label: &Label,
+    entry: DeviceEntry,
+    mode: Mode,
+) -> Result<Ledger, Error> {
+    if entry.id != DEVICE_ID || entry.blocks != label.pool_blocks {
+        return Err(damaged(0, DamageKind::Decode));
+    }
+    let device = Device {
+        pool: label.pool_uuid,
+        device: entry.uuid,
+        blocks: entry.blocks,
+    };
+    let [a, b] = device.pages().map_err(|why| damaged(0, why))?;
+    let mut read = |at| {
+        let mut bytes = [0; BLOCK];
+        disk.read(at * BLOCK as u64, &mut bytes)
+            .map_err(Error::Disk)?;
+        Ok::<_, Error>(bytes)
+    };
+    let ledger =
+        Ledger::decode_pair(device, &read(a)?, &read(b)?).map_err(|why| damaged(a, why))?;
+    if mode == Mode::ReadWrite && !ledger.exclusions.is_empty() {
+        return Err(Error::ReadOnly);
+    }
+    Ok(ledger)
 }
 
 /// A `TY_PENDING` item as open reads it: the commit it was freed in, its sequence number, its
@@ -472,6 +508,9 @@ pub(crate) fn read_label<D: Disk>(disk: &mut D) -> Result<Label, OpenError> {
         if label.version != FORMAT_VERSION {
             return Err(OpenError::Unsupported);
         }
+        if STAGE6 && label.encode() != buf {
+            return Err(open_damaged(at));
+        }
         Ok(Some(label))
     };
     let Some(primary) = read(0)? else {
@@ -518,6 +557,21 @@ impl<D: Disk> Pool<D> {
         store.write_block(n - 1, &zero)?;
         for block in fence_blocks(n) {
             store.write_block(block, &clear_fence(label.pool_uuid, block))?;
+        }
+        if STAGE6 {
+            let device = Device {
+                pool: opts.pool_uuid,
+                device: opts.device_uuid,
+                blocks: n,
+            };
+            let ledger = Ledger {
+                generation: 1,
+                exclusions: Vec::new(),
+            };
+            for at in device.pages().map_err(|_| Error::Invalid)? {
+                let bytes = ledger.encode(device, at).map_err(|_| Error::Invalid)?;
+                store.write_block(at, &bytes)?;
+            }
         }
         for copy in 0..COPIES {
             for pos in 0..RING_SLOTS {
@@ -628,6 +682,10 @@ impl<D: Disk> Pool<D> {
         {
             return Err(OpenError::Unsupported);
         }
+        if STAGE6 {
+            let device = found.common_device.ok_or(open_damaged(0))?;
+            read_ledger(&mut disk, &label, device, mode).map_err(open_err)?;
+        }
         let mut store = Store::new(disk, map).map_err(|_| open_damaged(0))?;
         // Even a metadata read can repair a bad copy. Keep the disk read-only
         // until the selected view has passed ownership and policy checks.
@@ -734,6 +792,7 @@ impl<D: Disk> Pool<D> {
         // The chunk tree, read through the bootstrap chunks.
         let mut reached: Vec<BlockPtr> = Vec::new();
         let mut chunks: Vec<Chunk> = Vec::new();
+        let mut matched_device = false;
         walk_strict(
             &mut self.chunk_tree,
             &mut self.cache,
@@ -745,7 +804,20 @@ impl<D: Disk> Pool<D> {
                         match k.ty {
                             TY_CHUNK if k.off == 0 => chunks
                                 .push(decode_chunk(k.obj, v).map_err(|w| damaged(ptr.addr, w))?),
-                            TY_DEVICE if k.off == 0 && device_value_ok(v) => {}
+                            TY_DEVICE if k.off == 0 && device_value_ok(v) => {
+                                if STAGE6 {
+                                    let [device] = slot.devices.as_slice() else {
+                                        return Err(bad(ptr.addr));
+                                    };
+                                    if matched_device
+                                        || *k != device_key(DEVICE_ID)
+                                        || v.as_slice() != encode_device(device)
+                                    {
+                                        return Err(bad(ptr.addr));
+                                    }
+                                    matched_device = true;
+                                }
+                            }
                             _ => return Err(bad(ptr.addr)),
                         }
                     }
@@ -754,6 +826,9 @@ impl<D: Disk> Pool<D> {
             },
         )?;
         let root = slot.chunk_root.addr;
+        if STAGE6 && !matched_device {
+            return Err(bad(root));
+        }
         for c in &chunks {
             if c.kind == ChunkKind::System {
                 if self.store.chunks().get(c.index) != Some(c) {
@@ -1506,7 +1581,7 @@ impl<D: Disk> Pool<D> {
             time_ns: time,
             compat: self.compat,
             ro_compat: self.ro_compat,
-            incompat: 0,
+            incompat: REQUIRED_INCOMPAT,
             chunk_root: written_root(&self.chunk_tree)?,
             pool_root: written_root(&self.pool_tree)?,
             bootstrap,
@@ -2026,3 +2101,7 @@ impl<D: Disk> Pool<D> {
         Ok(out)
     }
 }
+
+#[cfg(all(test, feature = "stage6-fixtures"))]
+#[path = "tests/stage6_admission.rs"]
+mod stage6_admission;

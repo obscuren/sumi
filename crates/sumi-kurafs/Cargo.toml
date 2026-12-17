@@ -24,3 +24,7 @@ blake3 = { version = "=1.8.7", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+
+[features]
+# Only engine unit tests may emit the experimental revision until 6F.
+stage6-fixtures = []

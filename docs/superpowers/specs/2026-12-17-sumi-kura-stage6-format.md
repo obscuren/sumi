@@ -16,7 +16,7 @@ check. Incompatible revisions remain permissible until v2. Each requires
 a distinct identifier, explicit diagnosis and old/new refusal tests.
 Do not relabel an existing pool. An unsupported disk is never blank.
 
-The proposed encoding bumps `FORMAT_VERSION` to `0x0001_0006` and requires
+The experimental fixture encoding bumps `FORMAT_VERSION` to `0x0001_0006` and requires
 pool incompatibility bit 0 in every newly written slot. Verify that
 the bit remains unassigned before encoding. Update the writer, readers,
 purge recovery and offline checker together. Round-trip labels, both
@@ -34,9 +34,38 @@ Pin exact record IDs, byte offsets, maxima, zero padding and malformed
 fixtures in the codec change before enabling creation. Audit every
 independent decoder, including stopped-image tools.
 
+### 6B fixture boundary
+
+Only engine unit tests built with `stage6-fixtures` select revision 6.
+Tools, guests and the separately linked integration test keep revision 5
+even with that Cargo feature enabled. Neither reader upgrades a label.
+Revision 6 is an isolated development fixture until the 6F activation gate.
+In particular its policy fields describe intent while 6C adds placement.
+
+For a partition of N blocks the two ledger pages occupy blocks 76 and
+N−77, immediately inside the two maintenance guards. Exclude both pages
+from purge staging, manifests, replay and wipe. Keep labels and rings at
+their prior locations. The [ledger codec](../../../crates/sumi-kurafs/src/format/ledger.rs)
+pins the byte layout, including its 72-byte header, up to 124 sorted
+32-byte exclusions and final BLAKE3 seal. Start at generation one with
+empty exclusions. Bind both pages to the label pool and the single device
+agreed by the counting slots before deduplication. Recheck that identity
+against the selected chunk tree. Until allocator exclusion is integrated,
+even a valid nonempty ledger permits inspection only. A torn page or
+mismatched pair stops writable admission and destructive replay.
+
+Focused checks use disposable fixtures only.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs --lib -- format_revision_and_required_slot_bytes volume_policy_ previous_revision_labels
+cargo test --locked --offline -p sumi-kurafs --features stage6-fixtures --lib -- format_revision_and_required_slot_bytes volume_policy_ stage6_admission both_clear_fences required_feature_must_appear
+cargo test --locked --offline -p sumi-kurafs --features stage6-fixtures --test writer_gate
+cargo test --locked --offline -p xtask -- revisions_are_refused missing_gpt_signatures legacy_recognition
+```
+
 ## Volume policy and placement
 
-The proposed `TY_VOLUME` extension follows the warning field in
+The fixture `TY_VOLUME` extension follows the warning field in
 [volume.rs](../../../crates/sumi-kurafs/src/volume.rs). At
 `o = 1 + name_length`, store `copies` at `o+305` as a byte (1 or 2),
 sixteen bytes total for the extension with seven zero bytes followed by

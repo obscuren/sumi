@@ -8,8 +8,8 @@ use crate::{
     data::decode_extent,
     dir::{check_name, decode_entry},
     format::{
-        BlockPtr, FORMAT_VERSION, Key, Label, Node, Slot, TY_CLONE, TY_DIR_ENTRY, TY_EXTENT,
-        TY_INLINE, TY_INODE,
+        BlockPtr, FORMAT_VERSION, Key, Label, Node, STAGE6, Slot, TY_CLONE, TY_DIR_ENTRY,
+        TY_EXTENT, TY_INLINE, TY_INODE,
         history::{Kind, Shared, clear_fence, fence_blocks},
     },
     object::Inode,
@@ -88,6 +88,7 @@ fn census(d: &mut impl Disk) -> Result<Census, Error> {
         }
     }
     let mut commits = BTreeMap::new();
+    let mut common_device = None;
     for pos in 0..RING_SLOTS {
         let a = read(d, slot_block(n, 0, pos))?;
         if read(d, slot_block(n, 1, pos))? != a {
@@ -98,6 +99,17 @@ fn census(d: &mut impl Disk) -> Result<Census, Error> {
             continue;
         }
         let slot = Slot::decode(&a).map_err(|_| Error::Invalid)?;
+        if STAGE6 {
+            let [device] = slot.devices.as_slice() else {
+                return Err(Error::Invalid);
+            };
+            if common_device
+                .replace(*device)
+                .is_some_and(|prior| prior != *device)
+            {
+                return Err(Error::Invalid);
+            }
+        }
         let digest = blake3::hash(&a);
         if slot.encode()? != a
             || slot.ro_compat & !KNOWN_RO_COMPAT != 0
@@ -113,6 +125,11 @@ fn census(d: &mut impl Disk) -> Result<Census, Error> {
     }
     if commits.is_empty() {
         return Err(Error::Invalid);
+    }
+    if STAGE6 {
+        let device = common_device.ok_or(Error::Invalid)?;
+        let ledger = crate::pool::read_ledger(d, &label, device, Mode::ReadWrite)?;
+        hash.update(&ledger.generation.to_le_bytes());
     }
     Ok(Census {
         pool: label.pool_uuid,

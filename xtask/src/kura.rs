@@ -141,8 +141,10 @@ pub type KuraPool = Pool<Partition<FileDisk>>;
 /// Why [`open_pool`] did not open a file's pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolError {
-    /// No partition table or no Kura partition. Only this permits archiving a foreign disk.
+    /// No partition table or no Kura partition. This alone cannot establish blankness.
     NotKura(String),
+    /// An incompatible revision or feature must never trigger maintenance replay.
+    Unsupported(String),
     /// Anything else: the file did not open or read, or what looks like a Kura disk is damaged.
     Other(String),
 }
@@ -150,7 +152,9 @@ pub enum PoolError {
 impl std::fmt::Display for PoolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PoolError::NotKura(why) | PoolError::Other(why) => f.write_str(why),
+            PoolError::NotKura(why) | PoolError::Unsupported(why) | PoolError::Other(why) => {
+                f.write_str(why)
+            }
         }
     }
 }
@@ -182,8 +186,14 @@ pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
         .map_err(|e| PoolError::Other(format!("{}: Kura partition: {e:?}", path.display())))?;
     // A Kura partition may contain recoverable data even when both labels have been
     // lost or this build cannot read its format. Never turn either into a fresh pool.
-    Pool::open(part, mode)
-        .map_err(|e| PoolError::Other(format!("{}: cannot open the pool: {e:?}", path.display())))
+    Pool::open(part, mode).map_err(|e| match e {
+        sumi_kurafs::OpenError::Unsupported => PoolError::Unsupported(format!(
+            "{}: Unsupported KuraFS revision or feature (reader revision {:#010x})",
+            path.display(),
+            sumi_kurafs::format::FORMAT_VERSION
+        )),
+        _ => PoolError::Other(format!("{}: cannot open the pool: {e:?}", path.display())),
+    })
 }
 
 /// How many times [`sync_sys`] commits and tries one step again when the pool is full
@@ -624,7 +634,7 @@ pub fn make_image(
     if !fresh && path.exists() {
         match open_pool(path, Mode::ReadOnly) {
             Ok(_) => return Ok(Made::Kept),
-            Err(PoolError::Other(why)) => return Err(why),
+            Err(PoolError::Unsupported(why) | PoolError::Other(why)) => return Err(why),
             Err(PoolError::NotKura(_)) if all_zero(path)? => {}
             Err(PoolError::NotKura(_)) => {
                 return Err(format!(
@@ -805,17 +815,47 @@ pub fn lock_disk(disk: &Path) -> Result<File, String> {
 // Only the boot owner, under lock, can complete an interrupted purge.
 // Opening a pool, inspecting a disk and refreshing sys stay read-only on a fence.
 fn finish_maintenance(path: &Path) -> bool {
-    let Ok(mut disk) = FileDisk::open(path, true) else { return false };
+    let Ok(mut disk) = FileDisk::open(path, true) else {
+        return false;
+    };
     let Ok(Some((start, len))) = gpt::find(&mut disk, &KURA_POOL_TYPE) else {
         return false;
     };
-    let Ok(mut part) = Partition::new(disk, start, len) else { return false };
+    let Ok(mut part) = Partition::new(disk, start, len) else {
+        return false;
+    };
     matches!(sumi_kurafs::purge::resume(&mut part), Ok(true))
 }
 
+/// Only the complete pre-Kura test pattern can be archived automatically.
+/// The old writer numbered the sectors. The uniform SUMI fixture is also
+/// recognized. A missing GPT by itself might be damage to an existing pool.
+fn legacy_disk(path: &Path) -> Result<bool, String> {
+    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    if file.metadata().map_err(|e| e.to_string())?.len() != 4 << 20 {
+        return Ok(false);
+    }
+    let mut numbered = true;
+    let mut uniform = true;
+    let mut expected = [0; SECTOR];
+    expected[..4].copy_from_slice(b"SUMI");
+    let mut reader = std::io::BufReader::new(file);
+    for n in 0..(4 << 20) / SECTOR {
+        let mut sector = [0; SECTOR];
+        reader.read_exact(&mut sector).map_err(|e| e.to_string())?;
+        expected[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        numbered &= sector == expected;
+        uniform &= sector.chunks_exact(4).all(|word| word == b"SUMI");
+        if !uniform && !numbered {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Makes sure `run/disk.img` under `root` is a Kura disk of this version: kept if it is one;
-/// renamed to `run/disk.img.old` only for [`PoolError::NotKura`] (e.g. a pre-Kura `SUMI`
-/// disk), and a new [`RUN_DISK_BYTES`] disk made, seeded with `seed` (the image
+/// renamed to `run/disk.img.old` only for a recognized [`legacy_disk`],
+/// and a new [`RUN_DISK_BYTES`] disk made, seeded with `seed` (the image
 /// `run` boots: decision C6). It is the owner's only persistent data, so nothing is lost
 /// unasked: a disk that did not open for another reason (a read or permission error, damage) is
 /// left as it is, and an existing `run/disk.img.old` is never replaced; both are an error that
@@ -840,9 +880,11 @@ pub fn keep_disk(
             Ok(_) => {}
             Err(PoolError::Other(_)) if finish_maintenance(&path) => {
                 open_pool(&path, Mode::ReadOnly).map_err(|e| e.to_string())?;
-                message = Some(format!("xtask: completed interrupted Kura purge on {RUN_DISK}"));
+                message = Some(format!(
+                    "xtask: completed interrupted Kura purge on {RUN_DISK}"
+                ));
             }
-            Err(PoolError::Other(why)) => {
+            Err(PoolError::Unsupported(why) | PoolError::Other(why)) => {
                 return Err(format!(
                     "{RUN_DISK} did not open ({why}); left as it is: check it with `cargo \
                      xtask kura-check {}`, or move it away to have a new one made",
@@ -857,6 +899,12 @@ pub fn keep_disk(
                          {RUN_DISK}.old is still there: move {} away to have {RUN_DISK} \
                          kept as it and a new one made",
                         old.display()
+                    ));
+                }
+                if !legacy_disk(&path)? {
+                    return Err(format!(
+                        "{} did not open ({why}), left as it is. Move it away explicitly to create a new disk.",
+                        path.display()
                     ));
                 }
                 fs::rename(&path, &old).map_err(|e| {
@@ -1733,6 +1781,90 @@ mod tests {
             }
         }
         drop(disk);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn revisions_are_refused_before_refresh_or_replacement() {
+        use sumi_kurafs::{
+            BLOCK,
+            format::{FORMAT_VERSION, Label},
+        };
+
+        let root = temp_dir("revisions");
+        let path = run_disk_path(&root);
+        make_image(&path, 40 << 20, true, 1, &seed()).unwrap();
+        let mut disk = FileDisk::open(&path, true).unwrap();
+        let (start, len) = gpt::find(&mut disk, &KURA_POOL_TYPE).unwrap().unwrap();
+        let mut bytes = [0; BLOCK];
+        disk.read(start, &mut bytes).unwrap();
+        let label = Label::decode(&bytes).unwrap();
+        let encode = |version| Label { version, ..label }.encode();
+        for other in [FORMAT_VERSION - 1, FORMAT_VERSION + 1] {
+            for (a, b) in [
+                (other, other),
+                (FORMAT_VERSION, other),
+                (other, FORMAT_VERSION),
+            ] {
+                disk.write(start, &encode(a)).unwrap();
+                disk.write(start + len - BLOCK as u64, &encode(b)).unwrap();
+                disk.flush().unwrap();
+                let before = fs::read(&path).unwrap();
+                for reason in [
+                    check_image(&path).unwrap_err(),
+                    sync_sys(&path, &[], 2).unwrap_err(),
+                    keep_run_disk(&root, 2, &seed()).unwrap_err(),
+                    make_image(&path, KURA_DISK_BYTES, false, 2, &seed()).unwrap_err(),
+                ] {
+                    assert!(
+                        reason.contains("Unsupported")
+                            && reason.contains(&format!("{FORMAT_VERSION:#010x}")),
+                        "{reason}"
+                    );
+                }
+                assert!(fs::read(&path).unwrap() == before);
+                assert!(!path.with_extension("img.old").exists());
+            }
+        }
+        drop(disk);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn missing_gpt_signatures_never_authorize_run_disk_replacement() {
+        let root = temp_dir("missing-gpt");
+        let path = run_disk_path(&root);
+        make_image(&path, 40 << 20, true, 1, &seed()).unwrap();
+        let mut disk = FileDisk::open(&path, true).unwrap();
+        disk.write(0, &[0; SECTOR * 2]).unwrap();
+        disk.write(disk.size() - SECTOR as u64, &[0; SECTOR])
+            .unwrap();
+        disk.flush().unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(keep_run_disk(&root, 2, &seed()).is_err());
+        assert!(fs::read(&path).unwrap() == before);
+        assert!(!path.with_extension("img.old").exists());
+        drop(disk);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn legacy_recognition_requires_the_whole_image() {
+        let root = temp_dir("legacy-sectors");
+        let path = run_disk_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = vec![0; 4 << 20];
+        for (i, sector) in bytes.chunks_exact_mut(SECTOR).enumerate() {
+            sector[..4].copy_from_slice(b"SUMI");
+            sector[4..8].copy_from_slice(&(i as u32).to_le_bytes());
+        }
+        fs::write(&path, &bytes).unwrap();
+        assert!(legacy_disk(&path).unwrap());
+        *bytes.last_mut().unwrap() = 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(keep_run_disk(&root, 2, &seed()).is_err());
+        assert!(fs::read(&path).unwrap() == bytes);
+        assert!(!path.with_extension("img.old").exists());
         fs::remove_dir_all(&root).unwrap();
     }
 

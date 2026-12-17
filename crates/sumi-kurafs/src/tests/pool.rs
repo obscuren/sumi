@@ -1840,3 +1840,41 @@ fn required_feature_must_appear_in_every_counting_copy() {
     }
     assert_only_reads(&mut disk);
 }
+
+#[test]
+fn format_revision_and_required_slot_bytes() {
+    // Pin the bytes independently of the reader and of the format constants.
+    let experimental = cfg!(feature = "stage6-fixtures");
+    let version = if experimental {
+        0x0001_0006u32
+    } else {
+        0x0001_0005u32
+    };
+    let mut pool = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    pool.test_put(tkey(1), b"x").unwrap();
+    pool.commit(S).unwrap();
+    let mut disk = pool.into_disk();
+    for at in [0, POOL_BLOCKS - 1] {
+        let start = at as usize * BLOCK;
+        let label = &disk.image()[start..start + BLOCK];
+        assert_eq!(&label[..8], b"KURAFS\0L");
+        assert_eq!(&label[8..12], &version.to_le_bytes());
+        assert_eq!(&label[12..28], &[0x11; 16]);
+        assert_eq!(&label[28..36], &POOL_BLOCKS.to_le_bytes());
+        assert!(label[52..4064].iter().all(|&b| b == 0));
+        assert_eq!(&label[4064..], blake3::hash(&label[..4064]).as_bytes());
+    }
+    for copy in 0..COPIES {
+        for pos in 0..=1 {
+            let start = slot_block(POOL_BLOCKS, copy, pos) as usize * BLOCK;
+            let slot = &disk.image()[start..start + BLOCK];
+            assert_eq!(&slot[..8], b"KURAFS\0S");
+            assert_eq!(&slot[40..48], &u64::from(experimental).to_le_bytes());
+        }
+    }
+    disk.start_attempts();
+    let mut reopened = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+    assert_eq!(items(&mut reopened).get(&tkey(1)).unwrap(), b"x");
+    drop(reopened);
+    assert_only_reads(&mut disk);
+}

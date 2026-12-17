@@ -50,7 +50,7 @@
 //! after the writes it describes are flushed, so a root it no longer lists is gone from the disk
 //! for good.
 
-use crate::format::Slot;
+use crate::format::{DeviceEntry, STAGE6, Slot};
 use crate::{BLOCK, Disk, DiskError};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -330,6 +330,9 @@ pub(crate) struct Found {
     pub(crate) incompat: u64,
     /// Intersection before deduplication. No counting slots prove no features.
     pub(crate) common_incompat: u64,
+    /// Single device named identically by all counting copies, before deduplication.
+    /// A noncanonical revision 6 copy cannot prove device identity.
+    pub(crate) common_device: Option<DeviceEntry>,
     pub(crate) ro_compat: u64,
     /// The copies of each position whose read failed with `Io` (`unread[copy][pos]`).
     pub(crate) unread: [[bool; RING_SLOTS]; COPIES],
@@ -340,7 +343,7 @@ pub(crate) struct Found {
 /// other disk error ends the read.
 pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found, DiskError> {
     let mut ring = Ring::new();
-    let mut valid: Vec<(usize, usize, Slot)> = Vec::new();
+    let mut valid = Vec::new();
     let mut buf = [0u8; BLOCK];
     let mut unread = [[false; RING_SLOTS]; COPIES];
     for copy in 0..COPIES {
@@ -372,7 +375,10 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
                     time_ns: slot.time_ns,
                 }),
             );
-            valid.push((copy, pos, slot));
+            // Keep a sealed but noncanonical slot in the counting rules.
+            // Dropping it here could silently expose an older root.
+            let canonical = !STAGE6 || slot.encode().is_ok_and(|bytes| bytes == buf);
+            valid.push((copy, pos, slot, canonical));
         }
     }
     let [a, b] = &unread;
@@ -390,19 +396,30 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
     let mut slots = BTreeMap::new();
     let mut incompat = 0;
     let mut common_incompat = u64::MAX;
+    let mut common_device = None;
     let mut ro_compat = 0;
     if let Some(newest) = ring.newest() {
-        for (copy, pos, slot) in valid {
+        for (copy, pos, slot, canonical) in valid {
             if ring.counts(copy, pos, newest.commit).is_some() {
                 incompat |= slot.incompat;
                 common_incompat &= slot.incompat;
                 ro_compat |= slot.ro_compat;
+                let device = match slot.devices.as_slice() {
+                    [device] if canonical => Some(*device),
+                    _ => None,
+                };
+                if slots.is_empty() {
+                    common_device = device;
+                } else if common_device != device {
+                    common_device = None;
+                }
                 slots.entry(slot.commit).or_insert(slot);
             }
         }
     }
     Ok(Found {
         ring,
+        common_device,
         common_incompat: if slots.is_empty() { 0 } else { common_incompat },
         slots,
         incompat,
