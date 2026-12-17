@@ -1,5 +1,8 @@
 //! Volume policy governs future allocations. Each existing extent keeps
 //! the protection recorded by the chunk map of its own root.
+mod preview;
+pub use preview::Preview;
+
 use crate::{
     Disk, Error, Mode, Pool, VolId,
     allocator::{Need, Purpose},
