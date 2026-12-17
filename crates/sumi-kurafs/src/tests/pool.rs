@@ -708,6 +708,20 @@ struct BlindDisk {
 }
 
 impl BlindDisk {
+    fn assert_refused(mut self, older: u64) {
+        self.inner.start_attempts();
+        assert_eq!(
+            Pool::open(&mut self, Mode::ReadWrite).err(),
+            Some(OpenError::Disk(DiskError::Io)),
+        );
+        assert_eq!(
+            Pool::open_at(&mut self, older, Mode::ReadWrite).err(),
+            Some(OpenError::Disk(DiskError::Io)),
+        );
+        Pool::open_at(&mut self, older, Mode::ReadOnly).unwrap();
+        assert_only_reads(&mut self.inner);
+    }
+
     fn hits(&self, off: u64, len: usize) -> bool {
         let b = BLOCK as u64;
         let span = off / b..(off + len as u64).div_ceil(b);
@@ -783,6 +797,11 @@ fn an_unreadable_slot_holds_every_release() {
     // Unreadable in one copy: judged by the other (it holds 46). One list a commit, as ever.
     assert_eq!(run(&[0]), vec![1; 15], "ring A unreadable");
     assert_eq!(run(&[1]), vec![1; 15], "ring B unreadable");
+    if crate::format::STAGE6 {
+        blind(&[0, 1], false).assert_refused(99);
+        blind(&[0, 1], true).assert_refused(99);
+        return;
+    }
     // Unreadable in both: it may hold any root, so nothing goes until commit 110 has written it
     // in both copies (R12). Then the lists of 37..=47 go at once (37's went after commit 100,
     // but its items go in the next commit, so the open finds it pending again, and the open's
@@ -851,13 +870,18 @@ fn a_shortened_keep_zeroes_an_unreadable_slot() {
     );
     // The round that runs short, with position 2 unreadable in both copies (writes to it failing
     // too if `deaf`).
+    let blind = |deaf| BlindDisk {
+        inner: SimDisk::from_image(image.clone()),
+        blocks: at.iter().map(|&a| (a / BLOCK) as u64).collect(),
+        deaf,
+    };
+    if crate::format::STAGE6 {
+        blind(false).assert_refused(n - 2);
+        blind(true).assert_refused(n - 2);
+        return;
+    }
     let round = |deaf: bool| {
-        let disk = BlindDisk {
-            inner: SimDisk::from_image(image.clone()),
-            blocks: at.iter().map(|&a| (a / BLOCK) as u64).collect(),
-            deaf,
-        };
-        let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
+        let mut q = Pool::open(blind(deaf), Mode::ReadWrite).unwrap();
         assert_eq!(q.last_commit(), n - 1);
         let held = pending_lists(&q);
         let mut model = before.clone();
@@ -1034,6 +1058,10 @@ fn unreadable_slots_alone_shorten_the_keep() {
         blocks,
         deaf: false,
     };
+    if crate::format::STAGE6 {
+        disk.assert_refused(4);
+        return;
+    }
     let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
     assert_eq!(commits(&q), vec![2, 3, 4, 5]);
     rewrite_all(&mut q, &mut model, 6, 2500);
@@ -1760,6 +1788,16 @@ fn opening_or_rewinding_checks_all_counting_slot_copies() {
             assert_only_reads(&mut disk);
         }
     }
+}
+
+pub(super) fn assert_ownership_refused(disk: &mut SimDisk) {
+    disk.start_attempts();
+    assert!(matches!(
+        Pool::open(&mut *disk, Mode::ReadWrite),
+        Err(OpenError::Damaged(_) | OpenError::Disk(DiskError::Io))
+    ));
+    Pool::open(&mut *disk, Mode::ReadOnly).unwrap();
+    assert_only_reads(disk);
 }
 
 fn assert_only_reads(disk: &mut SimDisk) {

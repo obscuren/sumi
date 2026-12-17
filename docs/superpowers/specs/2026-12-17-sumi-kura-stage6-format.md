@@ -56,6 +56,15 @@ A matching nonempty pair requires proven ownership, readable bitmaps and
 commit space before releasing due extents. Keep historical stripes readable
 and exclude both stripes of each affected chunk from new allocations.
 
+All revision 6 writable opens, including rewinds on an empty ledger,
+require a complete ownership walk of the selected and surviving roots
+before slot invalidation or pending release. Refuse blind positions,
+unresolved holders, leaked allocations, live blocks marked free and
+object counters that could reuse a live identity. With no exclusions,
+an initially missing bitmap can be reconstructed in memory from the
+same proof. Compare every bitmap that was readable at load even if a
+later read fails. Reserve the reconstructed pages after release.
+
 Revision 6 binds purge review and replay to BLAKE3 of the canonical sealed
 first ledger page after verifying the pair. The manifest header stores this
 digest at bytes 80..112, followed by zero padding. Revision 5 retains zeros

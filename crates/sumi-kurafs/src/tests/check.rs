@@ -723,7 +723,12 @@ fn both_copies_bad_names_what_is_below() {
     }
     assert_eq!(got, expect);
     // The rest of the volume reads (reopened: the clean node cache still holds the leaf).
-    let mut p = reopen(p, Mode::ReadWrite);
+    let mut p = if crate::format::STAGE6 {
+        super::pool::assert_ownership_refused(p.disk_mut());
+        reopen(p, Mode::ReadOnly)
+    } else {
+        reopen(p, Mode::ReadWrite)
+    };
     for (o, path) in &files {
         let r = contents(&mut p, v, *o);
         if expect.contains_key(&o.0) {
@@ -1053,8 +1058,8 @@ fn a_bitmap_lie_is_found() {
         p.commit(t).unwrap();
         t += 10 * S;
         // Keep the original session for the explicit rebuild below.
-        // On disk a leak permits a writer, a live block marked free does not.
-        if doubly != 0 {
+        // Only a legacy pool can admit a writer on a leaked bit.
+        if doubly != 0 || crate::format::STAGE6 {
             let disk = p.disk_mut();
             let writes = disk.writes();
             assert!(matches!(
@@ -1741,6 +1746,15 @@ fn an_unreadable_leaf_never_frees_what_is_below_it() {
     let mut disk = SimDisk::from_image(image);
     for &at in leaf_at.iter().chain(&page_at) {
         disk.fail_reads(at * PAGE, PAGE);
+    }
+    if crate::format::STAGE6 {
+        super::pool::assert_ownership_refused(&mut disk);
+        // Restore reads without changing the image. Every extent is intact.
+        let mut p =
+            Pool::open(SimDisk::from_image(disk.image().to_vec()), Mode::ReadWrite).unwrap();
+        assert_eq!(contents(&mut p, v, a).unwrap(), want);
+        clean(&mut p, "the disk reads again");
+        return;
     }
     let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
     let events = p.take_events();

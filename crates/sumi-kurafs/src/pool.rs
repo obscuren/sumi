@@ -754,12 +754,14 @@ impl<D: Disk> Pool<D> {
         if slot.ro_compat & CLONE_RO != 0 {
             pool.store.space_mut().shared_floor();
         }
+        let mut rebuilt = None;
         let publication_room = pool.store.space().publication_room();
         if mode == Mode::ReadWrite {
             if !publication_room {
                 return Err(open_damaged(0));
             }
-            pool.validate_ownership_before_write(&found.slots, &unreadable)
+            rebuilt = pool
+                .validate_ownership_before_write(&found.slots, &unreadable)
                 .map_err(open_err)?;
         }
         pool.install_policy().map_err(open_err)?;
@@ -776,13 +778,12 @@ impl<D: Disk> Pool<D> {
             .newest()
             .map_or(chosen, |h| h.commit)
             .saturating_add(1);
-        let rebuilt = if !unreadable.is_empty() && mode == Mode::ReadWrite {
-            let chunks = unreadable.into_iter().collect();
-            pool.rebuild_at_open(&chunks).map_err(open_err)?
-        } else {
+        if mode == Mode::ReadOnly {
             pool.unread_bitmaps = unreadable.into_iter().collect();
-            None
-        };
+        } else if !STAGE6 && !unreadable.is_empty() {
+            let chunks = unreadable.into_iter().collect();
+            rebuilt = pool.rebuild_at_open(&chunks).map_err(open_err)?;
+        }
         pool.release_kept().map_err(open_err)?;
         // The next commit's bitmap writes are reserved once the release has made what room it
         // makes (R32): the rebuilt chunks', then those of every chunk changed.

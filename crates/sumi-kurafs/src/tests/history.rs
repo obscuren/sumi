@@ -728,6 +728,10 @@ fn no_reuse_if_a_bitmap_is_lost_with_a_leaf_or_ring_position() {
                 p.disk_mut().corrupt(at * PAGE, &[1]);
             }
         }
+        if STAGE6 {
+            super::pool::assert_ownership_refused(p.disk_mut());
+            continue;
+        }
         let mut q = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
         assert!(q.take_events().contains(&Event::SpaceHeld { chunk }));
         assert!(q.rebuild_space().is_err());

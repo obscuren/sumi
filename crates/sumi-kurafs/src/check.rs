@@ -159,10 +159,13 @@
 //! blind ring position, invalid holder list or conflicting reference cannot
 //! prove a block free. `rebuild_space` leaves allocation unchanged and
 //! returns `Disk(Io)` for missing reads or `Damaged` for inconsistent
-//! ownership or metadata. Open holds each chunk it would have
-//! rebuilt fully used ([`Event::SpaceHeld`], alloc.rs): nothing is allocated from it or freed
-//! into it, and no commit writes its page, until a later read-write open reads that page or
-//! rebuilds it from a walk that reads everything, or `rebuild_space` does.
+//! ownership or metadata. Revision 6 requires complete ownership at
+//! writable open, even with no snapshots or quarantine. Prove and
+//! reconstruct missing bitmaps before discarding any newer slot.
+//! Legacy opens hold each affected chunk fully used ([`Event::SpaceHeld`],
+//! alloc.rs). Nothing is allocated or freed in that chunk, and no commit
+//! writes its page until a later writable open reads it successfully or
+//! a complete ownership walk reconstructs the bitmap.
 
 use crate::allocator::{COMMIT_RESERVE, Need, Purpose};
 use crate::btree::{decode_node, node_ptr_ok};
@@ -461,6 +464,13 @@ impl Walk {
             && self.damaged.is_empty()
             && self.doubly == 0
             && self.outside.is_empty()
+    }
+
+    /// Only the selected live volumes can allocate new object numbers.
+    fn valid_object_numbers(&self, vols: &Volumes) -> bool {
+        self.last_objects
+            .iter()
+            .all(|(id, obj)| vols.live.get(id).is_some_and(|v| *obj < v.next_obj))
     }
 
     fn new(cb: u64, read_data: bool) -> Walk {
@@ -1563,7 +1573,7 @@ impl<D: Disk> Pool<D> {
         }
     }
 
-    /// Open's rebuild (read-write; `chunks`: those whose bitmap page did not read): only their
+    /// Legacy rebuild on open (`chunks`: those whose bitmap page did not read): only their
     /// bitmaps are replaced and [`Event::SpaceRebuilt`] recorded. Returns what the next commit's
     /// writes of them need, for [`Pool::reserve_rebuilt`] once the open's release has run (R32).
     /// When the walk met a block the disk could not read, what is below it is not known: each
@@ -1581,9 +1591,13 @@ impl<D: Disk> Pool<D> {
             }
             return Ok(None);
         }
-        self.replace_bits(&w, chunks)?;
+        self.install_rebuilt(&w, chunks).map(Some)
+    }
+
+    fn install_rebuilt(&mut self, w: &Walk, chunks: &BTreeSet<u64>) -> Result<Need, Error> {
+        self.replace_bits(w, chunks)?;
         self.events.push(Event::SpaceRebuilt);
-        Ok(Some(self.rebuild_need(chunks.len())))
+        Ok(self.rebuild_need(chunks.len()))
     }
 
     /// Reserves, quietly as `Freeing` (R24), what open's rebuild needs for the next commit's
@@ -1722,13 +1736,14 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Check the selected root and all roots that survive a rewind before
-    /// dropping slots or releasing pending blocks. Missing bitmaps are rebuilt
-    /// or held separately. Even a pool without snapshots can have conflicts.
+    /// dropping slots or releasing pending blocks. Revision 6 reconstructs
+    /// missing bitmaps in memory from this same proof. As in revision 5,
+    /// the reservation for rewriting those pages follows the release.
     pub(crate) fn validate_ownership_before_write(
         &mut self,
         slots: &BTreeMap<u64, Slot>,
         missing: &[u64],
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Need>, Error> {
         // Use the same counting slots that selected this view. Later checks
         // and rebuilds still reread the ring to detect changes on disk.
         let roots: Vec<_> = slots
@@ -1737,14 +1752,13 @@ impl<D: Disk> Pool<D> {
             .map(|(_, slot)| Root::from(slot))
             .collect();
         let w = finish(self.walk_roots(&roots, &[], false, None))?;
-        // A quarantined or shared view requires complete evidence. Do not
-        // rewind on a speculative count of available SYSTEM or META space
-        // from a missing bitmap. Unaffected legacy views keep R12 and R25.
+        // A quarantined view cannot rely on speculative SYSTEM or META
+        // room from a missing bitmap. Legacy views keep R12 and R25.
         let quarantined = !self.store.chunks().ledger().exclusions.is_empty();
         if quarantined && (!missing.is_empty() || !w.bad_pages.is_empty()) {
             return Err(Error::ReadOnly);
         }
-        if quarantined || roots.iter().any(|r| r.history != 0) {
+        if crate::format::STAGE6 || roots.iter().any(|r| r.history != 0) {
             if w.unreadable || self.ring.blind() {
                 return Err(Error::Disk(DiskError::Io));
             }
@@ -1752,13 +1766,23 @@ impl<D: Disk> Pool<D> {
                 return Err(crate::pool::damaged(0, DamageKind::Tree));
             }
         }
-        // In every format reject conflicting owners, ambiguous mappings and
-        // reachable blocks marked free. A leak alone cannot cause reuse.
-        let skip = missing.iter().copied().collect();
-        if w.doubly != 0 || w.uncertain || finish(w.compare(&self.store, &skip)).1 != 0 {
+        // Never skip comparison of a bitmap that was readable at load,
+        // even when a later read of its page fails.
+        let mut rebuild: BTreeSet<_> = missing.iter().copied().collect();
+        let (leaked, doubly, _, _) = finish(w.compare(&self.store, &rebuild));
+        if w.doubly != 0 || w.uncertain || doubly != 0 {
             return Err(crate::pool::damaged(0, DamageKind::Tree));
         }
-        Ok(())
+        if crate::format::STAGE6 {
+            if leaked != 0 || !w.valid_object_numbers(&self.vols) {
+                return Err(crate::pool::damaged(0, DamageKind::Tree));
+            }
+            rebuild.extend(&w.bad_pages);
+            if !rebuild.is_empty() {
+                return self.install_rebuilt(&w, &rebuild).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// Walks the retained roots and pending lists. A full revision 6 diagnosis

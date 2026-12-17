@@ -52,9 +52,7 @@ impl<D: Disk> Pool<D> {
         if !w.proven()
             || w.blind_root
             || w.seen.get(&ptr.addr).is_none_or(|s| s.bad || s.ptr != *ptr)
-            || w.last_objects
-                .iter()
-                .any(|(id, obj)| self.vols.live.get(id).is_none_or(|v| *obj >= v.next_obj))
+            || !w.valid_object_numbers(&self.vols)
         {
             return Err(damaged(ptr.addr, DamageKind::Tree));
         }

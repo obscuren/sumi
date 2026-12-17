@@ -326,6 +326,17 @@ fn removed_volume_is_freed_in_steps() {
     assert_eq!(dead(&p), Vec::<VolId>::new());
 }
 
+/// Revision 6 blocks a new writer on unresolved ownership. Continue the
+/// original session to test how the removed volume retires and what leaks.
+fn after_damaged_removal(mut p: Pool<SimDisk>) -> Pool<SimDisk> {
+    if crate::format::STAGE6 {
+        super::pool::assert_ownership_refused(p.disk_mut());
+        p
+    } else {
+        reopen(p)
+    }
+}
+
 #[test]
 fn a_damaged_dead_volume_is_still_freed() {
     // A node of a dead volume's tree that no copy of reads is skipped (`DeadSkipped`), not
@@ -356,7 +367,7 @@ fn a_damaged_dead_volume_is_still_freed() {
         events.contains(&Event::DeadSkipped { addr: leaf.addr }),
         "{events:?}"
     );
-    let mut p = reopen(p);
+    let mut p = after_damaged_removal(p);
     p.commit(40 * S).unwrap();
     assert_eq!(dead(&p), Vec::<VolId>::new());
 }
@@ -443,7 +454,7 @@ fn a_dead_tree_that_reaches_a_node_twice_is_still_freed() {
     assert_eq!(dead(&p), Vec::<VolId>::new());
     // Once the roots that held the volume are gone, the two blocks only they reached leak.
     let t = idle(&mut p, t, 80, 10);
-    let mut p = reopen(p);
+    let mut p = after_damaged_removal(p);
     let r = p.check().unwrap();
     assert!(
         r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 2,
@@ -538,7 +549,7 @@ fn a_damaged_dead_interior_node_leaks_what_is_below() {
         events.contains(&Event::DeadSkipped { addr: node.addr }),
         "{events:?}"
     );
-    let mut p = reopen(p);
+    let mut p = after_damaged_removal(p);
     let t = idle(&mut p, t, 80, 10);
     let r = p.check().unwrap();
     assert!(
@@ -778,7 +789,7 @@ fn a_dead_tree_naming_a_live_node_frees_none_of_it() {
         Err(crate::OpenError::Damaged(_))
     ));
     let t = idle(&mut p, t, 80, 10);
-    let mut p = reopen(p);
+    let mut p = after_damaged_removal(p);
     let r = p.check().unwrap();
     assert!(
         r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 2,

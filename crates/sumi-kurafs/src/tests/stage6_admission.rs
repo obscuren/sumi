@@ -371,8 +371,7 @@ impl Disk for FadingBitmap {
     }
 }
 
-#[test]
-fn quarantine_requires_readable_bitmaps_at_load_and_during_proof() {
+fn single_file() -> (Pool<SimDisk>, crate::VolId, crate::ObjId, BlockPtr) {
     let owner = Owner {
         uid: 7,
         gid: 7,
@@ -386,19 +385,62 @@ fn quarantine_requires_readable_bitmaps_at_load_and_during_proof() {
         .create(v, ROOT_OBJ, b"a", ObjKind::File, owner, 1)
         .unwrap();
     p.write(v, obj, 0, &[7; BLOCK], 1).unwrap();
-    let chosen = p.commit(2).unwrap();
+    p.commit(2).unwrap();
     let ptr = p.file_reference(v, obj, 0).unwrap().unwrap().0;
+    (p, v, obj, ptr)
+}
+
+fn bitmap_offsets(p: &mut Pool<SimDisk>, ptr: BlockPtr) -> [u64; 2] {
     let item = p
         .test_read(&space_key(ptr.addr / p.store.chunks().chunk_blocks(), 0))
         .unwrap()
         .unwrap();
     let bitmap = decode_ptr(&item).unwrap();
-    let offsets = p
-        .store
+    p.store
         .chunks()
         .locate(bitmap.addr, 1)
         .unwrap()
-        .map(|b| b.unwrap() * PAGE);
+        .map(|b| b.unwrap() * PAGE)
+}
+
+#[test]
+fn a_late_bitmap_failure_cannot_mask_a_loaded_leak() {
+    for leak in [false, true] {
+        let (mut p, v, obj, ptr) = single_file();
+        if leak {
+            inject_leak(&mut p, ptr);
+            p.commit(3).unwrap();
+        }
+        let offsets = bitmap_offsets(&mut p, ptr);
+        let mut reader = FadingBitmap {
+            disk: p.into_disk(),
+            offsets,
+            good: 1,
+            attempts: 0,
+        };
+        reader.disk.start_attempts();
+        let opened = Pool::open(&mut reader, Mode::ReadWrite);
+        if leak {
+            assert!(matches!(opened, Err(OpenError::Damaged(_))));
+        } else {
+            // Complete ownership of a plain pool still permits an in-memory
+            // reconstruction. The new bitmap is written on the next commit.
+            let mut view = opened.unwrap();
+            assert!(view.take_events().contains(&crate::Event::SpaceRebuilt));
+            let mut bytes = [0; BLOCK];
+            assert_eq!(view.read(v, obj, 0, &mut bytes), Ok(BLOCK));
+            assert_eq!(bytes, [7; BLOCK]);
+        }
+        assert!(reader.attempts >= 3);
+        only_reads(&mut reader.disk);
+    }
+}
+
+#[test]
+fn quarantine_requires_readable_bitmaps_at_load_and_during_proof() {
+    let (mut p, _, _, ptr) = single_file();
+    let chosen = p.last_commit();
+    let offsets = bitmap_offsets(&mut p, ptr);
     p.commit(3).unwrap();
     let at = p.store.chunks().free_extents()[0].0;
     let ledger = Ledger {
@@ -515,4 +557,100 @@ fn diagnosis_cannot_borrow_space_from_the_release_after_admission() {
         crate::health::State::ReadOnly
     );
     only_reads(&mut d);
+}
+
+fn inject_leak(p: &mut Pool<SimDisk>, data: BlockPtr) {
+    // A fresh data chunk has just one allocated block. Preserve
+    // checksums and put an extra allocation in the next bitmap.
+    let other = data.addr ^ 1;
+    assert!(p.flip_bit(other).unwrap());
+    p.test_put(
+        Key {
+            obj: 1,
+            ty: TY_TEST,
+            off: 0,
+        },
+        b"leak",
+    )
+    .unwrap();
+}
+
+fn require_safe_ownership(leak: bool) {
+    let (mut p, v, f, ptr) = single_file();
+    if leak {
+        inject_leak(&mut p, ptr);
+    } else {
+        let volume = p.vol_mut(v).unwrap();
+        volume.next_obj = f.0;
+        volume.dirty = true;
+    }
+    let cut = p.commit(3).unwrap();
+    let latest = p.commit(4).unwrap();
+    let free = p.store.chunks().free_extents()[0].0;
+    let mut disk = p.into_disk();
+    for quarantined in [false, true] {
+        if quarantined {
+            let ledger = Ledger {
+                generation: 2,
+                exclusions: vec![Exclusion {
+                    start: free,
+                    blocks: 1,
+                    incident: 5,
+                    occurrences: 2,
+                    reason: Reason::Io,
+                }],
+            };
+            for at in DEVICE.pages().unwrap() {
+                disk.write(at * PAGE, &ledger.encode(DEVICE, at).unwrap())
+                    .unwrap();
+                disk.flush().unwrap();
+            }
+        }
+        disk.start_attempts();
+        let diagnosis = crate::health::diagnose(&mut disk);
+        assert_eq!(diagnosis.state(), crate::health::State::ReadOnly);
+        let report = diagnosis.report().unwrap();
+        assert_eq!(
+            (report.leaked, report.next_obj_behind),
+            (u64::from(leak), u64::from(!leak))
+        );
+        assert!(matches!(
+            Pool::open(&mut disk, Mode::ReadWrite),
+            Err(OpenError::Damaged(_))
+        ));
+        assert!(matches!(
+            Pool::open_at(&mut disk, cut, Mode::ReadWrite),
+            Err(OpenError::Damaged(_))
+        ));
+        assert_eq!(
+            Pool::open(&mut disk, Mode::ReadOnly).unwrap().last_commit(),
+            latest
+        );
+        only_reads(&mut disk);
+    }
+}
+
+#[test]
+fn a_leak_cannot_authorize_open_or_rewind() {
+    require_safe_ownership(true);
+}
+
+#[test]
+fn a_colliding_object_counter_cannot_authorize_open_or_rewind() {
+    require_safe_ownership(false);
+}
+
+#[test]
+fn a_blind_position_alone_prevents_open_and_rewind() {
+    let mut p = fresh();
+    p.commit(2).unwrap();
+    let mut disk = p.into_disk();
+    for copy in 0..2 {
+        disk.fail_reads(slot_block(DEVICE.blocks, copy, RING_SLOTS - 1) * PAGE, PAGE);
+    }
+    assert_eq!(
+        crate::health::diagnose(&mut disk).state(),
+        crate::health::State::ReadOnly
+    );
+    rejects_writes(&mut disk);
 }
