@@ -72,7 +72,12 @@ pub struct Capacity {
     pub draining: u64,
     pub pending: u64,
     pub overhead: u64,
+    /// Usable space after applying device exclusions.
     pub available: u64,
+    /// Available bytes before quarantine, including free positions inside affected chunks.
+    pub raw_available: u64,
+    /// Bytes named by the device ledger. May overlap live allocations or the emergency reserve.
+    pub quarantined: u64,
     pub system_reserve: u64,
     /// Physical bytes withheld from every ordinary allocation, included
     /// in overhead and reported separately from the other guarantees.
@@ -246,6 +251,20 @@ impl<D: Disk> Pool<D> {
             } else {
                 self.store.free_blocks()
             } * PAGE,
+            raw_available: if crate::format::STAGE6 {
+                self.store.space().raw_physical_free()
+            } else {
+                self.store.free_blocks()
+            } * PAGE,
+            quarantined: self
+                .store
+                .chunks()
+                .ledger()
+                .exclusions
+                .iter()
+                .map(|e| e.blocks)
+                .sum::<u64>()
+                * PAGE,
             pending: self.store.space().pending_physical() * PAGE,
             system_reserve: self.store.space().system_blocks() * PAGE,
             emergency_reserve: crate::format::emergency_blocks(self.label.chunk_blocks)? * PAGE,

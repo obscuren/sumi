@@ -384,7 +384,7 @@ impl Alloc {
         let found = self
             .spaces
             .iter()
-            .filter(|(_, s)| s.kind == kind && s.used + n <= cb)
+            .filter(|(index, s)| s.kind == kind && s.used + n <= cb && !self.map.retired(**index))
             .find_map(|(&index, s)| s.find(n, cb).map(|off| (index, off)));
         let (index, off) = match found {
             Some(at) => {
@@ -639,8 +639,9 @@ impl Alloc {
         let cb = self.map.chunk_blocks();
         let in_chunks: u64 = self
             .spaces
-            .values()
-            .map(|s| cb.saturating_sub(s.used))
+            .iter()
+            .filter(|(index, _)| !self.map.retired(**index))
+            .map(|(_, s)| cb.saturating_sub(s.used))
             .sum();
         in_chunks + self.map.device_free()
     }
@@ -648,12 +649,26 @@ impl Alloc {
     /// Capacity reports physical bytes. A free DUP position occupies two
     /// blocks, even though it admits only one logical block of new data.
     pub(crate) fn physical_free(&self) -> u64 {
+        self.physical_space(false)
+    }
+
+    pub(crate) fn raw_physical_free(&self) -> u64 {
+        self.physical_space(true)
+    }
+
+    fn physical_space(&self, raw: bool) -> u64 {
         let cb = self.map.chunk_blocks();
-        self.map.device_free()
+        let device = if raw {
+            self.map.raw_device_free()
+        } else {
+            self.map.device_free()
+        };
+        device
             + self
                 .spaces
-                .values()
-                .map(|s| {
+                .iter()
+                .filter(|(index, _)| raw || !self.map.retired(**index))
+                .map(|(_, s)| {
                     let copies = if s.kind.profile() == PROFILE_DUP {
                         2
                     } else {
@@ -922,10 +937,12 @@ impl Alloc {
         }
         let n = u64::from(blocks);
         let cb = self.map.chunk_blocks();
-        let in_chunk = self
-            .spaces
-            .values()
-            .any(|s| s.kind == kind && s.used + n <= cb && s.find(n, cb).is_some());
+        let in_chunk = self.spaces.iter().any(|(&index, s)| {
+            s.kind == kind
+                && s.used + n <= cb
+                && !self.map.retired(index)
+                && s.find(n, cb).is_some()
+        });
         if in_chunk {
             return true;
         }
@@ -954,7 +971,10 @@ impl Alloc {
             dup: 0,
             system: 0,
         };
-        for s in self.spaces.values() {
+        for (&index, s) in &self.spaces {
+            if self.map.retired(index) {
+                continue;
+            }
             let f = cb.saturating_sub(s.used);
             let count = match s.kind {
                 ChunkKind::Meta => &mut free.meta,
@@ -1188,3 +1208,7 @@ impl Alloc {
 #[cfg(all(test, feature = "stage6-fixtures"))]
 #[path = "tests/alloc.rs"]
 mod duplication;
+
+#[cfg(all(test, feature = "stage6-fixtures"))]
+#[path = "tests/quarantine_alloc.rs"]
+mod quarantine_alloc;

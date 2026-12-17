@@ -673,7 +673,7 @@ impl<D: Disk> Pool<D> {
     fn open_inner(mut disk: D, at: Option<u64>, mode: Mode) -> Result<Pool<D>, OpenError> {
         let label = checked_header(&mut disk)?;
         let n = label.pool_blocks;
-        let map = ChunkMap::for_pool(n, label.chunk_blocks).map_err(|_| open_damaged(0))?;
+        let mut map = ChunkMap::for_pool(n, label.chunk_blocks).map_err(|_| open_damaged(0))?;
         let found = read_ring(&mut disk, n).map_err(OpenError::Disk)?;
         let newest = found.ring.newest().ok_or(OpenError::NoSuchRoot)?;
         let chosen = at.unwrap_or(newest.commit);
@@ -694,7 +694,7 @@ impl<D: Disk> Pool<D> {
                 return Err(open_damaged(0));
             }
             let device = found.common_device.ok_or(open_damaged(0))?;
-            read_ledger(&mut disk, &label, device, mode).map_err(open_err)?;
+            map.set_ledger(read_ledger(&mut disk, &label, device, mode).map_err(open_err)?);
         }
         let mut store = Store::new(disk, map).map_err(|_| open_damaged(0))?;
         // Even a metadata read can repair a bad copy. Keep the disk read-only

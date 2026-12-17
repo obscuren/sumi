@@ -1400,7 +1400,9 @@ impl Walk {
             let rec = store.space().bitmap(c.index).unwrap_or(&[]);
             if skip.contains(&c.index) {
                 let used: u64 = rec.iter().map(|x| u64::from(x.count_ones())).sum();
-                recorded = recorded.saturating_sub(cb.saturating_sub(used));
+                if !map.retired(c.index) {
+                    recorded = recorded.saturating_sub(cb.saturating_sub(used));
+                }
                 continue;
             }
             let new = self.bits.get(&c.index).unwrap_or(&zeros);
@@ -1413,7 +1415,11 @@ impl Walk {
                 doubly += u64::from((!r & n).count_ones());
                 used += u64::from(n.count_ones());
             }
-            free += cb.saturating_sub(used);
+            // Compare all ownership bits, even when no new allocation
+            // may consume the unused positions in this chunk.
+            if !map.retired(c.index) {
+                free += cb.saturating_sub(used);
+            }
         }
         (leaked, doubly, free, recorded)
     }

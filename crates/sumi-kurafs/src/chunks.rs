@@ -23,12 +23,15 @@
 //! goes in the half with more free room, so on a pool filled with data the room kept for META
 //! lies in both halves and its copies stay far apart.
 
+use crate::format::ledger::Ledger;
 use crate::format::{
     CHUNK_DATA, CHUNK_META, CHUNK_SYSTEM, PROFILE_DUP, PROFILE_SINGLE, PTR_BLOCKS_MAX, STAGE6,
 };
 use crate::{BLOCK, DamageKind, Error};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+
+mod exclusions;
 
 /// The first pool block of the data region (label A and ring A lie below it).
 pub(crate) const DATA_START: u64 = 256;
@@ -117,6 +120,9 @@ pub(crate) struct ChunkMap {
     /// Every stripe of every chunk: its first pool block to its chunk's index. No two stripes
     /// overlap, so a new stripe need only be compared with its two neighbours.
     pub(crate) stripes: BTreeMap<u64, u64>,
+    /// Independent of rewindable bitmaps and mappings. Only the allocator
+    /// obeys these holds. Historical readers keep resolving both stripes.
+    ledger: Ledger,
 }
 
 impl ChunkMap {
@@ -154,7 +160,35 @@ impl ChunkMap {
             data_end,
             chunks: BTreeMap::new(),
             stripes: BTreeMap::new(),
+            ledger: Ledger {
+                generation: 1,
+                exclusions: Vec::new(),
+            },
         })
+    }
+
+    /// Install only a validated pair for the selected device.
+    pub(crate) fn set_ledger(&mut self, ledger: Ledger) {
+        self.ledger = ledger;
+    }
+
+    pub(crate) fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    pub(crate) fn excluded(&self, start: u64, blocks: u64) -> bool {
+        exclusions::overlaps(&self.ledger, start, blocks)
+    }
+
+    /// Keep a whole mapped chunk out of every allocation class if either
+    /// stripe touches a quarantined range, including its unused positions.
+    pub(crate) fn retired(&self, index: u64) -> bool {
+        !self.ledger.exclusions.is_empty()
+            && self.get(index).is_none_or(|c| {
+                c.used_stripes()
+                    .iter()
+                    .any(|&a| self.excluded(a, self.chunk_blocks))
+            })
     }
 
     pub(crate) fn pool_blocks(&self) -> u64 {
@@ -289,7 +323,7 @@ impl ChunkMap {
 
     /// The free extents of the data region (`start..end` pool blocks), in order: the
     /// complement of every chunk's stripes.
-    pub(crate) fn free_extents(&self) -> Vec<(u64, u64)> {
+    fn raw_free_extents(&self) -> Vec<(u64, u64)> {
         let cb = self.chunk_blocks;
         let mut free = Vec::new();
         let mut at = self.data_start;
@@ -305,7 +339,16 @@ impl ChunkMap {
         free
     }
 
-    /// The data region's blocks that no chunk uses.
+    /// Free physical ranges before subtracting quarantine.
+    pub(crate) fn raw_device_free(&self) -> u64 {
+        self.raw_free_extents().iter().map(|&(a, b)| b - a).sum()
+    }
+
+    pub(crate) fn free_extents(&self) -> Vec<(u64, u64)> {
+        exclusions::subtract(&self.ledger, self.raw_free_extents())
+    }
+
+    /// The data region's usable blocks that no chunk uses.
     pub(crate) fn device_free(&self) -> u64 {
         self.free_extents().iter().map(|&(a, b)| b - a).sum()
     }

@@ -192,3 +192,73 @@ fn noncanonical_counting_twin_never_permits_fallback() {
     d.flush().unwrap();
     rejects_writes(&mut d);
 }
+
+#[test]
+fn old_bitmaps_do_not_restore_excluded_free_space() {
+    let mut p = fresh();
+    let early = p.last_commit();
+    let original = p.capacity(early).unwrap();
+    let owner = Owner {
+        uid: 7,
+        gid: 7,
+        mode: 0o700,
+    };
+    let v = p
+        .create_volume("service", [31; 16], VolumeKind::Service, owner, 1)
+        .unwrap();
+    let obj = p
+        .create(v, ROOT_OBJ, b"record", ObjKind::File, owner, 1)
+        .unwrap();
+    p.write(v, obj, 0, &[0x84; BLOCK], 1).unwrap();
+    let latest = p.commit(2).unwrap();
+    let initial = p.capacity(latest).unwrap();
+    let ptr = p.file_reference(v, obj, 0).unwrap().unwrap().0;
+    let map = p.store.chunks();
+    let cb = map.chunk_blocks();
+    let affected = map.locate(ptr.addr, 1).unwrap()[1].unwrap();
+    let free = map
+        .free_extents()
+        .into_iter()
+        .find(|&(a, b)| b - a >= 3)
+        .unwrap()
+        .0;
+    let mut d = p.into_disk();
+    let entries = [(affected, 1), (free, 3)];
+    let mut exclusions: Vec<_> = entries
+        .into_iter()
+        .map(|(start, blocks)| Exclusion {
+            start,
+            blocks,
+            incident: start,
+            occurrences: 2,
+            reason: Reason::Io,
+        })
+        .collect();
+    exclusions.sort_by_key(|e| e.start);
+    let ledger = Ledger {
+        generation: 2,
+        exclusions,
+    };
+    for at in DEVICE.pages().unwrap() {
+        d.write(at * PAGE, &ledger.encode(DEVICE, at).unwrap())
+            .unwrap();
+        d.flush().unwrap();
+    }
+    d.start_attempts();
+    for (cut, before, loss) in [(latest, initial, 2 * (cb - 1) + 3), (early, original, 4)] {
+        let mut view = Pool::open_at(&mut d, cut, Mode::ReadOnly).unwrap();
+        let now = view.capacity(cut).unwrap();
+        assert_eq!(before.available, now.raw_available);
+        assert_eq!(before.available - now.available, loss * PAGE);
+        assert_eq!(now.quarantined, 4 * PAGE);
+        let report = view.check().unwrap();
+        assert_eq!(report.free_recorded, report.free_recomputed);
+        assert!(report.is_clean(), "{report:?}");
+        if cut == latest {
+            let mut out = [0; BLOCK];
+            assert_eq!(view.read(v, obj, 0, &mut out), Ok(BLOCK));
+            assert_eq!(out, [0x84; BLOCK]);
+        }
+    }
+    only_reads(&mut d);
+}
