@@ -331,24 +331,36 @@ pub fn run() -> Result<(), Error> {
     if std::env::args().next().as_deref() == Some("bin/map") {
         optional(window.as_mut().ok_or(Error::Invalid)?, &c, until)?;
     }
-    for expected in [first, Intent::Reopen] {
+    let deliveries: &[Intent] = if first == Intent::Documents {
+        &[first, first, Intent::Reopen]
+    } else {
+        &[first, Intent::Reopen]
+    };
+    for (index, &expected) in deliveries.iter().enumerate() {
         if matches!(start.reason, Intent::Launch | Intent::Documents) {
             c.dispatch(until, |work| {
-                if expected == Intent::Documents
-                    && work.intent == expected
-                    && let Some(f) = work.transfer.as_ref()
-                {
+                if work.intent != expected {
+                    return Reply::Failed;
+                }
+                if expected == Intent::Documents {
+                    let Some(f) = work.transfer.as_ref() else {
+                        return Reply::Failed;
+                    };
+                    let payload: &[u8] = if index == 0 {
+                        b"only the second file"
+                    } else {
+                        b"third file"
+                    };
                     use std::os::sumi::handle::AsRawHandle;
                     let h = sumi_rt::Handle(f.as_raw_handle());
-                    if sumi_rt::file::read_all(h, 128, until)
-                        .is_ok_and(|s| s == b"only the second file")
+                    if sumi_rt::file::read_all(h, 128, until).is_ok_and(|s| s == payload)
                         && sumi_rt::ns::open(h, "First.txt", 0, until).is_err()
                     {
                         return Reply::Handled;
                     }
                     return Reply::Failed;
                 }
-                if work.intent == expected && work.transfer.is_none() {
+                if work.transfer.is_none() {
                     Reply::Handled
                 } else {
                     Reply::Failed

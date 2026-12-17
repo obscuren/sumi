@@ -1,5 +1,5 @@
 //! The isolated UID-zero issuer owns this disposable Kura directory.
-//! Only one read handle crosses into the bundled client.
+//! Only the two approved read handles cross into the bundled client.
 use super::*;
 use appd::picker::{Failure, SaveAs, select};
 pub(super) fn exercise(
@@ -42,7 +42,27 @@ pub(super) fn exercise(
     let moved = format!("{path}/Moved.txt");
     fs::rename(&second, &moved).map_err(err)?;
     fs::write(&second, b"unapproved replacement").map_err(err)?;
-    issuer_test(log, view, root, parent, "Notes.app", false, Some(document))?;
+    let third = format!("{path}/Third.txt");
+    fs::write(&third, b"third file").map_err(err)?;
+    let other = select(
+        view,
+        raw(&folder()?),
+        "org.sumi.notes",
+        ["First.txt", "Third.txt"],
+    )
+    .map_err(err)?
+    .ok_or("missing other selection")?;
+    issuer_test(
+        log,
+        view,
+        root,
+        parent,
+        "Notes.app",
+        false,
+        Some([document, other]),
+    )?;
+    fs::remove_file(&third).map_err(err)?;
+    let _ = debug_write(log, "two document opens and reopen handled by one instance");
     require(fs::read(&second).map_err(err)? == b"unapproved replacement")?;
     fs::remove_file(&second).map_err(err)?;
     fs::rename(&moved, &second).map_err(err)?;

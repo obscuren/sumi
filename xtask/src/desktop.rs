@@ -930,6 +930,18 @@ pub(super) fn check(
             },
             Pause(150),
             Monitor("sendkey 2"),
+            // Select a second, distinct file before the issuer queues
+            // both opens and the bare launch on the same connection.
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey 2"),
+            Expect {
+                tag: "appd",
+                text: "two document opens and reopen handled by one instance",
+            },
             Expect {
                 tag: "appd",
                 text: "selected object survived name replacement",

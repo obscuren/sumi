@@ -33,7 +33,7 @@ fn issuer_test(
     parent: Handle,
     name: &'static str,
     reset: bool,
-    mut document: Option<std::os::sumi::handle::OwnedHandle>,
+    documents: Option<[std::os::sumi::handle::OwnedHandle; 2]>,
 ) -> Result<(), String> {
     use sumi_proto::app::control::{Answer, Open, ResultCode, SIZE};
     use sumi_rt::{
@@ -44,12 +44,16 @@ fn issuer_test(
     let (local, remote) = (own(local), own(remote));
     let worker = std::thread::spawn(move || -> Result<(), String> {
         let mut b = [0; SIZE];
-        for (serial, name) in [(1, "Missing.app"), (2, name), (3, name)] {
+        // Queue both opens and a bare launch before collecting any replies.
+        let last = if documents.is_some() { 4 } else { 3 };
+        let mut files = documents.into_iter().flatten();
+        for serial in 1..=last {
+            let document = if serial == 1 { None } else { files.next() };
             let n = Open {
                 serial,
                 target: 0,
-                directory: name,
-                intent: if serial == 2 && document.is_some() {
+                directory: if serial == 1 { "Missing.app" } else { name },
+                intent: if document.is_some() {
                     Intent::Documents
                 } else {
                     Intent::Launch
@@ -57,9 +61,7 @@ fn issuer_test(
             }
             .encode(&mut b)
             .map_err(err)?;
-            if serial == 2
-                && let Some(f) = document.take()
-            {
+            if let Some(f) = document {
                 use std::os::sumi::handle::IntoRawHandle;
                 channel_write(raw(&remote), &b[..n], &[raw(&f)]).map_err(err)?;
                 let _ = f.into_raw_handle();
@@ -68,7 +70,7 @@ fn issuer_test(
             }
         }
         let mut first = None;
-        for id in 1..=3 {
+        for id in 1..=last {
             wait_one(
                 raw(&remote),
                 SIG_READABLE | SIG_PEER_CLOSED,

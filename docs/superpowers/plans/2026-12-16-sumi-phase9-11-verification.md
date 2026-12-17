@@ -549,6 +549,20 @@ limit. A shorter archive lacked Git metadata for the build identity
 and ignore checks. The final run kept the checkout unchanged until
 completion. The separate guest runs used their own images and disks.
 
+### Two document opens and Reopen
+
+The normal desktop runs after `b0133a5c` passed on both architectures
+(`opens17-arm.log` and `opens17-x.log` in `target/j911`). Each used
+the same VirtIO command with a 450 second timeout. The issuer queued
+two separately approved read handles and a bare launch on one channel
+before reading any replies. The client required both file contents in
+order, refused a missing transfer and required Reopen without a file.
+The issuer checked ordered replies with the same instance ID. This
+retains the path replacement and private sibling checks. The host test
+`simultaneous_opens_use_one_startup_and_no_blank_document` controls
+the readiness boundary explicitly. The guest does not control when
+the new process becomes ready relative to the second send.
+
 ### J · Graphical and lifecycle cases
 
 The logs cover successive development builds. Repeat all cases on one
@@ -571,10 +585,10 @@ Open items indicate limits of the cited evidence.
 | G8 | Login switched during a drag. Faults restarted windowd and dispd. Stress loss and disconnect passed. Host checked scale and output removal. | Live unplug and scale change, hung frameless client and keyboard recovery with all consoles intact. |
 | G9 | Login tried an unlinked console client before and after lock and mapped a linked one. Host tests checked session reuse, console and UID matching and primary revocation. The box runs checked alternating UIDs and cleanup. | Repeat every stale action, selection, instance, token and handle after login in a single guest scenario. |
 | G10 | Terminal15 ran TCC and Rust clients in both dispatch modes and delivered one C disconnect. A host offer of 1.1 negotiated 1.0 and required missing features failed. C rejected a second window and continued with the first. | Only minor 0 ships. |
-| G11 | Desk exercised coalescing and typed Fude commands. Live13 checked private command refusal and Meter exit, then rejected discovery and invocation. Edit opened an external file and cancelled logout. | Race actual document opens in the guest. |
+| G11 | Desk exercised coalescing and typed Fude commands. Live13 checked private command refusal and Meter exit, then rejected discovery and invocation. Edit opened an external file and cancelled logout. | Both opens17 runs overlapped requests on one issuer. Separate issuer scheduling remains unmeasured. |
 | G12 | Desk checked keyboard and semantic Save. Apps exercised drag refusal. Host tests checked Arabic layout, mirrored hit targets, redacted accessibility state, independent primary and quiet mode. | Repeat translated workflows, redaction and quiet delivery end to end. |
 | L1 | Terminal15 verified attach, exit and callback order in Rust and C delegates and loops. The C delegate uses truncated storage in `user/c/window/check.c`. | Sequence checks cannot detect every invalid read. |
-| L2 | Host appd tests submit two opens before readiness, then a third and Reopen. They check payload order, one startup, sibling isolation, explicit routing and loss during startup. Desk coalesced launches. | Repeat the combined sequence and count connections and handlers in the guest. |
+| L2 | Host appd tests submit two opens before readiness, then a third and Reopen. They check payload order, one startup, sibling isolation, explicit routing and loss during startup. Desk coalesced launches. | Opens17 checked ordered delivery and one instance in the guest. The third open while running and exact handler counts remain host exercises. |
 | L3 | Desk switched F6 to F1 and back with an inspector. The responder went from 2 to 0 and back to 2 with one additional activation. Host tests included lock and rejected stale visible keys off desk. | Combine lock with the inspector in the guest. |
 | L4 | Desk verified keyboard and semantic Save. Host rejected private exports and invalid scopes. Live13 denied private commands and refused requests after exit. | Files integration belongs to Phase 10. |
 | L5 | Host tests cover observer removal, reposting, reentry, thread ownership and stale generations. Both hidden14 runs checked hidden and late completion through the port inbox. | Callback mutations were checked on the host. |
