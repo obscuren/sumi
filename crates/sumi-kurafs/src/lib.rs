@@ -58,6 +58,7 @@ mod removal;
 pub use removal::PendingHome;
 pub mod health;
 mod pool;
+pub mod protection;
 pub mod purge;
 pub mod quota;
 pub mod recovery;

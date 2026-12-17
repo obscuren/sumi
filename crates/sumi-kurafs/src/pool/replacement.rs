@@ -28,19 +28,8 @@ impl<D: Disk> Pool<D> {
         source: Option<&Source>,
         emergency: bool,
     ) -> Result<u64, Error> {
-        self.writable()?;
-        if !STAGE6
-            || self.policy.preview
-            || file.snapshot.is_some()
-            || self.uncommitted()
-            || self.has_background_work()
-            || self.history.submission_meta() != 0
-            || self.history.audit_meta() != 0
-            || self.space_rebuilt.is_some()
-            || self.shorten_due
-            || !self.store.space().held().is_empty()
-            || self.ring.blind()
-        {
+        self.maintenance_ready()?;
+        if file.snapshot.is_some() {
             return Err(Error::Busy);
         }
         let mut matches = self.vols.live.iter().filter(|(_, v)| v.uuid == file.volume);
@@ -79,17 +68,56 @@ impl<D: Disk> Pool<D> {
         } else {
             self.volume_usage(vol, self.last)?.charged()
         };
-        let n = self.next_commit()?;
-        let time = self.time;
-        let mut trial = self.trial();
-        if emergency {
-            trial.store.space_mut().begin_emergency(kind)?;
+        self.publish_verified(None, (cap != 0).then_some((vol, prior.max(cap))), |trial| {
+            if emergency {
+                trial.store.space_mut().begin_emergency(kind)?;
+            }
+            let to = trial.replace_extent(vol, file.object, file.offset, from, kind, &bytes)?;
+            Ok(Some((to, bytes)))
+        })
+    }
+
+    pub(crate) fn maintenance_ready(&self) -> Result<(), Error> {
+        self.writable()?;
+        if !STAGE6
+            || self.policy.preview
+            || self.uncommitted()
+            || self.has_background_work()
+            || self.history.submission_meta() != 0
+            || self.history.audit_meta() != 0
+            || self.space_rebuilt.is_some()
+            || self.shorten_due
+            || !self.store.space().held().is_empty()
+            || self.ring.blind()
+        {
+            return Err(Error::Busy);
         }
-        let to = trial.replace_extent(vol, file.object, file.offset, from, kind, &bytes)?;
+        Ok(())
+    }
+
+    /// Stage a single maintenance transaction, including any job record.
+    /// The caller validates authority and the selected generation before
+    /// entering. Only the evacuation path can request recovery capacity.
+    pub(crate) fn publish_verified(
+        &mut self,
+        now: Option<u64>,
+        limit: Option<(VolId, u64)>,
+        change: impl FnOnce(
+            &mut Pool<crate::quota::Trial<'_>>,
+        ) -> Result<Option<(BlockPtr, Vec<u8>)>, Error>,
+    ) -> Result<u64, Error> {
+        self.maintenance_ready()?;
+        let n = self.next_commit()?;
+        let time = now.map_or(self.time, |t| self.record_time(t));
+        let mut trial = self.trial();
+        let data = change(&mut trial)?;
+        let emergency = trial.store.space().using_emergency();
         trial.materialise()?;
         trial.store.space_mut().end_emergency();
         trial.store.space_mut().set_logging(false);
-        if cap != 0 && trial.measure(vol)?.charged() > prior.max(cap) {
+        if let Some((vol, max)) = limit
+            && trial.measure(vol)?.charged() > max
+        {
             return Err(Error::NoSpace);
         }
         // Check bootstrap size, commit room and the full destination
@@ -99,14 +127,19 @@ impl<D: Disk> Pool<D> {
             return Err(Error::NoSpace);
         }
         let writes = trial.store.disk_mut().take_writes();
-        for at in trial
-            .store
-            .writable_copies(to.addr, to.blocks)?
-            .into_iter()
-            .flatten()
-        {
-            if writes.get(&(at * BLOCK as u64)) != Some(&bytes) {
-                return Err(Error::Invalid);
+        if writes.is_empty() {
+            return Err(Error::Invalid);
+        }
+        if let Some((to, bytes)) = data {
+            for at in trial
+                .store
+                .writable_copies(to.addr, to.blocks)?
+                .into_iter()
+                .flatten()
+            {
+                if writes.get(&(at * BLOCK as u64)) != Some(&bytes) {
+                    return Err(Error::Invalid);
+                }
             }
         }
         let Pool {
@@ -152,7 +185,11 @@ impl<D: Disk> Pool<D> {
         self.pend_synced = pend_synced;
         self.dirty_chunks = dirty_chunks;
         let result = self.publish_trees(n, time, true);
-        self.settled(result)
+        let k = self.settled(result)?;
+        if let Some(now) = now {
+            self.clock = Some(now);
+        }
+        Ok(k)
     }
 
     /// Verify the physical write set against the original allocation.
