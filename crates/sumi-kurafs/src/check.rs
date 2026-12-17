@@ -201,6 +201,24 @@ pub struct ReplicaFinding {
     pub commit: u64,
     pub pointer: BlockPtr,
     pub fault: ReplicaFault,
+    /// The first verified file identity reaching this physical allocation.
+    /// Additional holders must be discovered again before any repair.
+    pub file: Option<FileRange>,
+}
+
+/// Private evidence from the owning tree, independent of path lookup.
+/// The pointer gives the whole verification unit even for partial reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileRange {
+    pub volume: crate::Guid,
+    pub object: ObjId,
+    pub owner: u32,
+    pub data_generation: u64,
+    /// Logical byte offset of the entire checksummed extent.
+    pub offset: u64,
+    /// File size at this generation, including any sparse regions.
+    pub length: u64,
+    pub snapshot: Option<u64>,
 }
 
 /// What [`Pool::check`] found (module header). Bitmap pages are a cache and never in `damaged`.
@@ -332,6 +350,8 @@ struct TreeOut {
     cursor_found: bool,
     leaves: Vec<Vec<(Key, Vec<u8>)>>,
     hurt: Vec<Hurt>,
+    /// An earlier view already reported a shared subtree it could not read.
+    missing_shared: bool,
 }
 
 /// What [`Walk::meet`] says of a pointer.
@@ -594,6 +614,7 @@ impl Walk {
                         commit: self.latest,
                         pointer: *ptr,
                         fault,
+                        file: None,
                     },
                 );
             }
@@ -666,7 +687,10 @@ impl Walk {
             .map_or(Owner::Tree(tree), |(v, n)| Owner::List(v, n));
         let first = match self.meet(store.chunks(), ptr, owner) {
             Meet::New => true,
-            Meet::Shared => return Ok(()),
+            Meet::Shared => {
+                out.missing_shared |= self.seen.get(&ptr.addr).is_some_and(|s| s.bad);
+                return Ok(());
+            }
             Meet::Again => false,
         };
         let node = match self.node(store, tree, ptr, exp, first)? {
@@ -806,10 +830,9 @@ impl Walk {
                             && ((newest && !self.stale_bitmaps)
                                 || (crate::format::STAGE6 && self.read_data))
                             && self.block(store, &p, true)?.is_err()
+                            && newest
                         {
-                            if newest {
-                                self.bad_pages.insert(k.obj);
-                            }
+                            self.bad_pages.insert(k.obj);
                         }
                     }
                     _ => self.pool_item(DamageKind::Decode),
@@ -963,7 +986,7 @@ impl Walk {
             off: 0,
         };
         let (id, root, cursor, name, can_share) = match n {
-            Named::Live { id, name, root } => (*id, *root, None, Some(name), holders.is_some()),
+            Named::Live { id, name, root, .. } => (*id, *root, None, Some(name), holders.is_some()),
             Named::Dead {
                 id,
                 root,
@@ -1014,22 +1037,44 @@ impl Walk {
         for (work, leaves) in core::iter::once((None, out.leaves)).chain(ranges) {
             let mut last_end = None;
             let mut file = None;
+            let mut identity = None;
             for (k, v) in leaves.into_iter().flatten() {
-                // In a named view each extent must belong to a file inode
-                // or the one private prefix. Without this check a lost stage
-                // descriptor could leave an unreachable owner forever.
-                if self.allow_clones && work.is_none() && name.is_some() {
-                    if k.ty == TY_INODE {
-                        file = crate::object::Inode::decode(&v)
-                            .ok()
-                            .filter(|i| i.kind == crate::ObjKind::File)
-                            .map(|_| k.obj);
-                    } else if k.ty == TY_EXTENT
-                        && file != Some(k.obj)
-                        && !stage.is_some_and(|s| s.obj.0 == k.obj)
-                    {
-                        self.pool_item(DamageKind::Tree);
+                // An invalid inode is damage even if all file contents are
+                // inline and there is no extent to expose a missing owner.
+                let named = work.is_none() && name.is_some();
+                if k.ty == TY_INODE && (crate::format::STAGE6 || self.allow_clones && named) {
+                    file = None;
+                    identity = None;
+                    match crate::object::Inode::decode(&v) {
+                        _ if crate::format::STAGE6 && k.off != 0 => {
+                            bad.push((k.obj, DamageKind::Decode))
+                        }
+                        Err(what) if crate::format::STAGE6 => bad.push((k.obj, what)),
+                        Ok(inode) if inode.kind == crate::ObjKind::File => {
+                            file = Some(k.obj);
+                            if crate::format::STAGE6
+                                && self.read_data
+                                && named
+                                && let Named::Live { uuid, .. } = n
+                            {
+                                identity = Some((*uuid, k.obj, inode));
+                            }
+                        }
+                        _ => {}
                     }
+                }
+                // Detached work can start after its former inode. In a named
+                // view only the private staging prefix may omit its owner.
+                if named
+                    && ((self.allow_clones && k.ty == TY_EXTENT)
+                        || crate::format::STAGE6
+                            && !out.missing_shared
+                            && out.hurt.is_empty()
+                            && matches!(k.ty, TY_EXTENT | crate::format::TY_INLINE))
+                    && file != Some(k.obj)
+                    && !stage.is_some_and(|s| s.obj.0 == k.obj)
+                {
+                    self.pool_item(DamageKind::Tree);
                 }
                 if let Some(stage) = stage
                     && work.is_none()
@@ -1104,13 +1149,36 @@ impl Walk {
                             }
                             if let Meet::New = self.meet(store.chunks(), &p, Owner::Data(id))
                                 && self.data
-                                && let Err(what) = self.block(store, &p, true)?
                             {
-                                bad.push((k.obj, what));
+                                if let Err(what) = self.block(store, &p, true)? {
+                                    bad.push((k.obj, what));
+                                }
+                                if let Some((uuid, object, inode)) = &identity
+                                    && *object == k.obj
+                                {
+                                    for replica in 0..2 {
+                                        if let Some(f) = self.faults.get_mut(&(p.addr, replica)) {
+                                            f.file = Some(FileRange {
+                                                volume: *uuid,
+                                                object: ObjId(k.obj),
+                                                owner: inode.uid,
+                                                data_generation: inode.data_gen,
+                                                offset: k.off,
+                                                length: inode.size,
+                                                snapshot: (self.view != 0).then_some(self.view),
+                                            });
+                                        }
+                                    }
+                                }
                             }
                         }
                         Err(what) => bad.push((k.obj, what)),
                     },
+                    crate::format::TY_INLINE
+                        if crate::format::STAGE6 && (k.off != 0 || v.len() > crate::INLINE_MAX) =>
+                    {
+                        bad.push((k.obj, DamageKind::Decode));
+                    }
                     TY_INODE | crate::format::TY_INLINE => {}
                     _ => bad.push((k.obj, DamageKind::Decode)),
                 }
@@ -1498,16 +1566,17 @@ impl<D: Disk> Pool<D> {
             if crate::format::STAGE6 {
                 let bad = || crate::pool::damaged(0, DamageKind::Tree);
                 let current = found.slots.get(&self.last).ok_or_else(bad)?;
+                let selected = out.first_mut().ok_or_else(bad)?;
                 if found.conflicting_roots
                     || !crate::pool::supports_incompat(found.incompat, found.common_incompat)
                     || found.common_device.as_ref() != Some(self.selected_device()?)
-                    || current.pool_root != out[0].pool
-                    || current.chunk_root != out[0].chunk
-                    || current.ro_compat & HISTORY_BITS != out[0].history
+                    || current.pool_root != selected.pool
+                    || current.chunk_root != selected.chunk
+                    || current.ro_compat & HISTORY_BITS != selected.history
                 {
                     return Err(bad());
                 }
-                out[0].slot = Some(current.clone());
+                selected.slot = Some(current.clone());
             }
             for c in older {
                 match found.slots.get(&c) {
@@ -1609,11 +1678,12 @@ impl<D: Disk> Pool<D> {
                 && a.slot.as_ref().map(|s| (&s.bootstrap, &s.devices))
                     == b.slot.as_ref().map(|s| (&s.bootstrap, &s.devices))
         }) {
-            w.latest = group[0].commit;
+            let latest = group.first().ok_or(Error::Invalid)?;
+            w.latest = latest.commit;
             let root = if crate::format::STAGE6 {
-                &group[group.len() - 1]
+                group.last().ok_or(Error::Invalid)?
             } else {
-                &group[0]
+                latest
             };
             w.walk_root(&mut self.store, root, i, &mut lists)?;
             i += group.len();

@@ -1189,6 +1189,31 @@ impl<D: Disk> Pool<D> {
         self.label.pool_uuid
     }
 
+    /// Reasons an offline inspection must withhold writable status even
+    /// when the selected trees themselves are entirely readable.
+    pub(crate) fn inspection_restricted(&mut self) -> Result<bool, Error> {
+        if self.ring.blind()
+            || !self.unread_bitmaps.is_empty()
+            || !self.store.space().held().is_empty()
+        {
+            return Ok(true);
+        }
+        let found =
+            read_ring(self.store.disk_mut(), self.label.pool_blocks).map_err(Error::Disk)?;
+        if found.ring.blind() || found.ro_compat & !KNOWN_RO_COMPAT != 0 {
+            return Ok(true);
+        }
+        if STAGE6 {
+            let device = *self.selected_device()?;
+            if found.conflicting_roots || found.common_device != Some(device) {
+                return Err(damaged(0, DamageKind::Decode));
+            }
+            let ledger = read_ledger(self.store.disk_mut(), &self.label, device, Mode::ReadOnly)?;
+            return Ok(!ledger.exclusions.is_empty());
+        }
+        Ok(false)
+    }
+
     pub(crate) fn selected_device(&self) -> Result<&DeviceEntry, Error> {
         match self.devices.as_slice() {
             [device] => Ok(device),

@@ -238,6 +238,47 @@ fn populated() -> (Pool<SimDisk>, VolId, Files) {
 
 #[cfg(feature = "stage6-fixtures")]
 #[test]
+fn malformed_inline_inode_never_establishes_healthy_coverage() {
+    use crate::{health, object::inode_key, sim::Attempt};
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    let v = p
+        .create_volume("home", [11; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let o = p
+        .create(v, ROOT_OBJ, b"inline", ObjKind::File, ROOT, S)
+        .unwrap();
+    p.write(v, o, 0, b"small", S).unwrap();
+    p.commit(S).unwrap();
+    assert!(p.inline_bytes(v, o).unwrap().is_some());
+    let mut encoded = p.inode(v, o).unwrap().encode();
+    encoded[0] = 0xff;
+    p.vput(v, inode_key(o), &encoded).unwrap();
+    p.commit(2 * S).unwrap();
+    let mut p = reopen(p, Mode::ReadOnly);
+    assert!(matches!(p.stat(v, o), Err(Error::Damaged(_))));
+    let mut d = p.into_disk();
+    d.start_attempts();
+    let result = health::diagnose(&mut d);
+    assert_eq!(result.state(), health::State::ReadOnly);
+    assert!(!result.complete());
+    assert_eq!(result.denied_mutations(), 0);
+    assert!(
+        result
+            .report()
+            .unwrap()
+            .damaged
+            .iter()
+            .any(|e| e.obj == Some(o) && e.what == DamageKind::Decode)
+    );
+    assert!(
+        d.take_attempts()
+            .iter()
+            .all(|op| matches!(op, Attempt::Read(..)))
+    );
+}
+
+#[cfg(feature = "stage6-fixtures")]
+#[test]
 fn checking_a_writable_pool_observes_without_writing() {
     use crate::sim::Attempt;
     let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
@@ -252,6 +293,7 @@ fn checking_a_writable_pool_observes_without_writing() {
     let ptr = p.file_reference(v, o, 0).unwrap().unwrap().0;
     let physical = copies(&p, &ptr);
     let at = physical[1];
+    let stat = p.stat(v, o).unwrap();
     smash(&mut p, at);
     let disk_image = p.disk_mut().image().to_vec();
     let state = space_state(&p);
@@ -277,6 +319,15 @@ fn checking_a_writable_pool_observes_without_writing() {
             vec![crate::ReplicaFinding {
                 commit: p.last_commit(),
                 pointer: ptr,
+                file: Some(crate::FileRange {
+                    volume: [1; 16],
+                    object: o,
+                    owner: stat.uid,
+                    data_generation: stat.data_gen,
+                    offset: 0,
+                    length: BLOCK as u64,
+                    snapshot: None,
+                }),
                 fault: crate::ReplicaFault {
                     replica: 1,
                     physical: at,
@@ -593,6 +644,7 @@ fn retained_only_data_and_bitmap_replicas_are_observed() {
     p.write(v, o, 0, &[7; BLOCK], S).unwrap();
     let old = p.commit(S).unwrap();
     let data = p.file_reference(v, o, 0).unwrap().unwrap().0;
+    let old_generation = p.stat(v, o).unwrap().data_gen;
     let bitmap = data_bitmap_page(&mut p, v, o);
     p.write(v, o, 0, &[9; BLOCK], 2 * S).unwrap();
     p.commit(2 * S).unwrap();
@@ -605,6 +657,7 @@ fn retained_only_data_and_bitmap_replicas_are_observed() {
         physical.extend_from_slice(&stripes);
         smash(&mut p, stripes[1]);
     }
+    assert_ne!(p.stat(v, o).unwrap().data_gen, old_generation);
     let mut disk = p.into_disk();
     disk.start_attempts();
     let mut q = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
@@ -623,6 +676,21 @@ fn retained_only_data_and_bitmap_replicas_are_observed() {
     }
     assert!(!report.is_clean() && report.repaired.is_empty());
     assert_eq!(report.replica_faults.len(), 2);
+    let older = report
+        .replica_faults
+        .iter()
+        .find(|f| f.pointer == data)
+        .unwrap();
+    assert_eq!(older.file.unwrap().data_generation, old_generation);
+    assert!(
+        report
+            .replica_faults
+            .iter()
+            .find(|f| f.pointer == bitmap)
+            .unwrap()
+            .file
+            .is_none()
+    );
     for ptr in [data, bitmap] {
         assert!(
             report

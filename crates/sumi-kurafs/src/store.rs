@@ -335,7 +335,7 @@ impl<D: Disk> Store<D> {
         let mut good = None;
         let mut faults = [None; 2];
         let mut buf = vec![0u8; usize::from(ptr.blocks) * BLOCK];
-        for (i, start) in placed.into_iter().enumerate() {
+        for (i, (start, target)) in placed.into_iter().zip(&mut faults).enumerate() {
             let Some(physical) = start else { continue };
             let Some(off) = byte_offset(physical) else {
                 return Ok(invalid(DamageKind::Decode));
@@ -351,7 +351,7 @@ impl<D: Disk> Store<D> {
                 Ok(()) => DamageKind::Checksum,
                 Err(_) => DamageKind::Unreadable,
             };
-            faults[i] = Some(ReplicaFault {
+            *target = Some(ReplicaFault {
                 replica: i as u8,
                 physical,
                 what,

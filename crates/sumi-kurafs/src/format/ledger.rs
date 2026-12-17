@@ -88,7 +88,7 @@ impl Ledger {
         for (e, dst) in self
             .exclusions
             .iter()
-            .zip(b[HEADER..SUM_AT].chunks_exact_mut(ENTRY))
+            .zip(b[HEADER..SUM_AT].as_chunks_mut::<ENTRY>().0)
         {
             if e.start < end || e.blocks == 0 || e.incident == 0 || e.occurrences == 0 {
                 return Err(DamageKind::Decode);
@@ -119,7 +119,12 @@ impl Ledger {
             return Err(DamageKind::Decode);
         }
         let mut exclusions = Vec::with_capacity(count);
-        for src in first[HEADER..SUM_AT].chunks_exact(ENTRY).take(count) {
+        for src in first[HEADER..SUM_AT]
+            .as_chunks::<ENTRY>()
+            .0
+            .iter()
+            .take(count)
+        {
             exclusions.push(Exclusion {
                 start: rd64(src, 0),
                 blocks: rd64(src, 8),

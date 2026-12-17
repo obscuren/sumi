@@ -56,6 +56,7 @@ pub use identity::{history_cookie, version_cursor, version_identity};
 mod owners;
 mod removal;
 pub use removal::PendingHome;
+pub mod health;
 mod pool;
 pub mod purge;
 pub mod quota;
@@ -69,7 +70,7 @@ mod volume;
 #[cfg(test)]
 mod tests;
 
-pub use check::{CheckReport, DamagedItem, ReplicaFinding};
+pub use check::{CheckReport, DamagedItem, FileRange, ReplicaFinding};
 pub use dir::{DirEntry, DirPage};
 pub use disk::{Disk, DiskError, Partition};
 pub use format::history::{Guid, Kind as SnapshotKind};

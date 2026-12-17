@@ -375,9 +375,9 @@ fn decode_volume(id: u64, v: &[u8]) -> Option<Vol> {
     let newest_snapshot = rd64(v, o + 145)?;
     let flags = rd64(v, o + 153)?;
     let (copies, policy_generation) = if STAGE6 {
-        let copies = v[o + 305];
+        let copies = *v.get(o + 305)?;
         let generation = rd64(v, o + 313)?;
-        if !matches!(copies, 1 | 2) || v[o + 306..o + 313] != [0; 7] || generation == 0 {
+        if !matches!(copies, 1 | 2) || v.get(o + 306..o + 313)? != [0; 7] || generation == 0 {
             return None;
         }
         (copies, generation)
@@ -466,6 +466,7 @@ fn name_of(v: &[u8]) -> Option<&[u8]> {
 pub(crate) enum Named {
     Live {
         id: u64,
+        uuid: [u8; 16],
         name: String,
         root: BlockPtr,
     },
@@ -519,6 +520,7 @@ pub(crate) fn named_tree(k: &Key, v: &[u8]) -> Result<Option<Named>, DamageKind>
     Ok(match decode_volume_item(k, v)? {
         Some(VolumeItem::Live(vol)) => Some(Named::Live {
             id: k.obj,
+            uuid: vol.uuid,
             root: vol.disk_root.ok_or(DamageKind::Decode)?,
             name: vol.name,
         }),

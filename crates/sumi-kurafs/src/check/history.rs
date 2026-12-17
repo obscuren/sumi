@@ -74,6 +74,7 @@ impl Walk {
             cuts.entry(id).or_default().push((s.cut, number));
             let saved = Named::Live {
                 id,
+                uuid: s.volume,
                 name: format!("#{id}@{number}"),
                 root: s.root,
             };

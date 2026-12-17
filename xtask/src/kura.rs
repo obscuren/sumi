@@ -165,8 +165,7 @@ impl From<PoolError> for String {
     }
 }
 
-/// Opens the pool of the Kura partition the file's GPT names.
-pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
+fn pool_partition(path: &Path, mode: Mode) -> Result<Partition<FileDisk>, PoolError> {
     let mut disk = FileDisk::open(path, mode == Mode::ReadWrite).map_err(PoolError::Other)?;
     let (start, len) = match gpt::find(&mut disk, &KURA_POOL_TYPE) {
         Ok(Some(found)) => found,
@@ -182,8 +181,13 @@ pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
             });
         }
     };
-    let part = Partition::new(disk, start, len)
-        .map_err(|e| PoolError::Other(format!("{}: Kura partition: {e:?}", path.display())))?;
+    Partition::new(disk, start, len)
+        .map_err(|e| PoolError::Other(format!("{}: Kura partition: {e:?}", path.display())))
+}
+
+/// Opens the pool of the Kura partition the file's GPT names.
+pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
+    let part = pool_partition(path, mode)?;
     // A Kura partition may contain recoverable data even when both labels have been
     // lost or this build cannot read its format. Never turn either into a fresh pool.
     Pool::open(part, mode).map_err(|e| match e {
@@ -923,9 +927,34 @@ pub fn keep_disk(
 
 /// Opens the disk read-only and runs the pool's check.
 pub fn check_image(path: &Path) -> Result<CheckReport, String> {
-    let mut pool = open_pool(path, Mode::ReadOnly)?;
-    pool.check()
-        .map_err(|e| format!("{}: check: {e:?}", path.display()))
+    let mut part = pool_partition(path, Mode::ReadOnly)?;
+    let result = sumi_kurafs::health::diagnose(&mut part);
+    if result.denied_mutations() != 0 {
+        return Err(format!(
+            "{}: attempted mutation during diagnosis",
+            path.display()
+        ));
+    }
+    if let Some(error) = result.failure() {
+        return Err(format!(
+            "{}: check: {error:?} (reader revision {:#010x})",
+            path.display(),
+            sumi_kurafs::format::FORMAT_VERSION
+        ));
+    }
+    if result.status().coverage != sumi_kurafs::health::Coverage::Legacy
+        && !result.complete()
+        && result.report().is_some_and(CheckReport::is_clean)
+    {
+        return Err(format!(
+            "{}: incomplete diagnosis ({:?})",
+            path.display(),
+            result.state()
+        ));
+    }
+    result
+        .into_report()
+        .ok_or_else(|| format!("{}: no usable diagnostic report", path.display()))
 }
 
 /// The Mac's clock, in nanoseconds since the Unix epoch.
@@ -978,7 +1007,20 @@ pub fn check_command(
     }
     let r = check_image(&path)?;
     println!("kura: {} blocks verified", r.blocks_verified);
-    println!("kura: {} repaired", r.repaired.len());
+    if !r.replica_faults.is_empty() || r.faults_truncated {
+        println!(
+            "kura: {} failed replicas{}",
+            r.replica_faults.len(),
+            if r.faults_truncated {
+                " (report truncated)"
+            } else {
+                ""
+            }
+        );
+    }
+    if !r.repaired.is_empty() {
+        println!("kura: {} repairable blocks (read-only)", r.repaired.len());
+    }
     println!("kura: {} damaged items", r.damaged.len());
     println!(
         "kura: free {} recorded, {} recomputed",

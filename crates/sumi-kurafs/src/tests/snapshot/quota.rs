@@ -724,6 +724,45 @@ fn physical_capacity<D: Disk>(p: &mut Pool<D>) {
 
 #[cfg(feature = "stage6-fixtures")]
 #[test]
+fn retained_fault_uses_snapshot_generation_and_full_extent() {
+    let mut p = fresh();
+    let (v, f) = add(&mut p, 6, VolumeKind::File);
+    let offset = WINDOW as u64;
+    p.write(v, f, offset, &vec![7; WINDOW], S).unwrap();
+    let point = save(&mut p, v, 10);
+    let stat = p.stat(v, f).unwrap();
+    let ptr = p.file_reference(v, f, offset).unwrap().unwrap().0;
+    assert_eq!(ptr.blocks, BIG);
+    let at = copies(&p, &ptr)[0];
+    p.write(v, f, offset, &vec![9; WINDOW], 2 * S).unwrap();
+    p.commit(2 * S).unwrap();
+    assert_ne!(p.stat(v, f).unwrap().data_gen, stat.data_gen);
+    p.disk_mut().corrupt(at * PAGE + WINDOW as u64 - 1, &[1]);
+    let result = crate::health::diagnose(p.disk_mut());
+    assert_eq!(result.state(), crate::health::State::Degraded);
+    let report = result.report().unwrap();
+    assert_eq!(report.replica_faults.len(), 1);
+    let failed = report.replica_faults[0];
+    assert_eq!(failed.pointer, ptr);
+    assert_eq!(
+        failed.file,
+        Some(crate::FileRange {
+            volume: [6; 16],
+            object: f,
+            owner: stat.uid,
+            data_generation: stat.data_gen,
+            offset,
+            length: stat.size,
+            snapshot: Some(point.number),
+        })
+    );
+    let mut out = vec![0; WINDOW];
+    assert_eq!(p.read(v, f, offset, &mut out).unwrap(), WINDOW);
+    assert!(out.iter().all(|&b| b == 9));
+}
+
+#[cfg(feature = "stage6-fixtures")]
+#[test]
 fn mixed_protection_charges_actual_copies_across_clone_and_history() {
     let mut p = fresh();
     let (v, f) = add(&mut p, 1, VolumeKind::File);
