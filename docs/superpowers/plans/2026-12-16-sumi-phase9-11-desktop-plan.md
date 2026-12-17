@@ -414,7 +414,7 @@ See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#
 
 ## F · Shell and visual completion
 
-- [ ] **F1 Windows and shell.** Update windowd and `sumi-shell/src`
+- [x] **F1 Windows and shell.** Update windowd and `sumi-shell/src`
   against [mockups 06–10](2026-12-15-sumi-kura-desktop-roadmap.md#5-visual-acceptance-checklist).
   Check decorations, resize, maximise, title and focus, switcher,
   workspace/task overflow, favourites, app and PATH search, reviewed
@@ -443,7 +443,7 @@ See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#
   size, replace a bundle, revoke access and switch users. Check no
   command replay. Fail state reads, fill disk during logout and interrupt
   publication around rename. Inspect remounted state.
-- [ ] **H Watches.** Subscribe to Stage 5 changes on both roots. Cover
+- [x] **H Watches.** Subscribe to Stage 5 changes on both roots. Cover
   initial scan races, add, update, removal, event loss, overflow, restart
   and bounded rescan. Repeat A1 replacement tests while delivering stale
   launcher choices. Verify independent launch-time checks.
@@ -500,4 +500,9 @@ Record optional Doom configuration and accelerator availability. Use the
 | A2 | This change · AArch64 and x86_64 | 731 host tests, desktop and login on both guests, x86_64 terminal | Pass, optional Doom unavailable |
 | A3 | This change · AArch64 and x86_64 | 272 host tests including M1–M3, cross-built examples and both terminal walkthroughs | Pass |
 | A4 | This change · AArch64 and x86_64 | 474 host tests and external Cargo walkthrough on both guests | Pass |
-| A5–J | Pending | Add a row per check as work lands | Planned |
+| A5–E3 | Both architectures | [Integration results and prior runs](2026-12-16-sumi-phase9-11-verification.md) | Pass |
+| F1 | Both architectures | Frame menus, workspace, launcher and visual checks in the ledger | Pass with visual differences |
+| F2 | Both architectures | Login, consoles, faults and authenticated power | Partial, rescue and protected screen checks open |
+| G–H | Both architectures | Remounts, logout failure, catalogue and storage restart | Pass |
+| I | Both architectures | GPU fallback and service failures | Blocked on Stage 6 rescue |
+| J | Both architectures | [Per-case evidence and gaps](2026-12-16-sumi-phase9-11-verification.md#j--graphical-and-lifecycle-cases) | Partial, release pending |

@@ -1,35 +1,39 @@
 # Phase 9 desktop release review
 
-15 December 2026 · [Master plan](superpowers/plans/2026-12-14-sumi-phase9-desktop-master.md) ·
+17 December 2026 · [Master plan](superpowers/plans/2026-12-14-sumi-phase9-desktop-master.md) ·
 [Graphical API](superpowers/specs/2026-12-14-sumi-phase9_1-graphical-api-design.md) ·
 [Application lifecycle](superpowers/specs/2026-12-14-sumi-phase9_1a-application-lifecycle-design.md)
 
 ## Release decision
 
-**Graphical startup is the development default on `codex/kura-desktop-integration`.**
-The owner enabled it for this branch after the Phase 9 review.
-`cargo xtask run` now uses persistent Kura storage and local accounts.
-`--console` selects the text profile. The [desktop guide](desktop.md)
-covers the disposable test images and the locally configured Doom build.
-Release approval remains pending. Keep test accounts and grants isolated.
+**Development startup enabled. Release approval pending.** On 17 December
+the Phase 9.11 worktree incorporated main `5cc9875c`, including Stage 1
+graphics and the post-Stage 5 Kura review. Use the
+[9.11 verification ledger](superpowers/plans/2026-12-16-sumi-phase9-11-verification.md)
+for results on this integration. The measurements and case tables under
+the original review below describe older builds.
+
+`cargo xtask run` uses persistent Kura storage and local accounts.
+`--console` selects the text profile. Use the [desktop guide](desktop.md)
+for disposable images. Keep test accounts and grants isolated.
 
 ### Remaining release work
 
-| Owner | Current boundary | Required evidence before enabling it |
+| Area | Evidence on the integration | Remaining checks |
 |---|---|---|
-| Kura stage 4 and desktop integration | Stage 4 serves sealed `/sys` and mounts `/applications`. The broker pins the immutable Suzuri bundle. | Check R81 device isolation, versioned system and application views, dynamic loader dependencies, ownership, snapshot and slice confinement on every backend. Race replacement against launch and verify grant invalidation after restart. |
-| Desktop broker and storage | Broad home and traditional profiles are withheld. A broker leaf exists per UID. Tests inject failures before publication. | Confirm restrictions under the migrated namespace. Exhaust a disposable guest volume during logout, interrupt publication around rename and remount. A failed read must never authorise access. Recheck storage loss with live apps. |
-| Kura stage 5 and launcher | No live installed-directory watch. | Exercise additions, removal, overflow, restart and bounded full rescan. Revalidate each launch against the current installation. |
-| Kura stage 6, init and login | Console fallback is exercised on test images. Installed rescue and authenticated service recovery remain open. | With the integrated storage layout, exercise unavailable and degraded pools, device loss, interrupted recovery and a failed desktop. Recover to an independent working console. Repeat with all five consoles and the desktop occupied. |
-| Desktop broker, shell and display | Optional grants, background policy, typed extension calls, accessibility, capture and automation use isolated clients. | Exercise real target selection, grouped approval, denial, replacement, revocation and stop controls. Test simultaneous capture and synthetic commands against login, lock and administrator input. Recheck a pending save, cancellation and explicit force with the real greeter and persistent user state. |
-| Toolkit and exchange | Text transfer works between terminals. The accessible reader, editor and document transfer are isolated. | Exercise multiple independent installed apps, protected fields, dead providers and unsuccessful moves, including non-text data. Verify all session offers and document authority expire on user change. |
-| Desktop release review | The current machine uses one emulated output and admits two normal window families. | Repeat the matrix and performance checks on the combined source. Check cumulative use over longer sessions, graphics loss and reconnect, and compare the user-visible shell against the approved designs before signing off. |
+| Applications | Two users, system and home installs, replacement during consent, revocation and an obstructed policy save | Broader profiles remain withheld. Review confinement again if new mounts or loader dependencies are added. |
+| Desktop state | Opt-in reopens across resolution changes, quota failure on logout and byte comparison after remount. Simulated power loss around rename. | Exercise storage device loss with live apps. |
+| Catalogue | Both roots watched. The guest exercises overflow and reconnect. Host tests deliver obsolete choices across code and manifest replacement. | Keep launch-time revalidation independent of notification delivery. |
+| Recovery | Display fallback, restart, independent consoles and the existing zero-disk startup diagnostic | Stage 6 missing and degraded pools, device loss, interrupted rescue, authenticated repair and normal boot after repair |
+| Protected desktop | Isolated extensions, installed grant review, trusted stop, login layout changes, lock and logout. Host capture and automation attempts during protected transitions. | Combine adversarial guests with live trusted prompts. Keep power requests subject to the authenticated session rule in O2. |
+| Applications and exchange | Rust Sumi Edit, Suzuri and unrelated installed clients, rich transfer and failed moves | Repeat the lifecycle and accessibility cases listed in the ledger. |
+| Capacity | 8 GiB, five text logins, five ordinary slots in the terminal workload, separate surface admission and pressure tests | Repeat performance measurements without competing VMs. The small stress fixtures retain their own budgets. |
 
-The integration branch combines the Phase 9 baseline at `00e16e0f` with
+### Historical Stage 4 review
+
+The earlier integration combined the Phase 9 baseline at `00e16e0f` with
 Kura through `38d6bdbe` and the remaining Stage 4 tasks. See the
-[Stage 4 record](superpowers/plans/2026-12-14-sumi-phase10-stage4-system-on-kura.md)
-for combined checks. Measurements and walkthroughs below from the original
-9.10 review describe the earlier acceptance images.
+[Stage 4 record](superpowers/plans/2026-12-14-sumi-phase10-stage4-system-on-kura.md).
 
 ### Checks for the Kura integration
 
@@ -54,7 +58,10 @@ for combined checks. Measurements and walkthroughs below from the original
 ### Phase 10 starting points
 
 Use the [desktop guide](desktop.md) to start the real session.
-New Rust clients can build on [sumi-window](../user-std/sumi-window/src/lib.rs),
+For the 9.11 Rust application model, see
+[Sumi Edit](../apps/Edit/README.md), [Kami UI](../user-std/kami/src/lib.rs)
+and [Sumi](../user-std/sumi/src/lib.rs). Lower-level crates include
+[sumi-window](../user-std/sumi-window/src/lib.rs),
 [sumi-app](../user-std/sumi-app/src/lib.rs), [sumi-gfx](../user-std/sumi-gfx/src/lib.rs)
 and [sumi-ui](../user-std/sumi-ui/src/lib.rs). The
 [C example](../user/c/window/hello.c) exercises the minimal V1 window

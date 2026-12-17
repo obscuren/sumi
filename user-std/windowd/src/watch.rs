@@ -179,6 +179,44 @@ mod tests {
         .unwrap();
     }
     #[test]
+    fn geometry_subscription_never_authorizes_pixels_and_ends_on_withdrawal() {
+        use crate::observe::Observer;
+        use sumi_proto::window::desktop::*;
+        let (mut d, _, q) = pair_with(SeatState {
+            epoch: 5,
+            enabled: true,
+            foreground: true,
+            watch: None,
+        });
+        present(&mut d);
+        let mut o = Observer::default();
+        o.grants.fields = GEOMETRY;
+        let sub = Observe {
+            generation: 3,
+            query: SUBSCRIBE,
+            fields: GEOMETRY,
+            x: 0,
+            y: 0,
+        };
+        let snapshot = o.query(&d, 3, &sub).unwrap().unwrap();
+        let item = snapshot.items.iter().find(|i| i.id == q.target).unwrap();
+        assert_eq!(item.fields(), GEOMETRY);
+        assert_eq!(d.tile(7, 3, &q), Err(UNAVAILABLE));
+        o.query(
+            &d,
+            3,
+            &Observe {
+                query: UNSUBSCRIBE,
+                ..sub
+            },
+        )
+        .unwrap();
+        d.remove_surface(q.target);
+        assert_eq!(o.changes(&d, 3, true), Ok(None));
+        let next = o.query(&d, 3, &sub).unwrap().unwrap();
+        assert!(!next.items.iter().any(|i| i.id == q.target));
+    }
+    #[test]
     fn unpublished_replacement_cannot_be_read_through_the_last_presentation() {
         let (mut d, _, q) = pair();
         let l = layout();

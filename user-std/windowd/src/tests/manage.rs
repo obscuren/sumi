@@ -360,3 +360,41 @@ fn overlapping_roots_survive_parking_fullscreen_and_replacement() {
     add(&mut d, &l, third, 12);
     assert!(d.visible(12));
 }
+
+#[test]
+fn reused_window_id_rejects_management_from_the_previous_generation() {
+    let (mut old, _, grants) = setup();
+    let mut observer = crate::observe::Observer::default();
+    observer.grants = grants;
+    let query = Observe {
+        generation: 7,
+        query: LIST,
+        fields: GEOMETRY,
+        x: 0,
+        y: 0,
+    };
+    let id = observer.query(&old, 7, &query).unwrap().unwrap().items[0].id;
+    let stale = Manage {
+        target: id,
+        ..operation(SET_STATE, MINIMIZED)
+    };
+    old.remove_surface(id);
+    let (mut new, layout, grants) = setup();
+    assert!(new.visible(id));
+    assert_eq!(
+        new.manage(&layout, grants, 8, &stale),
+        Err(sumi_proto::UNAVAILABLE)
+    );
+    assert!(new.visible(id));
+    new.manage(
+        &layout,
+        grants,
+        8,
+        &Manage {
+            generation: 8,
+            ..stale
+        },
+    )
+    .unwrap();
+    assert!(!new.visible(id));
+}

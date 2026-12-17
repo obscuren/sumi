@@ -177,6 +177,37 @@ fn closing_one_of_two_views_keeps_the_shared_dirty_document() {
 }
 
 #[test]
+fn retry_quit_defers_once_for_two_views_and_rejects_the_cancelled_ticket() {
+    let mut files = Files::default();
+    let mut app = App::default();
+    let first = app.launch(1).unwrap();
+    let second = app.show(View { window: 2, ..first }).unwrap();
+    edit(&mut app, first.document);
+
+    let old = prompt(app.begin(Close::Quit).unwrap());
+    assert_eq!(app.begin(Close::Quit), Err(Error::Busy));
+    assert_eq!(
+        app.decide(old, Decision::Cancel, &mut files),
+        Ok(Progress::Cancelled)
+    );
+    assert_eq!(app.views(), &[first, second]);
+    assert!(app.model(first.document).unwrap().dirty());
+
+    let retry = prompt(app.begin(Close::Quit).unwrap());
+    assert_eq!(
+        app.decide(old, Decision::Discard, &mut files),
+        Err(Error::Stale)
+    );
+    files.pick = Some(Ok(9));
+    let done = ready(app.decide(retry, Decision::Save, &mut files).unwrap());
+    assert_eq!(files.commits, 1);
+    assert_eq!(files.files[&9], b"!");
+    assert_eq!(app.views(), &[first, second]);
+    assert_eq!(app.commit(done), Ok(Close::Quit));
+    assert!(app.views().is_empty());
+}
+
+#[test]
 fn quit_prompts_once_per_document_and_cancel_invalidates_old_decisions() {
     let mut files = Files::default();
     let mut app = App::default();

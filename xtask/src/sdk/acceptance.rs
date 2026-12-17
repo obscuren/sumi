@@ -12,7 +12,7 @@ pub(crate) fn enabled() -> bool {
     ENABLED.get().is_some()
 }
 
-fn fixtures(root: &Path, guest: Guest, dir: &Path) -> Result<Vec<image::SysFile>, String> {
+fn fixtures(root: &Path, guest: Guest, dir: &Path, sketch_only: bool) -> Result<Vec<image::SysFile>, String> {
     let source = dir.join(format!("Sketch-{}", std::process::id()));
     fs::create_dir(&source).map_err(|e| e.to_string())?;
     let mut files = Vec::new();
@@ -20,6 +20,9 @@ fn fixtures(root: &Path, guest: Guest, dir: &Path) -> Result<Vec<image::SysFile>
         ("Sketch", include_str!("fixtures/sketch.rs")),
         ("Paper", include_str!("fixtures/paper.rs")),
     ] {
+        if sketch_only && name != "Sketch" {
+            continue;
+        }
         let project = source.join(name);
         super::create(root, &project)?;
         let tools = std_toolchain::ensure_for(root, guest)?;
@@ -61,6 +64,9 @@ caller="user"
         }
     }
     fs::remove_dir_all(source).map_err(|e| e.to_string())?;
+    if sketch_only {
+        return Ok(files);
+    }
     files.push(image::SysFile {
         path: "share/test/glaze.toml".into(),
         mode: 0o644,
@@ -123,11 +129,13 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let dir = root.join(files.esp.parent().unwrap());
     // Supply sources and a packaged app as ordinary files, outside both catalogue roots.
     let mut sys = image.sys().ok_or("missing test sys volume")?.to_vec();
-    sys.extend(if editor {
-        editor_files(root, guest)?
-    } else {
-        fixtures(root, guest, &dir)?
-    });
+    let memory = crate::desktop_memory::selected();
+    if editor {
+        sys.extend(editor_files(root, guest)?);
+    }
+    if !editor || memory == crate::desktop_memory::Memory::EightGiB {
+        sys.extend(fixtures(root, guest, &dir, editor)?);
+    }
     let disk = root.join(&files.disk);
     kura::sync_sys(&disk, &sys, kura::now_ns())?;
     let monitor = dir.join(MONITOR_SOCKET);
@@ -146,7 +154,6 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let action = shot("action");
     let system = shot("system");
     let captures = ["rust-fude", "c-fude", "rust-launcher", "c-launcher"].map(shot);
-    let memory = crate::desktop_memory::selected();
     let mut steps = boot_checks(memory, crate::gpu::enabled());
     steps.extend([
         Await {
@@ -749,6 +756,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 .arg(format!("unix:{},server,nowait", monitor.display()));
             let after_reboot = shot("after-reboot");
             let guest_edit = shot("guest-edit");
+            let alongside = shot("alongside");
             let idle_before = shot("idle-before");
             let idle_after = shot("idle-after");
             let mut resume = boot_checks(memory, crate::gpu::enabled());
@@ -866,6 +874,27 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     Type("hello.rs\n"),
                     Pause(1500),
                     Monitor(&guest_edit),
+                    // Run a separately packaged SDK project beside Edit and
+                    // Suzuri. A stale terminal repaint cannot satisfy both
+                    // the third mapping and Sketch's distinct frame size.
+                    Monitor("sendkey meta_l-tab"),
+                    Pause(600),
+                    Type("app install /sys/share/test/Sketch.app && app run Sketch\n"),
+                    Await {
+                        tag: "windowd",
+                        text: "capacity peak Usage { roots: 3, children: 0, mapped: 3,",
+                    },
+                    Expect {
+                        tag: "windowd",
+                        text: "size=400x200 serial=1",
+                    },
+                    Pause(500),
+                    Monitor(&alongside),
+                    Monitor("sendkey meta_l-esc"),
+                    Pause(300),
+                    Monitor("sendkey c"),
+                    Expect { tag: "windowd", text: "retired launch" },
+                    Pause(500),
                     // Ask the administrator on an independent console for
                     // two snapshots of the quiescent, hidden guest editor.
                     Monitor("sendkey ctrl-alt-f1"),

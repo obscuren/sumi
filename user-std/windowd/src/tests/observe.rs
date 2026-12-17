@@ -301,3 +301,72 @@ fn queued_pick_cancels_when_only_pick_authority_is_revoked() {
     assert!(answer.items.is_empty());
     assert_eq!(o.query(&d, 1, &sub()).unwrap().unwrap().items[0].id, 9);
 }
+
+#[test]
+fn picked_process_uses_the_admitted_owner_even_when_titles_match() {
+    use sumi_proto::{Stamp, input::BUTTON, window::admission::Binding};
+    let (mut d, l) = mapped();
+    let binding = Binding {
+        generation: l.generation,
+        launch: 42,
+        pid: (1 << 32) + 77,
+        app: 12,
+        uid: 3,
+    };
+    let sender = Stamp {
+        pid: binding.pid,
+        app: binding.app,
+        uid: binding.uid,
+        ..Default::default()
+    };
+    assert!(binding.matches(&sender));
+    assert!(!binding.matches(&Stamp { app: 13, ..sender }));
+    assert!(!binding.matches(&Stamp { pid: 77, ..sender }));
+    assert!(!binding.matches(&Stamp { uid: 4, ..sender }));
+    d.owners.insert(
+        9,
+        Owner {
+            app: binding.app,
+            pid: binding.pid,
+            uid: binding.uid,
+        },
+    );
+    let mut image = d.scene.unwrap().layers.top().unwrap().image;
+    image.surface = 10;
+    image.geometry.content.x += 400;
+    d.publish(&l, image, "Window", vec![0; 480 * 300]).unwrap();
+    d.owners.insert(
+        10,
+        Owner {
+            app: 13,
+            pid: 77,
+            uid: 4,
+        },
+    );
+    assert!(d.focused(10));
+    let scene = d.scene.as_mut().unwrap();
+    scene.x = 143;
+    scene.y = 140;
+    let mut o = observer();
+    o.grants.fields = FIELDS;
+    o.grants.pick = true;
+    o.check(
+        1,
+        &Observe {
+            query: PICK,
+            fields: FIELDS,
+            ..sub()
+        },
+    )
+    .unwrap();
+    d.start_pick(27, FIELDS).unwrap();
+    d.input(&l, &super::batch(1, &[(BUTTON, 1, 1), (BUTTON, 1, 0)]));
+    let (fields, id) = d.controls.answers.remove(&27).unwrap();
+    let answer = o.pick(&d, 1, fields, id).unwrap();
+    assert_eq!(answer.reason, PICKED);
+    assert_eq!(answer.items.len(), 1);
+    let item = &answer.items[0];
+    assert_eq!(item.id, 9);
+    assert_eq!(item.app, Some(sender.app));
+    assert_eq!(item.process, Some((sender.pid, sender.uid)));
+}

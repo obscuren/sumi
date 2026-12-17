@@ -223,14 +223,7 @@ impl Window {
             deadline_after(TIMEOUT),
         )
         .map_err(from_error)?;
-        let welcome = Welcome::decode(&buf[..reply.bytes as usize])?;
-        if ordered
-            && welcome.features & (FEATURE_INPUT | FEATURE_ORDERED)
-                != (FEATURE_INPUT | FEATURE_ORDERED)
-            || alpha && welcome.features & FEATURE_ALPHA == 0
-        {
-            return Err(sumi_proto::UNSUPPORTED);
-        }
+        let welcome = super::decode_welcome(&buf[..reply.bytes as usize], alpha, ordered)?;
         let n = CreateSurface {
             role: NORMAL,
             width: w,

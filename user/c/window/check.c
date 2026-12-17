@@ -13,6 +13,8 @@ static size_t observed;
 static void ready(SumiApplication *app, void *ctx) {
     (void)ctx;
     window = sumi_window_create(app, "Hello", 400, 200);
+    /* V1 must reject a second window without disturbing the first. */
+    if (window && sumi_window_create(app, "Extra", 400, 200)) failed = 1;
     if (!window || sumi_window_show(window)) failed = 1;
 }
 static void event(SumiApplication *app, const SumiEvent *e, void *ctx) {
