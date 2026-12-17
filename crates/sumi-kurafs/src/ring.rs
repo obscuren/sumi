@@ -328,6 +328,8 @@ pub(crate) struct Found {
     /// Requirements from all counting copies, including those omitted
     /// from `slots` when another copy of the same commit was seen first.
     pub(crate) incompat: u64,
+    /// Intersection before deduplication. No counting slots prove no features.
+    pub(crate) common_incompat: u64,
     pub(crate) ro_compat: u64,
     /// The copies of each position whose read failed with `Io` (`unread[copy][pos]`).
     pub(crate) unread: [[bool; RING_SLOTS]; COPIES],
@@ -387,11 +389,13 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
     ring.cursor = None;
     let mut slots = BTreeMap::new();
     let mut incompat = 0;
+    let mut common_incompat = u64::MAX;
     let mut ro_compat = 0;
     if let Some(newest) = ring.newest() {
         for (copy, pos, slot) in valid {
             if ring.counts(copy, pos, newest.commit).is_some() {
                 incompat |= slot.incompat;
+                common_incompat &= slot.incompat;
                 ro_compat |= slot.ro_compat;
                 slots.entry(slot.commit).or_insert(slot);
             }
@@ -399,6 +403,7 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
     }
     Ok(Found {
         ring,
+        common_incompat: if slots.is_empty() { 0 } else { common_incompat },
         slots,
         incompat,
         ro_compat,

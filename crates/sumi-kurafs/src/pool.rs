@@ -257,7 +257,18 @@ pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO
     | crate::snapshot::spans::PURGE_RO
     | crate::recovery::RECOVERY_RO;
 /// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
-pub(crate) const KNOWN_INCOMPAT: u64 = 0;
+const KNOWN_INCOMPAT: u64 = 0;
+const REQUIRED_INCOMPAT: u64 = 0;
+
+/// All declared features must be known and every counting copy must
+/// declare every feature required by the label revision.
+pub(crate) fn supports_incompat(union: u64, intersection: u64) -> bool {
+    features_match(union, intersection, KNOWN_INCOMPAT, REQUIRED_INCOMPAT)
+}
+
+pub(crate) fn features_match(union: u64, intersection: u64, known: u64, required: u64) -> bool {
+    union & !known == 0 && intersection & required == required
+}
 
 /// A `TY_PENDING` item as open reads it: the commit it was freed in, its sequence number, its
 /// extents `(addr, blocks, flags)`.
@@ -612,7 +623,7 @@ impl<D: Disk> Pool<D> {
             .clone();
         // A writable rewind can erase newer roots. Check every retained
         // copy before loading trees, repairing blocks or dropping slots.
-        if found.incompat & !KNOWN_INCOMPAT != 0
+        if !supports_incompat(found.incompat, found.common_incompat)
             || (mode == Mode::ReadWrite && found.ro_compat & !KNOWN_RO_COMPAT != 0)
         {
             return Err(OpenError::Unsupported);

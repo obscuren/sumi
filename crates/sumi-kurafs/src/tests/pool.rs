@@ -1743,7 +1743,7 @@ fn opening_or_rewinding_checks_all_counting_slot_copies() {
             )
             .unwrap();
             disk.flush().unwrap();
-            let writes = disk.writes();
+            disk.start_attempts();
             assert_eq!(
                 Pool::open_at(&mut disk, 0, Mode::ReadWrite).err(),
                 Some(OpenError::Unsupported)
@@ -1756,7 +1756,87 @@ fn opening_or_rewinding_checks_all_counting_slot_copies() {
                 Pool::open(&mut disk, Mode::ReadOnly).err(),
                 incompatible.then_some(OpenError::Unsupported)
             );
-            assert_eq!(disk.writes(), writes);
+            assert_only_reads(&mut disk);
         }
     }
+}
+
+fn assert_only_reads(disk: &mut SimDisk) {
+    let attempts = disk.take_attempts();
+    assert!(!attempts.is_empty());
+    assert!(
+        attempts
+            .iter()
+            .all(|op| matches!(op, crate::sim::Attempt::Read(..)))
+    );
+}
+
+#[test]
+fn previous_revision_labels_prevent_open_and_rewind() {
+    use crate::format::Label;
+    let mut pool = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    pool.commit(S).unwrap();
+    let mut disk = pool.into_disk();
+    let mut label = Label::decode(disk.image()[..BLOCK].try_into().unwrap()).unwrap();
+    let current = label.encode();
+    label.version -= 1;
+    let previous = label.encode();
+    for (primary, twin) in [
+        (&current, &previous),
+        (&previous, &current),
+        (&previous, &previous),
+    ] {
+        disk.write(0, primary).unwrap();
+        disk.write(POOL - BLOCK as u64, twin).unwrap();
+        disk.flush().unwrap();
+        disk.start_attempts();
+        for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+            assert_eq!(
+                Pool::open(&mut disk, mode).err(),
+                Some(OpenError::Unsupported)
+            );
+            assert_eq!(
+                Pool::open_at(&mut disk, 0, mode).err(),
+                Some(OpenError::Unsupported)
+            );
+        }
+        assert_only_reads(&mut disk);
+    }
+}
+
+#[test]
+fn required_feature_must_appear_in_every_counting_copy() {
+    // Simulate the Stage 6 mandatory bit even before the writer starts emitting it.
+    const REQUIRED: u64 = 1;
+    let pool = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut disk = with_slot(pool.into_disk().image(), 0, &|slot| {
+        slot.incompat |= REQUIRED
+    });
+    let all = crate::ring::read_ring(&mut disk, POOL_BLOCKS).unwrap();
+    let supported = |r: &crate::ring::Found| {
+        crate::pool::features_match(r.incompat, r.common_incompat, REQUIRED, REQUIRED)
+    };
+    assert!(supported(&all));
+
+    // Remove the declaration only from the second copy. Deduplicating by
+    // commit before taking the intersection would hide this mismatch.
+    let mut slot = read_slot(&mut disk, POOL_BLOCKS, 1, 0).unwrap();
+    slot.incompat &= !REQUIRED;
+    disk.write(
+        slot_block(POOL_BLOCKS, 1, 0) * BLOCK as u64,
+        &slot.encode().unwrap(),
+    )
+    .unwrap();
+    disk.flush().unwrap();
+    disk.start_attempts();
+    let mixed = crate::ring::read_ring(&mut disk, POOL_BLOCKS).unwrap();
+    assert_eq!(mixed.incompat & REQUIRED, REQUIRED);
+    assert!(!supported(&mixed));
+    for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+        assert_eq!(
+            Pool::open(&mut disk, mode).err(),
+            Some(OpenError::Unsupported)
+        );
+    }
+    assert_only_reads(&mut disk);
 }

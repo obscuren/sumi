@@ -42,6 +42,7 @@ pub const SLOT_MAGIC: [u8; 8] = *b"KURAFS\0S";
 pub const NODE_MAGIC: [u8; 4] = *b"KRND";
 
 pub mod history;
+pub mod ledger;
 
 /// Development layout revision. This is separate from the KuraFS product version.
 pub const FORMAT_VERSION: u32 = 0x0001_0005;

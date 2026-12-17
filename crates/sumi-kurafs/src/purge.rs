@@ -13,7 +13,7 @@ use crate::{
         history::{Kind, Shared, clear_fence, fence_blocks},
     },
     object::Inode,
-    pool::{KNOWN_INCOMPAT, KNOWN_RO_COMPAT},
+    pool::{KNOWN_RO_COMPAT, supports_incompat},
     ring::{RECENT_SLOTS, RING_SLOTS, recent_pos, slot_block},
     volume::tree_id,
 };
@@ -101,7 +101,7 @@ fn census(d: &mut impl Disk) -> Result<Census, Error> {
         let digest = blake3::hash(&a);
         if slot.encode()? != a
             || slot.ro_compat & !KNOWN_RO_COMPAT != 0
-            || slot.incompat & !KNOWN_INCOMPAT != 0
+            || !supports_incompat(slot.incompat, slot.incompat)
             || slot.compat != 0
             || (pos < RECENT_SLOTS && recent_pos(slot.commit) != pos)
             || commits
