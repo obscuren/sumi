@@ -8,7 +8,7 @@ use crate::{
     data::{decode_extent, extent_key},
     format::{KIND_DATA, STAGE6},
     health::Cut,
-    pool::checked_header,
+    pool::{Charge, checked_header},
     snapshot::View,
     store::Rewrite,
 };
@@ -34,8 +34,8 @@ pub enum RepairProgress {
 }
 
 enum Proof {
-    Stale,
-    Current(Option<Source>),
+    Current(Option<Box<Source>>, Option<Charge>),
+    Refused(RepairProgress),
 }
 
 struct Job {
@@ -95,10 +95,10 @@ impl RepairWorker {
                             let mut volumes =
                                 view.vols.live.iter().filter(|(_, v)| v.uuid == file.volume);
                             let Some((&id, _)) = volumes.next() else {
-                                return Ok(Proof::Stale);
+                                return Ok(Proof::Refused(RepairProgress::Stale));
                             };
                             if volumes.next().is_some() {
-                                return Ok(Proof::Stale);
+                                return Ok(Proof::Refused(RepairProgress::Stale));
                             }
                             Some((id, file))
                         }
@@ -106,10 +106,35 @@ impl RepairWorker {
                     };
                     let fallback = view.repair_authority(&f.pointer, identity).await?;
                     match view.confirm_file(request, identity.map(|(id, _)| id)) {
-                        Ok(()) => Ok(Proof::Current(fallback)),
-                        Err(Error::Busy | Error::NotFound) => Ok(Proof::Stale),
-                        Err(e) => Err(e),
+                        Ok(()) => (),
+                        Err(Error::Busy | Error::NotFound) => {
+                            return Ok(Proof::Refused(RepairProgress::Stale));
+                        }
+                        Err(e) => return Err(e),
                     }
+                    let mut charge = None;
+                    if let Some((id, file)) = identity
+                        && file.snapshot.is_none()
+                        && view
+                            .store
+                            .chunks()
+                            .excluded(f.fault.physical, u64::from(f.pointer.blocks))
+                    {
+                        charge = match view
+                            .project_evacuation(VolId(id), file, f.pointer, fallback.as_ref())
+                            .await
+                        {
+                            Ok(charge) => charge,
+                            Err(Error::Busy | Error::NoSpace) => {
+                                return Ok(Proof::Refused(RepairProgress::Blocked));
+                            }
+                            Err(Error::NotFound) => {
+                                return Ok(Proof::Refused(RepairProgress::NoSource));
+                            }
+                            Err(e) => return Err(e),
+                        };
+                    }
+                    Ok(Proof::Current(fallback.map(Box::new), charge))
                 }),
             });
         }
@@ -122,12 +147,12 @@ impl RepairWorker {
                 // pool is exclusively borrowed. No yield or foreground work.
                 pool.store.repairs.pop();
                 match result {
-                    Ok(Proof::Current(source)) => {
-                        return pool.complete_repair(request, source.as_ref());
+                    Ok(Proof::Current(source, charge)) => {
+                        return pool.complete_repair(request, source.as_deref(), charge);
                     }
-                    Ok(Proof::Stale) => {
+                    Ok(Proof::Refused(progress)) => {
                         pool.store.repairs.require_rescan();
-                        return Ok(RepairProgress::Stale);
+                        return Ok(progress);
                     }
                     Err(e) => {
                         // This was an ownership or admission failure on an
@@ -232,6 +257,7 @@ impl<D: Disk> Pool<D> {
         &mut self,
         request: Request,
         source: Option<&Source>,
+        charge: Option<Charge>,
     ) -> Result<RepairProgress, Error> {
         let f = request.finding;
         if Cut::of(self)? != request.cut
@@ -256,7 +282,7 @@ impl<D: Disk> Pool<D> {
             let Some(file) = f.file.filter(|f| f.snapshot.is_none()) else {
                 return Ok(RepairProgress::Blocked);
             };
-            return match self.evacuate_live(file, f.pointer, source) {
+            return match self.evacuate_live(file, f.pointer, source, charge) {
                 Ok(_) => Ok(RepairProgress::Relocated),
                 Err(Error::Busy | Error::NoSpace) if !self.failed => Ok(RepairProgress::Blocked),
                 Err(Error::NotFound) if !self.failed => Ok(RepairProgress::NoSource),

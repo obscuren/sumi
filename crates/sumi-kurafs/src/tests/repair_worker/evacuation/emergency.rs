@@ -7,7 +7,10 @@ use crate::{
 };
 
 fn pressured(blocked_stripe: Option<u64>) -> Job {
-    let mut job = queued();
+    pressure(queued(), blocked_stripe)
+}
+
+fn pressure(mut job: Job, blocked_stripe: Option<u64>) -> Job {
     let map = job.pool.store.chunks();
     let cb = map.chunk_blocks();
     let base = BLOCKS - DATA_TAIL - 4 * cb;
@@ -227,7 +230,26 @@ fn a_partial_emergency_pair_blocks_before_either_copy_is_written() {
 
 #[test]
 fn a_dropped_emergency_copy_leaves_no_claim_and_retry_rechecks_both_stripes() {
-    let mut job = pressured(None);
+    dropped_copy(pressured(None));
+}
+
+#[test]
+fn capped_emergency_rechecks_charge_and_retries_after_a_lost_copy() {
+    let mut job = queued();
+    job.pool
+        .set_limits(
+            job.vol,
+            crate::quota::Limits {
+                limit: 32 * PAGE,
+                ..Default::default()
+            },
+            S,
+        )
+        .unwrap();
+    dropped_copy(pressure(job, None));
+}
+
+fn dropped_copy(mut job: Job) {
     let old = pointer(&mut job);
     let prior = job.pool.last_commit();
     let cb = job.pool.store.chunks().chunk_blocks();

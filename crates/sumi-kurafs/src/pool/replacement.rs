@@ -2,10 +2,168 @@
 //! ownership stay in an isolated trial until the final batch is known.
 
 use super::*;
-use crate::repair::fallback::Source;
-use crate::{FileRange, VolId};
+use crate::{
+    FileRange, VolId,
+    check::checkpoint,
+    quota::{Limits, Trial},
+    repair::fallback::Source,
+};
+
+/// A checked charge for one exact trial. The writer must produce the
+/// same slot and every byte of the same write set before using it.
+pub(crate) struct Charge {
+    volume: VolId,
+    limits: Limits,
+    after: u64,
+    emergency: bool,
+    digest: blake3::Hash,
+}
+
+impl Pool<Trial<'_>> {
+    fn stage_evacuation(
+        &mut self,
+        vol: VolId,
+        file: FileRange,
+        from: BlockPtr,
+        kind: ChunkKind,
+        bytes: &[u8],
+        emergency: bool,
+    ) -> Result<BlockPtr, Error> {
+        if emergency {
+            self.store.space_mut().begin_emergency(kind)?;
+        }
+        self.replace_extent(vol, file.object, file.offset, from, kind, bytes)
+    }
+
+    /// Only a replacement can change a volume tree. Policy and job
+    /// records change pool metadata alone. Derive which volume needs
+    /// admission from the trial, before the volume phase cleans it.
+    fn stage_owners(&mut self, n: u64) -> Result<Option<VolId>, Error> {
+        if self.has_background_work() || !self.uncommitted() {
+            return Err(Error::Busy);
+        }
+        let mut changed = self.vols.live.iter().filter_map(|(&id, vol)| {
+            (vol.tree.is_dirty() || !vol.data.is_empty() || !vol.let_go.is_empty())
+                .then_some(VolId(id))
+        });
+        let volume = changed.next();
+        if changed.next().is_some() {
+            return Err(Error::Busy);
+        }
+        self.step_work(n)?;
+        self.write_owners(n)?;
+        Ok(volume)
+    }
+
+    fn finish_maintenance(
+        &mut self,
+        n: u64,
+        time: u64,
+        charged: Option<(VolId, u64)>,
+    ) -> Result<blake3::Hash, Error> {
+        if self.ro_compat & crate::format::history::POLICY_RO != 0 {
+            self.install_maintenance_policy(charged)?;
+        }
+        if !self.write_metadata(n)? {
+            return Err(Error::Invalid);
+        }
+        self.store.space_mut().end_emergency();
+        self.store.space_mut().set_logging(false);
+        // Preflight bootstrap size and commit room without shortening history.
+        let slot = self.slot(n, time)?.encode()?;
+        if !self.store.space().publication_room() {
+            return Err(Error::NoSpace);
+        }
+        Ok(blake3::hash(&slot))
+    }
+}
+
+fn seal(slot: blake3::Hash, writes: &BTreeMap<u64, Vec<u8>>) -> blake3::Hash {
+    let mut digest = blake3::Hasher::new();
+    digest.update(slot.as_bytes());
+    for (offset, bytes) in writes {
+        digest.update(&offset.to_le_bytes());
+        digest.update(&(bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    digest.finalize()
+}
 
 impl<D: Disk> Pool<D> {
+    /// The caller measured prior ownership at the same cut. Only the
+    /// disposable overlay can write, never the suspended disk clone.
+    pub(crate) async fn project_charge(
+        &mut self,
+        volume: VolId,
+        prior: u64,
+        change: impl FnOnce(&mut Pool<Trial<'_>>) -> Result<(), Error>,
+    ) -> Result<Charge, Error> {
+        if self.mode != Mode::ReadOnly || !self.store.is_read_only() {
+            return Err(Error::Invalid);
+        }
+        let limits = self.limits(volume)?;
+        let n = self.next_commit()?;
+        let time = self.time;
+        checkpoint().await;
+        let mut trial = self.trial();
+        trial.mode = Mode::ReadWrite;
+        change(&mut trial)?;
+        let emergency = trial.store.space().using_emergency();
+        if trial.stage_owners(n)? != Some(volume) {
+            return Err(Error::Busy);
+        }
+        let after = trial.measure_steps(volume).await?.charged();
+        if limits.limit != 0 && after > limits.limit.max(prior) {
+            return Err(Error::NoSpace);
+        }
+        checkpoint().await;
+        let slot = trial.finish_maintenance(n, time, Some((volume, after)))?;
+        let digest = seal(slot, &trial.store.disk_mut().take_writes());
+        checkpoint().await;
+        Ok(Charge {
+            volume,
+            limits,
+            after,
+            emergency,
+            digest,
+        })
+    }
+
+    pub(crate) async fn project_evacuation(
+        &mut self,
+        volume: VolId,
+        file: FileRange,
+        from: BlockPtr,
+        source: Option<&Source>,
+    ) -> Result<Option<Charge>, Error> {
+        let limits = self.limits(volume)?;
+        if limits.limit == 0 && limits.reserve == 0 {
+            return Ok(None);
+        }
+        let prior = if limits.limit == 0 {
+            0
+        } else {
+            self.measure_steps(volume).await?.charged()
+        };
+        let (vol, kind, bytes) = self.evacuation_source(file, from, source)?;
+        if vol != volume {
+            return Err(Error::Busy);
+        }
+        for emergency in [false, true] {
+            let result = self
+                .project_charge(vol, prior, |trial| {
+                    trial.stage_evacuation(vol, file, from, kind, &bytes, emergency)?;
+                    Ok(())
+                })
+                .await;
+            match result {
+                Err(Error::NoSpace) if !emergency => continue,
+                other => return other.map(Some),
+            }
+        }
+        Err(Error::Invalid)
+    }
+
     /// Caller holds publication serialization and has confirmed the exact
     /// cut, live file and all retained owners. Never replace a snapshot.
     pub(crate) fn evacuate_live(
@@ -13,10 +171,16 @@ impl<D: Disk> Pool<D> {
         file: FileRange,
         from: BlockPtr,
         source: Option<&Source>,
+        charge: Option<Charge>,
     ) -> Result<u64, Error> {
-        match self.evacuate_trial(file, from, source, false) {
+        self.maintenance_ready()?;
+        let emergency = charge.as_ref().is_some_and(|p| p.emergency);
+        let proven = charge.is_some();
+        match self.evacuate_trial(file, from, source, emergency, charge) {
             // No writes from a refused trial. Never retry a failed publication.
-            Err(Error::NoSpace) if !self.failed => self.evacuate_trial(file, from, source, true),
+            Err(Error::NoSpace) if !proven && !self.failed => {
+                self.evacuate_trial(file, from, source, true, None)
+            }
             other => other,
         }
     }
@@ -27,8 +191,21 @@ impl<D: Disk> Pool<D> {
         from: BlockPtr,
         source: Option<&Source>,
         emergency: bool,
+        charge: Option<Charge>,
     ) -> Result<u64, Error> {
-        self.maintenance_ready()?;
+        let (vol, kind, bytes) = self.evacuation_source(file, from, source)?;
+        self.publish_verified(None, charge, |trial| {
+            let to = trial.stage_evacuation(vol, file, from, kind, &bytes, emergency)?;
+            Ok(Some((to, bytes)))
+        })
+    }
+
+    fn evacuation_source(
+        &mut self,
+        file: FileRange,
+        from: BlockPtr,
+        source: Option<&Source>,
+    ) -> Result<(VolId, ChunkKind, Vec<u8>), Error> {
         if file.snapshot.is_some() {
             return Err(Error::Busy);
         }
@@ -62,19 +239,7 @@ impl<D: Disk> Pool<D> {
             Err(why) => return Err(damaged(from.addr, why)),
         };
 
-        let cap = self.limits(vol)?.limit;
-        let prior = if cap == 0 {
-            0
-        } else {
-            self.volume_usage(vol, self.last)?.charged()
-        };
-        self.publish_verified(None, (cap != 0).then_some((vol, prior.max(cap))), |trial| {
-            if emergency {
-                trial.store.space_mut().begin_emergency(kind)?;
-            }
-            let to = trial.replace_extent(vol, file.object, file.offset, from, kind, &bytes)?;
-            Ok(Some((to, bytes)))
-        })
+        Ok((vol, kind, bytes))
     }
 
     pub(crate) fn maintenance_ready(&self) -> Result<(), Error> {
@@ -101,10 +266,8 @@ impl<D: Disk> Pool<D> {
     pub(crate) fn publish_verified(
         &mut self,
         now: Option<u64>,
-        limit: Option<(VolId, u64)>,
-        change: impl FnOnce(
-            &mut Pool<crate::quota::Trial<'_>>,
-        ) -> Result<Option<(BlockPtr, Vec<u8>)>, Error>,
+        charge: Option<Charge>,
+        change: impl FnOnce(&mut Pool<Trial<'_>>) -> Result<Option<(BlockPtr, Vec<u8>)>, Error>,
     ) -> Result<u64, Error> {
         self.maintenance_ready()?;
         let n = self.next_commit()?;
@@ -112,21 +275,26 @@ impl<D: Disk> Pool<D> {
         let mut trial = self.trial();
         let data = change(&mut trial)?;
         let emergency = trial.store.space().using_emergency();
-        trial.materialise()?;
-        trial.store.space_mut().end_emergency();
-        trial.store.space_mut().set_logging(false);
-        if let Some((vol, max)) = limit
-            && trial.measure(vol)?.charged() > max
-        {
-            return Err(Error::NoSpace);
+        let volume = trial.stage_owners(n)?;
+        if data.is_some() != volume.is_some() {
+            return Err(Error::Busy);
         }
-        // Check bootstrap size, commit room and the full destination
-        // before any physical write. Do not shorten history to make room.
-        trial.slot(n, time)?.encode()?;
-        if !trial.store.space().publication_room() {
-            return Err(Error::NoSpace);
+        let expected = match volume {
+            Some(v) => {
+                let limits = trial.limits(v)?;
+                (limits.limit != 0 || limits.reserve != 0).then_some((v, limits, emergency))
+            }
+            None => None,
+        };
+        if charge.as_ref().map(|p| (p.volume, p.limits, p.emergency)) != expected {
+            return Err(Error::Busy);
         }
+        let slot =
+            trial.finish_maintenance(n, time, charge.as_ref().map(|p| (p.volume, p.after)))?;
         let writes = trial.store.disk_mut().take_writes();
+        if charge.is_some_and(|p| p.digest != seal(slot, &writes)) {
+            return Err(Error::Busy);
+        }
         if writes.is_empty() {
             return Err(Error::Invalid);
         }
@@ -253,10 +421,7 @@ impl<D: Disk> Pool<D> {
     }
 
     fn write_replacement(&mut self, writes: &BTreeMap<u64, Vec<u8>>) -> Result<(), Error> {
-        if checked_header(self.store.disk_mut()) != Ok(self.label) {
-            return Err(Error::ReadOnly);
-        }
-        self.confirm_ledger(Mode::ReadWrite)?;
+        self.check_publication_guard()?;
         for (&off, data) in writes {
             self.store
                 .disk_mut()
@@ -275,9 +440,14 @@ impl<D: Disk> Pool<D> {
                 return Err(Error::Disk(DiskError::Io));
             }
         }
-        if checked_header(self.store.disk_mut()) != Ok(self.label) {
-            return Err(Error::ReadOnly);
+        self.check_publication_guard()
+    }
+
+    fn check_publication_guard(&mut self) -> Result<(), Error> {
+        match checked_header(self.store.disk_mut()) {
+            Ok(label) if label == self.label => self.confirm_ledger(Mode::ReadWrite),
+            Err(OpenError::Disk(e)) => Err(Error::Disk(e)),
+            _ => Err(Error::ReadOnly),
         }
-        self.confirm_ledger(Mode::ReadWrite)
     }
 }

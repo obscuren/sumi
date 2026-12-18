@@ -1,7 +1,10 @@
-//! A conversion owns no writable state between dispatch turns. Reopen,
+//! A conversion owns no writable disk between dispatch turns. Reopen,
 //! publication, cancellation and a different policy all invalidate a scan.
 use super::{Conversion, Preview};
-use crate::{BLOCK, Disk, Error, FileRange, Pool, VolId, format::BlockPtr, health::Cut};
+use crate::{
+    BLOCK, Disk, Error, FileRange, Pool, VolId, format::BlockPtr, health::Cut, pool::Charge,
+    quota::Trial, store::Copies,
+};
 use alloc::{boxed::Box, sync::Arc};
 use core::{
     future::Future,
@@ -21,13 +24,53 @@ pub enum ConversionProgress {
     Complete,
 }
 
+impl Conversion {
+    fn advance(self, file: FileRange, from: BlockPtr) -> Result<Self, Error> {
+        Ok(Self {
+            object: file.object,
+            offset: file.offset,
+            extents: self.extents.checked_add(1).ok_or(Error::Invalid)?,
+            bytes: self
+                .bytes
+                .checked_add(u64::from(from.blocks) * BLOCK as u64)
+                .ok_or(Error::Invalid)?,
+            ..self
+        })
+    }
+
+    fn stage(
+        self,
+        trial: &mut Pool<Trial<'_>>,
+        v: VolId,
+        from: BlockPtr,
+        bytes: &[u8],
+    ) -> Result<BlockPtr, Error> {
+        let kind = trial.data_kind(v)?;
+        let to = trial.replace_extent(v, self.object, self.offset, from, kind, bytes)?;
+        trial.stage_conversion(v, Some(self), crate::allocator::Purpose::Normal)?;
+        Ok(to)
+    }
+}
+
+enum Projection {
+    Ready(Option<Charge>),
+    // A transient failure in the isolated view is still adverse
+    // evidence. Only the live queue is bound to the current session.
+    Fault(Copies),
+}
+
+struct Proof {
+    report: Preview,
+    projection: Projection,
+}
+
 struct Job {
     session: Arc<()>,
     epoch: u64,
     id: VolId,
     expected: Conversion,
     cut: Cut,
-    proof: Pin<Box<dyn Future<Output = Result<Preview, Error>>>>,
+    proof: Pin<Box<dyn Future<Output = Result<Proof, Error>>>>,
 }
 
 /// Each step polls a bounded number of ownership checkpoints and
@@ -86,13 +129,40 @@ impl ConversionWorker {
                 expected,
                 cut: Cut::of(pool)?,
                 proof: Box::pin(async move {
-                    let report = view.conversion_coverage(v, false).await?;
-                    if report.remaining_extents != 0 {
-                        return Ok(report);
+                    let mut report = view.conversion_coverage(v, false).await?;
+                    let mut charge = None;
+                    let limits = report.usage.limits;
+                    if report.remaining_extents == 0 {
+                        // A matching profile alone cannot certify completion.
+                        // Verify every live data copy on the final pass.
+                        report = view.conversion_coverage(v, true).await?;
+                    } else if (limits.limit != 0 || limits.reserve != 0)
+                        && report.excluded_extents == 0
+                        && let Some((file, from)) = report.first
+                    {
+                        let observed = view.conversion_source(v, file, from)?;
+                        if observed.faults.iter().any(Option::is_some) {
+                            return Ok(Proof {
+                                report,
+                                projection: Projection::Fault(observed),
+                            });
+                        }
+                        let bytes = observed
+                            .bytes
+                            .map_err(|why| crate::pool::damaged(from.addr, why))?;
+                        let next = expected.advance(file, from)?;
+                        charge = Some(
+                            view.project_charge(v, report.usage.charged(), |trial| {
+                                next.stage(trial, v, from, &bytes)?;
+                                Ok(())
+                            })
+                            .await?,
+                        );
                     }
-                    // A matching profile alone cannot certify completion.
-                    // Verify every live data copy on the final pass.
-                    view.conversion_coverage(v, true).await
+                    Ok(Proof {
+                        report,
+                        projection: Projection::Ready(charge),
+                    })
                 }),
             });
         }
@@ -101,7 +171,8 @@ impl ConversionWorker {
         for _ in 0..budget {
             if let Poll::Ready(proof) = job.proof.as_mut().poll(&mut cx) {
                 self.job = None;
-                let report = match proof {
+                let Proof { report, projection } = match proof {
+                    Err(Error::NoSpace) => return Ok(P::NoSpace),
                     Ok(r) => r,
                     Err(Error::Busy) => {
                         pool.store.repairs.require_rescan();
@@ -113,7 +184,7 @@ impl ConversionWorker {
                     }
                 };
                 // No yield until the new mapping and cursor are durable.
-                return match pool.convert_one(v, expected, report) {
+                return match pool.convert_one(v, expected, report, projection) {
                     Err(Error::NoSpace) if !pool.failed => Ok(P::NoSpace),
                     Err(Error::Busy) if !pool.failed => Ok(P::Blocked),
                     Err(e @ (Error::Disk(crate::DiskError::Gone) | Error::Damaged(_))) => {
@@ -134,6 +205,7 @@ impl<D: Disk> Pool<D> {
         v: VolId,
         expected: Conversion,
         report: Preview,
+        projection: Projection,
     ) -> Result<ConversionProgress, Error> {
         use ConversionProgress as P;
         if self.conversion(v)? != Some(expected)
@@ -158,25 +230,22 @@ impl<D: Disk> Pool<D> {
             })?;
             return Ok(P::Complete);
         };
-        let limit = self.limits(v)?.limit;
-        let ceiling = (limit != 0).then_some((v, limit.max(report.usage.charged())));
-        let Some(bytes) = self.conversion_source(v, file, from)? else {
+        let (charge, observed) = match projection {
+            Projection::Ready(charge) => (charge, self.conversion_source(v, file, from)?),
+            Projection::Fault(observed) => (None, observed),
+        };
+        if observed.faults.iter().any(Option::is_some) {
+            for fault in observed.faults.into_iter().flatten() {
+                self.store.repairs.observe(from, fault, Some(file));
+            }
             return Ok(P::Blocked);
-        };
-        let next = Conversion {
-            object: file.object,
-            offset: file.offset,
-            extents: expected.extents.checked_add(1).ok_or(Error::Invalid)?,
-            bytes: expected
-                .bytes
-                .checked_add(u64::from(from.blocks) * BLOCK as u64)
-                .ok_or(Error::Invalid)?,
-            ..expected
-        };
-        let kind = self.data_kind(v)?;
-        self.publish_verified(None, ceiling, |trial| {
-            let to = trial.replace_extent(v, file.object, file.offset, from, kind, &bytes)?;
-            trial.stage_conversion(v, Some(next), crate::allocator::Purpose::Normal)?;
+        }
+        let bytes = observed
+            .bytes
+            .map_err(|why| crate::pool::damaged(from.addr, why))?;
+        let next = expected.advance(file, from)?;
+        self.publish_verified(None, charge, |trial| {
+            let to = next.stage(trial, v, from, &bytes)?;
             Ok(Some((to, bytes)))
         })?;
         Ok(P::Converted(next))
@@ -187,7 +256,7 @@ impl<D: Disk> Pool<D> {
         v: VolId,
         file: FileRange,
         from: BlockPtr,
-    ) -> Result<Option<alloc::vec::Vec<u8>>, Error> {
+    ) -> Result<Copies, Error> {
         let stat = self.stat(v, file.object)?;
         if file.snapshot.is_some()
             || stat.data_gen != file.data_generation
@@ -198,18 +267,8 @@ impl<D: Disk> Pool<D> {
                 .map(|p| p.0)
                 != Some(from)
         {
-            return Ok(None);
+            return Err(Error::Busy);
         }
-        let observed = self.store.inspect_replicas(&from, None)?;
-        if observed.faults.iter().any(Option::is_some) {
-            for fault in observed.faults.into_iter().flatten() {
-                self.store.repairs.observe(from, fault, Some(file));
-            }
-            return Ok(None);
-        }
-        observed
-            .bytes
-            .map(Some)
-            .map_err(|why| crate::pool::damaged(from.addr, why))
+        self.store.inspect_replicas(&from, None)
     }
 }

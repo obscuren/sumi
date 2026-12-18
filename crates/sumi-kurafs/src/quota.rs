@@ -479,6 +479,38 @@ impl<D: Disk> Pool<D> {
     }
 
     pub(crate) fn install_policy(&mut self) -> Result<(), Error> {
+        self.install_policy_with(|pool, v, reserve| {
+            Ok(reserve
+                .saturating_sub(pool.measure(v)?.charged())
+                .div_ceil(PAGE))
+        })
+    }
+
+    /// Maintenance starts at a clean cut, advances no background work
+    /// and changes ownership in at most one volume. Keep the checked
+    /// outstanding guarantees of every other volume exactly as installed.
+    pub(crate) fn install_maintenance_policy(
+        &mut self,
+        changed: Option<(VolId, u64)>,
+    ) -> Result<(), Error> {
+        self.install_policy_with(|pool, v, reserve| {
+            if let Some((id, charged)) = changed
+                && id == v
+            {
+                return Ok(reserve.saturating_sub(charged).div_ceil(PAGE));
+            }
+            pool.policy
+                .guarantees
+                .get(&v)
+                .copied()
+                .ok_or(Error::Invalid)
+        })
+    }
+
+    fn install_policy_with(
+        &mut self,
+        mut unspent: impl FnMut(&mut Self, VolId, u64) -> Result<u64, Error>,
+    ) -> Result<(), Error> {
         let mut protected = BTreeMap::new();
         let mut pending = false;
         let mut total = 0u64;
@@ -520,8 +552,7 @@ impl<D: Disk> Pool<D> {
             return Err(Error::NoSpace);
         }
         for (&v, n) in &mut protected {
-            let use_now = self.measure(v)?.charged();
-            *n = n.saturating_sub(use_now).div_ceil(PAGE);
+            *n = unspent(self, v, *n)?;
         }
         self.store.space_mut().protect(protected.values().sum());
         self.policy.guarantees = protected;

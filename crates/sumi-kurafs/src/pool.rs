@@ -217,6 +217,7 @@
 //! `Ok`, or the one that failed if its slot went through: the owner reopens it.
 
 mod replacement;
+pub(crate) use replacement::Charge;
 
 use crate::allocator::{Need, Purpose};
 use crate::btree::{NodeCache, NodeRef, Tree};
@@ -1747,16 +1748,24 @@ impl<D: Disk> Pool<D> {
     /// what was written stays written and a second call goes on from it (the metadata phase it
     /// entered leaves a tree dirty, or the rebuilt bitmaps, so the second call enters it too).
     fn write_trees(&mut self, n: u64) -> Result<bool, Error> {
+        self.write_owners(n)?;
+        if self.ro_compat & crate::format::history::POLICY_RO != 0 {
+            self.install_policy()?;
+        }
+        self.write_metadata(n)
+    }
+
+    fn write_owners(&mut self, n: u64) -> Result<(), Error> {
         // The volume phase (volume.rs, with the file data of data.rs), before the log is on: what it
         // allocates belongs in this commit's bitmaps. On a retry it goes on from the first
         // attempt (and the dead volumes' walk is not run twice).
         self.store.space_mut().set_logging(false);
         self.write_volumes(n)?;
         self.write_ranges(n)?;
-        self.finish_history(n)?;
-        if self.ro_compat & crate::format::history::POLICY_RO != 0 {
-            self.install_policy()?;
-        }
+        self.finish_history(n)
+    }
+
+    fn write_metadata(&mut self, n: u64) -> Result<bool, Error> {
         if !self.metadata_due() {
             return Ok(false);
         }

@@ -314,3 +314,49 @@ fn out_of_range_clocks_allow_controls_without_dating_them() {
         pool = reopen(pool, cancelled);
     }
 }
+
+#[test]
+fn removal_at_either_publication_guard_cannot_publish_or_mask_an_unavailable_disk() {
+    use crate::DiskError;
+    struct Removable(SimDisk, Option<usize>);
+    impl Disk for Removable {
+        fn size(&self) -> u64 {
+            self.0.size()
+        }
+        fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+            if off == 0
+                && let Some(n) = &mut self.1
+            {
+                if *n == 0 {
+                    return Err(DiskError::Gone);
+                }
+                *n -= 1;
+            }
+            self.0.read(off, buf)
+        }
+        fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+            self.0.write(off, buf)
+        }
+        fn flush(&mut self) -> Result<(), DiskError> {
+            self.0.flush()
+        }
+    }
+    for allowed in [0, 1] {
+        let disk = Removable(fresh().into_disk(), None);
+        let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+        let initial = p.last_commit();
+        p.disk_mut().1 = Some(allowed);
+        p.disk_mut().0.start_attempts();
+        assert_eq!(p.start_scrub(OP, NOW), Err(Error::Disk(DiskError::Gone)));
+        assert!(p.is_failed());
+        let mut disk = p.into_disk().0;
+        let ops = disk.take_attempts();
+        assert_eq!(
+            ops.iter().any(|op| matches!(op, Attempt::Write(..))),
+            allowed == 1
+        );
+        let reopened = Pool::open(disk, Mode::ReadWrite).unwrap();
+        assert_eq!(reopened.last_commit(), initial);
+        assert!(reopened.scrub_status().is_none());
+    }
+}
