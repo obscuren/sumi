@@ -23,7 +23,7 @@ const PAGE: u64 = BLOCK as u64;
 const BATCH: usize = 32;
 
 /// The pointer's own chunk decides its charge even after a policy change.
-fn bytes(map: &ChunkMap, p: BlockPtr) -> u64 {
+pub(crate) fn bytes(map: &ChunkMap, p: BlockPtr) -> u64 {
     let single = p.kind == KIND_DATA
         && !(crate::format::STAGE6
             && map
@@ -169,6 +169,9 @@ impl Cuts {
 #[derive(Default, Clone)]
 pub(crate) struct State {
     pub(crate) preview: bool,
+    /// Only during a one-extent conversion trial. Starts with the data
+    /// delta applied, then write_volumes accounts for the changed paths.
+    pub(crate) conversion_charge: Option<(VolId, u64)>,
     pub(crate) delegated: Option<VolId>,
     pub(crate) denied: bool,
     // These indexes are derived from checked, committed roots. No
@@ -238,6 +241,48 @@ impl Disk for Trial<'_> {
 }
 
 impl<D: Disk> Pool<D> {
+    /// Credit the last live reference only if no charged snapshot keeps
+    /// it. Called before retirement, while any purge spans still exist.
+    /// The trial rejects drains, detached roots and staging up front.
+    pub(crate) fn conversion_credit(&self, v: VolId, p: BlockPtr, n: u64) -> u64 {
+        let catalogue = &self.history.catalogue;
+        if catalogue
+            .rows
+            .range((v.0, 0)..=(v.0, u64::MAX))
+            .any(|(_, s)| s.kind != SnapshotKind::Automatic && catalogue.holds(v.0, p, s.cut, n))
+        {
+            return 0;
+        }
+        bytes(self.store.chunks(), p)
+    }
+
+    /// A successful tree write consumes exactly one dirty node per
+    /// newly allocated DUP metadata page. Splits, merges and discarded
+    /// roots need not release the same number of old pages.
+    pub(crate) fn conversion_metadata(
+        &mut self,
+        v: VolId,
+        before: usize,
+        released: &[BlockPtr],
+        n: u64,
+    ) -> Result<(), Error> {
+        let (expected, mut charge) = self.policy.conversion_charge.ok_or(Error::Invalid)?;
+        if expected != v || !self.policy.preview {
+            return Err(Error::Invalid);
+        }
+        let added = before
+            .checked_sub(self.cache.dirty_len())
+            .ok_or(Error::Invalid)?;
+        for &p in released {
+            charge = charge
+                .checked_sub(self.conversion_credit(v, p, n))
+                .ok_or(Error::Invalid)?;
+        }
+        let added = (added as u64).checked_mul(2 * PAGE).ok_or(Error::TooBig)?;
+        self.policy.conversion_charge = Some((v, charge.checked_add(added).ok_or(Error::TooBig)?));
+        Ok(())
+    }
+
     pub fn limits(&self, v: VolId) -> Result<Limits, Error> {
         let r = &self.vol(v)?.room;
         Ok(Limits {

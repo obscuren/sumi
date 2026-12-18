@@ -2,12 +2,14 @@
 //! A cut names historical evidence only. A resumed pass always starts
 //! at zero and must verify the live cut and its retained roots anew.
 //!
-//! The 176-byte value starts with version 1, phase and six zero bytes.
+//! The 184-byte value starts with version 2, phase and six zero bytes.
 //! Pool, device and operation UUIDs occupy 8..24, 24..40 and 40..56.
 //! The start commit, attempt time and success time follow at 56, 64
 //! and 72. At 80 and 120 each cut holds a commit and 32-byte digest.
 //! Verified block and finding counts occupy 160..168 and 168..176.
-//! All integers after the UUIDs are little-endian u64.
+//! The device ledger generation the successful pass confirmed follows
+//! at 176, zero without a success. All integers after the UUIDs are
+//! little-endian u64.
 
 use crate::{
     BLOCK, DamageKind, Error, Guid,
@@ -15,7 +17,7 @@ use crate::{
 };
 
 pub(crate) const TY_SCRUB: u8 = 37;
-const SIZE: usize = 176;
+const SIZE: usize = 184;
 pub(super) const FIRST: u64 = 946_684_800_000_000_000; // 2000-01-01 UTC
 const BAD: DamageKind = DamageKind::Decode;
 
@@ -71,6 +73,10 @@ pub struct ScrubRecord {
     pub successful: Option<ScrubCut>,
     pub blocks_verified: u64,
     pub findings: u64,
+    /// Device ledger generation confirmed by the pass that produced
+    /// `successful`. A later generation names exclusions no full pass
+    /// has seen. Zero without a success.
+    pub ledger: u64,
 }
 
 impl ScrubRecord {
@@ -96,6 +102,7 @@ impl ScrubRecord {
         if self.attempt_ns.is_some_and(invalid)
             || self.success_ns.is_some_and(invalid)
             || (self.success_ns.is_some() && self.successful.is_none())
+            || (self.ledger != 0 && self.successful.is_none())
             || matches!((self.success_ns, self.attempt_ns), (Some(s), Some(a)) if s > a)
             || (matches!(self.phase, Active | Paused) && self.attempt_ns.is_some())
         {
@@ -133,7 +140,7 @@ impl ScrubRecord {
             return Err(Error::Invalid);
         }
         let mut b = [0; SIZE];
-        b[0] = 1;
+        b[0] = 2;
         b[1] = self.phase as u8;
         b[8..24].copy_from_slice(&self.pool);
         b[24..40].copy_from_slice(&self.device);
@@ -151,12 +158,13 @@ impl ScrubRecord {
         }
         b[160..168].copy_from_slice(&self.blocks_verified.to_le_bytes());
         b[168..176].copy_from_slice(&self.findings.to_le_bytes());
+        b[176..184].copy_from_slice(&self.ledger.to_le_bytes());
         Ok(b)
     }
 
     pub(crate) fn decode(key: Key, raw: &[u8], commit: u64) -> Result<Self, DamageKind> {
         let b: &[u8; SIZE] = raw.try_into().map_err(|_| BAD)?;
-        if key != Self::KEY || b[0] != 1 || b[2..8] != [0; 6] {
+        if key != Self::KEY || b[0] != 2 || b[2..8] != [0; 6] {
             return Err(BAD);
         }
         let phase = match b[1] {
@@ -181,6 +189,7 @@ impl ScrubRecord {
             successful: ScrubCut::decode(b[120..160].try_into().map_err(|_| BAD)?)?,
             blocks_verified: rd64(b, 160),
             findings: rd64(b, 168),
+            ledger: rd64(b, 176),
         };
         record.valid_at(commit).then_some(record).ok_or(BAD)
     }
@@ -214,12 +223,14 @@ mod tests {
         successful: None,
         blocks_verified: 0,
         findings: 0,
+        ledger: 0,
     };
     const CLEAN: ScrubRecord = ScrubRecord {
         phase: Phase::Clean,
         attempted: Some(CUT),
         successful: Some(CUT),
         blocks_verified: 0x0102,
+        ledger: 3,
         ..START
     };
     const UNRESOLVED: ScrubRecord = ScrubRecord {
@@ -233,8 +244,8 @@ mod tests {
 
     #[test]
     fn golden_run_keeps_prior_success_separate_from_unresolved_findings() {
-        let mut b = [0; 176];
-        b[0] = 1;
+        let mut b = [0; SIZE];
+        b[0] = 2;
         b[1] = 5;
         b[8..24].fill(1);
         b[24..40].fill(2);
@@ -248,6 +259,7 @@ mod tests {
         b[128..160].fill(4);
         b[160..162].copy_from_slice(&[2, 1]);
         b[168..170].copy_from_slice(&[4, 3]);
+        b[176] = 3;
         assert_eq!(ScrubRecord::KEY, KEY);
         assert_eq!(UNRESOLVED.encode(), Ok(b));
         assert_eq!(ScrubRecord::decode(KEY, &b, 9), Ok(UNRESOLVED));
@@ -270,7 +282,7 @@ mod tests {
         for n in (0..SIZE).chain([SIZE + 1]) {
             assert_eq!(ScrubRecord::decode(KEY, &long[..n], 9), Err(BAD));
         }
-        for (i, v) in [(0, 0), (0, 2), (1, 0), (1, 7), (2, 1), (7, 1)] {
+        for (i, v) in [(0, 0), (0, 1), (0, 3), (1, 0), (1, 7), (2, 1), (7, 1)] {
             let mut b = raw;
             b[i] = v;
             assert_eq!(ScrubRecord::decode(KEY, &b, 9), Err(BAD));
@@ -403,6 +415,7 @@ mod tests {
                 attempt_ns: Some(FIRST),
                 ..START
             },
+            ScrubRecord { ledger: 1, ..START },
         ] {
             assert_eq!(bad.encode(), Err(Error::Invalid));
         }

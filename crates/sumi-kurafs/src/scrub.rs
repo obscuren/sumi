@@ -81,6 +81,7 @@ impl<D: Disk> Pool<D> {
             success_ns: prior.and_then(|s| s.success_ns),
             blocks_verified: 0,
             findings: 0,
+            ledger: prior.map_or(0, |s| s.ledger),
         };
         self.publish_scrub(next, now)
     }
@@ -146,6 +147,8 @@ impl<D: Disk> Pool<D> {
         if phase == Phase::Clean {
             next.successful = cut;
             next.success_ns = next.attempt_ns;
+            // The worker certifies only a pass that confirmed this ledger.
+            next.ledger = self.store.chunks().ledger().generation;
         }
         self.publish_scrub(next, now)
     }

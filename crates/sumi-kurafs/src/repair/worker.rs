@@ -60,13 +60,36 @@ impl RepairWorker {
         pool: &mut Pool<D>,
         budget: usize,
     ) -> Result<RepairProgress, Error> {
+        let head = pool.store.repairs.front();
+        let progress = self.advance(pool, budget)?;
+        // Only a consumed hint can be deferred. A busy view or an
+        // interrupted proof leaves the request at the front for retry.
+        // The queue itself records a proof that a newer cut retired.
+        if let Some(request) = head
+            && matches!(
+                progress,
+                RepairProgress::NoSource | RepairProgress::Blocked | RepairProgress::Stale
+            )
+            && !pool.is_failed()
+        {
+            pool.store.repairs.defer(request);
+        }
+        Ok(progress)
+    }
+
+    fn advance<D: Disk + Clone + 'static>(
+        &mut self,
+        pool: &mut Pool<D>,
+        budget: usize,
+    ) -> Result<RepairProgress, Error> {
         pool.writable()?;
         if !(1..=crate::CheckSteps::MAX_BUDGET).contains(&budget) {
             return Err(Error::Invalid);
         }
         let head = pool.store.repairs.front();
+        // A changed failure reason on the same target keeps the proof.
         if let Some(job) = &self.job
-            && (head != Some(job.request)
+            && (!head.is_some_and(|h| h.same_target(&job.request))
                 || !pool.store.repairs.owns(&job.session)
                 || pool.uncommitted())
         {
@@ -85,6 +108,7 @@ impl RepairWorker {
                 Err(Error::Busy) => return Ok(RepairProgress::Blocked),
                 Err(e) => return Err(e),
             };
+            pool.store.repairs.begin(request);
             self.job = Some(Job {
                 session: pool.store.repairs.session(),
                 request,

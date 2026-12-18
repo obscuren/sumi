@@ -150,9 +150,10 @@ impl NodeCache {
         self.clean.len()
     }
 
-    /// Dirty nodes held, of every tree.
+    /// Dirty nodes held, of every tree. Only take empties a slot, pushing
+    /// its index once. Only add reuses it, popping that index first.
     pub(crate) fn dirty_len(&self) -> usize {
-        self.slab.iter().filter(|d| d.is_some()).count()
+        self.slab.len() - self.vacant.len()
     }
 
     fn add(&mut self, dirty: Dirty) -> usize {
@@ -1472,4 +1473,23 @@ impl Tree {
         cache.put_clean(ptr, self.id, node);
         Ok(ptr)
     }
+}
+
+#[test]
+fn dirty_count_tracks_discard_reuse_and_trial_isolation() {
+    let mut cache = NodeCache::new();
+    let first = Tree::new_empty(1, &mut cache);
+    let second = Tree::new_empty(2, &mut cache);
+    assert_eq!(cache.dirty_len(), 2);
+    first.discard(&mut cache);
+    assert!(matches!(cache.take(0), Err(Error::Invalid)));
+    assert_eq!(cache.dirty_len(), 1);
+    let mut trial = cache.clone();
+    let third = Tree::new_empty(3, &mut trial);
+    assert_eq!(trial.slab.len(), 2);
+    assert_eq!(trial.dirty_len(), 2);
+    third.discard(&mut trial);
+    second.discard(&mut cache);
+    assert_eq!(cache.dirty_len(), 0);
+    assert_eq!(trial.dirty_len(), 1);
 }

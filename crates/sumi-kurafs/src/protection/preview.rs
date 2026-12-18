@@ -80,6 +80,10 @@ impl<D: Disk> Pool<D> {
         }
         let mut view = self.trial();
         view.store.set_read_only(true);
+        // Preview and confirmation independently check every retained
+        // root. Writable admission repeats the ownership check on restart.
+        let root = Cut::of(&view)?.pool_root;
+        finish(view.repair_authority(&root, None))?;
         finish(view.conversion_coverage(v, false))
     }
 
@@ -99,9 +103,9 @@ impl<D: Disk> Pool<D> {
             return Err(Error::Invalid);
         }
         let cut = Cut::of(self)?;
-        // Prove the current map, all retained owners and the exact shared
-        // counts before taking any deductions. Only metadata is read here.
-        self.repair_authority(&cut.pool_root, None).await?;
+        // Read only this volume and its saved dead lists. Never follow
+        // an old pool root or inspect an old slot here. A suspended
+        // worker rechecks these roots before every poll.
         let usage = self.measure_steps(v).await?;
         let mut out = Preview {
             cut,

@@ -30,6 +30,9 @@ struct Job {
     epoch: u64,
     scan: Scan,
     result: Option<Observation>,
+    // Once an acquired pin expires, publish one failed attempt. Never
+    // restart the same durable operation at zero in a tight loop.
+    expired: bool,
 }
 
 impl ScrubWorker {
@@ -62,7 +65,8 @@ impl ScrubWorker {
             Phase::Active => {}
             _ => return Ok(P::Idle),
         }
-        if self.job.is_none() {
+        let resuming = self.job.is_some();
+        if !resuming {
             if pool.maintenance_ready().is_err() {
                 return Ok(P::Blocked);
             }
@@ -72,10 +76,11 @@ impl ScrubWorker {
                 session: pool.store.repairs.session(),
                 scan: Scan::default(),
                 result: None,
+                expired: false,
             });
         }
         let job = self.job.as_mut().ok_or(Error::Invalid)?;
-        if job.result.is_none() {
+        if !job.expired && job.result.is_none() {
             match job.scan.step(pool, budget) {
                 Ok(None) => return Ok(P::Checking),
                 Ok(Some(observation)) => {
@@ -89,9 +94,15 @@ impl ScrubWorker {
                     job.result = Some(observation);
                     return Ok(P::Checking);
                 }
+                Err(Error::Busy) if resuming => {
+                    job.expired = true;
+                    pool.store.repairs.require_rescan();
+                    return Ok(P::Checking);
+                }
                 Err(Error::Busy) => {
+                    // Another diagnosis can temporarily own the only pin.
                     self.job = None;
-                    return Ok(P::Stale);
+                    return Ok(P::Blocked);
                 }
                 Err(e) => {
                     pool.failed = true;
@@ -103,9 +114,25 @@ impl ScrubWorker {
         if pool.maintenance_ready().is_err() || pool.repair_status().pending != 0 {
             return Ok(P::Blocked);
         }
+        if job.expired {
+            let result = pool.finish_scrub(expected, Phase::Failed, None, 0, 0, now);
+            if matches!(result, Err(Error::NoSpace | Error::Busy)) && !pool.failed {
+                return Ok(P::Blocked);
+            }
+            self.job = None;
+            // A failed attempt is paced like any other finish. Sustained
+            // commits can fail every pass, so refused targets retry here too.
+            if result.is_ok() {
+                pool.store.repairs.retry_refused();
+            }
+            return result.map(|done| P::Finished(done.phase));
+        }
         let obs = job.result.as_ref().ok_or(Error::Invalid)?;
         let same = Cut::of(pool)? == obs.cut;
-        let recent = pool.store.repairs.epoch() != job.epoch || job.epoch == u64::MAX;
+        // An exclusion recorded mid-pass was not seen by the whole walk.
+        let recent = pool.store.repairs.epoch() != job.epoch
+            || job.epoch == u64::MAX
+            || obs.ledger != pool.store.chunks().ledger().generation;
         let phase = if obs.clean() && !recent {
             Phase::Clean
         } else {
@@ -140,6 +167,7 @@ impl ScrubWorker {
             queue.scanned();
         } else {
             queue.require_rescan();
+            queue.retry_refused();
             // Even this status commit can retire a scanned root. Requeue
             // only observations with a retained parent. A pointer whose
             // last owner has aged out is stale, not current tree damage.

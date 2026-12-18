@@ -1,11 +1,10 @@
-//! A conversion owns no writable disk between dispatch turns. Reopen,
-//! publication, cancellation and a different policy all invalidate a scan.
+//! A conversion owns no writable disk between dispatch turns. A reopen or
+//! a change to the selected volume or its holders invalidates a scan.
 use super::{Conversion, Preview};
 use crate::{
-    BLOCK, Disk, Error, FileRange, Pool, VolId, format::BlockPtr, health::Cut, pool::Charge,
-    quota::Trial, store::Copies,
+    BLOCK, Disk, Error, FileRange, Pool, VolId, format::BlockPtr, quota::Trial, store::Copies,
 };
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     future::Future,
     pin::Pin,
@@ -52,16 +51,62 @@ impl Conversion {
     }
 }
 
-enum Projection {
-    Ready(Option<Charge>),
-    // A transient failure in the isolated view is still adverse
-    // evidence. Only the live queue is bound to the current session.
-    Fault(Copies),
-}
-
 struct Proof {
     report: Preview,
-    projection: Projection,
+    // Preserve transient read failures even if the writer could retry.
+    fault: Option<Copies>,
+}
+
+/// Only the selected volume is walked between turns. CoW keeps its
+/// live data, reference counts and active dead lists reachable as long
+/// as these exact roots are still current. Purge and rewind replace the
+/// entire mount session. No allocation, quota decision or pool-wide
+/// ownership proof crosses a publication.
+struct Selection {
+    root: BlockPtr,
+    room: crate::volume::Room,
+    holders: Vec<((u64, u64), crate::format::history::Snapshot)>,
+    checked: u64,
+}
+
+impl Selection {
+    fn new<D: Disk>(pool: &Pool<D>, v: VolId) -> Result<Self, Error> {
+        let vol = pool.vol(v)?;
+        Ok(Self {
+            root: vol.disk_root.ok_or(Error::Busy)?,
+            room: vol.room.clone(),
+            holders: pool
+                .history
+                .catalogue
+                .rows
+                .range((v.0, 0)..=(v.0, u64::MAX))
+                .map(|(key, s)| (*key, s.clone()))
+                .collect(),
+            checked: pool.last_commit(),
+        })
+    }
+
+    fn current<D: Disk>(&mut self, pool: &Pool<D>, v: VolId) -> bool {
+        if self.checked == pool.last_commit() {
+            return true;
+        }
+        let Ok(vol) = pool.vol(v) else {
+            return false;
+        };
+        if vol.disk_root != Some(self.root)
+            || vol.room != self.room
+            || !pool
+                .history
+                .catalogue
+                .rows
+                .range((v.0, 0)..=(v.0, u64::MAX))
+                .eq(self.holders.iter().map(|(key, s)| (key, s)))
+        {
+            return false;
+        }
+        self.checked = pool.last_commit();
+        true
+    }
 }
 
 struct Job {
@@ -69,7 +114,7 @@ struct Job {
     epoch: u64,
     id: VolId,
     expected: Conversion,
-    cut: Cut,
+    selection: Selection,
     proof: Pin<Box<dyn Future<Output = Result<Proof, Error>>>>,
 }
 
@@ -95,12 +140,12 @@ impl ConversionWorker {
         }
         // A cancelled volume may already have been removed. Discard
         // the suspended proof before doing a fresh volume lookup.
-        if let Some(job) = &self.job
+        if let Some(job) = &mut self.job
             && (job.id != v
                 || !pool.store.repairs.owns(&job.session)
-                || pool.store.repairs.epoch() != job.epoch
+                || pool.store.repairs.conversion_epoch(job.expected.volume) != job.epoch
                 || pool.uncommitted()
-                || Cut::of(pool)? != job.cut
+                || !job.selection.current(pool, v)
                 || pool.conversion(v)? != Some(job.expected))
         {
             self.job = None;
@@ -124,13 +169,13 @@ impl ConversionWorker {
             let mut view = pool.repair_read_view()?;
             self.job = Some(Job {
                 session: pool.store.repairs.session(),
-                epoch: pool.store.repairs.epoch(),
+                epoch: pool.store.repairs.conversion_epoch(expected.volume),
                 id: v,
                 expected,
-                cut: Cut::of(pool)?,
+                selection: Selection::new(pool, v)?,
                 proof: Box::pin(async move {
                     let mut report = view.conversion_coverage(v, false).await?;
-                    let mut charge = None;
+                    let mut fault = None;
                     let limits = report.usage.limits;
                     if report.remaining_extents == 0 {
                         // A matching profile alone cannot certify completion.
@@ -140,29 +185,16 @@ impl ConversionWorker {
                         && report.excluded_extents == 0
                         && let Some((file, from)) = report.first
                     {
-                        let observed = view.conversion_source(v, file, from)?;
+                        let (observed, _) = view.conversion_source(v, file, from)?;
                         if observed.faults.iter().any(Option::is_some) {
-                            return Ok(Proof {
-                                report,
-                                projection: Projection::Fault(observed),
-                            });
+                            fault = Some(observed);
+                        } else {
+                            observed
+                                .bytes
+                                .map_err(|why| crate::pool::damaged(from.addr, why))?;
                         }
-                        let bytes = observed
-                            .bytes
-                            .map_err(|why| crate::pool::damaged(from.addr, why))?;
-                        let next = expected.advance(file, from)?;
-                        charge = Some(
-                            view.project_charge(v, report.usage.charged(), |trial| {
-                                next.stage(trial, v, from, &bytes)?;
-                                Ok(())
-                            })
-                            .await?,
-                        );
                     }
-                    Ok(Proof {
-                        report,
-                        projection: Projection::Ready(charge),
-                    })
+                    Ok(Proof { report, fault })
                 }),
             });
         }
@@ -171,7 +203,7 @@ impl ConversionWorker {
         for _ in 0..budget {
             if let Poll::Ready(proof) = job.proof.as_mut().poll(&mut cx) {
                 self.job = None;
-                let Proof { report, projection } = match proof {
+                let Proof { report, fault } = match proof {
                     Err(Error::NoSpace) => return Ok(P::NoSpace),
                     Ok(r) => r,
                     Err(Error::Busy) => {
@@ -184,7 +216,7 @@ impl ConversionWorker {
                     }
                 };
                 // No yield until the new mapping and cursor are durable.
-                return match pool.convert_one(v, expected, report, projection) {
+                return match pool.convert_one(v, expected, report, fault) {
                     Err(Error::NoSpace) if !pool.failed => Ok(P::NoSpace),
                     Err(Error::Busy) if !pool.failed => Ok(P::Blocked),
                     Err(e @ (Error::Disk(crate::DiskError::Gone) | Error::Damaged(_))) => {
@@ -205,11 +237,13 @@ impl<D: Disk> Pool<D> {
         v: VolId,
         expected: Conversion,
         report: Preview,
-        projection: Projection,
+        fault: Option<Copies>,
     ) -> Result<ConversionProgress, Error> {
         use ConversionProgress as P;
         if self.conversion(v)? != Some(expected)
-            || Cut::of(self)? != report.cut
+            || self.uuid() != report.cut.pool
+            || self.selected_device()?.uuid != report.cut.device
+            || self.limits(v)? != report.usage.limits
             || self.copy_policy(v)? != report.policy
             || report.policy.generation != expected.generation
             || report.policy.copies != expected.copies
@@ -220,6 +254,8 @@ impl<D: Disk> Pool<D> {
         {
             return Ok(P::Blocked);
         }
+        let parent = self.confirm_conversion_parent();
+        self.settled(parent)?;
         let Some((file, from)) = report.first else {
             if report.remaining_extents != 0 {
                 return Err(Error::Invalid);
@@ -230,9 +266,9 @@ impl<D: Disk> Pool<D> {
             })?;
             return Ok(P::Complete);
         };
-        let (charge, observed) = match projection {
-            Projection::Ready(charge) => (charge, self.conversion_source(v, file, from)?),
-            Projection::Fault(observed) => (None, observed),
+        let (observed, shared) = match fault {
+            Some(observed) => (observed, false),
+            None => self.conversion_source(v, file, from)?,
         };
         if observed.faults.iter().any(Option::is_some) {
             for fault in observed.faults.into_iter().flatten() {
@@ -244,6 +280,18 @@ impl<D: Disk> Pool<D> {
             .bytes
             .map_err(|why| crate::pool::damaged(from.addr, why))?;
         let next = expected.advance(file, from)?;
+        // Rebuild the exact physical write set and reserve calculation
+        // on the writer's current allocator, never on a suspended view.
+        let limits = report.usage.limits;
+        let charge = if limits.limit != 0 || limits.reserve != 0 {
+            Some(
+                self.project_conversion(v, report.usage.charged(), from, shared, |trial| {
+                    next.stage(trial, v, from, &bytes)
+                })?,
+            )
+        } else {
+            None
+        };
         self.publish_verified(None, charge, |trial| {
             let to = next.stage(trial, v, from, &bytes)?;
             Ok(Some((to, bytes)))
@@ -256,19 +304,19 @@ impl<D: Disk> Pool<D> {
         v: VolId,
         file: FileRange,
         from: BlockPtr,
-    ) -> Result<Copies, Error> {
+    ) -> Result<(Copies, bool), Error> {
         let stat = self.stat(v, file.object)?;
+        let (current, count) = self
+            .file_reference(v, file.object, file.offset)?
+            .ok_or(Error::Busy)?;
         if file.snapshot.is_some()
             || stat.data_gen != file.data_generation
             || stat.size != file.length
             || stat.uid != file.owner
-            || self
-                .file_reference(v, file.object, file.offset)?
-                .map(|p| p.0)
-                != Some(from)
+            || current != from
         {
             return Err(Error::Busy);
         }
-        self.store.inspect_replicas(&from, None)
+        Ok((self.store.inspect_replicas(&from, None)?, count > 1))
     }
 }

@@ -1281,6 +1281,34 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
+    /// Recheck the latest parent on the live device at conversion
+    /// publication. The worker may have yielded through a ring wrap.
+    /// Check only copies that acknowledged this exact commit, including
+    /// a timed slot if both recent writes had been refused.
+    pub(crate) fn confirm_conversion_parent(&mut self) -> Result<(), Error> {
+        let (held, bytes) = self.last_slot.as_ref().ok_or(Error::ReadOnly)?;
+        let mut found = false;
+        let mut raw = alloc::vec![0; BLOCK];
+        for (copy, pos, h) in self.ring.counted_copies(0..RING_SLOTS) {
+            if h.commit != self.last {
+                continue;
+            }
+            let at = slot_block(self.label.pool_blocks, copy, pos) * BLOCK as u64;
+            self.store
+                .disk_mut()
+                .read(at, &mut raw)
+                .map_err(Error::Disk)?;
+            if h != *held || raw.as_slice() != bytes.as_slice() {
+                return Err(Error::ReadOnly);
+            }
+            found = true;
+        }
+        if !found {
+            return Err(Error::ReadOnly);
+        }
+        Ok(())
+    }
+
     pub(crate) fn selected_device(&self) -> Result<&DeviceEntry, Error> {
         match self.devices.as_slice() {
             [device] => Ok(device),
@@ -1302,6 +1330,11 @@ impl<D: Disk> Pool<D> {
         let mut out = self.store.take_events();
         out.append(&mut self.events);
         out
+    }
+
+    /// The mount policy, independent of failure. Check is_failed first.
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     /// Whether the pool failed (module header): every call but the infallible ones answers

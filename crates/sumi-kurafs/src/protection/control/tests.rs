@@ -365,3 +365,20 @@ fn each_control_and_policy_reversal_survives_cuts_as_one_change() {
     });
     assert!(p.check().unwrap().is_clean());
 }
+
+#[test]
+fn scheduler_cursor_wraps_after_a_paused_job_without_disk_access() {
+    let (mut p, v, _) = fresh();
+    assert_eq!(p.next_conversion(None), None);
+    let (other, _) = add_volume(&mut p, "b", [4; 16]);
+    let first = start(&mut p, v);
+    let view = p.preview_conversion(other).unwrap();
+    let next = p.start_conversion(other, &view, [6; 16], false, 7).unwrap();
+    let paused = p.control_conversion(v, first, Pause, 8).unwrap().unwrap();
+    let mut p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    p.disk_mut().start_attempts();
+    assert_eq!(p.next_conversion(None), Some((v, paused)));
+    assert_eq!(p.next_conversion(Some(v)), Some((other, next)));
+    assert_eq!(p.next_conversion(Some(other)), Some((v, paused)));
+    assert!(p.disk_mut().take_attempts().is_empty());
+}

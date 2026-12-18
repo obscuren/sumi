@@ -913,6 +913,10 @@ impl<D: Disk> Pool<D> {
         for id in ids {
             let mut released = Vec::new();
             let v = self.vols.live.get_mut(&id).ok_or(Error::Invalid)?;
+            let before = self
+                .policy
+                .conversion_charge
+                .map(|_| self.cache.dirty_len());
             let root = v.tree.write_dirty(
                 &mut self.cache,
                 &mut self.store,
@@ -924,6 +928,9 @@ impl<D: Disk> Pool<D> {
             v.dirty = false;
             let wipe = v.kind == VolumeKind::Service;
             let value = encode_volume(v, &root)?;
+            if let Some(before) = before {
+                self.conversion_metadata(VolId(id), before, &released, n)?;
+            }
             self.pool_tree
                 .insert(&mut self.cache, &mut self.store, volume_key(id), &value)?;
             for p in released {

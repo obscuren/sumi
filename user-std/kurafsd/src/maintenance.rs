@@ -1,33 +1,62 @@
-//! Deferred repair pacing between foreground drains.
+//! Serialized maintenance after foreground replies.
+
+pub(crate) mod dispatch;
+mod schedule;
 
 use sumi_kurafs::{Error, RepairProgress, RepairWorker};
 
-// Each wake buys at most one proof step and at most one final write.
+// Each turn buys at most one proof slice and one final transaction.
 // Always let the port deliver foreground packets between steps.
 const CHECKPOINTS: usize = 8;
 const STEP_NS: u64 = 2_000_000;
 const RETRY_NS: u64 = 1_000_000_000;
 
+// Yield at the first checkpoint after 2 ms even if the poll budget
+// remains. Never yield in a publication or in the middle of device I/O.
+fn advance<T: PartialEq>(
+    clock: &impl Fn() -> u64,
+    checking: T,
+    step: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    advance_bounded(clock, CHECKPOINTS, checking, step)
+}
+
+fn advance_bounded<T: PartialEq>(
+    clock: &impl Fn() -> u64,
+    checkpoints: usize,
+    checking: T,
+    mut step: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let end = clock().saturating_add(STEP_NS);
+    for _ in 0..checkpoints {
+        let progress = step()?;
+        if progress != checking || clock() >= end {
+            return Ok(progress);
+        }
+    }
+    Ok(checking)
+}
+
 #[derive(Default)]
-pub(crate) struct Repairs {
+struct Repairs {
     next: u64,
     worker: Option<RepairWorker>,
 }
 
 impl Repairs {
     /// Fold into the existing monotonic timer. An empty queue needs no wake.
-    pub(crate) fn deadline(&self, pending: usize) -> Option<u64> {
+    fn deadline(&self, pending: usize) -> Option<u64> {
         (pending != 0).then_some(self.next)
     }
 
     /// A publication can retire every outstanding request between turns.
     /// Keep a suspended proof only while it can make progress. Measure
     /// delays from completion so slow disk I/O never consumes the backoff.
-    pub(crate) fn turn(
+    fn turn(
         &mut self,
         pending: usize,
         clock: impl Fn() -> u64,
-        step: impl FnOnce(&mut RepairWorker, usize) -> Result<RepairProgress, Error>,
+        mut step: impl FnMut(&mut RepairWorker, usize) -> Result<RepairProgress, Error>,
     ) -> Result<(), Error> {
         if pending == 0 {
             self.worker = None;
@@ -37,7 +66,7 @@ impl Repairs {
             return Ok(());
         }
         let mut worker = self.worker.take().unwrap_or_default();
-        let delay = match step(&mut worker, CHECKPOINTS)? {
+        let delay = match advance(&clock, RepairProgress::Checking, || step(&mut worker, 1))? {
             RepairProgress::Checking => {
                 self.worker = Some(worker);
                 STEP_NS

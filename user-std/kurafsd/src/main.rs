@@ -60,8 +60,9 @@
 //!    commit's result (none needed when nothing changed), and `IO` whenever the pool has
 //!    failed (`decide::sync_status`: what was written may be lost). A timer is armed at
 //!    `Fs::next_commit_at` or the earliest pending maintenance deadline.
-//!    After the drain's replies, one bounded repair step may run. No
-//!    repair runs after a stop request or a failed commit.
+//!    After the drain's replies, one maintenance turn may run. A due
+//!    repair takes priority over scrub and conversion. No worker runs
+//!    after a stop request or a failed commit.
 //! 5. **Failure** (§7.4). A pool that failed (a failed commit, `commit {n} failed: {error}`, or
 //!    a disk error or `Gone` in any call: library rule) is logged; the replies already made are
 //!    sent, and it exits with 5. `restart = always` reopens the pool at its last commit;
@@ -122,7 +123,7 @@ mod program {
     use crate::blk::{BlkDisk, open_blk0};
     use crate::conn::{self, Kurafsd};
     use crate::decide::{NoPool, TestArgs, no_pool, sync_status, test_args};
-    use crate::maintenance::Repairs;
+    use crate::maintenance::dispatch::Maintenance;
     use crate::open::OPENS_PER_APP;
     use crate::versions::VersionStore;
 
@@ -298,7 +299,7 @@ mod program {
 
     impl Cadence {
         /// Wake for the next commit (wall time), expiry or maintenance (monotonic).
-        fn arm(&mut self, k: &Kurafsd, at: Option<u64>, repairs: &Repairs) {
+        fn arm(&mut self, k: &Kurafsd, at: Option<u64>, maintenance: &mut Maintenance) {
             let commit = at.map(|t| clock_get().saturating_add(t.saturating_sub(now())));
             let Some(deadline) = commit
                 .into_iter()
@@ -314,7 +315,7 @@ mod program {
                         .map(|s| s.touched.saturating_add(300_000_000_000))
                 }))
                 .chain(Some(self.next_history))
-                .chain(repairs.deadline(k.fs.pool().repair_status().pending))
+                .chain(maintenance.deadline(k.fs.pool(), clock_get(), now()))
                 .min()
             else {
                 return;
@@ -520,11 +521,12 @@ mod program {
             }
         };
         let uuid = pool.uuid();
-        let mut fs = Fs::new(pool, uuid, || {
+        let random_id = || {
             let mut id = [0; 16];
             sumi_rt::random_get(&mut id).map_err(sumi_proto::from_error)?;
             Ok(id)
-        });
+        };
+        let mut fs = Fs::new(pool, uuid, random_id);
         if let Some(ns) = commit_interval_ns {
             fs.set_commit_interval(ns);
         }
@@ -611,9 +613,9 @@ mod program {
             commits: 0,
         };
         let mut history = sumi_kurafs::Cadence::default();
-        let mut repairs = Repairs::default();
+        let mut maintenance = Maintenance::new(k.fs.pool(), clock_get(), now());
         loop {
-            cadence.arm(&k, k.fs.next_commit_at(), &repairs);
+            cadence.arm(&k, k.fs.next_commit_at(), &mut maintenance);
             let packet = match port_wait(port, WAIT_FOREVER) {
                 Ok(p) => p,
                 Err(e) => {
@@ -622,6 +624,7 @@ mod program {
                 }
             };
             // A `STOP` ends the drain: nothing after it is read (module docs, 6).
+            let mut foreground = server.owns(packet.key);
             let mut stopping = stop_asked(own, port, &packet);
             if !stopping {
                 stopping = handle(&mut k, &mut server, &mut cadence, &packet, own);
@@ -634,13 +637,16 @@ mod program {
                             stopping = true;
                             break;
                         }
-                        Ok(p) => stopping = handle(&mut k, &mut server, &mut cadence, &p, own),
+                        Ok(p) => {
+                            foreground |= server.owns(p.key);
+                            stopping = handle(&mut k, &mut server, &mut cadence, &p, own);
+                        }
                         Err(_) => break,
                     }
                 }
             }
             if stopping {
-                drop(repairs);
+                drop(maintenance);
                 return close(&mut k, &mut server);
             }
             let now_mono = clock_get();
@@ -675,18 +681,25 @@ mod program {
                 let _ = debug_format(log, format_args!("stopping after commit {n} (test)"));
                 return ExitCode::SUCCESS;
             }
-            // Foreground replies are now out. Never run a repair inside a
-            // recovery publication, while closing, or before answering SYNC.
-            let pending = k.fs.pool().repair_status().pending;
-            if repairs
-                .turn(pending, clock_get, |worker, budget| {
-                    worker.step(k.fs.pool_mut(), budget)
-                })
-                .is_err()
-                || k.fs.pool().is_failed()
-            {
-                let _ = debug_write(log, "repair failed, stopping for a checked reopen");
+            // Recovery publications have joined and SYNC replies are out.
+            // A worker and the history calendar never share a turn.
+            if k.home_created {
+                cadence.next_history = clock_get();
+            }
+            let work = maintenance.turn(
+                k.fs.pool_mut(),
+                clock_get,
+                now(),
+                foreground,
+                clock_get() >= cadence.next_history,
+                || random_id().ok(),
+            );
+            if work.is_err() || k.fs.pool().is_failed() {
+                let _ = debug_write(log, "maintenance failed, stopping for a checked reopen");
                 return ExitCode::from(5);
+            }
+            if work == Ok(true) {
+                continue;
             }
             let mono = clock_get();
             // Re-evaluate the ordinary UTC policy on provisioning, even if the

@@ -110,12 +110,17 @@ fn resume_fences_stale_controls_and_results_across_restart() {
 fn unresolved_failed_and_cancelled_runs_keep_the_previous_success_only() {
     let mut p = fresh();
     let active = p.start_scrub(OP, NOW).unwrap();
+    assert_eq!(active.ledger, 0);
     let verified = cut(&p);
     p.commit(NOW).unwrap();
     let done = p
         .finish_scrub(active, Phase::Clean, Some(verified), 7, 0, NOW)
         .unwrap();
     assert_eq!(done.successful, Some(verified));
+    // A clean pass records the device ledger it confirmed.
+    let ledger = p.store.chunks().ledger().generation;
+    assert_ne!(ledger, 0);
+    assert_eq!(done.ledger, ledger);
     assert!(verified.commit < p.last_commit() - 1);
     let mut p = reopen(p, done);
     for (n, phase) in [
@@ -124,6 +129,7 @@ fn unresolved_failed_and_cancelled_runs_keep_the_previous_success_only() {
         (6, Phase::Cancelled),
     ] {
         let active = p.start_scrub([n; 16], NOW).unwrap();
+        assert_eq!(active.ledger, ledger);
         let latest = cut(&p);
         let done = match phase {
             Phase::Unresolved => p
@@ -138,6 +144,7 @@ fn unresolved_failed_and_cancelled_runs_keep_the_previous_success_only() {
         assert_eq!(done.phase, phase);
         assert_eq!(done.success_ns, Some(NOW));
         assert_eq!(done.successful, Some(verified));
+        assert_eq!(done.ledger, ledger);
         if phase == Phase::Unresolved {
             assert_eq!(done.attempted, Some(latest));
             assert_eq!(done.attempt_ns, Some(NOW + 1));

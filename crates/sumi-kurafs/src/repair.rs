@@ -17,6 +17,29 @@ pub struct RepairStatus {
 }
 
 impl<D: Disk> Pool<D> {
+    /// Number of durable exclusions on the attached device at admission.
+    /// Two or more warrant a persistent device warning. A failed pool must
+    /// be reopened to learn about a possibly interrupted ledger update.
+    pub fn quarantined_regions(&self) -> usize {
+        self.store.chunks().ledger().exclusions.len()
+    }
+
+    /// Exclusions in a ledger generation that no successful scrub has
+    /// confirmed. A restart loses the queue that found them, so these
+    /// call for a prompt full pass. Older exclusions are permanent and
+    /// must not bring every later pass forward.
+    pub fn unscrubbed_exclusions(&self) -> bool {
+        let ledger = self.store.chunks().ledger();
+        !ledger.exclusions.is_empty()
+            && self.scrub_status().map_or(0, |s| s.ledger) < ledger.generation
+    }
+
+    /// Mount-local sequence for scheduling. A new fault can arrive
+    /// even while a previous rescan is pending or a request is coalesced.
+    pub fn repair_epoch(&self) -> u64 {
+        self.store.repairs.epoch()
+    }
+
     /// Cheap status, including after failure. Never opens or reads the disk.
     pub fn repair_status(&self) -> RepairStatus {
         RepairStatus {

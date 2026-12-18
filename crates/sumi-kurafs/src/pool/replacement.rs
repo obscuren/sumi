@@ -90,6 +90,75 @@ fn seal(slot: blake3::Hash, writes: &BTreeMap<u64, Vec<u8>>) -> blake3::Hash {
 }
 
 impl<D: Disk> Pool<D> {
+    /// A concurrent writer on another volume can change placement. Use
+    /// only the measured charge of the unchanged target and its holders
+    /// across yields. Rebuild and seal this one batch on the current cut.
+    pub(crate) fn project_conversion(
+        &mut self,
+        volume: VolId,
+        prior: u64,
+        from: BlockPtr,
+        shared: bool,
+        change: impl FnOnce(&mut Pool<Trial<'_>>) -> Result<BlockPtr, Error>,
+    ) -> Result<Charge, Error> {
+        self.maintenance_ready()?;
+        if self.changing_membership(volume) {
+            return Err(Error::Busy);
+        }
+        let limits = self.limits(volume)?;
+        let n = self.next_commit()?;
+        let time = self.time;
+        let mut trial = self.trial();
+        if trial.vget(volume, &crate::clone::key(from.addr))?.is_some() != shared {
+            return Err(Error::Busy);
+        }
+        let to = change(&mut trial)?;
+        let v = trial.vol(volume)?;
+        if v.let_go != [from]
+            || !v.data.is_empty()
+            || !v.tree.is_dirty()
+            || from.kind != crate::format::KIND_DATA
+            || to.kind != from.kind
+            || to.blocks != from.blocks
+            || to.birth != n
+            || to.checksum != from.checksum
+            || trial.store.space().using_emergency()
+        {
+            return Err(Error::Invalid);
+        }
+        let credit = if shared {
+            0
+        } else {
+            trial.conversion_credit(volume, from, n)
+        };
+        let data = prior
+            .checked_sub(credit)
+            .ok_or(Error::Invalid)?
+            .checked_add(crate::quota::bytes(trial.store.chunks(), to))
+            .ok_or(Error::TooBig)?;
+        trial.policy.conversion_charge = Some((volume, data));
+        if trial.stage_owners(n)? != Some(volume) {
+            return Err(Error::Busy);
+        }
+        let (_, after) = trial
+            .policy
+            .conversion_charge
+            .take()
+            .ok_or(Error::Invalid)?;
+        if limits.limit != 0 && after > limits.limit.max(prior) {
+            return Err(Error::NoSpace);
+        }
+        let slot = trial.finish_maintenance(n, time, Some((volume, after)))?;
+        let digest = seal(slot, &trial.store.disk_mut().take_writes());
+        Ok(Charge {
+            volume,
+            limits,
+            after,
+            emergency: false,
+            digest,
+        })
+    }
+
     /// The caller measured prior ownership at the same cut. Only the
     /// disposable overlay can write, never the suspended disk clone.
     pub(crate) async fn project_charge(

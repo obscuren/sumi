@@ -1,4 +1,5 @@
 use super::*;
+mod delta;
 use crate::{
     protection::{ConversionProgress as P, ConversionWorker},
     quota::Limits,

@@ -21,6 +21,8 @@ pub struct Observation {
     pub digest: [u8; 32],
     pub report: CheckReport,
     pub header_fault: bool,
+    /// Device ledger generation confirmed before the walk.
+    pub ledger: u64,
 }
 impl Observation {
     pub fn clean(&self) -> bool {
@@ -159,6 +161,7 @@ impl Scan {
                     }
                     crate::check::checkpoint().await;
                     view.confirm_ledger(Mode::ReadOnly)?;
+                    let ledger = view.store.chunks().ledger().generation;
                     let report = view.check_inner().await?;
                     let reader = view.store.disk_mut();
                     Ok(Observation {
@@ -166,6 +169,7 @@ impl Scan {
                         digest: *reader.hash.finalize().as_bytes(),
                         header_fault: reader.fault || reader.count != COPIES * RING_SLOTS,
                         report,
+                        ledger,
                     })
                 }),
             });

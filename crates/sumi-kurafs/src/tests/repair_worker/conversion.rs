@@ -309,6 +309,84 @@ fn quota_refusal_preserves_the_cut_and_progress_until_space_is_available() {
 }
 
 #[test]
+fn missing_parent_during_a_suspended_conversion_prevents_publication() {
+    use crate::ring::{recent_pos, slot_block};
+    let (mut pool, v, _) = fresh(1);
+    start(&mut pool, v, 2);
+    let mut worker = ConversionWorker::default();
+    assert_eq!(worker.step(&mut pool, v, 1), Ok(P::Checking));
+    let before = pool.last_commit();
+    let disk = pool.disk_mut().disk.clone();
+    for copy in 0..2 {
+        let block = slot_block(MIN_POOL_BYTES / PAGE, copy, recent_pos(before));
+        disk.borrow_mut().corrupt(block * PAGE, &[1]);
+    }
+    disk.borrow_mut().start_attempts();
+    let outcome = (0..256)
+        .map(|_| worker.step(&mut pool, v, 1))
+        .find(|r| *r != Ok(P::Checking));
+    assert_eq!(outcome, Some(Err(Error::ReadOnly)));
+    assert!(pool.is_failed());
+    assert_eq!(pool.last_commit(), before);
+    reads_only(&disk.borrow_mut().take_attempts());
+}
+
+#[test]
+fn holder_quota_or_session_changes_discard_a_volume_walk_before_reading() {
+    for case in 0..3 {
+        let (mut pool, v, file) = fresh(1);
+        let initial = start(&mut pool, v, 2);
+        let root = pool.vol(v).unwrap().disk_root;
+        let mut worker = ConversionWorker::default();
+        assert_eq!(worker.step(&mut pool, v, 1), Ok(P::Checking));
+        match case {
+            0 => {
+                pool.create_snapshot_set(
+                    SnapshotRequest {
+                        members: &[v],
+                        principal: 7,
+                        set: [4; 16],
+                        kind: SnapshotKind::Manual,
+                        label: b"",
+                        utc_ns: Some(S),
+                        bucket: 0,
+                    },
+                    S,
+                    || Ok([5; 16]),
+                )
+                .unwrap();
+            }
+            1 => {
+                let limit = pool.volume_usage(v, pool.last_commit()).unwrap().charged();
+                pool.set_limits(
+                    v,
+                    Limits {
+                        limit,
+                        ..Limits::default()
+                    },
+                    S,
+                )
+                .unwrap();
+            }
+            _ => pool = reopen(pool),
+        }
+        assert_eq!(pool.vol(v).unwrap().disk_root, root);
+        let disk = pool.disk_mut().disk.clone();
+        disk.borrow_mut().start_attempts();
+        assert_eq!(worker.step(&mut pool, v, 1), Ok(P::Stale));
+        assert!(disk.borrow_mut().take_attempts().is_empty());
+        assert_eq!(pool.conversion(v), Ok(Some(initial)));
+        let expected = if case == 1 {
+            P::NoSpace
+        } else {
+            P::Converted(after_one(initial, file))
+        };
+        assert_eq!(step(&mut worker, &mut pool, v), expected);
+        assert!(pool.check().unwrap().is_clean());
+    }
+}
+
+#[test]
 fn foreground_overwrite_invalidates_the_scan_and_keeps_its_new_data() {
     let (mut pool, v, file) = fresh(1);
     let offset = crate::BIG as u64 * PAGE;

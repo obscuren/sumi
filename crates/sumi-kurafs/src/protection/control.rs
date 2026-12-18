@@ -32,6 +32,20 @@ fn cut_digest(cut: &Cut) -> [u8; 32] {
 }
 
 impl<D: Disk> Pool<D> {
+    /// One scheduler entry in volume order. Wrap at the end and include
+    /// paused jobs so a turn never needs to scan all volumes.
+    pub fn next_conversion(&self, after: Option<VolId>) -> Option<(VolId, Conversion)> {
+        use core::ops::Bound::{Excluded, Unbounded};
+        if self.is_failed() {
+            return None;
+        }
+        let jobs = &self.history.records.conversions;
+        let (&id, &job) = after
+            .and_then(|v| jobs.range((Excluded(v.0), Unbounded)).next())
+            .or_else(|| jobs.first_key_value())?;
+        Some((VolId(id), job))
+    }
+
     /// Last recorded progress only. Use preview_conversion to measure
     /// what remains, including changes made since the last replacement.
     pub fn conversion(&self, v: VolId) -> Result<Option<Conversion>, Error> {
