@@ -505,4 +505,6 @@ Record optional Doom configuration and accelerator availability. Use the
 | F2 | Both architectures | [Greeter, pointer, lock, consoles, faults and authenticated power](2026-12-16-sumi-phase9-11-verification.md#combined-shell-and-application-checks) | Pass, Stage 6 rescue tracked in I |
 | G–H | Both architectures | Remounts, logout failure, catalogue and storage restart | Pass |
 | I | Both architectures | GPU fallback and service failures | Blocked on Stage 6 rescue |
-| J | Both architectures | [Per-case evidence and gaps](2026-12-16-sumi-phase9-11-verification.md#j--graphical-and-lifecycle-cases) | Partial, release pending |
+| J1–J3 | b7c36d7d–924833c9 · Both architectures | Guest checks for worker document I/O, deferred close, frameless recovery, alternating logins, prompt counts, panel reflow, installed observers, translated controls and quiet mode, all exercised in J4. Nested menus have host tests only | Pass |
+| J4 | 924833c9 · AArch64 and x86_64 | [Quiet timing, soak, stress, applications and external workflow](2026-12-16-sumi-phase9-11-verification.md#j4--qualification-on-924833c9) | Pass, Stage 6 rows blocked |
+| J | Both architectures | [Per-case evidence and gaps](2026-12-16-sumi-phase9-11-verification.md#j--graphical-and-lifecycle-cases) | Partial: Stage 6 rows blocked, release pending |

@@ -563,6 +563,148 @@ retains the path replacement and private sibling checks. The host test
 the readiness boundary explicitly. The guest does not control when
 the new process becomes ready relative to the second send.
 
+### J4 · Qualification on 924833c9
+
+Every run in this section used revision `924833c9`, which includes J1–J3,
+with no tracked source changes (only these two plan documents were being
+edited during the later runs). The runs used TCG, four CPUs, `--gpu virtio` and
+disposable images. The desktop runs used the 8 GiB profile. Pressure has
+its own smaller fixture. Logs are `target/j911/j4NAME-{arm,x}.log`.
+For most runs a `NAME.samples` file next to the log counts the
+`qemu-system` processes once per second. A peak of 1 means the guest ran
+alone. A peak of 2 means another session's guest overlapped the run, and
+its timings count as functional evidence only. The host test log
+`75d4f2cfefb9908cec90376d9e9df9364a1b3cc7.log` is named after the
+revision's tree. It holds 798 passing host tests for windowtest, appd,
+kami, sumi, sumi-app, windowd, sumi-input, sumi-proto, Edit and xtask.
+
+| Run | Command (ARCH is aarch64 or x86_64) | Arm | x86 | Peak emulators |
+| --- | --- | --- | --- | ---: |
+| desk | `cargo xtask desktop --headless --timeout 450 --arch ARCH --gpu virtio` | Pass | Pass | 2 / 2 |
+| quiet | desk, started with no other emulator running | Pass | Pass | 1 / 1 |
+| soak | desk with `--login` and `SUMI_LOGIN_SOAK=1` | Pass, 15 sessions | Pass, 15 sessions | 2 / 2 |
+| edit, soloedit | `cargo xtask editor-check --arch ARCH --gpu virtio`, twice | Pass | Pass | 2 and 1 / 2 and 2 |
+| slowedit | edit with `SUMI_EDIT_SLOW_IO=1` | Pass | Pass | 2 / 2 |
+| mixed | desk with `SUMI_GRAPHICS_STRESS=mixed` | Pass | Pass | 2 / 2 |
+| loss, disconnect | desk with `SUMI_GRAPHICS_STRESS=loss` or `disconnect` | Pass | Pass | Not sampled |
+| pressure | `cargo xtask desktop-pressure --arch ARCH --gpu virtio` | Pass | Pass | 2 / 2 |
+| fault | desk with `--faults` | Pass | Pass | 2 / 2 |
+| term | desk with `--terminal` | Pass | Pass | Not sampled |
+| ctrl | desk with `--control` | Pass | Pass | Not sampled |
+| apps | `cargo xtask applications-check --arch ARCH --gpu virtio` | Pass | Pass | Not sampled |
+| external | `cargo test -p xtask --test cargo_sumi external_build_bundle_run -- --ignored` | Pass | Pass | Not sampled |
+
+**Timing.** The quiet runs repeat the milestone 0 fixture with 32
+commit-to-FrameDone callbacks per cell. The values are guest
+microseconds, median / p95. Each resize is a single sample. Both
+samples files contain only 0 (before boot) and 1. The overlapping
+`j4timed` runs (peak 7 on Arm, 9 on x86) and the `j4desk` and `j4solodesk`
+values are superseded.
+
+| Guest and trace | 480×300 median / p95 | 632×768 median / p95 | Snap / restore |
+| --- | ---: | ---: | ---: |
+| Arm on | 10,210 / 10,835 | 26,465 / 28,520 | 26,498 / 11,092 |
+| Arm off | 9,788 / 10,429 | 26,039 / 26,847 | 26,960 / 10,654 |
+| x86 on | 16,426 / 20,365 | 48,204 / 59,609 | 48,865 / 20,080 |
+| x86 off | 16,738 / 20,231 | 50,657 / 62,422 | 58,374 / 17,412 |
+
+Every Arm median and p95 is below both milestone 0 and the C-era
+integrated sample under
+[Integrated recovery, stress and performance](#integrated-recovery-stress-and-performance).
+The trace-on p95 at 632×768 is 28,520 against 89,821 and 43,076.
+The x86 medians are within 3% of the C sample in every cell. The x86
+trace-on p95 values are 17–18% above C (20,365 against 17,434 and
+59,609 against 50,316). With tracing off the 480×300 p95 is 11% above
+C (20,231 against 18,292) and the 632×768 p95 is below it (62,422
+against 66,894). All x86 values are below milestone 0, whose trace-on
+p95 values were 22,668 and 128,193. The x86 trace-off slowdown in
+`quiet-x.log` (279,880 / 420,207) did not recur. This is one quiet
+run per architecture. Milestone 0 used 512 MiB and the boot display,
+so the comparison is indicative only. Nothing here measures typing
+latency. The first desk was presented 3.5 s (Arm) and 3.7 s (x86)
+after boot.
+
+**Peaks.** The table gives the capacity record with the most pixels in
+each run. Edit reached 3 mapped roots and 12 handles, and pressure 2
+and 8, in records with fewer pixels. The peaks were identical on both
+architectures. Where an earlier run used the same workload, the
+peaks match it exactly.
+
+| Workload and run | Mapped | Handles | Pixels | Buffer pages | Copy pages | Matches |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Five terminals, soak | 5 | 20 | 1,584,000 | 1,550 | 310 | C2 |
+| Four terminals and Sketch, apps | 5 | 20 | 1,347,200 | 1,319 | 389 | Sketch admission run above |
+| HD Edit, edit | 2 | 8 | 2,492,656 | 2,435 | 2,125 | HD editor runs above |
+| Pressure | 1 | 4 | 938,736 | 917 | 917 | — |
+
+In the soak the last lock used 1,799 frames on Arm and 1,881 on x86,
+below the 2,048-frame guard. Soak15 recorded 1,803 and 1,879.
+Mixed stress offered, admitted, completed and released 1,005 frames
+on each machine with no skips or stale submissions. Loss and disconnect
+recovered the GPU and verified the inactive head. The terminal run built
+TCC window clients and delivered one C disconnect on both targets.
+
+**New guest checks from J1–J3.** These checks passed on both
+architectures in the runs named.
+
+- *Panel reflow (desk).* A snapped client followed configure serials
+  through 632×738, 632×768 and 632×738 as the 30-pixel panel was
+  mapped and withdrawn. The bar rebound to the active application.
+  The client returned to 480×300.
+- *Installed geometry observer (desk).* The installed Snow observer
+  saw geometry only. Its identity and inspect lists were unavailable
+  and capture was refused. A resubscribe returned the same items at a
+  newer revision. After its permission reset it received an empty
+  resync and could not subscribe again.
+- *Remembered document (desk).* After a reboot, a private bookmark
+  whose file was replaced by an equal-byte object was refused as
+  stale. The old object was still live.
+- *Ordered opens (desk).* The first two documents went to one
+  instance. A third document followed by Reopen also went to a single
+  instance.
+- *Prompt counts (apps).* Each policy boot forbade any protected
+  review outside the explicit launches, for exactly 2, 2 and 3
+  reviews. Adding a scope to an installed copy cleared all earlier
+  decisions. A replay test fails on one extra or missing prompt.
+- *Frameless reader (fault).* A frameless client stopped reading.
+  Consoles 1–5 and the desk still switched by keyboard while the job
+  was alive. Its job was then reclaimed, leaving zero frames and
+  kernel bytes.
+- *Deferred close on direct compositor death (fault).* A pending
+  close kept the draft after windowd was killed directly, as well as
+  after the cascading failure. Stale votes and targets were refused,
+  and the client was killed and drained.
+- *Greeter shortcut (soak).* A launcher shortcut at the greeter did not
+  launch anything in the next account. A replay test catches a delayed
+  second terminal.
+- *Translated controls and quiet mode (desk).* The gallery activated
+  Dutch and right-to-left controls and left the secret field's snapshot
+  unchanged. Quiet mode hid a completed notice, and leaving quiet mode
+  restored it.
+- *Worker document I/O (slowedit).* The feature-gated Edit build
+  held each process's first write on its worker. Typing in the tab that
+  started the save released the write, so the window kept accepting
+  input during the save. After reboot a window close raced the
+  delayed write. The exact-byte remount checks still passed.
+
+**Known gaps after J4.**
+
+- G4 publisher continuity needs signing support. Without it, any added
+  scope clears all earlier decisions.
+- G5 broad launch scopes remain withheld.
+- G11 scheduling between independent issuers is unmeasured. Opens17
+  and the J4 desk overlap requests on a single issuer only.
+- A refused capture cannot yet tell an outdated display epoch from a
+  missing grant. Both return `UNAVAILABLE`, which is all the Snow
+  check asserts.
+- Stage 6 storage recovery (I and the dependent J rows) is blocked on
+  KuraFS Stage 6. This covers missing and degraded pools, storage loss
+  under running applications, rescue to an independent console, and
+  normal boot after an interrupted recovery.
+- Physical GPU unplug and scale change, typing latency, and a visual
+  review of mockups 01–10 and 13 on the combined display are still due.
+  So is release approval.
+
 ### J · Graphical and lifecycle cases
 
 The logs cover successive development builds. Repeat all cases on one
@@ -575,20 +717,20 @@ Open items indicate limits of the cited evidence.
 
 | Case | Observed | Still to demonstrate |
 | --- | --- | --- |
-| G1 | Public15 returned to console 1 and back after bar, switcher, launcher and tiler changes. The same client redrew on keyboard input. Host windowd management tests checked focus, the 30-pixel reservation and full height on detach. | Exact work-area checks were on the host. A geometry subscription survives tiler management withdrawal until exit. |
+| G1 | Public15 returned to console 1 and back after bar, switcher, launcher and tiler changes. The same client redrew on keyboard input. Host windowd management tests checked focus, the 30-pixel reservation and full height on detach. [J4](#j4--qualification-on-924833c9) desk followed one client's configure serials through the 30-pixel panel reservation and back. | A geometry subscription survives tiler management withdrawal until exit. |
 | G2 | Live pick distinguishes same-title clients by admitted PID. Desk refused an unauthorised Hello and a transferred helper. Death revoked both endpoints. Faults killed a client with a submission outstanding. The tiler rejected an obsolete generation locally in live12. Host tests use a reused ID. | Exercise a reused ID across live replacement. |
-| G3 | The pet in live12 lost drawing, kept geometry, could not read title, process or pixels and saw no updates after unsubscribe across a confirmed move. Host tests checked revisions and capture authority. | Exercise that sequence with the installed variant. |
-| G4 | Apps checked grouped review, denial, relaunch and replacement. Desk checked Once, Kura policy recovery and live revocation. Host policy tests checked a silent narrowed launch, one added right, changed code and failed saves. | Signed publisher continuity is unavailable. Count prompts for the entire sequence in one run. |
-| G5 | In live13 the selected path was replaced before delivery. The client read the approved file. Sibling, block, keyboard and mouse opens failed. Desk cancelled a picker. Host denied links and revoked restore. | Repeat substitution for a remembered file. Broad launch scopes remain withheld. |
+| G3 | The pet in live12 lost drawing, kept geometry, could not read title, process or pixels and saw no updates after unsubscribe across a confirmed move. Host tests checked revisions and capture authority. [J4](#j4--qualification-on-924833c9) desk repeated it with the installed Snow observer, including refused capture, resubscription and an empty resync after reset. | None beyond the release repeat. |
+| G4 | Apps checked grouped review, denial, relaunch and replacement. Desk checked Once, Kura policy recovery and live revocation. Host policy tests checked a silent narrowed launch, one added right, changed code and failed saves. [J4](#j4--qualification-on-924833c9) apps counted exactly 2, 2 and 3 protected reviews across the policy boots of one run, with every other prompt forbidden. | Signed publisher continuity is unavailable. |
+| G5 | In live13 the selected path was replaced before delivery. The client read the approved file. Sibling, block, keyboard and mouse opens failed. Desk cancelled a picker. Host denied links and revoked restore. [J4](#j4--qualification-on-924833c9) desk refused a remembered bookmark after an equal-byte replacement across reboot. | Broad launch scopes remain withheld. |
 | G6 | Login exercised administrator refusal and cancellation. Host denied capture and automation at login, lock and administration, and checked primary revocation. Desk rejected stale capture. | Run overlay, clipboard, capture, automation and shortcut attempts against protected screens. |
 | G7 | Host checked malformed sizes, occlusion, queue saturation and two-client resize pressure. The real strip conversion read an atomic test source during concurrent colour updates. Faults checked pressure and rollback. Mixed stress checked releases. | The host test models the VMO read callback. Kernel-level overlap was not measured. |
-| G8 | Login switched during a drag. Faults restarted windowd and dispd. Stress loss and disconnect passed. Host checked scale and output removal. | Live unplug and scale change, hung frameless client and keyboard recovery with all consoles intact. |
-| G9 | Login tried an unlinked console client before and after lock and mapped a linked one. Host tests checked session reuse, console and UID matching and primary revocation. The box runs checked alternating UIDs and cleanup. | Repeat every stale action, selection, instance, token and handle after login in a single guest scenario. |
+| G8 | Login switched during a drag. Faults restarted windowd and dispd. Stress loss and disconnect passed. Host checked scale and output removal. In [J4](#j4--qualification-on-924833c9) faults, consoles 1–5 and the desk switched by keyboard while a frameless client had stopped reading. | Live unplug and scale change. |
+| G9 | Login tried an unlinked console client before and after lock and mapped a linked one. Host tests checked session reuse, console and UID matching and primary revocation. The box runs checked alternating UIDs and cleanup. The [J4](#j4--qualification-on-924833c9) soak alternated accounts through 15 sessions and refused a greeter shortcut into the next account. | Repeat every stale action, selection, instance, token and handle after login in a single guest scenario. |
 | G10 | Terminal15 ran TCC and Rust clients in both dispatch modes and delivered one C disconnect. A host offer of 1.1 negotiated 1.0 and required missing features failed. C rejected a second window and continued with the first. | Only minor 0 ships. |
 | G11 | Desk exercised coalescing and typed Fude commands. Live13 checked private command refusal and Meter exit, then rejected discovery and invocation. Edit opened an external file and cancelled logout. | Both opens17 runs overlapped requests on one issuer. Separate issuer scheduling remains unmeasured. |
-| G12 | Desk checked keyboard and semantic Save. Apps exercised drag refusal. Host tests checked Arabic layout, mirrored hit targets, redacted accessibility state, independent primary and quiet mode. | Repeat translated workflows, redaction and quiet delivery end to end. |
+| G12 | Desk checked keyboard and semantic Save. Apps exercised drag refusal. Host tests checked Arabic layout, mirrored hit targets, redacted accessibility state, independent primary and quiet mode. [J4](#j4--qualification-on-924833c9) desk activated Dutch and right-to-left gallery controls with an unchanged secret snapshot, and hid and restored a notice in quiet mode. | Gallery coverage only. A full translation and accessibility review remains. |
 | L1 | Terminal15 verified attach, exit and callback order in Rust and C delegates and loops. The C delegate uses truncated storage in `user/c/window/check.c`. | Sequence checks cannot detect every invalid read. |
-| L2 | Host appd tests submit two opens before readiness, then a third and Reopen. They check payload order, one startup, sibling isolation, explicit routing and loss during startup. Desk coalesced launches. | Opens17 checked ordered delivery and one instance in the guest. The third open while running and exact handler counts remain host exercises. |
+| L2 | Host appd tests submit two opens before readiness, then a third and Reopen. They check payload order, one startup, sibling isolation, explicit routing and loss during startup. Desk coalesced launches. | Opens17 checked ordered delivery and one instance in the guest. [J4](#j4--qualification-on-924833c9) desk also sent a third document and Reopen to a single instance. Exact handler counts remain host exercises. |
 | L3 | Desk switched F6 to F1 and back with an inspector. The responder went from 2 to 0 and back to 2 with one additional activation. Host tests included lock and rejected stale visible keys off desk. | Combine lock with the inspector in the guest. |
 | L4 | Desk verified keyboard and semantic Save. Host rejected private exports and invalid scopes. Live13 denied private commands and refused requests after exit. | Files integration belongs to Phase 10. |
 | L5 | Host tests cover observer removal, reposting, reentry, thread ownership and stale generations. Both hidden14 runs checked hidden and late completion through the port inbox. | Callback mutations were checked on the host. |
@@ -596,8 +738,8 @@ Open items indicate limits of the cited evidence.
 | L7 | Live12 combined a pending save and peer cancellation. Both drafts survived and committed on retry. Force skipped publication and drained both jobs. Host preserved queued work on cancellation. | No claim of durability for unpublished bytes. |
 | L8 | Desk revalidated a checkpoint after reboot. Host covered scale, removal, opt-in, revoked access, malformed state, crash loops and terminal replay. | Edit changed output on reboot. Draft recovery is deferred to 10.7. Recheck expired access in a live restore. |
 | L9 | Desk exercised typed exports. Host checked filtered discovery, authority, result type and no retry on uncertain completion. | I3 object watches and write access belong to Phase 10. Catalogue watches cover a different interface. |
-| L10 | Edit opened and saved documents. Desk cancelled a picker and preserved a competing writer. Host tests cover failed Save As, mixed batches, editing during save and revert. | Edit still saves synchronously. Draft recovery and Kura history rights remain separate. |
-| L11 | Both loss14 runs preserved a draft through desktop loss during deferred close, refused stale votes and targets and verified zero job usage after forced termination. | The deferred case uses cascading loss. Direct windowd termination was tested separately. |
+| L10 | Edit opened and saved documents. Desk cancelled a picker and preserved a competing writer. Host tests cover failed Save As, mixed batches, editing during save and revert. [J4](#j4--qualification-on-924833c9) slowedit held the first write on Edit's worker while typing continued, and raced a close with it. | Draft recovery and Kura history rights remain separate. |
+| L11 | Both loss14 runs preserved a draft through desktop loss during deferred close, refused stale votes and targets and verified zero job usage after forced termination. [J4](#j4--qualification-on-924833c9) faults repeated the pending vote on direct windowd death. | None beyond the release repeat. |
 
 ### M1–M6 · Context menus
 
@@ -1095,8 +1237,9 @@ A separate x86 repeat (`quiet-x.log`) passed without another guest
 from this worktree during the measurement. With tracing enabled the
 two median / p95 pairs were 38,759 / 44,539 and 100,658 / 113,642.
 With tracing disabled they were 31,262 / 35,196 and 279,880 / 420,207.
-The slowdown remains open. Host contention from outside this checkout
-was uncontrolled.
+The slowdown remained open until J4. Host contention from outside this checkout
+was uncontrolled. The quiet [J4](#j4--qualification-on-924833c9) runs supersede these samples, and
+the slowdown did not recur there.
 
 The x86 512 MiB comparison in `review-low-x.log` passed. Tracing on
 gave 32,805 / 34,496 and 93,912 / 101,748. Tracing off gave 29,988 /
@@ -1122,9 +1265,9 @@ release pass.
 | --- | --- | --- |
 | G1 | Shell and launcher | Independent tiler and shell role death |
 | G2 | Endpoint death and cleanup | Forgery and stale desktop IDs across restart |
-| G3 | Live overlay revocation | Installed geometry-only client privacy |
+| G3 | Live overlay revocation and installed geometry-only privacy (J4) | Release repeat |
 | G4 | Grouped denial, scoped reset, reboot, Allow once and replacement during review | Storage faults and executable replacement |
-| G5 | Scoped single-file open and copy | Sibling escape and remembered access replacement |
+| G5 | Scoped single-file open and copy, sibling refusal and remembered replacement (J4) | Broad launch scopes |
 | G6 | Login, lock and administration | Competing capture, input and clipboard clients |
 | G7 | Pressure, occlusion and readmission | Concurrent writes, storms and queue exhaustion |
 | G8 | Service loss and seat switch during drag | GPU unplug, scale change and combined repeat |
@@ -1142,7 +1285,7 @@ release pass.
 | L8 | Opt-in placement and Edit reboot | Output replacement, expired access and crash loop |
 | L9 | Typed protocol tests and live discovery | Filtered discovery, overflow and no replay |
 | L10 | External open, exact save and conflict tests | Batch refusal, picker cancellation and concurrent editing |
-| L11 | Fault and restart scripts | Compositor failure during deferred close |
+| L11 | Fault and restart scripts, compositor death during deferred close (J4) | Release repeat |
 | M1 | Guest text range, multi-selected file tree and inactive tab | Repeat on combined display |
 | M2 | Shift+F10, keyboard selection and host layout tests | Guest composition and accessibility |
 | M3 | Command routing and stale choices | Live access removal during popup |
