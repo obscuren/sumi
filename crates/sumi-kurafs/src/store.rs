@@ -36,6 +36,7 @@ pub(crate) struct Store<D: Disk> {
     alloc: Alloc,
     events: Vec<Event>,
     pub(crate) repairs: crate::repair::queue::Queue,
+    pub(crate) integrity: crate::integrity::Cache,
     /// A read-only store never writes: [`Store::write_new`] and [`Store::write_block`] are
     /// `ReadOnly`, and a read that finds a bad first copy returns the good second one without
     /// rewriting the first (and records nothing).
@@ -59,6 +60,7 @@ impl<D: Disk> Store<D> {
             alloc: Alloc::new(chunks),
             events: Vec::new(),
             repairs: Default::default(),
+            integrity: Default::default(),
             read_only: false,
         })
     }
@@ -102,6 +104,7 @@ impl<D: Disk> Store<D> {
             alloc: self.alloc.clone(),
             events: Vec::new(),
             repairs: Default::default(),
+            integrity: Default::default(),
             read_only: true,
         }
     }
@@ -111,6 +114,7 @@ impl<D: Disk> Store<D> {
             alloc: self.alloc.clone(),
             events: Vec::new(),
             repairs: Default::default(),
+            integrity: Default::default(),
             read_only: false,
         }
     }
@@ -125,6 +129,7 @@ impl<D: Disk> Store<D> {
     }
     pub(crate) fn attach(&mut self, state: (Alloc, Vec<Event>, bool, crate::repair::queue::Queue)) {
         (self.alloc, self.events, self.read_only, self.repairs) = state;
+        self.integrity.reopen();
     }
     #[cfg(test)]
     pub(crate) fn disk(&self) -> &D {
@@ -298,13 +303,14 @@ impl<D: Disk> Store<D> {
 
     /// Return the first copy that verifies against the parent checksum.
     pub(crate) fn read(&mut self, ptr: &BlockPtr) -> Result<Vec<u8>, Error> {
-        self.read_for(ptr, None)
+        self.read_for(ptr, None, None)
     }
 
     pub(crate) fn read_for(
         &mut self,
         ptr: &BlockPtr,
         file: Option<crate::FileRange>,
+        live: Option<crate::VolId>,
     ) -> Result<Vec<u8>, Error> {
         let damaged = |what| {
             Error::Damaged(Damage {
@@ -326,6 +332,20 @@ impl<D: Disk> Store<D> {
         let mut buf = vec![0u8; usize::from(ptr.blocks) * BLOCK];
         let mut disk_error: Option<DiskError> = None;
         let mut bad_sum = false;
+        // A failed copy alone cannot distinguish degraded from unreadable.
+        // Wait for the result of the entire read before updating evidence.
+        let mut faults = 0u8;
+        let observe = |store: &mut Self, mask: u8, damaged: bool| {
+            if let Some((vol, file)) = live.zip(file) {
+                for replica in 0..2 {
+                    if mask & (1 << replica) != 0 {
+                        store
+                            .integrity
+                            .note_fault(vol, file, *ptr, replica, damaged);
+                    }
+                }
+            }
+        };
         for (copy, off) in offsets.into_iter().enumerate() {
             let Some(off) = off else { continue };
             let off = off.ok_or_else(|| damaged(DamageKind::Decode))?;
@@ -333,6 +353,9 @@ impl<D: Disk> Store<D> {
                 Ok(()) if blake3::hash(&buf).as_bytes() == &ptr.checksum => {
                     if !STAGE6 && copy > 0 {
                         self.repair(offsets[0], &buf, ptr.addr);
+                    }
+                    if faults != 0 {
+                        observe(self, faults, false);
                     }
                     return Ok(buf);
                 }
@@ -346,6 +369,7 @@ impl<D: Disk> Store<D> {
                 }
             };
             if STAGE6 && !self.read_only {
+                faults |= 1 << copy;
                 self.repairs.observe(
                     *ptr,
                     ReplicaFault {
@@ -357,6 +381,7 @@ impl<D: Disk> Store<D> {
                 );
             }
         }
+        observe(self, faults, true);
         match disk_error {
             Some(e) if !bad_sum => Err(Error::Disk(e)),
             _ => Err(damaged(DamageKind::Checksum)),

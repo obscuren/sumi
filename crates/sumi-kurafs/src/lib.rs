@@ -57,6 +57,7 @@ mod owners;
 mod removal;
 pub use removal::PendingHome;
 pub mod health;
+pub mod integrity;
 mod pool;
 pub mod protection;
 pub mod purge;

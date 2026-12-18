@@ -18,7 +18,7 @@ use crate::{
 
 pub(crate) const TY_SCRUB: u8 = 37;
 const SIZE: usize = 184;
-pub(super) const FIRST: u64 = 946_684_800_000_000_000; // 2000-01-01 UTC
+pub(super) const FIRST: u64 = crate::snapshot::timing::START; // 2000-01-01 UTC
 const BAD: DamageKind = DamageKind::Decode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

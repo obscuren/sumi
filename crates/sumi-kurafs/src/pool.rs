@@ -716,6 +716,7 @@ impl<D: Disk> Pool<D> {
             map.set_ledger(read_ledger(&mut disk, &label, device, mode).map_err(open_err)?);
         }
         let mut store = Store::new(disk, map).map_err(|_| open_damaged(0))?;
+        store.integrity.reopen();
         // Even a metadata read can repair a bad copy. Keep the disk read-only
         // until the selected view has passed ownership and policy checks.
         store.set_read_only(true);

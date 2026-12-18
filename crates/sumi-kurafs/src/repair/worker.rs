@@ -34,7 +34,8 @@ pub enum RepairProgress {
 }
 
 enum Proof {
-    Current(Option<Box<Source>>, Option<Charge>),
+    Current(Option<VolId>, Option<Box<Source>>, Option<Charge>),
+    NoSource(VolId),
     Refused(RepairProgress),
 }
 
@@ -60,8 +61,20 @@ impl RepairWorker {
         pool: &mut Pool<D>,
         budget: usize,
     ) -> Result<RepairProgress, Error> {
+        self.step_at(pool, budget, 0)
+    }
+
+    /// As [`step`](Self::step), dating any verification the repair
+    /// completes with wall time the caller validated against its
+    /// high-water mark, as for scrub timing. Pass zero when unknown.
+    pub fn step_at<D: Disk + Clone + 'static>(
+        &mut self,
+        pool: &mut Pool<D>,
+        budget: usize,
+        utc_ns: u64,
+    ) -> Result<RepairProgress, Error> {
         let head = pool.store.repairs.front();
-        let progress = self.advance(pool, budget)?;
+        let progress = self.advance(pool, budget, utc_ns)?;
         // Only a consumed hint can be deferred. A busy view or an
         // interrupted proof leaves the request at the front for retry.
         // The queue itself records a proof that a newer cut retired.
@@ -81,6 +94,7 @@ impl RepairWorker {
         &mut self,
         pool: &mut Pool<D>,
         budget: usize,
+        utc_ns: u64,
     ) -> Result<RepairProgress, Error> {
         pool.writable()?;
         if !(1..=crate::CheckSteps::MAX_BUDGET).contains(&budget) {
@@ -153,12 +167,15 @@ impl RepairWorker {
                                 return Ok(Proof::Refused(RepairProgress::Blocked));
                             }
                             Err(Error::NotFound) => {
-                                return Ok(Proof::Refused(RepairProgress::NoSource));
+                                return Ok(Proof::NoSource(VolId(id)));
                             }
                             Err(e) => return Err(e),
                         };
                     }
-                    Ok(Proof::Current(fallback.map(Box::new), charge))
+                    let live = identity
+                        .filter(|(_, f)| f.snapshot.is_none())
+                        .map(|(id, _)| VolId(id));
+                    Ok(Proof::Current(live, fallback.map(Box::new), charge))
                 }),
             });
         }
@@ -171,8 +188,22 @@ impl RepairWorker {
                 // pool is exclusively borrowed. No yield or foreground work.
                 pool.store.repairs.pop();
                 match result {
-                    Ok(Proof::Current(source, charge)) => {
-                        return pool.complete_repair(request, source.as_deref(), charge);
+                    Ok(Proof::Current(live, source, charge)) => {
+                        return pool.complete_repair(
+                            request,
+                            live,
+                            source.as_deref(),
+                            charge,
+                            utc_ns,
+                        );
+                    }
+                    Ok(Proof::NoSource(vol)) => {
+                        pool.store.repairs.require_rescan();
+                        // Evidence only for the unchanged cut it ran on.
+                        if Cut::of(pool).is_ok_and(|c| c == request.cut) && !pool.uncommitted() {
+                            pool.note_no_source(&request.finding, Some(vol));
+                        }
+                        return Ok(RepairProgress::NoSource);
                     }
                     Ok(Proof::Refused(progress)) => {
                         pool.store.repairs.require_rescan();
@@ -280,8 +311,10 @@ impl<D: Disk> Pool<D> {
     fn complete_repair(
         &mut self,
         request: Request,
+        live: Option<VolId>,
         source: Option<&Source>,
         charge: Option<Charge>,
+        utc_ns: u64,
     ) -> Result<RepairProgress, Error> {
         let f = request.finding;
         if Cut::of(self)? != request.cut
@@ -307,9 +340,15 @@ impl<D: Disk> Pool<D> {
                 return Ok(RepairProgress::Blocked);
             };
             return match self.evacuate_live(file, f.pointer, source, charge) {
-                Ok(_) => Ok(RepairProgress::Relocated),
+                Ok(_) => {
+                    self.note_relocated(&f, live, utc_ns);
+                    Ok(RepairProgress::Relocated)
+                }
                 Err(Error::Busy | Error::NoSpace) if !self.failed => Ok(RepairProgress::Blocked),
-                Err(Error::NotFound) if !self.failed => Ok(RepairProgress::NoSource),
+                Err(Error::NotFound) if !self.failed => {
+                    self.note_no_source(&f, live);
+                    Ok(RepairProgress::NoSource)
+                }
                 Err(e) => {
                     self.failed = true;
                     Err(e)
@@ -321,7 +360,9 @@ impl<D: Disk> Pool<D> {
                 if let Some(new_fault) = other {
                     self.store.repairs.observe(f.pointer, new_fault, f.file);
                 }
-                if matches!(outcome, Rewrite::Verified(_)) {
+                let written = matches!(outcome, Rewrite::Verified(_));
+                self.note_rewrite(&f, live, other, written, utc_ns);
+                if written {
                     self.events.push(Event::Repaired {
                         addr: f.pointer.addr,
                     });
@@ -336,6 +377,7 @@ impl<D: Disk> Pool<D> {
                 // on a successfully published hold. Only a fresh admission
                 // may use the changed allocator, or retry a different job.
                 self.failed = true;
+                self.note_repair_failed(&f, live);
                 self.retire_replica(request, what)?;
                 Err(if what == crate::DamageKind::Unreadable {
                     Error::Disk(crate::DiskError::Io)
@@ -345,9 +387,11 @@ impl<D: Disk> Pool<D> {
             }
             Ok(Rewrite::NoSource) => {
                 self.store.repairs.require_rescan();
+                self.note_no_source(&f, live);
                 Ok(RepairProgress::NoSource)
             }
             Err(e) => {
+                self.note_repair_failed(&f, live);
                 // In doubt, prohibit all further mutations until reopen.
                 self.failed = true;
                 Err(e)

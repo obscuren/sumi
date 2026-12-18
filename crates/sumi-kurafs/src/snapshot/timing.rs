@@ -13,7 +13,8 @@ const PATH: u64 = 2 * MAX_HEIGHT as u64 + 1;
 const BAD: DamageKind = DamageKind::Decode;
 pub const HOUR: u64 = 3_600_000_000_000;
 const AUTO: u64 = u64::MAX;
-const START: u64 = 946_684_800_000_000_000;
+/// The earliest wall time accepted as valid anywhere: 2000-01-01 UTC.
+pub(crate) const START: u64 = 946_684_800_000_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]

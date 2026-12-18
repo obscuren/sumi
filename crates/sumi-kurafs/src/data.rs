@@ -391,8 +391,23 @@ impl<D: Disk> Pool<D> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, Error> {
+        self.read_at_time(vol, obj, offset, buf, 0)
+    }
+
+    /// As [`read`](Self::read), dating a verification of the whole live
+    /// file that this read completes. Pass wall time in nanoseconds that
+    /// the caller validated against its high-water mark, as for scrub
+    /// timing, or zero when the clock is unknown or has regressed.
+    pub fn read_at_time(
+        &mut self,
+        vol: VolId,
+        obj: ObjId,
+        offset: u64,
+        buf: &mut [u8],
+        utc_ns: u64,
+    ) -> Result<usize, Error> {
         self.usable()?;
-        self.read_in(vol.into(), None, obj, offset, buf)
+        self.read_in(vol.into(), None, obj, offset, buf, utc_ns)
     }
 
     /// Read bytes from a pinned cut, even while the live object is dirty or gone.
@@ -404,7 +419,7 @@ impl<D: Disk> Pool<D> {
         buf: &mut [u8],
     ) -> Result<usize, Error> {
         let view = self.saved_view(reader)?;
-        self.read_in(view, Some(reader.id().number), obj, offset, buf)
+        self.read_in(view, Some(reader.id().number), obj, offset, buf, 0)
     }
     fn read_in(
         &mut self,
@@ -413,6 +428,7 @@ impl<D: Disk> Pool<D> {
         obj: ObjId,
         offset: u64,
         buf: &mut [u8],
+        utc_ns: u64,
     ) -> Result<usize, Error> {
         let vol = view.vol;
         let inode = self.file_inode_in(view, obj)?;
@@ -458,6 +474,9 @@ impl<D: Disk> Pool<D> {
         } else {
             None
         };
+        let live = identity.filter(|id| {
+            id.snapshot.is_none() && !self.policy.preview && self.dirt(vol, obj).is_none()
+        });
         // The extents that may hold [offset, end): from the start of offset's window.
         let mut from = extent_key(obj, offset - offset % WINDOW);
         let to = extent_key(obj, end);
@@ -480,7 +499,7 @@ impl<D: Disk> Pool<D> {
                     });
                     let bytes = self
                         .store
-                        .read_for(&p, file)
+                        .read_for(&p, file, live.map(|_| vol))
                         .map_err(|e| in_vol(e, vol, Some(obj)))?;
                     copy_overlap(out, offset, k.off, &bytes);
                 }
@@ -496,6 +515,13 @@ impl<D: Disk> Pool<D> {
             for (&i, page) in d.pages.range(offset / PAGE..=(end - 1) / PAGE) {
                 copy_overlap(out, offset, i * PAGE, page);
             }
+        }
+        if let Some(id) = live
+            && !self.vol(vol)?.tree.is_dirty()
+        {
+            self.store
+                .integrity
+                .read(vol, crate::FileRange { offset, ..id }, n as u64, utc_ns);
         }
         Ok(n)
     }

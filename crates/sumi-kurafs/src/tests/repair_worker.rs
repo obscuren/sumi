@@ -5,6 +5,7 @@
 mod conversion;
 mod evacuation;
 mod fallback;
+mod integrity;
 mod pressure;
 mod quarantine;
 mod scan;
