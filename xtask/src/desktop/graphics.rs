@@ -42,10 +42,10 @@ pub(super) fn stress(
         "smoke" if direct => 2,
         "overlap" | "loss" | "disconnect" if direct => 0,
         "cursor" | "cursor-fallback" if plane => 0,
-        "mixed" | "bench" => 0,
+        "mixed" | "bench" | "pipeline" => 0,
         _ => {
             return Err(
-                "SUMI_GRAPHICS_STRESS expects bench, mixed, cursor, cursor-fallback, smoke, modes, rollback, overlap, disconnect, loss or a named fail-*, power-* or exhaust test with --gpu virtio"
+                "SUMI_GRAPHICS_STRESS expects bench, mixed, pipeline, cursor, cursor-fallback, smoke, modes, rollback, overlap, disconnect, loss or a named fail-*, power-* or exhaust test with --gpu virtio"
                     .into(),
             );
         }
@@ -235,6 +235,26 @@ pub(super) fn stress(
                 Pause(200),
             ]);
         }
+    }
+    if case == "pipeline" {
+        // Images only, made as soon as a slot is free: two can be with the
+        // display at once (Stage 1.5.3).
+        steps.extend([
+            Monitor("sendkey ctrl-f11"),
+            Expect {
+                tag: "windowd",
+                text: "pipeline begin",
+            },
+            // Two images with the display at once, or double buffering is gone.
+            Expect {
+                tag: "windowd",
+                text: "high=2 made_to_backend",
+            },
+            Expect {
+                tag: "windowd",
+                text: "pipeline complete",
+            },
+        ]);
     }
     if case == "mixed" || case == "smoke" {
         steps.extend([

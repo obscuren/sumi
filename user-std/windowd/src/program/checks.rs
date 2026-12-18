@@ -197,6 +197,7 @@ pub(super) fn fault(batch: &SeatInput, h: Handle, log: Handle) -> Result<(), Err
 #[derive(Default)]
 pub(super) struct Diagnostics {
     pub stream: bench::Stream,
+    pub pipeline: bench::Pipeline,
     generation: u64,
     epochs: u64,
     offered: u64,
@@ -230,6 +231,7 @@ impl Diagnostics {
         self.stress_report = false;
         self.motion = None;
         self.stream.cancel(desk);
+        self.pipeline.cancel(desk);
     }
 
     pub fn offered(&mut self, log: Handle, frame: sumi_graphics::present::Frame, snapshot: u64) {
@@ -264,11 +266,7 @@ impl Diagnostics {
                 log,
                 format_args!(
                     "lease generation={} epoch={} submission={} slot={} release_received_ns={}",
-                    r.generation,
-                    r.epoch,
-                    r.submission,
-                    r.slot,
-                    received
+                    r.generation, r.epoch, r.submission, r.slot, received
                 ),
             );
         }
@@ -381,6 +379,26 @@ impl Diagnostics {
         if motion && self.stream.active() {
             self.stream.cancel(desk);
         }
+        if motion && self.pipeline.active() {
+            self.pipeline.cancel(desk);
+        }
+        let ctrl_f11 = batch.input.events.iter().any(|e| {
+            e.kind == sumi_proto::input::KEY
+                && e.code == 0x44
+                && e.value == 1
+                && e.mods == sumi_proto::screen::mods::CTRL
+        });
+        if ctrl_f11
+            && desk.idle()
+            && !self.stream.active()
+            && !self.pipeline.active()
+            && layout.width >= 904
+            && layout.height >= 680
+        {
+            self.pipeline.start(desk);
+            let _ = debug_write(log, "pipeline begin");
+            return false;
+        }
         if desk.idle() {
             if motion && !self.measured {
                 self.motion = Some(sumi_rt::clock_get());
@@ -417,6 +435,10 @@ impl Diagnostics {
             backend,
             desk,
         );
+        let time = backend.unwrap_or(shown.time_ns);
+        if self.pipeline.complete(log, shown.submission, time, desk) {
+            self.totals(log);
+        }
     }
     fn shown(&mut self, log: Handle, desk: &Desk) {
         self.wakes = 0;

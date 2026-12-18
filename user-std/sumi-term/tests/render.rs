@@ -317,3 +317,36 @@ fn damage_still_names_a_change_at_the_unmoved_cursor() {
     assert_eq!(r.term.damage(), cursor);
     assert_eq!(r.term.damage(), vec![]);
 }
+
+#[test]
+fn damage_names_a_reshaped_cursor_once() {
+    let mut r = Rig::new();
+    r.term.feed(b"\x1b[3;5H");
+    let _ = r.term.damage();
+    assert_eq!(r.term.damage(), vec![]);
+    // A steady underline in place of the block, the cursor unmoved.
+    r.term.feed(b"\x1b[4 q");
+    assert_eq!(
+        r.term.damage(),
+        vec![CellRange {
+            row: 2,
+            left: 4,
+            right: 4
+        }]
+    );
+    assert_eq!(r.term.damage(), vec![]);
+}
+
+#[test]
+fn damage_with_nothing_changed_is_empty_while_scrolled_back() {
+    let mut r = Rig::new();
+    r.term.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9");
+    r.term.feed(b"\x1b[2;1H");
+    let _ = r.term.damage();
+    r.term.scroll_display(1);
+    assert_eq!(r.term.display_offset(), 1);
+    // The view moved: every row.
+    assert_eq!(r.term.damage().len(), ROWS);
+    // The cursor, shown one row lower, is all that is named now.
+    assert_eq!(r.term.damage(), vec![]);
+}

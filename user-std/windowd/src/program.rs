@@ -608,10 +608,14 @@ fn run(
         hub.step(&mut desk, layout, &seat);
         #[cfg(feature = "desktop-tests")]
         diagnostics.stream.next(log, &mut desk, layout)?;
+        #[cfg(feature = "desktop-tests")]
+        diagnostics.pipeline.next(&mut desk);
         let mut send = |desk: &mut Desk, image: Option<(u8, SeatDamage)>| {
             let submit = if let Some((slot, frame)) = image {
                 #[cfg(feature = "desktop-tests")]
                 diagnostics.stream.submit(&frame);
+                #[cfg(feature = "desktop-tests")]
+                diagnostics.pipeline.submit(&frame);
                 hub.submitted(&frame, desk);
                 if !pooled {
                     let n = frame.encode(&mut buf).map_err(invalid)?;
@@ -689,6 +693,12 @@ fn run(
                     );
                 }
             }
+        }
+        // The pipelined exercise makes its next change as soon as a slot
+        // is free, without waiting for the device's reply.
+        #[cfg(feature = "desktop-tests")]
+        if ready && diagnostics.pipeline.wants_slot(&desk) {
+            adjacent = true;
         }
     }
 }

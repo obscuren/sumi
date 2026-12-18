@@ -321,3 +321,135 @@ impl Stream {
         false
     }
 }
+
+/// Frames that Ctrl+F11 makes after warming up, and how many it ignores first.
+const PIPE_WARM: usize = 8;
+const PIPE_N: usize = 600;
+/// The tile Ctrl+F11 changes on every frame.
+const PIPE_TILE: Rect = Rect {
+    x: 100,
+    y: 80,
+    w: 480,
+    h: 300,
+};
+
+/// Ctrl+F11, sustained pipelined frames: the tile's pixels change on every
+/// frame, as video or a game would change them, and the next change is made
+/// as soon as a slot is free rather than when the last frame completes. So
+/// up to two images can be with the display at once, and the slots alternate.
+/// No pointer motion: only images.
+#[derive(Default)]
+pub(super) struct Pipeline {
+    active: bool,
+    /// When the change not yet submitted was made; zero when there is none.
+    made: u64,
+    /// Frames submitted and completed.
+    submitted: usize,
+    completed: usize,
+    /// Submitted frames not yet completed: submission and when it was made.
+    pending: std::collections::VecDeque<(u64, u64)>,
+    high: usize,
+    start: u64,
+    samples: Vec<u64>,
+    tint: u32,
+}
+
+impl Pipeline {
+    pub fn start(&mut self, desk: &mut Desk) {
+        let len = (PIPE_TILE.w * PIPE_TILE.h) as usize;
+        desk.fixture = (0..len)
+            .map(|i| {
+                let (x, y) = (
+                    (i % PIPE_TILE.w as usize) as u32,
+                    (i / PIPE_TILE.w as usize) as u32,
+                );
+                0x0020_4060 ^ ((x & 0xff) << 16) ^ ((y & 0xff) << 8) ^ ((x ^ y) & 0xff)
+            })
+            .collect();
+        desk.set_fixture(Some(PIPE_TILE));
+        *self = Self {
+            active: true,
+            samples: Vec::with_capacity(PIPE_N),
+            ..Self::default()
+        };
+    }
+    pub fn active(&self) -> bool {
+        self.active
+    }
+    pub fn cancel(&mut self, desk: &mut Desk) {
+        if self.active {
+            desk.set_fixture(None);
+            desk.fixture = Vec::new();
+        }
+        *self = Self::default();
+    }
+    fn total() -> usize {
+        PIPE_WARM + PIPE_N
+    }
+    /// True while another change is owed and a slot is free for it: the
+    /// caller then polls instead of waiting for the device.
+    pub fn wants_slot(&self, desk: &Desk) -> bool {
+        self.active
+            && self.made == 0
+            && self.submitted < Self::total()
+            && desk.next_slot().is_some()
+    }
+    /// Makes the next change if a slot is free for it.
+    pub fn next(&mut self, desk: &mut Desk) {
+        if !self.wants_slot(desk) {
+            return;
+        }
+        self.tint = self.tint.wrapping_add(0x0003_0507);
+        let tint = self.tint;
+        for pixel in &mut desk.fixture {
+            *pixel ^= tint;
+        }
+        desk.fixture_changed();
+        self.made = clock_get();
+    }
+    pub fn submit(&mut self, frame: &SeatDamage) {
+        if !self.active || self.made == 0 {
+            return;
+        }
+        self.pending
+            .push_back((frame.submission, std::mem::take(&mut self.made)));
+        self.submitted += 1;
+        self.high = self.high.max(self.pending.len());
+    }
+    /// A completed frame; `time` is the backend's completion where known.
+    /// True when the run is over and the report written.
+    pub fn complete(&mut self, log: Handle, submission: u64, time: u64, desk: &mut Desk) -> bool {
+        let Some(at) = self.pending.iter().position(|&(s, _)| s == submission) else {
+            return false;
+        };
+        // Completions come in order; one that overtook another ends both.
+        for (_, made) in self.pending.drain(..=at) {
+            self.completed += 1;
+            if self.completed == PIPE_WARM {
+                self.start = time;
+            } else if self.completed > PIPE_WARM {
+                self.samples.push(time.saturating_sub(made));
+            }
+        }
+        if self.completed < Self::total() {
+            return false;
+        }
+        let n = self.samples.len();
+        let fps = n as u64 * 1_000_000_000 / time.saturating_sub(self.start).max(1);
+        self.samples.sort_unstable();
+        let _ = debug_format(
+            log,
+            format_args!(
+                "pipeline frames={n} fps={fps} high={} made_to_backend us p50={} p95={} p99={} max={}",
+                self.high,
+                self.samples[n / 2] / 1000,
+                self.samples[(n * 95).div_ceil(100) - 1] / 1000,
+                self.samples[(n * 99).div_ceil(100) - 1] / 1000,
+                self.samples[n - 1] / 1000
+            ),
+        );
+        let _ = debug_write(log, "pipeline complete");
+        self.cancel(desk);
+        true
+    }
+}

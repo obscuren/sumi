@@ -308,7 +308,7 @@ They leave interactive and standard walkthrough behaviour unchanged.
 
 ```sh
 export SUMI_ARM_ACCEL=hvf
-for workload in smoke modes rollback overlap loss disconnect bench mixed
+for workload in smoke modes rollback overlap loss disconnect bench mixed pipeline
 do
   SUMI_GRAPHICS_STRESS=$workload cargo xtask desktop --arch aarch64 --gpu virtio --headless --timeout 335
 done
@@ -323,7 +323,12 @@ withholds the first reply, requires admission of another image and
 switches to the console before consuming the old response. `loss`
 uses a real driver restart from a console. `disconnect` closes the
 driver channel after publication, before the display service reads its
-first direct completion. `bench` and `mixed` also accept linear displays.
+first direct completion. `pipeline` (Stage 1.5.3, Ctrl+F11 on the test
+seat) changes a 480×300 tile on every frame and makes the next change as
+soon as a slot is free, so two images can be with the display at once;
+it reports `pipeline frames=600 fps=… high=…` and the time from each
+change to the backend's completion. `bench`, `mixed` and `pipeline`
+also accept linear displays.
 For 1920×1200 add `--large`. Use `SUMI_ARM_ACCEL=tcg` for emulation,
 or `--arch x86_64` for Q35.
 

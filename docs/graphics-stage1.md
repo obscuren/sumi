@@ -11,8 +11,8 @@ for the 8 GiB desktop, compact regression and final release checks.
 Keep the existing automatic selection. Use `--gpu virtio` to opt into
 the direct transfer path. On ARM HVF the full desktop and moving
 surfaces benefited substantially from eliminating the intermediate seat
-copy. **Cursor-only throughput and CPU cost were a blocker for making
-VirtIO the default until Stage 1.5.3.** The default desktop uses a software cursor. The
+copy. **On ARM HVF, cursor-only throughput and CPU cost were a blocker
+for making VirtIO the default until Stage 1.5.3.** The default desktop uses a software cursor. The
 opt-in [Stage 1.5 cursor plane](#stage-15-cursor-plane) first narrowed
 the pointer-only gap. Since the console fix of Stage 1.5.3 it leads Bochs
 on ARM HVF, but the defaults wait for the qualification matrix of
@@ -165,7 +165,8 @@ recorded for these series. Treat small differences as leads.
 **Repeat on the committed code.** The series was repeated on the final
 reviewed candidate, later committed as `f4202733` (the runs record their
 base commit and changed paths, not a tree id), five runs each,
-alternating, with no other emulator running during any run:
+alternating, with no other emulator running during any run (medians of
+the per-run values, the maximum column included):
 
 | Series | Rate/s (min–max) | CPU µs | Input to backend p50 / p95 / p99 / max µs |
 | --- | ---: | ---: | ---: |
@@ -277,6 +278,43 @@ where Bochs led by about 45 % before. Bochs mixed work no longer misses
 until the qualification matrix of
 [Stage 1.5.5](superpowers/plans/2026-12-16-sumi-graphics.md#155-qualification-and-default-selection)
 has run on all backends and architectures.
+
+**Pipelined frames (1.5.3).** Every series above waits for each update
+to complete before it makes the next, so at most one image is ever with
+the display (`windowd` reports a high-water mark of 1). The `pipeline`
+exercise (Ctrl+F11 on the test seat) changes a 480×300 tile on every
+frame and makes the next change as soon as a slot is free. Three
+alternating runs per series on ARM HVF, no other emulator running
+(`p0-pipe-*`; medians of the per-run values, worst maximum):
+
+| Series | Frames/s (min–max) | Change to backend p50 / p95 / p99 / max µs | Images in flight | Slot switches |
+| --- | ---: | ---: | ---: | ---: |
+| VirtIO plane | 1,680 (1,672–1,681) | 961 / 1,357 / 2,131 / 2,728 | 2 | every direct frame |
+| VirtIO soft | 1,678 (1,656–1,679) | 960 / 1,374 / 2,194 / 2,587 | 2 | every direct frame |
+| Bochs | 225 (225–225) | 8,579 / 8,822 / 10,619 / 12,502 | 2 | — |
+
+Both slots are in use, and `windowd` paints one while the device works
+on the other, with no copy between them. With VirtIO the driver is the
+limit. Its mean time per presented frame (first 512 frames):
+
+| Driver time per frame (µs) | Queued | Transfer | Flush | Scanout switch |
+| --- | ---: | ---: | ---: | ---: |
+| Pipelined, VirtIO plane | 324 | 143 | 96 | 83 |
+| Mixed series (`v1-mixed-plane`) | 184 | 113 | 67 | 2 |
+
+Alternating slots costs one `SET_SCANOUT` per frame and a full-frame
+flush in place of a damage flush. The driver issues transfer, scanout
+switch and flush one after another, each waiting for the device, because
+the VirtIO specification guarantees completion only for a fenced command.
+Shrinking the flush after a switch to the damage would save about
+30 µs a frame, and would rely on the host showing the whole new resource
+after `SET_SCANOUT`. Both stay as they are. Bochs is limited by its copy:
+`dispd` reads the tile from the seat image one row at a time, so a
+traced 480×300 copy made 300 reads of 1,920 bytes and took about 4.3 ms,
+while the first full-screen copy moved 4 MB in 16 reads in about 7.7 ms
+(7.6–8.2). Fewer,
+larger reads for narrow rectangles are a lead for
+[Stage 1.5.4](superpowers/plans/2026-12-16-sumi-graphics.md#154-damage-and-frame-scheduling).
 
 ## Evidence and reproduction
 

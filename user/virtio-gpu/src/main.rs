@@ -356,8 +356,9 @@ impl Driver<'_> {
                 Err(Error::TimedOut) => {
                     let now = clock_get();
                     // A due report is written even while a later command is
-                    // with the device; only traced frames are held, so that
-                    // command is an untraced one.
+                    // with the device. Only traced frames (the first and every
+                    // 256th) are held, for `REPORT_DELAY`, so that command is
+                    // in practice an untraced one.
                     if self.report_due().is_some_and(|d| now >= d) {
                         self.flush_report();
                     }
