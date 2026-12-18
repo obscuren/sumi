@@ -355,20 +355,23 @@ impl Driver<'_> {
                 Ok(p) => p,
                 Err(Error::TimedOut) => {
                     let now = clock_get();
-                    let reported = self.report_due().is_some_and(|d| now >= d);
-                    if reported {
+                    // A due report is written even while a later command is
+                    // with the device; only traced frames are held, so that
+                    // command is an untraced one.
+                    if self.report_due().is_some_and(|d| now >= d) {
                         self.flush_report();
                     }
-                    if self.io.deadline().is_some_and(|d| now < d) {
-                        #[cfg(feature = "desktop-tests")]
-                        self.io.injection.timed_recheck();
-                        self.progress(server)?;
-                        continue;
+                    match self.io.deadline() {
+                        // No command is pending: nothing timed out.
+                        None => continue,
+                        Some(d) if now < d => {
+                            #[cfg(feature = "desktop-tests")]
+                            self.io.injection.timed_recheck();
+                            self.progress(server)?;
+                            continue;
+                        }
+                        Some(_) => return Err(Error::TimedOut),
                     }
-                    if reported && self.io.deadline().is_none() {
-                        continue;
-                    }
-                    return Err(Error::TimedOut);
                 }
                 Err(e) => return Err(e),
             };

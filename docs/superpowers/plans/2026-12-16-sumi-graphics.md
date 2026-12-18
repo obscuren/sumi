@@ -318,7 +318,7 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 ### 1.5.3 Presentation pipeline optimization
 
 - [x] Correct the stage tracing first: write the sampled diagnostic lines after the driver and `dispd` replies, so traced frames represent untraced ones. Writing after the reply was not enough. The kernel's serial log is synchronous with interrupts off, so the driver and `dispd` now hold a traced frame's lines for 5 ms, and `windowd` writes its scene line with the lease. `dispd` adds a `returned` line that splits the return into wake, handling and reply. Traced return stages fell from about 1 ms each to 321 µs and 526 µs.
-- [ ] Remove avoidable IPC round trips, wakeups, redundant completions, resource switches and full-frame flushes on the direct path. Measure each removal on its own.
+- [ ] Remove avoidable IPC round trips, wakeups, redundant completions, resource switches and full-frame flushes on the direct path. Measure each removal on its own. First removal: the consoles no longer trade `Damage` and `Shown` without end, outside insert mode (invariant D14). `alacritty_terminal` names the cursor's cell on every call, so each console redrew it after every `Shown`, idle or not. That put about 340 µs of `Shown` writes on each frame's reply path in `dispd`. Without it, cursor-plane mixed updates rose from about 459 to 1,431 per second on ARM HVF, and pointer-only updates on the plane now beat Bochs ([results](../../graphics-stage1.md)).
 - [ ] Provide real double buffering: paint the next image while the previous one is with the device, without extra copies or a stall when both slots are busy.
 
 ### 1.5.4 Damage and frame scheduling

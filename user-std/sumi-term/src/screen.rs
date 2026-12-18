@@ -138,7 +138,17 @@ pub struct Terminal {
     processor: Processor<SyncTimer>,
     pending: Rc<RefCell<Vec<Event>>>,
     cell_px: (u16, u16),
+    /// How the cursor's cell looked at the last [`Terminal::damage`]: see [`CursorLook`].
+    last_cursor: Option<CursorLook>,
 }
+
+/// What decides how the cursor's cell is drawn: the cursor as [`Terminal::cursor`] gives it,
+/// the cursor's place in the grid, and the cell there.
+type CursorLook = (
+    Option<(usize, usize, CursorShape)>,
+    Point,
+    alacritty_terminal::term::cell::Cell,
+);
 
 /// The emulator's settings, keeping `scrollback` lines of history.
 fn config(scrollback: usize) -> Config {
@@ -164,6 +174,7 @@ impl Terminal {
             processor: Processor::new(),
             pending,
             cell_px: (0, 0),
+            last_cursor: None,
         }
     }
 
@@ -232,7 +243,8 @@ impl Terminal {
 
     /// The cells changed since the last call: whole rows after a scroll, a mode switch or a
     /// colour change; nothing while a synchronised update holds output back (and the update's
-    /// time has not run out). The cursor's old and new cells count as changed.
+    /// time has not run out). The cursor's old and new cells count as changed when it moved,
+    /// and its cell when that cell, or how the cursor is drawn there, changed.
     pub fn damage(&mut self) -> Vec<CellRange> {
         if let Some(deadline) = self.sync_deadline() {
             if Instant::now() < deadline {
@@ -254,6 +266,16 @@ impl Terminal {
             }
         };
         self.term.reset_damage();
+        // `alacritty_terminal` always names the cursor's cell. Nothing changed when that cell
+        // is all it names and it looks as it did: a caller drawing after every `damage` would
+        // otherwise draw that cell forever.
+        let look = self.cursor_look();
+        let unchanged =
+            !full && ranges == [self.cursor_cell()] && self.last_cursor.as_ref() == Some(&look);
+        self.last_cursor = Some(look);
+        if unchanged {
+            ranges.clear();
+        }
         if full {
             ranges = (0..rows)
                 .map(|row| CellRange {
@@ -264,6 +286,25 @@ impl Terminal {
                 .collect();
         }
         ranges
+    }
+
+    /// See [`CursorLook`].
+    fn cursor_look(&self) -> CursorLook {
+        let grid = self.term.grid();
+        let point = grid.cursor.point;
+        (self.cursor(), point, grid[point].clone())
+    }
+
+    /// The cell `alacritty_terminal` names for the cursor, as [`Terminal::damage`] reports it.
+    fn cursor_cell(&self) -> CellRange {
+        let grid = self.term.grid();
+        let point = grid.cursor.point;
+        let col = point.column.0.min(self.cols() - 1);
+        CellRange {
+            row: point.line.0 as usize + grid.display_offset(),
+            left: col,
+            right: col,
+        }
     }
 
     /// The cell at `row`, `col` of what is on the screen (scrolled back by the display

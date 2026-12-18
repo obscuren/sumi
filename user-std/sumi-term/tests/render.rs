@@ -284,3 +284,36 @@ fn damage_after_printing_one_character_is_that_cell_and_the_cursors() {
             .all(|c| c.row == 0 && c.left == 2 && c.right == 2)
     );
 }
+
+// A console asks for damage after every packet, including each `Shown`.
+// An unchanged terminal must report none, or the console and `dispd`
+// trade `Damage` and `Shown` forever.
+#[test]
+fn damage_with_nothing_changed_is_empty() {
+    let mut r = Rig::new();
+    r.term.feed(b"x");
+    assert!(!r.term.damage().is_empty());
+    assert_eq!(r.term.damage(), vec![]);
+    assert_eq!(r.term.damage(), vec![]);
+}
+
+#[test]
+fn damage_still_names_a_change_at_the_unmoved_cursor() {
+    let mut r = Rig::new();
+    let last = r.term.cols() - 1;
+    let cursor = vec![CellRange {
+        row: 0,
+        left: last,
+        right: last,
+    }];
+    r.term.feed(b"\x1b[999G");
+    let _ = r.term.damage();
+    // Printing in the last column leaves the cursor where it was.
+    r.term.feed(b"a");
+    assert_eq!(r.term.damage(), cursor);
+    assert_eq!(r.term.damage(), vec![]);
+    // Hiding the cursor changes how its cell is drawn.
+    r.term.feed(b"\x1b[?25l");
+    assert_eq!(r.term.damage(), cursor);
+    assert_eq!(r.term.damage(), vec![]);
+}

@@ -11,10 +11,12 @@ for the 8 GiB desktop, compact regression and final release checks.
 Keep the existing automatic selection. Use `--gpu virtio` to opt into
 the direct transfer path. On ARM HVF the full desktop and moving
 surfaces benefited substantially from eliminating the intermediate seat
-copy. **Cursor-only throughput and CPU cost remain a blocker for making
-VirtIO the default.** The default desktop uses a software cursor. The
-opt-in [Stage 1.5 cursor plane](#stage-15-cursor-plane) narrows but does
-not close the pointer-only gap. Applications still draw
+copy. **Cursor-only throughput and CPU cost were a blocker for making
+VirtIO the default until Stage 1.5.3.** The default desktop uses a software cursor. The
+opt-in [Stage 1.5 cursor plane](#stage-15-cursor-plane) first narrowed
+the pointer-only gap. Since the console fix of Stage 1.5.3 it leads Bochs
+on ARM HVF, but the defaults wait for the qualification matrix of
+Stage 1.5.5. Applications still draw
 on the CPU and submit retained content.
 
 An operator can select `--gpu bochs` on either architecture, `--gpu vga`
@@ -161,7 +163,8 @@ cursor plane stay opt-in.** The emulator count of other sessions was not
 recorded for these series. Treat small differences as leads.
 
 **Repeat on the committed code.** The series was repeated on the final
-reviewed candidate (the code of commit `f4202733`), five runs each,
+reviewed candidate, later committed as `f4202733` (the runs record their
+base commit and changed paths, not a tree id), five runs each,
 alternating, with no other emulator running during any run:
 
 | Series | Rate/s (min–max) | CPU µs | Input to backend p50 / p95 / p99 / max µs |
@@ -192,8 +195,8 @@ to the driver process, the virtqueue round trip and interrupt, and both
 replies. Most of the remaining time is IPC, scheduling and service wakeups; the
 current traces cannot yet separate the three.
 It is not pixel work. Bochs does the whole pointer update inside `dispd` with
-a 1,848-byte CPU copy and no driver hop, which is why it remains faster
-here.
+a 1,848-byte CPU copy and no driver hop, which is why it was faster
+here until the console fix below.
 
 **Stage split.** The report also splits the traced direct frames: the
 first and every 256th submission, three per run. These traces first came
@@ -223,11 +226,57 @@ sent (`replied_ns`).
 The "after" figures are from three runs on the corrected build (series
 `t4-mixed-plane-*`, no other emulator running). The all-frame medians above did not
 change (input to backend p50 1,340–1,359 µs, 453–460 updates/s), as
-expected: only traced frames were slowed. The remaining return costs are
-real. About 290 µs pass between the driver's reply and `dispd` waking,
-and about 430 µs between `dispd` retiring a frame and sending its credit.
-Removing those is the subject of
-[Stage 1.5.3](superpowers/plans/2026-12-16-sumi-graphics.md#153-presentation-pipeline-optimization).
+expected: only traced frames were slowed. The remaining return costs were
+real. About 290 µs passed between the driver's reply and `dispd` waking,
+and up to about 430 µs between `dispd` retiring a frame and sending its
+credit. Most of both came from the consoles, below.
+
+**Idle consoles (1.5.3).** Temporary stamps in `dispd`'s loop put the
+430 µs in one place: the actions `dispd` takes after retiring a frame,
+where six `Shown` writes, one to each console, took about 340 µs. The
+consoles had not drawn anything new. `alacritty_terminal` names the
+cursor's cell as damaged on every call, so each console redrew that cell
+and sent `Damage` after every `Shown`. The six consoles and `dispd`
+traded the two messages without end, idle or not, on every backend.
+`sumi-term` now drops the cursor's cell when it is all that is named and
+it looks as before (invariant D14, which notes the insert-mode exception). The traced stages of the cursor-plane
+mixed series, three runs each (series `t4-` before, `u1-` after, the
+`u1-` build without the change's driver tidy; no other emulator running):
+
+| Stage (medians of 9 frames, µs) | Before | After |
+| --- | ---: | ---: |
+| Scene snapshot to readiness | 688 | 226 |
+| Dispatch to the driver | 143 | 79 |
+| Transfer | 271 | 228 |
+| Driver start to flush and joined move | 345 | 295 |
+| Driver completion to `dispd` handling | 321 | 97 |
+| … of which the wake | 293 | 54 |
+| Handling to credit received by `windowd` | 526 | 102 |
+| … of which before `dispd`'s reply was sent | 435 | 36 |
+
+The whole comparison, repeated on the final tree of the change, three
+alternating runs per series with no other emulator running (`v1-*`;
+per-run medians, worst maximum, misses over 16.67 ms summed; the
+pointer-only runs count no misses, so that column is empty for them):
+
+| Series | Rate/s (min–max) | CPU µs | Input to backend p50 / p95 / p99 / max µs | Over 16.67 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Bochs, pointer-only | 1,111 (1,091–1,111) | 1,167 | 579 / 928 / 1,089 / 1,184 | — |
+| VirtIO plane, pointer-only | 1,364 (1,364–1,395) | 1,167 | 519 / 748 / 1,470 / 1,533 | — |
+| VirtIO soft, pointer-only | 1,176 (1,154–1,176) | 1,333 | 582 / 927 / 2,339 / 2,436 | — |
+| Bochs, mixed | 419 (419–419) | 2,500 | 1,264 / 6,144 / 10,251 / 11,509 | 0 of 3,000 |
+| VirtIO plane, mixed | 1,431 (1,431–1,431) | 920 | 444 / 1,023 / 1,957 / 2,215 | 0 of 3,000 |
+| VirtIO soft, mixed | 1,340 (1,332–1,342) | 1,000 | 502 / 989 / 1,954 / 2,355 | 0 of 3,000 |
+
+Against the repeat on the committed code above, every series gained.
+CPU per completion fell by more than half in every series, and by about
+five sixths for VirtIO mixed work. The ordering of
+pointer-only updates changed: the plane now leads Bochs by about 23 %,
+where Bochs led by about 45 % before. Bochs mixed work no longer misses
+16.67 ms. These are ARM HVF results only. The defaults stay as they are
+until the qualification matrix of
+[Stage 1.5.5](superpowers/plans/2026-12-16-sumi-graphics.md#155-qualification-and-default-selection)
+has run on all backends and architectures.
 
 ## Evidence and reproduction
 
