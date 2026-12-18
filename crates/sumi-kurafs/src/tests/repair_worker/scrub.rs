@@ -6,6 +6,10 @@ use crate::{
     scrub::{Phase, ScrubAction::*, ScrubCut, ScrubProgress as P, ScrubRecord, ScrubWorker},
 };
 
+mod deletion;
+mod escalation;
+mod partial;
+
 const NOW: u64 = 1_800_000_000_000_000_000;
 
 fn fixture() -> Job {
@@ -60,6 +64,18 @@ fn restart(mut job: Job, expected: ScrubRecord) -> Job {
     assert_eq!(job.pool.scrub_status(), Some(expected));
     assert!(job.disk.borrow_mut().take_attempts().is_empty());
     job
+}
+
+// Commit until every kept root is at or after `commit`.
+fn retire_roots_before(job: &mut Job, commit: u64, t: &mut u64) {
+    for _ in 0..400 {
+        if job.pool.kept_roots().iter().all(|r| r.commit >= commit) {
+            return;
+        }
+        *t += 10 * S;
+        job.pool.commit(*t).unwrap();
+    }
+    panic!("older roots never retired");
 }
 
 #[test]

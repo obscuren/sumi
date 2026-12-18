@@ -6,6 +6,11 @@ use sumi_kurafs::{
     protection::ConversionAction, scrub::ScrubAction, sim::SimDisk,
 };
 
+// Topic files reuse the helpers and the shared fake disk below.
+mod budget;
+mod contention;
+mod manual;
+
 const SECOND: u64 = 1_000_000_000;
 const WEEK: u64 = 7 * 24 * 3600 * SECOND;
 const UTC: u64 = 1_800_000_000 * SECOND;

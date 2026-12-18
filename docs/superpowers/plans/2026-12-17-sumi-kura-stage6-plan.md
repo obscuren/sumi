@@ -6,7 +6,8 @@ Read the [design](../specs/2026-12-17-sumi-kura-stage6-design.md),
 [format contract](../specs/2026-12-17-sumi-kura-stage6-format.md),
 [recovery contract](../specs/2026-12-17-sumi-kura-stage6-recovery.md)
 and [qualification matrix](2026-12-17-sumi-kura-stage6-qualification.md)
-together. I, R and C identifiers below name matrix rows. All work is pending.
+together. I, R and C identifiers below name matrix rows. 6A–6G are committed
+(see the branch log) but their boxes were never ticked; boxes are kept from 6H on.
 The [R6 handoff](2026-12-16-sumi-kurafs-review-plan.md#r6-verification-and-stage-6-handoff)
 is the regression floor.
 
@@ -156,12 +157,13 @@ rewrite of retained versions.
 
 ## 6H · Scheduler and scrub · I05, I06, I11
 
-- [ ] Integrate E–G and scrub with the service dispatch loop. Cap work
+- [x] Integrate E–G and scrub with the service dispatch loop. Cap work
   per turn and measure foreground fairness under sustained maintenance.
-- [ ] Use a fake clock for seven-day idle preference, fourteen-day progress,
+  (The fairness measurement is held for the 6N run on the test machine.)
+- [x] Use a fake clock for seven-day idle preference, fourteen-day progress,
   invalid time, restart, missed periods and manual scrub. Exercise priority
   local checks and escalation after further damage.
-- [ ] Persist cut identity and conservative coverage. Revisit changed
+- [x] Persist cut identity and conservative coverage. Revisit changed
   allocations and old maps. Test cancellation, concurrent deletion,
   checkpoint loss, shutdown and second interruption.
 
