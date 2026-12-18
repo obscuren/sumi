@@ -21,8 +21,9 @@ pub enum Op {
     Purge,
     /// Administrator pool summary after approval, as a `Row::Report`.
     /// Ordinary users read the redacted pool state with `Health`. File
-    /// evidence uses the open file's INTEGRITY request instead.
-    Status,
+    /// evidence uses the open file's INTEGRITY request instead. Named so
+    /// that `use Op::*` cannot shadow `Status`. Its verb stays `status`.
+    PoolStatus,
     /// Start a read-only check with value zero, then poll with the
     /// returned token as the value. The check advances only while its
     /// client stays attached and keeps polling. An abandoned check
@@ -48,7 +49,7 @@ impl Op {
     pub fn maintenance(self) -> bool {
         matches!(
             self,
-            Self::Status
+            Self::PoolStatus
                 | Self::Check
                 | Self::Scrub
                 | Self::Copies
@@ -86,7 +87,7 @@ impl Op {
                 | Self::Volumes
                 | Self::Points
                 | Self::Info
-                | Self::Status
+                | Self::PoolStatus
                 | Self::Check
                 | Self::Protection
                 | Self::Health
@@ -108,7 +109,7 @@ impl Op {
             Self::Clean => "clean",
             Self::Trim => "trim",
             Self::Purge => "purge",
-            Self::Status => "status",
+            Self::PoolStatus => "status",
             Self::Check => "check",
             Self::Scrub => "scrub",
             Self::Copies => "copies",
@@ -133,7 +134,7 @@ pub(super) const OPS: [Op; 21] = [
     Op::Clean,
     Op::Trim,
     Op::Purge,
-    Op::Status,
+    Op::PoolStatus,
     Op::Check,
     Op::Scrub,
     Op::Copies,

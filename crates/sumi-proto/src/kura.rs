@@ -11,6 +11,26 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+/// A wire tag enum and its decoder. Unknown values are malformed.
+macro_rules! tags {
+    ($(#[$meta:meta])* $name:ident {
+        $($(#[$vmeta:meta])* $variant:ident = $value:literal),+ $(,)?
+    }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[repr(u8)]
+        pub enum $name { $($(#[$vmeta])* $variant = $value),+ }
+
+        impl $name {
+            fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
+                match r.u8()? {
+                    $($value => Ok(Self::$variant),)+
+                    _ => Err(BAD_MESSAGE),
+                }
+            }
+        }
+    };
+}
 pub mod integrity;
 pub mod notice;
 mod op;
@@ -155,13 +175,21 @@ impl Request {
             || (matches!(self.op, Drop | Info) && self.value == 0)
             || (matches!(
                 self.op,
-                Usage | Volumes | Points | Save | Create | Remove | Status | Protection | Health
+                Usage
+                    | Volumes
+                    | Points
+                    | Save
+                    | Create
+                    | Remove
+                    | PoolStatus
+                    | Protection
+                    | Health
             ) && self.value != 0)
             || (matches!(
                 self.op,
                 Create | Limit | Reserve | Remove | Quota | Copies | Protect | Protection
             ) && vol.is_empty())
-            || (matches!(self.op, Volumes | Status | Check | Scrub | Health) && !vol.is_empty())
+            || (matches!(self.op, Volumes | PoolStatus | Check | Scrub | Health) && !vol.is_empty())
             || (self.op == Health && self.revision != 0)
             || (matches!(self.op, Scrub | Protect) && Control::try_from(self.value).is_err())
             || (self.op == Copies && !matches!(self.value, 1 | 2))
@@ -185,7 +213,7 @@ impl Request {
             Op::Drop | Op::Info => format!("{} {name} #{}", self.op.verb(), self.value),
             Op::Quota => format!("quota {name} {} bytes warning {}", self.value, self.warning),
             Op::Limit | Op::Reserve => format!("{} {name} {} bytes", self.op.verb(), self.value),
-            Op::Status => String::from("read pool status"),
+            Op::PoolStatus => String::from("read pool status"),
             Op::Check if self.value == 0 => String::from("check pool without repairs"),
             Op::Check => String::from("read pool check progress"),
             Op::Copies => format!("set copies={} for new data in {name}", self.value),

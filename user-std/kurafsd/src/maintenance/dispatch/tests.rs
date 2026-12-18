@@ -88,8 +88,12 @@ fn turn(m: &mut Maintenance, pool: &mut Pool<Shared>, mono: u64, busy: bool) -> 
 }
 
 fn locate(disk: &Shared, contents: impl Fn(&[u8; BLOCK]) -> bool) -> Vec<u64> {
-    disk.0
-        .borrow()
+    blocks(&disk.0, contents)
+}
+
+/// Byte offsets of the image blocks whose contents match.
+fn blocks(disk: &RefCell<SimDisk>, contents: impl Fn(&[u8; BLOCK]) -> bool) -> Vec<u64> {
+    disk.borrow()
         .image()
         .as_chunks::<BLOCK>()
         .0

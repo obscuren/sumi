@@ -26,7 +26,7 @@ fn valid(op: Op, volume: &str, value: u64) -> Request {
 
 fn requests() -> [Request; 7] {
     [
-        valid(Op::Status, "", 0),
+        valid(Op::PoolStatus, "", 0),
         valid(Op::Check, "", 0),
         valid(Op::Check, "", u64::MAX),
         valid(Op::Scrub, "", 1),
@@ -145,7 +145,7 @@ fn maintenance_rejects_spare_fields_and_unbound_changes() {
             ..q
         });
     }
-    malformed(valid(Op::Status, "", 1));
+    malformed(valid(Op::PoolStatus, "", 1));
     malformed(valid(Op::Protection, "data/test", 2));
     malformed(valid(Op::Copies, "home/../data", 1));
     for n in [0, 3, u64::MAX] {
@@ -163,10 +163,14 @@ fn approval_descriptions_distinguish_each_control_and_copy_direction() {
     ] {
         let n = control as u64;
         assert_eq!(Control::try_from(n), Ok(control));
-        for q in [valid(Op::Scrub, "", n), valid(Op::Protect, "data/test", n)] {
+        for (q, object) in [
+            (valid(Op::Scrub, "", n), "pool scrub"),
+            (valid(Op::Protect, "data/test", n), "data/test"),
+        ] {
             assert_eq!(q.validate(), Ok(()));
-            assert!(q.description().starts_with(verb));
-            assert!(q.description().contains(&q.volume));
+            let text = q.description();
+            assert!(text.starts_with(verb), "{text}");
+            assert!(text.contains(object), "{text}");
         }
     }
     for n in [0, 5, u64::MAX] {

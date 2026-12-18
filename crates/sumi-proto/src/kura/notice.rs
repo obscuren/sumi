@@ -1,14 +1,30 @@
 //! Private owner notices. Kind numbers are the storage service's audit
 //! reasons, so a client can decode every notice the service can deliver.
-use super::{BAD_MESSAGE, Body, Header, OK, Reader, Status, String, Writer, codec};
+//!
+//! Kinds 16 (scrub verified) and 17 (metadata repaired) are reserved:
+//! they are administrator-only audit reasons for pool history and status,
+//! so they never reach an owner and do not decode here. The same holds
+//! for the pool-wide alerts that follow the file kinds (20 to 22).
+//!
+//! File-integrity notices (`FILE_REPAIRED` and `FILE_DAMAGED`, owner
+//! ruling 2026-12-18) name the file in `detail`, as resolved under the
+//! owner's current rights. They go only to the file's owner. The path is
+//! private: administrator history, alerts, the event ring and every
+//! public reply (`Row::Health`, `Row::Report`) must never carry it. One
+//! notice names one file, so `number` stays zero; it would otherwise be a
+//! count the owner cannot act on. Ranges and repair state are read
+//! through the file's INTEGRITY request.
+use super::{BAD_MESSAGE, Body, Header, OK, Reader, Status, String, Writer, codec, format};
 
 /// On a stamped personal /home connection only. A zero ID fetches
 /// the oldest outstanding notice. A nonzero ID acknowledges just that row.
 pub const NOTICE: u32 = 0x1123;
 
-/// Contents of one or more of the owner's files were repaired and verified.
+/// Longest detail in bytes, for every kind.
+pub const DETAIL_MAX: usize = 160;
+/// Contents of the named file were repaired and verified.
 pub const FILE_REPAIRED: u8 = 18;
-/// One or more of the owner's files have an unrecoverable range.
+/// The named file has an unrecoverable range.
 pub const FILE_DAMAGED: u8 = 19;
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
@@ -32,17 +48,36 @@ impl Notice {
             _ => None,
         }
     }
-    /// A health notice summarizes files without naming or counting them.
-    /// The owner reads the evidence through each file's INTEGRITY request.
-    fn health(&self) -> bool {
+    /// One line for the owner's login display. A file-integrity notice
+    /// says which file; other kinds show their summary.
+    pub fn text(&self) -> Option<String> {
+        let summary = self.summary()?;
+        Some(match self.kind {
+            // The panel shows about 25 characters and cuts the end, so the
+            // file's own name comes first. The detail keeps the full path.
+            FILE_REPAIRED => format!("{} repaired", self.file_name()),
+            FILE_DAMAGED => format!("{} damaged", self.file_name()),
+            _ => summary.into(),
+        })
+    }
+    /// The last component of the path in `detail`.
+    pub fn file_name(&self) -> &str {
+        let path = self.detail.trim_end_matches('/');
+        match path.rsplit('/').next() {
+            Some(name) if !name.is_empty() => name,
+            _ => &self.detail,
+        }
+    }
+    /// A file-integrity notice names exactly one of the owner's files.
+    fn file_integrity(&self) -> bool {
         matches!(self.kind, FILE_REPAIRED | FILE_DAMAGED)
     }
     fn validate(&self) -> Result<(), Status> {
-        if self.detail.len() > 160
+        if self.detail.len() > DETAIL_MAX
             || self.detail.chars().any(|c| c.is_control())
             || (self.kind == 0 && (self.number != 0 || self.utc != 0 || !self.detail.is_empty()))
             || (self.kind != 0 && (self.id == 0 || self.summary().is_none()))
-            || (self.health() && (self.number != 0 || !self.detail.is_empty()))
+            || (self.file_integrity() && (self.number != 0 || self.detail.trim().is_empty()))
         {
             return Err(BAD_MESSAGE);
         }
@@ -57,7 +92,7 @@ impl<'a> Body<'a> for Notice {
         w.u8(self.kind)?;
         w.u64(self.number)?;
         w.u64(self.utc)?;
-        w.str8(&self.detail, 160)
+        w.str8(&self.detail, DETAIL_MAX)
     }
     fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
         if h.status != OK {
@@ -68,7 +103,7 @@ impl<'a> Body<'a> for Notice {
             kind: r.u8()?,
             number: r.u64()?,
             utc: r.u64()?,
-            detail: r.str8(160)?.into(),
+            detail: r.str8(DETAIL_MAX)?.into(),
         };
         n.validate()?;
         Ok(n)

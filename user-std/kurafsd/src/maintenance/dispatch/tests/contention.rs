@@ -4,6 +4,13 @@ use super::*;
 use sumi_kurafs::{SnapshotId, SnapshotKind, SnapshotRequest};
 
 const OLD: [u8; BLOCK] = [0x33; BLOCK];
+/// A blocked scrub publication retries after one paced second
+/// (`Schedule::defer`). These tests advance `CONVERT_NS` per turn, so the
+/// result lands at most this many turns after the blocker clears.
+const RETRY_TURNS: u64 = SECOND / CONVERT_NS + 1;
+/// Turns in a hundred seconds: a generous bound for a drain that commits
+/// once per second.
+const DRAIN_TURNS: u64 = 100 * SECOND / CONVERT_NS;
 
 /// A file volume with a manual snapshot that alone retains `blocks`
 /// overwritten blocks, so removing it takes several drain steps.
@@ -82,7 +89,7 @@ fn a_snapshot_removed_mid_pass_drains_and_the_pass_certifies_only_its_cut() {
     // The walk ends long before the drain, but its result cannot publish
     // until the removal is done. It waits a paced second per retry.
     assert!(
-        drained < scanned && scanned <= drained + 101,
+        drained < scanned && scanned <= drained + RETRY_TURNS,
         "{drained} {scanned}"
     );
     assert!(worked < 200, "{worked} worker turns");
@@ -104,8 +111,10 @@ fn a_pending_removal_defers_the_first_pass_without_a_spin() {
     pool.commit(UTC).unwrap();
     // The initial pass is due at once on an idle machine, but cannot
     // publish its start while the removal still has commits to make.
-    let (mut at, mut worked, mut commits) = (SECOND, 0, 0);
+    let (mut at, mut worked, mut commits, mut turns) = (SECOND, 0, 0, 0);
     while pool.has_background_work() {
+        turns += 1;
+        assert!(turns <= DRAIN_TURNS, "the removal never drained");
         worked += u64::from(turn(&mut m, &mut pool, at, false));
         assert_eq!(pool.scrub_status(), None);
         if at % SECOND == 0 {
@@ -113,8 +122,8 @@ fn a_pending_removal_defers_the_first_pass_without_a_spin() {
             commits += 1;
         }
         at += CONVERT_NS;
-        assert!(commits < 100, "the removal never drained");
     }
+    assert!(commits < 100, "{commits} commits to drain");
     assert!(worked <= commits + 1, "{worked} worker turns");
     for _ in 0..200 {
         at += CONVERT_NS;
@@ -185,7 +194,7 @@ fn every_worker_blocked_at_once_sleeps_until_a_real_deadline() {
         );
         assert!(
             reads <= 60,
-            "paused={paused}: {reads} reads of the lost extent"
+            "paused={paused}: {reads} reads of the held extent"
         );
         let row = pool.scrub_status().unwrap();
         if paused {

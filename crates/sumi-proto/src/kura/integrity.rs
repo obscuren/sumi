@@ -11,9 +11,10 @@ use super::{BAD_MESSAGE, Body, Header, Id, OK, Reader, Status, Vec, Writer, code
 
 pub const INTEGRITY: u32 = 0x1127;
 const VERSION: u8 = 1;
-pub const PAGE_SIZE: usize = 16;
+/// Detail rows per page.
+pub const PAGE_ROWS: usize = 16;
 /// Largest encoded page, header included: sixteen ranges and a valid time.
-pub const PAGE_MAX: usize = crate::HEADER_LEN + 75 + PAGE_SIZE * 18;
+pub const PAGE_MAX: usize = crate::HEADER_LEN + 75 + PAGE_ROWS * 18;
 
 /// Evidence for exactly one file incarnation and generation. A fresh file
 /// can have data generation zero. Revision changes also invalidate cursors.
@@ -103,23 +104,6 @@ impl<'a> Body<'a> for Request {
     }
 }
 codec!(Request);
-
-macro_rules! tags {
-    ($name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        #[repr(u8)]
-        pub enum $name { $($variant = $value),+ }
-
-        impl $name {
-            fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
-                match r.u8()? {
-                    $($value => Ok(Self::$variant),)+
-                    _ => Err(BAD_MESSAGE),
-                }
-            }
-        }
-    };
-}
 
 tags!(State {
     Unknown = 0, NeverVerified = 1, PartiallyVerified = 2,
@@ -232,7 +216,7 @@ impl Page {
             || self.replicas == Replicas::Unavailable
                 && matches!(self.state, State::Verified | State::RepairedAndVerified)
             || !matches!(self.expected_copies, 1 | 2)
-            || self.details.len() > PAGE_SIZE
+            || self.details.len() > PAGE_ROWS
             || self.details.is_empty() && (self.more || self.cursor != 0)
         {
             return Err(BAD_MESSAGE);
@@ -331,7 +315,7 @@ impl<'a> Body<'a> for Page {
             details: Vec::new(),
         };
         let count = usize::from(r.u8()?);
-        if count > PAGE_SIZE {
+        if count > PAGE_ROWS {
             return Err(BAD_MESSAGE);
         }
         for _ in 0..count {

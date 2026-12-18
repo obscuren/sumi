@@ -8,32 +8,33 @@ use super::{
 /// One redacted, single-line maintenance reply fits the management buffer.
 pub const REPORT_MAX: usize = 900;
 
-/// Design Q3 pool state, public and redacted. Coverage, scrub age, active
-/// work and findings are administrator details and never appear here.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum PoolState {
-    /// No known outstanding fault. Says nothing about coverage.
-    Healthy = 1,
-    /// Localized faults. Independent service continues.
-    Degraded = 2,
-    /// A trustworthy view exists but mutation is unsafe.
-    ReadOnly = 3,
-    /// No safe view, or maintenance forbids selection.
-    Stopped = 4,
-    /// No usable device.
-    Unavailable = 5,
-}
+tags!(
+    /// Design Q3 pool state, public and redacted. Coverage, scrub age,
+    /// active work and findings are administrator details and never
+    /// appear here.
+    PoolState {
+        /// No known outstanding fault. Says nothing about coverage.
+        Healthy = 1,
+        /// Localized faults. Independent service continues.
+        Degraded = 2,
+        /// A trustworthy view exists but mutation is unsafe.
+        ReadOnly = 3,
+        /// No safe view, or maintenance forbids selection.
+        Stopped = 4,
+        /// No usable device.
+        Unavailable = 5,
+    }
+);
 impl PoolState {
-    fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
-        Ok(match r.u8()? {
-            1 => Self::Healthy,
-            2 => Self::Degraded,
-            3 => Self::ReadOnly,
-            4 => Self::Stopped,
-            5 => Self::Unavailable,
-            _ => return Err(BAD_MESSAGE),
-        })
+    /// The state word shown to users.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::ReadOnly => "read-only",
+            Self::Stopped => "stopped",
+            Self::Unavailable => "unavailable",
+        }
     }
 }
 
@@ -91,7 +92,8 @@ pub enum Row {
     /// The public reply to `Op::Health`: the pool state word and the
     /// system-wide read-only warning. No volume, path, file, owner or
     /// count. `read_only` means new writes are refused. It is required
-    /// for read-only, stopped and unavailable pools.
+    /// for read-only, stopped and unavailable pools. The page revision
+    /// and next cursor are zero, as in the request.
     Health {
         state: PoolState,
         read_only: bool,
@@ -113,12 +115,17 @@ fn validate_report(next: u64, text: &str) -> Result<(), Status> {
     }
     Ok(())
 }
-fn validate_health(next: u64, state: PoolState, read_only: bool) -> Result<(), Status> {
+fn validate_health(
+    revision: u64,
+    next: u64,
+    state: PoolState,
+    read_only: bool,
+) -> Result<(), Status> {
     let refuses_writes = matches!(
         state,
         PoolState::ReadOnly | PoolState::Stopped | PoolState::Unavailable
     );
-    if next != 0 || refuses_writes && !read_only {
+    if revision != 0 || next != 0 || refuses_writes && !read_only {
         return Err(BAD_MESSAGE);
     }
     Ok(())
@@ -211,7 +218,7 @@ impl<'a> Body<'a> for Page {
                 w.str16(text, REPORT_MAX)
             }
             Row::Health { state, read_only } => {
-                validate_health(self.next, *state, *read_only)?;
+                validate_health(self.revision, self.next, *state, *read_only)?;
                 w.u8(6)?;
                 w.u8(MAINTENANCE_VERSION)?;
                 w.u8(*state as u8)?;
@@ -285,7 +292,7 @@ impl<'a> Body<'a> for Page {
             6 => {
                 let state = PoolState::get(r)?;
                 let read_only = r.bool()?;
-                validate_health(next, state, read_only)?;
+                validate_health(revision, next, state, read_only)?;
                 Row::Health { state, read_only }
             }
             _ => return Err(BAD_MESSAGE),

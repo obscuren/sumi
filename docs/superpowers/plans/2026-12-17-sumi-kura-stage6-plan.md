@@ -252,6 +252,9 @@ of a lost administrator on an existing installation.
 - [ ] Compare measured budgets and review severity dispositions. Update
   invariants, operator guidance and the Phase 10 handoff with demonstrated
   guarantees and residual limits. Keep physical qualification separate.
+- [ ] Run the held 6H foreground fairness measurement (foreground
+  latency under sustained scrub, repair and conversion) with 6N, on the
+  separate test machine.
 
 Close only after required evidence, including the authorized 24-hour run,
 is complete. The optional 72-hour extension needs separate authorization.

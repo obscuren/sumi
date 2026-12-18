@@ -12,7 +12,7 @@ const STATES: [PoolState; 5] = [
 
 fn health(state: PoolState, read_only: bool) -> Page {
     Page {
-        revision: 9,
+        revision: 0,
         next: 0,
         row: Row::Health { state, read_only },
     }
@@ -48,7 +48,7 @@ fn health_is_a_public_versioned_request_never_approved() {
     };
     assert_eq!(p.encode(&mut b), Err(BAD_MESSAGE));
     let status = Prepare {
-        request: Request::new(Op::Status),
+        request: Request::new(Op::PoolStatus),
         ..p
     };
     let n = status.encode(&mut b).unwrap();
@@ -143,6 +143,8 @@ fn malformed_health_rows_do_not_decode() {
         (warning, 0), // a read-only pool without the warning
         (warning, 2),
         (HEADER_LEN + 8, 1), // a nonzero next cursor
+        (HEADER_LEN, 1),     // a nonzero revision
+        (HEADER_LEN + 7, 0x80),
     ] {
         let mut bad = b;
         bad[pos] = value;
@@ -152,14 +154,14 @@ fn malformed_health_rows_do_not_decode() {
             "byte {pos}={value}"
         );
     }
-    assert_eq!(
-        Page {
-            next: 1,
+    for (revision, next) in [(0, 1), (1, 0), (u64::MAX, 0)] {
+        let bad = Page {
+            revision,
+            next,
             ..page.clone()
-        }
-        .encode(&mut b),
-        Err(BAD_MESSAGE)
-    );
+        };
+        assert_eq!(bad.encode(&mut b), Err(BAD_MESSAGE), "{bad:?}");
+    }
     // Management replies only, never a version listing.
     assert_eq!(VersionPage(page.clone()).encode(&mut b), Err(BAD_MESSAGE));
     page.encode(&mut b).unwrap();
@@ -170,4 +172,13 @@ fn malformed_health_rows_do_not_decode() {
     page.encode(&mut bad).unwrap();
     bad[HEADER_LEN + 16] = 7;
     assert_eq!(Page::decode(&bad[..n]), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn state_words_say_read_only_once() {
+    let words: Vec<_> = STATES.iter().map(|s| s.word()).collect();
+    assert_eq!(
+        words,
+        ["healthy", "degraded", "read-only", "stopped", "unavailable"]
+    );
 }

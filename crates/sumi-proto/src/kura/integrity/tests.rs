@@ -2,6 +2,9 @@ use super::*;
 use crate::{HEADER_LEN, kura::MAX};
 use alloc::vec;
 
+// Evidence that contradicts itself, beside the bound checks below.
+mod consistency;
+
 fn page() -> Page {
     Page {
         binding: Binding {
@@ -84,7 +87,7 @@ fn pagination_binds_even_the_final_page() {
     p.repair = Repair::Verified;
     p.state = State::RepairedAndVerified;
     p.verified = Verified::At(12);
-    p.details = (0..PAGE_SIZE as u64)
+    p.details = (0..PAGE_ROWS as u64)
         .map(|offset| Detail::Range {
             offset,
             length: 1,
@@ -95,7 +98,7 @@ fn pagination_binds_even_the_final_page() {
     round_trip(&p);
     let first = Request::default();
     let next = p.next(&first).unwrap().unwrap();
-    assert_eq!(next.cursor as usize, PAGE_SIZE);
+    assert_eq!(next.cursor as usize, PAGE_ROWS);
     assert_eq!(next.binding, Some(p.binding));
     let mut buf = [0; MAX];
     for q in [first, next] {
@@ -224,7 +227,7 @@ fn inconsistent_evidence_and_unbounded_rows_do_not_encode() {
     let mut p = page();
     let mut buf = [0; MAX];
     let row = Detail::Candidate { snapshot: [1; 16] };
-    p.details = vec![row; PAGE_SIZE + 1];
+    p.details = vec![row; PAGE_ROWS + 1];
     assert_eq!(p.encode(&mut buf), Err(BAD_MESSAGE));
     p.details = vec![row];
     p.cursor = u16::MAX;
@@ -359,11 +362,11 @@ fn the_largest_page_fits_and_wrong_versions_fail() {
             length: 64,
             issue: Issue::Repaired,
         };
-        PAGE_SIZE
+        PAGE_ROWS
     ];
     p.binding.length = u64::MAX;
     p.verified_bytes = u64::MAX;
-    p.cursor = u16::MAX - 1 - PAGE_SIZE as u16;
+    p.cursor = u16::MAX - 1 - PAGE_ROWS as u16;
     p.more = true;
     let n = p.encode(&mut buf).unwrap();
     assert_eq!(n, PAGE_MAX);
@@ -375,9 +378,9 @@ fn the_largest_page_fits_and_wrong_versions_fail() {
         assert_eq!(Page::decode(&bad[..n]), Err(BAD_MESSAGE));
     }
     // A row count above the page size fails before any row is read.
-    let count = n - PAGE_SIZE * 18 - 1;
-    assert_eq!(usize::from(buf[count]), PAGE_SIZE);
-    buf[count] = PAGE_SIZE as u8 + 1;
+    let count = n - PAGE_ROWS * 18 - 1;
+    assert_eq!(usize::from(buf[count]), PAGE_ROWS);
+    buf[count] = PAGE_ROWS as u8 + 1;
     assert_eq!(Page::decode(&buf[..n]), Err(BAD_MESSAGE));
     let q = Request::default();
     let n = q.encode(&mut buf).unwrap();

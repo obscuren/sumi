@@ -89,10 +89,11 @@ fn further_damage_after_a_clean_pass_escalates_until_another_clean_pass() {
 
     // Once no retained root reaches the retired replica, a clean pass
     // confirms the hold and the weekly pace survives a restart.
-    let mut t = NOW + 4 * S;
+    // `t` is an offset from NOW, as in the deletion tests.
+    let mut t = 4 * S;
     retire_roots_before(&mut job, relocated, &mut t);
-    let next = job.pool.start_scrub([5; 16], t).unwrap();
-    let (done, _) = finish(&mut worker, &mut job, t + S);
+    let next = job.pool.start_scrub([5; 16], NOW + t).unwrap();
+    let (done, _) = finish(&mut worker, &mut job, NOW + t + S);
     assert_eq!(done.phase, Phase::Clean);
     assert_eq!(done.successful.unwrap().commit, next.started);
     assert_eq!(done.ledger, job.pool.store.chunks().ledger().generation);

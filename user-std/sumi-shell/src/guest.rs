@@ -65,7 +65,8 @@ pub struct Presented {
 pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> Result<()> {
     let time = Clock::new()?;
     // The panel has no filesystem namespace. Its trusted parent supplies
-    // a fixed summary and accepts only the matching acknowledgement.
+    // the notice text (a fixed summary, plus the file's name for file
+    // notices) and accepts only the matching acknowledgement.
     let mut notice = std::env::var("SUMI_KURA_ID")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())

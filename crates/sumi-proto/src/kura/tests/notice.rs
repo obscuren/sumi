@@ -1,5 +1,5 @@
 use super::*;
-use crate::kura::notice::{FILE_DAMAGED, FILE_REPAIRED};
+use crate::kura::notice::{DETAIL_MAX, FILE_DAMAGED, FILE_REPAIRED};
 
 /// Raw bytes, bypassing the encoder's own checks.
 fn raw(id: u64, kind: u8, number: u64, utc: u64, detail: &[u8]) -> Vec<u8> {
@@ -16,7 +16,7 @@ fn raw(id: u64, kind: u8, number: u64, utc: u64, detail: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn health_notices_decode_and_can_be_acknowledged() {
+fn file_integrity_notices_decode_and_can_be_acknowledged() {
     let mut b = [0; 256];
     let mut titles = Vec::new();
     for kind in [FILE_REPAIRED, FILE_DAMAGED] {
@@ -26,16 +26,20 @@ fn health_notices_decode_and_can_be_acknowledged() {
                 id: 7,
                 kind,
                 utc,
+                detail: "/home/test/a b.txt".into(),
                 ..Default::default()
             };
             let len = n.encode(&mut b).unwrap();
             assert_eq!(Notice::decode(&b[..len]), Ok(n.clone()));
-            assert_eq!(Notice::decode(&raw(7, kind, 0, utc, b"")), Ok(n.clone()));
+            assert_eq!(
+                Notice::decode(&raw(7, kind, 0, utc, b"/home/test/a b.txt")),
+                Ok(n.clone())
+            );
             for end in 0..len {
                 assert_eq!(Notice::decode(&b[..end]), Err(BAD_MESSAGE));
             }
             assert_eq!(Notice::decode(&b[..=len]), Err(BAD_MESSAGE));
-            titles.push(n.summary().unwrap());
+            titles.push(n.text().unwrap());
         }
         // The client acknowledges exactly this row with kind zero.
         let ack = Notice {
@@ -47,25 +51,73 @@ fn health_notices_decode_and_can_be_acknowledged() {
     }
     assert_eq!(FILE_REPAIRED, 18);
     assert_eq!(FILE_DAMAGED, 19);
-    assert_eq!(titles[0], "File repaired");
-    assert_eq!(titles[2], "File damaged");
+    // The owner's display leads with the file's own name.
+    assert_eq!(titles[0], "a b.txt repaired");
+    assert_eq!(titles[2], "a b.txt damaged");
 }
 
 #[test]
-fn health_notices_name_and_count_no_files() {
+fn file_integrity_text_names_the_file_first() {
+    for (detail, name) in [
+        ("/home/test/deep/notes.txt", "notes.txt"),
+        ("notes.txt", "notes.txt"),
+        ("/home/test/dir/", "dir"),
+        ("/", "/"),
+    ] {
+        let n = Notice {
+            id: 7,
+            kind: FILE_DAMAGED,
+            detail: detail.into(),
+            ..Default::default()
+        };
+        assert_eq!(n.file_name(), name);
+        assert_eq!(n.text().unwrap(), format!("{name} damaged"));
+        assert_eq!(n.detail, detail, "the full path stays in the detail");
+    }
+}
+
+#[test]
+fn file_integrity_notices_name_one_file_within_the_detail_limit() {
+    let mut b = [0; 256];
+    let longest = "a".repeat(DETAIL_MAX);
+    for kind in [FILE_REPAIRED, FILE_DAMAGED] {
+        let n = Notice {
+            id: 7,
+            kind,
+            utc: 1,
+            detail: longest.clone(),
+            ..Default::default()
+        };
+        let len = n.encode(&mut b).unwrap();
+        assert_eq!(Notice::decode(&b[..len]), Ok(n));
+        let mut long = raw(7, kind, 0, 1, &[b'a'; DETAIL_MAX + 1]);
+        assert_eq!(Notice::decode(&long), Err(BAD_MESSAGE));
+        long.truncate(long.len() - 1);
+        long[HEADER_LEN + 25] = DETAIL_MAX as u8;
+        assert!(Notice::decode(&long).is_ok());
+    }
+}
+
+#[test]
+fn file_integrity_notices_refuse_blank_or_control_details_and_counts() {
     let mut b = [0; 256];
     for kind in [FILE_REPAIRED, FILE_DAMAGED] {
         for (id, number, detail) in [
-            (0, 0, &b""[..]),
-            (7, 1, b""),
-            (7, u64::MAX, b""),
-            (7, 0, b"/home/test/a"),
+            (0, 0, &b"/home/test/a"[..]),
+            (7, 1, b"/home/test/a"),
+            (7, u64::MAX, b"/home/test/a"),
+            (7, 0, b""),
             (7, 0, b" "),
+            (7, 0, b"/home/test/a\nb"),
+            (7, 0, b"/home/test/\x1b[2Ja"),
+            (7, 0, b"/home/test/a\0"),
+            (7, 0, b"/home/test/\x7f"),
+            (7, 0, "/home/test/\u{85}".as_bytes()),
         ] {
             assert_eq!(
                 Notice::decode(&raw(id, kind, number, 1, detail)),
                 Err(BAD_MESSAGE),
-                "kind {kind} id {id} number {number}"
+                "kind {kind} id {id} number {number} detail {detail:?}"
             );
             let n = Notice {
                 id,
@@ -74,33 +126,39 @@ fn health_notices_name_and_count_no_files() {
                 utc: 1,
                 detail: String::from_utf8(detail.to_vec()).unwrap(),
             };
-            assert_eq!(n.encode(&mut b), Err(BAD_MESSAGE));
+            assert_eq!(n.encode(&mut b), Err(BAD_MESSAGE), "{n:?}");
         }
     }
-    // Older kinds keep their detail and number.
-    let n = Notice {
-        id: 3,
-        kind: 13,
-        number: 2,
-        utc: 1,
-        detail: "/home/test/a".into(),
-    };
-    let len = n.encode(&mut b).unwrap();
-    assert_eq!(Notice::decode(&b[..len]), Ok(n));
+    // Older kinds keep their detail and number, and may leave it empty.
+    for detail in ["/home/test/a", ""] {
+        let n = Notice {
+            id: 3,
+            kind: 13,
+            number: 2,
+            utc: 1,
+            detail: detail.into(),
+        };
+        let len = n.encode(&mut b).unwrap();
+        assert_eq!(Notice::decode(&b[..len]), Ok(n.clone()));
+        assert_eq!(n.text().as_deref(), Some("File purged"));
+    }
 }
 
 #[test]
 fn unknown_and_admin_only_kinds_do_not_cross_the_wire() {
     let mut b = [0; 256];
-    // Admin events and unassigned kinds have no owner presentation.
+    // Admin events and unassigned kinds have no owner presentation, even
+    // with a detail: kinds 16 and 17 are reserved admin audit reasons.
     for kind in [1, 2, 10, 14, 16, 17, 20, 21, 22, 23, u8::MAX] {
         assert_eq!(Notice::decode(&raw(7, kind, 0, 1, b"")), Err(BAD_MESSAGE));
+        assert_eq!(Notice::decode(&raw(7, kind, 0, 1, b"/a")), Err(BAD_MESSAGE));
         let n = Notice {
             id: 7,
             kind,
             utc: 1,
             ..Default::default()
         };
+        assert_eq!(n.text(), None);
         assert_eq!(n.encode(&mut b), Err(BAD_MESSAGE), "kind {kind}");
     }
     // Empty replies carry nothing but an optional acknowledged ID.

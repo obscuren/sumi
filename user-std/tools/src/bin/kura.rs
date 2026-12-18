@@ -285,8 +285,13 @@ mod guest {
             ),
             Row::Report { text, .. } => println!("{text}"),
             Row::Health { state, read_only } => {
-                let warning = if read_only { "  READ-ONLY" } else { "" };
-                println!("pool {state:?}{warning}");
+                let word = state.word();
+                let warning = if read_only && !word.contains("read-only") {
+                    "  READ-ONLY"
+                } else {
+                    ""
+                };
+                println!("pool {word}{warning}");
             }
         }
     }

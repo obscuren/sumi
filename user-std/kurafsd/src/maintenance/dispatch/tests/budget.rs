@@ -59,11 +59,24 @@ fn timed(kind: VolumeKind, blocks: u64) -> (Pool<Timed>, Timed, VolId, ObjId) {
     (pool, t, v, f)
 }
 
+/// The clock samples of one turn that followed device reads: one per
+/// scrub step, since every step reads the device before the turn checks
+/// its deadline or ends. Other clock reads are not counted.
+fn polls(baseline: u64, samples: &[(u64, u64)]) -> Vec<u64> {
+    let mut reads = baseline;
+    let mut polls = Vec::new();
+    for &(at, seen) in samples {
+        if seen > reads {
+            polls.push(at);
+        }
+        reads = seen;
+    }
+    polls
+}
+
 #[test]
 fn a_scrub_turn_stops_at_its_poll_cap_or_after_one_slow_poll() {
-    // A turn reads the clock once on entry, once to set its 2 ms end,
-    // once after every unfinished poll and once when the slice ends.
-    const FIXED: u64 = 3;
+    let cap = SCRUB_CHECKPOINTS;
     for cost in [0, 5_000_000] {
         let (mut pool, t, v, f) = timed(VolumeKind::File, 20);
         let mut m = Maintenance::new(&pool, 0, UTC);
@@ -75,30 +88,31 @@ fn a_scrub_turn_stops_at_its_poll_cap_or_after_one_slow_poll() {
             t.now.set(due.max(t.now.get()));
             let samples = RefCell::new(Vec::new());
             let clock = || {
-                samples.borrow_mut().push(t.now.get());
+                samples.borrow_mut().push((t.now.get(), t.reads.get()));
                 t.now.get()
             };
             let commit = pool.last_commit();
-            let at = t.now.get();
+            let (at, baseline) = (t.now.get(), t.reads.get());
             assert!(
                 m.turn(&mut pool, clock, UTC + at, true, false, || None)
                     .unwrap()
             );
             turns += 1;
             assert!(turns < 1000, "cost {cost}: the pass did not end");
-            let samples = samples.into_inner();
-            let calls = samples.len() as u64;
-            widest = widest.max(calls);
             if pool.last_commit() != commit {
                 continue; // the result publication never yields
             }
-            assert!(calls <= FIXED + SCRUB_CHECKPOINTS as u64, "cost {cost}");
+            let polls = polls(baseline, &samples.into_inner());
+            assert!(!polls.is_empty(), "cost {cost}: a turn without a step");
+            assert!(polls.len() <= cap, "cost {cost}: {} steps", polls.len());
+            widest = widest.max(polls.len());
             let end = t.now.get();
             if cost != 0 {
                 // Only the last poll may end past the 2 ms deadline. The next
                 // turn is paced from the end of that I/O, not from its start.
-                let polls = &samples[2..samples.len() - 1];
-                assert!(polls[..polls.len() - 1].iter().all(|&s| s < at + 2_000_000));
+                let (last, earlier) = polls.split_last().unwrap();
+                assert!(earlier.iter().all(|&s| s < at + 2_000_000));
+                assert!(*last >= at + cost, "{last} after {at}");
                 if state(pool.scrub_status()) == State::Active {
                     let next = m.deadline(&pool, end, UTC + end).unwrap();
                     assert!(next >= end + 1_000_000, "{next} after {end}");
@@ -113,9 +127,14 @@ fn a_scrub_turn_stops_at_its_poll_cap_or_after_one_slow_poll() {
         }
         assert_eq!(state(pool.scrub_status()), State::Clean, "cost {cost}");
         if cost == 0 {
-            // A pass longer than one capped slice spans several turns.
+            // Time never passes, so only the poll cap can end a turn. A
+            // pass longer than one capped slice spans several turns, and
+            // the widest of them used the whole cap.
             assert!(turns >= 4, "{turns} turns");
-            assert_eq!(widest, FIXED + SCRUB_CHECKPOINTS as u64);
+            assert_eq!(widest, cap);
+        } else {
+            // One slow read already passes the deadline.
+            assert_eq!(widest, 1);
         }
     }
 }
@@ -124,7 +143,7 @@ fn a_scrub_turn_stops_at_its_poll_cap_or_after_one_slow_poll() {
 fn a_sector_that_always_fails_costs_paced_retries_not_a_spin() {
     const HOUR: u64 = 3600 * SECOND;
     let (mut pool, t, v, f) = timed(VolumeKind::Service, 1);
-    let copies = locate_in(&t, |b| *b == DATA);
+    let copies = blocks(&t.disk, |b| *b == DATA);
     assert_eq!(copies.len(), 2);
     let mut m = Maintenance::new(&pool, 0, UTC);
     pool.start_scrub([8; 16], UTC).unwrap();
@@ -166,16 +185,4 @@ fn a_sector_that_always_fails_costs_paced_retries_not_a_spin() {
     let mut buf = [0; BLOCK];
     assert_eq!(pool.read(v, f, 0, &mut buf), Ok(BLOCK));
     assert_eq!(buf, DATA);
-}
-
-fn locate_in(t: &Timed, contents: impl Fn(&[u8; BLOCK]) -> bool) -> Vec<u64> {
-    t.disk
-        .borrow()
-        .image()
-        .as_chunks::<BLOCK>()
-        .0
-        .iter()
-        .enumerate()
-        .filter_map(|(n, b)| contents(b).then_some((n * BLOCK) as u64))
-        .collect()
 }

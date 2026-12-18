@@ -461,7 +461,7 @@ impl Driver {
         let mut notice = None;
         if c == Component::Panel {
             if let Ok(Some(n)) = sumi_rt::kura::notice(self.view, 0, deadline_after(1_000_000_000))
-                && let Some(title) = n.summary()
+                && let Some(title) = n.text()
             {
                 notice = Some(n.id);
                 cmd.env("SUMI_KURA_ID", n.id.to_string())
