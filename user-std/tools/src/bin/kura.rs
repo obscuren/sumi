@@ -283,6 +283,11 @@ mod guest {
                 u128::from_be_bytes(guid),
                 u128::from_be_bytes(identity)
             ),
+            Row::Report { text, .. } => println!("{text}"),
+            Row::Health { state, read_only } => {
+                let warning = if read_only { "  READ-ONLY" } else { "" };
+                println!("pool {state:?}{warning}");
+            }
         }
     }
     fn exchange(

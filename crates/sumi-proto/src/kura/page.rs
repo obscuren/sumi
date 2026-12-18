@@ -1,0 +1,315 @@
+//! MANAGE and VERSIONS replies. A page carries one row. Stage 6 rows
+//! carry a version byte, appear only on MANAGE and never paginate.
+use super::{
+    BAD_MESSAGE, Body, Header, Id, MAINTENANCE_VERSION, MANAGE, OK, Reader, Status, String,
+    VERSIONS, Writer, codec, id,
+};
+
+/// One redacted, single-line maintenance reply fits the management buffer.
+pub const REPORT_MAX: usize = 900;
+
+/// Design Q3 pool state, public and redacted. Coverage, scrub age, active
+/// work and findings are administrator details and never appear here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PoolState {
+    /// No known outstanding fault. Says nothing about coverage.
+    Healthy = 1,
+    /// Localized faults. Independent service continues.
+    Degraded = 2,
+    /// A trustworthy view exists but mutation is unsafe.
+    ReadOnly = 3,
+    /// No safe view, or maintenance forbids selection.
+    Stopped = 4,
+    /// No usable device.
+    Unavailable = 5,
+}
+impl PoolState {
+    fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
+        Ok(match r.u8()? {
+            1 => Self::Healthy,
+            2 => Self::Degraded,
+            3 => Self::ReadOnly,
+            4 => Self::Stopped,
+            5 => Self::Unavailable,
+            _ => return Err(BAD_MESSAGE),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Row {
+    End,
+    Volume {
+        name: String,
+        uuid: Id,
+        logical: u64,
+        live: u64,
+        history: u64,
+        automatic: u64,
+        charged: u64,
+        limit: u64,
+        warning: u64,
+        reserve: u64,
+        jobs: u64,
+        total: u64,
+        free: u64,
+        pending: u64,
+        system: u64,
+    },
+    Point {
+        name: String,
+        guid: Id,
+        number: u64,
+        kind: u8,
+        cut: u64,
+        holds: u32,
+        unique: u64,
+        removed: bool,
+        trace: String,
+    },
+    Applied {
+        id: Id,
+        commit: u64,
+    },
+    Version {
+        name: String,
+        guid: Id,
+        number: u64,
+        identity: Id,
+        size: u64,
+        mtime: u64,
+        ctime: u64,
+    },
+    /// An administrator's redacted summary with no private paths. Only an
+    /// ongoing check returns a nonzero poll token. The token grants no
+    /// authority, and a check left unpolled expires.
+    Report {
+        poll: u64,
+        text: String,
+    },
+    /// The public reply to `Op::Health`: the pool state word and the
+    /// system-wide read-only warning. No volume, path, file, owner or
+    /// count. `read_only` means new writes are refused. It is required
+    /// for read-only, stopped and unavailable pools.
+    Health {
+        state: PoolState,
+        read_only: bool,
+    },
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Page {
+    pub revision: u64,
+    pub next: u64,
+    pub row: Row,
+}
+fn validate_report(next: u64, text: &str) -> Result<(), Status> {
+    if next != 0
+        || text.len() > REPORT_MAX
+        || text.trim().is_empty()
+        || !text.bytes().all(|b| (b' '..=b'~').contains(&b))
+    {
+        return Err(BAD_MESSAGE);
+    }
+    Ok(())
+}
+fn validate_health(next: u64, state: PoolState, read_only: bool) -> Result<(), Status> {
+    let refuses_writes = matches!(
+        state,
+        PoolState::ReadOnly | PoolState::Stopped | PoolState::Unavailable
+    );
+    if next != 0 || refuses_writes && !read_only {
+        return Err(BAD_MESSAGE);
+    }
+    Ok(())
+}
+impl<'a> Body<'a> for Page {
+    const ORDINAL: u32 = MANAGE;
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u64(self.revision)?;
+        w.u64(self.next)?;
+        match &self.row {
+            Row::End => w.u8(0),
+            Row::Volume {
+                name,
+                uuid,
+                logical,
+                live,
+                history,
+                automatic,
+                charged,
+                limit,
+                warning,
+                reserve,
+                jobs,
+                total,
+                free,
+                pending,
+                system,
+            } => {
+                w.u8(1)?;
+                w.str8(name, 64)?;
+                w.bytes(uuid)?;
+                for n in [
+                    logical, live, history, automatic, charged, limit, warning, reserve, jobs,
+                    total, free, pending, system,
+                ] {
+                    w.u64(*n)?;
+                }
+                Ok(())
+            }
+            Row::Point {
+                name,
+                guid,
+                number,
+                kind,
+                cut,
+                holds,
+                unique,
+                removed,
+                trace,
+            } => {
+                w.u8(2)?;
+                w.str8(name, 128)?;
+                w.bytes(guid)?;
+                w.u64(*number)?;
+                w.u8(*kind)?;
+                w.u64(*cut)?;
+                w.u32(*holds)?;
+                w.u64(*unique)?;
+                w.bool(*removed)?;
+                w.str8(trace, 160)
+            }
+            Row::Applied { id, commit } => {
+                w.u8(3)?;
+                w.bytes(id)?;
+                w.u64(*commit)
+            }
+            Row::Version {
+                name,
+                guid,
+                number,
+                identity,
+                size,
+                mtime,
+                ctime,
+            } => {
+                w.u8(4)?;
+                w.str8(name, 128)?;
+                w.bytes(guid)?;
+                w.u64(*number)?;
+                w.bytes(identity)?;
+                w.u64(*size)?;
+                w.u64(*mtime)?;
+                w.u64(*ctime)
+            }
+            Row::Report { poll, text } => {
+                validate_report(self.next, text)?;
+                w.u8(5)?;
+                w.u8(MAINTENANCE_VERSION)?;
+                w.u64(*poll)?;
+                w.str16(text, REPORT_MAX)
+            }
+            Row::Health { state, read_only } => {
+                validate_health(self.next, *state, *read_only)?;
+                w.u8(6)?;
+                w.u8(MAINTENANCE_VERSION)?;
+                w.u8(*state as u8)?;
+                w.bool(*read_only)
+            }
+        }
+    }
+    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        if h.status != OK {
+            return Err(BAD_MESSAGE);
+        }
+        let revision = r.u64()?;
+        let next = r.u64()?;
+        let tag = r.u8()?;
+        // Stage 6 rows are MANAGE replies only and carry a version.
+        if tag >= 5 && (h.ordinal != MANAGE || r.u8()? != MAINTENANCE_VERSION) {
+            return Err(BAD_MESSAGE);
+        }
+        let row = match tag {
+            0 => Row::End,
+            1 => Row::Volume {
+                name: r.str8(64)?.into(),
+                uuid: id(r)?,
+                logical: r.u64()?,
+                live: r.u64()?,
+                history: r.u64()?,
+                automatic: r.u64()?,
+                charged: r.u64()?,
+                limit: r.u64()?,
+                warning: r.u64()?,
+                reserve: r.u64()?,
+                jobs: r.u64()?,
+                total: r.u64()?,
+                free: r.u64()?,
+                pending: r.u64()?,
+                system: r.u64()?,
+            },
+            2 => Row::Point {
+                name: r.str8(128)?.into(),
+                guid: id(r)?,
+                number: r.u64()?,
+                kind: r.u8()?,
+                cut: r.u64()?,
+                holds: r.u32()?,
+                unique: r.u64()?,
+                removed: r.bool()?,
+                trace: r.str8(160)?.into(),
+            },
+            3 => Row::Applied {
+                id: id(r)?,
+                commit: r.u64()?,
+            },
+            4 => Row::Version {
+                name: r.str8(128)?.into(),
+                guid: id(r)?,
+                number: r.u64()?,
+                identity: id(r)?,
+                size: r.u64()?,
+                mtime: r.u64()?,
+                ctime: r.u64()?,
+            },
+            5 => {
+                let poll = r.u64()?;
+                let text = r.str16(REPORT_MAX)?;
+                validate_report(next, text)?;
+                Row::Report {
+                    poll,
+                    text: text.into(),
+                }
+            }
+            6 => {
+                let state = PoolState::get(r)?;
+                let read_only = r.bool()?;
+                validate_health(next, state, read_only)?;
+                Row::Health { state, read_only }
+            }
+            _ => return Err(BAD_MESSAGE),
+        };
+        Ok(Self {
+            revision,
+            next,
+            row,
+        })
+    }
+}
+codec!(Page);
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VersionPage(pub Page);
+impl<'a> Body<'a> for VersionPage {
+    const ORDINAL: u32 = VERSIONS;
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if matches!(self.0.row, Row::Report { .. } | Row::Health { .. }) {
+            return Err(BAD_MESSAGE);
+        }
+        self.0.write(w)
+    }
+    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(Self(Page::read(h, r)?))
+    }
+}
+codec!(VersionPage);

@@ -11,138 +11,23 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+pub mod integrity;
+pub mod notice;
+mod op;
+mod page;
 pub mod recovery;
+pub use notice::{NOTICE, Notice};
+use op::OPS;
+pub use op::{Control, Op};
+pub use page::{Page, PoolState, REPORT_MAX, Row, VersionPage};
 pub const MANAGE: u32 = 0x1120;
 pub const PREPARE: u32 = 0x1121;
 pub const VERSIONS: u32 = 0x1122;
 
-/// On a stamped personal /home connection only. A zero ID fetches
-/// the oldest outstanding notice. A nonzero ID acknowledges just that row.
-pub const NOTICE: u32 = 0x1123;
-#[derive(Clone, Debug, Eq, PartialEq, Default)]
-pub struct Notice {
-    pub detail: String,
-    pub utc: u64,
-    pub id: u64,
-    pub kind: u8,
-    pub number: u64,
-}
-impl Notice {
-    pub fn summary(&self) -> Option<&'static str> {
-        match self.kind {
-            3 => Some("Snapshot trimmed"),
-            11 => Some("File cleaned"),
-            12 => Some("History cleaned"),
-            13 => Some("File purged"),
-            15 => Some("Quota warning"),
-            _ => None,
-        }
-    }
-}
-impl<'a> Body<'a> for Notice {
-    const ORDINAL: u32 = NOTICE;
-    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        w.u64(self.id)?;
-        w.u8(self.kind)?;
-        w.u64(self.number)?;
-        w.u64(self.utc)?;
-        w.str8(&self.detail, 160)
-    }
-    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
-        if h.status != OK {
-            return Err(BAD_MESSAGE);
-        }
-        let n = Self {
-            id: r.u64()?,
-            kind: r.u8()?,
-            number: r.u64()?,
-            utc: r.u64()?,
-            detail: r.str8(160)?.into(),
-        };
-        if n.detail.chars().any(|c| c.is_control())
-            || (n.kind == 0 && (n.number != 0 || n.utc != 0 || !n.detail.is_empty()))
-            || (n.kind != 0 && (n.id == 0 || n.summary().is_none()))
-        {
-            return Err(BAD_MESSAGE);
-        }
-        Ok(n)
-    }
-}
-codec!(Notice);
-
 pub const MAX: usize = 1024;
+/// Version of every Stage 6 management request and row.
+const MAINTENANCE_VERSION: u8 = 1;
 pub type Id = [u8; 16];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum Op {
-    Usage,
-    Volumes,
-    Points,
-    Info,
-    Save,
-    Drop,
-    Quota,
-    Create,
-    Limit,
-    Reserve,
-    Remove,
-    Clean,
-    Trim,
-    Purge,
-}
-impl Op {
-    pub fn action(self) -> &'static str {
-        match self {
-            Self::Usage | Self::Volumes => "kura.usage",
-            Self::Save | Self::Drop | Self::Points | Self::Info => "kura.snap",
-            Self::Quota => "kura.quota",
-            Self::Clean | Self::Trim => "kura.clean",
-            Self::Purge => "kura.purge",
-            _ => "kura.volume",
-        }
-    }
-    pub fn changes(self) -> bool {
-        !matches!(
-            self,
-            Self::Usage | Self::Volumes | Self::Points | Self::Info
-        )
-    }
-    fn verb(self) -> &'static str {
-        match self {
-            Self::Usage => "usage",
-            Self::Volumes => "volumes",
-            Self::Points => "list",
-            Self::Info => "info",
-            Self::Save => "save",
-            Self::Drop => "drop",
-            Self::Quota => "quota",
-            Self::Create => "create",
-            Self::Limit => "limit",
-            Self::Reserve => "reserve",
-            Self::Remove => "remove",
-            Self::Clean => "clean",
-            Self::Trim => "trim",
-            Self::Purge => "purge",
-        }
-    }
-}
-const OPS: [Op; 14] = [
-    Op::Usage,
-    Op::Volumes,
-    Op::Points,
-    Op::Info,
-    Op::Save,
-    Op::Drop,
-    Op::Quota,
-    Op::Create,
-    Op::Limit,
-    Op::Reserve,
-    Op::Remove,
-    Op::Clean,
-    Op::Trim,
-    Op::Purge,
-];
 
 /// Exclusive UTC midnight. Reject dates which cannot fit the disk clock.
 pub fn cutoff(date: u64) -> Result<u64, Status> {
@@ -268,10 +153,18 @@ impl Request {
             || (self.warning != 0
                 && (self.op != Quota || self.value != 0 && self.warning > self.value))
             || (matches!(self.op, Drop | Info) && self.value == 0)
-            || (matches!(self.op, Usage | Volumes | Points | Save | Create | Remove)
-                && self.value != 0)
-            || (matches!(self.op, Create | Limit | Reserve | Remove | Quota) && vol.is_empty())
-            || (self.op == Volumes && !vol.is_empty())
+            || (matches!(
+                self.op,
+                Usage | Volumes | Points | Save | Create | Remove | Status | Protection | Health
+            ) && self.value != 0)
+            || (matches!(
+                self.op,
+                Create | Limit | Reserve | Remove | Quota | Copies | Protect | Protection
+            ) && vol.is_empty())
+            || (matches!(self.op, Volumes | Status | Check | Scrub | Health) && !vol.is_empty())
+            || (self.op == Health && self.revision != 0)
+            || (matches!(self.op, Scrub | Protect) && Control::try_from(self.value).is_err())
+            || (self.op == Copies && !matches!(self.value, 1 | 2))
             || (self.op.changes() != (self.nonce != 0))
             || (self.cursor != 0 && !matches!(self.op, Volumes | Points))
             || ((self.cursor != 0 || self.op.changes()) && self.revision == 0)
@@ -292,6 +185,23 @@ impl Request {
             Op::Drop | Op::Info => format!("{} {name} #{}", self.op.verb(), self.value),
             Op::Quota => format!("quota {name} {} bytes warning {}", self.value, self.warning),
             Op::Limit | Op::Reserve => format!("{} {name} {} bytes", self.op.verb(), self.value),
+            Op::Status => String::from("read pool status"),
+            Op::Check if self.value == 0 => String::from("check pool without repairs"),
+            Op::Check => String::from("read pool check progress"),
+            Op::Copies => format!("set copies={} for new data in {name}", self.value),
+            Op::Protection => format!("preview protection for {name}"),
+            Op::Health => String::from("read public pool state"),
+            Op::Scrub | Op::Protect => {
+                let Ok(control) = Control::try_from(self.value) else {
+                    return String::from("invalid control");
+                };
+                let action = control.verb();
+                if self.op == Op::Scrub {
+                    format!("{action} pool scrub")
+                } else {
+                    format!("{action} protection conversion for {name}")
+                }
+            }
             _ => format!("{} {name}", self.op.verb()),
         }
     }
@@ -318,9 +228,10 @@ impl Request {
         else {
             return Err(BAD_MESSAGE);
         };
+        // A public request is never a privd target.
         let op = OPS
             .into_iter()
-            .find(|o| o.verb() == *verb && o.action() == action)
+            .find(|o| o.verb() == *verb && o.action() == action && !o.public())
             .ok_or(BAD_MESSAGE)?;
         let number = |x: &str| x.parse::<u64>().map_err(|_| BAD_MESSAGE);
         let q = Self {
@@ -345,6 +256,9 @@ impl<'a> Body<'a> for Request {
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
         self.validate()?;
         w.u8(self.op as u8)?;
+        if self.op.versioned() {
+            w.u8(MAINTENANCE_VERSION)?;
+        }
         w.str8(&self.volume, 160)?;
         w.str8(&self.label, 64)?;
         for n in [
@@ -362,8 +276,12 @@ impl<'a> Body<'a> for Request {
         if h.status != OK {
             return Err(BAD_MESSAGE);
         }
+        let op = *OPS.get(usize::from(r.u8()?)).ok_or(BAD_MESSAGE)?;
+        if op.versioned() && r.u8()? != MAINTENANCE_VERSION {
+            return Err(BAD_MESSAGE);
+        }
         let q = Self {
-            op: *OPS.get(usize::from(r.u8()?)).ok_or(BAD_MESSAGE)?,
+            op,
             volume: r.str8(160)?.into(),
             label: r.str8(64)?.into(),
             value: r.u64()?,
@@ -388,7 +306,7 @@ pub struct Prepare {
 impl<'a> Body<'a> for Prepare {
     const ORDINAL: u32 = PREPARE;
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        if self.app == 0 || self.pid == 0 {
+        if self.app == 0 || self.pid == 0 || self.request.op.public() {
             return Err(BAD_MESSAGE);
         }
         w.u32(self.uid)?;
@@ -403,7 +321,7 @@ impl<'a> Body<'a> for Prepare {
             pid: r.u64()?,
             request: Request::read(h, r)?,
         };
-        if p.app == 0 || p.pid == 0 {
+        if p.app == 0 || p.pid == 0 || p.request.op.public() {
             return Err(BAD_MESSAGE);
         }
         Ok(p)
@@ -437,243 +355,9 @@ impl<'a> Body<'a> for Versions {
 }
 codec!(Versions);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Row {
-    End,
-    Volume {
-        name: String,
-        uuid: Id,
-        logical: u64,
-        live: u64,
-        history: u64,
-        automatic: u64,
-        charged: u64,
-        limit: u64,
-        warning: u64,
-        reserve: u64,
-        jobs: u64,
-        total: u64,
-        free: u64,
-        pending: u64,
-        system: u64,
-    },
-    Point {
-        name: String,
-        guid: Id,
-        number: u64,
-        kind: u8,
-        cut: u64,
-        holds: u32,
-        unique: u64,
-        removed: bool,
-        trace: String,
-    },
-    Applied {
-        id: Id,
-        commit: u64,
-    },
-    Version {
-        name: String,
-        guid: Id,
-        number: u64,
-        identity: Id,
-        size: u64,
-        mtime: u64,
-        ctime: u64,
-    },
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Page {
-    pub revision: u64,
-    pub next: u64,
-    pub row: Row,
-}
 fn id(r: &mut Reader<'_>) -> Result<Id, Status> {
     r.take(16)?.try_into().map_err(|_| BAD_MESSAGE)
 }
-impl<'a> Body<'a> for Page {
-    const ORDINAL: u32 = MANAGE;
-    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        w.u64(self.revision)?;
-        w.u64(self.next)?;
-        match &self.row {
-            Row::End => w.u8(0),
-            Row::Volume {
-                name,
-                uuid,
-                logical,
-                live,
-                history,
-                automatic,
-                charged,
-                limit,
-                warning,
-                reserve,
-                jobs,
-                total,
-                free,
-                pending,
-                system,
-            } => {
-                w.u8(1)?;
-                w.str8(name, 64)?;
-                w.bytes(uuid)?;
-                for n in [
-                    logical, live, history, automatic, charged, limit, warning, reserve, jobs,
-                    total, free, pending, system,
-                ] {
-                    w.u64(*n)?;
-                }
-                Ok(())
-            }
-            Row::Point {
-                name,
-                guid,
-                number,
-                kind,
-                cut,
-                holds,
-                unique,
-                removed,
-                trace,
-            } => {
-                w.u8(2)?;
-                w.str8(name, 128)?;
-                w.bytes(guid)?;
-                w.u64(*number)?;
-                w.u8(*kind)?;
-                w.u64(*cut)?;
-                w.u32(*holds)?;
-                w.u64(*unique)?;
-                w.bool(*removed)?;
-                w.str8(trace, 160)
-            }
-            Row::Applied { id, commit } => {
-                w.u8(3)?;
-                w.bytes(id)?;
-                w.u64(*commit)
-            }
-            Row::Version {
-                name,
-                guid,
-                number,
-                identity,
-                size,
-                mtime,
-                ctime,
-            } => {
-                w.u8(4)?;
-                w.str8(name, 128)?;
-                w.bytes(guid)?;
-                w.u64(*number)?;
-                w.bytes(identity)?;
-                w.u64(*size)?;
-                w.u64(*mtime)?;
-                w.u64(*ctime)
-            }
-        }
-    }
-    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
-        if h.status != OK {
-            return Err(BAD_MESSAGE);
-        }
-        let revision = r.u64()?;
-        let next = r.u64()?;
-        let row = match r.u8()? {
-            0 => Row::End,
-            1 => Row::Volume {
-                name: r.str8(64)?.into(),
-                uuid: id(r)?,
-                logical: r.u64()?,
-                live: r.u64()?,
-                history: r.u64()?,
-                automatic: r.u64()?,
-                charged: r.u64()?,
-                limit: r.u64()?,
-                warning: r.u64()?,
-                reserve: r.u64()?,
-                jobs: r.u64()?,
-                total: r.u64()?,
-                free: r.u64()?,
-                pending: r.u64()?,
-                system: r.u64()?,
-            },
-            2 => Row::Point {
-                name: r.str8(128)?.into(),
-                guid: id(r)?,
-                number: r.u64()?,
-                kind: r.u8()?,
-                cut: r.u64()?,
-                holds: r.u32()?,
-                unique: r.u64()?,
-                removed: r.bool()?,
-                trace: r.str8(160)?.into(),
-            },
-            3 => Row::Applied {
-                id: id(r)?,
-                commit: r.u64()?,
-            },
-            4 => Row::Version {
-                name: r.str8(128)?.into(),
-                guid: id(r)?,
-                number: r.u64()?,
-                identity: id(r)?,
-                size: r.u64()?,
-                mtime: r.u64()?,
-                ctime: r.u64()?,
-            },
-            _ => return Err(BAD_MESSAGE),
-        };
-        Ok(Self {
-            revision,
-            next,
-            row,
-        })
-    }
-}
-codec!(Page);
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VersionPage(pub Page);
-impl<'a> Body<'a> for VersionPage {
-    const ORDINAL: u32 = VERSIONS;
-    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        self.0.write(w)
-    }
-    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
-        Ok(Self(Page::read(h, r)?))
-    }
-}
-codec!(VersionPage);
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn management_binding_and_truncation() {
-        let mut q = Request::new(Op::Quota);
-        q.volume = "home/test".into();
-        q.value = 8192;
-        q.warning = 4096;
-        q.revision = 15;
-        q.nonce = 101;
-        assert_eq!(
-            Request::from_target("kura.quota", &q.target()),
-            Ok(q.clone())
-        );
-        assert!(Request::from_target("kura.snap", &q.target()).is_err());
-        let mut b = [0; MAX];
-        let n = q.encode(&mut b).unwrap();
-        for end in 0..n {
-            assert!(Request::decode(&b[..end]).is_err());
-        }
-        assert!(Request::decode(&b[..=n]).is_err());
-        assert_eq!(Request::decode(&b[..n]), Ok(q.clone()));
-        q.volume = "home/../etc".into();
-        assert!(q.encode(&mut b).is_err());
-        let r = Versions {
-            name: "../x".into(),
-            cursor: 0,
-        };
-        assert!(r.encode(&mut b).is_err());
-    }
-}
+mod tests;
