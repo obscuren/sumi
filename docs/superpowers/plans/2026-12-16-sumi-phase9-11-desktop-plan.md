@@ -18,7 +18,8 @@ Keep the roadmap letters for traceability. Start with 0, A1 and A2.
 A3–A5 deliver public launch and packaging. B and C both precede the
 multi-app checks in D and E. Start the basic menu in A3 and qualify it
 in C, D, E and F. H can follow B once the watch interface is stable.
-Run G after E and F, then I and J on the combined revisions.
+Run G after E and F, then I and J on the combined revisions. Close K
+before the final J run, or repeat J's visual rows after K.
 
 Each checkbox is a separately reviewable change. Start with a failing
 test or a recorded baseline, implement the smallest complete behaviour,
@@ -462,6 +463,206 @@ See the [combined B2 and C1 evidence](2026-12-16-sumi-phase9-11-verification.md#
   review. Keep Phase 10-only walkthroughs separate. Development startup
   does not imply release approval.
 
+## K · Visual conformance
+
+On 18 December the owner found that the Sumi menu, the bar's tray and
+the login screen do not follow the
+[mockups](2026-12-15-sumi-kura-desktop-roadmap.md#5-visual-acceptance-checklist).
+A strict review of mockups 01–10 and 13 then compared every visible
+element with the captures of aca0f966 (1920×1200 desk) and the 1280×800
+login run on 924833c9. F1 and F2 passed on function. They did not reach
+visual conformance. Deviations that the ledger records as intentional
+count as gaps unless the owner approves them. The
+[design](../specs/2026-12-06-desktop-design.md) decides the menu layout
+and its vertical strip (§8.4). The default favourites, the window
+cascade (§8.6) and status row content (§7.2) remain proposals for the
+owner to confirm.
+
+- [ ] **K1 One system.** Make dispd's screens match the desktop:
+  bar, proportional text, pointer, dialogs and backdrop (V03, V04, V05,
+  V13). The restyled bar and dialogs stay drawn by dispd and keep
+  `■ login` and `■ admin`, or a cue no program can draw (D8, A7).
+- [ ] **K2 Sumi menu and bar.** Build the §8.4 menu and fill the tray
+  inside the real bar (V06-1, V06-2, V07).
+- [ ] **K3 Windows, launcher and switcher.** Fix frames, placement,
+  window menu, launcher and switcher against mockups 06, 08 and 10
+  (V06-3 to V06-9, V08, V10).
+- [ ] **K4 Toolkit and theme.** Complete the widgets, masks, fonts and
+  layout against mockup 09 (V09).
+- [ ] **K5 Review.** Capture every screen below at 1280×800 and
+  1920×1200 on both architectures. Compare each element with its mockup
+  and record the owner's decision per difference. Gaps that wait for
+  Phase 10 or Stage 6 stay separate.
+
+### Owner decisions before K1–K4
+
+1. Placement of the F8 layout selector on the greeter. It must not take
+   the Shut down… slot.
+2. Whether the menu keeps Restart… besides Lock, Log out and Shut down….
+3. Backdrop of the admin and consent screens instead of pure black.
+4. Whether the seal-red 1 px focus outline stays.
+5. Whether the console row keeps "12 log", and where the login and
+   admin marks go. Dropping either mark changes D8 and A7, and their
+   checks, first.
+6. Whether the switcher keeps its header and counter.
+7. Which system indicators the tray ships in 9.11 (network, power).
+8. Placeholder or omission for Files, Notes, Settings and Devices until
+   Phase 10.
+9. Whether windows keep a visible resize grip (V06-5).
+10. One font rule for field values in Kami and the greeter (V09-2).
+11. Who may shut down from the greeter and the lock screen, and with
+    which credentials. Invariant O2 now requires a graphical session
+    ticket and a fresh protected prompt for power. A new rule changes O2
+    and its checks first (V03-3).
+12. Confirmation of the design proposals that gaps rely on, among them
+    §7.2 status row content (V04-1 to V04-3), the §8.6 window cascade
+    and title mark (V06-3, V06-7), and the §8.4 default favourites and
+    Super+Enter (V07-2), and the §8.2 greeter (V03-3, also decision 11).
+    Proposals shown in the mockups are the target unless the owner
+    objects.
+
+### Gaps that must close in 9.11
+
+**Trusted screens (greeter, lock, admin, consent)**
+
+- **V03-1** Draw the desktop-style bar on F6 before login and while
+  locked: ensō, "Sumi" and the host name on the left, sunken date box on
+  the right. Replace dispd's console status row there.
+- **V03-2** Render dispd text in Plex Sans 13, titles in SemiBold. Field
+  values follow decision 10. This needs a trusted proportional text
+  path in dispd.
+- **V03-3** Add Shut down… left of Log in on the greeter and lock
+  screens, routed through privd under the rule of decision 11.
+- **V03-4** Use the desktop's arrow on every dispd screen. Remove the
+  hollow wedge and the consent crosshair.
+- **V03-5** Restyle the layout selector as a theme control after
+  decision 1.
+- **V03-6** Pad the "Login incorrect" and Checking… line inside the box.
+- **V03-7** Ring default buttons with the theme's 1 px outline instead
+  of a 2 px ink border.
+- **V03-8** Draw the desk hint ("Ctrl+Alt+F1–F5 …") in Plex in the
+  mockup's dim colour.
+- **V03-9** Show the user field as fixed while locked.
+- **V13-1** Replace the admin text box with the mockup 13 dialog: title
+  bar with seal, app icon, program and action in bold, dim scope line,
+  fixed User field, bullet Password field, Cancel and default Allow.
+  The box keeps keyboard-only answers and one wrap check shared by privd
+  and dispd. Changing its size, wrapping or input changes A6 and A7, and
+  their checks, first.
+- **V13-2** Give admin and consent one backdrop after decision 3.
+- **V13-3** Name the requesting program instead of "session N". Take
+  its name and icon from privd's trusted stamp or the app's installed
+  identity, never from the request (A6).
+- **V13-4** Restyle the consent sheet to match V13-1, with the same
+  backdrop and pointer.
+
+**Consoles**
+
+- **V04-1** Show "■ Sumi · host" on the left of the status row at login
+  prompts. Place the login and admin marks after decision 5.
+- **V04-2** Draw the current console inverted with equal cells and rule
+  separators, after decision 12.
+- **V04-3** Remove "12 log" from the row unless decision 5 keeps it.
+- **V04-4** Colour the host name in the console banner as in mockup 04.
+- **V05-1** Print the dim "last login … on console N" line.
+
+**Desktop, frames and bar**
+
+- **V06-1** Add tray items for the indicators of decision 7. Size the
+  tray box to its contents instead of a fixed 160 px.
+- **V06-2** Host tray items inside the real bar and capture them there.
+- **V06-3** Draw the seal square on the active window's title and no
+  mark on inactive ones after decision 12. Remove the checker icon.
+- **V06-4** Use "App — document" titles, for example "Suzuri — ~/src".
+- **V06-5** Remove the dark block behind the resize grip. Keep or drop
+  the visible grip after decision 9.
+- **V06-6** Match frame button glyph size and weight to the mockup.
+- **V06-7** Cascade new windows from the top left of the work area, as
+  mockup 06 shows, after decision 12.
+- **V06-8** Keep snapped and maximised windows off the bar. Keep the bar
+  visible under the switcher, launcher and gallery.
+- **V06-9** Restyle windowd's window menu: Plex, selection colour, frame
+  kept, right-aligned accelerators, Close last.
+
+**Sumi menu**
+
+- **V07-1** Replace the header row with the vertical strip: light ensō
+  and "SUMI" bottom-to-top (§8.4).
+- **V07-2** Add favourites from launcher pins, Terminal first with
+  Super+Enter, after decision 12.
+- **V07-3** Add "Launch…  Super+Space".
+- **V07-4** Session group "Lock", "Log out" and "Shut down…" in the
+  mockup's wording, plus Restart… after decision 2.
+- **V07-5** Add a separator row type and etched separators between
+  groups.
+- **V07-6** Remove the desktop and open-window rows. The bar and switcher
+  hold them.
+- **V07-7** Draw accelerators as a right-aligned dim column.
+- **V07-8** Size the menu to its content, about 268 px wide, without the
+  10-row cap. Start the highlight on the first entry.
+- **V07-9** Use the selection colour #4A4A47 for highlighted rows in the
+  Sumi menu, task menu, launcher and switcher. K2 owns this change for
+  all four.
+
+**Switcher and launcher**
+
+- **V08-1** Apply decision 6 to the header and counter.
+- **V08-2** Fit the switcher's height to its rows.
+- **V08-3** Show the workspace as a right-aligned column and real titles
+  without instance prefixes.
+- **V10-1** Place the launcher near the top middle without a title row.
+- **V10-2** Give the search field a "›" prompt, 16 px UI font and caret.
+- **V10-3** Use rows of 30 px, up to eight, dim right-aligned origin and
+  accelerators. Fit the panel to its results.
+- **V10-4** Emphasise matching letters in SemiBold instead of
+  underlining whole names.
+- **V10-5** Add the dim key footer and Shift+Enter.
+
+**Toolkit and theme**
+
+- **V09-1** Add menu bar, checkbox, radio button, progress bar, status
+  colours, pressed state and ringed default button.
+- **V09-2** Apply decision 10's font rule to field values in Kami and
+  the greeter.
+- **V09-3** Mask Kami passwords with bullets.
+- **V09-4** Apply decision 4 to the focus outline.
+- **V09-5** Ship CJK and Arabic fallback fonts.
+- **V09-6** Stop Kami `Row` from stretching buttons across its cross axis.
+- **V09-7** Size the gallery to its content at 2× so it does not clip.
+- **V09-8** Extend the gallery to every theme role and ANSI 0–15.
+
+### Gaps for Phase 10 or Stage 6
+
+IDs ending in B wait for a Phase 10 application. IDs ending in C wait
+for KuraFS Stage 6.
+
+- **V07-B1** Files and Notes favourites follow decision 8.
+- **V07-B2** Settings and Devices menu entries follow decision 8.
+- **V06-B1** Compose mockup 06 with real Files and Notes in Phase 10.
+  For 9.11 use Suzuri, Edit and a third application.
+- **V13-B1** Admin request from Devices with its icon.
+- **V10-B1** Program icons and descriptions in launcher rows.
+- **V01-C1** Capture the graphical boot at both sizes on both guests.
+- **V02-C1** Show the boot log as in mockup 02, with an aligned table,
+  coloured status, ready time and routing line.
+- **V02-C2** Decide whether mockup 02 covers the F12 log or the boot-time
+  log. Capture both, including the no-pool and rescue cases.
+
+### Captures for K5
+
+1. Every login-run screen at 1920×1200 on a current revision.
+2. Graphical boot at both sizes.
+3. The Sumi menu of an ordinary signed-in user.
+4. Greeter, lock and admin with a partly typed mask, and cancellation.
+5. Mockup 06 composition as an ordinary user, with three real windows
+   and tray items in the bar.
+6. Launcher and switcher over that desktop with mixed installed and PATH
+   results.
+7. Gallery and controls in a session with the bar, including hover,
+   pressed, disabled and inactive states.
+8. The pointer over greeter, desktop, admin and consent in one run.
+9. Log-out and power confirmations.
+
 ## Verification commands
 
 Existing entry points from the repository root. Start focused, then run
@@ -501,10 +702,11 @@ Record optional Doom configuration and accelerator availability. Use the
 | A3 | This change · AArch64 and x86_64 | 272 host tests including M1–M3, cross-built examples and both terminal walkthroughs | Pass |
 | A4 | This change · AArch64 and x86_64 | 474 host tests and external Cargo walkthrough on both guests | Pass |
 | A5–E3 | Both architectures | [Integration results and prior runs](2026-12-16-sumi-phase9-11-verification.md) | Pass |
-| F1 | Both architectures | Frame menus, workspace, launcher and visual checks in the ledger | Pass with visual differences |
-| F2 | Both architectures | [Greeter, pointer, lock, consoles, faults and authenticated power](2026-12-16-sumi-phase9-11-verification.md#combined-shell-and-application-checks) | Pass, Stage 6 rescue tracked in I |
+| F1 | Both architectures | Frame menus, workspace, launcher and visual checks in the ledger | Pass on function, visual conformance in K |
+| F2 | Both architectures | [Greeter, pointer, lock, consoles, faults and authenticated power](2026-12-16-sumi-phase9-11-verification.md#combined-shell-and-application-checks) | Pass on function, Stage 6 rescue in I, visual conformance in K |
 | G–H | Both architectures | Remounts, logout failure, catalogue and storage restart | Pass |
 | I | Both architectures | GPU fallback and service failures | Blocked on Stage 6 rescue |
 | J1–J3 | b7c36d7d–924833c9 · Both architectures | Guest checks for worker document I/O, deferred close, frameless recovery, alternating logins, prompt counts, panel reflow, installed observers, translated controls and quiet mode, all exercised in J4. Nested menus have host tests only | Pass |
 | J4 | 924833c9 · AArch64 and x86_64 | [Quiet timing, soak, stress, applications and external workflow](2026-12-16-sumi-phase9-11-verification.md#j4--qualification-on-924833c9) | Pass, Stage 6 rows blocked |
 | J | Both architectures | [Per-case evidence and gaps](2026-12-16-sumi-phase9-11-verification.md#j--graphical-and-lifecycle-cases) | Partial: Stage 6 rows blocked, release pending |
+| K | Both architectures | [Visual conformance gaps](#k--visual-conformance) from the review of 18 December | Open, owner decisions pending |
