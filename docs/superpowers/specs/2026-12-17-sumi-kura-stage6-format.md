@@ -280,6 +280,36 @@ without undoing published data. A reversal publishes the new policy and
 removal in the same commit. A change to a lower copy count and a later
 conversion to that count each require their own confirmation.
 
+### Revision 6 scrub evidence
+
+Use one [pool record](../../../crates/sumi-kurafs/src/scrub/record.rs)
+under `(0, 37, 0)` with the policy read-only bit (16). Require 176 bytes.
+Use little-endian u64 for counts, commit numbers and nanosecond UTC times.
+A zero time or fully zero cut means unavailable.
+
+| Bytes | Contents |
+| --- | --- |
+| 0, 1 | Version 1 and phase (active 1, paused 2, cancelled 3, failed 4, unresolved 5, clean 6) |
+| 2..8 | Zero |
+| 8..24, 24..40, 40..56 | Pool, device and operation UUIDs |
+| 56..64 | Commit starting the current pass |
+| 64..72, 72..80 | Last attempt and success times |
+| 80..120, 120..160 | Attempted and successful cuts, each a commit number and 32-byte digest |
+| 160..168, 168..176 | Verified logical blocks and finding count |
+
+Hash the ASCII bytes `KuraFS retained cut v1`, pool UUID, device UUID
+and little-endian head commit with BLAKE3-256. Append each slot's
+little-endian byte offset and full 4 KiB page in position order for
+ring A followed by ring B. Missing or invalid observations prevent clean
+completion. The successful cut describes the pass before its result
+publication. Later foreground changes require separate verification.
+
+Publish active before scanning. Keep a paused operation across restart.
+Resume or restart from zero verified blocks. Finish only after the whole
+pass and its allocation comparison. An unresolved pass keeps any prior
+success separate. A later fault during the same pass invalidates a clean
+result even after its repair request leaves the queue.
+
 ## Repair, quarantine and relocation
 
 1. Fence against purge, conversion and conflicting publication. Establish

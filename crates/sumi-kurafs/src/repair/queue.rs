@@ -100,6 +100,13 @@ impl Queue {
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch
     }
+    /// Only a complete, clean verification of the current cut can clear uncertainty.
+    pub(crate) fn scanned(&mut self) {
+        if self.pending.is_empty() {
+            self.rescan = false;
+        }
+    }
+
     pub(crate) fn require_rescan(&mut self) {
         self.epoch = self.epoch.saturating_add(1);
         self.rescan = true;

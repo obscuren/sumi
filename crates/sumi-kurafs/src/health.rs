@@ -201,7 +201,7 @@ impl<D: Disk> Disk for Source<'_, D> {
     }
 }
 
-fn classify(report: &CheckReport, restricted: bool, header_fault: bool) -> State {
+pub(crate) fn classify(report: &CheckReport, restricted: bool, header_fault: bool) -> State {
     if restricted
         || !STAGE6
         || report.faults_truncated

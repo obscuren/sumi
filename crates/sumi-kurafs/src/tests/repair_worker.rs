@@ -7,6 +7,7 @@ mod evacuation;
 mod fallback;
 mod quarantine;
 mod scan;
+mod scrub;
 mod stale;
 
 use super::pool::{S, copies, opts};

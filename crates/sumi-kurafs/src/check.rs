@@ -903,6 +903,14 @@ impl Walk {
                         table.push((k, v, r.pool.addr));
                     }
                 }
+                crate::scrub::TY_SCRUB
+                    if crate::format::STAGE6
+                        && r.history & crate::format::history::POLICY_RO != 0 =>
+                {
+                    if let Err(what) = records.add_scrub(k, &v, pool_uuid, r.slot.as_ref()) {
+                        self.pool_item(what);
+                    }
+                }
                 crate::protection::TY_CONVERSION
                     if crate::format::STAGE6
                         && r.history & crate::format::history::POLICY_RO != 0 =>

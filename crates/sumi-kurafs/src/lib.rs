@@ -66,6 +66,7 @@ mod repair;
 pub mod scan;
 pub use repair::{RepairProgress, RepairStatus, RepairWorker};
 mod ring;
+pub mod scrub;
 mod snapshot;
 mod space;
 mod store;

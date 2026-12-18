@@ -940,6 +940,14 @@ impl<D: Disk> Pool<D> {
                             TY_RANGE | TY_REMOVAL if slot.ro_compat & WORK_RO != 0 => {
                                 records.add_work(*k, v).map_err(w)?
                             }
+                            crate::scrub::TY_SCRUB
+                                if STAGE6
+                                    && slot.ro_compat & crate::format::history::POLICY_RO != 0 =>
+                            {
+                                records
+                                    .add_scrub(*k, v, self.label.pool_uuid, Some(slot))
+                                    .map_err(w)?;
+                            }
                             crate::protection::TY_CONVERSION
                                 if STAGE6
                                     && slot.ro_compat & crate::format::history::POLICY_RO != 0 =>
