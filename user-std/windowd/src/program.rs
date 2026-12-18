@@ -323,6 +323,8 @@ fn run(
             .min(hub.deadline())
             .min(desk.chooser_deadline())
             .min(desk.pointer_deadline())
+            // A held frame keeps its wakeup, even one already due, through
+            // packets that end an iteration before the frame decision.
             .min(pace.deadline(held));
         let invalid = |_| Error::Invalid;
         // Feedback and release are independent. If the matching release
@@ -339,8 +341,6 @@ fn run(
         );
         #[cfg(feature = "desktop-tests")]
         diagnostics.wake();
-        // Decided again below, once a slot is known to be free.
-        held = false;
         match wake {
             Err(Error::TimedOut) if ready => {}
             Err(e) => return Err(e),
@@ -390,6 +390,7 @@ fn run(
                         foreground: false,
                     };
                     ready = false;
+                    held = false;
                     trace_slots.fill(true);
                     wait_async(active.end, SIG_PEER_CLOSED | SIG_READABLE, port, SEAT)?;
                     continue;
@@ -605,6 +606,10 @@ fn run(
                 }
             }
         }
+        // Decided again below. The paths that skip the decision from here on
+        // wait for a mode change, a cursor retry or a slot release, and must
+        // not spin on a held frame's wakeup once it is due.
+        held = false;
         #[cfg(feature = "desktop-tests")]
         if matches!(hub.mode, windowd::mode::Mode::Requested(..)) {
             continue;
@@ -669,8 +674,8 @@ fn run(
             continue;
         };
         let now = sumi_rt::clock_get();
-        if paced && !pace.ready(now) && desk.changed(layout) {
-            held = true;
+        held = paced && !pace.ready(now) && desk.changed(layout);
+        if held {
             // The cursor plane is not paced.
             send(&mut desk, None)?;
             continue;

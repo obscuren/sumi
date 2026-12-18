@@ -462,3 +462,19 @@ fn forced_frames_and_mixed_workload_have_distinct_real_completion_counts() {
     assert_eq!(frames, 700);
     assert_eq!(d.next_slot(), Some(0));
 }
+
+#[test]
+fn a_cursor_plane_move_is_no_change_for_the_frame_pace() {
+    let l = screen();
+    let mut d = desktop(&l);
+    let mut pixels = vec![123; 160 * 91];
+    let first = submit(&mut d, &l, 0, &mut pixels);
+    assert!(d.direct_done(first).unwrap());
+    let p = sent(&mut d).unwrap();
+    d.pointer_done(&done(&p, true)).unwrap();
+    for dx in [-16, 20, 2] {
+        d.seat_input(&l, &batch(1, &[(REL, 0, dx)]));
+        assert!(!d.changed(&l), "the plane moves the cursor, not a frame");
+        assert!(d.paint(&l, &mut pixels).unwrap().is_none());
+    }
+}

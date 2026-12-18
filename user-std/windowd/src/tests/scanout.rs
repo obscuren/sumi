@@ -371,7 +371,7 @@ fn new_caption_with_identical_pixels_invalidates_the_decoration() {
 }
 
 #[test]
-fn changed_names_exactly_the_scenes_a_paint_would_draw() {
+fn changed_names_the_scenes_a_paint_would_compare_as_new() {
     let l = screen();
     let mut d = Desk::with_pool(l.generation, 2).unwrap();
     assert!(!d.changed(&l), "no seat state yet");
@@ -387,4 +387,12 @@ fn changed_names_exactly_the_scenes_a_paint_would_draw() {
     assert!(!d.changed(&l), "the move is submitted");
     ack(&mut d, first, true);
     assert!(!d.changed(&l));
+    // A skipped presentation suspends painting until a new epoch.
+    let mut d = Desk::with_pool(l.generation, 2).unwrap();
+    d.state(state(1, true)).unwrap();
+    let first = d.paint(&l, &mut a).unwrap().unwrap();
+    ack(&mut d, first, false);
+    d.input(&l, &batch(1, &[(REL, 0, 20)]));
+    assert!(!d.changed(&l), "suspended");
+    assert!(d.paint(&l, &mut a).unwrap().is_none());
 }

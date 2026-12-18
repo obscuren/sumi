@@ -684,22 +684,35 @@ impl Desk {
     }
 
     /// Whether the scene differs from the latest submitted or presented
-    /// one, that is whether `paint_slot` would have something to draw.
-    /// Used only to decide whether the frame pace holds a frame back.
+    /// one: the comparison `paint_slot` makes before it draws (it can still
+    /// find no damage, or no writable slot). Used only to decide whether the
+    /// frame pace holds a frame back.
     pub fn changed(&self, layout: &AttachedDesktop) -> bool {
+        self.target(layout)
+            .is_some_and(|(scene, prior)| prior != Some(scene))
+    }
+
+    /// The scene a paint would draw and the one it is compared with: the
+    /// latest submission, else the presented image. None while suspended or
+    /// before a seat state. `paint_slot` and `changed` share it, so the
+    /// frame pace and painting cannot disagree on whether a scene changed.
+    fn target(&self, layout: &AttachedDesktop) -> Option<(Scene, Option<Scene>)> {
         if self.suspended || self.current.is_none() {
-            return false;
+            return None;
         }
         let mut scene = self.scene.unwrap_or_else(|| Scene::center(layout));
         if self.plane.active {
             scene = scene.without_cursor();
         }
+        // FIFO output damage compares against the previous submission.
+        // On a skipped presentation the consumer discards its dependants.
         let prior = self
             .frames
             .latest()
             .map(|(_, s)| s)
-            .or(self.presented.as_ref());
-        prior != Some(&scene)
+            .or(self.presented.as_ref())
+            .copied();
+        Some((scene, prior))
     }
 
     /// The original wire event implies both copy completion and release.
@@ -775,21 +788,14 @@ impl Desk {
         if mapping_len(layout) != Some(pixels.len() as u64 * 4) {
             return Err(BAD_MESSAGE);
         }
-        let mut scene = *self.scene.get_or_insert_with(|| Scene::center(layout));
-        if self.plane.active {
-            scene = scene.without_cursor();
-        }
-        // FIFO output damage compares against the previous submission.
-        // On a skipped presentation the consumer discards its dependants.
-        let prior = self
-            .frames
-            .latest()
-            .map(|(_, s)| s)
-            .or(self.presented.as_ref());
-        if prior == Some(&scene) {
+        self.scene.get_or_insert_with(|| Scene::center(layout));
+        // Never None here: the same checks returned above.
+        let Some((scene, prior)) = self.target(layout) else {
+            return Ok(None);
+        };
+        if prior == Some(scene) {
             return Ok(None);
         }
-        let prior = prior.copied();
         let history = self.contents[slot as usize];
         #[cfg(feature = "desktop-tests")]
         let (prior, history) = if self.force_full {

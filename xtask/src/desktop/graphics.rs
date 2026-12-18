@@ -260,6 +260,10 @@ pub(super) fn stress(
         // The same changes under the desktop's frame pace (Stage 1.5.4):
         // about sixty frames a second, usually one image in flight.
         steps.extend([
+            Forbid {
+                tag: "windowd",
+                text: "pipeline pace lost",
+            },
             Monitor("sendkey ctrl-shift-f11"),
             Expect {
                 tag: "windowd",
@@ -268,6 +272,11 @@ pub(super) fn stress(
             Expect {
                 tag: "windowd",
                 text: "pipeline paced frames=600 fps=",
+            },
+            // At most 65 frames a second: the pace held.
+            Expect {
+                tag: "windowd",
+                text: "pipeline pace kept",
             },
             Expect {
                 tag: "windowd",

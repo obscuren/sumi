@@ -40,7 +40,10 @@ impl Pace {
         });
     }
 
-    /// When to wake for a frame the pace `held` back; never otherwise.
+    /// When to wake for a frame the pace `held` back; never otherwise. The
+    /// point may already have passed when the wait is armed (the wait then
+    /// returns at once and the frame is painted), so a held frame is never
+    /// left without a wakeup.
     pub fn deadline(&self, held: bool) -> u64 {
         match self.next {
             Some(next) if held => next,
@@ -120,6 +123,17 @@ mod tests {
         assert_eq!(p.deadline(false), u64::MAX);
         p.painted(1_000);
         assert_eq!(p.deadline(false), u64::MAX);
+    }
+
+    #[test]
+    fn a_held_frame_keeps_its_wakeup_once_its_point_has_passed() {
+        let mut p = Pace::default();
+        p.painted(1_000);
+        let point = 1_000 + INTERVAL_NS;
+        // Held one nanosecond before its point; the wait is armed after it.
+        assert!(!p.ready(point - 1));
+        assert_eq!(p.deadline(true), point);
+        assert!(p.ready(point));
     }
 
     #[test]

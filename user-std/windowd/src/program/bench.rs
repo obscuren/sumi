@@ -459,6 +459,18 @@ impl Pipeline {
                 self.samples[n - 1] / 1000
             ),
         );
+        // The test checks the pace itself, with room for a late tick:
+        // unpaced, the same changes run at hundreds of frames a second.
+        if self.paced {
+            let _ = debug_write(
+                log,
+                if fps <= 65 {
+                    "pipeline pace kept"
+                } else {
+                    "pipeline pace lost"
+                },
+            );
+        }
         let _ = debug_write(log, "pipeline complete");
         self.cancel(desk);
         true
