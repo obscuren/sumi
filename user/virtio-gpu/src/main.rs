@@ -21,7 +21,7 @@ use sumi_proto::{
     kind,
     scanout::{
         CAP_CURSOR, CAP_MODE, Command, Mode,
-        pool::{CAP_POOL, Caps as PoolCaps, Request, SLOTS, is_pool},
+        pool::{CAP_PAIR, CAP_POOL, CAP_POST, Caps as PoolCaps, Request, SLOTS, is_pool},
     },
     screen::Rect,
 };
@@ -31,6 +31,7 @@ use sumi_rt::{
     handle_close, lifecycle, port_create, port_wait,
     serve::{Handler, OpenRequest, Reply, STOP_KEY, Server},
 };
+use sumi_virtio::gpu::scanout::Regions;
 use sumi_virtio::{
     gpu::{
         CONTROL, CURSOR, GET_DISPLAY_INFO, SET_SCANOUT, TRANSFER, UPDATE_CURSOR,
@@ -59,7 +60,32 @@ struct Driver<'a> {
     metrics: Metrics,
 }
 
+fn region(Rect { x, y, w, h }: Rect) -> [u32; 4] {
+    [x, y, w, h]
+}
+
 impl Driver<'_> {
+    fn submit_seat(
+        &mut self,
+        header: Header,
+        generation: u64,
+        epoch: u64,
+        submission: u64,
+        slot: u8,
+        damage: Regions,
+    ) -> Result<(), Failure> {
+        let seat = self.seat.as_mut().ok_or(Failure::Refused(BAD_MESSAGE))?;
+        let damage = seat
+            .state
+            .submit_regions(generation, epoch, submission, slot, damage)
+            .map_err(|_| Failure::Refused(BAD_MESSAGE))?;
+        let mode = seat.mode;
+        self.begin_present(header, SEAT[usize::from(slot)], mode, damage)?;
+        #[cfg(feature = "scanout-trace")]
+        self.trace_submission(generation, epoch, submission);
+        Ok(())
+    }
+
     fn check_display(&self, r: [u32; 12]) -> Result<(), Error> {
         if r[10] == 0 || r[8] == 0 || r[9] == 0 {
             return Err(Error::Invalid);
@@ -121,16 +147,55 @@ impl Driver<'_> {
                 slot,
                 damage,
             } => {
-                let seat = self.seat.as_mut().ok_or(Failure::Refused(BAD_MESSAGE))?;
-                let Rect { x, y, w, h } = damage;
-                let [x, y, w, h] = seat
-                    .state
-                    .submit(generation, epoch, submission, slot, [x, y, w, h])
-                    .map_err(|_| Failure::Refused(BAD_MESSAGE))?;
-                let m = seat.mode;
-                self.begin_present(header, SEAT[usize::from(slot)], m, Rect { x, y, w, h })?;
-                #[cfg(feature = "scanout-trace")]
-                self.trace_submission(generation, epoch, submission);
+                self.submit_seat(
+                    header,
+                    generation,
+                    epoch,
+                    submission,
+                    slot,
+                    Regions::one(region(damage)),
+                )?;
+                return Ok(None);
+            }
+            Request::Pair {
+                generation,
+                epoch,
+                submission,
+                slot,
+                damage: [a, b],
+            }
+            | Request::Post {
+                generation,
+                epoch,
+                submission,
+                slot,
+                damage: [a, b],
+                ..
+            } => {
+                let motion = if let Request::Post { x, y, .. } = req {
+                    let (x, y) = (u32::from(x), u32::from(y));
+                    self.check_cursor(x, y)?;
+                    if self.cursor.is_none() {
+                        return Err(Failure::Refused(BAD_MESSAGE));
+                    }
+                    Some((x, y))
+                } else {
+                    None
+                };
+                self.submit_seat(
+                    header,
+                    generation,
+                    epoch,
+                    submission,
+                    slot,
+                    Regions {
+                        first: region(a),
+                        second: (a != b).then_some(region(b)),
+                    },
+                )?;
+                if let Some((x, y)) = motion {
+                    self.join_motion(x, y)?;
+                }
                 return Ok(None);
             }
             Request::Retire { generation } => {
@@ -189,7 +254,7 @@ impl Driver<'_> {
         }
         let cmd = Command::decode(msg, vmos.len()).map_err(Failure::Refused)?;
         if (self.movement.is_some() || self.present.is_some())
-            && !matches!(cmd, Command::Move { visible: true, .. })
+            && (self.flow.joined() || !matches!(cmd, Command::Move { visible: true, .. }))
         {
             return Err(Failure::Refused(BUSY));
         }
@@ -201,7 +266,9 @@ impl Driver<'_> {
                     .reply(OK)
                     .encode(&mut bytes)
                     .map_err(Failure::Refused)?;
-                bytes[16..].copy_from_slice(&(CAP_MODE | CAP_CURSOR | CAP_POOL).to_le_bytes());
+                bytes[16..].copy_from_slice(
+                    &(CAP_MODE | CAP_CURSOR | CAP_POOL | CAP_PAIR | CAP_POST).to_le_bytes(),
+                );
                 return Ok(Some(Reply {
                     bytes,
                     handles: Vec::new(),
@@ -215,7 +282,7 @@ impl Driver<'_> {
                 if !mode.contains(damage) {
                     return Err(Failure::Refused(BAD_MESSAGE));
                 }
-                self.begin_present(header, image.id, *mode, damage)?;
+                self.begin_present(header, image.id, *mode, Regions::one(region(damage)))?;
                 return Ok(None);
             }
             Command::Cursor { x, y, hot_x, hot_y } => {

@@ -106,6 +106,40 @@ class ReportTest(unittest.TestCase):
         self.assertFalse(p.stdout)
         self.assertNotIn("Traceback", p.stderr)
 
+    def test_separate_pointer_credit_and_zero_seat_bytes(self):
+        log = desktop().replace(BOOT, BOOT + "  0.235  dispd  cursor plane upload generation=1\n")
+        before, tail = log.split("  2.551  windowd  bench complete\n", 1)
+        tail = tail.replace("frames=60 fps=90 seat_bytes=1848 ", "pointers=60 pps=430 seat_bytes=0 ")
+        tail = tail.replace("  2.333  windowd  bench read us p50=60 p95=111 p99=200 max=200\n", "", 1)
+        tail = tail.replace("bench compose", "bench route", 1)
+        log = before + "  2.551  windowd  bench complete\n" + tail
+        folder = self.run_log("plane", 0, log)
+        row = self.report("--single", folder)[str(folder)]["cases"]["incremental-0x0"]
+        self.assertEqual(row["pointer_completions"], 60)
+        self.assertEqual(row["pointer_updates_per_s"], 430)
+        self.assertAlmostEqual(row["completions_per_s"], 60 / 0.45)
+        self.assertNotIn("fps", row)
+        for old, new in (("seat_bytes=0", "seat_bytes=100"), ("pointers=60", "pointers=59"),
+                         ("plane upload", "plane fallback"), ("bench route", "bench compose")):
+            (folder / "run.log").write_text(log.replace(old, new))
+            self.report("--single", folder, valid=False)
+
+    def test_plane_mixed_requires_both_lifetimes(self):
+        log = desktop(stress=True).replace(
+            BOOT, BOOT + "  0.235  dispd  cursor plane upload generation=1\n").replace(
+            "frames=1000 fps=200", "updates=1000 ups=200 frames=700 pointers=300").replace(
+            "1005", "701").replace("  2.551  windowd  stress complete",
+            "  2.551  windowd  pointer totals offered=1005 completed=1005 declined=0 stale=0\n"
+            "  2.552  windowd  stress complete")
+        folder = self.run_log("mixed", 0, log, "mixed")
+        run = self.report("--single", folder)[str(folder)]
+        self.assertEqual(run["cases"]["mixed"]["pointer_only"], 300)
+        self.assertEqual(run["pointer_totals"]["completed"], 1005)
+        for old, new in (("pointers=300", "pointers=301"), ("declined=0", "declined=1"),
+                         ("released=701", "released=700"), ("completed=1005", "completed=1004")):
+            (folder / "run.log").write_text(log.replace(old, new))
+            self.report("--single", folder, valid=False)
+
     def test_six_cases_and_threshold(self):
         self.pairs()
         group = self.report()["pair-hvf-virtio"]
@@ -114,10 +148,29 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(len(cases), 6)
         case = cases["incremental-480x300"]
         self.assertEqual(case["ref"]["fps"], 100)
+        self.assertAlmostEqual(case["ref"]["completions_per_s"], 60 / 0.40)
+        self.assertAlmostEqual(case["new"]["completions_per_s"], 60 / 0.45)
         self.assertEqual(case["new"]["cpu_us_per_completion"], 7500)
         self.assertEqual(case["new"]["input_p99_us"], 200)
         self.assertNotIn("input_p99_us", case["ref"])
-        self.assertCountEqual(case["investigate"], ["cpu_us_per_completion", "input_p95_us"])
+        self.assertCountEqual(case["investigate"],
+                              ["completions_per_s", "cpu_us_per_completion", "input_p95_us"])
+
+    def test_preserve_candidate_identity_and_reject_mixed_paths(self):
+        for i in range(1, 6):
+            for j, side in enumerate(("ref", "new")):
+                folder = self.run_log(f"mixed-{side}-trial-{i}", i * 4 + j * 2,
+                                      desktop(stress=True), "mixed")
+                meta = folder / "meta"
+                tree = ("b" if side == "ref" else "c") * 40
+                meta.write_text(meta.read_text().replace("QEMU emulator", tree + "\nQEMU emulator"))
+        inputs = self.report()["mixed-trial"]["inputs"]
+        self.assertEqual(inputs["new"]["tree"], "c" * 40)
+        text = meta.read_text()
+        meta.write_text(text.replace("c" * 40, "d" * 40))
+        self.report(valid=False)
+        meta.write_text(text.replace("cargo xtask", "SUMI_CURSOR=hardware cargo xtask"))
+        self.report("--single", folder, valid=False)
 
     def test_nearest_rank_belongs_to_runs(self):
         self.pairs(n=20)

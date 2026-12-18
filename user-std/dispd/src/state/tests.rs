@@ -1122,8 +1122,414 @@ fn in_band_reset_cannot_invoke_a_shortcut_or_confirm_a_prompt() {
 }
 
 #[test]
+fn submit_pointer_reserves_both_credits_and_waits_for_its_image() {
+    use crate::seat::Presentation;
+    use sumi_proto::{scanout::Command, window::seat};
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(DESKTOP, 1);
+    let state = s.pending_state().unwrap();
+    s.sent_state();
+    let epoch = state.epoch;
+    let full = s.whole();
+    let frame = |submission, slot| seat::Submit {
+        generation: 7,
+        epoch,
+        submission,
+        slot,
+        damage: screen::Damage { rects: vec![full] },
+    };
+    let pointer = |serial| seat::Pointer {
+        generation: 7,
+        epoch,
+        serial,
+        x: 1,
+        y: 2,
+        ink: 3,
+        paper: 4,
+        picking: false,
+    };
+    let mut copy = Presentation::default();
+    let enqueue =
+        |copy: &mut Presentation, f, p| copy.enqueue_with_pointer(f, Some(p), 7, W, H, epoch);
+    assert_eq!(
+        enqueue(&mut copy, frame(1, 0), pointer(1)),
+        Err(BAD_MESSAGE)
+    );
+    copy.pointer = Some(Default::default());
+    assert_eq!(
+        enqueue(&mut copy, frame(1, 0), seat::Pointer { x: W, ..pointer(1) }),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        enqueue(
+            &mut copy,
+            frame(1, 0),
+            seat::Pointer {
+                epoch: epoch + 1,
+                ..pointer(1)
+            }
+        ),
+        Err(BAD_MESSAGE)
+    );
+    assert!(!copy.active());
+    copy.enqueue(frame(1, 0), 7, W, H, epoch).unwrap();
+    let (first, _) = copy.direct(&state).unwrap();
+    copy.retire_direct(first, true, 10, 12).unwrap();
+    let mut buf = [0; 512];
+    copy.flush(
+        &mut s,
+        &mut buf,
+        |b| seat::DirectDone::decode(b).map(drop),
+        || BAD_MESSAGE,
+    )
+    .unwrap();
+    let plane = copy.pointer.as_mut().unwrap();
+    plane.enqueue(pointer(1), 7, epoch, (W, H)).unwrap();
+    plane.issue(Some(epoch), 14, |_| Some(())).unwrap();
+    plane.finish(true, 15).unwrap();
+    plane
+        .flush(
+            &mut buf,
+            |b| seat::PointerDone::decode(b).map(drop),
+            || BAD_MESSAGE,
+        )
+        .unwrap();
+
+    copy.enqueue(frame(2, 1), 7, W, H, epoch).unwrap();
+    assert_eq!(enqueue(&mut copy, frame(3, 1), pointer(2)), Err(BUSY));
+    assert_eq!(
+        enqueue(&mut copy, frame(3, 0), pointer(1)),
+        Err(BAD_MESSAGE)
+    );
+    let n = seat::SubmitPointer::new(frame(3, 0), pointer(2))
+        .encode(&mut buf)
+        .unwrap();
+    let (f, p) = seat::SubmitPointer::decode(&buf[..n]).unwrap().parts();
+    enqueue(&mut copy, f, p).unwrap();
+    assert!(!copy.pointer_ready(), "earlier image is first in FIFO");
+    let (second, _) = copy.direct(&state).unwrap();
+    copy.retire_direct(second, true, 17, 18).unwrap();
+    assert!(!copy.pointer_ready());
+    copy.flush(
+        &mut s,
+        &mut buf,
+        |b| seat::DirectDone::decode(b).map(drop),
+        || BAD_MESSAGE,
+    )
+    .unwrap();
+    assert!(copy.pointer_ready());
+    let (third, _) = copy.direct(&state).unwrap();
+    let (cmd, _) = copy
+        .pointer
+        .as_mut()
+        .unwrap()
+        .issue::<()>(Some(epoch), 20, |_| panic!("unexpected upload"))
+        .unwrap();
+    assert!(matches!(cmd, Command::Move { visible: true, .. }));
+    assert_eq!(copy.retire_post(second, 20, 23), Err(BAD_MESSAGE));
+    assert_eq!(copy.retire_post(third, 19, 23), Err(BAD_MESSAGE));
+    assert!(copy.owed.is_none());
+    assert_eq!(copy.retire_post(third, 20, 23), Ok(pointer(2)));
+    assert_eq!(copy.retire_post(third, 20, 23), Err(BAD_MESSAGE));
+    // Atomic backpressure retains both credits and never duplicates
+    // either acknowledgement on retry.
+    assert_eq!(
+        copy.flush(
+            &mut s,
+            &mut buf,
+            |b| {
+                seat::PostDone::decode(b)?;
+                Err(BUSY)
+            },
+            || BAD_MESSAGE
+        ),
+        Err(BUSY)
+    );
+    assert!(copy.owed.is_some());
+    assert!(copy.pointer.as_ref().unwrap().busy());
+    let mut replies = vec![];
+    for _ in 0..2 {
+        copy.flush(
+            &mut s,
+            &mut buf,
+            |b| {
+                replies.push(seat::PostDone::decode(b)?);
+                Ok(())
+            },
+            || BAD_MESSAGE,
+        )
+        .unwrap();
+    }
+    assert_eq!(replies.len(), 1);
+    let (image, done) = replies[0].parts();
+    assert_eq!(
+        (
+            image.submission,
+            image.ready_ns,
+            image.backend_ns,
+            image.released_ns
+        ),
+        (3, 20, 23, 23)
+    );
+    assert_eq!(
+        [done],
+        [seat::PointerDone {
+            generation: 7,
+            epoch,
+            serial: 2,
+            presented: true,
+            ready_ns: 20,
+            backend_ns: 23,
+        }]
+    );
+}
+
+#[test]
+fn loss_before_a_queued_console_switch_blocks_both_key_and_click() {
+    let mut s = attached(false);
+    s.require_visible_prompt();
+    s.register_desktop().unwrap();
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    assert_eq!(s.front(), DESKTOP);
+    s.take();
+    s.sent_state();
+
+    let mut seat = crate::seat::Presentation::default();
+    assert_eq!(
+        seat.flush_control(
+            true,
+            &mut s,
+            &mut [0; 512],
+            |_| panic!("old seat write"),
+            || BAD_MESSAGE
+        ),
+        Ok(false)
+    );
+    // A zero-deadline port wait may still return a queued input packet.
+    s.output_lost();
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1]);
+    s.input(&key(4, 1));
+    s.input(&mouse(1));
+    let actions = s.take_for_display(false);
+    assert_eq!(s.front(), 1);
+    assert!(sent(&actions, 101, &Event::Front));
+    let presses: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send {
+                conn: 101,
+                event: Event::Input(events),
+            } => Some(events),
+            _ => None,
+        })
+        .flatten()
+        .filter(|e| e.value == 1)
+        .map(|e| (e.kind, e.code))
+        .collect();
+    assert!(presses.is_empty(), "presses sent to console 1: {presses:?}");
+}
+
+#[test]
+fn failed_pointer_publish_suppresses_input_until_output_withdrawal() {
+    use crate::seat::Presentation;
+    use sumi_proto::window::{SeatInput, SeatState, seat};
+
+    for failed in [true, false] {
+        let mut s = attached(false);
+        s.register_desktop().unwrap();
+        s.switch(DESKTOP, 1);
+        let epoch = s.pending_state().unwrap().epoch;
+        s.sent_state();
+        let mut copy = Presentation::default();
+        let plane = copy.pointer.get_or_insert_default();
+        plane.displayed(epoch);
+        let request = seat::Pointer {
+            generation: 7,
+            epoch,
+            serial: 1,
+            x: 10,
+            y: 20,
+            ink: 3,
+            paper: 4,
+            picking: false,
+        };
+        plane.enqueue(request, 7, epoch, (W, H)).unwrap();
+        let command = plane.issue(Some(epoch), 14, |_| Some(())).unwrap();
+        s.input(&key(4, 1));
+        s.input(&mouse(1));
+        // A failed driver write or wait registration sets reset_needed.
+        // The loop can attempt control delivery before it takes that loss.
+        let publish = |_| if failed { Err(BUSY) } else { Ok(()) };
+        let loss_pending = publish(command).is_err();
+        let mut buf = [0; 512];
+        let mut sent = vec![];
+        let mut flush =
+            |copy: &mut Presentation, s: &mut State, pending, sent: &mut Vec<Vec<u8>>| {
+                copy.flush_control(
+                    pending,
+                    s,
+                    &mut buf,
+                    |b| {
+                        sent.push(b.to_vec());
+                        Ok(())
+                    },
+                    || BAD_MESSAGE,
+                )
+                .unwrap()
+            };
+        flush(&mut copy, &mut s, loss_pending, &mut sent);
+        if !failed {
+            assert_eq!(sent.len(), 1);
+            let input = SeatInput::decode(&sent[0]).unwrap();
+            assert_eq!((input.epoch, input.input.events.len()), (epoch, 2));
+            continue;
+        }
+        assert!(
+            sent.is_empty(),
+            "old-epoch input escaped after a failed publish"
+        );
+        s.input(&key(5, 1));
+        assert!(!flush(&mut copy, &mut s, loss_pending, &mut sent));
+        assert!(sent.is_empty());
+        s.output_lost();
+        copy.pointer.as_mut().unwrap().withdrawn();
+        copy.backend_lost();
+        assert!(flush(&mut copy, &mut s, false, &mut sent));
+        assert_eq!(sent.len(), 2);
+        let withdrawn = SeatState::decode(&sent[0]).unwrap();
+        assert!(!withdrawn.enabled && withdrawn.epoch > epoch);
+        let done = seat::PointerDone::decode(&sent[1]).unwrap();
+        assert!(!done.presented && done.epoch == epoch);
+        assert!(s.take_input().is_none());
+    }
+}
+
+#[test]
+fn pointer_credit_and_input_are_independent_of_the_direct_image_loan() {
+    use crate::seat::Presentation;
+    use sumi_proto::{
+        scanout::Command,
+        window::{SeatInput, SeatState, seat},
+    };
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(DESKTOP, 1);
+    let current = s.pending_state().unwrap();
+    let epoch = current.epoch;
+    s.sent_state();
+    let mut copy = Presentation::default();
+    copy.pointer = Some(Default::default());
+    let full = s.whole();
+    let submit = |submission, slot| seat::Submit {
+        generation: 42,
+        slot,
+        epoch,
+        submission,
+        damage: screen::Damage { rects: vec![full] },
+    };
+    copy.enqueue(submit(1, 0), 42, W, H, epoch).unwrap();
+    copy.enqueue(submit(2, 1), 42, W, H, epoch).unwrap();
+    let (frame, _) = copy.direct(&current).unwrap();
+    copy.retire_direct(frame, true, 10, 12).unwrap();
+    let mut buf = [0; 512];
+    copy.flush(
+        &mut s,
+        &mut buf,
+        |b| {
+            assert_eq!(seat::DirectDone::decode(b)?.submission, 1);
+            Ok(())
+        },
+        || BAD_MESSAGE,
+    )
+    .unwrap();
+    let next = copy.direct(&current).unwrap();
+    let pointer = |serial| seat::Pointer {
+        generation: 42,
+        epoch,
+        serial,
+        x: 1,
+        y: 2,
+        ink: 3,
+        paper: 4,
+        picking: false,
+    };
+    let plane = copy.pointer.as_mut().unwrap();
+    plane.enqueue(pointer(1), 42, epoch, (W, H)).unwrap();
+    assert!(matches!(
+        plane.issue(Some(epoch), 14, |_| Some(())),
+        Some((Command::Cursor { .. }, _))
+    ));
+    s.input(&mouse(1));
+    copy.flush_ready(
+        &mut s,
+        &mut buf,
+        |b| {
+            assert_eq!(SeatInput::decode(b)?.epoch, epoch);
+            Ok(())
+        },
+        || BAD_MESSAGE,
+        false,
+    )
+    .unwrap();
+    copy.pointer.as_mut().unwrap().finish(true, 15).unwrap();
+    assert_eq!(
+        copy.flush_ready(&mut s, &mut buf, |_| Err(BUSY), || BAD_MESSAGE, false),
+        Err(BUSY)
+    );
+    assert_eq!(
+        copy.pointer
+            .as_mut()
+            .unwrap()
+            .enqueue(pointer(2), 42, epoch, (W, H)),
+        Err(BUSY)
+    );
+    let mut messages = vec![];
+    let mut send = |b: &[u8]| {
+        messages.push(b.to_vec());
+        Ok(())
+    };
+    copy.flush_ready(&mut s, &mut buf, &mut send, || BAD_MESSAGE, false)
+        .unwrap();
+    assert_eq!(copy.direct(&current).unwrap(), next);
+    let plane = copy.pointer.as_mut().unwrap();
+    plane.enqueue(pointer(2), 42, epoch, (W, H)).unwrap();
+    assert!(matches!(
+        plane.issue::<()>(Some(epoch), 17, |_| panic!()),
+        Some((Command::Move { .. }, None))
+    ));
+    s.switch(1, 18);
+    copy.flush_ready(&mut s, &mut buf, &mut send, || BAD_MESSAGE, false)
+        .unwrap();
+    // The device barrier has retired the old image and plane.
+    assert!(copy.pointer.as_mut().unwrap().withdrawn());
+    for _ in 0..2 {
+        copy.flush_ready(&mut s, &mut buf, &mut send, || BAD_MESSAGE, false)
+            .unwrap();
+    }
+    assert_eq!(messages.len(), 3);
+    let accepted = seat::PointerDone::decode(&messages[0]).unwrap();
+    assert_eq!(
+        (accepted.serial, accepted.ready_ns, accepted.backend_ns),
+        (1, 14, 15)
+    );
+    assert!(!SeatState::decode(&messages[1]).unwrap().enabled);
+    let stale = seat::PointerDone::decode(&messages[2]).unwrap();
+    assert_eq!(
+        (stale.serial, stale.epoch, stale.presented),
+        (2, epoch, false)
+    );
+    assert!(copy.direct(&s.desktop_state().unwrap()).is_none());
+    assert_eq!(
+        (copy.slot(), copy.read_bytes, copy.written_bytes),
+        (1, 0, 0)
+    );
+}
+
+#[test]
 fn no_direct_release_until_reader_proof_even_after_a_switch() {
     use crate::seat::Presentation;
+    use sumi_proto::scanout::pool::{CAP_PAIR, CAP_POOL, Request};
     use sumi_proto::window::{SeatState, seat};
     let mut s = attached(false);
     s.register_desktop().unwrap();
@@ -1157,7 +1563,7 @@ fn no_direct_release_until_reader_proof_even_after_a_switch() {
     p.enqueue(submit(1, 0), 5, W, H, epoch).unwrap();
     let (f, damage) = p.direct(&current).unwrap();
     assert_eq!(
-        damage,
+        damage.bounds,
         screen::Rect {
             x: 1,
             y: 1,
@@ -1165,6 +1571,11 @@ fn no_direct_release_until_reader_proof_even_after_a_switch() {
             h: 4
         }
     );
+    assert!(matches!(
+        damage.request(f, 9, CAP_POOL | CAP_PAIR),
+        Request::Pair { damage, .. }
+            if damage.as_slice() == submit(1, 0).damage.rects.as_slice()
+    ));
     p.enqueue(submit(2, 1), 5, W, H, epoch).unwrap();
     s.switch(1, 2);
     assert!(p.direct(&s.desktop_state().unwrap()).is_none());

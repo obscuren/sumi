@@ -1746,6 +1746,7 @@ fn check_application(
     {
         return Err("invalid app capture".into());
     }
+    let plane = crate::gpu::cursor_plane();
     for (i, p) in rgb
         .as_chunks::<3>()
         .0
@@ -1756,9 +1757,9 @@ fn check_application(
         let (x, y) = (i % width, i / width);
         let (a, b) = (x.wrapping_sub(left), y.wrapping_sub(top));
         let (u, v) = (a.wrapping_sub(4), b.wrapping_sub(28));
-        let want = if (x, y) == (cx, cy) {
+        let want = if !plane && (x, y) == (cx, cy) {
             [216, 215, 210]
-        } else if x.wrapping_sub(cx) < 14 && y.wrapping_sub(cy) < 21 {
+        } else if !plane && x.wrapping_sub(cx) < 14 && y.wrapping_sub(cy) < 21 {
             continue;
         } else if a >= w + 8 || b >= h + 32 {
             [143, 142, 137]
@@ -1805,6 +1806,15 @@ fn check_desk(
     expected: image::Resolution,
     scene: Option<(usize, usize, bool, u8)>,
 ) -> Result<(), String> {
+    check_desk_pixels(bytes, expected, scene, !crate::gpu::cursor_plane())
+}
+
+fn check_desk_pixels(
+    bytes: &[u8],
+    expected: image::Resolution,
+    scene: Option<(usize, usize, bool, u8)>,
+    software: bool,
+) -> Result<(), String> {
     let (w, h, rgb) = qemu::ppm(bytes)?;
     if (w, h) != (expected.0 as usize, expected.1 as usize) || h <= 30 {
         return Err(format!("unexpected screen {w}x{h}"));
@@ -1847,7 +1857,7 @@ fn check_desk(
             }
             let col = x.wrapping_sub(dx);
             let line = y.wrapping_sub(dy);
-            if col < 14 && line < MASK.len() {
+            if software && col < 14 && line < MASK.len() {
                 for (k, mask) in MASK[line].iter().enumerate() {
                     if mask & (1 << col) != 0 {
                         want = if (k == 0) ^ down {

@@ -2,6 +2,7 @@
 //! walkthrough and its application checks independent of this workload.
 use super::*;
 use sumi_proto::scanout::fault::Fault;
+mod cursor;
 
 pub(super) fn stress(
     place: &Place,
@@ -22,6 +23,7 @@ pub(super) fn stress(
         (1280, 800)
     };
     let direct = crate::gpu::enabled();
+    let plane = crate::gpu::cursor_plane();
     if crate::gpu::inject_driver()
         && matches!(
             case,
@@ -39,10 +41,11 @@ pub(super) fn stress(
         "rollback" if direct => 1,
         "smoke" if direct => 2,
         "overlap" | "loss" | "disconnect" if direct => 0,
+        "cursor" | "cursor-fallback" if plane => 0,
         "mixed" | "bench" => 0,
         _ => {
             return Err(
-                "SUMI_GRAPHICS_STRESS expects bench, mixed, or smoke, modes, rollback, overlap, disconnect, loss or a named fail-*, power-* or exhaust test with --gpu virtio"
+                "SUMI_GRAPHICS_STRESS expects bench, mixed, cursor, cursor-fallback, smoke, modes, rollback, overlap, disconnect, loss or a named fail-*, power-* or exhaust test with --gpu virtio"
                     .into(),
             );
         }
@@ -78,6 +81,9 @@ pub(super) fn stress(
         ("windowtest", "controller stopped"),
         ("appd", "bundle check failed"),
     ]);
+    if plane && case != "cursor-fallback" {
+        failures.push(("dispd", "cursor plane fallback"));
+    }
     let injection;
     if let Some(f) = fault {
         injection = format!("injected GPU fault {f:?}");
@@ -98,7 +104,11 @@ pub(super) fn stress(
         if f == Fault::Stuck {
             // Occupy both images before the ordinary command deadline.
             steps.extend([
-                Monitor("mouse_move 30 16"),
+                Monitor(if plane {
+                    "sendkey f6"
+                } else {
+                    "mouse_move 30 16"
+                }),
                 Within(2),
                 Expect {
                     tag: "dispd",
@@ -163,7 +173,11 @@ pub(super) fn stress(
                 tag: "dispd",
                 text: "holding first driver reply",
             },
-            Monitor("mouse_move 30 16"),
+            Monitor(if plane {
+                "sendkey f6"
+            } else {
+                "mouse_move 30 16"
+            }),
             Within(2),
             Expect {
                 tag: "dispd",
@@ -198,6 +212,18 @@ pub(super) fn stress(
             text: "read=0 wrote=0",
         });
     }
+    if plane {
+        steps.push(Await {
+            tag: "dispd",
+            text: "cursor plane upload generation=",
+        });
+    }
+    let probes = ["before", "moved", "pressed", "released"]
+        .map(|name| dir.join(format!("pointer-{name}.ppm")));
+    let observe = matches!(case, "cursor" | "cursor-fallback");
+    if observe {
+        cursor::steps(&mut steps, &probes, case == "cursor-fallback");
+    }
     if case == "bench" {
         for command in ["sendkey f9", "sendkey f8"] {
             steps.extend([
@@ -215,7 +241,11 @@ pub(super) fn stress(
             Monitor("sendkey f11"),
             Expect {
                 tag: "windowd",
-                text: "stress mixed frames=1000",
+                text: if plane {
+                    "stress mixed updates=1000"
+                } else {
+                    "stress mixed frames=1000"
+                },
             },
             Expect {
                 tag: "windowd",
@@ -313,6 +343,9 @@ pub(super) fn stress(
         capture: &last,
         wait_for: None,
     });
+    let observer = observe
+        .then(|| cursor::Observer::start(&mut cmd, place.root, timeout))
+        .transpose()?;
     qemu::run_until(
         cmd,
         &guest_steps(image.guest, &steps),
@@ -322,6 +355,9 @@ pub(super) fn stress(
         Some(&monitor),
         &place.console,
     )?;
+    if let Some(observer) = observer {
+        observer.check(&probes, native, case == "cursor-fallback")?;
+    }
     if direct {
         let bytes = fs::read(&boot).map_err(|e| format!("{}: {e}", boot.display()))?;
         let (w, h, pixels) = qemu::ppm(&bytes)?;
@@ -345,7 +381,12 @@ pub(super) fn stress(
         check_desk(
             &pixels,
             (w, h),
-            Some((w as usize / 2 + dx, h as usize / 2 + dy, false, 0)),
+            if plane {
+                // In the overlap fixture F6 produces the second real image.
+                Some((0, 0, false, u8::from(dx != 0)))
+            } else {
+                Some((w as usize / 2 + dx, h as usize / 2 + dy, false, 0))
+            },
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
     }

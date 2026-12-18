@@ -4,6 +4,10 @@ use super::render::Scene;
 use sumi_proto::screen::{Damage, MAX_RECTS, Rect};
 use sumi_proto::window::AttachedDesktop;
 
+// Two bounds per layer, menu and cursor, plus the test marker and two
+// tile bounds. Each comparison fits even if every rectangle is disjoint.
+const _: () = assert!(2 * crate::layers::CAPACITY + 7 <= MAX_RECTS);
+
 pub(super) fn between(l: &AttachedDesktop, old: Option<Scene>, new: Scene) -> Damage {
     let full = Rect {
         x: 0,
@@ -14,35 +18,24 @@ pub(super) fn between(l: &AttachedDesktop, old: Option<Scene>, new: Scene) -> Da
     let Some(old) = old else {
         return Damage { rects: vec![full] };
     };
-    if old.theme != new.theme {
+    if old.theme != new.theme || old.plane != new.plane {
         return Damage { rects: vec![full] };
     }
-    let mut rects = Vec::with_capacity(2);
-    let active = |s: &Scene| {
-        if s.focused {
-            s.layers.top().map(|l| l.image.surface)
-        } else {
-            None
-        }
-    };
-    let (from, to) = (active(&old), active(&new));
-    for (a, b) in old.layers.slots.iter().zip(&new.layers.slots) {
-        if a != b
-            || (from != to
-                && a.as_ref()
-                    .is_some_and(|l| Some(l.image.surface) == from || Some(l.image.surface) == to))
-        {
-            for layer in [a, b].into_iter().flatten() {
-                add(&mut rects, full, layer.image.geometry.outer());
-            }
-        }
+    // A plane-only move should not allocate or produce seat damage.
+    let mut rects = Vec::new();
+    if old.layers != new.layers || old.focused != new.focused {
+        layers(&mut rects, full, &old, &new);
     }
     if old.menu != new.menu {
         for menu in [old.menu, new.menu].into_iter().flatten() {
             add(&mut rects, full, menu.bounds);
         }
     }
-    if old.cursor() != new.cursor() || old.buttons != new.buttons || old.picking != new.picking {
+    if !new.plane
+        && (old.cursor() != new.cursor()
+            || old.buttons != new.buttons
+            || old.picking != new.picking)
+    {
         add(&mut rects, full, old.cursor());
         add(&mut rects, full, new.cursor());
     }
@@ -58,6 +51,44 @@ pub(super) fn between(l: &AttachedDesktop, old: Option<Scene>, new: Scene) -> Da
         }
     }
     Damage { rects }
+}
+
+fn layers(rects: &mut Vec<Rect>, full: Rect, old: &Scene, new: &Scene) {
+    let active = |s: &Scene| {
+        s.layers
+            .top()
+            .filter(|_| s.focused)
+            .map(|l| l.image.surface)
+    };
+    let (from, to) = (active(old), active(new));
+    let retitled = |l: &crate::Layer| {
+        from != to && (Some(l.image.surface) == from || Some(l.image.surface) == to)
+    };
+    // Inserting or removing a lower layer shifts every higher slot. An
+    // identical suffix keeps its stacking order. The changed bounds below
+    // still redraw all intersecting layers, including translucent ones.
+    let mut before = old.layers.iter().count();
+    let mut after = new.layers.iter().count();
+    if before != after {
+        let unchanged = old
+            .layers
+            .iter()
+            .rev()
+            .zip(new.layers.iter().rev())
+            .take_while(|(a, b)| a == b && !retitled(a))
+            .count();
+        before -= unchanged;
+        after -= unchanged;
+    }
+    for i in 0..before.max(after) {
+        let a = old.layers.slots[..before].get(i).and_then(Option::as_ref);
+        let b = new.layers.slots[..after].get(i).and_then(Option::as_ref);
+        if a != b || a.is_some_and(retitled) {
+            for layer in [a, b].into_iter().flatten() {
+                add(rects, full, layer.image.geometry.outer());
+            }
+        }
+    }
 }
 
 fn area(r: Rect) -> u64 {

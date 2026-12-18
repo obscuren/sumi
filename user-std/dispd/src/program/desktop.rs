@@ -7,6 +7,7 @@ use dispd::seat::{Presentation, Target, acquire_pool};
 use sumi_graphics::image::{
     CPU_READ, CPU_WRITE, Format as PixelFormat, Image as Buffer, SeatPath, TRANSFER, seat_path,
 };
+use sumi_proto::scanout::Command;
 use sumi_proto::{Stamp, window::*};
 
 #[cfg(feature = "desktop-tests")]
@@ -22,20 +23,6 @@ pub(super) struct Changing {
 const FIRST_KEY: u64 = 1 << 20;
 const BLOCKED_NS: u64 = 2 * SECOND;
 
-struct Owned(Handle);
-impl Drop for Owned {
-    fn drop(&mut self) {
-        close(&[self.0]);
-    }
-}
-impl Owned {
-    fn give(self) -> Handle {
-        let h = self.0;
-        std::mem::forget(self);
-        h
-    }
-}
-
 pub(super) struct Seat {
     key: u64,
     owner: Stamp,
@@ -46,6 +33,8 @@ pub(super) struct Seat {
     direct: bool,
     submitted: Option<(dispd::scanout::Frame, u64)>,
     samples: u64,
+    sampled_move: bool,
+    sampled_post: bool,
     #[cfg(feature = "desktop-tests")]
     can_resize: bool,
     #[cfg(feature = "desktop-tests")]
@@ -65,7 +54,7 @@ impl Seat {
         w: u32,
         h: u32,
         epoch: u64,
-    ) -> Result<u64, Status> {
+    ) -> Result<Option<u64>, Status> {
         let mut handles = [Handle(0); MSG_MAX_HANDLES];
         let mut info = MsgInfo::default();
         channel_read(self.end.0, buf, &mut handles, &mut info).map_err(from_error)?;
@@ -74,34 +63,112 @@ impl Seat {
             return Err(BAD_MESSAGE);
         }
         let wire = buf.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?;
+        let ordinal = Header::decode(wire)?.ordinal;
         #[cfg(feature = "desktop-tests")]
-        if self.can_resize && Header::decode(wire)?.ordinal == seat::Resize::OP {
+        if self.can_resize && ordinal == seat::Resize::OP {
             let resize = seat::Resize::decode(wire)?;
             if self.resize.is_some()
                 || resize.generation != self.generation
                 || resize.epoch != epoch
                 || self.copy.active()
                 || self.copy.owed.is_some()
+                || self.copy.pointer.as_ref().is_some_and(|p| p.busy())
             {
                 return Err(BAD_MESSAGE);
             }
             self.resize = Some(resize);
-            return Ok(epoch);
+            return Ok(Some(epoch));
         }
-        let submitted = if self.pixels.len() == seat::SLOTS {
+        let submitted = if self.copy.pointer.is_some() && ordinal == seat::SubmitPointer::OP {
+            let (frame, p) = seat::SubmitPointer::decode(wire)?.parts();
+            let e = frame.epoch;
+            self.copy
+                .enqueue_with_pointer(frame, Some(p), self.generation, w, h, epoch)?;
+            Some(e)
+        } else if let Some(plane) = &mut self.copy.pointer
+            && ordinal == seat::Pointer::OP
+        {
+            plane.enqueue(
+                seat::Pointer::decode(wire)?,
+                self.generation,
+                epoch,
+                self.size,
+            )?;
+            None
+        } else if self.pixels.len() == seat::SLOTS {
             let frame = seat::Submit::decode(wire)?;
             let e = frame.epoch;
             self.copy.enqueue(frame, self.generation, w, h, epoch)?;
-            e
+            Some(e)
         } else {
             let msg = SeatDamage::decode(wire)?;
             let e = msg.epoch;
             self.copy.submit(msg, w, h, epoch)?;
-            e
+            Some(e)
         };
         wait_async(self.end.0, SIG_READABLE | SIG_PEER_CLOSED, port, self.key)
             .map_err(from_error)?;
         Ok(submitted)
+    }
+
+    fn finish_frame(
+        &mut self,
+        f: dispd::scanout::Frame,
+        post: bool,
+        current: bool,
+        presented: bool,
+        log: Option<Handle>,
+    ) -> Result<(), Status> {
+        let (_, at) = self
+            .submitted
+            .filter(|(sent, _)| *sent == f)
+            .ok_or(BAD_MESSAGE)?;
+        let now = clock_get();
+        let shown = presented && current;
+        if post && current {
+            if !presented {
+                return Err(BAD_MESSAGE);
+            }
+            let p = self.copy.retire_post(f, at, now)?;
+            if let Some(log) = log
+                && (!self.sampled_post || p.serial.is_multiple_of(256))
+            {
+                self.sampled_post = true;
+                let _ = debug_format(
+                    log,
+                    format_args!(
+                        "cursor plane post generation={} epoch={} serial={} x={} y={} ready_ns={at} done_ns={now}",
+                        p.generation, p.epoch, p.serial, p.x, p.y
+                    ),
+                );
+            }
+        } else {
+            // Revocation also retires a Post's pointer, at the subsequent
+            // barrier reply proving that the old plane is hidden.
+            self.copy.retire_direct(f, shown, at, now)?;
+        }
+        self.submitted = None;
+        self.samples += 1;
+        if let Some(log) = log
+            && (self.samples == 1 || f.submission.is_multiple_of(256))
+        {
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "direct generation={} epoch={} submission={} slot={} read={} wrote={} ready_ns={} done_ns={} presented={}",
+                    f.generation,
+                    f.epoch,
+                    f.submission,
+                    f.slot,
+                    self.copy.read_bytes,
+                    self.copy.written_bytes,
+                    at,
+                    now,
+                    shown
+                ),
+            );
+        }
+        Ok(())
     }
 }
 impl Display {
@@ -134,13 +201,23 @@ impl Display {
         let test_resize = cfg!(feature = "desktop-tests")
             && !self.graphical
             && matches!(&self.output, output::Output::Virtio { .. });
+        // The configured profile survives a disconnect. Offer v4 only
+        // with a live capable driver but honor an outstanding offer even
+        // if the link vanishes after Query and before quota transfer.
+        let pointer_profile = matches!(&self.output, output::Output::Virtio { .. })
+            && std::env::args().any(|arg| arg == "cursor-plane");
         let (version, count) = match header.ordinal {
             seat::Query::OP => {
                 let query = seat::Query::decode(msg)?;
                 if !handles.is_empty() {
                     return Err(BAD_MESSAGE);
                 }
-                let caps = query.negotiate(test_resize).ok_or(UNSUPPORTED)?;
+                let caps = query
+                    .negotiate_pointer(
+                        test_resize,
+                        pointer_profile && self.output.pointer_capable(),
+                    )
+                    .ok_or(UNSUPPORTED)?;
                 if !matches!(
                     (
                         self.format.red_shift,
@@ -165,7 +242,7 @@ impl Display {
             }
             seat::Attach::OP => {
                 let attach = seat::Attach::decode(msg)?;
-                if !pooled()? {
+                if !pooled()? || (attach.version == seat::POINTER_VERSION && !pointer_profile) {
                     return Err(UNSUPPORTED);
                 }
                 (attach.version, attach.slots as usize)
@@ -189,7 +266,7 @@ impl Display {
         if let Some(changing) = &self.changing {
             if owner != changing.owner
                 || count != seat::SLOTS
-                || version != seat::DIRECT_VERSION
+                || !matches!(version, seat::DIRECT_VERSION | seat::POINTER_VERSION)
                 || !test_resize
             {
                 return Err(BAD_MESSAGE);
@@ -233,10 +310,21 @@ impl Display {
         };
         let source = image(CPU_READ | CPU_WRITE | TRANSFER)?;
         let target = image(CPU_WRITE | TRANSFER)?;
-        let direct = version == seat::DIRECT_VERSION
+        let direct_protocol = matches!(version, seat::DIRECT_VERSION | seat::POINTER_VERSION);
+        let direct = direct_protocol
             && count == seat::SLOTS
             && seat_path(&source, &target, self.output.capable()).map_err(|_| UNSUPPORTED)?
                 == SeatPath::Direct;
+        let mut copy = Presentation::default();
+        if version == seat::POINTER_VERSION {
+            // The first copied Outcome disables the plane in windowd.
+            // No upload can precede a fresh successful direct frame.
+            copy.pointer = Some(Default::default());
+            #[cfg(feature = "desktop-tests")]
+            if let Some(plane) = &mut copy.pointer {
+                plane.refuse_replacement = std::env::args().any(|arg| arg == "refuse-cursor");
+            }
+        }
         let rights = if direct {
             rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE
         } else {
@@ -319,13 +407,15 @@ impl Display {
             direct,
             submitted: None,
             samples: 0,
+            sampled_move: false,
+            sampled_post: false,
             #[cfg(feature = "desktop-tests")]
-            can_resize: test_resize && version == seat::DIRECT_VERSION,
+            can_resize: test_resize && direct_protocol,
             #[cfg(feature = "desktop-tests")]
             resize: None,
             #[cfg(feature = "desktop-tests")]
             hold_reply_until: None,
-            copy: Presentation::default(),
+            copy,
             blocked: None,
             retry: 0,
             sampled_partial: false,
@@ -392,7 +482,7 @@ impl Display {
             return;
         }
         match seat.read(&mut self.buf, self.port, seat.size.0, seat.size.1, epoch) {
-            Ok(frame) => {
+            Ok(Some(frame)) => {
                 self.state.received_frame(frame);
                 #[cfg(feature = "desktop-tests")]
                 if seat.submitted.is_some()
@@ -402,12 +492,18 @@ impl Display {
                     let _ = debug_write(self.log, "accepted second image before driver reply");
                 }
             }
+            Ok(None) => {}
             Err(_) => self.retire(),
         }
     }
     /// Run one strip only after draining switch and prompt work. A zero
     /// timeout polls the port before the next strip. A quiet seat never polls.
     pub(super) fn seat_deadline(&self) -> u64 {
+        // A failed send can revoke a desktop after advance_output. Do
+        // not wait for another input packet to fence the previous view.
+        if self.output.needs_fence(self.live_direct()) {
+            return 0;
+        }
         #[cfg(feature = "desktop-tests")]
         if let Some(changing) = &self.changing {
             return changing.until;
@@ -429,7 +525,13 @@ impl Display {
                     s.submitted.unwrap().1.saturating_add(5 * SECOND)
                 }
             }
-            Some(s) if s.copy.active() && !self.output.busy() => 0,
+            Some(s)
+                if !self.output.busy()
+                    && (s.copy.active()
+                        || s.copy.pointer.as_ref().is_some_and(|p| p.waiting())) =>
+            {
+                0
+            }
             _ => WAIT_FOREVER,
         }
     }
@@ -447,14 +549,15 @@ impl Display {
                 return;
             }
         }
-        match seat.copy.flush_ready(
+        match seat.copy.flush_control(
+            self.output.loss_pending(),
             &mut self.state,
             &mut self.buf,
             |b| channel_write(seat.end.0, b, &[]),
             || Error::Invalid,
-            false,
         ) {
-            Ok(()) => seat.blocked = None,
+            Ok(true) => seat.blocked = None,
+            Ok(false) => {}
             Err(Error::ShouldWait | Error::NoMemory) => {
                 seat.blocked.get_or_insert(now);
                 seat.retry = deadline_after(RESEND_NS);
@@ -469,65 +572,105 @@ impl Display {
         self.box_pending = None;
         self.phase = None;
     }
+    pub(super) fn live_direct(&self) -> Option<(u64, u64)> {
+        let seat = self.seat.as_ref()?;
+        let state = self.state.desktop_state()?;
+        #[cfg(feature = "desktop-tests")]
+        if seat.resize.is_some() {
+            return None;
+        }
+        (state.enabled && state.watch.is_none() && !self.state.stopping() && seat.direct)
+            .then_some((seat.generation, state.epoch))
+    }
+
     pub(super) fn advance_output(&mut self) {
         if self.output.take_return(&mut self.fb) {
             // The first private completion is a blank proof, never a
             // credential acknowledgement from the previous head.
             self.discard_receipts();
         }
-        let live = self.seat.as_ref().and_then(|seat| {
-            let state = self.state.desktop_state()?;
-            #[cfg(feature = "desktop-tests")]
-            if seat.resize.is_some() {
-                return None;
-            }
-            (state.enabled && state.watch.is_none() && !self.state.stopping() && seat.direct)
-                .then_some((seat.generation, state.epoch))
-        });
+        let live = self.live_direct();
         // An opt-in fixture withholds consumption, never the hardware
         // barrier. Preserve the wake until revocation or a bounded timeout.
         #[cfg(feature = "desktop-tests")]
         if let Some(s) = &mut self.seat
             && let Some(until) = s.hold_reply_until
         {
-            if live.is_some() && clock_get() < until {
+            if live.is_some()
+                && !self.output.loss_pending()
+                && !self.output.needs_fence(live)
+                && clock_get() < until
+            {
                 return;
             }
             s.hold_reply_until = None;
         }
         let notified = std::mem::take(&mut self.output_woke);
         match self.output.advance(live, notified) {
-            Ok(Some(Completion::Retired(Reader::Desktop(f), presented))) => {
-                if let Some(s) = self.seat.as_mut().filter(|s| s.generation == f.generation) {
+            Ok(Some(Completion::Retired(Reader::Pointer { generation, epoch }, success))) => {
+                // A retired epoch's reply follows the driver's blank
+                // proof. Its earlier command completion alone cannot hide.
+                if live == Some((generation, epoch)) {
                     let now = clock_get();
-                    let shown = presented && live == Some((f.generation, f.epoch));
-                    let Some((_, at)) = s.submitted.take().filter(|(sent, _)| *sent == f) else {
+                    let Some(s) = &mut self.seat else { return };
+                    let Some((p, command, ready)) = s
+                        .copy
+                        .pointer
+                        .as_mut()
+                        .and_then(|plane| plane.finish(success, now))
+                    else {
                         self.retire();
                         return;
                     };
-                    if s.copy.retire_direct(f, shown, at, now).is_err() {
-                        self.retire();
-                        return;
-                    }
-                    s.samples += 1;
+                    let op = match command {
+                        Command::Cursor { .. } if success => Some("upload"),
+                        Command::Move { visible: true, .. } if success => {
+                            let sample = !s.sampled_move || p.serial.is_multiple_of(256);
+                            s.sampled_move = true;
+                            sample.then_some("move")
+                        }
+                        _ => {
+                            if self.settings.test_log_frames {
+                                let _ = debug_write(self.log, "cursor plane hidden");
+                            }
+                            Some("fallback")
+                        }
+                    };
                     if self.settings.test_log_frames
-                        && (s.samples == 1 || f.submission.is_multiple_of(256))
+                        && let Some(op) = op
                     {
                         let _ = debug_format(
                             self.log,
                             format_args!(
-                                "direct generation={} epoch={} submission={} slot={} read={} wrote={} ready_ns={} done_ns={} presented={}",
-                                f.generation,
-                                f.epoch,
-                                f.submission,
-                                f.slot,
-                                s.copy.read_bytes,
-                                s.copy.written_bytes,
-                                at,
-                                now,
-                                shown
+                                "cursor plane {op} generation={generation} epoch={epoch} serial={} x={} y={} ready_ns={ready} done_ns={now}",
+                                p.serial, p.x, p.y
                             ),
                         );
+                    }
+                }
+            }
+            Ok(Some(Completion::Retired(
+                reader @ (Reader::Desktop(f) | Reader::Post(f)),
+                presented,
+            ))) => {
+                let post = matches!(reader, Reader::Post(_));
+                if let Some(s) = self.seat.as_mut().filter(|s| s.generation == f.generation)
+                    && s.finish_frame(
+                        f,
+                        post,
+                        live == Some((f.generation, f.epoch)),
+                        presented,
+                        self.settings.test_log_frames.then_some(self.log),
+                    )
+                    .is_err()
+                {
+                    if post {
+                        // A partial or contradictory result cannot release
+                        // either credit. Withdraw and quarantine immediately.
+                        self.output.lost(self.log, Error::Invalid);
+                    } else {
+                        self.retire();
+                        return;
                     }
                 }
             }
@@ -571,6 +714,12 @@ impl Display {
                 }
             }
             Ok(Some(Completion::Blank)) => {
+                if let Some(plane) = self.seat.as_mut().and_then(|s| s.copy.pointer.as_mut())
+                    && plane.withdrawn()
+                    && self.settings.test_log_frames
+                {
+                    let _ = debug_write(self.log, "cursor plane hidden");
+                }
                 // The driver has stopped selecting the previous resource.
                 // Never use an old private console or password as a backdrop.
                 self.fb.fill(0);
@@ -594,6 +743,12 @@ impl Display {
         {
             self.output.lost(self.log, e);
         }
+        self.withdraw_lost_output();
+        #[cfg(feature = "desktop-tests")]
+        self.change_mode();
+    }
+
+    pub(super) fn withdraw_lost_output(&mut self) {
         if self.output.take_loss(&mut self.fb) {
             self.discard_receipts();
             self.state.output_lost();
@@ -607,6 +762,9 @@ impl Display {
                 // fixture attachment cannot be reused with the boot stride.
                 self.retire();
             } else if let Some(s) = &mut self.seat {
+                if let Some(plane) = &mut s.copy.pointer {
+                    plane.withdrawn();
+                }
                 s.copy.backend_lost();
             }
             #[cfg(feature = "desktop-tests")]
@@ -614,8 +772,6 @@ impl Display {
                 self.retire();
             }
         }
-        #[cfg(feature = "desktop-tests")]
-        self.change_mode();
     }
     #[cfg(feature = "desktop-tests")]
     fn change_mode(&mut self) {
@@ -701,6 +857,11 @@ impl Display {
         self.seat = None;
     }
     pub(super) fn pump_seat(&mut self) {
+        let live = self.live_direct();
+        if self.output.needs_fence(live) {
+            self.flush_control();
+            return;
+        }
         let Some(seat) = self.seat.as_mut() else {
             return;
         };
@@ -728,6 +889,18 @@ impl Display {
             return;
         }
         let state = self.state.desktop_state().unwrap();
+        // Join a ready move to the next eligible direct read. An upload
+        // or a legacy driver keeps the existing serialized operations.
+        let pointer = if seat.copy.pointer_ready()
+            && let Some(plane) = &mut seat.copy.pointer
+        {
+            let eligible = live
+                .filter(|_| self.output.pointer_capable())
+                .map(|(_, e)| e);
+            plane.issue(eligible, now, output::cursor_pixels)
+        } else {
+            None
+        };
         if seat.direct
             && !self.state.stopping()
             && self.output.capable()
@@ -735,10 +908,14 @@ impl Display {
         {
             let handles = [seat.pixels[0].0, seat.pixels[1].0];
             seat.submitted = Some((frame, now));
-            match self
-                .output
-                .submit(frame, seat.size, handles, damage, self.log)
-            {
+            match self.output.submit(
+                frame,
+                seat.size,
+                handles,
+                damage,
+                pointer.as_ref().map(|(cmd, _)| *cmd),
+                self.log,
+            ) {
                 Ok(true) => {
                     #[cfg(feature = "desktop-tests")]
                     if frame.submission == 1
@@ -760,6 +937,7 @@ impl Display {
                     self.flush_control();
                     return;
                 }
+                Ok(false) if pointer.is_some() => seat.submitted = None,
                 Ok(false) => {
                     seat.submitted = None;
                     #[cfg(feature = "desktop-tests")]
@@ -778,6 +956,16 @@ impl Display {
                     return;
                 }
             }
+        }
+        if let Some((command, pixels)) = pointer {
+            if let Err(e) = self
+                .output
+                .pointer(seat.generation, state.epoch, command, pixels)
+            {
+                self.output.lost(self.log, e);
+            }
+            self.flush_control();
+            return;
         }
         let pixels = seat.pixels[seat.copy.slot()].0;
         let result = seat.copy.step(

@@ -53,6 +53,37 @@ fn layer(surface: u64, commit: u64, x: u32, y: u32) -> Image {
     }
 }
 #[test]
+fn inserting_and_removing_a_lower_layer_spares_the_unchanged_front() {
+    let l = screen93();
+    let mut d = Desk::default();
+    d.state(state(1, true)).unwrap();
+    let left = layer(1, 1, 0, 0);
+    let right = layer(2, 1, 210, 0);
+    d.publish(&l, left, "Left", vec![0x010203; 16000]).unwrap();
+    d.publish(&l, right, "Right", vec![0x506070; 16000])
+        .unwrap();
+    let both = d.scene.unwrap();
+    let mut pixels = vec![0; 403 * 234];
+    let f = d.paint(&l, &mut pixels).unwrap().unwrap();
+    ack(&mut d, f, true);
+    d.remove_surface(1);
+    let right_only = d.scene.unwrap();
+    let f = d.paint(&l, &mut pixels).unwrap().unwrap();
+    assert_eq!(f.damage.rects, [left.geometry.outer()]);
+    assert_eq!(pixels[60 * 403 + 43], 0x8f8e89);
+    assert_eq!(pixels[60 * 403 + 253], 0x506070);
+    let reverse = damage::between(&l, Some(right_only), both);
+    assert_eq!(reverse.rects, [left.geometry.outer()]);
+    // The aligned peer still needs title damage on a focus change.
+    let blurred = Scene {
+        focused: false,
+        ..right_only
+    };
+    let focus = damage::between(&l, Some(both), blurred);
+    assert!(focus.rects.contains(&right.geometry.outer()));
+}
+
+#[test]
 fn appearance_changes_wait_for_the_previous_lease_and_keep_custom_pixels() {
     let l = screen93();
     let mut d = Desk::default();

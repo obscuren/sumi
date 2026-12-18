@@ -97,6 +97,20 @@ fn close(handles: &[Handle]) {
     }
 }
 
+struct Owned(Handle);
+impl Drop for Owned {
+    fn drop(&mut self) {
+        close(&[self.0]);
+    }
+}
+impl Owned {
+    fn give(self) -> Handle {
+        let h = self.0;
+        std::mem::forget(self);
+        h
+    }
+}
+
 /// The pixel of `c` in `format`.
 fn pixel(format: Format, c: Rgb) -> u32 {
     format.pixel(c.0, c.1, c.2)
@@ -494,7 +508,8 @@ impl Display {
     fn act(&mut self, server: &Server, splash: bool) {
         let (w, h) = (self.width, self.height);
         let stride = self.info.stride as usize;
-        let mut buf = vec![0u8; 2048];
+        // This runs on every pointer and frame wake, even without events.
+        let mut buf = [0u8; 2048];
         let borrows = &self.borrows;
         self.outbox
             .retry(&mut |c, e| write_event(server, borrows, &mut buf, c, e));
@@ -764,6 +779,8 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
     if server.owns(packet.key) {
         server.dispatch(packet, d);
         d.finish_registration();
+        // A failed seat import can lose the output mid-drain.
+        d.withdraw_lost_output();
         for a in std::mem::take(&mut d.announcements) {
             let mut buf = [0; 600];
             let mut count = 0;
@@ -1149,10 +1166,13 @@ fn run() -> u8 {
             d.redraw_at = deadline_after(SECOND);
         }
         let display = d.output.flush(log, view, d.fb);
+        // Even a zero-deadline wait can return queued input. Revoke the
+        // old view before routing a console switch or any later presses.
+        d.withdraw_lost_output();
         let until = d
             .state
             .interaction_deadline(display, d.review.as_ref().map(|p| p.until));
-        if !d.output.busy() && d.output.safe() {
+        if !d.output.busy() && d.output.safe() && !d.output.needs_fence(d.live_direct()) {
             d.arm_displayed();
         }
         match port_wait(port, d.seat_deadline().min(until).min(d.redraw_at)) {

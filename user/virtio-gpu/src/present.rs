@@ -10,6 +10,8 @@ pub struct Present {
     mode: Mode,
     damage: Rect,
     offset: u64,
+    second: Option<(Rect, u64)>,
+    flush: Rect,
     switching: bool,
     started: u64,
     stage: u64,
@@ -27,6 +29,8 @@ struct Trace {
     submission: u64,
     transferred: u64,
     selected: u64,
+    flushed: u64,
+    moved: u64,
 }
 
 pub struct Barrier {
@@ -67,6 +71,12 @@ pub struct Metrics {
     elapsed: u64,
     barriers: u64,
     cancelled: u64,
+    motions: u64,
+    posts: u64,
+    sparse: u64,
+    avoided: u64,
+    motion_start: u64,
+    motion_time: u64,
 }
 
 impl Metrics {
@@ -81,7 +91,7 @@ impl Driver<'_> {
         header: Header,
         id: u32,
         mode: Mode,
-        mut damage: Rect,
+        mut regions: Regions,
     ) -> Result<(), Error> {
         let started = clock_get();
         // A host resize reasserts the authorized mode. Query display info
@@ -89,18 +99,33 @@ impl Driver<'_> {
         let resized = self.io.display_changed()?;
         let switching = resized || self.selected != Some(id);
         if resized || (switching && !SEAT.contains(&id)) {
-            damage = mode.full();
+            regions = Regions::one(region(mode.full()));
         }
-        let Rect { x, y, w, h } = damage;
-        let offset = backing(mode)?
-            .offset(x, y, w, h)
-            .map_err(|_| Error::Invalid)?;
+        // Validate both offsets against the pinned backing before the
+        // first DMA. Both transfers use one loan, deadline and flush.
+        let prepare = |[x, y, w, h]: [u32; 4]| -> Result<_, Error> {
+            let offset = backing(mode)?
+                .offset(x, y, w, h)
+                .map_err(|_| Error::Invalid)?;
+            Ok((Rect { x, y, w, h }, offset))
+        };
+        let (damage, offset) = prepare(regions.first)?;
+        let second = regions.second.map(prepare).transpose()?;
+        let [x, y, w, h] = regions.bounds();
+        let flush = Rect { x, y, w, h };
+        if let Some((other, _)) = second {
+            let bytes = |r: Rect| u64::from(r.w) * u64::from(r.h) * 4;
+            self.metrics.sparse += 1;
+            self.metrics.avoided += bytes(flush) - bytes(damage) - bytes(other);
+        }
         self.present = Some(Present {
             header,
             id,
             mode,
             damage,
             offset,
+            second,
+            flush,
             switching,
             started,
             stage: started,
@@ -109,7 +134,7 @@ impl Driver<'_> {
         });
         let next = self
             .flow
-            .present(resized, switching)
+            .regions(resized, switching, second.is_some())
             .map_err(|_| Error::Invalid)?;
         self.publish(next)
     }
@@ -123,6 +148,21 @@ impl Driver<'_> {
         }
     }
 
+    pub fn join_motion(&mut self, x: u32, y: u32) -> Result<(), Error> {
+        let job = self.present.as_ref().ok_or(Error::Invalid)?;
+        let deadline = job.started.saturating_add(COMMAND_TIMEOUT);
+        self.flow.join_motion().map_err(|_| Error::Invalid)?;
+        self.metrics.posts += 1;
+        self.publish_move(x, y, deadline)
+    }
+
+    fn publish_move(&mut self, x: u32, y: u32, deadline: u64) -> Result<(), Error> {
+        let (_, hx, hy) = self.cursor.as_ref().ok_or(Error::Invalid)?;
+        self.metrics.motion_start = clock_get();
+        self.io
+            .start(MOVE_CURSOR, &[0, x, y, 0, POINTER, *hx, *hy, 0], deadline)
+    }
+
     pub fn begin_move(&mut self, motion: Motion) -> Result<(), Error> {
         let Motion {
             header,
@@ -130,10 +170,8 @@ impl Driver<'_> {
             y,
             deadline,
         } = motion;
-        let (_, hx, hy) = self.cursor.as_ref().ok_or(Error::Invalid)?;
         self.flow.movement().map_err(|_| Error::Invalid)?;
-        self.io
-            .start(MOVE_CURSOR, &[0, x, y, 0, POINTER, *hx, *hy, 0], deadline)?;
+        self.publish_move(x, y, deadline)?;
         self.movement = Some(header);
         Ok(())
     }
@@ -172,7 +210,7 @@ impl Driver<'_> {
             return self.io.start(op, body, b.deadline);
         }
         let job = self.present.as_mut().ok_or(Error::Invalid)?;
-        let Rect { x, y, w, h } = job.damage;
+        let Rect { x, y, w, h } = if op == FLUSH { job.flush } else { job.damage };
         let full = job.mode.full();
         let id = job.id;
         let off = job.offset;
@@ -193,11 +231,17 @@ impl Driver<'_> {
     }
 
     fn measure(&mut self, op: u32, now: u64) {
+        if op == MOVE_CURSOR {
+            self.metrics.motions += 1;
+            self.metrics.motion_time += now.saturating_sub(self.metrics.motion_start);
+        }
         let Some(job) = &mut self.present else { return };
         #[cfg(feature = "scanout-trace")]
         match op {
             TRANSFER => job.trace.transferred = now,
             SET_SCANOUT => job.trace.selected = now,
+            FLUSH => job.trace.flushed = now,
+            MOVE_CURSOR if self.flow.joined() => job.trace.moved = now,
             _ => {}
         }
         let duration = now.saturating_sub(job.stage);
@@ -206,6 +250,10 @@ impl Driver<'_> {
             TRANSFER => {
                 m.transfer += duration;
                 m.bytes += u64::from(job.damage.w) * u64::from(job.damage.h) * 4;
+                if let Some((damage, offset)) = job.second.take() {
+                    job.damage = damage;
+                    job.offset = offset;
+                }
             }
             SET_SCANOUT => m.select += duration,
             FLUSH => m.flush += duration,
@@ -228,18 +276,31 @@ impl Driver<'_> {
             let _ = debug_format(
                 self.log,
                 format_args!(
-                    "fence pool={} epoch={} submission={} start_ns={} transferred_ns={} selected_ns={} flushed_ns={}",
+                    "fence pool={} epoch={} submission={} start_ns={} transferred_ns={} selected_ns={} flushed_ns={} moved_ns={}",
                     t.generation,
                     t.epoch,
                     t.submission,
                     job.started,
                     t.transferred,
                     t.selected,
-                    now
+                    t.flushed,
+                    t.moved
                 ),
             );
         }
         if m.frames == 1 || m.frames.is_multiple_of(256) || direct && m.direct <= 2 {
+            #[cfg(feature = "scanout-trace")]
+            let _ = debug_format(
+                self.log,
+                format_args!(
+                    "cursor moves={} move_us={} posts={} sparse={} avoided_bytes={}",
+                    m.motions,
+                    m.motion_time / 1000,
+                    m.posts,
+                    m.sparse,
+                    m.avoided
+                ),
+            );
             let _ = debug_format(
                 self.log,
                 format_args!(

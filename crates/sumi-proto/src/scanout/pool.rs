@@ -7,6 +7,12 @@ use super::{BAD_MESSAGE, Header, Mode, OK, Rect, Status};
 use crate::header::{Reader, Writer};
 
 pub const CAP_POOL: u32 = 4;
+/// SetMode opt-in. Two packed u16 rectangles occupy the same space as
+/// one legacy u32 rectangle. The reply still retires one read loan.
+pub const CAP_PAIR: u32 = 8;
+/// One completion after both transfer/flush and a matching visible move.
+/// Does not grant cursor upload, hide, or mode-setting authority.
+pub const CAP_POST: u32 = 16;
 pub const SLOTS: usize = 2;
 pub const LEN: usize = 64;
 const QUERY: u32 = super::SET_MODE + 0x10;
@@ -15,10 +21,12 @@ const IMPORT: u32 = QUERY + 2;
 const SUBMIT: u32 = QUERY + 3;
 const BARRIER: u32 = QUERY + 4;
 const RETIRE: u32 = QUERY + 5;
+const PAIR: u32 = QUERY + 6;
+const POST: u32 = QUERY + 7;
 const VERSION: u32 = 1;
 
 pub fn is_pool(ordinal: u32) -> bool {
-    (QUERY..=RETIRE).contains(&ordinal)
+    (QUERY..=POST).contains(&ordinal)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +43,22 @@ pub enum Request {
         submission: u64,
         slot: u8,
         damage: Rect,
+    },
+    Pair {
+        generation: u64,
+        epoch: u64,
+        submission: u64,
+        slot: u8,
+        damage: [Rect; 2],
+    },
+    Post {
+        generation: u64,
+        epoch: u64,
+        submission: u64,
+        slot: u8,
+        damage: [Rect; 2],
+        x: u16,
+        y: u16,
     },
     Barrier {
         generation: u64,
@@ -80,6 +104,8 @@ impl Request {
             Self::TestMode(_) => TEST,
             Self::Import { .. } => IMPORT,
             Self::Submit { .. } => SUBMIT,
+            Self::Pair { .. } => PAIR,
+            Self::Post { .. } => POST,
             Self::Barrier { .. } => BARRIER,
             Self::Retire { .. } => RETIRE,
         }
@@ -129,6 +155,46 @@ impl Request {
                     w.u32(v)?;
                 }
             }
+            Self::Pair {
+                generation,
+                epoch,
+                submission,
+                slot,
+                damage,
+            }
+            | Self::Post {
+                generation,
+                epoch,
+                submission,
+                slot,
+                damage,
+                ..
+            } => {
+                if slot as usize >= SLOTS {
+                    return Err(BAD_MESSAGE);
+                }
+                for n in [generation, epoch, submission] {
+                    w.u64(nonzero(n)?)?;
+                }
+                // Keep the 64-byte envelope. Bit 0 selects a slot, 1..16
+                // and 16..31 hold the coordinates and bit 31 is reserved.
+                let mut packed = u32::from(slot);
+                if let Self::Post { x, y, .. } = self {
+                    if x >= 0x8000 || y >= 0x8000 {
+                        return Err(BAD_MESSAGE);
+                    }
+                    packed |= u32::from(x) << 1 | u32::from(y) << 16;
+                }
+                w.u32(packed)?;
+                for r in damage {
+                    if r.w == 0 || r.h == 0 {
+                        return Err(BAD_MESSAGE);
+                    }
+                    for v in [r.x, r.y, r.w, r.h] {
+                        w.u16(v.try_into().map_err(|_| BAD_MESSAGE)?)?;
+                    }
+                }
+            }
             Self::Barrier { generation, epoch } => {
                 w.u64(nonzero(generation)?)?;
                 w.u64(nonzero(epoch)?)?;
@@ -165,6 +231,41 @@ impl Request {
                     h: r.u32()?,
                 },
             },
+            PAIR | POST => {
+                let generation = r.u64()?;
+                let epoch = r.u64()?;
+                let submission = r.u64()?;
+                let packed = r.u32()?;
+                let slot = (packed & 1) as u8;
+                let mut rect = || -> Result<Rect, Status> {
+                    Ok(Rect {
+                        x: r.u16()?.into(),
+                        y: r.u16()?.into(),
+                        w: r.u16()?.into(),
+                        h: r.u16()?.into(),
+                    })
+                };
+                let damage = [rect()?, rect()?];
+                if h.ordinal == POST {
+                    Self::Post {
+                        generation,
+                        epoch,
+                        submission,
+                        slot,
+                        damage,
+                        x: ((packed >> 1) & 0x7fff) as u16,
+                        y: (packed >> 16) as u16,
+                    }
+                } else {
+                    Self::Pair {
+                        generation,
+                        epoch,
+                        submission,
+                        slot,
+                        damage,
+                    }
+                }
+            }
             BARRIER => Self::Barrier {
                 generation: r.u64()?,
                 epoch: r.u64()?,
@@ -234,6 +335,50 @@ mod tests {
         format: crate::scanout::BGRX,
     };
     #[test]
+    fn pair_rejects_truncation_empty_extents_and_unknown_slots() {
+        let pair = |r, slot| Request::Pair {
+            generation: 10,
+            epoch: 2,
+            submission: 3,
+            slot,
+            damage: [MODE.full(), r],
+        };
+        for r in [
+            Rect::default(),
+            Rect {
+                x: 65536,
+                ..MODE.full()
+            },
+            Rect {
+                w: 65536,
+                ..MODE.full()
+            },
+            Rect {
+                h: 0,
+                ..MODE.full()
+            },
+        ] {
+            assert!(pair(r, 0).encode(1).is_err());
+        }
+        assert!(pair(MODE.full(), 2).encode(1).is_err());
+        assert!(is_pool(pair(MODE.full(), 1).ordinal()));
+        let post = |x, y| Request::Post {
+            generation: 1,
+            epoch: 1,
+            submission: 1,
+            slot: 1,
+            x,
+            y,
+            damage: [MODE.full(); 2],
+        };
+        assert!(post(32768, 1).encode(1).is_err());
+        assert!(post(0, 32768).encode(1).is_err());
+        let mut bad = post(0, 0).encode(1).unwrap();
+        bad[47] |= 128;
+        assert!(Request::decode(&bad, 0).is_err());
+    }
+
+    #[test]
     fn exact_records_and_required_rights() {
         for req in [
             Request::Query,
@@ -244,6 +389,30 @@ mod tests {
             Request::Import {
                 generation: 10,
                 mode: MODE,
+            },
+            Request::Post {
+                generation: 10,
+                epoch: 2,
+                submission: 3,
+                slot: 1,
+                x: 32767,
+                y: 1934,
+                damage: [MODE.full(); 2],
+            },
+            Request::Pair {
+                generation: 10,
+                epoch: 2,
+                submission: 3,
+                slot: 1,
+                damage: [
+                    MODE.full(),
+                    Rect {
+                        x: 300,
+                        y: 4,
+                        w: 15,
+                        h: 20,
+                    },
+                ],
             },
             Request::Submit {
                 generation: 10,

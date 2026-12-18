@@ -12,8 +12,9 @@ Keep the existing automatic selection. Use `--gpu virtio` to opt into
 the direct transfer path. On ARM HVF the full desktop and moving
 surfaces benefited substantially from eliminating the intermediate seat
 copy. **Cursor-only throughput and CPU cost remain a blocker for making
-VirtIO the default.** The current desktop uses a software cursor. This
-result does not measure a hardware cursor plane. Applications still draw
+VirtIO the default.** The default desktop uses a software cursor. The
+opt-in [Stage 1.5 cursor plane](#stage-15-cursor-plane) narrows but does
+not close the pointer-only gap. Applications still draw
 on the CPU and submit retained content.
 
 An operator can select `--gpu bochs` on either architecture, `--gpu vga`
@@ -124,6 +125,66 @@ direct frames reported zero seat reads and zero CPU bytes written by
 `dispd`. The workload's historical `seat_bytes` field counts logical
 damage. Actual host transfers and resource switches have separate
 driver counters.
+
+## Stage 1.5 cursor plane
+
+[The cursor plane](virtio-gpu.md#cursor-plane) moves the pointer to
+VirtIO's cursor queue. A pure move then transfers no desktop pixels.
+These series ran on ARM HVF, 1280×800 and the default 8 GiB desktop, with five runs per
+configuration and medians reported. CPU per completion is the host QEMU
+process time divided by completions, as above. Rates are uncapped
+synthetic work rates.
+
+| Configuration | Pointer-only rate/s | Pointer CPU µs | Pointer input to backend p50 / p95 / max µs | Mixed rate/s | Mixed CPU µs | Mixed input to backend p50 / p95 / p99 / max µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bochs, software pointer | 682 | 3,000 | 1,231 / 1,394 / 2,384 | 156 | 12,080 | 3,987 / 20,329 / 25,950 / 30,152 |
+| VirtIO, software pointer | 390 | 5,833 | 1,709 / 1,923 / 2,957 | 362 | 6,790 | 1,677 / 3,152 / 4,899 / 5,843 |
+| VirtIO, cursor plane | 444 | 5,333 | 1,523 / 1,649 / 1,774 | 375 | 6,520 | 1,612 / 3,084 / 4,766 / 5,586 |
+| Stage 1 VirtIO reference build | 429 | 5,500 | 1,579 / 2,029 / 3,096 | 348 | 6,900 | 1,780 / 3,330 / 4,951 / 5,819 |
+
+The maxima are medians of the per-run maxima. The first three rows come
+from one build of the candidate before the final review fixes (tree
+`89ac7f1e`). Those fixes changed only how a lost output is withdrawn. The
+reference row is a Stage 1 VirtIO build with the same workload markers
+(tree `e971f71a`, the tree of the Stage 1 merge `c6c61824`). Its runs were interleaved with the cursor-plane runs
+in the same rounds. All 5,000 measured mixed updates of the plane series
+finished within 16.67 ms at the backend.
+
+Against the Stage 1 build the plane gains little on pointer-only updates
+(429 → 444/s, 5,500 → 5,333 µs) and a little on mixed work (348 → 375/s,
+6,900 → 6,520 µs). Its main effect is the tail: pointer-only maxima fell
+from about 3.1 ms to 1.8 ms. Within the candidate, the software pointer
+on VirtIO is slower than either. Per-run ranges are wide (pointer-only
+VirtIO runs ranged from 337 to 550/s across the three VirtIO series), so these are small differences. Bochs
+still wins pointer-only updates by about half again. **VirtIO and its
+cursor plane stay opt-in.** The emulator count of other sessions was not
+recorded for these series. Treat small differences as leads.
+
+**Where a move's time goes.** With the plane, a pointer-only update
+moves no pixels, and the device command itself is short. The traced
+driver averaged about 205 µs per `MOVE_CURSOR` from submission to used
+descriptor. The median input-to-backend time of 1,523 µs splits into
+about 830 µs from input receipt in `windowd` to a sent update and about
+700 µs from there to the backend completion. The first part covers the
+input event from `dispd`, the scene update and the seat send. The second
+covers `dispd` receiving the pointer, validating the epoch, the request
+to the driver process, the virtqueue round trip and interrupt, and both
+replies. Most of the remaining time is IPC, scheduling and service wakeups.
+It is not pixel work. Bochs does the whole pointer update inside `dispd` with
+a 1,848-byte CPU copy and no driver hop, which is why it remains faster
+here.
+
+**Stage split.** The report also splits the traced direct frames: the
+first and every 256th submission, three or four per run. For the cursor-plane
+mixed series the medians were 1,400 µs from scene snapshot to readiness,
+201 µs for dispatch to the driver, 309 µs for the transfer and 438 µs
+from the driver's start to completion of the flush and any joined move. These figures cover only the traced frames. On those
+frames the driver and `dispd` also write diagnostic log lines before
+replying. The return stages (driver to `dispd`, about 1.2 ms, and credit
+back to `windowd`, about 1.2 ms) are therefore inflated and are not
+representative of untraced frames. Medians over all frames (above) are
+the reliable end-to-end figures. Removing those hops is the subject of
+[Stage 1.5.3](superpowers/plans/2026-12-16-sumi-graphics.md#153-presentation-pipeline-optimization).
 
 ## Evidence and reproduction
 

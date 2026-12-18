@@ -1206,6 +1206,7 @@ fn validate_desktop(
             std::str::from_utf8(second).map_err(|e| e.to_string())?,
             DesktopBudget::active(true, guest),
             crate::gpu::enabled(),
+            crate::gpu::cursor_plane(),
         )?;
     }
     Ok(())
@@ -1535,9 +1536,23 @@ mod tests {
                     );
                     let text = crate::gpu::display_config(&text, gpu, false).unwrap();
                     if graphical {
-                        desktop::check_profile(false, &text, &second, budget, gpu).unwrap();
-                        let scripted = desktop::scripted_services(&text);
-                        desktop::check_profile(true, &scripted, &second, budget, gpu).unwrap();
+                        for (scripted, profile) in [
+                            (false, text.clone()),
+                            (true, desktop::scripted_services(&text)),
+                        ] {
+                            let audit = |config: &str, cursor| {
+                                desktop::check_profile(scripted, config, &second, budget, gpu, cursor)
+                            };
+                            audit(&profile, false).unwrap();
+                            assert!(audit(&profile, true).is_err());
+                            if gpu {
+                                let plane = profile.replacen("virtio-gpu", "virtio-gpu cursor-plane", 1);
+                                audit(&plane, true).unwrap();
+                                assert!(audit(&plane, false).is_err());
+                                let extra = plane.replacen("cursor-plane", "cursor-plane other", 1);
+                                assert!(audit(&extra, true).is_err());
+                            }
+                        }
                     }
                     let (mut config, late) = sumi_config::two_stage(&text, &second).unwrap();
                     config.nodes.extend(late.nodes);

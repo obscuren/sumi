@@ -1385,7 +1385,7 @@ pub(crate) fn run_watched(
             if (crate::gpu::checking() && line.contains("scanout bench"))
                 || (line.contains("windowd")
                     && (line.contains("bench ") || line.contains("stress mixed "))
-                    && (line.ends_with(" begin") || line.contains(" frames=")))
+                    && (line.ends_with(" begin") || line.contains(" frames=") || line.contains(" pointers=")))
             {
                 crate::gpu::sample(pid, &line);
             }

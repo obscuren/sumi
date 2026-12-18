@@ -3,7 +3,7 @@
 use super::*;
 use sumi_proto::screen::{Input, Rect, ScreenInput};
 use sumi_rt::{clock_get, vmo_create_charged, vmo_read, vmo_write};
-use windowd::workload::{self, SAMPLES, SOURCE, Update};
+use windowd::workload::{self, Command, Pending, SAMPLES, SOURCE, Update};
 
 const WARM: usize = 4;
 const N: usize = 60;
@@ -31,7 +31,8 @@ pub(super) struct Stream {
     copied: u64,
     source_bytes: u64,
     reads: u64,
-    submission: u64,
+    pending: Pending,
+    frames: usize,
     oldest: u64,
     samples: Vec<[u64; 6]>,
 }
@@ -53,7 +54,7 @@ impl Stream {
         *self = Self::default();
     }
     pub fn next(&mut self, log: Handle, desk: &mut Desk, l: &AttachedDesktop) -> Result<(), Error> {
-        if !self.active() || self.submitted != 0 || desk.next_slot().is_none() {
+        if !self.active() || self.received != 0 || desk.next_slot().is_none() {
             return Ok(());
         }
         let update = if self.stress {
@@ -148,22 +149,36 @@ impl Stream {
             }));
         } else {
             desk.set_fixture(None);
+            if desk.force_full {
+                // F9 explicitly measures a full refresh even when the
+                // cursor is on a separate plane. F8 remains motion only.
+                desk.fixture_changed();
+            }
         }
         Ok(())
     }
+    pub fn pointer_sent(&mut self, serial: u64, sent: u64) {
+        if self.received != 0 {
+            self.pending.sent(Command::Pointer(serial));
+            // A paired packet keeps the same pre-encode frame timestamp
+            // as an ordinary image submission.
+            if self.submitted == 0 {
+                self.submitted = sent;
+            }
+        }
+    }
     pub fn submit(&mut self, frame: &SeatDamage) {
-        if self.active() {
-            self.copied += if self.count >= WARM {
-                frame
+        if self.received != 0 {
+            if self.count >= WARM {
+                self.frames += 1;
+                self.copied += frame
                     .damage
                     .rects
                     .iter()
                     .map(|r| u64::from(r.w * r.h) * 4)
-                    .sum::<u64>()
-            } else {
-                0
-            };
-            self.submission = frame.submission;
+                    .sum::<u64>();
+            }
+            self.pending.sent(Command::Frame(frame.submission));
             self.submitted = clock_get();
         }
     }
@@ -172,14 +187,14 @@ impl Stream {
     pub fn complete(
         &mut self,
         log: Handle,
-        shown: &SeatShown,
+        command: Command,
+        ready: u64,
         backend: Option<u64>,
         desk: &mut Desk,
     ) -> bool {
-        if !self.active() || self.submitted == 0 || shown.submission != self.submission {
+        let Some((end, backend)) = self.pending.done(command, ready, backend) else {
             return false;
-        }
-        let end = shown.time_ns;
+        };
         // Keep the original four metrics comparable. Report an actual
         // backend observation only when negotiated. Neither is vblank.
         let completion = backend.unwrap_or(end);
@@ -194,11 +209,23 @@ impl Stream {
                 completion.saturating_sub(self.received),
             ]);
         }
+        self.received = 0;
         self.submitted = 0;
         self.count += 1;
         let n = if self.stress { SAMPLES } else { N };
         if self.count == WARM + n {
             let (w, h) = CASES[self.case];
+            // A concurrent repaint must not be reported as a clean
+            // pointer-only run or inflate the requested frame count.
+            if self.frames > n
+                || (!self.stress
+                    && self.frames != n
+                    && !(self.frames == 0 && w == 0 && !desk.force_full))
+            {
+                let _ = debug_write(log, "benchmark interrupted by unexpected frames");
+                self.cancel(desk);
+                return false;
+            }
             let rate =
                 |time: u64| n as u64 * 1_000_000_000 / time.saturating_sub(self.start).max(1);
             let fps = rate(end);
@@ -211,14 +238,34 @@ impl Stream {
                     format_args!("oldest submission_to_backend_ns={}", self.oldest),
                 );
                 let over = self.samples.iter().filter(|s| s[5] > 16_666_667).count();
+                let speed = rate(completion);
+                if self.frames == n {
+                    let _ = debug_format(
+                        log,
+                        format_args!(
+                            "stress mixed frames={n} fps={speed} seat_bytes={} source_bytes={} reads={} over_16ms667={over}",
+                            self.copied, self.source_bytes, self.reads
+                        ),
+                    );
+                } else {
+                    let _ = debug_format(
+                        log,
+                        format_args!(
+                            "stress mixed updates={n} ups={speed} frames={} pointers={} seat_bytes={} source_bytes={} reads={} over_16ms667={over}",
+                            self.frames,
+                            n - self.frames,
+                            self.copied,
+                            self.source_bytes,
+                            self.reads
+                        ),
+                    );
+                }
+            } else if self.frames == 0 {
                 let _ = debug_format(
                     log,
                     format_args!(
-                        "stress mixed frames={n} fps={} seat_bytes={} source_bytes={} reads={} over_16ms667={over}",
-                        rate(completion),
-                        self.copied,
-                        self.source_bytes,
-                        self.reads
+                        "bench {w}x{h} pointers={n} pps={} seat_bytes=0 source_bytes=0",
+                        rate(completion)
                     ),
                 );
             } else {
@@ -233,7 +280,7 @@ impl Stream {
             }
             let keys = [
                 "read",
-                "compose",
+                if self.frames == 0 { "route" } else { "compose" },
                 "submit",
                 "input",
                 "backend",
@@ -241,6 +288,9 @@ impl Stream {
             ];
             let count = if backend.is_some() { keys.len() } else { 4 };
             for (i, key) in keys[..count].iter().enumerate() {
+                if i == 0 && self.frames == 0 {
+                    continue;
+                }
                 self.samples.sort_unstable_by_key(|s| s[i]);
                 let _ = debug_format(
                     log,
@@ -261,6 +311,7 @@ impl Stream {
             self.surface = None;
             self.samples.clear();
             self.copied = 0;
+            self.frames = 0;
             self.count = 0;
             if self.case == CASES.len() {
                 self.cancel(desk);

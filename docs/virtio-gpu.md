@@ -65,9 +65,9 @@ unchanged. A hung physical head cannot be guaranteed to erase its pixels.
   the current logical mode. A production desktop keeps its boot dimensions.
   There is no live desktop relayout or multi-monitor compositor.
 * The cursor queue accepts a 64×64 BGRA image, hotspot, moves and hide.
-  Hiding releases the image. Upload again to show it. The desktop continues
-  to use its existing software pointer on all backends. The driver tests
-  exercise cursor commands separately to avoid rendering two pointers.
+  Hiding releases the image. Upload again to show it. By default the
+  desktop draws its software pointer on all backends. The opt-in
+  [cursor plane](#cursor-plane) moves the pointer to this queue on VirtIO.
   All rendering is on the CPU.
 
 ## Stage 1 architecture
@@ -167,6 +167,71 @@ password boxes and consent. The one-shot control wake for borrowed
 images stays deferred until the output reader has released the backing.
 The [invariant](invariants.md) and [ownership tests](../crates/sumi-graphics/tests/)
 cover both response orders and blocked channels.
+
+### Cursor plane
+
+Stage 1.5 adds an optional hardware pointer. It is off unless the
+disposable or interactive image is built with `SUMI_CURSOR=hardware` and
+`--gpu virtio`. The build then starts `dispd` with `cursor-plane`. Any
+other combination is refused before boot. `auto` and `software` keep the
+software pointer. A working cursor queue does not prove that the local
+QEMU frontend draws the sprite, which is one reason the default stays off.
+
+* **Negotiation.** `dispd` offers [seat v4](../crates/sumi-proto/src/window/seat.rs)
+  with the pointer feature only with the profile flag and a live driver
+  that reports `CAP_CURSOR` and `CAP_POOL`. `CAP_POST` only enables the
+  combined update below. Without it a move travels on its own. Older desktops
+  and services still settle on v2 or v3 and keep the software pointer.
+  The flag is part of the generated service profile checks.
+* **Credit.** `Pointer` carries generation, epoch, serial, the hotspot's
+  position in output pixels and the ink and paper colours. The hotspot
+  offset within the image is fixed per shape. Both current shapes use
+  (0, 0), so `dispd` sends a zero offset. A shape with another offset
+  would need `dispd` to supply it. It uses its own single
+  credit and never a frame credit or a handle. `PointerDone` reports
+  presented or declined. A pointer acknowledgement never retires an image
+  or completes an application frame. `windowd` keeps the wanted cursor in
+  the live scene and sends the latest state whenever the credit returns,
+  so motion coalesces under load.
+* **Combined updates.** When a frame and a pointer are both ready,
+  `SubmitPointer` carries them in one packet. The driver's `Post`
+  request transfers and flushes up to two damage rectangles and moves
+  the cursor, then sends one completion. A successful `PostDone`
+  releases both credits. Failures and staggered completions stay
+  separate.
+* **Sparse damage (all direct frames).** Independently of the plane,
+  every VirtIO direct frame may use `Pair` (`CAP_PAIR`) for two distant
+  rectangles. The driver then transfers the two rectangles instead of
+  their bounding box, under one loan, deadline and flush. This applies
+  with the software pointer too.
+* **Shapes and motion.** The arrow and picking shapes come from
+  [`sumi-style`](../crates/sumi-style/src/pointer.rs). A shape change
+  paints a 16 KiB BGRA image into a fresh VMO in `dispd` and uploads it.
+  A move sends only coordinates on the cursor queue. A pure cursor move
+  transfers no desktop pixels and flushes nothing.
+* **Authority.** Only a successful direct presentation in the current
+  epoch enables the plane. A lock, logout, console switch, watch, prompt,
+  consent, recovery or seat death changes the epoch. The driver's barrier
+  hides the cursor before acknowledging. A pointer for an old epoch gets a
+  declined reply. After a failed device command `dispd` revokes the old
+  view before it routes any queued input, so that input never reaches the
+  old desktop. The emergency console shortcut still works meanwhile.
+* **Fallback.** A refused or failed upload, an unsupported mode or a lost
+  device hides any old shape. `windowd` then repaints the software pointer
+  into the next frame. The fallback fixture refuses the replacement upload
+  on purpose and checks that the software pointer appears.
+* **Device neutrality.** The interface is position, hotspot, a 64×64
+  BGRA image and hide. A physical display controller's cursor plane can
+  implement the same contract behind `dispd`.
+
+The guest fixtures `SUMI_GRAPHICS_STRESS=cursor` and `cursor-fallback`
+start a host observer on QEMU's VNC cursor channel
+([`cursor-report.py`](../xtask/scripts/cursor-report.py)). The observer
+checks the shape and colours of the arrow and the pressed shape. QEMU's
+device trace checks position and hide. QEMU's screendump omits the cursor, so the
+pixel check also requires the desktop image to carry no pointer. Between
+two traced moves the fixture requires zero framebuffer or cursor-backing
+transfers.
 
 ### Memory and compatibility
 

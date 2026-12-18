@@ -1,19 +1,20 @@
 # Sumi graphics subsystem · implementation and acceptance plan
 
-**17 December 2026 · Stage 1 release checks passed · Stage 2 deferred**
+**18 December 2026 · Stage 1 merged · Stage 1.5 in progress · Stage 2 deferred**
 
 Baseline `codex/virtio-gpu-2d` at `51316725`, one commit above the ARM64/HVF integration at `ca0aeabc`. Checkmarks record completed work. Partial items stay open. The two stages have separate acceptance criteria.
 
 | Stage | Deliverable | How to tell it is done |
 | --- | --- | --- |
 | **1. Graphics architecture with current drivers** | A bounded, asynchronous presentation path for the existing CPU desktop. It runs on VirtIO GPU 2D and the shared VGA/Bochs framebuffer path. | The complete existing desktop runs through the new contracts on both architectures. Pixel, protection, lifetime, reset, memory and performance checks pass. No Mesa, Vulkan, host 3D or board is needed. **Stop here.** |
+| **1.5. Integration and presentation performance** | A hardware cursor plane, a leaner presentation pipeline and better damage scheduling on the same drivers, then qualification and a default decision. | [Stage 1.5](#stage-15) gates pass on the integrated desktop. Defaults change only on like-for-like evidence. |
 | **2. Mesa and Vulkan, deferred** | Native rendering on one physical GPU, Sumi window-system integration, accelerated applications and composition, with software recovery. | Real board tests prove device execution, safe sharing, correct presentation, recovery and sustained performance against a reference on the same board. Virtual acceleration has its own results. |
 
 The [display architecture](../../virtio-gpu.md#stage-1-architecture) now includes leased images, asynchronous private uploads, direct transfers, protected transitions and driver recovery. The [evidence ledger](../../graphics-stage1.md) distinguishes implementation checkpoints from final qualification. Keep the existing automatic selection until the cursor-only regression is resolved.
 
 Stage 2 has its own prerequisites, hardware decision and authorization. Stage 1 can ship independently and remains the recovery and compatibility path after Stage 2.
 
-[Design brief](#design-brief) · [Stage 1](#stage-1) · [Stage 1 release checklist](#stage-1-release-checklist) · [Stage 2](#stage-2) · [Execution and handoff](#execution-and-handoff)
+[Design brief](#design-brief) · [Stage 1](#stage-1) · [Stage 1 release checklist](#stage-1-release-checklist) · [Stage 1.5](#stage-15) · [Stage 2](#stage-2) · [Execution and handoff](#execution-and-handoff)
 
 ## Design brief
 
@@ -283,6 +284,52 @@ the tested revision, reruns, measured limits and the opt-in rollout.
 - [x] Produce a manifest of commands, build revisions, seeds, logs, screenshots of test patterns, memory tables, timings, limitations and unsupported capabilities. Each commit remains bootable or keeps its unfinished path behind negotiation. Roll back by selecting the old protocol or existing linear output without changing disks or app data.
 
 **Stop after Stage 1.** Keep Mesa, Vulkan, render-device access, physical board changes and accelerated compositor code out of the Stage 1 change set. The handoff consists of the tested contracts, reference images, mock device fixtures, memory ledger and performance baseline.
+
+## Stage 1.5
+
+**Integration, cursor plane and presentation performance on the current drivers.** Requested on 17 December 2026 after Stage 1 merged into `main` at `c6c61824`. It runs on the same branch and stays within the Stage 1 boundary: CPU rendering, VirtIO GPU 2D, Bochs and VGA. Mesa, Vulkan, render devices and boards remain Stage 2. VirtIO and its cursor plane stay opt-in unless measurements on like-for-like runs justify a new default. Each step keeps the Stage 1 contracts, protection rules and recovery paths, and reruns the affected matrix rows.
+
+Run timing comparisons serially. Other sessions on the same Mac also boot guests. Record the number of foreign emulators at the start and the maximum during each run. Treat a timing run with overlap as a functional result only. Compare like for like within one series and one build where possible.
+
+### 1.5.1 Integration and performance baseline
+
+**Areas** · `xtask/src/desktop/graphics{.rs,/cursor.rs}`, `xtask/scripts/{graphics,cursor}-report.py`, `user-std/windowd/src/{workload,program/bench}.rs`.
+
+- [x] Measure the integrated desktop afresh on the Stage 1 merge. Use the existing F8/F9 bench and the 1,000-completion F11 mixed workload on ARM HVF with VirtIO, VirtIO with the cursor plane and Bochs.
+- [x] Split each completion into IPC, scheduling, composition, submission, device and completion time where the clocks allow it. Report CPU per completion and latency distributions (p50, p95, p99, maximum, samples over 16.67 ms). The traced stage split covers sampled frames only, and on those frames diagnostic logging inflates the return stages. 1.5.3 corrects the tracing before it relies on those stages.
+- [ ] Repeat the like-for-like series on the final candidate of each later step, with foreign emulator counts recorded.
+
+### 1.5.2 Hardware cursor
+
+**Areas** · `crates/sumi-proto/src/{scanout/pool,window/seat}.rs`, `crates/sumi-style/src/pointer.rs`, `crates/sumi-virtio/src/gpu/scanout.rs`, `user-std/dispd/src/{pointer,scanout,seat,program/desktop,program/output}.rs`, `user-std/windowd/src/{plane,damage,render,program}.rs`, `user/virtio-gpu/src/{main,present}.rs`.
+
+- [x] Negotiate the plane explicitly: seat protocol version 4 with a pointer feature bit, only when `dispd` was started with `cursor-plane` and the driver advertises a cursor. Older peers keep version 2 or 3 and the software pointer.
+- [x] Keep position, appearance and hotspot independent of desktop frames. One pointer credit, separate from frame credit. A pointer acknowledgement never retires an image or completes an application frame.
+- [x] Coalesce movement. `windowd` samples the desired cursor from the live scene whenever the credit returns. A move that also has a frame ready travels in one packet and may complete with one message.
+- [x] Fall back to the software pointer automatically on a refused or failed cursor command, an unsupported mode, a stale epoch or a lost device. Hide the hardware shape before the software pointer appears.
+- [x] Keep ownership correct across login, lock, console switch, watch, prompt and recovery. Only a successful direct presentation in the current epoch enables the plane. Every epoch change hides it. Input queued for the old desktop never reaches it after a cursor failure.
+- [x] Verify the result visually. A host observer on QEMU's VNC cursor channel checks shape and colours. The QEMU device trace checks position and hide. Pixel checks confirm that the desktop image carries no pointer while the plane is active.
+- [x] A pure cursor move transfers zero desktop pixels and needs no resource flush.
+- [x] Send sparse damage as two rectangles (`Pair`) on every VirtIO direct frame, with or without the plane, so two distant changes do not transfer their bounding box. This is an early part of 1.5.4.
+- [x] Keep the interface device-neutral (position, hotspot, a 64×64 BGRA image, hide) so a physical display controller's cursor plane can implement it.
+
+**Gate** · Host tests cover negotiation in both directions, credit misuse, stale epochs, refusals and fallback. Guest cursor and fallback fixtures pass on x86 TCG, ARM TCG and ARM HVF, with the recovery, fault, power, login and compact profiles rerun on the final tree. Recorded result: the plane is faster on mixed work, but Bochs still wins pointer-only updates, so the plane stays opt-in (`SUMI_CURSOR=hardware` with `--gpu virtio`).
+
+### 1.5.3 Presentation pipeline optimization
+
+- [ ] Correct the stage tracing first: write the sampled diagnostic lines after the driver and `dispd` replies, so traced frames represent untraced ones.
+- [ ] Remove avoidable IPC round trips, wakeups, redundant completions, resource switches and full-frame flushes on the direct path. Measure each removal on its own.
+- [ ] Provide real double buffering: paint the next image while the previous one is with the device, without extra copies or a stall when both slots are busy.
+
+### 1.5.4 Damage and frame scheduling
+
+- [ ] Merge damage, skip superseded frames and keep small regions small through to the device. Two-rectangle `Pair` transfers landed with 1.5.2.
+- [ ] Schedule frames against the refresh where known and keep a synthetic pace otherwise. Render nothing while idle. Keep input responsive under load.
+
+### 1.5.5 Qualification and default selection
+
+- [ ] Run the qualification matrix: ARM64 HVF (VirtIO, Bochs), ARM64 TCG (VirtIO, Bochs) and x86_64 TCG (VirtIO, Bochs, VGA). Cover both resolutions, the 8 GiB double-buffered desktop and the 512 MiB regression profile, device failure, recovery, Doom and ordinary applications.
+- [ ] Decide the defaults from like-for-like results. Record the decision and its evidence. Without a clear win, keep the current automatic selection and the opt-in cursor plane.
 
 ## Stage 2
 

@@ -1,6 +1,7 @@
 //! Exercised only on the disposable desktop image. No mock display or
 //! substitute seat. Talk to the same dispd that presents the desk.
 use super::*;
+use windowd::workload::Command;
 
 fn refused(
     ch: Handle,
@@ -207,6 +208,10 @@ pub(super) struct Diagnostics {
     stale: u64,
     stress_report: bool,
     completed: u64,
+    pointers: u64,
+    pointer_completions: u64,
+    pointer_declines: u64,
+    pointer_stale: u64,
     wakes: u64,
     since: u64,
     motion: Option<u64>,
@@ -286,10 +291,54 @@ impl Diagnostics {
                 self.stale
             ),
         );
+        if self.pointers != 0 {
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "pointer totals offered={} completed={} declined={} stale={}",
+                    self.pointers,
+                    self.pointer_completions,
+                    self.pointer_declines,
+                    self.pointer_stale
+                ),
+            );
+        }
     }
 
     pub fn received_input(&mut self) {
         self.input_packets += 1;
+    }
+
+    pub fn pointer_sent(&mut self, serial: u64, sent: u64) {
+        self.pointers += 1;
+        self.stream.pointer_sent(serial, sent);
+    }
+
+    pub fn pointer_done(
+        &mut self,
+        log: Handle,
+        done: &seat::PointerDone,
+        current: bool,
+        desk: &mut Desk,
+    ) {
+        if !current {
+            self.pointer_stale += 1;
+        } else if !done.presented {
+            self.pointer_declines += 1;
+            self.stream.cancel(desk);
+            let _ = debug_write(log, "pointer fallback to software");
+        } else {
+            self.pointer_completions += 1;
+            self.shown(log, desk);
+            self.mouse(log, true, done.ready_ns, Some(done.backend_ns));
+            self.stress_report |= self.stream.complete(
+                log,
+                Command::Pointer(done.serial),
+                done.ready_ns,
+                Some(done.backend_ns),
+                desk,
+            );
+        }
     }
 
     pub fn input(
@@ -350,6 +399,17 @@ impl Diagnostics {
         desk: &mut Desk,
     ) {
         self.completed += 1;
+        self.shown(log, desk);
+        self.mouse(log, direct, shown.time_ns, backend);
+        self.stress_report |= self.stream.complete(
+            log,
+            Command::Frame(shown.submission),
+            shown.time_ns,
+            backend,
+            desk,
+        );
+    }
+    fn shown(&mut self, log: Handle, desk: &Desk) {
         self.wakes = 0;
         self.since = sumi_rt::clock_get();
         if let Some((g, id, x, y, buttons)) = desk.presented_window() {
@@ -362,12 +422,14 @@ impl Diagnostics {
                 ),
             );
         }
+    }
+    fn mouse(&mut self, log: Handle, direct: bool, ready: u64, backend: Option<u64>) {
         if let Some(start) = self.motion.take() {
             let stage = if direct { "ready" } else { "copy" };
             let elapsed = |end: u64| end.saturating_sub(start) / 1000;
             let _ = debug_format(
                 log,
-                format_args!("mouse receipt to {stage} {} us", elapsed(shown.time_ns)),
+                format_args!("mouse receipt to {stage} {} us", elapsed(ready)),
             );
             if let Some(end) = backend {
                 let _ = debug_format(
@@ -377,7 +439,6 @@ impl Diagnostics {
             }
             self.measured = true;
         }
-        self.stress_report |= self.stream.complete(log, shown, backend, desk);
     }
     pub fn no_submission(&mut self, log: Handle, desk: &Desk) {
         // A clamped move may produce no visible change.

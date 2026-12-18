@@ -31,6 +31,7 @@ impl Gpu {
 struct Profile {
     stress: Option<String>,
     gpu: Gpu,
+    cursor: bool,
     check: bool,
     fault: Option<Fault>,
 }
@@ -42,6 +43,7 @@ enum Fault {
     Delay,
     Disconnect,
     Rollback,
+    RefuseCursor,
 }
 static PROFILE: OnceLock<Profile> = OnceLock::new();
 fn profile() -> &'static Profile {
@@ -74,6 +76,24 @@ pub fn inject_driver() -> bool {
 }
 pub fn checking() -> bool {
     profile().check
+}
+
+// A functioning cursor queue does not prove that the local display
+// frontend renders sprites. Keep auto conservative until it does.
+fn cursor_requested(gpu: Gpu, value: Option<&str>, case: Option<&str>) -> Result<bool, String> {
+    let hardware = match value {
+        None | Some("auto" | "software") => false,
+        Some("hardware") if gpu == Gpu::Virtio => true,
+        Some("hardware") => return Err("SUMI_CURSOR=hardware requires --gpu virtio".into()),
+        Some(_) => return Err("SUMI_CURSOR expects auto, software or hardware".into()),
+    };
+    if matches!(case, Some("cursor" | "cursor-fallback")) && !hardware {
+        return Err("cursor checks require SUMI_CURSOR=hardware and --gpu virtio".into());
+    }
+    Ok(hardware)
+}
+pub fn cursor_plane() -> bool {
+    profile().cursor
 }
 
 pub fn select(gpu: Gpu, selected: Option<Guest>, args: &[String]) -> Result<(), String> {
@@ -111,9 +131,16 @@ pub fn select(gpu: Gpu, selected: Option<Guest>, args: &[String]) -> Result<(), 
         }
     }
     let stress = stress_for(args, std::env::var("SUMI_GRAPHICS_STRESS").ok());
+    let cursor = std::env::var_os("SUMI_CURSOR");
+    let cursor = cursor_requested(
+        gpu,
+        cursor.as_ref().map(|s| s.to_str().unwrap_or("")),
+        stress.as_deref(),
+    )?;
     PROFILE
         .set(Profile {
             gpu,
+            cursor,
             check: args.first().is_some_and(|s| s == "gpu-check"),
             fault: if gpu == Gpu::Virtio {
                 match stress.as_deref() {
@@ -126,6 +153,7 @@ pub fn select(gpu: Gpu, selected: Option<Guest>, args: &[String]) -> Result<(), 
                     Some("power-rebind") => Some(Fault::NoRebind),
                     Some("exhaust") => Some(Fault::Exhaust),
                     Some("disconnect") => Some(Fault::Disconnect),
+                    Some("cursor-fallback") => Some(Fault::RefuseCursor),
                     Some("overlap") => Some(Fault::Delay),
                     Some("rollback") => Some(Fault::Rollback),
                     Some(name) => sumi_proto::scanout::fault::Fault::named(name).map(Fault::Driver),
@@ -217,7 +245,8 @@ pub fn configure(path: &str, data: &mut Vec<u8>) -> Result<(), String> {
         }
         "etc/services.conf" if virtio || checking() => {
             let conf = std::str::from_utf8(data).map_err(|e| e.to_string())?;
-            *data = configure_display(conf, virtio, checking(), profile().fault)?.into_bytes();
+            *data = configure_display(conf, virtio, checking(), profile().fault, cursor_plane())?
+                .into_bytes();
         }
         _ => (),
     }
@@ -228,13 +257,14 @@ pub fn configure(path: &str, data: &mut Vec<u8>) -> Result<(), String> {
 // graphical, which must stay first) and all other service views intact.
 #[cfg(test)]
 pub(crate) fn display_config(text: &str, virtio: bool, check: bool) -> Result<String, String> {
-    configure_display(text, virtio, check, None)
+    configure_display(text, virtio, check, None, false)
 }
 fn configure_display(
     text: &str,
     virtio: bool,
     check: bool,
     fault: Option<Fault>,
+    cursor: bool,
 ) -> Result<String, String> {
     let mut out = String::new();
     let mut display = false;
@@ -251,12 +281,20 @@ fn configure_display(
             Some(Fault::NoRebind) => "virtio-gpu fail-transfer no-rebind",
             Some(Fault::Exhaust) => "virtio-gpu fail-transfer exhaust-restarts",
             Some(Fault::Delay) => "virtio-gpu delay-scanout",
+            Some(Fault::RefuseCursor) => "virtio-gpu refuse-cursor",
             Some(Fault::Rollback) => "virtio-gpu rollback-scanout",
             Some(Fault::Disconnect) => "virtio-gpu disconnect-scanout",
             None => "virtio-gpu",
         },
         (false, true) => "scanout-check",
         (false, false) => return Ok(text.to_owned()),
+    };
+    let with_cursor;
+    let extra = if virtio && !check && cursor {
+        with_cursor = format!("{extra} cursor-plane");
+        &with_cursor
+    } else {
+        extra
     };
     for line in text.lines() {
         if line.starts_with('[') {
@@ -353,6 +391,33 @@ mod tests {
         }
     }
     #[test]
+    fn cursor_plane_requires_opt_in_and_explicit_device() {
+        for gpu in [Gpu::Auto, Gpu::Vga, Gpu::Bochs, Gpu::Virtio] {
+            for mode in [None, Some("auto"), Some("software")] {
+                assert!(!cursor_requested(gpu, mode, None).unwrap());
+                assert!(cursor_requested(gpu, mode, Some("cursor")).is_err());
+            }
+            assert!(cursor_requested(gpu, Some("hw"), None).is_err());
+            assert_eq!(
+                cursor_requested(gpu, Some("hardware"), Some("cursor-fallback")).ok(),
+                (gpu == Gpu::Virtio).then_some(true)
+            );
+        }
+        let conf = "[service dispd]\nargs = graphical\nns = /boot\n[service example]\nargs = foo\nns = /boot\n";
+        let selected = configure_display(conf, true, false, None, true).unwrap();
+        assert_eq!(
+            selected,
+            conf.replacen("graphical", "graphical virtio-gpu cursor-plane", 1)
+                .replacen("/boot", "/boot /dev/gpu0", 1)
+        );
+        assert!(
+            !configure_display(conf, true, true, None, true)
+                .unwrap()
+                .contains("cursor-plane")
+        );
+    }
+
+    #[test]
     fn only_display_gets_scanout() {
         let text = "[service dispd]\nns = /boot\n[service other]\nns = /boot\n";
         let data = display_config(text, true, false).unwrap();
@@ -361,16 +426,19 @@ mod tests {
             "[service dispd]\nargs = virtio-gpu\nns = /boot /dev/gpu0\n[service other]\nns = /boot\n"
         );
         assert_eq!(display_config(text, false, false).unwrap(), text);
-        let dropped = configure_display(text, true, false, Some(Fault::Disconnect)).unwrap();
+        let dropped = configure_display(text, true, false, Some(Fault::Disconnect), false).unwrap();
         assert_eq!(dropped.matches("disconnect-scanout").count(), 1);
         assert!(dropped.contains("args = virtio-gpu disconnect-scanout\n"));
         assert!(!data.contains("disconnect-scanout"));
         for f in sumi_proto::scanout::fault::Fault::ALL {
             let fault = Some(Fault::Driver(f));
-            let armed = configure_display(text, true, false, fault).unwrap();
+            let armed = configure_display(text, true, false, fault, false).unwrap();
             assert!(armed.contains(&format!("args = virtio-gpu {}\n", f.name())));
             assert_eq!(armed.matches(f.name()).count(), 1);
-            assert_eq!(configure_display(text, false, false, fault).unwrap(), text);
+            assert_eq!(
+                configure_display(text, false, false, fault, false).unwrap(),
+                text
+            );
             assert!(!data.contains(f.name()));
         }
         assert!(display_config("[service devd]\nns = /boot\n", true, false).is_err());

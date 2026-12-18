@@ -13,6 +13,7 @@ struct Loan {
 
 #[derive(Default)]
 pub struct Presentation {
+    pub pointer: Option<crate::pointer::Plane>,
     last: u64,
     // At most one active copy and one queued image. A slot stays busy
     // through the successful write of its release, including backpressure.
@@ -45,7 +46,7 @@ impl Presentation {
     pub fn direct(
         &self,
         state: &SeatState,
-    ) -> Option<(crate::scanout::Frame, sumi_proto::screen::Rect)> {
+    ) -> Option<(crate::scanout::Frame, crate::scanout::DirectDamage)> {
         let loan = self.loan?;
         let work = self.work.as_ref()?;
         if !state.enabled
@@ -56,16 +57,6 @@ impl Presentation {
         {
             return None;
         }
-        let mut iter = work.damage.rects.iter();
-        let mut r = *iter.next()?;
-        for next in iter {
-            let right = (r.x + r.w).max(next.x + next.w);
-            let bottom = (r.y + r.h).max(next.y + next.h);
-            r.x = r.x.min(next.x);
-            r.y = r.y.min(next.y);
-            r.w = right - r.x;
-            r.h = bottom - r.y;
-        }
         Some((
             crate::scanout::Frame {
                 generation: loan.generation,
@@ -73,7 +64,7 @@ impl Presentation {
                 slot: loan.slot,
                 submission: work.submission,
             },
-            r,
+            crate::scanout::DirectDamage::reduce(&work.damage.rects)?,
         ))
     }
     pub fn retire_direct(
@@ -83,6 +74,30 @@ impl Presentation {
         ready: u64,
         now: u64,
     ) -> Result<(), Status> {
+        self.check_direct(frame)?;
+        self.finish_direct(frame, shown, ready, now);
+        Ok(())
+    }
+
+    /// Only a single matching successful driver reply may complete a
+    /// Post. Validate both credits before making either observable.
+    pub fn retire_post(
+        &mut self,
+        frame: crate::scanout::Frame,
+        ready: u64,
+        now: u64,
+    ) -> Result<seat::Pointer, Status> {
+        self.check_direct(frame)?;
+        let p = self
+            .pointer
+            .as_mut()
+            .ok_or(BAD_MESSAGE)?
+            .finish_post(frame, ready, now)?;
+        self.finish_direct(frame, true, ready, now);
+        Ok(p)
+    }
+
+    fn check_direct(&self, frame: crate::scanout::Frame) -> Result<(), Status> {
         let loan = self.loan.ok_or(BAD_MESSAGE)?;
         let work = self.work.as_ref().ok_or(BAD_MESSAGE)?;
         if (loan.generation, loan.epoch, loan.slot, work.submission)
@@ -90,6 +105,10 @@ impl Presentation {
         {
             return Err(BAD_MESSAGE);
         }
+        Ok(())
+    }
+
+    fn finish_direct(&mut self, frame: crate::scanout::Frame, shown: bool, ready: u64, now: u64) {
         self.work = None;
         self.owed = Some(SeatShown {
             submission: frame.submission,
@@ -98,7 +117,9 @@ impl Presentation {
         });
         self.finished(now);
         self.direct_done = shown;
-        Ok(())
+        if shown && let Some(plane) = &mut self.pointer {
+            plane.displayed(frame.epoch);
+        }
     }
     pub fn waiting_for_backend(&self) -> bool {
         self.owed
@@ -128,6 +149,24 @@ impl Presentation {
         self.flush_ready(state, buf, &mut send, invalid, true)
     }
 
+    /// A failed publish revokes the seat before the next control write.
+    /// Until the loop consumes the loss, even a queued input batch still
+    /// belongs to the old epoch. Leave backpressure and all credits intact.
+    pub fn flush_control<E>(
+        &mut self,
+        loss_pending: bool,
+        state: &mut crate::state::State,
+        buf: &mut [u8],
+        send: impl FnMut(&[u8]) -> Result<(), E>,
+        invalid: impl Fn() -> E,
+    ) -> Result<bool, E> {
+        if loss_pending {
+            return Ok(false);
+        }
+        self.flush_ready(state, buf, send, invalid, false)
+            .map(|()| true)
+    }
+
     /// Even during DMA, publish newer state and drain bounded input.
     /// No outcome or release can cross the outstanding reader.
     pub fn flush_ready<E>(
@@ -155,7 +194,7 @@ impl Presentation {
                     // A validated direct completion retired the last DMA
                     // reader. One atomic write conveys both independent
                     // facts. Neither is consumed if the channel is full.
-                    let n = seat::DirectDone {
+                    let frame = seat::DirectDone {
                         generation,
                         epoch,
                         slot,
@@ -163,10 +202,15 @@ impl Presentation {
                         ready_ns: msg.time_ns,
                         backend_ns: self.backend_ns,
                         released_ns: self.backend_ns,
+                    };
+                    let joined = match self.pointer.as_mut() {
+                        Some(plane) => plane.flush_post(&frame, buf, &mut send, &invalid)?,
+                        None => false,
+                    };
+                    if !joined {
+                        let n = frame.encode(buf).map_err(|_| invalid())?;
+                        send(&buf[..n])?;
                     }
-                    .encode(buf)
-                    .map_err(|_| invalid())?;
-                    send(&buf[..n])?;
                     self.direct_done = false;
                 } else {
                     if !self.outcome_sent {
@@ -203,6 +247,9 @@ impl Presentation {
             if let Some(next) = self.queued.take() {
                 self.begin_loan(next);
             }
+        }
+        if let Some(plane) = &mut self.pointer {
+            plane.flush(buf, &mut send, &invalid)?;
         }
         if let Some(msg) = state.take_input() {
             let n = msg.encode(buf).map_err(|_| invalid())?;
@@ -243,6 +290,18 @@ impl Presentation {
         height: u32,
         current: u64,
     ) -> Result<(), Status> {
+        self.enqueue_with_pointer(frame, None, generation, width, height, current)
+    }
+
+    pub fn enqueue_with_pointer(
+        &mut self,
+        frame: seat::Submit,
+        pointer: Option<seat::Pointer>,
+        generation: u64,
+        width: u32,
+        height: u32,
+        current: u64,
+    ) -> Result<(), Status> {
         if generation == 0
             || frame.generation != generation
             || frame.epoch == 0
@@ -259,6 +318,20 @@ impl Presentation {
         {
             return Err(BUSY);
         }
+        // All image validation precedes pointer reservation. No fallible
+        // operation remains after either credit changes hands.
+        if let Some(p) = pointer {
+            if frame.epoch != p.epoch {
+                return Err(BAD_MESSAGE);
+            }
+            self.pointer.as_mut().ok_or(BAD_MESSAGE)?.enqueue_for(
+                p,
+                generation,
+                current,
+                (width, height),
+                Some(frame.submission),
+            )?;
+        }
         self.last = frame.submission;
         if self.loan.is_some() {
             self.queued = Some(frame);
@@ -266,6 +339,14 @@ impl Presentation {
             self.begin_loan(frame);
         }
         Ok(())
+    }
+
+    pub fn pointer_ready(&self) -> bool {
+        self.owed.is_none()
+            && self
+                .pointer
+                .as_ref()
+                .is_some_and(|p| p.ready_for(self.work.as_ref().map(|w| w.submission)))
     }
 
     fn begin_loan(&mut self, frame: seat::Submit) {

@@ -9,7 +9,7 @@ pub(in crate::program) struct Link {
     pub(super) stream: Stream,
     pub(super) port: Option<Handle>,
     pub(super) owner: Option<sumi_proto::Stamp>,
-    pub(super) capable: bool,
+    pub(super) caps: u32,
     pub(super) imported: Option<u64>,
     pub(super) generation: u64,
     pub(super) failed: bool,
@@ -20,6 +20,14 @@ pub(in crate::program) struct Link {
     pub(super) small: bool,
 }
 impl Link {
+    pub(super) fn capable(&self) -> bool {
+        self.caps & CAP_POOL != 0
+    }
+
+    pub(super) fn cursor(&self) -> bool {
+        self.capable() && self.caps & sumi_proto::scanout::CAP_CURSOR != 0
+    }
+
     pub(super) fn configure(
         &mut self,
         ch: Handle,
@@ -30,7 +38,7 @@ impl Link {
             return Ok(None);
         };
         self.owner = Some(stamp);
-        self.capable = false;
+        self.caps = 0;
         if caps & CAP_POOL != 0 {
             let mut query = Request::Query.encode(1).map_err(|_| Error::Invalid)?;
             let mut reply = [0; LEN];
@@ -49,7 +57,7 @@ impl Link {
             {
                 return Err(Error::Invalid);
             }
-            self.capable = true;
+            self.caps = caps;
         }
         Ok(Some(caps))
     }
@@ -60,7 +68,7 @@ impl Link {
         ch: Handle,
         fault: sumi_proto::scanout::fault::Fault,
     ) -> Result<(), Error> {
-        if !self.capable || self.stream.pending() {
+        if !self.capable() || self.stream.pending() {
             return Err(Error::Invalid);
         }
         let h = self.stream.fresh(fault.ordinal()).ok_or(Error::Invalid)?;
@@ -114,7 +122,7 @@ impl Link {
         req: Request,
         vm: &[Handle],
     ) -> Result<Status, Error> {
-        if self.stream.pending() || !self.capable || vm.len() != req.handles() {
+        if self.stream.pending() || !self.capable() || vm.len() != req.handles() {
             return Err(Error::Invalid);
         }
         let h = self.stream.fresh(req.ordinal()).ok_or(Error::Invalid)?;
@@ -161,7 +169,7 @@ impl Link {
         seat_id: u64,
         vm: [Handle; SLOTS],
     ) -> Result<bool, Error> {
-        if !self.capable {
+        if !self.capable() {
             return Ok(false);
         }
         if self.imported == Some(seat_id) {
@@ -185,26 +193,67 @@ impl Link {
         }
     }
 
-    pub(super) fn submit(&mut self, ch: Handle, f: Frame, damage: Rect) -> Result<(), Error> {
+    pub(super) fn submit(
+        &mut self,
+        ch: Handle,
+        f: Frame,
+        damage: dispd::scanout::DirectDamage,
+        movement: Option<Command>,
+    ) -> Result<bool, Error> {
         if self.imported != Some(f.generation) {
             return Err(Error::Invalid);
         }
-        let req = Request::Submit {
-            generation: self.generation,
-            epoch: f.epoch,
-            slot: f.slot,
-            submission: f.submission,
-            damage,
+        let (reader, req) = if let Some(cmd) = movement {
+            let Some(post) = damage.post(f, self.generation, self.caps, cmd) else {
+                return Ok(false);
+            };
+            (Reader::Post(f), post)
+        } else {
+            (
+                Reader::Desktop(f),
+                damage.request(f, self.generation, self.caps),
+            )
         };
         let h = self
             .stream
+            .start(reader, req.ordinal(), deadline_after(2 * SECOND))
+            .ok_or(Error::Invalid)?;
+        channel_write(ch, &req.encode(h.txid).map_err(|_| Error::Invalid)?, &[])?;
+        self.arm(ch)?;
+        Ok(true)
+    }
+
+    pub(super) fn pointer(
+        &mut self,
+        ch: Handle,
+        generation: u64,
+        epoch: u64,
+        command: Command,
+        pixels: Option<Owned>,
+    ) -> Result<(), Error> {
+        if self.imported != Some(generation)
+            || !self.cursor()
+            || command.handles() != pixels.as_slice().len()
+        {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = command.encode().map_err(|_| Error::Invalid)?;
+        let ordinal = Header::decode(&bytes).map_err(|_| Error::Invalid)?.ordinal;
+        let h = self
+            .stream
             .start(
-                Reader::Desktop(f),
-                req.ordinal(),
+                Reader::Pointer { generation, epoch },
+                ordinal,
                 deadline_after(2 * SECOND),
             )
             .ok_or(Error::Invalid)?;
-        channel_write(ch, &req.encode(h.txid).map_err(|_| Error::Invalid)?, &[])?;
+        h.encode(&mut bytes).map_err(|_| Error::Invalid)?;
+        if let Some(vmo) = pixels {
+            channel_write(ch, &bytes, &[vmo.0])?;
+            vmo.give();
+        } else {
+            channel_write(ch, &bytes, &[])?;
+        }
         self.arm(ch)
     }
 
