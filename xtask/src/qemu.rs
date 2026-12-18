@@ -1384,8 +1384,12 @@ pub(crate) fn run_watched(
             let line = String::from_utf8_lossy(&line).trim_end().to_owned();
             if (crate::gpu::checking() && line.contains("scanout bench"))
                 || (line.contains("windowd")
-                    && (line.contains("bench ") || line.contains("stress mixed "))
-                    && (line.ends_with(" begin") || line.contains(" frames=") || line.contains(" pointers=")))
+                    && (line.contains("bench ")
+                        || line.contains("stress mixed ")
+                        || line.contains("pipeline "))
+                    && (line.ends_with(" begin")
+                        || line.contains(" frames=")
+                        || line.contains(" pointers=")))
             {
                 crate::gpu::sample(pid, &line);
             }

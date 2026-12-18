@@ -226,6 +226,11 @@ impl Diagnostics {
     pub fn wake(&mut self) {
         self.wakes = self.wakes.saturating_add(1);
     }
+    /// Whether desktop frames follow the frame pace: every exercise that
+    /// measures capacity runs unpaced.
+    pub fn paced(&self) -> bool {
+        !self.stream.active() && !(self.pipeline.active() && !self.pipeline.paced())
+    }
     pub fn reset(&mut self, desk: &mut Desk) {
         self.epochs += 1;
         self.stress_report = false;
@@ -382,24 +387,25 @@ impl Diagnostics {
         if motion && self.pipeline.active() {
             self.pipeline.cancel(desk);
         }
-        let ctrl_f11 = batch.input.events.iter().any(|e| {
-            e.kind == sumi_proto::input::KEY
-                && e.code == 0x44
-                && e.value == 1
-                && e.mods == sumi_proto::screen::mods::CTRL
+        // Ctrl+F11 measures capacity; Ctrl+Shift+F11 runs under the pace.
+        use sumi_proto::screen::mods::{CTRL, SHIFT};
+        let ctrl_f11 = batch.input.events.iter().find_map(|e| {
+            (e.kind == sumi_proto::input::KEY && e.code == 0x44 && e.value == 1)
+                .then_some(e.mods)
+                .filter(|&m| m == CTRL || m == CTRL | SHIFT)
         });
-        if ctrl_f11
+        if let Some(mods) = ctrl_f11
             && desk.idle()
             && !self.stream.active()
             && !self.pipeline.active()
             && layout.width >= 904
             && layout.height >= 680
         {
-            self.pipeline.start(desk);
+            self.pipeline.start(desk, mods & SHIFT != 0);
             let _ = debug_write(log, "pipeline begin");
             return false;
         }
-        if desk.idle() {
+        if desk.idle() && !self.pipeline.active() {
             if motion && !self.measured {
                 self.motion = Some(sumi_rt::clock_get());
             } else if (press(batch, 0x41) || press(batch, 0x42) || press(batch, 0x44))

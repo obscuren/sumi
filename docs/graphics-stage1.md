@@ -316,6 +316,60 @@ while the first full-screen copy moved 4 MB in 16 reads in about 7.7 ms
 larger reads for narrow rectangles are a lead for
 [Stage 1.5.4](superpowers/plans/2026-12-16-sumi-graphics.md#154-damage-and-frame-scheduling).
 
+**Frame pace (1.5.4).** No display reports its refresh, so a continuous
+stream of desktop frames now follows a synthetic 60 Hz grid (invariant
+D15). The first change after a pause is painted at once, the cursor
+plane is not paced, and the exercises above, which measure capacity, run
+unpaced. The `paced` exercise (Ctrl+Shift+F11) makes the `pipeline`
+exercise's changes under the pace. Host CPU is the QEMU process's user
+and system time between the exercise's first and last report lines, per
+second of the exercise (100 % is one host core; QEMU runs four guest
+CPUs). One run per series on ARM HVF unless counted, all on the same
+tree, with no other emulator running:
+
+| Series | Frames/s | Change to backend p50 / p95 / p99 / max µs | Host CPU |
+| --- | ---: | ---: | ---: |
+| VirtIO plane, unpaced (2 runs) | 1,784, 1,634 | 933–968 / 1,026–1,582 / 2,120–2,242 / 2,646 | 220 %, 218 % |
+| VirtIO plane, paced | 60 | 16,421 / 21,450 / 21,912 / 22,505 | 18 % |
+| VirtIO soft, unpaced | 1,563 | 1,004 / 1,584 / 2,513 / 3,247 | 208 % |
+| VirtIO soft, paced | 60 | 16,445 / 21,596 / 26,659 / 41,021 | 16 % |
+| Bochs, unpaced | 210 | 9,212 / 9,337 / 10,238 / 13,188 | 109 % |
+| Bochs, paced | 60 | 21,065 / 27,483 / 28,547 / 29,387 | 36 % |
+| x86 TCG VirtIO plane, paced | 60 | 16,243 / 20,428 / 20,960 / 21,159 | 11 % |
+
+Under the pace each frame waits for the next point of the grid, so a
+change made just after a frame waits about one interval: the median of
+about 16.4 ms is that interval, and the tail of about 21 ms adds the
+kernel's 4 ms timer tick. The pace cut host CPU to about a twelfth with
+VirtIO and to about a third with Bochs, whose copy costs more per frame.
+Paced runs on ARM TCG (60 frames/s) and x86 VGA (59) passed too, with
+another emulator running for part of each, so they count as functional
+results only.
+
+A first version restarted the interval from each paint. The kernel wakes
+a timed wait only on its 250 Hz tick, so every interval rounded up and
+the exercise ran at 49 frames per second; the grid fixed that. A second
+fault let the unpaced frames of the `smoke` exercise advance the grid by
+one interval each, so the next paced frame, the first image after a mode
+change, waited out the change's 10 s deadline. A frame painted before
+its point now starts a new grid.
+
+Input stays responsive. In the standard walkthrough the first pointer
+move after a pause reached the backend in 936 µs (ARM HVF VirtIO),
+1,132 µs (Bochs) and 587 µs (x86 VGA), in line with earlier runs; the
+x86 VirtIO walkthrough passed with another emulator running and gives no
+timing. With the second fault above, the same probe had taken 1.1 to
+5.4 s, because the walkthrough's F9 and F8 benches run unpaced just
+before it; the walkthrough checks only that the line appears. The same walkthroughs show idle costing nothing: from
+the desk's first frame to the probe about 0.9 s later, `windowd`
+completed only that frame and woke at most once. Since D14 the consoles
+behind the desktop do no work either.
+
+Further timing series on this tree were held back because another
+emulator ran for over an hour; the
+[Stage 1.5.5](superpowers/plans/2026-12-16-sumi-graphics.md#155-qualification-and-default-selection)
+matrix repeats them.
+
 ## Evidence and reproduction
 
 Use [the full command matrix](superpowers/plans/2026-12-16-sumi-graphics.md#test-matrix-and-commands)

@@ -341,6 +341,8 @@ const PIPE_TILE: Rect = Rect {
 #[derive(Default)]
 pub(super) struct Pipeline {
     active: bool,
+    /// Under the desktop's frame pace (Ctrl+Shift+F11), not unpaced.
+    paced: bool,
     /// When the change not yet submitted was made; zero when there is none.
     made: u64,
     /// Frames submitted and completed.
@@ -355,7 +357,9 @@ pub(super) struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn start(&mut self, desk: &mut Desk) {
+    /// `paced`: run under the desktop's frame pace instead of measuring
+    /// capacity.
+    pub fn start(&mut self, desk: &mut Desk, paced: bool) {
         let len = (PIPE_TILE.w * PIPE_TILE.h) as usize;
         desk.fixture = (0..len)
             .map(|i| {
@@ -369,12 +373,16 @@ impl Pipeline {
         desk.set_fixture(Some(PIPE_TILE));
         *self = Self {
             active: true,
+            paced,
             samples: Vec::with_capacity(PIPE_N),
             ..Self::default()
         };
     }
     pub fn active(&self) -> bool {
         self.active
+    }
+    pub fn paced(&self) -> bool {
+        self.paced
     }
     pub fn cancel(&mut self, desk: &mut Desk) {
         if self.active {
@@ -417,7 +425,9 @@ impl Pipeline {
         self.high = self.high.max(self.pending.len());
     }
     /// A completed frame; `time` is the backend's completion where known.
-    /// True when the run is over and the report written.
+    /// True when the run is over and the report written. Only current
+    /// completions arrive here: a stale one comes with a new epoch, and
+    /// the epoch change cancels the run.
     pub fn complete(&mut self, log: Handle, submission: u64, time: u64, desk: &mut Desk) -> bool {
         let Some(at) = self.pending.iter().position(|&(s, _)| s == submission) else {
             return false;
@@ -440,7 +450,8 @@ impl Pipeline {
         let _ = debug_format(
             log,
             format_args!(
-                "pipeline frames={n} fps={fps} high={} made_to_backend us p50={} p95={} p99={} max={}",
+                "pipeline {}frames={n} fps={fps} high={} made_to_backend us p50={} p95={} p99={} max={}",
+                if self.paced { "paced " } else { "" },
                 self.high,
                 self.samples[n / 2] / 1000,
                 self.samples[(n * 95).div_ceil(100) - 1] / 1000,

@@ -347,6 +347,7 @@ fn damage_with_nothing_changed_is_empty_while_scrolled_back() {
     assert_eq!(r.term.display_offset(), 1);
     // The view moved: every row.
     assert_eq!(r.term.damage().len(), ROWS);
-    // The cursor, shown one row lower, is all that is named now.
+    // alacritty names only the cursor, now shown one row lower, so
+    // nothing is reported.
     assert_eq!(r.term.damage(), vec![]);
 }

@@ -18,6 +18,7 @@ mod menu;
 #[cfg(feature = "desktop-tests")]
 pub mod mode;
 pub mod observe;
+pub mod pace;
 mod plane;
 mod pointer;
 mod spaces;
@@ -680,6 +681,25 @@ impl Desk {
 
     pub fn next_slot(&self) -> Option<u8> {
         self.frames.next_slot()
+    }
+
+    /// Whether the scene differs from the latest submitted or presented
+    /// one, that is whether `paint_slot` would have something to draw.
+    /// Used only to decide whether the frame pace holds a frame back.
+    pub fn changed(&self, layout: &AttachedDesktop) -> bool {
+        if self.suspended || self.current.is_none() {
+            return false;
+        }
+        let mut scene = self.scene.unwrap_or_else(|| Scene::center(layout));
+        if self.plane.active {
+            scene = scene.without_cursor();
+        }
+        let prior = self
+            .frames
+            .latest()
+            .map(|(_, s)| s)
+            .or(self.presented.as_ref());
+        prior != Some(&scene)
     }
 
     /// The original wire event implies both copy completion and release.

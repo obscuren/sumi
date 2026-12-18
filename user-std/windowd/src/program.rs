@@ -264,6 +264,11 @@ fn run(
     let mut ready = false;
     let mut adjacent = false;
     let mut first = true;
+    // No display reports its refresh yet: pace a continuous stream of
+    // frames to about 60 a second (Stage 1.5.4). `held` says a changed
+    // scene is waiting for the pace.
+    let mut pace = windowd::pace::Pace::default();
+    let mut held = false;
     // Scripted login checks which of the negotiated slots reached the
     // output. Never enable per-frame logging for an ordinary session.
     let mut trace_slots = [std::env::args().skip(1).any(|s| s == "--frame-timings"); seat::SLOTS];
@@ -317,7 +322,8 @@ fn run(
         let until = until
             .min(hub.deadline())
             .min(desk.chooser_deadline())
-            .min(desk.pointer_deadline());
+            .min(desk.pointer_deadline())
+            .min(pace.deadline(held));
         let invalid = |_| Error::Invalid;
         // Feedback and release are independent. If the matching release
         // is already queued, process it before selecting a writable slot
@@ -333,6 +339,8 @@ fn run(
         );
         #[cfg(feature = "desktop-tests")]
         diagnostics.wake();
+        // Decided again below, once a slot is known to be free.
+        held = false;
         match wake {
             Err(Error::TimedOut) if ready => {}
             Err(e) => return Err(e),
@@ -552,6 +560,7 @@ fn run(
                             && hub.can_resize()
                             && desk.idle()
                             && !diagnostics.stream.active()
+                            && !diagnostics.pipeline.active()
                             && seat.watch.is_none()
                             && checks::press(&batch, 0x45)
                         {
@@ -610,6 +619,11 @@ fn run(
         diagnostics.stream.next(log, &mut desk, layout)?;
         #[cfg(feature = "desktop-tests")]
         diagnostics.pipeline.next(&mut desk);
+        // Exercises that measure capacity run unpaced.
+        #[cfg(feature = "desktop-tests")]
+        let paced = diagnostics.paced();
+        #[cfg(not(feature = "desktop-tests"))]
+        let paced = true;
         let mut send = |desk: &mut Desk, image: Option<(u8, SeatDamage)>| {
             let submit = if let Some((slot, frame)) = image {
                 #[cfg(feature = "desktop-tests")]
@@ -654,6 +668,13 @@ fn run(
         let Some(slot) = slot else {
             continue;
         };
+        let now = sumi_rt::clock_get();
+        if paced && !pace.ready(now) && desk.changed(layout) {
+            held = true;
+            // The cursor plane is not paced.
+            send(&mut desk, None)?;
+            continue;
+        }
         #[cfg(feature = "desktop-tests")]
         let snapshot = sumi_rt::clock_get();
         // SAFETY: this is a checked mapping of the negotiated size. The
@@ -663,6 +684,7 @@ fn run(
             std::slice::from_raw_parts_mut(addresses[slot as usize] as *mut u32, len as usize / 4)
         };
         if let Some(frame) = desk.paint_slot(layout, slot, pixels).map_err(invalid)? {
+            pace.painted(now);
             #[cfg(feature = "desktop-tests")]
             let offered = sumi_graphics::present::Frame {
                 generation: layout.generation,

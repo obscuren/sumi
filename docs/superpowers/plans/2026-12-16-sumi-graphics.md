@@ -323,8 +323,8 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 
 ### 1.5.4 Damage and frame scheduling
 
-- [ ] Merge damage, skip superseded frames and keep small regions small through to the device. Two-rectangle `Pair` transfers landed with 1.5.2.
-- [ ] Schedule frames against the refresh where known and keep a synthetic pace otherwise. Render nothing while idle. Keep input responsive under load.
+- [x] Merge damage, skip superseded frames and keep small regions small through to the device. Two-rectangle `Pair` transfers landed with 1.5.2. Already true of Stage 1, checked here: `windowd` draws the difference between the current scene and the latest submission, so changes made while both slots are busy, or while the new frame pace holds a frame, fold into one frame (`distant_move_damages_two_spans_and_freezes_the_submission`: three moves, one frame of two spans, 2,352 bytes). `dispd` copies only the damaged rectangles and the driver transfers only those. Bochs's row-by-row reads of narrow rectangles stay small but slow ([results](../../graphics-stage1.md)).
+- [x] Schedule frames against the refresh where known and keep a synthetic pace otherwise. Render nothing while idle. Keep input responsive under load. No display reports its refresh, so `windowd` paces a continuous stream of frames to a synthetic 60 Hz grid (invariant D15). The first change after a pause is painted at once, the cursor plane is not paced, and the capacity exercises run unpaced. A new `paced` exercise runs at 60 frames per second where the unpaced one ran at about 1,600 to 1,800 with VirtIO and 210 with Bochs, for about a twelfth of the host CPU with VirtIO and a third with Bochs. Idle cost nothing already: the walkthrough's idle probe counts the shown frame and at most one wakeup in about 0.9 s, and the consoles stopped drawing with D14 ([results](../../graphics-stage1.md)).
 
 ### 1.5.5 Qualification and default selection
 

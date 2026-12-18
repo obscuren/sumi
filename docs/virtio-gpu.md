@@ -308,7 +308,7 @@ They leave interactive and standard walkthrough behaviour unchanged.
 
 ```sh
 export SUMI_ARM_ACCEL=hvf
-for workload in smoke modes rollback overlap loss disconnect bench mixed pipeline
+for workload in smoke modes rollback overlap loss disconnect bench mixed pipeline paced
 do
   SUMI_GRAPHICS_STRESS=$workload cargo xtask desktop --arch aarch64 --gpu virtio --headless --timeout 335
 done
@@ -327,8 +327,11 @@ first direct completion. `pipeline` (Stage 1.5.3, Ctrl+F11 on the test
 seat) changes a 480×300 tile on every frame and makes the next change as
 soon as a slot is free, so two images can be with the display at once;
 it reports `pipeline frames=600 fps=… high=…` and the time from each
-change to the backend's completion. `bench`, `mixed` and `pipeline`
-also accept linear displays.
+change to the backend's completion. `paced` (Stage 1.5.4,
+Ctrl+Shift+F11) makes the same changes under the desktop's frame pace and
+reports `pipeline paced frames=600 fps=…`. The other exercises measure
+capacity and run unpaced. `bench`, `mixed`, `pipeline` and `paced` also
+accept linear displays.
 For 1920×1200 add `--large`. Use `SUMI_ARM_ACCEL=tcg` for emulation,
 or `--arch x86_64` for Q35.
 

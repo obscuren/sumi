@@ -42,10 +42,10 @@ pub(super) fn stress(
         "smoke" if direct => 2,
         "overlap" | "loss" | "disconnect" if direct => 0,
         "cursor" | "cursor-fallback" if plane => 0,
-        "mixed" | "bench" | "pipeline" => 0,
+        "mixed" | "bench" | "pipeline" | "paced" => 0,
         _ => {
             return Err(
-                "SUMI_GRAPHICS_STRESS expects bench, mixed, pipeline, cursor, cursor-fallback, smoke, modes, rollback, overlap, disconnect, loss or a named fail-*, power-* or exhaust test with --gpu virtio"
+                "SUMI_GRAPHICS_STRESS expects bench, mixed, pipeline, paced, cursor, cursor-fallback, smoke, modes, rollback, overlap, disconnect, loss or a named fail-*, power-* or exhaust test with --gpu virtio"
                     .into(),
             );
         }
@@ -249,6 +249,25 @@ pub(super) fn stress(
             Expect {
                 tag: "windowd",
                 text: "high=2 made_to_backend",
+            },
+            Expect {
+                tag: "windowd",
+                text: "pipeline complete",
+            },
+        ]);
+    }
+    if case == "paced" {
+        // The same changes under the desktop's frame pace (Stage 1.5.4):
+        // about sixty frames a second, usually one image in flight.
+        steps.extend([
+            Monitor("sendkey ctrl-shift-f11"),
+            Expect {
+                tag: "windowd",
+                text: "pipeline begin",
+            },
+            Expect {
+                tag: "windowd",
+                text: "pipeline paced frames=600 fps=",
             },
             Expect {
                 tag: "windowd",
