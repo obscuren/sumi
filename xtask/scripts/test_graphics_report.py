@@ -212,6 +212,18 @@ class ReportTest(unittest.TestCase):
                          ("lease generation=1", "lease generation=2"), ("pool=7 epoch=2", "pool=7 epoch=4")]:
             (folder / "run.log").write_text(source.replace(old, new))
             self.report("--single", folder, valid=False)
+        self.assertNotIn("driver_wake", run["fences"][0]["stages_ns"])
+        split = source.replace(
+            "  0.229  windowd  lease",
+            "  0.228  dispd  returned epoch=2 submission=1 woke_ns=14 replied_ns=18\n  0.229  windowd  lease")
+        (folder / "run.log").write_text(split)
+        stages = self.report("--single", folder)[str(folder)]["fences"][0]["stages_ns"]
+        self.assertEqual((stages["driver_wake"], stages["dispd_handle"], stages["dispd_reply"]), (2, 2, 2))
+        self.assertEqual(stages["driver_return"], 4)
+        # A stale wake stamp leaves the return unsplit but the run valid.
+        (folder / "run.log").write_text(split.replace("woke_ns=14", "woke_ns=11"))
+        stages = self.report("--single", folder)[str(folder)]["fences"][0]["stages_ns"]
+        self.assertNotIn("driver_wake", stages)
 
     def test_copy_matches_scene_backend_and_release(self):
         sample = (

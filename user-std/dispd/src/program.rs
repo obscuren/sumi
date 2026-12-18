@@ -239,6 +239,8 @@ struct Display {
     borrow_seq: u64,
     seat: Option<desktop::Seat>,
     output_woke: bool,
+    /// When the driver's last reply woke `dispd` (sampled traces only).
+    output_woke_ns: u64,
     recovering_output: bool,
     row_pending: bool,
     login_pending: Option<(u64, dispd::state::Phase)>,
@@ -809,7 +811,12 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
         return;
     }
     match packet.key {
-        KEY_SCANOUT => d.output_woke = true,
+        KEY_SCANOUT => {
+            d.output_woke = true;
+            if d.settings.test_log_frames {
+                d.output_woke_ns = clock_get();
+            }
+        }
         login::KEY => d.login_event(),
         // A `STOP` was dealt with by the loop; anything else on it is dropped there too.
         KEY_LIFECYCLE => {}
@@ -1038,6 +1045,7 @@ fn run() -> u8 {
         borrow_seq: 0,
         seat: None,
         output_woke: false,
+        output_woke_ns: 0,
         recovering_output: false,
         row_pending: false,
         login_pending: None,
@@ -1175,7 +1183,19 @@ fn run() -> u8 {
         if !d.output.busy() && d.output.safe() && !d.output.needs_fence(d.live_direct()) {
             d.arm_displayed();
         }
-        match port_wait(port, d.seat_deadline().min(until).min(d.redraw_at)) {
+        match port_wait(
+            port,
+            d.seat_deadline()
+                .min(until)
+                .min(d.redraw_at)
+                // While output is busy the loop skips `pump_seat`, so a
+                // due trace would only spin it.
+                .min(if d.output.busy() {
+                    WAIT_FOREVER
+                } else {
+                    d.trace_deadline()
+                }),
+        ) {
             Ok(p) if stop_asked(own, port, &p) => return 0,
             Ok(p) => handle(&mut d, &mut server, &p),
             Err(Error::TimedOut) => (),
@@ -1213,6 +1233,7 @@ fn run() -> u8 {
         d.act(&server, progress.is_some());
         let attached = d.state.has_desktop();
         d.pump_seat();
+        d.write_traces();
         if d.state.protected() && d.state.front() == dispd::state::DESKTOP {
             d.paint_login();
         } else {

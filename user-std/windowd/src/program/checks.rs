@@ -216,6 +216,10 @@ pub(super) struct Diagnostics {
     since: u64,
     motion: Option<u64>,
     measured: bool,
+    /// A sampled frame's scene line, written with its lease line once the
+    /// credit returns: the kernel's synchronous serial log would otherwise
+    /// slow the frame being traced.
+    scene: Option<(sumi_graphics::present::Frame, u64, u64)>,
 }
 impl Diagnostics {
     pub fn wake(&mut self) {
@@ -233,16 +237,19 @@ impl Diagnostics {
         self.offered += 1;
         self.high_water = self.high_water.max(self.offered - self.released);
         if frame.submission == 1 || frame.submission.is_multiple_of(256) {
+            // A scene never released (a new epoch) is still written.
+            self.write_scene(log);
+            self.scene = Some((frame, snapshot, sumi_rt::clock_get()));
+        }
+    }
+
+    fn write_scene(&mut self, log: Handle) {
+        if let Some((frame, snapshot, sent)) = self.scene.take() {
             let _ = debug_format(
                 log,
                 format_args!(
-                    "scene clock=monotonic_ns generation={} epoch={} submission={} slot={} snapshot={} sent={} refresh=unknown",
-                    frame.generation,
-                    frame.epoch,
-                    frame.submission,
-                    frame.slot,
-                    snapshot,
-                    sumi_rt::clock_get()
+                    "scene clock=monotonic_ns generation={} epoch={} submission={} slot={} snapshot={snapshot} sent={sent} refresh=unknown",
+                    frame.generation, frame.epoch, frame.submission, frame.slot,
                 ),
             );
         }
@@ -251,6 +258,8 @@ impl Diagnostics {
     pub fn release(&mut self, log: Handle, r: &seat::Release) {
         self.released += 1;
         if r.submission == 1 || r.submission.is_multiple_of(256) {
+            let received = sumi_rt::clock_get();
+            self.write_scene(log);
             let _ = debug_format(
                 log,
                 format_args!(
@@ -259,7 +268,7 @@ impl Diagnostics {
                     r.epoch,
                     r.submission,
                     r.slot,
-                    sumi_rt::clock_get()
+                    received
                 ),
             );
         }

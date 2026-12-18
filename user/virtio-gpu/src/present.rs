@@ -56,7 +56,7 @@ impl Motion {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Metrics {
     pub imports: u64,
     pub pins: u64,
@@ -83,6 +83,25 @@ impl Metrics {
     pub fn live(&self) -> u64 {
         self.pins - self.unpins
     }
+}
+
+/// How long a finished frame's diagnostics wait. The kernel writes each log
+/// line to serial synchronously, with interrupts held off, so a line written
+/// during a traced frame's return would slow the very path it measures.
+/// Five milliseconds covers the return to `dispd` and on to `windowd`.
+const REPORT_DELAY: u64 = 5_000_000;
+
+/// A finished frame's diagnostics with the counters as they stood then.
+pub struct Report {
+    #[cfg(feature = "scanout-trace")]
+    job: Present,
+    #[cfg(feature = "scanout-trace")]
+    traced: bool,
+    metrics: Metrics,
+    kicks: u64,
+    interrupts: u64,
+    summary: bool,
+    due: u64,
 }
 
 impl Driver<'_> {
@@ -116,7 +135,9 @@ impl Driver<'_> {
         if let Some((other, _)) = second {
             let bytes = |r: Rect| u64::from(r.w) * u64::from(r.h) * 4;
             self.metrics.sparse += 1;
-            self.metrics.avoided += bytes(flush) - bytes(damage) - bytes(other);
+            self.metrics.avoided += bytes(flush)
+                .saturating_sub(bytes(damage))
+                .saturating_sub(bytes(other));
         }
         self.present = Some(Present {
             header,
@@ -250,10 +271,6 @@ impl Driver<'_> {
             TRANSFER => {
                 m.transfer += duration;
                 m.bytes += u64::from(job.damage.w) * u64::from(job.damage.h) * 4;
-                if let Some((damage, offset)) = job.second.take() {
-                    job.damage = damage;
-                    job.offset = offset;
-                }
             }
             SET_SCANOUT => m.select += duration,
             FLUSH => m.flush += duration,
@@ -261,20 +278,73 @@ impl Driver<'_> {
         }
     }
 
-    fn presented(&mut self, now: u64) -> Result<Header, Error> {
+    fn presented(&mut self, now: u64) -> Result<Present, Error> {
         let job = self.present.take().ok_or(Error::Invalid)?;
         self.selected = Some(job.id);
         let m = &mut self.metrics;
         m.frames += 1;
         m.elapsed += now.saturating_sub(job.started);
         m.switches += u64::from(job.switching);
+        m.direct += u64::from(SEAT.contains(&job.id));
+        Ok(job)
+    }
+
+    /// Writes a finished frame's diagnostics, or keeps a traced direct
+    /// frame's for [`REPORT_DELAY`]. Other summaries stay immediate: the
+    /// restart checks expect `presented 1 bytes` before `dispd` reports
+    /// recovery, and no traced frame is in flight then.
+    fn defer_report(&mut self, job: Present, now: u64) {
+        let m = &self.metrics;
         let direct = SEAT.contains(&job.id);
-        m.direct += u64::from(direct);
+        let summary = m.frames == 1 || m.frames.is_multiple_of(256) || direct && m.direct <= 2;
         #[cfg(feature = "scanout-trace")]
-        if direct && (job.trace.submission == 1 || job.trace.submission.is_multiple_of(256)) {
+        let traced =
+            direct && (job.trace.submission == 1 || job.trace.submission.is_multiple_of(256));
+        #[cfg(not(feature = "scanout-trace"))]
+        let (traced, _) = (false, job);
+        if !summary && !traced {
+            return;
+        }
+        // A second report inside the delay writes the first one now.
+        self.flush_report();
+        let report = Report {
+            #[cfg(feature = "scanout-trace")]
+            job,
+            #[cfg(feature = "scanout-trace")]
+            traced,
+            metrics: self.metrics.clone(),
+            kicks: self.io.kicks,
+            interrupts: self.io.interrupts,
+            summary,
+            due: now.saturating_add(REPORT_DELAY),
+        };
+        if traced {
+            self.report = Some(report);
+        } else {
+            report.write(self.log);
+        }
+    }
+
+    pub fn report_due(&self) -> Option<u64> {
+        self.report.as_ref().map(|r| r.due)
+    }
+
+    pub fn flush_report(&mut self) {
+        if let Some(r) = self.report.take() {
+            r.write(self.log);
+        }
+    }
+}
+
+impl Report {
+    fn write(&self, log: Handle) {
+        let m = &self.metrics;
+        #[cfg(feature = "scanout-trace")]
+        if self.traced {
+            let job = &self.job;
             let t = &job.trace;
             let _ = debug_format(
-                self.log,
+                log,
                 format_args!(
                     "fence pool={} epoch={} submission={} start_ns={} transferred_ns={} selected_ns={} flushed_ns={} moved_ns={}",
                     t.generation,
@@ -288,10 +358,10 @@ impl Driver<'_> {
                 ),
             );
         }
-        if m.frames == 1 || m.frames.is_multiple_of(256) || direct && m.direct <= 2 {
+        if self.summary {
             #[cfg(feature = "scanout-trace")]
             let _ = debug_format(
-                self.log,
+                log,
                 format_args!(
                     "cursor moves={} move_us={} posts={} sparse={} avoided_bytes={}",
                     m.motions,
@@ -302,7 +372,7 @@ impl Driver<'_> {
                 ),
             );
             let _ = debug_format(
-                self.log,
+                log,
                 format_args!(
                     "presented {} bytes {} queue_us {} transfer_us {} flush_us {} select_us {}",
                     m.frames,
@@ -314,7 +384,7 @@ impl Driver<'_> {
                 ),
             );
             let _ = debug_format(
-                self.log,
+                log,
                 format_args!(
                     "frames={} direct={} switches={} imports={} pins={} live={} kicks={} irq={} barriers={} cancelled={}",
                     m.frames,
@@ -323,16 +393,17 @@ impl Driver<'_> {
                     m.imports,
                     m.pins,
                     m.live(),
-                    self.io.kicks,
-                    self.io.interrupts,
+                    self.kicks,
+                    self.interrupts,
                     m.barriers,
                     m.cancelled,
                 ),
             );
         }
-        Ok(job.header)
     }
+}
 
+impl Driver<'_> {
     fn reply(&mut self, server: &mut Server, header: Header, status: Status) {
         // A failed send synchronously closes the peer. Never deliver a
         // pending completion to a replacement connection.
@@ -383,10 +454,19 @@ impl Driver<'_> {
             if self.barrier.is_none() || op == TRANSFER {
                 self.measure(op, now);
             }
+            // The next TRANSFER, if any, covers the second region.
+            if op == TRANSFER
+                && let Some(job) = &mut self.present
+                && let Some((damage, offset)) = job.second.take()
+            {
+                job.damage = damage;
+                job.offset = offset;
+            }
             match self.flow.complete(op).map_err(|_| Error::Invalid)? {
                 Next::FrameDone => {
-                    let header = self.presented(now)?;
-                    self.reply(server, header, OK);
+                    let job = self.presented(now)?;
+                    self.reply(server, job.header, OK);
+                    self.defer_report(job, now);
                 }
                 Next::MoveDone => {
                     let header = self.movement.take().ok_or(Error::Invalid)?;

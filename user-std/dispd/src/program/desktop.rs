@@ -45,7 +45,84 @@ pub(super) struct Seat {
     blocked: Option<u64>,
     retry: u64,
     sampled_partial: bool,
+    /// Sampled timing lines, kept for [`TRACE_DELAY`]. The kernel writes
+    /// each log line to serial synchronously with interrupts held off, so a
+    /// line written during a traced frame's round trip would slow it.
+    traces: Vec<Trace>,
+    traces_due: Option<u64>,
 }
+
+const TRACE_DELAY: u64 = 5_000_000;
+
+enum Trace {
+    Plane {
+        op: &'static str,
+        generation: u64,
+        epoch: u64,
+        pointer: seat::Pointer,
+        ready: u64,
+        done: u64,
+    },
+    Direct {
+        frame: dispd::scanout::Frame,
+        woke: u64,
+        /// When `dispd` had sent its replies; zero until stamped.
+        replied: u64,
+        read: u64,
+        wrote: u64,
+        ready: u64,
+        done: u64,
+        shown: bool,
+    },
+}
+
+impl Trace {
+    fn write(&self, log: Handle) {
+        let _ = match self {
+            Trace::Plane {
+                op,
+                generation,
+                epoch,
+                pointer: p,
+                ready,
+                done,
+            } => debug_format(
+                log,
+                format_args!(
+                    "cursor plane {op} generation={generation} epoch={epoch} serial={} x={} y={} ready_ns={ready} done_ns={done}",
+                    p.serial, p.x, p.y
+                ),
+            ),
+            Trace::Direct {
+                frame: f,
+                woke,
+                replied,
+                read,
+                wrote,
+                ready,
+                done,
+                shown,
+            } => debug_format(
+                log,
+                format_args!(
+                    "direct generation={} epoch={} submission={} slot={} read={read} wrote={wrote} ready_ns={ready} done_ns={done} presented={shown}",
+                    f.generation, f.epoch, f.submission, f.slot
+                ),
+            )
+            .and_then(|()| {
+                // A log record holds at most LOG_TEXT_MAX bytes.
+                debug_format(
+                    log,
+                    format_args!(
+                        "returned epoch={} submission={} woke_ns={woke} replied_ns={replied}",
+                        f.epoch, f.submission
+                    ),
+                )
+            }),
+        };
+    }
+}
+
 impl Seat {
     fn read(
         &mut self,
@@ -117,7 +194,8 @@ impl Seat {
         post: bool,
         current: bool,
         presented: bool,
-        log: Option<Handle>,
+        log: bool,
+        woke: u64,
     ) -> Result<(), Status> {
         let (_, at) = self
             .submitted
@@ -130,17 +208,16 @@ impl Seat {
                 return Err(BAD_MESSAGE);
             }
             let p = self.copy.retire_post(f, at, now)?;
-            if let Some(log) = log
-                && (!self.sampled_post || p.serial.is_multiple_of(256))
-            {
+            if log && (!self.sampled_post || p.serial.is_multiple_of(256)) {
                 self.sampled_post = true;
-                let _ = debug_format(
-                    log,
-                    format_args!(
-                        "cursor plane post generation={} epoch={} serial={} x={} y={} ready_ns={at} done_ns={now}",
-                        p.generation, p.epoch, p.serial, p.x, p.y
-                    ),
-                );
+                self.traces.push(Trace::Plane {
+                    op: "post",
+                    generation: p.generation,
+                    epoch: p.epoch,
+                    pointer: p,
+                    ready: at,
+                    done: now,
+                });
             }
         } else {
             // Revocation also retires a Post's pointer, at the subsequent
@@ -149,24 +226,17 @@ impl Seat {
         }
         self.submitted = None;
         self.samples += 1;
-        if let Some(log) = log
-            && (self.samples == 1 || f.submission.is_multiple_of(256))
-        {
-            let _ = debug_format(
-                log,
-                format_args!(
-                    "direct generation={} epoch={} submission={} slot={} read={} wrote={} ready_ns={} done_ns={} presented={}",
-                    f.generation,
-                    f.epoch,
-                    f.submission,
-                    f.slot,
-                    self.copy.read_bytes,
-                    self.copy.written_bytes,
-                    at,
-                    now,
-                    shown
-                ),
-            );
+        if log && (self.samples == 1 || f.submission.is_multiple_of(256)) {
+            self.traces.push(Trace::Direct {
+                frame: f,
+                woke,
+                replied: 0,
+                read: self.copy.read_bytes,
+                wrote: self.copy.written_bytes,
+                ready: at,
+                done: now,
+                shown,
+            });
         }
         Ok(())
     }
@@ -419,6 +489,8 @@ impl Display {
             blocked: None,
             retry: 0,
             sampled_partial: false,
+            traces: Vec::new(),
+            traces_due: None,
         });
         Ok(Reply {
             bytes,
@@ -639,13 +711,14 @@ impl Display {
                     if self.settings.test_log_frames
                         && let Some(op) = op
                     {
-                        let _ = debug_format(
-                            self.log,
-                            format_args!(
-                                "cursor plane {op} generation={generation} epoch={epoch} serial={} x={} y={} ready_ns={ready} done_ns={now}",
-                                p.serial, p.x, p.y
-                            ),
-                        );
+                        s.traces.push(Trace::Plane {
+                            op,
+                            generation,
+                            epoch,
+                            pointer: p,
+                            ready,
+                            done: now,
+                        });
                     }
                 }
             }
@@ -660,7 +733,8 @@ impl Display {
                         post,
                         live == Some((f.generation, f.epoch)),
                         presented,
-                        self.settings.test_log_frames.then_some(self.log),
+                        self.settings.test_log_frames,
+                        self.output_woke_ns,
                     )
                     .is_err()
                 {
@@ -856,6 +930,38 @@ impl Display {
         });
         self.seat = None;
     }
+    /// Stamps the sampled lines whose replies `pump_seat` has just sent,
+    /// and writes them once [`TRACE_DELAY`] has passed.
+    pub(super) fn write_traces(&mut self) {
+        let Some(s) = &mut self.seat else { return };
+        if s.traces.is_empty() {
+            return;
+        }
+        let now = clock_get();
+        for t in &mut s.traces {
+            if let Trace::Direct { replied, .. } = t
+                && *replied == 0
+            {
+                *replied = now;
+            }
+        }
+        let due = *s.traces_due.get_or_insert(now.saturating_add(TRACE_DELAY));
+        if now >= due {
+            s.traces_due = None;
+            for t in s.traces.drain(..) {
+                t.write(self.log);
+            }
+        }
+    }
+
+    /// When pending sampled lines are due, as a port deadline.
+    pub(super) fn trace_deadline(&self) -> u64 {
+        self.seat
+            .as_ref()
+            .and_then(|s| s.traces_due)
+            .unwrap_or(WAIT_FOREVER)
+    }
+
     pub(super) fn pump_seat(&mut self) {
         let live = self.live_direct();
         if self.output.needs_fence(live) {

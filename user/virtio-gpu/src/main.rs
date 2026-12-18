@@ -58,6 +58,7 @@ struct Driver<'a> {
     queued_move: Option<Motion>,
     barrier: Option<Barrier>,
     metrics: Metrics,
+    report: Option<present::Report>,
 }
 
 fn region(Rect { x, y, w, h }: Rect) -> [u32; 4] {
@@ -344,18 +345,30 @@ impl Driver<'_> {
         self.io.arm(port)?;
         let mut stopping = false;
         loop {
-            let until = match self.io.next_wake()? {
-                Some(deadline) => deadline,
-                None if stopping => return Ok(()),
-                None => WAIT_FOREVER,
+            let until = match (self.io.next_wake()?, self.report_due()) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) if stopping => return Ok(()),
+                (None, None) => WAIT_FOREVER,
             };
             let packet = match port_wait(port, until) {
                 Ok(p) => p,
-                Err(Error::TimedOut) if self.io.deadline().is_some_and(|d| clock_get() < d) => {
-                    #[cfg(feature = "desktop-tests")]
-                    self.io.injection.timed_recheck();
-                    self.progress(server)?;
-                    continue;
+                Err(Error::TimedOut) => {
+                    let now = clock_get();
+                    let reported = self.report_due().is_some_and(|d| now >= d);
+                    if reported {
+                        self.flush_report();
+                    }
+                    if self.io.deadline().is_some_and(|d| now < d) {
+                        #[cfg(feature = "desktop-tests")]
+                        self.io.injection.timed_recheck();
+                        self.progress(server)?;
+                        continue;
+                    }
+                    if reported && self.io.deadline().is_none() {
+                        continue;
+                    }
+                    return Err(Error::TimedOut);
                 }
                 Err(e) => return Err(e),
             };
@@ -479,6 +492,7 @@ fn run(mut boot: sumi_rt::Bootstrap, log: Handle) -> Result<(), Error> {
         movement: None,
         queued_move: None,
         metrics: Metrics::default(),
+        report: None,
     };
     if let Err(e) = driver
         .io

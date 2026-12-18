@@ -264,11 +264,12 @@ def fence_samples(window, generation):
     # The driver has a private pool generation. Only the authenticated
     # bridge can relate it to the desktop epoch and submission.
     rows = trace_rows(window, {("windowd", "scene"), ("dispd", "direct"),
-                               ("gpu", "fence"), ("windowd", "lease")})
+                               ("gpu", "fence"), ("windowd", "lease"), ("dispd", "returned")})
     samples = []
     for (epoch, submission), stages in rows.items():
         if "fence" not in stages:
             continue
+        returned = stages.pop("returned", {})
         require(epoch and submission and len(stages) == 4, "incomplete fence trace")
         scene, direct, fence, lease = [stages[k] for k in ("scene", "direct", "fence", "lease")]
         require(scene.get("slot") in (0, 1) and fence.get("pool")
@@ -293,6 +294,16 @@ def fence_samples(window, generation):
             "driver_return": direct["done_ns"] - max(moved, fence["flushed_ns"]),
             "credit_return": lease["release_received_ns"] - direct["done_ns"],
         }
+        # Newer dispd runs add a returned line: the wake that delivered the
+        # driver's reply and the end of dispd's own replies. replied_ns is
+        # taken after the send, so windowd may already hold the credit;
+        # split only when the stamps are ordered.
+        woke, replied = returned.get("woke_ns"), returned.get("replied_ns")
+        finished = max(moved, fence["flushed_ns"])
+        if woke and replied and finished <= woke <= direct["done_ns"] <= replied:
+            stages_ns["driver_wake"] = woke - finished
+            stages_ns["dispd_handle"] = direct["done_ns"] - woke
+            stages_ns["dispd_reply"] = replied - direct["done_ns"]
         samples.append({**scene, **direct, **fence, **lease, "stages_ns": stages_ns})
     return samples
 

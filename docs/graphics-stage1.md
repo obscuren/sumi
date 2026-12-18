@@ -160,6 +160,26 @@ still wins pointer-only updates by about half again. **VirtIO and its
 cursor plane stay opt-in.** The emulator count of other sessions was not
 recorded for these series. Treat small differences as leads.
 
+**Repeat on the committed code.** The series was repeated on the final
+reviewed candidate (the code of commit `f4202733`), five runs each,
+alternating, with no other emulator running during any run:
+
+| Series | Rate/s (min–max) | CPU µs | Input to backend p50 / p95 / p99 / max µs |
+| --- | ---: | ---: | ---: |
+| Bochs, pointer-only | 800 (789–811) | 2,667 | 1,027 / 1,125 / 2,114 / 2,114 |
+| VirtIO plane, pointer-only | 550 (387–566) | 4,500 | 1,273 / 1,361 / 1,424 / 1,424 |
+| VirtIO soft, pointer-only | 531 (492–545) | 4,667 | 1,312 / 1,387 / 2,299 / 2,299 |
+| Bochs, mixed | 189 | 10,130 | 3,345 / 16,101 / 20,735 / 22,897 |
+| VirtIO plane, mixed | 459 | 5,450 | 1,339 / 2,301 / 4,005 / 4,144 |
+| VirtIO soft, mixed | 459 | 5,500 | 1,362 / 2,491 / 3,910 / 5,008 |
+
+Absolute figures are higher than in the first series because no other
+guest competed for the host. The ordering holds: the plane trims the
+pointer-only tail, mixed work is a tie, Bochs still leads pointer-only
+updates by about 45 %, and Bochs missed 16.67 ms on about 50 of each run's 1,000 mixed
+updates (255 of 5,000 in all) while VirtIO missed none. The runs are kept under
+`target/graphics-evidence/stage15/c1s-*`.
+
 **Where a move's time goes.** With the plane, a pointer-only update
 moves no pixels, and the device command itself is short. The traced
 driver averaged about 205 µs per `MOVE_CURSOR` from submission to used
@@ -169,21 +189,44 @@ about 830 µs from input receipt in `windowd` to a sent update and about
 input event from `dispd`, the scene update and the seat send. The second
 covers `dispd` receiving the pointer, validating the epoch, the request
 to the driver process, the virtqueue round trip and interrupt, and both
-replies. Most of the remaining time is IPC, scheduling and service wakeups.
+replies. Most of the remaining time is IPC, scheduling and service wakeups; the
+current traces cannot yet separate the three.
 It is not pixel work. Bochs does the whole pointer update inside `dispd` with
 a 1,848-byte CPU copy and no driver hop, which is why it remains faster
 here.
 
 **Stage split.** The report also splits the traced direct frames: the
-first and every 256th submission, three or four per run. For the cursor-plane
-mixed series the medians were 1,400 µs from scene snapshot to readiness,
-201 µs for dispatch to the driver, 309 µs for the transfer and 438 µs
-from the driver's start to completion of the flush and any joined move. These figures cover only the traced frames. On those
-frames the driver and `dispd` also write diagnostic log lines before
-replying. The return stages (driver to `dispd`, about 1.2 ms, and credit
-back to `windowd`, about 1.2 ms) are therefore inflated and are not
-representative of untraced frames. Medians over all frames (above) are
-the reliable end-to-end figures. Removing those hops is the subject of
+first and every 256th submission, three per run. These traces first came
+out badly inflated. The kernel writes every log line, user lines included,
+to serial synchronously and holds interrupts off on that core meanwhile
+(`kernel/src/klog.rs`). Under HVF each serial byte is a VM exit, so a
+traced frame's own diagnostic lines in the driver, `dispd` and `windowd`
+slowed the path being measured. Since 1.5.3 the driver and `dispd` keep
+a traced frame's lines for 5 ms, past its whole round trip (other
+summary lines stay immediate, as checks wait on them), and
+`windowd` writes its scene line together with the lease line when the
+credit returns. `dispd` also writes a `returned` line with the wake that
+delivered the driver's reply (`woke_ns`) and the time its own replies were
+sent (`replied_ns`).
+
+| Stage, cursor-plane mixed series (medians, µs) | Before the correction (15 frames) | After (9 frames) |
+| --- | ---: | ---: |
+| Scene snapshot to readiness | 1,240 | 688 |
+| Dispatch to the driver | 125 | 143 |
+| Transfer | 275 | 271 |
+| Driver start to flush and joined move | 350 | 345 |
+| Driver completion to `dispd` handling | 928 | 321 |
+| … of which the wake | — | 293 |
+| Handling to credit received by `windowd` | 1,019 | 526 |
+| … of which before `dispd`'s reply was sent | — | 435 |
+
+The "after" figures are from three runs on the corrected build (series
+`t4-mixed-plane-*`, no other emulator running). The all-frame medians above did not
+change (input to backend p50 1,340–1,359 µs, 453–460 updates/s), as
+expected: only traced frames were slowed. The remaining return costs are
+real. About 290 µs pass between the driver's reply and `dispd` waking,
+and about 430 µs between `dispd` retiring a frame and sending its credit.
+Removing those is the subject of
 [Stage 1.5.3](superpowers/plans/2026-12-16-sumi-graphics.md#153-presentation-pipeline-optimization).
 
 ## Evidence and reproduction

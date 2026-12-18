@@ -172,9 +172,9 @@ cover both response orders and blocked channels.
 
 Stage 1.5 adds an optional hardware pointer. It is off unless the
 disposable or interactive image is built with `SUMI_CURSOR=hardware` and
-`--gpu virtio`. The build then starts `dispd` with `cursor-plane`. Any
-other combination is refused before boot. `auto` and `software` keep the
-software pointer. A working cursor queue does not prove that the local
+`--gpu virtio`. The build then starts `dispd` with `cursor-plane`. `SUMI_CURSOR=hardware`
+with any other GPU, or an unknown value, is refused before boot. `auto`
+and `software` keep the software pointer. A working cursor queue does not prove that the local
 QEMU frontend draws the sprite, which is one reason the default stays off.
 
 * **Negotiation.** `dispd` offers [seat v4](../crates/sumi-proto/src/window/seat.rs)
@@ -198,7 +198,9 @@ QEMU frontend draws the sprite, which is one reason the default stays off.
   request transfers and flushes up to two damage rectangles and moves
   the cursor, then sends one completion. A successful `PostDone`
   releases both credits. Failures and staggered completions stay
-  separate.
+  separate. The joined reply is best effort: when the move and the
+  frame finish apart, `windowd` gets a `PointerDone` and a `DirectDone`
+  instead, so reports must not count every `Post` as one wakeup.
 * **Sparse damage (all direct frames).** Independently of the plane,
   every VirtIO direct frame may use `Pair` (`CAP_PAIR`) for two distant
   rectangles. The driver then transfers the two rectangles instead of
@@ -216,8 +218,10 @@ QEMU frontend draws the sprite, which is one reason the default stays off.
   declined reply. After a failed device command `dispd` revokes the old
   view before it routes any queued input, so that input never reaches the
   old desktop. The emergency console shortcut still works meanwhile.
-* **Fallback.** A refused or failed upload, an unsupported mode or a lost
-  device hides any old shape. `windowd` then repaints the software pointer
+* **Fallback.** A refused or failed upload or an unsupported mode hides
+  any old shape before the reply. On a lost device or driver no hide can
+  be acknowledged; the shape goes with the driver's disconnect handling
+  or the device reset while the display moves to the boot head. `windowd` then repaints the software pointer
   into the next frame. The fallback fixture refuses the replacement upload
   on purpose and checks that the software pointer appears.
 * **Device neutrality.** The interface is position, hotspot, a 64×64

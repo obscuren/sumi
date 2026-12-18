@@ -303,7 +303,7 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 
 **Areas** · `crates/sumi-proto/src/{scanout/pool,window/seat}.rs`, `crates/sumi-style/src/pointer.rs`, `crates/sumi-virtio/src/gpu/scanout.rs`, `user-std/dispd/src/{pointer,scanout,seat,program/desktop,program/output}.rs`, `user-std/windowd/src/{plane,damage,render,program}.rs`, `user/virtio-gpu/src/{main,present}.rs`.
 
-- [x] Negotiate the plane explicitly: seat protocol version 4 with a pointer feature bit, only when `dispd` was started with `cursor-plane` and the driver advertises a cursor. Older peers keep version 2 or 3 and the software pointer.
+- [x] Negotiate the plane explicitly: seat protocol version 4 with a pointer feature bit, only when `dispd` was started with `cursor-plane` and the driver advertises a cursor and a pool (`CAP_CURSOR`, `CAP_POOL`). Older peers keep version 2 or 3 and the software pointer.
 - [x] Keep position, appearance and hotspot independent of desktop frames. One pointer credit, separate from frame credit. A pointer acknowledgement never retires an image or completes an application frame.
 - [x] Coalesce movement. `windowd` samples the desired cursor from the live scene whenever the credit returns. A move that also has a frame ready travels in one packet and may complete with one message.
 - [x] Fall back to the software pointer automatically on a refused or failed cursor command, an unsupported mode, a stale epoch or a lost device. Hide the hardware shape before the software pointer appears.
@@ -317,7 +317,7 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 
 ### 1.5.3 Presentation pipeline optimization
 
-- [ ] Correct the stage tracing first: write the sampled diagnostic lines after the driver and `dispd` replies, so traced frames represent untraced ones.
+- [x] Correct the stage tracing first: write the sampled diagnostic lines after the driver and `dispd` replies, so traced frames represent untraced ones. Writing after the reply was not enough. The kernel's serial log is synchronous with interrupts off, so the driver and `dispd` now hold a traced frame's lines for 5 ms, and `windowd` writes its scene line with the lease. `dispd` adds a `returned` line that splits the return into wake, handling and reply. Traced return stages fell from about 1 ms each to 321 µs and 526 µs.
 - [ ] Remove avoidable IPC round trips, wakeups, redundant completions, resource switches and full-frame flushes on the direct path. Measure each removal on its own.
 - [ ] Provide real double buffering: paint the next image while the previous one is with the device, without extra copies or a stall when both slots are busy.
 
