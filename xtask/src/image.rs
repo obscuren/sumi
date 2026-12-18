@@ -1004,6 +1004,7 @@ pub fn seed_of(initrd: &[u8]) -> Result<crate::kura::Seed, String> {
             hashes: text(crate::accounts::HASHES)?,
         },
         console_conf: file("etc/console.conf")?,
+        applications: Vec::new(),
     })
 }
 
@@ -1152,8 +1153,14 @@ fn compile_with(
     let made_sys = system_data(root, which)?;
     let interactive = accounts == crate::accounts::Source::GraphicalOwner;
     let initrd = ramdisk(root, &programs, which, interactive, &made)?;
-    validate_desktop(which, &initrd, &made_sys, crate::guest::Guest::X86, interactive)?;
-    let sys = sys_files(
+    validate_desktop(
+        which,
+        &initrd,
+        &made_sys,
+        crate::guest::Guest::X86,
+        interactive,
+    )?;
+    let mut sys = sys_files(
         &sys_programs,
         &made_sys,
         holds_c_library(which, ktest)
@@ -1162,13 +1169,40 @@ fn compile_with(
             .as_ref(),
     )
     .map_err(|e| format!("the {which:?} image: {e}"))?;
+    let seed = desktop_seed(
+        root,
+        crate::guest::Guest::X86,
+        interactive,
+        &initrd,
+        &mut sys,
+    )?;
     Ok(Image {
         guest: crate::guest::Guest::X86,
         kernel,
-        seed: seed_of(&initrd)?,
+        seed,
         initrd,
         sys: holds_sys(which, ktest).then_some(sys),
     })
+}
+
+/// Keep the install source on /sys for existing disks. Only a new disk receives
+/// the installed copy, so refreshing /sys never overwrites or restores an app.
+pub(crate) fn desktop_seed(
+    root: &Path,
+    guest: crate::guest::Guest,
+    interactive_graphical: bool,
+    initrd: &[u8],
+    sys: &mut Vec<SysFile>,
+) -> Result<crate::kura::Seed, String> {
+    let mut seed = seed_of(initrd)?;
+    if interactive_graphical {
+        seed.applications = crate::sdk::editor_files(root, guest, false)?;
+        sys.extend(seed.applications.iter().cloned().map(|mut file| {
+            file.path.insert_str(0, "share/applications/");
+            file
+        }));
+    }
+    Ok(seed)
 }
 
 /// The files xtask makes for a ramdisk: the accounts files of `accounts`
@@ -1659,6 +1693,34 @@ mod tests {
             archive.find("private/accountd/hashes"),
             Some(&b"root:\n"[..])
         );
+    }
+
+    /// Only interactive graphical images seed Edit, and its /sys install source
+    /// holds the same bytes as the seeded copy.
+    #[test]
+    #[ignore = "builds the real editor with both guest toolchains"]
+    fn desktop_editor_bundles() {
+        use crate::guest::Guest;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
+        let bytes = ramdisk(&root, &[], Ramdisk::Login, false, &made).unwrap();
+        for guest in [Guest::Arm, Guest::X86] {
+            let mut sys = Vec::new();
+            let scripted = desktop_seed(&root, guest, false, &bytes, &mut sys).unwrap();
+            assert!(scripted.applications.is_empty() && sys.is_empty());
+            let seed = desktop_seed(&root, guest, true, &bytes, &mut sys).unwrap();
+            for (path, mode) in [
+                ("Edit.app/app.toml", 0o644),
+                ("Edit.app/bin/Edit", 0o755),
+                ("Edit.app/resources/icon.svg", 0o644),
+            ] {
+                let file = seed.applications.iter().find(|f| f.path == path).unwrap();
+                assert_eq!(file.mode, mode);
+                assert!(!file.data.is_empty());
+                let source = format!("share/applications/{path}");
+                assert!(sys.iter().any(|f| f.path == source && f.data == file.data));
+            }
+        }
     }
 
     /// Phase 10 stage 3, decision C6: a disk's seed is the image's own files, read from its

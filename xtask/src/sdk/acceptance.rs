@@ -92,36 +92,6 @@ executable = "bin/glaze"
     Ok(files)
 }
 
-fn editor_files(root: &Path, guest: Guest, slow: bool) -> Result<Vec<image::SysFile>, String> {
-    let project = root.join("apps/Edit");
-    let tools = std_toolchain::ensure_for(root, guest)?;
-    let out = project.join(if slow { "target/slow-storage" } else { "target" });
-    let mut build = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out);
-    if slow {
-        build.args(["--features", "slow-storage-test"]);
-    }
-    let status = build
-        .args(["--bin", "Edit", "--locked"])
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("Edit build failed: {status}"));
-    }
-    let binary = out.join(format!("{}-unknown-sumi/release/Edit", guest.name()));
-    Ok(super::package::collect(&project, "Edit", &binary, guest)?
-        .into_iter()
-        .map(|(path, data)| image::SysFile {
-            path: format!("share/test/Edit.app/{path}"),
-            mode: if path.starts_with("bin/") {
-                0o755
-            } else {
-                0o644
-            },
-            data,
-        })
-        .collect())
-}
-
 pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), String> {
     use qemu::Step::*;
     ENABLED
@@ -136,7 +106,11 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let memory = crate::desktop_memory::selected();
     let slow = editor && std::env::var("SUMI_EDIT_SLOW_IO").as_deref() == Ok("1");
     if editor {
-        sys.extend(editor_files(root, guest, slow)?);
+        let mut files = super::editor_files(root, guest, slow)?;
+        for file in &mut files {
+            file.path.insert_str(0, "share/test/");
+        }
+        sys.extend(files);
     }
     if !editor || memory == crate::desktop_memory::Memory::EightGiB {
         sys.extend(fixtures(root, guest, &dir, editor)?);

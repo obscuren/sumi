@@ -75,6 +75,8 @@ const PUBLIC_FILE: Owner = Owner {
 pub struct Seed {
     pub accounts: crate::accounts::Files,
     pub console_conf: Vec<u8>,
+    /// Validated bundle files relative to /applications, for new disks only.
+    pub applications: Vec<crate::image::SysFile>,
 }
 
 /// A disk in a file on the Mac.
@@ -762,6 +764,35 @@ fn write_seed<D: Disk>(pool: &mut Pool<D>, seed: &Seed, now_ns: u64) -> Result<(
         pool.write(vol, obj, 0, data, now_ns)
             .map_err(|e| format!("{at}/{name}: {e:?}"))?;
     }
+    // This volume is new. Create only the supplied files, in the same commit
+    // as the account seed. Never reconcile /applications on an existing disk.
+    let apps = pool
+        .volume("applications")
+        .map_err(|e| format!("volume applications: {e:?}"))?
+        .ok_or("volume applications: missing")?;
+    for file in &seed.applications {
+        let mut parent = ROOT_OBJ;
+        let mut parts = file.path.split('/');
+        let name = parts.next_back().ok_or("missing app filename")?;
+        let error = |e| format!("applications/{}: {e:?}", file.path);
+        for dir in parts {
+            parent = match pool.lookup(apps, parent, dir.as_bytes()).map_err(error)? {
+                Some(obj) => obj,
+                None => pool
+                    .create(apps, parent, dir.as_bytes(), ObjKind::Dir, SYS_DIR, now_ns)
+                    .map_err(error)?,
+            };
+        }
+        let owner = Owner {
+            mode: u32::from(file.mode),
+            ..PUBLIC_FILE
+        };
+        let obj = pool
+            .create(apps, parent, name.as_bytes(), ObjKind::File, owner, now_ns)
+            .map_err(error)?;
+        pool.write(apps, obj, 0, &file.data, now_ns)
+            .map_err(error)?;
+    }
     Ok(())
 }
 
@@ -1117,6 +1148,7 @@ mod tests {
     fn seed() -> Seed {
         Seed {
             accounts: crate::accounts::files(&[], || [5; 16]).unwrap(),
+            applications: Vec::new(),
             console_conf: b"timezone = UTC0\n".to_vec(),
         }
     }
@@ -1127,6 +1159,7 @@ mod tests {
         let accounts = crate::accounts::read(&root.join(crate::accounts::TEST)).unwrap();
         Seed {
             accounts: crate::accounts::files(&accounts, || [5; 16]).unwrap(),
+            applications: Vec::new(),
             console_conf: b"# the image's\ntimezone = UTC0\n".to_vec(),
         }
     }
@@ -1316,6 +1349,35 @@ mod tests {
             .into_iter()
             .find(|(n, _)| n == name)
             .map(|(_, k)| k)
+    }
+
+    /// Applications reach a new disk once: a later seed or /sys sync changes nothing.
+    #[test]
+    fn desktop_applications_are_seeded_only_once() {
+        let p = temp("desktop-apps");
+        let mut initial = seed();
+        initial.applications = vec![
+            sys_file("Edit.app/app.toml", 0o644, b"manifest"),
+            sys_file("Edit.app/bin/Edit", 0o755, &bytes(300_000, 3)),
+            sys_file("Edit.app/resources/icon.svg", 0o644, b"icon"),
+        ];
+        make_image(&p, KURA_DISK_BYTES, false, 1, &initial).unwrap();
+        let mut later = seed();
+        later.applications = vec![sys_file("Edit.app/bin/Edit", 0o755, b"replacement")];
+        make_image(&p, KURA_DISK_BYTES, false, 2, &later).unwrap();
+        sync_sys(&p, &sys_list(), 3).unwrap();
+        let got = tree(&p, "applications");
+        assert_eq!(files_of(&got).len(), initial.applications.len());
+        for file in initial.applications {
+            let item = &got[&file.path];
+            assert!(item.data == file.data);
+            assert_eq!(
+                (item.st.uid, item.st.gid, item.st.mode),
+                (0, 0, u32::from(file.mode))
+            );
+        }
+        assert!(check_image(&p).unwrap().is_clean());
+        std::fs::remove_file(p).unwrap();
     }
 
     /// Phase 10 stage 4, Task 6: a new pool's `sys` gets every file of the list, with its bytes

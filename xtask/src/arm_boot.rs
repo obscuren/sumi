@@ -566,7 +566,7 @@ pub fn launch(
     private_dir(&dir)?;
     let esp = kernel(root, &dir, false)?;
     let _c_lock = crate::lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
-    let (initrd, sys) = image::arm_files(root, which, !headless)?;
+    let (initrd, mut sys) = image::arm_files(root, which, !headless)?;
     drop(_c_lock);
     let io = |e: std::io::Error| e.to_string();
     let initrd_file = esp.join("boot/sumi.initrd");
@@ -583,7 +583,13 @@ pub fn launch(
         image::limine_conf(&boot_args, None),
     )
     .map_err(io)?;
-    let seed = image::seed_of(&initrd)?;
+    let seed = image::desktop_seed(
+        root,
+        crate::guest::Guest::Arm,
+        which == image::Ramdisk::Graphical && !headless,
+        &initrd,
+        &mut sys,
+    )?;
     // Separate interactive and automated account sets. Never refresh an x86 disk.
     let state = match (build_only, headless, console) {
         (true, _, _) => dir.join("build"),

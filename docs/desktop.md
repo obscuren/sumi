@@ -210,7 +210,20 @@ and Suzuri remain copy-only.
 
 ## Install and open an application
 
-Start Suzuri with Super+Enter. In Fude, use the path to a bundle already
+On a fresh interactive desktop disk, press Super+Space, type `Sumi Edit`
+and press Enter. You can also run `app run --system Edit` in Suzuri
+(Super+Enter). The system copy lives in `/applications/Edit.app`.
+
+Rebuilding refreshes the install source on `/sys` and leaves installed apps
+alone. On an existing disk without Edit, run the following in Suzuri after
+booting the updated desktop image.
+
+```sh
+app install /sys/share/applications/Edit.app
+app run --home Edit
+```
+
+For a local installation, use the path to a copy already
 on the guest. The example assumes a copy in the current directory.
 
 ```sh
