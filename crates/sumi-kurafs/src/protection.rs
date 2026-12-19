@@ -18,6 +18,18 @@ use crate::{
     pool::checked_header,
 };
 
+/// The validated wall time a policy or conversion change is dated with, or
+/// none. kurafsd passes 0 for an unset clock or one behind its mark; a time
+/// before 2000 dates nothing, so the change keeps the last commit's time and
+/// leaves the commit clock alone. Taken as `Some(0)` it would become the clock
+/// the next raw commit counts from, and that commit would jump by its whole
+/// raw time (`record_time`: a jump costs one step).
+fn wall_stamp(now: u64) -> Option<u64> {
+    (crate::snapshot::timing::START..u64::MAX)
+        .contains(&now)
+        .then_some(now)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopyPolicy {
     pub volume: [u8; 16],
@@ -82,7 +94,7 @@ impl<D: Disk> Pool<D> {
 
         // The descriptor is pool metadata. A refused change must not
         // spend the freeing margin or trigger early expiry of old roots.
-        self.publish_verified(Some(now), None, |p| {
+        self.publish_verified(wall_stamp(now), None, |p| {
             p.store
                 .space_mut()
                 .reserve_quiet(Need::call(0, 0), Purpose::Normal)?;

@@ -101,7 +101,7 @@ impl<D: Disk> Pool<D> {
             extents: 0,
             bytes: 0,
         };
-        self.publish_verified(Some(now), None, |p| {
+        self.publish_verified(super::wall_stamp(now), None, |p| {
             p.stage_conversion(v, Some(record), Purpose::Normal)?;
             Ok(None)
         })?;
@@ -133,7 +133,7 @@ impl<D: Disk> Pool<D> {
             ConversionAction::Cancel => None,
             _ => return Err(Error::Invalid),
         };
-        self.publish_verified(Some(now), None, |p| {
+        self.publish_verified(super::wall_stamp(now), None, |p| {
             p.stage_conversion(
                 v,
                 next,
@@ -192,5 +192,7 @@ impl Pool<Trial<'_>> {
     }
 }
 
+#[cfg(all(test, feature = "stage6-fixtures"))]
+mod stamp_tests;
 #[cfg(all(test, feature = "stage6-fixtures"))]
 mod tests;

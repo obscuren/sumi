@@ -362,16 +362,23 @@ Open, to settle before 6I closes:
   qualification row I07): no guest test yet records a health event,
   delivers a notice at login, retries an acknowledgement or shows the
   read-only warning through `kurafsd`'s main loop.
-- Owner question: immediate alerts. Item 3 and the design (Q9–Q10: an
-  "Immediate private owner notice" and a system-wide read-only warning)
-  ask for alerts at once; 6I-8 delivers a notice at the owner's next login
-  or shell start, and the warning only through `kura status`. Should
-  notices and the warning be pushed live, for example through a `dispd` or
-  `fude` prompt?
-- Owner question (design Q10): should a read-only mount keep in-memory
-  integrity evidence at all? Today it records none (K-I1 gaps); the
-  store's read-only flag also marks trial pools and recovery views, so it
-  would need a mount-mode flag.
+- Owner rulings, 2026-12-19:
+  - (a) Immediate alerts: deliver at once, as ZFS's zed does. Pool and
+    device events (the pool turning Degraded or Failed, the read-only
+    warning, unrecoverable damage) alert the administrator immediately,
+    at most one alert per event class per pool per hour. Owner file
+    notices stay, and delivery at login or shell start stays as the
+    catch-up. A coming 6I step, not built yet (6I-8 delivers only at
+    login and shows the warning only through `kura status`).
+  - (b) A read-only mount keeps its health findings in memory (design
+    Q10). A coming 6I step: today it records none (K-I1 gaps), and the
+    store's read-only flag also marks trial pools and recovery views, so
+    it needs a mount-mode flag.
+  - (c) A completed `kura check` that finds faults turns the pool
+    Degraded. A coming 6I step.
+  - (d) Scrub as ZFS does: only a clean scrub clears the known-fault mark;
+    a verified repair does not. This is the current behaviour (K-I2,
+    Known faults).
 - Restart-durable retries and owed acknowledgements, saved-version
   notices and history, code 22 on the shipped service, and `fude` and
   `dispd` display (K-I3 gaps).
