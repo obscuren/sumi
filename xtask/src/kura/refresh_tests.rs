@@ -1,7 +1,9 @@
 //! 6J-1 (owner ruling Q1): an interactive launch refreshes the sealed `sys` of an existing,
 //! safe run disk, writes nothing else, and leaves every unsafe or missing disk untouched.
 use super::attach_tests::{damage, snapshot};
-use super::tests::{Item, add_home_file, assert_sys_is, seed, stage3_image, sys_list, tree};
+use super::tests::{
+    Item, add_home_file, assert_sys_is, seed, stage3_image, strip_install_bit, sys_list, tree,
+};
 use super::*;
 
 fn dir(name: &str) -> PathBuf {
@@ -362,4 +364,28 @@ fn a_degraded_pool_is_refreshed_and_keeps_its_fault_mark() {
     assert_sys_is(&path, &files);
     assert!(open_pool(&path, Mode::ReadOnly).unwrap().fault_recorded());
     fs::remove_dir_all(&root).unwrap();
+}
+
+/// Owner ruling Q10 on the launch path: `run` on a disk from before the installation record
+/// (6L-1) writes nothing, and its reason says how to recreate the disk, without the path the
+/// launcher line already names.
+#[test]
+fn a_disk_from_before_the_record_is_kept_and_the_reason_says_how_to_recreate_it() {
+    let root = dir("predates");
+    let path = run_disk_path(&root);
+    make_image(&path, 40 << 20, true, 1, &seed()).unwrap();
+    strip_install_bit(&path);
+    let before = fs::read(&path).unwrap();
+    let why = match refresh_sys(&path, &sys_list(), 3) {
+        Refresh::Unsafe(why) => why,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        why.starts_with("the pool predates the installation record"),
+        "{why}"
+    );
+    assert!(why.contains("move it to a safe place first"), "{why}");
+    assert!(why.contains("`cargo xtask kura-image`"), "{why}");
+    assert!(!why.contains(&path.display().to_string()), "{why}");
+    assert!(fs::read(&path).unwrap() == before);
 }

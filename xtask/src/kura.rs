@@ -321,8 +321,11 @@ pub fn refresh_sys(path: &Path, files: &[crate::image::SysFile], now: u64) -> Re
     };
     let plain = |e: PoolError| match e {
         PoolError::NotKura(_) => "it is not a Kura disk".to_string(),
-        PoolError::Unsupported(_) => {
-            "this build cannot read its format revision or features".to_string()
+        // The open's own text, without the path the launcher line already names: a pool
+        // from before the installation record says how to recreate it (owner ruling Q10).
+        PoolError::Unsupported(inner) => {
+            let shown = format!("{}: ", path.display());
+            inner.strip_prefix(&shown).unwrap_or(&inner).to_string()
         }
         // The inner text names what failed (a purge guard shows as damage at its fence
         // block); only a resumable purge is finished by the guest.
@@ -1285,27 +1288,31 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
     }
 
+    /// Makes the pool at `p` look made before the installation record (6L-1): bit 1 cleared
+    /// on every commit slot of both rings.
+    pub(super) fn strip_install_bit(p: &Path) {
+        use sumi_kurafs::format::{Slot, install::INSTALL_INCOMPAT};
+        let mut part = pool_partition(p, Mode::ReadWrite).unwrap();
+        let page = sumi_kurafs::BLOCK as u64;
+        let n = part.size() / page;
+        for at in (1..=74).chain(n - 75..=n - 2) {
+            let mut b = [0; sumi_kurafs::BLOCK];
+            part.read(at * page, &mut b).unwrap();
+            if let Ok(mut slot) = Slot::decode(&b) {
+                slot.incompat &= !INSTALL_INCOMPAT;
+                part.write(at * page, &slot.encode().unwrap()).unwrap();
+            }
+        }
+        part.flush().unwrap();
+    }
+
     /// Owner ruling Q10: a disk from before the installation record is
     /// refused with the way to recreate it, and nothing touches it.
     #[test]
     fn a_disk_from_before_the_installation_record_is_refused_and_kept() {
-        use sumi_kurafs::format::{Slot, install::INSTALL_INCOMPAT};
         let p = temp("predates");
         make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed()).unwrap();
-        {
-            let mut part = pool_partition(&p, Mode::ReadWrite).unwrap();
-            let page = sumi_kurafs::BLOCK as u64;
-            let n = part.size() / page;
-            for at in (1..=74).chain(n - 75..=n - 2) {
-                let mut b = [0; sumi_kurafs::BLOCK];
-                part.read(at * page, &mut b).unwrap();
-                if let Ok(mut slot) = Slot::decode(&b) {
-                    slot.incompat &= !INSTALL_INCOMPAT;
-                    part.write(at * page, &slot.encode().unwrap()).unwrap();
-                }
-            }
-            part.flush().unwrap();
-        }
+        strip_install_bit(&p);
         let before = std::fs::read(&p).unwrap();
         let e = make_image(&p, KURA_DISK_BYTES, false, 2_000_000_000, &seed()).unwrap_err();
         assert!(e.contains("predates the installation record"), "{e}");

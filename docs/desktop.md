@@ -33,7 +33,8 @@ to `run/disk.img` or `run/aarch64/disk.img`.
 On a healthy run disk, `run` first brings the sealed `/sys` up to the new build
 (all or nothing, before QEMU starts, and silently when it is already current).
 If the disk has a Kura partition but this build cannot open it, `run` leaves it
-in place, prints that `/sys` was not refreshed, and attaches it as found for the guest to handle. With QEMU stopped, use `cargo xtask kura-check
+in place, prints that `/sys` was not refreshed and why (for a pool from before the
+installation record, how to recreate the disk), and attaches it as found for the guest to handle. With QEMU stopped, use `cargo xtask kura-check
 run/disk.img` on x86 or `cargo xtask kura-check run/aarch64/disk.img` on ARM for a read-only check. For a fresh development pool, move
 the original disk to a safe location first. `run` never makes a disk: with none
 at that path it attaches nothing and prints how to make one (`cargo xtask
