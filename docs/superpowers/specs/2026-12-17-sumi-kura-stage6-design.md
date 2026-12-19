@@ -168,6 +168,18 @@ changes separately. Exclude self-generated progress churn from the completion
 criterion while checking its records on read. Restart and cancellation leave
 incomplete evidence visibly incomplete.
 
+Owner rulings (2026-12-18) for the maintenance service. Service storage
+stays out: `kura set copies`, `kura protect` and the protection preview
+refuse every volume that is not ordinary file storage (service volumes by
+kind or name, and the sealed system image). Pool state is public but
+redacted: any user reads the Q3 state word and whether writes are refused,
+with no paths and no counts; administrators read the details through the
+approved `kura status`, where coverage, last-scrub age and lost integrity
+evidence are separate fields and never a state of their own. `kura check`
+needs the CLI attached: each poll extends it, and an abandoned check expires
+and releases its pin. On a read-only mount it holds no pin at all, so a
+diagnosis runs exactly when writes are unsafe.
+
 ## Q9–Q10 · Integrity evidence and privacy
 
 Expose `INTEGRITY` through the file service on a currently authorized

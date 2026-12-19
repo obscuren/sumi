@@ -1,8 +1,9 @@
 //! Retire private evidence with its authority: a removed volume takes
 //! all of its rows, and a purge every row of a selected object, in the
 //! same commit. None selects an entire volume. The loss filter holds
-//! only hashed identities and stays until a clean scrub retires it.
-use super::TY_INTEGRITY;
+//! only hashed identities and stays until a clean scrub retires it. A
+//! retired finding sets the known-fault mark at the next commit (fault.rs).
+use super::{TY_INTEGRITY, unresolved::finding};
 use crate::{Disk, Error, ObjId, Pool, VolId, allocator::Need, format::Key};
 use alloc::{collections::BTreeSet, vec::Vec};
 
@@ -46,13 +47,17 @@ impl<D: Disk> Pool<D> {
             .copied()
             .filter(|&(v, obj)| selected(VolId(v), obj))
             .collect();
+        let mut known = false;
         for (v, obj) in keys {
             let key = Key {
                 obj: v,
                 ty: TY_INTEGRITY,
                 off: obj,
             };
-            let expected = rows.remove(&(v, obj)).ok_or(Error::Invalid)?.encode()?;
+            let row = rows.remove(&(v, obj)).ok_or(Error::Invalid)?;
+            // Kept roots may still hold its damage: the fault mark keeps it known.
+            known |= finding(&row);
+            let expected = row.encode()?;
             if self
                 .pool_tree
                 .remove(&mut self.cache, &mut self.store, &key)?
@@ -60,6 +65,9 @@ impl<D: Disk> Pool<D> {
             {
                 return Err(Error::Invalid);
             }
+        }
+        if known {
+            self.store.integrity.set_fault();
         }
         self.store
             .integrity

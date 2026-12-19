@@ -56,6 +56,16 @@ pub(crate) struct Queue {
     // A worker must never transfer a proof between two mounts, even if
     // both show an identical cut, pointer, request and pool identity.
     session: Option<Arc<()>>,
+    // A refusal, or a fault no live-file row can carry, arrived since the
+    // known-fault mark last recorded one (integrity/fault.rs).
+    noted: bool,
+    // How many times the pending list went from empty to non-empty: the
+    // service's wait for the worker belongs to one such filling.
+    fills: u64,
+}
+
+fn unattributed(f: &ReplicaFinding) -> bool {
+    f.file.is_none_or(|file| file.snapshot.is_some())
 }
 
 impl Queue {
@@ -78,7 +88,11 @@ impl Queue {
                 self.refuse(retired.finding);
             }
             if !self.pending.is_empty() {
+                // A dropped request was a known fault that nothing else may
+                // carry (a dirty file's or a preview's read, a conversion's
+                // observation): the known-fault mark must (integrity/fault.rs).
                 self.pending.clear();
+                self.noted = true;
                 self.require_rescan();
             }
         }
@@ -116,6 +130,7 @@ impl Queue {
             return;
         }
         if self.refused.len() == LIMIT {
+            self.noted = true;
             // Too many unrecoverable targets. Keep the queue drainable
             // and leave coverage incomplete instead. A clean scan or a
             // finished scrub admits new findings again.
@@ -124,9 +139,13 @@ impl Queue {
             return;
         }
         self.common_epoch = self.epoch;
+        self.noted |= unattributed(&observed);
         if self.pending.len() == LIMIT {
             self.require_rescan();
         } else {
+            if self.pending.is_empty() {
+                self.fills = self.fills.wrapping_add(1);
+            }
             self.pending.push_back(observed);
         }
     }
@@ -144,6 +163,7 @@ impl Queue {
     }
 
     fn refuse(&mut self, site: ReplicaFinding) {
+        self.noted = true;
         self.require_rescan();
         self.pending.retain(|f| !same_site(f, &site));
         if let Some((prior, last)) = self.refused.iter_mut().find(|(f, _)| same_site(f, &site)) {
@@ -229,8 +249,48 @@ impl Queue {
         })
     }
 
+    /// Bumped each time the pending list goes from empty to non-empty.
+    pub(crate) fn fills(&self) -> u64 {
+        self.fills
+    }
+
+    /// Start over when the cut cannot be named. The count of fillings goes
+    /// on, so no filling's number repeats, and a pending or refused request
+    /// it drops is a known fault the mark must carry (integrity/fault.rs).
+    pub(crate) fn reset(&mut self) {
+        let fills = self.fills;
+        let noted = self.noted || !self.pending.is_empty() || !self.refused.is_empty();
+        *self = Self::default();
+        self.fills = fills;
+        self.noted = noted;
+        self.require_rescan();
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// A pending request no live-file evidence row can carry: metadata,
+    /// or a read through a snapshot. The known-fault mark records it.
+    pub(crate) fn unattributed(&self) -> bool {
+        self.pending.iter().any(unattributed)
+    }
+
+    /// A refusal, an unattributed fault or a dropped request arrived since
+    /// `fault_saved`.
+    pub(crate) fn fault_noted(&self) -> bool {
+        self.noted
+    }
+
+    /// A known-fault mark at or after the current commit records them.
+    pub(crate) fn fault_saved(&mut self) {
+        self.noted = false;
+    }
+
+    /// Targets whose proof found no safe repair, kept until a finished
+    /// scrub or a clean scan retries them.
+    pub(crate) fn refused(&self) -> usize {
+        self.refused.len()
     }
 
     /// Draining the queue or publishing a new cut cannot restore lost coverage.
@@ -302,6 +362,30 @@ mod tests {
         length: 8192,
         snapshot: None,
     };
+
+    #[test]
+    fn a_reset_keeps_its_fillings_and_notes_what_it_drops() {
+        let mut q = Queue::default();
+        q.bind(CUT);
+        q.reset();
+        assert!(!q.fault_noted() && q.needs_rescan(), "nothing dropped");
+        q.bind(CUT);
+        q.observe(PTR, FAULT, Some(FILE));
+        assert!(!q.fault_noted());
+        let fills = q.fills();
+        q.reset();
+        assert_eq!((q.len(), q.fills()), (0, fills));
+        assert!(q.fault_noted());
+        q.fault_saved();
+        q.bind(CUT);
+        q.observe(PTR, FAULT, Some(FILE));
+        let consumed = q.pop().unwrap();
+        q.defer(consumed);
+        assert_eq!((q.len(), q.refused()), (0, 1));
+        q.fault_saved();
+        q.reset();
+        assert!(q.fault_noted(), "a refusal it drops");
+    }
 
     #[test]
     fn only_a_consumed_or_retired_request_is_refused_until_a_retry() {

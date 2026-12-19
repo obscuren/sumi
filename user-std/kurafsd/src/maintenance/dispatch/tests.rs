@@ -9,6 +9,7 @@ use sumi_kurafs::{
 // Topic files reuse the helpers and the shared fake disk below.
 mod budget;
 mod contention;
+mod hold;
 mod manual;
 mod wall;
 

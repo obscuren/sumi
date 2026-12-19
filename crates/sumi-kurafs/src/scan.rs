@@ -1,4 +1,13 @@
 //! A pinned scan proves one durable cut, excluding later commits.
+//!
+//! On a read-only mount nothing commits, releases or reuses blocks, so the
+//! selected cut stays intact without a scrub pin: the scan holds none and
+//! never blocks a scrub. It stays valid only while the pool neither fails
+//! nor moves to another commit. This is what lets a strictly read-only
+//! diagnosis (`kura check`, design Q3 and Q6) run when writes are unsafe.
+//! The caller passes the read-only mount itself, never a read-only view of
+//! a pool another writer still advances (a recovery or repair view): the
+//! mode alone cannot tell the two apart.
 use crate::{
     BLOCK, CheckReport, CheckSteps, Disk, DiskError, Error, Mode, Pool,
     format::{Label, Slot},
@@ -103,7 +112,9 @@ impl<D: Disk> Disk for Reader<D> {
 }
 
 struct Job {
-    pin: ScrubPin,
+    /// None on a read-only mount, which keeps `commit` selected.
+    pin: Option<ScrubPin>,
+    commit: u64,
     slots: Rc<RefCell<Slots>>,
     future: Pin<Box<dyn Future<Output = Result<Observation, Error>>>>,
 }
@@ -114,6 +125,17 @@ struct Job {
 pub struct Scan {
     job: Option<Job>,
 }
+impl Job {
+    fn valid<D: Disk>(&self, pool: &Pool<D>) -> bool {
+        match &self.pin {
+            Some(pin) => pin.valid(pool),
+            None => {
+                !pool.failed && pool.mode() == Mode::ReadOnly && pool.last_commit() == self.commit
+            }
+        }
+    }
+}
+
 impl Scan {
     pub fn step<D: Disk + Clone + 'static>(
         &mut self,
@@ -123,13 +145,18 @@ impl Scan {
         if !(1..=CheckSteps::MAX_BUDGET).contains(&budget) {
             return Err(Error::Invalid);
         }
-        if self.job.as_ref().is_some_and(|job| !job.pin.valid(pool)) {
+        if self.job.as_ref().is_some_and(|job| !job.valid(pool)) {
             self.job = None;
             return Err(Error::Busy);
         }
         if self.job.is_none() {
-            let pin = pool.pin_scrub()?;
+            let pin = if pool.mode() == Mode::ReadOnly && !pool.failed {
+                None
+            } else {
+                Some(pool.pin_scrub()?)
+            };
             let cut = Cut::of(pool)?;
+            let commit = cut.commit;
             let slots = Rc::new(RefCell::new(Slots::new()));
             let label = pool.label;
             let ring = pool.ring.clone();
@@ -149,6 +176,7 @@ impl Scan {
             });
             self.job = Some(Job {
                 pin,
+                commit,
                 slots,
                 future: Box::pin(async move {
                     let observed =
@@ -181,7 +209,7 @@ impl Scan {
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..budget {
             if let Poll::Ready(result) = job.future.as_mut().poll(&mut cx) {
-                let valid = job.pin.valid(pool);
+                let valid = job.valid(pool);
                 self.job = None;
                 return if valid {
                     result.map(Some)

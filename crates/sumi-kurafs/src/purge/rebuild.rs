@@ -211,7 +211,8 @@ pub(super) fn stage<D: Disk>(
     if !cuts.is_empty() {
         return Err(Error::Invalid);
     }
-    // A trial commit skips the hook. Name unsaved evidence here.
+    // A trial commit skips the hook. Name unsaved evidence and known faults here.
     p.grow_unsaved()?;
+    p.stage_fault()?;
     p.commit(now)
 }

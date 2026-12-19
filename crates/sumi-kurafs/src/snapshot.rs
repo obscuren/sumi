@@ -127,6 +127,8 @@ pub(crate) struct Records {
     pub(crate) integrity: BTreeMap<(u64, u64), crate::integrity::IntegrityRecord>,
     pub(crate) integrity_loss: Option<crate::integrity::Loss>,
     pub(crate) integrity_unsaved: Option<crate::integrity::Unsaved>,
+    /// The commit of the known-fault mark at (0, 38, 2), if any.
+    pub(crate) integrity_fault: Option<u64>,
     pub(crate) scrub: Option<crate::scrub::ScrubRecord>,
     pub(crate) conversions: BTreeMap<u64, crate::protection::Conversion>,
     pub(crate) recoveries: BTreeMap<Guid, crate::recovery::ResultRow>,

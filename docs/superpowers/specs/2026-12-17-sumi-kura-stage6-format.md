@@ -397,6 +397,40 @@ when nothing is unsaved. Only an identity with a finding, a marker or a
 stored row is ever queued for a checkpoint or named; positive evidence
 never is.
 
+The known-fault mark sits at `(0, 38, 2)` under the same bit:
+
+| Bytes | Field |
+|---|---|
+| 0..8 | Version 1, then seven zero bytes |
+| 8..16 | The commit that set it, from 1 to the root's commit |
+
+Require exactly 16 bytes. It names nothing. It records that the pool knew a
+fault no stored row carries: a refused repair; a metadata or snapshot-read
+fault observed since the mark was last written; a repair request of any
+kind still pending when a rebind of the queue drops it (an ordinary commit
+counts every pending request, since its own rebind drops them; a rebind after
+a checkpoint publication leaves it for the next commit); a live finding no
+stored row held at that commit; a fault the live table could not hold; or a
+finding that left the live table unresolved because its file was rewritten,
+given a new owner or removed, or was retired with its volume or a purged
+object, while an older root may still hold the damaged block. Lost evidence
+alone never sets it. Every ordinary commit, and a purge's, sets it when such
+a fault is known and no mark stands (one a clean scrub already covers no
+longer stands); an ordinary commit never clears or moves it, and only when
+the pool has no room for the item does the commit proceed without it, the
+next commit retrying. Checkpoint publications carry it the same way,
+counting the row they save as saved. A clean scrub of a cut at or after its
+commit covers it: readers then treat it as absent, and the next checkpoint
+removes it. A verified repair does not. A clean scrub whose repair epoch
+never changed during the pass, commits during it included, also discharges
+the per-copy findings of every live row (never coverage, a completion or an incomplete marker), and
+the checkpoint then saves or removes those rows as for any changed finding.
+The service commits for an unwritten mark (at a stop, any pending repair
+request included) at a clean stop and through its
+background commit timer. While it stands the pool reads degraded,
+across restarts (design Q3). Setting or removing it never changes the
+repair queue, the repair epoch or the scrub record.
+
 A bounded maintenance checkpoint reconciles one identity per commit
 through the maintenance publication. It waits while repairs are pending,
 never touches the repair queue, epoch or scrub record, and reads one

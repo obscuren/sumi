@@ -14,9 +14,10 @@
 //! evidence was recorded but not yet saved as rows when its commit was
 //! made. An open adds it to the loss filter: a restart cannot improve
 //! health (design Q3). At least one bit is set.
+//! (0, 38, 2) holds the known-fault mark (fault.rs).
 #[cfg(doc)]
 use super::MARK_BITS;
-use super::{IntegrityRecord, ROWS, TY_INTEGRITY, cache::Marks};
+use super::{IntegrityRecord, ROWS, TY_INTEGRITY, cache::Marks, fault};
 use crate::{
     DamageKind, VolumeKind,
     format::{Key, rd64},
@@ -119,6 +120,13 @@ impl Records {
                 return Err(BAD);
             }
             self.integrity_loss = Some(Loss::decode(raw, commit)?);
+            return Ok(());
+        }
+        if k == fault::FAULT {
+            if self.integrity_fault.is_some() {
+                return Err(BAD);
+            }
+            self.integrity_fault = Some(fault::decode(raw, commit)?);
             return Ok(());
         }
         if k == UNSAVED {

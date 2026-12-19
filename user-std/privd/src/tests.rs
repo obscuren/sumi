@@ -1718,3 +1718,68 @@ fn third_unread_process_list_is_busy() {
         "processes.list  for shelltest: refused (2 unread process lists of this session)"
     );
 }
+
+/// Stage 6 pool maintenance (6I-5): one `kura.maintenance` action for status, check, scrub,
+/// copies and protection, asked of `admin` with a password and never remembered. The target
+/// privd shows is exactly the request `kurafsd` consumes. A check is approved only to start;
+/// its polls (a token as the value) and the public state are never privd targets.
+#[test]
+fn kura_maintenance_requests() {
+    use sumi_proto::kura::{Control, Op, Request};
+    let mut requests = Vec::new();
+    for op in [Op::PoolStatus, Op::Check, Op::Scrub] {
+        let mut q = Request::new(op);
+        if op == Op::Scrub {
+            q.value = Control::Pause as u64;
+            q.nonce = 9;
+            q.revision = 41;
+        }
+        requests.push(q);
+    }
+    for (op, value) in [(Op::Copies, 2), (Op::Protect, Control::Start as u64)] {
+        let mut q = Request::new(op);
+        q.volume = "home/alice".into();
+        q.value = value;
+        q.nonce = 3;
+        q.revision = 41;
+        requests.push(q);
+    }
+    let mut q = Request::new(Op::Protection);
+    q.volume = "home/alice".into();
+    requests.push(q);
+    let p = privilege(SHIPPED);
+    let admin = who(1000, &[ADMIN], 5);
+    let guest = who(1001, &[], 5);
+    for q in requests {
+        let target = q.target();
+        let w = Wanted::from_request("kura.maintenance", &target).expect(&target);
+        assert_eq!(
+            w,
+            Wanted::Kura {
+                request: q.clone(),
+                pid: 0
+            }
+        );
+        assert_eq!(w.action(), "kura.maintenance");
+        // The wrong action for the same target is refused.
+        assert!(Wanted::from_request("kura.volume", &target).is_err());
+        let Decision::Ask(ask) = p.decide(&admin, NOW, None, &w, 0) else {
+            panic!("{target}")
+        };
+        assert!(ask.rule.password && ask.rule.remember_ns == 0);
+        assert!(box_shows(&ask.program, &ask.action), "{}", ask.action);
+        assert_eq!(p.decide(&guest, NOW, None, &w, 0), Decision::Refused);
+    }
+    let mut poll = Request::new(Op::Check);
+    poll.value = 0x5eed;
+    assert_eq!(
+        Wanted::from_request("kura.maintenance", &poll.target()),
+        Err(BAD_MESSAGE)
+    );
+    let health = Request::new(Op::Health).target();
+    assert!(Wanted::from_request("kura.maintenance", &health).is_err());
+    assert_eq!(
+        Wanted::from_request("kura.health", &health),
+        Err(UNSUPPORTED)
+    );
+}

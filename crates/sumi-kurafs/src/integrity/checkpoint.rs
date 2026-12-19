@@ -7,6 +7,7 @@ use super::{
     IntegrityRecord, TY_INTEGRITY,
     cache::{Desired, Key, marker},
     durable::{LIMIT, LOST, Loss, Unsaved, durable_volume},
+    unresolved::finding,
 };
 use crate::{
     Disk, Error, FileRange, Guid, ObjId, ObjKind, Pool, VolId,
@@ -20,7 +21,8 @@ const FIRST: u64 = 946_684_800_000_000_000;
 enum Work {
     /// Publish the loss filter: a finding was lost since it was saved.
     Loss,
-    /// A clean scrub of a later cut verified every lost finding's storage.
+    /// A clean scrub of a later cut verified every lost finding's
+    /// storage, or the storage of every known fault the mark carries.
     Retire,
     Settle(Key),
     /// Every finding is settled, but the unsaved filter still differs.
@@ -52,8 +54,9 @@ impl<D: Disk> Pool<D> {
         if cache.loss_unsaved(loss.map(|l| &l.marks)) {
             return Some(Work::Loss);
         }
-        let clean = saved.scrub.and_then(|s| s.successful).map(|cut| cut.commit);
-        if loss.is_some_and(|l| clean.is_some_and(|c| c >= l.commit)) {
+        let covered = |at| self.scrubbed_since(at);
+        let fault = saved.integrity_fault.is_some_and(covered);
+        if loss.is_some_and(|l| covered(l.commit)) || fault {
             return Some(Work::Retire);
         }
         // A pending home is settled by its removal or return. When the
@@ -127,6 +130,15 @@ impl<D: Disk> Pool<D> {
             },
             Desired::Row(row) => Some(row),
         };
+        // A saved finding that leaves the rows unresolved (its file was
+        // rewritten or removed, and history may hold the damage) stays known.
+        let resolved = current.is_some_and(|f| self.store.integrity.resolved(&key, f));
+        if saved.as_ref().is_some_and(finding)
+            && !desired.as_ref().is_some_and(finding)
+            && !resolved
+        {
+            self.store.integrity.set_fault();
+        }
         let unchanged = match (&desired, &saved) {
             (Some(a), Some(b)) => a.same_evidence(b),
             (a, b) => a.is_none() && b.is_none(),
@@ -140,7 +152,7 @@ impl<D: Disk> Pool<D> {
             return Ok(true);
         }
         if !unchanged {
-            self.publish_row(now, (v, obj), saved, desired, self.unsaved_marks(Some(key)))?;
+            self.publish_row(now, key, saved, desired, self.unsaved_marks(Some(key)))?;
         }
         self.store.integrity.settled(&key, current.is_none());
         Ok(!unchanged)
@@ -172,11 +184,12 @@ impl<D: Disk> Pool<D> {
     fn publish_row(
         &mut self,
         now: Option<u64>,
-        (v, obj): (VolId, ObjId),
+        saving: Key,
         saved: Option<IntegrityRecord>,
         next: Option<IntegrityRecord>,
         unsaved: Option<Unsaved>,
     ) -> Result<(), Error> {
+        let (v, _, obj) = saving;
         let unsaved_before = self.history.records.integrity_unsaved.clone();
         let key = ItemKey {
             obj: v.0,
@@ -192,7 +205,10 @@ impl<D: Disk> Pool<D> {
                 return Err(Error::Invalid);
             }
         }
+        let fault = self.fault_next(true, Some(saving), false)?;
         self.publish_verified(now, None, |p| {
+            p.reserve_fault(fault, Purpose::Normal)?;
+            p.write_fault(fault)?;
             p.store
                 .space_mut()
                 .reserve_quiet(Need::call(0, 0), Purpose::Normal)?;
@@ -213,6 +229,7 @@ impl<D: Disk> Pool<D> {
             p.ro_compat |= POLICY_RO;
             Ok(None)
         })?;
+        self.fault_saved();
         Ok(())
     }
 
@@ -234,10 +251,15 @@ impl<D: Disk> Pool<D> {
 
     /// Every finding lost before the marker's commit was on storage that
     /// a later clean pass verified in full, on every copy.
+    /// The same publication retires a covered fault mark (fault.rs).
     fn retire_loss(&mut self, now: Option<u64>) -> Result<(), Error> {
         let saved = self.history.records.integrity_loss.clone();
-        self.publish_marker(now, saved, None, self.unsaved_marks(None))?;
-        self.store.integrity.loss_saved(None);
+        let next = saved.clone().filter(|l| !self.scrubbed_since(l.commit));
+        let retired = next.is_none();
+        self.publish_marker(now, saved, next, self.unsaved_marks(None))?;
+        if retired {
+            self.store.integrity.loss_saved(None);
+        }
         Ok(())
     }
 
@@ -251,7 +273,10 @@ impl<D: Disk> Pool<D> {
         let before = saved.as_ref().map(Loss::encode);
         let value = next.as_ref().map(Loss::encode);
         let unsaved_before = self.history.records.integrity_unsaved.clone();
+        let fault = self.fault_next(true, None, false)?;
         self.publish_verified(now, None, |p| {
+            p.reserve_fault(fault, Purpose::Normal)?;
+            p.write_fault(fault)?;
             if value != before {
                 p.store
                     .space_mut()
@@ -270,6 +295,7 @@ impl<D: Disk> Pool<D> {
             p.ro_compat |= POLICY_RO;
             Ok(None)
         })?;
+        self.fault_saved();
         Ok(())
     }
 

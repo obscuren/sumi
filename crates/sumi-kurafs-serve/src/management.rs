@@ -1,12 +1,15 @@
 //! Management flows through a live /home connection or a single-use
 //! approval prepared on privd's private node. All authority comes from
 //! the opener, the sender stamp or the private control capability.
+mod maintenance;
 use crate::{Fs, Node, point_name, status};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::{
     format,
     string::{String, ToString},
 };
+pub use maintenance::{Checks, Clocks};
 use sumi_kurafs::{CleanPlan, purge};
 use sumi_kurafs::{Disk, Edit, Owner, ROOT_OBJ, SnapshotKind, VolumeInfo, VolumeKind};
 use sumi_proto::{
@@ -15,6 +18,8 @@ use sumi_proto::{
 };
 
 const TTL: u64 = 120_000_000_000;
+/// The trusted prompt's three rows (privd shows at most this much).
+const PREVIEW_MAX: usize = 672;
 fn denied() -> Status {
     from_error(sumi_abi::Error::AccessDenied)
 }
@@ -25,6 +30,8 @@ fn managed(name: &str) -> bool {
 #[derive(Debug)]
 pub struct Approval {
     grant: Prepare,
+    /// The mount it was prepared on, and the maintenance it approves.
+    maintenance: Option<(Arc<()>, alloc::boxed::Box<maintenance::Plan>)>,
     clean: Option<CleanPlan>,
     purge: Option<(VolumeInfo, String, purge::Review)>,
     revision: u64,
@@ -35,6 +42,9 @@ pub struct Approval {
 impl Approval {
     pub fn preview(&self) -> sumi_proto::kura::Preview {
         let q = &self.grant.request;
+        if let Some((_, plan)) = &self.maintenance {
+            return sumi_proto::kura::Preview(plan.preview(q, self.revision));
+        }
         if let Some((_, _, r)) = &self.purge {
             return sumi_proto::kura::Preview(format!(
                 "purge '{}' tree uid {:?} live + {} saves. Lose ALL users' rewind {}-{}. Wipe exclusive blocks. {} shared stay.",
@@ -197,6 +207,14 @@ impl<D: Disk> Fs<D> {
     pub fn prepare(&mut self, p: Prepare, now: u64, clock: u64) -> Result<Approval, Status> {
         let q = &p.request;
         q.validate()?;
+        // The public state is never a privd target.
+        if q.op.public() {
+            return Err(denied());
+        }
+        // Diagnosis and status never publish even an unrelated dirty batch.
+        if q.op.maintenance() {
+            return self.prepare_maintenance(p, clock);
+        }
         if self.pool.dirty() {
             self.commit(now)?;
         }
@@ -240,6 +258,7 @@ impl<D: Disk> Fs<D> {
             None
         };
         let approval = Approval {
+            maintenance: None,
             purge,
             clean,
             grant: p,
@@ -248,12 +267,15 @@ impl<D: Disk> Fs<D> {
             uuid,
             expires: clock.checked_add(TTL).ok_or(BUSY)?,
         };
-        if approval.preview().0.len() > 672 {
+        if approval.preview().0.len() > PREVIEW_MAX {
             return Err(BAD_MESSAGE);
         }
         Ok(approval)
     }
 
+    /// Tests: consume without check sessions or a validated wall time.
+    /// The server's only entry point is [`consume_with`](Self::consume_with).
+    #[cfg(test)]
     pub fn consume(
         &mut self,
         approval: Approval,
@@ -262,12 +284,47 @@ impl<D: Disk> Fs<D> {
         now: u64,
         clock: u64,
     ) -> Result<Page, Status> {
+        // Maintenance needs the validated wall time and the check sessions
+        // only consume_with has: refuse it before anything is checked.
+        if approval.maintenance.is_some() {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let at = Clocks {
+            now,
+            wall: 0,
+            clock,
+        };
+        self.consume_with(approval, s, q, at, None)
+    }
+
+    /// Consume a single-use approval: the one public entry point. It
+    /// carries the validated wall time and the check sessions maintenance
+    /// needs. A check can start only with `checks`.
+    pub fn consume_with(
+        &mut self,
+        approval: Approval,
+        s: &sumi_abi::Stamp,
+        q: &Request,
+        at: Clocks,
+        checks: Option<&mut Checks>,
+    ) -> Result<Page, Status> {
+        let Clocks { now, clock, .. } = at;
         let grant = approval.grant;
         if (s.uid, s.app, s.pid) != (grant.uid, grant.app, grant.pid)
             || grant.request != *q
             || clock >= approval.expires
         {
             return Err(denied());
+        }
+        if let Some((mount, plan)) = approval.maintenance {
+            if !maintenance::same_mount(self, &mount)
+                || approval.uuid != Some(self.pool.uuid())
+                || approval.revision != self.pool.last_commit()
+                || clock < approval.expires.saturating_sub(TTL)
+            {
+                return Err(BUSY);
+            }
+            return self.consume_maintenance(*plan, s, q, at, checks);
         }
         if self.pool.dirty()
             || self.pool.last_commit() != approval.revision
@@ -290,7 +347,7 @@ impl<D: Disk> Fs<D> {
                 .map_err(status)?;
             self.watch_detach(v.id);
             self.changed = 0;
-            self.first_change = self.pool.has_background_work().then_some(now);
+            self.rearm(now);
             return Ok(Page {
                 revision: commit,
                 next: 0,
@@ -313,7 +370,7 @@ impl<D: Disk> Fs<D> {
                 .map_err(status)?;
             self.cleaned(&plan);
             self.changed = 0;
-            self.first_change = self.pool.has_background_work().then_some(now);
+            self.rearm(now);
             return Ok(Page {
                 revision: result.commit,
                 next: 0,
@@ -326,6 +383,9 @@ impl<D: Disk> Fs<D> {
         self.manage(s.uid, q, now, true)
     }
     pub fn personal(&mut self, uid: u32, q: &Request, now: u64) -> Result<Page, Status> {
+        if q.op.maintenance() || q.op.public() {
+            return self.personal_maintenance(q);
+        }
         self.target(uid, q, false)?;
         self.manage(uid, q, now, false)
     }
@@ -451,7 +511,7 @@ impl<D: Disk> Fs<D> {
                 self.watch_detach(v);
             }
             self.changed = 0;
-            self.first_change = self.pool.has_background_work().then_some(now);
+            self.rearm(now);
             return Ok(Page {
                 revision: result.commit,
                 next: 0,

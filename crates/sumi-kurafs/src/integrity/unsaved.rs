@@ -10,7 +10,8 @@
 //! in its own commit from the live table; other maintenance publications
 //! never carry it. The same hook retires the stored rows of objects the
 //! commit removed, one pool path each, at most [`LIMIT`] in all; without
-//! room the checkpoint retires them later.
+//! room the checkpoint retires them later. The hook then sets the
+//! known-fault mark (fault.rs) when the pool knows a fault it must carry.
 #[cfg(doc)]
 use super::LIMIT;
 use super::{
@@ -52,7 +53,8 @@ impl<D: Disk> Pool<D> {
             return Ok(());
         }
         self.retire_unlinked()?;
-        self.grow_unsaved()
+        self.grow_unsaved()?;
+        self.stage_fault()
     }
 
     // An unlinked object's findings leave with it, in the same commit.

@@ -52,6 +52,7 @@ impl<D: Disk> Fs<D> {
 
     /// Whether a commit is due at `now` (module header).
     pub fn commit_due(&self, now: u64) -> bool {
+        self.note_deferral(now);
         self.changed >= BATCH_OPS
             || self.pool.dirty_blocks() >= DIRTY_COMMIT_BLOCKS
             || self.next_commit_at().is_some_and(|at| now >= at)
@@ -59,12 +60,86 @@ impl<D: Disk> Fs<D> {
 
     /// When the oldest change since the last commit is [`COMMIT_INTERVAL_NS`] old (or the
     /// interval [`Fs::set_commit_interval`] set). The same timer advances a pending
-    /// background job after a restart or idle interval. It stops when both are clear.
+    /// background job after a restart or idle interval, and records a known fault no commit
+    /// has written yet (a refusal on an idle pool, K-I2): due at once, then, should that
+    /// commit find no room for it, one interval after each attempt. While the repair worker
+    /// can still act on a pending request, a known fault waits for it, at most one interval
+    /// from when [`Fs::commit_due`] first saw the repair runnable: the commit would drop the
+    /// request before its repair ran (design Q6). It stops when all are clear.
     pub fn next_commit_at(&self) -> Option<u64> {
         self.first_change
             .map(|t| t.saturating_add(self.interval_ns))
             // A dropped clone lease can create cleanup work without a write.
-            .or_else(|| self.pool.has_background_work().then_some(0))
+            .or_else(|| self.background_at())
+    }
+
+    /// When background work alone makes a commit due (see [`Fs::next_commit_at`]).
+    fn background_at(&self) -> Option<u64> {
+        if self.pool.has_background_work() {
+            return Some(0);
+        }
+        if !self.fault_unwritten() {
+            return None;
+        }
+        if self.pool.repair_runnable() {
+            return self
+                .waiting_since()
+                .map(|t| t.saturating_add(self.interval_ns));
+        }
+        Some(0)
+    }
+
+    /// Starts the wait for the repair worker (see [`Fs::next_commit_at`]) at the first `now`
+    /// that sees a runnable repair of the current filling of the queue: the earliest a known
+    /// fault it bounds can have waited from. A wait from an earlier filling, since drained,
+    /// is stale and counts as none, whether or not any call saw the queue empty.
+    fn note_deferral(&self, now: u64) {
+        if self.pool.repair_runnable() && self.waiting_since().is_none() {
+            self.fault_waiting.set(Some((now, self.pool.repair_fill())));
+        }
+    }
+
+    /// When the wait of the current filling of the repair queue began.
+    fn waiting_since(&self) -> Option<u64> {
+        let fill = self.pool.repair_fill();
+        self.fault_waiting
+            .get()
+            .filter(|&(_, f)| f == fill)
+            .map(|(t, _)| t)
+    }
+
+    /// Work only a commit can advance or record, with no client change.
+    fn background(&self) -> bool {
+        self.pool.has_background_work() || self.fault_unwritten()
+    }
+
+    /// [`Pool::fault_unwritten`](sumi_kurafs::Pool::fault_unwritten); in tests,
+    /// `mark_without_room` stands for the library's refused reservation for the mark.
+    fn fault_unwritten(&self) -> bool {
+        #[cfg(test)]
+        if self.mark_without_room {
+            return true;
+        }
+        self.pool.fault_unwritten()
+    }
+
+    /// [`Pool::fault_unwritten_at_stop`]: every pending request counts, since no worker runs
+    /// after the stop; in tests, also `mark_without_room`.
+    fn fault_unwritten_at_stop(&self) -> bool {
+        #[cfg(test)]
+        if self.mark_without_room {
+            return true;
+        }
+        self.pool.fault_unwritten_at_stop()
+    }
+
+    /// After a commit or publication at `now`: the timer runs again only for work only a
+    /// commit can advance or record, one interval from `now`.
+    pub(crate) fn rearm(&mut self, now: u64) {
+        self.first_change = self.background().then_some(now);
+        // The commit's rebind dropped the queue: any later request is a new filling. Also
+        // clear it here, so no wait outlives a commit.
+        self.fault_waiting.set(None);
     }
 
     /// Commits the pool, recording `now`: the new commit's number. A failed commit fails the
@@ -73,7 +148,7 @@ impl<D: Disk> Fs<D> {
     pub fn commit(&mut self, now: u64) -> Result<u64, Status> {
         let n = self.pool.commit(now).map_err(commit_status)?;
         self.changed = 0;
-        self.first_change = self.pool.has_background_work().then_some(now);
+        self.rearm(now);
         Ok(n)
     }
 
@@ -93,12 +168,18 @@ impl<D: Disk> Fs<D> {
     }
 
     /// The last commit, when the service stops (shutdown spec §6.5): commits if anything
-    /// changed since the last commit, as [`Fs::sync`], and answers the pool's commit number
-    /// then (the one it had if nothing changed: nothing is written). `IO` if the pool has
-    /// failed (before, or in this commit): what was written may be lost.
+    /// changed since the last commit, as [`Fs::sync`], or if a known fault awaits its mark,
+    /// any pending repair request included (a restart cannot improve health, K-I2), and answers the pool's commit number then
+    /// (the one it had if nothing changed: nothing is written). `IO` if the pool has failed
+    /// (before, or in this commit): what was written may be lost. Known gap: with no room to
+    /// reserve for the mark, that commit proceeds without it and this still answers `Ok`; the
+    /// fault stays unwritten, as at an unclean stop (K-I2).
     pub fn close(&mut self, now: u64) -> Result<u64, Status> {
         if self.pool.is_failed() {
             return Err(IO);
+        }
+        if self.fault_unwritten_at_stop() {
+            self.commit(now)?;
         }
         self.sync(now)?;
         Ok(self.pool.last_commit())
@@ -155,7 +236,7 @@ impl<D: Disk> Fs<D> {
                     };
                     match self.pool.trim_one(now, op) {
                         Ok(true) => {
-                            self.first_change = self.pool.has_background_work().then_some(now);
+                            self.rearm(now);
                             f(self)
                         }
                         _ if self.pool.is_failed() => Err(IO),

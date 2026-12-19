@@ -18,6 +18,7 @@ const FILE: FileRange = FileRange {
 };
 
 mod codec;
+mod discharge;
 mod random;
 
 fn at(offset: u64) -> FileRange {

@@ -2,7 +2,10 @@
 
 pub(crate) mod dispatch;
 mod schedule;
+pub(crate) mod waiting;
 pub(crate) mod wall;
+#[cfg(any(target_os = "sumi", test))]
+pub(crate) use waiting::hold;
 
 use sumi_kurafs::{Error, RepairProgress, RepairWorker};
 

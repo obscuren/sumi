@@ -46,7 +46,7 @@ mod management;
 mod policy;
 mod status;
 mod tree;
-pub use management::Approval;
+pub use management::{Approval, Checks, Clocks};
 pub mod versions;
 
 #[cfg(test)]

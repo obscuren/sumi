@@ -6,6 +6,7 @@ mod conversion;
 mod durable;
 mod evacuation;
 mod fallback;
+mod fault;
 mod integrity;
 mod pressure;
 mod quarantine;

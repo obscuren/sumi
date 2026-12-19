@@ -8,7 +8,7 @@ use crate::{
     quota::Limits,
 };
 
-fn fresh(copies: u8) -> (Pool<Shared>, VolId, ObjId) {
+pub(super) fn fresh(copies: u8) -> (Pool<Shared>, VolId, ObjId) {
     let device = Shared {
         disk: Rc::new(RefCell::new(SimDisk::new(MIN_POOL_BYTES))),
         writer: true,
@@ -71,7 +71,7 @@ fn reopen(pool: Pool<Shared>) -> Pool<Shared> {
     Pool::open(device, Mode::ReadWrite).unwrap()
 }
 
-fn pointer(pool: &mut Pool<Shared>, v: VolId, file: ObjId) -> BlockPtr {
+pub(super) fn pointer(pool: &mut Pool<Shared>, v: VolId, file: ObjId) -> BlockPtr {
     pool.file_reference(v, file, 0).unwrap().unwrap().0
 }
 

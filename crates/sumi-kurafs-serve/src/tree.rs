@@ -149,7 +149,7 @@ impl<D: Disk> Fs<D> {
             .advance_clone(&mut copy.session, now, admit)
             .map_err(status)?;
         self.changed = 0;
-        self.first_change = self.pool.has_background_work().then_some(now);
+        self.rearm(now);
         if let Some(obj) = published {
             self.watch_name(copy.dir, w::CREATE, obj, &copy.name, "");
         }
@@ -246,6 +246,9 @@ fn in_volume(node: Node, refused: Status) -> Result<(VolId, ObjId), Status> {
 /// The tree over a pool (crate docs).
 pub struct Fs<D: Disk> {
     watches: watches::Watches,
+    /// This mounted instance. A maintenance approval or check binds to it,
+    /// even when another mount shows the same pool UUID and commit.
+    pub(crate) identity: alloc::sync::Arc<()>,
     pub(crate) pool: Pool<D>,
     pub(crate) pool_uuid: [u8; 16],
     pub(crate) random_id: fn() -> Result<[u8; 16], Status>,
@@ -260,6 +263,13 @@ pub struct Fs<D: Disk> {
     /// The commit policy's interval (policy.rs): [`COMMIT_INTERVAL_NS`](crate::COMMIT_INTERVAL_NS)
     /// unless [`Fs::set_commit_interval`] set another.
     pub(crate) interval_ns: u64,
+    /// Since when the repair worker has had a runnable request, with the queue filling it
+    /// belongs to: set by [`Fs::commit_due`], stale once the queue fills again, cleared by every commit
+    /// (policy.rs).
+    pub(crate) fault_waiting: core::cell::Cell<Option<(u64, u64)>>,
+    /// Tests only: every commit finds no room for the known-fault mark (policy.rs).
+    #[cfg(test)]
+    pub(crate) mark_without_room: bool,
 }
 
 impl<D: Disk> Fs<D> {
@@ -273,6 +283,7 @@ impl<D: Disk> Fs<D> {
         Fs {
             random_id,
             watches: Default::default(),
+            identity: Default::default(),
             // The first timer after recovery may already be overdue.
             first_change: pool.has_background_work().then_some(0),
             pool,
@@ -280,6 +291,9 @@ impl<D: Disk> Fs<D> {
             changed: 0,
             interval_ns: crate::COMMIT_INTERVAL_NS,
             kinds: BTreeMap::new(),
+            fault_waiting: Default::default(),
+            #[cfg(test)]
+            mark_without_room: false,
         }
     }
 

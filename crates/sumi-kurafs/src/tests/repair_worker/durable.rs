@@ -40,6 +40,9 @@ fn an_unreadable_live_range_survives_a_checkpoint_and_reopen() {
     }
     assert_eq!(published, 1);
     assert_eq!(job.pool.last_commit(), before + 1);
+    // The saved row holds the finding; the same publication records the
+    // refusal, which a verified repair would not undo.
+    assert_eq!(job.pool.history.records.integrity_fault, Some(before + 1));
     let mut again = Pool::open(job.pool.into_disk(), Mode::ReadWrite).unwrap();
     let after = again.integrity(v, f).unwrap();
     assert_eq!(after.state(), State::Damaged);

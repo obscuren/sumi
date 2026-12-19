@@ -34,6 +34,23 @@ impl IntegrityRecord {
         self.outcome(file, ptr, replica, Some(utc_ns), false)
     }
 
+    /// A clean covering scrub reread every copy after these findings were
+    /// observed: clear them. Coverage, completion and an incomplete marker
+    /// stay as they are; only a whole verification clears a marker.
+    pub(crate) fn discharged(&mut self) -> bool {
+        self.update(|row| {
+            for u in &mut row.units {
+                u.bad = 0;
+                u.failed = 0;
+                u.damaged = false;
+            }
+            row.units.retain(|u| u.repaired != 0);
+            row.lost_damage = false;
+            row.lost_degraded = false;
+        })
+        .unwrap_or(false)
+    }
+
     fn outcome(
         &mut self,
         file: FileRange,

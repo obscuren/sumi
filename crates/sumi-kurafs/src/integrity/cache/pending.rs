@@ -2,8 +2,9 @@
 //! a checkpoint, what each stored row should become, the loss filter's
 //! bytes, and the state an open restores.
 use super::{Cache, Key, MARK_BITS, Marks};
+use crate::integrity::unresolved::finding;
 use crate::{Error, FileRange, ObjId, VolId, integrity::IntegrityRecord, snapshot::Records};
-use alloc::collections::BTreeSet;
+use alloc::{collections::BTreeSet, vec::Vec};
 
 /// Most identities awaiting a durable checkpoint. A change that finds
 /// the set full marks its identity lost instead, which the checkpoint
@@ -90,9 +91,14 @@ impl Cache {
         self.pending.iter()
     }
 
-    #[cfg(test)]
+    /// Whether the table has any row for this identity, current or not.
     pub(in crate::integrity) fn has_row(&self, key: &Key) -> bool {
         self.rows.contains_key(key)
+    }
+
+    /// Rows that `keep` selects. Memory only.
+    pub(in crate::integrity) fn count(&self, keep: impl Fn(&IntegrityRecord) -> bool) -> usize {
+        self.rows.values().filter(|r| keep(r)).count()
     }
 
     /// The table holds a finding or a marker for this identity.
@@ -118,17 +124,74 @@ impl Cache {
         self.dropped = live.dropped;
         self.lost = self.lost.union(&live.lost);
         self.lost_since |= live.lost_since;
+        self.fault |= live.fault;
         self.rows.extend(live.rows);
         self.pending.extend(live.pending);
         self.unlinked = live.unlinked;
     }
 
-    /// The stored row now matches. A gone object leaves the table too.
+    /// The stored row now matches. A gone object leaves the table too,
+    /// and a finding it held stays known through the fault mark.
     pub(in crate::integrity) fn settled(&mut self, key: &Key, gone: bool) {
         self.pending.remove(key);
         if gone {
-            self.rows.remove(key);
+            self.drop_row(key);
         }
+    }
+
+    /// The one way a row leaves the table: a finding it held stays known
+    /// through the fault mark, since kept roots may still hold its damage.
+    pub(in crate::integrity) fn drop_row(&mut self, key: &Key) -> Option<IntegrityRecord> {
+        let row = self.rows.remove(key)?;
+        self.fault |= finding(&row);
+        Some(row)
+    }
+
+    /// A clean scrub whose repair epoch never changed reread every copy of
+    /// every retained root after each current finding was observed: the
+    /// same proof as the repair worker's "already good". Discharge the
+    /// per-copy findings of every live row, granting no coverage and no
+    /// verification, and queue each changed row for the checkpoint.
+    pub(crate) fn discharge(&mut self) {
+        let keys: Vec<Key> = self
+            .rows
+            .iter()
+            .filter(|(_, r)| finding(r))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            let Some(next) = self.sequence.max(1).checked_add(1) else {
+                return;
+            };
+            let Some(row) = self.rows.get_mut(&key) else {
+                continue;
+            };
+            if row.discharged() {
+                self.sequence = next;
+                row.revision = next;
+                self.enqueue(key);
+            }
+        }
+    }
+
+    pub(in crate::integrity) fn fault(&self) -> bool {
+        self.fault
+    }
+
+    pub(in crate::integrity) fn set_fault(&mut self) {
+        self.fault = true;
+    }
+
+    /// A standing fault mark now carries what the table learned.
+    pub(in crate::integrity) fn fault_saved(&mut self) {
+        self.fault = false;
+    }
+
+    /// The live row for `key` describes `file` and holds no finding.
+    pub(in crate::integrity) fn resolved(&self, key: &Key, file: FileRange) -> bool {
+        self.rows
+            .get(key)
+            .is_some_and(|r| r.matches(file) && !finding(r))
     }
 
     /// The identities whose unresolved evidence is not stored: a pending
@@ -171,9 +234,27 @@ impl Cache {
         self.lost_since = false;
     }
 
-    /// Forget every row and pending review that `selected` names.
+    /// Whether any row and its identity satisfy `keep`. Memory only.
+    pub(in crate::integrity) fn any_row(
+        &self,
+        keep: impl Fn(&Key, &IntegrityRecord) -> bool,
+    ) -> bool {
+        self.rows.iter().any(|(k, r)| keep(k, r))
+    }
+
+    /// Forget every row and pending review that `selected` names. A finding
+    /// among them stays known through the fault mark: kept roots may still
+    /// hold its damaged blocks.
     pub(in crate::integrity) fn retire(&mut self, selected: impl Fn(VolId, ObjId) -> bool) {
-        self.rows.retain(|&(v, _, obj), _| !selected(v, obj));
+        let gone: Vec<Key> = self
+            .rows
+            .keys()
+            .filter(|&&(v, _, obj)| selected(v, obj))
+            .copied()
+            .collect();
+        for key in gone {
+            self.drop_row(&key);
+        }
         self.pending.retain(|&(v, _, obj)| !selected(v, obj));
         self.unlinked.retain(|&(v, _, obj)| !selected(v, obj));
     }

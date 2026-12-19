@@ -62,7 +62,10 @@
 //!    `Fs::next_commit_at` or the earliest pending maintenance deadline.
 //!    After the drain's replies, one maintenance turn may run. A due
 //!    repair takes priority over scrub and conversion. No worker runs
-//!    after a stop request or a failed commit.
+//!    after a stop request or a failed commit. While a connection holds an
+//!    unconsumed, unexpired `kura.maintenance` approval, no maintenance turn,
+//!    history cut or background-only commit runs (K-I2); the timer wakes at
+//!    its expiry.
 //! 5. **Failure** (§7.4). A pool that failed (a failed commit, `commit {n} failed: {error}`, or
 //!    a disk error or `Gone` in any call: library rule) is logged; the replies already made are
 //!    sent, and it exits with 5. `restart = always` reopens the pool at its last commit;
@@ -300,7 +303,14 @@ mod program {
     impl Cadence {
         /// Wake for the next commit (wall time), expiry or maintenance (monotonic).
         fn arm(&mut self, k: &Kurafsd, at: Option<u64>, maintenance: &mut Maintenance) {
+            let hold = maintenance.held(clock_get());
             let commit = at.map(|t| clock_get().saturating_add(t.saturating_sub(now())));
+            // A held background commit and history cut wait for the hold's end.
+            let commit = commit.map(|t| match hold {
+                Some(h) if !foreground_changes(k) => t.max(h),
+                _ => t,
+            });
+            let history = hold.map_or(self.next_history, |h| self.next_history.max(h));
             let Some(deadline) = commit
                 .into_iter()
                 .chain(k.copies.deadline())
@@ -314,7 +324,8 @@ mod program {
                         .as_ref()
                         .map(|s| s.touched.saturating_add(300_000_000_000))
                 }))
-                .chain(Some(self.next_history))
+                .chain(k.checks.deadline())
+                .chain(Some(history))
                 .chain(maintenance.deadline(k.fs.pool(), clock_get(), now()))
                 .min()
             else {
@@ -359,6 +370,20 @@ mod program {
                 }
             }
         }
+    }
+
+    /// Whether clients changed anything since the last commit: such a commit is due even
+    /// under a maintenance hold (an approval it breaks is retried).
+    fn foreground_changes(k: &Kurafsd) -> bool {
+        k.fs.changed_calls() > 0 || k.fs.pool().dirty_blocks() > 0
+    }
+
+    /// Hold publishing maintenance while any connection's maintenance approval waits for
+    /// its consume (K-I2). Expiry or the connection's close releases it.
+    fn hold(k: &Kurafsd, maintenance: &mut Maintenance) {
+        let permits = k.conns.values().filter_map(|c| c.permit.as_deref());
+        let mono = clock_get();
+        maintenance.hold(crate::maintenance::hold(permits, mono), mono);
     }
 
     /// Whether `packet` is the lifecycle channel's and carries a `STOP` (shutdown spec §6.5;
@@ -606,6 +631,7 @@ mod program {
             copies: Default::default(),
             adopting: Vec::new(),
             wall: maintenance.wall(),
+            checks: Default::default(),
         };
         let mut cadence = Cadence {
             port,
@@ -618,6 +644,7 @@ mod program {
         };
         let mut history = sumi_kurafs::Cadence::default();
         loop {
+            hold(&k, &mut maintenance);
             cadence.arm(&k, k.fs.next_commit_at(), &mut maintenance);
             let packet = match port_wait(port, WAIT_FOREVER) {
                 Ok(p) => p,
@@ -654,17 +681,23 @@ mod program {
             }
             let now_mono = clock_get();
             k.copies.expire(now_mono);
+            // An abandoned `kura check` ends here, without other traffic.
+            k.checks.expire(now_mono);
             for c in k.conns.values_mut() {
                 c.expire_recovery(now_mono);
             }
             // The drain's commit: due by the policy, or asked for by a `SYNC` (which needs one
             // only if anything changed), shared by every `SYNC` drained.
             let syncs = std::mem::take(&mut k.syncs);
-            let changed = k.fs.changed_calls() > 0 || k.fs.pool().dirty_blocks() > 0;
+            let changed = foreground_changes(&k);
+            // The drain may have prepared or consumed an approval.
+            hold(&k, &mut maintenance);
+            let held = maintenance.held(now_mono).is_some();
             let mut stop = None;
             let mut result: Result<(), Status> = Ok(());
             if !k.fs.pool().is_failed()
-                && (k.fs.commit_due(now()) || (!syncs.is_empty() && changed))
+                && ((k.fs.commit_due(now()) && (changed || !held))
+                    || (!syncs.is_empty() && changed))
             {
                 result = cadence
                     .commit(&mut k, !syncs.is_empty() && changed)
@@ -707,7 +740,9 @@ mod program {
             let mono = clock_get();
             // Re-evaluate the ordinary UTC policy on provisioning, even if the
             // initial scan has finished. Dirty state still defers the cut.
-            if std::mem::take(&mut k.home_created) || mono >= cadence.next_history {
+            if maintenance.held(mono).is_none()
+                && (std::mem::take(&mut k.home_created) || mono >= cadence.next_history)
+            {
                 let t = now();
                 let more = k.fs.history_tick(&mut history, t, mono).unwrap_or(false);
                 // Yield between decisions. Slow down on refusal and idle.

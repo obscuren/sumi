@@ -184,6 +184,11 @@ fn malformed_items_fail_check_and_admission() {
 fn a_row_the_table_lost_keeps_its_stored_finding_or_a_marker() {
     let (mut p, v, f, ptr) = pending();
     drain(&mut p);
+    assert_eq!(
+        p.integrity_unresolved(),
+        1,
+        "a saved live finding counts once"
+    );
     // A tracking failure drops the live row of a saved finding.
     p.store.integrity.exhaust();
     p.store.integrity.note_fault(v, f, ptr, 1, false);
@@ -194,6 +199,8 @@ fn a_row_the_table_lost_keeps_its_stored_finding_or_a_marker() {
     assert_eq!(stored.file(), f);
     assert_eq!(stored.state(), State::Damaged);
     assert!(p.history.records.integrity_loss.is_some());
+    // It still keeps the pool degraded (pool state, design Q3).
+    assert_eq!(p.integrity_unresolved(), 1);
     // A rewrite of that file keeps a marker for the new generation.
     p.write(v, f.object, 0, &[0x7a; BLOCK], NOW).unwrap();
     p.commit(NOW).unwrap();
@@ -202,4 +209,83 @@ fn a_row_the_table_lost_keeps_its_stored_finding_or_a_marker() {
     assert_ne!(stored.file(), f);
     assert!(stored.incomplete());
     assert_eq!(stored.details().count(), 0);
+    assert_eq!(p.integrity_unresolved(), 0, "a marker is not a finding");
+}
+
+#[test]
+fn a_covered_fault_mark_retires_alone_and_keeps_a_later_loss() {
+    let (mut p, _, _) = overflowed();
+    // A known fault no row carries, recorded before the loss.
+    p.store.integrity.set_fault();
+    p.commit(NOW).unwrap();
+    let mark = p.history.records.integrity_fault.unwrap();
+    let early = p.start_scrub([7; 16], NOW).unwrap();
+    drain(&mut p);
+    let loss = p.history.records.integrity_loss.clone().unwrap();
+    // A clean pass of a cut between them covers the mark, not the loss.
+    let cut = early.started;
+    assert!(mark <= cut && cut < loss.commit);
+    clean_scrub(&mut p, cut, early);
+    assert!(!p.fault_recorded());
+    assert!(p.integrity_pending());
+    assert_eq!(drain(&mut p), 1);
+    assert_eq!(p.history.records.integrity_fault, None);
+    assert_eq!(p.history.records.integrity_loss, Some(loss));
+    let p = reopen(p);
+    assert!(p.integrity_incomplete());
+    assert!(!p.fault_recorded());
+}
+
+/// Lost evidence alone is no known fault (review D4): an identity in the loss filter with
+/// no finding leaves the mark unset at a commit and through the checkpoint.
+#[test]
+fn lost_evidence_alone_never_sets_the_fault_mark() {
+    let (mut p, v, f, _) = pool("home", VolumeKind::File);
+    p.store.integrity.lose((v, f.volume, f.object));
+    p.commit(NOW).unwrap();
+    drain(&mut p);
+    assert!(p.history.records.integrity_loss.is_some());
+    assert_eq!(p.history.records.integrity_fault, None);
+    let p = reopen(p);
+    assert!(p.integrity_incomplete());
+    assert!(!p.fault_recorded());
+}
+
+/// A fault that does not fit a table of findings is still a known fault, even when every
+/// finding the table holds is saved.
+#[test]
+fn a_fault_the_full_table_cannot_hold_records_the_mark() {
+    let (mut p, v, f, ptr) = pool("home", VolumeKind::File);
+    for n in 1..=crate::integrity::ROWS as u64 {
+        let ghost = FileRange {
+            object: ObjId(f.object.0 + 1000 + n),
+            ..f
+        };
+        p.store.integrity.note_fault(v, ghost, ptr, 0, true);
+        // Stand in for a checkpoint that saved it (no reopen follows).
+        let row = p.store.integrity.peek(v, ghost).durable().unwrap();
+        p.history
+            .records
+            .integrity
+            .insert((v.0, ghost.object.0), row);
+    }
+    assert!(!p.fault_recorded());
+    p.store.integrity.note_fault(v, f, ptr, 0, true);
+    assert!(p.integrity_incomplete());
+    assert!(p.fault_recorded());
+    p.commit(NOW).unwrap();
+    assert_eq!(p.history.records.integrity_fault, Some(p.last_commit()));
+}
+
+/// A commit made while the live table holds a finding no saved row holds records the mark,
+/// with no refusal and nothing unattributed: a restart cannot improve health.
+#[test]
+fn a_commit_with_an_unsaved_live_finding_records_the_mark() {
+    let (mut p, ..) = pending();
+    assert!(p.fault_unwritten());
+    p.commit(NOW).unwrap();
+    assert_eq!(p.history.records.integrity_fault, Some(p.last_commit()));
+    assert!(!p.fault_unwritten());
+    let p = reopen(p);
+    assert!(p.fault_recorded());
 }

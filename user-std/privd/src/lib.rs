@@ -122,11 +122,18 @@ impl Wanted {
     /// `BAD_MESSAGE` for a target that action cannot have.
     pub fn from_request(action: &str, target: &str) -> Result<Wanted, Status> {
         match action {
+            // `kura.maintenance` (6I-5): pool status, check, scrub, copies and protection. A
+            // check's poll and the public state are never targets (`from_target` refuses them
+            // or `kurafsd` refuses to prepare them).
             "kura.snap" | "kura.volume" | "kura.quota" | "kura.usage" | "kura.clean"
-            | "kura.purge" => Ok(Self::Kura {
-                request: sumi_proto::kura::Request::from_target(action, target)?,
-                pid: 0,
-            }),
+            | "kura.purge" | "kura.maintenance" => {
+                let request = sumi_proto::kura::Request::from_target(action, target)?;
+                // A check is approved once, to start; its polls carry only the token.
+                if request.op == sumi_proto::kura::Op::Check && request.value != 0 {
+                    return Err(BAD_MESSAGE);
+                }
+                Ok(Self::Kura { request, pid: 0 })
+            }
             sumi_proto::privilege::SYSTEM_POWER => match target {
                 "shutdown" => Ok(Wanted::Power { restart: false }),
                 "reboot" => Ok(Wanted::Power { restart: true }),

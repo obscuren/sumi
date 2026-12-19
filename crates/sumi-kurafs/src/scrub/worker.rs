@@ -162,8 +162,22 @@ impl ScrubWorker {
                 return Err(e);
             }
         };
+        let clean = phase == Phase::Clean && pool.store.repairs.epoch() == job.epoch;
+        if clean {
+            // Matching evidence (Q3), even with commits during the pass. A
+            // live row with a finding is recorded only from a read of
+            // committed data (a dirty file, a preview or a conversion
+            // records none), and every current one was observed before
+            // this job pinned its cut, the head then (an observation since
+            // would have changed the epoch). So its block is in that cut,
+            // or was freed before it and is held by no retained root, and
+            // the pass reread every copy of every retained root clean.
+            // Only the live table changes; the record, the queue and the
+            // epoch stay as they are (K-M1).
+            pool.store.integrity.discharge();
+        }
         let queue = &mut pool.store.repairs;
-        if same && phase == Phase::Clean && queue.epoch() == job.epoch {
+        if same && clean {
             queue.scanned();
         } else {
             queue.require_rescan();

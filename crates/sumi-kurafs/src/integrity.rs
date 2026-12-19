@@ -23,9 +23,13 @@ mod cache;
 mod checkpoint;
 mod durable;
 mod evidence;
+mod fault;
+#[cfg(all(test, feature = "stage6-fixtures"))]
+pub(crate) use fault::NO_ROOM as FAULT_NO_ROOM;
 mod record;
 mod repair;
 mod retire;
+mod unresolved;
 mod unsaved;
 mod verify;
 

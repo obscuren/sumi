@@ -88,6 +88,9 @@ pub(crate) struct Cache {
     /// Removed objects whose stored rows the next commit retires.
     unlinked: BTreeSet<Key>,
     sequence: u64,
+    /// A finding left the table unresolved, or a fault arrived that no row
+    /// carries, since the known-fault mark last covered it (fault.rs).
+    fault: bool,
 }
 
 impl Cache {
@@ -148,7 +151,7 @@ impl Cache {
         let Some(key) = victim else {
             return false;
         };
-        if self.rows.remove(&key).is_some_and(|r| r.marker_only()) {
+        if self.drop_row(&key).is_some_and(|r| r.marker_only()) {
             self.lost.set(key);
         } else {
             self.dropped.set(key);
@@ -174,9 +177,13 @@ impl Cache {
             return;
         }
         if !self.rows.contains_key(&key) && self.rows.len() >= ROWS && !self.evict() {
-            // Every row holds a finding. Keep them, and mark this file.
+            // Every row holds a finding. Keep them, and mark this file. A
+            // fault that does not fit is still a known fault.
             match source {
-                Source::Fault => self.lose(key),
+                Source::Fault => {
+                    self.lose(key);
+                    self.fault = true;
+                }
                 Source::Read | Source::Outcome | Source::Whole => self.dropped.set(key),
             }
             return;
@@ -197,6 +204,8 @@ impl Cache {
                 if hidden || self.lost.get(key) {
                     next.lose_coverage()?;
                 }
+                // The old generation's damage may still be held by history.
+                self.drop_row(&key);
                 self.rows.insert(key, next);
             }
             let row = self.rows.get_mut(&key).ok_or(Error::Invalid)?;
@@ -218,7 +227,8 @@ impl Cache {
             Ok(true) if queue => self.enqueue(key),
             Ok(_) => {}
             Err(_) => {
-                self.rows.remove(&key);
+                self.drop_row(&key);
+                self.fault |= matches!(source, Source::Fault);
                 if before || matches!(source, Source::Fault) {
                     self.lose(key);
                     self.enqueue(key);

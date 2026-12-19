@@ -54,6 +54,8 @@ pub(crate) struct Maintenance {
     convert_at: u64,
     prefer_conversion: bool,
     owed_history: bool,
+    /// While an unconsumed maintenance approval waits, within its budget.
+    waiting: super::waiting::Waiting,
 }
 
 impl Maintenance {
@@ -90,7 +92,21 @@ impl Maintenance {
             convert_at: mono,
             prefer_conversion: false,
             owed_history: false,
+            waiting: Default::default(),
         }
+    }
+
+    /// An approval binds the exact committed revision, and every scrub,
+    /// repair or conversion step can publish. While one waits for its
+    /// password box (`until` at `mono`, from `hold`), take no turn, within
+    /// the hold budget; its expiry lifts the hold without other traffic (K-I2).
+    pub(crate) fn hold(&mut self, until: Option<u64>, mono: u64) {
+        self.waiting.set(until, mono);
+    }
+
+    /// The end of a hold in force at `mono`.
+    pub(crate) fn held(&self, mono: u64) -> Option<u64> {
+        self.waiting.held(mono)
     }
 
     /// The validated clock the read paths share with the scheduler (6I-4): one mark per
@@ -188,6 +204,10 @@ impl Maintenance {
         mono: u64,
         wall: u64,
     ) -> Option<u64> {
+        // Wake at the end of a hold, not for work it defers.
+        if let Some(until) = self.held(mono) {
+            return Some(until);
+        }
         self.deadlines(pool, mono, wall).into_iter().flatten().min()
     }
 
@@ -206,6 +226,10 @@ impl Maintenance {
         if foreground {
             self.idle_at = mono.saturating_add(QUIET_NS);
         }
+        if self.held(mono).is_some() {
+            return Ok(false);
+        }
+        self.waiting.turned(mono);
         let [repair, scrub, convert] = self
             .deadlines(pool, mono, wall)
             .map(|at| at.is_some_and(|t| t <= mono));

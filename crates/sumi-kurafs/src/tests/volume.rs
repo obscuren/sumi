@@ -581,13 +581,17 @@ fn a_dead_node_reading_io_is_tried_again() {
     }
     p.remove_volume(v).unwrap();
     // The commit that removes it, then one that frees what comes before the node and stops
-    // before it, then one that stops before it at once.
+    // before it, then one that stops before it at once and records the unreadable node as a
+    // known fault (K-I2), then one that stops before it at once.
     let mut t = 20 * S;
-    for c in 1..=3 {
+    for c in 1..=4 {
         let w0 = p.disk_mut().writes();
         p.commit(t).unwrap();
         t += 10 * S;
         if c == 3 {
+            assert_eq!(p.fault_recorded(), crate::format::STAGE6);
+        }
+        if c == 4 {
             // That stop released nothing and moved nothing, so the commit wrote only its slot:
             // both copies, and both of a timed one when one was due (R32).
             let w = p.disk_mut().writes() - w0;

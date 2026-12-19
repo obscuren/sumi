@@ -206,6 +206,62 @@ admin, service, pagination, stale binding, clock, restart, rewind) and
 `kurafsd` `open::integrity::tests`, `maintenance::wall::tests`,
 `open::tests::connection_cost_is_measured` (charged a full path).
 
+6I-5 pool maintenance service (items 1 and 2, pool side): `Op::PoolStatus`,
+`Check`, `Scrub`, `Copies`, `Protect` and `Protection` under privd action
+`kura.maintenance` (admin, password, never remembered; both policy files),
+and the public `Op::Health`. `sumi-kurafs-serve` `management/maintenance.rs`
+(approval bound to request, stamp, mount, pool UUID, committed revision and
+lifetime, never an implicit commit), `maintenance/report.rs` (the five Q3
+states; coverage, last-scrub age and `integrity_incomplete` as separate
+fields) and `maintenance/check.rs` (`Checks`, held by `kurafsd` outside `Fs`
+because a scan is not `Send`). `scan.rs` scans a read-only mount without the
+scrub pin. `kurafsd` routes polls from /home, passes its validated wall time
+and arms its timer on `Checks::deadline`. Owner rulings 2026-12-18: service
+storage stays out of copy and protection controls; pool state is public and
+redacted; `kura check` needs the CLI attached and an abandoned check expires.
+Review fixes: degraded also counts refused repairs
+(`RepairStatus::refused`) and files with unresolved findings, live or saved
+(`Pool::integrity_unresolved`, memory only), and a durable known-fault mark
+at `(0, 38, 2)` (integrity/fault.rs) carries what no saved row does: a refused
+repair, a metadata or snapshot-read fault observed since the mark was last
+written, a repair request of any kind still pending when a rebind of the
+queue drops it (an ordinary commit counts them all, so a dirty file's read
+fault is in that commit's mark), a live finding no saved row holds at a commit, a fault the table
+cannot hold, and a finding superseded, removed, or retired with its volume or
+a purged object while kept roots may hold the damage. Lost evidence alone
+never sets it. Ordinary commits and checkpoint publications set it when no
+mark stands and never clear it. `Fs::close` and the background commit timer
+commit for an unwritten mark, so an idle pool records a refusal too; the
+timer first lets a runnable repair settle its request (at most one interval),
+so its commit never drops a repair the worker was about to make (Q6). Only a
+clean scrub of a cut at or after its commit retires it, so a verified repair
+clears the queue and the live finding but not the mark. A clean scrub whose
+epoch never changed discharges every live row's per-copy findings (never
+coverage or markers), commits during the pass included (each finding was
+observed on committed data before the pass pinned its cut), so a stale
+finding from a transient fault clears without a restart, even on a busy
+pool. The last commit before a clean stop counts every pending repair
+request, so a conversion's observation survives the restart too. So neither a refused repair nor a restart turns a
+known fault back into healthy (Q3, I07). Status shows "Unresolved fault
+known" to admins (recorded, or learned since the last commit), and lost evidence stays a separate field. While any connection holds an unconsumed, unexpired
+maintenance approval, `kurafsd` takes no scrub, repair, conversion or history
+turn and no background-only commit (`Maintenance::hold`), so the exact-commit
+binding survives the password box; consumption, the connection's close or the
+120 s expiry ends it, and the timer wakes at the expiry. Holds share a budget
+of 120 s in any 240 s window; once spent, none holds again until maintenance
+has been free 120 s and run a turn. Any client's writes or uncommitted changes
+can still break a non-status approval; the CLI retries. Pause and cancel compare the job's
+identity, not its progress. The plain `consume` is test-only and refuses
+maintenance. A check binds the cut its first step pins, so a commit before
+that step costs no second approval, and an unstarted check holds nothing. A
+first check poll turned away by the scrub pin keeps the session; only a
+successful or kept poll attaches the session, and closing that connection
+drops it.
+Tests: `management::maintenance::tests` with `check::`, `degraded::` and
+`controls::`, engine `tests::repair_worker::fault`, `kurafsd`
+`maintenance::dispatch::tests::hold`, privd
+`kura_maintenance_requests`, sumi-policy `parse_shipped_policy`.
+
 ## 6J · Independent rescue startup · R01, I04
 
 - [ ] Inventory both architecture entry paths, early input and boot image

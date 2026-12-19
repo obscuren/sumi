@@ -55,19 +55,28 @@ fn a_rewrite_keeps_a_marker_and_reads_find_a_persistent_fault_again() {
     p.store.repairs = Default::default();
     drain(&mut p);
     assert_eq!(p.history.records.integrity.len(), 1);
+    // The saved row carries the finding: no pool-level mark yet.
+    assert_eq!(p.history.records.integrity_fault, None);
 
     // Rewrite only the first page. The new generation still maps the
     // bad unit: the stored finding becomes a marker, not a clean slate.
     p.write(v, f.object, 0, &[0x78; BLOCK], NOW).unwrap();
     p.commit(NOW).unwrap();
+    // Reading the new generation supersedes the finding in the table at once.
+    p.read(v, f.object, 0, &mut buf).unwrap();
+    assert!(p.fault_recorded());
     assert!(p.integrity_pending());
     assert_eq!(drain(&mut p), 1);
     let stored = p.history.records.integrity[&(v.0, f.object.0)].clone();
     assert_ne!(stored.file().data_generation, first.file().data_generation);
     assert!(stored.incomplete());
     assert_eq!(stored.details().count(), 0);
+    // The marker names no finding, so the same publication records the
+    // known fault the old generation's blocks may still hold (K-I2).
+    assert!(p.history.records.integrity_fault.is_some());
     // The damage is real, so the check is not clean.
     let mut p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert!(p.fault_recorded());
     let fresh = p.integrity(v, f.object).unwrap();
     assert_eq!(fresh.file(), stored.file());
     assert_eq!(fresh.state(), State::Unknown);
@@ -122,10 +131,14 @@ fn a_rewrite_committed_after_the_checkpoint_becomes_a_marker_at_review() {
 fn a_new_owner_gets_a_marker_never_the_old_findings() {
     let (mut p, v, f, _) = pending();
     drain(&mut p);
+    assert_eq!(p.history.records.integrity_fault, None);
     p.set_owner(v, f.object, 502, 502, NOW).unwrap();
     p.commit(NOW).unwrap();
     assert!(p.integrity_pending());
     assert_eq!(drain(&mut p), 1);
+    // The review replaced the saved finding with a marker, unseen by any
+    // read: the same publication records the known fault.
+    assert_eq!(p.history.records.integrity_fault, Some(p.last_commit()));
     let stored = &p.history.records.integrity[&(v.0, f.object.0)];
     assert_eq!(stored.file().owner, 502);
     assert_eq!(stored.details().count(), 0);
@@ -154,8 +167,10 @@ fn findings_leave_with_an_unlinked_object_in_its_own_commit() {
         let before = p.last_commit();
         p.commit(NOW).unwrap();
         assert_eq!(p.last_commit(), before + 1);
-        // The unlink's own commit took the row and left nothing pending.
+        // The unlink's own commit took the row and left nothing pending,
+        // and recorded the fault a retained root may still hold (K-I2).
         assert!(p.history.records.integrity.is_empty());
+        assert_eq!(p.history.records.integrity_fault, Some(before + 1));
         assert!(p.history.records.integrity_unsaved.is_none());
         if restart {
             p = reopen(p);

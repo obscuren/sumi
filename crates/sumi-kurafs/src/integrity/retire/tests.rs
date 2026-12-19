@@ -279,3 +279,63 @@ fn a_purge_reload_never_improves_another_file() {
         assert_eq!((row.state(), row.incomplete()), (State::Unknown, true));
     }
 }
+
+/// A removed volume takes its saved findings, but kept roots may still hold the damaged
+/// blocks: the removal's commit records the known fault, with the cache's copy of the row
+/// (after a reopen) or without it.
+#[test]
+fn removing_a_volume_with_a_saved_finding_records_the_fault() {
+    for reopen in [false, true] {
+        let mut p = pool();
+        let v = p
+            .create_volume("v", [3; 16], VolumeKind::File, OWNER, 2)
+            .unwrap();
+        let f = file(&mut p, v, b"a", 1);
+        seed(&mut p, v, f);
+        if reopen {
+            p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+        }
+        assert!(!p.fault_recorded(), "the saved row carries the finding");
+        p.remove_volume(v).unwrap();
+        p.commit(4).unwrap();
+        assert!(p.history.records.integrity.is_empty());
+        assert_eq!(p.history.records.integrity_fault, Some(p.last_commit()));
+        let p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+        assert!(p.fault_recorded());
+    }
+}
+
+/// A live finding no row saved yet leaves with its volume and stays known.
+#[test]
+fn removing_a_volume_with_a_live_finding_records_the_fault() {
+    let mut p = pool();
+    let v = p
+        .create_volume("v", [3; 16], VolumeKind::File, OWNER, 2)
+        .unwrap();
+    let f = file(&mut p, v, b"a", 1);
+    let ptr = p.file_reference(v, f, 0).unwrap().unwrap().0;
+    let id = p.integrity(v, f).unwrap().file();
+    p.store.integrity.note_fault(v, id, ptr, 0, true);
+    assert!(p.history.records.integrity.is_empty());
+    p.remove_volume(v).unwrap();
+    p.commit(4).unwrap();
+    assert_eq!(p.history.records.integrity_fault, Some(p.last_commit()));
+}
+
+/// A purge retires the purged object's findings and records the known fault in its own
+/// commit, which the reopen after it shows.
+#[test]
+fn a_purge_of_a_file_with_a_finding_records_the_fault_in_its_commit() {
+    let mut p = pool();
+    let v = p
+        .create_volume("v", [3; 16], VolumeKind::File, OWNER, 2)
+        .unwrap();
+    let f = file(&mut p, v, b"purged", 1);
+    seed(&mut p, v, f);
+    assert_eq!(p.history.records.integrity_fault, None);
+    let wipe = copies(&mut p, v, f);
+    let p = purge(p, wipe, true);
+    assert!(p.history.records.integrity.is_empty());
+    assert!(p.history.records.integrity_fault.is_some());
+    assert!(p.fault_recorded());
+}

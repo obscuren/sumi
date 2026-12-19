@@ -61,6 +61,9 @@ pub struct Kurafsd {
     /// Validated wall time for the evidence reads leave: a verification they complete is
     /// dated with it, or marked as under an invalid clock (6I-4).
     pub wall: crate::maintenance::wall::Wall,
+    /// The one `kura check` session, kept outside `fs`: a scan is not `Send` (6I-5, review
+    /// D1). The loop's timer expires it, releasing its pin, once its client stops polling.
+    pub checks: sumi_kurafs_serve::Checks,
 }
 
 /// A storage end to serve (Task 11): the storage connection `conn` and the request's
@@ -716,18 +719,28 @@ impl Handler for Kurafsd {
                         (At::Approved, kura::MANAGE) => {
                             let grant = c.permit.take().ok_or_else(denied)?;
                             let q = kura::Request::decode(msg)?;
-                            let page = self.fs.consume(
+                            let t = now();
+                            let at = sumi_kurafs_serve::Clocks {
+                                now: t,
+                                wall: self.wall.stamp(t),
+                                clock: sumi_rt::clock_get(),
+                            };
+                            let page = self.fs.consume_with(
                                 *grant,
                                 &info.stamp,
                                 &q,
-                                now(),
-                                sumi_rt::clock_get(),
+                                at,
+                                Some(&mut self.checks),
                             )?;
                             Ok(reply_with(&header, kura::MAX, |b| page.encode(b)))
                         }
                         _ => Err(denied()),
                     }
                 })();
+                // A spent connection's approval can never be consumed: drop it, and its hold.
+                if matches!(c.at, At::Spent) {
+                    c.permit = None;
+                }
                 Some(r.unwrap_or_else(|s| Reply::status(&header, s)))
             }
             (Ok(()), At::Tree(node)) if header.ordinal == dir::watch::WATCH => {
@@ -961,7 +974,16 @@ impl Handler for Kurafsd {
                         return Ok(reply_with(&header, 256, |b| out.encode(b)));
                     }
                     let q = kura::Request::decode(msg)?;
-                    let page = self.fs.personal(c.who.uid, &q, now())?;
+                    // A check advances only while its starter polls (6I-5).
+                    let page = if q.op == kura::Op::Check {
+                        let clock = sumi_rt::clock_get();
+                        // A poll the starter made attaches the check here: closing this
+                        // connection abandons it at once.
+                        self.fs
+                            .poll_check_on(&mut self.checks, conn, &info.stamp, &q, clock)?
+                    } else {
+                        self.fs.personal(c.who.uid, &q, now())?
+                    };
                     Ok(reply_with(&header, kura::MAX, |b| page.encode(b)))
                 })();
                 Some(r.unwrap_or_else(|s| Reply::status(&header, s)))
@@ -1042,7 +1064,9 @@ impl Handler for Kurafsd {
     }
 
     fn closed(&mut self, conn: u64) {
+        // Its permit goes with it, and so does any maintenance hold it made.
         self.conns.remove(&conn);
+        self.checks.closed(conn);
         self.copies.closed(conn);
         self.waiting.remove(&conn);
         self.fs.unwatch(conn);
