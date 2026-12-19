@@ -1,5 +1,8 @@
 use super::*;
-use crate::kura::notice::{DETAIL_MAX, FILE_DAMAGED, FILE_REPAIRED};
+use crate::kura::notice::{
+    DETAIL_MAX, FILE_DAMAGED, FILE_REPAIRED, LAST_REASON, UNASSIGNED_TEXT, cut_shown,
+    escape_hidden, hidden,
+};
 
 /// Raw bytes, bypassing the encoder's own checks.
 fn raw(id: u64, kind: u8, number: u64, utc: u64, detail: &[u8]) -> Vec<u8> {
@@ -174,11 +177,13 @@ fn file_integrity_notices_refuse_blank_or_control_details_and_counts() {
 }
 
 #[test]
-fn unknown_and_admin_only_kinds_do_not_cross_the_wire() {
+fn admin_history_kinds_never_cross_the_wire_and_newer_ones_only_decode() {
     let mut b = [0; 256];
-    // Admin events and unassigned kinds have no owner presentation, even
-    // with a detail: kinds 16 and 17 are reserved admin audit reasons.
-    for kind in [1, 2, 10, 14, 16, 17, 20, 21, 22, 23, u8::MAX] {
+    // Every reason the service assigns (1 to 22) that owners do not get is
+    // administrator history only, even with a detail: it never decodes,
+    // so a client never shows it.
+    let owners = [3, 11, 12, 13, 15, FILE_REPAIRED, FILE_DAMAGED];
+    for kind in (1..=LAST_REASON).filter(|k| !owners.contains(k)) {
         assert_eq!(Notice::decode(&raw(7, kind, 0, 1, b"")), Err(BAD_MESSAGE));
         assert_eq!(Notice::decode(&raw(7, kind, 0, 1, b"/a")), Err(BAD_MESSAGE));
         let n = Notice {
@@ -188,6 +193,36 @@ fn unknown_and_admin_only_kinds_do_not_cross_the_wire() {
             ..Default::default()
         };
         assert_eq!(n.text(), None);
+        assert_eq!(n.encode(&mut b), Err(BAD_MESSAGE), "kind {kind}");
+    }
+    assert_eq!(LAST_REASON, 22);
+    // A kind newer than this build (above the last reason it knows) still
+    // decodes with a generic line, so a client can show and acknowledge it
+    // and the owner's queue, oldest first, never wedges behind it. A
+    // service only sends kinds it knows.
+    for kind in [LAST_REASON + 1, 100, u8::MAX] {
+        for detail in [&b""[..], b"/a"] {
+            let n = Notice::decode(&raw(7, kind, 4, 1, detail)).unwrap();
+            assert_eq!((n.id, n.kind, n.number), (7, kind, 4));
+            assert_eq!(n.summary(), None);
+            assert_eq!(n.text().as_deref(), Some(UNASSIGNED_TEXT));
+        }
+        assert_eq!(Notice::decode(&raw(0, kind, 0, 1, b"")), Err(BAD_MESSAGE));
+        // The detail rules are the same as for every kind.
+        assert_eq!(
+            Notice::decode(&raw(7, kind, 0, 1, b"a\nb")),
+            Err(BAD_MESSAGE)
+        );
+        assert_eq!(
+            Notice::decode(&raw(7, kind, 0, 1, &[0xff])),
+            Err(BAD_MESSAGE)
+        );
+        let n = Notice {
+            id: 7,
+            kind,
+            utc: 1,
+            ..Default::default()
+        };
         assert_eq!(n.encode(&mut b), Err(BAD_MESSAGE), "kind {kind}");
     }
     // Empty replies carry nothing but an optional acknowledged ID.
@@ -208,4 +243,77 @@ fn unknown_and_admin_only_kinds_do_not_cross_the_wire() {
         ..Default::default()
     };
     assert_eq!(n.encode(&mut b), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn hidden_characters_are_escaped_for_display_and_nothing_else() {
+    // Controls, bidi embeddings, overrides and isolates, zero-width and
+    // other format (Cf) characters, line separators and tags.
+    for c in [
+        '\n',
+        '\u{1b}',
+        '\u{7f}',
+        '\u{85}',
+        '\u{ad}',
+        '\u{600}',
+        '\u{61c}',
+        '\u{70f}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{200e}',
+        '\u{2028}',
+        '\u{202a}',
+        '\u{202e}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{feff}',
+        '\u{fffb}',
+        '\u{110bd}',
+        '\u{1d173}',
+        '\u{e0001}',
+        '\u{e0041}',
+        '\u{e007f}',
+        // Default ignorable: combining grapheme joiner, Hangul fillers,
+        // variation selectors; and the blank Braille pattern.
+        '\u{34f}',
+        '\u{115f}',
+        '\u{3164}',
+        '\u{ffa0}',
+        '\u{fe0f}',
+        '\u{e0100}',
+        '\u{e01ef}',
+        '\u{2800}',
+    ] {
+        assert!(hidden(c), "{:x}", c as u32);
+        let shown = escape_hidden(&format!("a{c}b"));
+        assert_eq!(shown, format!("a\\u{{{:x}}}b", c as u32));
+        assert!(!shown.chars().any(hidden));
+        // Escaping what was escaped changes nothing.
+        assert_eq!(escape_hidden(&shown), shown);
+    }
+    for c in ['a', ' ', '\\', '·', 'é', '名', '…', '\u{2030}', '\u{1f600}'] {
+        assert!(!hidden(c), "{c:?}");
+    }
+    assert_eq!(escape_hidden("/home/me/a\\b · c"), "/home/me/a\\b · c");
+}
+
+#[test]
+fn a_cut_never_splits_an_escape() {
+    // "a" then 8-byte escapes: 1 + 8k never lands on 95.
+    let s = escape_hidden(&format!("a{}", "\u{202e}".repeat(20)));
+    for max in [95, 90, 89, 2, 1] {
+        let cut = cut_shown(&s, max);
+        assert!(cut.len() <= max, "{max}");
+        assert_eq!((cut.len() - 1) % 8, 0, "{max}: {cut}");
+    }
+    assert_eq!(cut_shown(&s, 95).len(), 89);
+    // A cut right after an escape keeps it whole.
+    assert_eq!(cut_shown(&s, 89).len(), 89);
+    // A cut inside a character still lands on a boundary; plain text and
+    // a whole string are cut as before.
+    assert_eq!(cut_shown("éé", 3), "é");
+    assert_eq!(cut_shown("abcdef", 4), "abcd");
+    assert_eq!(cut_shown(&s, s.len()), s);
+    // A backslash that starts no escape is kept.
+    assert_eq!(cut_shown("a\\bc", 3), "a\\b");
 }

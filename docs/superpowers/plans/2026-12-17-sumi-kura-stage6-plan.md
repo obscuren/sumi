@@ -309,7 +309,8 @@ owner identity (volume ID, volume UUID, object, data generation), never a
 path (owner ruling 2026-12-18), for the service to resolve at delivery.
 Notices coalesce per owner, reason and file; ring entries per reason and
 owner per UTC hour, or within 64 commits for an unknown clock. File notices
-stop at 4,096 in all and 64 per owner, and a dropped notice still writes the
+stop at 4,096 (half the 8,192-notice queue, so Stage 5 notices keep room)
+and 64 per owner, and a dropped notice still writes the
 admin entry. Each event or acknowledgement is one maintenance publication
 (`publish_health`) that waits while repairs are pending, never touches the
 repair queue, its epoch or the scrub record (K-M1), and carries the 6I-5
@@ -343,7 +344,7 @@ the raw clock (`health::Dates`), so a zero stamp never moves the pool's
 record forward; a read-only
 transition keeps its first observation as the event's time and dates the
 commit now. An acknowledgement alone reserves from the freeing allowance,
-so a full pool takes it. `kurafsd` (`main.rs`) runs a health turn only
+so a full pool takes it. `kurafsd` (`cadence.rs`) runs a health turn only
 outside a maintenance hold (an acknowledgement made under one is owed), alternates it with a busy worker, gives it the
 first turn after every drain commit, and applies owed work for at most
 250 ms at a clean stop. `NOTICE` (`health/notice.rs`, routed in `conn.rs`)
@@ -410,7 +411,7 @@ is read-only. No wire change. Tests: engine
 `kurafsd` `decide::tests::mount_read_only_arg`,
 `maintenance::dispatch::tests::read_only`; `kura`
 `integrity::tests::a_read_only_pool_says_the_evidence_is_not_saved`. The
-findings are lost at unmount (K-I1 gap, an accepted Q3 limit).
+findings are lost at unmount (K-I1 gap, which follows from ruling (b)).
 
 6I-11a alert source and wire (owner ruling (a) of 2026-12-19; K-I4): the
 `kura::ALERT` wire (0x1128) in `sumi-proto` (`kura/alert.rs`: `Wait`,
@@ -478,8 +479,8 @@ rather than raising it after Stopped. Gaps (K-I4): a policy or name
 change waits for `kurafsd`'s restart; a user removed from the
 administrator group keeps getting Damage alerts until a new login; after
 an audience change a client's cursor reads as foreign, as after a
-restart. Guest evidence (row I07) and the clients (sumi-rt, appd and the
-panel, `fude`) are next.
+restart. The clients (sumi-rt, appd and the panel, `fude`) came in
+6I-11c; guest evidence is owed on row I07.
 
 6I-11c alert clients (owner ruling (a) of 2026-12-19 and "Admins only";
 K-I4, Delivery). `kura::alert::follow` in `sumi-proto` keeps the client's
@@ -493,7 +494,9 @@ and takes the new feed's oldest kept alert, as the service answers a
 foreign cursor; a transport failure closes the connection and reopens it
 after a pause doubling from 100 ms to 10 s, sending the cursor it held;
 a timed-out wait closes its connection; `UNSUPPORTED` or access denied
-is returned, not retried; `poll_nowait` for consoles. A client never
+in the `ALERT` answer is returned, not retried, and only that refusal
+ends a follow, while a failed open of /home is retried with the pause
+like any transport failure; `poll_nowait` for consoles. A client never
 names its audience and never assumes Damage arrives (a non-administrator
 never gets it). `sumi_rt::kura::Follow` is the real link on the session's
 own /home connection. appd runs it on a third worker thread (mailbox of
@@ -515,6 +518,24 @@ per desktop session (appd's worker), none for the panel or `fude`
 `sumi-proto` `kura::tests::follow`; `appd` `kura_feed::tests`;
 `sumi-exchange` `kura::tests`; `sumi-shell` `storage::tests`; `fude`
 `alerts::tests`. Guest evidence waits for row I07.
+
+6I fix wave (review minors since 255e42cc): a login catch-up whose state
+cannot be read is asked again after each later answer (`Follow`); a
+refused open of /home is retried with the pause, not taken as a
+refusal; an item appd could not write to the panel is offered again
+(`Feed::unsent`: an alert first in line, a notice kept and shown again
+without a second fetch); control, format and other invisible characters
+are escaped as `\u{…}` (`sumi_proto::kura::notice::hidden`), by the
+service in Stage 5 notice details too (`stage5_detail`, defence in
+depth), by the panel's `KURA` item and by `fude`, and the panel item's
+and a Stage 5 detail's length cut never splits an escape (`cut_shown`;
+a long file path's middle cut still can, a recorded gap); a `kura check` with findings on a
+read-only mount ends "The pool is read-only: these findings are kept
+until it is unmounted."; and a notice kind above 22 (`LAST_REASON`,
+newer than the client's build) decodes as "Storage notice" so it is
+shown and acknowledged, while every reason from 1 to 22 that owners do
+not get still never decodes. That last is a choice for the owner to see:
+the spec leaves unknown kinds to the client.
 
 Open, to settle before 6I closes:
 
@@ -574,7 +595,8 @@ console without a full scan, installed system, network or credentials.
 
 6K-2 salvage read (recovery spec "Export and partial recovery"; K-I1;
 numbered after the planned 6K-1, a second block device for the rescue
-stage, not yet built):
+stage, not yet built; the Phase 10 design's "more than one disk needs
+`devd` to drive a second virtio-blk device"):
 `Pool::read_salvage` and its snapshot twin `Pool::snapshot_read_salvage`
 (`data/salvage.rs`) fill the buffer and answer a `Salvage` for the range
 read: `len`, and sorted, merged `verified`, `unreadable` and `holes` byte
@@ -586,7 +608,7 @@ twin; with no good copy the extent's bytes in the read are unreadable and read
 as zeros, and its damaged unit is the whole extent (a bad BIG extent is
 reported as all 128 KiB, even past the read); an item that
 does not decode marks every byte it could map (to the next item, at most a
-window where a BIG extent could start, else one block), and overlapping
+window where a BIG extent could start, else to the end of its block), and overlapping
 extents mark the later one. Holes (sparse ranges, bytes past an inline
 item) stay holes; inline data and dirty pages count as verified. Errors
 stay as `read` answers them: `Failed` (live reads only, as `snapshot_read`

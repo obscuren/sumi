@@ -61,6 +61,100 @@ fn control_bidi_and_separator_characters_are_escaped() {
 }
 
 #[test]
+fn a_stage5_detail_is_escaped_so_it_always_validates() {
+    // Older kinds (here 13, file purged) keep an empty or clean detail.
+    let stage5 = |detail: &str| {
+        let n = Notice {
+            id: 9,
+            kind: 13,
+            number: 2,
+            utc: NOW,
+            detail: stage5_detail(detail),
+        };
+        let mut buf = [0; 256];
+        let len = n.encode(&mut buf).expect("the detail validates");
+        assert_eq!(Notice::decode(&buf[..len]).unwrap(), n);
+        n.detail
+    };
+    assert_eq!(stage5(""), "");
+    assert_eq!(stage5("/home/test/old"), "/home/test/old");
+    // A control or bidi character would otherwise fail validation (and
+    // wedge the queue) or disguise the path.
+    for c in ['\n', '\u{1b}', '\u{202e}', '\u{2067}', '\u{e0041}'] {
+        let d = stage5(&format!("/home/test/a{c}b"));
+        assert_eq!(d, format!("/home/test/a\\u{{{:x}}}b", c as u32));
+        let d = stage5(&format!("note{c}"));
+        assert_eq!(d, format!("note\\u{{{:x}}}", c as u32));
+    }
+    // Escapes that make it too long: a path keeps its name, else a cut.
+    let path = format!("/home/test/{}/x.txt", "\u{7}".repeat(40));
+    let d = stage5(&path);
+    assert!(d.len() <= DETAIL_MAX && d.ends_with("/…/x.txt"), "{d}");
+    let d = stage5(&"\u{7}".repeat(160));
+    assert!(d.len() <= DETAIL_MAX && d.starts_with("\\u{7}"), "{d}");
+    // The cut never splits an escape: "x" and 5-byte escapes, so 160
+    // falls inside one and the cut goes back to 156.
+    let d = stage5(&format!("x{}", "\u{7}".repeat(60)));
+    assert_eq!(d.len(), 156, "{d}");
+    assert!(d.ends_with("\\u{7}"), "{d}");
+}
+
+/// Every reason the engine assigns is listed here, so a new one fails to
+/// compile until `LAST_REASON` and the owner set are looked at again: a
+/// reason at or below it that owners do not get never decodes (it is
+/// administrator history), and only a kind above it decodes as newer.
+#[test]
+fn the_last_reason_matches_the_engine() {
+    use sumi_kurafs::Reason::{self, *};
+    use sumi_proto::kura::notice::LAST_REASON;
+    let owner = |r: Reason| match r {
+        Pressure | CleanFile | CleanPoint | Purge | Warning | FileRepaired | FileDamaged => true,
+        Created | Expired | InvalidTime | Regressed | Jump | Resumed | NoVictim | Shortened
+        | Damage | NoRoom | ScrubVerified | MetadataRepaired | HealthAlert | RepeatedDamage
+        | ReadOnly => false,
+    };
+    assert_eq!(ReadOnly as u8, LAST_REASON);
+    let all = [
+        Created,
+        Expired,
+        Pressure,
+        InvalidTime,
+        Regressed,
+        Jump,
+        Resumed,
+        NoVictim,
+        Shortened,
+        Damage,
+        CleanFile,
+        CleanPoint,
+        Purge,
+        NoRoom,
+        Warning,
+        ScrubVerified,
+        MetadataRepaired,
+        FileRepaired,
+        FileDamaged,
+        HealthAlert,
+        RepeatedDamage,
+        ReadOnly,
+    ];
+    assert!(all.iter().all(|&r| r as u8 <= LAST_REASON));
+    for r in all {
+        let n = Notice {
+            id: 7,
+            kind: r as u8,
+            utc: NOW,
+            detail: "/home/test/a".into(),
+            ..Default::default()
+        };
+        let mut buf = [0; 256];
+        let wire = n.encode(&mut buf);
+        assert_eq!(wire.is_ok(), owner(r), "{r:?}");
+        assert_eq!(n.text().is_some(), owner(r), "{r:?}");
+    }
+}
+
+#[test]
 fn a_long_path_keeps_its_head_and_the_name_around_an_ellipsis() {
     let deep = format!("/home/test/{}/report.txt", ["directory"; 30].join("/"));
     let d = notice_detail(Some(&deep));

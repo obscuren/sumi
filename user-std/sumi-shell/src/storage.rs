@@ -58,8 +58,10 @@ impl Line {
         }
     }
 
-    /// The text to draw in the clock's place, if any.
-    pub fn text(&mut self) -> Option<&str> {
+    /// The text to draw in the clock's place, if any. Call it only for a
+    /// frame being drawn: an item not yet timed is marked drawn, so the
+    /// next [`Line::presented`] sends its `KACK`.
+    pub fn draw(&mut self) -> Option<&str> {
         let item = self.current.as_ref()?;
         if self.until.is_none() {
             self.drawn = true;

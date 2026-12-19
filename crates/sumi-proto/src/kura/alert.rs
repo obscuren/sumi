@@ -104,13 +104,22 @@ pub struct Alert {
     /// about other users' files.
     pub suppressed: u32,
 }
+// The lines for a public state, shared by its alert ([`Alert::text`]) and
+// the login catch-up ([`follow::state_text`]).
+/// Degraded's line.
+const DEGRADED_TEXT: &str = "Storage degraded";
+/// Stopped's line.
+const STOPPED_TEXT: &str = "Storage stopped";
+/// Read-only's line.
+const READ_ONLY_TEXT: &str = "Storage read-only";
+
 impl Alert {
     /// One line for a panel or console; None for a reserved class.
     pub fn text(&self) -> Option<&'static str> {
         match self.class {
-            DEGRADED => Some("Storage degraded"),
-            STOPPED => Some("Storage stopped"),
-            READ_ONLY => Some("Storage read-only"),
+            DEGRADED => Some(DEGRADED_TEXT),
+            STOPPED => Some(STOPPED_TEXT),
+            READ_ONLY => Some(READ_ONLY_TEXT),
             DAMAGE => Some("Storage damage found"),
             _ => None,
         }

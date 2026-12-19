@@ -81,7 +81,7 @@ client death during a staged copy.
   health findings in memory. Built in 6I-10: the mounting service opts in
   (`Pool::observe_read_only_mount`), views and forks never do, and nothing
   is queued or written. Left: the findings are lost at unmount (K-I1 gap,
-  an accepted Q3 limit), and the guest evidence of row I07 with the
+  which follows from ruling (b)), and the guest evidence of row I07 with the
   `mount_read_only` test argument waits for guest runs. See the plan's 6I
   rulings.
 - Future: configurable notification actions, like zed's zedlets (for

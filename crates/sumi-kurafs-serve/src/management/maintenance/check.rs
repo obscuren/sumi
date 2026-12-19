@@ -1,5 +1,7 @@
-//! `kura check`: a strictly read-only diagnosis (design Q3 and Q6, I06).
-//! No repair, queue, log append, allocation or commit. On a read-only
+//! `kura check`: a read-only diagnosis (design Q3 and Q6, I06). No
+//! repair, queue, log append, allocation or commit; findings only note a
+//! known fault in memory, which a writable mount records at its next
+//! ordinary commit (owner ruling 2026-12-19 (c)). On a read-only
 //! mount it holds no scrub pin. On a writable one it holds the single pin
 //! only while its client stays attached: every poll extends the session by
 //! one approval lifetime, and an abandoned session expires and releases
@@ -12,7 +14,7 @@ use super::{TTL, denied, report, same_mount};
 use crate::{Fs, status};
 use alloc::{format, sync::Arc};
 use sumi_abi::Stamp;
-use sumi_kurafs::{Disk, scan::Scan};
+use sumi_kurafs::{Disk, Mode, scan::Scan};
 use sumi_proto::{
     BUSY, IO, Status,
     kura::{Op, Page, Request},
@@ -241,6 +243,9 @@ impl<D: Disk> Fs<D> {
                 r.free_recomputed,
                 if clean {
                     ""
+                } else if self.pool.mode() == Mode::ReadOnly {
+                    // No scrub runs there, and nothing is saved (6I-10).
+                    " The pool is read-only: these findings are kept until it is unmounted."
                 } else {
                     " The pool stays degraded until a scrub completes clean."
                 }

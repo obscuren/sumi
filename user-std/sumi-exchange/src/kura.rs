@@ -5,7 +5,8 @@
 //! has drawn the item. Both are fixed layouts, little-endian:
 //!
 //! - `KURA`, id u64, length u8, text (1 to [`TEXT_MAX`] bytes of UTF-8,
-//!   no control characters);
+//!   no control or format character: `sumi_proto`'s `hidden`, which
+//!   [`Item::new`] escapes as `\u{…}`, as the storage service does);
 //! - `KACK`, id u64.
 
 /// The longest text, in bytes.
@@ -14,6 +15,7 @@ pub const TEXT_MAX: usize = 96;
 pub const MAX: usize = 4 + 8 + 1 + TEXT_MAX;
 const ITEM: &[u8; 4] = b"KURA";
 const ACK: &[u8; 4] = b"KACK";
+use sumi_proto::kura::notice::{cut_shown, escape_hidden, hidden};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Item {
@@ -23,18 +25,16 @@ pub struct Item {
 }
 
 fn valid(text: &str) -> bool {
-    !text.trim().is_empty() && text.len() <= TEXT_MAX && !text.chars().any(char::is_control)
+    !text.trim().is_empty() && text.len() <= TEXT_MAX && !text.chars().any(hidden)
 }
 
 impl Item {
-    /// `text` cut to [`TEXT_MAX`] bytes at a character; None if it is
-    /// blank or holds a control character.
+    /// `text` with its hidden characters escaped, cut to [`TEXT_MAX`]
+    /// bytes at a character and never inside an escape; None if it is
+    /// blank.
     pub fn new(id: u64, text: &str) -> Option<Self> {
-        let mut end = text.len().min(TEXT_MAX);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let text = &text[..end];
+        let text = escape_hidden(text);
+        let text = cut_shown(&text, TEXT_MAX);
         valid(text).then(|| Self {
             id,
             text: text.into(),
@@ -112,8 +112,7 @@ mod tests {
         assert_eq!(item.text.len(), TEXT_MAX - 1);
         assert_eq!(Item::new(0, ""), None);
         assert_eq!(Item::new(0, "  "), None);
-        assert_eq!(Item::new(0, "a\nb"), None);
-        // A decoder refuses what the constructor refuses.
+        // A decoder refuses what the constructor never sends.
         let mut b = Item::new(0, "ab").unwrap().encode();
         b[13] = b'\n';
         assert_eq!(Item::decode(&b), None);
@@ -124,6 +123,36 @@ mod tests {
         b[12] = 0;
         b.pop();
         assert_eq!(Item::decode(&b), None);
+    }
+
+    #[test]
+    fn hidden_characters_are_escaped_and_never_decoded() {
+        // Controls and format characters (bidi overrides and isolates,
+        // zero-width, tags) are shown as escapes, never drawn raw, so a
+        // notice is still shown and acknowledged rather than refused.
+        for (c, code) in [
+            ('\n', "a"),
+            ('\u{202e}', "202e"),
+            ('\u{2066}', "2066"),
+            ('\u{200b}', "200b"),
+            ('\u{e0041}', "e0041"),
+        ] {
+            let item = Item::new(4, &format!("x{c}y.txt damaged")).unwrap();
+            assert_eq!(item.text, format!("x\\u{{{code}}}y.txt damaged"));
+            assert_eq!(Item::decode(&item.encode()), Some(item));
+            let mut b = Item::new(4, "x").unwrap().encode();
+            b.pop();
+            b[12] = c.len_utf8() as u8;
+            b.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            assert_eq!(Item::decode(&b), None, "{code}");
+        }
+        // The cut comes after the escapes, and never splits one: "a" and
+        // 8-byte escapes, so 96 falls inside one and the cut goes to 89.
+        let item = Item::new(0, &"\u{202e}".repeat(40)).unwrap();
+        assert!(item.text.len() <= TEXT_MAX && item.text.starts_with("\\u{202e}"));
+        let item = Item::new(0, &format!("a{}", "\u{202e}".repeat(40))).unwrap();
+        assert_eq!(item.text.len(), 89);
+        assert!(item.text.ends_with("\\u{202e}"), "{}", item.text);
     }
 
     #[test]

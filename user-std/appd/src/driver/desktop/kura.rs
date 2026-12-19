@@ -8,6 +8,7 @@ use super::*;
 use appd::kura_feed::{Ack, Feed, Want};
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use sumi_abi::{Packet, rights};
+use sumi_exchange::kura::Item;
 use sumi_proto::kura::alert::follow::Event;
 use sumi_rt::port_queue;
 
@@ -31,7 +32,10 @@ impl Kura {
             std::thread::Builder::new()
                 .stack_size(128 << 10)
                 .spawn(move || {
-                    // Only a refusal ends it (no ALERT on this service).
+                    // It ends on a refusal in the ALERT answer itself
+                    // (UNSUPPORTED or access denied on the wait; a failed
+                    // open is retried), or when the main loop or its port
+                    // is gone.
                     while let Ok(e) = follow.next(WAIT_FOREVER) {
                         if send.send(e).is_err() {
                             return;
@@ -63,6 +67,20 @@ impl Kura {
     }
 }
 
+/// Writes `item` to the panel; false if it must be offered again. A
+/// closed panel keeps it shown: the next panel gets it ([`Feed::resend`]).
+/// Any other failure frees the panel and puts the item back
+/// ([`Feed::unsent`]), or no `KACK` would ever come for it.
+fn send(channel: &OwnedHandle, item: &Item, feed: &mut Feed) -> bool {
+    match channel_write(raw(channel), &item.encode(), &[]) {
+        Ok(()) | Err(Error::PeerClosed) => true,
+        Err(_) => {
+            feed.unsent();
+            false
+        }
+    }
+}
+
 impl Driver {
     /// Takes the worker's events and, while the panel has nothing
     /// unacknowledged, sends it the next item.
@@ -88,20 +106,22 @@ impl Driver {
                         .fetched(n.as_ref().zip(text.as_deref()).map(|(n, t)| (n.id, t)))
                 }
             };
-            if let Some(item) = item {
-                // A lost write is sent again to the next panel.
-                let _ = channel_write(raw(&panel.channel), &item.encode(), &[]);
+            if let Some(item) = item
+                && !send(&panel.channel, &item, &mut d.kura.feed)
+            {
+                // Offered again at the next pass.
+                return;
             }
         }
     }
 
     /// A new panel gets the item its predecessor did not acknowledge.
-    pub(super) fn kura_resend(&self) {
-        let Some(d) = self.desktop.as_ref() else {
+    pub(super) fn kura_resend(&mut self) {
+        let Some(d) = self.desktop.as_mut() else {
             return;
         };
         if let (Some(panel), Some(item)) = (&d.panel, d.kura.feed.resend()) {
-            let _ = channel_write(raw(&panel.channel), &item.encode(), &[]);
+            send(&panel.channel, &item, &mut d.kura.feed);
         }
     }
 

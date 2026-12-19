@@ -6,8 +6,8 @@
 //! known-fault flag, as a writable mount would. Nothing is queued: no
 //! repair, no refusal. Nothing is written: no checkpoint, no known-fault
 //! mark, no loss or unsaved filter, no ring entry or notice. The findings
-//! are lost at unmount, so a later writable mount can look healthier (an
-//! accepted Q3 limit).
+//! are lost at unmount, so a later writable mount can look healthier
+//! (this follows from ruling (b)).
 //!
 //! Only the mount's own store holds the opt-in: readers, scan, repair and
 //! recovery views, trials and forks start without it, and resolving a
@@ -41,8 +41,9 @@ impl<D: Disk> Drop for Quiet<'_, D> {
 impl<D: Disk> Pool<D> {
     /// Keep health findings of this read-only mount in memory (module
     /// docs). `Invalid` unless the pool was opened `ReadOnly`, its store
-    /// never writes and it has not failed. Only the service that mounted
-    /// the pool calls this; asking again changes nothing.
+    /// never writes and it has not failed. A recovery view's pool passes
+    /// the same check, so only the service that mounted the pool calls
+    /// this, on its own mount (K-I1); asking again changes nothing.
     pub fn observe_read_only_mount(&mut self) -> Result<(), Error> {
         if !STAGE6 || self.mode() != Mode::ReadOnly || !self.store.is_read_only() || self.failed {
             return Err(Error::Invalid);

@@ -40,7 +40,8 @@ pub(crate) struct Store<D: Disk> {
     pub(crate) integrity: crate::integrity::Cache,
     /// A read-only store never writes: [`Store::write_new`] and [`Store::write_block`] are
     /// `ReadOnly`, and a read that finds a bad first copy returns the good second one without
-    /// rewriting the first (and records nothing).
+    /// rewriting the first (and records nothing, unless the mount keeps its findings in
+    /// memory: `observing`).
     read_only: bool,
     /// A read-only mount that keeps health findings in memory (owner ruling
     /// 2026-12-19 (b), design Q10, [`Store::set_observing`]). Only the

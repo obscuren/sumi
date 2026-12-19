@@ -561,9 +561,10 @@ fn the_tick_asks_parked_waits_only_when_the_source_changed() {
     assert_eq!(woken.len(), 1);
 }
 
-/// A change made outside the tick (an owner's notice bump in the health turn, here a state
-/// observed directly) still wakes the parked waits at the next tick, though that tick's own
-/// `observe_state` raises nothing.
+/// `changes` moved before the tick (here by an alert raised outside it; in the service an
+/// owner's notice bump in the health turn moves it the same way) still wakes the parked waits
+/// at the next tick, though that tick's own `observe_state` sees no new state and raises
+/// nothing. No bump is driven here (K-I4 gaps).
 #[test]
 fn the_tick_wakes_on_a_change_made_before_it() {
     let mut alerts = Alerts::new(IDS);

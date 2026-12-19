@@ -10,6 +10,7 @@
 use sumi_proto::kura::{
     Notice,
     alert::follow::{Event, state_text},
+    notice::escape_hidden,
 };
 
 /// The line for one event, if it has one. `Notices` has none: the
@@ -25,10 +26,15 @@ pub fn event_line(e: &Event) -> Option<String> {
 }
 
 /// The line for an owner notice: its one-line text and, when that does
-/// not already say it, its detail (a file notice's full path).
+/// not already say it, its detail (a file notice's full path). Control
+/// and format characters (bidi overrides and the like) print as `\u{…}`
+/// escapes, as the service sends them; a kind newer than this build
+/// (above `LAST_REASON`) prints a generic text, so it is still
+/// acknowledged.
 pub fn notice_line(n: &Notice) -> Option<String> {
-    let text = n.text()?;
-    let detail = n.detail.trim();
+    let text = escape_hidden(&n.text()?);
+    let detail = escape_hidden(n.detail.trim());
+    let detail = detail.as_str();
     Some(if detail.is_empty() || detail == text {
         format!("Kura #{}: {text}", n.id)
     } else {

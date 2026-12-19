@@ -66,15 +66,15 @@ fn restart(mut job: Job, expected: ScrubRecord) -> Job {
     job
 }
 
-// Commit until every kept root is at or after `commit`. Every caller
-// passes `t` as an offset from NOW.
+// Commit until every kept root is at or after `commit`. `t` is an
+// offset from NOW, and the commits are dated NOW plus it.
 fn retire_roots_before(job: &mut Job, commit: u64, t: &mut u64) {
     for _ in 0..400 {
         if job.pool.kept_roots().iter().all(|r| r.commit >= commit) {
             return;
         }
         *t += 10 * S;
-        job.pool.commit(*t).unwrap();
+        job.pool.commit(NOW + *t).unwrap();
     }
     panic!("older roots never retired");
 }

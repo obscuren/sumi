@@ -269,9 +269,8 @@ A finding about allocation only (leaked or doubly used blocks) may have
 no repair path yet, so such a pool stays Degraded until it is recovered.
 
 When Kura repairs one of your files, or finds one with no good copy left,
-you get a notice at your next login: "report.txt repaired" or
-"report.txt damaged". It names the file by its current path, as far as
-you can still reach it. Unusual characters in the name are shown escaped,
+you get a notice: "report.txt repaired" or "report.txt damaged". It
+names the file by its current path, as far as you can still reach it. Unusual characters in the name are shown escaped,
 and a very long path is shortened. A file that was removed or moved out
 of your reach shows as "File damaged" or "File repaired" alone. So does a
 file Kura could not find quickly: the search visits at most 512 folders
@@ -292,7 +291,9 @@ administrator a health alert and no notice. A notice for a file on a data
 volume (`data/NAME`) always shows "File damaged" or "File repaired" alone:
 data volumes have no path in the file tree yet. If Kura
 had to give up health events because too many were waiting, `kura status
---details` counts them under dropped diagnostics.
+--details` counts them under dropped diagnostics. A notice of a kind
+newer than this version of Sumi shows as "Storage notice", so it can
+still be dismissed and the notices behind it still come.
 
 Every logged-in session is also alerted at once, as ZFS's zed alerts an
 administrator, when the pool turns degraded, read-only or stopped: the
@@ -305,8 +306,8 @@ that alert, though a damaged file of their own still reaches them as the
 notice above. An alert never names a file or counts anyone's files. Each
 kind of alert comes at most once an hour. Alerts are not replayed: if the
 pool is not healthy when you log in, you see its state once instead
-("Storage degraded"). Alerts are kept in memory only, so a Kura restart
-starts the hour again.
+("Storage degraded"), once per shell or desktop session. Alerts are kept
+in memory only, so a Kura restart starts the hour again.
 
 The commands below ask for an administrator's password in the trusted
 box every time. The approval is never remembered. Ordinary users are

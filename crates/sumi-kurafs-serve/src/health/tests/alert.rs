@@ -14,9 +14,10 @@ use sumi_proto::kura::{
     alert::{DAMAGE, DEGRADED, NOWAIT, READ_ONLY, STOPPED},
 };
 
-/// The administrators' and everyone's instances in `IDS`: these tests read as
-/// an administrator unless they say otherwise.
+/// The administrators' instance in `IDS`. These tests wait as an
+/// administrator unless they say otherwise.
 const ADMINS: u64 = 0xfeed;
+/// Everyone's instance in `IDS`.
 const EVERYONE: u64 = 0xe0e0;
 const HOUR: u64 = WINDOW_NS;
 use Audience::{Admins, Everyone};

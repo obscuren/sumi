@@ -7,23 +7,28 @@
 //! rights"), by a bounded walk from the volume's root that lists only
 //! directories the owner may read and search (F1, as the `INTEGRITY`
 //! request's `ListAndSearch`). The detail is display text: control, bidi
-//! and other invisible format characters are escaped as `\u{…}` and a
-//! backslash as `\\` (as `kura status PATH` prints a path), the notice
-//! separator `·` becomes `.` (clients split a notice's text at it), a
-//! path longer than [`DETAIL_MAX`] keeps its head and the file's name
-//! around an ellipsis,
+//! and other invisible format characters (`sumi_proto`'s `hidden`) are
+//! escaped as `\u{…}` and a backslash as `\\` (as `kura status PATH`
+//! prints a path), the notice separator `·` becomes `.` (clients split a
+//! notice's text at it), a path longer than [`DETAIL_MAX`] keeps its head
+//! and the file's name around an ellipsis,
 //! and a file that cannot be resolved (removed, moved out of the owner's
 //! reach, a removed or replaced volume, service storage, a walk over its
 //! bound) gets the fixed [`UNREACHABLE`] text. Every result passes
 //! `Notice` validation, so a queued notice is always delivered and can be
-//! acknowledged by its sequence: it never wedges the owner's queue.
+//! acknowledged by its sequence: it never wedges the owner's queue. A
+//! Stage 5 notice's stored detail is escaped the same way at delivery
+//! ([`stage5_detail`]).
 use super::{Dates, Health};
 use crate::{Fs, HOME_PREFIX, status, tree::mode_bits};
 use alloc::{collections::VecDeque, format, string::String};
 use sumi_kurafs::{Disk, NoticeFile, ObjKind, ROOT_OBJ, VolumeKind};
 use sumi_proto::{
     Status,
-    kura::{Notice, notice::DETAIL_MAX},
+    kura::{
+        Notice,
+        notice::{DETAIL_MAX, cut_shown, hidden},
+    },
 };
 use sumi_ramfs::{Who, check_mode, want};
 
@@ -47,24 +52,6 @@ fn mount(name: &str) -> Option<String> {
     matches!(name, "sys" | "usr" | "applications" | "etc" | "var").then(|| format!("/{name}"))
 }
 
-/// Invisible or reordering characters that could disguise a name:
-/// controls, bidi marks, embeddings, overrides and isolates, zero-width
-/// characters, line and paragraph separators and the byte-order mark.
-fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}'
-                | '\u{061c}'
-                | '\u{180e}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-        )
-}
-
 /// The longest prefix of `s` of at most `max` bytes, on a character boundary.
 fn head(s: &str, max: usize) -> &str {
     let mut end = max.min(s.len());
@@ -83,16 +70,12 @@ fn tail(s: &str, max: usize) -> &str {
     s.get(start..).unwrap_or_default()
 }
 
-/// The detail for a file notice: `path` made safe to show, or
-/// [`UNREACHABLE`]. Always non-blank, at most [`DETAIL_MAX`] bytes and
-/// free of control characters.
-pub fn notice_detail(path: Option<&str>) -> String {
-    let Some(path) = path.filter(|p| p.starts_with('/') && p.len() > 1) else {
-        return UNREACHABLE.into();
-    };
-    // `·` is the panel's field separator: a name must not split its text.
-    let mut clean = String::with_capacity(path.len());
-    for c in path.chars() {
+/// `s` made safe to show: [`hidden`] characters as `\u{…}`, a backslash as
+/// `\\` (so an escape is never ambiguous) and `·`, the panel's field
+/// separator, as `.` (a name must not split its text).
+fn shown(s: &str) -> String {
+    let mut clean = String::with_capacity(s.len());
+    for c in s.chars() {
         match c {
             '·' => clean.push('.'),
             '\\' => clean.push_str("\\\\"),
@@ -100,6 +83,32 @@ pub fn notice_detail(path: Option<&str>) -> String {
             c => clean.push(c),
         }
     }
+    clean
+}
+
+/// The detail for a Stage 5 notice: its stored detail (an optional path
+/// of at most 160 bytes, or empty) escaped as a file notice's is, so it
+/// passes `Notice` validation and shows no hidden character. A path the
+/// escapes make too long is shortened as [`notice_detail`] does; any
+/// other detail is cut at [`DETAIL_MAX`] bytes. Defence in depth: no
+/// detail the service writes needs it today (a clean's path allows only
+/// plain ASCII, a purge's detail is empty, and the ledger refuses control
+/// characters), so only a crafted ledger could reach it.
+pub fn stage5_detail(stored: &str) -> String {
+    if stored.starts_with('/') && stored.len() > 1 {
+        return notice_detail(Some(stored));
+    }
+    cut_shown(&shown(stored), DETAIL_MAX).into()
+}
+
+/// The detail for a file notice: `path` made safe to show, or
+/// [`UNREACHABLE`]. Always non-blank, at most [`DETAIL_MAX`] bytes and
+/// free of control characters.
+pub fn notice_detail(path: Option<&str>) -> String {
+    let Some(path) = path.filter(|p| p.starts_with('/') && p.len() > 1) else {
+        return UNREACHABLE.into();
+    };
+    let clean = shown(path);
     if clean.len() <= DETAIL_MAX {
         return clean;
     }
@@ -160,7 +169,10 @@ impl<D: Disk> Fs<D> {
         }
         let (number, detail) = match self.pool.notice_file(who.uid, a.seq) {
             Some(file) => (0, notice_detail(self.notice_path(file, who).as_deref())),
-            None => (a.number, self.pool.notice_detail(who.uid, a.seq).into()),
+            None => (
+                a.number,
+                stage5_detail(self.pool.notice_detail(who.uid, a.seq)),
+            ),
         };
         Ok(Notice {
             id: a.seq,

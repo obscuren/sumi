@@ -6,7 +6,8 @@
 //! - The first wait registers (instance zero): nothing is replayed. Its
 //!   answer asks for the caller's notices ([`Event::Notices`], the login
 //!   delivery) and, when the public state is not Healthy, gives it once
-//!   ([`Event::State`], the login catch-up).
+//!   ([`Event::State`], the login catch-up). If the state cannot be read
+//!   then, it is asked again after each later answer until it is read.
 //! - A transport failure closes the connection and opens a new one after
 //!   a pause that doubles from [`FIRST_PAUSE`] to [`LAST_PAUSE`]; an
 //!   answer resets it. The next wait sends the last instance seen: a
@@ -16,8 +17,10 @@
 //!   never names its audience, and never assumes Damage alerts arrive.
 //! - A wait that times out closes the connection too, as the service
 //!   would otherwise keep it parked and answer the next wait `BUSY`.
-//! - A refusal (`UNSUPPORTED`, access denied) is the caller's to act on:
-//!   it is returned, not retried.
+//! - A refusal of the wait itself (`UNSUPPORTED`, access denied in the
+//!   `ALERT` answer) is the caller's to act on: it is returned, not
+//!   retried. A failed open is a transport failure whatever its status,
+//!   retried with the pause: /home is not the alert service's answer.
 use super::{Alert, NOWAIT, Wait, Wake};
 use crate::{Status, UNSUPPORTED, from_error, kura::PoolState};
 use alloc::{collections::VecDeque, vec::Vec};
@@ -28,7 +31,8 @@ pub const FIRST_PAUSE: u64 = 100_000_000;
 /// The longest pause between reconnects.
 pub const LAST_PAUSE: u64 = 10_000_000_000;
 /// The most answers one [`Follow::poll_nowait`] asks for: the service
-/// keeps 16 alerts.
+/// keeps 16 alerts and each answer carries at most one, so this drains a
+/// full ring (an alert that arrives meanwhile may wait for the next call).
 const ROUNDS: usize = 16;
 
 /// What [`Follow::next`] reports, one at a time.
@@ -75,9 +79,9 @@ pub fn refused(s: Status) -> bool {
 pub fn state_text(state: PoolState) -> Option<&'static str> {
     match state {
         PoolState::Healthy => None,
-        PoolState::Degraded => Some("Storage degraded"),
-        PoolState::ReadOnly => Some("Storage read-only"),
-        PoolState::Stopped => Some("Storage stopped"),
+        PoolState::Degraded => Some(super::DEGRADED_TEXT),
+        PoolState::ReadOnly => Some(super::READ_ONLY_TEXT),
+        PoolState::Stopped => Some(super::STOPPED_TEXT),
         PoolState::Unavailable => Some("Storage unavailable"),
     }
 }
@@ -94,6 +98,8 @@ pub struct Follow<L: Link> {
     paused: u64,
     /// The next pause; zero after an answer.
     pause: u64,
+    /// The login catch-up is still owed: its state could not be read.
+    catch_up: bool,
 }
 
 impl<L: Link> Follow<L> {
@@ -107,6 +113,7 @@ impl<L: Link> Follow<L> {
             events: VecDeque::new(),
             paused: 0,
             pause: 0,
+            catch_up: false,
         }
     }
 
@@ -114,12 +121,14 @@ impl<L: Link> Follow<L> {
         &self.link
     }
 
-    pub fn link_mut(&mut self) -> &mut L {
+    #[cfg(test)]
+    pub(crate) fn link_mut(&mut self) -> &mut L {
         &mut self.link
     }
 
     /// The next event, waiting until `until` (monotonic) at most.
-    /// Transport failures are retried; only a refusal is an error.
+    /// Transport failures are retried; only a refusal of the wait is an
+    /// error.
     pub fn next(&mut self, until: u64) -> Result<Event, Status> {
         loop {
             if let Some(e) = self.events.pop_front() {
@@ -145,8 +154,9 @@ impl<L: Link> Follow<L> {
 
     /// For a console, at each prompt: what is waiting now, without
     /// blocking for anything new (`NOWAIT`). Each answer carries at most
-    /// one alert, so it asks again while alerts come, at most a ring's
-    /// worth. During a reconnect pause it does not try at all.
+    /// one alert, so it asks again while alerts come, at most [`ROUNDS`]
+    /// times. During a reconnect pause it does not try at all and returns
+    /// `UNAVAILABLE`, which is not a refusal: ask again at the next prompt.
     pub fn poll_nowait(&mut self, until: u64) -> Result<Vec<Event>, Status> {
         if self.paused > self.link.now() {
             return Err(crate::UNAVAILABLE);
@@ -175,7 +185,10 @@ impl<L: Link> Follow<L> {
     /// One wait and its answer; whether the answer carried an alert.
     fn once(&mut self, flags: u8, until: u64) -> Result<bool, Status> {
         if !self.open {
-            self.link.open(until)?;
+            // Only the answer to ALERT can refuse (module header).
+            self.link
+                .open(until)
+                .map_err(|s| if refused(s) { crate::UNAVAILABLE } else { s })?;
             self.open = true;
         }
         let wait = Wait {
@@ -187,9 +200,12 @@ impl<L: Link> Follow<L> {
         match self.link.wait(&wait, until) {
             Ok(wake) => {
                 self.pause = 0;
-                let first = self.instance == 0;
+                self.catch_up |= self.instance == 0;
                 let alert = self.take(wake);
-                if first && let Ok(state) = self.link.health(until) {
+                if self.catch_up
+                    && let Ok(state) = self.link.health(until)
+                {
+                    self.catch_up = false;
                     self.events
                         .extend(state_text(state).map(|_| Event::State(state)));
                 }

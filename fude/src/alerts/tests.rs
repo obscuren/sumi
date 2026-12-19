@@ -107,7 +107,39 @@ fn other_notices_print_their_summary_and_any_detail() {
         ..n
     };
     assert_eq!(notice_line(&n).unwrap(), "Kura #9: Quota warning");
-    // An unknown kind has no line.
+    // A kind this build does not know gets a generic line, so it is
+    // printed and acknowledged and the notices behind it still come; an
+    // administrator-only kind (never sent to an owner) has none.
     let n = Notice { kind: 99, ..n };
+    assert_eq!(
+        notice_line(&n).unwrap(),
+        "Kura #9: Storage notice (Quota warning)"
+    );
+    let n = Notice { kind: 16, ..n };
     assert_eq!(notice_line(&n), None);
+}
+
+#[test]
+fn hidden_characters_in_a_notice_are_printed_as_escapes() {
+    // The service escapes them; a line never prints one raw anyway.
+    let n = Notice {
+        detail: "/home/ann/a\u{202e}txt.exe".into(),
+        utc: 5,
+        id: 4,
+        kind: FILE_DAMAGED,
+        number: 0,
+    };
+    assert_eq!(
+        notice_line(&n).unwrap(),
+        "Kura #4: a\\u{202e}txt.exe damaged (/home/ann/a\\u{202e}txt.exe)"
+    );
+    let n = Notice {
+        detail: "old\u{2066}name\u{200b}".into(),
+        kind: 13,
+        ..n
+    };
+    assert_eq!(
+        notice_line(&n).unwrap(),
+        "Kura #4: File purged (old\\u{2066}name\\u{200b})"
+    );
 }

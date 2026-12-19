@@ -19,6 +19,9 @@ struct Fake {
     opens: VecDeque<Result<(), Status>>,
     answers: VecDeque<Result<Wake, Status>>,
     health: Option<PoolState>,
+    /// Answers to `health` before `health` itself.
+    healths: VecDeque<Result<PoolState, Status>>,
+    asked: u32,
     open: bool,
     opened: u32,
     closed: u32,
@@ -51,7 +54,10 @@ impl Link for Fake {
         }
     }
     fn health(&mut self, _: u64) -> Result<PoolState, Status> {
-        self.health.ok_or(UNAVAILABLE)
+        self.asked += 1;
+        self.healths
+            .pop_front()
+            .unwrap_or(self.health.ok_or(UNAVAILABLE))
     }
     fn now(&self) -> u64 {
         self.now
@@ -132,6 +138,55 @@ fn login_catch_up_gives_a_state_that_is_not_healthy_once() {
     assert_eq!(f.next(END), Ok(Event::Timeout));
     assert_eq!(state_text(PoolState::Healthy), None);
     assert_eq!(state_text(PoolState::ReadOnly), Some("Storage read-only"));
+}
+
+#[test]
+fn a_second_answer_while_still_degraded_gives_no_second_state() {
+    let mut f = follow(vec![
+        Ok(wake(7, 0, 0, None, false)),
+        Ok(wake(7, 1, 0, Some(alert(1, DEGRADED)), false)),
+        Ok(wake(7, 1, 1, None, false)),
+    ]);
+    f.link_mut().health = Some(PoolState::Degraded);
+    assert_eq!(f.next(END), Ok(Event::Notices));
+    assert_eq!(f.next(END), Ok(Event::State(PoolState::Degraded)));
+    assert_eq!(f.next(END), Ok(Event::Alert(alert(1, DEGRADED))));
+    assert_eq!(f.next(END), Ok(Event::Notices));
+    assert_eq!(f.next(END), Ok(Event::Timeout));
+    // Asked once, at the registration.
+    assert_eq!(f.link().asked, 1);
+}
+
+#[test]
+fn a_failed_catch_up_is_asked_again_at_the_next_answer() {
+    let mut f = follow(vec![
+        Ok(wake(7, 0, 0, None, false)),
+        Ok(wake(7, 0, 1, None, false)),
+        Ok(wake(7, 0, 2, None, false)),
+        Ok(wake(7, 0, 3, None, false)),
+    ]);
+    f.link_mut().healths = vec![Err(PEER_CLOSED), Err(BUSY)].into();
+    f.link_mut().health = Some(PoolState::ReadOnly);
+    assert_eq!(f.next(END), Ok(Event::Notices));
+    assert_eq!(f.next(END), Ok(Event::Notices));
+    // The third answer's own events, then the catch-up.
+    assert_eq!(f.next(END), Ok(Event::Notices));
+    assert_eq!(f.next(END), Ok(Event::State(PoolState::ReadOnly)));
+    assert_eq!(f.next(END), Ok(Event::Notices));
+    assert_eq!(f.next(END), Ok(Event::Timeout));
+    // Two failures, one answer, then never again.
+    assert_eq!(f.link().asked, 3);
+    // A catch-up answered Healthy is done too.
+    let mut f = follow(vec![
+        Ok(wake(7, 0, 0, None, false)),
+        Ok(wake(7, 0, 1, None, false)),
+        Ok(wake(7, 0, 2, None, false)),
+    ]);
+    f.link_mut().healths = vec![Err(UNAVAILABLE)].into();
+    assert_eq!(f.next(END), Ok(Event::Notices));
+    assert_eq!(f.next(END), Ok(Event::Notices));
+    assert_eq!(f.next(END), Ok(Event::Notices));
+    assert_eq!(f.link().asked, 2);
 }
 
 #[test]
@@ -249,6 +304,29 @@ fn a_refusal_is_returned_not_retried() {
         assert_eq!(f.link().closed, 1);
     }
     assert!(!refused(PEER_CLOSED) && !refused(BUSY) && !refused(UNAVAILABLE));
+}
+
+#[test]
+fn a_refused_open_is_retried_with_the_pause() {
+    // Only the service's answer to the wait is a refusal; /home refusing
+    // the open (a session not yet stamped, say) is retried.
+    for s in [UNSUPPORTED, from_error(Error::AccessDenied)] {
+        let mut f = follow(vec![Ok(wake(7, 0, 0, None, false))]);
+        f.link_mut().opens = vec![Err(s), Err(s)].into();
+        assert_eq!(f.next(END), Ok(Event::Notices));
+        assert_eq!(f.link().slept, [FIRST_PAUSE, 3 * FIRST_PAUSE]);
+        assert_eq!(f.link().opened, 3);
+        // poll_nowait does not report it as a refusal either.
+        let mut f = follow(vec![]);
+        f.link_mut().opens = vec![Err(s)].into();
+        let e = f.poll_nowait(END).unwrap_err();
+        assert!(!refused(e), "{e:?}");
+        f.link_mut().now = FIRST_PAUSE;
+        f.link_mut()
+            .answers
+            .push_back(Ok(wake(7, 0, 0, None, false)));
+        assert_eq!(f.poll_nowait(END), Ok(vec![Event::Notices]));
+    }
 }
 
 #[test]

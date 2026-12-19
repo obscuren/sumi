@@ -68,7 +68,7 @@ pub struct DamagedUnit {
     /// The unit's whole file range, which can reach past the read: the
     /// extent, or for an item that does not decode every byte it could map
     /// (to the next item, at most the 128 KiB a BIG extent spans where one
-    /// could start, else one block).
+    /// could start, else to the end of its block).
     pub extent: Range<u64>,
     /// The unit is wider than one block and cannot be split: one checksum
     /// covers a BIG extent whole, so no part of it verifies on its own. The

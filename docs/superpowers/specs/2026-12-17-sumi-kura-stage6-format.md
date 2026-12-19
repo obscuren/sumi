@@ -598,8 +598,9 @@ a new run with an empty ring and a fresh rate limit. `kura::ALERT`
 (0x1128) is accepted only on a stamped personal `/home` connection, as
 `NOTICE` is. All integers are little-endian; every message has a fixed
 size, with no string or list. 6I-11a builds the wire and the event
-source, 6I-11b the audiences and the routing in `kurafsd`; the clients
-come next. Damage alerts go only to administrator sessions (owner ruling
+source, 6I-11b the audiences and the routing in `kurafsd`, 6I-11c the
+clients; guest evidence is owed on qualification row I07. Damage alerts
+go only to administrator sessions (owner ruling
 "Admins only": a session `privd`'s `kura.maintenance` rule matches on
 its stamp); Degraded, ReadOnly and Stopped go to every session. Each
 audience has its own instance, sequence and ring, so a

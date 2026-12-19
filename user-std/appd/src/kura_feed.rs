@@ -13,8 +13,9 @@ use sumi_exchange::kura::Item;
 use sumi_proto::kura::alert::follow::{Event, state_text};
 
 /// Alerts kept for the panel; beyond it the oldest is dropped. The
-/// source sends at most one per class an hour, so it is never reached
-/// in practice.
+/// source sends at most one per class an hour, but a restarted service
+/// (or a changed audience) replays up to the 16 alerts it keeps, and
+/// alerts wait while the panel has an item out, so it can be reached.
 pub const QUEUE: usize = 4;
 
 /// What the session should do next for the panel.
@@ -40,6 +41,9 @@ pub struct Feed {
     /// At the panel, not yet acknowledged.
     shown: Option<Item>,
     alerts: VecDeque<Item>,
+    /// A notice the panel did not get ([`Feed::unsent`]), shown again
+    /// without fetching it again.
+    unsent: Option<Item>,
     notices: bool,
 }
 
@@ -48,6 +52,7 @@ impl Default for Feed {
         Self {
             shown: None,
             alerts: VecDeque::new(),
+            unsent: None,
             notices: true,
         }
     }
@@ -66,7 +71,7 @@ impl Feed {
             Event::Lost | Event::Restarted | Event::Timeout => None,
         };
         if let Some(item) = text.and_then(|t| Item::new(0, t)) {
-            if self.alerts.len() == QUEUE {
+            while self.alerts.len() >= QUEUE {
                 self.alerts.pop_front();
             }
             self.alerts.push_back(item);
@@ -79,7 +84,7 @@ impl Feed {
         if self.shown.is_some() {
             return None;
         }
-        if let Some(item) = self.alerts.pop_front() {
+        if let Some(item) = self.alerts.pop_front().or_else(|| self.unsent.take()) {
             self.shown = Some(item.clone());
             return Some(Want::Show(item));
         }
@@ -115,6 +120,22 @@ impl Feed {
         // More may be outstanding: the login delivery drains them all.
         self.notices = true;
         Some(Ack::Notice(id))
+    }
+
+    /// The item just shown could not be written to the panel (an error
+    /// other than a closed panel, which [`Feed::resend`] covers): the
+    /// panel is free again, and the same item is offered next. An alert
+    /// goes back first in line, so it is also the oldest: the queue may
+    /// hold one more than [`QUEUE`] until the next alert, which trims the
+    /// oldest first and so may drop it. A notice is kept and shown again
+    /// after the alerts, without a second `NOTICE` call (it is still the
+    /// oldest outstanding).
+    pub fn unsent(&mut self) {
+        match self.shown.take() {
+            Some(item) if item.id == 0 => self.alerts.push_front(item),
+            Some(item) => self.unsent = Some(item),
+            None => {}
+        }
     }
 
     /// A new panel: the item the old one did not acknowledge, to send

@@ -37,7 +37,7 @@ mod pace;
 pub use alert::{
     AlertAnswer, Alerts, Audience, Instances, OWNERS, RING, WINDOW_NS, Waited, Waiters, Woken,
 };
-pub use notice::{UNREACHABLE, notice_detail};
+pub use notice::{UNREACHABLE, notice_detail, stage5_detail};
 
 /// Events waiting for their commit. Beyond it a new event is counted in
 /// [`Health::lost`] and dropped; the next health event's commit adds the

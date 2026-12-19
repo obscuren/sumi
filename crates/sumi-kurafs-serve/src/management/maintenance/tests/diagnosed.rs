@@ -10,6 +10,8 @@ use super::{
 use sumi_kurafs::scrub::ScrubWorker;
 
 const STAYS: &str = "The pool stays degraded until a scrub completes clean.";
+/// A read-only mount runs no scrub and keeps the findings only in memory.
+const UNTIL_UNMOUNT: &str = "The pool is read-only: these findings are kept until it is unmounted.";
 
 fn check(fs: &mut Fs<Device>) -> String {
     let mut checks = Checks::default();
@@ -74,7 +76,8 @@ fn findings_on_a_read_only_mount_stay_in_memory() {
     let mut ro = mount(&disk, Mode::ReadOnly);
     disk.quiet();
     let report = check(&mut ro);
-    assert!(report.ends_with(STAYS), "{report}");
+    assert!(report.ends_with(UNTIL_UNMOUNT), "{report}");
+    assert!(!report.contains(STAYS), "{report}");
     let text = status(&mut ro);
     assert!(text.starts_with("Pool read-only."), "{text}");
     assert!(text.contains("Unresolved fault known: yes."), "{text}");

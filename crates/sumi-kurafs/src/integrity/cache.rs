@@ -92,7 +92,7 @@ pub(crate) struct Cache {
     /// A finding left the table unresolved, or a fault arrived that no row
     /// carries, since the known-fault mark last covered it (fault.rs).
     fault: bool,
-    /// Completed `kura check`s with findings so far. A scrub job compares
+    /// Completed `kura check`s with findings on this mount. A scrub job compares
     /// it at its finish: a check that diagnosed damage while the job was
     /// open makes the pass unresolved, as a changed repair epoch does,
     /// though the note touches neither the epoch nor the queue (K-M1). It

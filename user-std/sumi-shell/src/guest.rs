@@ -283,7 +283,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                     Some((restart, deadline)) => {
                         power_clock(restart, deadline, clock_get(), now, &time.zone)
                     }
-                    None if let Some(text) = storage.text() => text.to_string(),
+                    None if let Some(text) = storage.draw() => text.to_string(),
                     None => clock(&time.user, now, &time.zone),
                 },
             )
