@@ -8,13 +8,19 @@ for the 8 GiB desktop, compact regression and final release checks.
 
 ## Decision
 
-Keep the existing automatic selection. Use `--gpu virtio` to opt into
-the direct transfer path. On ARM HVF the full desktop and moving
-surfaces benefited substantially from eliminating the intermediate seat
-copy. **Cursor-only throughput and CPU cost remain a blocker for making
-VirtIO the default.** The current desktop uses a software cursor. This
-result does not measure a hardware cursor plane. Applications still draw
-on the CPU and submit retained content.
+The [Stage 1.5.5 qualification](#qualification-155) found a clear win
+for VirtIO with the cursor plane on every guest, so the defaults are to
+change: `--gpu auto` or an omitted option is to select VirtIO with the
+cursor plane. That switch lands in a change of its own after Stage 1.5
+merges, with its own matrix run, because it moves every guest run to two QEMU consoles. Until then
+the existing automatic selection stays, and `--gpu virtio` with
+`SUMI_CURSOR=hardware` opts into the direct transfer path and the plane.
+On ARM HVF the full desktop and moving surfaces benefited substantially
+from eliminating the intermediate seat copy. Cursor-only throughput and
+CPU cost had kept VirtIO from being the default until the
+[Stage 1.5 cursor plane](#stage-15-cursor-plane) and the console fix of
+Stage 1.5.3. Applications still draw on the CPU and submit retained
+content.
 
 An operator can select `--gpu bochs` on either architecture, `--gpu vga`
 on Q35 or omit the option. These routes use the same seat leases with
@@ -124,6 +130,307 @@ direct frames reported zero seat reads and zero CPU bytes written by
 `dispd`. The workload's historical `seat_bytes` field counts logical
 damage. Actual host transfers and resource switches have separate
 driver counters.
+
+## Stage 1.5 cursor plane
+
+[The cursor plane](virtio-gpu.md#cursor-plane) moves the pointer to
+VirtIO's cursor queue. A pure move then transfers no desktop pixels.
+These series ran on ARM HVF, 1280×800 and the default 8 GiB desktop, with five runs per
+configuration and medians reported. CPU per completion is the host QEMU
+process time divided by completions, as above. Rates are uncapped
+synthetic work rates.
+
+| Configuration | Pointer-only rate/s | Pointer CPU µs | Pointer input to backend p50 / p95 / max µs | Mixed rate/s | Mixed CPU µs | Mixed input to backend p50 / p95 / p99 / max µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bochs, software pointer | 682 | 3,000 | 1,231 / 1,394 / 2,384 | 156 | 12,080 | 3,987 / 20,329 / 25,950 / 30,152 |
+| VirtIO, software pointer | 390 | 5,833 | 1,709 / 1,923 / 2,957 | 362 | 6,790 | 1,677 / 3,152 / 4,899 / 5,843 |
+| VirtIO, cursor plane | 444 | 5,333 | 1,523 / 1,649 / 1,774 | 375 | 6,520 | 1,612 / 3,084 / 4,766 / 5,586 |
+| Stage 1 VirtIO reference build | 429 | 5,500 | 1,579 / 2,029 / 3,096 | 348 | 6,900 | 1,780 / 3,330 / 4,951 / 5,819 |
+
+The maxima are medians of the per-run maxima. The first three rows come
+from one build of the candidate before the final review fixes (tree
+`89ac7f1e`). Those fixes changed only how a lost output is withdrawn. The
+reference row is a Stage 1 VirtIO build with the same workload markers
+(tree `e971f71a`, the tree of the Stage 1 merge `c6c61824`). Its runs were interleaved with the cursor-plane runs
+in the same rounds. All 5,000 measured mixed updates of the plane series
+finished within 16.67 ms at the backend.
+
+Against the Stage 1 build the plane gains little on pointer-only updates
+(429 → 444/s, 5,500 → 5,333 µs) and a little on mixed work (348 → 375/s,
+6,900 → 6,520 µs). Its main effect is the tail: pointer-only maxima fell
+from about 3.1 ms to 1.8 ms. Within the candidate, the software pointer
+on VirtIO is slower than either. Per-run ranges are wide (pointer-only
+VirtIO runs ranged from 337 to 550/s across the three VirtIO series), so these are small differences. Bochs
+still wins pointer-only updates by about half again. **VirtIO and its
+cursor plane stay opt-in.** The emulator count of other sessions was not
+recorded for these series. Treat small differences as leads.
+
+**Repeat on the committed code.** The series was repeated on the final
+reviewed candidate, later committed as `f4202733` (the runs record their
+base commit and changed paths, not a tree id), five runs each,
+alternating, with no other emulator running during any run (medians of
+the per-run values, the maximum column included):
+
+| Series | Rate/s (min–max) | CPU µs | Input to backend p50 / p95 / p99 / max µs |
+| --- | ---: | ---: | ---: |
+| Bochs, pointer-only | 800 (789–811) | 2,667 | 1,027 / 1,125 / 2,114 / 2,114 |
+| VirtIO plane, pointer-only | 550 (387–566) | 4,500 | 1,273 / 1,361 / 1,424 / 1,424 |
+| VirtIO soft, pointer-only | 531 (492–545) | 4,667 | 1,312 / 1,387 / 2,299 / 2,299 |
+| Bochs, mixed | 189 | 10,130 | 3,345 / 16,101 / 20,735 / 22,897 |
+| VirtIO plane, mixed | 459 | 5,450 | 1,339 / 2,301 / 4,005 / 4,144 |
+| VirtIO soft, mixed | 459 | 5,500 | 1,362 / 2,491 / 3,910 / 5,008 |
+
+Absolute figures are higher than in the first series because no other
+guest competed for the host. The ordering holds: the plane trims the
+pointer-only tail, mixed work is a tie, Bochs still leads pointer-only
+updates by about 45 %, and Bochs missed 16.67 ms on about 50 of each run's 1,000 mixed
+updates (255 of 5,000 in all) while VirtIO missed none. The runs are kept under
+`target/graphics-evidence/stage15/c1s-*`.
+
+**Where a move's time goes.** With the plane, a pointer-only update
+moves no pixels, and the device command itself is short. The traced
+driver averaged about 205 µs per `MOVE_CURSOR` from submission to used
+descriptor. The median input-to-backend time of 1,523 µs splits into
+about 830 µs from input receipt in `windowd` to a sent update and about
+700 µs from there to the backend completion. The first part covers the
+input event from `dispd`, the scene update and the seat send. The second
+covers `dispd` receiving the pointer, validating the epoch, the request
+to the driver process, the virtqueue round trip and interrupt, and both
+replies. Most of the remaining time is IPC, scheduling and service wakeups; the
+current traces cannot yet separate the three.
+It is not pixel work. Bochs does the whole pointer update inside `dispd` with
+a 1,848-byte CPU copy and no driver hop, which is why it was faster
+here until the console fix below.
+
+**Stage split.** The report also splits the traced direct frames: the
+first and every 256th submission, three per run. These traces first came
+out badly inflated. The kernel writes every log line, user lines included,
+to serial synchronously and holds interrupts off on that core meanwhile
+(`kernel/src/klog.rs`). Under HVF each serial byte is a VM exit, so a
+traced frame's own diagnostic lines in the driver, `dispd` and `windowd`
+slowed the path being measured. Since 1.5.3 the driver and `dispd` keep
+a traced frame's lines for 5 ms, past its whole round trip (other
+summary lines stay immediate, as checks wait on them), and
+`windowd` writes its scene line together with the lease line when the
+credit returns. `dispd` also writes a `returned` line with the wake that
+delivered the driver's reply (`woke_ns`) and the time its own replies were
+sent (`replied_ns`).
+
+| Stage, cursor-plane mixed series (medians, µs) | Before the correction (15 frames) | After (9 frames) |
+| --- | ---: | ---: |
+| Scene snapshot to readiness | 1,240 | 688 |
+| Dispatch to the driver | 125 | 143 |
+| Transfer | 275 | 271 |
+| Driver start to flush and joined move | 350 | 345 |
+| Driver completion to `dispd` handling | 928 | 321 |
+| … of which the wake | — | 293 |
+| Handling to credit received by `windowd` | 1,019 | 526 |
+| … of which before `dispd`'s reply was sent | — | 435 |
+
+The "after" figures are from three runs on the corrected build (series
+`t4-mixed-plane-*`, no other emulator running). The all-frame medians above did not
+change (input to backend p50 1,340–1,359 µs, 453–460 updates/s), as
+expected: only traced frames were slowed. The remaining return costs were
+real. About 290 µs passed between the driver's reply and `dispd` waking,
+and up to about 430 µs between `dispd` retiring a frame and sending its
+credit. Most of both came from the consoles, below.
+
+**Idle consoles (1.5.3).** Temporary stamps in `dispd`'s loop put the
+430 µs in one place: the actions `dispd` takes after retiring a frame,
+where six `Shown` writes, one to each console, took about 340 µs. The
+consoles had not drawn anything new. `alacritty_terminal` names the
+cursor's cell as damaged on every call, so each console redrew that cell
+and sent `Damage` after every `Shown`. The six consoles and `dispd`
+traded the two messages without end, idle or not, on every backend.
+`sumi-term` now drops the cursor's cell when it is all that is named and
+it looks as before (invariant D14, which notes the insert-mode exception). The traced stages of the cursor-plane
+mixed series, three runs each (series `t4-` before, `u1-` after, the
+`u1-` build without the change's driver tidy; no other emulator running):
+
+| Stage (medians of 9 frames, µs) | Before | After |
+| --- | ---: | ---: |
+| Scene snapshot to readiness | 688 | 226 |
+| Dispatch to the driver | 143 | 79 |
+| Transfer | 271 | 228 |
+| Driver start to flush and joined move | 345 | 295 |
+| Driver completion to `dispd` handling | 321 | 97 |
+| … of which the wake | 293 | 54 |
+| Handling to credit received by `windowd` | 526 | 102 |
+| … of which before `dispd`'s reply was sent | 435 | 36 |
+
+The whole comparison, repeated on the final tree of the change, three
+alternating runs per series with no other emulator running (`v1-*`;
+per-run medians, worst maximum, misses over 16.67 ms summed; the
+pointer-only runs count no misses, so that column is empty for them):
+
+| Series | Rate/s (min–max) | CPU µs | Input to backend p50 / p95 / p99 / max µs | Over 16.67 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Bochs, pointer-only | 1,111 (1,091–1,111) | 1,167 | 579 / 928 / 1,089 / 1,184 | — |
+| VirtIO plane, pointer-only | 1,364 (1,364–1,395) | 1,167 | 519 / 748 / 1,470 / 1,533 | — |
+| VirtIO soft, pointer-only | 1,176 (1,154–1,176) | 1,333 | 582 / 927 / 2,339 / 2,436 | — |
+| Bochs, mixed | 419 (419–419) | 2,500 | 1,264 / 6,144 / 10,251 / 11,509 | 0 of 3,000 |
+| VirtIO plane, mixed | 1,431 (1,431–1,431) | 920 | 444 / 1,023 / 1,957 / 2,215 | 0 of 3,000 |
+| VirtIO soft, mixed | 1,340 (1,332–1,342) | 1,000 | 502 / 989 / 1,954 / 2,355 | 0 of 3,000 |
+
+Against the repeat on the committed code above, every series gained.
+CPU per completion fell by more than half in every series, and by about
+five sixths for VirtIO mixed work. The ordering of
+pointer-only updates changed: the plane now leads Bochs by about 23 %,
+where Bochs led by about 45 % before. Bochs mixed work no longer misses
+16.67 ms. These are ARM HVF results only. The defaults stay as they are
+until the qualification matrix of
+[Stage 1.5.5](superpowers/plans/2026-12-16-sumi-graphics.md#155-qualification-and-default-selection)
+has run on all backends and architectures.
+
+**Pipelined frames (1.5.3).** Every series above waits for each update
+to complete before it makes the next, so at most one image is ever with
+the display (`windowd` reports a high-water mark of 1). The `pipeline`
+exercise (Ctrl+F11 on the test seat) changes a 480×300 tile on every
+frame and makes the next change as soon as a slot is free. Three
+alternating runs per series on ARM HVF, no other emulator running
+(`p0-pipe-*`; medians of the per-run values, worst maximum):
+
+| Series | Frames/s (min–max) | Change to backend p50 / p95 / p99 / max µs | Images in flight | Slot switches |
+| --- | ---: | ---: | ---: | ---: |
+| VirtIO plane | 1,680 (1,672–1,681) | 961 / 1,357 / 2,131 / 2,728 | 2 | every direct frame |
+| VirtIO soft | 1,678 (1,656–1,679) | 960 / 1,374 / 2,194 / 2,587 | 2 | every direct frame |
+| Bochs | 225 (225–225) | 8,579 / 8,822 / 10,619 / 12,502 | 2 | — |
+
+Both slots are in use, and `windowd` paints one while the device works
+on the other, with no copy between them. With VirtIO the driver is the
+limit. Its mean time per presented frame (first 512 frames):
+
+| Driver time per frame (µs) | Queued | Transfer | Flush | Scanout switch |
+| --- | ---: | ---: | ---: | ---: |
+| Pipelined, VirtIO plane | 324 | 143 | 96 | 83 |
+| Mixed series (`v1-mixed-plane`) | 184 | 113 | 67 | 2 |
+
+Alternating slots costs one `SET_SCANOUT` per frame and a full-frame
+flush in place of a damage flush. The driver issues transfer, scanout
+switch and flush one after another, each waiting for the device, because
+the VirtIO specification guarantees completion only for a fenced command.
+Shrinking the flush after a switch to the damage would save about
+30 µs a frame, and would rely on the host showing the whole new resource
+after `SET_SCANOUT`. Both stay as they are. Bochs is limited by its copy:
+`dispd` reads the tile from the seat image one row at a time, so a
+traced 480×300 copy made 300 reads of 1,920 bytes and took about 4.3 ms,
+while the first full-screen copy moved 4 MB in 16 reads in about 7.7 ms
+(7.6–8.2). Fewer,
+larger reads for narrow rectangles are a lead for
+[Stage 1.5.4](superpowers/plans/2026-12-16-sumi-graphics.md#154-damage-and-frame-scheduling).
+
+**Frame pace (1.5.4).** No display reports its refresh, so a continuous
+stream of desktop frames now follows a synthetic 60 Hz grid (invariant
+D15). The first change after a pause is painted at once, the cursor
+plane is not paced, and the exercises above, which measure capacity, run
+unpaced. The `paced` exercise (Ctrl+Shift+F11) makes the `pipeline`
+exercise's changes under the pace. Host CPU is the QEMU process's user
+and system time between the exercise's first and last report lines, per
+second of the exercise (100 % is one host core; QEMU runs four guest
+CPUs). One run per series on ARM HVF unless counted, all on the same
+tree, with no other emulator running:
+
+| Series | Frames/s | Change to backend p50 / p95 / p99 / max µs | Host CPU |
+| --- | ---: | ---: | ---: |
+| VirtIO plane, unpaced (2 runs) | 1,784, 1,634 | 933–968 / 1,026–1,582 / 2,120–2,242 / 2,646 | 220 %, 218 % |
+| VirtIO plane, paced | 60 | 16,421 / 21,450 / 21,912 / 22,505 | 18 % |
+| VirtIO soft, unpaced | 1,563 | 1,004 / 1,584 / 2,513 / 3,247 | 208 % |
+| VirtIO soft, paced | 60 | 16,445 / 21,596 / 26,659 / 41,021 | 16 % |
+| Bochs, unpaced | 210 | 9,212 / 9,337 / 10,238 / 13,188 | 109 % |
+| Bochs, paced | 60 | 21,065 / 27,483 / 28,547 / 29,387 | 36 % |
+| x86 TCG VirtIO plane, paced | 60 | 16,243 / 20,428 / 20,960 / 21,159 | 11 % |
+
+Under the pace each frame waits for the next point of the grid, so a
+change made just after a frame waits about one interval: the median of
+about 16.4 ms is that interval, and the tail of about 21 ms adds the
+kernel's 4 ms timer tick. The pace cut host CPU to about a twelfth with
+VirtIO and to about a third with Bochs, whose copy costs more per frame.
+Paced runs on ARM TCG (60 frames/s) and x86 VGA (59) passed too, with
+another emulator running for part of each, so they count as functional
+results only.
+
+A first version restarted the interval from each paint. The kernel wakes
+a timed wait only on its 250 Hz tick, so every interval rounded up and
+the exercise ran at 49 frames per second; the grid fixed that. A second
+fault let the unpaced frames of the `smoke` exercise advance the grid by
+one interval each, so the next paced frame, the first image after a mode
+change, waited out the change's 10 s deadline. A frame painted before
+its point now starts a new grid.
+
+Input stays responsive. In the standard walkthrough the first pointer
+move after a pause reached the backend in 936 µs (ARM HVF VirtIO),
+1,132 µs (Bochs) and 587 µs (x86 VGA), in line with earlier runs; the
+x86 VirtIO walkthrough passed with another emulator running and gives no
+timing. With the second fault above, the same probe had taken 1.1 to
+5.4 s, because the walkthrough's F9 and F8 benches run unpaced just
+before it; the walkthrough checks only that the line appears. The same walkthroughs show idle costing nothing: from
+the desk's first frame to the probe about 0.9 s later, `windowd`
+completed only that frame and woke at most once. Since D14 the consoles
+behind the desktop do no work either.
+
+### Qualification (1.5.5)
+
+All runs used tree `4d6257c4` (commit `385a3053`). Their evidence is in
+the `m-*` directories under `target/graphics-evidence/stage15/`.
+
+**Functional matrix.** 99 headless runs, one after another, with another
+(interactive) emulator running, so they are functional results only.
+Seven configurations, ARM HVF and ARM TCG with VirtIO and with Bochs and
+x86 TCG with VirtIO, Bochs and VGA, each ran the pixel, walkthrough and
+login checks at 1280×800 and 1920×1200 and the control, terminal, fault,
+memory pressure and power checks. On top of that: the cursor plane through login (HVF, TCG, x86) and
+the walkthrough (HVF); the 512 MiB regression profile through login on
+HVF and x86; device loss and recovery on HVF, TCG and x86; overlap, mode changes and
+cursor fallback on HVF; Doom on HVF with VirtIO and Bochs, TCG with
+Bochs and x86 with VirtIO and Bochs; `--gpu auto` and the option
+omitted, which chose Bochs on ARM TCG and VGA on x86 as documented; and
+`cargo xtask test --all-arch --jobs 1`. 98 passed. The one failure was
+the x86 `fude-tools` boot inside `test --all-arch`: its time-zone check
+compares the hour of `date` with a test program's output and ran at
+02:59 local time, while the same check passed on ARM in the same run.
+It does not involve graphics.
+
+**Timing series.** Three alternating rounds of 13 runs, 39 in all, with
+no other emulator running at the start or at any sample during each
+run (`foreign=0/0`). Mixed work is the 1,000-completion F11 workload;
+"over" counts completions over 16.67 ms, summed over the three runs.
+Other columns are medians of three, with the range of rates; latencies
+are input to backend, worst maximum shown:
+
+| Guest | Display | Mixed updates/s | CPU µs per completion | p50 / p95 / p99 / max µs | Over |
+| --- | --- | ---: | ---: | ---: | ---: |
+| ARM HVF | VirtIO plane | 1,387 (1,376–1,424) | 940 | 448 / 1,195 / 2,085 / 2,917 | 0 of 3,000 |
+| ARM HVF | VirtIO soft | 1,326 (1,312–1,341) | 1,010 | 511 / 1,018 / 1,987 / 2,350 | 0 of 3,000 |
+| ARM HVF | Bochs | 399 (395–419) | 2,630 | 1,338 / 7,729 / 11,021 / 13,812 | 0 of 3,000 |
+| ARM TCG | VirtIO plane | 826 (739–829) | 1,640 | 592 / 2,160 / 5,130 / 10,614 | 0 of 3,000 |
+| ARM TCG | Bochs | 420 (403–425) | 2,610 | 702 / 10,477 / 12,768 / 14,612 | 0 of 3,000 |
+| x86 TCG | VirtIO plane | 640 (626–648) | 1,850 | 425 / 3,579 / 10,321 / 11,143 | 0 of 3,000 |
+| x86 TCG | VGA | 293 (291–295) | 3,590 | 673 / 12,948 / 22,103 / 23,364 | 150 of 3,000 |
+| x86 TCG | Bochs | 267 (256–308) | 3,990 | 746 / 14,342 / 24,485 / 26,180 | 150 of 3,000 |
+
+The plane did about two to three and a half times the mixed work of
+the legacy display on each guest (ARM TCG 2.0, x86 2.2 against VGA and 2.4
+against Bochs, ARM HVF 3.5), for about a third to two thirds of the CPU
+per completion (ARM HVF 0.36, x86 0.52 against VGA and 0.46 against
+Bochs, ARM TCG 0.63), and kept every completion within a 60 Hz
+interval. The pointer-only F8 bench (60 completions) on ARM HVF was a
+tie within its spread: VirtIO plane 1,463 per second (1,364–2,222),
+VirtIO soft 1,500 (1,200–1,818), Bochs 1,579 (1,132–1,622). It did not
+reproduce the plane's lead of Stage 1.5.3; the difference lies within
+this bench's run-to-run spread. The paced exercise kept within its 65 frames per second
+bound on ARM HVF in all six runs: VirtIO plane 59 frames per second,
+change to backend 18,328 / 19,129 / 19,259 µs (p50 / p95 / p99), worst
+22,927, at 8–18 % host CPU; Bochs 60 frames per second, 21,003 /
+25,740 / 26,301, worst 28,920, at 32–43 %. The plane's median wait of
+about 18.3 ms is above the 16.4 ms of the single 1.5.4 run, in line with
+its 59 frames per second.
+
+Under the plan's rule, a clear like-for-like win changes the defaults.
+Mixed work, frame-time misses and CPU decide it; the pointer-only tie
+does not argue against it, since with the plane a pure move transfers
+no desktop pixels. The owner chose on 19 December 2026 to switch
+`--gpu auto` to VirtIO with the cursor plane in a separate change after
+Stage 1.5 merges, so other sessions' guest runs are not moved mid-series.
 
 ## Evidence and reproduction
 

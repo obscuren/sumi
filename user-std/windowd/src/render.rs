@@ -1,6 +1,6 @@
-//! Reconstruct each dirty span from the scene. The cursor is always last.
+//! Reconstruct each dirty span from the scene. A software cursor is always last.
 use crate::state::Hit;
-use sumi_gfx::appearance::{Cursor, Theme};
+use sumi_gfx::appearance::{Theme, pointer};
 use sumi_proto::{screen::Rect, window::AttachedDesktop};
 use sumi_style::Rgb;
 
@@ -14,6 +14,7 @@ pub(super) struct Scene {
     pub layers: crate::layers::Stack,
     pub buttons: u8,
     pub picking: bool,
+    pub plane: bool,
     #[cfg(feature = "desktop-tests")]
     pub marker: u8,
     #[cfg(feature = "desktop-tests")]
@@ -42,9 +43,26 @@ impl Scene {
         Rect {
             x: self.x,
             y: self.y,
-            w: 14,
-            h: 21,
+            w: pointer::WIDTH,
+            h: pointer::HEIGHT,
         }
+    }
+    pub fn cursor_colors(&self) -> (Rgb, Rgb) {
+        if self.buttons == 0 {
+            (self.theme.ink, self.theme.paper)
+        } else {
+            (self.theme.paper, self.theme.ink)
+        }
+    }
+    /// Cursor state lives only in the desired scene and the plane credit.
+    /// A motion or picker change cannot age a cursor-free seat image.
+    pub fn without_cursor(mut self) -> Self {
+        self.plane = true;
+        self.x = 0;
+        self.y = 0;
+        self.buttons = 0;
+        self.picking = false;
+        self
     }
     pub fn draw<const CULL: bool>(
         self,
@@ -61,11 +79,8 @@ impl Scene {
             blue_shift: l.blue_shift,
         };
         let pack = |c: Rgb| fmt.pixel(c.0, c.1, c.2);
-        let (ink, paper) = if self.buttons == 0 {
-            (pack(theme.ink), pack(theme.paper))
-        } else {
-            (pack(theme.paper), pack(theme.ink))
-        };
+        let (ink, paper) = self.cursor_colors();
+        let (ink, paper) = (pack(ink), pack(paper));
         let mut visible = [None; crate::layers::CAPACITY];
         for (l, out) in self
             .layers
@@ -199,19 +214,15 @@ impl Scene {
                     }
                 }
             }
-            if let Some(span) = span(r, cursor, y) {
+            if !self.plane
+                && let Some(span) = span(r, cursor, y)
+            {
                 for x in span {
-                    if self.picking {
-                        let a = x - self.x as usize;
-                        let b = (y - self.y) as usize;
-                        if a == 0 || b == 0 {
-                            row[x] = ink;
-                        } else if a == 1 || b == 1 {
-                            row[x] = paper;
-                        }
-                        continue;
-                    }
-                    match Cursor::Arrow.sample((x - self.x as usize) as u8, (y - self.y) as u8) {
+                    match pointer::sample(
+                        self.picking,
+                        (x - self.x as usize) as u8,
+                        (y - self.y) as u8,
+                    ) {
                         Some(false) => row[x] = paper,
                         Some(true) => row[x] = ink,
                         _ => {}

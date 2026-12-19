@@ -28,6 +28,7 @@ pub(super) fn check_profile(
     system: &str,
     budget: super::DesktopBudget,
     gpu: bool,
+    cursor: bool,
 ) -> Result<(), String> {
     let (mut config, second) = sumi_config::two_stage(text, system)
         .map_err(|e| format!("desktop service check: {e:?}"))?;
@@ -82,7 +83,11 @@ pub(super) fn check_profile(
             return Err(format!("unexpected scanout namespace for {}", service.name));
         }
     }
-    if display.args != expected
+    if (cursor && !gpu)
+        || display.args.iter().map(String::as_str).ne(expected
+            .iter()
+            .copied()
+            .chain(cursor.then_some("cursor-plane")))
         || display.grants != [Grant::Framebuffer]
         || login
             .args
@@ -156,7 +161,7 @@ mod tests {
             false,
             crate::desktop_memory::Memory::Low,
         );
-        check_profile(scripted, text, system, budget, false)
+        check_profile(scripted, text, system, budget, false, false)
     }
     fn check(text: &str, system: &str) -> Result<(), String> {
         profile(false, text, system)
@@ -169,9 +174,7 @@ mod tests {
         assert!(profile(true, &scripted, &late).is_ok());
         assert!(profile(false, &scripted, &late).is_err());
         assert!(profile(true, &local, &late).is_err());
-        assert!(
-            profile(true, &scripted.replace("--frame-timings", "--other"), &late).is_err()
-        );
+        assert!(profile(true, &scripted.replace("--frame-timings", "--other"), &late).is_err());
     }
     #[test]
     fn only_authenticated_configuration_can_supply_the_private_desktop() {

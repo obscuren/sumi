@@ -1,19 +1,20 @@
 # Sumi graphics subsystem · implementation and acceptance plan
 
-**17 December 2026 · Stage 1 release checks passed · Stage 2 deferred**
+**18 December 2026 · Stage 1 merged · Stage 1.5 in progress · Stage 2 deferred**
 
 Baseline `codex/virtio-gpu-2d` at `51316725`, one commit above the ARM64/HVF integration at `ca0aeabc`. Checkmarks record completed work. Partial items stay open. The two stages have separate acceptance criteria.
 
 | Stage | Deliverable | How to tell it is done |
 | --- | --- | --- |
 | **1. Graphics architecture with current drivers** | A bounded, asynchronous presentation path for the existing CPU desktop. It runs on VirtIO GPU 2D and the shared VGA/Bochs framebuffer path. | The complete existing desktop runs through the new contracts on both architectures. Pixel, protection, lifetime, reset, memory and performance checks pass. No Mesa, Vulkan, host 3D or board is needed. **Stop here.** |
+| **1.5. Integration and presentation performance** | A hardware cursor plane, a leaner presentation pipeline and better damage scheduling on the same drivers, then qualification and a default decision. | [Stage 1.5](#stage-15) gates pass on the integrated desktop. Defaults change only on like-for-like evidence. |
 | **2. Mesa and Vulkan, deferred** | Native rendering on one physical GPU, Sumi window-system integration, accelerated applications and composition, with software recovery. | Real board tests prove device execution, safe sharing, correct presentation, recovery and sustained performance against a reference on the same board. Virtual acceleration has its own results. |
 
 The [display architecture](../../virtio-gpu.md#stage-1-architecture) now includes leased images, asynchronous private uploads, direct transfers, protected transitions and driver recovery. The [evidence ledger](../../graphics-stage1.md) distinguishes implementation checkpoints from final qualification. Keep the existing automatic selection until the cursor-only regression is resolved.
 
 Stage 2 has its own prerequisites, hardware decision and authorization. Stage 1 can ship independently and remains the recovery and compatibility path after Stage 2.
 
-[Design brief](#design-brief) · [Stage 1](#stage-1) · [Stage 1 release checklist](#stage-1-release-checklist) · [Stage 2](#stage-2) · [Execution and handoff](#execution-and-handoff)
+[Design brief](#design-brief) · [Stage 1](#stage-1) · [Stage 1 release checklist](#stage-1-release-checklist) · [Stage 1.5](#stage-15) · [Stage 2](#stage-2) · [Execution and handoff](#execution-and-handoff)
 
 ## Design brief
 
@@ -284,6 +285,53 @@ the tested revision, reruns, measured limits and the opt-in rollout.
 
 **Stop after Stage 1.** Keep Mesa, Vulkan, render-device access, physical board changes and accelerated compositor code out of the Stage 1 change set. The handoff consists of the tested contracts, reference images, mock device fixtures, memory ledger and performance baseline.
 
+## Stage 1.5
+
+**Integration, cursor plane and presentation performance on the current drivers.** Requested on 17 December 2026 after Stage 1 merged into `main` at `c6c61824`. It runs on the same branch and stays within the Stage 1 boundary: CPU rendering, VirtIO GPU 2D, Bochs and VGA. Mesa, Vulkan, render devices and boards remain Stage 2. VirtIO and its cursor plane stay opt-in unless measurements on like-for-like runs justify a new default. Each step keeps the Stage 1 contracts, protection rules and recovery paths, and reruns the affected matrix rows.
+
+Run timing comparisons serially. Other sessions on the same Mac also boot guests. Record the number of foreign emulators at the start and the maximum during each run. Treat a timing run with overlap as a functional result only. Compare like for like within one series and one build where possible.
+
+### 1.5.1 Integration and performance baseline
+
+**Areas** · `xtask/src/desktop/graphics{.rs,/cursor.rs}`, `xtask/scripts/{graphics,cursor}-report.py`, `user-std/windowd/src/{workload,program/bench}.rs`.
+
+- [x] Measure the integrated desktop afresh on the Stage 1 merge. Use the existing F8/F9 bench and the 1,000-completion F11 mixed workload on ARM HVF with VirtIO, VirtIO with the cursor plane and Bochs.
+- [x] Split each completion into IPC, scheduling, composition, submission, device and completion time where the clocks allow it. Report CPU per completion and latency distributions (p50, p95, p99, maximum, samples over 16.67 ms). The traced stage split covers sampled frames only, and on those frames diagnostic logging inflates the return stages. 1.5.3 corrects the tracing before it relies on those stages.
+- [x] Repeat the like-for-like series on the final candidate of each later step, with foreign emulator counts recorded. Each step's series records its counts; the closing series on the final Stage 1.5 tree ran with no other emulator ([1.5.5](../../graphics-stage1.md#qualification-155)).
+
+### 1.5.2 Hardware cursor
+
+**Areas** · `crates/sumi-proto/src/{scanout/pool,window/seat}.rs`, `crates/sumi-style/src/pointer.rs`, `crates/sumi-virtio/src/gpu/scanout.rs`, `user-std/dispd/src/{pointer,scanout,seat,program/desktop,program/output}.rs`, `user-std/windowd/src/{plane,damage,render,program}.rs`, `user/virtio-gpu/src/{main,present}.rs`.
+
+- [x] Negotiate the plane explicitly: seat protocol version 4 with a pointer feature bit, only when `dispd` was started with `cursor-plane` and the driver advertises a cursor and a pool (`CAP_CURSOR`, `CAP_POOL`). Older peers keep version 2 or 3 and the software pointer.
+- [x] Keep position, appearance and hotspot independent of desktop frames. One pointer credit, separate from frame credit. A pointer acknowledgement never retires an image or completes an application frame.
+- [x] Coalesce movement. `windowd` samples the desired cursor from the live scene whenever the credit returns. A move that also has a frame ready travels in one packet and may complete with one message.
+- [x] Fall back to the software pointer automatically on a refused or failed cursor command, an unsupported mode, a stale epoch or a lost device. Hide the hardware shape before the software pointer appears.
+- [x] Keep ownership correct across login, lock, console switch, watch, prompt and recovery. Only a successful direct presentation in the current epoch enables the plane. Every epoch change hides it. Input queued for the old desktop never reaches it after a cursor failure.
+- [x] Verify the result visually. A host observer on QEMU's VNC cursor channel checks shape and colours. The QEMU device trace checks position and hide. Pixel checks confirm that the desktop image carries no pointer while the plane is active.
+- [x] A pure cursor move transfers zero desktop pixels and needs no resource flush.
+- [x] Send sparse damage as two rectangles (`Pair`) on every VirtIO direct frame, with or without the plane, so two distant changes do not transfer their bounding box. This is an early part of 1.5.4.
+- [x] Keep the interface device-neutral (position, hotspot, a 64×64 BGRA image, hide) so a physical display controller's cursor plane can implement it.
+
+**Gate** · Host tests cover negotiation in both directions, credit misuse, stale epochs, refusals and fallback. Guest cursor and fallback fixtures pass on x86 TCG, ARM TCG and ARM HVF, with the recovery, fault, power, login and compact profiles rerun on the final tree. Recorded result: the plane is faster on mixed work, but Bochs still wins pointer-only updates, so the plane stays opt-in (`SUMI_CURSOR=hardware` with `--gpu virtio`).
+
+### 1.5.3 Presentation pipeline optimization
+
+- [x] Correct the stage tracing first: write the sampled diagnostic lines after the driver and `dispd` replies, so traced frames represent untraced ones. Writing after the reply was not enough. The kernel's serial log is synchronous with interrupts off, so the driver and `dispd` now hold a traced frame's lines for 5 ms, and `windowd` writes its scene line with the lease. `dispd` adds a `returned` line that splits the return into wake, handling and reply. Traced return stages fell from about 1 ms each to 321 µs and 526 µs.
+- [x] Remove avoidable IPC round trips, wakeups, redundant completions, resource switches and full-frame flushes on the direct path. Measure each removal on its own. First removal: the consoles no longer trade `Damage` and `Shown` without end, outside insert mode (invariant D14). `alacritty_terminal` names the cursor's cell on every call, so each console redrew it after every `Shown`, idle or not. That put about 340 µs of `Shown` writes on each frame's reply path in `dispd`. Without it, cursor-plane mixed updates rose from about 459 to 1,431 per second on ARM HVF, and pointer-only updates on the plane now beat Bochs ([results](../../graphics-stage1.md)). The rest was measured and kept. Each direct frame takes one request from `windowd` to `dispd`, one from `dispd` to the driver and back, and one credit back to `windowd`. A frame with a pointer move completes once (`Post`, 1.5.2). The `dispd` hop is the display authority's and stays. Resource switches and full-frame flushes happen only when a frame uses the other slot. Single-frame work keeps one slot, because a queued release is taken before a slot is chosen. Pipelined work switches on every frame. A switch adds one `SET_SCANOUT` of about 85 µs. Its full-frame flush averaged about 95 µs, where the mixed series' damage flushes averaged about 65 µs. Cutting that flush to the damage would save about 30 µs of a 600 µs frame, and it would rely on the host showing the whole new resource after `SET_SCANOUT`, which the specification leaves open. Issuing the three commands without waiting would need ordering the VirtIO specification does not promise ([results](../../graphics-stage1.md)).
+- [x] Provide real double buffering: paint the next image while the previous one is with the device, without extra copies or a stall when both slots are busy. Stage 1 already painted a free slot from the scene while the other was with the device, with no copy between slots and no wait for the device while input arrives. The new `pipeline` exercise (Ctrl+F11) shows it at work: two images in flight, about 1,680 frames per second on ARM HVF VirtIO, limited by the driver's serialized commands. Bochs gave 225 frames per second in the same exercise: `dispd` reads a narrow rectangle one row per call (300 reads, about 4.3 ms for the tile), a lead for 1.5.4.
+
+### 1.5.4 Damage and frame scheduling
+
+- [x] Merge damage, skip superseded frames and keep small regions small through to the device. Two-rectangle `Pair` transfers landed with 1.5.2. Already true of Stage 1, checked here: `windowd` draws the difference between the current scene and the latest submission, so changes made while both slots are busy, or while the new frame pace holds a frame, fold into one frame (`distant_move_damages_two_spans_and_freezes_the_submission`: three moves, one frame of two spans, 2,352 bytes). `dispd` copies only the damaged rectangles and the driver transfers only those. Bochs's row-by-row reads of narrow rectangles stay small but slow ([results](../../graphics-stage1.md)).
+- [x] Schedule frames against the refresh where known and keep a synthetic pace otherwise. Render nothing while idle. Keep input responsive under load. No display reports its refresh, so `windowd` paces a continuous stream of frames to a synthetic 60 Hz grid (invariant D15). The first change after a pause is painted at once, the cursor plane is not paced, and the capacity exercises run unpaced. A new `paced` exercise runs at 60 frames per second where the unpaced one ran at about 1,600 to 1,800 with VirtIO and 210 with Bochs, for about a twelfth of the host CPU with VirtIO and a third with Bochs. Idle cost nothing already: the walkthrough's idle probe counts the shown frame and at most one wakeup in about 0.9 s, and the consoles stopped drawing with D14 ([results](../../graphics-stage1.md)).
+
+### 1.5.5 Qualification and default selection
+
+- [x] Run the qualification matrix: ARM64 HVF (VirtIO, Bochs), ARM64 TCG (VirtIO, Bochs) and x86_64 TCG (VirtIO, Bochs, VGA). Cover both resolutions, the 8 GiB double-buffered desktop and the 512 MiB regression profile, device failure, recovery, Doom and ordinary applications. 98 of 99 functional runs passed on `385a3053`; the failure was an x86 time-zone check in `fude-tools`, unrelated to graphics. The 39 timing runs ran with no other emulator ([results](../../graphics-stage1.md#qualification-155)).
+- [x] Decide the defaults from like-for-like results. Record the decision and its evidence. Without a clear win, keep the current automatic selection and the opt-in cursor plane. VirtIO with the cursor plane won clearly on every guest: about two to three and a half times the mixed work of the legacy display, about a third to two thirds of the CPU per completion and no mixed-work completion over 16.67 ms. The owner chose on 19 December 2026 to switch the defaults in a separate change.
+- [ ] Make `--gpu auto` and an omitted option select VirtIO with the cursor plane on ARM and x86, in its own change after Stage 1.5 merges, and make `SUMI_CURSOR=auto` choose the plane with VirtIO. Update the selection table and tests, the Stage 1 contract row that keeps the software pointer as the default and the matrix row for `auto` and an omitted option, check that the QEMU frontends in use draw the cursor sprite, rerun the affected matrix rows and tell the other sessions, whose guest runs move to two QEMU consoles.
+
 ## Stage 2
 
 **Mesa and Vulkan on physical hardware. Deferred.**
@@ -397,4 +445,4 @@ Define the board, resolution, refresh, color format, workload, concurrent jobs a
 | 2.4 → 2.5 → 2.6 | WSI host fixtures and renderer comparison scenes can proceed independently | Physical end-to-end application and desktop |
 | 2.8 and selected 2.7 targets | Run the same release procedure for each target | Publish only capabilities with matching device evidence |
 
-For each task, commit the failing regression or fixture alongside the fix in a reviewable change, run the focused gate, then rerun the dependent integration cases. Record baseline and candidate revisions, exact commands, hardware, seeds, duration, counters, artifacts and any unsupported coverage. A failed gate stays open through retries. After interruption resume from the first unverified dependency. During concurrent desktop and storage work, rebase the plan's path references onto the integrated source, preserve the owning session's changes and repeat affected checks. No change of GPU default, publication, merge into `main` or hardware purchase is part of this plan.
+For each task, commit the failing regression or fixture alongside the fix in a reviewable change, run the focused gate, then rerun the dependent integration cases. Record baseline and candidate revisions, exact commands, hardware, seeds, duration, counters, artifacts and any unsupported coverage. A failed gate stays open through retries. After interruption resume from the first unverified dependency. During concurrent desktop and storage work, rebase the plan's path references onto the integrated source, preserve the owning session's changes and repeat affected checks. No change of GPU default other than the 1.5.5 switch the owner approved on 19 December 2026, and no publication, merge into `main` or hardware purchase, is part of this plan.

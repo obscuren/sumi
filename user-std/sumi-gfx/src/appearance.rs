@@ -1,6 +1,6 @@
 //! Session-owned appearance snapshots. Parsing has no filesystem access.
 use std::rc::Rc;
-pub use style::Rgb;
+pub use style::{Rgb, pointer};
 use sumi_style as style;
 mod cursor;
 pub use cursor::Cursor;

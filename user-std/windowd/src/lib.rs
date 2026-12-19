@@ -18,6 +18,8 @@ mod menu;
 #[cfg(feature = "desktop-tests")]
 pub mod mode;
 pub mod observe;
+pub mod pace;
+mod plane;
 mod pointer;
 mod spaces;
 mod watch;
@@ -55,6 +57,7 @@ pub struct Desk {
     grab: Grab,
     drag: Option<drag::Drag>,
     pointer: pointer::Pointer,
+    plane: plane::Plane,
     held: [u64; 4],
     controls: controls::Controls,
     spaces: spaces::Spaces,
@@ -86,7 +89,9 @@ impl Desk {
         self.scene.map_or((0, 0), |s| (s.x, s.y))
     }
     pub fn empty_presented(&self) -> bool {
-        self.frames.is_idle() && self.presented.is_some_and(|s| s.layers.top().is_none())
+        self.frames.is_idle()
+            && self.presentation_ready()
+            && self.presented.is_some_and(|s| s.layers.top().is_none())
     }
     pub fn reset_grab(&mut self) {
         self.drag = None;
@@ -102,7 +107,12 @@ impl Desk {
     pub fn presented_window(&self) -> Option<(state::Geometry, u64, u32, u32, u8)> {
         let scene = self.presented?;
         let i = scene.layers.top()?.image;
-        Some((i.geometry, i.commit, scene.x, scene.y, scene.buttons))
+        let (x, y, buttons) = if scene.plane {
+            self.plane.position()?
+        } else {
+            (scene.x, scene.y, scene.buttons)
+        };
+        Some((i.geometry, i.commit, x, y, buttons))
     }
     pub fn front(&self) -> Option<u64> {
         Some(self.scene.as_ref()?.layers.top()?.image.surface)
@@ -326,6 +336,7 @@ impl Desk {
             return Err(BAD_MESSAGE);
         }
         self.frames.advance(state.epoch).map_err(|_| BAD_MESSAGE)?;
+        self.plane.advance(&state);
         self.contents.fill(None);
         self.reset_grab();
         self.spaces.reset();
@@ -643,7 +654,7 @@ impl Desk {
     }
     #[cfg(feature = "desktop-tests")]
     pub fn idle(&self) -> bool {
-        self.frames.is_idle()
+        self.frames.is_idle() && self.plane.idle()
     }
     #[cfg(feature = "desktop-tests")]
     pub fn set_fixture(&mut self, rect: Option<Rect>) {
@@ -672,6 +683,38 @@ impl Desk {
         self.frames.next_slot()
     }
 
+    /// Whether the scene differs from the latest submitted or presented
+    /// one: the comparison `paint_slot` makes before it draws (it can still
+    /// find no damage, or no writable slot). Used only to decide whether the
+    /// frame pace holds a frame back.
+    pub fn changed(&self, layout: &AttachedDesktop) -> bool {
+        self.target(layout)
+            .is_some_and(|(scene, prior)| prior != Some(scene))
+    }
+
+    /// The scene a paint would draw and the one it is compared with: the
+    /// latest submission, else the presented image. None while suspended or
+    /// before a seat state. `paint_slot` and `changed` share it, so the
+    /// frame pace and painting cannot disagree on whether a scene changed.
+    fn target(&self, layout: &AttachedDesktop) -> Option<(Scene, Option<Scene>)> {
+        if self.suspended || self.current.is_none() {
+            return None;
+        }
+        let mut scene = self.scene.unwrap_or_else(|| Scene::center(layout));
+        if self.plane.active {
+            scene = scene.without_cursor();
+        }
+        // FIFO output damage compares against the previous submission.
+        // On a skipped presentation the consumer discards its dependants.
+        let prior = self
+            .frames
+            .latest()
+            .map(|(_, s)| s)
+            .or(self.presented.as_ref())
+            .copied();
+        Some((scene, prior))
+    }
+
     /// The original wire event implies both copy completion and release.
     pub fn shown(&mut self, msg: SeatShown) -> Result<bool, Status> {
         let frame = self.frames.lookup(msg.submission).ok_or(BAD_MESSAGE)?;
@@ -685,6 +728,22 @@ impl Desk {
     }
 
     pub fn outcome(&mut self, frame: Frame, shown: bool) -> Result<bool, Status> {
+        let current = self.feedback(frame, shown)?;
+        if current && self.plane.active {
+            // A copied presentation cannot own a hardware cursor.
+            self.software_pointer();
+        }
+        Ok(current)
+    }
+
+    /// Only DirectDone proves both presentation and final reader retirement.
+    pub fn direct_done(&mut self, frame: Frame) -> Result<bool, Status> {
+        let current = self.feedback(frame, true)?;
+        self.release(frame)?;
+        Ok(current)
+    }
+
+    fn feedback(&mut self, frame: Frame, shown: bool) -> Result<bool, Status> {
         let result = if shown {
             Outcome::Committed
         } else {
@@ -704,6 +763,7 @@ impl Desk {
             self.presented = None;
             self.contents.fill(None);
             self.suspended = true;
+            self.plane.disable();
         }
         Ok(shown)
     }
@@ -728,10 +788,11 @@ impl Desk {
         if mapping_len(layout) != Some(pixels.len() as u64 * 4) {
             return Err(BAD_MESSAGE);
         }
-        let scene = *self.scene.get_or_insert_with(|| Scene::center(layout));
-        // FIFO output damage compares against the previous submission.
-        // On a skipped presentation the consumer discards its dependants.
-        let prior = self.frames.latest().map(|(_, s)| *s).or(self.presented);
+        self.scene.get_or_insert_with(|| Scene::center(layout));
+        // Never None here: the same checks returned above.
+        let Some((scene, prior)) = self.target(layout) else {
+            return Ok(None);
+        };
         if prior == Some(scene) {
             return Ok(None);
         }

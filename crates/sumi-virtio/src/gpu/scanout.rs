@@ -10,6 +10,74 @@ use super::{
 /// [x, y, width, height], excluding pitch padding.
 pub type Rect = [u32; 4];
 
+/// At most one extra control fence. Coverage includes each change missed
+/// by this particular host resource, even when the producer skips a slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Regions {
+    pub first: Rect,
+    pub second: Option<Rect>,
+}
+
+fn pixels([_, _, w, h]: Rect) -> u64 {
+    u64::from(w) * u64::from(h)
+}
+
+impl Regions {
+    pub fn one(first: Rect) -> Self {
+        Self {
+            first,
+            second: None,
+        }
+    }
+    pub fn bounds(self) -> Rect {
+        union(self.second, self.first)
+    }
+
+    fn cost(self) -> u64 {
+        pixels(self.first).saturating_add(self.second.map_or(0, pixels))
+    }
+    fn add(self, next: Rect) -> Self {
+        let a = self.first;
+        let Some(b) = self.second else {
+            return Self {
+                first: a,
+                second: Some(next),
+            };
+        };
+        // Choose which two of three to merge by total transfer bytes.
+        let pair = |a, b, c| Self {
+            first: union(Some(a), b),
+            second: Some(c),
+        };
+        let mut best = pair(a, b, next);
+        for candidate in [pair(a, next, b), pair(b, next, a)] {
+            if candidate.cost() < best.cost() {
+                best = candidate;
+            }
+        }
+        best
+    }
+    fn repair(self, previous: Option<Self>) -> Self {
+        let Some(prev) = previous else {
+            return self;
+        };
+        let both = self.add(prev.first);
+        prev.second.map_or(both, |r| both.add(r))
+    }
+    fn transfers(self) -> Self {
+        // A second kick and interrupt must avoid at least 256 KiB and
+        // halve the transfer. Never split the common small-motion path.
+        let bounds = self.bounds();
+        let total = pixels(bounds);
+        let separate = self.cost();
+        if total.saturating_sub(separate) >= 65536 && separate <= total / 2 {
+            self
+        } else {
+            Self::one(bounds)
+        }
+    }
+}
+
 /// Damage on the wire is relative to the preceding submission. Each host
 /// resource independently missed all updates since its last transfer.
 pub struct Pool {
@@ -17,7 +85,7 @@ pub struct Pool {
     epoch: u64,
     submission: u64,
     full: Rect,
-    missed: [Option<Rect>; 2],
+    missed: [Option<Regions>; 2],
     active: bool,
 }
 
@@ -30,7 +98,7 @@ impl Pool {
         Ok(Self {
             generation,
             full,
-            missed: [Some(full); 2],
+            missed: [Some(Regions::one(full)); 2],
             epoch: 0,
             submission: 0,
             active: false,
@@ -58,28 +126,43 @@ impl Pool {
         slot: u8,
         damage: Rect,
     ) -> Result<Rect, Invalid> {
+        self.submit_regions(generation, epoch, submission, slot, Regions::one(damage))
+            .map(Regions::bounds)
+    }
+
+    pub fn submit_regions(
+        &mut self,
+        generation: u64,
+        epoch: u64,
+        submission: u64,
+        slot: u8,
+        damage: Regions,
+    ) -> Result<Regions, Invalid> {
         let i = usize::from(slot);
-        let [x, y, w, h] = damage;
+        let valid = |[x, y, w, h]: Rect| {
+            w > 0
+                && h > 0
+                && x.checked_add(w).is_some_and(|n| n <= self.full[2])
+                && y.checked_add(h).is_some_and(|n| n <= self.full[3])
+        };
         if generation != self.generation
             || epoch == 0
             || epoch < self.epoch
             || submission <= self.submission
             || i >= self.missed.len()
-            || w == 0
-            || h == 0
-            || x.checked_add(w).is_none_or(|n| n > self.full[2])
-            || y.checked_add(h).is_none_or(|n| n > self.full[3])
+            || !valid(damage.first)
+            || !damage.second.is_none_or(valid)
         {
             return Err(Invalid);
         }
         if epoch != self.epoch || self.submission.checked_add(1) != Some(submission) {
-            self.missed.fill(Some(self.full));
+            self.missed.fill(Some(Regions::one(self.full)));
         }
         self.epoch = epoch;
         self.submission = submission;
         self.active = true;
-        self.missed[1 - i] = Some(union(self.missed[1 - i], damage));
-        Ok(union(self.missed[i].take(), damage))
+        self.missed[1 - i] = Some(damage.repair(self.missed[1 - i]));
+        Ok(damage.repair(self.missed[i].take()).transfers())
     }
 
     pub fn barrier(&mut self, generation: u64, epoch: u64) -> Result<(), Invalid> {
@@ -88,7 +171,7 @@ impl Pool {
         }
         self.epoch = epoch;
         self.active = false;
-        self.missed.fill(Some(self.full));
+        self.missed.fill(Some(Regions::one(self.full)));
         Ok(())
     }
 }
@@ -121,6 +204,8 @@ pub enum Next {
 pub struct Flow {
     control: Option<u32>,
     switching: bool,
+    second: bool,
+    joined: bool,
     moving: bool,
     barrier: Option<Barrier>,
 }
@@ -135,15 +220,39 @@ enum Barrier {
 
 impl Flow {
     pub fn present(&mut self, resized: bool, switching: bool) -> Result<Next, Invalid> {
-        if self.control.is_some() || self.barrier.is_some() || self.moving {
+        self.regions(resized, switching, false)
+    }
+
+    pub fn regions(
+        &mut self,
+        resized: bool,
+        switching: bool,
+        second: bool,
+    ) -> Result<Next, Invalid> {
+        if self.control.is_some() || self.barrier.is_some() || self.moving || (resized && second) {
             return Err(Invalid);
         }
+        self.second = second;
         self.switching = switching || resized;
         Ok(self.start(if resized { GET_DISPLAY_INFO } else { TRANSFER }))
     }
 
+    /// Post ties the two queue completions to one client request. A
+    /// separate motion may still overlap an ordinary, unjoined frame.
+    pub fn join_motion(&mut self) -> Result<(), Invalid> {
+        if self.control.is_none() || self.joined {
+            return Err(Invalid);
+        }
+        self.movement()?;
+        self.joined = true;
+        Ok(())
+    }
+    pub fn joined(&self) -> bool {
+        self.joined
+    }
+
     pub fn movement(&mut self) -> Result<(), Invalid> {
-        if self.barrier.is_some() || self.moving {
+        if self.barrier.is_some() || self.moving || self.joined {
             return Err(Invalid);
         }
         self.moving = true;
@@ -161,6 +270,7 @@ impl Flow {
         if self.barrier.is_some() || (self.moving && !cursor) {
             return Err(Invalid);
         }
+        self.joined = false;
         self.barrier = Some(Barrier::Drain { cursor });
         self.advance_barrier()
     }
@@ -180,8 +290,20 @@ impl Flow {
         }
         Ok(match op {
             GET_DISPLAY_INFO => self.start(TRANSFER),
+            TRANSFER if self.second => {
+                self.second = false;
+                self.start(TRANSFER)
+            }
             TRANSFER if self.switching => self.start(SET_SCANOUT),
             TRANSFER | SET_SCANOUT => self.start(FLUSH),
+            FLUSH | MOVE_CURSOR if self.joined => {
+                if self.control.is_some() || self.moving {
+                    Next::Wait
+                } else {
+                    self.joined = false;
+                    Next::FrameDone
+                }
+            }
             FLUSH => Next::FrameDone,
             MOVE_CURSOR => Next::MoveDone,
             _ => return Err(Invalid),
@@ -208,6 +330,130 @@ impl Flow {
 mod tests {
     use super::*;
     use Next::*;
+
+    #[test]
+    fn post_replies_once_after_both_queues_or_a_drain() {
+        for order in [
+            [MOVE_CURSOR, TRANSFER, FLUSH],
+            [TRANSFER, MOVE_CURSOR, FLUSH],
+            [TRANSFER, FLUSH, MOVE_CURSOR],
+        ] {
+            for cut in 0..=3 {
+                let mut f = Flow::default();
+                assert!(f.join_motion().is_err());
+                assert_eq!(f.present(false, false), Ok(Send(TRANSFER)));
+                f.join_motion().unwrap();
+                for (i, &op) in order.iter().take(cut).enumerate() {
+                    assert!(f.joined());
+                    assert!(f.movement().is_err());
+                    let expect = if i == 2 {
+                        FrameDone
+                    } else if op == TRANSFER {
+                        Send(FLUSH)
+                    } else {
+                        Wait
+                    };
+                    assert_eq!(f.complete(op), Ok(expect));
+                }
+                if cut == 3 {
+                    assert!(!f.joined());
+                    assert!(f.complete(MOVE_CURSOR).is_err());
+                } else {
+                    assert_eq!(f.barrier(true), Ok(Wait));
+                    let mut next = Wait;
+                    for &op in &order[cut..] {
+                        if op == FLUSH && !order[..cut].contains(&TRANSFER) {
+                            continue;
+                        }
+                        next = f.complete(op).unwrap();
+                    }
+                    assert_eq!(next, Send(SET_SCANOUT));
+                    assert_eq!(f.complete(SET_SCANOUT), Ok(Send(UPDATE_CURSOR)));
+                    assert_eq!(f.complete(UPDATE_CURSOR), Ok(Send(DETACH)));
+                    assert_eq!(f.complete(DETACH), Ok(Send(UNREF)));
+                    assert_eq!(f.complete(UNREF), Ok(BarrierDone));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distant_changes_are_preserved_across_slots_until_a_gap() {
+        let mut p = Pool::new(1, 1920, 1200).unwrap();
+        let a = [2, 2, 8, 7];
+        let b = [1900, 1100, 9, 10];
+        let full = Regions::one([0, 0, 1920, 1200]);
+        let pair = Regions {
+            first: a,
+            second: Some(b),
+        };
+        assert_eq!(p.submit_regions(1, 1, 1, 0, pair), Ok(full));
+        assert_eq!(p.submit_regions(1, 1, 2, 1, pair), Ok(full));
+        let bad = Regions {
+            second: Some([1919, 1100, 3, 10]),
+            ..pair
+        };
+        assert_eq!(p.submit_regions(1, 1, 3, 0, bad), Err(Invalid));
+        let regions = p.submit_regions(1, 1, 3, 0, pair).unwrap();
+        assert_eq!(regions.bounds(), [2, 2, 1907, 1108]);
+        assert!(
+            regions == pair
+                || regions
+                    == Regions {
+                        first: b,
+                        second: Some(a)
+                    }
+        );
+        assert_eq!(p.submit_regions(1, 1, 5, 0, pair), Ok(full));
+        assert_eq!(
+            p.submit_regions(
+                1,
+                1,
+                6,
+                0,
+                Regions {
+                    first: a,
+                    second: Some([10, 2, 2, 7])
+                }
+            ),
+            Ok(Regions::one([2, 2, 10, 7]))
+        );
+        assert_eq!(
+            p.submit_regions(
+                1,
+                1,
+                7,
+                0,
+                Regions {
+                    first: a,
+                    second: Some([100, 100, 2, 2])
+                }
+            ),
+            Ok(Regions::one([2, 2, 100, 100]))
+        );
+    }
+
+    #[test]
+    fn sparse_frame_fences_both_transfers_and_revocation_can_interrupt_either() {
+        for cancel in [0, 1, 2] {
+            let mut f = Flow::default();
+            assert_eq!(f.regions(false, true, true), Ok(Send(TRANSFER)));
+            if cancel != 1 {
+                assert_eq!(f.complete(TRANSFER), Ok(Send(TRANSFER)));
+            }
+            if cancel == 0 {
+                assert_eq!(f.complete(TRANSFER), Ok(Send(SET_SCANOUT)));
+                assert_eq!(f.complete(SET_SCANOUT), Ok(Send(FLUSH)));
+                assert_eq!(f.complete(FLUSH), Ok(FrameDone));
+            } else {
+                assert_eq!(f.barrier(false), Ok(Wait));
+                assert_eq!(f.complete(TRANSFER), Ok(Send(SET_SCANOUT)));
+                assert_eq!(f.complete(SET_SCANOUT), Ok(BarrierDone));
+                assert_eq!(f.present(false, false), Ok(Send(TRANSFER)));
+                assert_eq!(f.complete(TRANSFER), Ok(Send(FLUSH)));
+            }
+        }
+    }
 
     #[test]
     fn stable_and_alternating_hosts_match_fully_repainted_source() {

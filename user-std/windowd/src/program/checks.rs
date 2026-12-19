@@ -1,6 +1,7 @@
 //! Exercised only on the disposable desktop image. No mock display or
 //! substitute seat. Talk to the same dispd that presents the desk.
 use super::*;
+use windowd::workload::Command;
 
 fn refused(
     ch: Handle,
@@ -196,6 +197,7 @@ pub(super) fn fault(batch: &SeatInput, h: Handle, log: Handle) -> Result<(), Err
 #[derive(Default)]
 pub(super) struct Diagnostics {
     pub stream: bench::Stream,
+    pub pipeline: bench::Pipeline,
     generation: u64,
     epochs: u64,
     offered: u64,
@@ -207,20 +209,34 @@ pub(super) struct Diagnostics {
     stale: u64,
     stress_report: bool,
     completed: u64,
+    pointers: u64,
+    pointer_completions: u64,
+    pointer_declines: u64,
+    pointer_stale: u64,
     wakes: u64,
     since: u64,
     motion: Option<u64>,
     measured: bool,
+    /// A sampled frame's scene line, written with its lease line once the
+    /// credit returns: the kernel's synchronous serial log would otherwise
+    /// slow the frame being traced.
+    scene: Option<(sumi_graphics::present::Frame, u64, u64)>,
 }
 impl Diagnostics {
     pub fn wake(&mut self) {
         self.wakes = self.wakes.saturating_add(1);
+    }
+    /// Whether desktop frames follow the frame pace: every exercise that
+    /// measures capacity runs unpaced.
+    pub fn paced(&self) -> bool {
+        !self.stream.active() && !(self.pipeline.active() && !self.pipeline.paced())
     }
     pub fn reset(&mut self, desk: &mut Desk) {
         self.epochs += 1;
         self.stress_report = false;
         self.motion = None;
         self.stream.cancel(desk);
+        self.pipeline.cancel(desk);
     }
 
     pub fn offered(&mut self, log: Handle, frame: sumi_graphics::present::Frame, snapshot: u64) {
@@ -228,16 +244,19 @@ impl Diagnostics {
         self.offered += 1;
         self.high_water = self.high_water.max(self.offered - self.released);
         if frame.submission == 1 || frame.submission.is_multiple_of(256) {
+            // A scene never released (a new epoch) is still written.
+            self.write_scene(log);
+            self.scene = Some((frame, snapshot, sumi_rt::clock_get()));
+        }
+    }
+
+    fn write_scene(&mut self, log: Handle) {
+        if let Some((frame, snapshot, sent)) = self.scene.take() {
             let _ = debug_format(
                 log,
                 format_args!(
-                    "scene clock=monotonic_ns generation={} epoch={} submission={} slot={} snapshot={} sent={} refresh=unknown",
-                    frame.generation,
-                    frame.epoch,
-                    frame.submission,
-                    frame.slot,
-                    snapshot,
-                    sumi_rt::clock_get()
+                    "scene clock=monotonic_ns generation={} epoch={} submission={} slot={} snapshot={snapshot} sent={sent} refresh=unknown",
+                    frame.generation, frame.epoch, frame.submission, frame.slot,
                 ),
             );
         }
@@ -246,15 +265,13 @@ impl Diagnostics {
     pub fn release(&mut self, log: Handle, r: &seat::Release) {
         self.released += 1;
         if r.submission == 1 || r.submission.is_multiple_of(256) {
+            let received = sumi_rt::clock_get();
+            self.write_scene(log);
             let _ = debug_format(
                 log,
                 format_args!(
                     "lease generation={} epoch={} submission={} slot={} release_received_ns={}",
-                    r.generation,
-                    r.epoch,
-                    r.submission,
-                    r.slot,
-                    sumi_rt::clock_get()
+                    r.generation, r.epoch, r.submission, r.slot, received
                 ),
             );
         }
@@ -286,10 +303,54 @@ impl Diagnostics {
                 self.stale
             ),
         );
+        if self.pointers != 0 {
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "pointer totals offered={} completed={} declined={} stale={}",
+                    self.pointers,
+                    self.pointer_completions,
+                    self.pointer_declines,
+                    self.pointer_stale
+                ),
+            );
+        }
     }
 
     pub fn received_input(&mut self) {
         self.input_packets += 1;
+    }
+
+    pub fn pointer_sent(&mut self, serial: u64, sent: u64) {
+        self.pointers += 1;
+        self.stream.pointer_sent(serial, sent);
+    }
+
+    pub fn pointer_done(
+        &mut self,
+        log: Handle,
+        done: &seat::PointerDone,
+        current: bool,
+        desk: &mut Desk,
+    ) {
+        if !current {
+            self.pointer_stale += 1;
+        } else if !done.presented {
+            self.pointer_declines += 1;
+            self.stream.cancel(desk);
+            let _ = debug_write(log, "pointer fallback to software");
+        } else {
+            self.pointer_completions += 1;
+            self.shown(log, desk);
+            self.mouse(log, true, done.ready_ns, Some(done.backend_ns));
+            self.stress_report |= self.stream.complete(
+                log,
+                Command::Pointer(done.serial),
+                done.ready_ns,
+                Some(done.backend_ns),
+                desk,
+            );
+        }
     }
 
     pub fn input(
@@ -323,7 +384,28 @@ impl Diagnostics {
         if motion && self.stream.active() {
             self.stream.cancel(desk);
         }
-        if desk.idle() {
+        if motion && self.pipeline.active() {
+            self.pipeline.cancel(desk);
+        }
+        // Ctrl+F11 measures capacity; Ctrl+Shift+F11 runs under the pace.
+        use sumi_proto::screen::mods::{CTRL, SHIFT};
+        let ctrl_f11 = batch.input.events.iter().find_map(|e| {
+            (e.kind == sumi_proto::input::KEY && e.code == 0x44 && e.value == 1)
+                .then_some(e.mods)
+                .filter(|&m| m == CTRL || m == CTRL | SHIFT)
+        });
+        if let Some(mods) = ctrl_f11
+            && desk.idle()
+            && !self.stream.active()
+            && !self.pipeline.active()
+            && layout.width >= 904
+            && layout.height >= 680
+        {
+            self.pipeline.start(desk, mods & SHIFT != 0);
+            let _ = debug_write(log, "pipeline begin");
+            return false;
+        }
+        if desk.idle() && !self.pipeline.active() {
             if motion && !self.measured {
                 self.motion = Some(sumi_rt::clock_get());
             } else if (press(batch, 0x41) || press(batch, 0x42) || press(batch, 0x44))
@@ -350,6 +432,21 @@ impl Diagnostics {
         desk: &mut Desk,
     ) {
         self.completed += 1;
+        self.shown(log, desk);
+        self.mouse(log, direct, shown.time_ns, backend);
+        self.stress_report |= self.stream.complete(
+            log,
+            Command::Frame(shown.submission),
+            shown.time_ns,
+            backend,
+            desk,
+        );
+        let time = backend.unwrap_or(shown.time_ns);
+        if self.pipeline.complete(log, shown.submission, time, desk) {
+            self.totals(log);
+        }
+    }
+    fn shown(&mut self, log: Handle, desk: &Desk) {
         self.wakes = 0;
         self.since = sumi_rt::clock_get();
         if let Some((g, id, x, y, buttons)) = desk.presented_window() {
@@ -362,12 +459,14 @@ impl Diagnostics {
                 ),
             );
         }
+    }
+    fn mouse(&mut self, log: Handle, direct: bool, ready: u64, backend: Option<u64>) {
         if let Some(start) = self.motion.take() {
             let stage = if direct { "ready" } else { "copy" };
             let elapsed = |end: u64| end.saturating_sub(start) / 1000;
             let _ = debug_format(
                 log,
-                format_args!("mouse receipt to {stage} {} us", elapsed(shown.time_ns)),
+                format_args!("mouse receipt to {stage} {} us", elapsed(ready)),
             );
             if let Some(end) = backend {
                 let _ = debug_format(
@@ -377,7 +476,6 @@ impl Diagnostics {
             }
             self.measured = true;
         }
-        self.stress_report |= self.stream.complete(log, shown, backend, desk);
     }
     pub fn no_submission(&mut self, log: Handle, desk: &Desk) {
         // A clamped move may produce no visible change.

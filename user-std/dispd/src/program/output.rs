@@ -14,6 +14,17 @@ use sumi_proto::{
 };
 use sumi_rt::{SIG_PEER_CLOSED, SIG_READABLE};
 
+/// Only for shape changes. No pixel object crosses the desktop endpoint.
+pub(super) fn cursor_pixels(shape: dispd::pointer::Shape) -> Option<Owned> {
+    let mut image = [0; dispd::pointer::BYTES];
+    shape.paint(&mut image);
+    let pixels = Owned(vmo_create(image.len() as u64).ok()?);
+    sumi_rt::vmo_write(pixels.0, 0, &image).ok()?;
+    handle_duplicate(pixels.0, rights::READ | rights::WRITE | rights::TRANSFER)
+        .ok()
+        .map(Owned)
+}
+
 pub(super) enum Output {
     Linear {
         dirty: bool,
@@ -249,6 +260,9 @@ impl Output {
     pub fn busy(&self) -> bool {
         matches!(self,Self::Virtio{link,..} if link.stream.pending() || link.reset_needed)
     }
+    pub fn loss_pending(&self) -> bool {
+        matches!(self, Self::Virtio { link, .. } if link.reset_needed)
+    }
     pub fn private_busy(&self) -> bool {
         matches!(self,Self::Virtio{link,..} if link.stream.private() || link.reset_needed)
     }
@@ -311,7 +325,30 @@ impl Output {
         false
     }
     pub fn capable(&self) -> bool {
-        matches!(self,Self::Virtio{link,channel:Some(_),..} if link.capable)
+        matches!(self,Self::Virtio{link,channel:Some(_),..} if link.capable())
+    }
+    pub fn pointer_capable(&self) -> bool {
+        matches!(self,Self::Virtio{link,channel:Some(_),..} if link.cursor() && !link.failed)
+    }
+    pub fn needs_fence(&self, live: Option<(u64, u64)>) -> bool {
+        matches!(self, Self::Virtio {link,..} if link.stream.barrier_needed(live).is_some())
+    }
+    pub fn pointer(
+        &mut self,
+        generation: u64,
+        epoch: u64,
+        command: Command,
+        pixels: Option<Owned>,
+    ) -> Result<(), Error> {
+        let Self::Virtio {
+            link,
+            channel: Some(ch),
+            ..
+        } = self
+        else {
+            return Err(Error::Invalid);
+        };
+        link.pointer(*ch, generation, epoch, command, pixels)
     }
     pub fn import(
         &mut self,
@@ -355,10 +392,12 @@ impl Output {
         f: Frame,
         size: (u32, u32),
         vm: [Handle; SLOTS],
-        r: Rect,
+        r: dispd::scanout::DirectDamage,
+        movement: Option<Command>,
         log: Handle,
     ) -> Result<bool, Error> {
-        if !self.import(f.generation, size, vm, log)? {
+        // A combined post must already own the current selection.
+        if movement.is_none() && !self.import(f.generation, size, vm, log)? {
             return Ok(false);
         }
         let Self::Virtio {
@@ -370,7 +409,9 @@ impl Output {
         else {
             return Err(Error::Invalid);
         };
-        link.submit(*ch, f, r)?;
+        if !link.submit(*ch, f, r, movement)? {
+            return Ok(false);
+        }
         // A direct first frame reconstructs every pixel. Pending private
         // clears from the switch must not replace that frame on the next turn.
         *damage = None;

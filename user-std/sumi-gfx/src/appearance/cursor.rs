@@ -38,12 +38,7 @@ impl Cursor {
             return None;
         }
         if self == Self::Arrow {
-            let row = ARROW.get(y as usize)?;
-            return match row.get(x as usize) {
-                Some(b'#') => Some(true),
-                Some(b'o') => Some(false),
-                _ => None,
-            };
+            return sumi_style::pointer::sample(false, x, y);
         }
         let (x, y) = (x as i32 - 11, y as i32 - 11);
         if self.ink(x, y) {
@@ -86,26 +81,3 @@ impl Cursor {
         }
     }
 }
-const ARROW: [&[u8]; 21] = [
-    b"o",
-    b"oo",
-    b"o#o",
-    b"o##o",
-    b"o###o",
-    b"o####o",
-    b"o#####o",
-    b"o######o",
-    b"o#######o",
-    b"o########o",
-    b"o#########o",
-    b"o##########o",
-    b"o###########o",
-    b"o#######oooooo",
-    b"o###oo##o",
-    b"o##o o###o",
-    b"o#o   o##o",
-    b"oo    o###o",
-    b"o      o##o",
-    b"       ooo",
-    b"        o",
-];

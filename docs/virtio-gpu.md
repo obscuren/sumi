@@ -12,6 +12,12 @@ use the checks below. Changing the display does not select a different disk.
 | `--gpu vga` | Rejected | Standard VGA |
 | `--gpu virtio` | VirtIO with Bochs for boot | VirtIO with VGA for boot |
 
+In the Stage 1.5.5 qualification VirtIO with the cursor plane did two to
+three and a half times the mixed work of Bochs and VGA, at lower CPU, on
+every guest ([results](graphics-stage1.md#qualification-155)). The
+automatic selection will switch to it in a later change. Until then add
+`--gpu virtio` and `SUMI_CURSOR=hardware` to use it.
+
 The QEMU device list is checked before interactive launch with an explicit
 selection. A missing GPU, failed bind or unsupported pixel layout at startup
 is an error. For a runtime driver loss, look for `using boot display` and
@@ -65,9 +71,9 @@ unchanged. A hung physical head cannot be guaranteed to erase its pixels.
   the current logical mode. A production desktop keeps its boot dimensions.
   There is no live desktop relayout or multi-monitor compositor.
 * The cursor queue accepts a 64×64 BGRA image, hotspot, moves and hide.
-  Hiding releases the image. Upload again to show it. The desktop continues
-  to use its existing software pointer on all backends. The driver tests
-  exercise cursor commands separately to avoid rendering two pointers.
+  Hiding releases the image. Upload again to show it. By default the
+  desktop draws its software pointer on all backends. The opt-in
+  [cursor plane](#cursor-plane) moves the pointer to this queue on VirtIO.
   All rendering is on the CPU.
 
 ## Stage 1 architecture
@@ -168,6 +174,76 @@ images stays deferred until the output reader has released the backing.
 The [invariant](invariants.md) and [ownership tests](../crates/sumi-graphics/tests/)
 cover both response orders and blocked channels.
 
+### Cursor plane
+
+Stage 1.5 adds an optional hardware pointer. It is off unless the
+disposable or interactive image is built with `SUMI_CURSOR=hardware` and
+`--gpu virtio`. The build then starts `dispd` with `cursor-plane`. `SUMI_CURSOR=hardware`
+with any other GPU, or an unknown value, is refused before boot. `auto`
+and `software` keep the software pointer. A working cursor queue does not prove that the local
+QEMU frontend draws the sprite, so a change of default must check the
+frontends people use.
+
+* **Negotiation.** `dispd` offers [seat v4](../crates/sumi-proto/src/window/seat.rs)
+  with the pointer feature only with the profile flag and a live driver
+  that reports `CAP_CURSOR` and `CAP_POOL`. `CAP_POST` only enables the
+  combined update below. Without it a move travels on its own. Older desktops
+  and services still settle on v2 or v3 and keep the software pointer.
+  The flag is part of the generated service profile checks.
+* **Credit.** `Pointer` carries generation, epoch, serial, the hotspot's
+  position in output pixels and the ink and paper colours. The hotspot
+  offset within the image is fixed per shape. Both current shapes use
+  (0, 0), so `dispd` sends a zero offset. A shape with another offset
+  would need `dispd` to supply it. It uses its own single
+  credit and never a frame credit or a handle. `PointerDone` reports
+  presented or declined. A pointer acknowledgement never retires an image
+  or completes an application frame. `windowd` keeps the wanted cursor in
+  the live scene and sends the latest state whenever the credit returns,
+  so motion coalesces under load.
+* **Combined updates.** When a frame and a pointer are both ready,
+  `SubmitPointer` carries them in one packet. The driver's `Post`
+  request transfers and flushes up to two damage rectangles and moves
+  the cursor, then sends one completion. A successful `PostDone`
+  releases both credits. Failures and staggered completions stay
+  separate. The joined reply is best effort: when the move and the
+  frame finish apart, `windowd` gets a `PointerDone` and a `DirectDone`
+  instead, so reports must not count every `Post` as one wakeup.
+* **Sparse damage (all direct frames).** Independently of the plane,
+  every VirtIO direct frame may use `Pair` (`CAP_PAIR`) for two distant
+  rectangles. The driver then transfers the two rectangles instead of
+  their bounding box, under one loan, deadline and flush. This applies
+  with the software pointer too.
+* **Shapes and motion.** The arrow and picking shapes come from
+  [`sumi-style`](../crates/sumi-style/src/pointer.rs). A shape change
+  paints a 16 KiB BGRA image into a fresh VMO in `dispd` and uploads it.
+  A move sends only coordinates on the cursor queue. A pure cursor move
+  transfers no desktop pixels and flushes nothing.
+* **Authority.** Only a successful direct presentation in the current
+  epoch enables the plane. A lock, logout, console switch, watch, prompt,
+  consent, recovery or seat death changes the epoch. The driver's barrier
+  hides the cursor before acknowledging. A pointer for an old epoch gets a
+  declined reply. After a failed device command `dispd` revokes the old
+  view before it routes any queued input, so that input never reaches the
+  old desktop. The emergency console shortcut still works meanwhile.
+* **Fallback.** A refused or failed upload or an unsupported mode hides
+  any old shape before the reply. On a lost device or driver no hide can
+  be acknowledged; the shape goes with the driver's disconnect handling
+  or the device reset while the display moves to the boot head. `windowd` then repaints the software pointer
+  into the next frame. The fallback fixture refuses the replacement upload
+  on purpose and checks that the software pointer appears.
+* **Device neutrality.** The interface is position, hotspot, a 64×64
+  BGRA image and hide. A physical display controller's cursor plane can
+  implement the same contract behind `dispd`.
+
+The guest fixtures `SUMI_GRAPHICS_STRESS=cursor` and `cursor-fallback`
+start a host observer on QEMU's VNC cursor channel
+([`cursor-report.py`](../xtask/scripts/cursor-report.py)). The observer
+checks the shape and colours of the arrow and the pressed shape. QEMU's
+device trace checks position and hide. QEMU's screendump omits the cursor, so the
+pixel check also requires the desktop image to carry no pointer. Between
+two traced moves the fixture requires zero framebuffer or cursor-backing
+transfers.
+
 ### Memory and compatibility
 
 The 512 MiB image keeps a 16,384-page margin for other jobs, all five
@@ -239,7 +315,7 @@ They leave interactive and standard walkthrough behaviour unchanged.
 
 ```sh
 export SUMI_ARM_ACCEL=hvf
-for workload in smoke modes rollback overlap loss disconnect bench mixed
+for workload in smoke modes rollback overlap loss disconnect bench mixed pipeline paced
 do
   SUMI_GRAPHICS_STRESS=$workload cargo xtask desktop --arch aarch64 --gpu virtio --headless --timeout 335
 done
@@ -254,7 +330,16 @@ withholds the first reply, requires admission of another image and
 switches to the console before consuming the old response. `loss`
 uses a real driver restart from a console. `disconnect` closes the
 driver channel after publication, before the display service reads its
-first direct completion. `bench` and `mixed` also accept linear displays.
+first direct completion. `pipeline` (Stage 1.5.3, Ctrl+F11 on the test
+seat) changes a 480×300 tile on every frame and makes the next change as
+soon as a slot is free, so two images can be with the display at once;
+it reports `pipeline frames=600 fps=… high=…` and the time from each
+change to the backend's completion. `paced` (Stage 1.5.4,
+Ctrl+Shift+F11) makes the same changes under the desktop's frame pace and
+reports `pipeline paced frames=600 fps=…` and requires at most 65
+frames a second. The other exercises measure
+capacity and run unpaced. `bench`, `mixed`, `pipeline` and `paced` also
+accept linear displays.
 For 1920×1200 add `--large`. Use `SUMI_ARM_ACCEL=tcg` for emulation,
 or `--arch x86_64` for Q35.
 

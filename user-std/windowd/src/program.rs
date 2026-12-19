@@ -99,7 +99,7 @@ fn attach(
     // unknown bootstrap ordinals with UNSUPPORTED.
     let n = seat::Query {
         min: seat::VERSION,
-        max: seat::DIRECT_VERSION,
+        max: seat::POINTER_VERSION,
     }
     .encode(&mut request)
     .map_err(invalid)?;
@@ -239,6 +239,13 @@ impl Attachment {
     }
 }
 
+fn report_first(log: Handle, first: &mut bool, desk: &Desk) {
+    if *first && desk.presentation_ready() {
+        *first = false;
+        let _ = debug_write(log, "desk presented");
+    }
+}
+
 fn run(
     log: Handle,
     view: Handle,
@@ -252,10 +259,16 @@ fn run(
     let mut buf = [0; 2048];
     let invalid = |_| Error::Invalid;
     let port = port_create()?;
-    let mut desk = Desk::with_pool(active.layout.generation, active.count).map_err(invalid)?;
+    let mut desk =
+        Desk::with_seat(active.layout.generation, active.count, active.version).map_err(invalid)?;
     let mut ready = false;
     let mut adjacent = false;
     let mut first = true;
+    // No display reports its refresh yet: pace a continuous stream of
+    // frames to about 60 a second (Stage 1.5.4). `held` says a changed
+    // scene is waiting for the pace.
+    let mut pace = windowd::pace::Pace::default();
+    let mut held = false;
     // Scripted login checks which of the negotiated slots reached the
     // output. Never enable per-frame logging for an ordinary session.
     let mut trace_slots = [std::env::args().skip(1).any(|s| s == "--frame-timings"); seat::SLOTS];
@@ -306,7 +319,13 @@ fn run(
                 _ => hub.mode.deadline(),
             }
         };
-        let until = until.min(hub.deadline()).min(desk.chooser_deadline());
+        let until = until
+            .min(hub.deadline())
+            .min(desk.chooser_deadline())
+            .min(desk.pointer_deadline())
+            // A held frame keeps its wakeup, even one already due, through
+            // packets that end an iteration before the frame decision.
+            .min(pace.deadline(held));
         let invalid = |_| Error::Invalid;
         // Feedback and release are independent. If the matching release
         // is already queued, process it before selecting a writable slot
@@ -362,8 +381,8 @@ fn run(
                     active = active.replace(log, view, event, hub.mode.deadline())?;
                     diagnostics = checks::Diagnostics::default();
                     hub.replace_seat(active.pages)?;
-                    desk =
-                        Desk::with_pool(active.layout.generation, active.count).map_err(invalid)?;
+                    desk = Desk::with_seat(active.layout.generation, active.count, active.version)
+                        .map_err(invalid)?;
                     seat = SeatState {
                         epoch: 0,
                         watch: None,
@@ -371,6 +390,7 @@ fn run(
                         foreground: false,
                     };
                     ready = false;
+                    held = false;
                     trace_slots.fill(true);
                     wait_async(active.end, SIG_PEER_CLOSED | SIG_READABLE, port, SEAT)?;
                     continue;
@@ -389,11 +409,29 @@ fn run(
                             let _ = debug_format(
                                 log,
                                 format_args!(
-                                    "desk ready {}x{} stride {} quota {pages} pages slots={count}",
-                                    layout.width, layout.height, layout.stride
+                                    "desk ready {}x{} stride {} quota {pages} pages slots={count} version={}",
+                                    layout.width, layout.height, layout.stride, active.version
                                 ),
                             );
                             ready = true;
+                        }
+                    }
+                    seat::PointerDone::OP if ready && active.version == seat::POINTER_VERSION => {
+                        let done = seat::PointerDone::decode(msg).map_err(invalid)?;
+                        let current = desk.pointer_done(&done).map_err(invalid)?;
+                        if current {
+                            report_first(log, &mut first, &desk);
+                        }
+                        // A pure acknowledgement with no pending work can
+                        // return to the port directly. Client reads, output
+                        // retries, timers and mode changes all set deadlines.
+                        let can_wait = current && done.presented && until == WAIT_FOREVER;
+                        #[cfg(feature = "desktop-tests")]
+                        let can_wait = can_wait && !diagnostics.stream.active();
+                        #[cfg(feature = "desktop-tests")]
+                        diagnostics.pointer_done(log, &done, current, &mut desk);
+                        if can_wait && desk.pointer_settled() {
+                            continue;
                         }
                     }
                     seat::Release::OP if ready && pooled => {
@@ -411,13 +449,26 @@ fn run(
                     op if ready
                         && ((!pooled && op == SeatShown::OP)
                             || (pooled && op == seat::Outcome::OP)
-                            || (active.version == seat::DIRECT_VERSION
-                                && op == seat::DirectDone::OP)) =>
+                            || (matches!(
+                                active.version,
+                                seat::DIRECT_VERSION | seat::POINTER_VERSION
+                            ) && op == seat::DirectDone::OP)
+                            || (active.version == seat::POINTER_VERSION
+                                && op == seat::PostDone::OP)) =>
                     {
-                        let direct = op == seat::DirectDone::OP;
+                        let direct = matches!(op, seat::DirectDone::OP | seat::PostDone::OP);
                         let (shown, current, _backend) = if pooled {
                             let (key, presented, start, end) = if direct {
-                                let d = seat::DirectDone::decode(msg).map_err(invalid)?;
+                                let d = if op == seat::PostDone::OP {
+                                    let (d, p) =
+                                        seat::PostDone::decode(msg).map_err(invalid)?.parts();
+                                    let _current = desk.pointer_done(&p).map_err(invalid)?;
+                                    #[cfg(feature = "desktop-tests")]
+                                    diagnostics.pointer_done(log, &p, _current, &mut desk);
+                                    d
+                                } else {
+                                    seat::DirectDone::decode(msg).map_err(invalid)?
+                                };
                                 (d.release(), true, d.ready_ns, d.backend_ns)
                             } else {
                                 let s = seat::Outcome::decode(msg).map_err(invalid)?;
@@ -439,14 +490,14 @@ fn run(
                                 slot: key.slot,
                                 submission: key.submission,
                             };
-                            let current = desk.outcome(frame, presented).map_err(invalid)?;
-                            if direct {
-                                // Only DirectDone proves both facts. A bare
-                                // Outcome never returns a slot to the writer.
-                                desk.release(frame).map_err(invalid)?;
+                            let current = if direct {
+                                let current = desk.direct_done(frame).map_err(invalid)?;
                                 #[cfg(feature = "desktop-tests")]
                                 diagnostics.release(log, &key);
-                            }
+                                current
+                            } else {
+                                desk.outcome(frame, presented).map_err(invalid)?
+                            };
                             let first_use = current
                                 && presented
                                 && std::mem::take(&mut trace_slots[key.slot as usize]);
@@ -485,10 +536,7 @@ fn run(
                         #[cfg(feature = "desktop-tests")]
                         diagnostics.outcome(&shown, pooled, current);
                         if current {
-                            if first {
-                                first = false;
-                                let _ = debug_write(log, "desk presented");
-                            }
+                            report_first(log, &mut first, &desk);
                             #[cfg(feature = "desktop-tests")]
                             diagnostics.complete(log, &shown, direct, _backend, &mut desk);
                             if pooled && !direct && desk.next_slot().is_some() {
@@ -513,6 +561,7 @@ fn run(
                             && hub.can_resize()
                             && desk.idle()
                             && !diagnostics.stream.active()
+                            && !diagnostics.pipeline.active()
                             && seat.watch.is_none()
                             && checks::press(&batch, 0x45)
                         {
@@ -557,6 +606,10 @@ fn run(
                 }
             }
         }
+        // Decided again below. The paths that skip the decision from here on
+        // wait for a mode change, a cursor retry or a slot release, and must
+        // not spin on a held frame's wakeup once it is due.
+        held = false;
         #[cfg(feature = "desktop-tests")]
         if matches!(hub.mode, windowd::mode::Mode::Requested(..)) {
             continue;
@@ -569,9 +622,64 @@ fn run(
         hub.step(&mut desk, layout, &seat);
         #[cfg(feature = "desktop-tests")]
         diagnostics.stream.next(log, &mut desk, layout)?;
-        let Some(slot) = desk.next_slot() else {
+        #[cfg(feature = "desktop-tests")]
+        diagnostics.pipeline.next(&mut desk);
+        // Exercises that measure capacity run unpaced.
+        #[cfg(feature = "desktop-tests")]
+        let paced = diagnostics.paced();
+        #[cfg(not(feature = "desktop-tests"))]
+        let paced = true;
+        let mut send = |desk: &mut Desk, image: Option<(u8, SeatDamage)>| {
+            let submit = if let Some((slot, frame)) = image {
+                #[cfg(feature = "desktop-tests")]
+                diagnostics.stream.submit(&frame);
+                #[cfg(feature = "desktop-tests")]
+                diagnostics.pipeline.submit(&frame);
+                hub.submitted(&frame, desk);
+                if !pooled {
+                    let n = frame.encode(&mut buf).map_err(invalid)?;
+                    return channel_write(end, &buf[..n], &[]);
+                }
+                Some(seat::Submit {
+                    generation: layout.generation,
+                    epoch: frame.epoch,
+                    slot,
+                    submission: frame.submission,
+                    damage: frame.damage,
+                })
+            } else {
+                None
+            };
+            desk.send_update(submit, &mut buf, sumi_rt::clock_get, |wire, _pointer| {
+                #[cfg(feature = "desktop-tests")]
+                let sent = _pointer.map(|serial| (serial, sumi_rt::clock_get()));
+                channel_write(end, wire, &[])?;
+                #[cfg(feature = "desktop-tests")]
+                if let Some((serial, sent)) = sent {
+                    diagnostics.pointer_sent(serial, sent);
+                }
+                Ok(())
+            })
+        };
+        // A cursor never waits for a slot. Retry a blocked cursor before
+        // making an irrevocable image reservation on the same channel.
+        let slot = desk.next_slot();
+        if slot.is_none() || desk.pointer_deadline() != u64::MAX {
+            send(&mut desk, None)?;
+            if desk.pointer_deadline() != u64::MAX {
+                continue;
+            }
+        }
+        let Some(slot) = slot else {
             continue;
         };
+        let now = sumi_rt::clock_get();
+        held = paced && !pace.ready(now) && desk.changed(layout);
+        if held {
+            // The cursor plane is not paced.
+            send(&mut desk, None)?;
+            continue;
+        }
         #[cfg(feature = "desktop-tests")]
         let snapshot = sumi_rt::clock_get();
         // SAFETY: this is a checked mapping of the negotiated size. The
@@ -581,39 +689,22 @@ fn run(
             std::slice::from_raw_parts_mut(addresses[slot as usize] as *mut u32, len as usize / 4)
         };
         if let Some(frame) = desk.paint_slot(layout, slot, pixels).map_err(invalid)? {
+            pace.painted(now);
             #[cfg(feature = "desktop-tests")]
-            diagnostics.stream.submit(&frame);
-            hub.submitted(&frame, &desk);
-            let n = if pooled {
-                seat::Submit {
-                    generation: layout.generation,
-                    epoch: frame.epoch,
-                    slot,
-                    submission: frame.submission,
-                    damage: frame.damage,
-                }
-                .encode(&mut buf)
-            } else {
-                frame.encode(&mut buf)
-            }
-            .map_err(invalid)?;
-            // A failed send retires the entire attachment.
-            channel_write(end, &buf[..n], &[])?;
+            let offered = sumi_graphics::present::Frame {
+                generation: layout.generation,
+                epoch: frame.epoch,
+                submission: frame.submission,
+                slot,
+            };
+            send(&mut desk, Some((slot, frame)))?;
             #[cfg(feature = "desktop-tests")]
             {
-                diagnostics.offered(
-                    log,
-                    sumi_graphics::present::Frame {
-                        generation: layout.generation,
-                        epoch: frame.epoch,
-                        submission: frame.submission,
-                        slot,
-                    },
-                    snapshot,
-                );
+                diagnostics.offered(log, offered, snapshot);
                 hub.barrier(true)?;
             }
         } else {
+            send(&mut desk, None)?;
             #[cfg(feature = "desktop-tests")]
             {
                 diagnostics.no_submission(log, &desk);
@@ -629,6 +720,12 @@ fn run(
                     );
                 }
             }
+        }
+        // The pipelined exercise makes its next change as soon as a slot
+        // is free, without waiting for the device's reply.
+        #[cfg(feature = "desktop-tests")]
+        if ready && diagnostics.pipeline.wants_slot(&desk) {
+            adjacent = true;
         }
     }
 }

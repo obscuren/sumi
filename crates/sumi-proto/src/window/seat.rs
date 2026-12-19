@@ -6,6 +6,10 @@ use super::*;
 
 pub const VERSION: u16 = 2;
 pub const DIRECT_VERSION: u16 = 3;
+/// Optional cursor plane on the authenticated seat channel. A cursor
+/// acknowledgement never retires an image or completes an app frame.
+pub const POINTER_VERSION: u16 = 4;
+const POINTER_PLANE: u32 = 16;
 pub const DIRECT_CLOCK: u32 = 4;
 const TEST_RESIZE: u32 = 8;
 pub const SLOTS: usize = 2;
@@ -19,27 +23,43 @@ message!(Query,0x846,false,0,{min:u16,max:u16},v=>v.min!=0 && v.min<=v.max);
 message!(Capabilities,0x846,false,0,{version:u16,slots:u8,features:u32},v=>
 v.slots as usize==SLOTS && (
     v.version==VERSION && v.features==FEATURES ||
-    v.version==DIRECT_VERSION && v.features & !TEST_RESIZE == (FEATURES | DIRECT_CLOCK)
+    v.version==DIRECT_VERSION && v.features & !TEST_RESIZE == (FEATURES | DIRECT_CLOCK) ||
+    v.version==POINTER_VERSION && v.features & !TEST_RESIZE == (FEATURES | DIRECT_CLOCK | POINTER_PLANE)
 ));
 message!(Attach,0x847,false,1,{version:u16,slots:u8},v=>
-    matches!(v.version, VERSION | DIRECT_VERSION) && v.slots as usize==SLOTS);
+    matches!(v.version, VERSION | DIRECT_VERSION | POINTER_VERSION) && v.slots as usize==SLOTS);
 
 impl Capabilities {
     /// F12 is a disposable fixture control. A two-image seat by itself
     /// says nothing about whether the server can decode Resize.
     pub fn test_resize(&self) -> bool {
-        self.version == DIRECT_VERSION && self.features & TEST_RESIZE != 0
+        matches!(self.version, DIRECT_VERSION | POINTER_VERSION) && self.features & TEST_RESIZE != 0
     }
 }
 
 impl Query {
     pub fn negotiate(&self, test_resize: bool) -> Option<Capabilities> {
-        let version = self.max.min(DIRECT_VERSION);
+        self.negotiate_pointer(test_resize, false)
+    }
+
+    pub fn negotiate_pointer(&self, test_resize: bool, enabled: bool) -> Option<Capabilities> {
+        let version = self.max.min(if enabled {
+            POINTER_VERSION
+        } else {
+            DIRECT_VERSION
+        });
         if self.min == 0 || self.min > version || version < VERSION {
             return None;
         }
-        let features = if version == DIRECT_VERSION {
-            FEATURES | DIRECT_CLOCK | if test_resize { TEST_RESIZE } else { 0 }
+        let features = if version >= DIRECT_VERSION {
+            FEATURES
+                | DIRECT_CLOCK
+                | (if test_resize { TEST_RESIZE } else { 0 })
+                | (if version == POINTER_VERSION {
+                    POINTER_PLANE
+                } else {
+                    0
+                })
         } else {
             FEATURES
         };
@@ -132,6 +152,89 @@ impl DirectDone {
     }
 }
 
+// One outstanding request. (x,y) is the hotspot in active output pixels,
+// colours are 0x00RRGGBB. The server checks the current mode and epoch.
+// A negative acknowledgement has no timings and requires software redraw.
+message!(Pointer,0x84e,true,0,{
+    generation:u64,epoch:u64,serial:u64,x:u32,y:u32,ink:u32,paper:u32,picking:bool
+},v=>v.generation!=0 && v.epoch!=0 && v.serial!=0 && v.x<MAX_WIDTH && v.y<MAX_HEIGHT
+ && v.ink<=0xffffff && v.paper<=0xffffff);
+message!(PointerDone,0x84f,true,0,{
+    generation:u64,epoch:u64,serial:u64,presented:bool,ready_ns:u64,backend_ns:u64
+},v=>v.generation!=0 && v.epoch!=0 && v.serial!=0
+ && if v.presented { v.ready_ns>0 && v.backend_ns>=v.ready_ns }
+ else { v.ready_ns==0 && v.backend_ns==0 });
+
+// When a v4 update has both credits available, deliver its two bodies in
+// one packet. Keep the validation of each individual message and require a
+// common lifetime. Feedback is still independent for each credit.
+impl Field for Submit {
+    fn put(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.write(w)
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
+        Self::read(&Header::new(Self::OP), r)
+    }
+}
+impl Field for Pointer {
+    fn put(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.write(w)
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
+        Self::read(&Header::new(Self::OP), r)
+    }
+}
+message!(SubmitPointer,0x870,true,0,{frame:Submit,pointer:Pointer},v=>
+    v.frame.generation==v.pointer.generation && v.frame.epoch==v.pointer.epoch);
+impl SubmitPointer {
+    pub fn new(frame: Submit, pointer: Pointer) -> Self {
+        Self { frame, pointer }
+    }
+    pub fn parts(self) -> (Submit, Pointer) {
+        (self.frame, self.pointer)
+    }
+}
+
+// A successful Post can release the read loan and the matching pointer
+// together. Negative outcomes and staggered completions stay independent.
+message!(PostDone,0x871,true,0,{
+    generation:u64,epoch:u64,submission:u64,slot:u8,serial:u64,ready_ns:u64,backend_ns:u64
+},v=>key(v.generation,v.epoch,v.submission,v.slot)
+ && v.serial!=0 && v.ready_ns>0 && v.backend_ns>=v.ready_ns);
+
+impl PostDone {
+    pub fn parts(&self) -> (DirectDone, PointerDone) {
+        let Self {
+            generation,
+            epoch,
+            submission,
+            slot,
+            serial,
+            ready_ns,
+            backend_ns,
+        } = *self;
+        (
+            DirectDone {
+                generation,
+                epoch,
+                submission,
+                slot,
+                ready_ns,
+                backend_ns,
+                released_ns: backend_ns,
+            },
+            PointerDone {
+                generation,
+                epoch,
+                serial,
+                presented: true,
+                ready_ns,
+                backend_ns,
+            },
+        )
+    }
+}
+
 // Opt-in desktop fixture only. No ordinary application or legacy seat
 // can cause mode changes. Reconfigure names the retiring seat.
 message!(Resize,0x84b,true,0,{
@@ -167,6 +270,101 @@ mod tests {
                 assert!($t::decode(&b[..len]).is_err());
             }};
         }
+        roundtrip!(
+            PostDone,
+            PostDone {
+                generation: 1,
+                epoch: 2,
+                submission: 3,
+                slot: 0,
+                serial: 9,
+                ready_ns: 12,
+                backend_ns: 13
+            },
+            false,
+            0
+        );
+        let frame = Submit {
+            generation: 1,
+            epoch: 2,
+            submission: 4,
+            slot: 0,
+            damage: Damage {
+                rects: alloc::vec![
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        w: 1,
+                        h: 1
+                    };
+                    crate::screen::MAX_RECTS
+                ],
+            },
+        };
+        let pointer = Pointer {
+            generation: 1,
+            epoch: 2,
+            serial: 3,
+            x: 1,
+            y: 0,
+            ink: 1,
+            paper: 2,
+            picking: false,
+        };
+        roundtrip!(
+            SubmitPointer,
+            SubmitPointer::new(frame.clone(), pointer.clone()),
+            false,
+            0
+        );
+        for bad in [
+            Pointer {
+                generation: 2,
+                ..pointer.clone()
+            },
+            Pointer {
+                epoch: 3,
+                ..pointer.clone()
+            },
+            Pointer {
+                serial: 0,
+                ..pointer
+            },
+        ] {
+            assert!(
+                SubmitPointer::new(frame.clone(), bad)
+                    .encode(&mut [0; 2048])
+                    .is_err()
+            );
+        }
+        roundtrip!(
+            Pointer,
+            Pointer {
+                generation: 1,
+                epoch: 2,
+                serial: 3,
+                x: 1,
+                y: 0,
+                ink: 0xffffff,
+                paper: 0,
+                picking: true
+            },
+            false,
+            0
+        );
+        roundtrip!(
+            PointerDone,
+            PointerDone {
+                generation: 1,
+                epoch: 2,
+                serial: 3,
+                presented: true,
+                ready_ns: 1,
+                backend_ns: 2
+            },
+            false,
+            0
+        );
         roundtrip!(
             Resize,
             Resize {
@@ -298,6 +496,116 @@ mod tests {
         };
         assert!(!v2.test_resize());
         assert!(v2.encode(&mut wire).is_err());
+    }
+
+    #[test]
+    fn cursor_is_explicit_and_never_uses_frame_or_handle_credit() {
+        let q = Query {
+            min: VERSION,
+            max: POINTER_VERSION,
+        };
+        for resize in [false, true] {
+            assert_eq!(q.negotiate_pointer(resize, false), q.negotiate(resize));
+            for max in [VERSION, DIRECT_VERSION] {
+                let older = Query { min: VERSION, max };
+                assert_eq!(
+                    older.negotiate_pointer(resize, true),
+                    older.negotiate(resize)
+                );
+            }
+            let caps = q.negotiate_pointer(resize, true).unwrap();
+            assert_eq!(caps.version, POINTER_VERSION);
+            assert_eq!(caps.test_resize(), resize);
+            let mut buf = [0; 128];
+            assert!(caps.encode(&mut buf).is_ok());
+            for bad in [
+                Capabilities {
+                    version: DIRECT_VERSION,
+                    ..caps.clone()
+                },
+                Capabilities {
+                    features: caps.features ^ POINTER_PLANE,
+                    ..caps.clone()
+                },
+                Capabilities {
+                    features: caps.features | 128,
+                    ..caps.clone()
+                },
+            ] {
+                assert!(bad.encode(&mut buf).is_err());
+            }
+        }
+        let p = Pointer {
+            generation: 10,
+            epoch: 9,
+            serial: 1,
+            x: 0,
+            y: 0,
+            ink: 0,
+            paper: 0xffffff,
+            picking: false,
+        };
+        let mut buf = [0; 128];
+        for bad in [
+            Pointer {
+                generation: 0,
+                ..p.clone()
+            },
+            Pointer {
+                epoch: 0,
+                ..p.clone()
+            },
+            Pointer {
+                serial: 0,
+                ..p.clone()
+            },
+            Pointer {
+                x: MAX_WIDTH,
+                ..p.clone()
+            },
+            Pointer {
+                y: MAX_HEIGHT,
+                ..p.clone()
+            },
+            Pointer {
+                ink: 1 << 24,
+                ..p.clone()
+            },
+            Pointer {
+                paper: u32::MAX,
+                ..p
+            },
+        ] {
+            assert!(bad.encode(&mut buf).is_err());
+        }
+        let no = PointerDone {
+            generation: 1,
+            epoch: 1,
+            serial: 1,
+            presented: false,
+            ready_ns: 0,
+            backend_ns: 0,
+        };
+        assert!(no.encode(&mut buf).is_ok());
+        for bad in [
+            PointerDone {
+                presented: true,
+                ..no.clone()
+            },
+            PointerDone {
+                ready_ns: 1,
+                backend_ns: 1,
+                ..no.clone()
+            },
+            PointerDone {
+                presented: true,
+                ready_ns: 2,
+                backend_ns: 1,
+                ..no
+            },
+        ] {
+            assert!(bad.encode(&mut buf).is_err());
+        }
     }
 
     #[test]

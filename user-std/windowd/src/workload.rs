@@ -5,6 +5,50 @@ use sumi_font::{CELL_H, CELL_W, glyph};
 pub const SAMPLES: usize = 1_000;
 pub const SOURCE: (u32, u32) = (800, 600);
 
+/// One synthetic input can submit a cursor, a frame, or both. Its
+/// completion time is the later backend timestamp, in either reply order.
+#[derive(Default)]
+pub struct Pending {
+    frame: Option<u64>,
+    pointer: Option<u64>,
+    ready: u64,
+    backend: Option<u64>,
+}
+
+pub enum Command {
+    Frame(u64),
+    Pointer(u64),
+}
+
+impl Pending {
+    pub fn sent(&mut self, command: Command) {
+        match command {
+            Command::Frame(id) => self.frame = Some(id),
+            Command::Pointer(id) => self.pointer = Some(id),
+        }
+    }
+
+    pub fn done(
+        &mut self,
+        command: Command,
+        ready: u64,
+        backend: Option<u64>,
+    ) -> Option<(u64, Option<u64>)> {
+        match command {
+            Command::Frame(id) if self.frame == Some(id) => self.frame = None,
+            Command::Pointer(id) if self.pointer == Some(id) => self.pointer = None,
+            _ => return None,
+        }
+        self.ready = self.ready.max(ready);
+        self.backend = self.backend.max(backend);
+        if self.frame.is_some() || self.pointer.is_some() {
+            return None;
+        }
+        let finished = std::mem::take(self);
+        Some((finished.ready, finished.backend))
+    }
+}
+
 #[derive(Default)]
 pub struct Update {
     pub size: (u32, u32),
@@ -52,6 +96,27 @@ pub fn text_row(y: usize, pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_uses_the_last_real_completion_and_isolates_both_namespaces() {
+        use Command::{Frame, Pointer};
+        let mut p = Pending::default();
+        p.sent(Pointer(1));
+        assert_eq!(p.done(Frame(1), 2, Some(4)), None);
+        assert_eq!(p.done(Pointer(1), 3, Some(8)), Some((3, Some(8))));
+        for pointer_first in [true, false] {
+            p.sent(Frame(2));
+            p.sent(Pointer(2));
+            let first = || if pointer_first { Pointer(2) } else { Frame(2) };
+            let last = if pointer_first { Frame(2) } else { Pointer(2) };
+            assert_eq!(p.done(Pointer(1), 22, Some(34)), None);
+            assert_eq!(p.done(first(), 4, Some(9)), None);
+            assert_eq!(p.done(first(), 55, Some(66)), None);
+            assert_eq!(p.done(last, 5, Some(6)), Some((5, Some(9))));
+        }
+        p.sent(Frame(3));
+        assert_eq!(p.done(Frame(3), 7, None), Some((7, None)));
+    }
+
     #[test]
     fn every_mixed_update_fits_the_single_warm_source() {
         let mut bytes = 0;

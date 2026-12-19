@@ -6,13 +6,18 @@ python3 xtask/scripts/graphics-report.py --group pair-hvf-virtio target/graphics
 python3 xtask/scripts/graphics-report.py --single path/to/case/1 [...]
 
 The root contains pair-{ref,new}-NAME-N/1 (desktop) or raw-{ref,new}-NAME-N/1
-(gpu-check), each with meta and run.log. Run at least five serial pairs.
+(gpu-check) or mixed-{ref,new}-NAME-N/1 (sustained updates), each with
+meta and run.log. Run at least five serial pairs.
 --single also reads historical and mixed stress runs. Missing instrumentation
 in historical runs stays explicit. A CPU delta below one ps tick is censored.
 
 Desktop latency percentiles come from the guest's individual completions.
 The report takes the median of each run statistic, retaining the worst max.
 The separate run_p95 and run_p99 fields are nearest ranks across whole runs.
+For desktop comparisons completions_per_s uses the guest log stamps on
+the CPU sampling boundaries (begin through receipt of the final result).
+This includes the return path at millisecond resolution. Keep the guest
+fps (through ready or copy), pointer and mixed backend rates distinct.
 Uncapped synthetic rates and backend acknowledgements do not measure refresh.
 """
 
@@ -71,7 +76,12 @@ def metadata(meta):
     config = dict(arch=arch, gpu=gpu, accel=accel, qemu=versions, zone=zone,
                   memory_mib=option("SUMI_DESKTOP_MEMORY_MIB=", "default"),
                   display="1920x1200" if "--large" in cmd.split() else "1280x800")
-    return config, kind, lines[1], start, stop
+    trees = [line for line in lines[2:-3] if re.fullmatch(r"[a-f0-9]{40}", line)]
+    require(len(trees) <= 1, "ambiguous candidate tree")
+    cursor = option("SUMI_CURSOR=", "auto")
+    require(cursor in ("auto", "software", "hardware"), "unknown cursor selection")
+    return config, kind, lines[1], start, stop, dict(
+        tree=trees[0] if trees else None, cursor=cursor)
 
 
 def events(log, config, paired):
@@ -97,7 +107,8 @@ def events(log, config, paired):
         if ((tag == "dispd" and message.startswith("scanout bench ")) or
                 (tag == "windowd" and message.startswith(("bench ", "stress ")))):
             timings.append(message)
-            if message.endswith(" begin") or " frames=" in message or " end count=" in message:
+            if message.endswith(" begin") or any(key in message for key in
+                                                  (" frames=", " pointers=", " end count=")):
                 boundaries.append(m.groups())
             end = len(window)
     require(timings, "missing benchmark events")
@@ -115,7 +126,7 @@ def events(log, config, paired):
                               msg) for _, msg in window), "recovery during benchmark")
     require((not launch and not markers) or (markers == boundaries and ticks == sorted(ticks)),
             "missing or unordered QEMU CPU samples")
-    return timings, deque(ticks), window
+    return timings, deque(ticks), window, deque(row[0] for row in boundaries)
 
 
 def take(lines, pattern):
@@ -124,7 +135,7 @@ def take(lines, pattern):
     return match.groups()
 
 
-def cases(lines, ticks, config, kind, side):
+def cases(lines, ticks, config, kind, side, stamps):
     measured = bool(ticks)
     stress = kind in ("mixed", "smoke")
     results = {}
@@ -142,13 +153,31 @@ def cases(lines, ticks, config, kind, side):
             for size in (["mixed"] if stress else SIZES):
                 if starts:
                     take(lines, f"{label} {size} begin")
-                pattern = (rf"{label} {size} frames=(\d+) fps=([1-9]\d*) "
-                           r"seat_bytes=(\d+) source_bytes=(\d+)")
+                pointer = bool(lines and mode == "incremental" and size == "0x0"
+                               and lines[0].startswith("bench 0x0 pointers="))
+                split = bool(lines and stress and lines[0].startswith("stress mixed updates="))
+                rate = r"frames=(\d+) fps=([1-9]\d*)"
+                if pointer:
+                    rate = r"pointers=(\d+) pps=([1-9]\d*)"
+                if split:
+                    rate = r"updates=(\d+) ups=([1-9]\d*) frames=700 pointers=300"
+                pattern = rf"{label} {size} {rate} seat_bytes=(\d+) source_bytes=(\d+)"
                 if stress:
                     pattern += r" reads=(\d+) over_16ms667=(\d+)"
                 n, fps, seat, source, *extra = map(int, take(lines, pattern))
-                row = dict(completions=n, fps=fps)
-                if stress:
+                row = dict(completions=n)
+                if pointer:
+                    row["pointer_updates_per_s"] = fps
+                elif split:
+                    row["mixed_updates_per_s"] = fps
+                else:
+                    row["fps"] = fps
+                if pointer:
+                    require(n == 60 and seat == source == 0, "pointer transferred desktop pixels")
+                    row.update(pointer_completions=n, seat_bytes=seat, source_bytes=source)
+                elif stress:
+                    if split:
+                        row.update(frames=700, pointer_only=300)
                     # workload::update has 69 reads per hundred completions.
                     require(n == 1000 and extra[0] == 690 and extra[1] <= n
                             and seat > 0 and source > 0, "bad mixed counters")
@@ -159,7 +188,7 @@ def cases(lines, ticks, config, kind, side):
                             (seat == full if mode == "full" else 0 < seat < full), "wrong workload")
                     row.update(seat_bytes_per_frame=seat, source_bytes_per_frame=source)
                 modern = stress or side == "new" or bool(lines and " p99=" in lines[0])
-                phases = ["read", "compose", "submit", "input"]
+                phases = ["route", "submit", "input"] if pointer else ["read", "compose", "submit", "input"]
                 if modern:
                     phases.extend(["backend", "input_to_backend"])
                 for phase in phases:
@@ -181,6 +210,13 @@ def cases(lines, ticks, config, kind, side):
         if measured:
             begin = ticks.popleft()
             delta = ticks.popleft() - begin
+            if kind != "raw":
+                # Both log markers are emitted in windowd. Use identical
+                # endpoints across seat versions and pointer-only runs.
+                start, stop = float(stamps.popleft()), float(stamps.popleft())
+                elapsed_ms = round((stop - start) * 1000)
+                require(elapsed_ms > 0, "missing or reversed acknowledgement interval")
+                row["completions_per_s"] = row["completions"] * 1000 / elapsed_ms
         row["cpu_us_per_completion"] = delta * CPU_TICK_US / row["completions"] if delta else None
         row["cpu_ticks"] = delta
     return results
@@ -228,11 +264,12 @@ def fence_samples(window, generation):
     # The driver has a private pool generation. Only the authenticated
     # bridge can relate it to the desktop epoch and submission.
     rows = trace_rows(window, {("windowd", "scene"), ("dispd", "direct"),
-                               ("gpu", "fence"), ("windowd", "lease")})
+                               ("gpu", "fence"), ("windowd", "lease"), ("dispd", "returned")})
     samples = []
     for (epoch, submission), stages in rows.items():
         if "fence" not in stages:
             continue
+        returned = stages.pop("returned", {})
         require(epoch and submission and len(stages) == 4, "incomplete fence trace")
         scene, direct, fence, lease = [stages[k] for k in ("scene", "direct", "fence", "lease")]
         require(scene.get("slot") in (0, 1) and fence.get("pool")
@@ -244,16 +281,39 @@ def fence_samples(window, generation):
         if stamps[4] == 0:
             del stamps[4]
         require(all(stamps) and stamps == sorted(stamps), "inconsistent fence timestamps")
-        samples.append({**scene, **direct, **fence, **lease})
+        moved = fence.get("moved_ns", 0)
+        require(not moved or fence["start_ns"] <= moved <= direct["done_ns"],
+                "move completed outside the joined job")
+        # Dispatch includes IPC, kernel scheduling and receiver-side work.
+        # sent is sampled after publication, so it may race an early read.
+        stages_ns = {
+            "producer_to_ready": direct["ready_ns"] - scene["snapshot"],
+            "driver_dispatch": fence["start_ns"] - direct["ready_ns"],
+            "transfer": fence["transferred_ns"] - fence["start_ns"],
+            "device": max(moved, fence["flushed_ns"]) - fence["start_ns"],
+            "driver_return": direct["done_ns"] - max(moved, fence["flushed_ns"]),
+            "credit_return": lease["release_received_ns"] - direct["done_ns"],
+        }
+        # Newer dispd runs add a returned line: the wake that delivered the
+        # driver's reply and the end of dispd's own replies. replied_ns is
+        # taken after the send, so windowd may already hold the credit;
+        # split only when the stamps are ordered.
+        woke, replied = returned.get("woke_ns"), returned.get("replied_ns")
+        finished = max(moved, fence["flushed_ns"])
+        if woke and replied and finished <= woke <= direct["done_ns"] <= replied:
+            stages_ns["driver_wake"] = woke - finished
+            stages_ns["dispd_handle"] = direct["done_ns"] - woke
+            stages_ns["dispd_reply"] = replied - direct["done_ns"]
+        samples.append({**scene, **direct, **fence, **lease, "stages_ns": stages_ns})
     return samples
 
 
 def run(folder, side=None):
-    config, kind, revision, start, stop = metadata((folder / "meta").read_text())
+    config, kind, revision, start, stop, inputs = metadata((folder / "meta").read_text())
     log = re.sub(r"\x1b\[[\d;]*m", "", (folder / "run.log").read_text(errors="replace"))
-    lines, ticks, window = events(log, config, side is not None)
-    result = dict(config=config, cpu_tick_us=CPU_TICK_US, kind=kind, base=revision,
-                  cases=cases(lines, ticks, config, kind, side))
+    lines, ticks, window, stamps = events(log, config, side is not None)
+    result = dict(config=config, cpu_tick_us=CPU_TICK_US, kind=kind, base=revision, inputs=inputs,
+                  cases=cases(lines, ticks, config, kind, side, stamps))
     stress = kind in ("smoke", "mixed")
     if config["gpu"] == "virtio" and (stress or (side == "new" and kind == "bench")):
         direct = [msg for tag, msg in window if tag == "dispd" and msg.startswith("direct ")]
@@ -265,11 +325,30 @@ def run(folder, side=None):
         result["input_clock"] = "ready_ns" if any(
             tag == "dispd" and msg.startswith("direct ") for tag, msg in window
         ) else "copy_ns"
+    plane = any("pointer_only" in row or "pointer_completions" in row
+                for row in result["cases"].values())
+    if kind != "raw":
+        inputs["plane"] = plane
+        require(inputs["cursor"] == "auto" or (inputs["cursor"] == "hardware") == plane,
+                "requested and measured cursor paths differ")
+    if plane:
+        require(config["gpu"] == "virtio" and any(tag == "dispd" and
+                msg.startswith("cursor plane upload generation=") for tag, msg in window),
+                "missing cursor upload")
     if stress:
         totals = [msg for tag, msg in window if tag == "windowd" and msg.startswith("seat totals ")]
         require(totals, "missing stress totals")
         seat = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", totals[-1])}
-        require(seat.get("completed", 0) >= 1004 and seat.get("stale") == seat.get("skipped") == 0
+        if plane:
+            counts = [msg for tag, msg in window if tag == "windowd"
+                      and msg.startswith("pointer totals ")]
+            require(counts, "missing pointer totals")
+            ptr = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", counts[-1])}
+            require(ptr.get("offered", 0) >= 1004 and ptr["offered"] == ptr.get("completed")
+                    and ptr.get("declined") == ptr.get("stale") == 0, "lost pointer credit")
+            result["pointer_totals"] = ptr
+        require(seat.get("completed", 0) >= (701 if plane else 1004)
+                and seat.get("stale") == seat.get("skipped") == 0
                 and seat.get("high") in (1, 2)
                 and all(seat.get(k) == seat["completed"]
                         for k in ("offered", "admitted", "released")),
@@ -302,6 +381,14 @@ def run(folder, side=None):
                     "partial GPU counters")
             keys = ("bytes", "queue_us", "transfer_us", "flush_us", "select_us")
             gpu.update(zip(keys, map(int, timing.groups()[1:])))
+            cursor = [msg for tag, msg in window if tag == "gpu" and msg.startswith("cursor moves=")]
+            if cursor:
+                counts = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", cursor[-1])}
+                require({"moves", "move_us", "posts", "sparse", "avoided_bytes"} <= counts.keys()
+                        and counts["posts"] <= counts["moves"] + gpu["cancelled"]
+                        and counts["avoided_bytes"] >= 65536 * 4 * counts["sparse"],
+                        "bad cursor or sparse counters")
+                result["last_cumulative_cursor_sample"] = counts
             result["last_cumulative_gpu_sample"] = gpu
     return start, stop, result
 
@@ -340,7 +427,7 @@ def compare(ref, new):
 def groups(root, selected):
     found = defaultdict(dict)
     for path in sorted(root.iterdir()):
-        m = re.fullmatch(r"(pair|raw)-(ref|new)-(.+)-([1-9]\d*)", path.name)
+        m = re.fullmatch(r"(pair|raw|mixed)-(ref|new)-(.+)-([1-9]\d*)", path.name)
         if m:
             kind, side, name, number = m.groups()
             group = f"{kind}-{name}"
@@ -354,6 +441,7 @@ def groups(root, selected):
         require(count >= 5 and set(paths) == set(expected),
                 f"{name} needs at least five complete pairs")
         ref, new, bases, clocks = [], [], {}, {}
+        inputs = {}
         end = config = None
         for key in expected:
             path = paths[key]
@@ -364,8 +452,10 @@ def groups(root, selected):
             require(end is None or end <= start, f"{path} overlaps or is out of order")
             end = stop
             intervals.append((start, stop, path))
-            require(item["kind"] == ("raw" if name.startswith("raw-") else "bench"),
-                    f"{path} wrong command")
+            expected_kind = {"raw": "raw", "pair": "bench", "mixed": "mixed"}
+            require(item["kind"] == expected_kind[name.split("-", 1)[0]], f"{path} wrong command")
+            require(inputs.setdefault(key[1], item["inputs"]) == item["inputs"],
+                    f"{path} changed candidate or cursor mode")
             require(config is None or config == item["config"], f"{path} configuration mismatch")
             config = item["config"]
             require(bases.setdefault(key[1], item["base"]) == item["base"],
@@ -378,7 +468,7 @@ def groups(root, selected):
             k: compare([r[k] for r in ref], [r[k] for r in new]) for k in ref[0]
         }
         output[name] = dict(config=config, cpu_tick_us=CPU_TICK_US, pairs=count,
-                            bases=bases, cases=cases)
+                            bases=bases, inputs=inputs, cases=cases)
         if clocks:
             output[name]["input_clock"] = clocks
     intervals.sort()

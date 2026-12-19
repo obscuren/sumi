@@ -369,3 +369,30 @@ fn new_caption_with_identical_pixels_invalidates_the_decoration() {
     let damage = crate::damage::between(&l, Some(previous), d.scene.unwrap());
     assert!(damage.rects.contains(&image.geometry.outer()));
 }
+
+#[test]
+fn changed_names_the_scenes_a_paint_would_compare_as_new() {
+    let l = screen();
+    let mut d = Desk::with_pool(l.generation, 2).unwrap();
+    assert!(!d.changed(&l), "no seat state yet");
+    d.state(state(1, true)).unwrap();
+    assert!(d.changed(&l), "the first image");
+    let mut a = vec![0; 160 * 91];
+    let first = d.paint(&l, &mut a).unwrap().unwrap();
+    assert!(!d.changed(&l));
+    d.input(&l, &batch(1, &[(REL, 0, 20)]));
+    assert!(d.changed(&l), "the software cursor moved");
+    let mut b = a.clone();
+    d.paint_slot(&l, 1, &mut b).unwrap().unwrap();
+    assert!(!d.changed(&l), "the move is submitted");
+    ack(&mut d, first, true);
+    assert!(!d.changed(&l));
+    // A skipped presentation suspends painting until a new epoch.
+    let mut d = Desk::with_pool(l.generation, 2).unwrap();
+    d.state(state(1, true)).unwrap();
+    let first = d.paint(&l, &mut a).unwrap().unwrap();
+    ack(&mut d, first, false);
+    d.input(&l, &batch(1, &[(REL, 0, 20)]));
+    assert!(!d.changed(&l), "suspended");
+    assert!(d.paint(&l, &mut a).unwrap().is_none());
+}

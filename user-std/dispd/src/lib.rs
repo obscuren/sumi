@@ -7,6 +7,7 @@ pub mod copy;
 pub mod keys;
 pub mod login;
 pub mod outbox;
+pub mod pointer;
 pub mod scanout;
 pub mod seat;
 pub mod settings;
