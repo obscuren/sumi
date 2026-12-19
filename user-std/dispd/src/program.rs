@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dispd::copy::{self, Image};
 use dispd::outbox::{Delivered, Outbox, Unsent};
 use dispd::settings;
+use dispd::shift::ShiftLatch;
 use dispd::state::{Action, BorrowIds, Event, Geometry, State};
 use dispd::status;
 use sumi_abi::MSG_MAX_HANDLES;
@@ -77,6 +78,7 @@ mod devices;
 mod login;
 mod output;
 mod prompt;
+mod startup_key;
 
 use devices::{open_device, wall_clock};
 
@@ -243,6 +245,11 @@ struct Display {
     prompts: BTreeMap<u64, (u64, u32)>,
     prompt_seq: u64,
     review: Option<consent::Pending>,
+    /// Whether Shift was held at startup (KuraFS 6J-3), the requests on the startup-key
+    /// connection waiting for it (connection, `txid`), and whether its answer was logged.
+    latch: ShiftLatch,
+    startup_asks: Vec<(u64, u32)>,
+    startup_said: bool,
 }
 
 impl Display {
@@ -650,6 +657,10 @@ impl Handler for Display {
             close(handles);
             return None;
         };
+        // `STARTUP_KEY` anywhere and every message on the startup-key connection (6J-3).
+        if let Some(reply) = self.startup_key_request(conn, &header, msg, handles) {
+            return reply;
+        }
         let access = self.access.get(&conn).copied();
         if access == Some(Access::Marks) && header.ordinal == sumi_proto::screen::login::LOGIN {
             self.attach_login(info, msg, handles);
@@ -728,7 +739,10 @@ impl Handler for Display {
                 | Access::ConsentNode
                 | Access::PromptNode
                 | Access::DesktopNode
-                | Access::Desktop(_),
+                | Access::Desktop(_)
+                | Access::StartupKeyNode
+                // Answered by `startup_key_request` above.
+                | Access::StartupKey,
             )
             | None => Some(Reply::status(&header, NOT_FOUND)),
         }
@@ -743,6 +757,7 @@ impl Handler for Display {
         if self.access.remove(&conn) == Some(Access::Prompt) {
             self.prompts_gone(conn);
         }
+        self.startup_asks_gone(conn);
         self.outbox.forget(conn);
         self.detach(conn);
     }
@@ -874,6 +889,9 @@ fn measure(log: Handle, fb: &mut [u32], info: &FramebufferInfo, height: u32) {
 }
 
 fn run() -> u8 {
+    // The startup Shift latch starts with `dispd` (KuraFS 6J-3): its keyboard deadline counts
+    // from here.
+    let latch = ShiftLatch::new(clock_get());
     let mut boot = bootstrap();
     let Some(log) = boot.take("debug_log") else {
         return 1;
@@ -1036,6 +1054,9 @@ fn run() -> u8 {
         prompts: BTreeMap::new(),
         prompt_seq: 0,
         review: None,
+        latch,
+        startup_asks: Vec::new(),
+        startup_said: false,
     };
     if d.graphical {
         d.state.require_login();
@@ -1048,6 +1069,9 @@ fn run() -> u8 {
         let (path, name) = (d.devices[i].path, d.devices[i].name);
         d.devices[i].conn = open_device(log, view, path, name);
         if d.devices[i].conn.is_some() {
+            if d.devices[i].key == KEY_KBD {
+                d.latch.attached(clock_get());
+            }
             d.watch(i);
         } else {
             // `open_device` said why: the outage's one line.
@@ -1155,7 +1179,11 @@ fn run() -> u8 {
         if !d.output.busy() && d.output.safe() {
             d.arm_displayed();
         }
-        match port_wait(port, d.seat_deadline().min(until).min(d.redraw_at)) {
+        let latch_at = d.latch.deadline().unwrap_or(WAIT_FOREVER);
+        match port_wait(
+            port,
+            d.seat_deadline().min(until).min(d.redraw_at).min(latch_at),
+        ) {
             Ok(p) if stop_asked(own, port, &p) => return 0,
             Ok(p) => handle(&mut d, &mut server, &p),
             Err(Error::TimedOut) => (),
@@ -1171,6 +1199,7 @@ fn run() -> u8 {
                 Err(_) => break,
             }
         }
+        d.poll_startup_key(&server);
         if d.state.reviewing() && d.review.as_ref().is_some_and(|p| clock_get() >= p.until) {
             d.state.cancel_review();
         }

@@ -1288,6 +1288,8 @@ fn shipped_configs_load() {
                 // The admin box (plan 7d Task 5).
                 ("prompt".to_string(), "/admin/display/prompt".to_string()),
                 ("notice".to_string(), NOTICE_NODE.to_string()),
+                // `init`'s startup-key question (KuraFS 6J-3).
+                ("startup-key".to_string(), STARTUP_KEY_NODE.to_string()),
             ]
         );
         assert_eq!(dispd.limits.max_priority, Some(24));
@@ -4068,6 +4070,70 @@ fn notice_node_kept_by_none() {
     // The paths beside it stay as they were.
     assert!(load(&with_ns("privd", "/admin/display/prompt")).is_ok());
     assert!(load(&with_ns("logind", "/admin/display/marks")).is_ok());
+}
+
+/// `/admin/display/startup-key` (KuraFS 6J-3) is reached from `init`'s view alone, as the
+/// notice node: no `ns` keep at, inside or above it, for any node, `dispd` and `privd`
+/// included; the shipped configurations that start `dispd` publish it and pass.
+#[test]
+fn startup_key_node_kept_by_none() {
+    assert_eq!(STARTUP_KEY_NODE, "/admin/display/startup-key");
+    for name in ["privd", "dispd", "logind", "kurafsd"] {
+        for ns in [
+            "/admin/display/startup-key",
+            "/admin/display/startup-key/x",
+            "/admin/display",
+            "/admin",
+            "/",
+        ] {
+            let result = load(&with_ns(name, ns));
+            assert!(result.is_err(), "{name} {ns}");
+        }
+    }
+    fails(
+        load(&with_ns("logind", "/admin/display/startup-key")),
+        4,
+        "overlaps /admin/display/startup-key",
+    );
+    // A name that only starts the same is another path.
+    assert!(load(&with_ns("logind", "/admin/display/startup-keys")).is_ok());
+    assert!(load(&with_ns("privd", "/admin/display/prompt")).is_ok());
+    for (file, text) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+        ),
+        (
+            "desktop.conf",
+            include_str!("../../../user/testconf/desktop.conf"),
+        ),
+        (
+            "arm-boot-services.conf",
+            include_str!("../../../user/testconf/arm-boot-services.conf"),
+        ),
+    ] {
+        let config = load(text).unwrap_or_else(|e| panic!("{file}: {e:?}"));
+        let publishers: Vec<_> = config
+            .nodes
+            .iter()
+            .filter(|n| n.publish.iter().any(|(_, p)| p == STARTUP_KEY_NODE))
+            .map(|n| {
+                (
+                    n.name.as_str(),
+                    n.publish.iter().any(|p| p.0 == "startup-key"),
+                )
+            })
+            .collect();
+        assert_eq!(publishers, [("dispd", true)], "{file}");
+    }
 }
 
 /// A session's view does not keep the power node; the root programs' view adds it.

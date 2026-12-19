@@ -79,6 +79,10 @@ pub const POWER_NODE_HOLDER: &str = "privd";
 /// reaches it: [`Config::check`] refuses any other node's view that keeps it, a path inside
 /// it, or one above it.
 pub const NOTICE_NODE: &str = "/admin/display/notice";
+/// Where `dispd` answers `init`'s startup-key question (KuraFS 6J-3: was Shift held at
+/// startup?). Only `init`'s view reaches it, as [`NOTICE_NODE`]: [`Config::check`] refuses
+/// any other node's view that keeps it, a path inside it, or one above it.
+pub const STARTUP_KEY_NODE: &str = "/admin/display/startup-key";
 /// How long a service gets to stop when `init` asks it to, in seconds, when no `stop_wait`
 /// says otherwise (shutdown spec §6.4.1).
 pub const DEFAULT_STOP_WAIT_S: u32 = 2;
@@ -1114,8 +1118,9 @@ impl Config {
     ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85).
     /// - no node publishes at, inside or above [`POWER_NODE`] (`init` binds it), and no view
     ///   keeps it, a path inside it or one above it (`/admin`, `/`) but [`POWER_NODE_HOLDER`]'s,
-    ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or a path
-    ///   inside or above it (only `init`'s view reaches it);
+    ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or
+    ///   [`STARTUP_KEY_NODE`], or a path inside or above either (only `init`'s view reaches
+    ///   them);
     /// - each `stop_wait` is 1..=[`STOP_WAIT_MAX_S`], and a supervisor's is at least one more
     ///   than the sum of its children's.
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
@@ -1558,12 +1563,15 @@ fn check_keeps(node: &Node, parent: &Parent<'_>, all: &[Node]) -> Result<(), Con
         {
             return error(line, "only privd may keep /admin/kurafs".to_string());
         }
-        // Only `init`'s view reaches the notice node (shutdown spec §8).
-        if inside(NOTICE_NODE, k) || inside(k, NOTICE_NODE) {
-            return error(
-                line,
-                format!("ns path \"{k}\" overlaps {NOTICE_NODE}, which only {ROOT}'s view keeps"),
-            );
+        // Only `init`'s view reaches the notice node (shutdown spec §8) and the startup-key
+        // node (KuraFS 6J-3).
+        for only_init in [NOTICE_NODE, STARTUP_KEY_NODE] {
+            if inside(only_init, k) || inside(k, only_init) {
+                return error(
+                    line,
+                    format!("ns path \"{k}\" overlaps {only_init}, which only {ROOT}'s view keeps"),
+                );
+            }
         }
         // The power node: `privd`'s view alone keeps it (or a path inside it); no view keeps
         // `/admin` or `/`, which would hold it.

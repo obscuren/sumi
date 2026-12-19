@@ -589,6 +589,57 @@ Open, to settle before 6I closes:
 - [ ] Add menu navigation, reasoned disabled actions, target-bound
   confirmation and independent read-only inspection. Exercise cancellation.
 
+6J-3 startup Shift latch (recovery spec "Entry and trust"; owner ruling
+2026-12-19, Q4; invariant D14): `dispd`, the only keyboard reader (D7),
+latches once per boot whether Shift was held (`dispd::shift::ShiftLatch`,
+`user-std/dispd/src/shift.rs`). The latch starts with `dispd`; the window
+is `SHIFT_WINDOW_NS` (1.5 s) from the keyboard's first successful open,
+and with no open within `KEYBOARD_WAIT_NS` (3 s) of the start the answer
+is NoKeyboard (a later keyboard changes nothing). At the close the answer
+is Held if either Shift had a key-down or an autorepeat with no key-up
+after it, else NotHeld (down then up is not held). Events count by their
+own kernel time stamp, so one stamped at or after the close never counts;
+an `InputReset` or a lost keyboard inside the window forgets every Shift
+seen down. The first poll at or past the deadline decides and nothing
+changes it after. The clock is passed in (`now`), so host tests use a
+fake one. `dispd`'s own start is not delayed: its loop wakes at the
+latch's deadline, logs `startup key: held|not held|no keyboard` once, and
+answers. The wire is `STARTUP_KEY` (0x870, screen range, past the notices'
+0x860–0x861; `sumi_proto::screen::startup`): the request `StartupKey` is
+a bare header (status OK, no flags, no body, no handles), the answer
+`StartupShift` one byte, 1 Held, 2 NotHeld, 3 NoKeyboard; anything else,
+a refusal status or a trailing byte is `BAD_MESSAGE`. A request before
+the decision is kept (at most 8, else `BUSY`) and answered at the
+decision. It is init-only as the notice node is: `dispd` publishes
+`startup-key:/admin/display/startup-key` (`sumi_config::STARTUP_KEY_NODE`)
+in the five configurations that start it, `Config::check` refuses any
+view that keeps it, a path inside it or one above it, the leaf is only a
+forwarded open of `""` on the node (`Access::StartupKey`), and
+`STARTUP_KEY` on any other `dispd` connection is access denied before its
+bytes are read (`dispd::shift::ask`). `init` is unchanged: the codec is
+its client, and the call and the boot decision are 6J-5. Tests: `dispd`
+`shift::tests` (17: the ruling's numbers, held, not held, down then up, one Shift still down,
+up alone, a repeat as held at attach, a late keyboard at and after 3 s,
+no keyboard, a keyboard just before 3 s moving the deadline, events after
+the window and after the decision, first attach only, lost history, the
+top of the clock, and what each connection's request gets),
+`access::tests::only_a_forwarded_leaf_on_the_startup_key_node`;
+`sumi-proto` `screen::startup::tests` (5: the ordinal, the request, each
+answer, all 256 answer bytes, refusals, flags and ordinals);
+`sumi-config` `startup_key_node_kept_by_none` and `shipped_configs_load`.
+18 mutants (the window, the deadline edge, the close edge, repeats,
+releases, losses, first attach, the poll edge, the right Shift, the three
+`ask` gates, the forwarded-open rule, both status checks, byte 0, the
+config rule, a configuration without the node) all fail them.
+Gaps: no guest run has timed the window or the answer; virtio-input
+sends no autorepeat and drops events from before `dispd`'s open, so a
+Shift held since before the keyboard attached is seen only if the user
+presses it within the window (a PS/2 keyboard's typematic repeat is seen);
+no driver reports held keys at attach; `dispd` serves nothing until its
+device opens return (up to 10 s each, unchanged), so with no keyboard
+the answer comes when its loop starts, and 6J-5's deadline must allow
+for that; a restarted `dispd` latches again from its own start.
+
 Exit when keyboard recovery and automatic fallback reach an interactive
 console without a full scan, installed system, network or credentials.
 
@@ -610,7 +661,7 @@ opens rescue as `Asked` with read-only access. The module documents how
 Q3 `Stopped` or `Unavailable` (6J-4a sends `Stopped(Failed)`, the pool
 failed while serving) is `ServiceFailed`, not `NoSafeRoot`, whose cause
 would hold the disk (the contract names no state for it); `STARTUP_KEY`
-`NoKeyboard` (6J-3, to come) will be not held (owner ruling Q4);
+`NoKeyboard` (6J-3) is not held (owner ruling Q4);
 `STARTUP_STATE` `Pending` waits and a timeout is `ServiceFailed`;
 the classification lives in `kurafsd`'s `decide::classify` (6J-4a), whose
 `STARTUP_STATE` report the caller maps variant by variant.

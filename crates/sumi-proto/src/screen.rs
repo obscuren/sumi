@@ -33,8 +33,13 @@
 //! (zeros: the screen in front when it comes) and is answered, once the user pressed Enter or
 //! Esc, by [`PromptReply`]; `NOT_FOUND` for a ticket no attached screen has, `BUSY` if too many
 //! boxes wait already.
+//!
+//! **On the startup-key connection** (`/admin/display/startup-key`, which only `init`'s view
+//! keeps; KuraFS 6J-3): [`startup::StartupKey`] asks whether Shift was held at startup and is
+//! answered by [`startup::StartupShift`] once `dispd` has latched it.
 
 pub mod login;
+pub mod startup;
 use alloc::vec::Vec;
 
 use crate::header::{Body, Header, Reader, Writer, codec, empty_message};

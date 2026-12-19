@@ -10,5 +10,6 @@ pub mod outbox;
 pub mod scanout;
 pub mod seat;
 pub mod settings;
+pub mod shift;
 pub mod state;
 pub mod status;

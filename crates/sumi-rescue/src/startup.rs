@@ -46,9 +46,10 @@
 //! - `Stopped(Failed)`: [`Storage::ServiceFailed`]; any other `Stopped(cause)`: the
 //!   [`Storage`] variant of the same name.
 //!
-//! The `STARTUP_KEY` wire (6J-3, still to come) will map `NoKeyboard` to [`Shift::NotHeld`]
-//! (owner ruling Q4): no keyboard, no intentional entry; the automatic fallback still
-//! applies.
+//! The `STARTUP_KEY` wire (sumi-proto `screen::startup`, 6J-3) answers `StartupShift`: `Held`,
+//! `NotHeld` or `NoKeyboard`. `Held` is [`Shift::Held`]; `NotHeld` and `NoKeyboard` are
+//! [`Shift::NotHeld`] (owner ruling Q4): no keyboard, no intentional entry; the automatic
+//! fallback still applies.
 
 use crate::cause::Cause;
 
