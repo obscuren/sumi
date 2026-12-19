@@ -234,8 +234,9 @@ says anything that reaches in over the network must land in a small isolated par
     (quality review): if the write fails (the channel's queue full, C1, or the client's job at
     its limit, C5), `netd` keeps the ends open and writes again later: after `ShouldWait` (the
     queue full) when the channel is writable again, after `NoMemory` on a backoff timer (once a
-    second, beside smoltcp's own deadline), so the loop never spins on it. `PeerClosed` on that
-    write ends the socket at once. A client that never drains its channel only holds its own
+    second, beside smoltcp's own deadline; the timer stops once the event is queued), so the
+    loop never spins on it. `PeerClosed` on that write, or any other failure, ends the socket at
+    once. A client that never drains its channel only holds its own
     socket open, at a cost in memory, not in `netd`'s time (NET6).
   - the client library drains every queued control message into one error state per socket,
     kept apart from replies (events have txid 0) and shared by every handle of that socket
@@ -307,9 +308,8 @@ says anything that reaches in over the network must land in a small isolated par
 
 ### 5.5 DNS: `dnsd`
 
-- A `std` service (`user-std/dnsd`), an ordinary `netd` client opening a UDP socket per query (so each query has a random source
-  port, NET9), publishing
-  `/svc/dns`. Request `Resolve { name }` → up to 16 IPv4 addresses and a TTL, or `NOT_FOUND`,
+- A `std` service (`user-std/dnsd`), an ordinary `netd` client opening a UDP socket per query
+  (so each query has a random source port, NET9), publishing `/svc/dns`. Request `Resolve { name }` → up to 16 IPv4 addresses and a TTL, or `NOT_FOUND`,
   `TIMED_OUT`. Reverse lookup is left out [ruling].
 - **Sources, in order:** `/etc/hosts` (re-read when it changes [builder: on each miss after a
   stat]), the cache (bounded, TTL-respecting, negative answers for 30 s), then the servers
@@ -318,7 +318,9 @@ says anything that reaches in over the network must land in a small isolated par
   ports are random; names and compression pointers are bounded and loop-checked; a malformed
   reply is dropped. The parser is host-tested with random input [builder: own parser or a
   vendored no_std crate].
-- Limits per app on outstanding queries. `dnsd` holds no grant.
+- Limits per app on outstanding queries, and on all of them together below `dnsd`'s own
+  per-app socket cap in `netd`, so its socket count is bounded by its own limit, never by
+  `netd`'s `BUSY`. `dnsd` holds no grant.
 
 ### 5.6 Tools (D7)
 
@@ -414,6 +416,8 @@ The plan names the task that builds each; `docs/invariants.md` gets the entries 
    has no `netd`, through `raw_net = yes`) sends an ARP request for 10.0.2.2 and receives slirp's
    reply from 10.0.2.2; closing and reopening the node without a restart, and a driver restart
    while receive slots are posted, both recover. Host tests cover bring-up, queues, slot ownership and hostile devices.
+   *Status (19 December 2026): built on `claude/phase11-net` with its host tests and reviews;
+   the guest check (`netraw` in the services boot) waits for the owner's go.*
 2. **`netd`**: smoltcp vendored, interfaces, DHCP, the socket protocol (TCP, UDP, echo),
    listen and configure grants, per-app limits, `privd`'s two actions. Done when a guest test
    gets a lease, pings the gateway, and talks TCP over loopback and through a forward.

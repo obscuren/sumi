@@ -437,12 +437,13 @@ impl<'q, T> Nic<'q, T> {
         let slot_size = self.pool.as_ref().map_or(0, |p| p.slot_size as usize);
         let mut received = Vec::new();
         while let Some((head, len)) = self.rx.take_used() {
+            // The split queue hands back only heads it has in flight; a head this side does
+            // not know is skipped (not counted: there is no frame to drop).
             let Some(s) = self
                 .rx_heads
                 .get_mut(usize::from(head))
                 .and_then(Option::take)
             else {
-                self.rx_dropped += 1;
                 continue;
             };
             let len = len as usize;
@@ -481,8 +482,9 @@ impl<'q, T> Nic<'q, T> {
         }
     }
 
-    /// `event` was sent to the client: the slots it carries are the client's now. Slots in no
-    /// such state (a pool since replaced) are left alone.
+    /// `event` was sent to the client: the slots it carries are the client's now. A slot not
+    /// on its way (an event from before the client closed, which the caller should have
+    /// cleared: see [`Nic::closed`]) is left alone.
     pub fn delivered(&mut self, event: &Event) {
         let mut give = |s: u32| {
             if let Some(slot @ Slot::Delivering) = self.slots.get_mut(s as usize) {
@@ -501,7 +503,9 @@ impl<'q, T> Nic<'q, T> {
     /// stays pinned and the driver exits, so the DMA object's quarantine turns bus mastering off
     /// before the frames go (X9). Otherwise the pool's object goes to `release` (to unpin and
     /// close, [`Release::Unpin`]), every slot is forgotten, both queues are laid out afresh for the next client,
-    /// and this returns true. Nothing happens, and true, for a connection that is not the client.
+    /// and this returns true. Nothing happens, and true, for a connection that is not the client
+    /// (the driver calls this for every closed connection). The caller forgets the events still
+    /// waiting for the client ([`serve::Outbox::clear`]) first: their slots are no longer its.
     pub fn closed(
         &mut self,
         conn: u64,

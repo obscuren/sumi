@@ -72,7 +72,7 @@
   - `netdev_frame_len_bounds`: the decoder accepts any `u16` length. Range checks belong to the driver (as `block::Io` leaves its ranges to the driver).
   - Extend the crate's existing random-bytes test to the new ordinals.
 - [ ] **Step 2: Run them and watch them fail to compile.** `cargo test -p sumi-proto netdev`, expecting an unresolved `netdev` module.
-- [ ] **Step 3: Implement `crates/sumi-proto/src/netdev.rs`.** Follow `block.rs` and the list messages that already exist (`alloc::vec::Vec`, a `u16` count that is checked against `MAX_BATCH` before the loop). The module doc states the slot layout (12 header bytes, then the frame), single-client use, and that `Received`/`Sent`/`Link` are events.
+- [ ] **Step 3: Implement `crates/sumi-proto/src/netdev.rs`.** Follow `block.rs` and the list messages that already exist (`alloc::vec::Vec`, a `u8` count, as `input::Events` has, that is checked against `MAX_BATCH` before the loop). The module doc states the slot layout (12 header bytes, then the frame), single-client use, and that `Received`/`Sent`/`Link` are events.
 - [ ] **Step 4: Run `cargo test -p sumi-proto` and see everything pass.**
 - [ ] **Step 5: Review and commit.** Message: `Phase 11 M1: frame protocol for /dev/net0`.
 
@@ -310,7 +310,7 @@
   - restart behaviour (driver restart keeps sockets, a fresh pool per driver instance).
 - Guest checks: lease, ping 10.0.2.2, loopback TCP, TCP through a `hostfwd` echo server, a refused 0.0.0.0 bind without a grant, a driver restart mid-transfer.
 
-**Milestone 3: `dnsd`** (spec §5.5, NET9): `/svc/dns`, `/etc/hosts`, the cache, the resolver against `netd`'s DNS servers, a host-fuzzed parser. Guest check: a name resolved through a `guestfwd` fake DNS server.
+**Milestone 3: `dnsd`** (spec §5.5, NET9): `/svc/dns`, `/etc/hosts`, the cache, the resolver against `netd`'s DNS servers, a host-fuzzed parser. (Milestone 2's host tests name the UDP peer set's eviction: the oldest of 64 peers dropped, and a late reply from it refused.) Guest check: a name resolved through a `guestfwd` fake DNS server.
 
 **Milestone 4: tools** (spec §5.6): `net`, `ifconfig`, `ping`, `nc`, `host`, `fetch` in `user-std/tools`. Each Unix-named one implements a documented subset of the real tool's flags with the same meaning and refuses unknown flags (D7). Guest checks: the spec's §1 success list against forwards.
 

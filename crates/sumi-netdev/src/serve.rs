@@ -23,7 +23,7 @@ fn status_reply(header: &Header, status: Status) -> Vec<u8> {
 }
 
 /// The client's request `msg` with `handles` on connection `conn`: its reply (`None` for bytes
-/// that are no message: the connection is then shed). `pin` pins a pool for the device. Every
+/// that are no request: the message is shed, with no reply, and the connection stays). `pin` pins a pool for the device. Every
 /// handle not kept goes into `release`.
 pub fn request<T>(
     nic: &mut Nic<'_, T>,
@@ -36,7 +36,12 @@ pub fn request<T>(
     let close = |handles: Vec<T>, release: &mut Vec<Release<T>>| {
         release.extend(handles.into_iter().map(Release::Close));
     };
-    let Ok(header) = Header::decode(msg) else {
+    // A request has a nonzero `txid` (0 marks events); anything else is shed like bytes that
+    // are no message.
+    let Ok(header) = Header::decode(msg).and_then(|h| match h.txid {
+        0 => Err(BAD_MESSAGE),
+        _ => Ok(h),
+    }) else {
         close(handles, release);
         return None;
     };
@@ -194,6 +199,9 @@ impl Outbox {
                     self.waiting.clear();
                     return true;
                 }
+                // Anything else (`ShouldWait`, `NoMemory`, a failing channel) keeps the event
+                // first; the queue stays within its bound, since no slot it carries can come
+                // back until it is sent.
                 Err(_) => return false,
             }
         }

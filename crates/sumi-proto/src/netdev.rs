@@ -218,7 +218,9 @@ impl<'a> Body<'a> for Transmit {
 
 codec!(Transmit);
 
-/// 1 to [`MAX_BATCH`] received frames, oldest first; each slot is the client's again.
+/// 1 to [`MAX_BATCH`] received frames, oldest first; each slot is the client's again. A frame
+/// may be as long as its slot less the 12-byte header (2036 bytes in 2048-byte slots), which is
+/// more than the 1514 bytes a transmit may carry: the device wrote it, and the client checks it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Received {
     pub frames: Vec<Frame>,

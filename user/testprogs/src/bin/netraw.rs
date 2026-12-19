@@ -16,7 +16,8 @@
 //!    `arp after reopen: 10.0.2.2 is at <mac>`.
 //! 3. Asks `devd` (`Restart { name: "virtio-net" }` on `/admin/devices`) to restart the
 //!    driver, closes the connection and the pool, opens the node of the new driver (as it
-//!    comes; a pool answered `BUSY` is lent again every 100 ms for 2 s) and does the same:
+//!    comes, retrying `BUSY`; a pool answered `BUSY` would be lent again every 100 ms for 2 s,
+//!    though the driver answers a pool only `OK` or `INVALID` today) and does the same:
 //!    `arp after restart: 10.0.2.2 is at <mac>`.
 //!
 //! Events (`Received`, `Sent`, `Link`) that arrive while it waits for a reply are kept, not

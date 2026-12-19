@@ -30,7 +30,11 @@
 //!    client. If the reset does not finish, the pool stays pinned and the driver exits 5:
 //!    `devd`'s DMA quarantine then turns bus mastering off before the frames go (X9, D2).
 //! 6. **`STOP`** (shutdown spec §6.5): no new request is read; the frames being sent are
-//!    finished; exit 0.
+//!    finished; exit 0. It waits for the device without a deadline of its own: `devd` kills it
+//!    after its `stop_wait` (1 s) if the device never finishes.
+//!
+//! While events wait for room in the client's channel, the loop wakes every 10 ms until they
+//! are sent or the client leaves: bounded work, for as long as the client does not read.
 //!
 //! Exit codes: 1 a bootstrap handle is missing (or an `ns` one is there) or the device is not a
 //! virtio network card; 2 the device refused its bring-up; 3 no port, memory or server; 4 the
@@ -506,6 +510,11 @@ impl Handler for Driver<'_> {
             .and_then(|()| self.device.start(rx, tx));
         match again {
             Ok(()) => {
+                // The link as it is after the reset, for the next client's `GetInfo` (no client
+                // to tell: the events are dropped).
+                if let Some(up) = self.device.link() {
+                    self.nic.link(up, &mut Vec::new());
+                }
                 let _ = debug_write(self.log, "net0: client gone; device reset");
             }
             Err(Refused(why)) => {
@@ -655,10 +664,15 @@ fn queue_pages(dma: &Dma) -> Option<([&'static mut [u8; PAGE]; 2], [u64; 2])> {
     let mapped = vm::map_anywhere(vmo, size, MAP_WRITE);
     let pinned = mapped.and_then(|_| dma.pin(vmo, size));
     let (Ok(base), Ok(phys)) = (mapped, pinned) else {
+        if let Ok(base) = mapped {
+            let _ = vm::unmap(base, size);
+        }
         close(&[vmo]);
         return None;
     };
     let [first, second] = phys[..] else {
+        let _ = dma.unpin(vmo);
+        let _ = vm::unmap(base, size);
         close(&[vmo]);
         return None;
     };

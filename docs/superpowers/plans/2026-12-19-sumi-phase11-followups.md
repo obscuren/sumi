@@ -1,0 +1,60 @@
+# Phase 11 networking: follow-ups
+
+Open items from milestone 1 (the `virtio-net` driver) and its reviews. Each names where it
+belongs. Spec: `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design.md`; plan:
+`docs/superpowers/plans/2026-12-19-sumi-phase11-networking.md`.
+
+## Planned work, outside milestone 1
+
+- **`virtio-blk` and `virtio-gpu` onto `VirtioCommon`'s feature helpers.** Milestone 1 added
+  `offered_features` and `accept_features` to `sumi-rt`'s driver module and used them only in
+  `virtio-net`, so this branch touches neither of the drivers the graphics work is changing.
+  Move both once that work has merged.
+- **ARM.** The machine gets no network card yet (`-nic none`), and `drivers-arm.conf` has no
+  network section. A card needs the ITS allowlist edit in the kernel for a network slot, the
+  section, and the boot steps that `guest_steps` now drops on ARM (`NET_BOUND`, `NET_UP`,
+  `netraw`'s rounds).
+- **Checksum offload** (`VIRTIO_NET_F_CSUM`, `GUEST_CSUM`) and other offloads: none are
+  negotiated, so the header `netd` writes stays all zeros. Revisit if throughput matters.
+- **NET1 for every `/dev/net*`.** The rule names `/dev/net0`. Generalise it before a second
+  card exists.
+- **Listen grants reach `Bind`.** Milestone 2's plan must say how a grant from
+  `services.conf` or `privd` reaches a socket's `Bind` (spec §5.3, NET5).
+- **`devd`'s `stop_wait` on ARM** stays 7 (`arm-boot-services.conf`) until ARM has the card.
+
+## Minor review findings
+
+Settled in milestone 1's fix wave:
+- Spec §5.3: the `NoMemory` backoff timer stops once the event is queued; any write failure
+  but `ShouldWait` and `NoMemory` ends the socket.
+- Spec §5.5: `dnsd`'s outstanding queries stay below its per-app socket cap; the paragraph's
+  lines reflowed.
+- Plan: Task 1 says a `u8` count; milestone 2's host tests name the UDP peer set's eviction.
+- `netdev_lists_are_bounded` checks 0 and 65 entries on all four list messages, both ways.
+- `Nic::complete` no longer pretends to count a head the split queue never hands back.
+- `serve::request` sheds a message with `txid` 0 (an event's shape), releasing its handles.
+- Docs: `Received` may carry frames up to the slot less the header; `Nic::closed` returns true
+  for other connections and wants the outbox cleared first; `Nic::delivered`'s wording;
+  `Outbox::flush`'s bound under other errors.
+
+- The driver (`virtio-net`): the link is read again after a client's reset, so the next
+  `GetInfo` is current; `queue_pages` unmaps and unpins on a failed pin; the docs say how
+  `STOP` is bounded (`devd`'s kill after 1 s) and that a stalled client costs a wake-up every
+  10 ms; `serve::request`'s `None` sheds a message and keeps the connection (doc fixed).
+- `netraw`'s doc says the driver answers a pool only `OK` or `INVALID`; its `BUSY` retry is
+  kept as a guard.
+
+Left as they are:
+- `attach_pool` does not call `Pool::new`: `Pool::new` takes the object and drops it on a
+  refusal, while `attach_pool` must hand a refused object back to be unpinned and closed.
+- `client_close_resets_before_unpin` records the release after `closed` returns: the release
+  list is borrowed by `closed` itself, so the reset closure cannot look at it.
+  `failed_reset_keeps_the_pool` pins the order instead (a failed reset releases nothing).
+- `SplitQueue::take_used` takes at most a queue's worth of entries per call, by design (NET2);
+  a good entry behind junk waits for the next interrupt.
+- The driver reads the link (about ten register reads) on every interrupt, because the
+  configuration change shares the MSI-X vector and there is no ISR to read. Reading it only
+  when `config_generation` moves would be cheaper under TCG; worth doing if `netd`'s
+  throughput checks show it.
+- On x86 a driver slower than 10 s to bind makes `netraw` say "no network card" instead of
+  `FAILED:`; the boot still fails, on the missing ARP lines.

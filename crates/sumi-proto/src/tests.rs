@@ -4571,6 +4571,45 @@ fn netdev_lists_are_bounded() {
     let mut zero = buf[..HEADER_LEN + 1].to_vec();
     zero[HEADER_LEN] = 0;
     assert_eq!(PostRx::decode(&zero), Err(BAD_MESSAGE));
+    // The same for every list message, encoders and decoders alike: 0 and 65 entries refused.
+    let encodings: [(&str, Vec<u8>, usize); 4] = [
+        ("PostRx", {
+            let n = PostRx { slots: slots[..MAX_BATCH].to_vec() }.encode(&mut buf).unwrap();
+            buf[..n].to_vec()
+        }, 4),
+        ("Sent", {
+            let n = Sent { slots: slots[..MAX_BATCH].to_vec() }.encode(&mut buf).unwrap();
+            buf[..n].to_vec()
+        }, 4),
+        ("Transmit", {
+            let n = Transmit { frames: frames[..MAX_BATCH].to_vec() }.encode(&mut buf).unwrap();
+            buf[..n].to_vec()
+        }, 6),
+        ("Received", {
+            let n = Received { frames: frames[..MAX_BATCH].to_vec() }.encode(&mut buf).unwrap();
+            buf[..n].to_vec()
+        }, 6),
+    ];
+    for (name, full, entry) in encodings {
+        let decode = |bytes: &[u8]| match name {
+            "PostRx" => PostRx::decode(bytes).map(|_| ()),
+            "Sent" => Sent::decode(bytes).map(|_| ()),
+            "Transmit" => Transmit::decode(bytes).map(|_| ()),
+            _ => Received::decode(bytes).map(|_| ()),
+        };
+        assert_eq!(decode(&full), Ok(()), "{name}");
+        let mut long = full.clone();
+        long[HEADER_LEN] = (MAX_BATCH + 1) as u8;
+        long.extend(std::iter::repeat_n(0u8, entry));
+        assert_eq!(decode(&long), Err(BAD_MESSAGE), "{name}: 65");
+        let mut zero = full[..HEADER_LEN + 1].to_vec();
+        zero[HEADER_LEN] = 0;
+        assert_eq!(decode(&zero), Err(BAD_MESSAGE), "{name}: 0");
+    }
+    assert_eq!(Sent { slots: slots.clone() }.encode(&mut buf), Err(BAD_MESSAGE));
+    assert_eq!(PostRx { slots: vec![] }.encode(&mut buf), Err(BAD_MESSAGE));
+    assert_eq!(Received { frames: vec![] }.encode(&mut buf), Err(BAD_MESSAGE));
+    assert_eq!(Transmit { frames: frames.clone() }.encode(&mut buf), Err(BAD_MESSAGE));
     // Any length round-trips.
     let n = Transmit {
         frames: vec![Frame {

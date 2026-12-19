@@ -866,6 +866,15 @@ fn requests_map_to_the_nic() {
         None
     );
     assert_eq!(release, vec![Release::Close(12)]);
+    // A message with `txid` 0 is an event's shape, not a request: shed, its handle released.
+    release.clear();
+    let mut event_shaped = msg(10, |b| GetInfo.encode(b));
+    event_shaped[0..4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        serve::request(&mut nic, CONN, &event_shaped, vec![13], pages, &mut release),
+        None
+    );
+    assert_eq!(release, vec![Release::Close(13)]);
     let _ = rig.nic.info();
 }
 
