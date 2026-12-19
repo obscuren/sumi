@@ -16,6 +16,7 @@ mod install;
 mod kibi;
 mod kura;
 mod musl;
+mod net;
 mod pie;
 mod qemu;
 mod runner;
@@ -912,6 +913,17 @@ fn guest_steps<'a>(guest: guest::Guest, steps: &[qemu::Step<'a>]) -> Vec<qemu::S
     let mut result = Vec::with_capacity(steps.len() + 1);
     for mut step in steps.iter().copied() {
         if guest == guest::Guest::Arm {
+            // No network card on the ARM machine yet: no driver lines, and `netraw` says so.
+            if [NET_BOUND, NET_UP, NETRAW_REOPEN, NETRAW_RESTART].contains(&step) {
+                continue;
+            }
+            if step == NETRAW_ARP {
+                result.push(Step::Seen {
+                    tag: "netraw",
+                    text: "netraw: no network card",
+                });
+                continue;
+            }
             if step == I8042_BOUND {
                 result.push(Step::Seen {
                     tag: "devd",
@@ -1034,6 +1046,35 @@ fn rescue_timeout(steps: &[qemu::Step]) -> Duration {
     Duration::from_secs(NORMAL_BOOT_TIMEOUT + wait)
 }
 
+/// The lines the device manager and the network card's driver log once the card is up and
+/// bound (phase 11): QEMU's default address for the one card, its link up. Only on x86:
+/// [`guest_steps`] leaves them out on ARM, whose machine has no card yet.
+const NET_BOUND: qemu::Step = qemu::Step::Seen {
+    tag: "devd",
+    text: "virtio-net → /dev/net0",
+};
+const NET_UP: qemu::Step = qemu::Step::Seen {
+    tag: "virtio-net",
+    text: "net0: mac 52:54:00:12:34:56, link up",
+};
+
+/// `netraw`'s lines (phase 11 networking plan, milestone 1, Task 5): QEMU's router answers
+/// its ARP request on the first connection, after the driver reset the card for a new one,
+/// and after `devd` restarted the driver. On ARM (no card) they become its one line saying so
+/// ([`guest_steps`]).
+const NETRAW_ARP: qemu::Step = qemu::Step::Seen {
+    tag: "netraw",
+    text: "arp 10.0.2.2 is at",
+};
+const NETRAW_REOPEN: qemu::Step = qemu::Step::Seen {
+    tag: "netraw",
+    text: "arp after reopen: 10.0.2.2 is at",
+};
+const NETRAW_RESTART: qemu::Step = qemu::Step::Seen {
+    tag: "netraw",
+    text: "arp after restart: 10.0.2.2 is at",
+};
+
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
 /// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost and consoles boots ask for another),
 /// the random source seeded from the CPU's instructions, the ramdisk, the namespace service
@@ -1063,6 +1104,9 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     RTC_BOUND,
     BLK_BOUND,
     BLK_UP,
+    // Every image carries the network card's driver (phase 11).
+    NET_BOUND,
+    NET_UP,
     // The display manager claims the screen in the firmware's mode (ruling H1) and is the
     // keyboard's reader (invariant D7).
     qemu::Step::Seen {
@@ -2096,6 +2140,11 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     RTC_BOUND,
     BLK_BOUND,
     BLK_UP,
+    NET_BOUND,
+    NET_UP,
+    NETRAW_ARP,
+    NETRAW_REOPEN,
+    NETRAW_RESTART,
     // The phase 6 demo (in the shipped image's boot check until that image carried no demo
     // programs): the disk read through `/dev/blk0`, sector 1 of the boot's Kura disk being its
     // GPT header, and a call to `/svc/echo`.
@@ -2223,6 +2272,9 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     // missing), `cores` with 0 when its total is exact.
     ("tests", "devdemo crashed"),
     ("tests", "cores crashed"),
+    // The network card driver's check (phase 11): any step that fails ends it with 1.
+    ("netraw", "FAILED"),
+    ("tests", "netraw crashed"),
     // A `std-child` of `stdrules` that panicked (`stdout_reader_gone`: a write to a stdout
     // whose reader is gone must end it quietly with 141, not panic).
     ("std-child", "panicked"),
@@ -10464,6 +10516,36 @@ mod tests {
     /// The shipped image carries no demo programs: the demos' lines (`devdemo`'s disk read
     /// and echo call, `cores`' exact count) are the services boot's, and no normal boot
     /// expects a line of theirs; a demo that ends with an error fails the services boot.
+    /// Phase 11: the x86 boots check the network card's driver, and the services boot
+    /// `netraw`'s three ARP rounds; on ARM (no card) neither boot looks for the driver, and
+    /// `netraw`'s rounds are its one line saying there is no card.
+    #[test]
+    fn network_steps_by_guest() {
+        let x86 = guest_steps(guest::Guest::X86, SERVICES_BOOT);
+        for step in [NET_BOUND, NET_UP, NETRAW_ARP, NETRAW_REOPEN, NETRAW_RESTART] {
+            assert!(x86.contains(&step), "{step:?}");
+        }
+        let normal = guest_steps(guest::Guest::X86, NORMAL_BOOT);
+        assert!(normal.contains(&NET_BOUND) && normal.contains(&NET_UP));
+        // `netraw` runs in the services boot only.
+        assert!(!NORMAL_BOOT.iter().any(|step| matches!(
+            step,
+            qemu::Step::Seen { tag: "netraw", .. }
+        )));
+        let arm = guest_steps(guest::Guest::Arm, SERVICES_BOOT);
+        for step in [NET_BOUND, NET_UP, NETRAW_ARP, NETRAW_REOPEN, NETRAW_RESTART] {
+            assert!(!arm.contains(&step), "{step:?}");
+        }
+        assert!(arm.contains(&qemu::Step::Seen {
+            tag: "netraw",
+            text: "netraw: no network card",
+        }));
+        let arm_normal = guest_steps(guest::Guest::Arm, NORMAL_BOOT);
+        assert!(!arm_normal.contains(&NET_BOUND) && !arm_normal.contains(&NET_UP));
+        assert!(SERVICES_BOOT_FAIL_ON.contains(&("tests", "netraw crashed")));
+        assert!(SERVICES_BOOT_FAIL_ON.contains(&("netraw", "FAILED")));
+    }
+
     #[test]
     fn the_demos_run_in_the_services_boot() {
         let tagged = |steps: &[qemu::Step], tag: &str, text: &str| {

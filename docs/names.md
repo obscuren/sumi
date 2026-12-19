@@ -51,6 +51,9 @@ The original product names were approved on 2026-12-06 and revised on 2026-12-07
 | Privilege service | `privd` | phase 7 |
 | RAM file service (`/tmp`, home folders) | `ramfsd` | phase 7 |
 | System image file service (`/sys`, `/bin`) | `sysfsd` | phase 7.7 |
+| Network service (smoltcp stack, sockets, DHCP; `/svc/net`) | `netd` | phase 11 |
+| Name resolver (`/svc/dns`) | `dnsd` | phase 11 |
+| Network card driver (`/dev/net0`; a driver keeps its hardware name) | `virtio-net` | phase 11 |
 | Keyring | `keyringd` | later |
 | Kept boot log and panic report | `bootlog` (command) | phase 7 |
 | Driver status and restart | `devctl` (command) | phase 7 |

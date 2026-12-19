@@ -192,8 +192,14 @@ fn example_parses_to_the_expected_nodes() {
 /// example has no `kurafsd`, and its `devdemo` reads the disk).
 fn example_with_raw_disk() -> String {
     EXAMPLE
-        .replace("[supervisor apps]\n", "[supervisor apps]\nraw_disk = yes\n")
-        .replace("[service devdemo]\n", "[service devdemo]\nraw_disk = yes\n")
+        .replace(
+            "[supervisor apps]\n",
+            "[supervisor apps]\nraw_disk = yes\nraw_net = yes\n",
+        )
+        .replace(
+            "[service devdemo]\n",
+            "[service devdemo]\nraw_disk = yes\nraw_net = yes\n",
+        )
 }
 
 /// Ruling F34: `apps` lists `/boot` itself, so the implicit `/boot` is not added a second time,
@@ -1257,7 +1263,7 @@ fn shipped_configs_load() {
         );
         assert_eq!(devd.limits.max_priority, Some(24), "ruling F42");
         assert_eq!(devd.limits.kernel_bytes, Some(Amount::Exact(8 << 20)));
-        // Its own leaf's reserve and its drivers' (512 + 64 + 512 frames), with margin.
+        // Its own leaf's reserve and its drivers' (512 + 64 + 512 + 256 frames), with margin.
         assert_eq!(devd.limits.reserve_frames, Some(Amount::Exact(2048)));
         assert_eq!(
             devd.limits.reserve_kernel_bytes,
@@ -1466,7 +1472,8 @@ fn shipped_configs_load() {
             "hellostd2",
             "stdrules",
             "adminprobe",
-            "selftest"
+            "selftest",
+            "netraw"
         ]
     );
     // Its second child runs until `flaky` gives up on the first, so the escalation's `Stop`
@@ -2090,13 +2097,13 @@ fn reserves_fit_catches_what_does_not() {
     ));
 }
 
-/// The shipped drivers.conf loads and gives the PS/2 driver as Task 12 needs it, and the
-/// virtio disk's driver as Task 13 does.
+/// The shipped drivers.conf loads and gives the PS/2 driver as Task 12 needs it, the virtio
+/// disk's driver as Task 13 does, and the network card's (phase 11).
 #[test]
 fn shipped_drivers_conf_loads() {
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let names: Vec<&str> = drivers.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["i8042", "rtc", "virtio-blk", "virtio-blk1"]);
+    assert_eq!(names, ["i8042", "rtc", "virtio-blk", "virtio-blk1", "virtio-net"]);
     let blk = &drivers.nodes[2];
     // KuraFS 6K-1: at the function xtask attaches the system disk to.
     assert_eq!(
@@ -2122,6 +2129,22 @@ fn shipped_drivers_conf_loads() {
     );
     assert_eq!(blk.restart, Restart::Always);
     assert!(blk.view_keeps().is_empty());
+    // The network card (phase 11 networking spec §5.1).
+    let net = &drivers.nodes[4];
+    assert_eq!(
+        net.matches,
+        Some(Match::Pci {
+            vendor: 0x1af4,
+            device: 0x1041
+        })
+    );
+    assert_eq!(net.program.as_deref(), Some("/boot/bin/virtio-net"));
+    assert_eq!(net.publish, [("net".to_string(), "/dev/net0".to_string())]);
+    assert_eq!(net.limits.reserve_frames, Some(Amount::Exact(256)));
+    assert_eq!(net.limits.reserve_kernel_bytes, Some(Amount::Exact(256 << 10)));
+    assert_eq!(net.stop_wait_s, 1);
+    assert_eq!(net.restart, Restart::Always);
+    assert!(net.view_keeps().is_empty());
     let i8042 = &drivers.nodes[0];
     assert_eq!(i8042.matches, Some(Match::Isa("i8042".to_string())));
     assert_eq!(i8042.program.as_deref(), Some("/boot/bin/i8042"));
@@ -2249,7 +2272,8 @@ fn admin_devices_only_in_privds_view() {
         .filter(|n| n.view_keeps().into_iter().any(|k| inside(ADMIN, k)))
         .map(|n| n.name.as_str())
         .collect();
-    assert_eq!(holders, ["tests", "adminprobe", "selftest"]);
+    // `netraw` (phase 11): the network card driver's guest check restarts the driver.
+    assert_eq!(holders, ["tests", "adminprobe", "selftest", "netraw"]);
 }
 
 /// The homes node (phase 7.6 spec §5.2, invariant F1; `kurafsd`'s since phase 10 stage 3, Task
@@ -3699,19 +3723,22 @@ fn export_disk_kept_by_no_view_of_one_stage() {
 /// configuration that has a `kurafsd`, wherever that node stands, and on `kurafsd` itself.
 #[test]
 fn raw_disk_yes_only_without_kurafsd() {
-    let tree = "[supervisor tests]\nparent = init\nns = /boot /svc /dev\nbind = /svc\nraw_disk = yes\n\n\
+    // (`raw_net = yes` too: `/dev` holds the network device, NET1.)
+    let tree = "[supervisor tests]\nparent = init\nns = /boot /svc /dev\nbind = /svc\nraw_disk = yes\n\
+                raw_net = yes\n\n\
                 [service devdemo]\nparent = tests\nprogram = /boot/bin/devdemo\nraw_disk = yes\n\
-                ns = /dev /svc/echo\n";
+                raw_net = yes\nns = /dev /svc/echo\n";
     let config = load(tree).unwrap();
     assert!(config.nodes.iter().all(|n| n.raw_disk));
     assert_eq!(config.nodes[0].key_lines.raw_disk, 5);
     let alone = "[service devdemo]\nparent = init\nprogram = /boot/bin/devdemo\nraw_disk = yes\n\
-                 ns = /dev\n";
+                 raw_net = yes\nns = /dev\n";
     assert!(load(alone).unwrap().nodes[0].raw_disk);
     // Without the key, the child is refused even below a supervisor that has it.
-    let child_without = "[supervisor tests]\nparent = init\nns = /boot /dev\nraw_disk = yes\n\n\
+    let child_without = "[supervisor tests]\nparent = init\nns = /boot /dev\nraw_disk = yes\n\
+                         raw_net = yes\n\n\
                          [service devdemo]\nparent = tests\nprogram = /boot/bin/devdemo\nns = /dev\n";
-    fails(load(child_without), 9, "raw disk");
+    fails(load(child_without), 10, "raw disk");
     // `no` is the default.
     let no = "[service a]\nparent = init\nprogram = /boot/bin/a\nraw_disk = no\n";
     assert!(!load(no).unwrap().nodes[0].raw_disk);
@@ -3728,6 +3755,79 @@ fn raw_disk_yes_only_without_kurafsd() {
     let text = "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\nraw_disk = yes\n\
                 ns = /boot /dev/blk0\n";
     fails(load(text), 4, "raw disk");
+}
+
+/// NET1 (phase 11 spec §5.1): only [`NET_HOLDER`]'s view keeps [`RAW_NET`], and only that exact
+/// path. Any other node keeping it, a path below it, `/dev` whole or `/` is refused at its `ns`
+/// line, in a configuration with or without `netd`.
+#[test]
+fn only_netd_keeps_dev_net0() {
+    let netd = keeper("netd", "/boot /dev/net0");
+    assert_eq!(
+        load(&netd).unwrap().nodes[0].view_keeps(),
+        ["/boot", "/dev/net0"]
+    );
+    for (ns, why) in [
+        ("/boot /dev/net0", "network device"),
+        ("/boot /dev/net0/x", "network device"),
+        // `/dev` whole is refused by the disk's rule first (see below for the network one).
+        ("/boot /dev", "raw disk"),
+    ] {
+        let text = format!("{netd}\n{}", keeper("other", ns));
+        fails(load(&text), 9, why);
+    }
+    // Below `netd`'s own node is not the node.
+    fails(
+        load(&keeper("netd", "/boot /dev/net0/rx")),
+        4,
+        "network device",
+    );
+    // A keep beside the device is not a keep of it.
+    let text = format!("{netd}\n{}", keeper("clock", "/boot /dev/rtc0 /dev/net1"));
+    assert!(load(&text).is_ok());
+}
+
+/// NET1's test exception: `raw_net = yes` lifts the rule for a node in a configuration without
+/// `netd`, as `raw_disk` does for the disk. It is refused in a configuration that has a
+/// `netd`, wherever that node stands, and on `netd` itself.
+#[test]
+fn raw_net_only_without_netd() {
+    let alone = "[service netraw]\nparent = init\nprogram = /boot/bin/netraw\nraw_net = yes\n\
+                 ns = /dev/net0 /admin/devices\n";
+    let config = load(alone).unwrap();
+    assert!(config.nodes[0].raw_net);
+    assert_eq!(config.nodes[0].key_lines.raw_net, 4);
+    let no = "[service a]\nparent = init\nprogram = /boot/bin/a\nraw_net = no\n";
+    assert!(!load(no).unwrap().nodes[0].raw_net);
+    fails(
+        parse("[service a]\nraw_net = maybe\n"),
+        2,
+        "bad raw_net \"maybe\" (yes or no)",
+    );
+    let netd = keeper("netd", "/boot /dev/net0");
+    fails(load(&format!("{netd}\n{alone}")), 9, "network device");
+    fails(load(&format!("{alone}\n{netd}")), 4, "network device");
+    let on_netd = "[service netd]\nparent = init\nprogram = /boot/bin/netd\nraw_net = yes\n\
+                   ns = /boot /dev/net0\n";
+    fails(load(on_netd), 4, "network device");
+}
+
+/// The keep rule holds without `netd` too: a node keeping `/dev` whole needs `raw_net = yes`
+/// (and `raw_disk = yes`, whose check comes first), as does a supervisor above it.
+#[test]
+fn dev_keep_needs_raw_net_even_without_netd() {
+    let disk_only = "[service devdemo]\nparent = init\nprogram = /boot/bin/devdemo\nraw_disk = yes\n\
+                     ns = /dev\n";
+    fails(load(disk_only), 5, "network device");
+    let both = disk_only.replace("raw_disk = yes\n", "raw_disk = yes\nraw_net = yes\n");
+    assert!(load(&both).is_ok());
+    // Without `raw_disk`, the disk's message comes first.
+    let net_only = "[service devdemo]\nparent = init\nprogram = /boot/bin/devdemo\nraw_net = yes\n\
+                    ns = /dev\n";
+    fails(load(net_only), 5, "raw disk");
+    // A device node only: no `raw_disk` needed.
+    let dev_net0 = keeper("netraw", "/dev/net0");
+    fails(load(&dev_net0), 4, "network device");
 }
 
 /// R81 (R85), P11: every shipped and test configuration checks, and the `/dev` keeps are the
@@ -3761,8 +3861,10 @@ fn shipped_views_keep_no_raw_disk() {
                 dev_whole("tests"),
                 dev_whole("devdemo"),
                 dev_whole("selftest"),
+                // Phase 11: the network card driver's guest check.
+                dev_whole("netraw"),
             ],
-            &["tests", "devdemo", "selftest"][..],
+            &["tests", "devdemo", "selftest", "netraw"][..],
         ),
         (
             "consoles.conf",
@@ -3811,6 +3913,16 @@ fn shipped_views_keep_no_raw_disk() {
             .map(|n| n.name.as_str())
             .collect();
         assert_eq!(got_raw, raw, "{name}");
+        // NET1: the same nodes say `raw_net = yes` (their `/dev` holds the network device), and
+        // no configuration has a `netd` yet (phase 11 milestone 2).
+        let got_raw_net: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.raw_net)
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(got_raw_net, raw, "{name}");
+        assert!(!config.nodes.iter().any(|n| n.name == NET_HOLDER), "{name}");
         assert_eq!(
             config.nodes.iter().any(|n| n.name == DISK_HOLDER),
             raw.is_empty() && name != "consoles.conf",
@@ -4177,9 +4289,10 @@ fn supervisor_stop_wait_covers_children() {
 fn devd_covers_its_drivers() {
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let need: u32 = drivers.nodes.iter().map(|d| d.stop_wait_s).sum::<u32>() + 1;
-    assert_eq!(need, 9);
+    // 2 s for each of the four, 1 for `virtio-net` (phase 11), and 1 more.
+    assert_eq!(need, 10);
     // KuraFS 6K-1: every architecture's drivers, with the virtio GPU's (`gpu.conf`, appended
-    // when the profile asks for it): the most is ARM's six.
+    // when the profile asks for it): the most is ARM's six (x86 with the GPU: 12).
     let gpu = include_str!("../../../user/conf/gpu.conf");
     let mut most = 0;
     for text in [
@@ -4240,8 +4353,9 @@ fn devd_covers_its_drivers() {
 /// KuraFS 6K-1b: `devd`'s reserve covers its own leaf job's (512 frames, 1 MiB) and every
 /// driver's it starts, on both architectures, with and without the virtio GPU's (`gpu.conf`),
 /// in every configuration that runs it. The most is ARM's six with the GPU: 1440 frames and
-/// 2.875 MiB of drivers, 1952 frames and 3.875 MiB in all, of 2048 and 4 MiB. (Phase 11's
-/// `virtio-net` on x86 with the GPU makes it 4.125 MiB: the plan's merge note.)
+/// 2.875 MiB of drivers, 1952 frames and 3.875 MiB in all, of 2048 and 4 MiB. Phase 11's
+/// `virtio-net` (256 frames, 256 KiB) on x86 with the GPU makes it 2016 frames and the same
+/// 3.875 MiB: the most frames now, still within `devd`'s reserve.
 #[test]
 fn devd_reserve_covers_its_drivers() {
     const OWN_FRAMES: u64 = 512;
@@ -4271,7 +4385,7 @@ fn devd_reserve_covers_its_drivers() {
             most = (most.0.max(frames), most.1.max(bytes));
         }
     }
-    assert_eq!(most, (1952, 3 * (1 << 20) + (7 << 17)));
+    assert_eq!(most, (2016, 3 * (1 << 20) + (7 << 17)));
     for text in [
         include_str!("../../../user/conf/services.conf"),
         include_str!("../../../user/testconf/desktop.conf"),

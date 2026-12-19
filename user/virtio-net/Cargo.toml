@@ -1,0 +1,20 @@
+[package]
+name = "virtio-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The virtio network card driver (phase 11 networking spec §5.1).
+
+[[bin]]
+name = "virtio-net"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-netdev = { path = "../../crates/sumi-netdev" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../sumi-rt" }
+sumi-virtio = { path = "../../crates/sumi-virtio" }

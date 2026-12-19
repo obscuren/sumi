@@ -127,6 +127,12 @@ pub const END_ON_CHANGE: &str = "end-on-change";
 pub const VIRTIO_BLK: &str = "/boot/bin/virtio-blk";
 /// The one node whose view keeps [`RAW_DISK`]: the Kura file service.
 pub const DISK_HOLDER: &str = "kurafsd";
+/// The network device (phase 11 networking spec §5.1, invariant NET1): only [`NET_HOLDER`]'s
+/// view keeps it, and only as itself; no other view keeps it, a path below it, `/dev` whole or
+/// `/`, unless the node has `raw_net = yes` in a configuration without [`NET_HOLDER`].
+pub const RAW_NET: &str = "/dev/net0";
+/// The one node whose view keeps [`RAW_NET`]: the network service.
+pub const NET_HOLDER: &str = "netd";
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
 pub const KEEP_MAX: usize = 64;
 /// The most words a service's `args` holds (consoles spec §11.2: its supervisor passes them
@@ -406,6 +412,7 @@ pub struct KeyLines {
     pub raw_disk: u32,
     pub ns_optional: u32,
     pub identity: u32,
+    pub raw_net: u32,
 }
 
 /// Who a node's process acts as, when not as its supervisor (`identity`, KuraFS 6J-6b): one
@@ -516,6 +523,10 @@ pub struct Node {
     /// boot's tests), and never on [`DISK_HOLDER`] itself. A child's view is derived from its
     /// supervisor's, so a supervisor above such a node needs it too.
     pub raw_disk: bool,
+    /// `raw_net = yes` (phase 11, NET1): its view may keep [`RAW_NET`], `/dev` whole or paths
+    /// below the device, as `raw_disk` does for the disk. Only in a configuration without
+    /// [`NET_HOLDER`] (the services boot's tests), and never on [`NET_HOLDER`] itself.
+    pub raw_net: bool,
     /// How long its supervisor waits for it to stop when asked, in seconds (`stop_wait`,
     /// 1..=[`STOP_WAIT_MAX_S`]): [`DEFAULT_STOP_WAIT_S`] for a service or a driver; for a
     /// supervisor that does not say, one more than the sum of its children's, worked out by
@@ -601,10 +612,11 @@ enum Key {
     RawDisk,
     NsOptional,
     Identity,
+    RawNet,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 21] = [
+    const ALL: [(&'static str, Key); 22] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -623,6 +635,7 @@ impl Key {
         ("keep_reserve", Key::KeepReserve),
         ("storage", Key::Storage),
         ("raw_disk", Key::RawDisk),
+        ("raw_net", Key::RawNet),
         ("stop_wait", Key::StopWait),
         ("ns_optional", Key::NsOptional),
         ("identity", Key::Identity),
@@ -1024,6 +1037,14 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
                 _ => return Err(format!("bad identity \"{value}\" (rescue)")),
             };
             lines.identity = line;
+        }
+        Key::RawNet => {
+            node.raw_net = match value {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(format!("bad raw_net \"{value}\" (yes or no)")),
+            };
+            lines.raw_net = line;
         }
     }
     Ok(())
@@ -1648,6 +1669,7 @@ impl Config {
     ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85);
     ///   the same for [`EXPORT_DISK`], which only the rescue stage's [`DISK_HOLDER`] keeps
     ///   (KuraFS 6K-1).
+    /// - the same for [`RAW_NET`], [`NET_HOLDER`] and `raw_net` (NET1), checked after the disk;
     /// - no node publishes at, inside or above [`POWER_NODE`] (`init` binds it), and no view
     ///   keeps it, a path inside it or one above it (`/admin`, `/`) but [`POWER_NODE_HOLDER`]'s,
     ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or
@@ -1679,6 +1701,7 @@ impl Config {
         second_rescue: bool,
     ) -> Result<(), ConfigError> {
         let disk_holder = self.nodes.iter().any(|n| n.name == DISK_HOLDER);
+        let net_holder = self.nodes.iter().any(|n| n.name == NET_HOLDER);
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
             check_name(node, earlier)?;
@@ -1795,6 +1818,7 @@ impl Config {
             }
             check_keeps(node, &parent, &self.nodes)?;
             check_raw_disk(node, disk_holder, rescue)?;
+            check_raw_net(node, net_holder)?;
             check_storage(node, &parent, earlier)?;
             let (scope_owner, scope) = match parent {
                 Parent::Root => (ROOT, Some(root_scope)),
@@ -2217,6 +2241,47 @@ fn check_raw_disk(node: &Node, disk_holder: bool, rescue: bool) -> Result<(), Co
             format!(
                 "ns path \"{k}\" holds the export disk {EXPORT_DISK}, which only the rescue \
                  stage's {DISK_HOLDER} keeps (as {EXPORT_DISK} exactly)"
+            ),
+        ),
+        None => Ok(()),
+    }
+}
+
+/// The network device (NET1), as [`check_raw_disk`] for the disk: `raw_net` only in a
+/// configuration without [`NET_HOLDER`] (`net_holder`) and not on it; then no keep of
+/// [`RAW_NET`], below it, or above it (`/dev`, `/`), but [`NET_HOLDER`]'s keep of [`RAW_NET`]
+/// itself and any keep of a `raw_net` node.
+fn check_raw_net(node: &Node, net_holder: bool) -> Result<(), ConfigError> {
+    if node.raw_net {
+        let line = node.at(node.key_lines.raw_net);
+        if node.name == NET_HOLDER {
+            return error(
+                line,
+                format!("raw_net on {NET_HOLDER}: it keeps the network device {RAW_NET} by name"),
+            );
+        }
+        if net_holder {
+            return error(
+                line,
+                format!(
+                    "raw_net in a configuration with {NET_HOLDER}: only its view keeps the network \
+                     device {RAW_NET}"
+                ),
+            );
+        }
+        return Ok(());
+    }
+    let holder = node.name == NET_HOLDER;
+    let raw = node
+        .view_keeps()
+        .into_iter()
+        .find(|&k| (inside(RAW_NET, k) || inside(k, RAW_NET)) && !(holder && k == RAW_NET));
+    match raw {
+        Some(k) => error(
+            node.at(node.key_lines.ns),
+            format!(
+                "ns path \"{k}\" holds the network device {RAW_NET}, which only {NET_HOLDER}'s \
+                 view keeps (as {RAW_NET} exactly)"
             ),
         ),
         None => Ok(()),

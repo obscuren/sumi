@@ -2804,6 +2804,7 @@ mod tests {
             "i8042",
             "rtc",
             "virtio-blk",
+            "virtio-net",
             "dispd",
             "consoled",
             "kurafsd",

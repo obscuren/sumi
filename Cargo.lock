@@ -907,6 +907,7 @@ dependencies = [
  "sumi-blit",
  "sumi-config",
  "sumi-elf",
+ "sumi-netdev",
  "sumi-proto",
  "sumi-rt",
 ]
@@ -1011,6 +1012,17 @@ dependencies = [
  "sumi-input",
  "sumi-proto",
  "sumi-ps2",
+ "sumi-rt",
+ "sumi-virtio",
+]
+
+[[package]]
+name = "virtio-net"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-netdev",
+ "sumi-proto",
  "sumi-rt",
  "sumi-virtio",
 ]

@@ -73,9 +73,10 @@ load library code through the trusted system connection (A8).
 
 | Path | What | In which views | Source |
 |---|---|---|---|
-| `/dev` | devices (`/dev/blk0`, `/dev/kbd0`, `/dev/rtc0`, …) | each view keeps the devices it uses by name; none keeps `/dev` whole but the services boot's tests (`raw_disk = yes`) | phase 6, phase 10 stage 4 (R85) |
+| `/dev` | devices (`/dev/blk0`, `/dev/kbd0`, `/dev/rtc0`, …) | each view keeps the devices it uses by name; none keeps `/dev` whole but the services boot's tests (`raw_disk = yes`, `raw_net = yes`); among them `netraw`, the network card driver's guest check | phase 6, phase 10 stage 4 (R85), phase 11 (NET1) |
 | `/dev/blk0` | the raw disk (the Kura pool's) | held by `kurafsd`'s view alone (`sumi-config` refuses any other keep of it, below it, of `/dev` or `/`) | phase 10 stage 4, Task 1 (R81, R85) [decided] |
 | `/dev/blk1` | the export disk (KuraFS 6K-1; owner ruling Q8: one export disk, blk1, in rescue only) | held by the rescue stage's `kurafsd` alone, as an optional keep (`sumi-config` refuses any other keep of it, below it, of `/dev` or `/`; the normal `kurafsd` never keeps it), or, as for `/dev/blk0`, by a `raw_disk = yes` node in an image without `kurafsd`; since 6K-1b the rescue start probes it without `WRITE`, and only an admitted export session opens it to write | KuraFS 6K-1a, 6K-1b (K10, K-R3, K-E3) |
+| `/dev/net0` | the network device (`virtio-net`'s frames) | held by `netd`'s view alone (`sumi-config` refuses any other keep of it, below it, of `/dev` or `/`); `raw_net = yes` in test configurations without `netd` | phase 11 milestone 1 (NET1) [decided] |
 | `/svc` | services anyone may reach (`/svc/accounts`, `/svc/privilege`, …) | sessions | phase 6 |
 | `/admin` | administration nodes (`/admin/homes`, served by `kurafsd` since stage 3; `/admin/kurafs`, …) | only the views configured for each | 7d, phase 10 |
 | `/admin/power` | Schedule or cancel a power-off or restart with `init` | `privd` and programs it starts as root | [Shutdown §5](superpowers/specs/2026-12-14-sumi-shutdown-design.md) |

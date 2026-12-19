@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::guest::Guest;
+use crate::net::NetProfile;
 
 /// A linked worktree may share the primary checkout's ignored QEMU installation.
 /// Avoid searching arbitrary ancestors (including for archives and bare repositories).
@@ -236,17 +237,20 @@ impl Console {
     }
 }
 
-/// The QEMU command shared by every mode (machine, serial, firmware, the ESP and the virtio
-/// disk), for a machine with `cores` cores booting from `files`. A reset ends QEMU
-/// (`-no-reboot`), so a kernel that resets the machine never boots twice by accident.
+/// The QEMU command shared by every mode (machine, serial, firmware, the ESP, the virtio
+/// disk and, on x86, the network card), for a machine with `cores` cores booting from `files`.
+/// A reset ends QEMU (`-no-reboot`), so a kernel that resets the machine never boots twice by
+/// accident. The network is the checks' ([`NetProfile::Check`]): an automated session never
+/// reaches the real network.
 pub(crate) fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
-    machine_command(root, files, cores, false)
+    machine_command(root, files, cores, false, NetProfile::Check)
 }
 
 /// The x86 run path uses only the locked image selected for this boot.
-/// In particular, never fall back to the shared screenshot disk.
+/// In particular, never fall back to the shared screenshot disk. Its network is `run`'s
+/// ([`NetProfile::Run`]: full outgoing access).
 pub(crate) fn run_command(root: &Path, disk: Option<&Path>) -> Command {
-    let mut cmd = boot_devices(root, &Files::shared(), CORES, true);
+    let mut cmd = boot_devices(root, &Files::shared(), CORES, true, NetProfile::Run);
     attach_disk(&mut cmd, Guest::X86, disk);
     cmd
 }
@@ -312,14 +316,29 @@ pub(crate) fn attach_export_disk(cmd: &mut Command, image: &ExportImage) {
     ]);
 }
 
-/// [`base_command`], where a reset restarts the machine instead if `allow_reset`.
-fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Command {
-    let mut cmd = boot_devices(root, files, cores, allow_reset);
+/// [`base_command`], where a reset restarts the machine instead if `allow_reset`, with the
+/// network `net`.
+fn machine_command(
+    root: &Path,
+    files: &Files,
+    cores: u32,
+    allow_reset: bool,
+    net: NetProfile,
+) -> Command {
+    let mut cmd = boot_devices(root, files, cores, allow_reset, net);
     attach_disk(&mut cmd, files.guest, Some(&files.disk));
     cmd
 }
 
-fn boot_devices(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Command {
+/// The machine without its system disk, with the network `net` (x86 only: the ARM machine
+/// keeps `-nic none` until its network work).
+fn boot_devices(
+    root: &Path,
+    files: &Files,
+    cores: u32,
+    allow_reset: bool,
+    net: NetProfile,
+) -> Command {
     if files.guest == crate::guest::Guest::Arm {
         let mut cmd = crate::arm_boot::command(root, files.cpu, cores, &files.vars, &files.esp);
         if !allow_reset {
@@ -370,7 +389,10 @@ fn boot_devices(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Co
                 Files::arg(&files.esp)
             ),
         ])
-        .args(["-device", "ide-hd,drive=esp,bootindex=0"]);
+        .args(["-device", "ide-hd,drive=esp,bootindex=0"])
+        // The network card at 00:07.0. Naming a `-netdev` also keeps q35 from adding its
+        // default e1000e card.
+        .args(crate::net::args(net));
     cmd
 }
 
@@ -385,7 +407,7 @@ pub fn headless_command(root: &Path, files: &Files, cores: u32) -> Command {
 /// page's boots): [`headless_command`] without `-no-reboot`, so a reset (RAM kept, as on a
 /// warm restart) boots the same ESP again.
 pub fn command_allowing_reset(root: &Path, files: &Files, cores: u32) -> Command {
-    let mut cmd = machine_command(root, files, cores, true);
+    let mut cmd = machine_command(root, files, cores, true, NetProfile::Check);
     cmd.args(["-display", "none"]);
     cmd
 }
@@ -466,7 +488,11 @@ pub fn run(
 ) -> Result<bool, String> {
     // A user-requested restart should boot the same disk again. Ordinary
     // boot checks keep -no-reboot so an unexpected reset still fails them.
-    run_machine(machine_command(root, files, CORES, true), headless, timeout)
+    run_machine(
+        machine_command(root, files, CORES, true, NetProfile::Run),
+        headless,
+        timeout,
+    )
 }
 pub fn run_machine(mut cmd: Command, headless: bool, timeout: Option<u64>) -> Result<bool, String> {
     if headless {
@@ -1941,6 +1967,49 @@ mod tests {
         ] {
             assert!(invalid.matches(image, image).is_err());
         }
+    }
+
+    /// Phase 11: every x86 machine has one virtio-net card behind one user-mode backend, and no
+    /// other card (no `-nic`, no q35 default e1000e); checks are `restrict=on`, `run` is not.
+    #[test]
+    fn x86_machine_has_one_virtio_nic() {
+        let files = Files::in_dir(Path::new("target/sumi/boots/a"));
+        let args = |cmd: Command| -> Vec<String> {
+            cmd.get_args()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+        for (cmd, restricted) in [
+            (headless_command(Path::new("/"), &files, 4), true),
+            (command_allowing_reset(Path::new("/"), &files, 4), true),
+            (
+                machine_command(Path::new("/"), &files, 4, true, NetProfile::Run),
+                false,
+            ),
+            (run_command(Path::new("/"), Some(Path::new("disk.img"))), false),
+        ] {
+            let a = args(cmd);
+            let count = |needle: &str| a.iter().filter(|x| x.contains(needle)).count();
+            assert_eq!(count("virtio-net-pci"), 1, "{a:?}");
+            assert_eq!(a.iter().filter(|x| *x == "-netdev").count(), 1);
+            assert!(!a.iter().any(|x| x == "-nic"));
+            assert_eq!(count("e1000"), 0);
+            assert_eq!(count("restrict=on"), usize::from(restricted), "{a:?}");
+        }
+    }
+
+    /// The ARM machine is unchanged: no network card until its own network work.
+    #[test]
+    fn arm_machine_has_no_nic() {
+        let mut files = Files::in_dir(Path::new("target/sumi/boots/a"));
+        files.guest = crate::guest::Guest::Arm;
+        let a: Vec<String> = base_command(Path::new("/"), &files, 4)
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(a.windows(2).any(|w| w == ["-nic", "none"]), "{a:?}");
+        assert!(!a.iter().any(|x| x.contains("virtio-net-pci")));
+        assert!(!a.iter().any(|x| x == "-netdev"));
     }
 
     #[test]

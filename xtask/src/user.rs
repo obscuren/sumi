@@ -231,6 +231,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/virtio-blk", In::All)),
     },
+    // The network card's driver (phase 11): started by `devd` on x86, where the machine has a
+    // virtio-net card; in ARM images too, as `virtio-blk` is, where no driver section starts it.
+    Program {
+        package: "virtio-net",
+        bin: "virtio-net",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        place: Some((Where::Boot, "bin/virtio-net", In::All)),
+    },
     // The phase 6 demo: the services boot runs it (no longer the shipped image).
     Program {
         package: "devdemo",
@@ -1101,6 +1110,14 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Stable,
         embed: None,
         place: Some((Where::Boot, "bin/selftest", In::Services)),
+    },
+    // The network card driver's guest check (phase 11): the services boot only.
+    Program {
+        package: "testprogs",
+        bin: "netraw",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        place: Some((Where::Boot, "bin/netraw", In::Services)),
     },
     Program {
         package: "testprogs",
@@ -2408,8 +2425,9 @@ mod tests {
 
     /// Phase 10 stage 4, Task 9 (R94): the shipped boot module holds the early set alone,
     /// `init`, `nsd`, `supervisor`, the device manager and its drivers, `dispd`, `consoled` and
-    /// `kurafsd`; the second stage's services start from `/sys`. Exactly these ten since Task
-    /// 10 retired the system image's file service.
+    /// `kurafsd`; the second stage's services start from `/sys`. Exactly these eleven: ten since
+    /// Task 10 retired the system image's file service, and the network card's driver since
+    /// phase 11.
     #[test]
     fn boot_module_is_the_early_set() {
         // Since KuraFS 6J-6 the rescue set too (`the_boot_module_holds_the_rescue_set`).
@@ -2421,6 +2439,7 @@ mod tests {
             "i8042",
             "rtc",
             "virtio-blk",
+            "virtio-net",
             "dispd",
             "consoled",
             "kurafsd",
@@ -2495,6 +2514,8 @@ mod tests {
             "rtc",
             "supervisor",
             "virtio-blk",
+            // Phase 11: the network card's driver, on both (ARM's devd starts none yet).
+            "virtio-net",
         ];
         for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
             let mut want: Vec<&str> = early.iter().chain(&RESCUE_SET).copied().collect();

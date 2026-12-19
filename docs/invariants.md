@@ -2128,6 +2128,79 @@ again and forwards just the action and deadline to the desktop clock.
 *Checked by* — `clean_message_cases`, `shutdown_messages_round_trip`,
 `shutdown_messages_and_countdown` and `shutdown-cancel`.
 
+## 18. Network (phase 11)
+
+**NET1. Only the network service holds the network device.** No view but
+`netd`'s keeps `/dev/net0`, a path below it, `/dev` whole or `/`, and
+`netd`'s keeps it only as `/dev/net0` exactly. So every other program's
+traffic goes through `netd`'s sockets, where the listen grants and the
+per-app limits apply, and no program can send or read raw frames beside
+it. The one exception is for tests: a node with `raw_net = yes`, allowed
+only in a configuration without `netd` and never on `netd` itself (the
+services boot's `tests`, `devdemo` and `selftest`, and the frame check).
+The rule holds in every configuration, with or without `netd`. The driver
+also serves one client at a time; a second open is `BUSY`, so even a
+view that keeps the node cannot share the device with `netd`. The
+security spec (§2.5) states the same: the stack is the only holder of
+the network device.
+
+*Where* — `check_raw_net`, `RAW_NET` and `NET_HOLDER` in
+`crates/sumi-config/src/lib.rs`; `Nic::open` in `crates/sumi-netdev`.
+*Checked by* — `only_netd_keeps_dev_net0`, `raw_net_only_without_netd`,
+`dev_keep_needs_raw_net_even_without_netd`,
+`shipped_views_keep_no_raw_disk` (which also checks `raw_net` and that
+no configuration has `netd` yet) and `second_client_is_busy`.
+*Status* — **tested** (the configuration rule and the single client).
+
+**NET2. The network card is untrusted input to its driver.** `virtio-net`
+checks every region the device names against its BAR before touching it,
+and reads at most a queue's worth of used entries per call. A used entry
+naming no descriptor in flight is skipped. A received length below the
+12-byte header plus a 14-byte Ethernet header, or above the slot, is
+dropped and counted, and its slot goes back to the device; nothing is
+handed to the client that the device did not plausibly write. A malformed
+request from the client changes nothing. So a buggy or hostile card (or
+emulator) cannot make the driver read outside its buffers, hand `netd` a
+frame from a slot `netd` still holds, or crash the driver.
+
+*Where* — `Nic::complete` and `Pool::new` in `crates/sumi-netdev/src/lib.rs`,
+`SplitQueue::take_used` in `crates/sumi-virtio`, `Bars::region` in
+`user/virtio-net/src/main.rs`.
+*Checked by* — `bogus_rx_completions_are_dropped_and_counted`,
+`random_traffic_never_panics_and_releases_everything`,
+`pool_slots_never_cross_a_page`, `requests_map_to_the_nic`.
+*Status* — **tested** (the rules); the region checks are by reading,
+copied from `virtio-blk` (D4).
+
+**NET3. A frame slot has one owner at a time, and the device stops before
+a pool is let go.** Each slot of the client's pool is the client's,
+waiting for a queue, in the device, or on its way back in a `Received` or
+`Sent` event, never two at once; a finished slot is the client's again
+only once its event was sent, so a client that stops reading cannot make
+the driver's waiting events outgrow the pool. A request
+naming a slot the client does not hold, past the pool, twice in one batch,
+or a frame outside 14–1514 bytes is refused as a whole and changes
+nothing. When the client leaves, the driver resets the device first (its
+DMA stops) and only then unpins and closes the pool; if the reset does not
+finish, the pool stays pinned and the driver exits, so `devd`'s DMA
+quarantine turns bus mastering off before the frames go (X9, D2). A pool
+whose pin succeeded but whose pages are too few is unpinned before it is
+closed. The queues are laid out afresh for the next client, so no old
+index or descriptor survives. Without this, the device could write into
+memory `netd` has reused, or the driver could hand one slot to both sides.
+
+*Where* — `Nic` (`Slot`, `post_rx`, `transmit`, `closed`, `attach_pool`)
+in `crates/sumi-netdev/src/lib.rs`, `SplitQueue::reset` in
+`crates/sumi-virtio/src/queue.rs`, `Driver::closed` in
+`user/virtio-net/src/main.rs`.
+*Checked by* — `slot_ownership_is_enforced`,
+`a_slot_is_the_clients_only_once_its_event_is_sent`,
+`client_close_resets_before_unpin`, `failed_reset_keeps_the_pool`,
+`refused_pools_are_released`, `rx_beyond_queue_waits_in_order`,
+`reset_starts_over_as_new`.
+*Status* — **tested** on the host; the guest check (`netraw`'s reopen and
+restart steps) runs once the owner clears it.
+
 ## Trust assumptions
 
 What the design deliberately does not protect against. Each is a known hole, not a bug.

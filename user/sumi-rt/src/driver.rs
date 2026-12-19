@@ -337,6 +337,27 @@ impl<'a> VirtioCommon<'a> {
         self.write32(reg, value as u32)?;
         self.write32(reg + 4, (value >> 32) as u32)
     }
+    /// The 64-bit feature word the device offers (both 32-bit halves, through
+    /// `device_feature_select`).
+    pub fn offered_features(&self) -> Result<u64, Error> {
+        use sumi_virtio::common;
+        self.write32(common::DEVICE_FEATURE_SELECT, 0)?;
+        let low = self.read32(common::DEVICE_FEATURE)?;
+        self.write32(common::DEVICE_FEATURE_SELECT, 1)?;
+        let high = self.read32(common::DEVICE_FEATURE)?;
+        Ok(u64::from(high) << 32 | u64::from(low))
+    }
+
+    /// Writes the 64-bit feature word the driver accepts (both halves, through
+    /// `driver_feature_select`).
+    pub fn accept_features(&self, features: u64) -> Result<(), Error> {
+        use sumi_virtio::common;
+        self.write32(common::DRIVER_FEATURE_SELECT, 0)?;
+        // The halves of a u64.
+        self.write32(common::DRIVER_FEATURE, features as u32)?;
+        self.write32(common::DRIVER_FEATURE_SELECT, 1)?;
+        self.write32(common::DRIVER_FEATURE, (features >> 32) as u32)
+    }
 }
 
 impl sumi_virtio::CommonCfg for VirtioCommon<'_> {

@@ -183,9 +183,10 @@
     match = pci:1af4:1041
     program = /boot/bin/virtio-net
     publish = net:/dev/net0
-    limits = max_priority:20 frames:512 reserve_frames:256 reserve_kernel_bytes:512K
+    limits = max_priority:20 frames:512 reserve_frames:256 reserve_kernel_bytes:256K
     stop_wait = 1
     ```
+  - *Rebase onto main (20 December 2026):* main's KuraFS 6K-1 had already raised `devd`'s `stop_wait` to 13 for ARM's six drivers, so the 7 → 8 change below is dropped and 13 stays (x86 now needs 10, or 12 with the GPU; `devd_covers_its_drivers` checks it). The driver's `reserve_kernel_bytes` is 256K, not 512K, so that x86 with the GPU stays within `devd`'s 4 MiB reserve (`devd_reserve_covers_its_drivers`: 2016 frames, 3.875 MiB), as the KuraFS stage 6 plan's merge note foresaw. The boot-module tests (`the_boot_module_holds_the_rescue_set`, `the_pin_adds_no_program_to_the_boot_module`) gain `virtio-net`.
   - **`devd`'s `stop_wait` goes from 7 to 8** [ruling: it covers its drivers' stop times plus 1, now 2 + 2 + 2 + 1 + 1; a shutdown can take at most 1 s longer]. Change it in `user/conf/services.conf:29`, `user/testconf/login.conf:32`, `user/testconf/kura.conf:18`, `user/testconf/desktop.conf:4` and `user/testconf/arm-boot-services.conf:9`. Keep the ARM one at 7: `arm-boot-services.conf` runs `drivers-arm.conf` (`xtask/src/arm_boot.rs:102`), which gets no `virtio-net` section. Also change the comment `# Waits 7 s … its three drivers' 2 s each, and 1 more.` above the line in `services.conf`, `login.conf` and `kura.conf` (four drivers: 2 + 2 + 2 + 1, and 1 more). The shutdown spec (`docs/superpowers/specs/2026-12-14-sumi-shutdown-design.md`) states `devd` 7 s in §6.4 (lines 296–300), §8 (line 383) and §12 (line 508): add a dated note to each that phase 11 made it 8 s.
   - `crates/sumi-config/src/tests.rs`:
     - `shipped_drivers_conf_loads` (line 2015) expects `["i8042", "rtc", "virtio-blk", "virtio-net"]` and checks `virtio-net`'s match `Pci { vendor: 0x1af4, device: 0x1041 }` and its `publish` of `net:/dev/net0`;
