@@ -1,12 +1,13 @@
 //! The serving loop (crate docs, items 3 to 6): one packet waited for, then the drain, the
 //! drain's commit and its `SYNC` replies, one maintenance or health turn and the history cut;
 //! on each tick the shown state fed to the pool alerts (K-I4); every exit 5 through [`fail`];
-//! `STOP`'s last commit; and the no-pool state.
+//! `STOP`'s last commit; and the no-pool and stopped states (R96; 6J-4a).
 
 use std::process::ExitCode;
 
 use sumi_kurafs_serve::health::Dates;
 use sumi_proto::Status;
+use sumi_proto::storage::StorageReport;
 use sumi_rt::serve::{Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
@@ -20,6 +21,7 @@ use crate::decide::sync_status;
 use crate::maintenance::dispatch::Maintenance;
 use crate::mount::{now, random_id};
 use crate::open::OPENS_PER_APP;
+use crate::report::Unmounted;
 
 /// The most packets taken without waiting after each one, before the commit.
 const DRAIN: usize = 64;
@@ -125,9 +127,11 @@ fn handle(
     stopping
 }
 
-/// The no-pool state (R96): serves its nodes with `conn::NoPool` until the port fails
-/// (every request `IO`; its supervisor's publish opens accepted, so nothing hangs).
-pub fn serve_no_pool(log: Handle, outgoing: Handle) -> ExitCode {
+/// The no-pool state (R96) and the stopped state (6J-4a), alike but for `report`: serves its
+/// nodes with `conn::NoPool` until a `STOP` or the port fails (the storage report on a
+/// storage connection, every other request `IO`; its supervisor's publish opens accepted, so
+/// nothing hangs).
+pub fn serve_no_pool(log: Handle, outgoing: Handle, report: StorageReport) -> ExitCode {
     let Ok(port) = port_create() else {
         let _ = debug_write(log, "no port");
         return ExitCode::from(3);
@@ -137,7 +141,7 @@ pub fn serve_no_pool(log: Handle, outgoing: Handle) -> ExitCode {
         return ExitCode::from(3);
     };
     server.set_log(log);
-    let mut handler = conn::NoPool;
+    let mut handler = conn::NoPool(Unmounted::new(report));
     let own = sumi_rt::lifecycle::take();
     if let Some(h) = own
         && sumi_rt::lifecycle::watch(h, port, KEY_LIFECYCLE).is_err()

@@ -9,10 +9,17 @@
 //!   trusts: `init` adds the client end to the service's view at `/var/private/NAME` (Derive's
 //!   `add`), so `nsd` holds it, as for any published node. It is answered by a bare status.
 //!
+//! - [`StartupState`] (6J-4a) asks how `kurafsd`'s start ended: [`StorageReport`] (`report.rs`).
+//!
 //! A name is a node name, 1 to [`NAME_MAX`] bytes of `[a-z0-9-]`, else [`BAD_MESSAGE`].
 
 use crate::header::{Body, Header, Reader, Writer, codec};
 use crate::{BAD_MESSAGE, Status};
+
+mod report;
+pub use report::{
+    Mounted, NoPoolClass, REPORT_LEN, STARTUP_STATE, StartupState, StopCause, StorageReport,
+};
 
 /// [`OpenStorage`] (a bare status).
 pub const OPEN_STORAGE: u32 = 0x1100;

@@ -62,7 +62,7 @@ const _: () = assert!(OPENS_PER_APP * CONN_COST_MAX * 64 <= 32768 * 4096 / 4);
 /// The node the homes connection is opened on (`admin:/admin/homes`).
 const ADMIN_NODE: &str = "admin";
 /// The node the storage connections are opened on (`storage:/admin/kurafs-storage`, Task 11).
-const STORAGE_NODE: &str = "storage";
+pub(crate) const STORAGE_NODE: &str = "storage";
 /// The node `bin`: the directory `bin` of the volume `sys` (`/bin`, a view of `/sys/bin`).
 const BIN_NODE: &str = "bin";
 /// The nodes of the tree its supervisor publishes: the sealed volume `sys` and its directory

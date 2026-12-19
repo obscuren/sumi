@@ -1,9 +1,12 @@
-//! Two decisions of the service with no system call in them, host-tested: whether a pool that
-//! did not open on `/dev/blk0` means there is none ([`no_pool`], rulings R73 and R96), and what
-//! the `SYNC`s of a drain are answered ([`sync_status`]).
+//! Decisions of the service with no system call in them, host-tested: how a start that did not
+//! open a pool on `/dev/blk0` ends (rulings R73 and R96; 6J-4a): what it reports
+//! ([`classify`]: the no-pool state, or the stopped state with its cause), whether it tries
+//! again ([`next_step`]) and whether the open refused at a purge guard ([`opened`]); what the
+//! `SYNC`s of a drain are answered ([`sync_status`]); the test arguments ([`test_args`]).
 
-use sumi_kurafs::OpenError;
 use sumi_kurafs::gpt::GptError;
+use sumi_kurafs::{Error, OpenError};
+use sumi_proto::storage::{NoPoolClass, StopCause, StorageReport};
 use sumi_proto::{IO, NOT_FOUND, OK, Status};
 
 /// Why the pool on `/dev/blk0` did not open.
@@ -19,26 +22,125 @@ pub enum NoPool {
     NoPartition,
     /// The Kura partition's range does not fit the disk.
     Partition,
-    /// The pool on the Kura partition did not open.
+    /// The pool on the Kura partition did not open (not at a purge guard: [`NoPool::Guard`]).
     Open(OpenError),
+    /// The pool's open refused at one of its two purge guard blocks, a guard that is not clear
+    /// ([`opened`]), after the guard replay came to [`Replay`].
+    Guard(Replay),
+    /// The guard replay refused, though the pool's guards read clear to a read-only open.
+    Replay(Error),
 }
 
-/// Whether `why` means there is no Kura disk to serve (ruling R73's classes), so `kurafsd`
-/// stays up with no pool and answers every request `IO` (R96: no pool in RAM): no `/dev/blk0`
-/// at all (`NOT_FOUND` after the wait), a blank disk (no partition table), no Kura partition,
-/// no Kura pool on it, or one of another version. Anything else may hide a pool that is there
-/// (a busy driver, a refused open, a damaged table whose pool is whole, a disk error):
-/// `kurafsd` stops, and its restart tries again.
-pub fn no_pool(why: NoPool) -> bool {
-    matches!(
-        why,
-        NoPool::Device(s) if s == NOT_FOUND
-    ) || matches!(
-        why,
-        NoPool::Gpt(GptError::NoGpt)
-            | NoPool::NoPartition
-            | NoPool::Open(OpenError::NotKura | OpenError::Unsupported)
-    )
+/// What the start's purge guard replay (`purge::resume`, only on a read-write start: the
+/// authorized maintenance owner's resume) came to before the pool's open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replay {
+    /// It did not run: a read-only mount resumes nothing.
+    NotRun,
+    /// It ran to its end: it finished an interrupted purge, or found none to finish.
+    Ran,
+    /// It refused.
+    Refused(Error),
+}
+
+/// How many times a start opens the pool before a transient failure ([`transient`]) counts
+/// as definite: the supervisor's default restarts (`sumi_config::DEFAULT_MAX_RESTARTS`), so
+/// the bound is what `exit 5` and `restart = always` gave before 6J-4a, now in one process.
+pub const OPEN_TRIES: u32 = 5;
+/// The wait after the first failed try; it doubles after each (the supervisor's default
+/// backoff starts at 100 ms): 100, 200, 400 and 800 ms, besides each try's own wait for
+/// `/dev/blk0`.
+pub const RETRY_FIRST_NS: u64 = 100_000_000;
+
+/// What a start that did not open a pool does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Waits this many nanoseconds, then opens again from the start (the device's open first).
+    Retry(u64),
+    /// Stays up without a pool and reports this (`NoPool` or `Stopped`).
+    Give(StorageReport),
+}
+
+/// What a start that did not open a pool reports (6J-4a; the classes line up with
+/// `sumi-rescue`'s `Storage`). No Kura disk (R73, R96) is the no-pool state: no
+/// `/dev/blk0` at all (`NOT_FOUND` after the wait), a blank disk (no partition table), no
+/// Kura partition, no pool label on it, or a pool of another version. Anything else may hide
+/// a pool that is there, so it is the stopped state with its cause: a device that does not
+/// open or read (`Unreadable`; after the bounded retries, [`next_step`]), a damaged table or a
+/// partition that does not fit (`BadPartitionTable`), a damaged pool (`Damaged`), no root
+/// that reads (`NoSafeRoot`), and the purge guards ([`guard_cause`]).
+pub fn classify(why: NoPool) -> StorageReport {
+    use StorageReport::{NoPool as Absent, Stopped};
+    match why {
+        NoPool::Device(s) if s == NOT_FOUND => Absent(NoPoolClass::NoDevice),
+        NoPool::Device(_)
+        | NoPool::Disk
+        | NoPool::Gpt(GptError::Disk(_))
+        | NoPool::Open(OpenError::Disk(_)) => Stopped(StopCause::Unreadable),
+        NoPool::Gpt(GptError::NoGpt) => Absent(NoPoolClass::Blank),
+        NoPool::Gpt(GptError::Damaged) | NoPool::Partition => Stopped(StopCause::BadPartitionTable),
+        NoPool::NoPartition => Absent(NoPoolClass::NoPartition),
+        NoPool::Open(OpenError::NotKura) => Absent(NoPoolClass::NoLabel),
+        NoPool::Open(OpenError::Unsupported) => Absent(NoPoolClass::Unsupported),
+        NoPool::Open(OpenError::Damaged(_)) => Stopped(StopCause::Damaged),
+        NoPool::Open(OpenError::NoSuchRoot) => Stopped(StopCause::NoSafeRoot),
+        NoPool::Guard(replay) => Stopped(guard_cause(replay)),
+        NoPool::Replay(Error::Disk(_)) => Stopped(StopCause::Unreadable),
+        NoPool::Replay(_) => Stopped(StopCause::AmbiguousGuard),
+    }
+}
+
+/// The cause of a guard that held the open (recovery spec, "Admission before root
+/// selection"): a guard the replay did not finish because it did not run (a read-only mount)
+/// or could not read is active; a guard still there after a replay that ran, or one whose
+/// replay refused its evidence (guards that disagree or do not parse, a ledger that does not
+/// match), is ambiguous.
+fn guard_cause(replay: Replay) -> StopCause {
+    match replay {
+        Replay::NotRun | Replay::Refused(Error::Disk(_)) => StopCause::ActiveGuard,
+        Replay::Ran | Replay::Refused(_) => StopCause::AmbiguousGuard,
+    }
+}
+
+/// Whether `why` may pass by itself, so the start tries again (6J-4a; before, its exit 5 and
+/// restart did): `/dev/blk0` there but not opened (`BUSY`, `UNAVAILABLE`, refused), a disk
+/// that did not open or read (a lost device included: the next try's open then waits for it),
+/// and a guard replay that could not read. Nothing definite is retried: no device after the
+/// wait, a blank disk, a damaged table or pool, no safe root, a guard whose evidence is bad.
+pub fn transient(why: NoPool) -> bool {
+    match why {
+        NoPool::Device(s) => s != NOT_FOUND,
+        NoPool::Disk
+        | NoPool::Gpt(GptError::Disk(_))
+        | NoPool::Open(OpenError::Disk(_))
+        | NoPool::Guard(Replay::Refused(Error::Disk(_)))
+        | NoPool::Replay(Error::Disk(_)) => true,
+        _ => false,
+    }
+}
+
+/// What the start does after its `tries`-th failed open (from 1), which failed with `why`:
+/// tries again after [`RETRY_FIRST_NS`], doubled after each try, while `why` is
+/// [`transient`] and fewer than [`OPEN_TRIES`] were made; else stays up and reports
+/// [`classify`]'s answer.
+pub fn next_step(why: NoPool, tries: u32) -> Step {
+    if transient(why) && tries < OPEN_TRIES {
+        Step::Retry(RETRY_FIRST_NS << tries.saturating_sub(1))
+    } else {
+        Step::Give(classify(why))
+    }
+}
+
+/// The [`NoPool`] of a pool's open that failed with `e` after the guard replay came to
+/// `replay`, on a pool whose purge guards are the blocks `guards`
+/// (`format::history::fence_blocks`): a damaged block at a guard is the guard
+/// ([`NoPool::Guard`]: the open refuses any guard that is not clear), anything else the open's
+/// own error.
+pub fn opened(e: OpenError, guards: [u64; 2], replay: Replay) -> NoPool {
+    match e {
+        OpenError::Damaged(d) if guards.contains(&d.addr) => NoPool::Guard(replay),
+        e => NoPool::Open(e),
+    }
 }
 
 /// What every `SYNC` drained is answered: `commit`, the result of the drain's commit (`Ok`
@@ -106,165 +208,4 @@ pub fn test_args(args: &[String]) -> Result<TestArgs, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use sumi_kurafs::{Damage, DamageKind, DiskError};
-    use sumi_proto::{BUSY, UNAVAILABLE, from_error};
-
-    use super::*;
-
-    /// Rulings R73 and R96: the no-pool state only without a Kura disk; anything else stops
-    /// (exit 5) and the restart tries again.
-    #[test]
-    fn no_pool_classes() {
-        // No disk, a blank disk, no Kura partition, no Kura pool, another version.
-        assert!(no_pool(NoPool::Device(NOT_FOUND)));
-        assert!(no_pool(NoPool::Gpt(GptError::NoGpt)));
-        assert!(no_pool(NoPool::NoPartition));
-        assert!(no_pool(NoPool::Open(OpenError::NotKura)));
-        assert!(no_pool(NoPool::Open(OpenError::Unsupported)));
-        // A disk that is there, or may be.
-        assert!(!no_pool(NoPool::Device(BUSY)));
-        assert!(!no_pool(NoPool::Device(UNAVAILABLE)));
-        let denied = from_error(sumi_abi::Error::AccessDenied);
-        assert!(!no_pool(NoPool::Device(denied)));
-        assert!(!no_pool(NoPool::Disk));
-        assert!(!no_pool(NoPool::Gpt(GptError::Damaged)));
-        assert!(!no_pool(NoPool::Gpt(GptError::Disk(DiskError::Io))));
-        assert!(!no_pool(NoPool::Gpt(GptError::Disk(DiskError::Gone))));
-        assert!(!no_pool(NoPool::Partition));
-        assert!(!no_pool(NoPool::Open(OpenError::NoSuchRoot)));
-        assert!(!no_pool(NoPool::Open(OpenError::Disk(DiskError::Io))));
-        let damaged = OpenError::Damaged(Damage {
-            addr: 0,
-            what: DamageKind::Checksum,
-            vol: None,
-            obj: None,
-        });
-        assert!(!no_pool(NoPool::Open(damaged)));
-    }
-
-    /// A `SYNC` on a pool that failed answers `IO`, whether the failure came before the
-    /// drain's commit (which is then not tried) or in it; else the commit's result.
-    #[test]
-    fn a_sync_on_a_failed_pool_answers_io() {
-        assert_eq!(sync_status(Ok(()), true), IO);
-        assert_eq!(sync_status(Err(IO), true), IO);
-        assert_eq!(sync_status(Ok(()), false), OK);
-        assert_eq!(sync_status(Err(IO), false), IO);
-    }
-
-    fn args(words: &[&str]) -> Result<TestArgs, String> {
-        let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
-        test_args(&words)
-    }
-
-    /// `commit_interval_s N` (shutdown Task 7): N seconds, at least 1; alone or with
-    /// `exit_after_commit`, in either order; anything else is a bad argument (exit 2).
-    #[test]
-    fn commit_interval_arg() {
-        const S: u64 = 1_000_000_000;
-        assert_eq!(args(&[]), Ok(TestArgs::default()));
-        assert_eq!(
-            args(&["commit_interval_s", "3600"]),
-            Ok(TestArgs {
-                exit_after_commit: None,
-                commit_interval_ns: Some(3600 * S),
-                mount_read_only: false,
-            })
-        );
-        assert_eq!(
-            args(&["commit_interval_s", "1"]).map(|a| a.commit_interval_ns),
-            Ok(Some(S))
-        );
-        let both = TestArgs {
-            exit_after_commit: Some(2),
-            commit_interval_ns: Some(3600 * S),
-            mount_read_only: false,
-        };
-        assert_eq!(
-            args(&["exit_after_commit", "2", "commit_interval_s", "3600"]),
-            Ok(both)
-        );
-        assert_eq!(
-            args(&["commit_interval_s", "3600", "exit_after_commit", "2"]),
-            Ok(both)
-        );
-        assert_eq!(
-            args(&["exit_after_commit", "3"]).map(|a| a.exit_after_commit),
-            Ok(Some(3))
-        );
-        for bad in [
-            &["commit_interval_s", "0"][..],
-            &["commit_interval_s"],
-            &["commit_interval_s", "soon"],
-            &["commit_interval_s", "-5"],
-            &["commit_interval_s", "1.5"],
-            // Seconds past what nanoseconds hold.
-            &["commit_interval_s", "18446744073709551615"],
-            &["commit_interval_s", "3600", "commit_interval_s", "60"],
-            &["commit_interval_s", "3600", "exit_after_commit"],
-            &["exit_after_commit", "0"],
-            &["exit_after_commit"],
-            &["exit_after_commit", "2", "exit_after_commit", "2"],
-            &["exit_after_commit", "2", "commit_interval_s", "0"],
-            &["sometimes", "1"],
-        ] {
-            assert!(args(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    /// `mount_read_only` (6I-10): a word alone, at most once, anywhere among the others.
-    #[test]
-    fn mount_read_only_arg() {
-        const S: u64 = 1_000_000_000;
-        assert_eq!(args(&[]).map(|a| a.mount_read_only), Ok(false));
-        assert_eq!(
-            args(&["mount_read_only"]),
-            Ok(TestArgs {
-                mount_read_only: true,
-                ..TestArgs::default()
-            })
-        );
-        let all = TestArgs {
-            exit_after_commit: Some(2),
-            commit_interval_ns: Some(60 * S),
-            mount_read_only: true,
-        };
-        for order in [
-            &[
-                "mount_read_only",
-                "exit_after_commit",
-                "2",
-                "commit_interval_s",
-                "60",
-            ][..],
-            &[
-                "exit_after_commit",
-                "2",
-                "mount_read_only",
-                "commit_interval_s",
-                "60",
-            ],
-            &[
-                "exit_after_commit",
-                "2",
-                "commit_interval_s",
-                "60",
-                "mount_read_only",
-            ],
-        ] {
-            assert_eq!(args(order), Ok(all), "{order:?}");
-        }
-        for bad in [
-            &["mount_read_only", "mount_read_only"][..],
-            &["mount_read_only", "1"],
-            &["mount_read_only", "yes"],
-            &["exit_after_commit", "mount_read_only"],
-            &["mount_read_only", "exit_after_commit"],
-            &["mount_read_only", "commit_interval_s", "0"],
-            &["read_only"],
-        ] {
-            assert!(args(bad).is_err(), "{bad:?}");
-        }
-    }
-}
+mod tests;

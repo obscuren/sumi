@@ -606,14 +606,14 @@ Degraded starts normally, and so does a read-only pool, with the system-wide
 read-only warning (owner ruling Q5, 2026-12-19); Shift on a read-only pool
 opens rescue as `Asked` with read-only access. The module documents how
 `NoPool`, `OpenError`, the Q3 states and the startup wires map onto
-`Storage`, including the wires 6J-3 to 6J-5 will add: a serving `kurafsd`
-that reports Q3 `Stopped` or `Unavailable` (6J-4a will send
-`Stopped(Failed)`, the pool failed while serving) is `ServiceFailed`, not
-`NoSafeRoot`, whose cause would hold the disk (the contract names no state
-for it); `STARTUP_KEY` `NoKeyboard` will be not held (owner ruling Q4);
-`STARTUP_STATE` `Pending` will wait and a timeout will be `ServiceFailed`;
-the 6J-5 wire will carry a `Storage` code classified in `kurafsd` next to
-`decide::no_pool` (which 6J-4a will rename `decide::classify`).
+`Storage`, including the startup wires: a serving `kurafsd` that reports
+Q3 `Stopped` or `Unavailable` (6J-4a sends `Stopped(Failed)`, the pool
+failed while serving) is `ServiceFailed`, not `NoSafeRoot`, whose cause
+would hold the disk (the contract names no state for it); `STARTUP_KEY`
+`NoKeyboard` (6J-3, to come) will be not held (owner ruling Q4);
+`STARTUP_STATE` `Pending` waits and a timeout is `ServiceFailed`;
+the classification lives in `kurafsd`'s `decide::classify` (6J-4a), whose
+`STARTUP_STATE` report the caller maps variant by variant.
 `Access::of` gives what rescue may do: Unavailable, Stopped (both guards, no
 safe root, a damaged pool, so nothing is formatted over a damaged source),
 Unknown after a failed service, Uncertain (unreadable media, a damaged
@@ -664,6 +664,49 @@ eligibility must never treat it as blank. Nothing calls the crate
 yet: init, `rescue` and `kurafsd` will in the next 6J steps. The names
 `sumi-rescue`, `rescue` and `rescued` are approved (owner ruling Q2,
 2026-12-19: the defaults; docs/names.md).
+
+6J-4a storage report (recovery spec "Storage report"; R96, K9):
+`kurafsd` tells `init` how its start ended. The wire: `StartupState`
+(`storage::STARTUP_STATE`, 0x1103, a bare header, no handles) on a
+storage connection, answered `StorageReport` under the same ordinal, two
+fixed bytes and no text: `Pending` (1; never sent today), `Mounted` (2;
+Healthy, Degraded or ReadOnly, the `PoolState` bytes), `NoPool` (3;
+NoDevice, Blank, NoPartition, NoLabel, Unsupported) or `Stopped` (4;
+Unreadable, BadPartitionTable, Damaged, ActiveGuard, AmbiguousGuard,
+NoSafeRoot, Failed); every other byte, a non-`OK` status or a byte more is
+`BAD_MESSAGE`. The classes line up one to one with `sumi-rescue`'s
+`Storage` (6J-2; `Stopped(Failed)` is `ServiceFailed`), which `kurafsd` does
+not depend on; `sumi-rescue`'s startup docs give the variant-by-variant
+mapping, and `NoPool(NoLabel)` and `NoPool(Unsupported)` may still front a
+pool (uncertain access there, never blank). `decide::classify` maps every
+`NoPool` variant; two are new: `Guard(Replay)`, a pool open refused at
+one of the two purge guard blocks (`decide::opened`, by
+`fence_blocks` of the partition), after the read-write start's guard
+replay did not run (read-only mount: ActiveGuard), could not read
+(ActiveGuard) or ran or refused its evidence (AmbiguousGuard); and
+`Replay(Error)`, a replay that refused while the guards read clear
+(AmbiguousGuard, or Unreadable for a disk error), which was `Disk`
+before. Behaviour: a start that opens no pool never exits now. A
+transient failure (`/dev/blk0` there but not opened, a disk error, a
+replay that could not read) is tried again from the device's open,
+5 tries in all, 100 ms after the first and doubling (`next_step`); then,
+or at once for a definite failure, `kurafsd` stays up in the no-pool
+state (R96, its line unchanged) or the stopped state, logging
+`blk0: {why}; storage stopped ({cause}, {n} of 5 tries); nothing to log
+in to until the rescue console` once. Both states serve alike
+(`report::Unmounted`): the publish opens, a storage connection on the
+storage node answering `StartupState` (any other request there `IO`),
+and `IO` for every other open and request. A served pool answers
+`Mounted` from `Fs::state`, or `Stopped(Failed)` if it failed. Guest
+expectations: none change. The no-pool boot's lines are untouched; the
+fenced boots (`kura_fence_check`) still find `blk0: pool: Damaged(Damage
+{ addr: N,` in the new line, and no check expected the old `stopping (a
+restart tries again)` or a `kurafsd` restart. Tests: `sumi-proto`
+`storage::report::tests` (6), `kurafsd` `decide::tests::start` (4) and
+`report::tests` (5); 17 mutations of the decisions each fail a test.
+Gaps: `init` does not ask yet (6J-5); the in-process retries have no
+guest test; a failure after the open (homes on a failed pool, the loop)
+still exits 5 and restarts.
 
 ### Owner rulings 2026-12-19 (6J–6M questions)
 

@@ -11,16 +11,24 @@
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
 //!    `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
 //!    its last commit (read-only with the test argument `mount_read_only`): `pool on blk0 at
-//!    commit {n}`. Only without a Kura disk (rulings R73,
-//!    R96; `decide::no_pool`): no `/dev/blk0` within the wait, a blank disk (no partition
-//!    table), no Kura partition, no Kura pool or one of another version, there is no pool in
-//!    RAM: it logs `no Kura pool on blk0 ({why}); nothing to log in to until the rescue
-//!    console`, stays up and answers every open below its nodes and every request `IO`
-//!    (`conn::NoPool`; its supervisor's publish opens are accepted, so every mount stays bound
-//!    and nothing hangs: `init` finds no second stage at once and starts nothing more, and the
-//!    log screen, in front, shows the line). Any other failure (a busy or refused `/dev/blk0`,
-//!    a damaged partition table, a disk error, a damaged pool) may hide a pool that is there:
-//!    it is logged and it exits with 5, and its restart tries again.
+//!    commit {n}`. A read-write start first runs the purge guard replay (`purge::resume`).
+//!    A start that gives no pool stays up without one, in one of two states served alike
+//!    (6J-4a; `decide::classify`, `report.rs`): it answers every open below its nodes and
+//!    every request `IO` (`conn::NoPool`; its supervisor's publish opens are accepted, so
+//!    every mount stays bound and nothing hangs: `init` finds no second stage at once and
+//!    starts nothing more, and the log screen, in front, shows the line), but for the storage
+//!    report on a storage connection. **No pool** (rulings R73, R96): no `/dev/blk0` within
+//!    the wait, a blank disk (no partition table), no Kura partition, no Kura pool or one of
+//!    another version; there is no pool in RAM: it logs `no Kura pool on blk0 ({why});
+//!    nothing to log in to until the rescue console`. **Stopped**: anything else, which may
+//!    hide a pool that is there (a busy or refused `/dev/blk0`, a disk error, a damaged
+//!    partition table, a damaged pool, no safe root, a purge guard that is not clear). A
+//!    transient failure (the device not opened, a disk error, a guard replay that could not
+//!    read) is first tried again from the device's open, `decide::OPEN_TRIES` (5) times in
+//!    all, 100 ms after the first try and doubling (`decide::next_step`); then, or at once
+//!    for a definite one, it logs `blk0: {why}; storage stopped ({cause}, {n} of 5 tries);
+//!    nothing to log in to until the rescue console` once. Before 6J-4a it exited with 5
+//!    and its restart tried again.
 //! 2. **Homes at start.** Every missing home of root and of each person in the `etc`
 //!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
 //!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made
@@ -31,8 +39,9 @@
 //!    directory, as in a pool with an empty `sys`, the node's open is refused with `NOT_FOUND`
 //!    and the rest is served), `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s:
 //!    phase 7.6) and `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on
-//!    it, `init` sends `OpenStorage { name }` with the server end of a new channel for each
-//!    service with `storage = own`; `kurafsd` makes the `Service` volume `service/NAME`
+//!    it, `StartupState` answers the storage report (6J-4a: `Mounted` with the shown public
+//!    state, `report::mounted`), and `init` sends `OpenStorage { name }` with the server end
+//!    of a new channel for each service with `storage = own`; `kurafsd` makes the `Service` volume `service/NAME`
 //!    (`0/0/0o700`) if it is missing and serves the end as a node connection on that volume's
 //!    root
 //!    (`Server::adopt_node`, trusted as `home` is: `init` gives the client end to `nsd` as an
@@ -118,8 +127,9 @@
 //! health turns wait for a writable pool, as before.
 //!
 //! Exit codes: 0 the test argument's stop, or a `STOP`; 1 a bootstrap handle is missing; 2 a
-//! bad argument; 3 no port, timer or server; 4 the port failed; 5 the pool failed or did not
-//! open, or the last commit failed.
+//! bad argument; 3 no port, timer or server; 4 the port failed; 5 the pool failed after it
+//! opened (while serving, or making the homes at start), or the last commit failed. A pool
+//! that did not open is no exit (item 1).
 
 #[cfg(any(test, target_os = "sumi"))]
 mod admins;
@@ -138,6 +148,8 @@ mod maintenance;
 #[cfg(target_os = "sumi")]
 mod mount;
 mod open;
+#[cfg(any(test, target_os = "sumi"))]
+mod report;
 #[cfg(target_os = "sumi")]
 mod serve;
 mod versions;
@@ -156,7 +168,7 @@ fn main() -> std::process::ExitCode {
     use crate::conn::Kurafsd;
     use crate::decide::{TestArgs, test_args};
     use crate::maintenance::dispatch::Maintenance;
-    use crate::mount::{NotMounted, TEST_MARKER, homes, mount, now, pool_file, read_clock};
+    use crate::mount::{TEST_MARKER, homes, mount, now, pool_file, read_clock};
     use crate::open::OPENS_PER_APP;
     use crate::serve::{KEY_LIFECYCLE, Serving, run, serve_no_pool};
     use crate::versions::VersionStore;
@@ -185,8 +197,7 @@ fn main() -> std::process::ExitCode {
     read_clock(log);
     let mut fs = match mount(log, mount_read_only) {
         Ok(fs) => fs,
-        Err(NotMounted::NoPool) => return serve_no_pool(log, outgoing),
-        Err(NotMounted::Failed) => return ExitCode::from(5),
+        Err(report) => return serve_no_pool(log, outgoing, report),
     };
     if let Some(ns) = commit_interval_ns {
         fs.set_commit_interval(ns);

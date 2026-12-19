@@ -1,21 +1,24 @@
 //! The start (crate docs, items 1 and 2): the wall clock read once, the pool on `/dev/blk0`'s
 //! Kura partition opened read-write or, with `mount_read_only`, read-only (and then opted in to
-//! keeping its findings in memory), the files read from it, the homes made at start, and who
-//! gets Damage alerts (`privd`'s policy, `admins.rs`).
+//! keeping its findings in memory), with bounded retries of a transient failure and the
+//! report of a start that gave no pool (6J-4a, `decide::next_step`), the files read from it,
+//! the homes made at start, and who gets Damage alerts (`privd`'s policy, `admins.rs`).
 
 use std::process::ExitCode;
 use std::time::SystemTime;
 
+use sumi_kurafs::format::history::fence_blocks;
 use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
-use sumi_kurafs::{Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ};
+use sumi_kurafs::{BLOCK, Disk, Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ};
 use sumi_kurafs_serve::{Fs, SkelEntry};
 use sumi_proto::Status;
+use sumi_proto::storage::StorageReport;
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{Handle, deadline_after, debug_format, debug_write, handle_close, ns};
 
 use crate::admins::Admins;
 use crate::blk::{BlkDisk, open_blk0};
-use crate::decide::{NoPool, no_pool};
+use crate::decide::{NoPool, OPEN_TRIES, Replay, Step, next_step, opened};
 
 const SECOND: u64 = 1_000_000_000;
 /// How long `/dev/blk0` may take to appear.
@@ -37,6 +40,8 @@ const SYSTEM_OWNER: Owner = Owner {
     gid: 0,
     mode: 0o755,
 };
+/// The end of the line a start that gave no pool logs (R96; 6J-4a).
+const UNTIL_RESCUE: &str = "nothing to log in to until the rescue console";
 /// The test argument's marker file (ruling R62), below the volume `var`.
 pub const TEST_MARKER: [&str; 3] = ["state", "kurafsd", "test-exit"];
 
@@ -75,41 +80,51 @@ pub fn read_clock(log: Handle) {
     let _ = SystemTime::now();
 }
 
-/// How the start ended when it did not give a pool.
-pub enum NotMounted {
-    /// No Kura disk (R73, R96): serve the no-pool state.
-    NoPool,
-    /// Anything else, which may hide a pool that is there: exit 5, and the restart tries again.
-    Failed,
-}
-
 /// The pool, in `Fs`, read-only when `read_only` (the test argument), with its line logged;
-/// else why not, logged (crate docs, item 1). A read-only mount keeps its findings in memory
-/// only (crate docs).
-pub fn mount(log: Handle, read_only: bool) -> Result<Fs<PoolDisk>, NotMounted> {
+/// else the report of the start that gave none, its cause logged once (crate docs, item 1). A
+/// transient failure is tried again a bounded number of times first (`decide::next_step`). A
+/// read-only mount keeps its findings in memory only (crate docs).
+pub fn mount(log: Handle, read_only: bool) -> Result<Fs<PoolDisk>, StorageReport> {
     let mode = if read_only {
         Mode::ReadOnly
     } else {
         Mode::ReadWrite
     };
-    let pool = match open_disk_pool(mode) {
-        Ok(pool) => pool,
-        Err((no, why)) if no_pool(no) => {
-            let _ = debug_format(
-                log,
-                format_args!(
-                    "no Kura pool on blk0 ({why}); nothing to log in to until the rescue console"
-                ),
-            );
-            return Err(NotMounted::NoPool);
+    let mut tries = 0;
+    let pool = loop {
+        let (no, why) = match open_disk_pool(mode) {
+            Ok(pool) => break pool,
+            Err(failed) => failed,
+        };
+        tries += 1;
+        let report = match next_step(no, tries) {
+            Step::Retry(ns) => {
+                sumi_rt::supervise::sleep(ns);
+                continue;
+            }
+            Step::Give(report) => report,
+        };
+        match report {
+            StorageReport::NoPool(_) => {
+                let _ = debug_format(
+                    log,
+                    format_args!("no Kura pool on blk0 ({why}); {UNTIL_RESCUE}"),
+                );
+            }
+            StorageReport::Stopped(cause) => {
+                let _ = debug_format(
+                    log,
+                    format_args!(
+                        "blk0: {why}; storage stopped ({}, {tries} of {OPEN_TRIES} tries); \
+                         {UNTIL_RESCUE}",
+                        cause.word()
+                    ),
+                );
+            }
+            // Not given by `classify`.
+            StorageReport::Pending | StorageReport::Mounted(_) => {}
         }
-        Err((_, why)) => {
-            let _ = debug_format(
-                log,
-                format_args!("blk0: {why}; stopping (a restart tries again)"),
-            );
-            return Err(NotMounted::Failed);
-        }
+        return Err(report);
     };
     let n = pool.last_commit();
     let ro = if pool.mode() == Mode::ReadOnly {
@@ -132,7 +147,7 @@ pub fn mount(log: Handle, read_only: bool) -> Result<Fs<PoolDisk>, NotMounted> {
 }
 
 /// The pool on `/dev/blk0`'s Kura partition, in `mode`; else why not, with words for the
-/// log ([`no_pool`] decides what that means).
+/// log (`decide::classify` decides what that means).
 fn open_disk_pool(mode: Mode) -> Result<Pool<PoolDisk>, (NoPool, String)> {
     let channel = open_blk0(BLK_WAIT_NS)
         .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
@@ -147,23 +162,33 @@ fn open_disk_pool(mode: Mode) -> Result<Pool<PoolDisk>, (NoPool, String)> {
     };
     let mut part = Partition::new(disk, start, len)
         .map_err(|e| (NoPool::Partition, format!("Kura partition: {e:?}")))?;
+    // The two purge guards of a pool that fills its partition (as every pool is made): a
+    // damaged block there is a guard that is not clear (`decide::opened`).
+    let guards = fence_blocks(part.size() / BLOCK as u64);
     // A malformed maintenance sector must keep the original open error
     // and its address. Never continue a failed recovery via a normal open.
     // A read-only mount writes nothing: it resumes no recovery, and a
     // pool that needs one refuses its open.
-    if mode == Mode::ReadWrite
-        && let Err(e) = sumi_kurafs::purge::resume(&mut part)
-    {
-        let why = Pool::open(&mut part, Mode::ReadOnly).err();
-        if let Some(why) = why {
-            return Err((NoPool::Open(why), format!("pool: {why:?}")));
+    let replay = if mode == Mode::ReadWrite {
+        match sumi_kurafs::purge::resume(&mut part) {
+            Ok(_) => Replay::Ran,
+            Err(e) => {
+                let why = Pool::open(&mut part, Mode::ReadOnly).err();
+                if let Some(why) = why {
+                    let no = opened(why, guards, Replay::Refused(e));
+                    return Err((no, format!("pool: {why:?}")));
+                }
+                return Err((
+                    NoPool::Replay(e),
+                    format!("pool: maintenance recovery refused: {e:?}"),
+                ));
+            }
         }
-        return Err((
-            NoPool::Disk,
-            format!("pool: maintenance recovery refused: {e:?}"),
-        ));
-    }
-    Pool::open(PoolDisk::new(part), mode).map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
+    } else {
+        Replay::NotRun
+    };
+    Pool::open(PoolDisk::new(part), mode)
+        .map_err(|e| (opened(e, guards, replay), format!("pool: {e:?}")))
 }
 
 /// Every missing home made (crate docs, item 2), with the skeleton it was made from: how many

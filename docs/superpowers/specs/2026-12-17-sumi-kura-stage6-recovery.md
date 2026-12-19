@@ -127,6 +127,21 @@ Apply the [purge interlock and sequence](2026-12-15-sumi-kura-purge-recovery.md#
 
 Use [K1 and the other Kura invariants](../../invariants.md#16-kura-phase-10). Preserve blind-slot and uncertain-map holds. An unreadable retained root forbids using an incomplete walk to authorize writes. A successful read of a subtree does not clear a stop. A proven blank new destination is a separate provisioning case.
 
+### Storage report
+
+Status (6J-4a): `kurafsd` reports how its start ended, so `init` can choose rescue without the storage service having to start successfully. On a storage connection (`/admin/kurafs-storage`, only in `init`'s view, K9) `StartupState` (`sumi_proto::storage`, ordinal 0x1103, no body and no handles) is answered with a `StorageReport`: two fixed bytes, an outcome and its detail, with no text.
+
+| Outcome | Byte | Details |
+|---|---|---|
+| Pending | 1 | 0 only. Never sent today; a client holds it until it has an answer. |
+| Mounted | 2 | 1 Healthy, 2 Degraded, 3 ReadOnly (the public pool state's bytes) |
+| NoPool | 3 | 1 NoDevice, 2 Blank, 3 NoPartition, 4 NoLabel, 5 Unsupported |
+| Stopped | 4 | 1 Unreadable, 2 BadPartitionTable, 3 Damaged, 4 ActiveGuard, 5 AmbiguousGuard, 6 NoSafeRoot, 7 Failed |
+
+Any other byte, a status other than `OK`, or a longer body is refused (`BAD_MESSAGE`). The classes match the rescue model's `Storage` (6J-2). NoPool is the no-pool state of R73 and R96: no device after the wait, no partition table, no Kura partition, no pool label, or an unknown format. Stopped covers every other failure, any of which may hide a pool. A purge guard that is not clear is reported by the read-write start's guard replay. If the replay did not run (a read-only mount) or could not read the disk, the guard is ActiveGuard. If the replay ran, or rejected its evidence, the guard is AmbiguousGuard. A served pool reports Mounted with its shown state, or Stopped with Failed once it has failed. A client that gets no answer counts the service as Failed.
+
+`kurafsd` retries transient failures before it reports: a device that is present but does not open, a disk error, or a replay that could not read. It makes 5 attempts in one process, waiting 100 ms after the first and doubling each time. Definite failures are reported at once. After any failure to open a pool, `kurafsd` stays up and logs the cause once. Every open and request below its nodes gets `IO`, apart from the storage connection that carries the report, so nothing waits on the pool. It no longer exits and restarts in a loop.
+
 ## Menu and confirmation
 
 Show cause, device, pool, access mode, last verified information when available and actions currently safe. Keep unavailable actions visible with a reason. Support keyboard navigation, cancel, progress and an accessible shell with identical gates.

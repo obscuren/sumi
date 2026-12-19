@@ -1,7 +1,8 @@
 //! The wire: the requests on each connection ([`Kurafsd`], the `sumi_rt::serve::Handler`).
 //! What a connection reaches and as whom ([`Conn`]), and the opens that make one, are
-//! `open.rs`'s (host-compiled, item 7). See the crate docs for the rules. Without a Kura pool
-//! the handler is [`NoPool`] (R96): every request on every node answers `IO`.
+//! `open.rs`'s (host-compiled, item 7). See the crate docs for the rules. Without a served pool
+//! the handler is [`NoPool`] (R96; 6J-4a): the storage report on a storage connection, and
+//! `IO` for every other request on every node.
 
 use std::collections::BTreeMap;
 
@@ -17,16 +18,18 @@ use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::homes::{MAKE_HOME, MakeHome, RECONCILE, REMOVE_HOME, RemoveHome};
 use sumi_proto::kura;
 use sumi_proto::storage::{
-    OPEN_DESKTOP, OPEN_LIMITED, OPEN_STORAGE, OpenDesktop, OpenLimited, OpenStorage,
+    OPEN_DESKTOP, OPEN_LIMITED, OPEN_STORAGE, OpenDesktop, OpenLimited, OpenStorage, REPORT_LEN,
+    STARTUP_STATE, StorageReport,
 };
-use sumi_proto::{BAD_MESSAGE, IO, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kind};
+use sumi_proto::{BAD_MESSAGE, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kind};
 use sumi_ramfs::{PAGE, Who, heap_room, needs_heap_room};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{Error, Handle, MsgInfo, debug_format, handle_close, vmo_create_charged, vmo_freeze};
 
 use crate::mount::{PoolDisk, now};
-use crate::open::{At, Conn, OpenArgs, no_pool_open, storage_node};
+use crate::open::{At, Conn, OpenArgs, storage_node};
+use crate::report::{Answer, Unmounted, mounted, startup_state};
 use crate::versions::{VersionStore, fill};
 pub mod recover;
 
@@ -279,8 +282,9 @@ impl Kurafsd {
         status(header, done.and_then(|r| r))
     }
 
-    /// A storage connection's request (Task 11): `OPEN_STORAGE` with its one handle (closed on
-    /// any refusal), anything else `UNSUPPORTED`. Holding the connection is the authority
+    /// A storage connection's request (Task 11): `STARTUP_STATE` (6J-4a: the report, no
+    /// handles), `OPEN_STORAGE` with its one handle (closed on any refusal), anything else
+    /// `UNSUPPORTED`. Holding the connection is the authority
     /// (N10). The volume `service/NAME` is made only if it is missing, a change through
     /// `with_room`; opening one that is there changes nothing (no commit comes of it). The end
     /// then waits in `adopting` for [`Kurafsd::adopt_storage`], which answers (`None` here).
@@ -291,6 +295,15 @@ impl Kurafsd {
         msg: &[u8],
         handles: &[Handle],
     ) -> Option<Reply> {
+        // The storage report (6J-4a): how the start ended, here the served pool's state.
+        if header.ordinal == STARTUP_STATE {
+            close(handles);
+            let report = mounted(self.fs.state());
+            return Some(match startup_state(msg, handles.len(), report) {
+                Ok(report) => report_reply(header, report),
+                Err(s) => Reply::status(header, s),
+            });
+        }
         if header.ordinal == OPEN_DESKTOP {
             let (request, end) = match (OpenDesktop::decode(msg), handles) {
                 (Ok(request), &[end]) => (request, end),
@@ -1117,11 +1130,13 @@ impl Handler for Kurafsd {
     }
 }
 
-/// The handler of the no-pool state (R96): the supervisor's publish opens are accepted
-/// ([`no_pool_open`]), so the mounts stay bound; every other open and every request answers
-/// `IO` at once (handles closed unread), so nothing waits on the pool that is not there:
-/// `init`'s wait for `/sys/etc/services.conf` ends on the first answer.
-pub struct NoPool;
+/// The handler of the no-pool state (R96) and the stopped state (6J-4a): the supervisor's
+/// publish opens are accepted (`open::no_pool_open`), so the mounts stay bound; a storage
+/// connection on the storage node answers `StartupState` with the report (`report.rs`); every
+/// other open and every other request answers `IO` at once (handles closed unread), so nothing
+/// waits on the pool that is not served: `init`'s wait for `/sys/etc/services.conf` ends on
+/// the first answer.
+pub struct NoPool(pub Unmounted);
 
 impl Handler for NoPool {
     /// Every flag, as with a pool: a write open is answered `IO`, not refused for its flags.
@@ -1130,7 +1145,7 @@ impl Handler for NoPool {
     }
 
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        no_pool_open(&OpenArgs {
+        self.0.open(&OpenArgs {
             from: open.from,
             conn: open.conn,
             path: open.path,
@@ -1140,11 +1155,23 @@ impl Handler for NoPool {
         })
     }
 
-    fn request(&mut self, _: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
         close(handles);
-        Some(match Header::decode(msg) {
-            Ok(header) => Reply::status(&header, IO),
-            Err(_) => Reply::status(&Header::new(0), BAD_MESSAGE),
+        let Ok(header) = Header::decode(msg) else {
+            return Some(Reply::status(&Header::new(0), BAD_MESSAGE));
+        };
+        Some(match self.0.request(conn, &header, msg, handles.len()) {
+            Answer::Report(report) => report_reply(&header, report),
+            Answer::Status(status) => Reply::status(&header, status),
         })
     }
+
+    fn closed(&mut self, conn: u64) {
+        self.0.closed(conn);
+    }
+}
+
+/// The reply that carries `report` under `header` (`StorageReport`, two bytes of body).
+fn report_reply(header: &Header, report: StorageReport) -> Reply {
+    reply_with(header, HEADER_LEN + REPORT_LEN, |b| report.encode(b))
 }

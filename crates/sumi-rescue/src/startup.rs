@@ -18,7 +18,7 @@
 //! | a purge guard active (purge interlock) | [`Storage::ActiveGuard`] |
 //! | guards that disagree or do not read, invalid replay evidence | [`Storage::AmbiguousGuard`] |
 //! | `Open(NoSuchRoot)` | [`Storage::NoSafeRoot`] |
-//! | the storage service did not start, crashed or timed out; a serving `kurafsd` that reports Q3 `Stopped` or `Unavailable` (6J-4a's `report::mounted` will send both as `Stopped(Failed)`: the pool or its device failed while serving) | [`Storage::ServiceFailed`] |
+//! | the storage service did not start, crashed or timed out; a serving `kurafsd` that reports Q3 `Stopped` or `Unavailable` (`kurafsd`'s `report::mounted` sends both as `Stopped(Failed)`: the pool or its device failed while serving) | [`Storage::ServiceFailed`] |
 //! | Q3 `ReadOnly`, `Degraded`, `Healthy` | the variant of that name |
 //!
 //! A pool that fails while serving is not evidence of a missing device or of no safe root: it
@@ -32,15 +32,23 @@
 //! hold a pool, so [`Storage::NoLabel`] is uncertain access: never browsed, formatted or
 //! erased.
 //!
-//! The startup wires, which 6J-3 to 6J-5 add, will map in the same way:
+//! The `STARTUP_STATE` wire (sumi-proto `storage::report`, 6J-4a) carries the
+//! `StorageReport` that `kurafsd`'s `decide::classify` (user-std/kurafsd/src/decide.rs)
+//! builds from the rows above, so the classification has one home. The caller maps it
+//! variant by variant, never by the wire's outcome group: `NoPool(NoLabel)` and
+//! `NoPool(Unsupported)` may still front a pool (uncertain access here), and a wire `Stopped`
+//! is not always [`crate::Access::Stopped`].
 //!
-//! - `STARTUP_KEY`: `NoKeyboard` is [`Shift::NotHeld`] (owner ruling Q4): no keyboard, no
-//!   intentional entry; the automatic fallback still applies.
-//! - `STARTUP_STATE`: while storage reports `Pending`, the caller waits and does not call
-//!   [`decide`]; a wait that runs out is [`Storage::ServiceFailed`].
-//! - The 6J-5 wire will carry a [`Storage`] code, classified in `kurafsd` next to
-//!   `decide::no_pool` (which 6J-4a will rename `decide::classify`;
-//!   user-std/kurafsd/src/decide.rs), so the classification has one home.
+//! - `Pending`: the caller waits and does not call [`decide`]; a wait that runs out is
+//!   [`Storage::ServiceFailed`].
+//! - `Mounted(state)`: the Q3 variant of that name.
+//! - `NoPool(class)`: the [`Storage`] variant of the same name.
+//! - `Stopped(Failed)`: [`Storage::ServiceFailed`]; any other `Stopped(cause)`: the
+//!   [`Storage`] variant of the same name.
+//!
+//! The `STARTUP_KEY` wire (6J-3, still to come) will map `NoKeyboard` to [`Shift::NotHeld`]
+//! (owner ruling Q4): no keyboard, no intentional entry; the automatic fallback still
+//! applies.
 
 use crate::cause::Cause;
 
