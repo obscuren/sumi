@@ -4444,3 +4444,147 @@ fn shutdown_messages_round_trip() {
         );
     }
 }
+
+/// Phase 11 milestone 1: the frame protocol on `/dev/net0`.
+#[test]
+fn netdev_messages_round_trip() {
+    use crate::netdev::{
+        self, AttachPool, Frame, GetInfo, Info, Link, MAX_BATCH, PostRx, Received, Sent, Transmit,
+    };
+    assert_eq!(
+        [
+            netdev::GET_INFO,
+            netdev::ATTACH_POOL,
+            netdev::POST_RX,
+            netdev::TRANSMIT,
+            netdev::RECEIVED,
+            netdev::SENT,
+            netdev::LINK
+        ],
+        [0x1600, 0x1601, 0x1602, 0x1603, 0x1610, 0x1611, 0x1612]
+    );
+    assert_eq!(MAX_BATCH, 64);
+    assert_eq!(netdev::NODE, "net");
+    check_message!(1600, GetInfo, GetInfo);
+    check_message!(
+        1601,
+        Info,
+        Info {
+            mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+            mtu: 1500,
+            link_up: true,
+            rx_frames: 7,
+            tx_frames: u64::MAX,
+            rx_dropped: 1,
+        }
+    );
+    check_message!(
+        1602,
+        AttachPool,
+        AttachPool {
+            slot_size: 2048,
+            slots: 16
+        }
+    );
+    assert_eq!(AttachPool::HANDLES, 1);
+    let slots: Vec<u32> = (0..MAX_BATCH as u32).collect();
+    let frames: Vec<Frame> = (0..MAX_BATCH as u32)
+        .map(|slot| Frame {
+            slot,
+            len: 60 + slot as u16,
+        })
+        .collect();
+    for (seed, n) in [(1603, 1), (1604, MAX_BATCH)] {
+        check_message!(
+            seed,
+            PostRx,
+            PostRx {
+                slots: slots[..n].to_vec()
+            }
+        );
+        check_message!(
+            seed + 10,
+            Transmit,
+            Transmit {
+                frames: frames[..n].to_vec()
+            }
+        );
+        check_message!(
+            seed + 20,
+            Received,
+            Received {
+                frames: frames[..n].to_vec()
+            }
+        );
+        check_message!(
+            seed + 30,
+            Sent,
+            Sent {
+                slots: slots[..n].to_vec()
+            }
+        );
+    }
+    check_message!(1640, Link, Link { up: false });
+    check_message!(1641, Link, Link { up: true });
+}
+
+/// A list is 1 to `MAX_BATCH` entries: an empty or longer one is refused by the encoder, and a
+/// count outside that range by the decoder; a frame's length is not range-checked here (the
+/// driver checks it against its slot).
+#[test]
+fn netdev_lists_are_bounded() {
+    use crate::netdev::{Frame, MAX_BATCH, PostRx, Received, Sent, Transmit};
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let slots: Vec<u32> = (0..=MAX_BATCH as u32).collect();
+    let frames: Vec<Frame> = slots.iter().map(|&slot| Frame { slot, len: 0 }).collect();
+    assert_eq!(PostRx { slots: vec![] }.encode(&mut buf), Err(BAD_MESSAGE));
+    assert_eq!(
+        PostRx {
+            slots: slots.clone()
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(Sent { slots: vec![] }.encode(&mut buf), Err(BAD_MESSAGE));
+    assert_eq!(
+        Transmit { frames: vec![] }.encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        Received {
+            frames: frames.clone()
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    // A hand-made PostRx claiming 65 slots (and carrying them) is refused by the decoder, as
+    // is one claiming 0.
+    let n = PostRx {
+        slots: slots[..MAX_BATCH].to_vec(),
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let mut long = buf[..n].to_vec();
+    long[HEADER_LEN] = (MAX_BATCH + 1) as u8;
+    long.extend_from_slice(&64u32.to_le_bytes());
+    assert_eq!(PostRx::decode(&long), Err(BAD_MESSAGE));
+    let mut zero = buf[..HEADER_LEN + 1].to_vec();
+    zero[HEADER_LEN] = 0;
+    assert_eq!(PostRx::decode(&zero), Err(BAD_MESSAGE));
+    // Any length round-trips.
+    let n = Transmit {
+        frames: vec![Frame {
+            slot: 3,
+            len: u16::MAX,
+        }],
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(
+        Transmit::decode(&buf[..n]).unwrap().frames,
+        vec![Frame {
+            slot: 3,
+            len: u16::MAX
+        }]
+    );
+}
