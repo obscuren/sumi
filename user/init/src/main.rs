@@ -45,7 +45,10 @@
 //!    start, the second stage's read or a boot ask waits for a service (the storage ask as
 //!    long as `kurafsd` answers `Pending`: `sumi_supervise::boot`) `init` goes on serving
 //!    `/boot`, which `kurafsd` reads as it starts ([`serve_until`]); every other packet,
-//!    children's exits included, waits for the loop.
+//!    children's exits included, waits for the loop. Each normal start of `kurafsd` gets the
+//!    boot latch (KuraFS 6L-2b, `sumi_supervise::latch`), a memory object made once here and
+//!    kept for the whole boot, writable until a start records the system it serves, so a
+//!    restart serves the same system.
 //! 7. Watches the whole machine's use (phase 7.8 Task 1, pre-flight A7): every
 //!    [`USAGE_LOOK_NS`] it reads the root job's usage and cap, and logs
 //!    `root job uses <u> of its <l> frames, <f> free` the first time and whenever the usage
@@ -622,6 +625,19 @@ fn main() -> i64 {
     #[cfg(not(feature = "desktop-tests"))]
     let inner = sumi_rt::supervise::NoHooks;
     let mut hooks = graphical::Startup::new(inner, &mut nodes, log, graphical.is_some());
+    // The boot latch (KuraFS 6L-2b): one memory object for the whole boot, kept here and
+    // never closed, in which the storage service's first start records the system it serves
+    // so that a restart serves the same one (`sumi_proto::storage::latch`).
+    hooks.latch = match vmo_create(sumi_proto::storage::latch::LATCH_LEN as u64) {
+        Ok(latch) => Some(latch),
+        Err(e) => {
+            let _ = debug_format(
+                log,
+                format_args!("no boot latch ({e:?}): kurafsd starts no trial"),
+            );
+            None
+        }
+    };
     let elf = |path: &str| program(&tree, path, code_authority);
     let private = |node: &str| private(&archive, node);
     let wait = |h: Handle, signals: u32, deadline_ns: u64| {

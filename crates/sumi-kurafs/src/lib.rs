@@ -86,7 +86,7 @@ pub use object::Stat;
 pub use pool::{
     FormatOptions, NAMED_SYSTEM, Pool, RewindRefusal, RootInfo, STAGED_SYSTEM_PREFIX, ServedSystem,
     StartedTrial, SystemEntry, SystemError, SystemRole, TrialChoice, TrialError, TrialMark,
-    TrialRefusal, Usage, staged_system_name, staged_system_uuid,
+    TrialRefusal, Usage, read_install_record, staged_system_name, staged_system_uuid,
 };
 pub use snapshot::timing::{
     Audit, Cadence, HealthDisposition, LiveHealth, NoticeFile, ReadOnlyWarning, Reason,

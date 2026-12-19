@@ -116,6 +116,8 @@ fn classify_every_variant() {
             NoPool::Guard(Replay::Ran),
             stopped(StopCause::AmbiguousGuard),
         ),
+        // 6L-2b: a record that names no default system.
+        (NoPool::NoSystem, stopped(StopCause::NoDefaultSystem)),
     ];
     for e in DISK_ERRORS {
         cases.push((
@@ -187,6 +189,7 @@ fn only_device_and_disk_errors_are_transient() {
         NoPool::Open(damaged(0)),
         NoPool::Guard(Replay::NotRun),
         NoPool::Guard(Replay::Ran),
+        NoPool::NoSystem,
     ];
     for e in replay_refusals() {
         definite.push(NoPool::Guard(Replay::Refused(e)));
@@ -261,4 +264,38 @@ fn a_damaged_guard_block_is_the_guard() {
     ] {
         assert_eq!(opened(e, GUARDS, Replay::NotRun), NoPool::Open(e));
     }
+}
+
+/// KuraFS 6L-2b (owner ruling 2026-12-19): the record read before anything is written stops
+/// the start only when it names no default system; a record that names one, or does not read,
+/// leaves the pool to the open, which classifies its own refusal.
+#[test]
+fn only_a_record_without_a_default_stops_before_the_open() {
+    use sumi_kurafs::{InstallRecord, TrialState};
+    let record = |default_system| InstallRecord {
+        generation: 3,
+        install: [0x49; 16],
+        default_system,
+        trial: TrialState::None,
+        provisioned: None,
+    };
+    assert_eq!(before_open(Ok(record(None))), Some(NoPool::NoSystem));
+    assert_eq!(before_open(Ok(record(Some([0xa1; 16])))), None);
+    let armed = InstallRecord {
+        trial: TrialState::Armed([0xb2; 16]),
+        ..record(Some([0xa1; 16]))
+    };
+    assert_eq!(before_open(Ok(armed)), None);
+    for e in [
+        OpenError::NotKura,
+        OpenError::Unsupported,
+        OpenError::PredatesInstallRecord,
+        damaged(0),
+        OpenError::Disk(DiskError::Io),
+    ] {
+        assert_eq!(before_open(Err(e)), None, "{e:?}");
+    }
+    let stop = classify(NoPool::NoSystem);
+    assert_eq!(stop, stopped(StopCause::NoDefaultSystem));
+    assert_eq!(next_step(NoPool::NoSystem, 1), Step::Give(stop));
 }

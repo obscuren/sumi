@@ -250,7 +250,8 @@ fn only_known_classes_decode() {
             }
         }
     }
-    assert_eq!(decoded, 15);
+    // 16 since KuraFS 6L-2b's `Stopped(NoDefaultSystem)`.
+    assert_eq!(decoded, 16);
 }
 
 /// A short or long body, another ordinal, a flag, or a status other than `OK` is refused.

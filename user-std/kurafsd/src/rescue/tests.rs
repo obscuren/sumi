@@ -291,6 +291,7 @@ fn model(report: StorageReport) -> Option<Storage> {
         StorageReport::Stopped(StopCause::AmbiguousGuard) => Storage::AmbiguousGuard,
         StorageReport::Stopped(StopCause::NoSafeRoot) => Storage::NoSafeRoot,
         StorageReport::Stopped(StopCause::Failed) => Storage::ServiceFailed,
+        StorageReport::Stopped(StopCause::NoDefaultSystem) => Storage::NoDefaultSystem,
     })
 }
 
@@ -469,6 +470,50 @@ fn the_view_refuses_every_change_with_access_denied() {
     let read = ask(&mut s, 5, &msg(|b| Read { offset: 0, len: 64 }.encode(b)));
     assert_eq!(ReadReply::decode(&read).unwrap().bytes, b"hello rescue");
     assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
+}
+
+/// KuraFS 6L-2b leaves rescue as it was: its `sys` node (`/pool/sys`) browses the volume
+/// named `sys`, whatever the record selects (a staged default) and with no default at all;
+/// nothing is consumed and nothing written.
+#[test]
+fn rescue_sys_is_still_the_volume_named_sys() {
+    for default in [Some([5; 16]), None] {
+        let opts = FormatOptions {
+            pool_uuid: POOL_UUID,
+            device_uuid: [4; 16],
+            install_uuid: [0x49; 16],
+            now_ns: NOW,
+        };
+        let mut pool = Pool::format(SimDisk::new(DISK_BYTES), &opts).unwrap();
+        let named = pool
+            .create_volume("sys", [4; 16], VolumeKind::Sealed, owner(0, 0o755), NOW)
+            .unwrap();
+        pool.create_volume(
+            &sumi_kurafs::staged_system_name(&[5; 16]),
+            [5; 16],
+            VolumeKind::Sealed,
+            owner(0, 0o755),
+            NOW,
+        )
+        .unwrap();
+        pool.commit(NOW).unwrap();
+        if let Some(d) = default {
+            pool.set_default_system(d).unwrap();
+            pool.arm_trial([4; 16]).unwrap();
+        }
+        let record = pool.install_record();
+        let pool = Pool::open(pool.into_disk(), Mode::ReadOnly).unwrap();
+        let mut s = Served::new(pool);
+        assert_eq!(s.open(&args(None, 1, "sys", NODE, None)), Ok(kind::DIR));
+        assert_eq!(
+            s.conns[&1].at,
+            At::TreeNode(sumi_kurafs_serve::Node::In {
+                vol: named,
+                obj: ROOT_OBJ
+            })
+        );
+        assert_eq!(s.fs.pool().install_record(), record);
+    }
 }
 
 /// Only the tree's nodes and the storage node are published: no homes node, no control

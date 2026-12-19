@@ -793,9 +793,15 @@ committed in the newest durable root and attached; anything else is a
 typed error, and no later rule is tried. A
 consumed trial is served only to the start that consumed it: the record
 keeps it consumed until it is promoted or replaced, and a later start,
-which consumes nothing, gets the default, so a trial boots once. Until
-6L-2b, `kurafsd` does not ask this: it still serves the volume named `sys`
-by name, and 6L-2b must refuse a no-default pool with `NoDefault`.
+which consumes nothing, gets the default, so a trial boots once. Since
+6L-2b the first `kurafsd` start of each boot asks this and serves the
+answer as `/sys`; a restart within the same boot asks
+`Pool::system_to_serve_again` instead, which serves the system the boot
+started with again from a latch `init` keeps in memory for the boot (so a
+consumed trial is served again within its boot, never in a later one:
+invariant K-L2 "Serving"). A no-default pool is not served at all: the
+start reads the record (`read_install_record`, nothing written) before it
+writes anything and stops. Nothing in this format changed.
 
 *Owner rulings 2026-12-19 (K-L2, rulings 1, 2 and 10):* a start passes the
 trial it consumed as a `StartedTrial` token (1; a rule reading the record

@@ -130,6 +130,11 @@ pub enum SystemRole {
     Trial,
     /// The record's default pointer.
     Default,
+    /// The system this boot started with, served again after a restart
+    /// although the record no longer selects it (another default named, or
+    /// another trial armed since): only [`Pool::system_to_serve_again`]
+    /// answers it (6L-2b).
+    Retained,
 }
 
 /// The sealed system a start serves.
@@ -161,7 +166,8 @@ pub enum SystemError {
     /// made before 6L-2, or one cut between `make_image`'s commit and its
     /// `set_default_system`. Nothing is served from it, not `sys` by name
     /// and not a trial, at any root; the disk must be recreated. Its
-    /// `Display` says so.
+    /// `Display` says so. `kurafsd` learns it from [`crate::read_install_record`]
+    /// before its first write and serves nothing (KuraFS 6L-2b).
     NoDefault,
 }
 
@@ -170,6 +176,7 @@ impl core::fmt::Display for SystemError {
         let role = |role: &SystemRole| match role {
             SystemRole::Trial => "trial",
             SystemRole::Default => "default",
+            SystemRole::Retained => "retained",
         };
         match self {
             SystemError::Pool(e) => write!(f, "the pool cannot answer: {e:?}"),
@@ -188,8 +195,9 @@ impl core::fmt::Display for SystemError {
             SystemError::NoDefault => f.write_str(
                 "the pool's installation record names no default system (a disk made before \
                  KuraFS 6L-2, or one cut before its default was named), so no system is served \
-                 from it, not even the volume named sys, and it must be recreated; it is left untouched, \
-                 and no tool names a default or recreates it on its own",
+                 from it, not even the volume named sys, and it must be recreated; the storage \
+                 service reads the record before it writes anything and stops there, and no tool \
+                 names a default or recreates it on its own",
             ),
         }
     }
@@ -275,6 +283,64 @@ impl<D: Disk> Pool<D> {
             return pick(SystemRole::Trial, trial);
         }
         pick(SystemRole::Default, default)
+    }
+
+    /// The system a restart of the storage service serves again within the
+    /// boot whose first start chose `latched` (6L-2b): the boot latch `init`
+    /// keeps for `kurafsd` holds that start's [`ServedSystem::uuid`], since
+    /// its [`StartedTrial`] died with it. A restart consumes nothing (a trial
+    /// armed during this boot is for the next one) and serves the system the
+    /// boot started with, never another swapped in under the running boot:
+    ///
+    /// 1. A record with no default serves nothing: [`SystemError::NoDefault`],
+    ///    checked first, as in [`Pool::system_to_serve`].
+    /// 2. The volume must be the one live, committed, attached sealed volume
+    ///    with `latched`, else `Missing` or `Unusable`; no fallback.
+    /// 3. Its role says what selects it now: [`SystemRole::Default`] when it
+    ///    is the record's default (also once a promotion made the boot's
+    ///    trial the default), [`SystemRole::Trial`] when it is the consumed
+    ///    trial, else [`SystemRole::Retained`]: the record moved on during the
+    ///    boot (another default named, another trial armed), which takes
+    ///    effect at the next boot, as a new selection does. Only homes are
+    ///    removed while `kurafsd` runs, so a retained system stays in place.
+    ///
+    /// **This qualifies owner 6L-2 ruling 1 for restarts within one boot**
+    /// (6L-2b's unseen ruling 10, the stage 6 plan): unlike
+    /// [`Pool::system_to_serve`], it takes a bare uuid, not a [`StartedTrial`],
+    /// so it serves a consumed trial to any caller that names it. The
+    /// per-boot guarantee (a trial boots in one boot only) therefore rests on
+    /// the caller: only the caller knows that `latched` came from this boot's
+    /// own first start, and given a uuid kept across a reboot, a consumed
+    /// trial would boot again. `kurafsd` passes only what `init`'s boot latch
+    /// holds, a memory object that only `init` makes, once per boot, never on
+    /// disk, and lends writable to one start; nothing else may call this.
+    /// Reads nothing from the disk and writes nothing.
+    pub fn system_to_serve_again(&self, latched: Guid) -> Result<ServedSystem, SystemError> {
+        self.usable().map_err(SystemError::Pool)?;
+        let record = self.install.ok_or(SystemError::NoRecord)?;
+        let default = record.default_system.ok_or(SystemError::NoDefault)?;
+        let role = if latched == default {
+            SystemRole::Default
+        } else if record.trial == TrialState::Consumed(latched) {
+            SystemRole::Trial
+        } else {
+            SystemRole::Retained
+        };
+        match self.system_volume(latched) {
+            Ok(vol) => Ok(ServedSystem {
+                role,
+                uuid: latched,
+                vol,
+            }),
+            Err(Fault::Missing) => Err(SystemError::Missing {
+                role,
+                uuid: latched,
+            }),
+            Err(Fault::Unusable) => Err(SystemError::Unusable {
+                role,
+                uuid: latched,
+            }),
+        }
     }
 
     /// The rewind preview (recovery spec "Whole-pool rewind": "Preview via

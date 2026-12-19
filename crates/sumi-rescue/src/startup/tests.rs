@@ -5,7 +5,7 @@ use super::*;
 use crate::access::Access;
 use crate::menu::{Install, Menu};
 
-const STORAGES: [Storage; 15] = [
+const STORAGES: [Storage; 16] = [
     Storage::NoDevice,
     Storage::Unreadable,
     Storage::Blank,
@@ -17,6 +17,7 @@ const STORAGES: [Storage; 15] = [
     Storage::ActiveGuard,
     Storage::AmbiguousGuard,
     Storage::NoSafeRoot,
+    Storage::NoDefaultSystem,
     Storage::ServiceFailed,
     Storage::ReadOnly,
     Storage::Degraded,
@@ -188,6 +189,19 @@ fn missing_unreadable_blank_invalid_incompatible_and_damaged_are_told_apart() {
             Access::Stopped,
         ),
     ]);
+}
+
+/// KuraFS 6L-2b (owner ruling 2026-12-19): a pool whose record names no default system goes
+/// to rescue at the report, Shift or not, with its own cause; its files may be read.
+#[test]
+fn a_pool_without_a_default_system_reaches_rescue_read_only() {
+    rows(&[(
+        Storage::NoDefaultSystem,
+        Startup::Rescue(Cause::NoDefaultSystem),
+        Access::ReadOnly,
+    )]);
+    assert!(!Cause::NoDefaultSystem.stops());
+    assert!(Cause::NoDefaultSystem.explain().contains("recreated"));
 }
 
 #[test]

@@ -27,8 +27,8 @@
 //! connection closes, with its held requests. When the start ends, the connections go to the
 //! handler that serves from then on (the pool, the no-pool or stopped state, rescue): each
 //! recorded open is offered to it again ([`replay`]), and a connection it refuses is closed (a
-//! node it does not serve, such as `sys` on a pool with no `sys` volume, answers as if it had
-//! been refused at once: the opens waiting on it fail as on a dead mount). Then the held
+//! node it does not serve, such as `sys` on a pool that serves no system, answers as if it
+//! had been refused at once: the opens waiting on it fail as on a dead mount). Then the held
 //! requests of the connections it kept go to it in the order they came ([`to_serve`]), and
 //! the held nodes are watched again (`Server::release`), so their waiting opens are served.
 

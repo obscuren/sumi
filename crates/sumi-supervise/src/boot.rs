@@ -253,6 +253,7 @@ pub fn storage_of(report: StorageReport) -> Option<Storage> {
         StorageReport::Stopped(StopCause::AmbiguousGuard) => Storage::AmbiguousGuard,
         StorageReport::Stopped(StopCause::NoSafeRoot) => Storage::NoSafeRoot,
         StorageReport::Stopped(StopCause::Failed) => Storage::ServiceFailed,
+        StorageReport::Stopped(StopCause::NoDefaultSystem) => Storage::NoDefaultSystem,
     })
 }
 
@@ -266,8 +267,9 @@ pub fn storage_after(asked: Option<Storage>) -> Storage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecondFailure {
     /// `/sys/etc/services.conf` is not there (`NOT_FOUND`), or `/sys` is not served while the
-    /// storage service runs (`UNAVAILABLE`: a pool with no `sys` volume): no system on the
-    /// pool.
+    /// storage service runs (`UNAVAILABLE`: a pool that serves no system, KuraFS 6L-2b: the
+    /// system its record selects is missing or unusable; a record with no default never gets
+    /// here, its pool reports `Stopped(NoDefaultSystem)`): no system on the pool.
     NoFile,
     /// The storage service did not serve it (`UNAVAILABLE`, `IO`, `TIMED_OUT`, `PEER_CLOSED`
     /// at its open or read): the storage service failed after its report.
@@ -291,7 +293,9 @@ fn storage_failed(status: Status) -> bool {
 /// Why `/sys/etc/services.conf` could not be opened, its last try's `status`, with whether the
 /// storage service was still running then (`storage_alive`, `Children::alive`): `NOT_FOUND` is
 /// no system. `UNAVAILABLE` from a running storage service is no system too (6J-5b): a pool
-/// with no `sys` volume, whose `/sys` publish `kurafsd` refused at the end of its start, so
+/// that serves no system (since 6L-2b: a selected system that is missing or unusable; a
+/// record with no default is stopped at the report instead), whose `/sys` publish `kurafsd`
+/// refused at the end of its start, so
 /// the mount is dead while `kurafsd` serves the rest. From a storage service that is gone, and
 /// for the other statuses of one that does not serve, it is a failed one; anything else (such
 /// as `ACCESS_DENIED`) is an unusable system configuration.

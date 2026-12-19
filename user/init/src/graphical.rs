@@ -27,6 +27,14 @@ pub(super) struct Startup<H> {
     /// stage's services are not counted.
     expected: alloc::collections::BTreeSet<String>,
     complete: alloc::collections::BTreeSet<String>,
+    /// The boot latch (KuraFS 6L-2b, `sumi_proto::storage::latch`): made once at boot and
+    /// kept for the whole boot, never closed; each normal start of the storage service gets
+    /// a duplicate (`sumi_supervise::latch`). `None` if it could not be made: `kurafsd` then
+    /// starts no trial and serves the default.
+    pub latch: Option<Handle>,
+    /// Whether a writable duplicate of the latch was lent this boot: only the first start
+    /// gets one (`sumi_supervise::latch::latch_rights`).
+    latch_lent_writable: bool,
 }
 
 impl<H: Hooks> Startup<H> {
@@ -61,6 +69,36 @@ impl<H: Hooks> Startup<H> {
             login: None,
             group,
             started: false,
+            latch: None,
+            latch_lent_writable: false,
+        }
+    }
+
+    /// The boot latch's duplicate for `node`'s start, if it gets one
+    /// (`sumi_supervise::latch::gets_latch`): writable for the boot's first start while the
+    /// latch holds nothing, read-only for every later start, once it holds anything, or if it
+    /// cannot be read. A failed duplicate is logged and the start goes on without it
+    /// (`kurafsd` then starts no trial).
+    fn latch_for(&mut self, ctx: &Ctx, node: &Node) -> Option<(&'static str, Handle)> {
+        use sumi_proto::storage::latch::{BOOT_LATCH, LATCH_LEN};
+        let latch = self.latch?;
+        if !sumi_supervise::latch::gets_latch(node) {
+            return None;
+        }
+        let mut bytes = [0u8; LATCH_LEN];
+        let read = sumi_rt::vmo_read(latch, 0, &mut bytes)
+            .ok()
+            .map(|()| &bytes);
+        let rights = sumi_supervise::latch::latch_rights(read, self.latch_lent_writable);
+        match sumi_rt::handle_duplicate(latch, rights) {
+            Ok(h) => {
+                self.latch_lent_writable |= rights & sumi_rt::rights::WRITE != 0;
+                Some((BOOT_LATCH, h))
+            }
+            Err(e) => {
+                ctx.log(format_args!("boot latch not lent to {}: {e:?}", node.name));
+                None
+            }
         }
     }
 
@@ -200,6 +238,7 @@ impl<H: Hooks> Hooks for Startup<H> {
         node: &Node,
     ) -> Result<Vec<(&'static str, Handle)>, StartError> {
         let mut extra = self.inner.before_start(ctx, i, node)?;
+        extra.extend(self.latch_for(ctx, node));
         if self.group.is_some()
             && node.name == "logind"
             && node.program.as_deref() == Some("/sys/services/logind")

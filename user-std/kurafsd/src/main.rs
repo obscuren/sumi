@@ -32,22 +32,37 @@
 //!    another version; there is no pool in RAM: it logs `no Kura pool on blk0 ({why});
 //!    nothing to log in to until the rescue console`. **Stopped**: anything else, which may
 //!    hide a pool that is there (a busy or refused `/dev/blk0`, a disk error, a damaged
-//!    partition table, a damaged pool, no safe root, a purge guard that is not clear). A
+//!    partition table, a damaged pool, no safe root, a purge guard that is not clear), and a
+//!    pool whose installation record names no default system (KuraFS 6L-2b, owner ruling
+//!    2026-12-19: `Stopped(NoDefaultSystem)`; the record is read before the guard replay and
+//!    the open, `decide::before_open`, so such a pool is never written). A
 //!    transient failure (the device not opened, a disk error, a guard replay that could not
 //!    read) is first tried again from the device's open, `decide::OPEN_TRIES` (5) times in
 //!    all, 100 ms after the first try and doubling (`decide::next_step`); then, or at once
 //!    for a definite one, it logs `blk0: {why}; storage stopped ({cause}, {n} of 5 tries);
 //!    nothing to log in to until the rescue console` once. Before 6J-4a it exited with 5
 //!    and its restart tried again.
+//!    **The system** (KuraFS 6L-2b, `system.rs`, invariant K-L2). Right after the pool's open
+//!    it chooses, once, the sealed system `/sys` and `/bin` serve, from the installation
+//!    record and never by the name `sys`: the boot's first start consumes an armed trial and
+//!    serves it (else the default) and records its choice in `init`'s boot latch
+//!    (`boot_latch`, `sumi_proto::storage::latch`); a restart within the boot serves the
+//!    latched system again and consumes nothing. An empty latch is first proved writable (a
+//!    write of zeros); one that is not counts as none, and no trial is consumed. A record
+//!    with no default is stopped before the open (above); if one reaches the open anyway it
+//!    is stopped there (`system::unservable`), before anything is chosen, made or served. A
+//!    selected system that is missing or unusable serves nothing as `/sys` (`no system
+//!    served as /sys: …`): the `sys` and `bin` publish opens are refused, the rest of the
+//!    tree is served, `init` reads NoSystem, and the serving line drops `/sys /bin`.
 //! 2. **Homes at start.** Every missing home of root and of each person in the `etc`
 //!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
 //!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made
 //!    any, nothing when every home is there.
 //! 3. **Serving.** Its supervisor publishes the nodes `sys`, `bin`, `usr`, `applications`,
-//!    `home`, `etc`, `var` (the tree; each but `home` and `bin` a volume's root, `bin` the
-//!    directory `bin` of `sys`, so `/bin/x` and `/sys/bin/x` are one file; without that
-//!    directory, as in a pool with an empty `sys`, the node's open is refused with `NOT_FOUND`
-//!    and the rest is served), `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s:
+//!    `home`, `etc`, `var` (the tree; each but `home` and `bin` a volume's root, `sys` the
+//!    served system's (item 1) and `bin` its directory `bin`, so `/bin/x` and `/sys/bin/x` are one
+//!    file; without a served system or that directory, as in a pool with an empty system, the
+//!    node's open is refused with `NOT_FOUND` and the rest is served), `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s:
 //!    phase 7.6) and `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on
 //!    it, `StartupState` answers the storage report (6J-4a: `Mounted` with the shown public
 //!    state, `report::mounted`), and `init` sends `OpenStorage { name }` with the server end
@@ -66,10 +81,10 @@
 //!    (`NO_SPACE` rather than an abort; also before a `GET_SLICE`). **Versions** (stage 4,
 //!    `versions.rs`; R88, R89): `GET_SNAPSHOT` (execute permission) answers the file's shared
 //!    frozen version, one memory object per version of a file, made at its first ask and
-//!    charged to one of two quotas `kurafsd` makes on its own job at start (`sys`'s and every
-//!    other volume's), never to the asker; when that budget has no room it is `ramfsd`'s copy
+//!    charged to one of two quotas `kurafsd` makes on its own job at start (the served
+//!    system's, item 1, and every other volume's), never to the asker; when that budget has no room it is `ramfsd`'s copy
 //!    on the asker's quota (R59), so a start never fails for lack of it. `GET_SLICE` answers
-//!    the shared version of a file of `sys` the asker may read, and `UNSUPPORTED` off `sys` or
+//!    the shared version of a file of the served system the asker may read, and `UNSUPPORTED` off it or
 //!    without budget room. Both need the code authority. These memory charges
 //!    are independent of Kura's persistent home limits. `GET_VMO` is `UNSUPPORTED`.
 //!    Each client app may hold `OPENS_PER_APP` (256) connections, `ramfsd`'s 64 four times
@@ -181,6 +196,8 @@ mod rescue;
 mod serve;
 #[cfg(any(test, target_os = "sumi"))]
 mod starting;
+#[cfg(any(test, target_os = "sumi"))]
+mod system;
 mod versions;
 
 #[cfg(target_os = "sumi")]
@@ -211,6 +228,8 @@ fn main() -> std::process::ExitCode {
         return ExitCode::from(1);
     };
     let code = boot.take("code_authority");
+    // The boot latch (6L-2b, `system.rs`): `init` lends it to every normal start.
+    let latch = boot.take(sumi_proto::storage::latch::BOOT_LATCH);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let start = match start_args(&args) {
         Ok(start) => start,
@@ -238,9 +257,32 @@ fn main() -> std::process::ExitCode {
         Ok(fs) => fs,
         Err(report) => return serve_no_pool(log, early, report),
     };
+    // A pool that cannot be served at all (owner ruling 2026-12-19, KuraFS 6L-2b): stopped
+    // before its open by `decide::before_open`; one that reached the open anyway is stopped
+    // here, before anything is chosen, made or served (`system::unservable`).
+    if let Some(why) = system::unservable(fs.pool()) {
+        let report = sumi_proto::storage::StorageReport::Stopped(
+            sumi_proto::storage::StopCause::NoDefaultSystem,
+        );
+        let _ = debug_format(
+            log,
+            format_args!(
+                "blk0: pool: {why}; storage stopped (no default system, after the open); \
+                 nothing to log in to until the rescue console"
+            ),
+        );
+        drop(fs);
+        if let Some(h) = latch {
+            let _ = sumi_rt::handle_close(h);
+        }
+        return serve_no_pool(log, early, report);
+    }
     if let Some(ns) = commit_interval_ns {
         fs.set_commit_interval(ns);
     }
+    // The system `/sys` serves (6L-2b): chosen once, after the open and before anything is
+    // published (the publish opens wait in the early window until `hand_over`).
+    let system = serve_system(log, &mut fs, latch);
     let (skel, made) = match homes(&mut fs, log) {
         Ok(got) => got,
         Err(code) => return code,
@@ -258,7 +300,7 @@ fn main() -> std::process::ExitCode {
         let _ = debug_write(log, "no timer");
         return ExitCode::from(3);
     };
-    let _ = debug_write(log, "serving /sys /bin /usr /applications");
+    let _ = debug_write(log, system::serving_line(system));
     // The shared versions' two quotas (R88); without them every start pays for its copy.
     let versions = code.and_then(|code| match VersionStore::new(code) {
         Ok(store) => Some(store),
@@ -337,6 +379,46 @@ fn main() -> std::process::ExitCode {
         own,
     };
     run(k, serving)
+}
+
+/// The system this start serves as `/sys` (item 1, `system.rs`, KuraFS 6L-2b): the boot latch
+/// read (none, unreadable, or empty and not writable: no trial, the default,
+/// `system::latch_to_use`), the choice made and given to `fs`, the choice recorded in the
+/// latch when this is the boot's first, and the lines logged. The latch is closed after:
+/// nothing else reads it. True when a system is served.
+#[cfg(target_os = "sumi")]
+fn serve_system(
+    log: sumi_rt::Handle,
+    fs: &mut sumi_kurafs_serve::Fs<crate::mount::PoolDisk>,
+    latch: Option<sumi_rt::Handle>,
+) -> bool {
+    use sumi_proto::storage::latch::{LATCH_LEN, encode};
+    use sumi_rt::{debug_write, handle_close, vmo_read, vmo_write};
+
+    let read = latch.map(|h| {
+        let mut bytes = [0u8; LATCH_LEN];
+        vmo_read(h, 0, &mut bytes).map(|()| bytes)
+    });
+    let (held, line) = system::latch_to_use(read, || match latch {
+        Some(h) => vmo_write(h, 0, &[0u8; LATCH_LEN]),
+        None => Ok(()),
+    });
+    if let Some(line) = line {
+        let _ = debug_write(log, &line);
+    }
+    let (record, lines) = system::start_system(fs, held);
+    for line in &lines {
+        let _ = debug_write(log, line);
+    }
+    if let (Some(uuid), Some(h)) = (record, latch)
+        && let Err(e) = vmo_write(h, 0, &encode(uuid))
+    {
+        let _ = debug_write(log, &system::unrecorded_line(e));
+    }
+    if let Some(h) = latch {
+        let _ = handle_close(h);
+    }
+    fs.served_system().is_some()
 }
 
 /// `kurafsd` runs only on Sumi; on the host its block adapter is what is tested.

@@ -11,7 +11,8 @@
 //! - [`StorageReport::NoPool`]: 3, then [`NoPoolClass`]: 1 NoDevice, 2 Blank, 3 NoPartition,
 //!   4 NoLabel, 5 Unsupported.
 //! - [`StorageReport::Stopped`]: 4, then [`StopCause`]: 1 Unreadable, 2 BadPartitionTable,
-//!   3 Damaged, 4 ActiveGuard, 5 AmbiguousGuard, 6 NoSafeRoot, 7 Failed.
+//!   3 Damaged, 4 ActiveGuard, 5 AmbiguousGuard, 6 NoSafeRoot, 7 Failed, 8 NoDefaultSystem
+//!   (KuraFS 6L-2b).
 //!
 //! Every other byte, in either place, is [`BAD_MESSAGE`]: a client never reads an outcome it
 //! does not know as one it does. So is an answer whose header status is not [`OK`] (a refusal
@@ -80,6 +81,10 @@ pub enum StopCause {
     NoSafeRoot = 6,
     /// The storage service failed.
     Failed = 7,
+    /// The pool's installation record names no default system (KuraFS 6L-2b; owner ruling
+    /// 2026-12-19: such a pool is not served and must be recreated). `kurafsd` reads the
+    /// record before anything is written and serves nothing; the pool itself may be intact.
+    NoDefaultSystem = 8,
 }
 
 /// How `kurafsd`'s start ended (see the module docs).
@@ -161,6 +166,7 @@ impl StopCause {
             5 => Self::AmbiguousGuard,
             6 => Self::NoSafeRoot,
             7 => Self::Failed,
+            8 => Self::NoDefaultSystem,
             _ => return None,
         })
     }
@@ -175,6 +181,7 @@ impl StopCause {
             Self::AmbiguousGuard => "ambiguous purge guard",
             Self::NoSafeRoot => "no safe root",
             Self::Failed => "storage failed",
+            Self::NoDefaultSystem => "no default system",
         }
     }
 }

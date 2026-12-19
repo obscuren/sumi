@@ -1161,9 +1161,11 @@ Made in the 6J-5b fix wave, also unseen:
 9. **A second stage the storage service did not serve** (`IO`, a timeout,
    a closed peer, or `UNAVAILABLE` once `kurafsd` is gone) is
    ServiceFailed, not NoSystem; `UNAVAILABLE` while `kurafsd` still runs
-   is NoSystem (a pool with no `sys` volume: `kurafsd` refuses the `/sys`
+   is NoSystem (a pool that serves no system, since 6L-2b one whose
+   selected system is missing or unusable: `kurafsd` refuses the `/sys`
    publish at the end of its start, so the mount is dead; after the
-   30 s second-stage wait); `ACCESS_DENIED` and any other refusal is
+   30 s second-stage wait; a pool whose record names no default is
+   stopped at the report instead, 6L-2b ruling 7); `ACCESS_DENIED` and any other refusal is
    BadSystemConfig.
 10. **A `dispd` that is not running counts as Shift not held at once**,
     and a `kurafsd` that is not running as a failed storage service at
@@ -1572,29 +1574,17 @@ conflict the first ruling 10 had with "a name in a rewindable tree never
 chooses the system"; the format spec's "Retained systems (6L-2)" marks
 rulings 1–7, 9 and 10 "owner ruling 2026-12-19", and ruling 8 (the host
 refresh refusal), which concerns only xtask, lives in K-L2's Host bullet
-and its rulings list. Not built:
-`kurafsd` serving the resolved system (6L-2b, after the parallel kurafsd
-work lands; it still serves `sys` by name; 6L-2b must refuse a no-default
-pool with `NoDefault` and its recreate text; it must also define how the
-per-boot answer survives a `kurafsd` restart, as dispd's once-per-boot
-Shift latch does, since the `StartedTrial` token lives only in the process
-that consumed the trial: `a_token_kept_in_one_process_serves_its_trial_across_a_reopen`
-pins that a kept token serves across a reopen while a process without it
-gets the default); `kura system keep`, the rescue
-action and the trial boot (6L-3); a disarm/discard operation for an armed
-or consumed trial (6L-3; until then no operation other than a writable
-rewind to a root that holds the default disarms an armed trial, a failed
-trial blocks the host refresh of `sys` until a new trial replaces it or it
-is kept, and an armed trial plus a rewind target without the default
-leaves the operator stuck: the default check refuses before the
-reconciliation would disarm, `set_default_system` refuses while a trial is
-armed, so the ways out are a start that consumes the trial or a writable
-rewind to an intermediate root that holds the default, which disarms it at
-the cost of discarding the history above that root; latent until 6L-3
-arms anything); a command that stages
-(`stage_system` has no caller); run disks made before 6L-2 keep no default,
-are not served once 6L-2b lands (until then `kurafsd` still serves their
-`sys` by name, which the host no longer refreshes) and must be recreated.
+and its rulings list. Not built in 6L-2, built since:
+`kurafsd` serving the resolved system, refusing a no-default pool with
+`NoDefault` and its recreate text, and the per-boot answer surviving a
+`kurafsd` restart (6L-2b, below: `init`'s boot latch; the `StartedTrial`
+token still lives only in the process that consumed the trial, as
+`a_token_kept_in_one_process_serves_its_trial_across_a_reopen` pins);
+`kura system keep` and a disarm/discard operation for an armed or consumed
+trial, which closed the "operator stuck" gap (6L-3, below); the trial boot
+(6L-2b). Still not built: the rescue action (6J-7); a command that stages
+(`stage_system` has no caller). Run disks made before 6L-2 keep no default,
+are not served (6L-2b) and must be recreated.
 
 **6L-3 (engine, serve, proto and `kura`, built; host only).** Owner ruling
 Q12 ("`kura system keep` under `kura.maintenance`, plus a rescue action")
@@ -1675,19 +1665,13 @@ choice stays visible with its reason, owner ruling 3 of 2026-12-19), and
 `choose_trial` with the record it showed, so a stale confirmation is
 refused. `kurafsd rescue` mounts read-only (6J-4b), where `choose_trial`
 answers `ReadOnly`: the menu needs a writable open for the action (6J-7).
-*The trial boot hook* (6L-2b, not built here; it collides with the
-parallel 6J-5b work in kurafsd's start): after the pool opens writably and
-before any tree node is served, kurafsd calls `Pool::consume_trial()` once
-per boot; an error means no trial is started (the pool failed: the start
-reports it as a normal failed open); then `system_to_serve(started.as_ref())`;
-a trial answer of `Missing` or `Unusable` is logged and the start asks
-`system_to_serve(None)` (the recovery spec's "a failed trial returns to the
-previous safe default"); `NoDefault` serves nothing. A read-only start
-(owner Q5: read-only boots normally) consumes nothing, since
-`consume_trial` cannot write: the trial stays armed and the start serves
-`system_to_serve(None)`, the default. It keeps the
-`StartedTrial` for the process's life and must say how a restarted kurafsd
-within the same boot keeps the answer (6L-2's restart gap). Tests: engine
+*The trial boot hook* was specified here and is built by 6L-2b (below):
+after the pool opens writably and before any tree node is served, the
+boot's first `kurafsd` start consumes an armed trial once, serves it, and
+falls back to the default when it is `Missing` or `Unusable`; a read-only
+start consumes nothing and serves the default; `NoDefault` serves nothing;
+a restart within the boot serves the system the boot started with through
+`init`'s boot latch. Tests: engine
 `pool::trial::tests` (10: discard in each state with the default kept, the
 record on disk and a reopen; a broken trial discarded but not kept; keep
 only of a consumed trial; try and every refusal previewed exactly as the
@@ -1727,12 +1711,12 @@ of `admin` with a password, and a `system-try` naming anything but `sys`
 or a staged system refused). 34 mutants of the engine (16), serve (7),
 wire (6) and `kura` (5) fail these tests, and 14 more of the fix
 round (listed under "Rulings the owner has not yet seen (6L-3)"). No on-disk change: the
-record gains no state, so no feature bit (Q10). Not built: the trial boot
-(6L-2b, above); the rescue menu and its writable open (6J-7); an online
+record gains no state, so no feature bit (Q10). Not built: the rescue
+menu and its writable open (6J-7); an online
 `set_default_system` (the stuck operator's second step has no command:
-from `kura` alone the way out is `discard`, then, once 6L-2b's trial
-boot exists, `try` the old system, boot it and `keep` it; the host refresh
-of `sys` is freed today by the `discard` alone); removal of a retained system (a discarded trial or
+from `kura` alone the way out is `discard`, then `try` the old system,
+boot it (6L-2b's trial boot) and `keep` it; the host refresh
+of `sys` is freed by the `discard` alone); removal of a retained system (a discarded trial or
 an old default after a keep is no longer protected, but no command removes
 it); trial compatibility checks (needs a system manifest, e.g. with
 staging in 6M); a command that stages (`stage_system` still has no
@@ -1772,15 +1756,15 @@ change:
    spec's "Trial system" item, which says "Offer only retained, sealed
    systems compatible with this boot module, architecture, storage format,
    account and service schemas" and "Reject trials requiring irreversible
-   migrations": neither is checked. Once 6L-2b's trial boot lands, an
+   migrations": neither is checked. With 6L-2b's trial boot, an
    online `kura system try` boots any usable sealed volume other than the
    default, compatible or not; the start falls back to the default only
    when the trial is `Missing` or `Unusable`, not when it is incompatible.
 8. **No online set-default or system removal.** No online `set-default`
    and no system removal; the stuck operator is freed in the engine
    (discard, then `set_default_system`), and from `kura` alone through
-   discard, then, once 6L-2b's trial boot exists, try, boot and keep (the
-   host refresh of `sys` is freed today by the discard alone).
+   discard, then try, boot (6L-2b's trial boot) and keep (the
+   host refresh of `sys` is freed by the discard alone).
 9. **Statuses.** `UNSUPPORTED` for no record or no default (one status;
    `kura` says one line true for both: the pool keeps no installation
    record or names no default system, so no trial can be chosen, and only
@@ -1845,6 +1829,265 @@ skipping the unsaved-changes check, F10 staleness ignoring the generation,
 F11 an empty name refused on a usable row again, F12 `row_carries` without
 its 64-byte bound, F13 an uncarried name printed as `(no volume)`, F14 the
 old no-default-only `UNSUPPORTED` line.
+
+**6L-2b (kurafsd, init, built).** `kurafsd` serves the system the
+installation record selects instead of the volume named `sys` (K-L2,
+"Serving"). *The choice* (`user-std/kurafsd/src/system.rs`, `choose` and
+`start_system`), made once per process right after the pool's open and
+before the early window hands the held publish opens over: with an empty
+boot latch (this boot's first choice) a writable pool calls
+`consume_trial()` once and `system_to_serve(started.as_ref())`, falling
+back to `system_to_serve(None)` when the trial is `Missing` or `Unusable`;
+a read-only pool (the `mount_read_only` test argument) cannot consume and
+asks `system_to_serve(None)`. A consume that fails starts no trial (the
+recovery spec's "a failed or uncertain consume prevents handoff"): one
+refused before its first write leaves the trial armed for the next boot,
+and the default is served and recorded (`the trial selector could not be
+consumed: …`); a failed write fails the pool, and nothing is served. A
+selected system that is missing or unusable serves nothing as `/sys`: the
+line `no system served as /sys: <why>` is logged once, the `sys` and `bin`
+publish opens are refused (`NOT_FOUND`), the rest of the tree is served and
+the storage report stays `Mounted`; `init`'s second-stage read then answers
+`UNAVAILABLE` while `kurafsd` runs, NoSystem (6J-5b's mapping, unchanged,
+`a_dead_sys_mount_is_no_system_while_kurafsd_runs`). *A record with no
+default* (or none) is not served at all (owner ruling 2026-12-19, ruling 7
+below): the normal start reads the record right after it finds the Kura
+partition (`sumi_kurafs::read_install_record`: the labels and both
+copies, chosen as the open chooses, nothing written), before the purge
+guard replay, the record repair and the open (`decide::before_open`,
+`NoPool::NoSystem`), and stops with the new storage report
+`Stopped(NoDefaultSystem)` (detail byte 8), logging `blk0: pool:
+<NoDefault's text>; storage stopped (no default system, 1 of 5 tries)` once.
+It serves nothing (no homes, no tree, every request `IO` but the report),
+and the pool is never written. `init` maps the report to the rescue
+model's new `Storage::NoDefaultSystem` and `Cause::NoDefaultSystem` ("The
+disk names no default Sumi system, so Sumi cannot start from it. It must be
+recreated."), with `Access::ReadOnly` (the pool is intact: rescue may read
+it and copy files out), and goes to rescue at the report, with no
+second-stage wait. A pool that reaches the open anyway (a record changed
+between the two reads, which nothing does) is stopped after the open and
+before the choice (`system::unservable`), though its open may then have
+written (a stale copy repaired, a guard replayed). `NoDefault`'s text no
+longer says "left untouched"; it says the storage service reads the record
+before it writes anything and stops there. *The tree*
+(`Fs::serve_system`, `Fs::served_system`, `Fs::system_root`): the served
+volume is part of `Fs`'s state, set once per process (a second call is
+`EXISTS`), inherited by `recovery_read_view`; slices and the `sys` budget
+follow it (`volume_kind`), and `open.rs`'s `sys` and `bin` nodes use
+`system_root` instead of `volume_root("sys")`. `SYS_VOLUME` is kept for
+`make_image`, tests and rescue (below). *Restarts*: the boot latch
+(`sumi_proto::storage::latch`), a one-page memory object `init` makes at
+boot and keeps (never closed), lent to each normal start of
+`sumi_config::DISK_HOLDER` (not `args = rescue`) as `boot_latch`
+(`sumi_supervise::latch::gets_latch`), writable for the boot's first start
+that gets it and only while all zero, read-only for every later start and
+once anything is in it (`latch_rights` with `init`'s lent-once flag;
+`init` reads it before each start, `graphical::Startup::latch_for`). The first start writes
+`[1, 0 × 15, uuid]`; a restart reads it, consumes nothing and serves that
+system again through the new `Pool::system_to_serve_again(uuid)`
+(`NoDefault` first; the one usable sealed volume with the uuid, else
+`Missing` or `Unusable`; role `Default`, `Trial`, or the new
+`SystemRole::Retained` when the record selects another since). No latch
+(none lent, unreadable, or empty and not writable) serves the default and
+consumes no trial; a damaged latch serves nothing. Before anything is
+consumed the start writes zeros over an empty latch (`latch_to_use`), so
+a start that could not record its choice never consumes: otherwise its
+restart, lent the still-empty latch writable, would choose again as a
+first start and serve the default (or a trial armed since) under the
+boot's running trial. A latch write that still fails after the probe is
+logged (`unrecorded_line`); then, as after a first start that served
+nothing or never got that far, a restart finds the latch empty and
+read-only, so it starts no trial and serves the default. Each case without
+a latch is one line, `no boot latch (<why>): no trial is started this
+boot` (`latch_to_use`).
+`kurafsd` logs `serving /sys /bin /usr /applications`, the line the boot
+scripts wait for, only when a system is served, else `serving /usr
+/applications; no system is served as /sys and /bin` (`serving_line`). The on-disk format is unchanged (Q10).
+*Rescue* is unchanged: its `sys` node (`/pool/sys`) still browses the
+volume named `sys` (`Served::new` gives it to `serve_system`), and it
+consumes nothing. Tests: `sumi-kurafs`
+`a_restart_serves_again_the_system_the_boot_started_with`; `sumi-kurafs-serve`
+`slices_and_the_sys_budget_follow_the_served_system_not_the_name` (and
+`version_rules` now serves `sys`); `sumi-proto`
+`storage::latch::tests::a_recorded_system_round_trips_and_nothing_else_reads_as_one`;
+`sumi-supervise` `latch::tests::only_the_normal_storage_service_gets_the_latch`,
+`latch::tests::the_latch_is_writable_only_while_it_holds_nothing`; `kurafsd`
+`system::tests` (11: the first start consumes, serves and records; a
+restart serves the latched system and consumes nothing, also with another
+trial armed meanwhile, and a new boot consumes that one; a new boot after
+a consumed trial serves the default; no default serves nothing with the
+recreate line, whatever the latch; a broken trial falls back to the
+default and records it; read-only; no latch and a damaged latch; a restart
+keeps the boot's system when another default is named, and fails closed
+for a gone or non-system volume; a missing trial (a record forged on the
+disk image, since no tool arms one) falls back to the default and records
+it; an empty latch counts only once the probe wrote it, and an unwritable
+one consumes nothing; the serving line), `open::tests::sys_and_bin_follow_the_served_system_not_the_name`
+(and `sys_and_bin_nodes`: a `sys` volume not served is refused),
+`open::tests::a_pool_with_no_default_refuses_sys_and_bin_whatever_sys_holds`
+(through `start_system`, with `sys/bin/tool` on the disk; `home` still
+served), `sumi-kurafs-serve`
+`tests::versions::a_recovery_view_serves_the_system_its_writer_serves`
+(on a shared disk, as `conn/recover.rs` uses it),
+`rescue::tests::rescue_sys_is_still_the_volume_named_sys`. 26 mutants,
+each in a `git checkout-index` copy with its own target directory, all
+fail these tests: `system_to_serve_again` without the `NoDefault` check,
+falling back to the default for a retained system, a trial role without
+the consumed check, serving the default's volume; the tree's `sys` budget
+and slices also by name, never set, `serve_system` twice or unchecked;
+the `sys` node and `bin` by name; a restart that consumes, a first start
+that consumes nothing, no fallback, a start without a latch that
+consumes, nothing recorded, a read-only start that consumes, a no-default
+pool asked to consume, a damaged latch read as empty, a restart served
+the default, the served volume not given to `Fs`; rescue's `sys` not
+served; the latch lent to rescue, always writable, writable when
+unreadable; a recorded latch with any padding, `set` reading byte 0 only.
+11 more of the fix round (verifier Minors and test gaps, after the rebase
+onto 6L-3) fail them too: an empty latch never probed, an unwritable one
+kept, an unreadable one read as empty, every latch probed; the serving
+line always naming `/sys`; only an unusable trial falling back (not a
+missing one); a recovery view serving nothing; `bin` and the `sys` node
+falling back to the volume named `sys`; a no-default pool serving its
+`sys`; the old unrecorded-latch line. `main.rs`'s wiring of the probe to
+the latch handle runs only on Sumi and has no host test.
+*Second fix round* (spec review I1, I2 and Minors, verifier and quality
+Minors, after the coordinator's rebase onto 6L-3): the no-default stop
+before the open and its report, cause and access (above); the per-boot
+guarantee named (ruling 10 below, `system_to_serve_again`'s docs, K-L1's
+headline and K-L2); the latch lent writable once a boot; one line without
+a latch; the consume-error path; `Fs::serve_system` documents why it does
+not check the volume's kind (rescue serves the volume named `sys`
+whatever it is); and `sumi-rt`'s supervisor closes a start's extra
+handles when its held job cannot be made. Tests:
+`pool::system::tests::the_record_is_read_before_the_open_and_nothing_is_written`;
+`decide::tests::start::only_a_record_without_a_default_stops_before_the_open`
+(and the `NoSystem` rows of `classify_every_variant` and
+`only_device_and_disk_errors_are_transient`); `system::tests` `a_consume_refused_before_writing_hands_off_no_trial_and_serves_the_default`
+(a generation that cannot grow, forged on the image),
+`a_broken_default_serves_nothing_and_latches_nothing` (a twin and a
+missing default), `only_a_pool_with_a_default_is_servable`;
+`latch::tests::the_latch_is_lent_writable_once_a_boot`; `sumi-rescue`
+`a_pool_without_a_default_system_reaches_rescue_read_only` (and the truth
+table with the 16th storage class); `sumi-supervise` `boot::tests` (the
+report row and the class); `sumi-proto` `storage::report::tests` (byte 8),
+and `kura::tests::rescue::only_known_classes_decode` (16 classes: a one-line
+change in a file another candidate edits). 14 mutants of this round, in
+a `git checkout-index` copy with its own target directories: 13 fail
+these tests (`before_open` never stopping, or stopping on an unreadable
+record; `NoSystem` classified as `Damaged`; `storage_of` reading the new
+report as ReadOnly; the new class stopped or given another cause; byte 8
+not decoding; the latch lent writable to every start; `unservable` always
+servable; a damaged latch served as none; a failed consume serving
+nothing; `read_install_record` dropping the default; the no-latch line
+dropped). One survives as equivalent: `unservable` answering nothing for
+a pool with no record, which no build that links `sumi-kurafs` as a
+library can open (the stage 6 format always has one; `Pool::open` refuses
+an older pool as `PredatesInstallRecord`). `mount.rs`'s call of the probe
+and `main.rs`'s stop after the open run only on Sumi: the guest check
+compiles them (and a planted type error in the stop fails it), but no host
+test runs them.
+Not built: `init`'s lending has no host test
+(`init` has none; its rules are `sumi_supervise::latch`'s); no guest run;
+no console shows `Cause::NoDefaultSystem` yet (6J-6, 6J-7); a default that
+is missing or unusable still serves the tree without `/sys` and reaches
+rescue as NoSystem after the 30 s wait (ruling 7 asks);
+protection of a retained system a start serves: `protected_system`
+covers only the default and the trial, so a restart serving a system the
+record no longer selects (`SystemRole::Retained`) has no `Busy` guard.
+Nothing removes a sealed volume at runtime today (`kurafsd` removes only
+homes), but a future cleanup or system removal (6L-3's "removal of a
+retained system", 6M) must not remove the system this boot runs.
+
+### Rulings the owner has not yet seen (6L-2b)
+
+Made while building 6L-2b; each is in the code and the tests, and each can
+change:
+
+1. **The per-boot answer lives in `init`**, as a memory object it makes
+   at boot and never closes (the boot latch), not on disk (Q10) and not in
+   a rewindable volume (a name or file in a rewindable tree must not choose
+   the system, K-L2). `init` lends it as a bootstrap handle; it learns
+   nothing and speaks no new message. Rejected: passing the uuid as an
+   argument (`init` would need a new storage request to learn it), and a
+   file plus a boot identity. The holder is chosen by name, as `dispd`'s
+   desktop channel is: `DISK_HOLDER` without `rescue`; no config grant.
+2. **Write once, enforced by `init`**: lent writable only to the boot's
+   first start that gets it and only while all zero, read-only once
+   anything is in it and to every later start, so a restarted (or buggy)
+   `kurafsd` cannot change the boot's choice, and a restart after a first
+   start that recorded nothing cannot start a trial armed since; a latch
+   `init` cannot read is lent read-only.
+3. **A restart keeps the boot's system whatever the record selects since**
+   (another default named, another trial armed: role `Retained`), and
+   never swaps in the default or another system under the running boot;
+   the new selection waits for the next boot. It fails closed (nothing
+   served) only if that volume is no longer one live, committed, attached
+   sealed volume; `NoDefault` still comes first. Only homes are removed
+   while `kurafsd` runs, so a retained system stays in place.
+4. **A restart never consumes**: a trial armed during the boot is for the
+   next one. A start without a latch, or with an empty latch it cannot
+   write (the probe of zeros fails, as it does for every start after the
+   first), consumes no trial and serves the default (`no boot latch
+   (<why>): …`), since its choice could not survive a restart; a damaged
+   latch serves nothing.
+5. **The latch is written after the choice, and proved writable before
+   it**: a cut between `consume_trial` and the latch write leaves the
+   trial consumed and unlatched, and the restart serves the default
+   (fail-safe: the trial counts as failed, as a crash at its start would;
+   nothing was served yet, since the choice precedes the publish). A latch
+   write that fails after the probe succeeded is the same case, logged. A
+   start that serves nothing records nothing either; its restart finds
+   the latch empty and read-only and serves the default, with no trial.
+6. **A consumed trial that cannot be served falls back to the default in
+   the same start**, which is latched (recovery spec "a failed trial
+   returns to the previous safe default"), with the line
+   `trial not served: …; serving the default system`.
+7. **No default stops at the report, before any write** (replaces "NoDefault
+   keeps the wire", after the spec review): owner ruling 2026-12-19 says
+   such a pool is not served, and serving `/usr`, `/home`, `/etc` and
+   `/var` writable (homes made, the record repaired, a guard replayed) was
+   serving it. So the start reads the record before anything is written
+   (`read_install_record`) and stops with a new wire class,
+   `Stopped(NoDefaultSystem)` (detail byte 8), its own rescue cause
+   (`Cause::NoDefaultSystem`, which says the disk must be recreated) and
+   `Access::ReadOnly` (the pool is intact, so rescue may read it and copy
+   files out; nothing is formatted or repaired from that access). Why
+   `Stopped` and not `NoPool`: a pool is there, and `NoPool` means none
+   was found. A wire `Stopped` is not always `Access::Stopped` (already so
+   for `Failed`). A missing or unusable default is **not** stopped this way:
+   the tree is served without `/sys` and the boot reaches rescue as
+   NoSystem after the second stage's wait; the owner may want those
+   stopped at the report too (a cause of their own), which this round did
+   not build.
+8. **Rescue is unchanged**: `/pool/sys` browses the volume named `sys`
+   (nothing runs from `/pool`); it reads no latch and consumes nothing.
+   6J-6 or 6M may show the default, or every retained system, instead.
+9. **Quiet logs**: nothing for the default served as before; one line for
+   a trial served, a retained system, a fallback, no latch (whatever the
+   reason: none lent, unreadable, or empty and not writable), a failed
+   consume, an unwritten latch, a pool stopped for no default, and every
+   case that serves nothing.
+10. **Restarts within a boot qualify owner 6L-2 ruling 1.** Ruling 1 gives
+    a start the `StartedTrial` token so that a consumed trial is not
+    served on every start; K-L2 says a caller cannot pass a `Consumed`
+    guid or one kept from another start. A restart of `kurafsd` in the
+    same boot must serve the system the boot started with (ruling 3), and
+    its token died with the process that consumed the trial, so
+    `Pool::system_to_serve_again` takes the bare uuid the boot latch holds
+    and serves a consumed trial to whoever names it. The guarantee that a
+    trial boots in one boot only now rests on the latch: per-boot memory
+    that only `init` makes (once per boot, never on disk, gone at reboot),
+    lent only to the normal `kurafsd` and writable to one start. The
+    engine API is not narrowed further (a token built from a decoded latch
+    would be made from the same bytes, so it would add a type, not a
+    check); its docs say who may call it. K-L1's headline now reads "never
+    served again in a later boot".
+11. **A consume refused before its first write serves the default**: the
+    trial is not handed off (the recovery spec's "a failed or uncertain
+    consume prevents handoff"), stays armed, and is tried at the next
+    boot; the default is served and latched. A consume whose write failed
+    fails the pool, so nothing is served (uncertain: the trial may be
+    consumed on disk).
 
 Exit when trial failure leaves the prior default available and no rewind
 can reintroduce a purged or ineligible root.

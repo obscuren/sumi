@@ -260,7 +260,10 @@ fn the_list_and_the_done_lines_are_plain() {
     retained[1].trial = SystemTrial::None;
     assert!(lines(&retained, 0)[1].ends_with("  retained"));
     assert_eq!(lines(&[], 0), ["No sealed systems."]);
-    assert!(done(&line("system try sys").unwrap()).contains("kura system keep"));
+    let tried = done(&line("system try sys").unwrap());
+    assert!(tried.contains("kura system keep"));
+    assert!(tried.contains("start once, at the next boot"), "{tried}");
+    assert!(!tried.contains("not built"), "{tried}");
     assert!(done(&line("system keep").unwrap()).contains("now the default"));
     assert!(done(&line("system discard").unwrap()).contains("default system stays"));
 }

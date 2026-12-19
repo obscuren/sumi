@@ -5,13 +5,15 @@
 //!   volume, the object and its `data_gen` (R87). A write or a size change makes a new one;
 //!   a rename does not.
 //! - **The request rules** ([`Fs::version_of`](crate::Fs::version_of), R89):
-//!   - [`Ask::Slice`] (`GET_SLICE`) answers on `sys` only, for any file the asker may read
-//!     (no x bit, as the system image's service before it: N11); a refusal by the rule is `ACCESS_DENIED`; off `sys`, or
+//!   - [`Ask::Slice`] (`GET_SLICE`) answers on the served system only (`/sys`: the volume the
+//!     installation record selects, [`Fs::serve_system`](crate::Fs::serve_system), not the
+//!     name `sys`, since KuraFS 6L-2b), for any file the asker may read
+//!     (no x bit, as the system image's service before it: N11); a refusal by the rule is `ACCESS_DENIED`; off it, or
 //!     on a directory, `UNSUPPORTED` (`GET_SNAPSHOT` serves those).
 //!   - [`Ask::Snapshot`] (`GET_SNAPSHOT`) answers on every volume under F1's x rule
 //!     ([`Fs::snapshot_allowed`](crate::Fs::snapshot_allowed), unchanged).
 //! - **Budgets** ([`Budget`], R88): `kurafsd` pays for shared versions out of two quotas on its
-//!   own job: `sys`'s ([`SYS_VERSION_FRAMES`], at most [`SYS_VERSIONS_MAX`] versions, never
+//!   own job: the served system's ([`SYS_VERSION_FRAMES`], at most [`SYS_VERSIONS_MAX`] versions, never
 //!   evicted) and every other volume's ([`SHARED_VERSION_FRAMES`], at most
 //!   [`SHARED_VERSIONS_MAX`] versions, least recently used evicted). The kernel enforces the
 //!   frames; this cache bounds the entries.

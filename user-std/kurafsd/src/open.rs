@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use sumi_abi::Stamp;
 use sumi_kurafs::Disk;
-use sumi_kurafs_serve::{Fs, Node, SYS_VOLUME, status};
+use sumi_kurafs_serve::{Fs, Node, status};
 use sumi_proto::dir::{self, CREATE, NODE, TRUNCATE};
 use sumi_proto::{IO, NOT_DIR, NOT_FOUND, Status, kind};
 use sumi_ramfs::{Who, heap_room};
@@ -63,11 +63,15 @@ const _: () = assert!(OPENS_PER_APP * CONN_COST_MAX * 64 <= 32768 * 4096 / 4);
 const ADMIN_NODE: &str = "admin";
 /// The node the storage connections are opened on (`storage:/admin/kurafs-storage`, Task 11).
 pub(crate) const STORAGE_NODE: &str = "storage";
-/// The node `bin`: the directory `bin` of the volume `sys` (`/bin`, a view of `/sys/bin`).
+/// The node `sys`: the root of the system this process serves (`/sys`), the sealed volume the
+/// installation record selects (KuraFS 6L-2b, `system.rs`; `Fs::system_root`), never the
+/// volume named `sys` by its name.
+const SYS_NODE: &str = "sys";
+/// The node `bin`: the directory `bin` of the served system (`/bin`, a view of `/sys/bin`).
 const BIN_NODE: &str = "bin";
-/// The nodes of the tree its supervisor publishes: the sealed volume `sys` and its directory
-/// `bin` (phase 10 stage 4, Task 7), `/home` and the volumes `usr`, `applications` (Task 5),
-/// `etc` and `var`; each volume at its root.
+/// The nodes of the tree its supervisor publishes: the served sealed system and its directory
+/// `bin` (phase 10 stage 4, Task 7; 6L-2b), `/home` and the volumes `usr`, `applications`
+/// (Task 5), `etc` and `var`; each volume at its root.
 pub(crate) const TREE_NODES: [&str; 7] =
     ["sys", BIN_NODE, "usr", "applications", "home", "etc", "var"];
 
@@ -178,23 +182,27 @@ pub struct OpenArgs<'a> {
     pub on_behalf_of: Option<&'a Stamp>,
 }
 
-/// The node a tree node connection's name reaches (`NOT_FOUND` for any other name).
+/// The node a tree node connection's name reaches (`NOT_FOUND` for any other name). `sys` and
+/// `bin` follow the served system (6L-2b): `NOT_FOUND` when this process serves none (a pool
+/// with no default, a pointer to nothing usable), so their publish is refused and the mounts
+/// are dead.
 fn tree_node<D: Disk>(fs: &mut Fs<D>, name: &str) -> Result<Node, Status> {
     match name {
         "home" => Ok(Node::Homes),
+        SYS_NODE => fs.system_root(),
         BIN_NODE => sys_bin(fs),
         _ if TREE_NODES.contains(&name) => fs.volume_root(name),
         _ => Err(NOT_FOUND),
     }
 }
 
-/// The directory `bin` of the volume `sys`: one object under both names, so `/bin/x` and
+/// The directory `bin` of the served system: one object under both names, so `/bin/x` and
 /// `/sys/bin/x` are one file (P8). Looked up once, at the publish open, as the supervisor's
 /// own (no rule: the volume is sealed, so the object never changes while `kurafsd` runs).
-/// `NOT_FOUND` without one (a pool whose `sys` is empty): the open is refused and
+/// `NOT_FOUND` without one (no system served, or one that is empty): the open is refused and
 /// `kurafsd` serves on (P3); `NOT_DIR` if `bin` is not a directory.
 fn sys_bin<D: Disk>(fs: &mut Fs<D>) -> Result<Node, Status> {
-    let Node::In { vol, obj } = fs.volume_root(SYS_VOLUME)? else {
+    let Node::In { vol, obj } = fs.system_root()? else {
         return Err(NOT_FOUND);
     };
     let bin = fs
@@ -844,11 +852,11 @@ mod tests {
         assert_eq!(got, Ok(kind::DIR));
     }
 
-    /// Task 7 (P3, P8): the nodes `sys` and `bin`. Without a volume `sys` both are refused
-    /// with `NOT_FOUND`; with an empty `sys` `sys` opens and `bin` is
-    /// `NOT_FOUND`, nothing kept; `bin` as a file is `NOT_DIR`. With `sys/bin/ls`, `bin` is
-    /// that directory: `ls` opened on it and `bin/ls` opened on `sys` reach one node, one
-    /// `file_id`.
+    /// Task 7 (P3, P8): the nodes `sys` and `bin`. Without a served system both are refused
+    /// with `NOT_FOUND`, a volume named `sys` or not (6L-2b); with an empty served system
+    /// `sys` opens and `bin` is `NOT_FOUND`, nothing kept; `bin` as a file is `NOT_DIR`. With
+    /// `sys/bin/ls`, `bin` is that directory: `ls` opened on it and `bin/ls` opened on `sys`
+    /// reach one node, one `file_id`.
     #[test]
     fn sys_and_bin_nodes() {
         let sys_owner = Owner {
@@ -868,9 +876,21 @@ mod tests {
         // An empty `sys`, sealed.
         let pool = fs.pool_mut();
         let vol = pool
-            .create_volume(SYS_VOLUME, [4; 16], VolumeKind::Sealed, sys_owner, NOW)
+            .create_volume(
+                sumi_kurafs_serve::SYS_VOLUME,
+                [4; 16],
+                VolumeKind::Sealed,
+                sys_owner,
+                NOW,
+            )
             .unwrap();
         pool.commit(NOW).unwrap();
+        // Named `sys`, but not served: refused (a pool with no default, 6L-2b).
+        for (key, name) in [(1, "sys"), (2, "bin")] {
+            let got = open_on(&mut fs, &mut conns, None, key, name, NODE, None);
+            assert_eq!(got, Err(NOT_FOUND), "{name}");
+        }
+        fs.serve_system(vol).unwrap();
         let got = open_on(&mut fs, &mut conns, None, 1, "sys", NODE, None);
         assert_eq!(got, Ok(kind::DIR));
         let got = open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None);
@@ -904,6 +924,125 @@ mod tests {
         };
         assert_eq!(a, b);
         assert_eq!(fs.stat(a).unwrap().file_id, fs.stat(b).unwrap().file_id);
+    }
+
+    /// KuraFS 6L-2b: the nodes `sys` and `bin` follow the system the record selects, here a
+    /// staged `system/…` beside a volume named `sys`: `/sys/bin/tool` and `/bin/tool` are the
+    /// staged system's, and the volume named `sys` is reached by neither.
+    #[test]
+    fn sys_and_bin_follow_the_served_system_not_the_name() {
+        let sys_owner = Owner {
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        };
+        let anyone = stamp(CLIENT, 1000, 0);
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        let pool = fs.pool_mut();
+        let mut made = Vec::new();
+        for (name, uuid) in [
+            (String::from("sys"), [4; 16]),
+            (sumi_kurafs::staged_system_name(&[5; 16]), [5; 16]),
+        ] {
+            let vol = pool
+                .create_volume(&name, uuid, VolumeKind::Sealed, sys_owner, NOW)
+                .unwrap();
+            let bin = pool
+                .create(vol, ROOT_OBJ, b"bin", ObjKind::Dir, sys_owner, NOW)
+                .unwrap();
+            pool.create(vol, bin, b"tool", ObjKind::File, sys_owner, NOW)
+                .unwrap();
+            made.push((vol, bin));
+        }
+        pool.commit(NOW).unwrap();
+        let [(_, _), (staged, staged_bin)] = made[..] else {
+            panic!("two systems");
+        };
+        fs.serve_system(staged).unwrap();
+        assert_eq!(
+            open_on(&mut fs, &mut conns, None, 1, "sys", NODE, None),
+            Ok(kind::DIR)
+        );
+        assert_eq!(
+            open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None),
+            Ok(kind::DIR)
+        );
+        assert_eq!(
+            conns[&1].at,
+            At::TreeNode(Node::In {
+                vol: staged,
+                obj: ROOT_OBJ
+            })
+        );
+        assert_eq!(
+            conns[&2].at,
+            At::TreeNode(Node::In {
+                vol: staged,
+                obj: staged_bin
+            })
+        );
+        let via_sys = open_on(
+            &mut fs,
+            &mut conns,
+            Some(1),
+            3,
+            "bin/tool",
+            0,
+            Some(&anyone),
+        );
+        let via_bin = open_on(&mut fs, &mut conns, Some(2), 4, "tool", 0, Some(&anyone));
+        assert_eq!((via_sys, via_bin), (Ok(kind::FILE), Ok(kind::FILE)));
+        for key in [3, 4] {
+            let At::Tree(Node::In { vol, .. }) = conns[&key].at else {
+                panic!("not a file of the tree");
+            };
+            assert_eq!(vol, staged);
+        }
+    }
+
+    /// Owner ruling 2026-12-19 (K-L2 ruling 10) through the start's choice: a pool with no
+    /// default serves no system even with a sealed `sys` holding `bin/tool`, so the `sys` and
+    /// `bin` publish opens are refused. `kurafsd` stops such a pool before its open
+    /// (`decide::before_open`, `Stopped(NoDefaultSystem)`), so this is what the choice and the
+    /// tree answer should one reach them anyway: never the volume named `sys`.
+    #[test]
+    fn a_pool_with_no_default_refuses_sys_and_bin_whatever_sys_holds() {
+        let sys_owner = Owner {
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        };
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        let pool = fs.pool_mut();
+        let vol = pool
+            .create_volume("sys", [4; 16], VolumeKind::Sealed, sys_owner, NOW)
+            .unwrap();
+        let bin = pool
+            .create(vol, ROOT_OBJ, b"bin", ObjKind::Dir, sys_owner, NOW)
+            .unwrap();
+        pool.create(vol, bin, b"tool", ObjKind::File, sys_owner, NOW)
+            .unwrap();
+        pool.commit(NOW).unwrap();
+        assert_eq!(fs.pool().install_record().unwrap().default_system, None);
+        let (record, lines) =
+            crate::system::start_system(&mut fs, Some(sumi_proto::storage::latch::Latch::Empty));
+        assert_eq!(record, None);
+        assert_eq!(fs.served_system(), None);
+        assert!(lines[0].contains("must be recreated"), "{lines:?}");
+        assert_eq!(
+            open_on(&mut fs, &mut conns, None, 1, "sys", NODE, None),
+            Err(NOT_FOUND)
+        );
+        assert_eq!(
+            open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None),
+            Err(NOT_FOUND)
+        );
+        assert_eq!(
+            open_on(&mut fs, &mut conns, None, 3, "home", NODE, None),
+            Ok(kind::DIR)
+        );
     }
 
     /// Item 7: the heap one open connection costs `kurafsd`, measured with a counting

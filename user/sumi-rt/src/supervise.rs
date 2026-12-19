@@ -1468,8 +1468,15 @@ impl Children {
                     let node = &self.nodes[i];
                     let held = &mut self.held;
                     let started = hooks.before_start(ctx, i, node).and_then(|extra| {
-                        let started = held_job(held, ctx, node)
-                            .and_then(|h| start_child(ctx, node, key, &extra, h));
+                        let started = match held_job(held, ctx, node) {
+                            Ok(h) => start_child(ctx, node, key, &extra, h),
+                            // `start_child` closes `extra` on its own failures; a held job
+                            // that could not be made never reached it.
+                            Err(e) => {
+                                close(&extra.iter().map(|&(_, h)| h).collect::<Vec<_>>());
+                                Err(e)
+                            }
+                        };
                         if started.is_err() {
                             hooks.ended(ctx, i, node);
                         }

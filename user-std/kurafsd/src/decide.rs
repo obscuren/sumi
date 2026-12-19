@@ -6,7 +6,7 @@
 //! with the test arguments, [`test_args`], or in rescue mode).
 
 use sumi_kurafs::gpt::GptError;
-use sumi_kurafs::{Error, OpenError};
+use sumi_kurafs::{Error, InstallRecord, OpenError};
 use sumi_proto::storage::{NoPoolClass, StopCause, StorageReport};
 use sumi_proto::{IO, NOT_FOUND, OK, Status};
 
@@ -30,6 +30,10 @@ pub enum NoPool {
     Guard(Replay),
     /// The guard replay refused, though the pool's guards read clear to a read-only open.
     Replay(Error),
+    /// The pool's installation record, read before anything was written ([`before_open`]),
+    /// names no default system (KuraFS 6L-2b; owner ruling 2026-12-19: such a pool is not
+    /// served and must be recreated).
+    NoSystem,
 }
 
 /// What the start's purge guard replay (`purge::resume`, only on a read-write start: the
@@ -70,7 +74,9 @@ pub enum Step {
 /// a pool that is there, so it is the stopped state with its cause: a device that does not
 /// open or read (`Unreadable`; after the bounded retries, [`next_step`]), a damaged table or a
 /// partition that does not fit (`BadPartitionTable`), a damaged pool (`Damaged`), no root
-/// that reads (`NoSafeRoot`), and the purge guards ([`guard_cause`]).
+/// that reads (`NoSafeRoot`), the purge guards ([`guard_cause`]), and a record that names no
+/// default system (`NoDefaultSystem`, KuraFS 6L-2b: the pool may be intact, but it is not
+/// served).
 pub fn classify(why: NoPool) -> StorageReport {
     use StorageReport::{NoPool as Absent, Stopped};
     match why {
@@ -98,6 +104,21 @@ pub fn classify(why: NoPool) -> StorageReport {
         NoPool::Guard(replay) => Stopped(guard_cause(replay)),
         NoPool::Replay(Error::Disk(_)) => Stopped(StopCause::Unreadable),
         NoPool::Replay(_) => Stopped(StopCause::AmbiguousGuard),
+        NoPool::NoSystem => Stopped(StopCause::NoDefaultSystem),
+    }
+}
+
+/// Whether a start stops at the installation record it reads before anything is written
+/// (KuraFS 6L-2b, `sumi_kurafs::read_install_record`; owner ruling 2026-12-19): a record that
+/// names no default system is [`NoPool::NoSystem`], so the pool is never written (no purge
+/// guard replay, no record repair, no open) and serves nothing. A record that does not read
+/// is no answer: the open that follows reads it again and refuses for its own reason (a pool
+/// from before the record is `PredatesInstallRecord`, two damaged copies `Damaged`, no pool
+/// `NotKura`, a disk error `Disk`).
+pub fn before_open(record: Result<InstallRecord, OpenError>) -> Option<NoPool> {
+    match record {
+        Ok(r) if r.default_system.is_none() => Some(NoPool::NoSystem),
+        _ => None,
     }
 }
 

@@ -20,7 +20,7 @@ use sumi_rt::{Handle, deadline_after, debug_format, debug_write, handle_close, n
 
 use crate::admins::Admins;
 use crate::blk::{BlkDisk, Channel, NORMAL_BLK_FLAGS, RESCUE_BLK_FLAGS, open_blk0};
-use crate::decide::{NoPool, OPEN_TRIES, Replay, Step, next_step, opened};
+use crate::decide::{NoPool, OPEN_TRIES, Replay, Step, before_open, next_step, opened};
 use crate::rescue::{RescueDisk, Served, open_read_only};
 
 const SECOND: u64 = 1_000_000_000;
@@ -197,6 +197,12 @@ fn open_disk_pool(mode: Mode) -> Result<Pool<PoolDisk>, (NoPool, String)> {
     };
     let mut part = Partition::new(disk, start, len)
         .map_err(|e| (NoPool::Partition, format!("Kura partition: {e:?}")))?;
+    // KuraFS 6L-2b (owner ruling 2026-12-19): a pool whose installation record names no
+    // default system is not served. Its record is read before anything is written, so such a
+    // pool is stopped untouched: no guard replay, no record repair, no open.
+    if let Some(no) = before_open(sumi_kurafs::read_install_record(&mut part)) {
+        return Err((no, format!("pool: {}", sumi_kurafs::SystemError::NoDefault)));
+    }
     // The two purge guards of a pool that fills its partition (as every pool is made): a
     // damaged block there is a guard that is not clear (`decide::opened`).
     let guards = fence_blocks(part.size() / BLOCK as u64);

@@ -44,6 +44,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod boot;
+pub mod latch;
 
 use alloc::string::String;
 use alloc::vec::Vec;

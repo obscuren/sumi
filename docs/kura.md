@@ -345,19 +345,25 @@ afterwards.
 | Command | Effect |
 |---|---|
 | `kura system list` | Each system: its name, uuid, and whether it is the default, the trial (armed for the next start, or started), retained, or not usable. |
-| `kura system try SYSTEM` | Arm SYSTEM (`sys`, `system/HEX`, or a staged system's uuid as 32 hex digits) to start once, at the next start that consumes trials (not built yet). Refused while another trial is armed, for the default, and on a pool without a default (recreate it). |
+| `kura system try SYSTEM` | Arm SYSTEM (`sys`, `system/HEX`, or a staged system's uuid as 32 hex digits) to start once, at the next boot (its first writable `kurafsd` start consumes it; a `kurafsd` restart within a boot keeps the system that boot started with; a read-only start leaves it armed). Refused while another trial is armed, for the default, and on a pool without a default (recreate it). |
 | `kura system keep` | Make the trial that a start tried the default. The old default is kept as a retained system. |
 | `kura system discard` | Drop an armed or started trial. The default stays. |
 
-A trial boots once: a later start, which consumes nothing, boots the
+A trial boots once: a later boot, which consumes nothing, boots the
 default again. A discarded or replaced trial, and an old default after a
 keep, are no longer protected, but no command removes them yet.
 The list prints `(name not shown)` for a system whose name has a `.` or
 `..` part, and `(no volume)` for one the record names that is gone. The
 password box names a system by its name, or by its uuid if the name is
 longer than a staged one.
-Compatibility of a system with this machine is not checked yet. Until the
-start that consumes a trial is built (6L-2b), `try` only arms it.
+Compatibility of a system with this machine is not checked yet.
+
+A disk whose installation record names no default system (one made
+before KuraFS 6L-2) is not served at all: Sumi starts the recovery
+console, which says the disk must be recreated, and its files can still
+be looked at there. To recreate it, move it to a safe place first, then
+put a new pool at its path: `cargo xtask kura-image` writes one under
+`target/sumi`.
 
 ## Inspect a stopped image
 

@@ -17,8 +17,10 @@
 //! `no system on Kura (<status>); nothing more to start`. Without a rescue stage (the test
 //! images) it goes on with the first stage; with one (KuraFS 6J-5) the boot decision falls back
 //! to rescue, its cause from the last status (`sumi_supervise::boot::open_failure`, 6J-5b):
-//! `NOT_FOUND` is no system, and so is `UNAVAILABLE` while `kurafsd` still runs (a pool with
-//! no `sys` volume: its `/sys` publish was refused, so the mount is dead); a storage service
+//! `NOT_FOUND` is no system, and so is `UNAVAILABLE` while `kurafsd` still runs (a pool that
+//! serves no system, KuraFS 6L-2b: the one its record selects is missing or unusable, so its
+//! `/sys` publish was refused and the mount is dead; a pool whose record names no default is
+//! stopped at the storage report and never gets here); a storage service
 //! that is gone, or did not serve otherwise (`IO`, a timeout, a closed peer), is a failed
 //! storage service, and anything else (`ACCESS_DENIED`) a bad system configuration.
 //!

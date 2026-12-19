@@ -321,7 +321,8 @@ fn the_no_default_refusal_says_to_recreate_the_disk() {
     assert!(text.contains("names no default system"), "{text}");
     assert!(text.contains("not even the volume named sys"), "{text}");
     assert!(text.contains("must be recreated"), "{text}");
-    assert!(text.contains("left untouched"), "{text}");
+    assert!(text.contains("before it writes anything"), "{text}");
+    assert!(!text.contains("untouched"), "{text}");
     // The other refusals do not say so.
     let others = [
         SystemError::Pool(Error::Failed),
@@ -469,6 +470,144 @@ fn a_token_kept_in_one_process_serves_its_trial_across_a_reopen() {
     // Once the record no longer says `Consumed`, the token is refused.
     assert_eq!(p.promote_trial(), Ok(TRY));
     let p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(
+        p.system_to_serve(Some(&started)),
+        Err(SystemError::NotTheTrial(TRY))
+    );
+}
+
+/// 6L-2b: a restart within one boot serves again the system the boot's
+/// first start latched, without a token and without consuming, whatever the
+/// record selects now (its role says what), and fails closed when that
+/// volume cannot stand for a system; a record with no default serves
+/// nothing first.
+#[test]
+fn a_restart_serves_again_the_system_the_boot_started_with() {
+    let mut p = two_systems();
+    let sys = vol_of(&mut p, NAMED_SYSTEM);
+    let tried = vol_of(&mut p, &staged_system_name(&TRY));
+    for latched in [SYS, TRY, LATE] {
+        assert_eq!(
+            p.system_to_serve_again(latched),
+            Err(SystemError::NoDefault)
+        );
+    }
+    p.set_default_system(SYS).unwrap();
+    assert_eq!(
+        p.system_to_serve_again(SYS),
+        served(SystemRole::Default, SYS, sys)
+    );
+    // A system the record does not select is only retained, never a trial.
+    assert_eq!(
+        p.system_to_serve_again(TRY),
+        served(SystemRole::Retained, TRY, tried)
+    );
+    // An armed trial is not the boot's: arming changes nothing for a restart.
+    p.arm_trial(TRY).unwrap();
+    assert_eq!(
+        p.system_to_serve_again(TRY),
+        served(SystemRole::Retained, TRY, tried)
+    );
+    assert_eq!(
+        p.system_to_serve_again(SYS),
+        served(SystemRole::Default, SYS, sys)
+    );
+    assert_eq!(p.consume_trial().unwrap().map(|t| t.uuid()), Some(TRY));
+    assert_eq!(
+        p.system_to_serve_again(TRY),
+        served(SystemRole::Trial, TRY, tried)
+    );
+    // A boot that started with the default keeps it while a consumed trial
+    // (of an earlier boot) waits.
+    assert_eq!(
+        p.system_to_serve_again(SYS),
+        served(SystemRole::Default, SYS, sys)
+    );
+    // The answers read and write nothing, on a read-only open too.
+    let mut d = p.into_disk();
+    d.start_attempts();
+    let ro = Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    assert_eq!(
+        ro.system_to_serve_again(TRY),
+        served(SystemRole::Trial, TRY, tried)
+    );
+    drop(ro);
+    assert_eq!(writes(&mut d), 0);
+    let mut p = Pool::open(d, Mode::ReadWrite).unwrap();
+    // Detached, ambiguous, uncommitted, not sealed or gone, the latched
+    // system fails closed; no fallback.
+    let unusable = |role| Err(SystemError::Unusable { role, uuid: TRY });
+    let original = p.vols.live[&tried.0].clone();
+    p.vols.live.get_mut(&tried.0).unwrap().room.flags = 1;
+    assert_eq!(p.system_to_serve_again(TRY), unusable(SystemRole::Trial));
+    p.vols.live.insert(tried.0, original.clone());
+    let mut twin = original.clone();
+    twin.name = String::from("twin");
+    p.vols.live.insert(900, twin);
+    assert_eq!(p.system_to_serve_again(TRY), unusable(SystemRole::Trial));
+    p.vols.live.remove(&900);
+    p.vols.live.get_mut(&tried.0).unwrap().disk_root = None;
+    assert_eq!(p.system_to_serve_again(TRY), unusable(SystemRole::Trial));
+    p.vols.live.insert(tried.0, original);
+    assert_eq!(
+        p.system_to_serve_again(TRY),
+        served(SystemRole::Trial, TRY, tried)
+    );
+    p.create_volume("home", HOME, VolumeKind::File, ROOT, 1)
+        .unwrap();
+    assert_eq!(
+        p.system_to_serve_again(HOME),
+        Err(SystemError::Unusable {
+            role: SystemRole::Retained,
+            uuid: HOME
+        })
+    );
+    assert_eq!(
+        p.system_to_serve_again(LATE),
+        Err(SystemError::Missing {
+            role: SystemRole::Retained,
+            uuid: LATE
+        })
+    );
+    // Another trial armed during the boot replaces the consumed one: the
+    // boot's trial is retained, not dropped for the default.
+    let third = sealed(&mut p, "system/third", LATE);
+    p.commit(3 * S).unwrap();
+    p.arm_trial(LATE).unwrap();
+    assert_eq!(p.install_record().unwrap().trial, TrialState::Armed(LATE));
+    assert_eq!(
+        p.system_to_serve_again(TRY),
+        served(SystemRole::Retained, TRY, tried)
+    );
+    assert_eq!(
+        p.system_to_serve_again(LATE),
+        served(SystemRole::Retained, LATE, third)
+    );
+    // No record, and a failed pool.
+    let good = p.install.unwrap();
+    p.install = None;
+    assert_eq!(p.system_to_serve_again(TRY), Err(SystemError::NoRecord));
+    p.install = Some(good);
+    p.failed = true;
+    assert_eq!(
+        p.system_to_serve_again(TRY),
+        Err(SystemError::Pool(Error::Failed))
+    );
+    // Promoted mid-boot, the boot's trial is served again as the default,
+    // and the old default is only retained.
+    let mut p = two_systems();
+    p.set_default_system(SYS).unwrap();
+    p.arm_trial(TRY).unwrap();
+    let started = p.consume_trial().unwrap().unwrap();
+    assert_eq!(p.promote_trial(), Ok(TRY));
+    assert_eq!(
+        p.system_to_serve_again(TRY),
+        served(SystemRole::Default, TRY, tried)
+    );
+    assert_eq!(
+        p.system_to_serve_again(SYS),
+        served(SystemRole::Retained, SYS, sys)
+    );
     assert_eq!(
         p.system_to_serve(Some(&started)),
         Err(SystemError::NotTheTrial(TRY))
@@ -1092,4 +1231,50 @@ fn a_refused_record_write_stops_the_rewind_before_any_slot_goes() {
             assert_eq!(got, armed);
         }
     }
+}
+
+/// KuraFS 6L-2b: the record a start reads before anything else, writing nothing. It answers
+/// what the open reads (no default, a default, a trial; a damaged first copy recovered from
+/// the second), and leaves to the open what it cannot read: a pool from before the record, or
+/// a disk with no pool.
+#[test]
+fn the_record_is_read_before_the_open_and_nothing_is_written() {
+    let mut no_default = two_systems().into_disk();
+    let mut chosen = two_systems();
+    chosen.set_default_system(SYS).unwrap();
+    chosen.arm_trial(TRY).unwrap();
+    let want = chosen.install_record().unwrap();
+    let mut with_default = chosen.into_disk();
+    for (d, default) in [(&mut no_default, None), (&mut with_default, Some(SYS))] {
+        let before = d.image().to_vec();
+        d.start_attempts();
+        let record = crate::read_install_record(&mut *d).unwrap();
+        assert_eq!(record.default_system, default);
+        assert_eq!(writes(d), 0);
+        assert_eq!(d.image(), &before[..]);
+        let opened = Pool::open(&mut *d, Mode::ReadOnly).unwrap();
+        assert_eq!(opened.install_record(), Some(record));
+    }
+    assert_eq!(
+        crate::read_install_record(&mut with_default).map(|r| r.trial),
+        Ok(want.trial)
+    );
+    // The first copy damaged: the second answers, as it does for the open.
+    let [first, _] = copies();
+    with_default.corrupt(first * PAGE + 100, &[0xff]);
+    assert_eq!(crate::read_install_record(&mut with_default), Ok(want));
+    // No copy that decodes (a pool from before the record): damaged, left to the open.
+    let mut old = two_systems().into_disk();
+    for at in copies() {
+        old.write(at * PAGE, &[0; BLOCK]).unwrap();
+    }
+    assert!(matches!(
+        crate::read_install_record(&mut old),
+        Err(OpenError::Damaged(_))
+    ));
+    // A disk with no pool on it.
+    assert_eq!(
+        crate::read_install_record(&mut SimDisk::new(MIN_POOL_BYTES)),
+        Err(OpenError::NotKura)
+    );
 }

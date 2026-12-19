@@ -215,9 +215,9 @@ const RECREATE_AT_THIS_PATH: &str = "put a new pool at this path: `cargo xtask k
      launch that makes its own disk makes a new one";
 
 /// Why the host does not write a pool whose installation record names no default system: the
-/// guest is to serve no system from it (owner ruling 2026-12-19, [`SystemError::NoDefault`];
-/// kurafsd enforces it from 6L-2b, until then it still boots such a disk: a disk
-/// made before 6L-2, or one cut between [`make_image`]'s commit and its default), and how to
+/// guest serves no system from it (owner ruling 2026-12-19, [`SystemError::NoDefault`];
+/// since 6L-2b `kurafsd` stops such a pool before writing it and the boot goes to rescue: a
+/// disk made before 6L-2, or one cut between [`make_image`]'s commit and its default), and how to
 /// recreate it. Without the path, which the caller's line names.
 fn no_default() -> String {
     format!(

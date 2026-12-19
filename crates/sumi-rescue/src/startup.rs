@@ -18,6 +18,7 @@
 //! | a purge guard active (purge interlock) | [`Storage::ActiveGuard`] |
 //! | guards that disagree or do not read, invalid replay evidence | [`Storage::AmbiguousGuard`] |
 //! | `Open(NoSuchRoot)`, `Open(Ineligible)` | [`Storage::NoSafeRoot`] |
+//! | an installation record that names no default system (KuraFS 6L-2b, `NoPool::NoSystem`: read before any write, owner ruling 2026-12-19) | [`Storage::NoDefaultSystem`] |
 //! | the storage service did not start, crashed or timed out; a serving `kurafsd` that reports Q3 `Stopped` or `Unavailable` (`kurafsd`'s `report::mounted` sends both as `Stopped(Failed)`: the pool or its device failed while serving) | [`Storage::ServiceFailed`] |
 //! | Q3 `ReadOnly`, `Degraded`, `Healthy` | the variant of that name |
 //!
@@ -86,6 +87,9 @@ pub enum Storage {
     AmbiguousGuard,
     /// No commit slot names a root that can be safely read.
     NoSafeRoot,
+    /// The pool's installation record names no default system (KuraFS 6L-2b): it is not
+    /// served and must be recreated. Nothing was written to it; rescue may read it.
+    NoDefaultSystem,
     /// The storage service did not start, stopped or timed out.
     ServiceFailed,
     /// A safe read view, but ownership or structure is uncertain (Q3 read-only).
@@ -161,6 +165,7 @@ fn storage_cause(storage: Storage) -> Option<Cause> {
         Storage::ActiveGuard => Cause::ActiveGuard,
         Storage::AmbiguousGuard => Cause::AmbiguousGuard,
         Storage::NoSafeRoot => Cause::NoSafeRoot,
+        Storage::NoDefaultSystem => Cause::NoDefaultSystem,
         Storage::ServiceFailed => Cause::ServiceFailed,
         Storage::ReadOnly | Storage::Degraded | Storage::Healthy => return None,
     })

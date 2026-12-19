@@ -227,6 +227,7 @@ mod install;
 mod replacement;
 mod system;
 mod trial;
+pub use install::read_install_record;
 pub(crate) use replacement::Charge;
 pub use system::{
     NAMED_SYSTEM, RewindRefusal, STAGED_SYSTEM_PREFIX, ServedSystem, StartedTrial, SystemError,

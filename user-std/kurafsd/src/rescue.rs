@@ -17,7 +17,8 @@
 //!   an uncertain disk (unreadable, a damaged table, no label, an unsupported pool) is read no
 //!   further.
 //! - **The view** ([`Served`]). Only the tree's nodes (`sys`, `bin`, `usr`, `applications`,
-//!   `home`, `etc`, `var`) and the storage node are published ([`rescue_node`]); there is no
+//!   `home`, `etc`, `var`) and the storage node are published ([`rescue_node`]); `sys` and
+//!   `bin` are the volume named `sys`, unchanged by 6L-2b (no system is served in rescue); there is no
 //!   homes node and no control node, and a storage connection opens no service, limited or
 //!   desktop volume (`ACCESS_DENIED`), so there are no per-user mounts. Every connection is
 //!   confined read-only (`dir::Access::ReadOnly`): an open asking a write flag and every
@@ -312,8 +313,16 @@ impl<D: Disk> Served<D> {
             commit: pool.last_commit(),
             read_only: pool.mode() == Mode::ReadOnly,
         };
+        let mut fs = Fs::new(pool, mount.uuid, no_ids);
+        // The node `sys` (published at `/pool/sys`) browses the volume named `sys`, as before
+        // KuraFS 6L-2b: rescue serves no system (nothing runs from `/pool`, its programs are
+        // below `/boot`), consumes no trial and asks the record nothing, so a pool with no
+        // default or a staged default still shows the volume it was made with.
+        if let Ok(Some(vol)) = fs.pool_mut().volume(sumi_kurafs_serve::SYS_VOLUME) {
+            let _ = fs.serve_system(vol);
+        }
         Served {
-            fs: Fs::new(pool, mount.uuid, no_ids),
+            fs,
             conns: BTreeMap::new(),
             mount,
         }

@@ -1,6 +1,7 @@
 //! `kura system` (KuraFS stage 6L-3): `list` the sealed systems, `try
-//! SYSTEM` to arm it for the next start that consumes trials (6L-2b, not
-//! built yet), `keep` the trial that start consumed as the default, or
+//! SYSTEM` to arm it for the next start that consumes trials (the next
+//! boot's first writable `kurafsd` start, 6L-2b), `keep` the trial that
+//! start consumed as the default, or
 //! `discard` an armed or started trial. Owner ruling Q12 covers `keep`;
 //! `list`, `try` and `discard` are 6L-3's own rulings, not yet seen by the
 //! owner (ruling 13 in the plan's "Rulings the owner has not yet seen
@@ -102,7 +103,7 @@ pub(super) fn lines(systems: &[SystemRow], more: u32) -> Vec<String> {
 pub(super) fn done(q: &Request) -> String {
     match q.op {
         Op::SystemTry => format!(
-            "Done: {} is armed for the next start that consumes trials (not built yet); the default stays. After that start, run kura system keep to make it the default, or kura system discard.",
+            "Done: {} is armed to start once, at the next boot; the default stays. After that boot, run kura system keep to make it the default, or kura system discard.",
             q.volume
         ),
         Op::SystemKeep => "Done: the started trial is now the default system.".into(),

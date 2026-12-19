@@ -56,7 +56,9 @@ impl Access {
             | Storage::NoLabel
             | Storage::Unsupported => Access::Uncertain,
             Storage::Blank | Storage::NoPartition => Access::NoPool,
-            Storage::ReadOnly => Access::ReadOnly,
+            // An intact pool that is not served (KuraFS 6L-2b): its files may be looked at
+            // and copied out before it is recreated, and nothing is changed.
+            Storage::ReadOnly | Storage::NoDefaultSystem => Access::ReadOnly,
             Storage::Degraded | Storage::Healthy => Access::Admitted,
         }
     }

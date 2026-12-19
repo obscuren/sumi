@@ -13,7 +13,7 @@ const S: u64 = 1_000 * MS;
 
 /// Every storage class, with what the normal start does with it (owner ruling Q5): `None`
 /// starts normally, `Some(cause)` falls back to rescue with that cause.
-const CLASSES: [(Storage, Option<Cause>); 15] = [
+const CLASSES: [(Storage, Option<Cause>); 16] = [
     (Storage::NoDevice, Some(Cause::NoDevice)),
     (Storage::Unreadable, Some(Cause::Unreadable)),
     (Storage::Blank, Some(Cause::Blank)),
@@ -25,6 +25,7 @@ const CLASSES: [(Storage, Option<Cause>); 15] = [
     (Storage::ActiveGuard, Some(Cause::ActiveGuard)),
     (Storage::AmbiguousGuard, Some(Cause::AmbiguousGuard)),
     (Storage::NoSafeRoot, Some(Cause::NoSafeRoot)),
+    (Storage::NoDefaultSystem, Some(Cause::NoDefaultSystem)),
     (Storage::ServiceFailed, Some(Cause::ServiceFailed)),
     (Storage::ReadOnly, None),
     (Storage::Degraded, None),
@@ -240,7 +241,7 @@ fn a_second_stage_missing_or_invalid_falls_back() {
 }
 
 /// 6J-5b: `NOT_FOUND` is no system, and so is `UNAVAILABLE` while the storage service runs
-/// (a pool with no `sys` volume: its `/sys` publish was refused); a storage service that is
+/// (a pool that serves no system: its `/sys` publish was refused); a storage service that is
 /// gone, or does not serve the file otherwise, is a failed one; any other refusal is an
 /// unusable configuration.
 #[test]
@@ -287,8 +288,10 @@ fn the_second_stage_open_and_read_failures() {
     }
 }
 
-/// 6J-5b: a pool with no `sys` volume (a running `kurafsd` whose `/sys` mount is dead) falls
-/// back to rescue as no system; a `kurafsd` that is gone as a failed storage service.
+/// 6J-5b: a pool that serves no system (a running `kurafsd` whose `/sys` mount is dead: since
+/// 6L-2b a selected system that is missing or unusable; a pool with no default never gets
+/// here, it reports `Stopped(NoDefaultSystem)`) falls back to rescue as no system; a
+/// `kurafsd` that is gone as a failed storage service.
 #[test]
 fn a_dead_sys_mount_is_no_system_while_kurafsd_runs() {
     let (mut boot, _) = after_shift(Shift::NotHeld);
@@ -524,6 +527,10 @@ fn every_report_maps_variant_by_variant() {
         ),
         (R::Stopped(StopCause::NoSafeRoot), Some(Storage::NoSafeRoot)),
         (R::Stopped(StopCause::Failed), Some(Storage::ServiceFailed)),
+        (
+            R::Stopped(StopCause::NoDefaultSystem),
+            Some(Storage::NoDefaultSystem),
+        ),
     ];
     for (report, storage) in all {
         assert_eq!(storage_of(report), storage, "{report:?}");

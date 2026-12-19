@@ -8,7 +8,7 @@
 //! Consuming a trial returns only after both copies say `Consumed`, so a
 //! boot supervisor that hands off after it can never start the trial twice.
 use super::system::{Fault, StartedTrial};
-use super::{Disk, Error, Pool, STAGE6, checked_header};
+use super::{Disk, Error, Pool, STAGE6, checked_header, read_label};
 use crate::format::install::{InstallRecord, Place, Selected, TrialState, select};
 use crate::format::{Label, history::Guid};
 use crate::{BLOCK, Damage, DamageKind, DiskError, Event, OpenError};
@@ -43,6 +43,20 @@ pub(crate) fn read_install(disk: &mut impl Disk, label: &Label) -> Result<Select
         };
     }
     select(decoded).map_err(|why| damaged(copies[0], why))
+}
+
+/// The installation record an open of the pool on `disk` would read, read before anything
+/// else and with nothing written (KuraFS 6L-2b: `kurafsd`'s start asks it before its purge
+/// guard replay and its writable open, so a pool whose record names no default system is
+/// stopped untouched, owner ruling 2026-12-19). Reads the labels (as the open does, a damaged
+/// primary recovered from its twin) and both record copies, and chooses between them as the
+/// open does ([`select`]); a writable open would repair the other copy to this one. It reads
+/// neither the guards, the rings nor the format bits, so an answer here does not mean the
+/// pool opens: a pool from before the record (no copy decodes) or with both copies damaged
+/// is `Damaged`, which the caller leaves to the open to classify.
+pub fn read_install_record<D: Disk>(disk: &mut D) -> Result<InstallRecord, OpenError> {
+    let label = read_label(disk)?;
+    read_install(disk, &label).map(|selected| selected.record)
 }
 
 fn verify(disk: &mut impl Disk, at: u64, expected: &[u8; BLOCK]) -> Result<(), Error> {

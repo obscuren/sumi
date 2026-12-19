@@ -34,6 +34,9 @@ pub enum Cause {
     ServiceFailed,
     /// No usable installed system.
     NoSystem,
+    /// The pool names no default system (KuraFS 6L-2b; owner ruling 2026-12-19): it is not
+    /// served and must be recreated. Its files may still be read.
+    NoDefaultSystem,
     /// Unusable second-stage configuration.
     BadSystemConfig,
     /// Broken or missing account storage on an existing installation.
@@ -44,7 +47,7 @@ pub enum Cause {
 
 impl Cause {
     /// Every cause, in the order above.
-    pub const ALL: [Cause; 17] = [
+    pub const ALL: [Cause; 18] = [
         Cause::Asked,
         Cause::NoDevice,
         Cause::Unreadable,
@@ -59,6 +62,7 @@ impl Cause {
         Cause::NoSafeRoot,
         Cause::ServiceFailed,
         Cause::NoSystem,
+        Cause::NoDefaultSystem,
         Cause::BadSystemConfig,
         Cause::AccountsMissing,
         Cause::FreshInstall,
@@ -91,6 +95,9 @@ impl Cause {
             }
             Cause::ServiceFailed => "The storage service stopped working, so Sumi could not start.",
             Cause::NoSystem => "No usable Sumi system was found on the disk.",
+            Cause::NoDefaultSystem => {
+                "The disk names no default Sumi system, so Sumi cannot start from it. It must be recreated."
+            }
             Cause::BadSystemConfig => "The system's startup settings cannot be used.",
             Cause::AccountsMissing => {
                 "The account records cannot be read. Sumi does not create new ones on an existing system."

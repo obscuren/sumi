@@ -16,7 +16,7 @@ const ALL_NO_POOL: [NoPoolClass; 5] = [
     NoPoolClass::NoLabel,
     NoPoolClass::Unsupported,
 ];
-const ALL_STOPPED: [StopCause; 7] = [
+const ALL_STOPPED: [StopCause; 8] = [
     StopCause::Unreadable,
     StopCause::BadPartitionTable,
     StopCause::Damaged,
@@ -24,6 +24,7 @@ const ALL_STOPPED: [StopCause; 7] = [
     StopCause::AmbiguousGuard,
     StopCause::NoSafeRoot,
     StopCause::Failed,
+    StopCause::NoDefaultSystem,
 ];
 
 fn every_report() -> Vec<StorageReport> {
@@ -61,7 +62,7 @@ fn the_request_is_a_bare_header() {
 #[test]
 fn every_report_round_trips_in_two_bytes() {
     let all = every_report();
-    assert_eq!(all.len(), 16);
+    assert_eq!(all.len(), 17);
     for report in all {
         let bytes = encoded(report);
         assert_eq!(bytes.len(), HEADER_LEN + REPORT_LEN, "{report:?}");
@@ -125,7 +126,7 @@ fn unknown_bytes_are_refused() {
             }
         }
     }
-    assert_eq!(decoded, 16);
+    assert_eq!(decoded, 17);
 }
 
 /// A short or long body, another ordinal, a flag, or a status other than `OK` is refused.
