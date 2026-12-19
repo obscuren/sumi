@@ -6,6 +6,8 @@
 use super::*;
 use crate::{
     Reason,
+    allocator::Purpose,
+    integrity::CARRY_RESERVED,
     scrub::{Phase, ScrubProgress, ScrubWorker},
 };
 
@@ -38,7 +40,10 @@ fn a_health_event_carries_the_mark_and_nothing_of_the_queue() {
     let mut job = refused();
     let p = &mut job.pool;
     let (epoch, status, scrub) = (p.repair_epoch(), p.repair_status(), p.scrub_status());
+    CARRY_RESERVED.with(|r| r.borrow_mut().clear());
     let n = alert(p, Reason::HealthAlert).unwrap();
+    // An event's carry draws on the normal allowance, as the event does.
+    assert_eq!(CARRY_RESERVED.take(), [Purpose::Normal]);
     assert_eq!(p.history.records.integrity_fault, Some(n));
     assert!(!p.fault_unwritten(), "the event's commit wrote it");
     assert!(
@@ -180,6 +185,25 @@ fn home() -> Job {
     job
 }
 
+/// Without room for the unsaved filter alone the whole event fails: the mark it would also
+/// set stays unwritten, and the retry writes both.
+#[test]
+fn without_room_for_the_unsaved_filter_nothing_is_published() {
+    let mut job = home();
+    let p = &mut job.pool;
+    let (last, events) = (p.last_commit(), p.events_since(0).count());
+    crate::integrity::UNSAVED_NO_ROOM.with(|c| c.set(true));
+    let r = p.record_health(Reason::HealthAlert, None, NOW);
+    crate::integrity::UNSAVED_NO_ROOM.with(|c| c.set(false));
+    assert_eq!(r, Err(Error::NoSpace));
+    assert_eq!((p.last_commit(), p.events_since(0).count()), (last, events));
+    assert_eq!(p.history.records.integrity_unsaved, None);
+    assert_eq!(p.history.records.integrity_fault, None);
+    let n = alert(p, Reason::HealthAlert).unwrap();
+    assert!(p.history.records.integrity_unsaved.is_some());
+    assert_eq!(p.history.records.integrity_fault, Some(n));
+}
+
 #[test]
 fn a_health_event_names_unsaved_findings_for_the_next_open() {
     let mut job = home();
@@ -206,4 +230,55 @@ fn health_waits_while_a_repair_is_pending() {
         (job.pool.repair_epoch(), job.pool.last_commit()),
         (epoch, last)
     );
+}
+
+/// An acknowledgement alone only removes a notice: what it carries (here a mark and the unsaved
+/// filter, both owed since a damaged file's refused repair) draws on the freeing allowance too,
+/// so a full pool can still take it.
+#[test]
+fn an_acknowledgement_carries_from_the_freeing_allowance() {
+    let disk = Rc::new(RefCell::new(SimDisk::new(MIN_POOL_BYTES)));
+    let device = Shared {
+        disk: disk.clone(),
+        writer: true,
+    };
+    let mut pool = Pool::format(device, &opts(0)).unwrap();
+    let vol = pool
+        .create_volume("home/u", [3; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let mut files = Vec::new();
+    for name in [&b"good"[..], b"bad"] {
+        let f = pool
+            .create(vol, ROOT_OBJ, name, ObjKind::File, ROOT, S)
+            .unwrap();
+        pool.write(vol, f, 0, &CONTENT, S).unwrap();
+        files.push(f);
+    }
+    pool.commit(S).unwrap();
+    let good = pool.integrity(vol, files[0]).unwrap().file();
+    pool.record_health(Reason::FileRepaired, Some(&good), NOW)
+        .unwrap();
+    assert_eq!(pool.history.records.integrity_fault, None, "nothing known");
+    let seq = pool.notice(ROOT.uid).unwrap().seq;
+    let ptr = pool.file_reference(vol, files[1], 0).unwrap().unwrap().0;
+    let [a]: [u64; 1] = copies(&pool, &ptr).try_into().unwrap();
+    disk.borrow_mut().corrupt(a * PAGE, &[1]);
+    let mut job = Job {
+        disk,
+        pool,
+        worker: RepairWorker::default(),
+        vol,
+        file: files[1],
+        target: a * PAGE,
+        source: a * PAGE,
+    };
+    assert!(job.pool.read(vol, files[1], 0, &mut [0; BLOCK]).is_err());
+    assert_eq!(job.finish().0, Ok(RepairProgress::NoSource));
+    let p = &mut job.pool;
+    CARRY_RESERVED.with(|r| r.borrow_mut().clear());
+    p.acknowledge(ROOT.uid, seq, NOW).unwrap();
+    assert_eq!(CARRY_RESERVED.take(), [Purpose::Freeing, Purpose::Freeing]);
+    assert_eq!(p.history.records.integrity_fault, Some(p.last_commit()));
+    assert!(p.history.records.integrity_unsaved.is_some());
+    assert_eq!(p.notice(ROOT.uid), None);
 }

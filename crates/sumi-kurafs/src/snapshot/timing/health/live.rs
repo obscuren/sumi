@@ -58,17 +58,20 @@ impl LiveHealth {
     }
 
     /// Records the owed transition as one `ReadOnly` ring entry, dated at
-    /// its first observation when that time is still valid. Errors leave
-    /// it owed: `ReadOnly` or `Failed` while writes are refused, `Busy`
-    /// while repairs are pending. `None` when nothing is owed.
+    /// its first observation when that time is still valid, in a commit
+    /// dated `now` (validated UTC, or zero). Errors leave it owed:
+    /// `ReadOnly` or `Failed` while writes are refused, `Busy` while
+    /// repairs are pending or the pool is not settled, `NoSpace`. `None`
+    /// when nothing is owed.
     pub fn persist<D: Disk>(
         &mut self,
         pool: &mut Pool<D>,
+        now: u64,
     ) -> Result<Option<HealthDisposition>, Error> {
         let Some(since) = self.owed else {
             return Ok(None);
         };
-        let d = pool.record_health(Reason::ReadOnly, None, since)?;
+        let d = pool.record_dated(Reason::ReadOnly, None, since, now, 0)?;
         self.owed = None;
         Ok(Some(d))
     }

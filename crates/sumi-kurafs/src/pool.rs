@@ -1523,6 +1523,12 @@ impl<D: Disk> Pool<D> {
         r
     }
 
+    /// Tests only: the wall time the session last committed at.
+    #[cfg(all(test, feature = "stage6-fixtures"))]
+    pub(crate) fn session_clock(&self) -> Option<u64> {
+        self.clock
+    }
+
     /// The time a commit at the caller's `now_ns` is recorded at: `now_ns` when it is not behind
     /// the newest root's time; else that time plus the clock's step forward since the last
     /// commit of this session, so a jump of the clock (either way) costs the record one step,

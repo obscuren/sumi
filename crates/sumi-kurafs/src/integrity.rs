@@ -26,7 +26,11 @@ mod durable;
 mod evidence;
 mod fault;
 #[cfg(all(test, feature = "stage6-fixtures"))]
+pub(crate) use carry::RESERVED as CARRY_RESERVED;
+#[cfg(all(test, feature = "stage6-fixtures"))]
 pub(crate) use fault::NO_ROOM as FAULT_NO_ROOM;
+#[cfg(all(test, feature = "stage6-fixtures"))]
+pub(crate) use unsaved::NO_ROOM as UNSAVED_NO_ROOM;
 mod record;
 mod repair;
 mod retire;

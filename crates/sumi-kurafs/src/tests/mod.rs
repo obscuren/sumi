@@ -7,6 +7,8 @@ mod dir;
 mod disk;
 mod format;
 mod gpt;
+#[cfg(feature = "stage6-fixtures")]
+mod health_space;
 mod history;
 mod pool;
 mod recovery;

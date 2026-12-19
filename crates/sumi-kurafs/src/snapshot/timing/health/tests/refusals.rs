@@ -168,7 +168,7 @@ fn the_read_only_warning_lives_in_memory_until_it_can_be_written() {
     let mut live = LiveHealth::default();
     assert_eq!(live.observe(&p, T), None);
     assert!(!live.owed());
-    assert_eq!(live.persist(&mut p), Ok(None));
+    assert_eq!(live.persist(&mut p, T), Ok(None));
     p.commit(T).unwrap();
     let ring = p.event_range();
     // Read-only: shown at once, recorded nowhere, and still owed.
@@ -180,7 +180,7 @@ fn the_read_only_warning_lives_in_memory_until_it_can_be_written() {
     };
     assert_eq!(live.observe(&p, T + 5), Some(warning));
     assert_eq!(live.observe(&p, T + 9), Some(warning));
-    assert_eq!(live.persist(&mut p), Err(Error::ReadOnly));
+    assert_eq!(live.persist(&mut p, T), Err(Error::ReadOnly));
     assert!(live.owed());
     assert_eq!(live.read_only(), Some(warning));
     assert!(p.disk_mut().take_attempts().is_empty());
@@ -205,7 +205,7 @@ fn the_read_only_warning_lives_in_memory_until_it_can_be_written() {
             ..warning
         })
     );
-    assert_eq!(other.persist(&mut p), Err(Error::Failed));
+    assert_eq!(other.persist(&mut p, T), Err(Error::Failed));
     assert!(other.owed());
     // Writable again: the warning clears, the transition is recorded
     // once, at its first observation.
@@ -213,15 +213,17 @@ fn the_read_only_warning_lives_in_memory_until_it_can_be_written() {
     let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
     assert_eq!(live.observe(&p, T + 20), None);
     assert!(live.owed());
-    assert_eq!(live.persist(&mut p), Ok(Some(Recorded)));
+    assert_eq!(live.persist(&mut p, T + 40), Ok(Some(Recorded)));
     let a = *p.events_since(0).last().unwrap();
     assert_eq!(
         (a.reason, a.utc, a.owner),
         (Reason::ReadOnly, T + 5, u32::MAX)
     );
-    assert_eq!(live.persist(&mut p), Ok(None));
+    // The event keeps its first observation; the commit is dated now.
+    assert_eq!(p.session_clock(), Some(T + 40));
+    assert_eq!(live.persist(&mut p, T), Ok(None));
     assert_eq!(other.observe(&p, T + 20), None);
-    assert_eq!(other.persist(&mut p), Ok(Some(Recorded)));
+    assert_eq!(other.persist(&mut p, T), Ok(Some(Recorded)));
     assert_eq!(p.events_since(0).last().unwrap().utc, 0);
     assert!(!other.owed());
 }

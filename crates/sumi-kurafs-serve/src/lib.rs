@@ -41,6 +41,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod health;
 mod homes;
 mod management;
 mod policy;

@@ -65,7 +65,7 @@ pub mod quota;
 pub mod recovery;
 mod repair;
 pub mod scan;
-pub use repair::{RepairProgress, RepairStatus, RepairWorker};
+pub use repair::{RepairProgress, RepairStatus, RepairSubject, RepairWorker};
 mod ring;
 pub mod scrub;
 mod snapshot;

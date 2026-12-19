@@ -118,7 +118,18 @@ impl<D: Disk> Pool<D> {
             self.store.integrity.settled(&key, false);
             return Ok(false);
         }
-        let current = self.live_identity(v, obj)?;
+        let current = match self.live_identity(v, obj) {
+            Ok(current) => current,
+            // An inode that cannot be read cannot be reconciled. Keep it as a
+            // loss, as a finding without room is, rather than retry it forever.
+            Err(Error::Damaged(_) | Error::Disk(_)) if !self.is_failed() => {
+                self.store.integrity.lose(key);
+                self.publish_loss(now, Some(key))?;
+                self.store.integrity.settled(&key, false);
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        };
         let saved = self.history.records.integrity.get(&id).cloned();
         let desired = match self.store.integrity.desired(key, current)? {
             Desired::Drop => None,
@@ -161,6 +172,10 @@ impl<D: Disk> Pool<D> {
     /// The committed identity of a live file, read with the store held
     /// read-only, so a bad metadata copy found here queues no repair.
     fn live_identity(&mut self, vol: VolId, obj: ObjId) -> Result<Option<FileRange>, Error> {
+        #[cfg(test)]
+        if let Some(e) = IDENTITY_FAULT.with(core::cell::Cell::take) {
+            return Err(e);
+        }
         let read_only = self.store.is_read_only();
         self.store.set_read_only(true);
         let stat = self.stat(vol, obj);
@@ -219,7 +234,7 @@ impl<D: Disk> Pool<D> {
             if prior != before {
                 return Err(Error::Invalid);
             }
-            p.reserve_unsaved(unsaved_before.as_ref(), unsaved.as_ref())?;
+            p.reserve_unsaved(unsaved_before.as_ref(), unsaved.as_ref(), Purpose::Normal)?;
             p.write_unsaved(unsaved_before.as_ref(), unsaved)?;
             let rows = &mut p.history.records.integrity;
             match next {
@@ -289,7 +304,7 @@ impl<D: Disk> Pool<D> {
                     return Err(Error::Invalid);
                 }
             }
-            p.reserve_unsaved(unsaved_before.as_ref(), unsaved.as_ref())?;
+            p.reserve_unsaved(unsaved_before.as_ref(), unsaved.as_ref(), Purpose::Normal)?;
             p.write_unsaved(unsaved_before.as_ref(), unsaved)?;
             p.history.records.integrity_loss = next;
             p.ro_compat |= POLICY_RO;
@@ -317,3 +332,10 @@ impl<D: Disk> Pool<D> {
 
 #[cfg(all(test, feature = "stage6-fixtures"))]
 mod tests;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Tests only: the next live identity read fails with this error.
+    pub(crate) static IDENTITY_FAULT: core::cell::Cell<Option<Error>> =
+        const { core::cell::Cell::new(None) };
+}

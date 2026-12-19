@@ -289,3 +289,23 @@ fn a_commit_with_an_unsaved_live_finding_records_the_mark() {
     let p = reopen(p);
     assert!(p.fault_recorded());
 }
+
+/// An inode the checkpoint cannot read is kept as a loss, as a finding
+/// without room is: never retried forever and never an error that stops
+/// the service. Its live finding is a fault no saved row carries, so the
+/// known-fault mark is set in the same publication and outlives a restart.
+#[test]
+fn an_unreadable_identity_becomes_a_loss_not_a_retry() {
+    use crate::{DiskError, integrity::checkpoint::IDENTITY_FAULT};
+    let (mut p, v, f, _) = pending();
+    IDENTITY_FAULT.with(|c| c.set(Some(Error::Disk(DiskError::Io))));
+    let before = p.last_commit();
+    assert_eq!(p.checkpoint_integrity(NOW), Ok(true));
+    assert_eq!(p.last_commit(), before + 1);
+    assert!(!p.integrity_pending());
+    assert!(p.integrity_incomplete());
+    assert!(p.fault_recorded());
+    let mut p = reopen(p);
+    assert!(p.fault_recorded());
+    assert!(p.integrity(v, f.object).unwrap().incomplete());
+}

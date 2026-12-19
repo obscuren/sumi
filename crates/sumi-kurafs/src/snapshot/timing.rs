@@ -335,6 +335,17 @@ impl<D: Disk> Pool<D> {
             .next()
             .map(|(_, a)| *a)
     }
+    /// The owner's next pending notice after sequence `seq`, oldest first.
+    pub fn notice_after(&self, uid: u32, seq: u64) -> Option<Audit> {
+        let from = seq.checked_add(1)?;
+        self.history
+            .records
+            .ledger
+            .notices
+            .range((uid, from)..=(uid, u64::MAX))
+            .next()
+            .map(|(_, a)| *a)
+    }
     /// Called only on a fresh owner login, without accepting a client UID.
     /// Keep a durable warning outstanding until the receiving session confirms.
     pub fn login_notice(&mut self, uid: u32, now: u64) -> Result<Option<Audit>, Error> {
@@ -423,9 +434,10 @@ impl<D: Disk> Pool<D> {
         self.queue_event(p)
     }
     fn queue_event(&mut self, p: Pending) -> Result<(), Error> {
-        self.reserve_event(p, false)
+        self.reserve_event(p, false).map(|_| ())
     }
-    fn reserve_event(&mut self, mut p: Pending, health: bool) -> Result<(), Error> {
+    /// Reserve for `p` and stage it; returns the allowance it drew on.
+    fn reserve_event(&mut self, mut p: Pending, health: bool) -> Result<Purpose, Error> {
         self.writable()?;
         if self.history.pending.is_some() || self.uncommitted() {
             return Err(Error::Busy);
@@ -464,30 +476,38 @@ impl<D: Disk> Pool<D> {
             }
         }
         p.meta = writes * PATH;
+        // A health event draws on the normal allowance; an acknowledgement
+        // alone only removes a notice, so a full pool can still take it. A
+        // raised `dropped` count draws on it too; once that count saturates
+        // (`u64::MAX`) it no longer rises, so a coalesced health event, which
+        // adds no ring entry, then reserves from the freeing allowance.
+        let purpose = if (health && (p.event.is_some() || !p.batch.is_empty()))
+            || p.mark.is_some()
+            || p.event.is_some_and(|a| a.reason == Reason::Warning)
+            || p.event.is_some_and(|a| {
+                matches!(
+                    a.reason,
+                    Reason::NoRoom | Reason::Damage | Reason::NoVictim | Reason::Shortened
+                )
+            })
+            || p.water.dropped > r.ledger.water.dropped
+        {
+            Purpose::Normal
+        } else {
+            Purpose::Freeing
+        };
+        #[cfg(test)]
+        RESERVED_AS.with(|c| c.set(Some(purpose)));
         self.store.space_mut().reserve_quiet(
             Need {
                 meta: p.meta,
                 data: 0,
                 dup: 0,
             },
-            if health
-                || p.mark.is_some()
-                || p.event.is_some_and(|a| a.reason == Reason::Warning)
-                || p.event.is_some_and(|a| {
-                    matches!(
-                        a.reason,
-                        Reason::NoRoom | Reason::Damage | Reason::NoVictim | Reason::Shortened
-                    )
-                })
-                || p.water.dropped > r.ledger.water.dropped
-            {
-                Purpose::Normal
-            } else {
-                Purpose::Freeing
-            },
+            purpose,
         )?;
         self.history.pending = Some(p);
-        Ok(())
+        Ok(purpose)
     }
     fn settled_event<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
         if let Some(p) = self.history.pending.take() {
@@ -1095,4 +1115,11 @@ impl<D: Disk> Pool<D> {
             random,
         )
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Tests only: the allowance the last ledger publication reserved from.
+    pub(crate) static RESERVED_AS: core::cell::Cell<Option<Purpose>> =
+        const { core::cell::Cell::new(None) };
 }

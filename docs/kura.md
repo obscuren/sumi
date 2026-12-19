@@ -258,6 +258,29 @@ A known fault is saved with the pool. It stays Degraded across restarts,
 and after its repair, until a scrub completes clean. A restart never
 improves health.
 
+When Kura repairs one of your files, or finds one with no good copy left,
+you get a notice at your next login: "report.txt repaired" or
+"report.txt damaged". It names the file by its current path, as far as
+you can still reach it. Unusual characters in the name are shown escaped,
+and a very long path is shortened. A file that was removed or moved out
+of your reach shows as "File damaged" or "File repaired" alone. So does a
+file Kura could not find quickly: the search visits at most 512 folders
+and 16,384 entries, so a file buried deeper in a very large home shows
+without its name. The notice comes at login, not at once; a live alert
+is still an open question. Dismissing the notice removes it. If the pool
+is busy, or an administrator's approval is waiting, the dismissal is
+applied a little later; until then the notice is not shown again and your
+next one is. If Kura restarts first, it can appear once more. Other users
+and administrators never see which file it was. The administrator's
+history records only that a file was repaired or damaged. Damage to
+service storage, or to a file that was removed, given to another owner or
+could not be read before the notice could be written, gives the
+administrator a health alert and no notice. A notice for a file on a data
+volume (`data/NAME`) always shows "File damaged" or "File repaired" alone:
+data volumes have no path in the file tree yet. If Kura
+had to give up health events because too many were waiting, `kura status
+--details` counts them under dropped diagnostics.
+
 The commands below ask for an administrator's password in the trusted
 box every time. The approval is never remembered. Ordinary users are
 refused. VOLUME is `home/NAME`, `data/NAME`, or a system volume (`var`,

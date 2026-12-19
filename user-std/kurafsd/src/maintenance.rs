@@ -56,21 +56,23 @@ impl Repairs {
     /// A publication can retire every outstanding request between turns.
     /// Keep a suspended proof only while it can make progress. Measure
     /// delays from completion so slow disk I/O never consumes the backoff.
+    /// The final progress of the slice, if one ran, is for health events.
     fn turn(
         &mut self,
         pending: usize,
         clock: impl Fn() -> u64,
         mut step: impl FnMut(&mut RepairWorker, usize) -> Result<RepairProgress, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<RepairProgress>, Error> {
         if pending == 0 {
             self.worker = None;
-            return Ok(());
+            return Ok(None);
         }
         if clock() < self.next {
-            return Ok(());
+            return Ok(None);
         }
         let mut worker = self.worker.take().unwrap_or_default();
-        let delay = match advance(&clock, RepairProgress::Checking, || step(&mut worker, 1))? {
+        let progress = advance(&clock, RepairProgress::Checking, || step(&mut worker, 1))?;
+        let delay = match progress {
             RepairProgress::Checking => {
                 self.worker = Some(worker);
                 STEP_NS
@@ -84,7 +86,7 @@ impl Repairs {
             | RepairProgress::NoSource => RETRY_NS,
         };
         self.next = clock().saturating_add(delay);
-        Ok(())
+        Ok(Some(progress))
     }
 }
 

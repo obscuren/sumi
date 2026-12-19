@@ -6,7 +6,19 @@ pub(crate) mod queue;
 mod worker;
 pub use worker::{RepairProgress, RepairWorker};
 
-use crate::{Disk, Pool, format::STAGE6, health::Cut};
+use crate::{Disk, FileRange, Pool, format::STAGE6, health::Cut};
+
+/// What the request at the front of the repair queue is about. The
+/// storage service reads it before a step and reports that step's outcome
+/// (design Q9–Q10): to the file's owner for user contents, to private
+/// history for metadata. It names no path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepairSubject {
+    /// The finding names no file: a tree, inode or other metadata block.
+    Metadata,
+    /// The first verified file identity reaching the damaged allocation.
+    File(FileRange),
+}
 
 /// In-memory queue state. An empty queue does not mean the pool is healthy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,6 +82,16 @@ impl<D: Disk> Pool<D> {
     /// earlier filling, since drained, is not this one's (K-I2).
     pub fn repair_fill(&self) -> u64 {
         self.store.repairs.fills()
+    }
+
+    /// The subject of the next [`RepairWorker`] step, or `None` with an
+    /// empty queue. Reads memory only.
+    pub fn repair_subject(&self) -> Option<RepairSubject> {
+        let request = self.store.repairs.front()?;
+        Some(match request.finding.file {
+            Some(file) => RepairSubject::File(file),
+            None => RepairSubject::Metadata,
+        })
     }
 
     /// The caller has either finished writable admission or published a

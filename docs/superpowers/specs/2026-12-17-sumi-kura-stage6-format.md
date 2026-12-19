@@ -512,6 +512,20 @@ not checked against live volumes at open: a removed volume, a UUID that
 no longer matches its ID or a missing object makes the file unresolvable,
 and delivery then needs a fallback text, never a refusal, so a queued
 notice always reaches its owner and can be acknowledged by sequence.
+`kurafsd` delivers it as a `kura::NOTICE` of kind 18 or 19 with number
+zero and the path as the detail: found by a bounded walk from the
+volume's root through directories the owner may read and search now,
+with control, bidi and other invisible characters escaped as `\u{…}`,
+a backslash as `\\` and a middle dot `·` (the panel's field separator) as
+`.`. A path over 160 bytes keeps the head of its directory, cut back to a
+`/`, then `/…/` and the whole name (`/home/me/…/name`); a name too long
+for that becomes `/…/` and the name's start and end around a second `…`,
+so its extension shows. The fixed text `(file no longer reachable)`
+stands for a file that is gone, out of the owner's reach, in a removed
+or replaced volume, or past the walk's bound (512 directories or 16,384
+entries). The
+detail never contains a control character, so every queued notice passes
+`Notice` validation.
 
 A recorder admits a file event only for a live, ordinary file of a file
 volume (never `service/…`, K9) whose current owner is the given UID.
@@ -524,12 +538,32 @@ Each coalesced call adds one to the suppressed diagnostics count. File
 notices stop at half the queue (4,096) and at 64 per owner, so Stage 5
 notices keep room. Beyond either limit the notice is dropped and counted,
 and the ring entry is still written (or coalesced): an unrecoverable file
-leaves an administrative alert even under notice pressure.
+leaves an administrative alert even under notice pressure. A recorder
+may add events it could not keep to the same count in its next health
+commit (`record_health_counting`); `kurafsd` counts there the events it
+gave up when more than 64 were waiting. A file event the recorder refuses
+(service storage, a file gone or of another owner, or an inode it cannot
+read) leaves no entry; `kurafsd` then records code 20 for a refused code 19.
 
-A health event publishes one maintenance commit. It waits while repairs
-are pending (a request being proven still counts), and never touches the
-repair queue, its epoch or the scrub record, so it earns no scrub credit
-(K-M1). Acknowledging a file-health notice publishes the same way.
+A health event publishes one maintenance commit. It is refused with
+`ReadOnly` or `Failed` when the pool cannot be written, with `Damaged` or
+a disk error when a file event's inode cannot be read, and with `Busy`
+while repairs are pending (a request being proven still counts) or the
+pool is not settled: a preview, uncommitted changes, background work
+(snapshot drains and released ranges), a queued submission or
+audit write, a rebuilt space map or a due shortening not yet committed,
+held space, or a ring that is blind until its next commit. It never
+touches the repair queue, its epoch or the scrub record, so it earns no
+scrub credit (K-M1). Acknowledging a file-health notice publishes the
+same way. Both times are the caller's: the event's time and the commit's
+are validated UTC nanoseconds (in `kurafsd`, the shared `Wall` stamp,
+zero when the clock is unset or behind), never the raw clock, and a time
+behind the ledger's high water reads as unknown. A read-only transition
+recorded later keeps the time of its first observation as the event's
+time, while its commit is dated when it is made. An event reserves from
+the normal allowance; an acknowledgement alone only removes a notice, so
+it and what it carries reserve from the freeing allowance, and a full
+pool can still take it.
 
 A health publication also carries the two pool-level integrity items as an
 ordinary commit would, so a restart after a durable event never shows a

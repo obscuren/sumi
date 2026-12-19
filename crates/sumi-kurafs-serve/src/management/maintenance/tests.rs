@@ -325,3 +325,23 @@ fn a_read_only_pool_refuses_controls_but_answers_status() {
     assert!(execute(&mut ro, &q).is_err());
     assert_eq!(disk.writes.get(), 0);
 }
+
+/// The administrator's report agrees with the public state: the service's
+/// in-memory read-only warning (6I-8) shows in both.
+#[test]
+fn the_report_shows_the_services_read_only_warning() {
+    let (mut fs, ..) = fresh(1);
+    fs.set_read_only_warning(true);
+    assert!(matches!(
+        fs.health().row,
+        Row::Health {
+            read_only: true,
+            ..
+        }
+    ));
+    let text = text(execute(&mut fs, &Request::new(Op::PoolStatus)).unwrap());
+    assert!(
+        text.starts_with("Pool read-only. Writes are refused."),
+        "{text}"
+    );
+}

@@ -321,6 +321,61 @@ impossible. Tests: `snapshot::timing::health::tests` with `pressure::`,
 `refusals::` and `shape::`, and `tests::repair_worker::health`. The service
 side (recording, delivery, login notices, read-only warning) is 6I-8.
 
+6I-8 health service (item 3, service side; K-I3): `Health` in
+`sumi-kurafs-serve` (`health.rs`) turns the scheduler's repair and scrub
+outcomes (`Signal`, with `Pool::repair_subject` read before each repair
+step) into events 16 to 22, saves integrity evidence through
+`checkpoint_integrity`, records the read-only warning once writable
+(`LiveHealth`, shown from memory meanwhile through `set_read_only_warning`
+and the public `Health` state) and applies owed acknowledgements: one
+commit per turn, 10 ms apart, backed off 1 s to 64 s on `Busy` or `NoSpace`,
+owed in memory and retried after 1 s on `ReadOnly` or `Failed`; at most 64
+owed events, an event beyond that counted in the ring's durable suppressed
+diagnostics by the next health event's commit, and 64 dropped owner notices
+(retried hourly, or when that owner acknowledges one). A file event is
+reported once per mount for the same contents (volume, object, data
+generation), within a 256-entry first-in, first-out memory, so a file can
+be reported again after 256 others. A file the engine refuses (removed, another owner, service
+storage, unreadable) is retired; a refused `FileDamaged` owes a health
+alert instead, so the administrator still sees it. Every health commit is
+dated by `kurafsd`'s validated `Wall` stamp; a Stage 5 acknowledgement keeps
+the raw clock (`health::Dates`), so a zero stamp never moves the pool's
+record forward; a read-only
+transition keeps its first observation as the event's time and dates the
+commit now. An acknowledgement alone reserves from the freeing allowance,
+so a full pool takes it. `kurafsd` (`main.rs`) runs a health turn only
+outside a maintenance hold (an acknowledgement made under one is owed), alternates it with a busy worker, gives it the
+first turn after every drain commit, and applies owed work for at most
+250 ms at a clean stop. `NOTICE` (`health/notice.rs`, routed in `conn.rs`)
+names the file to its owner (owner ruling 2026-12-18) by its current path
+under the owner's current rights, escaped (`\u{…}`), at most 160 bytes, or
+`(file no longer reachable)`; `Notice::text` in `sumi-proto` shows
+"NAME repaired" or "NAME damaged". Tests: serve `health::tests` with
+`live::`, `notice::`, `pressure::` and `loss::` (queue losses counted durably, rewritten contents, service storage and unreadable files alerting, owed acknowledgements in order); `kurafsd`
+`maintenance::dispatch::tests::health`; `sumi-proto` `kura::tests::notice`;
+engine `tests::repair_worker::subject`, `tests::repair_worker::health` and
+`tests::health_space`. Guide: `docs/kura.md` "Pool health and maintenance".
+
+Open, to settle before 6I closes:
+
+- Guest evidence is required before 6I can close (the exit line above and
+  qualification row I07): no guest test yet records a health event,
+  delivers a notice at login, retries an acknowledgement or shows the
+  read-only warning through `kurafsd`'s main loop.
+- Owner question: immediate alerts. Item 3 and the design (Q9–Q10: an
+  "Immediate private owner notice" and a system-wide read-only warning)
+  ask for alerts at once; 6I-8 delivers a notice at the owner's next login
+  or shell start, and the warning only through `kura status`. Should
+  notices and the warning be pushed live, for example through a `dispd` or
+  `fude` prompt?
+- Owner question (design Q10): should a read-only mount keep in-memory
+  integrity evidence at all? Today it records none (K-I1 gaps); the
+  store's read-only flag also marks trial pools and recovery views, so it
+  would need a mount-mode flag.
+- Restart-durable retries and owed acknowledgements, saved-version
+  notices and history, code 22 on the shipped service, and `fude` and
+  `dispd` display (K-I3 gaps).
+
 ## 6J · Independent rescue startup · R01, I04
 
 - [ ] Inventory both architecture entry paths, early input and boot image

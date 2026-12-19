@@ -16,7 +16,9 @@
 //! the trial, whose forked store holds neither, and written in it. Unlike
 //! an ordinary commit, a publication without room for them fails as a
 //! whole (`NoSpace`, retried later), so a health event is never durable
-//! without them. Nothing here reads or changes the repair queue beyond the
+//! without them. They reserve as the publication does: from the normal
+//! allowance for an event, from the freeing allowance for an
+//! acknowledgement alone, which only removes a notice. Nothing here reads or changes the repair queue beyond the
 //! fault mark's own reads, its epoch or the scrub record (K-M1). Health
 //! waits while repairs are pending, so no request is dropped either.
 use super::Unsaved;
@@ -49,13 +51,21 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Stage `carry` in the publication's trial, after its other changes.
-    pub(crate) fn stage_carry(&mut self, carry: &Carry) -> Result<(), Error> {
-        self.reserve_fault(carry.fault, Purpose::Normal)?;
+    pub(crate) fn stage_carry(&mut self, carry: &Carry, purpose: Purpose) -> Result<(), Error> {
+        self.reserve_fault(carry.fault, purpose)?;
         self.write_fault(carry.fault)?;
         if let Some(next) = &carry.unsaved {
-            self.reserve_unsaved(carry.before.as_ref(), Some(next))?;
+            self.reserve_unsaved(carry.before.as_ref(), Some(next), purpose)?;
             self.write_unsaved(carry.before.as_ref(), Some(next.clone()))?;
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Tests only: the allowance of each reservation for a change of the
+    /// known-fault mark or the unsaved filter, in order.
+    pub(crate) static RESERVED: core::cell::RefCell<alloc::vec::Vec<Purpose>> =
+        const { core::cell::RefCell::new(alloc::vec::Vec::new()) };
 }

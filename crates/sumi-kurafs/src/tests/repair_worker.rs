@@ -14,6 +14,7 @@ mod quarantine;
 mod scan;
 mod scrub;
 mod stale;
+mod subject;
 
 use super::pool::{S, copies, opts};
 use super::volume::ROOT;

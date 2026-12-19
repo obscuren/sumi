@@ -6,10 +6,11 @@ use super::{
 };
 use std::collections::BTreeMap;
 use sumi_kurafs::{
-    Disk, Error, Guid, Pool, VolId,
+    Disk, Error, Guid, Pool, RepairProgress, VolId,
     protection::{Conversion, ConversionProgress, ConversionWorker},
     scrub::{Phase, ScrubProgress, ScrubRecord, ScrubWorker},
 };
+use sumi_kurafs_serve::health::Signal;
 
 // The retained walk yields on individual metadata items as well as I/O.
 // Permit more cheap checkpoints to finish within the pin window. Keep
@@ -56,6 +57,8 @@ pub(crate) struct Maintenance {
     owed_history: bool,
     /// While an unconsumed maintenance approval waits, within its budget.
     waiting: super::waiting::Waiting,
+    /// Repair and scrub outcomes for health events (6I-8), taken each loop.
+    signals: Vec<Signal>,
 }
 
 impl Maintenance {
@@ -93,6 +96,7 @@ impl Maintenance {
             prefer_conversion: false,
             owed_history: false,
             waiting: Default::default(),
+            signals: Vec::new(),
         }
     }
 
@@ -107,6 +111,11 @@ impl Maintenance {
     /// The end of a hold in force at `mono`.
     pub(crate) fn held(&self, mono: u64) -> Option<u64> {
         self.waiting.held(mono)
+    }
+
+    /// The outcomes since the last call, oldest first: at most one per turn.
+    pub(crate) fn take_signals(&mut self) -> Vec<Signal> {
+        std::mem::take(&mut self.signals)
     }
 
     /// The validated clock the read paths share with the scheduler (6I-4): one mark per
@@ -242,10 +251,19 @@ impl Maintenance {
         // one read turn in five. Its worker defers final publication.
         if repair && !(scrub && self.repair_streak >= 4) {
             self.repair_streak = self.repair_streak.saturating_add(1);
-            self.repairs
-                .turn(pool.repair_status().pending, clock, |worker, budget| {
-                    worker.step(pool, budget)
-                })?;
+            // A completed repair dates its verification like a read (6I-8).
+            let stamp = self.schedule.sample(Some(wall)).unwrap_or(0);
+            let mut subject = None;
+            let pending = pool.repair_status().pending;
+            let progress = self.repairs.turn(pending, clock, |worker, budget| {
+                subject = pool.repair_subject();
+                worker.step_at(pool, budget, stamp)
+            })?;
+            if let (Some(subject), Some(p)) = (subject, progress)
+                && p != RepairProgress::Checking
+            {
+                self.signals.push(Signal::Repair(subject, p));
+            }
         } else if convert && (!scrub || self.prefer_conversion) {
             self.convert_step(pool, &clock, mono)?;
             self.prefer_conversion = false;
@@ -306,6 +324,7 @@ impl Maintenance {
                 // The finish gave refused repairs a retry. So do held jobs.
                 self.holds.clear();
                 let result = pool.scrub_status().ok_or(Error::Failed)?;
+                self.signals.push(Signal::Scrub(result.phase));
                 self.observed = Some(result);
                 self.schedule
                     .note(state(self.observed), done, result.attempt_ns);

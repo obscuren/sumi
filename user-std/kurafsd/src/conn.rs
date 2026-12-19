@@ -64,6 +64,9 @@ pub struct Kurafsd {
     /// The one `kura check` session, kept outside `fs`: a scan is not `Send` (6I-5, review
     /// D1). The loop's timer expires it, releasing its pin, once its client stops polling.
     pub checks: sumi_kurafs_serve::Checks,
+    /// Health events, integrity checkpoints, owed acknowledgements and the in-memory
+    /// read-only warning (6I-8): driven by the loop, read by `NOTICE`.
+    pub health: sumi_kurafs_serve::health::Health,
 }
 
 /// A storage end to serve (Task 11): the storage connection `conn` and the request's
@@ -950,27 +953,21 @@ impl Handler for Kurafsd {
                         if q.kind != 0 {
                             return Err(BAD_MESSAGE);
                         }
-                        let mut out = kura::Notice::default();
-                        if q.id != 0 {
-                            self.fs.sync(now())?;
+                        // A file notice names the file under the owner's rights; a
+                        // health acknowledgement that must wait, as under a maintenance
+                        // hold (K-I2, K-I3), is owed (6I-8).
+                        let t = now();
+                        let mono = sumi_rt::clock_get();
+                        let clocks = (t, self.wall.stamp(t), mono);
+                        let permits = self.conns.values().chain([&c]);
+                        let held = crate::maintenance::hold(
+                            permits.filter_map(|c| c.permit.as_deref()),
+                            mono,
+                        )
+                        .is_some();
+                        let out =
                             self.fs
-                                .pool_mut()
-                                .acknowledge(c.who.uid, q.id, now())
-                                .map_err(sumi_kurafs_serve::status)?;
-                        } else if let Some(a) = self
-                            .fs
-                            .pool_mut()
-                            .login_notice(c.who.uid, now())
-                            .map_err(sumi_kurafs_serve::status)?
-                        {
-                            out = kura::Notice {
-                                id: a.seq,
-                                kind: a.reason as u8,
-                                number: a.number,
-                                utc: a.utc,
-                                detail: self.fs.pool().notice_detail(c.who.uid, a.seq).into(),
-                            };
-                        }
+                                .notice_reply(&mut self.health, &c.who, q.id, clocks, held)?;
                         return Ok(reply_with(&header, 256, |b| out.encode(b)));
                     }
                     let q = kura::Request::decode(msg)?;

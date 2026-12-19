@@ -162,6 +162,8 @@ impl<D: Disk> Pool<D> {
         if NO_ROOM.with(core::cell::Cell::get) {
             return Err(Error::NoSpace);
         }
+        #[cfg(test)]
+        super::carry::RESERVED.with(|r| r.borrow_mut().push(purpose));
         self.store
             .space_mut()
             .reserve_quiet(Need::call(0, 0), purpose)

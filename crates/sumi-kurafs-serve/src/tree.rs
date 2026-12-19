@@ -230,7 +230,7 @@ fn kind_of(k: ObjKind) -> u32 {
 }
 
 /// An object's mode as the protocol carries it (Kura keeps `0o7777`, which fits).
-fn mode_bits(mode: u32) -> u16 {
+pub(crate) fn mode_bits(mode: u32) -> u16 {
     u16::try_from(mode & u32::from(MODE_BITS)).unwrap_or(0)
 }
 
@@ -270,6 +270,8 @@ pub struct Fs<D: Disk> {
     /// Tests only: every commit finds no room for the known-fault mark (policy.rs).
     #[cfg(test)]
     pub(crate) mark_without_room: bool,
+    /// The service observed that writes are refused (6I-8, [`Fs::set_read_only_warning`]).
+    pub(crate) read_only_warning: bool,
 }
 
 impl<D: Disk> Fs<D> {
@@ -294,7 +296,15 @@ impl<D: Disk> Fs<D> {
             fault_waiting: Default::default(),
             #[cfg(test)]
             mark_without_room: false,
+            read_only_warning: false,
         }
+    }
+
+    /// The system-wide read-only warning the service keeps in memory
+    /// ([`health::Health::read_only`](crate::health::Health::read_only); design Q9–Q10). The
+    /// public state then answers read-only even before the pool's own mode says so.
+    pub fn set_read_only_warning(&mut self, on: bool) {
+        self.read_only_warning = on;
     }
 
     /// Unpublished read-only service view. Keep the live watch registry on

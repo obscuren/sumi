@@ -27,6 +27,24 @@ pub const FILE_REPAIRED: u8 = 18;
 /// The named file has an unrecoverable range.
 pub const FILE_DAMAGED: u8 = 19;
 
+/// The most characters of a file's name in [`Notice::text`].
+pub const NAME_CHARS: usize = 16;
+
+/// `name` cut in the middle to at most `max` characters: its start and
+/// its end (the extension) around an ellipsis.
+fn short(name: &str, max: usize) -> String {
+    let count = name.chars().count();
+    if count <= max {
+        return name.into();
+    }
+    let front = (max - 1) / 2;
+    let back = max - 1 - front;
+    let mut out: String = name.chars().take(front).collect();
+    out.push('…');
+    out.extend(name.chars().skip(count - back));
+    out
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct Notice {
     pub detail: String,
@@ -49,16 +67,23 @@ impl Notice {
         }
     }
     /// One line for the owner's login display. A file-integrity notice
-    /// says which file; other kinds show their summary.
+    /// says which file; other kinds show their summary, as does a file
+    /// notice whose detail is not a path (the service could not name the
+    /// file under the owner's rights).
     pub fn text(&self) -> Option<String> {
         let summary = self.summary()?;
-        Some(match self.kind {
-            // The panel shows about 25 characters and cuts the end, so the
-            // file's own name comes first. The detail keeps the full path.
-            FILE_REPAIRED => format!("{} repaired", self.file_name()),
-            FILE_DAMAGED => format!("{} damaged", self.file_name()),
-            _ => summary.into(),
-        })
+        let verb = match self.kind {
+            FILE_REPAIRED => "repaired",
+            FILE_DAMAGED => "damaged",
+            _ => return Some(summary.into()),
+        };
+        if !self.detail.starts_with('/') {
+            return Some(summary.into());
+        }
+        // The panel shows about 25 characters and cuts the end, so the
+        // file's own name comes first, shortened in the middle so the
+        // verb stays. The detail keeps the full path.
+        Some(format!("{} {verb}", short(self.file_name(), NAME_CHARS)))
     }
     /// The last component of the path in `detail`.
     pub fn file_name(&self) -> &str {

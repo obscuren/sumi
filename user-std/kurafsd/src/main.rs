@@ -113,7 +113,10 @@ mod program {
 
     use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
     use sumi_kurafs::{Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ};
-    use sumi_kurafs_serve::{Fs, SkelEntry};
+    use sumi_kurafs_serve::{
+        Fs, SkelEntry,
+        health::{Dates, Health},
+    };
     use sumi_proto::Status;
     use sumi_rt::serve::{Reply, Server};
     use sumi_rt::supervise::StatusName;
@@ -298,6 +301,8 @@ mod program {
         /// happen before init even opens storage for the test client.
         exit_after: Option<u64>,
         commits: u64,
+        /// A worker took the last turn: due health work goes first in the next (K-I3).
+        health_first: bool,
     }
 
     impl Cadence {
@@ -325,6 +330,12 @@ mod program {
                         .map(|s| s.touched.saturating_add(300_000_000_000))
                 }))
                 .chain(k.checks.deadline())
+                // Health events wait for a hold like any background commit (K-I3).
+                .chain(
+                    k.health
+                        .deadline(k.fs.pool())
+                        .map(|t| hold.map_or(t, |h| t.max(h))),
+                )
                 .chain(Some(history))
                 .chain(maintenance.deadline(k.fs.pool(), clock_get(), now()))
                 .min()
@@ -376,6 +387,39 @@ mod program {
     /// under a maintenance hold (an approval it breaks is retried).
     fn foreground_changes(k: &Kurafsd) -> bool {
         k.fs.changed_calls() > 0 || k.fs.pool().dirty_blocks() > 0
+    }
+
+    /// Health events and integrity checkpoints: one commit, never in the calendar's turn and
+    /// never while an approval holds background work (K-I2, K-I3). Health commits are dated by
+    /// the validated clock, a Stage 5 acknowledgement by the raw one (as before Stage 6).
+    fn health_turn(
+        k: &mut Kurafsd,
+        maintenance: &Maintenance,
+        cadence: &Cadence,
+    ) -> Result<bool, ()> {
+        let mono = clock_get();
+        if mono >= cadence.next_history || maintenance.held(mono).is_some() {
+            return Ok(false);
+        }
+        let raw = now();
+        let dates = Dates {
+            raw,
+            wall: k.wall.stamp(raw),
+        };
+        k.health.turn(k.fs.pool_mut(), mono, dates).map_err(|_| {
+            let _ = debug_write(k.log, "health events failed; stopping to reopen");
+        })
+    }
+
+    /// One health turn: whether it committed, or None when the service must stop (exit 5)
+    /// because the turn failed or left the pool failed, as the commit paths do.
+    fn health_step(k: &mut Kurafsd, maintenance: &Maintenance, cadence: &Cadence) -> Option<bool> {
+        let done = health_turn(k, maintenance, cadence).ok()?;
+        if k.fs.pool().is_failed() {
+            let _ = debug_write(k.log, "the pool failed; stopping (a restart reopens it)");
+            return None;
+        }
+        Some(done)
     }
 
     /// Hold publishing maintenance while any connection's maintenance approval waits for
@@ -616,6 +660,7 @@ mod program {
         // One validated clock: seeded from the durable scrub times, shared by the
         // scheduler and every read that dates evidence (6I-4).
         let mut maintenance = Maintenance::new(fs.pool(), clock_get(), now());
+        let health = Health::new(fs.pool());
         let mut k = Kurafsd {
             recovery_task: None,
             log,
@@ -632,6 +677,7 @@ mod program {
             adopting: Vec::new(),
             wall: maintenance.wall(),
             checks: Default::default(),
+            health,
         };
         let mut cadence = Cadence {
             port,
@@ -641,10 +687,15 @@ mod program {
             watched: false,
             exit_after,
             commits: 0,
+            health_first: false,
         };
         let mut history = sumi_kurafs::Cadence::default();
         loop {
             hold(&k, &mut maintenance);
+            // The in-memory read-only warning, shown by the public state (6I-8).
+            let wall = k.wall.stamp(now());
+            k.health.observe(k.fs.pool(), wall);
+            k.fs.set_read_only_warning(k.health.read_only().is_some());
             cadence.arm(&k, k.fs.next_commit_at(), &mut maintenance);
             let packet = match port_wait(port, WAIT_FOREVER) {
                 Ok(p) => p,
@@ -677,6 +728,15 @@ mod program {
             }
             if stopping {
                 drop(maintenance);
+                // Owed health work after the last client commit, within a small budget.
+                if k.fs.sync(now()).is_ok() {
+                    let raw = now();
+                    let dates = Dates {
+                        raw,
+                        wall: k.wall.stamp(raw),
+                    };
+                    let _ = k.health.finish(k.fs.pool_mut(), clock_get, dates);
+                }
                 return close(&mut k, &mut server);
             }
             let now_mono = clock_get();
@@ -702,6 +762,10 @@ mod program {
                 result = cadence
                     .commit(&mut k, !syncs.is_empty() && changed)
                     .map(|s| stop = s);
+                // The commit's rebind emptied the repair queue: owed health work goes next,
+                // so pending repairs hold an event back only until a commit; a refusal's
+                // backoff (Busy, NoSpace) may add up to a minute (K-I3).
+                cadence.health_first |= result.is_ok();
             }
             // A pool that failed (before the commit or in it) may have lost what was written.
             let answer = sync_status(result, k.fs.pool().is_failed());
@@ -722,6 +786,15 @@ mod program {
             if k.home_created {
                 cadence.next_history = clock_get();
             }
+            // Alternate with a busy worker (a long scrub), so due health work is never
+            // starved; it waits for pending repairs anyway, so it never delays one.
+            if std::mem::take(&mut cadence.health_first) {
+                match health_step(&mut k, &maintenance, &cadence) {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => return ExitCode::from(5),
+                }
+            }
             let work = maintenance.turn(
                 k.fs.pool_mut(),
                 clock_get,
@@ -730,12 +803,21 @@ mod program {
                 clock_get() >= cadence.next_history,
                 || random_id().ok(),
             );
+            for signal in maintenance.take_signals() {
+                k.health.note(signal);
+            }
             if work.is_err() || k.fs.pool().is_failed() {
                 let _ = debug_write(log, "maintenance failed, stopping for a checked reopen");
                 return ExitCode::from(5);
             }
             if work == Ok(true) {
+                cadence.health_first = true;
                 continue;
+            }
+            match health_step(&mut k, &maintenance, &cadence) {
+                Some(true) => continue,
+                Some(false) => {}
+                None => return ExitCode::from(5),
             }
             let mono = clock_get();
             // Re-evaluate the ordinary UTC policy on provisioning, even if the

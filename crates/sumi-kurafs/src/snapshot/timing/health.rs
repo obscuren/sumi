@@ -140,6 +140,34 @@ impl<D: Disk> Pool<D> {
         file: Option<&FileRange>,
         now: u64,
     ) -> Result<HealthDisposition, Error> {
+        self.record_dated(reason, file, now, now, 0)
+    }
+
+    /// As [`Pool::record_health`], adding `suppressed` events the caller
+    /// could not keep to the ring's durable suppressed diagnostics count in
+    /// the same commit (`dropped_diagnostics`), so a loss is never silent.
+    pub fn record_health_counting(
+        &mut self,
+        reason: Reason,
+        file: Option<&FileRange>,
+        now: u64,
+        suppressed: u64,
+    ) -> Result<HealthDisposition, Error> {
+        self.record_dated(reason, file, now, now, suppressed)
+    }
+
+    /// As [`Pool::record_health`], dating the event `at` (validated UTC or
+    /// zero) and the publication `now`: an event observed earlier, such as
+    /// a read-only transition, keeps its own time without setting the
+    /// session clock back.
+    pub(super) fn record_dated(
+        &mut self,
+        reason: Reason,
+        file: Option<&FileRange>,
+        at: u64,
+        now: u64,
+        suppressed: u64,
+    ) -> Result<HealthDisposition, Error> {
         self.writable()?;
         if !STAGE6 || !reason.health() || reason.warns() != file.is_some() {
             return Err(Error::Invalid);
@@ -150,7 +178,7 @@ impl<D: Disk> Pool<D> {
             Some(f) => Some(self.notice_target(f)?),
             None => None,
         };
-        let utc = self.health_utc(now).unwrap_or_default();
+        let utc = self.health_utc(at).unwrap_or_default();
         let mut event = Audit {
             number: self.next_commit()?,
             ..action(reason, utc)
@@ -197,10 +225,11 @@ impl<D: Disk> Pool<D> {
                 pending.event = (!covered).then_some(event);
             }
         }
-        if disposition != HealthDisposition::Recorded {
-            pending.water.dropped = pending.water.dropped.checked_add(1).ok_or(Error::TooBig)?;
-        }
-        self.publish_health(pending, utc)?;
+        // A diagnostics count saturates; it never refuses an event.
+        let extra =
+            suppressed.saturating_add(u64::from(disposition != HealthDisposition::Recorded));
+        pending.water.dropped = pending.water.dropped.saturating_add(extra);
+        self.publish_health(pending, now)?;
         Ok(disposition)
     }
 
@@ -265,9 +294,10 @@ impl<D: Disk> Pool<D> {
         self.health_ready()?;
         let carry = self.integrity_carry()?;
         self.publish_verified(self.health_utc(now), None, |trial| {
-            trial.reserve_event(pending, true)?;
+            // What it carries draws on the same allowance as the event.
+            let purpose = trial.reserve_event(pending, true)?;
             trial.publish_event()?;
-            trial.stage_carry(&carry)?;
+            trial.stage_carry(&carry, purpose)?;
             Ok(None)
         })?;
         // The publication's rebind (`bind_repairs`) lets a standing mark

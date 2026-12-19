@@ -60,7 +60,6 @@ fn file_integrity_notices_decode_and_can_be_acknowledged() {
 fn file_integrity_text_names_the_file_first() {
     for (detail, name) in [
         ("/home/test/deep/notes.txt", "notes.txt"),
-        ("notes.txt", "notes.txt"),
         ("/home/test/dir/", "dir"),
         ("/", "/"),
     ] {
@@ -73,6 +72,36 @@ fn file_integrity_text_names_the_file_first() {
         assert_eq!(n.file_name(), name);
         assert_eq!(n.text().unwrap(), format!("{name} damaged"));
         assert_eq!(n.detail, detail, "the full path stays in the detail");
+    }
+}
+
+#[test]
+fn a_long_name_keeps_the_verb_and_a_detail_without_a_path_shows_the_summary() {
+    let n = |kind, detail: &str| Notice {
+        id: 7,
+        kind,
+        detail: detail.into(),
+        ..Default::default()
+    };
+    // 16 characters of the name at most: its start, an ellipsis, its end.
+    let long = n(FILE_REPAIRED, "/home/test/quarterly-report-final.pdf");
+    assert_eq!(long.text().unwrap(), "quarter…inal.pdf repaired");
+    let exact = n(FILE_DAMAGED, "/home/test/sixteen-chars-ok");
+    assert_eq!(exact.text().unwrap(), "sixteen-chars-ok damaged");
+    let wide = n(
+        FILE_DAMAGED,
+        "/home/test/名前名前名前名前名前名前名前名前.txt",
+    );
+    let text = wide.text().unwrap();
+    assert_eq!(text.chars().count(), 16 + " damaged".len(), "{text}");
+    assert!(
+        text.starts_with("名前名前名前名") && text.ends_with("前.txt damaged"),
+        "{text}"
+    );
+    // The service's fixed text for a file it cannot name.
+    for kind in [FILE_REPAIRED, FILE_DAMAGED] {
+        let unnamed = n(kind, "(file no longer reachable)");
+        assert_eq!(unnamed.text().unwrap(), unnamed.summary().unwrap());
     }
 }
 

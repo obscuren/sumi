@@ -126,13 +126,20 @@ impl<D: Disk> Pool<D> {
         &mut self,
         before: Option<&Unsaved>,
         after: Option<&Unsaved>,
+        purpose: Purpose,
     ) -> Result<(), Error> {
         if before == after {
             return Ok(());
         }
+        #[cfg(test)]
+        if NO_ROOM.with(core::cell::Cell::get) {
+            return Err(Error::NoSpace);
+        }
+        #[cfg(test)]
+        super::carry::RESERVED.with(|r| r.borrow_mut().push(purpose));
         self.store
             .space_mut()
-            .reserve_quiet(Need::call(0, 0), Purpose::Normal)
+            .reserve_quiet(Need::call(0, 0), purpose)
     }
 
     /// Replace the stored filter, checking what it replaces.
@@ -160,4 +167,11 @@ impl<D: Disk> Pool<D> {
         self.ro_compat |= POLICY_RO;
         Ok(())
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Tests only: every reservation for a change of the filter within a
+    /// publication finds no room.
+    pub(crate) static NO_ROOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
