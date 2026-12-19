@@ -31,7 +31,7 @@ const INITRD: &str = "boot/sumi.initrd";
 
 /// The C library as a system image holds it (phase 7.7 Task 6), and the compiler that goes
 /// with it (phase 7.8 Task 10, ruling 78-D16: wherever the library is).
-struct CLibrary {
+pub(crate) struct CLibrary {
     /// `libc.so`: musl and `sumi-posix`, and the run-time linker of every dynamic program.
     so: PathBuf,
     /// Its other files, `(image path, built file)`: the start files and the headers
@@ -40,6 +40,17 @@ struct CLibrary {
     files: Vec<(String, PathBuf)>,
     /// TCC for Sumi ([`crate::tcc::Built::tcc`]): `bin/tcc`, and `bin/cc` as its second name.
     tcc: PathBuf,
+}
+
+/// A C library of the files `so`, `files` and `tcc`, for other modules' tests of
+/// [`sys_files`] (the installation manifest's, KuraFS 6M-1).
+#[cfg(test)]
+pub(crate) fn testing_library(
+    so: PathBuf,
+    files: Vec<(String, PathBuf)>,
+    tcc: PathBuf,
+) -> CLibrary {
+    CLibrary { so, files, tcc }
 }
 
 /// TCC's path in the image (`/bin/tcc`).
@@ -243,7 +254,7 @@ pub(crate) fn program_mode(path: &str) -> u16 {
 /// Its code (programs and shared libraries, not data files) must fit `kurafsd`'s budget for
 /// `sys`'s versions (R88; rulings P5, B5, [`check_version_budget`]): an image whose code does
 /// not fails its build.
-fn sys_files(
+pub(crate) fn sys_files(
     programs: &[(&str, PathBuf)],
     made: &[(String, Vec<u8>)],
     library: Option<&CLibrary>,

@@ -573,6 +573,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-install"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
 name = "sumi-kernel"
 version = "0.1.0"
 dependencies = [
@@ -895,6 +902,7 @@ dependencies = [
  "sumi-config",
  "sumi-elf",
  "sumi-initrd",
+ "sumi-install",
  "sumi-kurafs",
  "sumi-kurafs-serve",
  "sumi-proto",

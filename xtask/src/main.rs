@@ -11,6 +11,7 @@ mod doom;
 mod gpu;
 mod guest;
 mod image;
+mod install;
 mod kibi;
 mod kura;
 mod musl;

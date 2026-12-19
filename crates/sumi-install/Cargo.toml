@@ -1,0 +1,20 @@
+[package]
+name = "sumi-install"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Trusted installation media (KuraFS stage 6, increment 6M-1; owner rulings Q14-Q16 of
+# 2026-12-19): the manifest of a build's sealed system content, its strict canonical codec, its
+# digest and the pin the boot module is to carry. `no_std` + `alloc`, no clock and no system calls:
+# xtask makes the manifest and the pin on the host, the rescue system checks media with them.
+
+[dependencies]
+# The same pure, portable BLAKE3 as `sumi-kurafs` (its block checksums): no new crypto crate.
+blake3 = { version = "=1.8.7", default-features = false, features = [
+    "pure",
+    "no_sse2",
+    "no_sse41",
+    "no_avx2",
+    "no_avx512",
+] }

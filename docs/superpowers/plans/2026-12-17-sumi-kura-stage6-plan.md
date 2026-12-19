@@ -906,6 +906,60 @@ can reintroduce a purged or ineligible root.
   Cut through staging, activation and initial account publication. Verify
   preservation of user files, service state and compatible snapshots.
 
+6M-1 trusted installation-media manifest (recovery spec "Installation
+media"; owner rulings Q14-Q16 of 2026-12-19; invariant K-R1): the `no_std`
+crate `crates/sumi-install` holds the manifest of a build's sealed system
+content, a format version, the build's identity (architecture and a
+printable label) and one entry per `sys` file (path, mode, size, content
+digest), sorted by path bytes, with one byte form: `Manifest::encode`, and
+`Manifest::decode`, which refuses every other byte string with a typed
+`ManifestError` (truncation, magic, a version other than 1 before anything
+after it is read, architecture, the reserved byte, the label, bounds of 4 MiB
+and 16 384 entries, an empty list, path rules, modes beyond `0o777`, order,
+duplicates, a file that holds files, an overflowing total, trailing bytes).
+The manifest digest is BLAKE3 keyed `org.sumi.install.manifest.v1` over the
+bytes, a content digest BLAKE3 keyed `org.sumi.install.content.v1` (the hash
+of the pool's checksums; no new crypto crate). `Pin` is the file the boot
+module is to carry as `etc/install.pin` (`sumi install pin 1`, `arch`,
+`manifest <hex>`, strict);
+`verify_manifest(bytes, &pin)` compares the digest before decoding, names a
+claimed wrong architecture from the untrusted header only as the reason for
+its refusal, then decodes strictly and checks the architecture;
+`verify_entry` and the streaming `ContentHasher` check a file's length, then
+its digest; `identify` reads a header without trust for display. The media
+layout constants are `install`, `manifest` and `sys/<path>`. xtask's
+`install::manifest_of` builds the manifest from the same `SysFile` list
+`sync_sys` writes (`Image::sys`), naming the path it refuses, and
+`install::pin_file` makes the pin as a ramdisk made file. Tests: 28 in the
+crate (round trips, the fixed byte form, sorting and canonical order,
+duplicates, files that hold files (also among 3 800 deep folders), path,
+mode, label and header rules, a
+version from the future, truncation at every length, trailing bytes,
+bounds, digest mismatches, every single-bit flip of a manifest refused by
+its pin, both wrong-architecture cases, a pin of malformed bytes, entry
+tampering, streamed content, separate digest contexts, pin round trips and
+strict pin files, and 300 random manifests with 20 random damages each that
+must be refused or re-encode identically and never verify), 4 in xtask
+(the image build's own `sys_files` output, aliases included); 24 mutants
+(accepted duplicates, unchecked order, no file-holds-files check, the first
+folder only, a mode bound off by one, `..` allowed, empty components,
+control characters, trailing bytes, any version, the reserved byte, no
+digest check, no architecture check after a match, no size check, one
+digest context, a wrapping total, extra pin lines, uppercase pin hex, no
+sort, a control character in the label, an unbounded `identify`, no
+wrong-architecture hint, swapped xtask architectures, dropped modes) all
+fail them. Not wired into the image build: 6M-1b packs the pin into the
+boot module once `sys` is final before the ramdisk (today the ramdisk is
+packed first, and the pressure image adds to `sys` afterwards), with a host
+test and a guest check that the boot module's program set stays the early
+ten. The rest of 6M: 6M-2 retires the seed path, 6M-3 provisions the first
+administrator at the console, 6M-4 writes media, reads it in rescue and
+stages and selects a preserving reinstall, with payload compatibility (the
+pool's format and its account and service schemas checked against the
+payload before a write, an incompatible preservation refused, fixtures for
+both), 6M-5 is erase-and-install, and 6M-6 writes the journey harness and
+the 6N campaigns (not run here).
+
 Exit through the full R06 keyboard journey on both targets. No recreation
 of a lost administrator on an existing installation.
 

@@ -208,6 +208,60 @@ ambiguous completion without rerunning administrator creation.
 
 Retire [seed_of](../../../xtask/src/image.rs) as the credential path. Replace the boot-image dependency of [write_seed and sync_sys](../../../xtask/src/kura.rs) with explicit direct provisioning and guarded system selection. No permanent ESP, boot module, diagnostics or recovery history may contain account seeds or hashes. Development fixtures may inject isolated accounts directly into disposable pools. General graphical setup, settings reset and the update service remain outside Stage 6.
 
+### Installation media
+
+Owner rulings of 2026-12-19: the trust anchor is a digest pinned in the
+boot module, so reinstall works only from media of the same build, and
+signatures come in Phase 10b (Q14); the media is a Kura pool on `blk1`
+with a volume `install` (Q15); reinstall writes only sealed system
+content and the ESP stays with xtask (Q16). Increment 6M-1 defines the
+format and the check in the `no_std` crate
+[`sumi-install`](../../../crates/sumi-install/src/lib.rs) and builds them
+from the `sys` file list in [xtask](../../../xtask/src/install.rs)
+(invariant K-R1).
+
+* **Layout.** The volume `install` holds the manifest at `manifest` and
+  each entry's bytes at `sys/<path>`. Nothing else on the media is read.
+* **Manifest.** Little-endian, one byte form: `SUMIINST`, `version: u16`
+  (1), `arch: u8` (1 x86_64, 2 aarch64), a zero byte, `label_len: u16`
+  and the label (1 to 64 printable ASCII bytes naming the build), `count:
+  u32` (1 to 16 384), then per entry `path_len: u16`, the path, `mode:
+  u16`, `size: u64` and a 32-byte content digest, and nothing after.
+  Entries are sorted by path bytes, each unique, none a folder of
+  another. A path is 1 to 1024 printable ASCII bytes of components of 1
+  to 255 bytes, none `.`, `..` or `.versions` (a name Kura keeps),
+  separated by single `/`. A mode carries
+  permission bits only (at most `0o777`). Sizes must not overflow `u64`
+  in total. The whole manifest is at most 4 MiB. Every other byte string
+  is refused with a typed error; a version other than 1 is refused before
+  anything after it is read.
+* **Digests.** The manifest digest is BLAKE3 keyed with
+  `org.sumi.install.manifest.v1` over the manifest's bytes. A content
+  digest is BLAKE3 keyed with `org.sumi.install.content.v1` over a file's
+  bytes. BLAKE3 is the hash the pool's own checksums use; the keys keep the
+  two digests apart.
+* **Pin.** The boot module is to carry `etc/install.pin` (6M-1b), three
+  lines each ended by a newline: `sumi install pin 1`, `arch
+  <x86_64|aarch64>` and `manifest <64 lowercase hex digits>`. Any other form
+  is refused.
+* **Verification.** Refuse a manifest over 4 MiB unread. Compare its digest
+  with the pin before decoding it; on a mismatch, read only its header to
+  say whether it claims another architecture, and refuse it either way.
+  Decode the matching bytes strictly and refuse them if their architecture
+  is not the pin's. Before writing a file, check its length against its
+  entry, then its digest; content may be hashed as it streams. Refuse
+  missing, corrupt and wrong-architecture media before any write.
+* **Still to build.** The pin in the boot module (6M-1b, with `sys` final
+  before the ramdisk is packed); writing media, reading it in the rescue
+  system, staging and selection (6M-4 for a preserving reinstall, 6M-5 for
+  erase-and-install). Payload compatibility is not built either, and the
+  manifest carries no field for it beyond its format version: before a
+  preserving reinstall writes, 6M-4 must check the pool's format and its
+  account and service schemas against the payload, refuse an incompatible
+  preservation, and test both with fixtures. The same-build pin makes the
+  payload match the boot module, not the pool a later build may have
+  migrated.
+
 ## Acceptance journeys
 
 On x86_64 and AArch64 exercise actual keyboard entry and automatic fallback without a usable installed system. Install, provision, create another user, write files and snapshots, damage selected copies, inspect, export to both formats, reinstall, log in and independently compare preserved bytes and accounts. Validate FAT32 externally. Repeat with blank and missing media, damaged GPT, unsupported format, broken account storage, active and ambiguous guards, failed trial, declined confirmation, stale target, insufficient space, partial export and interrupted reinstall. Check source bytes before and after refused operations. Inject a second interruption during recovery and a failed final flush. Verify that successful trial promotion and rewind select exactly the intended state. These are future qualification requirements. Long runs await explicit user authorization.
