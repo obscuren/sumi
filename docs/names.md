@@ -56,5 +56,8 @@ The original product names were approved on 2026-12-06 and revised on 2026-12-07
 | Driver status and restart | `devctl` (command) | phase 7 |
 | Day-one tools (`ls`, `cat`, `grep`, `id`, `env`, `uptime`, …; 27 in all) | plain words, as on Unix | phase 7 (7e) |
 | Text editor (ported, keeps its name) | `kibi`; a menu or listing says "Text editor" | phase 7.6 |
+| Rescue model library: normal start or rescue, access, menu, typed confirmation | crate `sumi-rescue` (approved: owner ruling Q2, 2026-12-19) | phase 10 stage 6 (6J-2) |
+| Recovery menu program (Shift at startup, automatic fallback); a menu or listing says "Recovery" | `rescue` (approved: owner ruling Q2, 2026-12-19) | phase 10 stage 6 (6J, planned) |
+| Recovery console login piece: physical console access without `logind` | `rescued` (approved: owner ruling Q2, 2026-12-19) | phase 10 stage 6 (6J, planned) |
 
 The phase 6 renames were made early in phase 7 (consoles spec §4); older plans and specs keep the old names, because they record what was built then.

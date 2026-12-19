@@ -592,6 +592,79 @@ Open, to settle before 6I closes:
 Exit when keyboard recovery and automatic fallback reach an interactive
 console without a full scan, installed system, network or credentials.
 
+6J-2 rescue model (item 3, the pure part; contract "Admission before root
+selection" and "Menu and confirmation"): the host-tested `no_std` crate
+`crates/sumi-rescue`, with no I/O and no dependency. `decide(Shift, Storage,
+SecondStage)` returns `Startup::Normal` or `Startup::Rescue(Cause)`: a
+storage report that cannot support a normal start keeps its own cause even
+with Shift held (missing device, unreadable media, blank, invalid partition
+table, no Kura partition, no readable label, incompatible format, damaged
+pool, active guard, ambiguous guard, no safe root, failed storage service);
+then Shift is `Asked`; then a second stage with no system, an unusable
+system configuration, missing account storage or a fresh installation.
+Degraded starts normally, and so does a read-only pool, with the system-wide
+read-only warning (owner ruling Q5, 2026-12-19); Shift on a read-only pool
+opens rescue as `Asked` with read-only access. The module documents how
+`NoPool`, `OpenError`, the Q3 states and the startup wires map onto
+`Storage`, including the wires 6J-3 to 6J-5 will add: a serving `kurafsd`
+that reports Q3 `Stopped` or `Unavailable` (6J-4a will send
+`Stopped(Failed)`, the pool failed while serving) is `ServiceFailed`, not
+`NoSafeRoot`, whose cause would hold the disk (the contract names no state
+for it); `STARTUP_KEY` `NoKeyboard` will be not held (owner ruling Q4);
+`STARTUP_STATE` `Pending` will wait and a timeout will be `ServiceFailed`;
+the 6J-5 wire will carry a `Storage` code classified in `kurafsd` next to
+`decide::no_pool` (which 6J-4a will rename `decide::classify`).
+`Access::of` gives what rescue may do: Unavailable, Stopped (both guards, no
+safe root, a damaged pool, so nothing is formatted over a damaged source),
+Unknown after a failed service, Uncertain (unreadable media, a damaged
+partition table, a Kura partition whose labels do not read or decode, or an
+unsupported, perhaps newer, pool: a pool may be there, so nothing is read,
+formatted or erased), NoPool (blank, no Kura partition), ReadOnly and
+Admitted. Each cause and access mode has a
+plain explanation. The `Menu` keeps all 16 actions of the four groups
+visible; a disabled one carries its `reason`, a safety reason before the
+version, and `gate` (also `Menu::item`) is the same check for the shell.
+Actions of 6K–6M and rescue repair say "Not available in this version."
+(owner ruling, Q3 default, 2026-12-19). Provisioning follows a separate
+`Install::Fresh` input, the validated fresh-install state, so Shift on a
+fresh installation keeps it, and a missing account database never counts.
+A stopping cause leaves only the shell, rescan, diagnostic history and
+power, whatever access is passed. Up and down move one item and wrap,
+disabled items take the focus, Enter returns an `Effect` (`Run` for an
+action that needs no confirmation, `Confirm`, `Disabled`), Escape in the top
+menu stays. Every action that writes (`Action::writes`: repair, export,
+trial, rewind, reinstall, provisioning, format, erase) asks first. `Confirm`
+covers both kinds, bound to a `Target` (device, optional pool, media
+generation): an affirm prompt takes only `Answer::Yes`; rewind, format and
+erase take `REWIND`, `FORMAT` or `ERASE` plus the short id of what is
+destroyed (the pool's, else the device's on a disk with no pool), never a
+plain yes. Both refuse Escape, an empty answer (the default) and a stale
+target; a typed one also refuses the wrong case and any other text. Browse
+and the shell show the physical console notice. Tests: `sumi-rescue` 46
+(`startup::tests` 16, one per contract row, the truth table and the two
+cross-checks; `menu::tests` 17; `confirm::tests` 13). 43 mutations, run one
+at a time, each fail a test: 16 for I1–I4 of the quality review (at least
+three each), 4 for the review's minor fixes and 23 earlier decisions; an
+independent run of 33 found two more gaps (Enter on an affirmative writer,
+the uncertain disk's write reason), now tested; the third review's two
+(`NoLabel` formattable, provisioning on missing accounts) fail a test too. Later,
+not in 6J-2: `Menu::new` from the storage report so a rescan re-decides, a
+typed reason enum, a fixed `[Item; 16]`, `Confirm::new` by value, and the
+target's preview identity (rewind root, format extent) before 6L and 6M,
+the device id's source (driver-reported; refuse an all-zero id), a `Result`
+from `Confirm::new` to tell "no confirmation" from "no pool", whether an
+export's target is its source or its destination, the explanation and
+consequence text (the `rescue` menu program), and how init raises the Q5
+read-only warning (from `Storage::ReadOnly`; `Startup::Normal` carries no
+flag). Provisioning is refused for missing accounts whatever the install
+input says. Known engine gap: `Open(NotKura)` after two failed label reads
+(I/O or decode) is always reported as `NoLabel`, never `Unreadable`; either
+way a pool may be there, so `NoLabel` is Uncertain and 6M's format
+eligibility must never treat it as blank. Nothing calls the crate
+yet: init, `rescue` and `kurafsd` will in the next 6J steps. The names
+`sumi-rescue`, `rescue` and `rescued` are approved (owner ruling Q2,
+2026-12-19: the defaults; docs/names.md).
+
 ### Owner rulings 2026-12-19 (6J–6M questions)
 
 "Use the defaults for anything not answered." Answers, with the default

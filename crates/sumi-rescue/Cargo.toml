@@ -1,0 +1,13 @@
+[package]
+name = "sumi-rescue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The rescue model of KuraFS Stage 6 (6J-2, recovery contract
+# docs/superpowers/specs/2026-12-17-sumi-kura-stage6-recovery.md): whether a start is normal or
+# goes to rescue and why, what rescue may do, the menu and the typed confirmation bound to a
+# target. `no_std` + `alloc`, no I/O and no system calls: `init`, the `rescue` menu program and
+# `kurafsd` will feed it what they observed and apply what it decides.
+
+[dependencies]

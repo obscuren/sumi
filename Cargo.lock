@@ -667,6 +667,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-rescue"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-rt"
 version = "0.1.0"
 dependencies = [
