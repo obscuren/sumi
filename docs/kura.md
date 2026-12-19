@@ -276,8 +276,11 @@ and a very long path is shortened. A file that was removed or moved out
 of your reach shows as "File damaged" or "File repaired" alone. So does a
 file Kura could not find quickly: the search visits at most 512 folders
 and 16,384 entries, so a file buried deeper in a very large home shows
-without its name. The notice comes at login, not at once; live alerts
-are a coming step. Dismissing the notice removes it. If the pool
+without its name. On the desktop the notice shows in the panel, in place
+of the clock for about 12 seconds, as soon as it is recorded; a console
+prints it before its next prompt, with the file's full path. Notices from
+before you logged in come at login. Showing the notice dismisses it, and
+dismissing it removes it. If the pool
 is busy, or an administrator's approval is waiting, the dismissal is
 applied a little later; until then the notice is not shown again and your
 next one is. If Kura restarts first, it can appear once more. Other users
@@ -290,6 +293,20 @@ volume (`data/NAME`) always shows "File damaged" or "File repaired" alone:
 data volumes have no path in the file tree yet. If Kura
 had to give up health events because too many were waiting, `kura status
 --details` counts them under dropped diagnostics.
+
+Every logged-in session is also alerted at once, as ZFS's zed alerts an
+administrator, when the pool turns degraded, read-only or stopped: the
+panel shows "Storage degraded", "Storage read-only" or "Storage stopped"
+in place of the clock, and a console prints the same line, after "Kura:",
+before its next prompt. When Kura finds damage it has no good copy to
+repair from, only administrators' sessions (those `kura.maintenance`
+allows) are alerted, with "Storage damage found"; other users never see
+that alert, though a damaged file of their own still reaches them as the
+notice above. An alert never names a file or counts anyone's files. Each
+kind of alert comes at most once an hour. Alerts are not replayed: if the
+pool is not healthy when you log in, you see its state once instead
+("Storage degraded"). Alerts are kept in memory only, so a Kura restart
+starts the hour again.
 
 The commands below ask for an administrator's password in the trusted
 box every time. The approval is never remembered. Ordinary users are

@@ -2,6 +2,7 @@ use super::*;
 use crate::HEADER_LEN;
 
 mod alert;
+mod follow;
 mod health;
 mod maintenance;
 mod notice;

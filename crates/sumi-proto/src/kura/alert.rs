@@ -17,6 +17,8 @@
 use super::{BAD_MESSAGE, Body, Header, OK, PoolState, Reader, Status, Writer, codec};
 use crate::HEADER_LEN;
 
+pub mod follow;
+
 /// On a stamped personal /home connection only, like `NOTICE`.
 pub const ALERT: u32 = 0x1128;
 

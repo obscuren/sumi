@@ -5,6 +5,7 @@ pub mod guest;
 mod launcher;
 mod menu;
 mod paint;
+pub mod storage;
 mod tray;
 pub use launcher::Launcher;
 pub use tray::Tray;

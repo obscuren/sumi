@@ -16,6 +16,7 @@ use sumi_rt::{
 
 mod clients;
 mod commands;
+mod kura;
 use appd::admission::shell::{Event, Listener};
 use sumi_exchange::link::{Link, PREFIX};
 const CONSOLE: u64 = 3 << 60;
@@ -26,7 +27,7 @@ const POWER: u64 = ending::KEY - 11;
 const PANEL: u64 = ending::KEY - 10;
 const CLIENTS: u64 = 1 << 62;
 struct Panel {
-    notice: Option<(Owner, u64)>,
+    owner: Owner,
     channel: OwnedHandle,
     route: Route,
 }
@@ -193,16 +194,21 @@ impl Driver {
         if transfer.is_some() {
             return Err(Error::AccessDenied);
         }
-        if let Some((owner, id)) = panel.notice
-            && Owner::from(&stamp) == owner
-            && n == 12
-            && buf[..4] == *b"KACK"
-            && buf[4..12] == id.to_le_bytes()
+        let owner = panel.owner;
+        if Owner::from(&stamp) == owner
+            && let Some(id) = sumi_exchange::kura::acked(&buf[..n])
+            && self.kura_ack(id)
         {
-            panel.notice = None;
-            let _ = sumi_rt::kura::notice(self.view, id, deadline_after(1_000_000_000));
-            return panel.arm(raw(&self.port));
+            self.kura_step();
+            let d = self.desktop.as_ref().ok_or(Error::Invalid)?;
+            return d
+                .panel
+                .as_ref()
+                .ok_or(Error::PeerClosed)?
+                .arm(raw(&self.port));
         }
+        let d = self.desktop.as_mut().ok_or(Error::Invalid)?;
+        let panel = d.panel.as_mut().ok_or(Error::PeerClosed)?;
         let (_, action) = self
             .broker
             .receive_program(
@@ -338,6 +344,7 @@ pub(super) struct Desktop {
     panel: Option<Panel>,
     power: Option<OwnedHandle>,
     countdown: Vec<u8>,
+    kura: kura::Kura,
     pub(super) panel_tickets: Vec<u64>,
     pub(super) clients: clients::Clients,
     parts: Vec<Part>,
@@ -393,6 +400,7 @@ pub(crate) fn serve(
         panel: None,
         power: None,
         countdown: Vec::new(),
+        kura: kura::Kura::start(raw(&d.port)),
         panel_tickets: Vec::new(),
         clients: clients::Clients::new(d.generation, d.owner.uid)?,
         parts: Vec::new(),
@@ -458,15 +466,7 @@ impl Driver {
         if matches!(c, Component::Panel | Component::Launcher) {
             cmd.env("SUMI_TERMINAL", "1");
         }
-        let mut notice = None;
         if c == Component::Panel {
-            if let Ok(Some(n)) = sumi_rt::kura::notice(self.view, 0, deadline_after(1_000_000_000))
-                && let Some(title) = n.text()
-            {
-                notice = Some(n.id);
-                cmd.env("SUMI_KURA_ID", n.id.to_string())
-                    .env("SUMI_KURA_TEXT", title);
-            }
             if self.desktop.as_ref().is_some_and(|d| d.doom) {
                 cmd.env("SUMI_SHORTCUT", "Doom");
             }
@@ -496,7 +496,7 @@ impl Driver {
         let peer = match c {
             Component::Panel => {
                 let panel = Panel {
-                    notice: notice.map(|id| (owner, id)),
+                    owner,
                     channel: left,
                     route: Route::new(owner, Role::Panel).map_err(|_| Error::Invalid)?,
                 };
@@ -506,6 +506,10 @@ impl Driver {
                     let _ = channel_write(raw(&panel.channel), &desktop.countdown, &[]);
                 }
                 desktop.panel = Some(panel);
+                // The storage line's next item (6I-11c), the login
+                // notices included.
+                self.kura_resend();
+                self.kura_step();
                 None
             }
             Component::Tray => {

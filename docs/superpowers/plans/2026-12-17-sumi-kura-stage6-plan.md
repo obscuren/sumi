@@ -481,6 +481,41 @@ an audience change a client's cursor reads as foreign, as after a
 restart. Guest evidence (row I07) and the clients (sumi-rt, appd and the
 panel, `fude`) are next.
 
+6I-11c alert clients (owner ruling (a) of 2026-12-19 and "Admins only";
+K-I4, Delivery). `kura::alert::follow` in `sumi-proto` keeps the client's
+state without system calls (`Follow` over a `Link`, host-tested with a
+fake link): the first wait registers (instance zero, no replay) and its
+answer asks for the owner's notices (the login delivery) and gives the
+public state once when it is not Healthy (the login catch-up, no ring
+replay); any answer from another instance (a restarted service, or the
+caller's audience changed) is `Restarted`, starts the cursor from zero
+and takes the new feed's oldest kept alert, as the service answers a
+foreign cursor; a transport failure closes the connection and reopens it
+after a pause doubling from 100 ms to 10 s, sending the cursor it held;
+a timed-out wait closes its connection; `UNSUPPORTED` or access denied
+is returned, not retried; `poll_nowait` for consoles. A client never
+names its audience and never assumes Damage arrives (a non-administrator
+never gets it). `sumi_rt::kura::Follow` is the real link on the session's
+own /home connection. appd runs it on a third worker thread (mailbox of
+8, a user packet on its port, as `driver/watches.rs`) and keeps
+`kura_feed::Feed`: at most one item unacknowledged at the panel, alerts
+before notices, a notice hint fetched through `NOTICE` when the panel is
+free, `KACK` id 0 local and a notice's id passed to `kurafsd`, then the
+next notice until none is left. The panel takes a new appd message,
+`KURA` (id u64, length u8, text of at most 96 bytes,
+`sumi_exchange::kura`), reads into 256 bytes, shows an item for 12 s
+once drawn, keeps one more behind it and answers `KACK` for each
+(`sumi_shell::storage`). The `SUMI_KURA_ID`/`SUMI_KURA_TEXT` start-up
+variables are gone: the feed's first fetch replaces them. `fude` asks
+once (`NOWAIT`) before each prompt and prints alerts, the catch-up state
+and the owner's notices by `Notice::text` and path (`fude::alerts`), no
+longer `(item N, time N)` and no longer at shell start. Parked waits: one
+per desktop session (appd's worker), none for the panel or `fude`
+(`NOWAIT` never parks), so a uid stays far below `kurafsd`'s 8. Tests:
+`sumi-proto` `kura::tests::follow`; `appd` `kura_feed::tests`;
+`sumi-exchange` `kura::tests`; `sumi-shell` `storage::tests`; `fude`
+`alerts::tests`. Guest evidence waits for row I07.
+
 Open, to settle before 6I closes:
 
 - Guest evidence is required before 6I can close (the exit line above and
@@ -496,9 +531,9 @@ Open, to settle before 6I closes:
     redacted (owner, 2026-12-19: "Admins only"). Owner file
     notices stay, and delivery at login or shell start stays as the
     catch-up. The source and the `ALERT` wire are built (6I-11a), the
-    audiences and `kurafsd`'s routing too (6I-11b); delivery through the
-    clients is coming (6I-8 delivers only at login and shows the warning
-    only through `kura status`).
+    audiences and `kurafsd`'s routing too (6I-11b), and the clients
+    (6I-11c: the panel at once, a console at its next prompt). Guest
+    evidence waits for row I07.
   - (b) A read-only mount keeps its health findings in memory (design
     Q10). Built in 6I-10 (the mount's opt-in, `Store::observing`); lost
     at unmount (K-I1 gap). Its guest evidence (row I07, `mount_read_only`)
@@ -509,8 +544,8 @@ Open, to settle before 6I closes:
     a verified repair does not. This is the current behaviour (K-I2,
     Known faults).
 - Restart-durable retries and owed acknowledgements, saved-version
-  notices and history, code 22 on the shipped service, and `fude` and
-  `dispd` display (K-I3 gaps).
+  notices and history, code 22 on the shipped service, and `dispd`
+  display (K-I3 gaps).
 
 ## 6J · Independent rescue startup · R01, I04
 

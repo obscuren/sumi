@@ -8,6 +8,7 @@ pub mod admission;
 pub mod checkpoint;
 pub mod direct;
 pub mod exchange;
+pub mod kura_feed;
 pub mod launch;
 pub mod notices;
 #[cfg(target_os = "sumi")]
