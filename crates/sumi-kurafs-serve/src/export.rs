@@ -48,6 +48,15 @@
 //! sessions) is 6K-5, and `kura copy-out` and the menu 6K-6: they call [`probe`],
 //! [`FatDestination::open`], [`select`], [`prepare`] and [`execute_watched`].
 //!
+//! - Since 6K-5 (invariant K-E3) `kurafsd` is to reach the export disk only through admission
+//!   and a session ([`FatDestination::open`] stays public for the engine's own tests):
+//!   [`inspect`] looks at the device read-only and refuses what may not be written
+//!   (the pool's own disk, installation media and other pools, every node but
+//!   [`EXPORT_NODE`], and every volume [`FatDestination::open`] refuses), the operator's
+//!   [`Consent`] names the [`Identity`] shown, [`Candidate::admit`] checks the write-enabled
+//!   device against it, and the [`Session`] hands out one destination over a [`Guarded`]
+//!   device that checks the disk's identity again before every write phase.
+//!
 //! # Names on the export disk
 //!
 //! Each job has a folder in the target directory, `<id>.KEX` (`<id>`: the job id's first four
@@ -96,6 +105,7 @@
 //! partial file, and the pair counts only when both verify; nothing partial is ever written
 //! under the original's name.
 
+mod admit;
 mod damage;
 mod dest;
 mod fat;
@@ -103,16 +113,22 @@ mod names;
 mod plan;
 mod record;
 mod run;
+mod session;
 mod source;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub use admit::{
+    Access, AdmitRefusal, CONSENT_TTL_NS, Candidate, Consent, Context, EXPORT_NODE,
+    IDENTITY_CONTEXT, Identity, Layout, inspect,
+};
 pub use damage::DamageSummary;
 pub use dest::{DestEntry, DestFault, Destination, Fidelity};
 pub use fat::{FatDestination, OpenRefusal, probe};
 pub use plan::{Checked, Planned, Prepared, check, prepare};
 pub use run::{execute, execute_watched};
+pub use session::{Guarded, Session, SessionError, SessionState, Sessions, Stale};
 pub use source::{
     FileRef, MAX_DEPTH, PoolSource, Selection, SkipReason, Skipped, Source, SourceFault, View,
     select,

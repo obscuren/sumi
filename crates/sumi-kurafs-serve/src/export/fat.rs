@@ -39,6 +39,7 @@ use sumi_kurafs::gpt::KURA_POOL_TYPE;
 use sumi_kurafs::{BLOCK, Disk, DiskError};
 use sumi_tz::Rule;
 
+use super::admit::Layout;
 use super::dest::{DestEntry, DestFault, Destination, Fidelity};
 
 const SECTOR: u64 = sumi_fat::SECTOR as u64;
@@ -119,7 +120,7 @@ impl OpenRefusal {
 }
 
 /// `sumi_kurafs::gpt` over a FAT device, for the probe's reads.
-struct AsDisk<'a, Dv: Device>(&'a mut Dv);
+pub(crate) struct AsDisk<'a, Dv: Device>(pub(crate) &'a mut Dv);
 
 impl<Dv: Device> Disk for AsDisk<'_, Dv> {
     fn size(&self) -> u64 {
@@ -160,6 +161,11 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
 /// Where the FAT32 volume is on a device: `(byte offset, byte length)`. Reads only (module
 /// docs for what is refused).
 pub fn probe<Dv: Device>(dev: &mut Dv) -> Result<(u64, u64), OpenRefusal> {
+    locate(dev).map(|(offset, len, _)| (offset, len))
+}
+
+/// [`probe`], with the layout the volume was found in.
+pub(crate) fn locate<Dv: Device>(dev: &mut Dv) -> Result<(u64, u64, Layout), OpenRefusal> {
     let size = dev.size();
     if size < 2 * SECTOR {
         return Err(OpenRefusal::NotFat32);
@@ -192,7 +198,7 @@ pub fn probe<Dv: Device>(dev: &mut Dv) -> Result<(u64, u64), OpenRefusal> {
         if boot {
             return Err(OpenRefusal::Ambiguous);
         }
-        return probe_gpt(dev);
+        return probe_gpt(dev).map(|(o, l)| (o, l, Layout::Gpt));
     }
     if !signed {
         return Err(OpenRefusal::NotFat32);
@@ -219,13 +225,13 @@ pub fn probe<Dv: Device>(dev: &mut Dv) -> Result<(u64, u64), OpenRefusal> {
                 return Err(OpenRefusal::Ambiguous);
             }
         }
-        return Ok((0, size));
+        return Ok((0, size, Layout::Whole));
     }
     // A protective MBR without a GPT signature on either copy: a damaged GPT.
     if (0..4).any(|i| s0.get(446 + 16 * i + 4) == Some(&0xEE)) {
         return Err(OpenRefusal::Ambiguous);
     }
-    probe_mbr(&s0, size)
+    probe_mbr(&s0, size).map(|(o, l)| (o, l, Layout::Mbr))
 }
 
 /// Whether `s` reads as a FAT boot sector: signed, a jump instruction first, and a sector size
@@ -356,6 +362,8 @@ impl<Dv: Device> Device for Window<Dv> {
 /// A FAT32 export disk (module docs).
 pub struct FatDestination<Dv: Device> {
     vol: Volume<Window<Dv>>,
+    /// Where the probe found the volume: byte offset, length and layout.
+    placed: (u64, u64, Layout),
     zone: Rule,
     read_only: bool,
     /// `sumi-fat` answered [`sumi_fat::Error::Corrupt`]: it refuses every change since.
@@ -409,10 +417,12 @@ impl<Dv: Device> FatDestination<Dv> {
     /// is dirty ([`OpenRefusal::NeedsCheck`]; [`FatDestination::open_to_check`] can
     /// still validate it). Never takes one FAT copy over the other.
     pub fn open(mut dev: Dv, zone: Rule) -> Result<Self, OpenRefusal> {
-        let (offset, len) = probe(&mut dev)?;
+        let placed = locate(&mut dev)?;
+        let (offset, len, _) = placed;
         let vol = Volume::open(Window::new(dev, offset, len)?).map_err(refusal)?;
         Ok(FatDestination {
             vol,
+            placed,
             zone,
             read_only: false,
             damaged: false,
@@ -425,7 +435,8 @@ impl<Dv: Device> FatDestination<Dv> {
     /// recorded, but only once the writer's open has compared the FAT copies and found them
     /// equal: copies that disagree are [`OpenRefusal::ReExport`] here too. Writes nothing.
     pub fn open_to_check(mut dev: Dv, zone: Rule) -> Result<Self, OpenRefusal> {
-        let (offset, len) = probe(&mut dev)?;
+        let placed = locate(&mut dev)?;
+        let (offset, len, _) = placed;
         let mut w = Window::new(dev, offset, len)?;
         // `Volume::open` compares every FAT copy before it reads the volume's flags, so a
         // `Dirty` or `HardErrors` answer means the copies agree.
@@ -438,10 +449,16 @@ impl<Dv: Device> FatDestination<Dv> {
         let vol = Volume::open_read_only(w).map_err(refusal)?;
         Ok(FatDestination {
             vol,
+            placed,
             zone,
             read_only: true,
             damaged: false,
         })
+    }
+
+    /// Where the probe found the volume: byte offset, length and layout.
+    pub(crate) fn placed(&self) -> (u64, u64, Layout) {
+        self.placed
     }
 
     /// The volume's geometry and free space.

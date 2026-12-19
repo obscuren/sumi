@@ -2042,6 +2042,179 @@ target path or job folder stops `prepare` and `check` instead of being
 named; metadata loss is reported as warnings, not per file.
 
 
+6K-5 destination admission and export sessions (recovery spec "Export and
+partial recovery" and "Entry and trust"; invariant K-E3, and K-R2 amended;
+owner rulings Q8, Q15 and 2026-12-19's on FAT copies): modules
+`export::admit` and `export::session` of `crates/sumi-kurafs-serve`, beside
+6K-4's engine (kurafsd links serve, so the guest check covers them; no new
+crate, no new dependency, no wire change). *Admission* has three steps and
+writes nothing in any of them. `inspect(node, device, Context)` takes a
+device opened without write rights; it refuses the pool's own node
+(`Context::source_node`, `/dev/blk0`) as `SourceDisk` and every node but
+`EXPORT_NODE` (`/dev/blk1`, Q8) as `NotExportDisk`, both before reading
+anything; it then opens the volume as the engine would (`FatDestination::open`,
+`open_to_check`), so it refuses what 6K-4's `probe` and `sumi-fat` refuse:
+a Kura pool, an ambiguous layout, no FAT32, an unusable volume, and a volume
+whose FAT copies disagree, dirty or not (the 2026-12-19 ruling; K-E1's
+volumes); a Kura label that decodes (`Label::decode`, seal checked) and
+carries the source pool's UUID (at block 0, the last block, or a GPT
+partition's first or last block) is the pool's own disk reached through
+another node, `SourceDisk`; any other Kura pool is `Volume(KuraPool)`. That
+is how installation media (Q15: a Kura pool on `blk1` with the volume
+`install`) is told apart from an export disk: by the Kura label or GPT Kura
+partition the probe finds before it looks for FAT, never by opening the
+pool. A dirty volume (or one with disk errors recorded) whose copies agree
+is a `Candidate` for `Access::Check` only. A `Candidate` holds no device:
+its `Identity` (node, size, `Layout` as the probe found it (`locate`, so a
+GPT known by its backup header alone is a GPT), the volume's byte range,
+serial and label, and a BLAKE3 derive-key digest, public context
+`org.sumi.kurafs.export.identity.v1`, over those, sector 0, sector 1 when
+the volume does not start at byte 0, and the volume's boot sector: sectors
+`sumi-fat` never writes), its `alias()` (the serial as `7C42-A891`) and
+`describe()` (the line the operator confirms). The operator's confirmation
+is a `Consent::confirmed(&identity, access, now)`: it names the digest, not
+a device, lasts `CONSENT_TTL_NS` (120 s, as `privd`'s approvals), and is
+neither `Clone` nor `Copy`. `Candidate::admit(consent, open, ctx, owner,
+now)` consumes it (one confirmation, one session) and checks it before
+anything else: a consent for another disk is `WrongIdentity`, an old (or
+future-dated) one `Expired`, a write consent on a check-only volume
+`CheckOnly`; `Sessions::admit` checks `Busy` before that. Only then is
+`open` called, the opener of the export disk with write rights, so a
+refused consent or a busy disk never opens a writer; the opened device is
+inspected again, and one that is no longer the disk shown is `Changed` (or
+the refusal it now earns, such as installation media swapped in).
+*Sessions*: a `Session` binds the identity, access and owner and gives one
+destination, `Session::open` (before the consent expires, else `Expired`):
+it reads the identity sectors again (a different digest `Stale(Changed)`,
+`Gone` `Stale(Lost)`, any other device error `Stale(Unconfirmed)`), then
+opens a `FatDestination` over a `Guarded` device, for writing or read-only
+by the access; opening the volume probes it again, and every refusal there
+is stale too (`Changed`: a Kura pool, copies that now disagree, a writing
+session's disk that became dirty, the volume found elsewhere; a device
+error `Lost` or `Unconfirmed`), never a plain refusal. (`open_device` gives
+the `Guarded` device alone.) `Guarded` holds a clone of the `Identity`; it
+reads the identity sectors again (at most three) and compares the digest
+before the first write after the open and after every flush, the write
+phases `sumi-fat` orders its writes in; a change latches `Stale(Changed)`
+and the write and everything after it answer `Gone`, so the engine stops
+(`Stop::DestinationLost`, or `CloseFailed` at the close's clean mark) with
+nothing written to the new disk; any `Gone` from the device latches
+`Stale(Lost)` and a failed identity read `Stale(Unconfirmed)`; a stale
+session refuses every read and write even once the device answers again; a
+check session refuses every write and flush there too. Dropping or closing
+the destination ends the session (`Done`); another export is admitted
+again. `Sessions` keeps one session holding the export disk (Q8): it holds
+it while admitted, open, or stale with its `Guarded` device still alive
+(`holds_disk`: the device is the driver's one writer until it drops, which
+`Shared::held` tracks apart from the state); a second admission meanwhile
+is `Busy`; only the owner reaches a live session; `end`/`connection_closed`
+release an admitted session at once and an open or stale one when its
+device goes; `expire` releases an admitted one past its consent. No uid is
+consulted: in rescue the authority is the physical console's confirmation
+(rescue runs without `privd`). *Media generation*: the contract asks to
+revalidate "device identity, media generation"; `sumi-blk` reports no
+media generation, so the stand-ins are the identity digest and 6K-1's rule
+that a detach ends the driver's client connections. Inside a session that
+is enough to see a replug (`Gone`). Between `inspect` and `admit` (two
+connections) it is not: the same disk pulled and plugged in again with its
+identity sectors unchanged but its files changed elsewhere is admitted
+(the test `gap_a_same_disk_change_before_admission_is_not_seen` pins it).
+*What 6K-1 must wire*: `devd` binds the second virtio-blk device at
+`/dev/blk1`, kept by the rescue `kurafsd` alone: K10's `check_raw_disk`
+must keep `/dev/blk1`, any path below it and any path holding it out of
+every view but the rescue `kurafsd`'s exact keep, as it does for
+`/dev/blk0` (6J-6's K-R4 console "with no raw device" relies on it), and
+K-R3's `sumi_config::rescue_stage` and `rescue.conf`'s `ns` must allow it
+for that node alone (a K-R3 amendment); a `sumi_fat::Device` over `BlkDisk`
+(each `DiskError` onto its `DeviceError`, a closed or timed-out channel
+`Gone`); `inspect` given a connection opened without `WRITE` and closed
+after, `admit` (through `Sessions::admit`) given an opener that opens a
+new connection with `WRITE` and is called only after the consent and the
+busy check passed (`sumi-blk` then admits it as the one writer); `Context`
+from the mounted pool (`/dev/blk0`, its UUID); blk0 stays behind
+`ReadOnlyDisk` and is never given to admission; a detach or media change
+of blk1 must end the driver's client connections (`Gone`), since `GetInfo`
+is asked once at open and a capacity change alone is not seen; a media
+generation or attach counter that the driver reports for blk1, bound into
+`Identity` and compared with the digest, which closes the replug gap
+above; the owner key of the admitting connection,
+`Sessions::connection_closed` on its close and `Sessions::expire` from the
+clock. 6K-6 adds the wire requests (inspect, consent, run, end; a
+`kura.maintenance`-style op set with strict rows if ever needed outside
+rescue), the console's confirmation and a `Watch` that stops the run when
+the owner goes. Tests: `tests/export/admission.rs` (27: a refused node never
+read, the pool's own disk by node and by label (raw at both ends, a GPT
+partition's first and last block; a label whose seal fails is no label),
+installation media and other pools, two FAT32 partitions, a blank disk,
+mirroring off, FAT copies that disagree clean and dirty, a device gone while
+inspected, a dirty volume admitted for checking only and a write consent
+refused, a check consent never writing a writable disk, nothing written
+through inspection, admission, open and prepare, the identity's alias,
+label, describe line and layouts, an export leaving the identity unchanged
+on whole, MBR and GPT disks with one check per write phase exactly, a
+consent for another disk, a disk swapped or its table changed after it was
+shown, installation media swapped in, a disk made dirty after it was shown
+(`Changed`), old and future consents and a late open, the opener called
+only after the consent (every refusal before it uses an opener that fails
+the test if called; a failing opener refuses as its device), one
+destination per session, a disk swapped, made dirty or pulled before the
+open, a volume that no longer opens at the open (an `Io` in the FAT, copies
+that came to disagree under both accesses, a Kura label written over it:
+all stale), an identity that cannot be read again (`Io` on sector 0: at the
+first write phase nothing written, `Stale(Unconfirmed)`, `DestinationLost`;
+at the open `SessionError::Stale(Unconfirmed)`), a check session's device
+from `open_device` refusing writes and flushes, a disk swapped between plan
+and run on all three layouts (nothing written to it, one check), a swap
+after every flush of a run (never a write to the new disk; what was
+published before stays readable on the old one), a replug at once (stale,
+nothing after it), a GPT found by its backup header alone, a partition
+moved in a backup-only GPT (the digest unchanged; stale at the open),
+`Sessions`' busy,
+owner, end, connection close and expiry, a stale session holding the disk
+until its device drops, and the media-generation gap pinned), 3 unit tests
+in `export/session.rs` (each identity sector, the size and a whole-disk
+volume's FSInfo not being identity; `Gone` on a read, write, flush or the
+identity read latching; a check session never writing; the held flag
+cleared at drop) and two `compile_fail` doctests (`Consent` neither `Copy`
+nor `Clone`). Mutants, run in a `git checkout-index` copy: 28 in the first
+round; in the fix round those 28 again on the new code and 18 more, all 46
+failing the tests. The first round's: a flush that
+keeps the phase fresh, a check that always matches, no source-node check,
+no export-node check, the source label never matched, the consent's digest,
+expiry, future date and access unchecked, admission or open without
+inspecting again, the access ignored when inspecting again, a dirty volume taken as
+writable, `Gone` not latched, the stale state not enforced, a stale state
+overwritten at drop, drop not ending the session, sector 0, sector 1, the
+boot sector or the size left out of the digest, the layout always MBR, the
+check counter, a check session allowed to write (killed by the unit test alone: `sumi-fat`'s
+read-only volume refuses first), no `Busy`, any owner reaching the session,
+ending an open session freeing the disk, and a late session still opening.
+The fix round's: `revalidate` passing a non-`Gone` read error (the
+verifier's survivor), every device error taken as `Lost`, a device error
+at the volume's open taken as `Changed`, a refusal at the volume's open or
+a failed identity check at the open not latched, a check session's device
+writable through `open_device` (m09), the writer opened before the consent
+is checked, `Busy` checked after the writer is opened, a failing opener
+ignored, the device's drop leaving it held, `holds_disk` ignoring the held
+device, `open_device` never marking it held, `end` or `expire` freeing a
+stale session's disk while its device is held, a GPT partition's last
+block not searched, the label's seal not checked, a volume found elsewhere
+accepted, and `Consent` made `Copy` (the doctests); the review's m07 (made
+dirty between inspection and admission) and m10/m11 (a refusal or `Io` at
+the open a plain refusal) have their tests above. Gaps: no guest run (no `blk1` before 6K-1); no wire or CLI
+(6K-6); no media generation (above), so a same-disk replug between
+inspection and admission with its identity sectors unchanged is admitted,
+a disk whose identity sectors equal the confirmed one's byte for byte (a
+`dd` copy) is that disk to admission, and a medium swapped in the middle of
+a write phase without the driver ending the connection takes that phase's
+writes (the next phase is refused); the identity is not checked before
+reads, only before writes (reads change nothing, and a run is stopped at
+its next write); `FatDestination::open` stays public (6K-4's tests use it),
+so that `kurafsd` reaches the export disk only through a session is for
+6K-1's and 6K-6's reviews to check; no KuraFS destination is admitted
+(6K-4b).
+
+
 Exit with both destination formats independently readable and no incomplete
 artifact advertised as a verified file.
 
@@ -2144,6 +2317,114 @@ change:
 23. **A record that cannot be made for a reason other than space or loss**
     (a full job folder) stops the job with `RecordNotWritten`, takes the
     unrecorded batch back and still closes the disk cleanly.
+
+### Rulings the owner has not yet seen (6K-5)
+
+Made while building 6K-5; each is in the code and the tests, and each can
+change. The owner's own rulings used are Q8, Q15 and the 2026-12-19 FAT
+ruling; none of the choices below is the owner's.
+
+1. **Where admission and sessions live**: modules `export::admit` and
+   `export::session` of `sumi-kurafs-serve`, not `kurafsd`: host-testable
+   with fake devices, and kurafsd links serve; `kurafsd` gets them with
+   6K-1 (the device) and 6K-6 (the wire).
+2. **No wire request yet**: the consent in rescue is the console's
+   affirmative confirmation (rescue runs without `privd`; physical console
+   access is its authority, recovery spec "Entry and trust"), and its
+   requests belong with 6K-6's menu and `kura copy-out`; adding ops now would
+   fix their shape before the console (6J-6, 6J-7) exists.
+3. **Only `/dev/blk1` is ever admitted** (Q8), and the pool's own node is
+   refused first; both before anything is read. A pool served from `blk1`
+   makes `blk1` the source.
+4. **The pool's own disk is also known by content**: a Kura label carrying
+   the source pool's UUID at block 0, the last block or any GPT partition's
+   start is `SourceDisk`; any other Kura pool, installation media included,
+   is refused as a Kura pool (6K-4's message names both), never opened to
+   see which.
+5. **Write rights come after the consent**: inspection uses a device
+   without write rights; admission opens a second, write-enabled device
+   (through an opener, ruling 17) and inspects it again, so another disk, a
+   moved volume or a volume made dirty in between is `Changed` (or the
+   refusal it now earns). A replug of the same disk with its identity
+   sectors unchanged is not seen there: `sumi-blk` has no media
+   generation (ruling 20). (Amended in the fix round: it first said a
+   replug was always `Changed`.)
+6. **What the identity is**: a BLAKE3 derive-key digest with a public
+   context over node, size, layout, the volume's range, sector 0, sector 1
+   when the volume does not start at byte 0 and the volume's boot sector,
+   which `sumi-fat` never writes. A byte-identical copy of those sectors is
+   the same disk.
+7. **The alias** is the volume serial as `XXXX-XXXX`, with a line naming
+   label, size, node and layout; it is not unique, and the digest binds.
+8. **A consent lasts 120 s** (as `privd`'s approvals), binds the digest and
+   the access, and must be admitted and its destination opened within that
+   time; a consent dated after the clock's now is refused.
+9. **A dirty volume (or one with disk errors) whose copies agree is admitted
+   for checking only**; a write consent is refused (`CheckOnly`). A check
+   consent on a writable disk gives a read-only session. Check-only follows
+   the open owner question on whether recovery may resume writing to a
+   dirty volume whose copies agree (6K-4: until answered it does not), and
+   changes with the owner's answer.
+10. **One destination per session**: the session ends when the
+    destination is closed or dropped, and another export is admitted again.
+11. **A write phase is the writes between two flushes**: the identity is
+    read again (at most three sectors) before the first write after the
+    open and after every flush; not before reads.
+12. **Stale latches**: a changed identity, any `Gone` and a failed
+    identity read each end the session for good, even if the device answers
+    again; the engine sees the disk gone.
+13. **A writing session whose disk became dirty between admission and open
+    is stale** (`Changed`): someone else wrote it.
+14. **One live session, bound to its owner**: a second is `Busy`; ending an
+    open session keeps the disk busy until its destination goes (6K-6's
+    `Watch` is to stop the run then, so the engine closes the disk
+    cleanly); a connection's close ends its session; an admitted session
+    past its consent expires.
+15. **K-R2 now reads "never writes the pool"**: the plan's 6K overview
+    asked for "never writes blk0"; the wider wording is deliberate, because
+    the pool's own disk can be reached through another node (ruling 4), so
+    the rule names the pool, not a node. As it stands today the rescue
+    `kurafsd` may write only the admitted export disk, through a session;
+    until 6K-1 it opens no second disk, so it still writes nothing. The
+    writes to the pool already planned in rescue (6L-5's rewind, K-L3; the
+    rescue menu's keep and discard of a trial, 6L-3 through 6J-7; rescue
+    repair; 6M's reinstall) each amend K-R2 again when they land.
+
+Fix round 1 (review of tree 20b8deb6) added these:
+
+16. **One consent admits one session**: `Consent` is neither `Clone` nor
+    `Copy`, and `admit` consumes it, so one confirmation within its 120 s
+    cannot admit a second session; the spec gives write authority "only
+    for the confirmed operation". Another export, or a retry after a
+    refusal, needs a new confirmation.
+17. **The writer is opened last**: `admit` takes an opener and calls it
+    only after the consent's identity, age and access passed, and
+    `Sessions::admit` checks `Busy` before that, so a wrong, old or
+    check-only consent, or a busy disk, never opens a `WRITE` connection.
+18. **A session holds the disk until its device drops**: a stale session's
+    run may still hold the `Guarded` device (the driver's one writer), so
+    `busy`, `end`, `connection_closed` and `expire` keep the slot until the
+    device drops, tracked apart from the state.
+19. **The open compares the digest, then lets the volume's open judge the
+    rest**: `Session::open` reads only the identity sectors and relies on
+    `FatDestination::open` (or `open_to_check`) to probe again and refuse
+    a Kura pool, a disk whose volume moved, copies that disagree and, for
+    writing, a dirty volume; every refusal there is `Stale` (`Changed`, or
+    `Lost`/`Unconfirmed` for a device error), never a plain refusal, since
+    admission opened that very volume. `SessionError::Refused` is gone.
+    From inspection to the first write the volume is opened (its FAT
+    read) three times instead of four: inspection, admission, the open.
+20. **The media-generation gap is stated, not closed**: `sumi-blk` reports
+    no media generation; inside a session a replug is `Gone` (6K-1's rule
+    that a detach ends client connections), but between `inspect` and
+    `admit` a same-disk replug with unchanged identity sectors is admitted.
+    6K-1 is to add a driver-reported media generation or attach counter,
+    bound into `Identity`; a test pins today's behaviour so that change
+    must update it.
+21. **The source pool's label is decoded, not matched**: `holds_pool` uses
+    `Label::decode` (magic and seal), so bytes that merely look like a
+    label with the source UUID are another Kura pool (`Volume(KuraPool)`),
+    still refused; it also looks at a GPT Kura partition's last block.
 
 ## 6L · Trial boot and rewind · R02, R03
 

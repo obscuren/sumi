@@ -8,6 +8,7 @@
 #[allow(unused_imports)]
 mod fat;
 
+mod admission;
 mod cuts;
 mod destination;
 mod files;
