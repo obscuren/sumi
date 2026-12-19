@@ -4,6 +4,7 @@ mod controls;
 mod degraded;
 mod diagnosed;
 mod memory;
+mod system;
 mod unwritten;
 
 use super::super::*;

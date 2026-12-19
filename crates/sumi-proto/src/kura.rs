@@ -38,11 +38,13 @@ mod op;
 mod page;
 pub mod recovery;
 pub mod rescue;
+pub mod system;
 pub use alert::{ALERT, Alert, Wait, Wake};
 pub use notice::{NOTICE, Notice};
 use op::OPS;
 pub use op::{Control, Op};
 pub use page::{Page, PoolState, REPORT_MAX, Row, VersionPage};
+pub use system::{SYSTEMS_MAX, SystemRow, SystemTrial, row_carries, system_name};
 pub const MANAGE: u32 = 0x1120;
 pub const PREPARE: u32 = 0x1121;
 pub const VERSIONS: u32 = 0x1122;
@@ -187,12 +189,27 @@ impl Request {
                     | PoolStatus
                     | Protection
                     | Health
+                    | Systems
+                    | SystemTry
+                    | SystemKeep
+                    | SystemDiscard
             ) && self.value != 0)
             || (matches!(
                 self.op,
                 Create | Limit | Reserve | Remove | Quota | Copies | Protect | Protection
             ) && vol.is_empty())
-            || (matches!(self.op, Volumes | PoolStatus | Check | Scrub | Health) && !vol.is_empty())
+            || (matches!(
+                self.op,
+                Volumes
+                    | PoolStatus
+                    | Check
+                    | Scrub
+                    | Health
+                    | Systems
+                    | SystemKeep
+                    | SystemDiscard
+            ) && !vol.is_empty())
+            || (self.op == SystemTry && !system_name(vol))
             || (self.op == Health && self.revision != 0)
             || (matches!(self.op, Scrub | Protect) && Control::try_from(self.value).is_err())
             || (self.op == Copies && !matches!(self.value, 1 | 2))
@@ -222,6 +239,10 @@ impl Request {
             Op::Copies => format!("set copies={} for new data in {name}", self.value),
             Op::Protection => format!("preview protection for {name}"),
             Op::Health => String::from("read public pool state"),
+            Op::Systems => String::from("list systems"),
+            Op::SystemTry => format!("try system {name} once at the next start"),
+            Op::SystemKeep => String::from("keep the started trial as the default system"),
+            Op::SystemDiscard => String::from("discard the trial system"),
             Op::Scrub | Op::Protect => {
                 let Ok(control) = Control::try_from(self.value) else {
                     return String::from("invalid control");

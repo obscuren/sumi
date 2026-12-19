@@ -43,6 +43,15 @@ pub enum Op {
     /// Public, redacted pool state as a `Row::Health`, on any stamped
     /// personal connection. Never prepared or approved by privd.
     Health,
+    /// The sealed systems and the trial (6L-3), as a `Row::Systems`.
+    Systems,
+    /// Arm the named sealed system for the next start (6L-3). Its volume
+    /// is `sys` or `system/` and 32 lowercase hex digits.
+    SystemTry,
+    /// Make the trial a start consumed the default system (6L-3).
+    SystemKeep,
+    /// Clear the armed or consumed trial; the default stays (6L-3).
+    SystemDiscard,
 }
 impl Op {
     /// Approved Stage 6 pool maintenance under `kura.maintenance`.
@@ -55,6 +64,19 @@ impl Op {
                 | Self::Copies
                 | Self::Protect
                 | Self::Protection
+                | Self::Systems
+                | Self::SystemTry
+                | Self::SystemKeep
+                | Self::SystemDiscard
+        )
+    }
+    /// `kura system` (6L-3): approved under `kura.maintenance`, answered
+    /// with a `Row::Systems`. The three changes write only the
+    /// installation record, so they publish no commit.
+    pub fn system(self) -> bool {
+        matches!(
+            self,
+            Self::Systems | Self::SystemTry | Self::SystemKeep | Self::SystemDiscard
         )
     }
     /// Answered without approval and never a privd target.
@@ -91,6 +113,7 @@ impl Op {
                 | Self::Check
                 | Self::Protection
                 | Self::Health
+                | Self::Systems
         )
     }
     pub(super) fn verb(self) -> &'static str {
@@ -116,10 +139,14 @@ impl Op {
             Self::Protect => "protect",
             Self::Protection => "protection",
             Self::Health => "health",
+            Self::Systems => "system-list",
+            Self::SystemTry => "system-try",
+            Self::SystemKeep => "system-keep",
+            Self::SystemDiscard => "system-discard",
         }
     }
 }
-pub(super) const OPS: [Op; 21] = [
+pub(super) const OPS: [Op; 25] = [
     Op::Usage,
     Op::Volumes,
     Op::Points,
@@ -141,6 +168,10 @@ pub(super) const OPS: [Op; 21] = [
     Op::Protect,
     Op::Protection,
     Op::Health,
+    Op::Systems,
+    Op::SystemTry,
+    Op::SystemKeep,
+    Op::SystemDiscard,
 ];
 
 /// Value of a scrub or protection conversion request.

@@ -45,7 +45,12 @@ fn existing_tags_and_prepared_maintenance_requests_round_trip() {
     assert_eq!(Op::Purge as u8, 13);
     for (tag, op) in OPS.into_iter().enumerate() {
         assert_eq!(op as usize, tag);
-        assert_eq!(op.maintenance(), (14..20).contains(&tag));
+        // 21..25: `kura system` (6L-3), appended after the public state.
+        assert_eq!(
+            op.maintenance(),
+            (14..20).contains(&tag) || (21..25).contains(&tag)
+        );
+        assert_eq!(op.system(), (21..25).contains(&tag));
         assert_eq!(op.public(), tag == 20);
         assert_eq!(op.versioned(), tag >= 14);
     }

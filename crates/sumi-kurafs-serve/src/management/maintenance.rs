@@ -6,6 +6,7 @@
 //! is not ordinary file storage.
 mod check;
 mod report;
+mod system;
 pub use check::Checks;
 
 use super::{Approval, Arc, Fs, PREVIEW_MAX, TTL, denied, status};
@@ -71,6 +72,8 @@ pub(super) enum Plan {
     Check,
     Scrub(Option<ScrubRecord>),
     Volume(Target, Option<Box<Preview>>),
+    /// `kura system` (6L-3).
+    System(system::SystemPlan),
 }
 
 impl Plan {
@@ -79,6 +82,7 @@ impl Plan {
     pub(super) fn preview(&self, q: &Request, revision: u64) -> String {
         let name = &q.volume;
         match self {
+            Self::System(s) => s.preview(q, revision),
             Self::Scrub(_) => format!(
                 "{} at commit {revision}. Automatic repairs use verified copies only.",
                 q.description()
@@ -220,8 +224,9 @@ impl<D: Disk> Fs<D> {
         if p.pid == 0 || q.op == Op::Check && q.value != 0 {
             return Err(denied());
         }
-        if q.revision != 0 && q.revision != revision || q.op != Op::PoolStatus && self.pool.dirty()
-        {
+        // Reads (the status, the system list) take an unsaved pool as it is.
+        let reads = matches!(q.op, Op::PoolStatus | Op::Systems);
+        if q.revision != 0 && q.revision != revision || !reads && self.pool.dirty() {
             return Err(BUSY);
         }
         let plan = match q.op {
@@ -257,6 +262,7 @@ impl<D: Disk> Fs<D> {
                 }
                 Plan::Volume(target, preview)
             }
+            op if op.system() => Plan::System(self.prepare_system(q)?),
             _ => return Err(BAD_MESSAGE),
         };
         let approval = Approval {
@@ -294,9 +300,14 @@ impl<D: Disk> Fs<D> {
             });
             return self.pool_report(wall, active);
         }
+        let plan = match plan {
+            Plan::System(s) if !s.changes() => return self.consume_system(s),
+            plan => plan,
+        };
         if self.pool.is_failed() {
             return Err(IO);
         }
+        // Every change, a `kura system` choice too, waits for the commit.
         if self.pool.dirty() {
             return Err(BUSY);
         }
@@ -360,6 +371,7 @@ impl<D: Disk> Fs<D> {
                 }
                 current.policy.volume
             }
+            Plan::System(s) => return self.consume_system(s),
             Plan::Status => return Err(BAD_MESSAGE),
         };
         self.changed = 0;

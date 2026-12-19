@@ -748,8 +748,11 @@ newest durable commit, refused while changes are uncommitted),
 `arm_trial` (a committed sealed volume other than the default; needs a
 default; refused while one is armed; replaces a consumed one),
 `consume_trial` (armed to consumed, returning the system to boot once;
-nothing armed writes nothing) and `promote_trial` (consumed becomes the
-default, the selector clears). A boot supervisor that hands off only after
+nothing armed writes nothing), `promote_trial` (consumed becomes the
+default, the selector clears) and, since 6L-3, `discard_trial` (armed or
+consumed becomes none, the default unchanged; no trial is refused,
+writing nothing). 6L-3 adds no state and changes no byte: the trial
+selector keeps its three values. A boot supervisor that hands off only after
 `consume_trial` returns can never start a trial twice, through any cut.
 
 **Rewind.** `open_at` in `ReadWrite` to a commit below the provisioning
@@ -841,10 +844,12 @@ trial armed (the open disarms it, although `set_default_system` answers
 `Busy` while one is armed). Otherwise `set_default_system` can name the
 uuid while no trial is armed and it is not the consumed trial, and
 `promote_trial` can make a consumed trial that both roots hold the default.
-With a trial armed and the default missing from the target, neither can,
-until a start consumes the trial or a writable rewind to an intermediate
-root that holds the default disarms it, discarding the history above that
-root. On a pool with no default only the boundary refuses, and no root is
+With a trial armed and the default missing from the target, neither can
+until the trial is gone: since 6L-3 `discard_trial` clears it (then
+`set_default_system` can name a system both roots hold), and before that
+only a start that consumed the trial or a writable rewind to an
+intermediate root that holds the default, discarding the history above
+that root, could. On a pool with no default only the boundary refuses, and no root is
 served. Once no uuid names a system in both roots, a pool with a default
 can open that root only read-only. The tools that make systems give each a
 fresh uuid, so in practice that happens when the last system the root holds

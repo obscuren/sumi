@@ -618,6 +618,7 @@ dependencies = [
  "sumi-kurafs",
  "sumi-proto",
  "sumi-ramfs",
+ "sumi-style",
  "sumi-tz",
 ]
 

@@ -1747,6 +1747,19 @@ fn kura_maintenance_requests() {
     let mut q = Request::new(Op::Protection);
     q.volume = "home/alice".into();
     requests.push(q);
+    // `kura system` (6L-3): the list, and the three changes on the record.
+    requests.push(Request::new(Op::Systems));
+    for (op, volume) in [
+        (Op::SystemTry, "system/0123456789abcdef0123456789abcdef"),
+        (Op::SystemKeep, ""),
+        (Op::SystemDiscard, ""),
+    ] {
+        let mut q = Request::new(op);
+        q.volume = volume.into();
+        q.nonce = 4;
+        q.revision = 41;
+        requests.push(q);
+    }
     let p = privilege(SHIPPED);
     let admin = who(1000, &[ADMIN], 5);
     let guest = who(1001, &[], 5);
@@ -1776,6 +1789,19 @@ fn kura_maintenance_requests() {
         Wanted::from_request("kura.maintenance", &poll.target()),
         Err(BAD_MESSAGE)
     );
+    // A try names a system: `sys` or a staged one, nothing else.
+    let mut q = Request::new(Op::SystemTry);
+    q.nonce = 4;
+    q.revision = 41;
+    for volume in ["home/alice", "system/XYZ", ""] {
+        q.volume = volume.into();
+        assert!(
+            Wanted::from_request("kura.maintenance", &q.target()).is_err(),
+            "{volume}"
+        );
+    }
+    q.volume = "sys".into();
+    assert!(Wanted::from_request("kura.maintenance", &q.target()).is_ok());
     let health = Request::new(Op::Health).target();
     assert!(Wanted::from_request("kura.maintenance", &health).is_err());
     assert_eq!(

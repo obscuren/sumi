@@ -156,6 +156,12 @@ impl Failure {
     /// A plain line for how request `q` ended, if the status alone would
     /// not say it.
     pub(super) fn explain(self, q: &Request) -> Option<String> {
+        if q.op.system()
+            && let Some(line) =
+                super::system::explain(q, self.status(), !matches!(self, Failure::Unprepared(_)))
+        {
+            return Some(line);
+        }
         let volume = &q.volume;
         let control = Control::try_from(q.value).ok();
         Some(match (self, self.status()) {
@@ -278,10 +284,18 @@ pub(super) fn run(
     let (mut polls, mut waits) = (0, 0);
     let mut started = false;
     loop {
-        if page.next != 0 || q.op.changes() && page.revision <= q.revision {
+        // A `kura system` change writes only the installation record, which
+        // is no commit: it answers at exactly the revision it bound.
+        let record = q.op.system() && q.op.changes();
+        if page.next != 0
+            || record && page.revision != q.revision
+            || q.op.changes() && !record && page.revision <= q.revision
+        {
             return Err(BAD_MESSAGE.into());
         }
         match page.row {
+            Row::Systems { .. } if q.op.system() => return Ok(page.row),
+            _ if q.op.system() => return Err(BAD_MESSAGE.into()),
             Row::Applied { commit, .. } if q.op.changes() && commit == page.revision => {
                 return Ok(page.row);
             }

@@ -226,11 +226,13 @@
 mod install;
 mod replacement;
 mod system;
+mod trial;
 pub(crate) use replacement::Charge;
 pub use system::{
     NAMED_SYSTEM, RewindRefusal, STAGED_SYSTEM_PREFIX, ServedSystem, StartedTrial, SystemError,
     SystemRole, staged_system_name, staged_system_uuid,
 };
+pub use trial::{SystemEntry, TrialChoice, TrialError, TrialMark, TrialRefusal};
 
 use crate::allocator::{Need, Purpose};
 use crate::btree::{NodeCache, NodeRef, Tree};

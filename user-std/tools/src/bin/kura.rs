@@ -15,6 +15,8 @@ mod integrity;
 mod maintenance;
 #[path = "kura/restore.rs"]
 mod restore;
+#[path = "kura/system.rs"]
+mod system;
 fn size(s: &str) -> Option<u64> {
     let digits = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -126,6 +128,7 @@ fn parse(a: &Parsed) -> Option<Command> {
         ("usage", []) => {}
         ("usage", [vol]) => q.volume = vol.clone(),
         ("versions", [path]) => return Some(Command::Versions(path.clone())),
+        ("system", args) => return system::parse(args).map(Command::Manage),
         ("volume", [sub]) if sub == "list" => q.op = Op::Volumes,
         ("volume", [sub, name]) => {
             q.op = match sub.as_str() {

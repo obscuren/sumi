@@ -17,3 +17,7 @@ sumi-accounts = { path = "../sumi-accounts" }
 sumi-kurafs = { path = "../sumi-kurafs" }
 sumi-proto = { path = "../sumi-proto" }
 sumi-ramfs = { path = "../sumi-ramfs" }
+
+[dev-dependencies]
+# The admin box's wrap rule privd checks every trusted prompt with (`kura system`'s prompts fit it).
+sumi-style = { path = "../sumi-style" }

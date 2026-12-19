@@ -170,7 +170,7 @@ fn malformed_health_rows_do_not_decode() {
     // Unknown row tags after the Stage 6 rows stay malformed.
     let mut bad = [0; MAX];
     page.encode(&mut bad).unwrap();
-    bad[HEADER_LEN + 16] = 7;
+    bad[HEADER_LEN + 16] = 8;
     assert_eq!(Page::decode(&bad[..n]), Err(BAD_MESSAGE));
 }
 

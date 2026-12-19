@@ -331,6 +331,34 @@ data has a quarantined damaged copy. Repair it first with a scrub. If the
 pool changed after you approved, nothing was changed. Run the command
 again.
 
+## Sealed systems and the one-shot trial
+
+A pool can keep more than one sealed system. The first is `sys`; one
+staged next to it is `system/` and the 32 hex digits of its uuid. The
+installation record says which is the default, the one a normal start
+boots. A trial starts another system once, against the current data,
+and the default stays until you keep the trial. Nothing decides on its
+own that a trial went well. Each command asks for an administrator's
+password (`kura.maintenance`) every time and prints the systems
+afterwards.
+
+| Command | Effect |
+|---|---|
+| `kura system list` | Each system: its name, uuid, and whether it is the default, the trial (armed for the next start, or started), retained, or not usable. |
+| `kura system try SYSTEM` | Arm SYSTEM (`sys`, `system/HEX`, or a staged system's uuid as 32 hex digits) to start once, at the next start that consumes trials (not built yet). Refused while another trial is armed, for the default, and on a pool without a default (recreate it). |
+| `kura system keep` | Make the trial that a start tried the default. The old default is kept as a retained system. |
+| `kura system discard` | Drop an armed or started trial. The default stays. |
+
+A trial boots once: a later start, which consumes nothing, boots the
+default again. A discarded or replaced trial, and an old default after a
+keep, are no longer protected, but no command removes them yet.
+The list prints `(name not shown)` for a system whose name has a `.` or
+`..` part, and `(no volume)` for one the record names that is gone. The
+password box names a system by its name, or by its uuid if the name is
+longer than a staged one.
+Compatibility of a system with this machine is not checked yet. Until the
+start that consumes a trial is built (6L-2b), `try` only arms it.
+
 ## Inspect a stopped image
 
 Use `cargo xtask kura-check /path/to/stopped/disk.img` on the host. Pass

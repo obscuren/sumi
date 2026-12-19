@@ -2,7 +2,7 @@
 //! carry a version byte, appear only on MANAGE and never paginate.
 use super::{
     BAD_MESSAGE, Body, Header, Id, MAINTENANCE_VERSION, MANAGE, OK, Reader, Status, String,
-    VERSIONS, Writer, codec, id,
+    VERSIONS, Vec, Writer, codec, id, system,
 };
 
 /// One redacted, single-line maintenance reply fits the management buffer.
@@ -102,6 +102,14 @@ pub enum Row {
     Health {
         state: PoolState,
         read_only: bool,
+    },
+    /// The answer to every `kura system` operation (6L-3): the sealed
+    /// systems after it, the default and the trial first, at most
+    /// `SYSTEMS_MAX`, and how many more there are (`kura::system`). Never
+    /// paginates.
+    Systems {
+        systems: Vec<system::SystemRow>,
+        more: u32,
     },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,6 +233,14 @@ impl<'a> Body<'a> for Page {
                 w.u8(*state as u8)?;
                 w.bool(*read_only)
             }
+            Row::Systems { systems, more } => {
+                if self.next != 0 {
+                    return Err(BAD_MESSAGE);
+                }
+                w.u8(7)?;
+                w.u8(MAINTENANCE_VERSION)?;
+                system::write(w, systems, *more)
+            }
         }
     }
     fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
@@ -296,6 +312,13 @@ impl<'a> Body<'a> for Page {
                 validate_health(revision, next, state, read_only)?;
                 Row::Health { state, read_only }
             }
+            7 => {
+                if next != 0 {
+                    return Err(BAD_MESSAGE);
+                }
+                let (systems, more) = system::read(r)?;
+                Row::Systems { systems, more }
+            }
             _ => return Err(BAD_MESSAGE),
         };
         Ok(Self {
@@ -311,7 +334,10 @@ pub struct VersionPage(pub Page);
 impl<'a> Body<'a> for VersionPage {
     const ORDINAL: u32 = VERSIONS;
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        if matches!(self.0.row, Row::Report { .. } | Row::Health { .. }) {
+        if matches!(
+            self.0.row,
+            Row::Report { .. } | Row::Health { .. } | Row::Systems { .. }
+        ) {
             return Err(BAD_MESSAGE);
         }
         self.0.write(w)

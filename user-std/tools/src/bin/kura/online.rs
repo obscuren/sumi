@@ -2,7 +2,7 @@
 //! (plan 6I-6): the privd approval, the caller's own /home connection and
 //! file handle, and the pacing. The decisions are in `maintenance.rs` and
 //! `integrity.rs`, which the host tests.
-use super::{Request, integrity, maintenance};
+use super::{Request, integrity, maintenance, system};
 use maintenance::{Failure, Route};
 use sumi_proto::{
     BAD_MESSAGE, OK, Status, UNAVAILABLE, dir, from_error,
@@ -115,6 +115,10 @@ pub(super) fn online(view: Handle, q: Request) -> Result<(), Status> {
     let hint = matches!(&row, Row::Report { text, .. } if maintenance::convertible(text));
     match row {
         Row::Applied { commit, .. } => println!("{}", maintenance::done(&asked, commit)),
+        row @ Row::Systems { .. } if asked.op.changes() => {
+            println!("{}", system::done(&asked));
+            show(row)
+        }
         row => show(row),
     }
     if asked.op == Op::Protection && hint {
@@ -207,6 +211,11 @@ pub(super) fn show(row: Row) {
         Row::Report { text, .. } => println!("{text}"),
         Row::Health { state, read_only } => {
             for line in maintenance::health(state, read_only) {
+                println!("{line}");
+            }
+        }
+        Row::Systems { systems, more } => {
+            for line in system::lines(&systems, more) {
                 println!("{line}");
             }
         }

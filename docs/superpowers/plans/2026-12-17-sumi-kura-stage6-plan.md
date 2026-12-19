@@ -1596,6 +1596,256 @@ arms anything); a command that stages
 are not served once 6L-2b lands (until then `kurafsd` still serves their
 `sys` by name, which the host no longer refreshes) and must be recreated.
 
+**6L-3 (engine, serve, proto and `kura`, built; host only).** Owner ruling
+Q12 ("`kura system keep` under `kura.maintenance`, plus a rescue action")
+covers `keep` and the rescue interface only. The online `list`, `try` and
+`discard` are 6L-3's own choices, not the owner's: unseen ruling 13 under
+"Rulings the owner has not yet seen (6L-3)" says why.
+*Engine* (crates/sumi-kurafs/src/pool/trial.rs). `Pool::discard_trial`
+clears an armed or a consumed trial (the selector becomes none, the default
+stays) and answers its uuid; with no trial it is `NotFound` and writes
+nothing; the trial's volume need not be usable, so a broken trial can
+always be dropped. `Pool::systems` lists one `SystemEntry` per uuid for
+every live sealed volume and every system the record names (the default
+first, then the trial, then by volume name; a pointer naming no live
+volume is listed with no volume; `usable` is 6L-2's `system_volume`).
+`Pool::trial_refusal(TrialChoice)` previews, with no disk access and
+whatever the mode, what refuses `Try(uuid)`, `Keep` or `Discard`
+(`TrialRefusal`: `NoRecord`, `NoDefault`, `Uncommitted`, `NoSuchSystem`,
+`Unusable`, `IsDefault`, `AlreadyArmed`, `NoTrial`, `NotStarted`,
+`Stale`, each with a `Display` that says what to do), and
+`Pool::choose_trial(choice, &seen)` makes the choice only if the record
+is still `seen` (the whole `InstallRecord`, generation included, else
+`Stale`) and the preview allows it, through `arm_trial`, `promote_trial`
+or `discard_trial`: one record change in K-L1's write order (77, flush,
+read back, N−78, flush, read back, 77 again); a refusal writes nothing,
+`TrialError::Pool` carries `ReadOnly`, `Failed` or a failed write (which
+fails the pool). This closes 6L-2's "operator stuck" gap: with a trial
+armed and a rewind target without the default, the operator discards the
+trial, names a default the target holds (`set_default_system`, while it is
+in the newest root), and the rewind is eligible. Trial compatibility
+(boot module, architecture, storage format, account and service schemas)
+is **not** checked: a sealed volume carries no such information, so any
+committed, attached sealed volume other than the default can be tried
+(gap below). *Serve and wire* (crates/sumi-kurafs-serve/src/management/maintenance/system.rs,
+crates/sumi-proto/src/kura/system.rs). Four operations appended to `Op`,
+all `kura.maintenance`, versioned and strict: `Systems` (tag 21, verb
+`system-list`, a read), `SystemTry` (22, `system-try`, the volume `sys` or
+`system/` and 32 lowercase hex, nothing else), `SystemKeep` (23,
+`system-keep`) and `SystemDiscard` (24, `system-discard`), the last three
+changes (revision and nonce required, every other field zero). Each is one
+privd approval for the exact request; a personal connection is refused
+for all four, whatever the uid (uid 0 included). Prepare refuses before any
+box with a typed status (`NoRecord`/`NoDefault` `UNSUPPORTED`,
+`Uncommitted`/`Stale` `BUSY`, `NoSuchSystem`/`NoTrial`/`NotStarted`
+`NOT_FOUND`, `Unusable` `DAMAGED`, `IsDefault` `EXISTS`, `AlreadyArmed`
+`NOT_EMPTY`; a read-only mount `ACCESS_DENIED`; changes on an unsaved pool
+`BUSY`, the list taking it as it is). The approval also binds the record it
+was prepared on: a record that moved before the answer refuses the change
+(`BUSY`, nothing written). Every answer is the new row `Row::Systems` (tag
+7, versioned, never paginated, management only): at most `SYSTEMS_MAX` (8)
+`SystemRow`s (name, uuid, default, trial none/armed/consumed, usable;
+flag bits 1, 2, 4, 8, others malformed), the default and the trial first,
+and the count of the rest only when full; at most one default and one
+trial, never the same row, distinct nonzero uuids, and a name only of
+request components (`row_carries`) or empty: empty for a pointer naming no
+live volume, and for a volume whose name the row cannot carry (the pool
+allows `.` and `..` components, a request does not), so a list never fails
+on a name the pool allows. A change writes only the record, which is no
+commit, so its page carries the revision it was approved at; a change
+approved on a clean pool that took unsaved changes since waits for the
+commit (`BUSY` at consume, nothing written), as every maintenance change
+does. The trusted prompt names the subject and the default: `boot S once;
+default stays D`, `make trial S the default; D is kept`, `discard the
+armed|started trial S; default stays D`. privd shows `<program> wants to
+<prompt>` only if `sumi_style::admin_box::fits` it (three rows of 56
+characters, broken only at spaces and commas; else `NO_SPACE` before any
+box), so the wording is short enough for the worst case: both names staged
+(`system/` and 32 hex, an unbreakable 39-character word each) and the
+program `session 4294967295`. A name longer than 39 characters is shown as
+the system's uuid (32 hex digits). *`kura`*
+(user-std/tools/src/bin/kura/system.rs): `kura system list`, `try SYSTEM`
+(`sys`, `system/HEX`, or a staged system's bare 32-hex uuid, either case, read as `system/HEX`), `keep`,
+`discard`; `maintenance::run` accepts only `Row::Systems` for them, and a
+change's answer only at exactly the revision it bound; each refusal has its
+own plain line (`system::explain`), then the systems are printed. *Rescue
+interface.* The rescue menu (6J-7) calls the same three engine functions:
+`systems` for the list, `trial_refusal` for each choice it shows (a refused
+choice stays visible with its reason, owner ruling 3 of 2026-12-19), and
+`choose_trial` with the record it showed, so a stale confirmation is
+refused. `kurafsd rescue` mounts read-only (6J-4b), where `choose_trial`
+answers `ReadOnly`: the menu needs a writable open for the action (6J-7).
+*The trial boot hook* (6L-2b, not built here; it collides with the
+parallel 6J-5b work in kurafsd's start): after the pool opens writably and
+before any tree node is served, kurafsd calls `Pool::consume_trial()` once
+per boot; an error means no trial is started (the pool failed: the start
+reports it as a normal failed open); then `system_to_serve(started.as_ref())`;
+a trial answer of `Missing` or `Unusable` is logged and the start asks
+`system_to_serve(None)` (the recovery spec's "a failed trial returns to the
+previous safe default"); `NoDefault` serves nothing. A read-only start
+(owner Q5: read-only boots normally) consumes nothing, since
+`consume_trial` cannot write: the trial stays armed and the start serves
+`system_to_serve(None)`, the default. It keeps the
+`StartedTrial` for the process's life and must say how a restarted kurafsd
+within the same boot keeps the answer (6L-2's restart gap). Tests: engine
+`pool::trial::tests` (10: discard in each state with the default kept, the
+record on disk and a reopen; a broken trial discarded but not kept; keep
+only of a consumed trial; try and every refusal previewed exactly as the
+choice refuses it, writing nothing; a stale or read-only choice changing
+nothing; the 6L-2 stuck scenario resolved by discard then
+`set_default_system`; the write order of try, keep, discard armed and
+discard consumed; every cut (each write, a failed flush, eight power-cut
+seeds) leaving the old or the new record and the choice made at most once;
+a rewind meeting each new state: discarded, armed by a try, consumed held
+and lost, kept (the old root refused untouched); the list's order, flags,
+missing and foreign pointers and a failed pool); serve
+`management::maintenance::tests::system` (8: every request refused on a
+personal connection for uids 0, 1, 55, 1000 and `u32::MAX` with no I/O,
+and an approval refused to another stamp; try, keep and discard through
+approvals, each answered at its own revision; every typed refusal before a
+box, unsaved changes, no default, a read-only mount, and the status of
+every engine refusal; a record moved after the box refusing the change;
+every prompt's exact text, checked with `sumi_style::admin_box::fits` for
+`kura`, `session 2` and `session 4294967295` with a staged default and a
+staged subject (the list at the widest revision, try, discard armed and
+started, keep, and again with the names swapped after a keep); a 64-byte
+name shown as the uuid and a `system/..` volume listed empty, the list and
+a change after it answering; twelve systems listing eight and counting
+four; keep and discard approved on a clean pool refused `BUSY` with
+nothing written once it took unsaved changes); proto
+`kura::tests::system` (4: tags, verbs, action, strict fields and the
+`try` name rule; the row's pinned bytes, every flag byte, truncation and
+version; every contradiction, an empty name on any row, `row_carries`,
+`SYSTEMS_MAX` = 8); `kura` `system::tests` (4: exact command scope and
+help; a change ending only on the systems row at its own revision; each
+refusal's line; the list and done lines); engine
+`a_record_that_moved_only_in_generation_is_stale` (the 11th: try then
+discard leaves a record equal to the one shown but for its generation,
+and every choice bound to the old one is `Stale`, writing nothing); privd
+`kura_maintenance_requests` (the four as `kura.maintenance` targets asked
+of `admin` with a password, and a `system-try` naming anything but `sys`
+or a staged system refused). 34 mutants of the engine (16), serve (7),
+wire (6) and `kura` (5) fail these tests, and 14 more of the fix
+round (listed under "Rulings the owner has not yet seen (6L-3)"). No on-disk change: the
+record gains no state, so no feature bit (Q10). Not built: the trial boot
+(6L-2b, above); the rescue menu and its writable open (6J-7); an online
+`set_default_system` (the stuck operator's second step has no command:
+from `kura` alone the way out is `discard`, then, once 6L-2b's trial
+boot exists, `try` the old system, boot it and `keep` it; the host refresh
+of `sys` is freed today by the `discard` alone); removal of a retained system (a discarded trial or
+an old default after a keep is no longer protected, but no command removes
+it); trial compatibility checks (needs a system manifest, e.g. with
+staging in 6M); a command that stages (`stage_system` still has no
+caller); no guest run.
+
+### Rulings the owner has not yet seen (6L-3)
+
+Made while building 6L-3; each is in the code and the tests, and each can
+change:
+
+1. **One discard for both states.** `kura system discard` clears an armed
+   or a consumed trial alike; the default stays. A trial whose volume is
+   unusable can still be discarded (never kept).
+2. **A second try while one is armed is refused** (`NOT_EMPTY`, "discard it
+   first"), as 6L-1's `arm_trial` already was (`Busy`); a consumed trial is
+   replaced by a new try, as in 6L-1.
+3. **Keep needs a started trial.** Keeping an armed trial that no start has
+   tried is refused (`NOT_FOUND`, "no started trial to keep"), since Q12's
+   keep follows the trial start.
+4. **A choice binds the whole record it was shown.** The approval (and the
+   rescue interface's `choose_trial`) is refused if the installation record
+   changed at all since the preview, generation included, even when the
+   change was to the same effect.
+5. **The list needs approval too.** `kura system list` is a
+   `kura.maintenance` read like `status --details`; no personal connection
+   gets any `kura system` answer, and the list is not public. It takes an
+   unsaved pool as it is; the three changes wait for the commit (`BUSY`,
+   which `kura` asks again before any box).
+6. **A system is a sealed volume.** The list shows every live sealed volume
+   and every system the record names; `try` names one only as `sys` or
+   `system/` and 32 lowercase hex on the wire (the CLI also takes a staged
+   system's bare 32-hex uuid, either case, as `system/HEX`). A sealed volume with any other name is listed but
+   cannot be tried.
+7. **No compatibility check.** Sealed volumes carry no schema or
+   architecture information, so arming does not check them; the gap stays
+   in K-L1 until a system manifest exists. This departs from the recovery
+   spec's "Trial system" item, which says "Offer only retained, sealed
+   systems compatible with this boot module, architecture, storage format,
+   account and service schemas" and "Reject trials requiring irreversible
+   migrations": neither is checked. Once 6L-2b's trial boot lands, an
+   online `kura system try` boots any usable sealed volume other than the
+   default, compatible or not; the start falls back to the default only
+   when the trial is `Missing` or `Unusable`, not when it is incompatible.
+8. **No online set-default or system removal.** No online `set-default`
+   and no system removal; the stuck operator is freed in the engine
+   (discard, then `set_default_system`), and from `kura` alone through
+   discard, then, once 6L-2b's trial boot exists, try, boot and keep (the
+   host refresh of `sys` is freed today by the discard alone).
+9. **Statuses.** `UNSUPPORTED` for no record or no default (one status;
+   `kura` says one line true for both: the pool keeps no installation
+   record or names no default system, so no trial can be chosen, and only
+   a recreated pool has both), `BUSY` for unsaved changes or a moved
+   record, `NOT_FOUND` for no such system, no trial or no started trial,
+   `DAMAGED` for an unusable system, `EXISTS` for trying the default,
+   `NOT_EMPTY` for an armed trial, `ACCESS_DENIED` for a read-only mount
+   or a missing grant. Why: these are statuses the wire already has, so no
+   new status is added, and each is the one other maintenance operations
+   already use for the same kind of refusal (`BUSY` is what `kura` already
+   asks again on before any box; `ACCESS_DENIED` is a missing grant or a
+   read-only mount everywhere). A status need not carry the whole reason:
+   `kura` prints a plain line for each refusal (`system::explain`).
+10. **One answer, at most eight systems.** Every `kura system` request
+    answers one `Row::Systems` of at most eight, the default and the trial
+    first, with the count of the rest; a change answers at the revision it
+    was approved at, since the record is no commit.
+11. **Prompt wording** (fix round). `boot S once; default stays D`, `make
+    trial S the default; D is kept`, `discard the armed|started trial S;
+    default stays D`: short enough that privd's box shows it for any
+    `session N` with both names staged. A system name longer than a staged
+    one (39 characters) is shown in the prompt as its uuid.
+12. **Names the row cannot carry** (fix round). A sealed volume whose name
+    is not request components (the pool allows `.` and `..`) is listed
+    with an empty name (`kura` prints `(name not shown)`; `(no volume)`
+    stays for a pointer to no live volume), so a list never fails. Such a
+    system cannot be tried by name anyway (rule 6).
+13. **Online `list`, `try` and `discard` exist** (beyond Q12, which named
+    only `keep` and a rescue action). `try`: something must arm a trial
+    before the rescue menu (6J-7) exists, or `keep` would have nothing to
+    keep. `discard`: 6L-2's accepted "operator stuck" gap needed a way to
+    clear an armed or consumed trial (the host refresh of `sys` and some
+    rewinds wait on it). `list`: a choice needs a list to choose from and
+    to show what is armed or started. All three are under
+    `kura.maintenance`, as `keep` is.
+
+Mutants (34, each failing at least one of the tests above): engine E1
+discard clears only an armed trial, E2 discard writes the trial back, E3
+no stale-record check, E4 choose skips the preview, E5 keep of an armed
+trial allowed, E6 try ignores an armed trial, E7 try of the default
+allowed, E8 try ignores unsaved changes, E9 try with no default allowed,
+E10 keep skips the volume check, E11 discard with no trial previewed as
+allowed, E12 the trial not listed, E13 every system usable, E14 every
+live volume listed, E15 discard in memory only, E16 discard refusing an
+unusable consumed trial; serve S1 an armed trial answering `EXISTS`, S2 the
+change ignoring its approved record, S3 prepare skipping the preview, S4 a
+personal connection listing, S5 a read-only mount preparing a change, S6
+changes prepared on an unsaved pool, S7 the list refused on an unsaved
+pool; wire P1 `try` not maintenance, P2 `try` taking any volume, P3 two
+defaults accepted, P4 undefined flag bits accepted, P5 a paginated row
+decoded, P6 the list counted as a change; `kura` C1 a change accepted at a
+later revision, C2 a system request ending on another row, C3 `keep`
+parsed as `discard`, C4 a bare uuid not lowercased, C5 a busy before the
+box reported as after it.
+
+Fix-round mutants (14, each failing at least one test): F1 the old try
+wording (does not fit the box), F2 an armed trial called started, F3 keep
+and discard naming the default as their subject, F4 a 64-byte name shown
+whole, F5 a name the row cannot carry sent as it is, F6 `SYSTEMS_MAX` 9,
+F7 the list not cut at `SYSTEMS_MAX`, F8 the rest not counted, F9 consume
+skipping the unsaved-changes check, F10 staleness ignoring the generation,
+F11 an empty name refused on a usable row again, F12 `row_carries` without
+its 64-byte bound, F13 an uncarried name printed as `(no volume)`, F14 the
+old no-default-only `UNSUPPORTED` line.
+
 Exit when trial failure leaves the prior default available and no rewind
 can reintroduce a purged or ineligible root.
 

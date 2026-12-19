@@ -7,6 +7,7 @@ mod health;
 mod maintenance;
 mod notice;
 mod rescue;
+mod system;
 
 #[test]
 fn management_binding_and_truncation() {
