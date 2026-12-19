@@ -67,6 +67,7 @@ fn fresh_on() -> (TestFs, Device, VolId, ObjId) {
     let opts = FormatOptions {
         pool_uuid: [1; 16],
         device_uuid: [2; 16],
+        install_uuid: [0x49; 16],
         now_ns: NOW,
     };
     let disk = Device(

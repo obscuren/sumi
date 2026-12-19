@@ -50,6 +50,7 @@ fn purge_cut(path: &Path, budget: u32) -> Result<u64, sumi_kurafs::Error> {
     let opts = FormatOptions {
         pool_uuid: [3; 16],
         device_uuid: [4; 16],
+        install_uuid: [0x49; 16],
         now_ns: 1,
     };
     let mut pool = Pool::format(part, &opts).unwrap();

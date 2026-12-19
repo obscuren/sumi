@@ -135,6 +135,7 @@ fn dup_data_service_and_single_home_share_a_commit() {
     let opts = FormatOptions {
         pool_uuid: [1; 16],
         device_uuid: [2; 16],
+        install_uuid: [0x49; 16],
         now_ns: 1,
     };
     let mut p = Pool::format(SimDisk::new(MIN_POOL_BYTES), &opts).unwrap();

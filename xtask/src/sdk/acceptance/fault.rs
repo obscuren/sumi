@@ -359,6 +359,7 @@ fn checkpoint_fixture() -> (
         &FormatOptions {
             pool_uuid: [1; 16],
             device_uuid: [2; 16],
+            install_uuid: [0x49; 16],
             now_ns: 0,
         },
     )

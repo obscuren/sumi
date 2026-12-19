@@ -13,11 +13,11 @@
 //! | `Gpt(Damaged)`, `NoPool::Partition` | [`Storage::BadPartitionTable`] |
 //! | `NoPool::NoPartition` | [`Storage::NoPartition`] |
 //! | `Open(NotKura)` | [`Storage::NoLabel`] |
-//! | `Open(Unsupported)` | [`Storage::Unsupported`] |
+//! | `Open(Unsupported)`, `Open(PredatesInstallRecord)` (6L-1: owner ruling Q10) | [`Storage::Unsupported`] |
 //! | `Open(Damaged(_))` | [`Storage::Damaged`] |
 //! | a purge guard active (purge interlock) | [`Storage::ActiveGuard`] |
 //! | guards that disagree or do not read, invalid replay evidence | [`Storage::AmbiguousGuard`] |
-//! | `Open(NoSuchRoot)` | [`Storage::NoSafeRoot`] |
+//! | `Open(NoSuchRoot)`, `Open(Ineligible)` | [`Storage::NoSafeRoot`] |
 //! | the storage service did not start, crashed or timed out; a serving `kurafsd` that reports Q3 `Stopped` or `Unavailable` (`kurafsd`'s `report::mounted` sends both as `Stopped(Failed)`: the pool or its device failed while serving) | [`Storage::ServiceFailed`] |
 //! | Q3 `ReadOnly`, `Degraded`, `Healthy` | the variant of that name |
 //!

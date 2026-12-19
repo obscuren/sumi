@@ -45,6 +45,7 @@ fn timed(kind: VolumeKind, blocks: u64) -> (Pool<Timed>, Timed, VolId, ObjId) {
     let options = FormatOptions {
         pool_uuid: [1; 16],
         device_uuid: [2; 16],
+        install_uuid: [0x49; 16],
         now_ns: UTC,
     };
     let mut pool = Pool::format(t.clone(), &options).unwrap();

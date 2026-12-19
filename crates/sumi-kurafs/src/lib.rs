@@ -81,6 +81,7 @@ pub use data::{DamagedUnit, Salvage};
 pub use dir::{DirEntry, DirPage};
 pub use disk::{Disk, DiskError, Partition};
 pub use format::history::{Guid, Kind as SnapshotKind};
+pub use format::install::{InstallRecord, TrialState};
 pub use object::Stat;
 pub use pool::{FormatOptions, Pool, RootInfo, Usage};
 pub use snapshot::timing::{
@@ -206,6 +207,36 @@ pub enum OpenError {
     NoSuchRoot,
     Damaged(Damage),
     Disk(DiskError),
+    /// A revision 6 pool whose slots lack pool feature bit 1: it predates the
+    /// installation record (stage 6L-1, owner ruling Q10) and must be
+    /// recreated. Refused in every mode; nothing reads past the ring and
+    /// nothing is written. No tool upgrades or recreates it on its own.
+    PredatesInstallRecord,
+    /// A writable rewind to a root older than provisioning completion, which
+    /// the installation record forbids (owner ruling Q13). Nothing written.
+    Ineligible,
+}
+
+impl core::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            OpenError::NotKura => f.write_str("no Kura label"),
+            OpenError::Unsupported => {
+                f.write_str("a KuraFS revision or feature this build does not know")
+            }
+            OpenError::NoSuchRoot => f.write_str("no commit slot names a readable root"),
+            OpenError::Damaged(d) => write!(f, "damaged at block {}: {:?}", d.addr, d.what),
+            OpenError::Disk(e) => write!(f, "disk error: {e:?}"),
+            OpenError::PredatesInstallRecord => f.write_str(
+                "the pool predates the installation record (KuraFS 6L-1, pool feature bit 1) \
+                 and must be recreated; it is left untouched, and no tool upgrades or \
+                 recreates it on its own",
+            ),
+            OpenError::Ineligible => f.write_str(
+                "the root is older than provisioning completion and cannot be rewound to",
+            ),
+        }
+    }
 }
 
 /// Something the pool did by itself that its owner may want to log.

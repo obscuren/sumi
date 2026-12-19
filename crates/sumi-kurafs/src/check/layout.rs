@@ -111,7 +111,7 @@ mod tests {
             time_ns: 1,
             compat: 0,
             ro_compat: 0,
-            incompat: u64::from(crate::format::STAGE6),
+            incompat: crate::pool::REQUIRED_INCOMPAT,
             chunk_root: root,
             pool_root: BlockPtr {
                 addr: 2 * CB,

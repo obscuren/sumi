@@ -167,6 +167,7 @@ fn small_world() -> (Fs<SimDisk>, Node) {
     let opts = FormatOptions {
         pool_uuid: POOL_UUID,
         device_uuid: [7; 16],
+        install_uuid: [0x49; 16],
         now_ns: NOW,
     };
     let mut pool = Pool::format(SimDisk::new(32 << 20), &opts).unwrap();
@@ -342,6 +343,7 @@ fn flaky_world() -> (Fs<FlushFails>, Node, Rc<Cell<bool>>) {
     let opts = FormatOptions {
         pool_uuid: POOL_UUID,
         device_uuid: [7; 16],
+        install_uuid: [0x49; 16],
         now_ns: NOW,
     };
     let mut pool = Pool::format(disk, &opts).unwrap();

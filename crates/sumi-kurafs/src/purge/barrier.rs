@@ -85,7 +85,8 @@ fn scratch_bounds(label: &Label) -> Result<[u64; 2], Error> {
         return Ok([lo, hi]);
     }
     let (_, end) = crate::chunks::ChunkMap::for_pool(n, label.chunk_blocks)?.data_region();
-    Ok([lo + 1, end.min(hi - 1)])
+    // Past the ledger page and the first installation record copy (6L-1).
+    Ok([lo + 2, end.min(hi - 1)])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -663,6 +664,18 @@ fn emergency_blocks_cannot_hold_manifests_or_wipes() {
     let end = n - 256 - 1024;
     let [a, z] = scratch_bounds(&label).unwrap();
     assert_eq!(z, end);
+    // The exclusive lower bound is the first installation record copy (6L-1).
+    let place = crate::format::install::Place {
+        pool: label.pool_uuid,
+        blocks: n,
+    };
+    let [first, last] = place.copies().unwrap();
+    assert_eq!(a, first);
+    assert!(last >= z);
+    assert_eq!(
+        free_pair(&label, 1, &Blocks::new()),
+        Ok([first + 1, first + 2])
+    );
     let len = BASE as u64;
     let mut used: Blocks = (a + 1..end - 2 * len).collect();
     assert_eq!(

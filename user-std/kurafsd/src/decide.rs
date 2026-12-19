@@ -64,7 +64,8 @@ pub enum Step {
 /// What a start that did not open a pool reports (6J-4a; the classes line up with
 /// `sumi-rescue`'s `Storage`). No Kura disk (R73, R96) is the no-pool state: no
 /// `/dev/blk0` at all (`NOT_FOUND` after the wait), a blank disk (no partition table), no
-/// Kura partition, no pool label on it, or a pool of another version. Anything else may hide
+/// Kura partition, no pool label on it, or a pool of another version (one from before the
+/// installation record, 6L-1, included). Anything else may hide
 /// a pool that is there, so it is the stopped state with its cause: a device that does not
 /// open or read (`Unreadable`; after the bounded retries, [`next_step`]), a damaged table or a
 /// partition that does not fit (`BadPartitionTable`), a damaged pool (`Damaged`), no root
@@ -81,9 +82,18 @@ pub fn classify(why: NoPool) -> StorageReport {
         NoPool::Gpt(GptError::Damaged) | NoPool::Partition => Stopped(StopCause::BadPartitionTable),
         NoPool::NoPartition => Absent(NoPoolClass::NoPartition),
         NoPool::Open(OpenError::NotKura) => Absent(NoPoolClass::NoLabel),
-        NoPool::Open(OpenError::Unsupported) => Absent(NoPoolClass::Unsupported),
+        // A pool from before the installation record (6L-1) is another version: served as
+        // no pool and never written; owner ruling Q10 has the owner recreate it.
+        NoPool::Open(OpenError::Unsupported | OpenError::PredatesInstallRecord) => {
+            Absent(NoPoolClass::Unsupported)
+        }
         NoPool::Open(OpenError::Damaged(_)) => Stopped(StopCause::Damaged),
-        NoPool::Open(OpenError::NoSuchRoot) => Stopped(StopCause::NoSafeRoot),
+        // `Ineligible` comes only from a writable open of a kept root older than the
+        // provisioning boundary (`open_at`), which a start does not make; were it given, no
+        // root this start may write is safe.
+        NoPool::Open(OpenError::NoSuchRoot | OpenError::Ineligible) => {
+            Stopped(StopCause::NoSafeRoot)
+        }
         NoPool::Guard(replay) => Stopped(guard_cause(replay)),
         NoPool::Replay(Error::Disk(_)) => Stopped(StopCause::Unreadable),
         NoPool::Replay(_) => Stopped(StopCause::AmbiguousGuard),

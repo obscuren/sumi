@@ -1,0 +1,248 @@
+//! The installation record on an open pool (stage 6L-1, format
+//! "Installation record"). Open reads both copies after the maintenance
+//! guards and the ring and before any tree; a writable open rewrites a
+//! stale copy only after the ownership checks. Every change writes the
+//! first copy, flushes and reads it back, then the second, then reads the
+//! first again. A failure after the first write fails the pool: only a
+//! fresh open decides which copy survived, and both answers are whole.
+//! Consuming a trial returns only after both copies say `Consumed`, so a
+//! boot supervisor that hands off after it can never start the trial twice.
+use super::{Disk, Error, Pool, STAGE6, checked_header};
+use crate::format::install::{InstallRecord, Place, Selected, TrialState, select};
+use crate::format::{Label, history::Guid};
+use crate::{BLOCK, Damage, DamageKind, DiskError, Event, OpenError, VolumeKind};
+
+fn place(label: &Label) -> Place {
+    Place {
+        pool: label.pool_uuid,
+        blocks: label.pool_blocks,
+    }
+}
+
+/// Read and choose before any root is selected. A read the disk refuses
+/// (`Io`) counts as a bad copy; a gone disk stops the open.
+pub(crate) fn read_install(disk: &mut impl Disk, label: &Label) -> Result<Selected, OpenError> {
+    let place = place(label);
+    let damaged = |addr, what| {
+        OpenError::Damaged(Damage {
+            addr,
+            what,
+            vol: None,
+            obj: None,
+        })
+    };
+    let copies = place.copies().map_err(|why| damaged(0, why))?;
+    let mut decoded = [Err(DamageKind::Unreadable); 2];
+    for (out, at) in decoded.iter_mut().zip(copies) {
+        let mut bytes = [0; BLOCK];
+        *out = match disk.read(at * BLOCK as u64, &mut bytes) {
+            Ok(()) => InstallRecord::decode(place, at, &bytes),
+            Err(DiskError::Io) => Err(DamageKind::Unreadable),
+            Err(e) => return Err(OpenError::Disk(e)),
+        };
+    }
+    select(decoded).map_err(|why| damaged(copies[0], why))
+}
+
+fn verify(disk: &mut impl Disk, at: u64, expected: &[u8; BLOCK]) -> Result<(), Error> {
+    let mut found = [0; BLOCK];
+    disk.read(at * BLOCK as u64, &mut found)
+        .map_err(Error::Disk)?;
+    if found != *expected {
+        return Err(Error::Disk(DiskError::Io));
+    }
+    Ok(())
+}
+
+impl<D: Disk> Pool<D> {
+    /// The record this pool opened or last wrote. `None` only on a
+    /// revision 5 fixture, which has no record.
+    pub fn install_record(&self) -> Option<InstallRecord> {
+        self.install
+    }
+
+    /// Whether a writable rewind to `commit` is allowed by the record: a
+    /// root older than provisioning completion is not (owner ruling Q13).
+    /// The ring's own rules (`NoSuchRoot`) still apply on top.
+    pub fn rewind_eligible(&self, commit: u64) -> bool {
+        self.install
+            .and_then(|r| r.provisioned)
+            .is_none_or(|boundary| commit >= boundary)
+    }
+
+    /// Rewrite the copies a writable open found stale, from the selected
+    /// record. Called after the ownership checks, before any rewind.
+    pub(super) fn repair_install(&mut self, stale: [bool; 2]) -> Result<(), Error> {
+        let Some(record) = self.install else {
+            return Ok(());
+        };
+        let place = place(&self.label);
+        let copies = place.copies().map_err(|_| Error::Invalid)?;
+        let disk = self.store.disk_mut();
+        for (at, _) in copies.into_iter().zip(stale).filter(|(_, s)| *s) {
+            let bytes = record.encode(place, at).map_err(|_| Error::Invalid)?;
+            disk.write(at * BLOCK as u64, &bytes).map_err(Error::Disk)?;
+            disk.flush().map_err(Error::Disk)?;
+            verify(disk, at, &bytes)?;
+            self.events.push(Event::Repaired { addr: at });
+        }
+        Ok(())
+    }
+
+    /// The live sealed volume named `system`, committed in the newest root.
+    fn sealed_system(&self, system: Guid) -> Result<(), Error> {
+        let found = self.vols.live.values().find(|v| v.uuid == system);
+        match found {
+            Some(v) if v.kind == VolumeKind::Sealed && v.disk_root.is_some() => Ok(()),
+            Some(_) => Err(Error::Invalid),
+            None => Err(Error::NotFound),
+        }
+    }
+
+    /// Every check that can refuse comes before the first write; a refusal
+    /// leaves the pool and both copies as they were.
+    fn publish_install(
+        &mut self,
+        change: impl FnOnce(&InstallRecord) -> Result<InstallRecord, Error>,
+    ) -> Result<InstallRecord, Error> {
+        self.writable()?;
+        let current = self.install.ok_or(Error::Invalid)?;
+        if !STAGE6 || self.policy.preview {
+            return Err(Error::Invalid);
+        }
+        let mut next = change(&current)?;
+        next.generation = current.generation.checked_add(1).ok_or(Error::ReadOnly)?;
+        let place = place(&self.label);
+        let copies = place.copies().map_err(|_| Error::Invalid)?;
+        let mut pages = [[0; BLOCK]; 2];
+        for (page, at) in pages.iter_mut().zip(copies) {
+            *page = next.encode(place, at).map_err(|_| Error::Invalid)?;
+        }
+        let label = self.label;
+        let disk = self.store.disk_mut();
+        // The guards and both current copies, exactly, before the first write.
+        if checked_header(disk) != Ok(label) {
+            return Err(Error::ReadOnly);
+        }
+        for at in copies {
+            let bytes = current.encode(place, at).map_err(|_| Error::Invalid)?;
+            match verify(disk, at, &bytes) {
+                Err(Error::Disk(DiskError::Io)) => return Err(Error::ReadOnly),
+                other => other?,
+            }
+        }
+        let result = (|| {
+            for (at, page) in copies.into_iter().zip(&pages) {
+                disk.write(at * BLOCK as u64, page).map_err(Error::Disk)?;
+                disk.flush().map_err(Error::Disk)?;
+                verify(disk, at, page)?;
+            }
+            // The second write could have reached the first location.
+            verify(disk, copies[0], &pages[0])
+        })();
+        self.settled(result)?;
+        self.install = Some(next);
+        Ok(next)
+    }
+
+    /// Name the sealed system a normal start boots. Refused while a trial
+    /// is armed or names that system, and while changes are uncommitted
+    /// (the volume must be in the newest durable root).
+    pub fn set_default_system(&mut self, system: Guid) -> Result<(), Error> {
+        self.writable()?;
+        if self.uncommitted() {
+            return Err(Error::Busy);
+        }
+        self.sealed_system(system)?;
+        self.publish_install(|r| match r.trial {
+            TrialState::Armed(_) => Err(Error::Busy),
+            TrialState::Consumed(t) if t == system => Err(Error::Busy),
+            _ => Ok(InstallRecord {
+                default_system: Some(system),
+                ..*r
+            }),
+        })
+        .map(|_| ())
+    }
+
+    /// Record provisioning as complete at the newest durable commit, which
+    /// becomes the oldest root a rewind may select. Once only: `Exists`
+    /// after that. Refused while changes are uncommitted.
+    pub fn mark_provisioned(&mut self) -> Result<u64, Error> {
+        self.writable()?;
+        if self.uncommitted() {
+            return Err(Error::Busy);
+        }
+        let boundary = self.last;
+        self.publish_install(|r| match r.provisioned {
+            Some(_) => Err(Error::Exists),
+            None => Ok(InstallRecord {
+                provisioned: Some(boundary),
+                ..*r
+            }),
+        })?;
+        Ok(boundary)
+    }
+
+    /// Select `system` (a committed sealed volume other than the default)
+    /// for exactly one start. Needs a default to fall back on; a second
+    /// arm while one is armed is `Busy`; a consumed trial is replaced.
+    pub fn arm_trial(&mut self, system: Guid) -> Result<(), Error> {
+        self.writable()?;
+        if self.uncommitted() {
+            return Err(Error::Busy);
+        }
+        self.sealed_system(system)?;
+        self.publish_install(|r| match (r.default_system, r.trial) {
+            (None, _) => Err(Error::NotFound),
+            (Some(d), _) if d == system => Err(Error::Invalid),
+            (_, TrialState::Armed(_)) => Err(Error::Busy),
+            _ => Ok(InstallRecord {
+                trial: TrialState::Armed(system),
+                ..*r
+            }),
+        })
+        .map(|_| ())
+    }
+
+    /// Before serving a start: an armed trial becomes consumed on disk
+    /// (both copies flushed and read back) and its system is returned, to
+    /// be booted once. `None` when nothing is armed; nothing is written.
+    /// An error means the trial must not be started.
+    pub fn consume_trial(&mut self) -> Result<Option<Guid>, Error> {
+        self.writable()?;
+        let record = self.install.ok_or(Error::Invalid)?;
+        let TrialState::Armed(system) = record.trial else {
+            return Ok(None);
+        };
+        self.publish_install(|r| {
+            Ok(InstallRecord {
+                trial: TrialState::Consumed(system),
+                ..*r
+            })
+        })?;
+        Ok(Some(system))
+    }
+
+    /// Keep the consumed trial (`kura system keep`, or the rescue action):
+    /// it becomes the default and the selector clears. Nothing detects a
+    /// successful start (owner ruling Q12); this is the explicit choice.
+    pub fn promote_trial(&mut self) -> Result<Guid, Error> {
+        self.writable()?;
+        let Some(TrialState::Consumed(system)) = self.install.map(|r| r.trial) else {
+            return Err(Error::Invalid);
+        };
+        self.sealed_system(system)?;
+        self.publish_install(|r| {
+            Ok(InstallRecord {
+                default_system: Some(system),
+                trial: TrialState::None,
+                ..*r
+            })
+        })?;
+        Ok(system)
+    }
+}
+
+#[cfg(all(test, feature = "stage6-fixtures"))]
+mod tests;

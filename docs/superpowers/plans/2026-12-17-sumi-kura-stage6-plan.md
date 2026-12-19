@@ -867,6 +867,31 @@ artifact advertised as a verified file.
   against current identity and use the existing slot invalidation order.
   Test stale twins, purge boundaries, lost acknowledgements and second cuts.
 
+**6L-1 (engine, built).** The installation record of rulings Q10–Q13
+(format "Installation record (6L-1)", invariant K-L1). Two sealed copies at
+blocks 77 and N−78 hold the installation identity, the default system
+volume, the trial selector (none, armed, consumed), the provisioning
+boundary and a generation. Pool incompatibility bit 1 is required on every
+slot; `Pool::format` sets it (so `cargo xtask kura-image` disks carry it, a
+fresh `install_uuid` from `random16`). Pools without it are refused in every
+mode with `OpenError::PredatesInstallRecord` and left untouched; read-only
+diagnosis of them is refused too (a required bit is required to read).
+Open takes the newer of two adjacent valid copies or the single valid
+one; a writable open repairs the stale copy; contradictions and two bad
+copies are `Damaged`. Changes write 77, flush, verify, then N−78, and fail
+the pool on any error after the first write. API: `install_record`,
+`set_default_system`, `mark_provisioned`, `arm_trial`, `consume_trial`,
+`promote_trial`, `rewind_eligible`. A writable `open_at` below the
+boundary is `OpenError::Ineligible` before any tree is read or anything
+written (the ledger and both record copies are read to find the boundary); read-only `open_at` stays for preview. The purge scratch
+region now starts above block 77. Existing development pools must be
+recreated by the owner (phase 10 follow-ups). Left for later 6L steps:
+xtask does not yet set the default system or the boundary (6M owns
+provisioning); `remove_volume` does not yet protect the default or trial
+volume; the boot supervisor, `kura system keep` and the rescue action
+do not call the API yet; trial eligibility (schema and architecture
+compatibility) is not checked by the engine.
+
 Exit when trial failure leaves the prior default available and no rewind
 can reintroduce a purged or ineligible root.
 

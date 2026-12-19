@@ -12,6 +12,7 @@ const N: u64 = MIN_POOL_BYTES / PAGE;
 const OPTIONS: FormatOptions = FormatOptions {
     pool_uuid: [11; 16],
     device_uuid: [22; 16],
+    install_uuid: [0x49; 16],
     now_ns: 1,
 };
 const OWNER: Owner = Owner {

@@ -45,6 +45,7 @@ impl<D: Disk> Pool<D> {
             shorten_due: self.shorten_due,
             space_rebuilt: self.space_rebuilt,
             freed_pages: self.freed_pages,
+            install: self.install,
             #[cfg(test)]
             fallbacks: 0,
             events: Vec::new(),

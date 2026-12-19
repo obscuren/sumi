@@ -69,6 +69,7 @@ pub(crate) fn pool() -> Pool<SimDisk> {
     let opts = FormatOptions {
         pool_uuid: POOL_UUID,
         device_uuid: [7; 16],
+        install_uuid: [0x49; 16],
         now_ns: NOW,
     };
     let mut pool = Pool::format(SimDisk::new(64 << 20), &opts).unwrap();

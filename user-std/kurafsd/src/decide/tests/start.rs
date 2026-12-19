@@ -89,8 +89,17 @@ fn classify_every_variant() {
             NoPool::Open(OpenError::Unsupported),
             absent(NoPoolClass::Unsupported),
         ),
+        // 6L-1: a pool from before the installation record is another version.
+        (
+            NoPool::Open(OpenError::PredatesInstallRecord),
+            absent(NoPoolClass::Unsupported),
+        ),
         (
             NoPool::Open(OpenError::NoSuchRoot),
+            stopped(StopCause::NoSafeRoot),
+        ),
+        (
+            NoPool::Open(OpenError::Ineligible),
             stopped(StopCause::NoSafeRoot),
         ),
         (NoPool::Open(damaged(0)), stopped(StopCause::Damaged)),

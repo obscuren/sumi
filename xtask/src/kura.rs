@@ -196,6 +196,14 @@ pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
             path.display(),
             sumi_kurafs::format::FORMAT_VERSION
         )),
+        // Owner ruling Q10 (6L-1): never upgraded, never recreated here.
+        sumi_kurafs::OpenError::PredatesInstallRecord => PoolError::Unsupported(format!(
+            "{}: {e}. To recreate it, move it to a safe place first (copy off anything wanted \
+             with a build from before 6L-1), then put a new pool at this path: `cargo xtask \
+             kura-image` (with `--arch aarch64` for an ARM disk) writes one under target/sumi \
+             to copy here, and a launch that makes its own disk makes a new one",
+            path.display()
+        )),
         _ => PoolError::Other(format!("{}: cannot open the pool: {e:?}", path.display())),
     })
 }
@@ -837,6 +845,7 @@ pub fn make_image(
         &FormatOptions {
             pool_uuid: random16(),
             device_uuid: random16(),
+            install_uuid: random16(),
             now_ns,
         },
     )
@@ -1264,6 +1273,54 @@ mod tests {
         .map(|(n, k)| (n.to_string(), k))
         .collect();
         assert_eq!(volumes(&p), want);
+        // 6L-1: a made disk carries the installation record and its bit.
+        let record = open_pool(&p, Mode::ReadOnly)
+            .unwrap()
+            .install_record()
+            .unwrap();
+        assert_eq!(record.generation, 1);
+        assert_ne!(record.install, [0; 16]);
+        assert_eq!(record.trial, sumi_kurafs::TrialState::None);
+        assert_eq!(record.provisioned, None);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// Owner ruling Q10: a disk from before the installation record is
+    /// refused with the way to recreate it, and nothing touches it.
+    #[test]
+    fn a_disk_from_before_the_installation_record_is_refused_and_kept() {
+        use sumi_kurafs::format::{Slot, install::INSTALL_INCOMPAT};
+        let p = temp("predates");
+        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed()).unwrap();
+        {
+            let mut part = pool_partition(&p, Mode::ReadWrite).unwrap();
+            let page = sumi_kurafs::BLOCK as u64;
+            let n = part.size() / page;
+            for at in (1..=74).chain(n - 75..=n - 2) {
+                let mut b = [0; sumi_kurafs::BLOCK];
+                part.read(at * page, &mut b).unwrap();
+                if let Ok(mut slot) = Slot::decode(&b) {
+                    slot.incompat &= !INSTALL_INCOMPAT;
+                    part.write(at * page, &slot.encode().unwrap()).unwrap();
+                }
+            }
+            part.flush().unwrap();
+        }
+        let before = std::fs::read(&p).unwrap();
+        let e = make_image(&p, KURA_DISK_BYTES, false, 2_000_000_000, &seed()).unwrap_err();
+        assert!(e.contains("predates the installation record"), "{e}");
+        // The way out moves the disk away first: `kura-image` writes only under target/sumi.
+        assert!(e.contains("move it to a safe place first"), "{e}");
+        assert!(e.contains("`cargo xtask kura-image`"), "{e}");
+        assert!(!e.contains("--fresh"), "{e}");
+        let e = keep_disk(p.clone(), 2_000_000_000, &seed()).unwrap_err();
+        assert!(e.contains("predates the installation record"), "{e}");
+        assert!(e.contains("left as it is"), "{e}");
+        assert!(matches!(
+            open_pool(&p, Mode::ReadWrite),
+            Err(PoolError::Unsupported(_))
+        ));
+        assert_eq!(std::fs::read(&p).unwrap(), before);
         std::fs::remove_file(&p).unwrap();
     }
 
@@ -1815,6 +1872,7 @@ mod tests {
         let opts = FormatOptions {
             pool_uuid: [3; 16],
             device_uuid: [4; 16],
+            install_uuid: [0x49; 16],
             now_ns: now,
         };
         let mut pool = Pool::format(part, &opts).unwrap();

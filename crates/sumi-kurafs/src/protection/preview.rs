@@ -290,6 +290,7 @@ mod tests {
             &FormatOptions {
                 pool_uuid: DEV.pool,
                 device_uuid: DEV.device,
+                install_uuid: [0x49; 16],
                 now_ns: 1,
             },
         )

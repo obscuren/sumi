@@ -20,6 +20,7 @@ fn fresh() -> Pool<SimDisk> {
         &FormatOptions {
             pool_uuid: DEVICE.pool,
             device_uuid: DEVICE.device,
+            install_uuid: [0x49; 16],
             now_ns: 1,
         },
     )
@@ -55,8 +56,9 @@ fn format_seals_both_ledgers_and_every_counting_copy() {
     assert_eq!(ledger.generation, 1);
     assert!(ledger.exclusions.is_empty());
     let found = read_ring(&mut d, DEVICE.blocks).unwrap();
-    assert_eq!(found.incompat, 1);
-    assert_eq!(found.common_incompat, 1);
+    // Bit 0 (revision 6) and bit 1 (installation record, 6L-1).
+    assert_eq!(found.incompat, 3);
+    assert_eq!(found.common_incompat, 3);
     Pool::open(&mut d, Mode::ReadWrite).unwrap();
     let at = slot_block(DEVICE.blocks, 1, 0);
     let mut slot = Slot::decode(&page(&mut d, at)).unwrap();

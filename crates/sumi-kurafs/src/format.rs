@@ -42,6 +42,7 @@ pub const SLOT_MAGIC: [u8; 8] = *b"KURAFS\0S";
 pub const NODE_MAGIC: [u8; 4] = *b"KRND";
 
 pub mod history;
+pub mod install;
 pub mod ledger;
 
 /// Every linked tool and guest uses revision 6. Only a unit-test build

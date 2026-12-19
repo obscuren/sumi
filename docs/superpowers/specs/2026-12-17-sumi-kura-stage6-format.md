@@ -17,7 +17,9 @@ a distinct identifier, explicit diagnosis and old/new refusal tests.
 Do not relabel an existing pool. An unsupported disk is never blank.
 
 The development writer sets `FORMAT_VERSION` to `0x0001_0006` and requires
-pool incompatibility bit 0 in every newly written slot. Verify that
+pool incompatibility bit 0 in every newly written slot. Since 6L-1 it also
+requires bit 1, the installation record (below); a revision 6 pool without
+it is refused, never upgraded (owner ruling Q10 of the 6J–6M questions). Verify that
 the bit remains unassigned before encoding. Update the writer, readers,
 purge recovery and offline checker together. Round-trip labels, both
 rings and maintenance records on both architectures. Reject inconsistent
@@ -645,6 +647,117 @@ Damage alert's `suppressed` is always zero, as a count of damage would
 tell users about other users' files. The one exception to the hourly
 limit is a failure: it emits one Stopped per start, even inside the
 hour, before the service exits.
+
+### Installation record (6L-1)
+
+Owner rulings of 2026-12-19 (6J–6M questions): Q10 a feature bit, not a
+revision bump; Q11 a trial is a separate sealed system volume plus a
+default pointer in this record; Q12 promotion is explicit (`kura system
+keep` under `kura.maintenance` approval, or a rescue action), never a
+detected "startup succeeded"; Q13 a rewind to a root older than
+provisioning completion is refused. The record lives outside every
+rewindable tree, so a rewind can neither revive a consumed trial nor
+forget provisioning. The [codec](../../../crates/sumi-kurafs/src/format/install.rs)
+pins the bytes; the [engine API](../../../crates/sumi-kurafs/src/pool/install.rs)
+reads and writes it.
+
+**Geometry.** For a partition of N blocks the two copies occupy blocks 77
+and N−78, one block inward from the ledger pages (76 and N−77), which sit
+inside the maintenance guards (75 and N−76). Both are below the data region
+(256) and above its tail. Labels, rings, guards and ledger keep their
+places. The purge scratch region (manifests, staging and wipes) now starts
+above block 77: its exclusive lower bound moved from the ledger page to the
+first record copy. The upper copy lies above the emergency reserve, which
+already bounds scratch from above.
+
+**Bit.** Pool incompatibility bit 1 (`INSTALL_INCOMPAT`, value 2). `Pool::format`
+writes both copies with the guards and the ledger, before the rings, and
+every slot it or any later commit publishes carries bits 0 and 1. A reader
+requires both in every counting copy. When no counting copy carries bit 1
+and the slots would otherwise be supported, every open (`open`, `open_at`,
+`ReadOnly` and `ReadWrite`, inspection and diagnosis) answers
+`OpenError::PredatesInstallRecord` after reading only the label, guards
+and ring, and writes nothing. Its text: "the pool predates the
+installation record (KuraFS 6L-1, pool feature bit 1) and must be
+recreated; it is left untouched, and no tool upgrades or recreates it on
+its own". `cargo xtask` appends how to recreate it: move it to a safe place
+first, then put a new pool at its path (`cargo xtask kura-image`, with
+`--arch aarch64` for an ARM disk, writes one under `target/sumi` to copy
+there; a launch that makes its own disk makes a new one), and
+maps it to its unsupported class, so `keep_disk` and `make_image` refuse
+without completing maintenance or archiving the file. `kurafsd` treats it
+as no pool (another version, R73). Bit 1 on some counting copies only is
+`Unsupported`, as for any missing required bit.
+
+*Read-only diagnosis of old pools: refused.* An incompatibility bit is by
+definition required to read. Admitting record-less pools read-only would
+need a second engine mode for a disposable development population, and a
+rescue view that silently lacks the trial and provisioning state. Copy
+data off an old pool with a build from before 6L-1.
+
+**Copy v1** (little endian, 4096 bytes):
+
+| Bytes | Contents |
+| --- | --- |
+| 0..8 | `KURAFS\0I` |
+| 8..10 | Record version 1 |
+| 10 | Trial: 0 none, 1 armed, 2 consumed |
+| 11 | Flags: bit 0 provisioned, bit 1 default system; other bits zero |
+| 12..16 | Zero |
+| 16..32 | Pool UUID (the label's) |
+| 32..40 | Pool blocks (the label's) |
+| 40..48 | This copy's own block (77 or N−78) |
+| 48..56 | Generation, from 1, plus one per change |
+| 56..72 | Installation identity, nonzero (`FormatOptions::install_uuid`, fresh entropy) |
+| 72..88 | Default system volume UUID: nonzero with flag bit 1, else zero |
+| 88..104 | Trial system volume UUID: nonzero unless the trial is none, else zero |
+| 104..112 | Provisioning-complete commit: zero unless flag bit 0 |
+| 112..4064 | Zero |
+| 4064..4096 | BLAKE3 of bytes 0..4064 |
+
+A trial needs a default and never names it. Decoding requires the exact
+canonical encoding for the copy's own block, which checks pool, size,
+address, zero fields and padding together; a bad seal is `Checksum`,
+anything else `Decode`. A copy read from the other location, another pool
+or another size is refused.
+
+**Selection.** After the guards and the ring, before any tree: two equal
+copies are the record; two valid copies whose generations differ by one
+give the newer; one valid copy (the other damaged or unreadable) gives it.
+Two valid copies with one generation and two meanings, or a gap above
+one, are `Damaged` (`Decode`) at block 77; both copies bad is `Damaged` at
+block 77 with the first copy's kind. A provisioning boundary above the
+newest counting root contradicts the ring and is `Damaged` too. A
+read-only open never writes; a writable open rewrites each stale copy from
+the selected record after the ownership checks and before any rewind,
+flushes, reads it back and reports `Event::Repaired` at that block.
+
+**Writing.** Every change re-reads the guards and both current copies,
+which must equal the canonical encoding of the record in memory, before
+the first write (`ReadOnly` otherwise, nothing written). It encodes both
+new copies with generation plus one (`ReadOnly` at exhaustion), then
+writes block 77, flushes and reads it back, writes N−78, flushes and reads
+it back, and reads 77 again. Any failure after the first write fails the
+pool; the next open selects whichever whole copy survived, and both
+possible answers are complete records. A change returns only after both
+copies are durable.
+
+**Changes.** `set_default_system` (a committed sealed volume; refused
+while a trial is armed or names it), `mark_provisioned` (once, at the
+newest durable commit, refused while changes are uncommitted),
+`arm_trial` (a committed sealed volume other than the default; needs a
+default; refused while one is armed; replaces a consumed one),
+`consume_trial` (armed to consumed, returning the system to boot once;
+nothing armed writes nothing) and `promote_trial` (consumed becomes the
+default, the selector clears). A boot supervisor that hands off only after
+`consume_trial` returns can never start a trial twice, through any cut.
+
+**Rewind.** `open_at` in `ReadWrite` to a commit below the provisioning
+boundary answers `OpenError::Ineligible` before reading a tree or writing
+anything, so `drop_newer` is never reached for it. The boundary itself is
+eligible and survives the rewind. `ReadOnly` `open_at` of an older root
+stays available for inspection and preview. Commit numbers recur only
+above the boundary, since no rewind may go below it.
 
 ## Repair, quarantine and relocation
 

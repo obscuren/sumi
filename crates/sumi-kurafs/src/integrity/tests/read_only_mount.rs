@@ -76,6 +76,7 @@ impl Fixture {
         let opts = FormatOptions {
             pool_uuid: [0x11; 16],
             device_uuid: [0x22; 16],
+            install_uuid: [0x49; 16],
             now_ns: S,
         };
         let mut p = Pool::format(device, &opts).unwrap();

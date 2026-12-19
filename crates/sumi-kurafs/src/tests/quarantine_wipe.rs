@@ -26,6 +26,7 @@ fn retired() -> (Pool<SimDisk>, u64, BlockPtr) {
         &FormatOptions {
             pool_uuid: DEVICE.pool,
             device_uuid: DEVICE.device,
+            install_uuid: [0x49; 16],
             now_ns: 1,
         },
     )

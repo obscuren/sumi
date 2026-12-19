@@ -68,6 +68,7 @@ fn fresh(id: u8) -> (Fs<Device>, Device, VolId, ObjId) {
     let opts = FormatOptions {
         pool_uuid: [id; 16],
         device_uuid: [2; 16],
+        install_uuid: [0x49; 16],
         now_ns: NOW,
     };
     let mut pool = Pool::format(disk.clone(), &opts).unwrap();

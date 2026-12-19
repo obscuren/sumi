@@ -23,6 +23,13 @@ saved versions, quotas and cleanup in Fude.
 to `0x0001_0005`. An earlier disk will return `Unsupported`. Use the
 matching older build to access its contents. There is no migration tool.
 
+**KuraFS 6L-1 requires a new development disk too.** A pool made before the
+installation record (pool feature bit 1) is refused in every mode and left as
+it is (owner ruling Q10); no tool upgrades or recreates it. Copy off anything
+wanted with an older build, move the disk to a safe place, then make a new one
+(`cargo xtask kura-image`, or `--arch aarch64 kura-image`) and copy the image
+to `run/disk.img` or `run/aarch64/disk.img`.
+
 On a healthy run disk, `run` first brings the sealed `/sys` up to the new build
 (all or nothing, before QEMU starts, and silently when it is already current).
 If the disk has a Kura partition but this build cannot open it, `run` leaves it

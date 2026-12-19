@@ -28,6 +28,7 @@ pub(super) fn opts(now_ns: u64) -> FormatOptions {
     FormatOptions {
         pool_uuid: [0x11; 16],
         device_uuid: [0x22; 16],
+        install_uuid: [0x49; 16],
         now_ns,
     }
 }
@@ -1853,7 +1854,8 @@ fn required_feature_must_appear_in_every_counting_copy() {
     });
     let all = crate::ring::read_ring(&mut disk, POOL_BLOCKS).unwrap();
     let supported = |r: &crate::ring::Found| {
-        crate::pool::features_match(r.incompat, r.common_incompat, REQUIRED, REQUIRED)
+        let known = crate::pool::REQUIRED_INCOMPAT | REQUIRED;
+        crate::pool::features_match(r.incompat, r.common_incompat, known, REQUIRED)
     };
     assert!(supported(&all));
 
@@ -1910,7 +1912,9 @@ fn format_revision_and_required_slot_bytes() {
             let start = slot_block(POOL_BLOCKS, copy, pos) as usize * BLOCK;
             let slot = &disk.image()[start..start + BLOCK];
             assert_eq!(&slot[..8], b"KURAFS\0S");
-            assert_eq!(&slot[40..48], &u64::from(experimental).to_le_bytes());
+            // Revision 6 bit 0 and the installation record's bit 1 (6L-1).
+            let incompat = if experimental { 3u64 } else { 0 };
+            assert_eq!(&slot[40..48], &incompat.to_le_bytes());
         }
     }
     disk.start_attempts();

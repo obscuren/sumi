@@ -138,6 +138,7 @@ fn damaged_duplicate_survives_restart_quarantine_and_live_relocation() {
         &FormatOptions {
             pool_uuid: DEVICE.pool,
             device_uuid: DEVICE.device,
+            install_uuid: [0x49; 16],
             now_ns: 1,
         },
     )

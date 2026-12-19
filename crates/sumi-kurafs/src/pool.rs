@@ -6,7 +6,9 @@
 //! In pool blocks (`n` = the pool's blocks, from the label): label A at 0, ring A at 1..=74, the
 //! data region (the chunks) at 256 .. n - 256, ring B at n - 75 ..= n - 2, label B at n - 1. A
 //! commit's root is a slot: its number and time, the feature flags, the roots of the chunk tree
-//! and the pool tree, the SYSTEM chunks the chunk tree lives in, and the devices.
+//! and the pool tree, the SYSTEM chunks the chunk tree lives in, and the devices. Outside every
+//! tree (revision 6): the maintenance guards at 75 and n - 76, the ledger pages at 76 and
+//! n - 77 and the installation record at 77 and n - 78 (pool/install.rs, K-L1).
 //!
 //! # A commit (K3)
 //!
@@ -188,9 +190,14 @@
 //! `open` reads label A and checks label B at the recorded pool end. If A is unreadable,
 //! it tries B at the disk's last block. Valid labels must agree and a shorter disk is
 //! `Damaged`. Both rings are read, and every counting copy contributes its format requirements
-//! before any write. `open` selects the highest commit. `open_at` takes a given kept root (a
-//! valid slot that does not count is `NoSuchRoot`). In `ReadWrite` the selected root and all
-//! older kept roots are checked for conflicting allocations with disk repairs disabled.
+//! before any write; slots without the installation bit are `PredatesInstallRecord`. Then the
+//! ledger and the installation record are read (pool/install.rs). `open` selects the highest
+//! commit. `open_at` takes a given kept root (a valid slot that does not count is
+//! `NoSuchRoot`); in `ReadWrite` one older than the record's provisioning boundary is
+//! `Ineligible`, refused before any tree is read or anything is written (the ledger and
+//! the record copies are read to find the boundary). In `ReadWrite` the selected
+//! root and all older kept roots are checked for conflicting allocations with disk repairs
+//! disabled.
 //! A stale timed copy that counts again after twin loss (R38) can now block writable open.
 //! Once ownership and policy checks pass, a rewind first deals with every
 //! copy that does not count but would once the newer slots are gone (left by a refused write):
@@ -216,6 +223,7 @@
 //! change fails the pool (`settled`). A failed pool's disk holds the last commit that returned
 //! `Ok`, or the one that failed if its slot went through: the owner reopens it.
 
+mod install;
 mod replacement;
 pub(crate) use replacement::Charge;
 
@@ -234,6 +242,7 @@ use crate::format::{
 };
 use crate::format::{
     STAGE6,
+    install::{INSTALL_INCOMPAT, InstallRecord, Place},
     ledger::{Device, Ledger},
 };
 use crate::ring::{
@@ -264,8 +273,18 @@ pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO
     | crate::snapshot::spans::PURGE_RO
     | crate::recovery::RECOVERY_RO;
 /// Revision 6 requires bit 0 on every slot. No earlier revision understands it.
-const REQUIRED_INCOMPAT: u64 = if STAGE6 { 1 } else { 0 };
+/// Bit 1 (stage 6L-1) says the pool keeps an installation record; a pool
+/// without it predates the record and is refused in every mode.
+pub(crate) const REQUIRED_INCOMPAT: u64 = if STAGE6 { 1 | INSTALL_INCOMPAT } else { 0 };
 const KNOWN_INCOMPAT: u64 = REQUIRED_INCOMPAT;
+
+/// The slots would be supported if every counting copy carried the
+/// installation bit, and none does: a revision 6 pool from before 6L-1.
+fn predates_install(union: u64, intersection: u64) -> bool {
+    STAGE6
+        && union & INSTALL_INCOMPAT == 0
+        && supports_incompat(union | INSTALL_INCOMPAT, intersection | INSTALL_INCOMPAT)
+}
 
 /// All declared features must be known and every counting copy must
 /// declare every feature required by the label revision.
@@ -324,6 +343,9 @@ pub(crate) const TY_TEST: u8 = 200;
 pub struct FormatOptions {
     pub pool_uuid: [u8; 16],
     pub device_uuid: [u8; 16],
+    /// The installation identity the record starts with (nonzero; stage
+    /// 6L-1). Fresh entropy, like the other two.
+    pub install_uuid: [u8; 16],
     /// The time commit 0 records.
     pub now_ns: u64,
 }
@@ -416,6 +438,9 @@ pub struct Pool<D: Disk> {
     /// so the check leaves them out of its comparison (R20). Empty read-write (rebuilt, or held
     /// fully used: R25).
     pub(crate) unread_bitmaps: BTreeSet<u64>,
+    /// The installation record as both copies hold it (pool/install.rs);
+    /// `None` only on a revision 5 fixture.
+    install: Option<InstallRecord>,
     /// Tests: commits that met `NoSpace` and took the last resort ("Pressure").
     #[cfg(test)]
     fallbacks: u64,
@@ -567,7 +592,10 @@ impl<D: Disk> Pool<D> {
     /// at `opts.now_ns`, then the labels.
     pub fn format(disk: D, opts: &FormatOptions) -> Result<Pool<D>, Error> {
         let size = disk.size();
-        if size < MIN_POOL_BYTES || !size.is_multiple_of(BLOCK as u64) {
+        if size < MIN_POOL_BYTES
+            || !size.is_multiple_of(BLOCK as u64)
+            || (STAGE6 && opts.install_uuid == [0; 16])
+        {
             return Err(Error::Invalid);
         }
         let n = size / BLOCK as u64;
@@ -602,6 +630,15 @@ impl<D: Disk> Pool<D> {
             };
             for at in device.pages().map_err(|_| Error::Invalid)? {
                 let bytes = ledger.encode(device, at).map_err(|_| Error::Invalid)?;
+                store.write_block(at, &bytes)?;
+            }
+            let place = Place {
+                pool: opts.pool_uuid,
+                blocks: n,
+            };
+            let record = InstallRecord::initial(opts.install_uuid);
+            for at in place.copies().map_err(|_| Error::Invalid)? {
+                let bytes = record.encode(place, at).map_err(|_| Error::Invalid)?;
                 store.write_block(at, &bytes)?;
             }
         }
@@ -651,6 +688,7 @@ impl<D: Disk> Pool<D> {
             space_rebuilt: None,
             freed_pages: 0,
             unread_bitmaps: BTreeSet::new(),
+            install: STAGE6.then(|| InstallRecord::initial(opts.install_uuid)),
             #[cfg(test)]
             fallbacks: 0,
             events: Vec::new(),
@@ -703,17 +741,43 @@ impl<D: Disk> Pool<D> {
             .clone();
         // A writable rewind can erase newer roots. Check every retained
         // copy before loading trees, repairing blocks or dropping slots.
+        if predates_install(found.incompat, found.common_incompat) {
+            return Err(OpenError::PredatesInstallRecord);
+        }
         if !supports_incompat(found.incompat, found.common_incompat)
             || (mode == Mode::ReadWrite && found.ro_compat & !KNOWN_RO_COMPAT != 0)
         {
             return Err(OpenError::Unsupported);
         }
+        let mut install = None;
         if STAGE6 {
             if found.conflicting_roots {
                 return Err(open_damaged(0));
             }
             let device = found.common_device.ok_or(open_damaged(0))?;
             map.set_ledger(read_ledger(&mut disk, &label, device, mode).map_err(open_err)?);
+            let selected = install::read_install(&mut disk, &label)?;
+            // A boundary past every root contradicts the ring: fail closed.
+            if let Some(boundary) = selected.record.provisioned
+                && boundary > newest.commit
+            {
+                let [first, _] = Place {
+                    pool: label.pool_uuid,
+                    blocks: n,
+                }
+                .copies()
+                .map_err(|_| open_damaged(0))?;
+                return Err(open_damaged(first));
+            }
+            install = Some(selected);
+        }
+        // Q13: a writable rewind never selects a root older than provisioning
+        // completion. Refused before any tree is read or anything written.
+        if mode == Mode::ReadWrite
+            && let Some(boundary) = install.and_then(|s| s.record.provisioned)
+            && chosen < boundary
+        {
+            return Err(OpenError::Ineligible);
         }
         let mut store = Store::new(disk, map).map_err(|_| open_damaged(0))?;
         store.integrity.reopen();
@@ -761,6 +825,7 @@ impl<D: Disk> Pool<D> {
             space_rebuilt: None,
             freed_pages: 0,
             unread_bitmaps: BTreeSet::new(),
+            install: install.map(|s| s.record),
             #[cfg(test)]
             fallbacks: 0,
             events: Vec::new(),
@@ -784,6 +849,11 @@ impl<D: Disk> Pool<D> {
             pool.confirm_ledger(mode).map_err(open_err)?;
         }
         pool.store.set_read_only(mode == Mode::ReadOnly);
+        if mode == Mode::ReadWrite
+            && let Some(selected) = install
+        {
+            pool.repair_install(selected.stale).map_err(open_err)?;
+        }
         if mode == Mode::ReadWrite && chosen < newest.commit {
             pool.drop_newer(chosen).map_err(open_err)?;
         }
@@ -1417,6 +1487,7 @@ impl<D: Disk> Pool<D> {
             space_rebuilt,
             freed_pages,
             unread_bitmaps,
+            install,
             events,
             #[cfg(test)]
             fallbacks,
@@ -1454,6 +1525,7 @@ impl<D: Disk> Pool<D> {
         self.space_rebuilt = space_rebuilt;
         self.freed_pages = freed_pages;
         self.unread_bitmaps = unread_bitmaps;
+        self.install = install;
         self.events = events;
         #[cfg(test)]
         {

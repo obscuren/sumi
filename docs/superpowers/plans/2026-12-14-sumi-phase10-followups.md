@@ -97,6 +97,18 @@ client death during a staged copy.
 - Respect the [maintenance state table](../specs/2026-12-15-sumi-kura-purge-recovery.md#interlock-and-sequence)
   even in an independent rescue boot. A single clear copy cannot reopen a
   pool with an unreadable or active twin. Preserve the stopped source.
+- **Existing development pools must be recreated (6L-1).** Owner ruling
+  Q10 of the 6J–6M questions (2026-12-19): the installation record is a
+  pool feature bit (incompat bit 1), not a revision bump. Every pool made
+  before 6L-1, including `run/disk.img` and `run/aarch64/disk.img`, is
+  refused in every mode with `OpenError::PredatesInstallRecord`. `kurafsd`
+  treats it as no pool; `cargo xtask` names the way out and leaves the
+  file as it is. The owner recreates each one: move it to a safe place, then
+  `cargo xtask kura-image` (`--arch aarch64 kura-image` for ARM) and copy
+  the image to the disk's path (`kura-image` writes only under
+  `target/sumi`; `run` never makes a disk).
+  No tool upgrades, repairs or recreates such a pool on its own. Copy
+  anything wanted off an old pool with a build from before 6L-1 first.
 
 ## Restart behaviour (R75)
 

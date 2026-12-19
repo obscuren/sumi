@@ -365,6 +365,7 @@ fn health() -> Health {
     let opts = FormatOptions {
         pool_uuid: [1; 16],
         device_uuid: [2; 16],
+        install_uuid: [0x49; 16],
         now_ns: NOW,
     };
     let pool = Pool::format(SimDisk::new(64 << 20), &opts).unwrap();
