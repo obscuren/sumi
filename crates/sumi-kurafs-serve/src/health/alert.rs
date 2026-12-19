@@ -317,7 +317,7 @@ impl Alerts {
     /// bumped (its count was below this era), and a never-bumped one stays
     /// level until the next eviction.
     pub fn notices(&self, uid: u32) -> u64 {
-        match self.owners.iter().find(|o| o.0 == uid) {
+        match self.owners.iter().find(|&&(owner, _)| owner == uid) {
             Some(&(_, count)) => count,
             None => u64::from(self.era) << 32,
         }
@@ -325,7 +325,7 @@ impl Alerts {
 
     /// `uid` has a new file notice (recorded, code 18 or 19).
     pub(super) fn bump(&mut self, uid: u32) {
-        let count = match self.owners.iter().position(|o| o.0 == uid) {
+        let count = match self.owners.iter().position(|&(owner, _)| owner == uid) {
             Some(i) => {
                 let (_, count) = self.owners.remove(i).unwrap_or_default();
                 // The low half saturates, never carrying into the era.

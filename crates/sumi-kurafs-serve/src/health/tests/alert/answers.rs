@@ -127,7 +127,7 @@ fn registering_does_not_replay() {
     assert_eq!(
         w,
         Wake {
-            instance: ID,
+            instance: ADMINS,
             latest: 1,
             notices: 1,
             lost: false,
@@ -148,7 +148,7 @@ fn registering_does_not_replay() {
 fn a_foreign_instance_replays_from_the_oldest_kept() {
     let mut a = Alerts::new(IDS);
     let old = Wait {
-        instance: ID + 1,
+        instance: ADMINS + 1,
         after: 50,
         notices: 50,
         flags: 0,
@@ -159,7 +159,7 @@ fn a_foreign_instance_replays_from_the_oldest_kept() {
     };
     assert_eq!(
         (w.instance, w.latest, w.alert, w.lost),
-        (ID, 0, None, false)
+        (ADMINS, 0, None, false)
     );
     a.observe_state(Degraded, false, 0, NOW);
     a.observe_state(Stopped, true, 1, NOW);
@@ -188,7 +188,7 @@ fn a_foreign_instance_replays_from_the_oldest_kept() {
 fn nowait_answers_at_once_and_still_carries_news() {
     let mut a = Alerts::new(IDS);
     let mut q = Wait {
-        instance: ID,
+        instance: ADMINS,
         flags: NOWAIT,
         ..Default::default()
     };
@@ -211,7 +211,7 @@ fn one_waiter_per_connection_and_closing_drops_it() {
     let mut a = Alerts::new(IDS);
     let mut w: Waiters<u32> = Waiters::new(2);
     let q = Wait {
-        instance: ID,
+        instance: ADMINS,
         ..Default::default()
     };
     assert_eq!(a.answer(&q, 7, Admins), AlertAnswer::Park);
@@ -259,7 +259,7 @@ fn one_waiter_per_connection_and_closing_drops_it() {
 fn a_wait_ahead_of_this_run_is_answered_from_the_oldest_kept() {
     let mut a = Alerts::new(IDS);
     let ahead = Wait {
-        instance: ID,
+        instance: ADMINS,
         after: 5,
         notices: 0,
         flags: 0,
@@ -317,7 +317,7 @@ fn a_health_turn_that_records_a_notice_moves_changes() {
     let mut h = Health::new(fs.pool(), IDS);
     let mut w: Waiters<u32> = Waiters::new(8);
     let q = Wait {
-        instance: ID,
+        instance: ADMINS,
         ..Default::default()
     };
     assert_eq!(w.wait(h.alerts(), Admins, 1, 7, q, 10), Waited::Parked);

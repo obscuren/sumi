@@ -29,7 +29,7 @@ const POLICY: &str = "/boot/etc/policy.conf";
 /// Where a new home's start files come from, and the ones it copies.
 const SKEL: &str = "/boot/share/skel";
 const SKEL_FILES: &[&str] = &[".config/fude/init"];
-/// The most bytes of a start file, or of the `etc` volume's `passwd`, read.
+/// The most bytes read of a start file, or of the `etc` volume's `passwd` or `group`.
 const FILE_MAX: u64 = 1 << 20;
 /// The owner of what `kurafsd` makes itself (the test argument's marker's directories).
 const SYSTEM_OWNER: Owner = Owner {

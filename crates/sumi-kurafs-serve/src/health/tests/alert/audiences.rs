@@ -49,7 +49,10 @@ fn administrators_get_every_class_and_everyone_the_state_classes() {
         [(1, DEGRADED), (2, READ_ONLY), (3, STOPPED)]
     );
     assert_eq!((a.latest(Admins), a.latest(Everyone)), (4, 3));
-    assert_eq!((a.instance(Admins), a.instance(Everyone)), (ID, EVERYONE));
+    assert_eq!(
+        (a.instance(Admins), a.instance(Everyone)),
+        (ADMINS, EVERYONE)
+    );
 }
 
 #[test]
@@ -62,7 +65,7 @@ fn a_damage_alert_parks_everyone_and_wakes_administrators() {
         ..Default::default()
     };
     let admin = Wait {
-        instance: ID,
+        instance: ADMINS,
         ..Default::default()
     };
     assert_eq!(w.wait(&a, Everyone, 1, 7, all, 10), Waited::Parked);
@@ -151,7 +154,7 @@ fn a_cursor_from_the_other_audience_reads_as_foreign() {
     // Everyone's seq 1 is Degraded; the administrators' 1 and 2 are
     // Degraded and Damage, in the order raised.
     let admin_cursor = Wait {
-        instance: ID,
+        instance: ADMINS,
         after: a.latest(Admins),
         ..Default::default()
     };
@@ -171,7 +174,7 @@ fn a_cursor_from_the_other_audience_reads_as_foreign() {
     let AlertAnswer::Now(w) = a.answer(&everyone_cursor, 7, Admins) else {
         panic!("another audience's cursor parked");
     };
-    assert_eq!((w.alert.unwrap().seq, w.instance), (1, ID));
+    assert_eq!((w.alert.unwrap().seq, w.instance), (1, ADMINS));
     // In its own audience the same cursor is caught up.
     assert_eq!(a.answer(&everyone_cursor, 7, Everyone), AlertAnswer::Park);
 }
@@ -185,7 +188,7 @@ fn a_failure_drops_pending_damage_and_answers_with_stopped() {
     let mut w: Waiters<u32> = Waiters::new(8);
     a.observe_state(Healthy, false, 0, NOW);
     let admin = Wait {
-        instance: ID,
+        instance: ADMINS,
         ..Default::default()
     };
     assert_eq!(w.wait(&a, Admins, 1, 7, admin, 10), Waited::Parked);

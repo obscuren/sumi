@@ -416,8 +416,9 @@ findings are lost at unmount (K-I1 gap, an accepted Q3 limit).
 `kura::ALERT` wire (0x1128) in `sumi-proto` (`kura/alert.rs`: `Wait`,
 `Wake`, `Alert`, `Alert::text`, reserved classes accepted) and the
 in-memory event source `Alerts` in `sumi-kurafs-serve`
-(`health/alert.rs`), owned by `Health` (`Health::with_alerts` takes the
-run's random instance). Degraded, Stopped and ReadOnly come from
+(`health/alert.rs`), owned by `Health` (`Health::with_alerts` took the
+run's random instance; 6I-11b replaced it with `Health::new(pool,
+Instances)`, one instance per audience). Degraded, Stopped and ReadOnly come from
 `Alerts::observe_state` on entry (the first observation counts, so a
 pool that starts Degraded alerts once per start); Damage from
 `Health::note` (`NoSource`, `Unresolved`) and repeated damage, raised at
@@ -469,10 +470,16 @@ time feed `observe_state`, and the parked waits are asked again when
 fallback). Every exit 5 while serving goes through `serve::fail`: Stopped
 recorded, parked waits answered, then the exit. Tests: serve
 `health::tests::alert::audiences`; `kurafsd` `admins::tests`,
-`alert::tests`, `open::tests::connection_cost_is_measured`. Gaps (K-I4):
-the policy is read once per start, and after a change a client's cursor
-reads as foreign, as after a restart. Guest evidence (row I07) and the
-clients (sumi-rt, appd and the panel, `fude`) are next.
+`alert::tests`, `open::tests::connection_cost_is_measured`. Defaults
+until the owner says otherwise: group membership from the stamp alone
+(no `accountd` lookup); at most 8 parked waits per uid; the policy read
+once per start; `Alerts::fail` dropping damage noted since the last tick
+rather than raising it after Stopped. Gaps (K-I4): a policy or name
+change waits for `kurafsd`'s restart; a user removed from the
+administrator group keeps getting Damage alerts until a new login; after
+an audience change a client's cursor reads as foreign, as after a
+restart. Guest evidence (row I07) and the clients (sumi-rt, appd and the
+panel, `fude`) are next.
 
 Open, to settle before 6I closes:
 

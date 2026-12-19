@@ -215,7 +215,7 @@ fn a_state_that_refuses_writes_always_says_read_only() {
         let mut b = [0; sumi_proto::kura::alert::MAX];
         for x in kept(&a) {
             let k = Wake {
-                instance: ID,
+                instance: ADMINS,
                 latest: a.latest(Admins),
                 notices: 0,
                 lost: false,

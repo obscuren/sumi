@@ -16,9 +16,9 @@ use super::*;
 use crate::open::{At, Conn};
 
 /// Everyone's instance, then the administrators'.
-const ID: u64 = 0x5eed;
+const EVERYONE_ID: u64 = 0x5eed;
 const ADMIN_ID: u64 = 0xad;
-const IDS: Instances = Instances::new(ID, ADMIN_ID);
+const IDS: Instances = Instances::new(EVERYONE_ID, ADMIN_ID);
 const NOW: u64 = 1_800_000_000_000_000_000;
 /// The `admin` group of [`admins`]'s files.
 const ADMIN: u32 = 10;
@@ -103,7 +103,10 @@ fn a_wait_is_answered_now_or_parked() {
     // Registering answers at once, with no replay.
     let wake = ask(&alerts, &mut parked, 1, &c, Wait::default(), 1000).unwrap();
     let wake = wake.expect("registering answers at once");
-    assert_eq!((wake.instance, wake.latest, wake.alert), (ID, 0, None));
+    assert_eq!(
+        (wake.instance, wake.latest, wake.alert),
+        (EVERYONE_ID, 0, None)
+    );
     // NOWAIT answers at once too.
     let nowait = Wait {
         flags: NOWAIT,
@@ -396,7 +399,7 @@ fn damage_reaches_only_sessions_the_maintenance_rule_matches() {
     let reg = ask_in(&h, &mut parked, &admins, 1, &[ADMIN], Wait::default());
     assert_eq!(reg.unwrap().unwrap().instance, ADMIN_ID);
     let reg = ask_in(&h, &mut parked, &admins, 1, &[], Wait::default());
-    assert_eq!(reg.unwrap().unwrap().instance, ID);
+    assert_eq!(reg.unwrap().unwrap().instance, EVERYONE_ID);
     // Ada with the group on her stamp, and Ada without it.
     let admin_q = current_in(h.alerts(), Audience::Admins);
     assert_eq!(
@@ -445,7 +448,7 @@ fn an_unreadable_policy_sends_damage_to_nobody() {
     let (nobody, log) = Admins::load(Err("not found".into()), "", "admin:10:\n");
     assert_eq!(log.len(), 1);
     let reg = ask_in(&h, &mut parked, &nobody, 1, &[ADMIN], Wait::default());
-    assert_eq!(reg.unwrap().unwrap().instance, ID);
+    assert_eq!(reg.unwrap().unwrap().instance, EVERYONE_ID);
     let q = current(h.alerts());
     assert_eq!(ask_in(&h, &mut parked, &nobody, 1, &[ADMIN], q), Ok(None));
     h.note(Signal::Scrub(Phase::Unresolved));
@@ -491,7 +494,10 @@ fn a_changed_audience_reads_its_old_cursor_as_foreign() {
     let got = ask_in(&h, &mut parked, &admins, 1, &[], old).unwrap();
     let wake = got.expect("answered at once, not parked");
     let alert = wake.alert.unwrap();
-    assert_eq!((wake.instance, alert.seq, alert.class), (ID, 1, DEGRADED));
+    assert_eq!(
+        (wake.instance, alert.seq, alert.class),
+        (EVERYONE_ID, 1, DEGRADED)
+    );
     // The other way: everyone's cursor from a new administrator.
     let old = current(h.alerts());
     let wake = ask_in(&h, &mut parked, &admins, 1, &[ADMIN], old)
@@ -517,10 +523,11 @@ fn the_tick_asks_parked_waits_only_when_the_source_changed() {
     );
     assert_eq!(seen, alerts.changes());
     let stale = Wait {
-        instance: ID,
+        instance: EVERYONE_ID,
         ..Default::default()
     };
-    // Parked by hand, behind the source: only a change makes the tick look again.
+    // Parked by hand, caught up (`after` is the newest, 1): only a change makes the tick
+    // look again.
     assert!(matches!(
         parked.wait(
             &alerts,
@@ -552,4 +559,35 @@ fn the_tick_asks_parked_waits_only_when_the_source_changed() {
         NOW,
     );
     assert_eq!(woken.len(), 1);
+}
+
+/// A change made outside the tick (an owner's notice bump in the health turn, here a state
+/// observed directly) still wakes the parked waits at the next tick, though that tick's own
+/// `observe_state` raises nothing.
+#[test]
+fn the_tick_wakes_on_a_change_made_before_it() {
+    let mut alerts = Alerts::new(IDS);
+    let mut parked = parked();
+    let mut seen = alerts.changes();
+    let q = current(&alerts);
+    assert!(matches!(
+        parked.wait(&alerts, Everyone, 1, 1000, q, Header::new(1)),
+        sumi_kurafs_serve::health::Waited::Parked
+    ));
+    // `changes` moves outside the tick; the tick then sees the same state, so its own
+    // `observe_state` returns false.
+    alerts.observe_state(PoolState::ReadOnly, true, 2, NOW);
+    let woken = tick(
+        &mut alerts,
+        &mut parked,
+        &mut seen,
+        PoolState::ReadOnly,
+        3,
+        NOW,
+    );
+    let [w] = &woken[..] else {
+        panic!("the parked wait is answered: {woken:?}");
+    };
+    assert_eq!((w.conn, w.wake.alert.unwrap().class), (1, READ_ONLY));
+    assert!(parked.is_empty());
 }

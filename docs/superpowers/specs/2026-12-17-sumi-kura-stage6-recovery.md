@@ -23,7 +23,7 @@ creation and maintenance replay out of that pre-key path. Preserve
 explicit disposable image creation as a separate operation. A missing
 device must remain missing for the recovery guest. With Shift held,
 enter inspection before the normal
-[guest replay path](../../../user-std/kurafsd/src/main.rs).
+[guest replay path](../../../user-std/kurafsd/src/mount.rs).
 Without Shift, the existing authorized maintenance owner may resume
 eligible work before normal writable admission. Do not bypass recovery
 by aborting the host launch on a damaged source. Trace the entire interval

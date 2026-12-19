@@ -143,9 +143,6 @@ mod serve;
 mod versions;
 
 #[cfg(target_os = "sumi")]
-pub use mount::{PoolDisk, now};
-
-#[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {
     use std::collections::BTreeMap;
     use std::process::ExitCode;
@@ -159,7 +156,7 @@ fn main() -> std::process::ExitCode {
     use crate::conn::Kurafsd;
     use crate::decide::{TestArgs, test_args};
     use crate::maintenance::dispatch::Maintenance;
-    use crate::mount::{NotMounted, TEST_MARKER, homes, mount, pool_file, read_clock};
+    use crate::mount::{NotMounted, TEST_MARKER, homes, mount, now, pool_file, read_clock};
     use crate::open::OPENS_PER_APP;
     use crate::serve::{KEY_LIFECYCLE, Serving, run, serve_no_pool};
     use crate::versions::VersionStore;
