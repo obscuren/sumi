@@ -101,6 +101,28 @@ pub fn missing_keeps(
         .map(|path| String::from(*path))
 }
 
+/// The end of a keep wait that ran out (KuraFS 6J-6, `ns_optional`): which of `keeps` the
+/// start goes on without. Each path still unbound is dropped when `optional` names it; the
+/// first one still unbound that `optional` does not name is the error (the start fails as it
+/// did before `ns_optional`). `Ok` with the dropped paths, in keep order (empty when all are
+/// bound). `listed` as for [`missing_keeps`].
+pub fn settle_keeps(
+    keeps: &[&str],
+    optional: &[&str],
+    listed: impl Fn(&str, &str) -> Option<bool>,
+) -> Result<Vec<String>, String> {
+    let mut left: Vec<&str> = keeps.to_vec();
+    let mut dropped = Vec::new();
+    while let Some(path) = missing_keeps(&left, &listed) {
+        if !optional.contains(&path.as_str()) {
+            return Err(path);
+        }
+        left.retain(|k| *k != path);
+        dropped.push(path);
+    }
+    Ok(dropped)
+}
+
 /// How long a storage step of a start waits before it asks again ([`storage_again`]).
 pub const STORAGE_AGAIN_NS: u64 = 50 * NS_PER_MS;
 

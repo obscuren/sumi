@@ -42,6 +42,56 @@ pub enum Access {
 }
 
 impl Access {
+    /// Every mode, in the order above.
+    pub const ALL: [Access; 7] = [
+        Access::Unavailable,
+        Access::Stopped,
+        Access::Unknown,
+        Access::Uncertain,
+        Access::NoPool,
+        Access::ReadOnly,
+        Access::Admitted,
+    ];
+
+    /// The mode's byte on the wire from `init` to the recovery console (`sumi_proto::rescue`,
+    /// KuraFS 6J-6): fixed per mode, from 1 (as `Cause::byte`), a new mode taking the next free
+    /// byte. Zero is no mode.
+    pub fn byte(self) -> u8 {
+        match self {
+            Access::Unavailable => 1,
+            Access::Stopped => 2,
+            Access::Unknown => 3,
+            Access::Uncertain => 4,
+            Access::NoPool => 5,
+            Access::ReadOnly => 6,
+            Access::Admitted => 7,
+        }
+    }
+
+    /// The mode of a wire byte ([`Access::byte`]), or `None` for a byte that names none.
+    pub fn from_byte(byte: u8) -> Option<Access> {
+        Access::ALL.iter().copied().find(|a| a.byte() == byte)
+    }
+
+    /// The mode's name, as `init` logs it (`…, access <name>`) and as the recovery console
+    /// passes it to the menu program (KuraFS 6J-6): the variant's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Access::Unavailable => "Unavailable",
+            Access::Stopped => "Stopped",
+            Access::Unknown => "Unknown",
+            Access::Uncertain => "Uncertain",
+            Access::NoPool => "NoPool",
+            Access::ReadOnly => "ReadOnly",
+            Access::Admitted => "Admitted",
+        }
+    }
+
+    /// The mode named `name` ([`Access::name`], exactly), or `None`.
+    pub fn from_name(name: &str) -> Option<Access> {
+        Access::ALL.iter().copied().find(|a| a.name() == name)
+    }
+
     /// The access mode for `storage`.
     pub fn of(storage: Storage) -> Access {
         match storage {
@@ -155,16 +205,40 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
-    const ALL: [Access; 7] = [
-        Access::Unavailable,
-        Access::Stopped,
-        Access::Unknown,
-        Access::Uncertain,
-        Access::NoPool,
-        Access::ReadOnly,
-        Access::Admitted,
-    ];
+    const ALL: [Access; 7] = Access::ALL;
+
+    /// 6J-6: every mode has one byte from 1 and one name, the variant's, and back; every other
+    /// byte and name is none.
+    #[test]
+    fn bytes_and_names_round_trip() {
+        // The whole table, pinned: a byte never changes meaning.
+        let table = [
+            (Access::Unavailable, 1),
+            (Access::Stopped, 2),
+            (Access::Unknown, 3),
+            (Access::Uncertain, 4),
+            (Access::NoPool, 5),
+            (Access::ReadOnly, 6),
+            (Access::Admitted, 7),
+        ];
+        assert_eq!(table.len(), ALL.len());
+        for (a, b) in table {
+            assert_eq!(a.byte(), b, "{a:?}");
+        }
+        for a in ALL {
+            assert_eq!(Access::from_byte(a.byte()), Some(a));
+            assert_eq!(a.name(), format!("{a:?}"));
+            assert_eq!(Access::from_name(a.name()), Some(a));
+        }
+        for b in 0..=u8::MAX {
+            assert_eq!(Access::from_byte(b).is_some(), (1..=7).contains(&b), "{b}");
+        }
+        for bad in ["", "admitted", "Admitted\n", "Asked"] {
+            assert_eq!(Access::from_name(bad), None, "{bad:?}");
+        }
+    }
 
     /// What a mode lets rescue do: read, write after confirmation, format.
     fn allows(a: Access) -> (bool, bool, bool) {

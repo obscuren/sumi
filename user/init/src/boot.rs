@@ -16,13 +16,23 @@
 //! `boot: decision input out of turn (<step>)` (a wiring bug: the decision stays as it was);
 //! `boot: rescue (<cause>)`; `boot: stopping the normal start`; `boot: rescue in place
 //! (<drained|no device>)` or `boot: restart holding Shift to open the recovery menu (<why>)`;
-//! `boot: rescue for <cause>, access <access>`.
+//! `boot: rescue for <cause>, access <access>`; `boot: rescue hand-off: <why>` when the console
+//! cannot be told ([`Handoff`]).
+//!
+//! **The hand-off** (KuraFS 6J-6): [`Handoff`] wraps the hooks of every start of the rescue
+//! stage, here and in `init`'s loop (a restart). Each start of `rescued`
+//! (`sumi_config::RESCUE_LOGIN`) gets a new channel as its bootstrap handle `rescue`
+//! (`RESCUE_HANDOFF`); `init` writes the cause and access on its end
+//! (`sumi_proto::rescue::RescueBoot`) and closes it: at once when they are known (a restart),
+//! else once the rescue storage service has reported ([`Handoff::deliver`]). A start whose
+//! channel cannot be made gets none, and `rescued` shows that it was not told.
 
 use alloc::vec::Vec;
 
-use sumi_config::{Config, STARTUP_KEY_NODE};
-use sumi_rt::clock_get;
-use sumi_rt::supervise::{Children, Ctx, Hooks};
+use sumi_config::{Config, Node, RESCUE_HANDOFF, RESCUE_LOGIN, STARTUP_KEY_NODE};
+use sumi_proto::rescue::RescueBoot;
+use sumi_rt::supervise::{Children, Ctx, Hooks, StartError};
+use sumi_rt::{Handle, channel_create, channel_write, clock_get};
 use sumi_supervise::boot::{
     Access, Cause, Decision, Next, SecondStage, Step, Teardown, accounts_node, shift_of,
     storage_after, storage_exited,
@@ -198,7 +208,9 @@ impl<H: Hooks> Stages<'_, '_, H> {
             close(&[conn]);
         }
         self.hooks.no_system();
-        let _ = self.rescue.start_with(ctx, self.hooks);
+        // `rescued` starts with the stage, before the report: its hand-off waits for it.
+        let mut handoff = Handoff::new(&mut *self.hooks, None);
+        let _ = self.rescue.start_with(ctx, &mut handoff);
         let group = &*self.rescue;
         let kurafsd = group.index(sumi_config::DISK_HOLDER);
         let alive = || kurafsd.is_some_and(|i| group.alive(i));
@@ -206,9 +218,103 @@ impl<H: Hooks> Stages<'_, '_, H> {
         let report = decision.rescue_report(storage);
         if let Some((cause, access)) = report {
             ctx.log(format_args!(
-                "boot: rescue for {cause:?}, access {access:?}"
+                "boot: rescue for {}, access {}",
+                cause.name(),
+                access.name()
             ));
         }
+        handoff.deliver(ctx, report);
         report
+    }
+}
+
+/// The hooks of a start of the rescue stage (KuraFS 6J-6, the module docs): `inner`'s, and for
+/// each start of `rescued` a hand-off channel. `told` is the cause and access once known; the
+/// ends of the starts before that wait in `waiting` for [`Handoff::deliver`].
+pub struct Handoff<'h, K: Hooks> {
+    inner: &'h mut K,
+    told: Option<(Cause, Access)>,
+    waiting: Vec<Handle>,
+}
+
+impl<'h, K: Hooks> Handoff<'h, K> {
+    pub fn new(inner: &'h mut K, told: Option<(Cause, Access)>) -> Self {
+        Handoff {
+            inner,
+            told,
+            waiting: Vec::new(),
+        }
+    }
+
+    /// The rescue storage service reported: `told` (`None`: nothing to tell) goes on every
+    /// channel that waits, each closed after.
+    pub fn deliver(&mut self, ctx: &Ctx, told: Option<(Cause, Access)>) {
+        self.told = told;
+        for end in core::mem::take(&mut self.waiting) {
+            tell(ctx, end, told);
+        }
+    }
+}
+
+impl<K: Hooks> Drop for Handoff<'_, K> {
+    /// An end nobody delivered on closes without a word: `rescued` shows it was not told.
+    fn drop(&mut self) {
+        close(&core::mem::take(&mut self.waiting));
+    }
+}
+
+/// Writes `told` on `end` (if any) and closes it. A write that fails is logged: the console
+/// shows that it was not told. `PeerClosed` is not: the start that end was for has ended (a
+/// `rescued` that died before the report), and its restart gets a channel of its own, told
+/// at its start.
+fn tell(ctx: &Ctx, end: Handle, told: Option<(Cause, Access)>) {
+    if let Some((cause, access)) = told {
+        let mut buf = [0u8; 32];
+        let sent = RescueBoot {
+            cause: cause.byte(),
+            access: access.byte(),
+        }
+        .encode(&mut buf)
+        .map_err(|_| sumi_rt::Error::Invalid)
+        .and_then(|n| channel_write(end, &buf[..n], &[]));
+        match sent {
+            Ok(()) | Err(sumi_rt::Error::PeerClosed) => {}
+            Err(e) => ctx.log(format_args!("boot: rescue hand-off: {e:?}")),
+        }
+    }
+    close(&[end]);
+}
+
+impl<K: Hooks> Hooks for Handoff<'_, K> {
+    fn before_start(
+        &mut self,
+        ctx: &Ctx,
+        i: usize,
+        node: &Node,
+    ) -> Result<Vec<(&'static str, Handle)>, StartError> {
+        let mut extra = self.inner.before_start(ctx, i, node)?;
+        if node.name != RESCUE_LOGIN {
+            return Ok(extra);
+        }
+        match channel_create() {
+            Ok((ours, theirs)) => {
+                if self.told.is_some() {
+                    tell(ctx, ours, self.told);
+                } else {
+                    self.waiting.push(ours);
+                }
+                extra.push((RESCUE_HANDOFF, theirs));
+            }
+            Err(e) => ctx.log(format_args!("boot: rescue hand-off: {e:?}")),
+        }
+        Ok(extra)
+    }
+
+    fn started(&mut self, ctx: &Ctx, i: usize, node: &Node) {
+        self.inner.started(ctx, i, node);
+    }
+
+    fn ended(&mut self, ctx: &Ctx, i: usize, node: &Node) {
+        self.inner.ended(ctx, i, node);
     }
 }

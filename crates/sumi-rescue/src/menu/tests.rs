@@ -260,6 +260,17 @@ fn without_a_pool_nothing_reads_and_disk_tools_wait_for_their_version() {
 fn browsing_and_the_shell_say_what_the_console_can_read() {
     assert_eq!(Action::Browse.notice(), Some(CONSOLE_ACCESS));
     assert_eq!(Action::Shell.notice(), Some(CONSOLE_ACCESS));
+    // 6J-6: the notice says what is served now, not the contract's whole read: what root may
+    // read (its own home folder and files, and files open to everyone), not other people's
+    // homes or private files, nor service storage.
+    assert!(CONSOLE_ACCESS.contains("without a password"));
+    assert!(CONSOLE_ACCESS.contains("root (the system account)"));
+    assert!(CONSOLE_ACCESS.contains("root's home folder, root's own files"));
+    assert!(CONSOLE_ACCESS.contains(
+        "Other people's home folders, their private files and service data cannot be read here yet."
+    ));
+    assert!(!CONSOLE_ACCESS.contains("every file on the disk"));
+    assert!(!CONSOLE_ACCESS.contains("Home folders"));
     assert_eq!(Action::Inspect.notice(), None);
 }
 

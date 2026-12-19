@@ -592,7 +592,9 @@ Open, to settle before 6I closes:
   fallback are built, with each storage class, a timeout and the second
   stage's failures host-tested, and `sumi-blk` admits one writer alone or
   readers. No console or Fude starts yet (6J-6), and nothing has run in a
-  guest, so the box stays open.)
+  guest, so the box stays open. 6J-6 adds the console (`console1`, `rescued`),
+  the placeholder menu, Fude and `ramfsd` to the rescue stage and the boot
+  module, host-tested; still no guest run.)
 - [ ] Add menu navigation, reasoned disabled actions, target-bound
   confirmation and independent read-only inspection. Exercise cancellation.
 
@@ -1059,6 +1061,166 @@ between them and no test hook ships. Tests: `kurafsd` `starting::tests`
 held request; `sumi-supervise` `pending_keeps_the_storage_wait_alive`
 (the short renew).
 
+6J-6 recovery console (owner rulings Q2, Q3, Q7; recovery contract "Entry
+and trust"; invariant K-R4). **The rescue stage** (`user/conf/rescue.conf`)
+adds three nodes, `RESCUE_ADDED` = `ramfsd`, `rescued`, `console1`:
+`ramfsd` for the volatile `/tmp`; `rescued`, the console's login piece,
+which publishes `/admin/login` as `logind` does on a normal start; and
+`console1` (`consoled 1`, a direct child of `init` here), which hands its
+session to it. `sumi_config::rescue_stage` now refuses the code authority on
+every rescue node (`ramfsd` too: nothing written in rescue becomes code, so
+only the boot module's programs run), any grant but `job` on a node the stage
+adds, a `rescued` that publishes anything but `/admin/login` (`LOGIN_NODE`)
+alone, and any other node that publishes it (`check_rescue_node`); K10's
+raw-disk rule already keeps `/dev/blk0` out of every view but `kurafsd`'s.
+No `logind`, `accountd`, `privd`, graphical session or network service is a
+rescue node. **The boot module** (`xtask/src/user.rs`, `In::Rescue`,
+`RESCUE_SET`): the shipped ramdisk alone gains `bin/fude`, `bin/kura`,
+`bin/ramfsd`, `bin/rescue` and `bin/rescued`, second copies beside the `sys`
+ones (Fude, `kura`, `ramfsd`), on both architectures; a program placed twice
+is built once (`build_for` dedupes its `--bin` pairs). **The hand-off**: `init`
+gives each start of `rescued` a channel as its bootstrap handle `rescue`
+(`sumi_config::RESCUE_HANDOFF`; `boot::Handoff`, a wrapper of the hooks) and
+writes one `sumi_proto::rescue::RescueBoot` (ordinal `0x1920`: the cause and
+access as `Cause::byte` (fixed per cause from 1; 6L-2b's `NoDefaultSystem`
+is 18) and `Access::byte` (its place in `Access::ALL` from 1; superseded by the second fix wave: fixed per mode from 1)) on it, then closes it: after
+the rescue storage service's report for the stage's first start, at once
+for a restart (`user/init/src/main.rs`: the rescue group's packets go through
+`Handoff::new(&mut hooks, decided.rescue)`, the one change in that file).
+`init`'s log line now names them (`boot: rescue for NoSystem, access
+Admitted`). **`rescued`** (`user-std/rescued`, the logic host-tested in
+`gate`, `handoff`, `screen`, `view`, `session`): on each handover it opens a
+job on the console, puts it in front and shows the banner: "Sumi recovery",
+`init`'s line, both explanations, `sumi_rescue::CONSOLE_ACCESS` (what anyone
+at the console can read, said before any browsing), and "Press Enter for the
+recovery menu." No password (ruling 2 below). Enter starts the menu
+`/boot/bin/rescue <cause> <access>` when the cause is known and the menu is
+in the boot module, else the recovery shell `/boot/bin/fude`; a menu that
+exits with `sumi_rescue::MENU_EXIT_SHELL` (10) gets the shell at that
+console's next handover. Each program runs as `rescued` in a job of its own
+(killed when the program ends, then the console hangs up and hands over
+again), with the console's handles moved to it and a view derived from
+`rescued`'s: `/boot`, `/tmp` and `/dev/rtc0` when bound, and the read-only
+pool below `/pool` only when the menu's Browse gate allows reads
+(`handoff::usable` applies the menu's hold: a cause that stops the disk reads
+nothing); never a raw device. The environment names the boot module alone
+(`PATH=/boot/bin`, `SHELL=/boot/bin/fude`, `HOME` the working directory,
+`TZ` from `console.conf`). **`rescue`** (`user-std/rescue`) is the 6J-7
+placeholder: it prints `sumi_rescue::Menu`'s groups and actions, the later
+ones with Q3's "Not available in this version.", and exits
+`MENU_EXIT_SHELL`. `Cause` and `Access` gain `byte`, `from_byte`, `name` and
+`from_name`; `Access::ALL`. Tests: `sumi-config`
+`the_shipped_rescue_console`, `rescue_stage_keeps_the_raw_disk_from_the_console`,
+`rescue_stage_console_rules` and the updated `the_shipped_rescue_stage_loads`,
+`rescue_stage_adds_only_listed_nodes`; `sumi-rescue`
+`bytes_and_names_round_trip` (both); `sumi-proto` `rescue::tests` (4);
+`rescued` (15: the banner, every gate path, the first word standing, the
+pool only where the menu browses, never a raw device, the menu's arguments,
+the environment); `rescue` (2); `xtask`
+`the_boot_module_holds_the_rescue_set` and the updated
+`boot_module_is_the_early_set`, `every_tool_is_a_program_in_every_image`,
+`fude_is_in_the_images_people_log_in_to`, `no_session_program_in_the_ramdisk`.
+29 mutants fail them: in `sumi-config`, the code authority allowed in rescue,
+any grant on an added node, `rescued` publishing more or not `/admin/login`,
+another node publishing it, `logind` added, Fude given the raw disk through
+`/dev`, `rescued` with the code authority; the cause byte off by one, the
+access byte without its offset, access 0 and a non-zero `txid` accepted; a
+later word winning, a closed hand-off still waiting; the pool kept whatever
+the access, or for an unknown one, a path holding the disk not counted as
+raw; no hold for a stopping cause, the raw access instead of `usable` (twice);
+the menu without a cause, the shell for any exit code, for the shell too, or
+not used up; no console notice; `PATH` past the boot module; the placeholder
+always asking for the shell; `rescued` not in the boot module, the rescue set
+in every ramdisk, no Fude copy. One equivalent survives (the placeholder's
+exit code when the shell is disabled: the gate never disables it). Guest-only, untested: `rescued`'s program, `init`'s hand-off and the
+console on screen compile for their targets but have not run; nothing has
+measured the boot module's growth.
+
+6J-6 verifier fixes. **The rescue `ramfsd`'s cap**: it had `frames:16384`
+but no `args = frames 16384`, so it served the whole 65 536 (ruling 15);
+`every_ramfsd_runs_with_its_frames` checks every `ramfsd` node of every
+configuration in `user/conf` and `user/testconf`. **What the console reads**:
+the banner and the menu's notice said every file on the disk, private files
+and service data included; what is served is less (ruling 13): the
+console's programs run as root (the system account), the rescue `kurafsd`
+applies owner and mode as for anyone, so root's home folder and root's own
+files can be read (with files open to everyone), other people's home
+folders and their private files cannot, and no service volume is served. `CONSOLE_ACCESS`
+now says what is served; the contract's passwordless read of private files
+and service storage is **not built** and needs a narrow recovery-read
+capability (no uid-0 gate), K-R4's gap. **The console without storage**:
+`rescued`'s `ns` named `/tmp` and the pool, so a rescue `kurafsd` or
+`ramfsd` that never bound meant no console at all; the new `ns_optional`
+key (`sumi_config::Node::ns_optional`, `sumi_supervise::settle_keeps`,
+`sumi-rt`'s `wait_for_keeps`) lets a start go on without those paths past
+the 5 s keep wait (ruling 14). **Minors**: `init`'s hand-off no longer logs
+a `PeerClosed` for a `rescued` that died before the report; the spec's 6J-5
+status points at a 6J-6 status. Tests: `sumi-config`
+`every_ramfsd_runs_with_its_frames`,
+`rescue_stage_refuses_the_code_authority_on_a_replacing_node` (a `ramfsd`
+that replaces one, not only added nodes), `ns_optional_rules` and the
+extended `the_shipped_rescue_console`; `sumi-supervise`
+`keep_wait_settles_without_optional_paths`; `sumi-rescue`
+`browsing_and_the_shell_say_what_the_console_can_read` (extended);
+`xtask` `a_program_placed_twice_is_built_once` (`std_pairs`). 12 mutants
+fail them: the rescue `ramfsd` without its cap `args` or with a cap other
+than its `frames`; `ns_optional` outside `ns` or in a supervisor allowed;
+`rescued` allowed to wait for storage, or `/boot` required in its
+`ns_optional`; the code authority checked on added nodes only; `settle_keeps`
+dropping required paths, accepting a required miss, or stopping after the
+first drop; the old whole-disk notice; the build pairs not deduped. **After 6L-2b** (rebased on 80bec3e8):
+`Cause::byte` is a fixed table, the 17 causes keeping their bytes and
+`NoDefaultSystem` taking 18 (`sumi_proto::rescue::CAUSE_MAX` = 18), so a
+cause added in the middle of `Cause::ALL` renumbers nothing; its name is
+`NoDefaultSystem`. With `Access::ReadOnly` it does not stop the disk, so
+the console's shell and the menu's Browse read its pool
+(`the_console_reads_what_the_menu_browses`). 6L-2b's close of a start's
+extra handles when `held_job` fails removed K-R4's leak gap. 6 mutants fail
+them: `NoDefaultSystem`'s byte colliding with 17 or past 18, an older byte
+renumbered, its name wrong, `CAUSE_MAX` 17, `NoDefaultSystem` stopping the
+disk.
+
+6J-6 second fix wave (on staged 7bb357c8). **What the console reads,
+corrected again**: the console's programs run as root, and a normal start's
+`kurafsd` makes `home/root` for uid 0 (`0700`, root's), which the rescue
+`kurafsd` (writing nothing, K-R2) serves read-only when it is there, so root's home
+folder and root's own files are readable; `CONSOLE_ACCESS` now says so, and
+that other people's home folders, their private files and service data are
+not (ruling 13). **The banner** shows `CONSOLE_ACCESS` only when the access
+after the menu's hold allows reads (`screen::reads`, the same test as the
+view's pool), else "Nothing on the disk is read now." (waiting, lost, a
+stopping cause, an access that reads nothing). **`ns_optional`** belongs to
+the rescue stage alone (`Config::check`, `two_stage` and the first stage
+refuse it, `check_stages`' `second_optional`) and never holds `/boot`, a
+path in it or one holding it (`finish`); the supervisor settles keeps only
+for a node that has some, reusing the look's directory listings. **Wire
+bytes**: `Access::byte` is a fixed table like `Cause::byte`, and both tables
+are pinned whole in their tests. **The placeholder** prints "Press Enter for
+the recovery shell." and reads one line before it exits 10, so the listing
+is not cleared at once. **Smaller**: `rescued` checks a console's session
+handles before it makes a view (no view left over on that error); its
+logins are a set; `check_std` uses `std_pairs`; `the_ordinal_is_free` scans
+every literal `u32` constant of `sumi-proto`; `every_ramfsd_runs_with_its_frames`
+fails on a configuration that does not parse (only `console.conf` and
+`policy.conf`, other grammars, are skipped); `the_shipped_rescue_console`
+pins `console1`'s view and limits; the rescue start (the first stage's
+unheld nodes and the rescue stage) is in the reserves check. **Follow-up**:
+`rescued`'s console handling (the handover, the session job, putting it in
+front, the hang-up) duplicates `logind`'s; a shared console-session library
+for both is left for later (6J-7 or after; listed in the phase 10 follow-ups). 20 mutants fail the tests: the
+cause table's Asked and NoDevice swapped, the access table's Unavailable and
+Stopped swapped or ReadOnly moved; the old notice text; the banner's notice
+always or never shown, or judged without the hold or for any known access;
+`ns_optional` allowed anywhere, in `two_stage`'s second stage, or refused in
+the rescue stage; `/boot`, or a path holding it, allowed in it; `console1`'s
+kernel bytes, frames or view changed; the placeholder without its Enter
+prompt; the hand-off's ordinal on another constant; a service configuration
+that does not parse. One is equivalent: `ns_optional` on a first-stage node
+passes `check_stages` of the rescue start, but `rescue_stage` has refused it
+already in the first stage's own `Config::check`. Not mutated: `rescued`'s
+handle check before the view, the supervisor's skip of `settle_keeps` and
+`check_std` (Sumi-only or `cargo xtask` code, no host test).
+
 ### Owner rulings 2026-12-19 (6J–6M questions)
 
 "Use the defaults for anything not answered." Answers, with the default
@@ -1189,6 +1351,102 @@ Made in the 6J-5b fix wave, also unseen:
     rescue `kurafsd` takes no code authority.
 13. **The teardown's `STOP` reason is `ACTION_REBOOT`**: the wire has no
     "switching to rescue", and no stopped service reads the reason.
+
+### Rulings the owner has not yet seen (6J-6)
+
+Defaults built; each can change without touching the disk format.
+
+1. **The cause and access reach `rescued` from `init`**, on a bootstrap
+   channel per start (`RescueBoot`, then closed), not from the rescue
+   `kurafsd`'s status: the cause is `init`'s decision (Asked,
+   BadSystemConfig, a stricter access after a fallback), which `kurafsd`
+   does not know, and `rescued` then needs no storage connection. It
+   took one two-line change in `user/init/src/main.rs` (restarts).
+2. **No password at the recovery console.** The contract gives physical
+   console access "passwordless access to all safely readable volumes" and
+   asks for an explanation before browsing; the banner says
+   `CONSOLE_ACCESS` before Enter does anything. Accounts may be what is
+   broken, and `accountd` is not a rescue node, so a local admin password
+   could not be checked without trusting the pool under inspection. Nothing
+   in rescue writes the disk (K-R2), so the console gets reads only. If the
+   owner wants a gate, the safe one is a recovery passphrase pinned in the
+   boot module (like K-R1's pin), not an account password; not built.
+   What "reads" covers today is less than the contract's (6J-6 fix wave,
+   ruling 13): `CONSOLE_ACCESS` now says so.
+3. **No word from `init`, no menu**: while `rescued` waits for the report,
+   or when the channel closed without one, Enter starts the shell with no
+   part of the pool in its view; the menu never runs without a cause, since
+   every gate needs one.
+4. **The menu asks for the shell by exiting `MENU_EXIT_SHELL` (10)**, and
+   the console's next handover starts it: the menu held the console's
+   handles, and `rescued` keeps no copy of them.
+5. **The shell's view passes the menu's Browse gate**: `/boot`, `/tmp`, the
+   clock, and `/pool/<node>` only when browsing is allowed (a cause that
+   stops the disk, or Stopped, Unknown, Uncertain, NoPool, Unavailable, reads
+   nothing). `PATH` is `/boot/bin` alone; there is no `EDITOR` (kibi is not
+   in the boot module).
+6. **No code authority anywhere in rescue**, `ramfsd` included: nothing
+   written to `/tmp` becomes code, so only the boot module's programs run.
+7. **Nodes the rescue stage adds take `job` alone** (`rescued`); `ramfsd`
+   and `console1` take nothing. Only `rescued` publishes `/admin/login`.
+8. **One console, `console1`**, a direct child of `init` (on a normal start
+   the consoles are the second stage's `consoles` group). More consoles are
+   one node each.
+9. **Sessions run as `rescued` itself**, that is as root (uid 0, the
+   system account `init`'s children run as), with no identity authority;
+   the environment says `USER=root`. No service decides anything by that
+   uid (N10), but the file system's owner/group/mode checks are N10's
+   exception: the rescue `kurafsd` applies them to the console's reads as
+   for anyone, with no special uid, so the console reads root's home folder
+   (`home/root`, made for uid 0) and root's own files, not other people's
+   (ruling 13).
+10. **`rescued` answers `RETICKET` with `OK`** and sets no screen mark: the
+    marks connection is `logind`'s, and rescue has none.
+11. **The placeholder menu** prints the whole menu, each disabled action
+    with its reason, and asks for the shell; 6J-7 replaces it with the
+    interactive menu at the same path and arguments.
+12. **The banner shows no device, pool identity or last verified state
+    yet** (the contract's "Show cause, device, pool, access mode"): only
+    `init`'s cause and access reach `rescued`. 6J-7's menu asks the rescue
+    storage service for them.
+13. **The contract's passwordless read of private files and service
+    storage is not built** (6J-6 fix waves). The console reads as root (the
+    system account) under each file's owner and mode, so root's home folder
+    and root's own files can be read, with files open to everyone, while
+    other people's home folders (each its owner's, `0700`) and their private
+    files cannot, and no service volume is served. Building it needs a narrow recovery-read
+    capability held by the rescue storage service's console connection,
+    never a uid-0 bypass (no root gates); a separate increment.
+    `CONSOLE_ACCESS` (the menu's Browse and Shell notice and the banner,
+    which shows it only when the pool is read) says what is served now:
+    what root may read, root's home folder, root's own files and files
+    open to everyone, and that other people's home folders, their private
+    files and service data cannot be read here yet.
+14. **`rescued`'s start waits for `/boot` alone** (6J-6 fix wave): a new
+    service key, `ns_optional`, names paths of `ns` a start may go on
+    without. The keep wait still waits up to its 5 s for them; past it
+    the start drops those still unbound (logged as `<node>: <path> not
+    bound after 5 s, started without it`) instead of failing, and a
+    required one still fails it. `rescue_stage` requires every keep of
+    `rescued` but `/boot` in it, so the console appears when the rescue
+    `kurafsd` or `ramfsd` never binds. Its view then lacks what was
+    missing until `rescued` restarts. Since the second fix wave the key
+    is the rescue stage's alone (every other check refuses it) and never
+    names `/boot`, so no normal start can go on without a keep.
+15. **The rescue `ramfsd` runs with `args = frames 16384`**, its `frames`
+    (ruling T6-NC1); without it the cap was the whole 65 536 and a full
+    `/tmp` could exhaust its job. Every `ramfsd` node of every shipped and
+    test configuration is now checked for it.
+16. **The banner says "Nothing on the disk is read now."** in place of
+    `CONSOLE_ACCESS` whenever the program Enter starts gets no part of the
+    pool (the cause not known yet or lost, a cause that stops the disk, an
+    access that reads nothing), judged by the same access test as the
+    view's pool (second fix wave). It does not look at which `/pool`
+    paths the view holds: a `rescued` started past the keep wait without
+    them still shows the notice when told a readable access (K-R4 gap).
+17. **`ns_optional` is the rescue stage's alone and never names `/boot`**
+    (second fix wave): a normal start keeps failing on any unbound keep,
+    as before 6J-6.
 
 ## 6K · File recovery and export · R04
 
@@ -2322,7 +2580,8 @@ compiles them (and a planted type error in the stop fails it), but no host
 test runs them.
 Not built: `init`'s lending has no host test
 (`init` has none; its rules are `sumi_supervise::latch`'s); no guest run;
-no console shows `Cause::NoDefaultSystem` yet (6J-6, 6J-7); a default that
+since 6J-6 the recovery console shows `Cause::NoDefaultSystem` with its
+explanation (`rescued`'s banner, K-R4); a default that
 is missing or unusable still serves the tree without `/sys` and reaches
 rescue as NoSystem after the 30 s wait (ruling 7 asks);
 protection of a retained system a start serves: `protected_system`

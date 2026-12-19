@@ -4,6 +4,7 @@
 use super::*;
 use Action::{Escalate, GiveUp, Start, Stop};
 use ChildState::{Running, Stopped, Waiting};
+use alloc::string::ToString;
 use alloc::vec;
 
 const MS: u64 = 1_000_000;
@@ -373,6 +374,38 @@ fn keep_wait_all_present() {
     assert_eq!(missing_keeps(&keeps, listing(dirs)), None);
     assert_eq!(missing_keeps(&["/"], listing(&[])), None);
     assert_eq!(missing_keeps(&[], listing(&[])), None);
+}
+
+/// KuraFS 6J-6, `ns_optional`: past the wait, unbound optional keeps are dropped (all of them,
+/// in keep order, an unreadable parent's too); an unbound required keep is the error even
+/// after optional ones; all bound drops nothing.
+#[test]
+fn keep_wait_settles_without_optional_paths() {
+    let dirs: &[(&str, &[&str])] = &[("/", &["boot", "dev"]), ("/dev", &["rtc0"])];
+    let keeps = ["/boot", "/tmp", "/dev/rtc0", "/pool/sys", "/pool/home"];
+    let optional = ["/tmp", "/dev/rtc0", "/pool/sys", "/pool/home"];
+    assert_eq!(
+        settle_keeps(&keeps, &optional, listing(dirs)),
+        Ok(vec![
+            "/tmp".to_string(),
+            "/pool/sys".to_string(),
+            "/pool/home".to_string()
+        ])
+    );
+    // `/boot` required and missing: the error, whatever comes first.
+    let bare: &[(&str, &[&str])] = &[("/", &["dev"])];
+    assert_eq!(
+        settle_keeps(&["/tmp", "/boot"], &["/tmp"], listing(bare)),
+        Err("/boot".to_string())
+    );
+    assert_eq!(
+        settle_keeps(&["/boot", "/dev/kbd0"], &[], listing(dirs)),
+        Err("/dev/kbd0".to_string())
+    );
+    assert_eq!(
+        settle_keeps(&["/boot", "/dev/rtc0"], &["/dev/rtc0"], listing(dirs)),
+        Ok(vec![])
+    );
 }
 
 /// A parent that cannot be listed yet (`/dev` before `devd` binds anything) counts as missing.

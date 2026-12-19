@@ -93,7 +93,7 @@ pub const DEFAULT_STOP_WAIT_S: u32 = 2;
 /// The most a `stop_wait` may be, in seconds.
 pub const STOP_WAIT_MAX_S: u32 = 120;
 /// The node name the storage node is published under (`publish = storage:/admin/kurafs-storage`).
-const STORAGE_NODE_NAME: &str = "storage";
+pub const STORAGE_NODE_NAME: &str = "storage";
 /// A node with `storage` keeps no path at or inside this one: its add would lie inside a kept
 /// path, which Derive refuses (`BAD_PATH`).
 const STORAGE_VIEW_TOP: &str = "/var";
@@ -377,6 +377,7 @@ pub struct KeyLines {
     pub storage: u32,
     pub stop_wait: u32,
     pub raw_disk: u32,
+    pub ns_optional: u32,
 }
 
 /// Start policy for the optional windowd and appd services.
@@ -412,6 +413,15 @@ pub struct Node {
     /// The paths its view keeps from its parent's (§12.2 step 2), as written: a supervisor's
     /// implicit `/boot` is not in it ([`Node::view_keeps`] adds it).
     pub ns: Vec<String>,
+    /// `ns_optional` (KuraFS 6J-6): the paths of its `ns` its start does not need. The keep
+    /// wait still waits for them, but past it (`KEEP_WAIT_NS`) the start goes on without those
+    /// still unbound, which its view then lacks; a required path still unbound fails the start
+    /// as before. Each is one of `ns`, so every rule on `ns` holds for it; none is `/boot`, a
+    /// path in it or one holding it. Services of the rescue stage only ([`rescue_stage`];
+    /// [`Config::check`] and [`two_stage`] refuse it). The recovery console's `rescued` takes
+    /// everything but `/boot` this way, so that it appears when the rescue storage service or
+    /// `ramfsd` never binds.
+    pub ns_optional: Vec<String>,
     /// The bind scope it is given, as `ns_bind`.
     pub bind: Option<String>,
     /// `(node, path)` pairs. A service's `publish = /svc/x` is `("", "/svc/x")`; a driver's
@@ -517,10 +527,11 @@ enum Key {
     Storage,
     StopWait,
     RawDisk,
+    NsOptional,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 19] = [
+    const ALL: [(&'static str, Key); 20] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -540,6 +551,7 @@ impl Key {
         ("storage", Key::Storage),
         ("raw_disk", Key::RawDisk),
         ("stop_wait", Key::StopWait),
+        ("ns_optional", Key::NsOptional),
     ];
 
     fn from_word(word: &str) -> Option<Key> {
@@ -554,7 +566,9 @@ impl Key {
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
-            (Key::Desktop | Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
+            (Key::Desktop | Key::KeepReserve | Key::Storage | Key::NsOptional, k) => {
+                k == Kind::Service
+            }
             (Key::Program, k) => k != Kind::Supervisor,
             (Key::Args | Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
@@ -850,6 +864,13 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
                 .collect::<Result<_, _>>()?;
             lines.ns = line;
         }
+        Key::NsOptional => {
+            node.ns_optional = value
+                .split_whitespace()
+                .map(path)
+                .collect::<Result<_, _>>()?;
+            lines.ns_optional = line;
+        }
         Key::Bind => {
             node.bind = Some(one_path("bind", value)?);
             lines.bind = line;
@@ -956,6 +977,22 @@ fn section(inner: &str, line: u32) -> Result<Node, ConfigError> {
 
 /// Checks a finished section on its own.
 fn finish(node: &Node) -> Result<(), ConfigError> {
+    if let Some(p) = node.ns_optional.iter().find(|p| !node.ns.contains(p)) {
+        return error(
+            node.at(node.key_lines.ns_optional),
+            format!("ns_optional path \"{p}\" is not one of ns"),
+        );
+    }
+    if node
+        .ns_optional
+        .iter()
+        .any(|p| inside(p, BOOT) || inside(BOOT, p))
+    {
+        return error(
+            node.at(node.key_lines.ns_optional),
+            format!("ns_optional holds {BOOT}: a start always needs the boot module"),
+        );
+    }
     if node.backoff_min_ms > node.backoff_max_ms {
         return error(
             node.line,
@@ -1061,7 +1098,7 @@ pub fn two_stage(first: &str, second: &str) -> Result<(Config, Config), ConfigEr
     let both = Config {
         nodes: first.nodes.iter().chain(&second.nodes).cloned().collect(),
     };
-    both.check_stages("/", first.nodes.len(), true)?;
+    both.check_stages("/", first.nodes.len(), true, false)?;
     Ok((first, second))
 }
 
@@ -1093,9 +1130,24 @@ pub const RESCUE_NODES: [&str; 8] = [
 
 /// The nodes the rescue stage may add, beyond those that replace a first-stage node (KuraFS
 /// 6J-5b; recovery contract "Entry and trust": rescue starts only what the contract lists).
-/// None yet: the console's pieces (`rescued`, the menu, `ramfsd` for `/tmp`) come with 6J-6 and
-/// 6J-7, which name them here.
-pub const RESCUE_ADDED: &[&str] = &[];
+/// Since 6J-6 the one local console's pieces: `ramfsd` for the volatile `/tmp` (owner ruling
+/// Q7), the login piece [`RESCUE_LOGIN`] and the console `console1` that hands its session to
+/// it. The menu (6J-7) is a program `rescued` starts, not a node. No `logind`, `accountd`,
+/// network service or graphical session.
+pub const RESCUE_ADDED: &[&str] = &["ramfsd", RESCUE_LOGIN, "console1"];
+
+/// The recovery console's login piece (KuraFS 6J-6; owner ruling Q2, 2026-12-19): the rescue
+/// stage's node that takes a console's session at [`LOGIN_NODE`], as `logind` does on a normal
+/// start, shows why the start went to rescue and starts the menu or the recovery shell on it.
+/// Physical console access is the authority (recovery contract "Entry and trust"): it asks for
+/// no password and holds no identity authority.
+pub const RESCUE_LOGIN: &str = "rescued";
+/// The bootstrap handle `init` gives each start of [`RESCUE_LOGIN`] (KuraFS 6J-6): a channel on
+/// which `init` writes the cause and access of the rescue (`sumi_proto::rescue::RescueBoot`).
+pub const RESCUE_HANDOFF: &str = "rescue";
+/// Where a console hands its session over (consoles spec §12.2): `logind`'s node on a normal
+/// start, [`RESCUE_LOGIN`]'s in rescue.
+pub const LOGIN_NODE: &str = "/admin/login";
 
 /// The first stage and the rescue stage, checked together ([`rescue_stage`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1134,12 +1186,77 @@ impl Rescue {
 ///   stage is replaced too, so the held nodes are the first stage's last;
 /// - the first stage without the replaced nodes, then the rescue stage, pass [`Config::check`]
 ///   as one configuration with programs below `/boot` alone;
-/// - every rescue-stage node replaces a first-stage node, or is named in [`RESCUE_ADDED`]
-///   (none yet).
+/// - every rescue-stage node replaces a first-stage node, or is named in [`RESCUE_ADDED`];
+/// - no rescue-stage node takes `code_authority` (KuraFS 6J-6, invariant K-R4: in rescue only
+///   the boot module's programs run, nothing written to `/tmp` and nothing on the pool), and a
+///   node that replaces nothing takes no grant but `job`;
+/// - [`LOGIN_NODE`] is published in the rescue stage only by [`RESCUE_LOGIN`], which publishes
+///   it and nothing else (6J-6: a console hands its session to the recovery console alone);
+///   every keep of [`RESCUE_LOGIN`]'s but `/boot` is in its `ns_optional`, so that the console
+///   starts when the rescue storage service or `ramfsd` never binds.
 ///
 /// An error's line is the rescue stage's, but for a first-stage node's own rule.
 pub fn rescue_stage(first: &str, rescue: &str) -> Result<Rescue, ConfigError> {
     rescue_stage_with(first, rescue, RESCUE_ADDED)
+}
+
+/// The rescue stage's rules for one node (KuraFS 6J-6, invariant K-R4), `replaces` whether it
+/// replaces a first-stage node: no code authority; an added node takes no grant but `job`;
+/// [`LOGIN_NODE`] is [`RESCUE_LOGIN`]'s alone, and it publishes nothing else; its start waits
+/// for `/boot` alone.
+fn check_rescue_node(node: &Node, replaces: bool) -> Result<(), ConfigError> {
+    let grants = node.at(node.key_lines.grants);
+    if node.grants.contains(&Grant::CodeAuthority) {
+        return error(
+            grants,
+            format!(
+                "\"{}\" in the rescue stage takes no code_authority: only the boot module's \
+                 programs run in rescue",
+                node.name
+            ),
+        );
+    }
+    if !replaces && let Some(g) = node.grants.iter().find(|&&g| g != Grant::Job) {
+        return error(
+            grants,
+            format!(
+                "\"{}\" in the rescue stage takes grant {}: a node the rescue stage adds takes \
+                 job alone",
+                node.name,
+                g.word()
+            ),
+        );
+    }
+    let login = node.publish.iter().any(|(_, p)| p == LOGIN_NODE);
+    let publish = node.at(node.key_lines.publish);
+    if node.name == RESCUE_LOGIN {
+        if !login || node.publish.len() != 1 {
+            return error(
+                publish,
+                format!("{RESCUE_LOGIN} publishes {LOGIN_NODE} and nothing else"),
+            );
+        }
+        // The console must appear when storage fails: its start waits for `/boot` alone.
+        if let Some(k) = node
+            .ns
+            .iter()
+            .find(|k| k.as_str() != BOOT && !node.ns_optional.contains(k))
+        {
+            return error(
+                node.at(node.key_lines.ns),
+                format!(
+                    "{RESCUE_LOGIN} needs \"{k}\" in ns_optional: its start waits for {BOOT} \
+                     alone, so that the console appears when storage fails"
+                ),
+            );
+        }
+    } else if login {
+        return error(
+            publish,
+            format!("only {RESCUE_LOGIN} publishes {LOGIN_NODE} in the rescue stage"),
+        );
+    }
+    Ok(())
 }
 
 /// [`rescue_stage`] with `added` as the nodes the rescue stage may add.
@@ -1214,6 +1331,7 @@ fn rescue_stage_with(first: &str, rescue: &str, added: &[&str]) -> Result<Rescue
     }
     let direct: Vec<&Node> = first.children_of(ROOT).collect();
     for node in &rescue.nodes {
+        check_rescue_node(node, first.nodes.iter().any(|f| f.name == node.name))?;
         if node.kind == Kind::Supervisor {
             return error(
                 node.line,
@@ -1279,7 +1397,7 @@ fn rescue_stage_with(first: &str, rescue: &str, added: &[&str]) -> Result<Rescue
             .chain(rescue.nodes.iter().cloned())
             .collect(),
     };
-    both.check_stages("/", kept_len, false)?;
+    both.check_stages("/", kept_len, false, true)?;
     if let Some(node) = rescue.nodes.iter().find(|n| {
         !first.nodes.iter().any(|f| f.name == n.name) && !added.contains(&n.name.as_str())
     }) {
@@ -1363,24 +1481,35 @@ impl Config {
     /// - each `stop_wait` is 1..=[`STOP_WAIT_MAX_S`], and a supervisor's is at least one more
     ///   than the sum of its children's.
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
-        self.check_stages(root_scope, self.nodes.len(), false)
+        self.check_stages(root_scope, self.nodes.len(), false, false)
     }
 
     /// [`Config::check`] of two stages in one list (R93, [`two_stage`]): the nodes from
     /// `second_from` on are the second stage's, whose programs may also lie below [`SYS`] and
     /// whose parents are `init` or a supervisor of their own stage. `second_sys`: whether the
     /// second stage's programs may lie below [`SYS`] ([`two_stage`]: yes; [`rescue_stage`]: no,
-    /// rescue runs with no installed system).
+    /// rescue runs with no installed system). `second_optional`: whether the second stage's
+    /// nodes may take `ns_optional` ([`rescue_stage`] alone, KuraFS 6J-6: no other start goes on
+    /// without what its view names).
     fn check_stages(
         &self,
         root_scope: &str,
         second_from: usize,
         second_sys: bool,
+        second_optional: bool,
     ) -> Result<(), ConfigError> {
         let disk_holder = self.nodes.iter().any(|n| n.name == DISK_HOLDER);
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
             check_name(node, earlier)?;
+            if !node.ns_optional.is_empty() && !(second_optional && at >= second_from) {
+                return error(
+                    node.at(node.key_lines.ns_optional),
+                    "ns_optional is for the rescue stage alone: every other start waits for \
+                     what its view names"
+                        .to_string(),
+                );
+            }
             if node.kind == Kind::Driver {
                 return error(node.line, "a driver belongs in drivers.conf".to_string());
             }

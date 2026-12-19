@@ -784,7 +784,10 @@ fn main() -> i64 {
         } else if held_group.owns(packet.key) {
             let _ = held_group.packet_with(&ctx, &packet, &mut hooks);
         } else if rescue_group.owns(packet.key) {
-            let _ = rescue_group.packet_with(&ctx, &packet, &mut hooks);
+            // A restarted `rescued` is told at its start (6J-6, `boot::Handoff`).
+            let told = decided.as_ref().and_then(|d| d.rescue);
+            let _ =
+                rescue_group.packet_with(&ctx, &packet, &mut boot::Handoff::new(&mut hooks, told));
         } else if let Some(group) = second.as_mut().filter(|s| s.owns(packet.key)) {
             let _ = group.packet_with(&ctx, &packet, &mut hooks);
             // Account storage given up (6J-5, owner ruling Q5): rescue, after a teardown.

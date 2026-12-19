@@ -51,7 +51,8 @@ use sumi_proto::lifecycle::Stop as LifecycleStop;
 use sumi_proto::storage::{self, OpenStorage};
 use sumi_proto::{NOT_DIR, OK, Status, from_error, kind};
 use sumi_supervise::{
-    Action, ChildSpec, ChildState, Ended, Policy, Supervisor, missing_keeps, storage_again,
+    Action, ChildSpec, ChildState, Ended, Policy, Supervisor, missing_keeps, settle_keeps,
+    storage_again,
 };
 
 use crate::{
@@ -550,7 +551,8 @@ fn start_steps(
     // C1, steps 1 and 2), added to the view (step 3) and opened through it (step 4). Before
     // either, the keep wait: every path its `ns` names bound (R85).
     if ctx.new_apps {
-        wait_for_keeps(ctx, node)?;
+        // The `ns_optional` paths still unbound past the wait are left out of the view.
+        let dropped = wait_for_keeps(ctx, node)?;
         let storage = match node.storage {
             Some(storage) => {
                 let cap = match storage {
@@ -575,14 +577,13 @@ fn start_steps(
             }
         };
         let add: Vec<(&str, Handle)> = storage.iter().map(|(p, h)| (p.as_str(), *h)).collect();
-        let view = ns::derive(
-            ctx.view,
-            &node.view_keeps(),
-            &add,
-            quota,
-            deadline_after(REQUEST_NS),
-        )
-        .map_err(protocol("derive"))?;
+        let keeps: Vec<&str> = node
+            .view_keeps()
+            .into_iter()
+            .filter(|k| !dropped.iter().any(|d| d == k))
+            .collect();
+        let view = ns::derive(ctx.view, &keeps, &add, quota, deadline_after(REQUEST_NS))
+            .map_err(protocol("derive"))?;
         boot.push("ns", view);
         if let Some((path, _)) = &storage {
             let conn = open_waiting(ctx, view, path)?;
@@ -770,18 +771,20 @@ fn start_steps(
 /// looks it waits as `ctx` says ([`Ctx::wait`]: `init` serves `/boot` meanwhile, which `devd`
 /// loads its drivers from) on a timer of its own, a fresh one each time so that no observation
 /// is left on it; else it sleeps on it. A node with no `ns` waits for nothing and lists
-/// nothing. Past the time, a `NOT_FOUND` start error naming the path.
-fn wait_for_keeps(ctx: &Ctx, node: &Node) -> Result<(), StartError> {
+/// nothing. Past the time, a `NOT_FOUND` start error naming the first path still unbound
+/// that `ns_optional` does not name; those it names are returned, for the view to leave out
+/// (KuraFS 6J-6, [`settle_keeps`]), and logged.
+fn wait_for_keeps(ctx: &Ctx, node: &Node) -> Result<Vec<String>, StartError> {
     if node.ns.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let keeps: Vec<&str> = node.ns.iter().map(String::as_str).collect();
     let deadline = deadline_after(KEEP_WAIT_NS);
     loop {
-        // Each directory listed once a look.
+        // Each directory listed once a look (the settling below reads the same listings).
         let listings: core::cell::RefCell<Vec<(String, Option<Vec<String>>)>> =
             core::cell::RefCell::new(Vec::new());
-        let missing = missing_keeps(&keeps, |dir, name| {
+        let listed = |dir: &str, name: &str| {
             let mut listings = listings.borrow_mut();
             let at = match listings.iter().position(|(d, _)| d == dir) {
                 Some(at) => at,
@@ -794,16 +797,30 @@ fn wait_for_keeps(ctx: &Ctx, node: &Node) -> Result<(), StartError> {
                 .1
                 .as_ref()
                 .map(|names| names.iter().any(|n| n == name))
-        });
-        let Some(path) = missing else {
-            return Ok(());
+        };
+        let Some(path) = missing_keeps(&keeps, listed) else {
+            return Ok(Vec::new());
         };
         if clock_get() >= deadline {
-            return Err(StartError {
+            let unbound = |path: String| StartError {
                 step: "ns",
                 status: sumi_proto::NOT_FOUND,
                 unbound: Some(path),
-            });
+            };
+            // No `ns_optional` (every node but the rescue console's): the first unbound path.
+            if node.ns_optional.is_empty() {
+                return Err(unbound(path));
+            }
+            let optional: Vec<&str> = node.ns_optional.iter().map(String::as_str).collect();
+            let dropped = settle_keeps(&keeps, &optional, listed).map_err(unbound)?;
+            for d in &dropped {
+                ctx.log(format_args!(
+                    "{}: {d} not bound after {} s, started without it",
+                    node.name,
+                    KEEP_WAIT_NS / NS_PER_S
+                ));
+            }
+            return Ok(dropped);
         }
         pause(ctx, deadline_after(KEEP_POLL_NS).min(deadline)).map_err(kernel("ns"))?;
     }

@@ -1,0 +1,24 @@
+[package]
+name = "rescue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The recovery menu program (KuraFS 6J-7; owner ruling Q2), started by `rescued` as
+# `rescue <cause> <access>`. Until 6J-7 a placeholder (6J-6): it lists the menu of
+# `sumi_rescue::Menu` for the cause and access, each action enabled or disabled with its reason
+# (owner ruling Q3: "Not available in this version."), and asks `rescued` for the recovery shell
+# (`sumi_rescue::MENU_EXIT_SHELL`). Its text is host-tested.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rescue"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-rescue = { path = "../../crates/sumi-rescue" }

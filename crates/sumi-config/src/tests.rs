@@ -1507,6 +1507,21 @@ fn shipped_configs_load() {
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let login = shipped_login();
     let consoles = load(include_str!("../../../user/testconf/consoles.conf")).unwrap();
+    // The rescue start (KuraFS 6J-6): the first stage's nodes the rescue stage does not
+    // replace, then the rescue stage's, as `init` runs them.
+    let stage = rescue_stage(SHIPPED_FIRST, SHIPPED_RESCUE).unwrap();
+    let rescue = Config {
+        nodes: stage
+            .first
+            .nodes
+            .iter()
+            .filter(|n| !stage.held(&n.name))
+            .chain(&stage.rescue.nodes)
+            .cloned()
+            .collect(),
+    };
+    assert!(rescue.nodes.iter().any(|n| n.name == RESCUE_LOGIN));
+    reserves_fit(&rescue, &drivers).unwrap();
     for config in [&normal, &test, &login, &consoles] {
         reserves_fit(config, &drivers).unwrap();
         // No shipped node may start apps of its own (hardening §4.6, decided: `selftest` and
@@ -1656,6 +1671,49 @@ fn ramfsd_is_configured() {
             .collect();
         assert_eq!(publishers, ["ramfsd"]);
     }
+}
+
+/// Ruling T6-NC1 for every `ramfsd` node of every configuration in user/conf and
+/// user/testconf (the rescue stage's too, KuraFS 6J-6): the cap it is given (`frames N`, or the
+/// whole of `CAP_FRAMES` with no arguments) is its `frames`, so a full `/tmp` meets the cap it
+/// serves before its job's limit.
+#[test]
+fn every_ramfsd_runs_with_its_frames() {
+    // Every other `.conf` must parse: a new service file that does not is a failure here.
+    const NOT_SERVICE_CONFS: &[&str] = &["console.conf", "policy.conf"];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../user");
+    let mut seen = Vec::new();
+    for dir in ["conf", "testconf"] {
+        let mut files: Vec<_> = std::fs::read_dir(root.join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "conf"))
+            .collect();
+        files.sort();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let name = file.file_name().unwrap().to_str().unwrap();
+            // The configurations that are not service or driver files (other grammars).
+            if NOT_SERVICE_CONFS.contains(&name) {
+                assert!(parse(&text).is_err() || !text.contains("ramfsd"), "{name}");
+                continue;
+            }
+            let config = parse(&text).unwrap_or_else(|e| panic!("{}: {e:?}", file.display()));
+            for n in &config.nodes {
+                if !n.program.as_deref().is_some_and(|p| p.ends_with("/ramfsd")) {
+                    continue;
+                }
+                let at = format!("{} [{}]", file.display(), n.name);
+                let cap = sumi_ramfs::cap_from_args(n.args.iter().map(String::as_str))
+                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert_eq!(n.limits.frames, Some(Amount::Exact(cap)), "{at}");
+                seen.push(at);
+            }
+        }
+    }
+    // services-system.conf, rescue.conf, desktop-system.conf, login-system.conf.
+    assert!(seen.len() >= 4, "{seen:?}");
+    assert!(seen.iter().any(|s| s.contains("rescue.conf")), "{seen:?}");
 }
 
 /// `kurafsd` (phase 10 stage 3, Task 10), the same in the normal and the login configs: the
@@ -4257,8 +4315,8 @@ fn rescue_stage_replaces_the_storage_service() {
 }
 
 /// 6J-5: the shipped rescue stage loads with the shipped first stage: it replaces `kurafsd`
-/// alone, with `kurafsd rescue`, its nodes the normal one's but `admin` and `control`, and
-/// starts nothing else yet (6J-6 and 6J-7 add the console).
+/// alone, with `kurafsd rescue`, its nodes the normal one's but `admin` and `control`; since
+/// 6J-6 it adds the one local console's pieces, `ramfsd`, `rescued` and `console1`.
 #[test]
 fn the_shipped_rescue_stage_loads() {
     let stage = rescue_stage(
@@ -4266,7 +4324,8 @@ fn the_shipped_rescue_stage_loads() {
         include_str!("../../../user/conf/rescue.conf"),
     )
     .unwrap();
-    assert_eq!(stage.rescue.nodes.len(), 1);
+    let names: Vec<&str> = stage.rescue.nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["kurafsd", "ramfsd", "rescued", "console1"]);
     let rescue = &stage.rescue.nodes[0];
     assert_eq!(rescue.name, DISK_HOLDER);
     assert_eq!(rescue.args, [RESCUE_ARG]);
@@ -4364,10 +4423,14 @@ fn rescue_stage_kurafsd_is_rescue_mode_only() {
 }
 
 /// 6J-5b: the rescue stage starts only what the recovery contract lists: a node that replaces
-/// nothing is refused unless `RESCUE_ADDED` names it (none yet: 6J-6 names the console's).
+/// nothing is refused unless `RESCUE_ADDED` names it (6J-6: the console's pieces, and never
+/// `logind`, `accountd` or a desktop or network service).
 #[test]
 fn rescue_stage_adds_only_listed_nodes() {
-    assert!(RESCUE_ADDED.is_empty());
+    assert_eq!(RESCUE_ADDED, ["ramfsd", "rescued", "console1"]);
+    for never in ["logind", "accountd", "privd", "windowd", "appd", "netd"] {
+        assert!(!RESCUE_ADDED.contains(&never), "{never}");
+    }
     let added = "\n[service probe]\nparent = init\nprogram = /boot/bin/probe\n";
     let text = rescue_kurafsd("args = rescue", added);
     rescue_fails(
@@ -4500,5 +4563,278 @@ fn rescue_stage_is_checked_with_the_kept_first_stage() {
         rescue_stage(RESCUE_FIRST, &twice),
         12,
         "duplicate name \"probe\"",
+    );
+}
+
+/// The shipped first stage and rescue stage (6J-6 tests).
+const SHIPPED_FIRST: &str = include_str!("../../../user/conf/services.conf");
+const SHIPPED_RESCUE: &str = include_str!("../../../user/conf/rescue.conf");
+
+/// The shipped rescue stage with `from` replaced by `to` (exactly once).
+fn shipped_rescue_with(from: &str, to: &str) -> String {
+    assert_eq!(SHIPPED_RESCUE.matches(from).count(), 1, "{from:?}");
+    SHIPPED_RESCUE.replace(from, to)
+}
+
+/// 6J-6 (invariant K-R4): the shipped console's pieces. `rescued` publishes `/admin/login`
+/// alone, takes `job` alone, runs from the boot module, and its view keeps the boot module,
+/// `/tmp`, the clock and the pool's tree below `/pool`, and no raw device; `console1` hands its
+/// session over there; `ramfsd` serves `/tmp` without the code authority. No node of the rescue
+/// stage but `kurafsd rescue` keeps the raw disk, and none takes the code authority.
+#[test]
+fn the_shipped_rescue_console() {
+    assert_eq!(
+        (RESCUE_LOGIN, RESCUE_HANDOFF, LOGIN_NODE),
+        ("rescued", "rescue", "/admin/login")
+    );
+    let stage = rescue_stage(SHIPPED_FIRST, SHIPPED_RESCUE).unwrap();
+    let node = |name: &str| stage.rescue.nodes.iter().find(|n| n.name == name).unwrap();
+    let rescued = node(RESCUE_LOGIN);
+    assert_eq!(rescued.program.as_deref(), Some("/boot/bin/rescued"));
+    assert_eq!(rescued.publish, [(String::new(), LOGIN_NODE.to_string())]);
+    assert_eq!(rescued.grants, [Grant::Job]);
+    assert_eq!(rescued.parent.as_deref(), Some(ROOT));
+    let mut keeps = vec!["/boot", "/tmp", "/dev/rtc0"];
+    let pool: Vec<String> = RESCUE_NODES
+        .iter()
+        .filter(|n| **n != STORAGE_NODE_NAME)
+        .map(|n| format!("{RESCUE_POOL}/{n}"))
+        .collect();
+    keeps.extend(pool.iter().map(String::as_str));
+    assert_eq!(rescued.ns, keeps);
+    // Its start waits for the boot module alone (the console appears when storage fails).
+    assert_eq!(rescued.ns_optional, keeps[1..]);
+    let console = node("console1");
+    assert_eq!(console.program.as_deref(), Some("/boot/bin/consoled"));
+    assert_eq!(console.args, ["1"]);
+    assert_eq!(console.ns, ["/boot", "/svc/display", LOGIN_NODE]);
+    assert!(console.ns_optional.is_empty());
+    assert_eq!(console.restart, Restart::Always);
+    assert_eq!(console.limits.kernel_bytes, Some(Amount::Exact(9 << 20)));
+    assert_eq!(console.limits.frames, Some(Amount::Exact(5120)));
+    assert!(console.grants.is_empty());
+    let ramfsd = node("ramfsd");
+    assert_eq!(ramfsd.program.as_deref(), Some("/boot/bin/ramfsd"));
+    // Its cap is its `frames` (ruling T6-NC1; `every_ramfsd_runs_with_its_frames`).
+    assert_eq!(ramfsd.args, ["frames", "16384"]);
+    let cap = sumi_ramfs::cap_from_args(ramfsd.args.iter().map(String::as_str)).unwrap();
+    assert_eq!(ramfsd.limits.frames, Some(Amount::Exact(cap)));
+    assert_eq!(ramfsd.publish, [("tmp".to_string(), "/tmp".to_string())]);
+    assert!(ramfsd.grants.is_empty());
+    for n in &stage.rescue.nodes {
+        assert!(!n.grants.contains(&Grant::CodeAuthority), "{}", n.name);
+        assert!(!n.grants.contains(&Grant::IdentityAuthority), "{}", n.name);
+        assert!(
+            n.program
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/boot/bin/")),
+            "{}",
+            n.name
+        );
+        let raw =
+            n.ns.iter()
+                .any(|k| inside(RAW_DISK, k) || inside(k, RAW_DISK));
+        assert_eq!(raw, n.name == DISK_HOLDER, "{}", n.name);
+    }
+}
+
+/// 6J-6 (K10 in rescue): a rescue-stage node other than `kurafsd` that keeps the raw disk, a
+/// path below it or above it is refused, `rescued` and the console included.
+#[test]
+fn rescue_stage_keeps_the_raw_disk_from_the_console() {
+    let ns = "ns = /boot /tmp /dev/rtc0 /pool/sys";
+    // (`/` is refused before that: it holds the storage node too.)
+    for keeps in [
+        "/boot /tmp /dev/blk0 /pool/sys",
+        "/boot /tmp /dev/blk0/x",
+        "/dev",
+    ] {
+        let text = shipped_rescue_with(ns, &format!("ns = {keeps}\n#"));
+        // `ns_optional` follows (each of its paths is one of `ns`).
+        let optional: Vec<&str> = keeps.split(' ').filter(|k| *k != "/boot").collect();
+        let text = text.replace(
+            "ns_optional = /tmp /dev/rtc0 /pool/sys",
+            &format!("ns_optional = {}\n#", optional.join(" ")),
+        );
+        let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+        assert!(e.reason.contains("holds the raw disk"), "{keeps}: {e:?}");
+    }
+    let text = shipped_rescue_with(
+        "ns = /boot /svc/display /admin/login",
+        "ns = /boot /svc/display /admin/login /dev/blk0",
+    );
+    let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+    assert!(e.reason.contains("holds the raw disk"), "{e:?}");
+}
+
+/// 6J-6 (invariant K-R4): the code authority is refused on a rescue node that replaces a
+/// first-stage node too, not only on added nodes and `kurafsd`: a first stage ending in a
+/// `ramfsd` that holds it, replaced by one that keeps it, is refused; without it, it loads.
+#[test]
+fn rescue_stage_refuses_the_code_authority_on_a_replacing_node() {
+    let late = "\n[service ramfsd]\nparent = init\nprogram = /boot/bin/ramfsd\n\
+                grants = code_authority\npublish = tmp:/tmp\n";
+    let first = format!("{RESCUE_FIRST}{late}");
+    parse(&first).unwrap().check("/").unwrap();
+    let rescue = format!("{}{late}", rescue_kurafsd("args = rescue", ""));
+    let e = rescue_stage(&first, &rescue).unwrap_err();
+    assert!(
+        e.reason
+            .contains("\"ramfsd\" in the rescue stage takes no code_authority"),
+        "{e:?}"
+    );
+    let plain = late.replace("grants = code_authority\n", "");
+    let stage = rescue_stage(
+        &first,
+        &format!("{}{plain}", rescue_kurafsd("args = rescue", "")),
+    )
+    .unwrap();
+    assert!(stage.held("ramfsd"));
+}
+
+/// 6J-6: `ns_optional` names paths of the node's `ns` alone, never `/boot`, in services of the
+/// rescue stage alone (`Config::check`, `two_stage` and a first stage refuse it); the shipped
+/// `rescued` must name every keep but `/boot` in it.
+#[test]
+fn ns_optional_rules() {
+    let service = |ns: &str, optional: &str| {
+        parse(&format!(
+            "[service a]\nparent = init\nprogram = /boot/bin/a\nns = {ns}\nns_optional = {optional}\n"
+        ))
+    };
+    let c = service("/boot /tmp /dev/rtc0", "/tmp /dev/rtc0").unwrap();
+    assert_eq!(c.nodes[0].ns_optional, ["/tmp", "/dev/rtc0"]);
+    let e = service("/boot /tmp", "/tmp /pool/sys").unwrap_err();
+    assert!(
+        e.reason
+            .contains("ns_optional path \"/pool/sys\" is not one of ns"),
+        "{e:?}"
+    );
+    assert_eq!(e.line, 5);
+    // No `ns` at all: nothing is optional.
+    let e = parse("[service a]\nparent = init\nprogram = /boot/bin/a\nns_optional = /tmp\n")
+        .unwrap_err();
+    assert!(e.reason.contains("is not one of ns"), "{e:?}");
+    let e = parse("[supervisor s]\nparent = init\nns = /boot\nns_optional = /boot\n").unwrap_err();
+    assert!(e.reason.contains("not allowed in a supervisor"), "{e:?}");
+    // Never the boot module, a path in it or one holding it.
+    for (ns, optional) in [("/boot /tmp", "/boot"), ("/boot/etc /tmp", "/boot/etc"), ("/", "/")] {
+        let e = service(ns, optional).unwrap_err();
+        assert!(e.reason.contains("ns_optional holds /boot"), "{optional}: {e:?}");
+    }
+    // Outside the rescue stage: refused by every check.
+    let e = c.check("/").unwrap_err();
+    assert!(e.reason.contains("ns_optional is for the rescue stage alone"), "{e:?}");
+    assert_eq!(e.line, 5);
+    let second = "[service a]\nparent = init\nprogram = /sys/services/a\nns = /boot /tmp\n\
+                  ns_optional = /tmp\n";
+    let e = two_stage(SHIPPED_FIRST, second).unwrap_err();
+    assert!(e.reason.contains("ns_optional is for the rescue stage alone"), "{e:?}");
+    let first = SHIPPED_FIRST.replacen(
+        "[service devd]",
+        "[service early]\nparent = init\nprogram = /boot/bin/early\nns = /boot /tmp\n\
+         ns_optional = /tmp\n\n[service devd]",
+        1,
+    );
+    assert_ne!(first, SHIPPED_FIRST);
+    let e = rescue_stage(&first, SHIPPED_RESCUE).unwrap_err();
+    assert!(e.reason.contains("ns_optional is for the rescue stage alone"), "{e:?}");
+    // `rescued` without one of its keeps in `ns_optional`.
+    for missing in ["/tmp ", "/pool/var"] {
+        let text = shipped_rescue_with(
+            "ns_optional = /tmp /dev/rtc0 /pool/sys /pool/bin /pool/usr /pool/applications \
+             /pool/home /pool/etc /pool/var",
+            &format!(
+                "ns_optional = {}",
+                "/tmp /dev/rtc0 /pool/sys /pool/bin /pool/usr /pool/applications /pool/home \
+                 /pool/etc /pool/var"
+                    .replace(missing, "")
+            ),
+        );
+        let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+        assert!(e.reason.contains("rescued needs"), "{missing}: {e:?}");
+        assert!(e.reason.contains("in ns_optional"), "{missing}: {e:?}");
+    }
+    let text = shipped_rescue_with("ns_optional = /tmp", "# ns_optional = /tmp");
+    let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+    assert!(
+        e.reason.contains("rescued needs \"/tmp\" in ns_optional"),
+        "{e:?}"
+    );
+}
+
+/// 6J-6 (invariant K-R4): no rescue-stage node takes the code authority, a node the rescue
+/// stage adds takes `job` alone, and `/admin/login` is `rescued`'s alone, its only publish.
+#[test]
+fn rescue_stage_console_rules() {
+    // The code authority, on any node: `ramfsd` would run what is written to /tmp.
+    let text = shipped_rescue_with(
+        "program = /boot/bin/ramfsd\nrestart = always\n",
+        "program = /boot/bin/ramfsd\nrestart = always\ngrants = code_authority\n",
+    );
+    let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+    assert!(
+        e.reason
+            .contains("\"ramfsd\" in the rescue stage takes no code_authority"),
+        "{e:?}"
+    );
+    // Any grant but `job` on an added node.
+    for grant in [
+        "identity_authority",
+        "private",
+        "log_source",
+        "framebuffer",
+        "job app",
+    ] {
+        let text = shipped_rescue_with("grants = job\n", &format!("grants = {grant}\n"));
+        let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+        assert!(
+            e.reason
+                .contains("a node the rescue stage adds takes job alone"),
+            "{grant}: {e:?}"
+        );
+    }
+    // A replacing node keeps the replaced node's grants (the first stage's rules stand).
+    let first = RESCUE_FIRST.replace(
+        "ns = /boot /dev/blk0\n",
+        "ns = /boot /dev/blk0\ngrants = job\n",
+    );
+    rescue_stage(&first, &rescue_kurafsd("args = rescue\ngrants = job", "")).unwrap();
+    // `rescued` publishes /admin/login and nothing else.
+    for publish in ["/svc/rescue", "/admin/login other:/svc/other"] {
+        let text = shipped_rescue_with(
+            "publish = /admin/login\n",
+            &format!("publish = {publish}\n"),
+        );
+        let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+        assert!(
+            e.reason
+                .contains("rescued publishes /admin/login and nothing else"),
+            "{e:?}"
+        );
+    }
+    let text = shipped_rescue_with("publish = /admin/login\n", "");
+    let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+    assert!(e.reason.contains("rescued publishes /admin/login"), "{e:?}");
+    // Nobody else publishes /admin/login.
+    let text = shipped_rescue_with("publish = tmp:/tmp\n", "publish = tmp:/tmp /admin/login\n");
+    let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+    assert!(
+        e.reason.contains("only rescued publishes /admin/login"),
+        "{e:?}"
+    );
+    // `logind` is not one of the rescue stage's nodes, by name or by its node.
+    let text = shipped_rescue_with("[service rescued]", "[service logind]");
+    let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+    assert!(
+        e.reason.contains("only rescued publishes /admin/login"),
+        "{e:?}"
+    );
+    let text =
+        format!("{SHIPPED_RESCUE}\n[service logind]\nparent = init\nprogram = /boot/bin/logind\n");
+    let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+    assert!(
+        e.reason.contains("\"logind\" replaces no first-stage node"),
+        "{e:?}"
     );
 }
