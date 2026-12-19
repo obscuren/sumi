@@ -49,6 +49,18 @@ impl Catalogue {
         }
         Ok(())
     }
+
+    /// Every purge trace this root records, by row: the snapshot's guid, the
+    /// purge count and the operation. A trace is added or counted up only by
+    /// a purge and otherwise only removed with its snapshot, so a trace the
+    /// newest root holds that an older root lacks or holds otherwise proves a
+    /// purge after that root (the rewind preview, pool/rewind.rs).
+    pub(crate) fn trace_marks(&self) -> BTreeMap<Row, (Guid, u32, Guid)> {
+        self.traces
+            .iter()
+            .map(|(&row, t)| (row, (t.guid, t.count, t.op)))
+            .collect()
+    }
 }
 impl<D: Disk> Pool<D> {
     pub fn purge_trace(&self, id: SnapshotId) -> Option<(u32, u32, u64, Guid)> {

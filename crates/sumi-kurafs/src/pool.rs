@@ -225,10 +225,16 @@
 
 mod install;
 mod replacement;
+mod rewind;
 mod system;
 mod trial;
 pub use install::read_install_record;
 pub(crate) use replacement::Charge;
+pub use rewind::{
+    CHANGE_NODES, ChangeCount, Maintenance, REWIND_ACTION, REWIND_WARNING, RewindError,
+    RewindIneligible, RewindPreview, RewindTarget, RewindTargets, RewindToken, RootId, TrialEffect,
+    VolumeChange, VolumeEffect, confirm_rewind, preview_rewind, rewind_targets,
+};
 pub use system::{
     NAMED_SYSTEM, RewindRefusal, STAGED_SYSTEM_PREFIX, ServedSystem, StartedTrial, SystemError,
     SystemRole, staged_system_name, staged_system_uuid,

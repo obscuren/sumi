@@ -178,6 +178,8 @@ be reconciled. A trial requires a retained system pinned through the
 decision and an independently bootable previous default. Normal startup
 must not replace either with a host refresh.
 
+Status (6L-4): the rewind preview is built in the engine, host-tested, with no wire and no menu yet (invariant K-L3). `rewind_targets` lists every retained root but the newest with every reason a rewind there is refused (current, a feature this build cannot write, before provisioning, unreadable, without the default system, older than a purge); `preview_rewind` previews an eligible root named by commit number and slot digest (numbers recur): the retained roots dropped, each changed volume with an exact count of changed files and directories or an explicit unknown, the accounts whose homes change, whether account credentials change, snapshots lost and restored, the trial selector's fate and the maintenance records that revert; `confirm_rewind` takes the typed `REWIND XXXX-XXXX` phrase derived from the binding of pool, installation record, newest root and target, and refuses it as stale once any of them changed. The rewind itself (6L-5) and the menu with its export offer (6J-7) are not built. The plan's "Rulings the owner has not yet seen (6L-4)" lists the choices made.
+
 ## Export and partial recovery
 
 `kura copy-out` targets a distinct writable KuraFS or FAT32 disk in recovery only. No general second-pool adoption or normal-session mount. Reject aliases, overlapping partitions, ambiguous identities and the source device itself. Validate destination format, bounds and available space. Never implicitly format a destination. Explain that exported private data may become accessible to others.

@@ -708,7 +708,8 @@ the uncertain disk's write reason), now tested; the third review's two
 (`NoLabel` formattable, provisioning on missing accounts) fail a test too. Later,
 not in 6J-2: `Menu::new` from the storage report so a rescan re-decides, a
 typed reason enum, a fixed `[Item; 16]`, `Confirm::new` by value, and the
-target's preview identity (rewind root, format extent) before 6L and 6M,
+target's preview identity (rewind root, format extent) before 6L and 6M
+(for rewind answered by 6L-4 ruling 5: the preview's own phrase),
 the device id's source (driver-reported; refuse an all-zero id), a `Result`
 from `Confirm::new` to tell "no confirmation" from "no pool", whether an
 export's target is its source or its destination, the explanation and
@@ -2421,6 +2422,175 @@ change:
     boot; the default is served and latched. A consume whose write failed
     fails the pool, so nothing is served (uncertain: the trial may be
     consumed on disk).
+
+**6L-4 (engine, built; host only; preview only, no rewind).** The
+whole-pool rewind preview (recovery spec "Three different ways back" item
+3, "Selections across rewind", "Menu and confirmation"; invariant K-L3).
+*Engine* (crates/sumi-kurafs/src/pool/rewind.rs), three functions on a
+`Disk`, each opening the newest root and the target read-only, one at a
+time, and writing nothing. `rewind_targets(disk)` lists every retained
+root but the newest, newest first, each a `RewindTarget` with its
+`RootId` (commit number plus a BLAKE3 key derivation over its slot's
+bytes, since numbers recur after a rewind), its time and every
+`RewindIneligible` reason that applies: `Current`, `Unsupported` (a
+`ro_compat` bit this build cannot write, which the writable open
+refuses), `BeforeProvisioning { boundary }` (K-L1, Q13),
+`Unreadable(OpenError)` (the read-only `open_at` fails: a damaged root),
+`DefaultSystem(SystemError)` (K-L2, through 6L-2's `rewind_refusal`) and
+`PastPurge`; `RewindTargets::eligible` keeps the rest. A pool that does
+not open read-only at its newest root (no pool, a guard that is not
+clear, damage) has no targets: the open's own error. `preview_rewind(disk,
+&RootId)` previews one eligible root: the retained roots it drops, every
+changed volume (`Reverts`, `Removed` when made since, `Restored` when
+removed since, a `settings` flag, and `objects`: files and directories
+whose items differ, `ChangeCount::Known` or `Unknown`), the accounts whose
+`home/NAME` volumes change, `credentials` (`service/accountd` changes),
+snapshots lost and restored, the trial selector's `TrialEffect`
+(`Disarmed`, `Cleared`, `Unchanged`, from `trial_after_rewind`, the
+function 6L-2's `reconcile_rewind` now uses to write it), the in-tree
+`Maintenance` records that revert (scrub, conversion, findings, work),
+and a `RewindToken`. `REWIND_WARNING` is the warning text. The counts
+compare the two volume trees level by level, dropping every subtree both
+reach, and read the older root's nodes through the newest root's store
+(K1 keeps their chunks mapped), each read checked; a failed read, a node
+that is not what its parent says, or more than `CHANGE_NODES` (4096)
+reads make the count `Unknown`. *Token.* It binds the pool uuid, the whole
+installation record (hashed as its block-77 page), the newest root and
+the target; `confirmation()` is `REWIND XXXX-XXXX` (the binding digest's
+first four bytes, uppercase hex). `confirm_rewind(disk, &token, typed)`
+refuses any other phrase before reading (`Unconfirmed`), then `Stale`
+unless the recomputed binding equals the token (checked before
+eligibility), then `Ineligible` if the target is refused now with its
+identity unchanged, else the fresh preview: 6L-5 calls it, then the
+writable `open_at`. *Purge boundary.* Structural: a purge retires every
+slot but its final one, so no retained root predates it (tested with a
+real purge); the preview also refuses a root lacking a purge trace the
+newest root holds, or holding it with another count, which only a disk
+outside the `Disk` contract can show; the writable open does not check
+traces. Other changes: `Catalogue::trace_marks` (snapshot/spans.rs),
+`btree::read_checked`, `Pool::trial_after_rewind` (pool/system.rs,
+`reconcile_rewind` refactored onto it, same behaviour). No wire, no
+`kura` command, no serve change (unseen ruling 1). No on-disk change: the
+format spec is untouched. Tests: `pool::rewind::tests` (14: every retained
+root listed newest first with every reason and the writable open
+agreeing root by root; a root out of the ring; a damaged twin changing
+nothing and a damaged root unreadable, alone and below the boundary; a
+real purge leaving only its own root; a missing and a counted-up trace;
+exact counts for a changed home, a restored and a removed volume and
+`service/accountd`, accounts and credentials, and the rewind selecting
+that root; a stale confirmation after a commit, a record changed only in
+generation, another pool, the target gone, another default, a default the
+target lacks (stale first), the target's trees damaged since
+(`Ineligible`), no pool, and six wrong phrases refused with no read;
+numbers recurring after a rewind, the new root recording even the old
+root's time; the three trial effects equal to what the rewind writes;
+snapshots lost and restored, a scrub and a copy policy (a settings change, not
+a conversion record) reverting; an
+`Unknown` count for a damaged tree; the comparison's budget and its
+skipping of shared subtrees; an unknown `ro_compat` bit refusing every
+target; every refusal's text); every call is checked to write nothing.
+49 mutants, run in a `git checkout-index` copy with its own target
+directory: R01 no `Current`, R02 `Unsupported` ignored, R03 the boundary
+dropped for an unreadable root, R04 `before_provisioning` ignored, R05
+the default ignored, R06 no purge check, R07 the purge check by presence
+only, R08 the head listed, R09 oldest first, R10 no digest check, R11 the
+token without the record, R12 without the head, R14 no typed check, R15
+the typed check after the read, R16 a gone target not stale, R17 the
+binding unchecked, R19 a refused target confirmed, R20 a refused target
+previewed, R21 a lowercase identifier, R22 no dash, R23 a trimmed phrase,
+R24 no `Disarmed`, R25 no `Cleared`, R26 `trial_after_rewind` keeping an
+armed trial, R27 settings not compared, R28 the settings flag false, R29
+restored volumes not listed, R30 removed listed as restored, R31 no shared
+skip, R32 the budget unspent, R33 a changed value ignored, R34 one-sided
+keys ignored, R35 a read error counted as nothing, R36 `Unknown` as zero,
+R37 accounts from any volume, R38 credentials never, R39 the target among
+the discarded, R40 snapshots swapped, R41 the scrub not compared, R42
+volumes unsorted, R43 counts against the wrong root, R45 the trial effect
+from the record instead of the target, R47 refusals before the binding,
+R48 a root digest of the slot's time only, R49 traces without their count:
+all fail them. Three survive: R13 the pool uuid left out of the digest
+(equivalent in stage-6 builds, where every pool has a record whose page binds it), R44 the check that the ring read
+again ends at the opened root, and R46 the comparison's level check (both
+defensive and unreachable on the host: a disk changing under one
+read-only call, a node whose checksum matches but whose level lies). R18,
+a second token comparison after the preview, was redundant and removed.
+Commands: `cargo test --no-fail-fast -p sumi-kurafs` (the four known
+failures only) and `-p sumi-kurafs-serve` (the one known failure only),
+clippy and rustfmt on the changed files. Not built: `sumi-rescue`'s rewind
+`Confirm` taking `RewindToken::confirmation()` (6J-7, ruling 5); the rewind (6L-5: it
+must call `confirm_rewind`, then the writable `open_at`, with nothing in
+between; the open does not take the token, does not check traces and
+runs the ownership validation the preview does not), reopen and verify
+after it, the menu and its export offer (6J-7); no guest run.
+
+### Rulings the owner has not yet seen (6L-4)
+
+Made while building 6L-4; each is in the code and the tests, and each can
+change:
+
+1. **No wire, no `kura` command, no online operation.** The preview is
+   engine functions only, called by the rescue menu (6J-7) directly, as
+   6L-3's rescue interface is; rewind is rescue-only, and a list of
+   rewind targets online would only invite a rewind the online service
+   cannot do. A read-only `kura` listing can be added later if the owner
+   wants one.
+2. **Refused roots are listed with their reasons**, every reason that
+   applies; only eligible roots preview. The spec says "Enumerate only
+   eligible retained commits": this reads `RewindTargets::eligible` as that
+   list and keeps the refused ones beside it, so the menu can show why a
+   commit is not offered. Owner ruling Q3 (later actions "shown disabled
+   with a reason") names the rewind action, not refused roots; listing them
+   is the implementer's reading. The newest root is not
+   listed; asked for, it is `Current`.
+3. **A root is its number plus its slot digest**, and a preview is asked
+   for that pair: a number that recurred names another root, `Stale`.
+4. **The confirmation binds the pool uuid, the whole installation record
+   (generation included), the newest root and the target**, like 6L-3's
+   choices bind the record. Not bound: the device's health and ledger, the
+   other retained roots, the disk's readability. A target whose trees
+   became unreadable with its identity unchanged is `Ineligible`, not
+   `Stale`; a pool that changed is `Stale` even when the change also made
+   the target ineligible.
+5. **The typed phrase is `REWIND XXXX-XXXX`**, four digest bytes in
+   uppercase hex, matched exactly (nothing trimmed, no case folding),
+   checked before any read. Its 32 bits only guard typing; the whole
+   binding is compared, so a collision cannot select another root.
+   **It replaces 6J-2's rewind phrase.** `sumi-rescue`'s `Confirm`
+   (crates/sumi-rescue/src/confirm.rs) defines rewind as `REWIND` plus the
+   pool's short id (`Target::short_id`), and 6J-2 left "the target's
+   preview identity (rewind root, format extent)" open for 6L. This ruling
+   answers that for rewind: the code names this preview (pool, record,
+   newest root and target), not a pool or a root as listed, so it changes
+   whenever the preview changes, which a pool id cannot. 6J-7 must build the
+   menu's rewind `Confirm` from `RewindToken::confirmation()` and show the
+   target's commit number, its `RootId` digest and the pool beside the
+   code, so the operator sees what the code stands for. The other choice,
+   for the owner: keep 6J-2's `REWIND <pool short id>` and compare the
+   token behind it, which names the pool the operator recognises but not
+   the preview.
+6. **The purge boundary is the ring's**, plus a trace check stricter than
+   the writable open (which does not look at traces); 6L-5 inherits it by
+   calling `confirm_rewind` first.
+7. **Counts are of objects whose items differ** (files and directories,
+   each once), not of bytes or names; at most 4096 node reads per
+   preview, past which, and on any failed read, a count is `Unknown`. No
+   file names are shown.
+8. **Accounts are named only from `home/NAME` volumes**; account records
+   inside `service/accountd` show as `credentials` only, since their
+   format is `accountd`'s, not the engine's.
+9. **Maintenance shown is what lives in the trees** (scrub progress,
+   conversions, integrity findings and the fault mark, resumable history
+   work), which reverts with the root. Nothing outside the trees is tied
+   to the discarded history but the trial selector (shown, and written by
+   the rewind) and the purge guards (a guard that is not clear refuses the
+   open, so there is no preview); the ledger is physical and stays.
+10. **The preview does not consult the storage report.** It needs a
+    read-only open of the newest root, so a Stopped pool has no targets;
+    a ReadOnly or Degraded pool is previewed, and the menu (6J-7) must not
+    offer the action unless the access allows a write (a rewind releases
+    blocks, which the status table forbids from incomplete evidence). The
+    writable open's ownership validation is not previewed: an eligible
+    root may still be refused there.
 
 Exit when trial failure leaves the prior default available and no rewind
 can reintroduce a purged or ineligible root.

@@ -438,16 +438,25 @@ impl<D: Disk> Pool<D> {
         let Some(record) = self.install else {
             return Ok(());
         };
-        let trial = match record.trial {
-            TrialState::Armed(_) => TrialState::None,
-            TrialState::Consumed(t) if self.system_volume(t).is_err() => TrialState::None,
-            kept => kept,
-        };
+        let trial = self.trial_after_rewind(record.trial);
         if trial == record.trial {
             return Ok(());
         }
         self.publish_install(|r| Ok(InstallRecord { trial, ..*r }))
             .map(|_| ())
+    }
+
+    /// The trial selector a writable rewind to this root leaves in place of
+    /// `trial` ([`Pool::reconcile_rewind`]): an armed trial is disarmed, a
+    /// consumed trial whose system this root does not hold is cleared, and
+    /// anything else stays. The rewind preview (pool/rewind.rs) asks it on a
+    /// read-only open of the target, so it shows what the rewind writes.
+    pub(super) fn trial_after_rewind(&self, trial: TrialState) -> TrialState {
+        match trial {
+            TrialState::Armed(_) => TrialState::None,
+            TrialState::Consumed(t) if self.system_volume(t).is_err() => TrialState::None,
+            kept => kept,
+        }
     }
 }
 

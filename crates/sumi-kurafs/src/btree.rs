@@ -371,6 +371,18 @@ fn read_node<D: Disk>(
     decode_node(&bytes, ptr, tree, expect.lo, expect.hi).map_err(|what| damaged(ptr, what))
 }
 
+/// The node `ptr` names, read past the cache and checked against its pointer
+/// and `tree` alone (no key bounds): the rewind preview's tree comparison
+/// (pool/rewind.rs), which reads an older root's nodes through the newest
+/// root's store and only counts what it reads.
+pub(crate) fn read_checked<D: Disk>(
+    store: &mut Store<D>,
+    tree: u64,
+    ptr: &BlockPtr,
+) -> Result<Node, Error> {
+    read_node(store, tree, ptr, Expect::ROOT)
+}
+
 /// The clean node `ptr` names: from the cache, or read, checked and cached.
 fn load<'c, D: Disk>(
     cache: &'c mut NodeCache,
