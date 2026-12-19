@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sumi_kurafs::gpt::{self, KURA_POOL_TYPE};
 use sumi_kurafs::{
     CheckReport, DirEntry, Disk, DiskError, Error, FormatOptions, Guid, Mode, NAMED_SYSTEM, ObjId,
-    ObjKind, Owner, Partition, Pool, ROOT_OBJ, SECTOR, Stat, TrialState, VolId, VolumeKind,
-    staged_system_name,
+    ObjKind, Owner, Partition, Pool, ROOT_OBJ, SECTOR, Stat, SystemError, TrialState, VolId,
+    VolumeKind, staged_system_name,
 };
 
 /// The size of the Kura disk a boot and `kura-image` use: 128 MiB (phase 10 stage 4: a boot's
@@ -200,13 +200,31 @@ pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
         // Owner ruling Q10 (6L-1): never upgraded, never recreated here.
         sumi_kurafs::OpenError::PredatesInstallRecord => PoolError::Unsupported(format!(
             "{}: {e}. To recreate it, move it to a safe place first (copy off anything wanted \
-             with a build from before 6L-1), then put a new pool at this path: `cargo xtask \
-             kura-image` (with `--arch aarch64` for an ARM disk) writes one under target/sumi \
-             to copy here, and a launch that makes its own disk makes a new one",
+             with a build from before 6L-1), then {RECREATE_AT_THIS_PATH}",
             path.display()
         )),
         _ => PoolError::Other(format!("{}: cannot open the pool: {e:?}", path.display())),
     })
+}
+
+/// The end of the way to recreate a disk the guest refuses, after "move it to a safe place
+/// first": a pool from before the installation record (owner ruling Q10) and one whose record
+/// names no default system (owner ruling 2026-12-19, [`no_default`]).
+const RECREATE_AT_THIS_PATH: &str = "put a new pool at this path: `cargo xtask kura-image` \
+     (with `--arch aarch64` for an ARM disk) writes one under target/sumi to copy here, and a \
+     launch that makes its own disk makes a new one";
+
+/// Why the host does not write a pool whose installation record names no default system: the
+/// guest is to serve no system from it (owner ruling 2026-12-19, [`SystemError::NoDefault`];
+/// kurafsd enforces it from 6L-2b, until then it still boots such a disk: a disk
+/// made before 6L-2, or one cut between [`make_image`]'s commit and its default), and how to
+/// recreate it. Without the path, which the caller's line names.
+fn no_default() -> String {
+    format!(
+        "{}. To recreate it, move it to a safe place first (copy off anything wanted; this \
+         build still reads it), then {RECREATE_AT_THIS_PATH}",
+        SystemError::NoDefault
+    )
 }
 
 /// How many times [`sync_sys`] commits and tries one step again when the pool is full
@@ -236,7 +254,8 @@ const SYS_DIR: Owner = Owner {
 /// a sealed volume, so this is the one way in), the disk not in use. Every other volume is left
 /// as it is: the owner's `run/disk.img` keeps its homes across a rebuild.
 ///
-/// - `sys` is made (sealed, its root `0/0/0o755`) if the pool has none.
+/// - `sys` is never made here any more: a pool without it has no default and is refused
+///   below (the code that made one is unreachable since owner ruling 2026-12-19).
 /// - What is not in the list goes first, which frees room for what follows: every file (or
 ///   anything else) of `sys` whose path is not one of `files`, and every directory no file of
 ///   the list lies in, once it is empty.
@@ -263,7 +282,9 @@ pub fn sync_sys(
 /// What a sync may touch besides the files of `sys`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
-    /// Build output: a missing `sys` is made and [`USR_DIRS`] are filled in.
+    /// Build output: [`USR_DIRS`] are filled in, and a missing `sys` would be made (which
+    /// [`host_may_write_sys`] refuses first: with no default the pool is refused, and a
+    /// default must be `sys` itself).
     Build,
     /// A disk someone keeps: `sys` must be there, and nothing else is written.
     SysOnly,
@@ -529,8 +550,15 @@ fn listed_paths(files: &[crate::image::SysFile]) -> Result<Listed<'_>, String> {
 /// pinned through the decision and an independently bootable previous default, and "normal
 /// startup must not replace either with a host refresh"): the host writes the volume `sys` in
 /// place only while no trial is armed or consumed and `sys` is the system a normal start
-/// serves, the record's default or, with no default set, `sys` by name. Anything else is
-/// refused before a byte is written; a new system goes next to it instead ([`stage_system`]).
+/// serves, the record's default. Anything else is refused before a byte is written; a new
+/// system goes next to it instead ([`stage_system`]).
+///
+/// A record with no default is refused with the way to recreate the disk ([`no_default`]):
+/// the guest is to serve nothing from such a pool (owner ruling 2026-12-19; kurafsd enforces
+/// it from 6L-2b), so refreshing its `sys` would only feed a disk that must be recreated. Every disk today's [`make_image`] finishes
+/// names `sys` the default, so the launch refresh (owner ruling Q1) goes ahead on those. As a
+/// consequence a build sync never makes a missing `sys` either: with no default it is refused
+/// here first, and with one, `sys` is the default and exists.
 fn host_may_write_sys<D: Disk>(pool: &mut Pool<D>) -> Result<(), String> {
     let Some(record) = pool.install_record() else {
         return Ok(());
@@ -552,7 +580,7 @@ fn host_may_write_sys<D: Disk>(pool: &mut Pool<D>) -> Result<(), String> {
         }
     }
     let Some(default) = record.default_system else {
-        return Ok(());
+        return Err(no_default());
     };
     let sys = pool
         .volumes()
@@ -928,7 +956,14 @@ fn all_zero(path: &Path) -> Result<bool, String> {
 /// Makes the Kura disk at `path`: `bytes` long, a GPT with one pool partition, the system
 /// volumes, `seed` ([`write_seed`]), one commit, then `sys` named the default system in the
 /// installation record (KuraFS 6L-2). An existing Kura disk is kept (`fresh` false),
-/// unseeded; a file that is not one and not all zeros is refused, and only `fresh` replaces it.
+/// unseeded, unless its record names no default system: the guest is to serve nothing from
+/// it (owner ruling 2026-12-19; kurafsd from 6L-2b), so it is refused with the way to recreate it, and left as it
+/// is. A file that is not a Kura disk and not all zeros is refused, and only `fresh` replaces
+/// it.
+///
+/// A cut between the commit and the default leaves such a disk, unservable: a later
+/// `make_image` without `fresh`, [`sync_sys`] and [`refresh_sys`] all refuse it with that way
+/// to recreate it.
 pub fn make_image(
     path: &Path,
     bytes: u64,
@@ -938,6 +973,14 @@ pub fn make_image(
 ) -> Result<Made, String> {
     if !fresh && path.exists() {
         match open_pool(path, Mode::ReadOnly) {
+            // A pool the guest serves nothing from is not kept as if it were usable.
+            Ok(pool)
+                if pool
+                    .install_record()
+                    .is_some_and(|r| r.default_system.is_none()) =>
+            {
+                return Err(format!("{}: {}", path.display(), no_default()));
+            }
             Ok(_) => return Ok(Made::Kept),
             Err(PoolError::Unsupported(why) | PoolError::Other(why)) => return Err(why),
             Err(PoolError::NotKura(_)) if all_zero(path)? => {}
@@ -1004,8 +1047,9 @@ pub fn make_image(
     write_seed(&mut pool, seed, now_ns).map_err(|e| format!("{}: {e}", path.display()))?;
     pool.commit(now_ns).map_err(|e| fail("commit", &e))?;
     // KuraFS 6L-2: the record names `sys` the default system (a committed sealed volume, so
-    // after the commit). A cut before this leaves a disk with no default, which a start still
-    // serves `sys` by name on.
+    // after the commit). A cut before this leaves a disk with no default, which the guest is
+    // to serve nothing from (owner ruling 2026-12-19; kurafsd from 6L-2b) and the host
+    // refuses: it must be recreated.
     let sys = sys.ok_or_else(|| fail("volume sys", &"missing"))?;
     pool.set_default_system(sys)
         .map_err(|e| fail("default system", &e))?;
@@ -2032,14 +2076,27 @@ mod tests {
 
     /// A disk as stage 3's `make_image` made it (by hand: today's makes [`USR_DIRS`]): the
     /// system volumes, `sys` empty and `usr` without directories, `var`'s, the seed. Its
-    /// installation record names no default system (as before 6L-2).
+    /// installation record names `sys` the default system, as today's `make_image` does: a
+    /// disk without one is unservable and refused (owner ruling 2026-12-19,
+    /// [`no_default_image`]).
     pub(super) fn stage3_image(p: &Path) {
         stage3_image_with(p, RUN_DISK_BYTES, Some(VolumeKind::Sealed));
     }
 
     /// [`stage3_image`], `bytes` long, with `sys` of kind `sys` or none at all: the shapes a
     /// test once made by removing `sys`, which 6L-2 refuses for the system a start serves.
+    /// Only a sealed `sys` can be the default; the other shapes name none.
     pub(super) fn stage3_image_with(p: &Path, bytes: u64, sys: Option<VolumeKind>) {
+        stage3_pool(p, bytes, sys, sys == Some(VolumeKind::Sealed));
+    }
+
+    /// [`stage3_image`] with no default system: a disk made before 6L-2, or one cut between
+    /// `make_image`'s commit and its default. The guest serves nothing from it.
+    pub(super) fn no_default_image(p: &Path) {
+        stage3_pool(p, RUN_DISK_BYTES, Some(VolumeKind::Sealed), false);
+    }
+
+    fn stage3_pool(p: &Path, bytes: u64, sys: Option<VolumeKind>, default: bool) {
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir).unwrap();
         }
@@ -2078,6 +2135,16 @@ mod tests {
         }
         write_seed(&mut pool, &test_seed(), now).unwrap();
         pool.commit(now).unwrap();
+        if default {
+            let uuid = pool
+                .volumes()
+                .unwrap()
+                .into_iter()
+                .find(|v| v.name == NAMED_SYSTEM)
+                .unwrap()
+                .uuid;
+            pool.set_default_system(uuid).unwrap();
+        }
     }
 
     /// Review Focus 3: the owner's `run/disk.img` from stage 3 (an empty `sys`, no `/usr`
@@ -2109,21 +2176,21 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
     }
 
-    /// A pool without the volume `sys` gets one: sealed, its root `0/0/0o755`.
+    /// A pool without the volume `sys` used to get one. It has no default system (only a
+    /// sealed `sys` could be it), so the guest serves nothing from it (owner ruling
+    /// 2026-12-19): the sync refuses it with the way to recreate it, and writes nothing.
     #[test]
-    fn sync_makes_a_missing_sys() {
+    fn sync_refuses_a_pool_without_sys_or_a_default() {
         let p = temp("sync-missing");
         stage3_image_with(&p, KURA_DISK_BYTES, None);
         assert_eq!(kind_of(&p, "sys"), None);
-        let files = sys_list();
-        sync_sys(&p, &files, 2_000_000_000).unwrap();
-        assert_eq!(kind_of(&p, "sys"), Some(VolumeKind::Sealed));
-        let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
-        let sys = pool.volume("sys").unwrap().unwrap();
-        let st = pool.stat(sys, ROOT_OBJ).unwrap();
-        assert_eq!((st.uid, st.gid, st.mode), (0, 0, 0o755));
-        drop(pool);
-        assert_sys_is(&p, &files);
+        let before = std::fs::read(&p).unwrap();
+        let e = sync_sys(&p, &sys_list(), 2_000_000_000).unwrap_err();
+        assert!(e.contains("names no default system"), "{e}");
+        assert!(e.contains("must be recreated"), "{e}");
+        assert!(e.contains("move it to a safe place first"), "{e}");
+        assert_eq!(kind_of(&p, "sys"), None);
+        assert!(std::fs::read(&p).unwrap() == before);
         std::fs::remove_file(&p).unwrap();
     }
 

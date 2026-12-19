@@ -2,8 +2,8 @@
 //! safe run disk, writes nothing else, and leaves every unsafe or missing disk untouched.
 use super::attach_tests::{damage, snapshot};
 use super::tests::{
-    Item, add_home_file, assert_sys_is, seed, stage3_image, stage3_image_with, strip_install_bit,
-    sys_list, tree,
+    Item, add_home_file, assert_sys_is, no_default_image, seed, stage3_image, stage3_image_with,
+    strip_install_bit, sys_list, tree,
 };
 use super::*;
 
@@ -378,4 +378,50 @@ fn a_disk_from_before_the_record_is_kept_and_the_reason_says_how_to_recreate_it(
     assert!(why.contains("`cargo xtask kura-image`"), "{why}");
     assert!(!why.contains(&path.display().to_string()), "{why}");
     assert!(fs::read(&path).unwrap() == before);
+}
+
+/// Owner ruling 2026-12-19 on the launch path: a disk whose installation record names no
+/// default system (made before 6L-2, or cut between `make_image`'s commit and its default) is
+/// served nothing by the guest, so `run` does not refresh it: it is attached as found, the
+/// reason says to recreate it (without the path the launcher line names), and neither a build
+/// sync nor `make_image` keeping it writes a byte.
+#[test]
+fn a_disk_without_a_default_is_kept_and_the_reason_says_how_to_recreate_it() {
+    let root = dir("no-default");
+    let path = run_disk_path(&root);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    no_default_image(&path);
+    let record = open_pool(&path, Mode::ReadOnly)
+        .unwrap()
+        .install_record()
+        .unwrap();
+    assert_eq!(record.default_system, None);
+    let before = fs::read(&path).unwrap();
+    let why = match refresh_sys(&path, &sys_list(), 3) {
+        Refresh::Unsafe(why) => why,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        why.starts_with("the pool's installation record names no default system"),
+        "{why}"
+    );
+    assert!(why.contains("must be recreated"), "{why}");
+    assert!(why.contains("move it to a safe place first"), "{why}");
+    assert!(why.contains("`cargo xtask kura-image`"), "{why}");
+    assert!(!why.contains(&path.display().to_string()), "{why}");
+    assert!(fs::read(&path).unwrap() == before);
+    // The launcher step attaches it as found.
+    let (_lock, selected) = lock_run_disk(&path).unwrap();
+    assert_eq!(selected, Some(path.as_path()));
+    refresh_run_disk(crate::guest::Guest::X86, &path, selected, Some(&sys_list()));
+    assert!(fs::read(&path).unwrap() == before);
+    // A build sync and `make_image` keeping it refuse it the same way.
+    let e = sync_sys(&path, &sys_list(), 4).unwrap_err();
+    assert!(e.contains("must be recreated"), "{e}");
+    let e = make_image(&path, KURA_DISK_BYTES, false, 4, &seed()).unwrap_err();
+    assert!(e.contains("must be recreated"), "{e}");
+    assert!(e.contains("move it to a safe place first"), "{e}");
+    assert!(!e.contains("--fresh"), "{e}");
+    assert!(fs::read(&path).unwrap() == before);
+    fs::remove_dir_all(&root).unwrap();
 }

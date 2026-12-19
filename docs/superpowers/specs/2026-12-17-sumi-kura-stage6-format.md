@@ -772,42 +772,48 @@ digits. Names never change, so after a promotion `sys` can name a retained,
 non-default system; only the pointers say which system is the default or
 the trial.
 
-*Owner ruling pending (K-L2, ruling 9), not settled spec:* that names never
-change (the engine has no volume rename, and a rename would live in a
-rewindable tree), so `sys` stays `sys` after a promotion.
+*Owner ruling 2026-12-19 (K-L2, ruling 9):* names never change (the engine
+has no volume rename, and a rename would live in a rewindable tree), so
+`sys` stays `sys` after a promotion.
 
 **Which system a start serves.** In order: (1) the trial this start
 consumed, given as the `StartedTrial` token `consume_trial` returned (made
 only by the engine, neither copied nor cloned), whose uuid must equal the
-record's consumed trial; (2) else the default pointer; (3) else, only while
-no default is set, the volume named `sys`, whatever the provisioning state.
-The rule that applies must name the one live volume with that uuid (for
-rule 3, `sys`'s own uuid), sealed, committed in the newest durable root and
-attached; anything else is a typed error, and no later rule is tried. A
+record's consumed trial; (2) else the default pointer. A record that names
+no default serves nothing: `SystemError::NoDefault`, checked before the
+trial, at every root and whatever `sys` is. A name never chooses the
+system, so `sys` is not served by name. Such a pool (a disk made before
+6L-2, or one cut between `make_image`'s commit and its
+`set_default_system`) must be recreated, and the error says so. The rule
+that applies must name the one live volume with that uuid, sealed,
+committed in the newest durable root and attached; anything else is a
+typed error, and no later rule is tried. A
 consumed trial is served only to the start that consumed it: the record
 keeps it consumed until it is promoted or replaced, and a later start,
 which consumes nothing, gets the default, so a trial boots once. Until
 6L-2b, `kurafsd` does not ask this: it still serves the volume named `sys`
-by name.
+by name, and 6L-2b must refuse a no-default pool with `NoDefault`.
 
-*Owner rulings pending (K-L2, rulings 1, 2 and 10), not settled spec:*
-that a start passes the trial it consumed as a `StartedTrial` token (1; a
-rule reading the record alone would serve a consumed trial on every start);
-that no later rule is tried when the one that applies names something
-unusable (2; fail closed: a broken trial or default never falls back to the
-default or `sys`); and rule 3 itself (10). Rule 3 lets a name in a
-rewindable tree choose the system on a pool with no default (disks made
-before 6L-2, and a cut between `make_image`'s commit and its
-`set_default_system`), against the recovery spec's "a pathname or a
-record in a rewindable tree alone cannot authorize a trial or first boot"
-and this spec's own reason for refusing rewinds below.
+*Owner rulings 2026-12-19 (K-L2, rulings 1, 2 and 10):* a start passes the
+trial it consumed as a `StartedTrial` token (1; a rule reading the record
+alone would serve a consumed trial on every start); no later rule is tried
+when the one that applies names something unusable (2; fail closed: a
+broken trial or default never falls back to the default or `sys`); and a
+pool with no default is not served (10). The owner chose 10 over the
+proposed rule that served `sys` by name on such a pool, so a name in a
+rewindable tree never chooses the system, consistent with the recovery
+spec's "a pathname or a record in a rewindable tree alone cannot authorize
+a trial or first boot" and with this spec's own reason for refusing
+rewinds below.
 
 **Protection.** Removing the default, an armed or consumed trial, or (while
 no default is set) the sealed `sys` is refused (`Busy`) before anything
 changes.
 
-*Owner ruling pending (K-L2, ruling 7), not settled spec:* that the sealed
-`sys` of a pool with no default is protected like a default.
+*Owner ruling 2026-12-19 (K-L2, ruling 7):* the sealed `sys` of a pool
+with no default is protected like a default. Such a pool serves nothing
+(ruling 10); the protection is harmless and keeps the disk as it was made
+until it is recreated.
 
 **Rewind.** A writable `open_at` below the newest root, after the
 provisioning check: the selected root must hold the default system (a
@@ -816,9 +822,9 @@ written. The record keeps no earlier default, and falling back to a name
 in a rewindable tree would let that tree choose the system, so the target
 is refused ("refuse such a target if the transition cannot be
 reconciled"). With no default set there is nothing to keep, and the rewind
-is not refused for it: rule 3 then serves the `sys` of the rewound root, so
-on such a pool the name does choose, after a rewind too (ruling 10,
-pending). `Pool::rewind_refusal`, asked on a read-only `open_at` of the
+is not refused for it: such a pool is unservable whatever the root
+(`NoDefault`, ruling 10), and a rewind does not make it worse.
+`Pool::rewind_refusal`, asked on a read-only `open_at` of the
 target, previews both refusals (the provisioning boundary and the default)
 for that root.
 
@@ -838,9 +844,8 @@ uuid while no trial is armed and it is not the consumed trial, and
 With a trial armed and the default missing from the target, neither can,
 until a start consumes the trial or a writable rewind to an intermediate
 root that holds the default disarms it, discarding the history above that
-root. A pool with no default follows the `sys` rule instead: only the
-boundary refuses, and the rewound root's `sys` is served (`NoSystem` if it
-has none). Once no uuid names a system in both roots, a pool with a default
+root. On a pool with no default only the boundary refuses, and no root is
+served. Once no uuid names a system in both roots, a pool with a default
 can open that root only read-only. The tools that make systems give each a
 fresh uuid, so in practice that happens when the last system the root holds
 is removed from the newest root, for example the previous default after a
@@ -857,11 +862,11 @@ A cut before the slots go leaves the newest root with the trial disarmed,
 never the older root with an armed trial. An open at the newest root, and
 any read-only open, reconciles nothing.
 
-*Owner rulings pending (K-L2, rulings 3, 4, 5 and 6), not settled spec:*
-refusing a target without the default rather than falling back (3);
-disarming every armed trial, whenever it was armed (4); keeping a consumed
-trial whose system the root holds (5); and writing the record before the
-slots are dropped (6).
+*Owner rulings 2026-12-19 (K-L2, rulings 3, 4, 5 and 6):* refusing a
+target without the default rather than falling back (3); disarming every
+armed trial, whenever it was armed (4); keeping a consumed trial whose
+system the root holds (5); and writing the record before the slots are
+dropped (6).
 
 ## Repair, quarantine and relocation
 

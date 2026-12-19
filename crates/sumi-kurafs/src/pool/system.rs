@@ -6,13 +6,15 @@
 //! [`staged_system_name`] (`system/<32 lowercase hex of its uuid>`). Names
 //! never change: the engine has no volume rename, and a rename would live in
 //! a rewindable tree that cannot move together with the record. Which system
-//! a start serves is decided by the record's pointers alone, and by the name
-//! `sys` only on a pool whose record names no default yet
-//! ([`Pool::system_to_serve`]).
+//! a start serves is decided by the record's pointers alone, never by a name
+//! (owner ruling 2026-12-19, K-L2 ruling 10): a pool whose record names no
+//! default is not served at all ([`SystemError::NoDefault`]) and must be
+//! recreated ([`Pool::system_to_serve`]).
 //!
 //! The selected systems are protected: `remove_volume` refuses the default,
 //! an armed or consumed trial, and, with no default set, the sealed `sys`
-//! ([`Pool::protected_system`]). A writable rewind keeps the record and its
+//! ([`Pool::protected_system`]; such a pool is to be recreated, and is kept
+//! as it was until then). A writable rewind keeps the record and its
 //! pointers consistent with the root it selects ([`Pool::rewind_keeps_default`],
 //! [`Pool::reconcile_rewind`]; recovery spec "Selections across rewind"),
 //! and [`Pool::rewind_refusal`] previews a refusal on a read-only open of
@@ -24,8 +26,8 @@ use crate::volume::Vol;
 use crate::{VolId, VolumeKind};
 use alloc::string::String;
 
-/// The name of the first sealed system volume, the one xtask makes. With no
-/// default in the record, it is the system a start serves.
+/// The name of the first sealed system volume, the one xtask makes and names
+/// the default. The name never chooses the system a start serves.
 pub const NAMED_SYSTEM: &str = "sys";
 /// The prefix of a staged system's name: `system/` and 32 lowercase hex
 /// digits of the volume's uuid.
@@ -128,8 +130,6 @@ pub enum SystemRole {
     Trial,
     /// The record's default pointer.
     Default,
-    /// No default in the record: the volume named `sys`.
-    Named,
 }
 
 /// The sealed system a start serves.
@@ -157,8 +157,42 @@ pub enum SystemError {
     /// the newest durable root, is detached, or shares its uuid with
     /// another live volume.
     Unusable { role: SystemRole, uuid: Guid },
-    /// No default in the record and no volume named `sys`.
-    NoSystem,
+    /// The record names no default system (owner ruling 2026-12-19): a disk
+    /// made before 6L-2, or one cut between `make_image`'s commit and its
+    /// `set_default_system`. Nothing is served from it, not `sys` by name
+    /// and not a trial, at any root; the disk must be recreated. Its
+    /// `Display` says so.
+    NoDefault,
+}
+
+impl core::fmt::Display for SystemError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let role = |role: &SystemRole| match role {
+            SystemRole::Trial => "trial",
+            SystemRole::Default => "default",
+        };
+        match self {
+            SystemError::Pool(e) => write!(f, "the pool cannot answer: {e:?}"),
+            SystemError::NoRecord => f.write_str("the pool has no installation record"),
+            SystemError::NotTheTrial(_) => {
+                f.write_str("the trial given is not the record's consumed trial")
+            }
+            SystemError::Missing { role: r, .. } => {
+                write!(f, "the {} system is not a live volume", role(r))
+            }
+            SystemError::Unusable { role: r, .. } => write!(
+                f,
+                "the {} system is not one committed, attached sealed volume",
+                role(r)
+            ),
+            SystemError::NoDefault => f.write_str(
+                "the pool's installation record names no default system (a disk made before \
+                 KuraFS 6L-2, or one cut before its default was named), so no system is served \
+                 from it, not even the volume named sys, and it must be recreated; it is left untouched, \
+                 and no tool names a default or recreates it on its own",
+            ),
+        }
+    }
 }
 
 /// Why a writable `open_at` of a root would be refused by the installation
@@ -206,14 +240,16 @@ impl<D: Disk> Pool<D> {
     ///    that consumed it; a later start passes `None` and gets the default,
     ///    so a trial that is never promoted boots exactly once.
     /// 2. Else the record's default pointer.
-    /// 3. Else, with no default set (a pool xtask made before 6L-2, or one
-    ///    cut between `make_image`'s commit and its default), the volume
-    ///    named `sys`, whatever the provisioning state (a ruling the owner
-    ///    has not yet seen, K-L2).
+    ///
+    /// A record with no default (a pool xtask made before 6L-2, or one cut
+    /// between `make_image`'s commit and its default) serves nothing:
+    /// [`SystemError::NoDefault`], checked first, so not a trial either (none
+    /// can be armed without a default; a record that names one anyway is not
+    /// trusted), and never the volume named `sys` (owner ruling 2026-12-19,
+    /// K-L2 ruling 10: a name in a rewindable tree never chooses the system).
     ///
     /// The rule that applies must name the one live, committed, attached
-    /// sealed volume with that uuid (for rule 3, `sys`'s own uuid, so a
-    /// second live volume sharing it makes `sys` unusable); anything else is a typed error and no
+    /// sealed volume with that uuid; anything else is a typed error and no
     /// later rule is tried. A supervisor whose trial is refused may ask
     /// again with `None` for the default (the recovery spec's "a failed
     /// trial returns to the previous safe default or recovery"). Reads
@@ -226,6 +262,7 @@ impl<D: Disk> Pool<D> {
     ) -> Result<ServedSystem, SystemError> {
         self.usable().map_err(SystemError::Pool)?;
         let record = self.install.ok_or(SystemError::NoRecord)?;
+        let default = record.default_system.ok_or(SystemError::NoDefault)?;
         let pick = |role, uuid| match self.system_volume(uuid) {
             Ok(vol) => Ok(ServedSystem { role, uuid, vol }),
             Err(Fault::Missing) => Err(SystemError::Missing { role, uuid }),
@@ -237,12 +274,7 @@ impl<D: Disk> Pool<D> {
             }
             return pick(SystemRole::Trial, trial);
         }
-        if let Some(default) = record.default_system {
-            return pick(SystemRole::Default, default);
-        }
-        let named = self.vols.live.values().find(|v| v.name == NAMED_SYSTEM);
-        let uuid = named.ok_or(SystemError::NoSystem)?.uuid;
-        pick(SystemRole::Named, uuid)
+        pick(SystemRole::Default, default)
     }
 
     /// The rewind preview (recovery spec "Whole-pool rewind": "Preview via
@@ -255,6 +287,10 @@ impl<D: Disk> Pool<D> {
     /// rules (`NoSuchRoot`), the disk's state, and the writable open's
     /// `Unsupported` refusal of `ro_compat` bits this build does not know
     /// (a read-only open admits them). Reads nothing from the disk.
+    ///
+    /// A pool with no default is not refused for it: it is unservable at
+    /// every root ([`SystemError::NoDefault`]), and a rewind does not make
+    /// that worse, so only K-L1's boundary applies.
     pub fn rewind_refusal(&self) -> Option<RewindRefusal> {
         let before_provisioning = !self.rewind_eligible(self.last);
         let below_newest = self.ring.newest().is_some_and(|h| self.last < h.commit);
@@ -281,10 +317,15 @@ impl<D: Disk> Pool<D> {
 
     /// Whether `remove_volume` must refuse `v` because the record selects
     /// it: the default, an armed or a consumed trial, and, while no default
-    /// is set, the sealed volume named `sys` (rule 3 of
-    /// [`Pool::system_to_serve`]). The default and the trial are matched by
-    /// uuid, so a volume sharing a selected uuid is kept too; the no-default
-    /// `sys` by name and kind (any sealed volume named `sys`).
+    /// is set, the sealed volume named `sys`. The default and the trial are
+    /// matched by uuid, so a volume sharing a selected uuid is kept too; the
+    /// no-default `sys` by name and kind (any sealed volume named `sys`).
+    ///
+    /// A pool with no default is not served ([`SystemError::NoDefault`]) and
+    /// is to be recreated (owner ruling 2026-12-19); its `sys` is still kept,
+    /// which costs nothing and leaves the system it was made with in place
+    /// until the disk is recreated, rather than letting a removal make the
+    /// disk worse in the meantime.
     pub(crate) fn protected_system(&self, v: &Vol) -> bool {
         let Some(record) = self.install else {
             return false;
@@ -306,9 +347,10 @@ impl<D: Disk> Pool<D> {
     /// cannot be reconciled"). The record keeps no earlier default to fall
     /// back on, and falling back to the name `sys` would let a rewindable
     /// tree choose the system, so the rewind is refused instead. No default
-    /// set: nothing to keep, and the rewound root's `sys` is then served by
-    /// name (rule 3; a ruling the owner has not yet seen, K-L2 ruling 10,
-    /// which conflicts with that very reason).
+    /// set: nothing to keep, and the rewind is allowed (only K-L1's boundary
+    /// applies). It does not make the pool worse: a pool with no default is
+    /// unservable whatever the root ([`SystemError::NoDefault`], owner ruling
+    /// 2026-12-19), before the rewind and after it.
     pub(super) fn rewind_keeps_default(&self) -> bool {
         self.install
             .and_then(|r| r.default_system)

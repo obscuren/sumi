@@ -986,6 +986,22 @@ where the owner did not rule:
 16. Reinstall scope: sealed system content only; the ESP stays with
     xtask: default.
 
+Later the same day the owner ruled on three more points:
+
+17. 6L-2's ten choices (K-L2, "Owner rulings 2026-12-19 (6L-2)"). **Ruled:**
+    1–9 stand as the implementer made them; 10 is stricter: a pool whose
+    installation record names no default system is not served
+    (`SystemError::NoDefault`), never `sys` by name, at any root, and must
+    be recreated, as Q10's pools are.
+18. FAT volumes repaired by `fsck_msdos`. **Ruled:** recovery does not open
+    or trust a FAT volume whose FAT copies disagree; the way out is to
+    re-export. `open_trusting_first_fat` stays a test and tool path that
+    recovery must not use, and 6K-5's admission refuses such volumes (K-E1).
+19. The 6J-5 boot wait. **Ruled:** accepted: a 40 s worst case when `dispd`
+    fails to answer the Shift ask, and about 1.5 s with a keyboard, about
+    3 s without, on every normal boot (K-R3, recorded by the 6J-5
+    follow-up).
+
 ### Rulings the owner has not yet seen (6J-5)
 
 Made while building 6J-5; each is in the code and the tests, and each can
@@ -1030,6 +1046,10 @@ change:
 Steps: 6K-1 blk1 in rescue (Q8: one export disk, blk1, rescue only), 6K-2
 salvage read, 6K-3 FAT writer, 6K-4 export engine, 6K-5 destination
 admission and sessions in kurafsd, 6K-6 `kura copy-out` and the menu.
+6K-1 and 6K-5 will have to amend K-R2 (rescue "never writes" becomes "never
+writes blk0"), K-R3 and `rescue.conf` (blk1's driver and a writable export
+session); 6K-5's admission must also say how installation media (Q15, also
+blk1) is told apart from an export disk.
 
 6K-2 salvage read (recovery spec "Export and partial recovery"; K-I1;
 numbered after the planned 6K-1, a second block device for the rescue
@@ -1090,7 +1110,8 @@ off (`Unsupported`) and a volume that needs a checker (`NeedsCheck`: clean bit
 clear, hard-error bit clear, FAT copies that differ from entry 2 on);
 `open_read_only` accepts those three; `open_trusting_first_fat` takes FAT 0 as
 the truth and rewrites the other copies before the first change (`fsck_msdos
--y` repairs only FAT 0, so a volume it repaired opens only this way). It
+-y` repairs only FAT 0, so a volume it repaired opens only this way; owner
+ruling 2026-12-19: a test and tool path only, which recovery never uses). It
 creates directories and files, streams data (`write`, `write_zeros` for holes),
 makes a file complete (`finish`), renames files (`rename_file`, across
 directories; this is how 6K-4 moves a complete staging file to its final name),
@@ -1201,9 +1222,21 @@ same; the volume label is read, never written; cross-links other than into the
 root are not detected when freeing. Not now (review minors): a volume tag in
 each writer and handle (M3), `close` handing the device back on an error (M4),
 loop detection while reading a file (M5; the file's size bounds the read),
-splitting `volume.rs` (M8), `Display` for the errors (M9). Owner question
-(open): may recovery open a volume `fsck_msdos` repaired through
-`open_trusting_first_fat`? Until the owner rules, recovery does not use it.
+splitting `volume.rs` (M8), `Display` for the errors (M9). Owner ruling
+2026-12-19 (rulings section, 18): recovery does not open or trust a FAT
+volume whose FAT copies disagree, such as one `fsck_msdos` repaired; the way
+out is to re-export. `open_trusting_first_fat` stays a test and tool path
+that recovery must not use, and 6K-5's admission must refuse such volumes.
+Reading for 6K-4 (ours, not part of the owner's ruling): a cut between the
+first FAT copy's write and the other copies' leaves the copies differing even
+without `fsck_msdos`, so such a volume falls under the ruling and is
+re-exported. After any other cut the volume is dirty (`open` answers
+`NeedsCheck`) but its copies agree; the recovery spec's restart rule
+(independently validate any candidate against the completion record before
+counting it complete) still applies to it, read-only through
+`open_read_only`. Whether such a dirty volume may be written again (a resume)
+is for 6K-4 to propose to the owner, since `open` refuses to write it without
+a checker.
 Still for 6K-4: the `Destination` adapter over the second block device (blk1,
 6K-1; Q8: one export disk, blk1, rescue only), finding the FAT partition,
 refusing aliases, the source device and overlapping partitions, the
@@ -1211,7 +1244,15 @@ private-data warning, calling `check_fits` before creating each staging file,
 staging names and the independently checkable completion record (covering the
 rename window above), verification against source checksums, per-file outcomes
 and continuing after a file's errors, validating every candidate again on
-restart, the collision-rename mapping report, `.partial` and `.damage.txt`, the
+restart (read-only; a volume whose FAT copies differ is re-exported, owner
+ruling 2026-12-19; resuming writes on a dirty volume is an open question for
+the owner),
+refusing installation media (Q15, also blk1) or any disk holding a Kura pool
+as a FAT export destination, the "flush, reopen and compare" readback done
+through the writer's own client on blk1 (`sumi-fat`'s reader on the same
+`Volume`), or after closing that client, since under 6J-5's `sumi-blk` rule
+a writer is refused while any other client is open and a second open
+answers `BUSY`, the collision-rename mapping report, `.partial` and `.damage.txt`, the
 metadata-loss report (owner, mode, 2-second times, local time from `sumi-tz`),
 and the rest of the 6K checkboxes.
 
@@ -1266,16 +1307,19 @@ default, so after a promotion `sys` is only a name. *Resolution.*
 `Pool::system_to_serve(started_trial)`: the trial this start consumed
 (`Some(&StartedTrial)`, the token `consume_trial` returns, neither `Clone`
 nor `Copy` and made only in the crate, which must still be the record's
-consumed trial, else `NotTheTrial`), else the default pointer, else, with
-no default set, the volume named `sys` whatever the provisioning state
-(`NAMED_SYSTEM`, which `sumi_kurafs_serve::SYS_VOLUME` and xtask reuse).
-The rule that applies must name the one live, committed, attached sealed
-volume with that uuid (for the named rule `sys`'s own uuid), else
-`SystemError::Missing` or `Unusable` (two live volumes with one uuid
-included, by pointer or by name), and no later rule is tried; `NoSystem`, `NoRecord` and
-`Pool(Failed)` complete the set. No disk access. *Protection.*
+consumed trial, else `NotTheTrial`), else the default pointer. A record
+with no default serves nothing, checked before the trial:
+`SystemError::NoDefault` (owner ruling 2026-12-19, K-L2 ruling 10; this
+replaced the first build's rule 3, which served the volume named `sys`, and
+its `NoSystem` and `SystemRole::Named`), whose `Display` says the disk must
+be recreated. The rule that applies must name the one live, committed,
+attached sealed volume with that uuid, else `SystemError::Missing` or
+`Unusable` (two live volumes with one uuid included), and no later rule is
+tried; `NoDefault`, `NoRecord` and `Pool(Failed)` complete the set. No disk access. *Protection.*
 `remove_volume` answers `Busy`, writing nothing, for the default, an armed
-or consumed trial, and (no default set) the sealed `sys`. *Rewind.* A
+or consumed trial, and (no default set) the sealed `sys`, kept as the disk
+was made until it is recreated, although such a pool serves nothing.
+*Rewind.* A
 writable `open_at` below the newest root is `OpenError::Ineligible`, before
 anything is written, when the root lacks the default system as a committed
 sealed volume, missing or unusable alike, checked before the stale-copy
@@ -1296,9 +1340,10 @@ reachable even with a trial armed, which the open disarms although
 no trial armed and other than the consumed trial, and `promote_trial` can
 make a consumed trial both roots hold the default), so with fresh uuids a
 root is lost to writable opens once the last system it holds, such as a
-promoted trial's predecessor, is removed from the newest root; a pool with
-no default follows the `sys` rule: only the boundary refuses and the
-rewound root's `sys` is served (`NoSystem` if it has none); otherwise,
+promoted trial's predecessor, is removed from the newest root; on a pool
+with no default only the boundary refuses, and no root is served
+(`NoDefault` before the rewind and after it, so the rewind makes nothing
+worse); otherwise,
 after the stale copies are repaired and before any slot is dropped, an armed trial is disarmed and a
 consumed trial whose system the root lacks is cleared, through the 6L-1
 write order (guards and both copies checked, 77 then N−78, each read back).
@@ -1311,16 +1356,22 @@ retries, no clones; every check and write before its one commit, so any
 error commits nothing; the old after-commit "record unchanged" check is
 gone, as nothing staging calls writes the record), touching neither `sys`,
 another volume nor the record; no command calls it yet. `sync_sys` and `refresh_sys` write `sys` in place
-only while no trial is armed or consumed and `sys` is the served system
-(the default, or by name with none): else `refresh_sys` is `Unsafe` before
-any write and `sync_sys` an error. Tests: engine `pool::system::tests` (18:
+only while no trial is armed or consumed and `sys` is the default: else
+`refresh_sys` is `Unsafe` before any write and `sync_sys` an error. A
+record with no default is refused the same way (ruling 10), and so is
+`make_image` without `--fresh` keeping such a disk, each with `NoDefault`'s
+text and how to recreate the disk; `run` attaches it as found and prints
+that. A cut between `make_image`'s commit and its default leaves such a
+disk. Tests: engine `pool::system::tests` (18, now 19:
 names, the resolution order on writable and read-only pools, every
 fail-closed case, no-default resolution, remove protection, rewind disarm
 for a trial armed at and after the target, consumed trial kept or cleared,
 refused target and its preview, a refused target with an armed trial to
 disarm and one holding an unusable volume with the default's uuid, both
 writing nothing, the rewind's write order, every cut through
-a rewind, refused record writes, a no-default `sys` sharing its uuid,
+a rewind, refused record writes, a default sharing its uuid wherever the
+twin is listed (first a no-default `sys` sharing its uuid, until ruling 10
+removed the named rule),
 a trial served only for its own start's token (stale, replaced and
 foreign tokens refused), the rewind preview agreeing with the writable
 open on every root, the newest root's default unchecked, the preview
@@ -1329,7 +1380,9 @@ names a refusal, success otherwise) on five more histories (no default, a
 root with no system, an unusable default, an armed trial whose default the
 target lacks, provisioned at the newest root), and a token kept in one
 process serving its trial across a reopen while the record says
-`Consumed`, the documented gap below), the four
+`Consumed`, the documented gap below; ruling 10 added
+`without_a_default_nothing_is_served_not_even_sys` and
+`the_no_default_refusal_says_to_recreate_the_disk`), the four
 `compile_fail` `StartedTrial` doctests and one that reads a token; xtask `kura::system_tests` (3: staging
 leaves the record, the served system and every other volume's bytes and
 metadata unchanged; a failed staging commits nothing; the host never
@@ -1353,15 +1406,23 @@ dropped, the token ignored for a record-only trial, `StartedTrial` made
 uniqueness check, the preview checking the newest root, ignoring the
 boundary or ignoring the default, a staging that commits before its files,
 commits what it wrote on an error, or checks its list after making the
-volume), 42 in all, fail them. Rulings for the owner: the ten in K-L2's
-"Rulings the owner has not yet seen" (2, 6 and 10 among them: fail closed;
-the record before the slots; `sys` served with no default whatever the
-provisioning state, which lets a name in a rewindable tree choose the
-system); the format spec's "Retained systems (6L-2)" marks rulings 1–7, 9
-and 10 pending, and ruling 8 (the host refresh refusal), which concerns
-only xtask, lives in K-L2's Host bullet and its rulings list. Not built:
+volume), 42 in all, fail them. For ruling 10, xtask's
+`a_disk_without_a_default_is_kept_and_the_reason_says_how_to_recreate_it`
+and `sync_refuses_a_pool_without_sys_or_a_default` (which replaced
+`sync_makes_a_missing_sys`; `stage3_image` now names a default, and
+`no_default_image` makes the refused shape); its mutants (`sys` served by
+name again, a trial served with no default, the host's no-default case
+allowed, `make_image` keeping a no-default disk) fail them. Owner rulings 2026-12-19 (rulings section, 17): the ten
+in K-L2's "Owner rulings 2026-12-19 (6L-2)", 1–9 accepted and 10 made
+stricter (a pool with no default is not served), which settles the
+conflict the first ruling 10 had with "a name in a rewindable tree never
+chooses the system"; the format spec's "Retained systems (6L-2)" marks
+rulings 1–7, 9 and 10 "owner ruling 2026-12-19", and ruling 8 (the host
+refresh refusal), which concerns only xtask, lives in K-L2's Host bullet
+and its rulings list. Not built:
 `kurafsd` serving the resolved system (6L-2b, after the parallel kurafsd
-work lands; it still serves `sys` by name; 6L-2b must also define how the
+work lands; it still serves `sys` by name; 6L-2b must refuse a no-default
+pool with `NoDefault` and its recreate text; it must also define how the
 per-boot answer survives a `kurafsd` restart, as dispd's once-per-boot
 Shift latch does, since the `StartedTrial` token lives only in the process
 that consumed the trial: `a_token_kept_in_one_process_serves_its_trial_across_a_reopen`
@@ -1378,8 +1439,9 @@ armed, so the ways out are a start that consumes the trial or a writable
 rewind to an intermediate root that holds the default, which disarms it at
 the cost of discarding the history above that root; latent until 6L-3
 arms anything); a command that stages
-(`stage_system` has no caller); run disks made before 6L-2 keep no default
-and are served `sys` by name until recreated.
+(`stage_system` has no caller); run disks made before 6L-2 keep no default,
+are not served once 6L-2b lands (until then `kurafsd` still serves their
+`sys` by name, which the host no longer refreshes) and must be recreated.
 
 Exit when trial failure leaves the prior default available and no rewind
 can reintroduce a purged or ineligible root.

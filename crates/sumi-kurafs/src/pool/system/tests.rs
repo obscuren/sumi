@@ -108,15 +108,16 @@ fn staged_names_follow_the_uuid_and_nothing_else_parses() {
 }
 
 #[test]
-fn a_start_serves_its_own_trial_then_the_default_then_sys() {
+fn a_start_serves_its_own_trial_then_the_default_and_never_sys_by_name() {
     let mut p = two_systems();
     let sys = vol_of(&mut p, NAMED_SYSTEM);
     let tried = vol_of(&mut p, &staged_system_name(&TRY));
-    // No default yet: the volume named `sys` (pools from before 6L-2).
-    assert_eq!(p.system_to_serve(None), served(SystemRole::Named, SYS, sys));
+    // No default yet (pools from before 6L-2): nothing, not the volume
+    // named `sys` (owner ruling 2026-12-19), and no trial either.
+    assert_eq!(p.system_to_serve(None), Err(SystemError::NoDefault));
     assert_eq!(
         p.system_to_serve(Some(&StartedTrial::new(TRY))),
-        Err(SystemError::NotTheTrial(TRY))
+        Err(SystemError::NoDefault)
     );
     p.set_default_system(SYS).unwrap();
     assert_eq!(
@@ -265,38 +266,95 @@ fn every_unusable_pointer_fails_closed_without_falling_back() {
     p.failed = false;
 }
 
+/// Owner ruling 2026-12-19 (K-L2 ruling 10): a pool whose record names no
+/// default serves nothing, whatever `sys` is, and says the disk must be
+/// recreated.
 #[test]
-fn without_a_default_only_a_committed_sealed_sys_is_served() {
+fn without_a_default_nothing_is_served_not_even_sys() {
     let mut p = fresh();
-    assert_eq!(p.system_to_serve(None), Err(SystemError::NoSystem));
-    // A staged system alone is not `sys`.
+    assert_eq!(p.system_to_serve(None), Err(SystemError::NoDefault));
+    // A staged system alone.
     sealed(&mut p, &staged_system_name(&TRY), TRY);
     p.commit(S).unwrap();
-    assert_eq!(p.system_to_serve(None), Err(SystemError::NoSystem));
-    // Not committed yet.
+    assert_eq!(p.system_to_serve(None), Err(SystemError::NoDefault));
+    // `sys` uncommitted, then committed and sealed: still nothing.
     let sys = sealed(&mut p, NAMED_SYSTEM, SYS);
-    let unusable = Err(SystemError::Unusable {
-        role: SystemRole::Named,
-        uuid: SYS,
-    });
-    assert_eq!(p.system_to_serve(None), unusable);
+    assert_eq!(p.system_to_serve(None), Err(SystemError::NoDefault));
     p.commit(2 * S).unwrap();
-    assert_eq!(p.system_to_serve(None), served(SystemRole::Named, SYS, sys));
-    // A `sys` that is a file volume.
+    assert_eq!(p.system_to_serve(None), Err(SystemError::NoDefault));
+    // A record naming a consumed trial but no default cannot be made
+    // (`arm_trial` needs a default); read anyway, it is not served.
+    let record = p.install.unwrap();
+    p.install = Some(InstallRecord {
+        trial: TrialState::Consumed(TRY),
+        ..record
+    });
+    assert_eq!(
+        p.system_to_serve(Some(&StartedTrial::new(TRY))),
+        Err(SystemError::NoDefault)
+    );
+    p.install = Some(record);
+    // The same on a read-only open, at the newest root and an older one.
+    let mut d = p.into_disk();
+    for commit in [2, 1] {
+        let ro = Pool::open_at(&mut d, commit, Mode::ReadOnly).unwrap();
+        assert_eq!(ro.system_to_serve(None), Err(SystemError::NoDefault));
+    }
+    // Naming the default is what makes it servable.
+    let mut p = Pool::open(d, Mode::ReadWrite).unwrap();
+    p.set_default_system(SYS).unwrap();
+    assert_eq!(
+        p.system_to_serve(None),
+        served(SystemRole::Default, SYS, sys)
+    );
+    // A `sys` that is a file volume is no different.
     let mut q = fresh();
     q.create_volume(NAMED_SYSTEM, SYS, VolumeKind::File, ROOT, 1)
         .unwrap();
     q.commit(S).unwrap();
-    assert_eq!(q.system_to_serve(None), unusable);
+    assert_eq!(q.system_to_serve(None), Err(SystemError::NoDefault));
 }
 
 #[test]
-fn without_a_default_a_sys_sharing_its_uuid_is_unusable() {
-    // Only damage makes two live volumes with one uuid (`create_volume`
-    // refuses it); by name or by pointer, the answer is the same.
+fn the_no_default_refusal_says_to_recreate_the_disk() {
+    let text = format!("{}", SystemError::NoDefault);
+    assert!(text.contains("names no default system"), "{text}");
+    assert!(text.contains("not even the volume named sys"), "{text}");
+    assert!(text.contains("must be recreated"), "{text}");
+    assert!(text.contains("left untouched"), "{text}");
+    // The other refusals do not say so.
+    let others = [
+        SystemError::Pool(Error::Failed),
+        SystemError::NoRecord,
+        SystemError::NotTheTrial(TRY),
+        SystemError::Missing {
+            role: SystemRole::Default,
+            uuid: SYS,
+        },
+        SystemError::Unusable {
+            role: SystemRole::Trial,
+            uuid: TRY,
+        },
+    ];
+    for e in others {
+        let text = format!("{e}");
+        assert!(!text.contains("recreated"), "{e:?}: {text}");
+    }
+}
+
+/// Rule 3's own uniqueness case (a `sys` sharing its uuid) went with rule 3
+/// (owner ruling 2026-12-19); what stays is the default's: only damage
+/// makes two live volumes with one uuid (`create_volume` refuses it), and
+/// the default is unusable wherever the twin is listed.
+#[test]
+fn a_default_sharing_its_uuid_is_unusable_wherever_the_twin_is_listed() {
     let mut p = two_systems();
+    p.set_default_system(SYS).unwrap();
     let sys = vol_of(&mut p, NAMED_SYSTEM);
-    assert_eq!(p.system_to_serve(None), served(SystemRole::Named, SYS, sys));
+    assert_eq!(
+        p.system_to_serve(None),
+        served(SystemRole::Default, SYS, sys)
+    );
     let original = p.vols.live[&sys.0].clone();
     // The twin listed before `sys` and after it.
     for at in [0, 900] {
@@ -306,19 +364,22 @@ fn without_a_default_a_sys_sharing_its_uuid_is_unusable() {
         assert_eq!(
             p.system_to_serve(None),
             Err(SystemError::Unusable {
-                role: SystemRole::Named,
+                role: SystemRole::Default,
                 uuid: SYS
             }),
             "twin at {at}"
         );
         p.vols.live.remove(&at);
     }
-    // A twin of another volume's uuid leaves `sys` alone.
+    // A twin of another volume's uuid leaves the default alone.
     let tried = vol_of(&mut p, &staged_system_name(&TRY));
     let mut other = p.vols.live[&tried.0].clone();
     other.name = String::from("try-twin");
     p.vols.live.insert(900, other);
-    assert_eq!(p.system_to_serve(None), served(SystemRole::Named, SYS, sys));
+    assert_eq!(
+        p.system_to_serve(None),
+        served(SystemRole::Default, SYS, sys)
+    );
 }
 
 #[test]
@@ -431,7 +492,9 @@ fn remove_volume_keeps_every_selected_system() {
         assert!(!p.dirty());
         assert_eq!(writes(p.disk_mut()), 0);
     };
-    // No default: the sealed `sys` is what a start serves.
+    // No default: nothing is served (the disk is to be recreated), and the
+    // sealed `sys` is kept as it is until then.
+    assert_eq!(p.system_to_serve(None), Err(SystemError::NoDefault));
     refused(&mut p, sys);
     p.set_default_system(SYS).unwrap();
     refused(&mut p, sys);
@@ -790,13 +853,22 @@ fn the_rewind_preview_names_every_reason_the_open_refuses() {
             }),
         })
     );
-    // Without a default the root's systems are not checked.
+    // Without a default the root's systems are not checked: the pool is
+    // unservable at every root (owner ruling 2026-12-19), the newest and
+    // the rewound one alike, and a rewind does not make that worse.
     let mut p = two_systems();
     p.create_volume("home", HOME, VolumeKind::File, ROOT, 1)
         .unwrap();
     assert_eq!(p.commit(2 * S), Ok(2));
-    let ro = Pool::open_at(p.into_disk(), 1, Mode::ReadOnly).unwrap();
+    let image = p.into_disk().image().to_vec();
+    let ro = Pool::open_at(SimDisk::from_image(image.clone()), 1, Mode::ReadOnly).unwrap();
     assert_eq!(ro.rewind_refusal(), None);
+    assert_eq!(ro.system_to_serve(None), Err(SystemError::NoDefault));
+    let ro = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadOnly).unwrap();
+    assert_eq!(ro.system_to_serve(None), Err(SystemError::NoDefault));
+    let rw = Pool::open_at(SimDisk::from_image(image), 1, Mode::ReadWrite).unwrap();
+    assert_eq!(rw.last_commit(), 1);
+    assert_eq!(rw.system_to_serve(None), Err(SystemError::NoDefault));
 }
 
 /// For every root of `p`'s disk, each on a fresh copy: the preview on a

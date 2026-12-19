@@ -121,6 +121,10 @@ impl<D: Device> Volume<D> {
     /// first FAT, so a volume it repaired opens only this way. Before the first change every
     /// other copy is rewritten from the first and flushed. Still refuses a dirty volume and one
     /// with disk errors.
+    ///
+    /// A test and tool path only. Owner ruling 2026-12-19 (K-E1): recovery does not open or
+    /// trust a volume whose FAT copies disagree, and must not call this; the way out is to
+    /// export again.
     pub fn open_trusting_first_fat(dev: D) -> Result<Self, Error> {
         Self::open_with(dev, Mode::TrustFirstFat)
     }
