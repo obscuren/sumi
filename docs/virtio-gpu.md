@@ -12,6 +12,12 @@ use the checks below. Changing the display does not select a different disk.
 | `--gpu vga` | Rejected | Standard VGA |
 | `--gpu virtio` | VirtIO with Bochs for boot | VirtIO with VGA for boot |
 
+In the Stage 1.5.5 qualification VirtIO with the cursor plane did two to
+three and a half times the mixed work of Bochs and VGA, at lower CPU, on
+every guest ([results](graphics-stage1.md#qualification-155)). The
+automatic selection will switch to it in a later change. Until then add
+`--gpu virtio` and `SUMI_CURSOR=hardware` to use it.
+
 The QEMU device list is checked before interactive launch with an explicit
 selection. A missing GPU, failed bind or unsupported pixel layout at startup
 is an error. For a runtime driver loss, look for `using boot display` and
@@ -175,7 +181,8 @@ disposable or interactive image is built with `SUMI_CURSOR=hardware` and
 `--gpu virtio`. The build then starts `dispd` with `cursor-plane`. `SUMI_CURSOR=hardware`
 with any other GPU, or an unknown value, is refused before boot. `auto`
 and `software` keep the software pointer. A working cursor queue does not prove that the local
-QEMU frontend draws the sprite, which is one reason the default stays off.
+QEMU frontend draws the sprite, so a change of default must check the
+frontends people use.
 
 * **Negotiation.** `dispd` offers [seat v4](../crates/sumi-proto/src/window/seat.rs)
   with the pointer feature only with the profile flag and a live driver

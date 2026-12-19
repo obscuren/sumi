@@ -8,16 +8,19 @@ for the 8 GiB desktop, compact regression and final release checks.
 
 ## Decision
 
-Keep the existing automatic selection. Use `--gpu virtio` to opt into
-the direct transfer path. On ARM HVF the full desktop and moving
-surfaces benefited substantially from eliminating the intermediate seat
-copy. **On ARM HVF, cursor-only throughput and CPU cost were a blocker
-for making VirtIO the default until Stage 1.5.3.** The default desktop uses a software cursor. The
-opt-in [Stage 1.5 cursor plane](#stage-15-cursor-plane) first narrowed
-the pointer-only gap. Since the console fix of Stage 1.5.3 it leads Bochs
-on ARM HVF, but the defaults wait for the qualification matrix of
-Stage 1.5.5. Applications still draw
-on the CPU and submit retained content.
+The [Stage 1.5.5 qualification](#qualification-155) found a clear win
+for VirtIO with the cursor plane on every guest, so the defaults are to
+change: `--gpu auto` or an omitted option is to select VirtIO with the
+cursor plane. That switch lands in a change of its own after Stage 1.5
+merges, with its own matrix run, because it moves every guest run to two QEMU consoles. Until then
+the existing automatic selection stays, and `--gpu virtio` with
+`SUMI_CURSOR=hardware` opts into the direct transfer path and the plane.
+On ARM HVF the full desktop and moving surfaces benefited substantially
+from eliminating the intermediate seat copy. Cursor-only throughput and
+CPU cost had kept VirtIO from being the default until the
+[Stage 1.5 cursor plane](#stage-15-cursor-plane) and the console fix of
+Stage 1.5.3. Applications still draw on the CPU and submit retained
+content.
 
 An operator can select `--gpu bochs` on either architecture, `--gpu vga`
 on Q35 or omit the option. These routes use the same seat leases with
@@ -365,10 +368,69 @@ the desk's first frame to the probe about 0.9 s later, `windowd`
 completed only that frame and woke at most once. Since D14 the consoles
 behind the desktop do no work either.
 
-Further timing series on this tree were held back because another
-emulator ran for over an hour; the
-[Stage 1.5.5](superpowers/plans/2026-12-16-sumi-graphics.md#155-qualification-and-default-selection)
-matrix repeats them.
+### Qualification (1.5.5)
+
+All runs used tree `4d6257c4` (commit `385a3053`). Their evidence is in
+the `m-*` directories under `target/graphics-evidence/stage15/`.
+
+**Functional matrix.** 99 headless runs, one after another, with another
+(interactive) emulator running, so they are functional results only.
+Seven configurations, ARM HVF and ARM TCG with VirtIO and with Bochs and
+x86 TCG with VirtIO, Bochs and VGA, each ran the pixel, walkthrough and
+login checks at 1280×800 and 1920×1200 and the control, terminal, fault,
+memory pressure and power checks. On top of that: the cursor plane through login (HVF, TCG, x86) and
+the walkthrough (HVF); the 512 MiB regression profile through login on
+HVF and x86; device loss and recovery on HVF, TCG and x86; overlap, mode changes and
+cursor fallback on HVF; Doom on HVF with VirtIO and Bochs, TCG with
+Bochs and x86 with VirtIO and Bochs; `--gpu auto` and the option
+omitted, which chose Bochs on ARM TCG and VGA on x86 as documented; and
+`cargo xtask test --all-arch --jobs 1`. 98 passed. The one failure was
+the x86 `fude-tools` boot inside `test --all-arch`: its time-zone check
+compares the hour of `date` with a test program's output and ran at
+02:59 local time, while the same check passed on ARM in the same run.
+It does not involve graphics.
+
+**Timing series.** Three alternating rounds of 13 runs, 39 in all, with
+no other emulator running at the start or at any sample during each
+run (`foreign=0/0`). Mixed work is the 1,000-completion F11 workload;
+"over" counts completions over 16.67 ms, summed over the three runs.
+Other columns are medians of three, with the range of rates; latencies
+are input to backend, worst maximum shown:
+
+| Guest | Display | Mixed updates/s | CPU µs per completion | p50 / p95 / p99 / max µs | Over |
+| --- | --- | ---: | ---: | ---: | ---: |
+| ARM HVF | VirtIO plane | 1,387 (1,376–1,424) | 940 | 448 / 1,195 / 2,085 / 2,917 | 0 of 3,000 |
+| ARM HVF | VirtIO soft | 1,326 (1,312–1,341) | 1,010 | 511 / 1,018 / 1,987 / 2,350 | 0 of 3,000 |
+| ARM HVF | Bochs | 399 (395–419) | 2,630 | 1,338 / 7,729 / 11,021 / 13,812 | 0 of 3,000 |
+| ARM TCG | VirtIO plane | 826 (739–829) | 1,640 | 592 / 2,160 / 5,130 / 10,614 | 0 of 3,000 |
+| ARM TCG | Bochs | 420 (403–425) | 2,610 | 702 / 10,477 / 12,768 / 14,612 | 0 of 3,000 |
+| x86 TCG | VirtIO plane | 640 (626–648) | 1,850 | 425 / 3,579 / 10,321 / 11,143 | 0 of 3,000 |
+| x86 TCG | VGA | 293 (291–295) | 3,590 | 673 / 12,948 / 22,103 / 23,364 | 150 of 3,000 |
+| x86 TCG | Bochs | 267 (256–308) | 3,990 | 746 / 14,342 / 24,485 / 26,180 | 150 of 3,000 |
+
+The plane did about two to three and a half times the mixed work of
+the legacy display on each guest (ARM TCG 2.0, x86 2.2 against VGA and 2.4
+against Bochs, ARM HVF 3.5), for about a third to two thirds of the CPU
+per completion (ARM HVF 0.36, x86 0.52 against VGA and 0.46 against
+Bochs, ARM TCG 0.63), and kept every completion within a 60 Hz
+interval. The pointer-only F8 bench (60 completions) on ARM HVF was a
+tie within its spread: VirtIO plane 1,463 per second (1,364–2,222),
+VirtIO soft 1,500 (1,200–1,818), Bochs 1,579 (1,132–1,622). It did not
+reproduce the plane's lead of Stage 1.5.3; the difference lies within
+this bench's run-to-run spread. The paced exercise kept within its 65 frames per second
+bound on ARM HVF in all six runs: VirtIO plane 59 frames per second,
+change to backend 18,328 / 19,129 / 19,259 µs (p50 / p95 / p99), worst
+22,927, at 8–18 % host CPU; Bochs 60 frames per second, 21,003 /
+25,740 / 26,301, worst 28,920, at 32–43 %. The plane's median wait of
+about 18.3 ms is above the 16.4 ms of the single 1.5.4 run, in line with
+its 59 frames per second.
+
+Under the plan's rule, a clear like-for-like win changes the defaults.
+Mixed work, frame-time misses and CPU decide it; the pointer-only tie
+does not argue against it, since with the plane a pure move transfers
+no desktop pixels. The owner chose on 19 December 2026 to switch
+`--gpu auto` to VirtIO with the cursor plane in a separate change after
+Stage 1.5 merges, so other sessions' guest runs are not moved mid-series.
 
 ## Evidence and reproduction
 

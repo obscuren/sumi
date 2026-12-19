@@ -297,7 +297,7 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 
 - [x] Measure the integrated desktop afresh on the Stage 1 merge. Use the existing F8/F9 bench and the 1,000-completion F11 mixed workload on ARM HVF with VirtIO, VirtIO with the cursor plane and Bochs.
 - [x] Split each completion into IPC, scheduling, composition, submission, device and completion time where the clocks allow it. Report CPU per completion and latency distributions (p50, p95, p99, maximum, samples over 16.67 ms). The traced stage split covers sampled frames only, and on those frames diagnostic logging inflates the return stages. 1.5.3 corrects the tracing before it relies on those stages.
-- [ ] Repeat the like-for-like series on the final candidate of each later step, with foreign emulator counts recorded.
+- [x] Repeat the like-for-like series on the final candidate of each later step, with foreign emulator counts recorded. Each step's series records its counts; the closing series on the final Stage 1.5 tree ran with no other emulator ([1.5.5](../../graphics-stage1.md#qualification-155)).
 
 ### 1.5.2 Hardware cursor
 
@@ -328,8 +328,9 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 
 ### 1.5.5 Qualification and default selection
 
-- [ ] Run the qualification matrix: ARM64 HVF (VirtIO, Bochs), ARM64 TCG (VirtIO, Bochs) and x86_64 TCG (VirtIO, Bochs, VGA). Cover both resolutions, the 8 GiB double-buffered desktop and the 512 MiB regression profile, device failure, recovery, Doom and ordinary applications.
-- [ ] Decide the defaults from like-for-like results. Record the decision and its evidence. Without a clear win, keep the current automatic selection and the opt-in cursor plane.
+- [x] Run the qualification matrix: ARM64 HVF (VirtIO, Bochs), ARM64 TCG (VirtIO, Bochs) and x86_64 TCG (VirtIO, Bochs, VGA). Cover both resolutions, the 8 GiB double-buffered desktop and the 512 MiB regression profile, device failure, recovery, Doom and ordinary applications. 98 of 99 functional runs passed on `385a3053`; the failure was an x86 time-zone check in `fude-tools`, unrelated to graphics. The 39 timing runs ran with no other emulator ([results](../../graphics-stage1.md#qualification-155)).
+- [x] Decide the defaults from like-for-like results. Record the decision and its evidence. Without a clear win, keep the current automatic selection and the opt-in cursor plane. VirtIO with the cursor plane won clearly on every guest: about two to three and a half times the mixed work of the legacy display, about a third to two thirds of the CPU per completion and no mixed-work completion over 16.67 ms. The owner chose on 19 December 2026 to switch the defaults in a separate change.
+- [ ] Make `--gpu auto` and an omitted option select VirtIO with the cursor plane on ARM and x86, in its own change after Stage 1.5 merges, and make `SUMI_CURSOR=auto` choose the plane with VirtIO. Update the selection table and tests, the Stage 1 contract row that keeps the software pointer as the default and the matrix row for `auto` and an omitted option, check that the QEMU frontends in use draw the cursor sprite, rerun the affected matrix rows and tell the other sessions, whose guest runs move to two QEMU consoles.
 
 ## Stage 2
 
@@ -444,4 +445,4 @@ Define the board, resolution, refresh, color format, workload, concurrent jobs a
 | 2.4 → 2.5 → 2.6 | WSI host fixtures and renderer comparison scenes can proceed independently | Physical end-to-end application and desktop |
 | 2.8 and selected 2.7 targets | Run the same release procedure for each target | Publish only capabilities with matching device evidence |
 
-For each task, commit the failing regression or fixture alongside the fix in a reviewable change, run the focused gate, then rerun the dependent integration cases. Record baseline and candidate revisions, exact commands, hardware, seeds, duration, counters, artifacts and any unsupported coverage. A failed gate stays open through retries. After interruption resume from the first unverified dependency. During concurrent desktop and storage work, rebase the plan's path references onto the integrated source, preserve the owning session's changes and repeat affected checks. No change of GPU default, publication, merge into `main` or hardware purchase is part of this plan.
+For each task, commit the failing regression or fixture alongside the fix in a reviewable change, run the focused gate, then rerun the dependent integration cases. Record baseline and candidate revisions, exact commands, hardware, seeds, duration, counters, artifacts and any unsupported coverage. A failed gate stays open through retries. After interruption resume from the first unverified dependency. During concurrent desktop and storage work, rebase the plan's path references onto the integrated source, preserve the owning session's changes and repeat affected checks. No change of GPU default other than the 1.5.5 switch the owner approved on 19 December 2026, and no publication, merge into `main` or hardware purchase, is part of this plan.
