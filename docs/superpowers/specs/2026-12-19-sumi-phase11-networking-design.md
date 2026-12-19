@@ -1,0 +1,442 @@
+# Phase 11: networking (design)
+
+Written 2026-12-19, on main at 8ec6025a (phase 9.11 K planned; Kura stage 4 and shutdown merged).
+Branch `claude/phase11-net`. The owner settled the shape in a design talk the same day; those
+answers are marked **[decided]**. The rest is the designer's, marked **[ruling]** (with what it
+costs if wrong) or **[builder]** (the plan or the implementer decides). Nothing here was built or
+run when it was written; claims about the code were read on main at 8ec6025a.
+
+**After the builder check** (2026-12-19, a fresh reader against 8ec6025a). It raised four
+questions and two contradictions with the code. The talk or the code answered all of them, and
+none is left for the owner. Each is written into its section, marked "(builder check)":
+- a TCP half-close and a reset need two streams, one per direction, as the talk said (§5.3);
+- every per-socket kernel object is created by the client, so the kernel charges the client's
+  job, not `netd`'s (§5.3);
+- after a driver crash `netd` never reuses the old frame pool (§5.1);
+- the client library becomes `std`'s fifth Sumi crate, recorded under T2 (§5.7);
+- `std`'s net backend needs a recorded patch, not only new overlay files (§5.7);
+- the milestone 1 test program needs a `raw_net = yes` exception to NET1, as `raw_disk` has (§7).
+
+Related documents: OS design §5.8 and roadmap item 11 (`2026-12-06-os-design.md`); security and
+IPC design §2.1, §2.5 (`2026-12-06-security-ipc-design.md`); `docs/invariants.md` (X1–X9, D1–D6,
+C6, N10, A6); `docs/names.md`; `docs/hierarchy.md`; `docs/virtio-gpu.md`.
+
+## 1. Intent and why
+
+Sumi has no network. Phase 12 wants `std::net` and TLS, phase 14 wants git and Claude Code, and
+every one of those needs TCP sockets and name lookup first. Phase 11 builds the network from the
+device up: a virtio-net driver, a network stack service, sockets as handles, DHCP and DNS, the
+first tools, and `std::net` on top.
+
+The security design already set two rules this phase must keep (§2.5): the network stack is its
+own process and the only holder of the network device, and **nothing listens by default**:
+accepting connections needs a handle that allows it. Its first threat, "attacks from outside",
+says anything that reaches in over the network must land in a small isolated part of the system.
+
+**Success** looks like this, in a QEMU guest on the owner's Mac:
+- `net` shows `net0` with the MAC address, a DHCP lease (10.0.2.15), the gateway and DNS server;
+- `ping 10.0.2.2` answers; `host example.com` prints addresses; `fetch http://example.com/`
+  prints the page;
+- `nc -l 127.0.0.1 7000` in one console and `nc 127.0.0.1 7000` in another talk;
+- a Rust program using `std::net::TcpStream` fetches a page.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**
+1. A user-space `virtio-net` driver, started and restarted by `devd` like `virtio-blk`, that
+   reads the MAC address and moves raw Ethernet frames.
+2. `netd`, the network stack service (smoltcp), the driver's only client.
+3. TCP and UDP sockets as handles, shaped so `std` and later the C library can treat a socket
+   like a pipe; an ICMP echo socket for `ping`.
+4. DHCP (in `netd`) and a DNS resolver (`dnsd`).
+5. Tools: `net`, `ifconfig`, `ping`, `nc`, `host`, `fetch`.
+6. `std::net` over the same client library.
+
+**Non-goals (this phase)**
+- IPv6 [decided: IPv4 first]. vmnet or tap networking [decided: vmnet later]. ARM (the aarch64
+  ITS allowlist, `kernel/src/arch/aarch64/its.rs` `validate`, would need a virtio-net slot).
+- C sockets and a waiting `poll`/`select` in the POSIX layer (phase 13) [decided].
+- TLS, HTTPS (phase 12, rustls). An epoll-like readiness API for async Rust (later).
+- Remote login (`sshd`): a later design talk. Note for it: `dispd`'s admin box cannot be
+  answered over SSH, so remote key approval and the `privd` prompt need their own design.
+- Firewall rules beyond the listen rule (§6), routing between interfaces, multiple NICs at once
+  (the design allows more than one; only one is tested), offloads (checksum, TSO), multicast.
+
+**Anti-goals** (failure even if it works)
+- Any program able to accept connections from outside without a grant.
+- A uid-0 check anywhere: authority is a handle or a grant (owner rule; N10).
+- A driver bug or restart that loses TCP connections.
+- A network client able to exhaust `netd` for everyone else.
+- Tests that depend on the host's internet or touch the host's network.
+
+## 3. Decisions from the design talk [decided]
+
+| # | Question | Answer |
+|---|---|---|
+| D1 | Driver and stack: one process or two? | **Two**: `virtio-net` moves raw frames; `netd` runs smoltcp and is its only client. |
+| D2 | Service name | **`netd`**, at `/svc/net` (compared with Redox `smolnetd`, Fuchsia `netstack`, HelenOS `inetsrv`, Hurd `pfinet`, QNX `io-pkt`). |
+| D3 | Who may listen? | **Loopback is free; listening where outsiders can reach needs a grant** (from `services.conf` for a service, from `privd`'s admin box for a person). |
+| D4 | What is a socket? | **Fuchsia-style: a control channel to `netd` plus kernel streams** (one per direction) for TCP bytes; UDP and echo datagrams as messages on the channel. A shared-memory ring (C) may replace the data path later if throughput ever needs it. |
+| D5 | QEMU networking | **User-mode (slirp)**, with two profiles: automated checks `restrict=on` with port forwards; `cargo xtask run` with outgoing access. vmnet later. |
+| D6 | DHCP and DNS | **DHCP inside `netd`; DNS in a separate `dnsd`** at `/svc/dns`. IPv4 only; static fallback in `/etc/net.conf`. |
+| D7 | Tools | **`net`** (Sumi's own, Fuchsia-style) **and** the Unix names `ifconfig`, `ping`, `nc`, `host`, `fetch` (FreeBSD's name; HTTP only until rustls). A tool with a Unix name implements a documented subset of that tool's real flags with the same meaning and refuses unknown flags. The name `curl` is kept for the real curl. |
+| D8 | `std::net` | **Phase 11's last milestone** (moved forward from phase 12). C sockets stay in phase 13. |
+
+## 4. Approaches considered
+
+- **Driver/stack split.** One process (devd starts `netd` as the driver) is simpler and saves a
+  hop per batch, but a driver fault resets every connection and each new NIC means changing
+  `netd`. Two processes keep TCP state across a driver restart and let the Pi's Ethernet or Wi-Fi
+  drivers plug in behind one frame protocol. The owner picked two (D1).
+- **Socket data path.** (A) every read/write a message to `netd` (Redox, Plan 9, QNX, MINIX,
+  HelenOS, Hurd): simple, a round trip per call, a socket unlike a pipe. (B) control channel plus
+  a kernel byte stream (Fuchsia's channel + `zx_socket`): reads and writes do not wake `netd`
+  while the stream has room, and a socket waits, reads and writes like a pipe. (C) a shared ring
+  per socket (io_uring, AF_XDP, netmap, Genode packet streams): fastest, the most work. The owner
+  picked B (D4); B's client API does not expose the data path, so C can replace it.
+- **Listening.** (A) every listener needs a grant: strict, gets in the way of local dev servers.
+  (B) Linux: anyone ≥ 1024: any program, a hostile npm package included, can open a port to the
+  world. (C) loopback free, outside needs a grant. Picked C (D3).
+- **QEMU.** slirp (no root, same on a test machine), tap (needs a kext and root on macOS), vmnet
+  (needs root or an entitlement). Picked slirp (D5).
+- **DHCP/DNS.** Both in `netd` (least code; resolver growth restarts the service holding every
+  connection); both separate (a DHCP client must drive `netd`'s interface through a privileged
+  protocol); DHCP in `netd` and DNS apart (Redox: `smolnetd` + `dnsd`). Picked the last (D6).
+
+## 5. The parts
+
+```
+ programs (net, ping, nc, host, fetch, std::net users)
+     │  /svc/net: control channel per socket (+ stream for TCP)      │ /svc/dns
+     ▼                                                               ▼
+   netd  (smoltcp: ARP, IPv4, ICMP, UDP, TCP, DHCPv4, loopback)  ◄── dnsd (UDP client of netd)
+     │  /dev/net0: frame protocol over a buffer VMO lent by netd
+     ▼
+   virtio-net  (started by devd: MMIO BARs, one MSI-X vector, a DMA handle)
+     │
+   QEMU virtio-net-pci ── slirp (10.0.2.2 router, DHCP, 10.0.2.3 DNS)
+```
+
+### 5.1 The driver: `virtio-net`
+
+- **Process and authority.** A driver like `virtio-blk` (D1–D5 invariants): `devd` matches
+  `pci:1af4:1041` (already inside its modern virtio range 0x1040–0x107f, `user/devd/src/main.rs`
+  `VIRTIO_MODERN`) and passes MMIO per memory BAR, one MSI-X interrupt and a DMA duplicate in one
+  `device` message. No namespace, no grants, no authority. **Nothing new from the kernel.**
+  A `[driver virtio-net]` section in `user/conf/drivers.conf` publishes `net:/dev/net0`.
+- **Bring-up.** The order `virtio-blk` uses (`set_up`): reset, ACKNOWLEDGE, DRIVER, features,
+  FEATURES_OK read back, then queues, MSI-X vector 0 for both queues (as `virtio-gpu` shares one
+  vector between two queues), DRIVER_OK. Device config reads retry on `config_generation`.
+- **Features** [ruling]: accept `VERSION_1` (required), `MAC` (bit 5), `STATUS` (bit 16, link
+  state) if offered; refuse everything else, in particular `MRG_RXBUF`, `CSUM`, `GUEST_CSUM`,
+  the offloads, `CTRL_VQ` and `MQ`. Without `MAC` the driver makes a locally administered random
+  MAC (`random_get`) and logs it. Cost if wrong: lower throughput only; offloads can be added.
+- **Queues.** receiveq1 (index 0) and transmitq1 (index 1), each a `sumi_virtio::SplitQueue` of
+  one page (at most 128 entries). Every buffer starts with the 12-byte `virtio_net_hdr` (with
+  `VERSION_1` the header always has `num_buffers`); without `MRG_RXBUF` each receive buffer must
+  hold 12 + 1514 bytes (no VLAN tag) [builder: a 2 KiB slot].
+- **The device is untrusted** (as D4 for `virtio-blk`): regions fit their BARs, the used ring is
+  read at most a queue's worth per call, unknown heads skipped, a reported length clamped to the
+  buffer and a frame shorter than the header or longer than the slot dropped and counted.
+- **Frame protocol** (new, in `sumi-proto`, `/dev/net0`) [ruling on shape; builder on wire
+  numbers]. One client (the second open is `BUSY`, as D3 for input nodes):
+  - `GetInfo` → MAC, MTU (1500), link up/down, the driver's counters.
+  - `AttachPool { vmo, slot_size, slots }`: `netd` lends one memory object of fixed-size slots;
+    the driver pins it on its DMA handle (as `block::AttachVmo`). Slots are owned by exactly one
+    side at a time.
+  - `PostRx { slots[] }` gives the driver empty slots; the driver answers with `Received
+    { (slot, len)[] }` as frames arrive (batched; a slot returns to `netd` with its frame).
+  - `Transmit { (slot, len)[] }`; the driver answers `Sent { slots[] }` when the device is done.
+    `netd` writes the slot's 12 header bytes (zeros) before it sends `Transmit`, so the driver
+    only pins the pool and never maps it (quality review).
+  - `Link { up }` pushed when the link changes. The config change shares the queues' MSI-X vector
+    and the driver reads no ISR register, so it reads the link status again on every interrupt
+    and sends `Link` when it differs.
+  - Bounds: any slot of the pool (at most 256) may be lent; slots beyond a queue's size wait in
+    order for room; a slot index or length out of range is `INVALID` and changes nothing
+    (malformed bytes are `BAD_MESSAGE`).
+- **Client close (quality review).** When `netd`'s connection closes, the driver resets the
+  device, which stops its DMA, and only then unpins the pool. If the reset does not finish (the
+  status does not read 0 within its 100 ms), the driver keeps the pin and exits with an error:
+  `devd` then closes the DMA object, whose quarantine turns bus mastering off before the frames
+  go (X9, D2). After a good reset the driver lays both queues out afresh (no index, free
+  descriptor or chain of the old client survives) and sets the device up again for the next
+  client.
+- **Restart.** `devd` restarts a crashed driver (D2: DMA quarantine first, the device reset
+  before bus mastering). `netd` sees `/dev/net0`'s connection close, marks the link down, keeps
+  its sockets, reopens the node when the driver publishes again, and carries on. TCP retransmits
+  cover the frames lost in between. **(builder check) A new driver instance gets a new pool.**
+  Slots posted to the dead instance stay pinned on its DMA object, and the device may write into
+  them until that object's quarantine ends (X9), which can come after `netd` sees the close. So
+  `netd` closes its handle to the old pool's memory object and unmaps it at once, and never
+  reads or reuses it (its mapping would keep it alive; the kernel frees it when its last pin
+  goes, M5). It makes and lends a fresh pool to the next
+  instance, whose `AttachPool` can only succeed after the old DMA object is gone (`devd` creates
+  the next DMA object first, `Busy` until then, D2/D5).
+- **Host-testable core.** A pure crate `crates/sumi-netdev` [builder: name] holds the queue
+  and slot bookkeeping over a fake device, in the pattern of `crates/sumi-blk` (fake physical
+  memory, a fake device walking the real queue, out-of-order and bogus completions). The feature
+  helpers private to `virtio-blk` (`offered_features`, `accept_features`) become methods of
+  `sumi_rt::driver::VirtioCommon`, the register access they need lives there [ruling, revised
+  while planning]. `virtio-net` uses them; moving `virtio-blk` and `virtio-gpu` onto them is a
+  follow-up, left out so this branch does not touch the drivers other sessions work on.
+
+### 5.2 The stack: `netd`
+
+- **A `std` service** (`user-std/netd`) under its own supervisor node, with smoltcp vendored
+  under `third_party/smoltcp/` at one release, byte for byte, with a `SUMI.md` (0BSD licence;
+  same rules as T7) [ruling]. `default-features = false` with `proto-ipv4`, `proto-dhcpv4`,
+  `socket-tcp`, `socket-udp`, `socket-icmp`, `socket-dhcpv4`, `medium-ethernet`, `alloc`.
+- **Its view** keeps `/dev/net0` and nothing else of `/dev`; `sumi-config` refuses any other
+  view that keeps `/dev/net0`, as it does for `/dev/blk0` (R81). It publishes `/svc/net` (open
+  to sessions) and `admin:/admin/net` (only `privd`'s view keeps it, as `/admin/devices`).
+- **Interfaces.** `lo` (127.0.0.1/8, smoltcp loopback) and one per frame device, named after its
+  node: `/dev/net0` → `net0` [ruling]. Static config, routes and DHCP per interface.
+- **One poll loop**, single-threaded [builder: threads], driven by a port: the driver channel,
+  each socket's control channel and stream ends, and a smoltcp timer deadline. Each turn: drain
+  received frames into smoltcp, move bytes between smoltcp sockets and client streams while room
+  allows, poll smoltcp, transmit, re-arm. Nothing blocks on a client: a full client stream stops
+  that socket's receive window, never the loop (N5's rule for `nsd`, applied here).
+- **DHCP** [decided]: smoltcp's DHCPv4 client on `net0` when `/etc/net.conf` says `dhcp` (the
+  default). It installs the address, gateway and DNS servers, renews, and on loss removes them.
+  `/etc/net.conf` [ruling on format: `key = value` lines like `console.conf`]:
+  `net0 = dhcp` or `net0 = static 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3`. If DHCP gets no
+  answer for 10 s and a static fallback is written, it is used until DHCP answers. `/etc` is
+  Kura's, so `netd` starts after `kurafsd`, in the second stage of `services.conf`.
+- **Restart.** If `netd` ends, every socket's channel and stream get peer-closed: clients see a
+  reset connection. Its supervisor restarts it; it reopens `/dev/net0` (the driver's single-client
+  rule lets the new instance in once the old channel is gone).
+
+### 5.3 Sockets as handles [decided shape; builder wire format]
+
+- **The client creates and pays (builder check) [ruling].** The kernel charges a stream to the
+  job that created it (C6) and a channel's queued messages to the job that created the channel
+  (C5). So every per-socket kernel object is created by the client and one end handed to `netd`:
+  `netd`'s job never pays for a client's buffers, and a client that never reads fills only its
+  own job. `netd`'s own per-app counts (below) bound only what lives in `netd`'s heap (smoltcp's
+  socket buffers, its tables).
+- **Opening.** A client creates a channel, opens `/svc/net` and sends `Socket { kind, server_end }`
+  with kind `TcpStream`, `TcpListener`, `Udp` or `Echo`. `netd` serves `server_end` as the
+  socket's control channel, for the opener's app (the stamp). Closing it closes the socket.
+- **TCP: two streams, one per direction (builder check).** On `Connect { addr, port }` the client
+  passes the far ends of two streams it created: one `netd` writes what arrived into (the client
+  keeps its read end) and one the client writes what to send into (`netd` keeps its read end).
+  Each end is narrowed to its one direction at once, as `std`'s pipes are (C6). Then a socket
+  really is a pair of pipe ends. `netd` checks every end it is handed: a stream, the one
+  direction it needs (rights exact), and the two ends of two different streams, so a client
+  cannot make `netd` write into a stream it reads itself:
+  - the peer's FIN: `netd` closes its write end once every received byte is in the ring, and the
+    client reads end of input (`Ok(0)`);
+  - the client's `shutdown(Write)` or `close`: the client closes its write end, and `netd` sends
+    FIN once it has drained the ring;
+  - a reset, refusal or timeout: `netd` first queues an `Error { kind }` event on the control
+    channel, then closes its stream ends. **It never closes them before the event is queued**
+    (quality review): if the write fails (the channel's queue full, C1, or the client's job at
+    its limit, C5), `netd` keeps the ends open and writes again later: after `ShouldWait` (the
+    queue full) when the channel is writable again, after `NoMemory` on a backoff timer (once a
+    second, beside smoltcp's own deadline), so the loop never spins on it. `PeerClosed` on that
+    write ends the socket at once. A client that never drains its channel only holds its own
+    socket open, at a cost in memory, not in `netd`'s time (NET6).
+  - the client library drains every queued control message into one error state per socket,
+    kept apart from replies (events have txid 0) and shared by every handle of that socket
+    (`try_clone`). A reader that meets end of input, or a writer that meets `PeerClosed`, drains
+    the channel without waiting and looks at that state: an `Error` turns it into
+    `ConnectionReset` (or `ConnectionRefused`, `TimedOut`), and nothing there means a clean end.
+    Because the event is queued before the ends close, it is always there by then. Reads and
+    writes still wait on the stream alone. The state is per process: a socket handed to
+    another process (a child) has its own, and if one drains the `Error` the other sees a
+    clean end. Phase 11 hands no socket on; the POSIX layer (phase 13) revisits this.
+  - **Cost:** each stream allocates both 64 KiB rings, so two streams hold 256 KiB, half of it
+    idle. Milestone 2 adds a `stream_create` flag for a one-way stream that allocates only the
+    ring it uses (a small kernel change with its own test and an update of C6) [ruling]. Cost if
+    wrong: 128 KiB more per socket, charged to the client.
+- **Accept** works the same way: the client sends `Accept { control_end, rx_end, tx_end }` with
+  the objects of the new socket, and `netd` answers with the peer's address once a connection
+  is there.
+- **Listeners.** `Bind { addr, port }`, `Listen { backlog }`, then `Accept` as above.
+- **UDP and echo.** Datagrams travel as messages on the control channel (`SendTo { addr, port,
+  bytes }`, `Received { addr, port, bytes }`, at most 64 KiB each, C1). `Echo { addr, id, seq,
+  payload }` sends an ICMP echo request; replies with that id come back as messages. No socket
+  ever sees or sends a raw frame or a raw IP packet. A UDP socket without a listen grant
+  accepts datagrams only from an address and port it has sent to (as a stateful firewall
+  does): DNS, `send_to` then `recv_from`, and `std`'s patterns work, and nothing outside
+  reaches it first (D3, NET4). `Connect` on a UDP socket narrows that to its one peer. A socket
+  bound with a listen grant takes datagrams from any sender (spec review). smoltcp's UDP socket
+  takes any sender, so `netd` keeps the peers per socket itself: at most the 64 most recent,
+  counted in the app's heap share (NET6).
+- **Options and queries.** `LocalAddr`, `PeerAddr`, `SetNoDelay`, `SetKeepAlive`, `SetTtl`,
+  receive and send buffer sizes within the app's limit [builder: the set `std::net` needs].
+- **Limits per app** [ruling; numbers builder]: open sockets (e.g. 256 per app, a total cap), and
+  buffer memory charged to the app's allowance; over the limit is `NO_MEMORY`/`BUSY`, never a
+  stall of `netd`. Counted by the stamp's app, as every other service counts.
+- **Ephemeral ports** 49152–65535, random start (`random_get`).
+
+### 5.4 Who may do what (D3) [decided; mechanics ruling]
+
+| Action | Needs |
+|---|---|
+| Open a socket, connect out, send UDP, echo | `/svc/net` in the view (every session today; leave it out to narrow a program) |
+| Listen (TCP) or bind a fixed UDP port on 127.0.0.1 | nothing more |
+| Listen or bind a fixed port on `net0`'s address or on 0.0.0.0 | a **listen grant** for that protocol and port |
+| Change interface settings, routes, DNS servers, DHCP | a **configure grant**, or the `/admin/net` node |
+| Read status (`net`, `ifconfig`, `net sockets` for one's own app) | `/svc/net` |
+| List every app's sockets | the `/admin/net` node or a grant (as `ps -a`, A6) |
+
+- **Binding 0.0.0.0 without a grant is refused** (`ACCESS_DENIED`) rather than silently bound to
+  loopback only [ruling]: the program learns at once why outsiders cannot reach it. Cost if
+  wrong: programs that bind 0.0.0.0 by default need a flag to bind 127.0.0.1.
+- **A grant** is what `devd`'s restart grant is (D6): a channel `netd` serves, made through
+  `/admin/net`'s `Grant { action, app }`, counted for the app that will hold it, good only for
+  the named action and app, and gone when closed. Actions: `listen tcp:<port>`,
+  `listen udp:<port>` and `configure <iface>`. A listener opened through a listen grant lives
+  as long as its socket; the grant may be kept to listen again (a server restarting its
+  listener) until it is closed [ruling].
+- **People** get grants from `privd`, which gains the actions `net.listen <proto>:<port>` and
+  `net.configure <iface>` (box lines "allow listening on tcp port 8080", "change the network
+  settings of net0"), decided by policy and the admin box like every other `privd` action (A6).
+  The tools ask `privd` themselves, as `devctl restart` does; no `sudo` is needed [ruling].
+- **Services** get listen grants from config: a `net_listen = tcp:22` key in a `[service]`
+  section; the supervisor asks for the grant through a scope-holder connection to `/admin/net`
+  and hands it to the service at start as a startup handle [builder: who holds the connection;
+  the rule is that only configured services get one]. Phase 11 ships no listening service; a test
+  service exercises the key.
+- **No uid-0 check** anywhere: `netd` decides by the handle a request arrives on (a plain
+  `/svc/net` connection, a grant, or the admin node), never by the stamp's uid (N10).
+- **Inbound with no listener** is answered with RST (TCP) or dropped (UDP); nothing listens on
+  `net0` by default.
+
+### 5.5 DNS: `dnsd`
+
+- A `std` service (`user-std/dnsd`), an ordinary `netd` client opening a UDP socket per query (so each query has a random source
+  port, NET9), publishing
+  `/svc/dns`. Request `Resolve { name }` → up to 16 IPv4 addresses and a TTL, or `NOT_FOUND`,
+  `TIMED_OUT`. Reverse lookup is left out [ruling].
+- **Sources, in order:** `/etc/hosts` (re-read when it changes [builder: on each miss after a
+  stat]), the cache (bounded, TTL-respecting, negative answers for 30 s), then the servers
+  `netd` reports (it asks `/svc/net` for the current configuration and watches for changes).
+- **Untrusted replies.** A reply must match the query's id, name and server; ids and source
+  ports are random; names and compression pointers are bounded and loop-checked; a malformed
+  reply is dropped. The parser is host-tested with random input [builder: own parser or a
+  vendored no_std crate].
+- Limits per app on outstanding queries. `dnsd` holds no grant.
+
+### 5.6 Tools (D7)
+
+All in `user-std/tools`, using the client crate (§5.7) until `std::net` lands, then `std::net`
+where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it supports.
+
+- **`net`**: `net` (summary), `net if`, `net route`, `net dns`, `net sockets` (own app's;
+  `-a` every app's, through a grant), `net grants`. Changes: `net dhcp net0`, `net static net0
+  10.0.2.15/24 gateway 10.0.2.2 [dns …]`, `net up|down net0`, written to `/etc/net.conf` by
+  `netd` so they last [ruling].
+- **`ifconfig`**: the BSD/macOS subset: `ifconfig`, `ifconfig -a`, `ifconfig net0`,
+  `ifconfig net0 inet 10.0.0.5/24`, `ifconfig net0 inet 10.0.0.5 netmask 255.255.255.0`,
+  `ifconfig net0 up|down`, `ifconfig net0 dhcp`.
+- **`ping`**: `-c count`, `-i interval`, `-W timeout`, `-s size`; the usual summary.
+- **`nc`**: OpenBSD's subset: `nc host port`, `nc -l [addr] port`, `-u`, `-w timeout`, `-z`,
+  `-v`, `-N`.
+- **`host`**: `host name` prints its addresses.
+- **`fetch`**: FreeBSD's subset: `fetch URL` (to a file named after the URL), `-o file` (`-` is
+  stdout), `-q`, `-T timeout`; HTTP/1.1 only, redirects followed up to 5 times, `https://`
+  refused with a message naming phase 12.
+
+### 5.7 Client crate and `std::net`
+
+- **One client library** (builder check) [ruling]: the message codec in `sumi-proto` (host-tested),
+  the client (open, connect, listen, accept, datagrams, echo, resolve) in a new crate
+  `crates/sumi-net` [builder: name] that becomes **`std`'s fifth Sumi crate**. Its sysroot hash
+  and `CRATES` list in `xtask/src/std_toolchain.rs` grow by one, recorded in T2 and
+  `third_party/rust-std-sumi/SUMI.md`, as `sumi-elf` was added in phase 7.5b. Tools and `dnsd`
+  use the same crate until `std::net` lands, so there is one client, not two.
+- **`std::net`** in the `std` overlay: new files under
+  `third_party/rust-std-sumi/files/std/src/sys/net/...`, plus a **recorded patch** that selects
+  the Sumi backend where upstream chooses it (builder check: T2 forbids an overlay file from
+  replacing an upstream one, and today `net` is "unsupported", SUMI.md:240). `TcpStream` and `TcpListener` over a
+  control channel and a pair of stream ends (reads and writes reuse the existing stream code), `UdpSocket` over channel
+  messages, `lookup_host`/`ToSocketAddrs` through `/svc/dns`, timeouts, `set_nonblocking`,
+  `shutdown`, the address and option getters. Every new or changed overlay file is listed in
+  `SUMI.md` (T2).
+
+## 6. QEMU and the test profiles (D5)
+
+- **x86 QEMU args** (`xtask/src/qemu.rs`): `-netdev user,id=net0,<profile>` and
+  `-device virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7`; today no NIC flag is passed,
+  so q35 adds its default e1000e: the default NIC is switched off explicitly [ruling: by
+  defining our own `-netdev`/`-device` and checking with a boot that `devd` logs no unmatched
+  e1000e function]. Slot 0x7 is free (0x2, 0x3, 0x6 are taken).
+- **Check profile:** `restrict=on` (the guest reaches only slirp's own router, DHCP and DNS
+  forwarder, and the forwards a test names), plus `hostfwd=` and `guestfwd=` per test (e.g. a
+  host echo server reached as 10.0.2.100:7). No check depends on the internet.
+- **Run profile:** `cargo xtask run` gets outgoing access (no `restrict`).
+- **Boot checks** (each milestone adds its own; the plan names them): the raw-frame check of
+  milestone 1 (§8), DHCP and ping to 10.0.2.2, a loopback `nc` pair, DNS through slirp's
+  forwarder answered from a `guestfwd` fake server, a `fetch` from a host HTTP server behind a
+  forward, `std::net` round trips, a driver restart in mid-transfer.
+
+## 7. Invariants this phase adds (status **design** until built)
+
+The plan names the task that builds each; `docs/invariants.md` gets the entries as they land.
+
+- **NET1. Only `netd` holds the network device.** `/dev/net0` is kept by `netd`'s view alone
+  (`sumi-config` refuses any other keep of it, below it, of `/dev` or `/`), and the driver serves
+  one client at a time. The one exception (builder check) is a test configuration without `netd`,
+  where a node marked `raw_net = yes` may keep it, as `raw_disk = yes` is allowed only in a
+  configuration without `kurafsd` (`check_raw_disk`, crates/sumi-config/src/lib.rs).
+- **NET2. The device is untrusted input to `virtio-net`.** Regions fit their BARs, the used ring
+  is read at most a queue's worth per call, unknown heads are skipped, lengths are clamped, and
+  frames shorter than the header or longer than the slot are dropped and counted.
+- **NET3. A frame slot has one owner at a time.** A slot lent to the driver is neither read nor
+  written by `netd` until it comes back; a slot index or length out of range is refused and
+  changes nothing.
+- **NET4. Nothing outside the machine reaches a listener without a grant.** Listening or binding
+  a fixed port on any address but loopback needs a listen grant for that protocol and port;
+  0.0.0.0 without one is refused; with no listener, TCP answers RST. A UDP socket without a
+  grant takes datagrams only from addresses it has sent to (§5.3).
+- **NET5. `netd` decides by the handle a request arrives on, never by uid.** A plain `/svc/net`
+  connection, a grant, or the admin node; configure and every-app listing need the node or a
+  grant.
+- **NET6. No client can stall `netd` or take more than its app's share.** Every per-socket kernel
+  object is created, and so paid for, by the client; sockets and `netd`'s heap per app are bounded; a full client stream closes that socket's receive window and never
+  blocks the loop. A socket held open because its client does not drain its control channel
+  (§5.3) still counts toward its app's share until it closes.
+- **NET7. A driver restart keeps TCP connections; a `netd` restart resets every socket.**
+- **NET8. No socket sends or receives a raw frame or raw IP packet.** Echo is the only ICMP a
+  client can send, and only replies with its own id reach it.
+- **NET9. `dnsd` accepts only replies that match its query** (id, name, server, random source
+  port), and a malformed reply never panics it.
+
+## 8. Milestones
+
+1. **The `virtio-net` driver.** The shared feature helpers on `sumi_rt::driver::VirtioCommon` (§5.1); the pure driver
+   crate with a fake device; the frame protocol in `sumi-proto`; `user/virtio-net`; the
+   `drivers.conf` section; QEMU args and profiles. **Done when** under QEMU the driver comes up,
+   logs its MAC address, and a test program holding `/dev/net0` (in the services boot, which
+   has no `netd`, through `raw_net = yes`) sends an ARP request for 10.0.2.2 and receives slirp's
+   reply from 10.0.2.2; closing and reopening the node without a restart, and a driver restart
+   while receive slots are posted, both recover. Host tests cover bring-up, queues, slot ownership and hostile devices.
+2. **`netd`**: smoltcp vendored, interfaces, DHCP, the socket protocol (TCP, UDP, echo),
+   listen and configure grants, per-app limits, `privd`'s two actions. Done when a guest test
+   gets a lease, pings the gateway, and talks TCP over loopback and through a forward.
+3. **`dnsd`**: hosts, cache, resolver. Done when a name resolves through a fake server.
+4. **Tools**: `net`, `ifconfig`, `ping`, `nc`, `host`, `fetch`. Done with the success list of §1
+   (in the check profile against forwards; the owner tries `run` against the internet).
+5. **`std::net`**. Done when `std-rules`-style guest tests pass for TCP, UDP and lookup.
+
+## 9. Left to the builder
+
+Wire numbers and message layouts; crate names; slot size and pool size; queue depths; thread
+count in `netd`; the per-app numbers; the DNS parser's provenance; how the supervisor holds its
+`/admin/net` connection for `net_listen`; the exact `std::net` option set; ordering of tasks
+inside a milestone.
+
+## 10. Rulings to check (with their cost if wrong)
+
+- Feature set without offloads (§5.1): cost is throughput only.
+- Interface named `net0` after its node, not `eth0` (§5.2): cost is a rename.
+- Binding 0.0.0.0 without a grant is refused, not narrowed (§5.4): cost is a flag for programs
+  that bind 0.0.0.0 by default.
+- Tools ask `privd` for grants (as `devctl`), not `sudo` (§5.4): cost is wording; `sudo net …`
+  would also work if root's view kept `/admin/net`, which this design avoids.
+- Listen grants kept until closed (§5.4): cost is a server holding a grant longer than one
+  listener.
+- smoltcp vendored byte for byte (§5.2): cost is a larger tree; it matches T7 and T9.
