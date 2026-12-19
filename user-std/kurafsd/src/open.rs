@@ -68,7 +68,8 @@ const BIN_NODE: &str = "bin";
 /// The nodes of the tree its supervisor publishes: the sealed volume `sys` and its directory
 /// `bin` (phase 10 stage 4, Task 7), `/home` and the volumes `usr`, `applications` (Task 5),
 /// `etc` and `var`; each volume at its root.
-const TREE_NODES: [&str; 7] = ["sys", BIN_NODE, "usr", "applications", "home", "etc", "var"];
+pub(crate) const TREE_NODES: [&str; 7] =
+    ["sys", BIN_NODE, "usr", "applications", "home", "etc", "var"];
 
 /// Where a connection is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

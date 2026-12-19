@@ -34,6 +34,9 @@ sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 # The open allowance's measurement (`open.rs`'s host test) goes through the server's admission.
 [dev-dependencies]
 sumi-ns = { path = "../../crates/sumi-ns" }
+# Rescue mode's tests (6J-4b, `rescue.rs`) check each storage class against the rescue model's
+# access (`sumi_rescue::Access`); the service itself does not depend on it.
+sumi-rescue = { path = "../../crates/sumi-rescue" }
 
 # `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
 # does not know the value.

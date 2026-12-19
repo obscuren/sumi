@@ -2,7 +2,9 @@
 //! Kura partition opened read-write or, with `mount_read_only`, read-only (and then opted in to
 //! keeping its findings in memory), with bounded retries of a transient failure and the
 //! report of a start that gave no pool (6J-4a, `decide::next_step`), the files read from it,
-//! the homes made at start, and who gets Damage alerts (`privd`'s policy, `admins.rs`).
+//! the homes made at start, and who gets Damage alerts (`privd`'s policy, `admins.rs`). Rescue
+//! mode's start (6J-4b, [`mount_rescue`]): `/dev/blk0` opened without `WRITE` and the pool
+//! read-only with nothing replayed (`rescue::open_read_only`), with the same retries.
 
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -17,8 +19,9 @@ use sumi_rt::supervise::StatusName;
 use sumi_rt::{Handle, deadline_after, debug_format, debug_write, handle_close, ns};
 
 use crate::admins::Admins;
-use crate::blk::{BlkDisk, open_blk0};
+use crate::blk::{BlkDisk, Channel, NORMAL_BLK_FLAGS, RESCUE_BLK_FLAGS, open_blk0};
 use crate::decide::{NoPool, OPEN_TRIES, Replay, Step, next_step, opened};
+use crate::rescue::{RescueDisk, Served, open_read_only};
 
 const SECOND: u64 = 1_000_000_000;
 /// How long `/dev/blk0` may take to appear.
@@ -42,11 +45,16 @@ const SYSTEM_OWNER: Owner = Owner {
 };
 /// The end of the line a start that gave no pool logs (R96; 6J-4a).
 const UNTIL_RESCUE: &str = "nothing to log in to until the rescue console";
+/// The end of the line a rescue start that gave no pool logs (6J-4b).
+const NOTHING_TO_BROWSE: &str = "rescue: nothing to browse";
 /// The test argument's marker file (ruling R62), below the volume `var`.
 pub const TEST_MARKER: [&str; 3] = ["state", "kurafsd", "test-exit"];
 
 /// The disk the pool is on: the Kura partition of `/dev/blk0`.
 pub type PoolDisk = crate::device::Device;
+/// The disk a rescue pool is on: the Kura partition of `/dev/blk0`, opened without `WRITE`,
+/// below a disk that refuses every write (`rescue::ReadOnlyDisk`).
+pub type RescuePoolDisk = RescueDisk<BlkDisk<Channel>>;
 
 /// Nanoseconds since 1970 now (since boot if the wall clock was not read).
 pub fn now() -> u64 {
@@ -90,42 +98,7 @@ pub fn mount(log: Handle, read_only: bool) -> Result<Fs<PoolDisk>, StorageReport
     } else {
         Mode::ReadWrite
     };
-    let mut tries = 0;
-    let pool = loop {
-        let (no, why) = match open_disk_pool(mode) {
-            Ok(pool) => break pool,
-            Err(failed) => failed,
-        };
-        tries += 1;
-        let report = match next_step(no, tries) {
-            Step::Retry(ns) => {
-                sumi_rt::supervise::sleep(ns);
-                continue;
-            }
-            Step::Give(report) => report,
-        };
-        match report {
-            StorageReport::NoPool(_) => {
-                let _ = debug_format(
-                    log,
-                    format_args!("no Kura pool on blk0 ({why}); {UNTIL_RESCUE}"),
-                );
-            }
-            StorageReport::Stopped(cause) => {
-                let _ = debug_format(
-                    log,
-                    format_args!(
-                        "blk0: {why}; storage stopped ({}, {tries} of {OPEN_TRIES} tries); \
-                         {UNTIL_RESCUE}",
-                        cause.word()
-                    ),
-                );
-            }
-            // Not given by `classify`.
-            StorageReport::Pending | StorageReport::Mounted(_) => {}
-        }
-        return Err(report);
-    };
+    let pool = open_with_retries(log, UNTIL_RESCUE, || open_disk_pool(mode))?;
     let n = pool.last_commit();
     let ro = if pool.mode() == Mode::ReadOnly {
         ", read-only"
@@ -146,10 +119,72 @@ pub fn mount(log: Handle, read_only: bool) -> Result<Fs<PoolDisk>, StorageReport
     Ok(fs)
 }
 
+/// What `open` gives, tried again a bounded number of times while it fails transiently
+/// (`decide::next_step`); else the report of the start that gave no pool, its cause logged
+/// once, the line ending with `until`.
+fn open_with_retries<P>(
+    log: Handle,
+    until: &str,
+    mut open: impl FnMut() -> Result<P, (NoPool, String)>,
+) -> Result<P, StorageReport> {
+    let mut tries = 0;
+    loop {
+        let (no, why) = match open() {
+            Ok(pool) => return Ok(pool),
+            Err(failed) => failed,
+        };
+        tries += 1;
+        let report = match next_step(no, tries) {
+            Step::Retry(ns) => {
+                sumi_rt::supervise::sleep(ns);
+                continue;
+            }
+            Step::Give(report) => report,
+        };
+        match report {
+            StorageReport::NoPool(_) => {
+                let _ = debug_format(log, format_args!("no Kura pool on blk0 ({why}); {until}"));
+            }
+            StorageReport::Stopped(cause) => {
+                let _ = debug_format(
+                    log,
+                    format_args!(
+                        "blk0: {why}; storage stopped ({}, {tries} of {OPEN_TRIES} tries); \
+                         {until}",
+                        cause.word()
+                    ),
+                );
+            }
+            // Not given by `classify`.
+            StorageReport::Pending | StorageReport::Mounted(_) => {}
+        }
+        return Err(report);
+    }
+}
+
+/// Rescue mode's pool (6J-4b; `rescue.rs`): `/dev/blk0` opened without `WRITE`, its Kura
+/// partition's pool opened read-only with no guard replay, purge resume or repair, with the
+/// normal start's bounded retries, `rescue: pool on blk0 at commit {n}, read-only`; else the
+/// report, its cause logged once.
+pub fn mount_rescue(log: Handle) -> Result<Served<RescuePoolDisk>, StorageReport> {
+    let pool = open_with_retries(log, NOTHING_TO_BROWSE, || {
+        let channel = open_blk0(BLK_WAIT_NS, RESCUE_BLK_FLAGS)
+            .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
+        let disk = BlkDisk::open(channel).map_err(|why| (NoPool::Disk, why))?;
+        open_read_only(disk).map_err(|r| (r.why, r.words))
+    })?;
+    let n = pool.last_commit();
+    let _ = debug_format(
+        log,
+        format_args!("rescue: pool on blk0 at commit {n}, read-only"),
+    );
+    Ok(Served::new(pool))
+}
+
 /// The pool on `/dev/blk0`'s Kura partition, in `mode`; else why not, with words for the
 /// log (`decide::classify` decides what that means).
 fn open_disk_pool(mode: Mode) -> Result<Pool<PoolDisk>, (NoPool, String)> {
-    let channel = open_blk0(BLK_WAIT_NS)
+    let channel = open_blk0(BLK_WAIT_NS, NORMAL_BLK_FLAGS)
         .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
     let mut disk = BlkDisk::open(channel).map_err(|why| (NoPool::Disk, why))?;
     let (start, len) = match gpt::find(&mut disk, &KURA_POOL_TYPE) {

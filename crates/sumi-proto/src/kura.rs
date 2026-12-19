@@ -37,6 +37,7 @@ pub mod notice;
 mod op;
 mod page;
 pub mod recovery;
+pub mod rescue;
 pub use alert::{ALERT, Alert, Wait, Wake};
 pub use notice::{NOTICE, Notice};
 use op::OPS;

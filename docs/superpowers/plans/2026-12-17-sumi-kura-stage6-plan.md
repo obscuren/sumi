@@ -759,6 +759,95 @@ Gaps: `init` does not ask yet (6J-5); the in-process retries have no
 guest test; a failure after the open (homes on a failed pool, the loop)
 still exits 5 and restarts.
 
+6J-4b rescue mode (recovery spec "Entry and trust", "Admission before
+root selection" and "Storage report"; R01, K9, K-R2): `kurafsd rescue`
+starts the storage service for the rescue console without changing the
+disk. `rescue` is a word alone (`decide::start_args`): with any other
+word, a test argument included, it is a bad argument (exit 2), and a word
+that only looks like it is the test arguments' error. The mechanism is the
+argument because `services.conf` already passes one (`args =`): 6J-5
+gives `init` a service entry of its own for it. `/dev/blk0` is opened
+without `WRITE` (`blk::open_blk0` now takes the flags, named
+`blk::RESCUE_BLK_FLAGS` (none) and `blk::NORMAL_BLK_FLAGS` (`WRITE`); the
+driver refuses a write on such a client), and `rescue::ReadOnlyDisk`
+refuses and counts every write and flush (`Io`) below the engine, from
+before the partition table is read; the count is shared, so an open that
+failed still reports it (`rescue::Refused::denied`). `rescue::open_read_only` reads the table and the Kura
+partition as a normal start does and opens the pool `ReadOnly`:
+`purge::resume` is never called, so there is no guard replay, no purge
+resume, no repair, no maintenance and no commit. A guard that is not clear
+keeps the pool closed (`decide::opened` with `Replay::NotRun`:
+`Stopped(ActiveGuard)`, Stopped access); every other failure is
+`decide::classify`'s after the same bounded retries
+(`mount::open_with_retries`, now shared with the normal start, whose lines
+are unchanged; rescue's end `rescue: nothing to browse`), so an uncertain
+disk (unreadable, a damaged table, no label, an unsupported pool) is read
+no further. With a pool it serves `conn::Rescue` over `rescue::Served`
+(`rescue: pool on blk0 at commit {n}, read-only`): its supervisor may
+publish only the tree nodes and `storage` (`rescue::rescue_node`; `admin`
+and `control` are `NOT_FOUND`); every connection is confined
+`dir::Access::ReadOnly`, so a write flag at an open and every request but
+`READ_DIR`, `STAT` and `READ` answer `ACCESS_DENIED` (the server refuses
+write flags first: `rescue::OPEN_FLAGS` is `NODE | DIRECTORY`); reads are
+F1's; and a storage connection opens no service, limited or desktop
+volume (`ACCESS_DENIED`), so there are no per-user mounts. Without a pool
+it serves `report::Unmounted::rescue`: the stopped state, with the status.
+It makes no home, reads no policy, keeps no versions, raises no alert and
+commits nothing; `STOP` exits 0. The wire: `kura::rescue::STATUS`
+(0x1129, the `kura` range's next after `ALERT`), the request `GetStatus` a
+bare header on a storage connection (no handles), the answer
+`RescueStatus` 28 fixed bytes: the storage class as `StartupState` gives
+it (never `Pending`), a mounted byte, the pool's UUID, the commit of the
+root it opened (the "generation": a commit number can recur after a
+rewind, so it names the root for display, never a confirmation) and a
+read-only byte; a pool exactly with `Mounted`, else 26 zero bytes; every
+other byte string, a non-`OK` status or a byte more is `BAD_MESSAGE`.
+`StartupState` answers the same class there. A mount's class is its health
+from its recorded evidence, not `ReadOnly` for the mount
+(`Fs::recorded_state`, new in `sumi-kurafs-serve`: `Fs::state` without the
+read-only mount and warning), so a healthy pool gets `sumi-rescue`'s
+Admitted access, as the model expects of a rescue that opens read-only.
+Tests: `sumi-proto` `kura::tests::rescue` (6: the ordinal and the bare
+request, every class in fixed bytes, a pool exactly with `Mounted`, zero
+bytes and strict flags, all 65 536 class pairs, malformed answers);
+`kurafsd` `rescue::tests` (7, every one on a device that fails the test on
+any write or flush: the disk guard refuses and counts, and its count
+outlives it; a healthy mount is read-only and a session of reads writes
+nothing with nothing refused below the engine, every change through the
+view is `ACCESS_DENIED`, only the rescue nodes publish, the storage
+connection's answers, a genuine interrupted purge is left resumable and
+stops with no write even tried, and each class against
+`sumi_rescue::Access`, a dev-dependency, with no failed open trying a
+write), `decide::tests::rescue_is_a_word_alone` and
+`blk::tests::rescue_opens_blk0_without_write_and_a_normal_start_with_it`;
+`sumi-kurafs-serve`
+`management::maintenance::tests::degraded::a_failed_pool_is_stopped_by_its_state_and_its_record`
+(a failed pool is `Stopped` to `state` and `recorded_state`, with or
+without the read-only warning; a read-only mount is `Healthy` recorded; a
+degraded pool stays `Degraded` recorded under the warning). 22 mutants (the disk guard's
+write and flush passed on or dropped, a writable open, a replayed guard,
+no confinement, no intercept, any node, `admin` as a rescue node, a write
+open flag, storage opens `UNSUPPORTED`, a handle on `GetStatus`, health
+from the mount mode, the read-only byte, three of the argument rule, the
+rescue no-pool node rule and its status in a normal start, and three of the
+wire's rules) all fail them. Of 7 later ones (the verifier's gaps): a
+guard replay before the read-only open whose writes the disk guard
+refuses, each flag constant's write bit flipped (3), `recorded` without
+its failed arm and `recorded_state` as `state` all fail them; `state`
+without its failed guard survives, equivalent: a read-only pool does not
+fail through the library's public calls, so a failed pool is always
+read-write. That `mount.rs` passes the named flags is guest-only. Not built: `init` does not start it yet
+(6J-5: a service entry with `args = rescue` that publishes the tree nodes
+under `/pool` and keeps `storage` in `init`'s view), and the menu does not
+exist yet (6J-7). Gaps: the contract's passwordless read of every safely
+readable volume, `/pool/var/private/accountd` included, is not built: F1
+still decides each read, no service volume is published, and the
+console's identity is for 6J-5 to 6J-7; no guest run; a pool that reads
+but would refuse a writable open (an unknown `ro_compat` bit, an exhausted
+ledger) reports its recorded health, so 6K–6M's writers must refuse it at
+their own writable open; `GET_SNAPSHOT` is refused, so nothing on `/pool`
+runs.
+
 ### Owner rulings 2026-12-19 (6J–6M questions)
 
 "Use the defaults for anything not answered." Answers, with the default

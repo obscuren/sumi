@@ -1,0 +1,398 @@
+//! Rescue mode (6J-4b; recovery spec "Entry and trust", "Admission before root selection" and
+//! "Host and guest ordering"), host-compiled: `kurafsd rescue` opens the pool read-only and
+//! never writes, so the rescue console can look at a disk without changing it.
+//!
+//! - **The device.** `/dev/blk0` is opened without `WRITE` (`mount::mount_rescue`, with
+//!   `blk::RESCUE_BLK_FLAGS`), so the driver refuses every write itself (`sumi-blk`:
+//!   `ACCESS_DENIED` for a client not opened with it). Below the engine every write and flush
+//!   is refused again by [`ReadOnlyDisk`] (`Io`), which wraps the device before its partition
+//!   table is read and counts what it refused, an open that failed included
+//!   ([`Refused::denied`]).
+//! - **The pool** ([`open_read_only`]). The partition table and the Kura partition as a normal
+//!   start reads them, then `Pool::open` in `Mode::ReadOnly`: no purge guard replay
+//!   (`purge::resume` is never called), no purge resume, no repair, no maintenance and no
+//!   commit. A pool whose guard is not clear does not open (the engine refuses it read-only),
+//!   which is `Stopped(ActiveGuard)` (`decide::opened` with `Replay::NotRun`): nothing is
+//!   served. Every other failure is classified as a normal start's (`decide::classify`), and
+//!   an uncertain disk (unreadable, a damaged table, no label, an unsupported pool) is read no
+//!   further.
+//! - **The view** ([`Served`]). Only the tree's nodes (`sys`, `bin`, `usr`, `applications`,
+//!   `home`, `etc`, `var`) and the storage node are published ([`rescue_node`]); there is no
+//!   homes node and no control node, and a storage connection opens no service, limited or
+//!   desktop volume (`ACCESS_DENIED`), so there are no per-user mounts. Every connection is
+//!   confined read-only (`dir::Access::ReadOnly`): an open asking a write flag and every
+//!   request but `READ_DIR`, `STAT` and `READ` (and `CONFINE` to read-only) answer
+//!   `ACCESS_DENIED`; the server refuses write flags first ([`OPEN_FLAGS`]). Reads are F1's
+//!   as in a normal start (the identity each connection was opened with).
+//! - **The status.** On a storage connection `StartupState` answers the storage class and
+//!   `kura::rescue::GetStatus` the [`RescueStatus`]: the class, the pool's UUID and commit,
+//!   and that it is mounted read-only. A mounted pool's class is its health from its
+//!   recorded evidence (`Fs::recorded_state`), not `ReadOnly` for the mount, so the rescue
+//!   model gives it the access of its health (`sumi_rescue::Access`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sumi_kurafs::format::history::fence_blocks;
+use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
+use sumi_kurafs::{BLOCK, Disk, DiskError, Mode, Partition, Pool};
+use sumi_kurafs_serve::Fs;
+use sumi_proto::dir::{self, Entry, ReadDir, ReadDirReply};
+use sumi_proto::file::{self, READ_MAX, Read, ReadReply, Stat, StatReply};
+use sumi_proto::header::{HEADER_LEN, Header, set_txid};
+use sumi_proto::kura::rescue::{self, GetStatus, Mount, RescueStatus};
+use sumi_proto::storage::{
+    OPEN_DESKTOP, OPEN_LIMITED, OPEN_STORAGE, REPORT_LEN, STARTUP_STATE, StorageReport,
+};
+use sumi_proto::{BAD_MESSAGE, NOT_FOUND, Status, UNSUPPORTED, from_error, kind};
+use sumi_ramfs::{heap_room, needs_heap_room};
+
+use crate::decide::{NoPool, Replay, opened};
+use crate::open::{At, Conn, OpenArgs, STORAGE_NODE, TREE_NODES};
+use crate::report::{mounted, startup_state};
+
+/// The open flags the rescue handler honours: no write flag (`dir::WRITE_FLAGS`), so the
+/// server refuses an open that asks one with `ACCESS_DENIED` before the handler sees it.
+pub const OPEN_FLAGS: u32 = dir::NODE | dir::DIRECTORY;
+
+/// What rescue answers every change with: the kernel's `AccessDenied`, as a read-only
+/// confinement and a read-only pool do.
+pub fn denied() -> Status {
+    from_error(sumi_abi::Error::AccessDenied)
+}
+
+/// A disk that only reads: every write and flush is refused (`Io`) and counted, never passed
+/// on (module docs). The second boundary below the read-only mount, as the engine's
+/// offline inspection keeps one (`sumi_kurafs::health`). The count is shared with whoever
+/// holds [`ReadOnlyDisk::counter`], so it outlives a disk an open that failed dropped.
+pub struct ReadOnlyDisk<D> {
+    inner: D,
+    denied: Arc<AtomicU64>,
+}
+
+impl<D: Disk> ReadOnlyDisk<D> {
+    pub fn new(inner: D) -> Self {
+        ReadOnlyDisk {
+            inner,
+            denied: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// How many writes and flushes were refused (the tests read it: a rescue mount's engine
+    /// never even tries).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn denied(&self) -> u64 {
+        self.denied.load(Ordering::Relaxed)
+    }
+
+    /// The shared count of refused writes and flushes ([`ReadOnlyDisk::denied`]'s).
+    fn counter(&self) -> Arc<AtomicU64> {
+        self.denied.clone()
+    }
+
+    fn refuse(&mut self) -> Result<(), DiskError> {
+        // 2^64 refusals cannot happen: the count never wraps back to zero.
+        self.denied.fetch_add(1, Ordering::Relaxed);
+        Err(DiskError::Io)
+    }
+}
+
+impl<D: Disk> Disk for ReadOnlyDisk<D> {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        self.inner.read(off, buf)
+    }
+
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), DiskError> {
+        self.refuse()
+    }
+
+    fn flush(&mut self) -> Result<(), DiskError> {
+        self.refuse()
+    }
+}
+
+/// The disk a rescue pool is on: the Kura partition of the read-only device.
+pub type RescueDisk<D> = Partition<ReadOnlyDisk<D>>;
+
+/// Why a rescue open gave no pool ([`open_read_only`]).
+#[derive(Debug)]
+pub struct Refused {
+    /// What it means (`decide::classify` decides).
+    pub why: NoPool,
+    /// Words for the log.
+    pub words: String,
+    /// How many writes and flushes the read-only disk refused on the way, the failed open's
+    /// included (the tests read it: none, so no guard replay or purge resume was even tried).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub denied: u64,
+}
+
+/// The pool on `disk`'s Kura partition, opened read-only with nothing replayed (module docs);
+/// else why not ([`Refused`]).
+pub fn open_read_only<D: Disk>(disk: D) -> Result<Pool<RescueDisk<D>>, Refused> {
+    let mut disk = ReadOnlyDisk::new(disk);
+    let denied = disk.counter();
+    let refused = |why, words| Refused {
+        why,
+        words,
+        denied: denied.load(Ordering::Relaxed),
+    };
+    let (start, len) = match gpt::find(&mut disk, &KURA_POOL_TYPE) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Err(refused(NoPool::NoPartition, "no Kura partition".into())),
+        Err(GptError::NoGpt) => {
+            return Err(refused(
+                NoPool::Gpt(GptError::NoGpt),
+                "no partition table".into(),
+            ));
+        }
+        Err(e) => return Err(refused(NoPool::Gpt(e), format!("partition table: {e:?}"))),
+    };
+    let part = Partition::new(disk, start, len)
+        .map_err(|e| refused(NoPool::Partition, format!("Kura partition: {e:?}")))?;
+    // A damaged block at a purge guard is a guard that is not clear; no replay ran.
+    let guards = fence_blocks(part.size() / BLOCK as u64);
+    Pool::open(part, Mode::ReadOnly)
+        .map_err(|e| refused(opened(e, guards, Replay::NotRun), format!("pool: {e:?}")))
+}
+
+/// The status of a rescue start that mounted no pool, `report` (`decide::classify`'s).
+pub fn unmounted_status(report: StorageReport) -> RescueStatus {
+    RescueStatus {
+        storage: report,
+        pool: None,
+    }
+}
+
+/// Whether rescue publishes the node `name`: the tree's and the storage node, no other.
+pub fn rescue_node(name: &str) -> bool {
+    name == STORAGE_NODE || TREE_NODES.contains(&name)
+}
+
+/// The answer to the `GetStatus` request `msg`, which carried `handles` handles: `status`, or
+/// `BAD_MESSAGE` for a malformed request or one with handles (the caller closes them).
+pub fn get_status(
+    msg: &[u8],
+    handles: usize,
+    status: RescueStatus,
+) -> Result<RescueStatus, Status> {
+    GetStatus::decode(msg)?;
+    if handles != 0 {
+        return Err(BAD_MESSAGE);
+    }
+    Ok(status)
+}
+
+/// What rescue answers a request on a storage connection (`handles` handles, closed by the
+/// caller), with `status` what it found: the class for `StartupState`, `status` for
+/// `GetStatus` (either `BAD_MESSAGE` when malformed or carrying a handle), `ACCESS_DENIED` for
+/// a storage, limited or desktop open (no per-user mounts), else `UNSUPPORTED`.
+pub fn storage_answer(
+    header: &Header,
+    msg: &[u8],
+    handles: usize,
+    status: RescueStatus,
+) -> Result<Answer, Status> {
+    match header.ordinal {
+        STARTUP_STATE => startup_state(msg, handles, status.storage).map(Answer::Report),
+        rescue::STATUS => get_status(msg, handles, status).map(Answer::Status),
+        OPEN_STORAGE | OPEN_LIMITED | OPEN_DESKTOP => Err(denied()),
+        _ => Err(UNSUPPORTED),
+    }
+}
+
+/// A storage connection's answer that is not a bare status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// `StartupState`'s.
+    Report(StorageReport),
+    /// `GetStatus`'s.
+    Status(RescueStatus),
+}
+
+/// The whole reply to `header`: `answer`'s message, or a bare status.
+pub fn answer_bytes(header: &Header, answer: Result<Answer, Status>) -> Vec<u8> {
+    match answer {
+        Ok(Answer::Report(r)) => encoded(header, HEADER_LEN + REPORT_LEN, |b| r.encode(b)),
+        Ok(Answer::Status(s)) => encoded(header, rescue::MAX, |b| s.encode(b)),
+        Err(s) => status_bytes(header, s),
+    }
+}
+
+/// A bare status reply to `header`.
+pub fn status_bytes(header: &Header, status: Status) -> Vec<u8> {
+    let mut bytes = vec![0u8; HEADER_LEN];
+    // A header always fits its own length.
+    let _ = header.reply(status).encode(&mut bytes);
+    bytes
+}
+
+/// A whole reply with the request's `txid`: at most `len` bytes, written by `encode`; a status
+/// reply if it does not encode (as `conn.rs`'s `reply_with`).
+fn encoded(
+    header: &Header,
+    len: usize,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    match encode(&mut bytes) {
+        Ok(n) => {
+            bytes.truncate(n);
+            let _ = set_txid(&mut bytes, header.txid);
+            bytes
+        }
+        Err(s) => status_bytes(header, s),
+    }
+}
+
+/// Rescue makes no identity: nothing is created.
+fn no_ids() -> Result<[u8; 16], Status> {
+    Err(denied())
+}
+
+/// The handler state of a rescue mount (module docs): the read-only pool's tree and its
+/// connections, each confined read-only.
+pub struct Served<D: Disk> {
+    fs: Fs<D>,
+    conns: BTreeMap<u64, Conn>,
+    mount: Mount,
+}
+
+impl<D: Disk> Served<D> {
+    /// The view of `pool` (rescue opens it read-only; `Mount::read_only` says how it is).
+    pub fn new(pool: Pool<D>) -> Self {
+        let mount = Mount {
+            uuid: pool.uuid(),
+            commit: pool.last_commit(),
+            read_only: pool.mode() == Mode::ReadOnly,
+        };
+        Served {
+            fs: Fs::new(pool, mount.uuid, no_ids),
+            conns: BTreeMap::new(),
+            mount,
+        }
+    }
+
+    /// What rescue found: the pool's health from its recorded evidence, and the pool; once
+    /// the pool has failed, `Stopped(Failed)` and no pool.
+    pub fn status(&self) -> RescueStatus {
+        let storage = mounted(self.fs.recorded_state());
+        let pool = matches!(storage, StorageReport::Mounted(_)).then_some(self.mount);
+        RescueStatus { storage, pool }
+    }
+
+    /// An open (module docs): `open::open`'s, for the rescue nodes only, with the new
+    /// connection confined read-only, so a write flag below it is refused.
+    pub fn open(&mut self, open: &OpenArgs<'_>) -> Result<u32, Status> {
+        if open.from.is_none() && !rescue_node(open.path) {
+            return Err(NOT_FOUND);
+        }
+        let got = crate::open::open(&mut self.fs, &mut self.conns, open, || 0)?;
+        if let Some(c) = self.conns.get_mut(&open.conn) {
+            c.access = dir::Access::ReadOnly;
+        }
+        Ok(got)
+    }
+
+    /// The whole reply to the request `msg` (whose `header` decoded) on `conn`, with `handles`
+    /// handles (closed by the caller); `None` for a connection it does not know.
+    pub fn request(
+        &mut self,
+        conn: u64,
+        header: &Header,
+        msg: &[u8],
+        handles: usize,
+    ) -> Option<Vec<u8>> {
+        let status = self.status();
+        let c = self.conns.get_mut(&conn)?;
+        let node = match c.at {
+            At::Storage => {
+                return Some(answer_bytes(
+                    header,
+                    storage_answer(header, msg, handles, status),
+                ));
+            }
+            At::Tree(node) => node,
+            // A node connection only opens.
+            _ => return Some(status_bytes(header, UNSUPPORTED)),
+        };
+        if let Some(code) = c.access.intercept(*header, msg, handles) {
+            return Some(status_bytes(header, code));
+        }
+        let (kind, read, who) = (c.kind, c.read, c.who.clone());
+        if needs_heap_room(kind, header.ordinal)
+            && let Err(s) = heap_room()
+        {
+            return Some(status_bytes(header, s));
+        }
+        let fs = &mut self.fs;
+        Some(match (kind, header.ordinal) {
+            (kind::DIR, dir::READ_DIR) => match ReadDir::decode(msg)
+                .and_then(|r| fs.read_dir(node, &who, r.cursor, dir::READ_DIR_MAX))
+            {
+                Ok((names, next_cursor)) => {
+                    let reply = ReadDirReply {
+                        next_cursor,
+                        entries: names
+                            .iter()
+                            .map(|(name, kind)| Entry {
+                                kind: *kind,
+                                name: name.as_str(),
+                            })
+                            .collect(),
+                    };
+                    encoded(header, HEADER_LEN + 10 + dir::READ_DIR_MAX, |b| {
+                        reply.encode(b)
+                    })
+                }
+                Err(s) => status_bytes(header, s),
+            },
+            (_, file::STAT) => match Stat::decode(msg).and_then(|_| fs.stat(node)) {
+                Ok(st) => encoded(header, StatReply::LEN, |b| {
+                    StatReply {
+                        size: st.size,
+                        kind: st.kind,
+                        uid: st.uid,
+                        gid: st.gid,
+                        mode: st.mode,
+                        mtime_ns: st.mtime_ns,
+                        file_id: st.file_id,
+                        service_id: st.service_id,
+                    }
+                    .encode(b)
+                }),
+                Err(s) => status_bytes(header, s),
+            },
+            (kind::FILE, file::READ) => match Read::decode(msg) {
+                Ok(_) if !read => status_bytes(header, denied()),
+                Ok(r) => match fs.read(node, r.offset, (r.len as usize).min(READ_MAX)) {
+                    Ok(data) => encoded(header, HEADER_LEN + 4 + data.len(), |b| {
+                        ReadReply { bytes: &data }.encode(b)
+                    }),
+                    Err(s) => status_bytes(header, s),
+                },
+                Err(s) => status_bytes(header, s),
+            },
+            _ => status_bytes(header, UNSUPPORTED),
+        })
+    }
+
+    /// The connection `conn` closed.
+    pub fn closed(&mut self, conn: u64) {
+        self.conns.remove(&conn);
+    }
+
+    /// The pool back (tests: what its disk refused).
+    #[cfg(test)]
+    pub fn into_pool(self) -> Pool<D> {
+        self.fs.into_pool()
+    }
+}
+
+#[cfg(test)]
+mod tests;

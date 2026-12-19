@@ -180,8 +180,8 @@ impl StopCause {
 }
 
 impl StorageReport {
-    /// The outcome and detail bytes.
-    fn bytes(self) -> [u8; REPORT_LEN] {
+    /// The outcome and detail bytes (also `kura::rescue`'s, 6J-4b).
+    pub(crate) fn bytes(self) -> [u8; REPORT_LEN] {
         match self {
             Self::Pending => [PENDING, 0],
             Self::Mounted(m) => [MOUNTED, m as u8],
@@ -190,7 +190,8 @@ impl StorageReport {
         }
     }
 
-    fn from_bytes([outcome, detail]: [u8; REPORT_LEN]) -> Option<Self> {
+    /// The report of the outcome and detail bytes, `None` for any pair the table does not name.
+    pub(crate) fn from_bytes([outcome, detail]: [u8; REPORT_LEN]) -> Option<Self> {
         match outcome {
             PENDING if detail == 0 => Some(Self::Pending),
             MOUNTED => Mounted::from_byte(detail).map(Self::Mounted),

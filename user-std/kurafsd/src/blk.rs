@@ -17,7 +17,16 @@ use sumi_abi::{Error, Handle};
 use sumi_kurafs::{Disk, DiskError, SECTOR};
 use sumi_proto::block::{self, AttachVmo, Attached, DetachVmo, Flush, GetInfo, Info, Io};
 use sumi_proto::header::{HEADER_LEN, Header};
-use sumi_proto::{OK, Status};
+use sumi_proto::{OK, Status, dir};
+
+/// How a normal start opens `/dev/blk0` (`mount::open_disk_pool`): to write.
+#[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
+pub const NORMAL_BLK_FLAGS: u32 = dir::WRITE;
+/// How rescue mode opens `/dev/blk0` (6J-4b, `mount::mount_rescue`): with no flag, so the
+/// driver refuses its every write (`sumi-blk`: `ACCESS_DENIED` for a client not opened with
+/// `WRITE`), below the read-only disk (`rescue::ReadOnlyDisk`).
+#[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
+pub const RESCUE_BLK_FLAGS: u32 = 0;
 
 /// How long one block request may wait for its reply (item 47).
 pub const BLK_REQUEST_NS: u64 = 5_000_000_000;
@@ -279,7 +288,7 @@ pub use channel::{Channel, open_blk0};
 #[cfg(target_os = "sumi")]
 mod channel {
     use sumi_abi::{Error, Handle, rights};
-    use sumi_proto::{BUSY, NOT_FOUND, Status, UNAVAILABLE, dir};
+    use sumi_proto::{BUSY, NOT_FOUND, Status, UNAVAILABLE};
     use sumi_rt::{
         call, clock_get, deadline_after, handle_close, handle_duplicate, ns, vmo_create, vmo_read,
         vmo_write,
@@ -356,14 +365,17 @@ mod channel {
         }
     }
 
-    /// Opens `/dev/blk0` to write (it is not there yet while `devd` starts the driver, or
+    /// Opens `/dev/blk0` with `flags` (it is not there yet while `devd` starts the driver, or
     /// `BUSY` while the driver has not seen an earlier connection close), until `wait_ns` from
-    /// now: the status of the last try once the wait is over.
-    pub fn open_blk0(wait_ns: u64) -> Result<Channel, Status> {
+    /// now: the status of the last try once the wait is over. A normal start asks
+    /// [`NORMAL_BLK_FLAGS`](super::NORMAL_BLK_FLAGS) (`WRITE`); rescue mode (6J-4b) asks
+    /// [`RESCUE_BLK_FLAGS`](super::RESCUE_BLK_FLAGS) (nothing), so the driver refuses its every
+    /// write.
+    pub fn open_blk0(wait_ns: u64, flags: u32) -> Result<Channel, Status> {
         let end = deadline_after(wait_ns);
         let view = ns::root().ok_or(NOT_FOUND)?;
         let opened = loop {
-            match ns::open(view, "/dev/blk0", dir::WRITE, end) {
+            match ns::open(view, "/dev/blk0", flags, end) {
                 Ok((conn, _)) => break Ok(Channel { conn }),
                 Err(s)
                     if (s == NOT_FOUND || s == UNAVAILABLE || s == BUSY)
@@ -507,6 +519,15 @@ mod tests {
         assert!(f.closed.contains(&Handle(1)), "{:?}", f.closed);
         assert_eq!(f.attached.last().unwrap().1, Handle(f.made));
         assert!(f.calls.iter().all(|c| c.1 == BLK_REQUEST_NS));
+    }
+
+    /// 6J-4b: rescue mode opens `/dev/blk0` with no write flag, so the driver refuses its
+    /// every write; a normal start opens it to write. (The opens themselves, `mount.rs`, are
+    /// guest-only: they name these constants.)
+    #[test]
+    fn rescue_opens_blk0_without_write_and_a_normal_start_with_it() {
+        assert_eq!(RESCUE_BLK_FLAGS & dir::WRITE_FLAGS, 0);
+        assert_ne!(NORMAL_BLK_FLAGS & dir::WRITE, 0);
     }
 
     /// Item 47: a driver that closed the connection is `Gone`, for good: nothing is asked of

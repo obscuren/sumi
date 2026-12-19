@@ -1,7 +1,7 @@
 //! The serving loop (crate docs, items 3 to 6): one packet waited for, then the drain, the
 //! drain's commit and its `SYNC` replies, one maintenance or health turn and the history cut;
 //! on each tick the shown state fed to the pool alerts (K-I4); every exit 5 through [`fail`];
-//! `STOP`'s last commit; and the no-pool and stopped states (R96; 6J-4a).
+//! `STOP`'s last commit; the no-pool and stopped states (R96; 6J-4a); and rescue mode (6J-4b).
 
 use std::process::ExitCode;
 
@@ -132,6 +132,27 @@ fn handle(
 /// storage connection, every other request `IO`; its supervisor's publish opens accepted, so
 /// nothing hangs).
 pub fn serve_no_pool(log: Handle, outgoing: Handle, report: StorageReport) -> ExitCode {
+    serve_plain(log, outgoing, &mut conn::NoPool(Unmounted::new(report)))
+}
+
+/// Rescue mode (6J-4b; `rescue.rs`): the pool opened read-only with nothing replayed
+/// (`mount::mount_rescue`) and served read-only with `conn::Rescue`, or, without one, the
+/// rescue no-pool state (`Unmounted::rescue`), until a `STOP` or the port fails. Nothing is
+/// committed: a `STOP` exits 0 at once.
+pub fn serve_rescue(log: Handle, outgoing: Handle) -> ExitCode {
+    match crate::mount::mount_rescue(log) {
+        Ok(served) => serve_plain(log, outgoing, &mut conn::Rescue(served)),
+        Err(report) => serve_plain(log, outgoing, &mut conn::NoPool(Unmounted::rescue(report))),
+    }
+}
+
+/// Serves `handler` with no timer, commit or maintenance until a `STOP` (exit 0) or the
+/// port fails (exit 4): the no-pool, stopped and rescue states.
+fn serve_plain(
+    log: Handle,
+    outgoing: Handle,
+    handler: &mut impl sumi_rt::serve::Handler,
+) -> ExitCode {
     let Ok(port) = port_create() else {
         let _ = debug_write(log, "no port");
         return ExitCode::from(3);
@@ -141,7 +162,6 @@ pub fn serve_no_pool(log: Handle, outgoing: Handle, report: StorageReport) -> Ex
         return ExitCode::from(3);
     };
     server.set_log(log);
-    let mut handler = conn::NoPool(Unmounted::new(report));
     let own = sumi_rt::lifecycle::take();
     if let Some(h) = own
         && sumi_rt::lifecycle::watch(h, port, KEY_LIFECYCLE).is_err()
@@ -151,7 +171,7 @@ pub fn serve_no_pool(log: Handle, outgoing: Handle, report: StorageReport) -> Ex
     loop {
         match port_wait(port, WAIT_FOREVER) {
             Ok(packet) if stop_asked(own, port, &packet) => return ExitCode::SUCCESS,
-            Ok(packet) if server.owns(packet.key) => server.dispatch(&packet, &mut handler),
+            Ok(packet) if server.owns(packet.key) => server.dispatch(&packet, handler),
             Ok(_) => {}
             Err(e) => {
                 let _ = debug_format(log, format_args!("port failed: {e:?}"));

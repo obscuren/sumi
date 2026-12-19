@@ -2,7 +2,8 @@
 //! open a pool on `/dev/blk0` ends (rulings R73 and R96; 6J-4a): what it reports
 //! ([`classify`]: the no-pool state, or the stopped state with its cause), whether it tries
 //! again ([`next_step`]) and whether the open refused at a purge guard ([`opened`]); what the
-//! `SYNC`s of a drain are answered ([`sync_status`]); the test arguments ([`test_args`]).
+//! `SYNC`s of a drain are answered ([`sync_status`]); how it starts ([`start_args`]: normally
+//! with the test arguments, [`test_args`], or in rescue mode).
 
 use sumi_kurafs::gpt::GptError;
 use sumi_kurafs::{Error, OpenError};
@@ -181,8 +182,36 @@ pub struct TestArgs {
     pub mount_read_only: bool,
 }
 
-/// `kurafsd`'s arguments: the test arguments, or why they are refused (it then logs that and
-/// exits with 2).
+/// The argument that starts rescue mode (6J-4b; `rescue.rs`): a word alone.
+pub const RESCUE_ARG: &str = "rescue";
+
+/// How `kurafsd` starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// The normal start, with its test arguments.
+    Normal(TestArgs),
+    /// Rescue mode (6J-4b): the pool read-only, nothing replayed or written, a read-only view
+    /// and the rescue status. `init` starts it with `args = rescue` in a service entry of its
+    /// own (6J-5); no test argument goes with it.
+    Rescue,
+}
+
+/// How `kurafsd` starts from its arguments: [`RESCUE_ARG`] alone is rescue mode; anything
+/// else is the normal start's [`test_args`]. `rescue` with any other word, in any place, is
+/// refused (it then logs that and exits with 2): a rescue start never takes a test argument,
+/// and a test argument never turns into a rescue start.
+pub fn start_args(args: &[String]) -> Result<Start, String> {
+    if args.iter().any(|a| a == RESCUE_ARG) {
+        return match args {
+            [_] => Ok(Start::Rescue),
+            _ => Err(format!("{RESCUE_ARG} takes no other argument: {args:?}")),
+        };
+    }
+    test_args(args).map(Start::Normal)
+}
+
+/// The normal start's arguments: the test arguments, or why they are refused (it then logs
+/// that and exits with 2).
 pub fn test_args(args: &[String]) -> Result<TestArgs, String> {
     let mut out = TestArgs::default();
     let mut words = args.iter();

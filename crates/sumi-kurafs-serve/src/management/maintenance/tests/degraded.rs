@@ -211,6 +211,51 @@ fn degraded_inputs_never_make_health_read_only() {
     assert_eq!((state, read_only), (PoolState::Degraded, false));
 }
 
+/// The recorded state (6J-4b: what `kurafsd`'s rescue mode, always mounted read-only, reports
+/// as the pool's health) is the state without the read-only mount or warning: a read-only
+/// mount of a healthy pool is `ReadOnly` to `state` and `Healthy` recorded, and a degraded
+/// pool stays `Degraded` recorded under the warning. A failed pool is `Stopped` to both, with
+/// or without the warning. (A read-only pool does not fail through the library's public
+/// calls, so the failed arms are reached on a read-write mount.)
+#[test]
+fn a_failed_pool_is_stopped_by_its_state_and_its_record() {
+    let (mut fs, disk, v, f) = fresh(1);
+    assert_eq!(
+        (fs.state(), fs.recorded_state()),
+        (PoolState::Healthy, PoolState::Healthy)
+    );
+    let mut ro = mount(&disk, Mode::ReadOnly);
+    assert_eq!(
+        (ro.state(), ro.recorded_state()),
+        (PoolState::ReadOnly, PoolState::Healthy)
+    );
+    ro.set_read_only_warning(true);
+    assert_eq!(
+        (ro.state(), ro.recorded_state()),
+        (PoolState::ReadOnly, PoolState::Healthy)
+    );
+    drop(ro);
+    disk.disk.borrow_mut().arm_cut_after(0);
+    fs.pool_mut().write(v, f, 0, b"x", NOW).unwrap();
+    assert!(fs.pool_mut().commit(NOW).is_err());
+    assert!(fs.pool().is_failed() && fs.pool().mode() == Mode::ReadWrite);
+    assert_eq!(
+        (fs.state(), fs.recorded_state()),
+        (PoolState::Stopped, PoolState::Stopped)
+    );
+    fs.set_read_only_warning(true);
+    assert_eq!(
+        (fs.state(), fs.recorded_state()),
+        (PoolState::Stopped, PoolState::Stopped)
+    );
+    let (mut degraded, ..) = refused();
+    degraded.set_read_only_warning(true);
+    assert_eq!(
+        (degraded.state(), degraded.recorded_state()),
+        (PoolState::ReadOnly, PoolState::Degraded)
+    );
+}
+
 /// The two ways a transient fault outlives its repair: a commit drops the pending request
 /// (the queue binds the new cut), or the worker finds no source. Heal the copy first.
 fn transient(dropped: bool) -> (Fs<Device>, Device) {

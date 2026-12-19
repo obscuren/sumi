@@ -107,7 +107,8 @@
 //!    opens at its last good commit next time). A pool in RAM is not committed: `pool in RAM
 //!    dropped`, exit 0.
 //!
-//! **The test arguments** (`decide::test_args`, each at most once, in any order):
+//! **The test arguments** (`decide::test_args`, each at most once, in any order; never with
+//! `rescue`):
 //! - `exit_after_commit N` (ruling R62; the `kura` boot only): it exits with 0 right after its
 //!   N-th client sync commit (`stopping after commit {n} (test)`), armed only when the start made no
 //!   home and the marker file `var/state/kurafsd/test-exit` is absent; it makes that marker in
@@ -118,6 +119,19 @@
 //! - `mount_read_only`, a word alone (6I-10; the guest evidence of row I07): the pool is
 //!   opened `ReadOnly` (no maintenance recovery is resumed: a pool that needs one does not
 //!   open), `pool on blk0 at commit {n}, read-only`. Every change is refused.
+//!
+//! **Rescue mode** (`rescue`, a word alone, and no test argument with it; 6J-4b,
+//! `decide::start_args`, `rescue.rs`): for the rescue console. `/dev/blk0` is opened without
+//! `WRITE`, below a disk that refuses every write and flush, and the pool read-only with no
+//! purge guard replay, no purge resume, no repair, no maintenance and no commit; a guard that
+//! is not clear keeps the pool closed (`Stopped(ActiveGuard)`). It makes no home, reads no
+//! policy, keeps no versions and raises no alert. Its supervisor may publish only the tree's
+//! nodes and `storage` (no `admin`, no `control`); every connection is confined read-only, so
+//! every change answers `ACCESS_DENIED`, and a storage connection opens no volume. On a storage
+//! connection `StartupState` answers the class and `kura::rescue::GetStatus` the rescue status
+//! (class, pool UUID and commit, mounted read-only). Without a pool it serves as the stopped
+//! state does, with the status. `STOP` exits 0 at once. `init` does not start it yet: 6J-5
+//! gives it a service entry of its own with `args = rescue`.
 //!
 //! **A read-only mount** keeps its health findings in memory only (owner ruling 2026-12-19
 //! (b), design Q10): right after the open `Fs::observe_read_only_mount` opts in, so reads
@@ -150,6 +164,8 @@ mod mount;
 mod open;
 #[cfg(any(test, target_os = "sumi"))]
 mod report;
+#[cfg(any(test, target_os = "sumi"))]
+mod rescue;
 #[cfg(target_os = "sumi")]
 mod serve;
 mod versions;
@@ -166,11 +182,11 @@ fn main() -> std::process::ExitCode {
 
     use crate::cadence::Cadence;
     use crate::conn::Kurafsd;
-    use crate::decide::{TestArgs, test_args};
+    use crate::decide::{Start, TestArgs, start_args};
     use crate::maintenance::dispatch::Maintenance;
     use crate::mount::{TEST_MARKER, homes, mount, now, pool_file, read_clock};
     use crate::open::OPENS_PER_APP;
-    use crate::serve::{KEY_LIFECYCLE, Serving, run, serve_no_pool};
+    use crate::serve::{KEY_LIFECYCLE, Serving, run, serve_no_pool, serve_rescue};
     use crate::versions::VersionStore;
 
     let mut boot = bootstrap();
@@ -183,18 +199,23 @@ fn main() -> std::process::ExitCode {
     };
     let code = boot.take("code_authority");
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let TestArgs {
-        exit_after_commit: exit_after,
-        commit_interval_ns,
-        mount_read_only,
-    } = match test_args(&args) {
-        Ok(a) => a,
+    let start = match start_args(&args) {
+        Ok(start) => start,
         Err(why) => {
             let _ = debug_format(log, format_args!("{why}; not starting"));
             return ExitCode::from(2);
         }
     };
     read_clock(log);
+    let TestArgs {
+        exit_after_commit: exit_after,
+        commit_interval_ns,
+        mount_read_only,
+    } = match start {
+        Start::Normal(a) => a,
+        // Rescue mode (6J-4b): nothing of the normal start below runs.
+        Start::Rescue => return serve_rescue(log, outgoing),
+    };
     let mut fs = match mount(log, mount_read_only) {
         Ok(fs) => fs,
         Err(report) => return serve_no_pool(log, outgoing, report),

@@ -2,7 +2,8 @@
 //! What a connection reaches and as whom ([`Conn`]), and the opens that make one, are
 //! `open.rs`'s (host-compiled, item 7). See the crate docs for the rules. Without a served pool
 //! the handler is [`NoPool`] (R96; 6J-4a): the storage report on a storage connection, and
-//! `IO` for every other request on every node.
+//! `IO` for every other request on every node. In rescue mode with a pool it is [`Rescue`]
+//! (6J-4b): the read-only view of `rescue.rs`.
 
 use std::collections::BTreeMap;
 
@@ -1163,6 +1164,45 @@ impl Handler for NoPool {
         Some(match self.0.request(conn, &header, msg, handles.len()) {
             Answer::Report(report) => report_reply(&header, report),
             Answer::Status(status) => Reply::status(&header, status),
+            Answer::Rescue(status) => reply_with(&header, kura::rescue::MAX, |b| status.encode(b)),
+        })
+    }
+
+    fn closed(&mut self, conn: u64) {
+        self.0.closed(conn);
+    }
+}
+
+/// The handler of rescue mode with a pool (6J-4b; `rescue.rs`): the read-only view and the
+/// rescue status, decided by `rescue::Served` (host-tested); handles are closed unread.
+pub struct Rescue(pub crate::rescue::Served<crate::mount::RescuePoolDisk>);
+
+impl Handler for Rescue {
+    /// No write flag: the server refuses an open that asks one with `ACCESS_DENIED`.
+    fn open_flags(&self) -> u32 {
+        crate::rescue::OPEN_FLAGS
+    }
+
+    fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
+        self.0.open(&OpenArgs {
+            from: open.from,
+            conn: open.conn,
+            path: open.path,
+            flags: open.flags,
+            mode: open.mode,
+            on_behalf_of: open.on_behalf_of,
+        })
+    }
+
+    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+        close(handles);
+        let Ok(header) = Header::decode(msg) else {
+            return Some(Reply::status(&Header::new(0), BAD_MESSAGE));
+        };
+        let bytes = self.0.request(conn, &header, msg, handles.len())?;
+        Some(Reply {
+            bytes,
+            handles: Vec::new(),
         })
     }
 

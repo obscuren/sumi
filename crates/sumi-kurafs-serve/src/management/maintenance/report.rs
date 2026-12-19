@@ -18,11 +18,18 @@ use sumi_proto::{
 /// The Q3 state of a mounted pool. A mounted pool always has its device,
 /// so `Unavailable` is left to a server without one.
 pub(crate) fn state<D: Disk>(p: &Pool<D>) -> PoolState {
+    if !p.is_failed() && p.mode() == Mode::ReadOnly {
+        return PoolState::ReadOnly;
+    }
+    recorded(p)
+}
+
+/// The state the pool's recorded evidence gives, whatever its mount mode:
+/// [`state`] without the read-only mount (6J-4b: what a rescue mount, always
+/// read-only, reports as the pool's health).
+fn recorded<D: Disk>(p: &Pool<D>) -> PoolState {
     if p.is_failed() {
         return PoolState::Stopped;
-    }
-    if p.mode() == Mode::ReadOnly {
-        return PoolState::ReadOnly;
     }
     let unresolved = p
         .scrub_status()
@@ -92,6 +99,14 @@ impl<D: Disk> Fs<D> {
             return PoolState::ReadOnly;
         }
         state
+    }
+
+    /// The pool's state from its recorded evidence alone: as [`Fs::state`],
+    /// but a read-only mount and the in-memory read-only warning do not make it
+    /// `ReadOnly` (6J-4b). `kurafsd`'s rescue mode, which always mounts read-only,
+    /// reports it as the pool's health; it reads nothing from the disk.
+    pub fn recorded_state(&self) -> PoolState {
+        recorded(&self.pool)
     }
 
     /// The administrator's summary after approval.

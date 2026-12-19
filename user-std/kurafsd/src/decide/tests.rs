@@ -165,3 +165,39 @@ fn mount_read_only_arg() {
         assert!(args(bad).is_err(), "{bad:?}");
     }
 }
+
+fn start(words: &[&str]) -> Result<Start, String> {
+    let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+    start_args(&words)
+}
+
+/// `rescue` alone is rescue mode (6J-4b); with any other word, in any place, it is refused;
+/// without it the arguments are the normal start's test arguments, unchanged.
+#[test]
+fn rescue_is_a_word_alone() {
+    assert_eq!(RESCUE_ARG, "rescue");
+    assert_eq!(start(&["rescue"]), Ok(Start::Rescue));
+    assert_eq!(start(&[]), Ok(Start::Normal(TestArgs::default())));
+    assert_eq!(
+        start(&["mount_read_only"]),
+        Ok(Start::Normal(TestArgs {
+            mount_read_only: true,
+            ..TestArgs::default()
+        }))
+    );
+    for words in [
+        &["rescue", "rescue"][..],
+        &["rescue", "mount_read_only"],
+        &["mount_read_only", "rescue"],
+        &["exit_after_commit", "rescue"],
+        &["rescue", "commit_interval_s", "5"],
+        &["commit_interval_s", "5", "rescue"],
+    ] {
+        assert!(start(words).is_err(), "{words:?}");
+    }
+    // Not the word: a test argument's error, never rescue mode.
+    for words in [&["Rescue"][..], &["rescue "], &["--rescue"], &["rescued"]] {
+        assert!(start(words).is_err(), "{words:?}");
+    }
+    assert_eq!(start(&["bogus"]), args(&["bogus"]).map(Start::Normal));
+}
