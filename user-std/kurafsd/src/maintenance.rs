@@ -2,6 +2,7 @@
 
 pub(crate) mod dispatch;
 mod schedule;
+pub(crate) mod wall;
 
 use sumi_kurafs::{Error, RepairProgress, RepairWorker};
 

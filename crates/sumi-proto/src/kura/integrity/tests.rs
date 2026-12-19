@@ -389,3 +389,19 @@ fn the_largest_page_fits_and_wrong_versions_fail() {
         assert_eq!(Request::decode(&buf[..n]), Err(BAD_MESSAGE));
     }
 }
+
+#[test]
+fn restart_is_distinct_from_every_other_answer_of_the_service() {
+    use sumi_abi::Error;
+    for other in [
+        OK,
+        BAD_MESSAGE,
+        crate::from_error(Error::AccessDenied),
+        crate::from_error(Error::Busy),
+        crate::from_error(Error::Invalid),
+        crate::IO,
+        crate::NOT_FOUND,
+    ] {
+        assert_ne!(RESTART, other);
+    }
+}

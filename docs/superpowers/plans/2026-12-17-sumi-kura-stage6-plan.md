@@ -193,6 +193,19 @@ contracts in `sumi-proto`; 6I-2 `integrity::record::tests`,
 `unsaved::`, `integrity::verify::tests`, `integrity::retire::tests` and
 `tests::repair_worker::durable`.
 
+6I-4 file `INTEGRITY` service (item 1 and 2, file side): `Pool::file_evidence`
+(`integrity/evidence.rs`), `Fs::integrity` in `sumi-kurafs-serve`
+(`tree/integrity.rs`) and `Conn::integrity` in `kurafsd` (`open/integrity.rs`),
+routed in `conn.rs`. Owner ruling 2026-12-18: evidence is owner-only, restore
+candidates included; group readers and administrators are refused. Service
+storage is refused on every page; a stale continuation answers
+`kura::integrity::RESTART`; reads date verifications with `kurafsd`'s
+validated high-water clock (`maintenance/wall.rs`). Tests:
+`tree::integrity::tests` with `durable::` (owner, stranger, group reader,
+admin, service, pagination, stale binding, clock, restart, rewind) and
+`kurafsd` `open::integrity::tests`, `maintenance::wall::tests`,
+`open::tests::connection_cost_is_measured` (charged a full path).
+
 ## 6J · Independent rescue startup · R01, I04
 
 - [ ] Inventory both architecture entry paths, early input and boot image

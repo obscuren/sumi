@@ -15,6 +15,13 @@ const VERSION: u8 = 1;
 pub const PAGE_ROWS: usize = 16;
 /// Largest encoded page, header included: sixteen ranges and a valid time.
 pub const PAGE_MAX: usize = crate::HEADER_LEN + 75 + PAGE_ROWS * 18;
+/// The answer to a continuation whose binding no longer matches the
+/// file's current evidence (a new generation, owner, length, policy or
+/// evidence revision). Discard every row already received and ask again
+/// with the default request. The service never mixes rows from two
+/// bindings. Authority is checked first, so a caller who lost access is
+/// refused instead.
+pub const RESTART: Status = crate::BUSY;
 
 /// Evidence for exactly one file incarnation and generation. A fresh file
 /// can have data generation zero. Revision changes also invalidate cursors.

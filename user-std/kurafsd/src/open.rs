@@ -19,6 +19,8 @@ use sumi_proto::dir::{self, CREATE, NODE, TRUNCATE};
 use sumi_proto::{IO, NOT_DIR, NOT_FOUND, Status, kind};
 use sumi_ramfs::{Who, heap_room};
 
+mod integrity;
+
 // A confirmed operation also has a separately bounded set of sessions.
 // An idle connection never retains a manifest or a caller's conflict list.
 #[cfg(any(test, target_os = "sumi"))]
@@ -97,8 +99,11 @@ pub struct Conn {
     /// Descended from the storage capability provisioned for accountd.
     pub permit: Option<Box<sumi_kurafs_serve::Approval>>,
     pub account: bool,
-    /// Only the namespace opener can start personal recovery.
+    /// Only the namespace opener can start personal recovery or read integrity evidence.
     pub opener: Option<(u64, u64)>,
+    /// The opener's path relative to the volume root (`integrity::hint`): a hint for restore
+    /// candidates, never a source of authority or a way to select the file asked about.
+    hint: Option<Box<str>>,
     #[cfg(any(test, target_os = "sumi"))]
     pub link: Option<([u8; 16], u64)>,
     #[cfg(any(test, target_os = "sumi"))]
@@ -122,6 +127,7 @@ impl Conn {
             at,
             permit: None,
             opener: None,
+            hint: None,
             #[cfg(any(test, target_os = "sumi"))]
             link: None,
             #[cfg(any(test, target_os = "sumi"))]
@@ -306,12 +312,14 @@ pub fn open<D: Disk>(
     };
     fs.pool_mut().storage_scope(None).map_err(status)?;
     let opened = opened?;
+    let hint = integrity::hint(open, from, &opened, access, account);
     conns.insert(
         open.conn,
         Conn {
             at: At::Tree(opened.node),
             permit: None,
             opener: open.on_behalf_of.map(|s| (s.pid, s.app)),
+            hint,
             #[cfg(any(test, target_os = "sumi"))]
             link: None,
             #[cfg(any(test, target_os = "sumi"))]
@@ -402,13 +410,13 @@ mod tests {
         app: u64,
     }
 
-    const NOW: u64 = 1_700_000_000_000_000_000;
+    pub(super) const NOW: u64 = 1_700_000_000_000_000_000;
     /// The supervisor's app, `nsd`'s and the client's.
     const SUPERVISOR: u64 = 3;
     const NSD: u64 = 4;
-    const CLIENT: u64 = 33;
+    pub(super) const CLIENT: u64 = 33;
 
-    fn stamp(app: u64, uid: u32, ngroups: u32) -> Stamp {
+    pub(super) fn stamp(app: u64, uid: u32, ngroups: u32) -> Stamp {
         Stamp {
             pid: app,
             app,
@@ -433,7 +441,7 @@ mod tests {
     }
 
     /// A fresh pool with root's home, `home/root` (root's, 0700), holding the file `note`.
-    fn fs() -> Fs<SimDisk> {
+    pub(super) fn fs() -> Fs<SimDisk> {
         let opts = FormatOptions {
             pool_uuid: [1; 16],
             device_uuid: [2; 16],
@@ -473,6 +481,7 @@ mod tests {
             at: At::Tree(at),
             permit: None,
             opener: None,
+            hint: None,
             #[cfg(any(test, target_os = "sumi"))]
             link: None,
             #[cfg(any(test, target_os = "sumi"))]
@@ -578,7 +587,7 @@ mod tests {
     }
 
     /// An open on `conns`' connection `from` (`None`: `outgoing`).
-    fn open_on(
+    pub(super) fn open_on(
         fs: &mut Fs<SimDisk>,
         conns: &mut BTreeMap<u64, Conn>,
         from: Option<u64>,
@@ -958,14 +967,18 @@ mod tests {
         // The client's identity, every group of its stamp with it.
         assert_eq!(c.who.groups.len(), 1 + MAX_GROUPS);
         assert_eq!(c.kind, kind::FILE);
+        assert_eq!(c.hint.as_deref(), Some("note"));
         let per_conn = held / OPENS_PER_APP as isize;
         println!(
             "kurafsd: {held} bytes of heap for {OPENS_PER_APP} open connections: {per_conn} each"
         );
         assert!(held > 0, "nothing was counted");
+        // Charge every connection the longest path it could keep for `INTEGRITY`, though
+        // this one keeps four bytes.
+        let charged = per_conn as usize + sumi_kurafs::integrity::HINT_BYTES;
         assert!(
-            per_conn as usize <= CONN_COST_MAX,
-            "{per_conn} bytes per connection, more than {CONN_COST_MAX}"
+            charged <= CONN_COST_MAX,
+            "{per_conn} bytes per connection and a full path: more than {CONN_COST_MAX}"
         );
     }
 

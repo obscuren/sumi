@@ -2,8 +2,11 @@
 //! scrub result supplies a success time. Never use a Kura commit timestamp
 //! to infer elapsed wall time or persist a monotonic timer.
 
+#[cfg(test)]
+use super::wall::FIRST;
+use super::wall::{Wall, valid};
+
 const SECOND: u64 = 1_000_000_000;
-const FIRST: u64 = 946_684_800 * SECOND; // 2000-01-01 UTC, as for snapshot scheduling
 const WEEK: u64 = 7 * 24 * 60 * 60 * SECOND;
 const RETRY: u64 = 60 * 60 * SECOND;
 const GRACE: u64 = 60 * SECOND;
@@ -39,16 +42,12 @@ impl Window {
 pub(crate) struct Schedule {
     state: State,
     success: Option<u64>,
-    high: u64,
+    wall: Wall,
     mounted: u64,
     // These deadlines are monotonic. A wall clock jump can make a scrub
     // due sooner but cannot shorten an in-session retry delay.
     window: Option<Window>,
     ready: u64,
-}
-
-fn valid(wall: Option<u64>) -> Option<u64> {
-    wall.filter(|&t| (FIRST..u64::MAX).contains(&t))
 }
 
 impl Schedule {
@@ -68,7 +67,7 @@ impl Schedule {
         let mut s = Self {
             state,
             success,
-            high: success.max(attempt).unwrap_or(0),
+            wall: Wall::from(success.max(attempt).unwrap_or(0)),
             mounted: mono,
             window: None,
             ready: mono,
@@ -88,11 +87,14 @@ impl Schedule {
         s
     }
 
+    /// The process's one validated clock, seeded from the durable scrub times.
+    pub(crate) fn wall(&self) -> Wall {
+        self.wall.clone()
+    }
+
     /// Use the same validated timestamp for durable evidence and note.
     pub(crate) fn sample(&mut self, wall: Option<u64>) -> Option<u64> {
-        let t = valid(wall).filter(|&t| t >= self.high)?;
-        self.high = t;
-        Some(t)
+        self.wall.sample(wall)
     }
 
     pub(crate) fn age(&mut self, wall: Option<u64>) -> Option<u64> {

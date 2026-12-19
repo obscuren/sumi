@@ -93,6 +93,12 @@ impl Maintenance {
         }
     }
 
+    /// The validated clock the read paths share with the scheduler (6I-4): one mark per
+    /// process, seeded from the pool's durable scrub times.
+    pub(crate) fn wall(&self) -> super::wall::Wall {
+        self.schedule.wall()
+    }
+
     // Mirror accepted controls before checking any timer. In particular,
     // a pause releases a suspended scan even if no timer will be armed.
     fn observe<D: Disk>(&mut self, pool: &Pool<D>, mono: u64, wall: u64) {

@@ -22,6 +22,7 @@
 mod cache;
 mod checkpoint;
 mod durable;
+mod evidence;
 mod record;
 mod repair;
 mod retire;
@@ -32,47 +33,10 @@ pub(crate) use cache::Cache;
 pub use cache::{MARK_BITS, ROWS};
 pub use durable::LIMIT;
 pub(crate) use durable::{Loss, Unsaved};
+pub use evidence::{Access, FileEvidence, HINT_BYTES, HINT_COMPONENTS, RECENT};
 pub(crate) use record::TY_INTEGRITY;
 pub use record::{Detail, IntegrityRecord, Issue, Repair, Replicas, SPANS, State, UNITS, Verified};
 pub use verify::{FILE_CHECK_UNITS, FileCheck, FileProgress};
-
-use crate::{Disk, Error, FileRange, ObjId, ObjKind, Pool, VolId, format::STAGE6};
-
-impl<D: Disk> Pool<D> {
-    /// Read private evidence for the live file only. Resolve its current
-    /// identity through metadata with the store held read-only, so a bad
-    /// metadata copy found here queues no repair. Never read file
-    /// contents or walk history. The caller combines this with the
-    /// volume's [`copy_policy`](Pool::copy_policy) for expected copies.
-    pub fn integrity(&mut self, vol: VolId, obj: ObjId) -> Result<IntegrityRecord, Error> {
-        let read_only = self.store.is_read_only();
-        self.store.set_read_only(true);
-        let stat = self.stat(vol, obj);
-        self.store.set_read_only(read_only);
-        let stat = stat?;
-        match stat.kind {
-            ObjKind::Dir => return Err(Error::IsDir),
-            ObjKind::Symlink => return Err(Error::Invalid),
-            ObjKind::File => {}
-        }
-        let volume = self.vol(vol)?;
-        let file = FileRange {
-            volume: volume.uuid,
-            object: obj,
-            owner: stat.uid,
-            data_generation: stat.data_gen,
-            length: stat.size,
-            offset: 0,
-            snapshot: None,
-        };
-        let dirty = !STAGE6
-            || read_only
-            || self.policy.preview
-            || volume.tree.is_dirty()
-            || volume.data.contains_key(&obj.0);
-        self.store.integrity.lookup(vol, file, dirty)
-    }
-}
 
 #[cfg(test)]
 mod tests;

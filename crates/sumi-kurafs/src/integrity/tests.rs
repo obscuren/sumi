@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    BLOCK,
+    BLOCK, FileRange, ObjId, VolId,
     format::{BlockPtr, CSUM_BLAKE3, KIND_DATA},
 };
 

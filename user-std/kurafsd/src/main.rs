@@ -588,6 +588,9 @@ mod program {
         {
             let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
         }
+        // One validated clock: seeded from the durable scrub times, shared by the
+        // scheduler and every read that dates evidence (6I-4).
+        let mut maintenance = Maintenance::new(fs.pool(), clock_get(), now());
         let mut k = Kurafsd {
             recovery_task: None,
             log,
@@ -602,6 +605,7 @@ mod program {
             stages: BTreeMap::new(),
             copies: Default::default(),
             adopting: Vec::new(),
+            wall: maintenance.wall(),
         };
         let mut cadence = Cadence {
             port,
@@ -613,7 +617,6 @@ mod program {
             commits: 0,
         };
         let mut history = sumi_kurafs::Cadence::default();
-        let mut maintenance = Maintenance::new(k.fs.pool(), clock_get(), now());
         loop {
             cadence.arm(&k, k.fs.next_commit_at(), &mut maintenance);
             let packet = match port_wait(port, WAIT_FOREVER) {

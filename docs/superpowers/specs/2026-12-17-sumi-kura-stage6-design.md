@@ -176,6 +176,17 @@ generation and evidence revision. Restart pagination on change. Recheck
 authority on follow-up actions. Include time validity, coverage, expected
 protection, known failures, repair outcome and permitted restore candidates.
 
+Owner ruling (2026-12-18): a "currently authorized handle" means the file's
+owner, holding read on it now, through the readable handle they opened. File
+integrity evidence is owner-only: group read access or administrator rights
+grant none of it, restore candidates included, so other readers never learn
+snapshot names. Service storage stays out (K9). A whole-pool rewind drops
+findings saved after the chosen root. A continuation whose binding no longer
+matches (generation, owner, length, policy or evidence revision) answers a
+distinct restart status, checked after authority, and never mixes pages.
+Completed verifications are dated only with validated wall time that never
+runs backward; otherwise the reply says the clock was invalid.
+
 | File result | Minimum evidence |
 | --- | --- |
 | Unknown | Evidence unavailable, inconsistent or stale |

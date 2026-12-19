@@ -10,6 +10,7 @@ use sumi_kurafs::{
 mod budget;
 mod contention;
 mod manual;
+mod wall;
 
 const SECOND: u64 = 1_000_000_000;
 const WEEK: u64 = 7 * 24 * 3600 * SECOND;

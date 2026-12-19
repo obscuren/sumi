@@ -3,6 +3,7 @@
 //! order, so a refusal answers the same status on both.
 
 mod history;
+mod integrity;
 mod watches;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -893,6 +894,20 @@ impl<D: Disk> Fs<D> {
     /// At most `len` bytes of the file `node` from `off` (none past its end). `NO_SPACE` if
     /// the buffer cannot be had.
     pub fn read(&mut self, node: Node, off: u64, len: usize) -> Result<Vec<u8>, Status> {
+        self.read_at_time(node, off, len, 0)
+    }
+
+    /// As [`read`](Self::read), dating a verification of the whole live file that this read
+    /// completes with `utc_ns`: wall time the caller validated against its high-water mark,
+    /// or zero when the clock is unknown or ran backward (the evidence then says so). A
+    /// saved file's read never credits the live file.
+    pub fn read_at_time(
+        &mut self,
+        node: Node,
+        off: u64,
+        len: usize,
+        utc_ns: u64,
+    ) -> Result<Vec<u8>, Status> {
         if matches!(node, Node::Homes | Node::History { .. }) {
             return Err(invalid());
         }
@@ -902,7 +917,7 @@ impl<D: Disk> Fs<D> {
         buf.try_reserve_exact(n).map_err(|_| NO_SPACE)?;
         buf.resize(n, 0);
         let got = match node {
-            Node::In { vol, obj } => self.pool.read(vol, obj, off, &mut buf),
+            Node::In { vol, obj } => self.pool.read_at_time(vol, obj, off, &mut buf, utc_ns),
             Node::Saved { point, obj } => {
                 let r = self.pool.open_snapshot(point).map_err(status)?;
                 self.pool.snapshot_read(&r, obj, off, &mut buf)

@@ -58,6 +58,9 @@ pub struct Kurafsd {
     /// The storage ends an `OPEN_STORAGE` opened, waiting for the server to adopt them
     /// ([`Kurafsd::adopt_storage`], right after the request's packet).
     pub adopting: Vec<Adopting>,
+    /// Validated wall time for the evidence reads leave: a verification they complete is
+    /// dated with it, or marked as under an invalid clock (6I-4).
+    pub wall: crate::maintenance::wall::Wall,
 }
 
 /// A storage end to serve (Task 11): the storage connection `conn` and the request's
@@ -395,7 +398,12 @@ impl Kurafsd {
             file::STAT => self.stat(node, header, msg),
             file::READ => match Read::decode(msg) {
                 Ok(_) if !c.read => Reply::status(header, denied()),
-                Ok(r) => match fs.read(node, r.offset, (r.len as usize).min(READ_MAX)) {
+                Ok(r) => match fs.read_at_time(
+                    node,
+                    r.offset,
+                    (r.len as usize).min(READ_MAX),
+                    self.wall.stamp(t),
+                ) {
                     Ok(data) => reply_with(header, HEADER_LEN + 4 + data.len(), |b| {
                         ReadReply { bytes: &data }.encode(b)
                     }),
@@ -517,10 +525,11 @@ impl Kurafsd {
         if v.size == 0 {
             return Ok((None, 0));
         }
+        let utc = self.wall.stamp(now());
         let store = self.versions.as_mut().ok_or(NO_SPACE)?;
         let object = match ask {
-            Ask::Snapshot => store.get(&mut self.fs, &v, node),
-            Ask::Slice => store.get_with(&mut self.fs, &v, node, VMO_SLICE_RIGHTS),
+            Ask::Snapshot => store.get(&mut self.fs, &v, node, utc),
+            Ask::Slice => store.get_with(&mut self.fs, &v, node, VMO_SLICE_RIGHTS, utc),
         }?;
         Ok((Some(object), v.size))
     }
@@ -548,7 +557,8 @@ impl Kurafsd {
             Error::NoMemory => NO_SPACE,
             e => from_error(e),
         })?;
-        let frozen = fill(&mut self.fs, node, vmo, size)
+        let utc = self.wall.stamp(now());
+        let frozen = fill(&mut self.fs, node, vmo, size, utc)
             .and_then(|()| vmo_freeze(code, vmo).map_err(from_error));
         close(&[vmo]);
         frozen.map(|frozen| (Some(frozen), size))
@@ -622,6 +632,7 @@ impl Handler for Kurafsd {
                         | kura::recovery::BROWSE
                         | kura::recovery::TRANSACT
                         | kura::NOTICE
+                        | kura::integrity::INTEGRITY
                         | dir::watch::WATCH
                         | dir::publish::PUBLISH
                         | dir::publish::STAGE
@@ -753,11 +764,19 @@ impl Handler for Kurafsd {
                         | kura::recovery::BROWSE
                         | kura::recovery::TRANSACT
                         | kura::NOTICE
+                        | kura::integrity::INTEGRITY
                 ) =>
             {
                 let r = (|| {
                     if !handles.is_empty() || header.txid == 0 || info.stamp.pid == 0 {
                         return Err(BAD_MESSAGE);
+                    }
+                    if header.ordinal == kura::integrity::INTEGRITY {
+                        let q = kura::integrity::Request::decode(msg)?;
+                        let page = c.integrity(&mut self.fs, &info.stamp, &q)?;
+                        return Ok(reply_with(&header, kura::integrity::PAGE_MAX, |b| {
+                            page.encode(b)
+                        }));
                     }
                     if matches!(
                         header.ordinal,
