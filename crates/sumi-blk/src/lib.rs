@@ -4,6 +4,14 @@
 //!   connection `devd` binds at `/dev/blk0`; an empty-path open on it makes a client. At
 //!   most [`BLK_MAX_CLIENTS`] clients, `OnOpen { BUSY }` beyond (a closed client counts until
 //!   its requests in flight are done).
+//! - **Exclusive opens** (KuraFS 6J-5; recovery contract "Entry and trust"): the disk is held
+//!   by one writer alone or by a set of readers, never both. A client opened with `WRITE` is
+//!   admitted only when there is no other client, and while it is there (open, or closed with
+//!   requests still in flight) every other open is `BUSY`. So a reader that is admitted
+//!   proves that no writer is left and nothing it sent is still in the device: `init` probes
+//!   that the stopped storage service drained before it starts the rescue storage service in
+//!   place (owner ruling Q6), and the rescue service's read-only open is an exclusive
+//!   read-only view no writer can join.
 //! - **Requests** ([`Blk::request`]): `GetInfo`, `AttachVmo` (pinned through the driver's
 //!   `pin`; at most [`MAX_ATTACHED`] per client), `DetachVmo`, `Read`, `Write`, `Flush`. Every
 //!   check of the block protocol is here: `offset` a multiple of 512 and the range inside the
@@ -321,6 +329,12 @@ impl<'a, T> Blk<'a, T> {
         self.clients.len()
     }
 
+    /// Whether a writer holds the disk: a client opened with `dir::WRITE`, open or closed
+    /// with requests still in flight. Then it is the only client ([`Blk::open`]).
+    pub fn writer(&self) -> bool {
+        self.clients.values().any(|c| c.writable)
+    }
+
     /// How many requests are waiting for the queue, and how many are in the device.
     pub fn pending(&self) -> (usize, usize) {
         (
@@ -339,6 +353,9 @@ impl<'a, T> Blk<'a, T> {
     ///   the serving helper's admission refuses it first).
     /// - Otherwise the open makes a client: `BUSY` while there are [`BLK_MAX_CLIENTS`]. The
     ///   client may write only if `flags` has `dir::WRITE`.
+    /// - A writer is exclusive (see the module docs): an open with `dir::WRITE` is `BUSY`
+    ///   while any client is there, and any open is `BUSY` while a writer is there, closing
+    ///   ones with requests in flight included.
     pub fn open(
         &mut self,
         from: Option<u64>,
@@ -366,12 +383,16 @@ impl<'a, T> Blk<'a, T> {
         if self.clients.len() >= BLK_MAX_CLIENTS {
             return Err(BUSY);
         }
+        let writable = flags & dir::WRITE != 0;
+        if (writable && !self.clients.is_empty()) || self.writer() {
+            return Err(BUSY);
+        }
         self.conns.insert(conn, Conn::Client);
         self.clients.insert(
             conn,
             Client {
                 open: true,
-                writable: flags & dir::WRITE != 0,
+                writable,
                 attached: BTreeMap::new(),
                 next_id: 1,
                 in_flight: 0,

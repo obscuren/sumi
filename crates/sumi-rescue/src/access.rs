@@ -99,6 +99,43 @@ impl Access {
         }
     }
 
+    /// The access when two reports of one boot disagree (6J-5): the normal start's report,
+    /// which sent the boot to rescue, and the rescue storage service's own. The stricter wins
+    /// (the 6J-4b review's recommendation; owner has not seen this ruling): equal modes stand;
+    /// a mode that sees a pool ([`Access::ReadOnly`], [`Access::Admitted`]) against
+    /// [`Access::NoPool`] is [`Access::Uncertain`], since a pool seen once may still be there
+    /// and must never be formatted over; otherwise the higher of `Stopped`, `Unavailable`,
+    /// `Unknown`, `Uncertain`, `ReadOnly`, `NoPool`, `Admitted`, in that order. Symmetric.
+    pub fn stricter(self, other: Access) -> Access {
+        let sees_pool = |a: Access| matches!(a, Access::ReadOnly | Access::Admitted);
+        if self == other {
+            return self;
+        }
+        if (sees_pool(self) && other == Access::NoPool)
+            || (sees_pool(other) && self == Access::NoPool)
+        {
+            return Access::Uncertain;
+        }
+        if self.rank() >= other.rank() {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// How strict a mode is, for [`Access::stricter`]: higher is stricter.
+    fn rank(self) -> u8 {
+        match self {
+            Access::Admitted => 0,
+            Access::NoPool => 1,
+            Access::ReadOnly => 2,
+            Access::Uncertain => 3,
+            Access::Unknown => 4,
+            Access::Unavailable => 5,
+            Access::Stopped => 6,
+        }
+    }
+
     /// Why the disk may not be formatted or erased, or `None` when it may be offered (after its
     /// own eligibility check and a typed confirmation).
     pub fn no_format(self) -> Option<&'static str> {
@@ -109,6 +146,63 @@ impl Access {
             Access::Uncertain => Some(MAY_HOLD_DATA),
             Access::ReadOnly => Some(INCOMPLETE),
             Access::NoPool | Access::Admitted => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [Access; 7] = [
+        Access::Unavailable,
+        Access::Stopped,
+        Access::Unknown,
+        Access::Uncertain,
+        Access::NoPool,
+        Access::ReadOnly,
+        Access::Admitted,
+    ];
+
+    /// What a mode lets rescue do: read, write after confirmation, format.
+    fn allows(a: Access) -> (bool, bool, bool) {
+        (
+            a.no_read().is_none(),
+            a.no_write().is_none(),
+            a.no_format().is_none(),
+        )
+    }
+
+    /// 6J-5: two disagreeing reports give the stricter mode, symmetric, never one that allows
+    /// more than both, and a pool seen by one report is never formattable.
+    #[test]
+    fn the_stricter_of_two_reports_wins() {
+        use Access::*;
+        assert_eq!(Admitted.stricter(ReadOnly), ReadOnly);
+        assert_eq!(Admitted.stricter(Stopped), Stopped);
+        assert_eq!(Unknown.stricter(Admitted), Unknown);
+        assert_eq!(Unavailable.stricter(Admitted), Unavailable);
+        assert_eq!(Stopped.stricter(Unavailable), Stopped);
+        assert_eq!(Uncertain.stricter(NoPool), Uncertain);
+        assert_eq!(Unknown.stricter(Uncertain), Unknown);
+        assert_eq!(NoPool.stricter(Admitted), Uncertain);
+        assert_eq!(ReadOnly.stricter(NoPool), Uncertain);
+        for a in ALL {
+            assert_eq!(a.stricter(a), a);
+            for b in ALL {
+                let s = a.stricter(b);
+                assert_eq!(s, b.stricter(a), "{a:?} {b:?}");
+                let (sr, sw, sf) = allows(s);
+                let (ar, aw, af) = allows(a);
+                let (br, bw, bf) = allows(b);
+                assert!(!sr || (ar && br), "{a:?} {b:?} reads");
+                assert!(!sw || (aw && bw), "{a:?} {b:?} writes");
+                assert!(!sf || (af && bf), "{a:?} {b:?} formats");
+                let pool = |x: Access| matches!(x, ReadOnly | Admitted);
+                if a != b && (pool(a) || pool(b)) {
+                    assert!(!sf, "{a:?} {b:?}: a pool seen once is never formatted");
+                }
+            }
         }
     }
 }

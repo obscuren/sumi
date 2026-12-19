@@ -582,10 +582,17 @@ Open, to settle before 6I closes:
   ruling Q1, adds a guarded `sys` refresh under the lock before launch
   (safe disks only, `sys` only, no replay, no creation). The inventory is
   in the recovery contract. Held-Shift proof, guest purge resume and
-  teardown are still open, so the box stays open. Not yet run in a guest: no `cargo xtask run` or ARM boot of a refreshed disk has happened. Host tests only: `attach_tests` (1), `refresh_tests` (11, including the full disk, new alias, read-only-only, not-sealed and Degraded cases), `purge_tests` (1, a genuinely resumable purge) and two ARM tests (`disk_use`, `attach_existing`).)
+  teardown are still open, so the box stays open. 6J-5 built the failed
+  normal startup teardown (`sumi_supervise::boot::Teardown`, host-tested;
+  `init`'s side has not run in a guest). Not yet run in a guest: no `cargo xtask run` or ARM boot of a refreshed disk has happened. Host tests only: `attach_tests` (1), `refresh_tests` (11, including the full disk, new alias, read-only-only, not-sealed and Degraded cases), `purge_tests` (1, a genuinely resumable purge) and two ARM tests (`disk_use`, `attach_existing`).)
 - [ ] Boot the minimal console and Fude without installed services or a
   usable pool. Restrict raw devices to storage authority. Test absent,
   blank, busy, stopped and degraded disks and failed early services.
+  (6J-5: `init`'s boot decision, the rescue stage and its automatic
+  fallback are built, with each storage class, a timeout and the second
+  stage's failures host-tested, and `sumi-blk` admits one writer alone or
+  readers. No console or Fude starts yet (6J-6), and nothing has run in a
+  guest, so the box stays open.)
 - [ ] Add menu navigation, reasoned disabled actions, target-bound
   confirmation and independent read-only inspection. Exercise cancellation.
 
@@ -755,7 +762,7 @@ fenced boots (`kura_fence_check`) still find `blk0: pool: Damaged(Damage
 restart tries again)` or a `kurafsd` restart. Tests: `sumi-proto`
 `storage::report::tests` (6), `kurafsd` `decide::tests::start` (4) and
 `report::tests` (5); 17 mutations of the decisions each fail a test.
-Gaps: `init` does not ask yet (6J-5); the in-process retries have no
+Gaps: `init` asks since 6J-5, in no guest run yet; the in-process retries have no
 guest test; a failure after the open (homes on a failed pool, the loop)
 still exits 5 and restarts.
 
@@ -836,10 +843,10 @@ refuses, each flag constant's write bit flipped (3), `recorded` without
 its failed arm and `recorded_state` as `state` all fail them; `state`
 without its failed guard survives, equivalent: a read-only pool does not
 fail through the library's public calls, so a failed pool is always
-read-write. That `mount.rs` passes the named flags is guest-only. Not built: `init` does not start it yet
-(6J-5: a service entry with `args = rescue` that publishes the tree nodes
-under `/pool` and keeps `storage` in `init`'s view), and the menu does not
-exist yet (6J-7). Gaps: the contract's passwordless read of every safely
+read-write. That `mount.rs` passes the named flags is guest-only. Not built here: `init` starting it
+(built in 6J-5, below: the rescue stage's entry with `args = rescue`
+publishes the tree nodes under `/pool` and keeps `storage` in `init`'s
+view; not run in a guest), and the menu (6J-7). Gaps: the contract's passwordless read of every safely
 readable volume, `/pool/var/private/accountd` included, is not built: F1
 still decides each read, no service volume is published, and the
 console's identity is for 6J-5 to 6J-7; no guest run; a pool that reads
@@ -847,6 +854,101 @@ but would refuse a writable open (an unknown `ro_compat` bit, an exhausted
 ledger) reports its recorded health, so 6K–6M's writers must refuse it at
 their own writable open; `GET_SNAPSHOT` is refused, so nothing on `/pool`
 runs.
+
+6J-5 boot decision and rescue stage (recovery spec "Entry and trust",
+"Storage report"; owner rulings Q3–Q6; invariant K-R3): `init` decides
+how the system starts and starts the rescue stage instead of the normal
+one. **The rescue stage** is `/boot/etc/rescue.conf`
+(`user/conf/rescue.conf`, `sumi_config::RESCUE_CONFIG`), staged in the
+normal ramdisk alone (`xtask` `image::config_files`; the test images carry
+none and start as before). `sumi_config::rescue_stage(first, rescue)`
+parses it and checks it with the first stage: the first stage must load
+alone and have `kurafsd` as a direct child of `init` publishing
+`storage`; the rescue stage must have `kurafsd` with exactly
+`args = rescue`, publishing only the tree's nodes (`RESCUE_NODES`) and
+`storage`, the tree's below `/pool` (`RESCUE_POOL`; never at `/sys`), and
+`storage` itself; services only (no supervisor), no `storage =`, programs
+under `/boot`. A rescue node with a first-stage node's name replaces it;
+both must be direct children of `init`, the replaced one may not be the
+Shift node's publisher (`dispd`), and the replaced nodes must be the first
+stage's last direct children, so holding them back changes no other
+node's order. The kept first stage and the rescue stage are then checked
+as one file. The shipped stage replaces `kurafsd` alone, with the normal
+one's `ns`, limits and `stop_wait`, and no code authority; `rescued`
+(6J-6) and the menu (6J-7) are comment placeholders. **The decision** is
+`sumi_supervise::boot` (host-testable; `init` is `no_std`, `test = false`)
+over `sumi_rescue::decide`: `Boot::new` asks the Shift answer when the
+first stage publishes `/admin/display/startup-key`; Held goes to rescue
+(`Cause::Asked`) before `kurafsd` starts (nothing has written: no
+teardown); otherwise `init` starts the held `kurafsd`, reads its
+`StartupState`, and NoPool, Stopped or no report goes to rescue (Q5);
+Healthy, Degraded and ReadOnly start the second stage, Degraded and
+ReadOnly with a `boot: the pool is …` warning line; a second stage whose
+file does not open (NoSystem) or does not load or cannot be supervised
+(BadSystemConfig) goes to rescue; so does, later, the supervisor giving
+up on the second stage's direct `init` child with `storage = own` that
+publishes `/svc/accounts` (`accountd`; AccountsMissing). Every ask is
+bounded and serves `/boot` while it waits: `NOT_FOUND`, `UNAVAILABLE`,
+`BUSY` and a closed peer are asked again 50 ms later, anything else ends
+the ask (`asks_again`, `try_of`, `Asking`). The Shift wait is 40 s
+(`SHIFT_WAIT_NS`: more than `dispd`'s worst start, 5 s for its claim and
+3 × 10 s for device opens, plus Q4's 3 s and 1.5 s) and no answer counts
+as not held; the storage wait is 30 s (`STORAGE_WAIT_NS`), `Pending`
+waits, and no answer is a failed storage service (Stopped). **The
+teardown** (Q6) runs when the decision comes after the held `kurafsd`
+started: the desktop group, the second stage and the held nodes are
+stopped, each last started first (reason `ACTION_REBOOT`), `stop_all` now
+returning the children it killed. If `kurafsd` was killed (it did not
+exit within its `stop_wait`) the result is the screen; else `init` probes
+`/dev/blk0` without `WRITE` for at most 2 s (`DRAIN_WAIT_NS`, every
+50 ms): admitted (or no device) is in place, `BUSY` past the deadline or
+any other refusal is the screen (`Teardown`). In place, `init` closes the
+dead storage connection, starts the rescue stage and reads the rescue
+`kurafsd`'s report; on the screen it logs `boot: restart holding Shift
+to open the recovery menu (<why>)` and starts nothing more. **The
+console's access** (the 6J-4b review): after a fallback the menu's access
+is the stricter of the normal and the rescue report
+(`Access::stricter`; a pool one saw and the other did not is Uncertain);
+with Shift held there was no normal report, so the cause and access come
+from the rescue report alone (`Boot::rescue_report`); `init` logs
+`boot: rescue for <cause>, access <access>` for 6J-6/6J-7 to carry.
+**Exclusive opens** (`sumi-blk`): one writer alone or any set of readers;
+a closing client with requests in flight still counts, so an admitted
+reader proves the last writer drained (the probe above), and the shipped
+views keep `/dev/blk0` from everyone but `kurafsd` (K10), so in rescue
+the read-only `kurafsd` holds it alone. Tests: `sumi-config`
+`rescue_stage_replaces_the_storage_service`,
+`the_shipped_rescue_stage_loads`, `rescue_stage_kurafsd_is_rescue_mode_only`,
+`rescue_stage_needs_the_first_storage_service`,
+`rescue_stage_replaces_only_the_last_direct_children`,
+`rescue_stage_is_checked_with_the_kept_first_stage`; `sumi-supervise`
+`boot::tests` (14: Shift held, only Held is held, NoKeyboard, each
+storage class with its warning, a timeout, a second stage missing or
+invalid, account storage given up, the shipped account service found,
+every report variant, the stricter access, teardown in place or the
+screen, only the storage service's kill counts, the ask statuses, the
+probe's refusals); `sumi-rescue` `access::tests::the_stricter_of_two_reports_wins`;
+`sumi-blk` `eight_readers_share_the_disk`, `a_writer_is_exclusive` and the
+random test's exclusivity check; `xtask` `each_ramdisk_has_its_config_files`
+and the no-pool script's pin. 36 mutants (the Shift override and its
+reading, each fallback trigger, the timeout, the accounts rule, each
+teardown branch, the kill check, the probe and ask classifiers, the
+stricter access, both exclusivity halves, and eleven of the rescue
+stage's rules) all fail them. Guest-only, untested: the `init` wiring
+(`user/init/src/rescue.rs`, `go_rescue` and the boot loop in
+`main.rs`, `sumi_rt::supervise::ask_in_view`) compiles for both targets
+but has not run; the no-pool boot script now expects the fallback
+(`boot: rescue (Blank)`, `boot: rescue in place`, `rescue: nothing to
+browse`, `boot: rescue for Blank, access NoPool`) and has not run since;
+nothing has timed the waits. Gaps: no console shows the cause or access
+yet, and the screen is a log line (6J-6/6J-7 give both a screen); a
+rescue stage that does not load is logged (`rescue.conf:<line>: …`) and
+the boot goes on without rescue; the probe proves drain only through
+`sumi-blk`'s rule, so a driver that is not `sumi-blk`'s confirms nothing
+more than its open; `accountd` giving up is the only late failure
+watched (a crash loop of another second-stage service is not one);
+after a teardown in place, a later `kurafsd rescue` failure restarts
+it, with no second fallback.
 
 ### Owner rulings 2026-12-19 (6J–6M questions)
 
@@ -883,6 +985,38 @@ where the owner did not rule:
 15. Media format: a Kura pool on blk1 with volume `install`: default.
 16. Reinstall scope: sealed system content only; the ESP stays with
     xtask: default.
+
+### Rulings the owner has not yet seen (6J-5)
+
+Made while building 6J-5; each is in the code and the tests, and each can
+change:
+
+1. **Which report sets the menu's access** when the normal start and
+   rescue disagree: the stricter (`Access::stricter`), as the 6J-4b
+   reviewer recommended; a pool one report saw and the other did not is
+   Uncertain, never formattable. With Shift held only rescue reported.
+2. **The rescue stage's form**: a file of its own,
+   `/boot/etc/rescue.conf`, in the normal ramdisk only; same-name nodes
+   replace first-stage nodes, which must be `init`'s last direct
+   children; services only, no `storage =`, programs below `/boot`; the
+   tree's nodes below `/pool`. Without a rescue stage (the test images)
+   `init` asks nothing and starts as before.
+3. **No Shift answer within 40 s counts as not held**, and no storage
+   report within 30 s as a failed storage service (rescue). A missing or
+   unreadable answer never guesses Held.
+4. **"Account storage given up"** is the supervisor giving up on the
+   second stage's `storage = own` service that publishes `/svc/accounts`
+   (its `max_restarts` spent), not one crash.
+5. **Drain confirmation** is an open of `/dev/blk0` without `WRITE`
+   admitted within 2 s, given `sumi-blk`'s new rule (one writer alone, or
+   readers; a closing writer with requests in flight still counts); no
+   `/dev/blk0` at all also counts as drained.
+6. **Exclusivity holds in every boot**, not only rescue: a writer is
+   refused (`BUSY`) while any client is open, and a reader while a writer
+   is. Only `selftest`'s write test meets it (it retries `BUSY`).
+7. **The "restart holding Shift" screen** is a log line for now
+   (`boot: restart holding Shift to open the recovery menu (<why>)`), shown
+   by the log screen; `init` starts nothing more.
 
 ## 6K · File recovery and export · R04
 

@@ -476,7 +476,7 @@ fn opens() {
     assert_eq!(rig.open(Some(node), "x", 0), Err(NOT_FOUND));
     let denied = from_error(Error::AccessDenied);
     assert_eq!(rig.open(Some(node), "", dir::NODE), Err(denied));
-    let clients: Vec<u64> = (0..BLK_MAX_CLIENTS).map(|_| rig.client()).collect();
+    let clients: Vec<u64> = (0..BLK_MAX_CLIENTS).map(|_| rig.reader()).collect();
     assert_eq!(rig.blk.clients(), BLK_MAX_CLIENTS);
     // A ninth is BUSY, until one closes.
     assert_eq!(rig.open(Some(node), "", 0), Err(BUSY));
@@ -486,7 +486,7 @@ fn opens() {
     rig.blk.closed(clients[3], &mut rig.release);
     assert!(rig.release.is_empty());
     assert_eq!(rig.blk.clients(), BLK_MAX_CLIENTS - 1);
-    rig.client();
+    rig.reader();
     // A client straight on outgoing (nobody but the device manager writes there).
     rig.blk.closed(clients[4], &mut rig.release);
     assert!(rig.open(None, NODE, 0).is_ok());
@@ -547,7 +547,7 @@ fn get_info_and_requests_on_the_wrong_connection() {
 #[test]
 fn attach_and_detach() {
     let mut rig = Rig::disk();
-    let c = rig.client();
+    let c = rig.reader();
     let attach = encode_msg(|b| AttachVmo.encode(b));
     // Exactly one handle.
     assert_eq!(
@@ -588,7 +588,7 @@ fn attach_and_detach() {
     assert_eq!(rig.send(c, detach(id0), vec![]).unwrap().status, INVALID);
     assert_eq!(rig.send(c, detach(9999), vec![]).unwrap().status, INVALID);
     // Ids are per client.
-    let other = rig.client();
+    let other = rig.reader();
     assert_eq!(
         rig.send(other, detach(ids[1].1), vec![]).unwrap().status,
         INVALID
@@ -724,6 +724,8 @@ fn writes_need_a_write_open() {
     // The read and the flush; the refused write never reached the device.
     assert_eq!(rig.take_replies().len(), 2);
     assert_eq!(rig.dev.flushes, 1);
+    // A writer is alone on the disk (6J-5): the reader goes first.
+    rig.blk.closed(r, &mut rig.release);
     let w = rig.client();
     let (_, id) = rig.attach(w, 1);
     let (t, refused) = rig.io(w, WRITE, io(id, 0, 100, 1));
@@ -732,22 +734,80 @@ fn writes_need_a_write_open() {
     assert_eq!(rig.take_replies(), [(w, t, OK)]);
 }
 
+/// Eight readers share the disk, and none of them may write.
 #[test]
-fn eight_readers_and_one_writer() {
+fn eight_readers_share_the_disk() {
     let mut rig = Rig::disk();
     let denied = Some(from_error(Error::AccessDenied));
     let mut clients = Vec::new();
-    for i in 0..BLK_MAX_CLIENTS {
-        let c = if i == 3 { rig.client() } else { rig.reader() };
+    for _ in 0..BLK_MAX_CLIENTS {
+        let c = rig.reader();
         let (_, id) = rig.attach(c, 1);
-        clients.push((c, id, i == 3));
+        clients.push((c, id));
     }
-    for &(c, id, writable) in &clients {
+    assert!(!rig.blk.writer());
+    for &(c, id) in &clients {
         let got = rig.io(c, WRITE, io(id, 0, 100, 1)).1.map(|h| h.status);
-        assert_eq!(got, if writable { None } else { denied });
+        assert_eq!(got, denied);
+        assert_eq!(rig.io(c, READ, io(id, 0, 100, 1)).1, None);
     }
     rig.run(false);
-    assert_eq!(rig.take_replies().len(), 1);
+    assert_eq!(rig.take_replies().len(), BLK_MAX_CLIENTS);
+}
+
+/// 6J-5: one writer alone or a set of readers, never both. A writer waits for every client,
+/// closing ones with requests in flight included; while a writer is there, open or closing
+/// with requests in flight, every open is `BUSY`; a reader admitted after it proves it
+/// drained.
+#[test]
+fn a_writer_is_exclusive() {
+    let mut rig = Rig::disk();
+    let node = rig.node;
+    let r = rig.reader();
+    let (_, rid) = rig.attach(r, 1);
+    assert_eq!(rig.open(Some(node), "", dir::WRITE), Err(BUSY));
+    // A reader closed with a read in the device still holds the disk against a writer.
+    let (t, now) = rig.io(r, READ, io(rid, 0, 7, 1));
+    assert_eq!(now, None);
+    rig.pump();
+    rig.blk.closed(r, &mut rig.release);
+    assert_eq!(rig.blk.clients(), 1);
+    assert_eq!(rig.open(Some(node), "", dir::WRITE), Err(BUSY));
+    rig.run(false);
+    // Nobody waits for the closed reader's reply.
+    assert!(
+        rig.take_replies()
+            .iter()
+            .all(|&(c, tx, _)| (c, tx) != (r, t))
+    );
+    assert_eq!(rig.blk.clients(), 0);
+    // Now the writer is admitted, and alone: no reader and no second writer.
+    let w = rig.client();
+    assert!(rig.blk.writer());
+    assert_eq!(rig.open(Some(node), "", 0), Err(BUSY));
+    assert_eq!(rig.open(Some(node), "", dir::WRITE), Err(BUSY));
+    // A writer closed with a write in the device still holds the disk: not drained.
+    let (_, wid) = rig.attach(w, 1);
+    let (_, now) = rig.io(w, WRITE, io(wid, 0, 100, 1));
+    assert_eq!(now, None);
+    rig.pump();
+    rig.blk.closed(w, &mut rig.release);
+    assert!(rig.blk.writer());
+    assert_eq!(rig.open(Some(node), "", 0), Err(BUSY));
+    // Once the device completes it, the disk is free: a reader proves the drain.
+    rig.run(false);
+    assert!(!rig.blk.writer());
+    assert_eq!(rig.blk.clients(), 0);
+    let probe = rig.reader();
+    let rescue = rig.reader();
+    assert_eq!(rig.open(Some(node), "", dir::WRITE), Err(BUSY));
+    rig.blk.closed(probe, &mut rig.release);
+    rig.blk.closed(rescue, &mut rig.release);
+    // A writer closed with nothing in flight frees the disk at once.
+    let w = rig.client();
+    rig.blk.closed(w, &mut rig.release);
+    assert!(!rig.blk.writer());
+    rig.reader();
 }
 
 #[test]
@@ -972,8 +1032,10 @@ fn random_traffic_never_panics_and_releases_everything() {
     for step in 0..10_000 {
         match rng.below(12) {
             0 => {
+                // Writers and readers (6J-5: a writer is admitted alone).
                 let node = rig.node;
-                if let Ok(c) = rig.open(Some(node), "", dir::WRITE) {
+                let flags = if rng.below(3) == 0 { dir::WRITE } else { 0 };
+                if let Ok(c) = rig.open(Some(node), "", flags) {
                     clients.push(c);
                 }
             }
@@ -1101,6 +1163,8 @@ fn random_traffic_never_panics_and_releases_everything() {
             assert_eq!(waiting.remove(&r.1), Some(r.0), "step {step}: reply {r:?}");
             done[usize::from(r.2 == OK)] += 1;
         }
+        // One writer alone, or readers (6J-5).
+        assert!(!rig.blk.writer() || rig.blk.clients() == 1, "step {step}");
     }
     // Close everyone, let the device finish, and everything must be released.
     for c in clients.drain(..) {

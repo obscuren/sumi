@@ -30,6 +30,7 @@ use sumi_rt::supervise::{self, Children, Ctx, REQUEST_NS, StatusName};
 use sumi_rt::{
     Handle, clock_get, deadline_after, debug_format, handle_close, timer_create, timer_set,
 };
+use sumi_supervise::boot::SecondFailure;
 
 use crate::CHILDREN_KEY;
 
@@ -45,17 +46,18 @@ const SYSTEM_CONFIG_MAX: usize = 64 << 10;
 
 /// Reads and starts the second stage (see the module docs) when `first` (whose text is
 /// `first_text`) publishes `/sys`; its children, started, for the loop to route their packets
-/// to. `None` without a second stage: `first` does not publish `/sys` (nothing logged), the
-/// file cannot be had, or the two stages do not load together.
+/// to. `Ok(None)` when `first` does not publish `/sys` (nothing logged); why it did not start
+/// otherwise (KuraFS 6J-5: the boot decision falls back to rescue on it): the file cannot be
+/// opened (`NoFile`), it cannot be used (`Unusable`), or no `Children` (`CannotSupervise`).
 pub fn second_stage(
     ctx: &Ctx,
     first: &Config,
     first_text: &str,
     log: Handle,
     hooks: &mut impl supervise::Hooks,
-) -> Option<Children> {
+) -> Result<Option<Children>, SecondFailure> {
     if !first.publishes(SYS) {
-        return None;
+        return Ok(None);
     }
     let text = match read(ctx) {
         Ok(text) => text,
@@ -67,14 +69,14 @@ pub fn second_stage(
                     StatusName(status)
                 ),
             );
-            return None;
+            return Err(SecondFailure::NoFile);
         }
         Err(Failed::Read(status)) => {
             let _ = debug_format(
                 log,
                 format_args!("services.conf: {SYSTEM_CONFIG}: {}", StatusName(status)),
             );
-            return None;
+            return Err(SecondFailure::Unusable);
         }
     };
     let Ok(text) = core::str::from_utf8(&text) else {
@@ -82,13 +84,13 @@ pub fn second_stage(
             log,
             format_args!("services.conf: {SYSTEM_CONFIG} is not UTF-8"),
         );
-        return None;
+        return Err(SecondFailure::Unusable);
     };
     let second = match sumi_config::two_stage(first_text, text) {
         Ok((_, second)) => second,
         Err(e) => {
             let _ = debug_format(log, format_args!("services.conf:{e}"));
-            return None;
+            return Err(SecondFailure::Unusable);
         }
     };
     let nodes: Vec<sumi_config::Node> = second.children_of(ROOT).cloned().collect();
@@ -100,7 +102,7 @@ pub fn second_stage(
                 log,
                 format_args!("cannot supervise the second stage: {e:?}"),
             );
-            return None;
+            return Err(SecondFailure::CannotSupervise);
         }
     };
     let _ = debug_format(
@@ -109,7 +111,7 @@ pub fn second_stage(
     );
     // `init` never escalates.
     let _ = children.start_with(ctx, hooks);
-    Some(children)
+    Ok(Some(children))
 }
 
 /// Why [`SYSTEM_CONFIG`] could not be had.
@@ -145,7 +147,7 @@ fn read(ctx: &Ctx) -> Result<Vec<u8>, Failed> {
 
 /// Waits until `until` as `ctx` says (`init` serves `/boot` meanwhile), on a fresh timer that
 /// is closed after, so that no watch is left on it; without `Ctx::wait` (or a timer), sleeps.
-fn pause(ctx: &Ctx, until: u64) {
+pub fn pause(ctx: &Ctx, until: u64) {
     if let (Some(wait), Ok(timer)) = (ctx.wait, timer_create()) {
         let set = timer_set(timer, until).is_ok();
         if set {

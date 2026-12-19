@@ -1057,8 +1057,203 @@ pub fn two_stage(first: &str, second: &str) -> Result<(Config, Config), ConfigEr
     let both = Config {
         nodes: first.nodes.iter().chain(&second.nodes).cloned().collect(),
     };
-    both.check_stages("/", first.nodes.len())?;
+    both.check_stages("/", first.nodes.len(), true)?;
     Ok((first, second))
+}
+
+/// The rescue stage of the service configuration (KuraFS 6J-5; recovery contract "Entry and
+/// trust"): what `init` starts from the boot module instead of the first stage's storage
+/// service when the start goes to rescue. Its programs lie below `/boot` alone: rescue runs
+/// with no installed system.
+pub const RESCUE_CONFIG: &str = "/boot/etc/rescue.conf";
+/// The one argument a rescue-stage [`DISK_HOLDER`] takes: `kurafsd rescue` (6J-4b), which
+/// opens the disk without `WRITE` and the pool read-only (invariant K-R2).
+pub const RESCUE_ARG: &str = "rescue";
+/// Where a rescue-stage [`DISK_HOLDER`] publishes its tree's nodes (recovery contract "Entry
+/// and trust": authorized read-only mounts under `/pool`): below it, never at `/sys` and the
+/// other paths of the installed system, which rescue does not run.
+pub const RESCUE_POOL: &str = "/pool";
+/// The nodes a rescue-stage [`DISK_HOLDER`] may publish: the tree's and the storage node
+/// (6J-4b; `kurafsd`'s `rescue::rescue_node`, which answers every other one `NOT_FOUND`). No
+/// homes node (`admin`) and no control node (`control`).
+pub const RESCUE_NODES: [&str; 8] = [
+    "sys",
+    "bin",
+    "usr",
+    "applications",
+    "home",
+    "etc",
+    "var",
+    STORAGE_NODE_NAME,
+];
+
+/// The first stage and the rescue stage, checked together ([`rescue_stage`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rescue {
+    /// The first stage, as parsed.
+    pub first: Config,
+    /// The rescue stage, as parsed.
+    pub rescue: Config,
+}
+
+impl Rescue {
+    /// Whether the first stage's node `name` is held back until `init` has decided how the
+    /// system starts: the rescue stage replaces it (a node of the same name), so it starts
+    /// only on a normal start. The held nodes are the first stage's last direct children of
+    /// `init`, so holding them keeps the start order.
+    pub fn held(&self, name: &str) -> bool {
+        self.rescue.nodes.iter().any(|n| n.name == name)
+    }
+}
+
+/// The rescue stage (KuraFS 6J-5): `first`, the text of [`BOOT_CONFIG`], and `rescue`, the
+/// text of [`RESCUE_CONFIG`]. A rescue-stage node whose name a first-stage node has replaces
+/// that node; any other is added. Both are parsed, then:
+/// - the first stage passes [`Config::check`] alone, holds [`DISK_HOLDER`] as a direct child of
+///   `init` and publishes [`STORAGE_NODE`] (the boot decision reads the storage report there);
+/// - the rescue stage holds [`DISK_HOLDER`] with exactly `args = rescue` ([`RESCUE_ARG`]),
+///   publishing only [`RESCUE_NODES`] and the storage node at [`STORAGE_NODE`], so the storage
+///   service of rescue never opens the disk for writing (invariant K-R2);
+/// - its tree's nodes are published below [`RESCUE_POOL`];
+/// - every rescue-stage node is a service and a direct child of `init` (a supervisor reads its
+///   children from `services.conf`, which does not name them), and takes no `storage = own`
+///   (rescue opens no service's own volume);
+/// - a replaced node is a direct child of `init`, publishes no [`STARTUP_KEY_NODE`] (the
+///   decision waits for that answer), and every direct child of `init` after it in the first
+///   stage is replaced too, so the held nodes are the first stage's last;
+/// - the first stage without the replaced nodes, then the rescue stage, pass [`Config::check`]
+///   as one configuration with programs below `/boot` alone.
+///
+/// An error's line is the rescue stage's, but for a first-stage node's own rule.
+pub fn rescue_stage(first: &str, rescue: &str) -> Result<Rescue, ConfigError> {
+    let first = parse(first)?;
+    first.check("/")?;
+    let rescue = parse(rescue)?;
+    let holder = |c: &Config| c.nodes.iter().find(|n| n.name == DISK_HOLDER).cloned();
+    match holder(&first) {
+        Some(n) if n.parent.as_deref() == Some(ROOT) && first.publishes(STORAGE_NODE) => {}
+        _ => {
+            return error(
+                1,
+                format!(
+                    "a rescue stage needs {DISK_HOLDER} in the first stage, a direct child of \
+                     {ROOT} publishing {STORAGE_NODE}"
+                ),
+            );
+        }
+    }
+    let Some(store) = holder(&rescue) else {
+        return error(1, format!("the rescue stage has no {DISK_HOLDER}"));
+    };
+    if store.args != [RESCUE_ARG] {
+        return error(
+            store.line,
+            format!("{DISK_HOLDER} in the rescue stage takes exactly args = {RESCUE_ARG}"),
+        );
+    }
+    if let Some((name, _)) = store
+        .publish
+        .iter()
+        .find(|(name, _)| !RESCUE_NODES.contains(&name.as_str()))
+    {
+        return error(
+            store.at(store.key_lines.publish),
+            format!(
+                "{DISK_HOLDER} in the rescue stage publishes \"{name}\": only its tree's nodes and {STORAGE_NODE_NAME}"
+            ),
+        );
+    }
+    if let Some((name, path)) = store
+        .publish
+        .iter()
+        .find(|(name, path)| name != STORAGE_NODE_NAME && !below(path, RESCUE_POOL))
+    {
+        return error(
+            store.at(store.key_lines.publish),
+            format!(
+                "{DISK_HOLDER} in the rescue stage publishes \"{name}\" at {path}: the \
+                 read-only pool goes below {RESCUE_POOL}, never where the installed system \
+                 stands"
+            ),
+        );
+    }
+    if !rescue.publishes(STORAGE_NODE) {
+        return error(
+            store.at(store.key_lines.publish),
+            format!(
+                "{DISK_HOLDER} in the rescue stage must publish {STORAGE_NODE_NAME}:{STORAGE_NODE}"
+            ),
+        );
+    }
+    let direct: Vec<&Node> = first.children_of(ROOT).collect();
+    for node in &rescue.nodes {
+        if node.kind == Kind::Supervisor {
+            return error(
+                node.line,
+                "the rescue stage starts services only: a supervisor would read its children \
+                 from a file that does not name them"
+                    .to_string(),
+            );
+        }
+        if node.storage.is_some() {
+            return error(
+                node.at(node.key_lines.storage),
+                "the rescue stage opens no service's own storage".to_string(),
+            );
+        }
+        let Some(at) = first.nodes.iter().position(|n| n.name == node.name) else {
+            continue;
+        };
+        let replaced = &first.nodes[at];
+        if replaced.parent.as_deref() != Some(ROOT) || node.parent.as_deref() != Some(ROOT) {
+            return error(
+                node.line,
+                format!(
+                    "\"{}\" replaces a first-stage node: both must be direct children of {ROOT}",
+                    node.name
+                ),
+            );
+        }
+        if replaced.publish.iter().any(|(_, p)| p == STARTUP_KEY_NODE) {
+            return error(
+                node.line,
+                format!(
+                    "\"{}\" publishes {STARTUP_KEY_NODE}, which the boot decision waits for: \
+                     it cannot be replaced",
+                    node.name
+                ),
+            );
+        }
+        let from = direct.iter().position(|n| n.name == node.name).unwrap_or(0);
+        if let Some(kept) = direct[from..]
+            .iter()
+            .find(|n| !rescue.nodes.iter().any(|r| r.name == n.name))
+        {
+            return error(
+                node.line,
+                format!(
+                    "first-stage node \"{}\" comes after \"{}\", which the rescue stage \
+                     replaces: the replaced nodes must be the first stage's last",
+                    kept.name, node.name
+                ),
+            );
+        }
+    }
+    let kept: Vec<Node> = first
+        .nodes
+        .iter()
+        .filter(|n| !rescue.nodes.iter().any(|r| r.name == n.name))
+        .cloned()
+        .collect();
+    let kept_len = kept.len();
+    let both = Config {
+        nodes: kept
+            .into_iter()
+            .chain(rescue.nodes.iter().cloned())
+            .collect(),
+    };
+    both.check_stages("/", kept_len, false)?;
+    Ok(Rescue { first, rescue })
 }
 
 /// Fills in the `stop_wait` of each supervisor that does not write one: one more than the sum
@@ -1124,13 +1319,20 @@ impl Config {
     /// - each `stop_wait` is 1..=[`STOP_WAIT_MAX_S`], and a supervisor's is at least one more
     ///   than the sum of its children's.
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
-        self.check_stages(root_scope, self.nodes.len())
+        self.check_stages(root_scope, self.nodes.len(), false)
     }
 
     /// [`Config::check`] of two stages in one list (R93, [`two_stage`]): the nodes from
     /// `second_from` on are the second stage's, whose programs may also lie below [`SYS`] and
-    /// whose parents are `init` or a supervisor of their own stage.
-    fn check_stages(&self, root_scope: &str, second_from: usize) -> Result<(), ConfigError> {
+    /// whose parents are `init` or a supervisor of their own stage. `second_sys`: whether the
+    /// second stage's programs may lie below [`SYS`] ([`two_stage`]: yes; [`rescue_stage`]: no,
+    /// rescue runs with no installed system).
+    fn check_stages(
+        &self,
+        root_scope: &str,
+        second_from: usize,
+        second_sys: bool,
+    ) -> Result<(), ConfigError> {
         let disk_holder = self.nodes.iter().any(|n| n.name == DISK_HOLDER);
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
@@ -1188,7 +1390,7 @@ impl Config {
             {
                 return error(node.line, "desktop requires init's windowd after dispd".to_string());
             }
-            check_program(node, second)?;
+            check_program(node, second && second_sys)?;
             check_reserves(node)?;
             // The process list sees every process on the system: `privd` alone, which shows
             // it only as a snapshot after the admin box (spec §5.4).

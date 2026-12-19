@@ -852,6 +852,32 @@ pub fn open_in_view(ctx: &Ctx, path: &str, deadline_ns: u64) -> Result<Handle, S
     .map(|(c, _)| c)
 }
 
+/// One request on a fresh connection to `path` in `ctx.view` (KuraFS 6J-5: `init`'s
+/// `STARTUP_KEY` to `dispd` and `STARTUP_STATE` to `kurafsd`): opens it read-only, sends
+/// `request` (no handles), waits for the reply to it until `deadline_ns` as `ctx` says
+/// ([`Ctx::wait`]), closes the connection and any handles that came, and returns the reply's
+/// length in `reply`. The open's status if it fails (`NOT_FOUND` while not bound); a failed
+/// send or wait as its status (`PEER_CLOSED`, `TIMED_OUT`). One try.
+pub fn ask_in_view(
+    ctx: &Ctx,
+    path: &str,
+    request: &mut [u8],
+    reply: &mut [u8],
+    deadline_ns: u64,
+) -> Result<usize, Status> {
+    let conn = open_in_view(ctx, path, deadline_ns)?;
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let answer = crate::call::send(conn, request, &[]).and_then(|txid| {
+        crate::call::wait_reply_with(conn, txid, reply, &mut handles, deadline_ns, |h, d| {
+            wait_for(ctx, h, REPLY_SIGNALS, d)
+        })
+    });
+    close(&[conn]);
+    let info = answer.map_err(from_error)?;
+    close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+    Ok((info.bytes as usize).min(reply.len()))
+}
+
 /// The whole file on `conn` ([`file::read_all`], at most `max` bytes), each wait for an answer
 /// as `ctx` says ([`Ctx::wait`]), until `deadline_ns`: as [`open_in_view`], for a file a
 /// child serves while `init` must go on serving `/boot`.
@@ -1281,12 +1307,16 @@ impl Children {
     /// The exit packets of the children it stopped may still come on `ctx.port` (or, for
     /// `init`, from what its wait held): [`Children::packet`] finds no instance for them and
     /// does nothing.
-    pub fn stop_all(&mut self, ctx: &Ctx, reason: u8) {
-        self.stop_all_with(ctx, reason, &mut NoHooks);
+    ///
+    /// Returns the indices of the children it killed at their deadline (KuraFS 6J-5: `init`'s
+    /// teardown before rescue switches in place only if the storage service exited in time).
+    pub fn stop_all(&mut self, ctx: &Ctx, reason: u8) -> Vec<usize> {
+        self.stop_all_with(ctx, reason, &mut NoHooks)
     }
 
     /// [`Children::stop_all`] with `hooks` (`devd`'s drivers).
-    pub fn stop_all_with(&mut self, ctx: &Ctx, reason: u8, hooks: &mut impl Hooks) {
+    pub fn stop_all_with(&mut self, ctx: &Ctx, reason: u8, hooks: &mut impl Hooks) -> Vec<usize> {
+        let mut killed = Vec::new();
         for i in self.supervisor.stop_all() {
             let Some(running) = self.running[i].take() else {
                 continue;
@@ -1303,6 +1333,7 @@ impl Children {
             let took = clock_get().saturating_sub(began) / MS;
             if !exited {
                 stop(&running);
+                killed.push(i);
             }
             hooks.ended(ctx, i, node);
             let status = after_exit(ctx, &node.name, running);
@@ -1321,6 +1352,7 @@ impl Children {
         }
         // Nothing waits for a restart any more: the timer is cancelled.
         self.arm(ctx.port);
+        killed
     }
 
     /// Child `i`'s instance ended: cleans up, logs, and asks the policy.

@@ -4187,3 +4187,277 @@ fn arm_drivers_select_pci_roles_independently_of_enumeration() {
         assert!(load_drivers(&source.replace("00:05.0", bad)).is_err(), "{bad}");
     }
 }
+/// A first stage for the rescue stage (6J-5): `devd`, `dispd` answering the startup key, and
+/// `kurafsd` with the storage node (lines 1–14).
+const RESCUE_FIRST: &str = "[service devd]\nparent = init\nprogram = /boot/bin/devd\nbind = /dev\n\
+                            publish = /svc/devices\n\n\
+                            [service dispd]\nparent = init\nprogram = /boot/bin/dispd\n\
+                            publish = /svc/display startup-key:/admin/display/startup-key\n\n\
+                            [service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\n\
+                            publish = sys:/sys bin:/bin storage:/admin/kurafs-storage\n\
+                            ns = /boot /dev/blk0\n";
+
+/// A rescue-stage `kurafsd` (lines 1–6) with `args`, then `rest`.
+fn rescue_kurafsd(args: &str, rest: &str) -> String {
+    format!(
+        "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\n{args}\n\
+         publish = sys:/pool/sys home:/pool/home storage:/admin/kurafs-storage\nns = /boot /dev/blk0\n{rest}"
+    )
+}
+
+/// Asserts that `result` is an error at `line` whose reason contains `reason`.
+#[track_caller]
+fn rescue_fails(result: Result<Rescue, ConfigError>, line: u32, reason: &str) {
+    match result {
+        Ok(_) => panic!("loaded, expected line {line}: {reason}"),
+        Err(e) => {
+            assert_eq!(e.line, line, "{e:?}");
+            assert!(e.reason.contains(reason), "{e:?} lacks {reason:?}");
+        }
+    }
+}
+
+/// 6J-5: the rescue stage replaces the first stage's `kurafsd` with `kurafsd rescue`, holds it
+/// back, and adds nodes of its own; the first stage comes back as parsed.
+#[test]
+fn rescue_stage_replaces_the_storage_service() {
+    assert_eq!(RESCUE_CONFIG, "/boot/etc/rescue.conf");
+    assert_eq!(RESCUE_ARG, "rescue");
+    let added = "\n[service probe]\nparent = init\nprogram = /boot/bin/probe\n";
+    let stage = rescue_stage(RESCUE_FIRST, &rescue_kurafsd("args = rescue", added)).unwrap();
+    let names = |c: &Config| c.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&stage.first), ["devd", "dispd", "kurafsd"]);
+    assert_eq!(names(&stage.rescue), ["kurafsd", "probe"]);
+    assert!(stage.held("kurafsd"));
+    assert!(!stage.held("devd") && !stage.held("dispd") && !stage.held("probe2"));
+    assert_eq!(stage.rescue.nodes[0].args, ["rescue"]);
+    assert!(stage.first.nodes[2].args.is_empty());
+    // Every node the rescue `kurafsd` may publish, and the storage node is one of them.
+    let all = RESCUE_NODES
+        .iter()
+        .map(|n| {
+            if *n == "storage" {
+                "storage:/admin/kurafs-storage".to_string()
+            } else {
+                format!("{n}:/pool/{n}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = format!(
+        "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\nargs = rescue\n\
+         publish = {all}\nns = /boot /dev/blk0\n"
+    );
+    rescue_stage(RESCUE_FIRST, &text).unwrap();
+}
+
+/// 6J-5: the shipped rescue stage loads with the shipped first stage: it replaces `kurafsd`
+/// alone, with `kurafsd rescue`, its nodes the normal one's but `admin` and `control`, and
+/// starts nothing else yet (6J-6 and 6J-7 add the console).
+#[test]
+fn the_shipped_rescue_stage_loads() {
+    let stage = rescue_stage(
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/conf/rescue.conf"),
+    )
+    .unwrap();
+    assert_eq!(stage.rescue.nodes.len(), 1);
+    let rescue = &stage.rescue.nodes[0];
+    assert_eq!(rescue.name, DISK_HOLDER);
+    assert_eq!(rescue.args, [RESCUE_ARG]);
+    assert!(!rescue.grants.contains(&Grant::CodeAuthority));
+    let normal = stage
+        .first
+        .nodes
+        .iter()
+        .find(|n| n.name == DISK_HOLDER)
+        .unwrap();
+    let nodes = |n: &Node| n.publish.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+    let mut expect = nodes(normal);
+    expect.retain(|k| k != "admin" && k != "control");
+    assert_eq!(nodes(rescue), expect);
+    for (name, path) in &rescue.publish {
+        if name != "storage" {
+            assert_eq!(*path, format!("/pool/{name}"));
+        }
+    }
+    assert_eq!(rescue.ns, normal.ns);
+    assert_eq!(rescue.stop_wait_s, normal.stop_wait_s);
+    assert!(stage.held(DISK_HOLDER));
+    for kept in ["devd", "dispd", "logscreen"] {
+        assert!(!stage.held(kept), "{kept}");
+    }
+}
+
+/// 6J-5: the rescue stage's `kurafsd` is `kurafsd rescue`, word for word, publishing only its
+/// tree's nodes and the storage node, which it must publish.
+#[test]
+fn rescue_stage_kurafsd_is_rescue_mode_only() {
+    for args in ["", "args = rescue now", "args = other", "args = RESCUE"] {
+        rescue_fails(
+            rescue_stage(RESCUE_FIRST, &rescue_kurafsd(args, "")),
+            1,
+            "takes exactly args = rescue",
+        );
+    }
+    for extra in ["admin:/admin/homes", "control:/admin/kurafs", "/svc/kura"] {
+        let text = rescue_kurafsd("args = rescue", "").replace(
+            "storage:/admin/kurafs-storage",
+            &format!("storage:/admin/kurafs-storage {extra}"),
+        );
+        rescue_fails(rescue_stage(RESCUE_FIRST, &text), 5, "publishes");
+    }
+    // Below /pool too: the homes and control nodes are not the tree's.
+    for extra in ["admin:/pool/admin", "control:/pool/control", "/pool/svc"] {
+        let text = rescue_kurafsd("args = rescue", "").replace(
+            "storage:/admin/kurafs-storage",
+            &format!("storage:/admin/kurafs-storage {extra}"),
+        );
+        rescue_fails(
+            rescue_stage(RESCUE_FIRST, &text),
+            5,
+            "only its tree's nodes and storage",
+        );
+    }
+    let text = rescue_kurafsd("args = rescue", "").replace(" storage:/admin/kurafs-storage", "");
+    rescue_fails(
+        rescue_stage(RESCUE_FIRST, &text),
+        5,
+        "must publish storage:",
+    );
+    // The tree's nodes below /pool alone: never where the installed system stands.
+    for (from, to) in [
+        ("sys:/pool/sys", "sys:/sys"),
+        ("home:/pool/home", "home:/home"),
+        ("sys:/pool/sys", "sys:/pool"),
+        ("sys:/pool/sys", "sys:/poolx/sys"),
+    ] {
+        let text = rescue_kurafsd("args = rescue", "").replace(from, to);
+        rescue_fails(rescue_stage(RESCUE_FIRST, &text), 5, "below /pool");
+    }
+    rescue_fails(
+        rescue_stage(
+            RESCUE_FIRST,
+            "[service probe]\nparent = init\nprogram = /boot/bin/probe\n",
+        ),
+        1,
+        "the rescue stage has no kurafsd",
+    );
+}
+
+/// 6J-5: a rescue stage needs a first stage with `kurafsd` and its storage node, and a first
+/// stage that loads alone.
+#[test]
+fn rescue_stage_needs_the_first_storage_service() {
+    let without = RESCUE_FIRST.replace(" storage:/admin/kurafs-storage", "");
+    rescue_fails(
+        rescue_stage(&without, &rescue_kurafsd("args = rescue", "")),
+        1,
+        "needs kurafsd in the first stage",
+    );
+    let first = &RESCUE_FIRST[..RESCUE_FIRST.find("[service kurafsd]").unwrap()];
+    rescue_fails(
+        rescue_stage(first, &rescue_kurafsd("args = rescue", "")),
+        1,
+        "needs kurafsd in the first stage",
+    );
+    rescue_fails(
+        rescue_stage(
+            "[service a]\nparent = nobody\n",
+            &rescue_kurafsd("args = rescue", ""),
+        ),
+        2,
+        "unknown parent",
+    );
+}
+
+/// 6J-5: the replaced nodes are direct children of `init`, the first stage's last, and never
+/// the startup key's server; the rescue stage opens no service's own storage and runs from
+/// `/boot` alone.
+#[test]
+fn rescue_stage_replaces_only_the_last_direct_children() {
+    let rescue = rescue_kurafsd("args = rescue", "");
+    // A first-stage node after `kurafsd` that the rescue stage keeps.
+    let first =
+        format!("{RESCUE_FIRST}\n[service late]\nparent = init\nprogram = /boot/bin/late\n");
+    rescue_fails(
+        rescue_stage(&first, &rescue),
+        1,
+        "first-stage node \"late\" comes after \"kurafsd\"",
+    );
+    // Replacing it too is fine.
+    let both = format!("{rescue}\n[service late]\nparent = init\nprogram = /boot/bin/late\n");
+    let stage = rescue_stage(&first, &both).unwrap();
+    assert!(stage.held("late") && stage.held("kurafsd"));
+    // The startup key's server cannot be held back: the decision waits for it.
+    let dispd = format!(
+        "{rescue}\n[service dispd]\nparent = init\nprogram = /boot/bin/dispd\npublish = /svc/display\n"
+    );
+    rescue_fails(rescue_stage(RESCUE_FIRST, &dispd), 8, "cannot be replaced");
+    // A replacement below a supervisor, or of a node below one.
+    let sup = format!("{rescue}\n[service devd]\nparent = s\nprogram = /boot/bin/devd\n");
+    rescue_fails(
+        rescue_stage(RESCUE_FIRST, &sup),
+        8,
+        "both must be direct children of init",
+    );
+    // No supervisor in the rescue stage.
+    let sup = format!("{rescue}\n[supervisor s]\nparent = init\n");
+    rescue_fails(rescue_stage(RESCUE_FIRST, &sup), 8, "services only");
+    let nested = RESCUE_FIRST.replace(
+        "[service kurafsd]",
+        "[supervisor s]\nparent = init\n\n[service x]\nparent = s\nprogram = /boot/bin/x\n\n[service kurafsd]",
+    );
+    let x = format!("{rescue}\n[service x]\nparent = init\nprogram = /boot/bin/x\n");
+    rescue_fails(
+        rescue_stage(&nested, &x),
+        8,
+        "both must be direct children of init",
+    );
+    // No service storage in rescue.
+    let storage = format!(
+        "{rescue}\n[service accountd]\nparent = init\nprogram = /boot/bin/accountd\nstorage = own\n"
+    );
+    rescue_fails(
+        rescue_stage(RESCUE_FIRST, &storage),
+        11,
+        "no service's own storage",
+    );
+    // Programs below `/boot` alone.
+    let sys = format!("{rescue}\n[service x]\nparent = init\nprogram = /sys/services/x\n");
+    rescue_fails(rescue_stage(RESCUE_FIRST, &sys), 10, "is not under /boot/");
+}
+
+/// 6J-5: the kept first stage and the rescue stage are checked as one: names, publish paths
+/// and parents across them.
+#[test]
+fn rescue_stage_is_checked_with_the_kept_first_stage() {
+    let rescue = rescue_kurafsd("args = rescue", "");
+    let overlap = format!(
+        "{rescue}\n[service x]\nparent = init\nprogram = /boot/bin/x\npublish = /svc/devices\n"
+    );
+    rescue_fails(rescue_stage(RESCUE_FIRST, &overlap), 11, "publish");
+    let first = format!("{RESCUE_FIRST}\n[supervisor s]\nparent = init\n");
+    // `s` comes after `kurafsd` and is kept: refused for the order first.
+    rescue_fails(rescue_stage(&first, &rescue), 1, "comes after");
+    let first = RESCUE_FIRST.replace(
+        "[service kurafsd]",
+        "[supervisor s]\nparent = init\n\n[service kurafsd]",
+    );
+    let child = format!("{rescue}\n[service x]\nparent = s\nprogram = /boot/bin/x\n");
+    rescue_fails(
+        rescue_stage(&first, &child),
+        9,
+        "parent \"s\" is a supervisor of the first stage",
+    );
+    let child = format!("{rescue}\n[service x]\nparent = nobody\nprogram = /boot/bin/x\n");
+    rescue_fails(rescue_stage(RESCUE_FIRST, &child), 9, "unknown parent");
+    let twice = format!(
+        "{rescue}\n[service probe]\nparent = init\nprogram = /boot/bin/p\n\n[service probe]\nparent = init\nprogram = /boot/bin/p\n"
+    );
+    rescue_fails(
+        rescue_stage(RESCUE_FIRST, &twice),
+        12,
+        "duplicate name \"probe\"",
+    );
+}

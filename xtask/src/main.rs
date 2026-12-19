@@ -1082,15 +1082,18 @@ const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
 };
 
 /// The no-pool boot's script (phase 10 stage 3, Task 10; stage 4, Task 11: rulings R96, R97,
-/// Review Focus 5): the normal image on a disk of zeros ([`zero_disk`]: no GPT, so no Kura
-/// pool). There is no pool in RAM: `kurafsd` says so and stays up, answering `IO`; `init`'s
-/// wait for `/sys/etc/services.conf` ends on that answer at once (within 10 s of `kurafsd`'s
-/// line, not after `SYSTEM_WAIT_NS`), so it starts no second stage; the log screen, in front
-/// since `dispd` started, shows the line. Then a quiet window of [`NORMAL_NOPOOL_QUIET_MS`],
-/// held open by a harmless monitor command, in which nothing more may start or stop
-/// ([`normal_nopool_fail_on`]: console 1 attaching, a pool found, `kurafsd` stopping, a crash).
-/// With no pool there is no second stage, so `accountd` never starts here, and its "from
-/// /boot, written to storage" start (a pool without its record) is a boot of no script now.
+/// Review Focus 5; KuraFS 6J-5: the automatic fallback, owner ruling Q5): the normal image on a
+/// disk of zeros ([`zero_disk`]: no GPT, so no Kura pool). There is no pool in RAM: the normal
+/// `kurafsd` says so and stays up, reporting `NoPool(Blank)` to `init`'s `STARTUP_STATE`, so
+/// (within 10 s of its line) `init` decides rescue, stops the normal start (`kurafsd` alone:
+/// no second stage started), confirms the block driver drained it and starts `kurafsd rescue`
+/// in place, which finds no pool either; `init` then logs the cause and access the console is
+/// to show. The log screen, in front since `dispd` started, shows the lines. Then a quiet
+/// window of [`NORMAL_NOPOOL_QUIET_MS`], held open by a harmless monitor command, in which
+/// nothing more may start or stop ([`normal_nopool_fail_on`]: console 1 attaching, a pool
+/// found, a second stage, the "restart holding Shift" line, a crash). With no pool there is no
+/// second stage, so `accountd` never starts here. Not yet run: the 6J-5 lines are expected,
+/// not seen (no guest run since).
 const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1105,7 +1108,19 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Within(10),
     qemu::Step::Expect {
         tag: "init",
-        text: "no system on Kura (IO); nothing more to start",
+        text: "boot: rescue (Blank)",
+    },
+    qemu::Step::Expect {
+        tag: "init",
+        text: "boot: rescue in place",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "rescue: nothing to browse",
+    },
+    qemu::Step::Expect {
+        tag: "init",
+        text: "boot: rescue for Blank, access NoPool",
     },
     qemu::Step::Await {
         tag: "logscreen",
@@ -1120,10 +1135,13 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
 const NORMAL_NOPOOL_QUIET_MS: u64 = 5000;
 
 /// Lines that fail the no-pool boot at once (besides [`NORMAL_BOOT_FAIL_ON`]): console 1
-/// attaching (no second stage starts), a pool found on the disk of zeros, and `kurafsd`
-/// stopping (on a disk error, or out of the no-pool state).
+/// attaching (no second stage starts), a pool found on the disk of zeros, `kurafsd`
+/// stopping on its own (on a disk error, or out of the no-pool state), and the teardown not
+/// switching in place (6J-5).
 const NORMAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[
     ("init", "second stage:"),
+    ("init", "boot: restart holding Shift"),
+    ("init", "boot: Shift held"),
     ("init", "desktop start requested"),
     ("dispd", "protected form Entry"),
     ("console1", "attached 1"),
@@ -1132,10 +1150,10 @@ const NORMAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[
 ];
 
 /// The no-pool boot's failing lines: [`SERVICES_FAIL_ON`], [`NORMAL_BOOT_FAIL_ON`] but its
-/// no-pool line, which this boot waits for, and [`NORMAL_NOPOOL_FAIL_ON`].
+/// no-pool and rescue lines, which this boot waits for, and [`NORMAL_NOPOOL_FAIL_ON`].
 fn normal_nopool_fail_on() -> Vec<(&'static str, &'static str)> {
     let mut fail = fail_on(NORMAL_BOOT_FAIL_ON);
-    fail.retain(|&line| line != KURAFSD_NO_POOL);
+    fail.retain(|&line| line != KURAFSD_NO_POOL && line != INIT_RESCUE);
     fail.extend(NORMAL_NOPOOL_FAIL_ON);
     fail
 }
@@ -1162,7 +1180,14 @@ const NORMAL_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("", "cannot start "),
     ("", "gave up on "),
     KURAFSD_NO_POOL,
+    INIT_RESCUE,
+    // The rescue stage does not load (6J-5): the boot would have no rescue.
+    ("init", "rescue.conf:"),
 ];
+
+/// `init` going to rescue (KuraFS 6J-5, invariant K-R3): it fails every boot on a pool, and
+/// the no-pool boot waits for it.
+const INIT_RESCUE: (&str, &str) = ("init", "boot: rescue (");
 
 /// `kurafsd`'s line for a disk with no Kura pool (R96; `no pool on blk0` before stage 4,
 /// Task 11): it fails every boot on a pool, and is what the no-pool boot waits for.
@@ -9696,7 +9721,19 @@ mod tests {
                 qemu::Step::Within(10),
                 qemu::Step::Expect {
                     tag: "init",
-                    text: "no system on Kura (IO); nothing more to start",
+                    text: "boot: rescue (Blank)",
+                },
+                qemu::Step::Expect {
+                    tag: "init",
+                    text: "boot: rescue in place",
+                },
+                qemu::Step::Expect {
+                    tag: "kurafsd",
+                    text: "rescue: nothing to browse",
+                },
+                qemu::Step::Expect {
+                    tag: "init",
+                    text: "boot: rescue for Blank, access NoPool",
                 },
                 qemu::Step::Await {
                     tag: "logscreen",
@@ -9709,6 +9746,8 @@ mod tests {
         assert_eq!(NORMAL_NOPOOL_QUIET_MS, 5000);
         let fail = normal_nopool_fail_on();
         assert!(!fail.contains(&no_pool));
+        assert!(NORMAL_BOOT_FAIL_ON.contains(&INIT_RESCUE));
+        assert!(!fail.contains(&INIT_RESCUE));
         for line in [
             ("console1", "attached 1"),
             ("kurafsd", "pool on blk0 at commit"),
@@ -9717,6 +9756,8 @@ mod tests {
             ("", "cannot start "),
             ("", "gave up on "),
             ("init", "services.conf:"),
+            ("init", "boot: restart holding Shift"),
+            ("init", "boot: Shift held"),
         ] {
             assert!(fail.contains(&line), "{line:?}");
         }

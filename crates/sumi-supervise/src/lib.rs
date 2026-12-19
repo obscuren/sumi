@@ -26,6 +26,10 @@
 //! - **`Busy`:** [`BusyRetry`] paces the device manager's retries of a create call whose
 //!   resource the previous driver instance still holds (50 ms, doubling, for up to 2 s).
 //!
+//! - **The boot decision** ([`boot`], KuraFS 6J-5): `init`'s choice between the normal start
+//!   and the rescue stage, from the Shift answer, the storage report and the second stage, and
+//!   the teardown of a normal start that failed late.
+//!
 //! - **Stopping everything:** [`Supervisor::stop_all`] (the system is going down) lists the
 //!   running children, last first, and restarts nothing from then on.
 //!
@@ -36,6 +40,8 @@
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
+
+pub mod boot;
 
 use alloc::string::String;
 use alloc::vec::Vec;

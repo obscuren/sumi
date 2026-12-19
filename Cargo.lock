@@ -705,7 +705,10 @@ version = "0.1.0"
 name = "sumi-supervise"
 version = "0.1.0"
 dependencies = [
+ "sumi-abi",
  "sumi-config",
+ "sumi-proto",
+ "sumi-rescue",
 ]
 
 [[package]]

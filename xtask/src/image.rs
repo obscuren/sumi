@@ -430,6 +430,12 @@ const CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/policy.conf", "user/conf/policy.conf"),
 ];
 
+/// The rescue stage (KuraFS 6J-5, `sumi_config::RESCUE_CONFIG`): only the normal ramdisk has
+/// it. `init` holds the first stage's `kurafsd` back until it has the Shift answer and starts
+/// `kurafsd rescue` instead on rescue; the test images carry none, so their boots start as
+/// before.
+const RESCUE_CONFIG_FILE: (&str, &str) = ("etc/rescue.conf", "user/conf/rescue.conf");
+
 /// The files of [`CONFIG_FILES`] the services boot's ramdisk replaces.
 const SERVICES_CONFIG_FILES: &[(&str, &str)] =
     &[("etc/services.conf", "user/testconf/services.conf")];
@@ -646,13 +652,17 @@ pub(crate) fn config_files(ramdisk: Ramdisk, local: bool) -> Vec<(&'static str, 
         }
         Ramdisk::Kura => KURA_CONFIG_FILES,
     };
-    CONFIG_FILES
+    let mut files: Vec<_> = CONFIG_FILES
         .iter()
         .map(|&(path, src)| {
             let swap = swaps.iter().find(|(p, _)| *p == path);
             (path, swap.map_or(src, |&(_, s)| s))
         })
-        .collect()
+        .collect();
+    if ramdisk == Ramdisk::Normal {
+        files.push(RESCUE_CONFIG_FILE);
+    }
+    files
 }
 
 /// The build information the kernel's panic page shows (spec §8.3): `SUMI_GIT_COMMIT` (the
@@ -2391,7 +2401,30 @@ mod tests {
 
     #[test]
     fn each_ramdisk_has_its_config_files() {
-        assert_eq!(config_files(Ramdisk::Normal, false), CONFIG_FILES.to_vec());
+        // The normal ramdisk alone has the rescue stage (6J-5).
+        let mut normal = CONFIG_FILES.to_vec();
+        normal.push(("etc/rescue.conf", "user/conf/rescue.conf"));
+        assert_eq!(config_files(Ramdisk::Normal, false), normal);
+        for which in [
+            Ramdisk::Services,
+            Ramdisk::Consoles,
+            Ramdisk::Login,
+            Ramdisk::Doom,
+            Ramdisk::Kura,
+            Ramdisk::Desktop,
+            Ramdisk::Graphical,
+            Ramdisk::Terminal,
+            Ramdisk::DesktopControl,
+        ] {
+            for local in [false, true] {
+                assert!(
+                    !config_files(which, local)
+                        .iter()
+                        .any(|(p, _)| *p == "etc/rescue.conf"),
+                    "{which:?}"
+                );
+            }
+        }
         assert_eq!(
             config_files(Ramdisk::Services, false),
             vec![
