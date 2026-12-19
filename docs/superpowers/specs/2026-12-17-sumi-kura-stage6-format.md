@@ -389,7 +389,9 @@ never clears one. If the pool has no room for that one item, the commit
 proceeds without it and the next commit retries, so findings recorded
 since the last write of the filter are not named until then. A purge
 names them in its own commit from the live table, and its reload keeps
-the live table. Other maintenance publications never write the filter.
+the live table. A health publication (below) grows it in the same way,
+but without room the publication fails as a whole. Other maintenance
+publications never write the filter.
 Open adds the filter to the loss filter, so a restart cannot improve
 health (design Q3), and the next checkpoint saves the loss filter.
 Every checkpoint commit sets the unsaved filter exactly, and removes it
@@ -419,7 +421,9 @@ a fault is known and no mark stands (one a clean scrub already covers no
 longer stands); an ordinary commit never clears or moves it, and only when
 the pool has no room for the item does the commit proceed without it, the
 next commit retrying. Checkpoint publications carry it the same way,
-counting the row they save as saved. A clean scrub of a cut at or after its
+counting the row they save as saved. Health publications (below) set it
+the same way, but never retire or move it, and without room fail as a
+whole. A clean scrub of a cut at or after its
 commit covers it: readers then treat it as absent, and the next checkpoint
 removes it. A verified repair does not. A clean scrub whose repair epoch
 never changed during the pass, commits during it included, also discharges
@@ -457,6 +461,99 @@ a whole verification of one file never clears a bit, which other
 identities may share. A finding with no commit after it is lost at an
 unclean stop, as the repair queue is, and a read or scrub finds the
 damage again.
+
+### Revision 6 health events
+
+Health events (design Q9–Q10) reuse the
+[Stage 5 event ring and notice queue](2026-12-15-sumi-kura-stage5-layout.md#retention-and-event-records),
+items 29 and 30, under the same time feature bit. They add reason codes
+16 to 22 to the 64-byte event, written only by revision 6. A reader
+without them rejects the entry, as for any unknown reason; there is no
+in-place upgrade (compatibility boundary).
+
+| Code | Reason | Owner field | Notice | Ring text |
+|---|---|---|---|---|
+| 16 | Scrub verified | `u32::MAX` | None | verified |
+| 17 | Metadata repaired | `u32::MAX` | None | verified |
+| 18 | File repaired | File owner | Owner, with the file's identity | verified |
+| 19 | File damaged | File owner | Owner, with the file's identity | warning |
+| 20 | Health alert | `u32::MAX` | None | warning |
+| 21 | Repeated damage | `u32::MAX` | None | warning |
+| 22 | Read-only | `u32::MAX` | None | warning |
+
+A health event names no file. Readers reject any other shape: actor
+`u32::MAX`; owner `u32::MAX` exactly for codes 16, 17 and 20 to 22, and a
+real UID (not `u32::MAX`) for 18 and 19; zero volume (bytes 32..40) and
+zero target (48..64); time zero for an unknown clock or a valid UTC time
+from 2000 below `u64::MAX`; bytes 25..32 zero; and `number` (40..48)
+equal to the commit that published the entry, from 1 to the root's
+commit. A revision 5 build never writes or accepts these codes.
+
+Only codes 18 and 19 have notices. A file-health notice is the 64-byte
+event, byte for byte the ring entry of the same sequence, then exactly
+40 bytes naming the file to its owner (owner ruling 2026-12-18), so a
+notice is 104 bytes:
+
+| Bytes | Contents |
+|---|---|
+| 64..72 | Volume ID, nonzero |
+| 72..88 | Volume UUID, nonzero |
+| 88..96 | Object ID, nonzero |
+| 96..104 | Data generation the event was about (may be zero) |
+
+Readers reject a missing, shorter or longer suffix, a zero field above, a
+path in place of the identity, a notice for codes 16, 17 or 20 to 22,
+and a key whose UID or sequence differs from the event. Stage 5 notices
+keep their own rule (an optional path of at most 160 bytes). No path is stored
+anywhere ("Never place raw private paths or contents in public
+diagnostics"). The service resolves the identity to the owner's current
+path at delivery ("Resolve paths under current rights"). The identity is
+not checked against live volumes at open: a removed volume, a UUID that
+no longer matches its ID or a missing object makes the file unresolvable,
+and delivery then needs a fallback text, never a refusal, so a queued
+notice always reaches its owner and can be acknowledged by sequence.
+
+A recorder admits a file event only for a live, ordinary file of a file
+volume (never `service/…`, K9) whose current owner is the given UID.
+One notice names one file, so a pending notice for the same owner,
+reason, volume and object covers a repeat, whatever its generation.
+Other events coalesce with the ring's latest entry of the same reason
+and owner: within one UTC hour for a valid clock, and for an unknown
+clock only with another unknown-clock entry fewer than 64 commits back.
+Each coalesced call adds one to the suppressed diagnostics count. File
+notices stop at half the queue (4,096) and at 64 per owner, so Stage 5
+notices keep room. Beyond either limit the notice is dropped and counted,
+and the ring entry is still written (or coalesced): an unrecoverable file
+leaves an administrative alert even under notice pressure.
+
+A health event publishes one maintenance commit. It waits while repairs
+are pending (a request being proven still counts), and never touches the
+repair queue, its epoch or the scrub record, so it earns no scrub credit
+(K-M1). Acknowledging a file-health notice publishes the same way.
+
+A health publication also carries the two pool-level integrity items as an
+ordinary commit would, so a restart after a durable event never shows a
+pool healthier than that event (design Q3): it sets the known-fault mark
+at `(0, 38, 2)` at its own commit when a fault is known and no mark stands,
+and adds every unsaved identity, and every lost one the loss filter does
+not show, to the unsaved filter at `(0, 38, 1)`. It never moves or removes
+the mark (only a checkpoint retires a covered one) and never shrinks the
+filter (only a checkpoint sets it exactly). As nothing is pending, the
+commit's rebind drops no request, so no dropped request is counted. If
+the pool has no room for either item the whole publication fails with no
+space and nothing is written; the caller retries later. Health events use
+items 29 and 30 only and never item 38, and an integrity row or filter
+never names an event.
+
+Events and notices follow their root like integrity rows and the mark: a
+rewind drops those published after the selected root, and a purge keeps
+them. Object IDs are never reused within a volume (`next_obj` only grows,
+and a rewind that could reissue one also drops every notice naming it),
+and a volume ID reused for another volume has a different UUID, so a
+notice's identity never resolves to a later, different file. When the pool cannot be written, the
+service shows the system-wide read-only warning from memory and records
+code 22 once writes are possible again, dated at its first observation
+when that time is still valid.
 
 ## Repair, quarantine and relocation
 

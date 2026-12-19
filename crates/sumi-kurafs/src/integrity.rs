@@ -20,6 +20,7 @@
 //! touches the scrub record or the repair queue, and never earns scrub
 //! credit (K-M1).
 mod cache;
+mod carry;
 mod checkpoint;
 mod durable;
 mod evidence;

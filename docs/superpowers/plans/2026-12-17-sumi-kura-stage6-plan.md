@@ -300,6 +300,27 @@ PATH of `kura status PATH` is printed escaped. Files
 `controls::a_conversion_start_names_why_it_cannot_run`. Guide: `docs/kura.md`
 "Pool health and maintenance".
 
+6I-7 health events engine (item 3, engine side; invariant K-I3, format
+"Revision 6 health events"): `Pool::record_health` adds reason codes 16 to
+22 to the Stage 5 ring (item 29) and notice queue (item 30) with one
+canonical shape that open enforces. The ring names no file; only file
+repaired (18) and file damaged (19) notify, and a notice carries the file's
+owner identity (volume ID, volume UUID, object, data generation), never a
+path (owner ruling 2026-12-18), for the service to resolve at delivery.
+Notices coalesce per owner, reason and file; ring entries per reason and
+owner per UTC hour, or within 64 commits for an unknown clock. File notices
+stop at 4,096 in all and 64 per owner, and a dropped notice still writes the
+admin entry. Each event or acknowledgement is one maintenance publication
+(`publish_health`) that waits while repairs are pending, never touches the
+repair queue, its epoch or the scrub record (K-M1), and carries the 6I-5
+known-fault mark `(0, 38, 2)` and the unsaved filter `(0, 38, 1)` as an
+ordinary commit would (`integrity/carry.rs`): set or grown, never retired or
+shrunk, and without room for them the whole event fails `NoSpace`.
+`LiveHealth` keeps the read-only warning in memory while writes are
+impossible. Tests: `snapshot::timing::health::tests` with `pressure::`,
+`refusals::` and `shape::`, and `tests::repair_worker::health`. The service
+side (recording, delivery, login notices, read-only warning) is 6I-8.
+
 ## 6J · Independent rescue startup · R01, I04
 
 - [ ] Inventory both architecture entry paths, early input and boot image

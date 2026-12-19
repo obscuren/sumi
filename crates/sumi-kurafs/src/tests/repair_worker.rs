@@ -7,6 +7,7 @@ mod durable;
 mod evacuation;
 mod fallback;
 mod fault;
+mod health;
 mod integrity;
 mod pressure;
 mod quarantine;

@@ -7,8 +7,8 @@
 //!
 //! The filter only grows in an ordinary commit, by at most one pool
 //! item. Without room it waits for the next commit. A purge stages it
-//! in its own commit from the live table; other maintenance publications
-//! never carry it. The same hook retires the stored rows of objects the
+//! in its own commit from the live table, and a health publication grows
+//! it (carry.rs); other maintenance publications never carry it. The same hook retires the stored rows of objects the
 //! commit removed, one pool path each, at most [`LIMIT`] in all; without
 //! room the checkpoint retires them later. The hook then sets the
 //! known-fault mark (fault.rs) when the pool knows a fault it must carry.
@@ -90,25 +90,35 @@ impl<D: Disk> Pool<D> {
     /// Add the live table's unsaved identities to the stored filter, as
     /// part of the commit being prepared. A purge calls this on its trial.
     pub(crate) fn grow_unsaved(&mut self) -> Result<(), Error> {
+        let Some(next) = self.unsaved_grown() else {
+            return Ok(());
+        };
         let saved = self.history.records.integrity_unsaved.clone();
+        let need = Need::call(0, 0);
+        match self.store.space_mut().reserve_quiet(need, Purpose::Freeing) {
+            Err(Error::NoSpace) => return Ok(()),
+            r => r?,
+        }
+        self.write_unsaved(saved.as_ref(), Some(next))
+    }
+
+    /// The stored filter grown by every identity with unsaved evidence and
+    /// every lost one the loss filter does not yet show; None when it
+    /// already names them all. Reads memory only.
+    pub(super) fn unsaved_grown(&self) -> Option<Unsaved> {
+        let saved = self.history.records.integrity_unsaved.as_ref();
         let loss = self.history.records.integrity_loss.as_ref();
         let cache = &self.store.integrity;
         let mut want = self.unsaved_marks(None).map(|u| u.0).unwrap_or_default();
         if cache.loss_unsaved(loss.map(|l| &l.marks)) {
             want = want.union(cache.lost());
         }
-        let next = match &saved {
-            _ if want.is_empty() => return Ok(()),
-            Some(have) if want.within(&have.0) => return Ok(()),
+        Some(Unsaved(match saved {
+            _ if want.is_empty() => return None,
+            Some(have) if want.within(&have.0) => return None,
             Some(have) => have.0.union(&want),
             None => want,
-        };
-        let need = Need::call(0, 0);
-        match self.store.space_mut().reserve_quiet(need, Purpose::Freeing) {
-            Err(Error::NoSpace) => return Ok(()),
-            r => r?,
-        }
-        self.write_unsaved(saved.as_ref(), Some(Unsaved(next)))
+        }))
     }
 
     /// Reserve for a change of the stored filter within a publication.

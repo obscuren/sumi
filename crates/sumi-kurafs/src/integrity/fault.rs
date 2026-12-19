@@ -12,7 +12,8 @@
 //!
 //! Every ordinary commit sets it when such a fault is known and no mark
 //! stands; an ordinary commit never clears it.
-//! Checkpoint publications carry it the same way. Only a clean scrub of a
+//! Checkpoint publications carry it the same way, and health publications
+//! set it as an ordinary commit would (carry.rs). Only a clean scrub of a
 //! cut at or after its commit retires it, as for the loss filter: the state
 //! stops counting it at once, and the next checkpoint removes it. Setting
 //! or retiring it never touches the repair queue, its epoch or the scrub

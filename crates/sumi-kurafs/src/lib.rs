@@ -82,7 +82,9 @@ pub use disk::{Disk, DiskError, Partition};
 pub use format::history::{Guid, Kind as SnapshotKind};
 pub use object::Stat;
 pub use pool::{FormatOptions, Pool, RootInfo, Usage};
-pub use snapshot::timing::{Audit, Cadence, Reason};
+pub use snapshot::timing::{
+    Audit, Cadence, HealthDisposition, LiveHealth, NoticeFile, ReadOnlyWarning, Reason,
+};
 pub use snapshot::{
     CleanEntry, CleanPlan, Edit, HoldToken, Outcome, Removal, Retention, SavedSet, SnapshotId,
     SnapshotInfo, SnapshotReader, SnapshotRequest,
