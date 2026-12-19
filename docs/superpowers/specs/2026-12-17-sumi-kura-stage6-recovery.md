@@ -6,22 +6,100 @@
 
 Replace the [Stage 4 failure paths (§21, R96–R97)](2026-12-11-sumi-phase10-kurafs-design.md) with a usable recovery console. A missing block binding, failed storage service or unusable second-stage configuration must reach recovery without requiring the failed service to start successfully. Bound probes and retries. Distinguish missing devices, unreadable media, blank disks, invalid partition tables, incompatible formats and damaged pools. Never infer blankness from an error. Never silently substitute volatile storage.
 
-* Hold **Shift** during startup to enter intentionally, before normal writable open, maintenance or system refresh. Provide a visible detection window and test held keys on both architectures. *Proposal.* Latch either Shift key in early input initialization and pass the decision to the boot supervisor. Qualify firmware and virtual keyboard paths independently. A test flag alone does not demonstrate key detection.
+* Hold **Shift** during startup to enter intentionally, before normal writable open or maintenance in the guest. The host's safe `sys` refresh (see Host and guest ordering) cannot see the key and may already have run. Provide a visible detection window and test held keys on both architectures. *Proposal.* Latch either Shift key in early input initialization and pass the decision to the boot supervisor. Qualify firmware and virtual keyboard paths independently. A test flag alone does not demonstrate key detection.
 * Boot healthy systems normally. Local damage, including a failed replica with a verified twin, allows normal startup when required services and ownership remain safe. Queue eligible repairs and deliver private notices. If the selected system cannot be trusted or the pool cannot support safe startup, enter recovery. Keep the independent boot route available on failed trial boots.
 * Use the early boot module for supervisor, namespace, drivers, clock, display, one local console, storage tools, recovery UI, Fude and the boot-resident `kura` command. Run with no installed programs, graphical session, network service, `logind` or `accountd`. Serial recovery stays in Phase 10b. If the permanent boot module itself is lost, boot trusted external recovery media.
 * Physical console access at boot gives passwordless access to all safely readable volumes, including private service storage. Explain this before browsing. Expose `/boot`, volatile `/tmp` and authorized read-only mounts under `/pool`, including `/pool/var/private/accountd`. Never leak this view into a normal session. End recovery by rebooting and discarding all handles.
-* Enforce read-only inspection at the driver connection as well as in the engine. A shell must have no unrestricted writable block handle. Acquire exclusive, narrowly scoped write authority only for the confirmed operation. Close stale views and revalidate device identity, media generation, selected roots and maintenance guards before writing. A changed target invalidates consent. Neither the host launcher nor installation tools may refresh the source behind recovery's back.
+* Enforce read-only inspection at the driver connection as well as in the engine. A shell must have no unrestricted writable block handle. Acquire exclusive, narrowly scoped write authority only for the confirmed operation. Close stale views and revalidate device identity, media generation, selected roots and maintenance guards before writing. A changed target invalidates consent. The host launcher may refresh only the sealed `sys` of an existing disk, and only when every safe-refresh condition in Host and guest ordering holds (owner ruling Q1, 2026-12-19); installation tools may not refresh a recovery source otherwise, and nothing may refresh or replay behind recovery's back.
 
 ### Host and guest ordering
 
-The existing [x86 launcher](../../../xtask/src/main.rs) and
-[ARM launcher](../../../xtask/src/arm_boot.rs) can call
-[keep_disk and sync_sys](../../../xtask/src/kura.rs) before the guest
-receives input. For an existing recovery-capable disk, take the lock and
-attach the original unchanged. Move refresh, replacement, automatic
-creation and maintenance replay out of that pre-key path. Preserve
-explicit disposable image creation as a separate operation. A missing
-device must remain missing for the recovery guest. With Shift held,
+Status (6F, extended and pinned by tests in 6J-1; owner ruling Q1,
+2026-12-19: a rebuild refreshes `sys` on the run disk automatically, x86
+like ARM, safely). Not yet run in a guest: no `cargo xtask run` or ARM boot of a refreshed disk has happened. Host tests only: `attach_tests` (1), `refresh_tests` (11, including the full disk, new alias, read-only-only, not-sealed and Degraded cases), `purge_tests` (1, a genuinely resumable purge) and two ARM tests (`disk_use`, `attach_existing`). Both interactive launchers take the image lock, then
+call `kura::refresh_run_disk`, then attach the file as found, or attach
+nothing if it is missing:
+
+* x86 `cargo xtask run`
+  ([main.rs](../../../xtask/src/main.rs), the `run` arm): `image::build` (ESP and
+  ramdisk only), `kura::lock_run_disk`, `kura::refresh_run_disk`,
+  `qemu::run_command`.
+* Interactive ARM ([`attach_existing`](../../../xtask/src/arm_boot.rs),
+  chosen by `disk_use`): the same three steps on
+  `run/aarch64/disk.img`, then `qemu::attach_disk`.
+* `kura::lock_run_disk` ([kura.rs](../../../xtask/src/kura.rs)) creates
+  only the `.lock` file. It reads no pool and never creates or renames the
+  image. It waits for another run to release the lock.
+* `kura::refresh_sys` ([kura.rs](../../../xtask/src/kura.rs)) runs
+  under that lock with QEMU not running. It opens the disk read-only
+  first. Anything that open refuses is *unsafe*: no pool, not a Kura
+  partition, a damaged partition table, a revision or feature this build
+  cannot read, an active, torn or unreadable purge guard, a damaged
+  fence, or no sealed `sys`. An unsafe disk is not written (zero bytes
+  changed), the launcher prints why, and the disk is still attached as
+  found, so the guest and recovery meet it exactly as it is. The launch is
+  not aborted. A missing disk stays missing; the launcher prints how to
+  make one. A safe disk gets `sys` brought up to the build in a single
+  commit at the end, or none when the pool is not dirty (a current `sys`)
+  (`Scope::SysOnly`): no other volume is written (not even `usr`
+  directories), no volume is made, and no maintenance is replayed
+  (`finish_maintenance` is called only from `keep_disk`); the one commit
+  does run the engine's single drain step (`step_work`) that every commit
+  runs. It is all or
+  nothing: no intermediate commit and no retry on a full disk. Any
+  failure after the read-write open (a full disk, say) drops the pool
+  uncommitted, prints why, and attaches the disk as found with its old,
+  whole `sys`; the launch is never stopped by a refresh. The pool is
+  copy-on-write, so an unfinished sync only used free blocks no committed
+  root names. A disk that opens read-only but not for writing (an unknown
+  `ro_compat` bit, an exhausted ledger) is unsafe, not an error. A Degraded
+  pool is refreshed, since it boots normally. A new alias (`bin/cc`, the
+  linker) is written as a plain copy: the engine's `clone_file` commits
+  earlier work, which would break all or nothing. The read-write open can
+  still do what any read-write mount does outside a commit (zero
+  service-volume extents due for release, repair a bad copy), so
+  "unchanged" means the committed state, not every byte.
+
+Boot path, both architectures: firmware (x86 q35 OVMF, ARM virt AAVMF;
+`qemu::boot_devices` in [qemu.rs](../../../xtask/src/qemu.rs),
+`arm_boot::command` in [arm_boot.rs](../../../xtask/src/arm_boot.rs)) loads Limine
+`BOOTX64.EFI` or `BOOTAA64.EFI` from the ESP
+(`image::assemble` and `image::limine_conf` in [image.rs](../../../xtask/src/image.rs)),
+which starts the kernel (`kmain`,
+[x86](../../../kernel/src/main.rs), line 55;
+[ARM](../../../kernel/src/arch/aarch64/mod.rs), line 90). The kernel
+starts `init` ([main](../../../user/init/src/main.rs), line 493), which
+starts the first-stage children from `/boot`, then the second stage from
+`/sys` (`system::second_stage`, called at user/init/src/main.rs line 643), which includes `kurafsd`.
+The pool is first read in the guest.
+
+Other host code that writes a disk image:
+
+* `kura::keep_disk` ([kura.rs](../../../xtask/src/kura.rs)) is the
+  only host path that renames, replays maintenance or recreates a run
+  disk. Its one non-test caller is explicit ARM `build`
+  ([`launch`](../../../xtask/src/arm_boot.rs), build branch); `keep_run_disk`
+  (in `kura.rs`) is test-only.
+* `kura::make_image`: ARM `build` and disposable scripted ARM boots
+  (`launch`), ARM `boot-check` scratch disk (`check`),
+  `cargo xtask screenshot` on x86 (`screenshot`), the test boot setup
+  (the test-boot setup in `main.rs`), `kura-image` (`image_command` in [kura.rs](../../../xtask/src/kura.rs),
+  explicit, `--fresh` optional).
+* `kura::sync_sys`: the same ARM build, scripted and `boot-check` paths
+  (`launch`, `check`), the screenshot and test-boot setups in `main.rs`, the compiler alias reboot
+  check (`alias_reboot_check`), `shutdown::exchange`, `sdk/acceptance::check`. Each
+  works on a disk under `target/` or a disposable copy.
+
+Held Shift is not read by any of this; the host never sees the key, so
+the refresh runs on a held-Shift launch too. It writes only the sealed
+`sys`, which the recovery guest does not trust-by-newness, and it never
+touches an unsafe disk. A held key can never suppress the refresh, because
+it runs before QEMU starts; only a host flag could, and none exists.
+
+For an existing recovery-capable disk, the lock, the guarded `sys`
+refresh and the attach above are the whole pre-key path. Keep explicit disposable image creation a
+separate operation. A missing device must remain missing for the recovery
+guest. With Shift held,
 enter inspection before the normal
 [guest replay path](../../../user-std/kurafsd/src/mount.rs).
 Without Shift, the existing authorized maintenance owner may resume

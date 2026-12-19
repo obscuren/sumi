@@ -513,6 +513,47 @@ pub fn command(dir: &Path, cpu: &str, cores: u32, vars: &Path, esp: &Path) -> Co
     cmd
 }
 
+/// What a launch does to the disk it attaches.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum DiskUse {
+    /// Explicit `build` output: made or refreshed on the host.
+    Build,
+    /// A disposable scripted boot: a fresh image every time.
+    Scratch,
+    /// An interactive boot: the disk is attached as found, after its sealed `sys` is brought
+    /// up to this build when it is safe to (never creating or replacing it).
+    Interactive,
+    /// Any other boot: attached byte for byte.
+    AsFound,
+}
+
+fn disk_use(build_only: bool, headless: bool, scripted: bool) -> DiskUse {
+    if build_only {
+        DiskUse::Build
+    } else if headless && scripted {
+        DiskUse::Scratch
+    } else if !headless {
+        DiskUse::Interactive
+    } else {
+        DiskUse::AsFound
+    }
+}
+
+/// The lock and selection for a disk that is attached as found. An interactive launch first
+/// refreshes a safe existing disk's `/sys` under the lock, as x86 `run` does; an unsafe,
+/// full or missing one is attached (or left out) unchanged.
+fn attach_existing<'a>(
+    use_of_disk: DiskUse,
+    disk: &'a Path,
+    sys: &[image::SysFile],
+) -> Result<(fs::File, Option<&'a Path>), String> {
+    let (lock, selected) = crate::kura::lock_run_disk(disk)?;
+    if use_of_disk == DiskUse::Interactive {
+        crate::kura::refresh_run_disk(Guest::Arm, disk, selected, Some(sys));
+    }
+    Ok((lock, selected))
+}
+
 // The ESP contains account hashes. Restrict existing directories as well as fresh ones.
 fn private_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -583,7 +624,7 @@ pub fn launch(
         image::limine_conf(&boot_args, None),
     )
     .map_err(io)?;
-    // Separate interactive and automated account sets. Never refresh an x86 disk.
+    // Separate interactive and automated account sets.
     let state = match (build_only, headless, console) {
         (true, _, _) => dir.join("build"),
         (false, true, true) => dir.join("scratch-console"),
@@ -591,7 +632,8 @@ pub fn launch(
         (false, false, _) => root.join("run/aarch64"),
     };
     private_dir(&state)?;
-    let fresh = headless && (login.is_some() || fude.is_some());
+    let use_of_disk = disk_use(build_only, headless, login.is_some() || fude.is_some());
+    let fresh = use_of_disk == DiskUse::Scratch;
     let disk = if fresh {
         dir.join("login.img")
     } else if !headless && !build_only {
@@ -599,9 +641,10 @@ pub fn launch(
     } else {
         kura::run_disk_path(&state)
     };
-    // Only explicit build output and disposable scripted boots may be
-    // populated here. Ordinary boots attach the source exactly as found.
-    let (_lock, selected) = if build_only || fresh {
+    // Only explicit build output and disposable scripted boots may be made or populated
+    // here. Interactive boots may only refresh `sys` of an existing safe disk, in
+    // `attach_existing`; every other boot attaches the source exactly as found.
+    let (_lock, selected) = if matches!(use_of_disk, DiskUse::Build | DiskUse::Scratch) {
         let lock = kura::lock_disk(&disk)?;
         let seed = image::seed_of(&initrd)?;
         if fresh {
@@ -624,7 +667,7 @@ pub fn launch(
         }
         (lock, Some(disk.as_path()))
     } else {
-        kura::lock_run_disk(&disk)?
+        attach_existing(use_of_disk, &disk, &sys)?
     };
     let make = || {
         let mut cmd = machine(&dir, cpu, 4)?;
@@ -802,6 +845,53 @@ pub fn ktest(root: &Path, name: &str, runs: u32, cores: u32) -> Result<ExitCode,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_interactive_arm_launch_refreshes_sys_in_place() {
+        let root = std::env::temp_dir().join(format!("xtask-arm-attach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let disk = root.join("disk.img");
+        let files = vec![image::SysFile {
+            path: "etc/image".into(),
+            mode: 0o644,
+            data: b"new\n".to_vec(),
+        }];
+        // Missing: nothing attached, nothing made, in either mode.
+        for mode in [DiskUse::Interactive, DiskUse::AsFound] {
+            let (_lock, selected) = attach_existing(mode, &disk, &files).unwrap();
+            assert_eq!(selected, None);
+            assert!(!disk.exists());
+        }
+        crate::kura::make_image(&disk, 40 << 20, true, 1, &crate::kura::root_seed()).unwrap();
+        let before = fs::read(&disk).unwrap();
+        {
+            let (_lock, selected) = attach_existing(DiskUse::AsFound, &disk, &files).unwrap();
+            assert_eq!(selected, Some(disk.as_path()));
+        }
+        assert!(fs::read(&disk).unwrap() == before);
+        {
+            let (_lock, selected) = attach_existing(DiskUse::Interactive, &disk, &files).unwrap();
+            assert_eq!(selected, Some(disk.as_path()));
+        }
+        assert!(fs::read(&disk).unwrap() != before);
+        assert!(crate::kura::check_sys_files(&disk, &files).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_build_and_scripted_headless_boots_prepare_a_disk_and_interactive_ones_refresh_sys() {
+        for headless in [false, true] {
+            for scripted in [false, true] {
+                let want = match (headless, scripted) {
+                    (true, true) => DiskUse::Scratch,
+                    (false, _) => DiskUse::Interactive,
+                    (true, false) => DiskUse::AsFound,
+                };
+                assert_eq!(disk_use(false, headless, scripted), want);
+                assert_eq!(disk_use(true, headless, scripted), DiskUse::Build);
+            }
+        }
+    }
     const GOOD: &str = "firmware
 Sumi aarch64 EL1 counter=1000000000
 DTB Platform {}

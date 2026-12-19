@@ -31,8 +31,13 @@ Written at the close of stage 3 (`kurafsd`: homes, settings and accounts on a Ku
   are mounted. `GET_SLICE` and `GET_SNAPSHOT` share frozen versions (K11).
 - An absent pool leaves the log visible and prevents login. Normal startup
   fails its boot check if that message appears (T10-m1). R96 replaces R64.
-- The Codex integration checkout keeps its own `run/disk.img`. Rebuilds
-  refresh `sys`. Accounts, settings and homes persist across runs. Local
+- The Codex integration checkout keeps its own `run/disk.img`. A rebuild
+  refreshes `sys` on it: `cargo xtask run` (x86 and interactive ARM)
+  takes the disk lock and, if the disk is safe, brings its sealed `sys` up
+  to the build before QEMU starts (owner ruling Q1, 2026-12-19; 6J-1). It
+  never makes or replays anything, writes no other volume, and attaches an
+  unsafe disk as found, and attaches no disk if there is none. Not yet run in a guest: no `cargo xtask run` or ARM boot of a refreshed disk has happened. Host tests only: `attach_tests` (1), `refresh_tests` (11, including the full disk, new alias, read-only-only, not-sealed and Degraded cases), `purge_tests` (1, a genuinely resumable purge) and two ARM tests (`disk_use`, `attach_existing`). Later items for this code: move the refresh into `kura/refresh.rs`, give `Scope` methods instead of branches, and handle a missing disk in one place (it is handled in `refresh_sys` and in `refresh_run_disk`). Accounts,
+  settings and homes persist across runs. Local
   account configuration seeds a new disk only. Test pools are 128 MiB.
   The persistent disk is 256 MiB. On a separate test disk, graphical,
   console and graphical boots followed by `kura-check` passed (R61).

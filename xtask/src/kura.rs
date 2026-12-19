@@ -247,7 +247,149 @@ pub fn sync_sys(
     now: u64,
 ) -> Result<SyncReport, String> {
     let mut pool = open_pool(path, Mode::ReadWrite)?;
-    sync_pool(&mut pool, files, now).map_err(|e| format!("{}: /sys: {e}", path.display()))
+    sync_pool(&mut pool, files, now, Scope::Build)
+        .map_err(|e| format!("{}: /sys: {e}", path.display()))
+}
+
+/// What a sync may touch besides the files of `sys`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Build output: a missing `sys` is made and [`USR_DIRS`] are filled in.
+    Build,
+    /// A disk someone keeps: `sys` must be there, and nothing else is written.
+    SysOnly,
+}
+
+/// What [`refresh_sys`] did to the disk.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refresh {
+    /// No such file: nothing was made.
+    Missing,
+    /// The sealed `sys` was brought up to the list.
+    Refreshed(SyncReport),
+    /// The disk is not safe for the host to write; it was not opened for writing.
+    Unsafe(String),
+    /// The refresh could not finish (a full disk, say). Nothing was committed: the disk is as
+    /// it was, and `sys` is still the old, whole one.
+    Failed(String),
+}
+
+/// Brings the sealed `sys` of an existing run disk up to `files` before the guest starts, with
+/// the caller holding the disk's lock and QEMU not running. Never makes, formats or replaces a
+/// disk, never replays maintenance (only the guest's maintenance owner resumes a purge), and
+/// changes no volume but `sys`, in one commit, or none if the pool is not dirty (a current
+/// `sys` leaves it clean; a commit also runs one `step_work` drain step, as every commit does).
+///
+/// The disk is first opened read-only. Anything that open refuses (no file system, not a Kura
+/// partition, a damaged table, a revision or feature this build cannot read, an active, torn
+/// or unreadable purge guard) is [`Refresh::Unsafe`], and not one byte is written. A pool
+/// without a sealed `sys` is unsafe too, and so is one that opens read-only but not for
+/// writing (an unknown `ro_compat` bit, say). A degraded pool (a fault mark) is refreshed: it
+/// boots normally, and the mark is left as it is.
+///
+/// All or nothing: the refresh never commits part way (no retries on a full disk, unlike a build,
+/// and a new alias is a plain copy, because the engine's `clone_file` commits earlier work and each
+/// batch; nothing else on this path commits). Any error after the read-write open drops the pool
+/// uncommitted and returns [`Refresh::Failed`]. The pool is copy-on-write: what an unfinished sync
+/// wrote went to free blocks that no committed root names, and a root only changes in the one final
+/// commit, so the previous committed `sys` stays whole and reachable. A crash inside that last
+/// commit is the pool's ordinary commit atomicity (two ring copies, the old root valid until the
+/// new one is complete), the same as any guest commit. "Unchanged" means the committed state, not
+/// every byte: a read-write open does what any read-write mount does outside a commit, such as
+/// zeroing service-volume extents due for release (`release_kept`) and repairing a bad copy.
+pub fn refresh_sys(path: &Path, files: &[crate::image::SysFile], now: u64) -> Refresh {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Refresh::Missing,
+        Err(e) => return Refresh::Unsafe(format!("cannot inspect it: {e}")),
+        Ok(_) => {}
+    }
+    let sealed = |pool: &mut KuraPool| {
+        pool.volumes()
+            .map_err(|e| format!("volumes: {e:?}"))?
+            .iter()
+            .any(|v| v.name == sumi_kurafs_serve::SYS_VOLUME && v.kind == VolumeKind::Sealed)
+            .then_some(())
+            .ok_or_else(|| "no sealed sys volume".to_string())
+    };
+    let plain = |e: PoolError| match e {
+        PoolError::NotKura(_) => "it is not a Kura disk".to_string(),
+        PoolError::Unsupported(_) => {
+            "this build cannot read its format revision or features".to_string()
+        }
+        // The inner text names what failed (a purge guard shows as damage at its fence
+        // block); only a resumable purge is finished by the guest.
+        PoolError::Other(inner) => format!(
+            "the pool did not open cleanly ({inner}); if a purge was interrupted, the guest \
+             finishes it and the next launch refreshes"
+        ),
+    };
+    match open_pool(path, Mode::ReadOnly) {
+        Err(e) => return Refresh::Unsafe(plain(e)),
+        Ok(mut pool) => {
+            if let Err(why) = sealed(&mut pool) {
+                return Refresh::Unsafe(why);
+            }
+        }
+    }
+    let mut pool = match open_pool(path, Mode::ReadWrite) {
+        Ok(pool) => pool,
+        Err(PoolError::Unsupported(_)) => {
+            return Refresh::Unsafe(
+                "this build can read it but not write it (a feature it cannot write)".to_string(),
+            );
+        }
+        Err(e) => return Refresh::Unsafe(plain(e)),
+    };
+    match sync_pool(&mut pool, files, now, Scope::SysOnly) {
+        Ok(report) => Refresh::Refreshed(report),
+        // Dropped without a commit.
+        Err(e) => Refresh::Failed(e),
+    }
+}
+
+/// The interactive launchers' step, after [`lock_run_disk`] chose `selected` for `path`: refresh
+/// `sys` on the disk if there is one and it is safe, and say what happened. A disk the host
+/// will not write is still attached as found, so the guest (and recovery) meets it unchanged.
+pub fn refresh_run_disk(
+    guest: crate::guest::Guest,
+    path: &Path,
+    selected: Option<&Path>,
+    files: Option<&[crate::image::SysFile]>,
+) {
+    let Some(files) = files else { return };
+    if selected.is_none() {
+        let (arch, image) = match guest {
+            crate::guest::Guest::X86 => ("", guest_image(guest)),
+            crate::guest::Guest::Arm => ("--arch aarch64 ", guest_image(guest)),
+        };
+        eprintln!(
+            "xtask: no run disk at {}: none attached. Make one with `cargo xtask {arch}kura-image` \
+             and copy {image} there (it is {} MiB; a run disk is meant to be {} MiB)",
+            path.display(),
+            KURA_DISK_BYTES >> 20,
+            RUN_DISK_BYTES >> 20
+        );
+        return;
+    }
+    match refresh_sys(path, files, now_ns()) {
+        Refresh::Missing => {}
+        // A current `sys` keeps the log quiet.
+        Refresh::Refreshed(r) if r.written == 0 && r.removed == 0 => {}
+        Refresh::Refreshed(r) => eprintln!(
+            "xtask: /sys refreshed ({} written, {} removed, {} kept)",
+            r.written, r.removed, r.kept
+        ),
+        Refresh::Unsafe(why) => eprintln!(
+            "xtask: {} attached as found, /sys NOT refreshed: {why}. This boot runs this \
+             build's kernel with the old /sys",
+            path.display()
+        ),
+        Refresh::Failed(why) => eprintln!(
+            "xtask: {} attached as found, /sys NOT refreshed and nothing committed ({why}). If \
+             the disk is too full, free space on it or replace it",
+            path.display()
+        ),
+    }
 }
 
 /// Compare the sealed image after an automated boot without issuing any
@@ -263,6 +405,7 @@ pub(crate) fn check_sys_files(path: &Path, files: &[crate::image::SysFile]) -> R
         sys,
         now: 0,
         report: SyncReport::default(),
+        retries: 0,
     };
     for file in files {
         let path = &file.path;
@@ -296,6 +439,7 @@ fn sync_pool<D: Disk>(
     pool: &mut Pool<D>,
     files: &[crate::image::SysFile],
     now: u64,
+    scope: Scope,
 ) -> Result<SyncReport, String> {
     // The listed files by path, and the directories they lie in.
     let mut listed = BTreeMap::new();
@@ -313,12 +457,23 @@ fn sync_pool<D: Disk>(
     if let Some(both) = listed.keys().find(|path| dirs.contains(*path)) {
         return Err(format!("{both} is listed as a file and holds files"));
     }
-    let sys = sys_volume(pool, now)?;
+    let sys = if scope == Scope::SysOnly {
+        pool.volume(sumi_kurafs_serve::SYS_VOLUME)
+            .map_err(|e| format!("volumes: {e:?}"))?
+            .ok_or("no sys volume")?
+    } else {
+        sys_volume(pool, now)?
+    };
     let mut sync = Sync {
         pool,
         sys,
         now,
         report: SyncReport::default(),
+        retries: if scope == Scope::SysOnly {
+            0
+        } else {
+            SYNC_RETRIES
+        },
     };
     sync.remove_unlisted(ROOT_OBJ, "", &listed, &dirs)?;
     let mut made_dirs = BTreeMap::new();
@@ -329,12 +484,20 @@ fn sync_pool<D: Disk>(
     for file in files.iter().filter(|f| f.same_as().is_some()) {
         let source = file
             .same_as()
-            .filter(|path| listed.get(path).is_some_and(|src| src.data == file.data));
+            .filter(|path| listed.get(path).is_some_and(|src| src.data == file.data))
+            // `clone_file` commits all earlier work and each batch, so a refresh (one commit
+            // or none) makes a new alias a plain copy: a file with two names is two files.
+            .filter(|_| scope == Scope::Build);
         sync.put(file, source, &mut made_dirs)?;
     }
-    make_usr_dirs_retrying(sync.pool, now, SYNC_RETRIES)?;
+    if scope == Scope::Build {
+        make_usr_dirs_retrying(sync.pool, now, SYNC_RETRIES)?;
+    }
     let report = sync.report;
-    pool.commit(now).map_err(|e| format!("commit: {e:?}"))?;
+    // A refresh of a current `sys` changes nothing and must not use a ring slot.
+    if scope == Scope::Build || pool.dirty() {
+        pool.commit(now).map_err(|e| format!("commit: {e:?}"))?;
+    }
     Ok(report)
 }
 
@@ -386,17 +549,19 @@ struct Sync<'a, D: Disk> {
     sys: VolId,
     now: u64,
     report: SyncReport,
+    /// How often a step that finds no room commits and tries again: [`SYNC_RETRIES`] for a
+    /// build, none for a refresh (which commits once, at the end, or not at all).
+    retries: u32,
 }
 
 impl<D: Disk> Sync<'_, D> {
-    /// [`retried`] with the sync's pool, time and [`SYNC_RETRIES`]; `what` names the step in
-    /// the error.
+    /// [`retried`] with the sync's pool, time and retries; `what` names the step in the error.
     fn step<T>(
         &mut self,
         what: &str,
         step: impl FnMut(&mut Pool<D>) -> Result<T, Error>,
     ) -> Result<T, String> {
-        retried(self.pool, self.now, SYNC_RETRIES, step).map_err(|e| format!("{what}: {e:?}"))
+        retried(self.pool, self.now, self.retries, step).map_err(|e| format!("{what}: {e:?}"))
     }
 
     /// Every entry of directory `dir`.
@@ -1045,11 +1210,26 @@ pub fn check_command(
 }
 
 #[cfg(test)]
+mod attach_tests;
+
+#[cfg(test)]
+mod refresh_tests;
+
+#[cfg(test)]
+mod purge_tests;
+
+/// A seed for tests of other modules.
+#[cfg(test)]
+pub(crate) fn root_seed() -> Seed {
+    tests::seed()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use sumi_kurafs::{Disk, DiskError, Mode, VolumeKind};
 
-    fn temp(name: &str) -> PathBuf {
+    pub(super) fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("xtask-kura-{name}-{}", std::process::id()))
     }
 
@@ -1212,7 +1392,7 @@ mod tests {
     }
 
     /// A seed of root alone (nothing to hash) and a `console.conf`.
-    fn seed() -> Seed {
+    pub(super) fn seed() -> Seed {
         Seed {
             accounts: crate::accounts::files(&[], || [5; 16]).unwrap(),
             console_conf: b"timezone = UTC0\n".to_vec(),
@@ -1220,7 +1400,7 @@ mod tests {
     }
 
     /// A seed of the test users (`user/testconf/accounts`) and a `console.conf`.
-    fn test_seed() -> Seed {
+    pub(super) fn test_seed() -> Seed {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let accounts = crate::accounts::read(&root.join(crate::accounts::TEST)).unwrap();
         Seed {
@@ -1307,7 +1487,7 @@ mod tests {
 
     /// A `/sys` as a build makes one, small: programs, two files with two names each (R92), a
     /// file of several extents, an inline one, an empty one, nested folders.
-    fn sys_list() -> Vec<SysFile> {
+    pub(super) fn sys_list() -> Vec<SysFile> {
         let so = bytes(9000, 1);
         let tcc = bytes(20000, 2);
         vec![
@@ -1326,10 +1506,10 @@ mod tests {
     }
 
     /// One object of a volume, as [`tree`] lists it.
-    struct Item {
-        obj: ObjId,
-        st: Stat,
-        data: Vec<u8>,
+    pub(super) struct Item {
+        pub(super) obj: ObjId,
+        pub(super) st: Stat,
+        pub(super) data: Vec<u8>,
     }
 
     fn read_all(pool: &mut KuraPool, vol: VolId, obj: ObjId, size: u64) -> Vec<u8> {
@@ -1340,7 +1520,7 @@ mod tests {
     }
 
     /// Every object of volume `vol` of the disk at `p` below its root, by path.
-    fn tree(p: &Path, vol: &str) -> BTreeMap<String, Item> {
+    pub(super) fn tree(p: &Path, vol: &str) -> BTreeMap<String, Item> {
         let mut pool = open_pool(p, Mode::ReadOnly).unwrap();
         let vol = pool.volume(vol).unwrap().unwrap();
         let mut out = BTreeMap::new();
@@ -1391,7 +1571,7 @@ mod tests {
 
     /// Asserts that `sys` of the disk at `p` holds `files` and nothing else: bytes, mode,
     /// owner 0/0, each directory `0/0/0o755`; and that the pool checks clean.
-    fn assert_sys_is(p: &Path, files: &[SysFile]) {
+    pub(super) fn assert_sys_is(p: &Path, files: &[SysFile]) {
         let got = tree(p, "sys");
         let mut want: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         want.sort();
@@ -1601,7 +1781,7 @@ mod tests {
     }
 
     /// Adds the home volume `home/jeff` (`1000/1000/0o700`) with the file `notes`, and commits.
-    fn add_home_file(p: &Path, data: &[u8]) {
+    pub(super) fn add_home_file(p: &Path, data: &[u8]) {
         let mut pool = open_pool(p, Mode::ReadWrite).unwrap();
         let home = Owner {
             uid: 1000,
@@ -1624,7 +1804,7 @@ mod tests {
 
     /// A disk as stage 3's `make_image` made it (by hand: today's makes [`USR_DIRS`]): the
     /// system volumes, `sys` empty and `usr` without directories, `var`'s, the seed.
-    fn stage3_image(p: &Path) {
+    pub(super) fn stage3_image(p: &Path) {
         let file = File::create(p).unwrap();
         file.set_len(RUN_DISK_BYTES).unwrap();
         drop(file);

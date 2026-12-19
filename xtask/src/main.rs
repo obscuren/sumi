@@ -436,9 +436,12 @@ fn run() -> Result<ExitCode, String> {
         }
         "run" => {
             let (which, cmdline) = run_profile(console, cmdline);
-            image::build(&root, &cmdline, false, which)?;
+            let image = image::build(&root, &cmdline, false, which)?;
             let path = kura::run_disk_path(&root);
             let (_disk_lock, disk) = kura::lock_run_disk(&path)?;
+            // Under the lock, QEMU not running: bring a safe existing disk's `/sys` up to
+            // this build. Never creates a disk; an unsafe one is attached as found.
+            kura::refresh_run_disk(guest::Guest::X86, &path, disk, image.sys());
             let cmd = qemu::run_command(&root, disk);
             let success = qemu::run_machine(cmd, headless, timeout)?;
             Ok(if success {

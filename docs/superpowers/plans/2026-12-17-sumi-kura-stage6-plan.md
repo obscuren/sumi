@@ -142,7 +142,7 @@ Exit when no reopened allocator reuses excluded space and all historical
 readers see their own mappings or explicit damage. Before activating the writer, exercise B–F together
 on a disposable image, including restart on a damaged duplicate. Require
 no inline repair, no allocation in an excluded region and zero attempted
-writes on every denied admission. Keep host refresh off recovery sources.
+writes on every denied admission. Keep host refresh off recovery sources, except the guarded `sys`-only refresh of an existing safe run disk (owner Q1): it never replays and never creates; an unsafe or full disk is attached as found, and a missing disk is not attached at all (with a hint to make one).
 
 ## 6G · Explicit protection conversion · I08, I10
 
@@ -572,9 +572,17 @@ Open, to settle before 6I closes:
 
 - [ ] Inventory both architecture entry paths, early input and boot image
   dependencies in `xtask` and `user/init`. Prove held Shift is observed
-  before automatic pool mutation, including host-side image refresh.
-  Cover both host launchers, guest purge resume, failed normal startup
+  before automatic pool mutation in the guest. The host `sys` refresh is
+  carved out: it runs before QEMU, cannot see the key, and is governed by
+  the safe-refresh conditions in the recovery contract's "Host and guest
+  ordering" (owner Q1). Cover both host launchers, guest purge resume, failed normal startup
   teardown and error paths that formerly prevented guest launch.
+  (6J-1, host launcher half done: 6F made both interactive launchers
+  attach the run disk as found; 6J-1 pins that with tests and, by owner
+  ruling Q1, adds a guarded `sys` refresh under the lock before launch
+  (safe disks only, `sys` only, no replay, no creation). The inventory is
+  in the recovery contract. Held-Shift proof, guest purge resume and
+  teardown are still open, so the box stays open. Not yet run in a guest: no `cargo xtask run` or ARM boot of a refreshed disk has happened. Host tests only: `attach_tests` (1), `refresh_tests` (11, including the full disk, new alias, read-only-only, not-sealed and Degraded cases), `purge_tests` (1, a genuinely resumable purge) and two ARM tests (`disk_use`, `attach_existing`).)
 - [ ] Boot the minimal console and Fude without installed services or a
   usable pool. Restrict raw devices to storage authority. Test absent,
   blank, busy, stopped and degraded disks and failed early services.
@@ -583,6 +591,42 @@ Open, to settle before 6I closes:
 
 Exit when keyboard recovery and automatic fallback reach an interactive
 console without a full scan, installed system, network or credentials.
+
+### Owner rulings 2026-12-19 (6J–6M questions)
+
+"Use the defaults for anything not answered." Answers, with the default
+where the owner did not rule:
+
+1. Run-disk `sys` refresh. **Ruled:** `run` refreshes `sys` automatically,
+   x86 like ARM, safely (built in 6J-1).
+2. Names `sumi-rescue`, `rescue`, `rescued`: yes (default).
+3. Later actions (export, rewind, reinstall) shown disabled with a
+   reason: yes (default).
+4. Shift window 1.5 s from keyboard attach, Normal if no keyboard within
+   3 s: default.
+5. Automatic fallback triggers. **Ruled:** a read-only pool boots normally
+   with the warning, with no rescue fallback. Other triggers by default:
+   NoPool, Stopped, no or invalid second stage, account storage given up.
+   Degraded boots normally (default).
+6. Late-failure teardown in place if kurafsd exits within stop_wait and
+   the driver confirms drain, else a "restart holding Shift" screen:
+   default.
+7. Fude in the boot module plus ramfsd for /tmp: yes (default).
+8. One export disk (blk1), rescue only: default.
+9. FAT32: own writer, dev-only oracle, external fsck in lane X: default.
+10. Install record. **Ruled:** a feature bit; existing dev pools are
+    refused and recreated by the owner, never by tools on their own.
+11. Trial: separate sealed system volumes plus a default pointer in the
+    install record: default.
+12. Promotion: online `kura system keep` under `kura.maintenance`
+    approval plus a rescue action; "startup succeeded" is not detected:
+    default.
+13. Rewind to roots older than provisioning completion: refuse: default.
+14. Media trust anchor: digest pinned in the boot module, signatures in
+    10b: default.
+15. Media format: a Kura pool on blk1 with volume `install`: default.
+16. Reinstall scope: sealed system content only; the ESP stays with
+    xtask: default.
 
 ## 6K · File recovery and export · R04
 

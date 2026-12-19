@@ -1445,16 +1445,18 @@ Also `refused_write_shortens_the_keep` (tests/space.rs), `a_refused_rebuild_neve
 It refuses creation, deletion, rename within the volume, mode changes, writes
 and resizing, including requests from root. Cross-volume rename remains
 `CROSS_DEVICE`. Only the offline host synchroniser writes `sys`, holding the
-run disk lock with QEMU stopped. The future update node belongs to 10b.
+run disk lock with QEMU stopped: `sync_sys` for build output and disposable disks, and
+`refresh_sys` (via `refresh_run_disk`) for an existing safe run disk before an interactive
+launch (all or nothing, `sys` only, never creating or replaying). The future update node belongs to 10b.
 
 *Why* · Login services and the privileged loader rely on `sys` as trusted code.
 
 *Where* · `Fs::sealed` and `Fs::not_sealed` in crates/sumi-kurafs-serve/src/tree.rs,
-`sync_sys` and `lock_run_disk` in xtask/src/kura.rs.
+`sync_sys`, `refresh_sys`, `refresh_run_disk` and `lock_run_disk` in xtask/src/kura.rs.
 
 *Checked by* · `sealed_open_for_change_denied`, `sealed_changes_denied`,
 `sealed_cross_volume_rename_stays_cross_device`, `sealed_reads_unchanged`,
-`library_writes_sealed` and `sync_keeps_other_volumes`. **tested**
+`library_writes_sealed`, `sync_keeps_other_volumes` and the `refresh_tests`, `purge_tests` and `attach_tests` modules in xtask/src/kura/. **tested**
 
 **K-C1. A change `kurafsd` has answered is in memory, not on the disk, until a commit; a commit comes within 5 s, after 64 changing calls, at 2048 dirty blocks and at a `SYNC`, and a failed commit fails the pool and every later request answers `IO`.**
 Only `kurafsd` keeps the raw disk in the system service graph (K10). The library holds changes in memory until `commit` (K3), so what a client has been told and what is on the disk differ by at most one commit's worth. `Fs` (crates/sumi-kurafs-serve/src/policy.rs) counts changing calls and keeps the time of the oldest uncommitted change. A commit is due when any of these holds: that change is `COMMIT_INTERVAL_NS` (5 s) old (a timer armed at the first change after a commit); `BATCH_OPS` (64) changing calls have been made since the last commit; `Pool::dirty_blocks()` has reached `DIRTY_COMMIT_BLOCKS` (2048, 8 MiB held in memory); or a client asked for a `SYNC`. A `SYNC` on a file connection (`sync_all`, `sync_data`) commits if anything changed since the last commit, and answers at once if not. Syncs that wait together share one commit: `kurafsd` drains its port before it commits (as `accountd` does) and answers every sync drained with that commit's result. A commit that fails (any library error) answers `IO` to the syncs and leaves the pool failed (K3), so every later request answers `IO` until `kurafsd` is restarted (exit code 5, logged by `init` as `kurafsd crashed`), which reopens the last commit. A commit of the cadence or of a `SYNC` logs `commit {n} failed: {error}`; one that `Fs::with_room` makes to free room for a call (K7) logs no line of its own, only `the pool failed; stopping (a restart reopens it)` once the loop sees the failed pool (T8-m2), and the status logged is always `IO`; a refused call (`NO_SPACE`, K7) is not a changing call and does not fail the pool. A restart loses at most what was changed after the last commit (5 s of unsynced work) and never a synced change.
