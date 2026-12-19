@@ -1,0 +1,15 @@
+[package]
+name = "sumi-netdev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# What a virtio-net driver decides above its device (phase 11 networking spec §5.1): feature
+# negotiation, the MAC address and link, the frame pool's slots and who owns each, the receive
+# and transmit queues over `sumi-virtio`'s split queue, and ARP frames for the boot check.
+# `no_std` + `alloc`, no system calls: the `virtio-net` driver does the wiring.
+
+[dependencies]
+sumi-abi = { path = "../sumi-abi" }
+sumi-proto = { path = "../sumi-proto" }
+sumi-virtio = { path = "../sumi-virtio" }

@@ -113,6 +113,25 @@ impl<'a> SplitQueue<'a> {
         }
     }
 
+    /// Lays the queue out afresh in its own page, as [`new`](Self::new) did with the same size
+    /// and physical address: the page zeroed, every descriptor free, both indices 0. For a
+    /// driver that reset its device (which forgets the queue) and sets it up again for a new
+    /// client: every chain in flight is forgotten, so call it only once the device can no
+    /// longer touch the page's old contents (after the reset, before `queue_enable`).
+    pub fn reset(&mut self) {
+        let size = usize::from(self.size);
+        // SAFETY: `page` is the page this queue borrows mutably for 'a (see `new`).
+        unsafe { core::ptr::write_bytes(self.page, 0, PAGE) };
+        for (d, link) in self.next.iter_mut().enumerate().take(size) {
+            *link = ((d + 1) % size) as u16;
+        }
+        self.chain_len = [0; MAX_SIZE as usize];
+        self.free_head = 0;
+        self.num_free = self.size;
+        self.avail_idx = 0;
+        self.last_used = 0;
+    }
+
     /// The number of entries (a power of two, 1..=[`MAX_SIZE`]).
     pub fn size(&self) -> u16 {
         self.size
@@ -444,6 +463,38 @@ mod tests {
                 .collect();
             assert_eq!(rest, expected);
         }
+    }
+
+    /// `reset` forgets every chain in flight and starts over as a new queue would: the page
+    /// zeroed, the indices 0, every descriptor free, and the device's next look finds nothing.
+    #[test]
+    fn reset_starts_over_as_new() {
+        let mut mem = page();
+        let mut q = SplitQueue::new(8, &mut mem.0, PHYS);
+        let mut dev = Device::new();
+        for i in 0..8u64 {
+            q.add(&[buf(i << 12, 64, true)]).expect("a free descriptor");
+        }
+        q.publish();
+        let (head, _) = dev.take_avail(&q).expect("published");
+        dev.complete(&q, head.into(), 64);
+        assert_eq!(q.add(&[buf(0, 1, false)]), None, "full before the reset");
+        q.reset();
+        assert_eq!(q.size(), 8);
+        assert_eq!(q.take_used(), None, "the old used entry is gone");
+        let mut fresh = Device::new();
+        assert_eq!(fresh.take_avail(&q), None, "nothing published");
+        let mut heads = Vec::new();
+        for i in 0..8u64 {
+            heads.push(q.add(&[buf(i << 12, 32, false)]).expect("all free again"));
+        }
+        assert_eq!(heads, (0..8).collect::<Vec<u16>>());
+        q.publish();
+        for &h in &heads {
+            assert_eq!(fresh.take_avail(&q).map(|(head, _)| head), Some(h));
+        }
+        fresh.complete(&q, 5, 32);
+        assert_eq!(q.take_used(), Some((5, 32)));
     }
 
     #[test]

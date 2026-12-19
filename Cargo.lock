@@ -733,6 +733,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-netdev"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-virtio",
+]
+
+[[package]]
 name = "sumi-ns"
 version = "0.1.0"
 dependencies = [
