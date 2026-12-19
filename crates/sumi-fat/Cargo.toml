@@ -1,0 +1,14 @@
+[package]
+name = "sumi-fat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Our own FAT32 writer for recovery export (KuraFS Stage 6, step 6K-3; owner ruling Q9 of
+# 2026-12-19: our own writer, a dev-only oracle, external fsck in lane X). It writes files and
+# directories into a volume someone else formatted: no mkfs in this crate's library code.
+# `no_std` + `alloc`, no clock and no system calls, over the crate's own `Device` trait.
+
+[dependencies]
+
+[dev-dependencies]

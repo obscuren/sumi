@@ -541,6 +541,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-fat"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-fbcon"
 version = "0.1.0"
 dependencies = [

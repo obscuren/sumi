@@ -1027,6 +1027,10 @@ change:
   damage report pairing, interrupted copies, bulk continuation and failure
   to write the report. Compare source bytes before and after export.
 
+Steps: 6K-1 blk1 in rescue (Q8: one export disk, blk1, rescue only), 6K-2
+salvage read, 6K-3 FAT writer, 6K-4 export engine, 6K-5 destination
+admission and sessions in kurafsd, 6K-6 `kura copy-out` and the menu.
+
 6K-2 salvage read (recovery spec "Export and partial recovery"; K-I1;
 numbered after the planned 6K-1, a second block device for the rescue
 stage, not yet built; the Phase 10 design's "more than one disk needs
@@ -1074,6 +1078,142 @@ restore at all, two unsaturated bounds) all fail it. An inline item over
 `VALUE_MAX`, which equals it, so that branch stays defensive, as in
 `read`. The export itself, its `.partial` artifact and
 `.damage.txt` report are still to come.
+
+6K-3 FAT32 writer (owner ruling Q9 of 2026-12-19: our own writer, a dev-only
+oracle, external fsck in lane X; K-E1): `crates/sumi-fat`, `no_std` + `alloc`
+over its own `Device` trait (the shape of `sumi_kurafs::disk::Disk`), writes
+into a FAT32 volume someone else formatted; there is no mkfs outside the tests.
+`Volume::open` refuses, with a typed `Error`, a bad boot sector or FSInfo
+(`BadBpb` and the fault), FAT12/16 (`NotFat32`, by cluster count and the
+FAT12/16 header fields: root entry count, 16-bit FAT size), mirroring turned
+off (`Unsupported`) and a volume that needs a checker (`NeedsCheck`: clean bit
+clear, hard-error bit clear, FAT copies that differ from entry 2 on);
+`open_read_only` accepts those three; `open_trusting_first_fat` takes FAT 0 as
+the truth and rewrites the other copies before the first change (`fsck_msdos
+-y` repairs only FAT 0, so a volume it repaired opens only this way). It
+creates directories and files, streams data (`write`, `write_zeros` for holes),
+makes a file complete (`finish`), renames files (`rename_file`, across
+directories; this is how 6K-4 moves a complete staging file to its final name),
+removes files, aborts a writer, reads back (`FileReader`), `flush`es (FSInfo
+free count and hint) and `close`s (clean bit last). Names: VFAT long names with
+checksums, 8.3 generation (basis, case-only names without a tail, `~n` tails),
+names compared without case against long and short names (`Exists`, never an
+overwrite), `name::validate` (control and `"*/:<>?\|` characters, trailing dot
+or space, Windows device names, `NameTooLong` past 255 UTF-16 units),
+`name::map` from any bytes with a report of each change (a device name gets its
+`_` before the final cut, so the result is always a name `validate` accepts),
+and `free_name` for a collision-free `stem (n).ext`. A write past 4 GiB − 1
+(`FileTooLarge`) or the free clusters (`NoSpace`) is refused whole before any
+of its data is written: a refused call can leave only what every first change
+writes before its checks (the dirty mark and, when trusting the first FAT, the
+FAT resync), never data, an entry or a FAT entry of its own. `check_fits`
+counts a file's data clusters only (not a cluster its directory may need, which
+`create_file` checks). `create_dir` counts the new directory's own cluster. A
+`finish` whose last, partly filled cluster finds none free (another writer took
+it) answers `NoSpace` and drops the file as `abort` does, entry and clusters,
+so `close` never marks clean a volume with its lost clusters. The volume counts
+open writers: one dropped without `finish` or `abort` (an early `?`) leaves an
+empty entry and lost clusters, so `close` then flushes everything but leaves
+the volume dirty and answers `WritersOpen` (chosen over refusing to flush:
+every finished file is durable, and a checker frees the rest). Each writer
+carries a serial recorded for its entry's slot and forgotten when that entry is
+deleted, so a stale writer can neither complete into nor delete a newer entry
+that took the same slot, even one with the same name (`Stale`; `abort` deletes
+nothing). Freeing a chain walks it first and refuses (`Corrupt`, nothing freed)
+a broken chain, a loop or one that reaches the root directory's cluster; other
+cross-links are not detected. A failure inside `flush` (the device, or an
+FSInfo sector that no longer parses) sets the `Failed` latch. FAT entries keep
+their reserved top 4 bits. Writes are ordered so that any cut leaves only what
+a checker repairs (lost clusters, a dirty mark, stale FSInfo, FAT copies, a
+long name followed by its short entry) and keeps every published file
+(complete, and a flush returned after its `finish`; a rename does not publish,
+and the file is published under its new name once a flush has returned after
+the rename): contents before the FAT claim, a FAT commit flushes first and
+writes FAT 0 then the others, an entry gets its chain only after a barrier,
+removal and rename delete and flush first, a new name that reaches past the end
+marker first zeroes (and flushes) every old byte past it in the sectors it
+touches and the slot after it, and a name over a sector boundary is written as
+deleted placeholders, then the short entry's sector, then the long-name sectors
+back to front (macOS's `fsck_msdos` crashes on long-name entries that no short
+entry follows; the first crash test found that). A file being renamed or
+removed at the cut can be lost (its clusters lost, no name left): rename
+deletes before it writes, so 6K-4's rename of each staging file to its final
+name must cover that window with its completion record. The order is documented
+in `src/lib.rs`. A per-directory index (folded names, short names, a tail hint)
+keeps 65 534 entries in one directory under a second. Tests: 68 (9 unit, 59
+integration) plus 2 opt-in lane X tests; an independent oracle
+(tests/support/oracle.rs: chains, cross-links, lost clusters, both FATs,
+long-name order, checksum and padding, dangling long names, duplicates, `.` and
+`..`, FSInfo) and a test-only mkfs; every cut of a recorded export with all,
+none and half of the unflushed writes, every file published under its staging
+name, renamed and flushed again intact under its final name, and a volume the
+writer would open again fully clean; names across sector boundaries removed and
+renamed at every cut; every subset of the unflushed writes at every cut of a
+same-directory rename of a straddling name (to a short and to a long name), of
+directories growing over free clusters full of plausible old entries, and of a
+new name written over old bytes past an existing directory's end marker (within
+a cluster, across two linked clusters, and a one-sector name whose next slot is
+the next sector's first); the FAT resync of a difference in a far FAT sector,
+done and flushed before any other write; a refused call writing at most the
+dirty mark and the resync; `create_dir` refused with nothing written when only
+the parent's growth fits; a `finish` refused for space between two writers
+leaving a clean volume; a dropped writer leaving the volume dirty at `close`,
+which still flushes every change (its last operation a flush, nothing written
+after it); stale writers against a newer entry in their slot (another name, the
+same name, an empty file renamed in); `map` on a device name at the length
+limit and on 20 000 generated inputs; hostile volumes (a looping root chain, a
+looping file chain, a chain into the root, a broken chain (a link to a free
+cluster, a free first cluster) refused with both FAT copies unchanged, 150
+rounds of random slots and FAT entries: typed errors, no panic or hang); an
+FSInfo sector lost before a flush; the reserved FAT bits kept; the 4 GiB − 1
+limit on a sparse device; a full disk; fragmented and wrapping allocation; the
+FAT limit of 65 536 slots; 24 seeded random runs against a model; bad boot
+sectors, dirty, mismatched, device errors, a failed final flush, a removed
+device; 512 to 4096-byte sectors and up to 64 KiB clusters. Lane X
+(`--ignored`): macOS `newfs_msdos` volumes written by us pass `fsck_msdos -n`,
+and 400 cut images repaired by `fsck_msdos -y` keep every flushed file; their
+images go in a per-test folder under `TMPDIR` that is removed even when a test
+fails. Off macOS each lane X test prints `SKIPPED: fsck_msdos not found` (or
+`newfs_msdos`) and passes as a skip, which a qualification report must state as
+a skip (C06). 30 mutants (orders, barriers, both FATs, claims, counts,
+checksum, LFN flags and padding, validation, folding, tails, limits, dirty and
+clean bits, FSInfo, the FAT cache, timestamps, media and cluster-count checks)
+all fail it; three needed the tests added for them (a deletion over a sector
+boundary, a foreign long name with a bad checksum, the dirty mark before a
+first removal). The verifier's final round ran 41 independent mutants: 37
+killed, 3 equivalent (M26: a removal's flush before freeing, which the FAT
+commit's own flush gives; M27 and M28: short-name collision checks the name
+index already covers, since it holds every short name) and F6 (`abort` without
+its short-name filter) a gap. After the review fixes F6 fails
+`a_stale_writer_cannot_touch_a_newer_entry_in_its_slot` together with the
+serial check that now backs it (alone, beside the serial, it is equivalent). Of
+14 mutants of those fixes (no pre-zero, the pre-zero unflushed, the slot after
+the run not zeroed, `close` ignoring open writers, writers never counted, no
+second cut in `map`, the root not refused, freeing while walking, `flush` not
+latching, `finish`, `abort` or `delete` ignoring the serial, F6, F6 with the
+serial) 13 fail the tests and F6 alone is that equivalent. Moving the
+`WritersOpen` check in `close` before its flush, and freeing while walking,
+each fail the new tests for them. Limits: no partition table is read (the
+device is the volume); no directory removal or directory rename; no append to
+an existing file; sector writes assumed atomic; one cached directory image;
+names fold with Unicode's full uppercase, close to Windows' table but not the
+same; the volume label is read, never written; cross-links other than into the
+root are not detected when freeing. Not now (review minors): a volume tag in
+each writer and handle (M3), `close` handing the device back on an error (M4),
+loop detection while reading a file (M5; the file's size bounds the read),
+splitting `volume.rs` (M8), `Display` for the errors (M9). Owner question
+(open): may recovery open a volume `fsck_msdos` repaired through
+`open_trusting_first_fat`? Until the owner rules, recovery does not use it.
+Still for 6K-4: the `Destination` adapter over the second block device (blk1,
+6K-1; Q8: one export disk, blk1, rescue only), finding the FAT partition,
+refusing aliases, the source device and overlapping partitions, the
+private-data warning, calling `check_fits` before creating each staging file,
+staging names and the independently checkable completion record (covering the
+rename window above), verification against source checksums, per-file outcomes
+and continuing after a file's errors, validating every candidate again on
+restart, the collision-rename mapping report, `.partial` and `.damage.txt`, the
+metadata-loss report (owner, mode, 2-second times, local time from `sumi-tz`),
+and the rest of the 6K checkboxes.
 
 Exit with both destination formats independently readable and no incomplete
 artifact advertised as a verified file.
