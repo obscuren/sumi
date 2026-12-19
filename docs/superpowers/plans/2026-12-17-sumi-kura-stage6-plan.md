@@ -1411,8 +1411,341 @@ answers `BUSY`, the collision-rename mapping report, `.partial` and `.damage.txt
 metadata-loss report (owner, mode, 2-second times, local time from `sumi-tz`),
 and the rest of the 6K checkboxes.
 
+6K-4 export engine (recovery spec "Export and partial recovery"; K-E2;
+owner ruling of 2026-12-19 on FAT copies): module `export` of
+`crates/sumi-kurafs-serve` (kurafsd links serve, so the guest check covers
+it, and the pool source and 6K-5's sessions live beside serve's pool code;
+no new crate, no root manifest change; deps `sumi-fat` and a pure, no-SIMD
+`blake3`). Pieces: `Destination` (a trait: names, fold, space, list,
+lookup, create, write, finish, abort, read back, rename, remove, flush,
+close, `read_only`, `damaged`, and `Fidelity` for the metadata it keeps);
+`FatDestination` over `sumi-fat` with `probe` (refuses a Kura label at
+block 0 or the last block and a GPT with a Kura partition, so installation
+media (Q15) and pools are never written; finds the volume at byte 0, the one
+FAT32 MBR partition (0x0B/0x0C) or the one GPT basic-data partition (all
+entries read through the new `sumi_kurafs::gpt::partitions`), and refuses
+overlapping, out-of-range or several candidates, a partition at sector 0,
+a GPT signature beside a boot sector at byte 0, and a boot sector at byte 0
+whose table area names an in-range FAT32 partition starting with a boot
+sector of its own, as `Ambiguous`, a Kura label at the basic data
+partition's start as a pool, and a disk with none as `NotFat32`: nothing is
+ever formatted) and `Window`, which
+keeps every write inside the partition; `Source` with `PoolSource` (salvage
+reads, live or snapshot view, never a write) and `select`, which walks a
+volume, skips symlinks and paths past 64 levels, and marks a file private
+unless it and every directory above it are open to others; `prepare` (plans
+names and space, reads and validates the record, writes nothing);
+`execute` (stages, verifies, records, publishes, reports) and
+`execute_watched`, the same with the spec's cancel and progress (a `Watch`
+asked before each file and between chunks; a cancel drops the file being
+copied, verifies, records and publishes what is staged, writes a record
+reserving nothing and closes the disk cleanly: `Stop::Cancelled`, and a rerun
+goes on from it; `Progress` counts files attempted and source bytes read
+against the plan's totals); and `check`, restart validation alone. On the disk each job has a folder `<id>.KEX` in
+the target (first four bytes of the job id); files are staged there as
+`<n>.TMP` and the record is `<generation>.REC`, all uppercase 8.3 names in
+one directory slot, so a cut leaves each whole or absent. A run first
+writes a record reserving the first batch's staging numbers, and every
+record reserves the next batch's (half-open `from..to`; a closed record
+none), so after any cut each staging file of the job is one its newest
+record identifies: in that range, or the staging name of an entry still
+staged (a published entry's is free again). Each file:
+`check_fits`, then streamed into a staging file while its BLAKE3 digest is
+taken; at each batch's end (64 files or 32 MiB, growing with the job,
+capped so its staging files always fit the job folder's 65 534 entries) a
+flush, every staged file read back through the same `Volume` and compared
+with the digest (a mismatch is removed: `VerifyFailed`), a new record (every
+file so far with final name, staging name, length and digest; a BLAKE3
+digest over the whole in derive-key mode with a public context, which
+detects torn or foreign files and proves no authorship, the job and source
+ids inside tying it to the job and its generation checked against its file
+name; at most 64 MiB, else `RecordTooLarge`; decoding
+refuses unsafe names) written, flushed, read back and decoded before any
+rename of its batch (one that reads back wrong is removed and stops the job,
+`RecordUnverified`), this job's older records removed after, then the renames and a
+flush; a last record marks the job closed. Restart validation counts a
+record entry only when its final name reads back with the recorded length
+and digest, so a cut inside a rename (K-E1 can lose that file) never counts
+a file twice or one that is gone; a counted file is not copied again, and a
+lost one is planned again. The job never removes or replaces a file it
+cannot prove it made: it removes only staging files its newest record
+identifies, its own older records, and files this run made; everything else
+it meets is left and reported (`Left`, `Report::left`, `Left::text`): a
+staging file or record its record does not identify, half of an earlier
+partial pair (never `AlreadyPartial`), or a file under a short name alone
+with a lost copy's bytes (a checker's leftover, or the user's own file);
+their names stay taken and the file is exported again under a numbered
+name. Damage on the export disk (a file or directory there that does not
+read: `sumi-fat`'s `Corrupt`) is `DestFault::Damaged` for that entry only:
+validation counts it as not exported and names it (`LeftReason::Unreadable`),
+planning refuses files bound for a directory that does not read
+(`Refusal::DamagedDirectory`), and both go on; but `sumi-fat` refuses every
+change after damage, so `prepare`/`check` report `damaged` and `execute`
+writes nothing (`Stop::DestinationDamaged`, also at the next change when
+damage is found mid-job; its text says to format the disk on another
+computer and export again, never to run a checker); a published file's
+directory that does not open or list is named too; a target path, target
+listing or job folder that does not read leaves nothing to validate and
+`prepare`/`check` answer `Err(DestinationDamaged)`; only device errors are
+`DestinationLost`, a volume opened to check answers `Stop::ReadOnly`, and a
+record that cannot be made for another reason (a full job folder) stops the
+job with `RecordNotWritten` and still closes the disk. Damaged files are left out by default
+(`Damaged` with the summary); with best effort they become `<name>.partial`
+(offsets kept, unreadable bytes as zeros) and `<name>.damage.txt`
+(original length, verified, unreadable and hole ranges, each damaged unit
+and whether one checksum covers the whole extent), named as a pair, the
+report renamed first. Names go through `name::map`; a name the folded names
+of the directory (existing entries and this job's own plan) already hold
+gets `stem (n).ext` (or is skipped with `Collisions::Skip`), the mapping is
+in the report (`Report::mapping`), an existing directory is merged into,
+never replaced, and a source name equal to the job folder's gets a `_`.
+A source path whose components are not Kura names the record's decoder
+takes back (empty, over 255 bytes, `.`, `..`, `/` or NUL) is refused
+(`BadPath`). A resumed job places a new file in the directories the first
+run gave its source directories, each level's name changes and rename taken
+from that level's own name (never from a kept file's).
+Outcomes per file (`Exported`, `AlreadyExported`, `Partial`,
+`AlreadyPartial`, `Damaged`, `Refused(TooLarge | Collision | NoFreeName |
+Duplicate | BadPath | DamagedDirectory)`, `NoSpace`, `SourceError`, `DestinationError`,
+`VerifyFailed`, `Unconfirmed`, `NotAttempted`); a file's own failure is its
+line and the job goes on; a lost source or destination, damage on the
+destination, no room for the record, a bad target or another job's folder
+stops it (`Stop`), keeping
+every line so far. Warnings for the private-data notice: an unprotected
+destination, private files (the notice says they are on the disk and
+readable by anyone who has it), files of accounts other than the exporting
+one (`Job::account`), and coarse times (FAT keeps no owner or mode,
+2-second local times). FAT volumes: copies that
+disagree are refused by `open` and by `open_to_check` alike
+(`OpenRefusal::ReExport`, "format it on another computer and export
+again"); a dirty volume (or one with disk errors recorded) whose copies
+agree is refused for writing (`OpenRefusal::NeedsCheck`) and opens through
+`open_to_check` read-only, where `check` validates what an earlier export
+left on it and `execute` writes nothing; `open_trusting_first_fat` is never
+used. A volume a checker repaired that is clean with agreeing copies cannot
+be told from one closed cleanly: it opens for writing, and a resumed job
+writes to it after validating every file its record names. For 6K-5 and 6K-6: `probe`, `FatDestination::open` and
+`open_to_check`, `select`, `prepare` (with `Prepared::bytes`/`free` for the
+size question, `warnings` for the notice and `damaged`), `execute_watched`
+(`Watch`, `Progress`), `check` (`Checked::damaged`),
+`OpenRefusal::message`, `Warnings::text`, `Left::text`, `DamageSummary`. Tests
+(`crates/sumi-kurafs-serve/tests/export`, 82, using `sumi-fat`'s in-memory
+device, oracle and test-only mkfs, a scripted source and real pools, with
+the reviews' cases in `guards.rs` (the earlier probe files `verifier.rs`
+and `v114.rs` are gone: their GPT probes moved to `destination.rs`, their
+short-name probes to `guards.rs`, and the rest duplicated `guards.rs` tests
+with stronger assertions); and 5 unit tests):
+the happy path, a rerun and the closed record, the source never written (a
+pool's disk image unchanged), damage left out and best effort pairs
+(scripted and a real pool block broken on the disk), a sparse file that is
+not damage, whole-extent marks, collisions and case with the mapping and the
+skip mode, the job folder's name, too large and no space refused whole, a
+full disk mid-job, per-file errors going on, a lost source and a lost
+destination (a fault at every fifth write from the 40th: refused when the
+copies differ, else validated read-only and nothing written), failed flush
+and close, renamed files `Unconfirmed` after a failed flush, the warnings
+and their full text, other owners against the exporting account, the private
+flag by file mode and by directory modes, another source's record, another
+job's folder, a file target, a changed published file exported again, a
+corrupted copy not published, a record that reads back wrong, a record whose
+digest fails counting nothing, unsafe names in a record, names taken between
+plan and run, every left case (a user's identical `X~1.TXT`, a short-name
+lookalike, half a pair, an unidentified staging file and record) never
+removed and a kept file never reported, the batch cap, the probe cases (one
+and two GPT basic data partitions, overlapping GPT partitions, a GPT beside
+a boot sector, a Kura label at a basic data partition's start, an MBR
+partition at sector 0, the jump byte, a whole-disk volume beside an MBR
+FAT32 partition both ways and boot code that only looks like an entry), damage on the
+export disk (a published file broken since, a broken lookalike, a damaged
+directory, a directory that opens but does not read, damage found mid-job,
+FAT refusing changes as damage after a damaged read, a destination that
+reports damage: validation and planning go on, nothing is written), the
+staging numbers (the reservation's exact bounds, a finished job's old
+staging names left, a reservation past files left across a stop, numbers
+reserved again in time after failed files), the cleanup paths by fault
+injection (a failed partial rename taking its report and staging, a failed
+report rename taking both staging files, a failed rename taking its
+staging, no room for the batch record taking the batch back), refused files
+counting for nothing, a record under another generation's name, the third
+review's cases (a resumed job placing new files by each directory's own
+name, never a kept file's; source paths that are not Kura names refused;
+a cancel between files and inside a file, with a rerun going on and the
+cancel's record freeing published staging names; progress against the
+totals; a record that cannot be made stopping the job and still closing
+the disk; a batch that never verifies reserving numbers again; a published
+file's directory that does not open, named; staging files beside a torn
+record and no valid one left; user files everywhere surviving five runs
+with stops; a damage report that reads back wrong publishing neither half;
+a report that cannot be staged taking its partial; a damaged record left
+while validation goes on; a reservation alone, and entries alone, keeping
+numbers from reuse; the damage text naming no checker), and every cut of a 7-file export (pre-existing names, a
+damaged file, batches of two) with all, none or half of the unflushed
+writes: copies that differ refused to write and to check, dirty-but-agreeing
+validated read-only with no write, every name published before the cut
+counted, nothing counted whose bytes differ, each source at most once; after
+a checker's repair (a test helper) the volume opens clean and the resumed
+job puts every file where its line says, any other file being one it
+reports as left (never an unrecorded staging file), with the uncut run's
+names when nothing is left. 99 mutants: the 42 of
+the first two passes (verification, readback, record, `check_fits`, best
+effort, leftovers, record order, restart, FAT refusals, the Kura label,
+names, the live name check, per-file errors, the private flag, another
+job's folder, the record digest, reservation and left files, GPT rules,
+warnings, batch cap, decoder names, record readback, `Unconfirmed`, holes,
+the closed flag, file and directory modes, the 64 MiB check, the read-only
+guard) and 32 for the second review (damage mapped as loss or not noted,
+damaged entries not named, damaged directories stopping the plan or planned
+into, `execute` writing to a damaged destination, published staging names
+claimed, the whole-disk-beside-MBR check and its bounds, the generation
+unchecked, each reservation bound, files left not skipped by the next
+reservation, the closed record reserving, the low-numbers threshold, each
+cleanup path, refused files counted, the GPT partition's label, MBR start
+0, the jump byte) and 25 for the third review (each kept directory level's
+change bits and rename, cancel between files and inside a file, cancel
+without publishing the batch, without its record or with a reserving one,
+progress bytes and calls per chunk, no reservation after an unverified
+batch, a record fault taken as loss, unopenable and unlistable directories
+not named, the read-only stop as loss, non-Kura names planned, the damage
+text advising a checker, a folder with no valid record claiming every
+staging file, the report not verified, a damaged record stopping `prepare`,
+the partial kept when its report fails, the reservation's end and the
+entries' numbers not passed, `ends_writing` without damage, and the
+updated forms of the earlier ones) all fail the tests but two: the 64 MiB
+record check has no test (it needs some 300 000 files; without it the
+readback fails and the job stops with `RecordUnverified`), and the damage
+flag on a short readback is unreachable with `sumi-fat` (it answers
+`Corrupt` itself, which sets the flag, before a read can come up short;
+kept as defence in depth). `execute`'s read-only guard, equivalent in the
+first passes, is now killed: it gives `Stop::ReadOnly`. Gaps: no KuraFS
+destination yet (the trait is shaped for it, but a Kura destination is a
+second, writable pool with its own opener, which `probe` refuses by design,
+and its sessions and admission belong with 6K-5; Q8 gives rescue one export
+disk): an open item, proposed as its own step 6K-4b after 6K-5, needing the
+owner's answer on what ownership exported files take; no guest run
+(6K-1's blk1 does not exist); extended MBR partitions are not followed and
+GPT is trusted after the probe's checks only; empty source directories are
+not exported; verification reads back through the same `sumi-fat` volume,
+by the chain in its cached FAT and the entry in its cached directory image,
+so it proves what the device returns for what the writer believes it wrote,
+not what the medium holds; each record is rewritten whole (a job of many
+thousand files pays for that) and is limited to 64 MiB; a record whose
+digest fails counts nothing and a rerun gets numbered names; files left are
+never cleaned up by the job; a disk where damage was found takes no writes
+at all (format it on another computer and export again), and damage the job
+never reads is not found; the spec asks to continue independent files after
+localized errors and to stop affected writes, and on a damaged disk this
+reads every write as affected (ruling 17), so the first rule holds for
+validation and planning only; the engine cannot tell a checker-repaired
+volume that is clean with agreeing copies from one closed cleanly, so it
+writes to it after validation, while a volume whose copies disagree (what
+`fsck_msdos` leaves) is refused by the owner ruling and whether a dirty
+volume may be written is the owner's open question (ruling 7); a damaged
+target path or job folder stops `prepare` and `check` instead of being
+named; metadata loss is reported as warnings, not per file.
+
+
 Exit with both destination formats independently readable and no incomplete
 artifact advertised as a verified file.
+
+### Rulings the owner has not yet seen (6K-4)
+
+Made while building 6K-4; each is in the code and the tests, and each can
+change:
+
+1. **Where the engine lives**: module `export` of `sumi-kurafs-serve`, not
+   a crate of its own (kurafsd links serve; the pool source and 6K-5's
+   sessions sit with serve's pool code).
+2. **Names on the disk**: a job folder `<id>.KEX` in the target, staging
+   `<n>.TMP` and records `<generation>.REC` in it, all 8.3 so a cut cannot
+   leave half a name; the folder stays after the export with the last
+   record, so a later run of the same job resumes. Staging is in the job
+   folder and the rename crosses directories.
+3. **Damaged files are left out unless the job is best effort**; then
+   `<name>.partial` and `<name>.damage.txt`, numbered as a pair, unreadable
+   bytes as zeros at their offsets.
+4. **Collisions**: numbered `stem (n).ext` by default, skip as an option;
+   an existing directory of the same name is merged into (files in it are
+   never replaced); a source name equal to the job folder's gets a `_`.
+5. **No space for a file refuses that file whole and the job goes on**; no
+   space for the record stops the job (nothing more can be published).
+6. **The probe refuses any disk holding a Kura pool** (a label or a GPT
+   Kura partition), not only installation media, and every ambiguous table.
+7. **A dirty FAT volume whose copies agree** (and one with disk errors
+   recorded) is checked read-only and never written. **Owner question
+   (open): may recovery resume writing to such a dirty volume?** Until the
+   owner rules, it does not: `execute` writes nothing to it and the message
+   says to format it and export again. The engine cannot tell a volume a
+   checker left clean, with agreeing copies, from one closed cleanly, so it
+   opens such a volume for writing and a resumed job writes to it, after
+   validating every file its record names (the cut tests resume this way).
+   A volume a checker left with copies that disagree (`fsck_msdos`) is
+   refused by the owner's ruling of 2026-12-19.
+8. **The job never removes a file outside its own folder that an earlier
+   run made** (changed after the 6K-4 verifier's review): a copy a checker
+   left under its short name alone and half of a partial pair are left and
+   reported (`Left`), since the user's own file can look the same, and the
+   file is exported again under a numbered name. In its folder it removes
+   only staging files its newest record identifies and its own older
+   records; a staging file or record there that the record does not
+   identify is left and reported too.
+9. **A published file that changed or vanished** since its record is
+   exported again (under a numbered name if its old name is taken).
+10. **Source read errors are the file's outcome**, except a lost device,
+    which stops the job.
+11. **The private-data warning** counts private files (not readable by
+    others, by mode along the path) and other owners' files, and notes an
+    unprotected destination and coarse times.
+12. **A record whose digest fails is not read**: the job then counts
+    nothing on that disk and a rerun writes numbered copies.
+13. **Staging numbers are reserved by the record** before they are used
+    (the run's first record reserves the first batch's; each batch's record
+    the next), so a cut never leaves a staging file the job cannot identify.
+    Numbers are never reused; a folder holding a staging file numbered near
+    99 999 999 ends the job with `StagingNumbersUsed`.
+14. **A GPT signature beside a boot sector at byte 0 is ambiguous**: which
+    one is current cannot be told, so the disk is refused, not guessed.
+15. **Other owners are counted against the exporting account** (`Job::account`,
+    given by 6K-5/6K-6), not the first file's owner.
+16. **A record over 64 MiB stops the job** (`RecordTooLarge`, several
+    hundred thousand files): split such an export into smaller jobs.
+17. **Damage on the export disk is not its loss, but stops all writing**
+    (after the second 6K-4 review): a file or directory there that does
+    not read counts as not exported, is named (`LeftReason::Unreadable`)
+    or refuses what goes into it (`Refusal::DamagedDirectory`), and
+    validation and planning go on; but `sumi-fat` stops writing to a volume
+    once it found damage (a FAT that lies about one chain may list used
+    clusters as free), and the engine keeps that rule instead of reopening
+    around it: `execute` writes nothing (`Stop::DestinationDamaged`; format
+    the disk on another computer and export again). Damage is found only in
+    what the job reads (the target path and listing, the job folder and its
+    records, the target-tree directories it plans into or validates in, the
+    files its record names, and short-name lookalikes it compares; a listing
+    reads entries, not chains), so one broken lookalike or one broken
+    directory in that tree blocks the whole export to that disk. This
+    narrows the spec's "continue independent files after localized errors"
+    to validation and planning, reading its "stop affected writes" as all
+    writes, since on such a disk any write may land on a cluster the FAT
+    wrongly lists as free.
+18. **A published entry's staging name is not the job's any more**: once
+    renamed, a file under that name is someone else's and is left.
+19. **A whole-disk boot sector beside an MBR FAT32 partition that starts
+    with a boot sector of its own is ambiguous**; boot code that only looks
+    like an entry (nothing bootable behind it, at sector 0, or out of
+    range) is not.
+20. **A record's generation must match its file name**, or it is not read
+    (left as `UnreadableRecord`).
+21. **Readback goes through the same volume**: the spec's "flush, reopen
+    and compare" reads each staged file back through the `sumi-fat` volume
+    that wrote it (blk1 answers `BUSY` to a second open under 6J-5), so it
+    proves what the device returns for what the writer believes it wrote,
+    not an independent reopen.
+22. **A cancel publishes what is staged first**: `Watch::should_stop`
+    drops only the file being copied; the batch already staged is verified,
+    recorded and published, a record reserving nothing is written and the
+    disk is closed cleanly (`Stop::Cancelled`), so a rerun goes on.
+23. **A record that cannot be made for a reason other than space or loss**
+    (a full job folder) stops the job with `RecordNotWritten`, takes the
+    unrecorded batch back and still closes the disk cleanly.
 
 ## 6L · Trial boot and rewind · R02, R03
 

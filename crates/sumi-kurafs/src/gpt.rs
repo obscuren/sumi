@@ -140,6 +140,19 @@ fn read_table_at(disk: &mut impl Disk, lba: u64, sectors: u64) -> Result<Table, 
 /// The byte start and length of the first partition of type `ty`, from the primary GPT or, if
 /// that is not intact, the backup.
 pub fn find(disk: &mut impl Disk, ty: &[u8; 16]) -> Result<Option<(u64, u64)>, GptError> {
+    let table = load(disk)?;
+    for entry in table.entries.chunks_exact(table.entry_size) {
+        let kind: [u8; 16] = rd(entry, 0)?;
+        if kind == [0; 16] || kind != *ty {
+            continue;
+        }
+        return span(&table, entry).map(Some);
+    }
+    Ok(None)
+}
+
+/// The primary table, or the backup when the primary is not intact.
+fn load(disk: &mut impl Disk) -> Result<Table, GptError> {
     let size = disk.size();
     let sectors = size / SECTOR64;
     if sectors < 2 {
@@ -158,28 +171,42 @@ pub fn find(disk: &mut impl Disk, ty: &[u8; 16]) -> Result<Option<(u64, u64)>, G
     if !any {
         return Err(GptError::NoGpt);
     }
-    let table = match read_table_at(disk, 1, sectors) {
-        Ok(t) => t,
-        Err(GptError::Damaged) => read_table_at(disk, backup_lba, sectors)?,
-        Err(e) => return Err(e),
-    };
+    match read_table_at(disk, 1, sectors) {
+        Ok(t) => Ok(t),
+        Err(GptError::Damaged) => read_table_at(disk, backup_lba, sectors),
+        Err(e) => Err(e),
+    }
+}
+
+/// An entry's byte start and length, checked against the usable range.
+fn span(table: &Table, entry: &[u8]) -> Result<(u64, u64), GptError> {
+    let first = rd64(entry, 32)?;
+    let last = rd64(entry, 40)?;
+    if first > last || first < table.first_usable || last > table.last_usable {
+        return Err(GptError::Damaged);
+    }
+    let start = first.checked_mul(SECTOR64).ok_or(GptError::Damaged)?;
+    let len = (last - first + 1)
+        .checked_mul(SECTOR64)
+        .ok_or(GptError::Damaged)?;
+    Ok((start, len))
+}
+
+/// Every partition of the GPT, in table order: its type and its byte start and length, from
+/// the primary GPT or, if that is not intact, the backup. A partition outside the usable range
+/// (or ending before it starts) is `Damaged`; overlaps are the caller's to judge.
+pub fn partitions(disk: &mut impl Disk) -> Result<Vec<([u8; 16], u64, u64)>, GptError> {
+    let table = load(disk)?;
+    let mut out = Vec::new();
     for entry in table.entries.chunks_exact(table.entry_size) {
         let kind: [u8; 16] = rd(entry, 0)?;
-        if kind == [0; 16] || kind != *ty {
+        if kind == [0; 16] {
             continue;
         }
-        let first = rd64(entry, 32)?;
-        let last = rd64(entry, 40)?;
-        if first > last || first < table.first_usable || last > table.last_usable {
-            return Err(GptError::Damaged);
-        }
-        let start = first.checked_mul(SECTOR64).ok_or(GptError::Damaged)?;
-        let len = (last - first + 1)
-            .checked_mul(SECTOR64)
-            .ok_or(GptError::Damaged)?;
-        return Ok(Some((start, len)));
+        let (start, len) = span(&table, entry)?;
+        out.push((kind, start, len));
     }
-    Ok(None)
+    Ok(out)
 }
 
 /// Writes a GPT with one partition of type `ty` on a blank `disk` and returns its byte start

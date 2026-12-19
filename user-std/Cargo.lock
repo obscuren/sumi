@@ -779,6 +779,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-fat"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-fbcon"
 version = "0.1.0"
 dependencies = [
@@ -836,8 +840,10 @@ dependencies = [
 name = "sumi-kurafs-serve"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "sumi-abi",
  "sumi-accounts",
+ "sumi-fat",
  "sumi-kurafs",
  "sumi-proto",
  "sumi-ramfs",

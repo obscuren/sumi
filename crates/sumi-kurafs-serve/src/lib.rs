@@ -31,6 +31,9 @@
 //!   [`COMMIT_INTERVAL_NS`], [`BATCH_OPS`], [`DIRTY_COMMIT_BLOCKS`], [`Fs::sync`]), and
 //!   [`Fs::with_room`], which every changing call goes through: on `NO_SPACE` it commits once
 //!   and calls again (items 55 and 58).
+//! - **Export** ([`export`], KuraFS 6K-4): the engine that copies selected files to an export
+//!   disk (FAT32 through `sumi-fat`), verifies each copy and publishes it under a completion
+//!   record (invariant K-E2).
 //! - **Frozen versions** ([`versions`]): which `GET_SLICE` and `GET_SNAPSHOT` requests get a
 //!   version of a file ([`Fs::version_of`]), from which budget, and the cache that keeps one
 //!   handle per version ([`Versions`]; R88, R89).
@@ -41,6 +44,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod export;
 pub mod health;
 mod homes;
 mod management;

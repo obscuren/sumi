@@ -613,8 +613,10 @@ dependencies = [
 name = "sumi-kurafs-serve"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "sumi-abi",
  "sumi-accounts",
+ "sumi-fat",
  "sumi-kurafs",
  "sumi-proto",
  "sumi-ramfs",

@@ -172,8 +172,9 @@ pub(crate) fn shorten(name: &str, units: usize) -> String {
 }
 
 /// The comparison key: every character upper-cased (Unicode's mapping from `core`, close to
-/// the table Windows uses).
-pub(crate) fn fold(name: &str) -> Vec<char> {
+/// the table Windows uses). Two names with the same key are the same name to this crate (the
+/// export engine, 6K-4, plans collision-free names with it before it writes).
+pub fn fold(name: &str) -> Vec<char> {
     name.chars().flat_map(char::to_uppercase).collect()
 }
 
