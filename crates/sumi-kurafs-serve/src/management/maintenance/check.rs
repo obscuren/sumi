@@ -55,6 +55,15 @@ impl Checks {
         self.session.is_some()
     }
 
+    /// Tests only: bind a started session to another revision, so its
+    /// result fails the cut check.
+    #[cfg(test)]
+    pub(super) fn skew_revision(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.revision = s.revision.wrapping_add(1);
+        }
+    }
+
     /// The starter's latest poll came on `conn`.
     pub fn attach(&mut self, conn: u64) {
         if let Some(s) = &mut self.session {
@@ -202,9 +211,14 @@ impl<D: Disk> Fs<D> {
         if result.cut.commit != check.revision || result.cut.pool != check.pool {
             return Err(BUSY);
         }
-        let outcome = if result.clean() {
+        // Findings make the pool degraded until a covering clean scrub (owner
+        // ruling 2026-12-19). The scan wrote nothing; a writable mount records
+        // the known fault at its next ordinary commit.
+        let clean = result.clean();
+        let outcome = if clean {
             "clean"
         } else {
+            self.pool.note_diagnosed_fault();
             "completed with findings"
         };
         // Counts only: a damaged item's name or owner stays private.
@@ -213,7 +227,7 @@ impl<D: Disk> Fs<D> {
             check.revision,
             0,
             format!(
-                "Check of commit {} {outcome}. Verified {} blocks. Replica faults {}{}. Damaged items {}. Header fault {}. Leaked {}, doubly used {}, object counters behind {}. Free blocks recorded {}, recomputed {}. Later changes excluded. No repairs.",
+                "Check of commit {} {outcome}. Verified {} blocks. Replica faults {}{}. Damaged items {}. Header fault {}. Leaked {}, doubly used {}, object counters behind {}. Free blocks recorded {}, recomputed {}. Later changes excluded. No repairs.{}",
                 check.revision,
                 r.blocks_verified,
                 r.replica_faults.len(),
@@ -224,7 +238,12 @@ impl<D: Disk> Fs<D> {
                 r.doubly_used,
                 r.next_obj_behind,
                 r.free_recorded,
-                r.free_recomputed
+                r.free_recomputed,
+                if clean {
+                    ""
+                } else {
+                    " The pool stays degraded until a scrub completes clean."
+                }
             ),
         )
     }

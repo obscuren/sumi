@@ -83,8 +83,8 @@ before coding. Verify and commit each milestone separately. Kura Stage 7,
 including the update service, second pools, adopt, send and serial rescue,
 remains a later project. Later Kura work also includes configurable
 notification actions like zed's zedlets (for example mailing an
-administrator, likely after networking); Stage 6 keeps the health event
-source hook-ready so they need no wire change.
+administrator, likely after networking); Stage 6 must keep the health
+event source hook-ready so they need no wire change.
 
 ### Integration review checklist
 

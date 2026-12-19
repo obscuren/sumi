@@ -277,3 +277,5 @@ fn the_last_commit_before_a_stop_records_a_conversion_fault() {
     let again = Pool::open(pool.into_disk(), Mode::ReadWrite).unwrap();
     assert!(again.fault_recorded());
 }
+
+mod diagnosed;

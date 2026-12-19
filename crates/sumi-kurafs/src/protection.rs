@@ -16,19 +16,8 @@ use crate::{
     allocator::{Need, Purpose},
     format::STAGE6,
     pool::checked_header,
+    snapshot::timing::wall_stamp,
 };
-
-/// The validated wall time a policy or conversion change is dated with, or
-/// none. kurafsd passes 0 for an unset clock or one behind its mark; a time
-/// before 2000 dates nothing, so the change keeps the last commit's time and
-/// leaves the commit clock alone. Taken as `Some(0)` it would become the clock
-/// the next raw commit counts from, and that commit would jump by its whole
-/// raw time (`record_time`: a jump costs one step).
-fn wall_stamp(now: u64) -> Option<u64> {
-    (crate::snapshot::timing::START..u64::MAX)
-        .contains(&now)
-        .then_some(now)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopyPolicy {

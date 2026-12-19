@@ -114,7 +114,7 @@ system or account state can require recovery even with a readable pool.
 | Surface | Contract |
 | --- | --- |
 | `kura status [PATH]` | Read recorded evidence with scope, age, coverage, active work and uncertainty. No implicit scan. |
-| `kura check` | Strictly read-only diagnosis. No repair, log append, checkpoint, allocation or timestamp write to the source. |
+| `kura check` | Strictly read-only diagnosis. No repair, log append, checkpoint, allocation or timestamp write to the source. Owner ruling (2026-12-19): a completed check with findings turns the pool Degraded; the scan stays write-free, and the service's next ordinary commit records the known fault. |
 | `kura scrub` | Administrator starts online verification with safe deferred repairs. Support progress, pause, resume and cancel. |
 | `kura set copies=2 VOLUME` and `kura protect VOLUME` | Proposed separate policy change and conversion interfaces. Preview cost and confirm a reduction. |
 
@@ -179,6 +179,21 @@ evidence are separate fields and never a state of their own. `kura check`
 needs the CLI attached: each poll extends it, and an abandoned check expires
 and releases its pin. On a read-only mount it holds no pin at all, so a
 diagnosis runs exactly when writes are unsafe.
+
+Owner rulings (2026-12-19). Immediate alerts, as ZFS's zed delivers them:
+pool and device events (the pool turning Degraded or Stopped (failed), the
+read-only warning, unrecoverable damage) alert the administrator at once,
+at most once per event class per pool per hour; owner file notices stay,
+and delivery at login or shell start stays as the catch-up (a coming 6I
+step). A read-only mount keeps its health findings in memory (Q10; a
+coming 6I step). A completed `kura check`
+with findings turns the pool Degraded (built in 6I-9: the scan writes
+nothing; a writable mount records the known fault at its next ordinary
+commit, a read-only one keeps it in memory). Scrub as ZFS does: only a
+clean scrub clears the known-fault mark, never a verified repair (the
+behaviour since 6I-5). Configurable notification actions, like zed's
+zedlets, will come later; the health event source must stay hook-ready so
+they need no wire change.
 
 ## Q9–Q10 · Integrity evidence and privacy
 

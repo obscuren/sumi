@@ -204,3 +204,31 @@ fn completed_changes_say_what_happened() {
         done(&q, 4)
     );
 }
+
+/// A check with findings ends like a clean one: the server's report, shown as sent. It says
+/// the pool stays degraded until a clean scrub (owner ruling 2026-12-19); the command adds
+/// nothing and asks for nothing more.
+#[test]
+fn a_check_with_findings_shows_the_servers_report() {
+    let text = "Check of commit 17 completed with findings. Verified 3 blocks. Replica faults 1. Damaged items 0. Header fault no. Leaked 0, doubly used 0, object counters behind 0. Free blocks recorded 9, recomputed 9. Later changes excluded. No repairs. The pool stays degraded until a scrub completes clean.";
+    let end = page(
+        17,
+        Row::Report {
+            poll: 0,
+            text: text.into(),
+        },
+    );
+    let mut replies = [report(99), end.clone()].into_iter();
+    let mut calls = 0;
+    let got = run(
+        Request::new(Op::Check),
+        || unreachable!(),
+        never,
+        |_, _| {
+            calls += 1;
+            Ok(replies.next().unwrap())
+        },
+    );
+    assert_eq!(got, Ok(end.row));
+    assert_eq!(calls, 2, "one approval and one poll");
+}

@@ -16,6 +16,16 @@ const AUTO: u64 = u64::MAX;
 /// The earliest wall time accepted as valid anywhere: 2000-01-01 UTC.
 pub(crate) const START: u64 = 946_684_800_000_000_000;
 
+/// A wall stamp that may date a record or a publication, or none: kurafsd
+/// passes 0 for an unset clock or one behind its mark, and a time before
+/// 2000 (or `u64::MAX`) dates nothing. Taken as `Some(0)` by
+/// `publish_verified` it would become the session clock the next raw commit
+/// counts from, and that commit would jump by its whole raw time
+/// (`record_time`: a jump costs one step).
+pub(crate) fn wall_stamp(now: u64) -> Option<u64> {
+    (START..u64::MAX).contains(&now).then_some(now)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Reason {

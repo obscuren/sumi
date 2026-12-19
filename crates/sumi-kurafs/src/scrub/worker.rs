@@ -28,6 +28,8 @@ struct Job {
     expected: ScrubRecord,
     session: Arc<()>,
     epoch: u64,
+    /// `kura check`s that had diagnosed faults when the job began.
+    diagnosed: u64,
     scan: Scan,
     result: Option<Observation>,
     // Once an acquired pin expires, publish one failed attempt. Never
@@ -73,6 +75,7 @@ impl ScrubWorker {
             self.job = Some(Job {
                 expected,
                 epoch: pool.store.repairs.epoch(),
+                diagnosed: pool.store.integrity.diagnosed(),
                 session: pool.store.repairs.session(),
                 scan: Scan::default(),
                 result: None,
@@ -129,8 +132,11 @@ impl ScrubWorker {
         }
         let obs = job.result.as_ref().ok_or(Error::Invalid)?;
         let same = Cut::of(pool)? == obs.cut;
-        // An exclusion recorded mid-pass was not seen by the whole walk.
+        // An exclusion recorded mid-pass was not seen by the whole walk, and
+        // a check that diagnosed faults meanwhile may have found damage the
+        // walk had passed (the note leaves the epoch alone, K-M1).
         let recent = pool.store.repairs.epoch() != job.epoch
+            || pool.store.integrity.diagnosed() != job.diagnosed
             || job.epoch == u64::MAX
             || obs.ledger != pool.store.chunks().ledger().generation;
         let phase = if obs.clean() && !recent {
@@ -162,6 +168,7 @@ impl ScrubWorker {
                 return Err(e);
             }
         };
+        // `phase` is Clean only when neither the epoch nor the diagnosis count moved.
         let clean = phase == Phase::Clean && pool.store.repairs.epoch() == job.epoch;
         if clean {
             // Matching evidence (Q3), even with commits during the pass. A

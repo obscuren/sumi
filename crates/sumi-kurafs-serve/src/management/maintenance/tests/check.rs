@@ -4,7 +4,7 @@ use super::*;
 use sumi_kurafs::scrub::{ScrubProgress, ScrubWorker};
 
 /// Start a check: the poll request carrying the token.
-fn start(fs: &mut Fs<Device>, checks: &mut Checks) -> Request {
+pub(super) fn start(fs: &mut Fs<Device>, checks: &mut Checks) -> Request {
     let mut q = Request::new(Op::Check);
     let page = run(fs, checks, &q).unwrap();
     let Row::Report { poll, .. } = page.row else {
@@ -15,7 +15,7 @@ fn start(fs: &mut Fs<Device>, checks: &mut Checks) -> Request {
     q
 }
 
-fn finish(fs: &mut Fs<Device>, checks: &mut Checks, q: &Request) -> String {
+pub(super) fn finish(fs: &mut Fs<Device>, checks: &mut Checks, q: &Request) -> String {
     for i in 0..5000 {
         let page = fs.poll_check(checks, &actor(), q, 2 + i).unwrap();
         match page.row {

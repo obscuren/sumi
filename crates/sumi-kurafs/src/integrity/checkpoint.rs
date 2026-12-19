@@ -15,9 +15,6 @@ use crate::{
     format::{Key as ItemKey, STAGE6, history::POLICY_RO},
 };
 
-/// The earliest commit time accepted from the caller, as for scrub.
-const FIRST: u64 = 946_684_800_000_000_000;
-
 enum Work {
     /// Publish the loss filter: a finding was lost since it was saved.
     Loss,
@@ -92,7 +89,7 @@ impl<D: Disk> Pool<D> {
         if self.repair_status().pending != 0 {
             return Err(Error::Busy);
         }
-        let now = (FIRST..u64::MAX).contains(&now).then_some(now);
+        let now = crate::snapshot::timing::wall_stamp(now);
         match self.next_integrity() {
             None => Ok(false),
             Some(Work::Loss) => self.publish_loss(now, None).map(|()| true),

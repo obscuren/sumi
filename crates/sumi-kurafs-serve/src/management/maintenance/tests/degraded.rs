@@ -18,7 +18,7 @@ pub(super) fn word(state: PoolState) -> Row {
     }
 }
 
-fn status(fs: &mut Fs<Device>) -> String {
+pub(super) fn status(fs: &mut Fs<Device>) -> String {
     text(execute(fs, &Request::new(Op::PoolStatus)).unwrap())
 }
 
@@ -91,7 +91,7 @@ fn a_refused_repair_is_still_degraded() {
 }
 
 /// Start a scrub and run it to its end, across commits made meanwhile.
-fn scrub(fs: &mut Fs<Device>, worker: &mut ScrubWorker) -> Phase {
+pub(super) fn scrub(fs: &mut Fs<Device>, worker: &mut ScrubWorker) -> Phase {
     for _ in 0..5000 {
         match worker.step(fs.pool_mut(), 64, NOW).unwrap() {
             ScrubProgress::Finished(phase) => return phase,
@@ -103,7 +103,7 @@ fn scrub(fs: &mut Fs<Device>, worker: &mut ScrubWorker) -> Phase {
 }
 
 /// Each run needs its own operation ID.
-fn start_scrub(fs: &mut Fs<Device>, id: u8) {
+pub(super) fn start_scrub(fs: &mut Fs<Device>, id: u8) {
     fs.pool_mut().start_scrub([id; 16], NOW).unwrap();
 }
 

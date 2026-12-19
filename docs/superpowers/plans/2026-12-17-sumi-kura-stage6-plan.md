@@ -356,6 +356,31 @@ under the owner's current rights, escaped (`\u{…}`), at most 160 bytes, or
 engine `tests::repair_worker::subject`, `tests::repair_worker::health` and
 `tests::health_space`. Guide: `docs/kura.md` "Pool health and maintenance".
 
+6I-9 diagnosed faults (owner ruling (c) of 2026-12-19; K-I2): a completed
+`kura check` whose result is not clean calls `Pool::note_diagnosed_fault`
+(`integrity/fault.rs`, nothing in a preview pool) from `poll_check`, after
+the cut and mount checks. The pool is Degraded at once. The scan still
+writes nothing; on a writable mount `fault_unwritten` makes the next
+ordinary commit due, and that commit writes the known-fault mark at
+`(0, 38, 2)`, so the state survives a restart; a read-only mount keeps it
+in memory only (lost at unmount, a K-I2 gap). No repair is queued and no
+row written, and the repair epoch is left alone (K-M1); a scrub job open
+at the note ends unresolved through the integrity cache's diagnosis count
+(taken when the job began), even after a commit let a standing mark
+absorb the flag, so it can neither discharge nor retire the mark. A clean
+check clears nothing, a verified repair clears nothing; only a covering
+clean scrub retires the mark (ruling (d)). The
+check's report adds "The pool stays degraded until a scrub completes
+clean." The check raises no alert of its own: the Degraded transition
+alert of ruling (a) will cover it. A finding about allocation only may
+have no repair path in Stage 6, so such a pool stays Degraded until
+recovery. With it, the clock-fix minors: `wall_stamp` lives in
+`snapshot/timing.rs` and dates copy and protection changes, the integrity
+checkpoint, scrub records and health events alike. Tests: engine
+`tests::repair_worker::fault::diagnosed`, `protection::control::stamp_tests`;
+serve `maintenance::tests::diagnosed`; `kura` `maintenance::end_tests`
+(the findings report shown as sent).
+
 Open, to settle before 6I closes:
 
 - Guest evidence is required before 6I can close (the exit line above and
@@ -364,18 +389,19 @@ Open, to settle before 6I closes:
   read-only warning through `kurafsd`'s main loop.
 - Owner rulings, 2026-12-19:
   - (a) Immediate alerts: deliver at once, as ZFS's zed does. Pool and
-    device events (the pool turning Degraded or Failed, the read-only
+    device events (the pool turning Degraded or Stopped (failed), the read-only
     warning, unrecoverable damage) alert the administrator immediately,
     at most one alert per event class per pool per hour. Owner file
     notices stay, and delivery at login or shell start stays as the
     catch-up. A coming 6I step, not built yet (6I-8 delivers only at
     login and shows the warning only through `kura status`).
   - (b) A read-only mount keeps its health findings in memory (design
-    Q10). A coming 6I step: today it records none (K-I1 gaps), and the
+    Q10). A coming 6I step: today it records no per-file evidence, only a
+    `kura check` finding (K-I1 gaps), and the
     store's read-only flag also marks trial pools and recovery views, so
     it needs a mount-mode flag.
   - (c) A completed `kura check` that finds faults turns the pool
-    Degraded. A coming 6I step.
+    Degraded. Built in 6I-9.
   - (d) Scrub as ZFS does: only a clean scrub clears the known-fault mark;
     a verified repair does not. This is the current behaviour (K-I2,
     Known faults).

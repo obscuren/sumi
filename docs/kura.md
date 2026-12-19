@@ -256,7 +256,11 @@ read recorded evidence and never start a scan.
 
 A known fault is saved with the pool. It stays Degraded across restarts,
 and after its repair, until a scrub completes clean. A restart never
-improves health.
+improves health. A `kura check` that finds faults turns the pool Degraded
+the same way: a later clean check does not clear it, only a clean scrub.
+On a read-only mount the check's findings are kept only until unmount.
+A finding about allocation only (leaked or doubly used blocks) may have
+no repair path yet, so such a pool stays Degraded until it is recovered.
 
 When Kura repairs one of your files, or finds one with no good copy left,
 you get a notice at your next login: "report.txt repaired" or
@@ -266,8 +270,8 @@ and a very long path is shortened. A file that was removed or moved out
 of your reach shows as "File damaged" or "File repaired" alone. So does a
 file Kura could not find quickly: the search visits at most 512 folders
 and 16,384 entries, so a file buried deeper in a very large home shows
-without its name. The notice comes at login, not at once; a live alert
-is still an open question. Dismissing the notice removes it. If the pool
+without its name. The notice comes at login, not at once; live alerts
+are a coming step. Dismissing the notice removes it. If the pool
 is busy, or an administrator's approval is waiting, the dismissal is
 applied a little later; until then the notice is not shown again and your
 next one is. If Kura restarts first, it can appear once more. Other users
@@ -290,7 +294,7 @@ means `data/NAME`, as in `kura volume limit`.
 | Command | Effect |
 |---|---|
 | `kura status --details` | Full pool report: coverage, last scrub, active work and pending repairs. |
-| `kura check` | Read-only check of the whole pool. No repairs. It runs only while the command stays attached. Stopping the command stops the check. |
+| `kura check` | Read-only check of the whole pool. No repairs. Findings turn the pool Degraded until a clean scrub. It runs only while the command stays attached. Stopping the command stops the check. |
 | `kura scrub [start\|pause\|resume\|cancel]` | Verify every copy and queue repairs from good copies. Kura also scrubs on its own about weekly. `start` is the default. |
 | `kura set copies=1\|2 VOLUME` | Set how many copies new data gets. Existing data keeps its copies until converted. |
 | `kura protect VOLUME [preview]` | Show what a conversion to the volume's policy would replace and cost. |

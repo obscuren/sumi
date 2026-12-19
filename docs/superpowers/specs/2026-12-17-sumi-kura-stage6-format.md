@@ -415,7 +415,8 @@ a checkpoint publication leaves it for the next commit); a live finding no
 stored row held at that commit; a fault the live table could not hold; or a
 finding that left the live table unresolved because its file was rewritten,
 given a new owner or removed, or was retired with its volume or a purged
-object, while an older root may still hold the damaged block. Lost evidence
+object, while an older root may still hold the damaged block; or a completed
+`kura check` whose result was not clean (owner ruling 2026-12-19). Lost evidence
 alone never sets it. Every ordinary commit, and a purge's, sets it when such
 a fault is known and no mark stands (one a clean scrub already covers no
 longer stands); an ordinary commit never clears or moves it, and only when

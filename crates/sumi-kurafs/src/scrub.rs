@@ -44,7 +44,7 @@ impl Records {
 // The scheduler checks the wall clock against its high-water mark.
 // Never stamp a result earlier than the success it preserves.
 fn stamp(now: u64, previous: Option<u64>) -> Option<u64> {
-    ((record::FIRST..u64::MAX).contains(&now) && now >= previous.unwrap_or(0)).then_some(now)
+    crate::snapshot::timing::wall_stamp(now).filter(|&now| now >= previous.unwrap_or(0))
 }
 
 impl<D: Disk> Pool<D> {

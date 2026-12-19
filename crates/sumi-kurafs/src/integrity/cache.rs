@@ -91,6 +91,12 @@ pub(crate) struct Cache {
     /// A finding left the table unresolved, or a fault arrived that no row
     /// carries, since the known-fault mark last covered it (fault.rs).
     fault: bool,
+    /// Completed `kura check`s with findings so far. A scrub job compares
+    /// it at its finish: a check that diagnosed damage while the job was
+    /// open makes the pass unresolved, as a changed repair epoch does,
+    /// though the note touches neither the epoch nor the queue (K-M1). It
+    /// is not absorbed when a standing mark takes over `fault`.
+    diagnosed: u64,
 }
 
 impl Cache {
@@ -100,8 +106,21 @@ impl Cache {
         *self = Self {
             reopened: true,
             sequence: self.sequence,
+            diagnosed: self.diagnosed,
             ..Self::default()
         };
+    }
+
+    /// A completed check found faults: a known fault, and a new value for
+    /// [`Cache::diagnosed`].
+    pub(super) fn note_diagnosed(&mut self) {
+        self.fault = true;
+        self.diagnosed = self.diagnosed.wrapping_add(1);
+    }
+
+    /// How many checks have diagnosed faults (see the field).
+    pub(crate) fn diagnosed(&self) -> u64 {
+        self.diagnosed
     }
 
     #[cfg(test)]

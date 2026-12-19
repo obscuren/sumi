@@ -54,7 +54,7 @@ fn pinned(p: &mut P, v: VolId, f: ObjId, change: impl FnOnce(&mut P)) {
     let before = time(p, p.last_commit());
     change(p);
     let changed = p.last_commit();
-    assert_eq!(time(p, changed), before, "an invalid stamp dates nothing");
+    assert_eq!(time(p, changed), before, "the change keeps the last time");
     p.write(v, f, BLOCK as u64, &[8; BLOCK], BEHIND).unwrap();
     let next = p.commit(BEHIND).unwrap();
     assert!(next > changed);
@@ -79,6 +79,13 @@ fn a_conversion_start_at_stamp_zero_dates_nothing() {
         let view = p.preview_conversion(v).unwrap();
         p.start_conversion(v, &view, [9; 16], false, 0).unwrap();
     });
+    // A valid stamp dates the start.
+    let (mut p, v, _) = fresh();
+    let policy = p.copy_policy(v).unwrap();
+    p.set_copy_policy(v, policy, 2, false, T).unwrap();
+    let view = p.preview_conversion(v).unwrap();
+    p.start_conversion(v, &view, [9; 16], false, T + 7).unwrap();
+    assert_eq!(time(&p, p.last_commit()), T + 7);
 }
 
 #[test]
@@ -91,6 +98,11 @@ fn a_conversion_control_at_stamp_zero_dates_nothing() {
     pinned(&mut p, v, f, |p| {
         p.control_conversion(v, job, Pause, 0).unwrap();
     });
+    // A valid stamp dates the control.
+    let job = p.conversion(v).unwrap().unwrap();
+    p.control_conversion(v, job, ConversionAction::Resume, T + 9)
+        .unwrap();
+    assert_eq!(time(&p, p.last_commit()), T + 9);
 }
 
 /// A valid stamp still dates the change.
@@ -100,4 +112,29 @@ fn a_valid_stamp_still_dates_the_change() {
     let policy = p.copy_policy(v).unwrap();
     p.set_copy_policy(v, policy, 2, false, T + 5).unwrap();
     assert_eq!(time(&p, p.last_commit()), T + 5);
+}
+
+#[test]
+fn a_stamp_dates_only_from_2000_and_never_at_the_maximum() {
+    use crate::snapshot::timing::{START, wall_stamp};
+    assert_eq!(wall_stamp(0), None);
+    assert_eq!(wall_stamp(START - 1), None);
+    assert_eq!(wall_stamp(START), Some(START));
+    assert_eq!(wall_stamp(T), Some(T));
+    assert_eq!(wall_stamp(u64::MAX - 1), Some(u64::MAX - 1));
+    assert_eq!(wall_stamp(u64::MAX), None);
+}
+
+/// The integrity checkpoint shares the rule (`checkpoint_integrity`).
+#[test]
+fn a_checkpoint_at_stamp_zero_dates_nothing() {
+    let (mut p, v, f) = fresh();
+    pinned(&mut p, v, f, |p| {
+        let ptr = p.file_reference(v, f, 0).unwrap().unwrap().0;
+        let id = p.integrity(v, f).unwrap().file();
+        p.store.integrity.note_fault(v, id, ptr, 0, true);
+        while p.integrity_pending() {
+            p.checkpoint_integrity(0).unwrap();
+        }
+    });
 }

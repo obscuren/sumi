@@ -78,13 +78,14 @@ client death during a staged copy.
   record is insufficient evidence of integrity. Keep the `kura` boot
   command usable without a separate installed application.
 - Q10, ruled by the owner on 2026-12-19: a read-only mount keeps its
-  health findings in memory. A coming 6I step: today it records none, even
-  in memory (K-I1 gap: the read-only flag also marks trial pools and
+  health findings in memory. A coming 6I step: today it records no per-file
+  evidence, even in memory (K-I1 gap: the read-only flag also marks trial pools and
   recovery views, so it needs a mount-mode flag). See the plan's 6I rulings.
 - Future: configurable notification actions, like zed's zedlets (for
   example mailing an administrator, which likely needs networking). The
-  6I alert ruling delivers to the administrator at once; keep the health
-  event source hook-ready so an action can be added without a wire change.
+  6I alert ruling will deliver to the administrator at once; the health
+  event source must stay hook-ready so an action can be added without a
+  wire change.
 - Respect the [maintenance state table](../specs/2026-12-15-sumi-kura-purge-recovery.md#interlock-and-sequence)
   even in an independent rescue boot. A single clear copy cannot reopen a
   pool with an unreadable or active twin. Preserve the stopped source.

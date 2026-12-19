@@ -8,7 +8,8 @@
 //! fault the table could not hold, and a finding that left the table
 //! unresolved (its file rewritten, given a new owner or removed, or retired
 //! with its volume or a purged object) while kept roots may still hold the
-//! damaged block. It names nothing. A verified repair does not clear it.
+//! damaged block, and a completed `kura check` with findings (owner ruling
+//! 2026-12-19). It names nothing. A verified repair does not clear it.
 //!
 //! Every ordinary commit sets it when such a fault is known and no mark
 //! stands; an ordinary commit never clears it.
@@ -57,6 +58,24 @@ impl<D: Disk> Pool<D> {
     /// Reads memory only. The pool state counts it as degraded.
     pub fn fault_recorded(&self) -> bool {
         self.store.integrity.fault() || self.store.repairs.fault_noted() || self.fault_standing()
+    }
+
+    /// A completed `kura check` found faults (any result that is not clean;
+    /// owner ruling 2026-12-19). The pool now knows a fault no saved row
+    /// carries: the state is degraded at once, and on a writable mount the
+    /// next ordinary commit records the mark (`fault_unwritten` makes it
+    /// due), as for any read fault learned since the last commit. A
+    /// read-only mount keeps it in memory only. No repair is queued and no
+    /// row written; only a covering clean scrub retires it ("Scrub as ZFS
+    /// does"). A scrub pass open at the note cannot be that scrub: its
+    /// finish sees the diagnosis count move and ends unresolved, even after
+    /// a commit has let a standing mark take over the in-memory flag (the
+    /// check may have found damage the pass already walked past). Nothing
+    /// in a preview pool.
+    pub fn note_diagnosed_fault(&mut self) {
+        if STAGE6 && !self.policy.preview {
+            self.store.integrity.note_diagnosed();
+        }
     }
 
     /// A stored mark that no clean scrub of a cut at or after it covers.

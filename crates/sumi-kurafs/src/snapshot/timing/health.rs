@@ -272,8 +272,7 @@ impl<D: Disk> Pool<D> {
 
     /// Validated UTC that never runs behind the ledger's high water.
     fn health_utc(&self, now: u64) -> Option<u64> {
-        ((START..u64::MAX).contains(&now) && now >= self.history.records.ledger.water.high)
-            .then_some(now)
+        super::wall_stamp(now).filter(|&now| now >= self.history.records.ledger.water.high)
     }
 
     fn health_ready(&self) -> Result<(), Error> {

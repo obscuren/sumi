@@ -2,6 +2,7 @@
 mod check;
 mod controls;
 mod degraded;
+mod diagnosed;
 mod unwritten;
 
 use super::super::*;
