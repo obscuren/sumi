@@ -8,7 +8,8 @@
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
 //!    `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
-//!    its last commit: `pool on blk0 at commit {n}`. Only without a Kura disk (rulings R73,
+//!    its last commit (read-only with the test argument `mount_read_only`): `pool on blk0 at
+//!    commit {n}`. Only without a Kura disk (rulings R73,
 //!    R96; `decide::no_pool`): no `/dev/blk0` within the wait, a blank disk (no partition
 //!    table), no Kura partition, no Kura pool or one of another version, there is no pool in
 //!    RAM: it logs `no Kura pool on blk0 ({why}); nothing to log in to until the rescue
@@ -89,6 +90,16 @@
 //! - `commit_interval_s N` (shutdown Task 7; the shutdown boots): changes are committed N
 //!   seconds old instead of `COMMIT_INTERVAL_NS`'s 5 (`Fs::set_commit_interval`), so only the
 //!   last commit on `STOP` writes what the boot wrote.
+//! - `mount_read_only`, a word alone (6I-10; the guest evidence of row I07): the pool is
+//!   opened `ReadOnly` (no maintenance recovery is resumed: a pool that needs one does not
+//!   open), `pool on blk0 at commit {n}, read-only`. Every change is refused.
+//!
+//! **A read-only mount** keeps its health findings in memory only (owner ruling 2026-12-19
+//! (b), design Q10): right after the open `Fs::observe_read_only_mount` opts in, so reads
+//! record evidence for the owners' `kura status PATH` and the administrator's report, which
+//! says they are lost at unmount. Nothing is queued or written: the maintenance scheduler
+//! runs no scrub, repair or conversion on a read-only mount and never wakes for one, and
+//! health turns wait for a writable pool, as before.
 //!
 //! Exit codes: 0 the test argument's stop, or a `STOP`; 1 a bootstrap handle is missing; 2 a
 //! bad argument; 3 no port, timer or server; 4 the port failed; 5 the pool failed or did not
@@ -187,9 +198,9 @@ mod program {
         let _ = SystemTime::now();
     }
 
-    /// The pool on `/dev/blk0`'s Kura partition, read-write; else why not, with words for
-    /// the log ([`no_pool`] decides what that means).
-    fn open_disk_pool() -> Result<Pool<PoolDisk>, (NoPool, String)> {
+    /// The pool on `/dev/blk0`'s Kura partition, in `mode`; else why not, with words for the
+    /// log ([`no_pool`] decides what that means).
+    fn open_disk_pool(mode: Mode) -> Result<Pool<PoolDisk>, (NoPool, String)> {
         let channel = open_blk0(BLK_WAIT_NS)
             .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
         let mut disk = BlkDisk::open(channel).map_err(|why| (NoPool::Disk, why))?;
@@ -205,7 +216,11 @@ mod program {
             .map_err(|e| (NoPool::Partition, format!("Kura partition: {e:?}")))?;
         // A malformed maintenance sector must keep the original open error
         // and its address. Never continue a failed recovery via a normal open.
-        if let Err(e) = sumi_kurafs::purge::resume(&mut part) {
+        // A read-only mount writes nothing: it resumes no recovery, and a
+        // pool that needs one refuses its open.
+        if mode == Mode::ReadWrite
+            && let Err(e) = sumi_kurafs::purge::resume(&mut part)
+        {
             let why = Pool::open(&mut part, Mode::ReadOnly).err();
             if let Some(why) = why {
                 return Err((NoPool::Open(why), format!("pool: {why:?}")));
@@ -215,8 +230,7 @@ mod program {
                 format!("pool: maintenance recovery refused: {e:?}"),
             ));
         }
-        Pool::open(PoolDisk::new(part), Mode::ReadWrite)
-            .map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
+        Pool::open(PoolDisk::new(part), mode).map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
     }
 
     /// The file at `path` below the root of volume `vol` of `fs`'s pool, if it is there (at
@@ -558,6 +572,7 @@ mod program {
         let TestArgs {
             exit_after_commit: exit_after,
             commit_interval_ns,
+            mount_read_only,
         } = match test_args(&args) {
             Ok(a) => a,
             Err(why) => {
@@ -566,10 +581,20 @@ mod program {
             }
         };
         read_clock(log);
-        let pool = match open_disk_pool() {
+        let mode = if mount_read_only {
+            Mode::ReadOnly
+        } else {
+            Mode::ReadWrite
+        };
+        let pool = match open_disk_pool(mode) {
             Ok(pool) => {
                 let n = pool.last_commit();
-                let _ = debug_format(log, format_args!("pool on blk0 at commit {n}"));
+                let ro = if pool.mode() == Mode::ReadOnly {
+                    ", read-only"
+                } else {
+                    ""
+                };
+                let _ = debug_format(log, format_args!("pool on blk0 at commit {n}{ro}"));
                 pool
             }
             Err((no, why)) if no_pool(no) => {
@@ -596,6 +621,15 @@ mod program {
             Ok(id)
         };
         let mut fs = Fs::new(pool, uuid, random_id);
+        // A read-only mount keeps its findings in memory only (module docs).
+        if fs.pool().mode() == Mode::ReadOnly
+            && let Err(s) = fs.observe_read_only_mount()
+        {
+            let _ = debug_format(
+                log,
+                format_args!("read-only findings not kept: {}", StatusName(s)),
+            );
+        }
         if let Some(ns) = commit_interval_ns {
             fs.set_commit_interval(ns);
         }

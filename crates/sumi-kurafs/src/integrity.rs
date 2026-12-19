@@ -14,6 +14,10 @@
 //! verification. They retire with their object, a purge of the object
 //! or the removal of the volume.
 //!
+//! A read-only mount keeps findings in memory only, when its service opts
+//! in (6I-10, owner ruling 2026-12-19 (b), design Q10; `read_only.rs`).
+//! Nothing is queued or written, and the findings are lost at unmount.
+//!
 //! Nothing here is world readable. Evidence is served only to the file's
 //! owner (owner ruling 2026-12-18), and the service checks that and the
 //! opener's current authority on every query. Recording evidence never
@@ -31,6 +35,7 @@ pub(crate) use carry::RESERVED as CARRY_RESERVED;
 pub(crate) use fault::NO_ROOM as FAULT_NO_ROOM;
 #[cfg(all(test, feature = "stage6-fixtures"))]
 pub(crate) use unsaved::NO_ROOM as UNSAVED_NO_ROOM;
+mod read_only;
 mod record;
 mod repair;
 mod retire;

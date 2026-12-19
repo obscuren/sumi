@@ -4,6 +4,9 @@ use crate::{
     format::{BlockPtr, CSUM_BLAKE3, KIND_DATA},
 };
 
+#[cfg(feature = "stage6-fixtures")]
+mod read_only_mount;
+
 const PTR: BlockPtr = BlockPtr {
     addr: 128,
     blocks: 1,

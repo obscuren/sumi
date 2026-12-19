@@ -307,6 +307,16 @@ impl<D: Disk> Fs<D> {
         self.read_only_warning = on;
     }
 
+    /// Keep health findings of this read-only mount in memory (6I-10; owner ruling
+    /// 2026-12-19 (b), design Q10): the service that mounted the pool `ReadOnly` calls this
+    /// once, after the open. Reads then record evidence as on a writable mount, queue
+    /// nothing, write nothing, and the findings are lost at unmount; the administrator's
+    /// report says so. The kernel's `Invalid` unless the pool is a read-only mount that has
+    /// not failed.
+    pub fn observe_read_only_mount(&mut self) -> Result<(), Status> {
+        self.pool.observe_read_only_mount().map_err(status)
+    }
+
     /// Unpublished read-only service view. Keep the live watch registry on
     /// the writer. New watch streams and history readers wait for publication.
     pub fn recovery_read_view(&mut self) -> Result<Self, Status>

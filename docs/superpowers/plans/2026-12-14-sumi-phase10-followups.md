@@ -78,9 +78,12 @@ client death during a staged copy.
   record is insufficient evidence of integrity. Keep the `kura` boot
   command usable without a separate installed application.
 - Q10, ruled by the owner on 2026-12-19: a read-only mount keeps its
-  health findings in memory. A coming 6I step: today it records no per-file
-  evidence, even in memory (K-I1 gap: the read-only flag also marks trial pools and
-  recovery views, so it needs a mount-mode flag). See the plan's 6I rulings.
+  health findings in memory. Built in 6I-10: the mounting service opts in
+  (`Pool::observe_read_only_mount`), views and forks never do, and nothing
+  is queued or written. Left: the findings are lost at unmount (K-I1 gap,
+  an accepted Q3 limit), and the guest evidence of row I07 with the
+  `mount_read_only` test argument waits for guest runs. See the plan's 6I
+  rulings.
 - Future: configurable notification actions, like zed's zedlets (for
   example mailing an administrator, which likely needs networking). The
   6I alert ruling will deliver to the administrator at once; the health

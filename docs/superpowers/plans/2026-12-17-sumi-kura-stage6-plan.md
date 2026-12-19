@@ -381,6 +381,37 @@ checkpoint, scrub records and health events alike. Tests: engine
 serve `maintenance::tests::diagnosed`; `kura` `maintenance::end_tests`
 (the findings report shown as sent).
 
+6I-10 read-only findings in memory (owner ruling (b) of 2026-12-19, design
+Q10; K-I1): `Store::observing`, off by default and never copied by
+`reader`, `map_reader`, `fork` or any view built with `view_with`, cleared
+by a reload. `Pool::observe_read_only_mount` (`integrity/read_only.rs`)
+turns it on, refused `Invalid` unless the mode is `ReadOnly`, the store is
+read-only and the pool has not failed; `observing_in_memory` reports it.
+On such a mount `read_for` builds the per-copy fault mask and the read path
+(`data.rs`) builds the file identity, so reads record bad copies, damaged
+units and dated coverage; a fault no live file carries (metadata, a
+snapshot read) sets the in-memory known-fault flag, as an unattributed
+request does on a writable mount. `repairs.observe` stays writable-only
+(the queue of a read-only mount is never bound either), and every
+checkpoint, mark, filter, ring and notice path keeps its read-only gate, so
+nothing is queued or written. The evidence guard (`integrity/evidence.rs`)
+holds the flag off while it resolves a file, so a status page records
+nothing. Serve: `Fs::observe_read_only_mount`, and the report adds
+"Findings are kept in memory only (read-only mount) and are lost at
+unmount." `kurafsd` opts in when its pool opened `ReadOnly`, and its maintenance
+scheduler then runs and wakes for no job (each would write, and the
+refusal would have stopped the service); the test argument
+`mount_read_only` opens it so (no maintenance recovery is resumed) for row
+I07's guest evidence. `kura status PATH` also asks the public
+state and adds "The pool is read-only: this evidence is not saved." when it
+is read-only. No wire change. Tests: engine
+`integrity::tests::read_only_mount`; serve
+`tree::integrity::tests::read_only`, `maintenance::tests::memory`;
+`kurafsd` `decide::tests::mount_read_only_arg`,
+`maintenance::dispatch::tests::read_only`; `kura`
+`integrity::tests::a_read_only_pool_says_the_evidence_is_not_saved`. The
+findings are lost at unmount (K-I1 gap, an accepted Q3 limit).
+
 Open, to settle before 6I closes:
 
 - Guest evidence is required before 6I can close (the exit line above and
@@ -396,10 +427,9 @@ Open, to settle before 6I closes:
     catch-up. A coming 6I step, not built yet (6I-8 delivers only at
     login and shows the warning only through `kura status`).
   - (b) A read-only mount keeps its health findings in memory (design
-    Q10). A coming 6I step: today it records no per-file evidence, only a
-    `kura check` finding (K-I1 gaps), and the
-    store's read-only flag also marks trial pools and recovery views, so
-    it needs a mount-mode flag.
+    Q10). Built in 6I-10 (the mount's opt-in, `Store::observing`); lost
+    at unmount (K-I1 gap). Its guest evidence (row I07, `mount_read_only`)
+    waits for guest runs.
   - (c) A completed `kura check` that finds faults turns the pool
     Degraded. Built in 6I-9.
   - (d) Scrub as ZFS does: only a clean scrub clears the known-fault mark;

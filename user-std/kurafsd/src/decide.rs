@@ -64,14 +64,24 @@ pub struct TestArgs {
     /// `commit_interval_s N` (shutdown Task 7; the shutdown boots): commit changes N seconds
     /// old instead of 5 (N at least 1), here in nanoseconds.
     pub commit_interval_ns: Option<u64>,
+    /// `mount_read_only` (6I-10; the guest evidence of row I07), a word alone: open the pool
+    /// `ReadOnly` and keep its health findings in memory only.
+    pub mount_read_only: bool,
 }
 
 /// `kurafsd`'s arguments: the test arguments, or why they are refused (it then logs that and
 /// exits with 2).
 pub fn test_args(args: &[String]) -> Result<TestArgs, String> {
     let mut out = TestArgs::default();
-    for pair in args.chunks(2) {
-        let [key, n] = pair else {
+    let mut words = args.iter();
+    while let Some(key) = words.next() {
+        if key == "mount_read_only" {
+            if std::mem::replace(&mut out.mount_read_only, true) {
+                return Err(format!("{key} given twice"));
+            }
+            continue;
+        }
+        let Some(n) = words.next() else {
             return Err(format!("unknown arguments {args:?}"));
         };
         let count = n.parse::<u64>().ok().filter(|&n| n > 0);
@@ -159,6 +169,7 @@ mod tests {
             Ok(TestArgs {
                 exit_after_commit: None,
                 commit_interval_ns: Some(3600 * S),
+                mount_read_only: false,
             })
         );
         assert_eq!(
@@ -168,6 +179,7 @@ mod tests {
         let both = TestArgs {
             exit_after_commit: Some(2),
             commit_interval_ns: Some(3600 * S),
+            mount_read_only: false,
         };
         assert_eq!(
             args(&["exit_after_commit", "2", "commit_interval_s", "3600"]),
@@ -196,6 +208,61 @@ mod tests {
             &["exit_after_commit", "2", "exit_after_commit", "2"],
             &["exit_after_commit", "2", "commit_interval_s", "0"],
             &["sometimes", "1"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// `mount_read_only` (6I-10): a word alone, at most once, anywhere among the others.
+    #[test]
+    fn mount_read_only_arg() {
+        const S: u64 = 1_000_000_000;
+        assert_eq!(args(&[]).map(|a| a.mount_read_only), Ok(false));
+        assert_eq!(
+            args(&["mount_read_only"]),
+            Ok(TestArgs {
+                mount_read_only: true,
+                ..TestArgs::default()
+            })
+        );
+        let all = TestArgs {
+            exit_after_commit: Some(2),
+            commit_interval_ns: Some(60 * S),
+            mount_read_only: true,
+        };
+        for order in [
+            &[
+                "mount_read_only",
+                "exit_after_commit",
+                "2",
+                "commit_interval_s",
+                "60",
+            ][..],
+            &[
+                "exit_after_commit",
+                "2",
+                "mount_read_only",
+                "commit_interval_s",
+                "60",
+            ],
+            &[
+                "exit_after_commit",
+                "2",
+                "commit_interval_s",
+                "60",
+                "mount_read_only",
+            ],
+        ] {
+            assert_eq!(args(order), Ok(all), "{order:?}");
+        }
+        for bad in [
+            &["mount_read_only", "mount_read_only"][..],
+            &["mount_read_only", "1"],
+            &["mount_read_only", "yes"],
+            &["exit_after_commit", "mount_read_only"],
+            &["mount_read_only", "exit_after_commit"],
+            &["mount_read_only", "commit_interval_s", "0"],
+            &["read_only"],
         ] {
             assert!(args(bad).is_err(), "{bad:?}");
         }

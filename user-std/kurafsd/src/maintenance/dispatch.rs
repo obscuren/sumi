@@ -6,7 +6,7 @@ use super::{
 };
 use std::collections::BTreeMap;
 use sumi_kurafs::{
-    Disk, Error, Guid, Pool, RepairProgress, VolId,
+    Disk, Error, Guid, Mode, Pool, RepairProgress, VolId,
     protection::{Conversion, ConversionProgress, ConversionWorker},
     scrub::{Phase, ScrubProgress, ScrubRecord, ScrubWorker},
 };
@@ -144,6 +144,11 @@ impl Maintenance {
 
     fn deadlines<D: Disk>(&mut self, pool: &Pool<D>, mono: u64, wall: u64) -> [Option<u64>; 3] {
         self.observe(pool, mono, wall);
+        // A read-only mount (6I-10) runs no job: each would write, and its
+        // refusal would stop the service. Nothing is due, so nothing wakes.
+        if pool.mode() == Mode::ReadOnly {
+            return [None; 3];
+        }
         let pending = pool.repair_status().pending;
         let repair = self.repairs.deadline(pending);
         if repair.is_none() {

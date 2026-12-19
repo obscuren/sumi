@@ -249,3 +249,41 @@ fn the_path_is_printed_escaped() {
     assert!(out.starts_with("\"a\\u{1b}[2Jb\\n\": "), "{out}");
     assert!(!out.contains('\x1b'), "{out}");
 }
+
+/// A read-only pool's evidence is kept in memory only (6I-10): the public state, asked after
+/// the report, adds one line for it, and nothing for any other state or answer.
+#[test]
+fn a_read_only_pool_says_the_evidence_is_not_saved() {
+    use sumi_proto::kura::{Page as Public, PoolState, Row};
+    let health = |state, read_only| Public {
+        revision: 0,
+        next: 0,
+        row: Row::Health { state, read_only },
+    };
+    assert_eq!(
+        unsaved(&health(PoolState::ReadOnly, true)),
+        Some("The pool is read-only: this evidence is not saved.")
+    );
+    for state in [
+        PoolState::Healthy,
+        PoolState::Degraded,
+        PoolState::Stopped,
+        PoolState::Unavailable,
+    ] {
+        assert_eq!(unsaved(&health(state, true)), None, "{state:?}");
+        assert_eq!(unsaved(&health(state, false)), None, "{state:?}");
+    }
+    let more = Public {
+        next: 1,
+        ..health(PoolState::ReadOnly, true)
+    };
+    assert_eq!(unsaved(&more), None, "a malformed answer adds nothing");
+    let other = Public {
+        row: Row::Report {
+            text: "Pool read-only.".into(),
+            poll: 0,
+        },
+        ..health(PoolState::ReadOnly, true)
+    };
+    assert_eq!(unsaved(&other), None);
+}

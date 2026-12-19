@@ -183,10 +183,10 @@ diagnosis runs exactly when writes are unsafe.
 Owner rulings (2026-12-19). Immediate alerts, as ZFS's zed delivers them:
 pool and device events (the pool turning Degraded or Stopped (failed), the
 read-only warning, unrecoverable damage) alert the administrator at once,
-at most once per event class per pool per hour; owner file notices stay,
-and delivery at login or shell start stays as the catch-up (a coming 6I
-step). A read-only mount keeps its health findings in memory (Q10; a
-coming 6I step). A completed `kura check`
+at most once per event class per pool per hour (a coming 6I step); owner file notices stay,
+and delivery at login or shell start stays as the catch-up. A read-only
+mount keeps its health findings in memory (Q10; built in 6I-10). A
+completed `kura check`
 with findings turns the pool Degraded (built in 6I-9: the scan writes
 nothing; a writable mount records the known fault at its next ordinary
 commit, a read-only one keeps it in memory). Scrub as ZFS does: only a
@@ -235,6 +235,16 @@ notice queue and acknowledgement protocol. Preserve time validity, owner
 isolation, coalescing, dropped counts and retry. Never place raw private
 paths or contents in public diagnostics. Resolve paths under current rights.
 Keep health reporting possible in memory when persistent writes are unsafe.
+
+Owner ruling (2026-12-19 (b)), built in 6I-10: a read-only mount keeps its
+health findings in memory. The service that mounted the pool read-only opts
+in once; no view, trial, fork or reader of the pool ever does, and a status
+page records nothing. Reads then record bad copies, damaged units, dated
+coverage and faults no file carries, as a writable mount does, but nothing
+is queued and nothing is written. The findings serve the owner (Q9) and
+the administrator's report, which says they are kept in memory only and
+lost at unmount; a later writable mount can look healthier until a read or
+scrub finds the damage again, an accepted limit of Q3.
 
 | Event | Audience |
 | --- | --- |

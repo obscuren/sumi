@@ -1,7 +1,9 @@
 //! Private evidence for one live file handle (6I-4, design Q9). The
 //! service supplies its current permission rule as a closure; the engine
-//! only resolves metadata with the store held read-only, so a status page
-//! never queues a repair or writes. Service storage is refused here (K9),
+//! only resolves metadata with the store held read-only and not observing,
+//! so a status page never queues a repair, records evidence (not even on a
+//! read-only mount that keeps findings in memory) or writes. Service
+//! storage is refused here (K9),
 //! whatever the rule says. Restore candidates are a bounded hint found by
 //! the opener's saved relative path: a path grants no access, and every
 //! step is checked again under the caller's current rights.
@@ -41,25 +43,32 @@ pub const HINT_COMPONENTS: usize = 8;
 /// caller has to each, so a page never walks an unbounded history.
 pub const RECENT: usize = 32;
 
-// Holds the store read-only for the whole resolution, then restores it.
+// Holds the store read-only, and not observing, for the whole resolution,
+// then restores both: resolving evidence records none, even on a read-only
+// mount that keeps its findings in memory (6I-10).
 struct Metadata<'a, D: Disk> {
     pool: &'a mut Pool<D>,
     read_only: bool,
+    observing: bool,
 }
 
 impl<D: Disk> Drop for Metadata<'_, D> {
     fn drop(&mut self) {
         self.pool.store.set_read_only(self.read_only);
+        self.pool.store.set_observing(self.observing);
     }
 }
 
 impl<D: Disk> Pool<D> {
     fn evidence_metadata(&mut self) -> Metadata<'_, D> {
         let read_only = self.store.is_read_only();
+        let observing = self.store.observing();
         self.store.set_read_only(true);
+        self.store.set_observing(false);
         Metadata {
             pool: self,
             read_only,
+            observing,
         }
     }
 

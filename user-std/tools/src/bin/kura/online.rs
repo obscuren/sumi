@@ -61,6 +61,13 @@ pub(super) fn file_status(view: Handle, path: String) -> Result<(), Status> {
         .and_then(|time| u64::try_from(time.as_nanos()).ok());
     let zone = tools::system::local_zone();
     report?.show(&path, now, &zone, |line| println!("{line}"));
+    // A read-only mount keeps this evidence in memory only (6I-10). The public state says
+    // whether the pool is read-only; without an answer the report stands as it is.
+    if let Ok(page) = unprivileged(view, &Request::new(Op::Health))
+        && let Some(line) = integrity::unsaved(&page)
+    {
+        println!("{line}");
+    }
     Ok(())
 }
 

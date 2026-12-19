@@ -259,6 +259,12 @@ and after its repair, until a scrub completes clean. A restart never
 improves health. A `kura check` that finds faults turns the pool Degraded
 the same way: a later clean check does not clear it, only a clean scrub.
 On a read-only mount the check's findings are kept only until unmount.
+So is what reads find there: a bad copy or damaged range still shows in
+`kura status PATH`, which then adds "The pool is read-only: this evidence
+is not saved.", and `kura status --details` says the findings are kept in
+memory only. Nothing is repaired or written on a read-only mount. The next
+writable mount does not know those findings, so it can look healthier
+until a read or scrub finds the damage again.
 A finding about allocation only (leaked or doubly used blocks) may have
 no repair path yet, so such a pool stays Degraded until it is recovered.
 

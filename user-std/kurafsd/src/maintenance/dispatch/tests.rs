@@ -12,6 +12,7 @@ mod contention;
 mod health;
 mod hold;
 mod manual;
+mod read_only;
 mod wall;
 
 const SECOND: u64 = 1_000_000_000;

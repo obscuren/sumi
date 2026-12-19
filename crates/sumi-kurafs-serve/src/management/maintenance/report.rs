@@ -151,6 +151,12 @@ impl<D: Disk> Fs<D> {
             "complete"
         };
         let dirty = if p.dirty() { ", unsaved changes" } else { "" };
+        // A read-only mount that keeps findings in memory (6I-10, design Q10).
+        let memory = if p.observing_in_memory() {
+            " Findings are kept in memory only (read-only mount) and are lost at unmount."
+        } else {
+            ""
+        };
         let conversion = if p.next_conversion(None).is_some() {
             "recorded"
         } else {
@@ -160,7 +166,7 @@ impl<D: Disk> Fs<D> {
             head,
             0,
             format!(
-                "Pool {}.{ro} Commit {head}{dirty}. Coverage: {coverage}. Last successful scrub: {last}. Scrub run: {run}. Rescan needed: {}. Repairs pending {}, refused {}. Files with findings {}. Unresolved fault known: {}. Quarantined regions {regions}.{warning} Integrity evidence: {incomplete}. Dropped diagnostics {}. Check {}. Conversion jobs {conversion}.",
+                "Pool {}.{ro}{memory} Commit {head}{dirty}. Coverage: {coverage}. Last successful scrub: {last}. Scrub run: {run}. Rescan needed: {}. Repairs pending {}, refused {}. Files with findings {}. Unresolved fault known: {}. Quarantined regions {regions}.{warning} Integrity evidence: {incomplete}. Dropped diagnostics {}. Check {}. Conversion jobs {conversion}.",
                 state.word(),
                 if repair.needs_rescan { "yes" } else { "no" },
                 repair.pending,

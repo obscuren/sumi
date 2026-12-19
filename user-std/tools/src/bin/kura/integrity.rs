@@ -65,6 +65,23 @@ pub(super) fn collect(
     }
 }
 
+/// The line `status PATH` adds when the public state is read-only: a read-only mount keeps
+/// its evidence in memory only and loses it at unmount (6I-10, design Q10).
+pub(super) const UNSAVED: &str = "The pool is read-only: this evidence is not saved.";
+
+/// What the public state, asked after the report, adds to it: [`UNSAVED`] for a read-only
+/// pool, nothing for any other answer.
+pub(super) fn unsaved(health: &sumi_proto::kura::Page) -> Option<&'static str> {
+    use sumi_proto::kura::{PoolState, Row};
+    match health.row {
+        Row::Health {
+            state: PoolState::ReadOnly,
+            ..
+        } if health.next == 0 => Some(UNSAVED),
+        _ => None,
+    }
+}
+
 const SECOND: u64 = 1_000_000_000;
 /// 2000-01-01 UTC: the service never dates evidence earlier.
 const FIRST: u64 = 946_684_800 * SECOND;

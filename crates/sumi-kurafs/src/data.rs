@@ -450,7 +450,10 @@ impl<D: Disk> Pool<D> {
             }
             copy_overlap(out, offset, 0, &v);
         }
-        let identity = if crate::format::STAGE6 && !self.store.is_read_only() {
+        // A read-only store records no evidence, unless it is the mount
+        // that opted in to keep it in memory (`Store::observing`).
+        let records = !self.store.is_read_only() || self.store.observing();
+        let identity = if crate::format::STAGE6 && records {
             let volume = match snapshot {
                 Some(number) => {
                     self.history

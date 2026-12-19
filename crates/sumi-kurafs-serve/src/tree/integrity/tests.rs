@@ -8,6 +8,7 @@ use sumi_kurafs::{
 };
 
 mod durable;
+mod read_only;
 
 pub(super) fn save(fs: &mut Fs<SimDisk>, vol: VolId, number: u8) -> SnapshotId {
     fs.pool_mut()

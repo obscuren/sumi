@@ -178,7 +178,9 @@ impl Cache {
         self.fault
     }
 
-    pub(in crate::integrity) fn set_fault(&mut self) {
+    /// A fault no row carries is known: the store's read of an observing
+    /// read-only mount sets it for metadata and snapshot faults.
+    pub(crate) fn set_fault(&mut self) {
         self.fault = true;
     }
 

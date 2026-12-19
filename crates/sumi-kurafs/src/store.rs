@@ -41,6 +41,16 @@ pub(crate) struct Store<D: Disk> {
     /// `ReadOnly`, and a read that finds a bad first copy returns the good second one without
     /// rewriting the first (and records nothing).
     read_only: bool,
+    /// A read-only mount that keeps health findings in memory (owner ruling
+    /// 2026-12-19 (b), design Q10, [`Store::set_observing`]). Only the
+    /// mounting service turns it on, through
+    /// [`Pool::observe_read_only_mount`](crate::Pool::observe_read_only_mount):
+    /// every other store starts without it, and no reader, view or fork
+    /// copies it. It matters only while the store is read-only: reads then
+    /// note bad copies, damaged units and coverage in the evidence table,
+    /// and a fault no live file can carry in the known-fault flag, all in
+    /// memory. Nothing is queued and nothing is written.
+    observing: bool,
 }
 
 impl<D: Disk> Store<D> {
@@ -62,12 +72,25 @@ impl<D: Disk> Store<D> {
             repairs: Default::default(),
             integrity: Default::default(),
             read_only: false,
+            observing: false,
         })
     }
 
     /// Turns the read-only switch on or off (see the field).
     pub(crate) fn set_read_only(&mut self, on: bool) {
         self.read_only = on;
+    }
+
+    /// Turns the in-memory evidence of a read-only mount on or off (see the
+    /// field).
+    pub(crate) fn set_observing(&mut self, on: bool) {
+        self.observing = on;
+    }
+
+    /// Whether this store keeps in-memory evidence as a read-only mount (see
+    /// the field).
+    pub(crate) fn observing(&self) -> bool {
+        self.observing
     }
 
     /// Writes `bytes` (whole blocks) at pool block `block`, outside any chunk: the labels and
@@ -106,6 +129,8 @@ impl<D: Disk> Store<D> {
             repairs: Default::default(),
             integrity: Default::default(),
             read_only: true,
+            // A reader never inherits the mount's opt-in.
+            observing: false,
         }
     }
     pub(crate) fn fork(&mut self) -> Store<crate::quota::Trial<'_>> {
@@ -116,6 +141,7 @@ impl<D: Disk> Store<D> {
             repairs: Default::default(),
             integrity: Default::default(),
             read_only: false,
+            observing: false,
         }
     }
 
@@ -129,6 +155,8 @@ impl<D: Disk> Store<D> {
     }
     pub(crate) fn attach(&mut self, state: (Alloc, Vec<Event>, bool, crate::repair::queue::Queue)) {
         (self.alloc, self.events, self.read_only, self.repairs) = state;
+        // The reopened state is another mount's: it never keeps the opt-in.
+        self.observing = false;
         self.integrity.reopen();
     }
     #[cfg(test)]
@@ -335,6 +363,10 @@ impl<D: Disk> Store<D> {
         // A failed copy alone cannot distinguish degraded from unreadable.
         // Wait for the result of the entire read before updating evidence.
         let mut faults = 0u8;
+        // A writable store notes evidence and queues repairs; a read-only
+        // mount that opted in (`observing`) notes the same evidence in
+        // memory and queues nothing; any other read-only store notes none.
+        let noting = STAGE6 && (!self.read_only || self.observing);
         let observe = |store: &mut Self, mask: u8, damaged: bool| {
             if let Some((vol, file)) = live.zip(file) {
                 for replica in 0..2 {
@@ -344,6 +376,11 @@ impl<D: Disk> Store<D> {
                             .note_fault(vol, file, *ptr, replica, damaged);
                     }
                 }
+            } else if mask != 0 && store.read_only && store.observing {
+                // No live file can carry it (metadata, a snapshot read): a
+                // known fault, as an unattributed request is on a writable
+                // mount, kept in memory only.
+                store.integrity.set_fault();
             }
         };
         for (copy, off) in offsets.into_iter().enumerate() {
@@ -368,8 +405,10 @@ impl<D: Disk> Store<D> {
                     DamageKind::Unreadable
                 }
             };
-            if STAGE6 && !self.read_only {
+            if noting {
                 faults |= 1 << copy;
+            }
+            if STAGE6 && !self.read_only {
                 self.repairs.observe(
                     *ptr,
                     ReplicaFault {
