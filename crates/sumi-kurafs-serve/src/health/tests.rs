@@ -1,5 +1,6 @@
 //! Health events from the service (6I-8): producers, pacing, retries,
 //! acknowledgements and the read-only warning.
+mod alert;
 mod dates;
 mod live;
 mod loss;

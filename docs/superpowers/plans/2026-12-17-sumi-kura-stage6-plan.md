@@ -412,6 +412,37 @@ is read-only. No wire change. Tests: engine
 `integrity::tests::a_read_only_pool_says_the_evidence_is_not_saved`. The
 findings are lost at unmount (K-I1 gap, an accepted Q3 limit).
 
+6I-11a alert source and wire (owner ruling (a) of 2026-12-19; K-I4): the
+`kura::ALERT` wire (0x1128) in `sumi-proto` (`kura/alert.rs`: `Wait`,
+`Wake`, `Alert`, `Alert::text`, reserved classes accepted) and the
+in-memory event source `Alerts` in `sumi-kurafs-serve`
+(`health/alert.rs`), owned by `Health` (`Health::with_alerts` takes the
+run's random instance). Degraded, Stopped and ReadOnly come from
+`Alerts::observe_state` on entry (the first observation counts, so a
+pool that starts Degraded alerts once per start); Damage from
+`Health::note` (`NoSource`, `Unresolved`) and repeated damage, raised at
+the next observation; `Alerts::fail` emits Stopped once per start
+whatever the rate limit says. One alert per class per pool per 3600 s of
+monotonic time, state-class repeats carried in `suppressed` (Damage
+repeats dropped, never counted or deferred: `suppressed` zero); a ring
+of 16; a per-uid notice count (256 uids, the oldest evicted and then read as
+bumped), bumped only when a file notice is recorded. `Alerts::answer` is
+pure, so delivery never changes emission; `Waiters` keeps one parked
+wait per connection. Nothing is routed yet: `kurafsd`, sumi-rt, appd,
+the panel and `fude` are the next 6I-11 steps. Audience (owner ruling
+2026-12-19, "Admins only"): Damage alerts go only to administrator
+sessions (privd's `kura.maintenance` policy, never uid 0), state alerts
+to every logged-in session, redacted; the routing step builds the
+separate audiences, each with its own sequence. Defaults until the owner
+says otherwise: no "resolved"
+class; `pool` 0 on the wire; Stage 5 notices not pushed; the rate limit
+not persisted (a K-I4 gap); a failure forces one Stopped per start, even
+inside the hour. `Alerts::changes` moves on every alert and owner bump,
+and `kurafsd` must call `Waiters::ready` whenever it moved, after both
+the health turn and `observe_state` (or `fail`); a wait whose `after` is beyond the
+newest sequence is answered at once from the oldest kept. Tests:
+`sumi-proto` `kura::tests::alert`; serve `health::tests::alert`.
+
 Open, to settle before 6I closes:
 
 - Guest evidence is required before 6I can close (the exit line above and
@@ -422,10 +453,13 @@ Open, to settle before 6I closes:
   - (a) Immediate alerts: deliver at once, as ZFS's zed does. Pool and
     device events (the pool turning Degraded or Stopped (failed), the read-only
     warning, unrecoverable damage) alert the administrator immediately,
-    at most one alert per event class per pool per hour. Owner file
+    at most one alert per event class per pool per hour. Damage alerts
+    go to administrators only; state alerts to every logged-in session,
+    redacted (owner, 2026-12-19: "Admins only"). Owner file
     notices stay, and delivery at login or shell start stays as the
-    catch-up. A coming 6I step, not built yet (6I-8 delivers only at
-    login and shows the warning only through `kura status`).
+    catch-up. The source and the `ALERT` wire are built (6I-11a);
+    delivery through `kurafsd` and the clients is coming (6I-8 delivers
+    only at login and shows the warning only through `kura status`).
   - (b) A read-only mount keeps its health findings in memory (design
     Q10). Built in 6I-10 (the mount's opt-in, `Store::observing`); lost
     at unmount (K-I1 gap). Its guest evidence (row I07, `mount_read_only`)

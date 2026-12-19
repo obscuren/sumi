@@ -22,7 +22,7 @@ macro_rules! tags {
         pub enum $name { $($(#[$vmeta])* $variant = $value),+ }
 
         impl $name {
-            fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
+            pub(super) fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
                 match r.u8()? {
                     $($value => Ok(Self::$variant),)+
                     _ => Err(BAD_MESSAGE),
@@ -31,11 +31,13 @@ macro_rules! tags {
         }
     };
 }
+pub mod alert;
 pub mod integrity;
 pub mod notice;
 mod op;
 mod page;
 pub mod recovery;
+pub use alert::{ALERT, Alert, Wait, Wake};
 pub use notice::{NOTICE, Notice};
 use op::OPS;
 pub use op::{Control, Op};

@@ -5,7 +5,7 @@ use alloc::format;
 use sumi_kurafs::RepairWorker;
 use sumi_proto::kura::Notice;
 
-fn damage(h: &mut Health, fs: &mut TestFs, v: VolId, f: ObjId) {
+pub(super) fn damage(h: &mut Health, fs: &mut TestFs, v: VolId, f: ObjId) {
     let r = range(fs, v, f);
     h.note(Signal::Repair(
         RepairSubject::File(r),
@@ -15,7 +15,7 @@ fn damage(h: &mut Health, fs: &mut TestFs, v: VolId, f: ObjId) {
 
 /// 64 file notices for UID 7, the most one owner may have, and one more
 /// file. Returns the monotonic time after the last commit.
-fn crowded() -> (TestFs, Health, VolId, ObjId, u64) {
+pub(super) fn crowded() -> (TestFs, Health, VolId, ObjId, u64) {
     let (mut fs, v, f) = fresh();
     let mut files = vec![f];
     for n in 0..64 {

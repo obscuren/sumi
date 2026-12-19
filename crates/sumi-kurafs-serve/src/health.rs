@@ -20,6 +20,10 @@
 //! | Metadata or a saved version without a good copy; scrub unresolved | `HealthAlert` |
 //! | Two or more quarantined regions, more than last recorded | `RepeatedDamage` |
 //! | Writes refused (in memory; recorded once writable) | `ReadOnly` |
+//!
+//! It also owns the run's immediate pool alerts ([`Alerts`], 6I-11a):
+//! a `NoSource` repair, an unresolved scrub and repeated damage raise the
+//! Damage class, and a recorded owner notice bumps that owner's count.
 use alloc::{collections::VecDeque, vec::Vec};
 use sumi_kurafs::{
     Disk, Error, FileRange, Guid, HealthDisposition, LiveHealth, Mode, ObjId, Pool,
@@ -27,8 +31,10 @@ use sumi_kurafs::{
 };
 
 mod ack;
+mod alert;
 mod notice;
 mod pace;
+pub use alert::{AlertAnswer, Alerts, OWNERS, RING, WINDOW_NS, Waiters, Woken};
 pub use notice::{UNREACHABLE, notice_detail};
 
 /// Events waiting for their commit. Beyond it a new event is counted in
@@ -112,6 +118,7 @@ pub struct Health {
     next: u64,
     delay: u64,
     lost: u64,
+    alerts: Alerts,
 }
 
 fn ready<D: Disk>(pool: &Pool<D>) -> bool {
@@ -134,6 +141,20 @@ impl Health {
             regions,
             ..Self::default()
         }
+    }
+
+    /// The same, with this run's random alert instance (never zero).
+    pub fn with_alerts(mut self, instance: u64) -> Self {
+        self.alerts = Alerts::new(instance);
+        self
+    }
+
+    pub fn alerts(&self) -> &Alerts {
+        &self.alerts
+    }
+
+    pub fn alerts_mut(&mut self) -> &mut Alerts {
+        &mut self.alerts
     }
 
     /// Classify one outcome (module table). Other outcomes record nothing.
@@ -162,6 +183,8 @@ impl Health {
 
     /// Queue an event once. A file event is marked reported only once it
     /// is queued, so one lost to a full queue is reported if seen again.
+    /// Damage raises an alert (rate-limited, never counted) unless it is
+    /// a live file's contents already reported.
     fn push(&mut self, o: Owed) {
         let key = o
             .file
@@ -170,6 +193,13 @@ impl Health {
             Some(k) => self.reported.contains(&k),
             None => self.owed.contains(&o),
         };
+        let damage = matches!(
+            o.reason,
+            Reason::FileDamaged | Reason::HealthAlert | Reason::RepeatedDamage
+        );
+        if damage && !(known && key.is_some()) {
+            self.alerts.damage();
+        }
         if known {
             return;
         }
@@ -351,7 +381,14 @@ impl Health {
                 }
                 Ok(Act::Committed)
             }
-            Ok(_) => Ok(Act::Committed),
+            Ok(HealthDisposition::Recorded) => {
+                // Only a new notice in the owner's queue wakes the owner.
+                if let (Reason::FileRepaired | Reason::FileDamaged, Some(f)) = (o.reason, o.file) {
+                    self.alerts.bump(f.owner);
+                }
+                Ok(Act::Committed)
+            }
+            Ok(HealthDisposition::Coalesced) => Ok(Act::Committed),
             Err(Error::Invalid | Error::NotFound) if o.file.is_some() => Ok(Act::Refused),
             Err(Error::Damaged(_) | Error::Disk(_)) if o.file.is_some() && !pool.is_failed() => {
                 Ok(Act::Refused)

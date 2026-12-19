@@ -36,6 +36,11 @@ impl PoolState {
             Self::Unavailable => "unavailable",
         }
     }
+    /// New writes are refused in this state, so the read-only warning
+    /// must be set beside it.
+    pub fn refuses_writes(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Stopped | Self::Unavailable)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,11 +126,7 @@ fn validate_health(
     state: PoolState,
     read_only: bool,
 ) -> Result<(), Status> {
-    let refuses_writes = matches!(
-        state,
-        PoolState::ReadOnly | PoolState::Stopped | PoolState::Unavailable
-    );
-    if revision != 0 || next != 0 || refuses_writes && !read_only {
+    if revision != 0 || next != 0 || state.refuses_writes() && !read_only {
         return Err(BAD_MESSAGE);
     }
     Ok(())

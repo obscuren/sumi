@@ -590,6 +590,54 @@ service shows the system-wide read-only warning from memory and records
 code 22 once writes are possible again, dated at its first observation
 when that time is still valid.
 
+### Pool alerts (ALERT)
+
+Immediate pool alerts (owner ruling 2026-12-19 (a), K-I4) are a wire
+contract only: nothing about them is stored on disk, so a restart starts
+a new run with an empty ring and a fresh rate limit. `kura::ALERT`
+(0x1128) is accepted only on a stamped personal `/home` connection, as
+`NOTICE` is. All integers are little-endian; every message has a fixed
+size, with no string or list. 6I-11a builds the wire and the event
+source; routing `ALERT` in `kurafsd` is the next 6I-11 step, then the
+clients. Damage alerts go only to administrator sessions (owner ruling
+"Admins only"); the routing step gives each audience its own sequence,
+so a non-administrator never sees a gap left by a hidden alert.
+
+| Message | Body | Bytes |
+|---|---|---|
+| `Wait` (client) | instance u64, after u64, notices u64, flags u8 | 25 |
+| `Wake` (service) | instance u64, latest u64, notices u64, lost u8, has alert u8, then the alert if any | 26 or 50 |
+| `Alert` (in a wake) | seq u64, pool u8, class u8, state u8, read-only u8, utc u64, suppressed u32 | 24 |
+
+- `flags` bit 0 is `NOWAIT` (answer at once); other bits are refused.
+  Instance zero registers and must carry zero `after` and `notices`.
+- `class` is 1 Degraded, 2 Stopped, 3 ReadOnly or 4 Damage; 0 and 5 to
+  255 are reserved and decode, so clients ignore what they do not know. `state`
+  is the public `PoolState` byte of the `Health` row (1 to 5, others
+  refused), and `read_only` must be set for read-only, stopped and
+  unavailable, as there. The service sends `pool` 0; decoders accept
+  any value. `seq` is never zero. A Damage alert with a nonzero
+  `suppressed` is refused.
+- A wake's `instance` is never zero, an alert's `seq` is at most
+  `latest`, and `lost` needs an alert. Booleans are 0 or 1.
+- `notices` in a wake is the caller's own count of recorded file
+  notices; it says only "fetch through `NOTICE`".
+
+The service answers a wait at once when the instance is zero (no
+replay), when it is another run's or its `after` is beyond this run's
+newest sequence (both from the oldest alert kept), when an
+alert after `after` is kept (the oldest such, `lost` if any after
+`after` was overwritten; the ring keeps 16), when the caller's count is
+above `notices`, or for `NOWAIT`; otherwise it parks the wait, one per
+connection (a second answers `BUSY`). At most one alert per class per
+pool is emitted per hour of monotonic time; a repeat inside the hour is
+dropped, never emitted later. Repeats of Degraded,
+ReadOnly and Stopped are counted in the next alert's `suppressed`; a
+Damage alert's `suppressed` is always zero, as a count of damage would
+tell users about other users' files. The one exception to the hourly
+limit is a failure: it emits one Stopped per start, even inside the
+hour, before the service exits.
+
 ## Repair, quarantine and relocation
 
 1. Fence against purge, conversion and conflicting publication. Establish
