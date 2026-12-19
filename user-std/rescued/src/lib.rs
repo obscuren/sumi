@@ -15,9 +15,13 @@
 //! **Authentication** (contract "Entry and trust": "Physical console access at boot gives
 //! passwordless access to all safely readable volumes"): none. The console is a local screen
 //! and keyboard of `dispd`; `rescued` holds no identity authority, reads no account, and every
-//! program it starts runs as `rescued` itself (root). Before the shell or the menu starts, the
-//! banner says what anyone at the console can read (`sumi_rescue::CONSOLE_ACCESS`, or that
-//! nothing on the disk is read when the program gets no part of the pool), and Enter starts it.
+//! program it starts runs as `rescued` itself: the recovery console's own unprivileged
+//! identity (KuraFS 6J-6b, owner ruling of 2026-12-19; `sumi_proto::rescue::RESCUE_UID`),
+//! which `init` spawns it as and which no account has, never root. So the file services'
+//! owner, group and mode checks give the console files open to everyone and nothing more.
+//! Before the shell or the menu starts, the banner says so (`sumi_rescue::CONSOLE_ACCESS`, or
+//! that nothing on the disk is read when the program gets no part of the pool), and Enter
+//! starts it.
 
 pub mod gate;
 pub mod handoff;

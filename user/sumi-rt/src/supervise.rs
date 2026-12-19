@@ -52,7 +52,7 @@ use sumi_proto::storage::{self, OpenStorage};
 use sumi_proto::{NOT_DIR, OK, Status, from_error, kind};
 use sumi_supervise::{
     Action, ChildSpec, ChildState, Ended, Policy, Supervisor, missing_keeps, settle_keeps,
-    storage_again,
+    spawn_identity, storage_again,
 };
 
 use crate::{
@@ -373,8 +373,11 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
 /// Then its `publish` paths bound through `ctx.scope` before it runs; a bind-scope connection
 /// for its `bind`; its grants (every supervisor gets `job`, naming its job, not its leaf); a
 /// supervisor's `name`; then it is spawned as `node.name` from its program (into its leaf if it
-/// has one) with a start-up message of arguments `[basename of program] + node.args`, no
-/// environment and working directory `/` (consoles spec §11.2), its process handle reduced to
+/// has one), acting as the supervisor does, or for a node with `identity` as that identity with
+/// [`Ctx::identity_authority`] ([`spawn_identity`]: without the authority the node is not
+/// started, before its job, view or program is made; KuraFS 6J-6b), with a start-up message of
+/// arguments `[basename of program] + node.args`, no environment and working directory `/`
+/// (consoles spec §11.2), its process handle reduced to
 /// `WAIT | MANAGE` and its exit watched on `ctx.port` under `key`.
 ///
 /// `held` is the node's held job when it has `keep_reserve` ([`hold_reserve`]): the instance's
@@ -397,6 +400,12 @@ pub fn start_child(
     extra: &[(&str, Handle)],
     held: Option<Handle>,
 ) -> Result<Running, StartError> {
+    // Who it acts as, decided first: a node that cannot be spawned as its identity costs
+    // nothing, and never runs as its supervisor instead.
+    let Ok(identity) = spawn_identity(node.identity, ctx.identity_authority.map(|h| h.0)) else {
+        close(&extra.iter().map(|&(_, h)| h).collect::<Vec<_>>());
+        return Err(kernel("identity")(Error::AccessDenied));
+    };
     let mut boot = Bootstrap {
         handles: Vec::new(),
         names: Vec::new(),
@@ -432,7 +441,7 @@ pub fn start_child(
         &boot.handles,
         &boot.names,
         &node.name,
-        None,
+        identity.as_ref(),
         &boot.startup,
     );
     close(&[elf]);

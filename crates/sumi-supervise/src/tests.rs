@@ -520,3 +520,45 @@ fn a_storage_step_asks_again_while_kurafsd_starts() {
         assert_eq!(storage_again(status, 0, deadline), None, "{status:?}");
     }
 }
+
+/// KuraFS 6J-6b: a node without `identity` acts as its supervisor (a null identity, whatever
+/// the supervisor holds); `identity = rescue` is spawned as the recovery console's fixed
+/// identity with the supervisor's authority, or not at all without one. In the shipped rescue
+/// start only `rescued` is spawned as someone else, and as nobody but that identity: not root,
+/// a system uid no account has, its own group, no other group.
+#[test]
+fn only_the_rescue_console_is_spawned_as_its_identity() {
+    use sumi_config::NodeIdentity;
+    use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID};
+    assert_eq!(spawn_identity(None, None), Ok(None));
+    assert_eq!(spawn_identity(None, Some(7)), Ok(None));
+    assert_eq!(
+        spawn_identity(Some(NodeIdentity::Rescue), None),
+        Err(NoAuthority)
+    );
+    let id = spawn_identity(Some(NodeIdentity::Rescue), Some(7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (id.authority, id.uid, id.gid, id.ngroups),
+        (7, RESCUE_UID, RESCUE_GID, 0)
+    );
+    assert_eq!(id.groups, [0; sumi_abi::MAX_GROUPS]);
+    // Not root's: a system uid (below 1000) that no account may have.
+    assert!((1..1000).contains(&id.uid) && id.gid > 0);
+    let stage = sumi_config::rescue_stage(
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/conf/rescue.conf"),
+    )
+    .unwrap();
+    for node in stage.first.nodes.iter().chain(&stage.rescue.nodes) {
+        let spawned = spawn_identity(node.identity, Some(7)).unwrap();
+        match spawned {
+            Some(s) => {
+                assert_eq!(node.name, sumi_config::RESCUE_LOGIN);
+                assert_eq!(s, id);
+            }
+            None => assert_ne!(node.name, sumi_config::RESCUE_LOGIN),
+        }
+    }
+}

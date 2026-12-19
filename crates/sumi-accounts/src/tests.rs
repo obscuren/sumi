@@ -151,6 +151,48 @@ fn duplicate_uid_rejected() {
     );
 }
 
+/// KuraFS 6J-6b: the recovery console's uid and gid belong to no user and no group, so the
+/// console, which reads without a password as them, owns no account's files. A record with
+/// either is refused at its line, by both parsers and by `load`; the neighbours load.
+#[test]
+fn the_recovery_console_number_is_no_account() {
+    use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID};
+    const WHY: &str = "the recovery console's number";
+    assert!(files::reserved(RESCUE_UID) && files::reserved(RESCUE_GID));
+    assert!(!files::reserved(0) && !files::reserved(10) && !files::reserved(FIRST_PERSON));
+    // A system uid: `accountd` never picks it for a new user, and no explicit add takes it.
+    assert!(system_account(RESCUE_UID) && RESCUE_UID != 0);
+    for (uid, gid) in [
+        (RESCUE_UID, 1002),
+        (1002, RESCUE_GID),
+        (RESCUE_UID, RESCUE_GID),
+    ] {
+        let text = std::format!("{PASSWD}r:{uid}:{gid}::/h:/s\n");
+        assert_eq!(
+            parse_passwd(&text),
+            Err(Line { line: 4, why: WHY }),
+            "{uid} {gid}"
+        );
+        let err = Accounts::load(&text, GROUP, "root:\n").unwrap_err();
+        assert_eq!((err.file, err.line.why), ("passwd", WHY));
+    }
+    let group = std::format!("{GROUP}r:{RESCUE_GID}:test\n");
+    assert_eq!(parse_group(&group), Err(Line { line: 5, why: WHY }));
+    let err = Accounts::load(PASSWD, &group, "root:\n").unwrap_err();
+    assert_eq!((err.file, err.line.why), ("group", WHY));
+    for n in [RESCUE_UID - 1, RESCUE_UID + 1] {
+        assert!(
+            parse_passwd(&std::format!("r:{n}:{n}::/h:/s\n")).is_ok(),
+            "{n}"
+        );
+        assert!(parse_group(&std::format!("r:{n}:\n")).is_ok(), "{n}");
+    }
+    let mut a = accounts();
+    for (uid, gid) in [(RESCUE_UID, 0), (0, RESCUE_GID)] {
+        assert_eq!(a.add_user(user("bob", uid, gid)), Err(Refused::Invalid));
+    }
+}
+
 /// A hash keeps its costs (spec §16.2): one made with t = 3 still verifies, with t = 3, while
 /// new hashes are made with [`PARAMS`] (t = 6: rulings K12, T2-I2).
 #[test]

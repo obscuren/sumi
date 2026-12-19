@@ -591,10 +591,11 @@ Open, to settle before 6I closes:
   (6J-5: `init`'s boot decision, the rescue stage and its automatic
   fallback are built, with each storage class, a timeout and the second
   stage's failures host-tested, and `sumi-blk` admits one writer alone or
-  readers. No console or Fude starts yet (6J-6), and nothing has run in a
-  guest, so the box stays open. 6J-6 adds the console (`console1`, `rescued`),
+  readers. 6J-5 itself starts no console and no Fude, and nothing has run
+  in a guest, so the box stays open. 6J-6 adds the console (`console1`, `rescued`),
   the placeholder menu, Fude and `ramfsd` to the rescue stage and the boot
-  module, host-tested; still no guest run.)
+  module, host-tested; 6J-6b runs the console as its own unprivileged
+  identity; still no guest run.)
 - [ ] Add menu navigation, reasoned disabled actions, target-bound
   confirmation and independent read-only inspection. Exercise cancellation.
 
@@ -1142,7 +1143,7 @@ but no `args = frames 16384`, so it served the whole 65 536 (ruling 15);
 configuration in `user/conf` and `user/testconf`. **What the console reads**:
 the banner and the menu's notice said every file on the disk, private files
 and service data included; what is served is less (ruling 13): the
-console's programs run as root (the system account), the rescue `kurafsd`
+console's programs ran as root (the system account; superseded by 6J-6b), the rescue `kurafsd`
 applies owner and mode as for anyone, so root's home folder and root's own
 files can be read (with files open to everyone), other people's home
 folders and their private files cannot, and no service volume is served. `CONSOLE_ACCESS`
@@ -1181,7 +1182,7 @@ renumbered, its name wrong, `CAUSE_MAX` 17, `NoDefaultSystem` stopping the
 disk.
 
 6J-6 second fix wave (on staged 7bb357c8). **What the console reads,
-corrected again**: the console's programs run as root, and a normal start's
+corrected again** (superseded by 6J-6b): the console's programs ran as root, and a normal start's
 `kurafsd` makes `home/root` for uid 0 (`0700`, root's), which the rescue
 `kurafsd` (writing nothing, K-R2) serves read-only when it is there, so root's home
 folder and root's own files are readable; `CONSOLE_ACCESS` now says so, and
@@ -1220,6 +1221,70 @@ passes `check_stages` of the rescue start, but `rescue_stage` has refused it
 already in the first stage's own `Config::check`. Not mutated: `rescued`'s
 handle check before the view, the supervisor's skip of `settle_keeps` and
 `check_std` (Sumi-only or `cargo xtask` code, no host test).
+
+6J-6b the console as its own unprivileged identity (owner ruling 20 of
+2026-12-19, below; invariant K-R4). **The identity**: uid and gid 90, no
+supplementary group (`sumi_proto::rescue::RESCUE_UID`, `RESCUE_GID`; the
+name `rescue`, `RESCUE_USER`, in `USER` and `LOGNAME` only). It needs no
+account service, since `accountd` does not run in rescue; no account or
+group may have it (unseen rulings 1–3 below). **How the console gets it**:
+the kernel already offers it. `init` holds the identity authority
+(`SPAWN_AS`), and a spawn with a null identity acts as the caller. So
+`init` spawns `rescued` as the rescue identity (`sumi_config::NodeIdentity`,
+the new service key `identity = rescue`; `sumi_supervise::spawn_identity`,
+called first in `sumi-rt`'s `start_child`), and `rescued`, which gets no
+authority, can start its programs only as itself. No kernel change. This is
+narrower than a grant restricted to one uid: `rescued` holds no spawn-as
+capability at all (unseen ruling 4, which compares Linux, Fuchsia and seL4).
+`rescue_stage` requires the key on `rescued`, refuses it on every other node
+and in every other configuration check (`check_stages`' `second_rescue`, the
+renamed `second_optional`), refuses any grant but `job` beside it, a
+replacing node included, and refuses a `rescued` that keeps anything at, in
+or above `/admin`. A node with `identity` whose supervisor holds no
+identity authority is not started, never started as its supervisor.
+`rescued` checks its own stamp at start and exits with code 4 unless it is
+the rescue identity. **The accounts files** refuse a record that uses 90:
+a user's uid or primary gid, or a group's gid (`sumi_accounts::files::reserved`,
+"the recovery console's number"). So `accountd` loads no such record and
+xtask builds none; xtask also names the rule for a user's gid in
+`accounts.local`. **The notice**: `CONSOLE_ACCESS` is now "Anyone at this
+console can read, without a password, only files open to everyone. Home
+folders, private files and service data cannot be read here." No more
+root's home or root's files. **6J-6 review minors folded in**: ruling 1's
+count (three lines and a comment), ruling 13's and the spec's "only when the
+pool is read" (it shows when the access allows reads), the `CONSOLE_ACCESS`
+doc comment, the line about 6J-5 that read "No console or Fude starts yet
+(6J-6)", 6L-2 ruling 8 ("6J-7 or 6M"), the K-R4 gap on `kura` in rescue, the
+placeholder's fixed install state (unseen ruling 9), `rescued`'s separate
+reason for a hand-off message that does not decode, its `session N ended
+(<code>)` log (the code, or `no code`), `rescue.conf`'s long comment line,
+`view.rs` importing `sumi_config::session_view::VIEW_QUOTA_PAGES`, rustfmt
+on `ns_optional_rules`, and a test that a replacing rescue node keeps
+grants an added node may not take (`private`, `job app`, `log_source`).
+Tests: `sumi-config` `rescue_identity_rules` (new), and
+`the_shipped_rescue_console` and `rescue_stage_console_rules` extended;
+`sumi-supervise` `only_the_rescue_console_is_spawned_as_its_identity`;
+`sumi-accounts` `the_recovery_console_number_is_no_account`; `sumi-rescue`
+`browsing_and_the_shell_say_what_the_console_can_read` (the text whole, and
+none of root, "yet" or "Other people"); `rescued`
+`only_the_rescue_identity_starts_programs` and the environment test
+(`USER`, `LOGNAME`); `xtask` `bad_accounts_files_are_refused`. 24 mutants
+fail them: in `sumi-config`, `identity` allowed outside the rescue stage,
+`rescued` without it, another node with it, any grant beside it, `rescued`
+keeping `/admin`, any word accepted as `rescue`, the key on every kind, the
+identity's uid 0, and the added-node grant rule applied to replacing nodes
+(the stricter mutant that survived 6J-6); in `sumi-supervise`, no authority
+falling back to the supervisor's identity, the identity ignored, a group
+added; in `sumi-accounts`, either parser's refusal gone, or the passwd
+check on the uid alone; in `rescued`, root or any gid passing the start
+check, `USER=root`; the 6J-6 notice; xtask's gid check gone; the rescue uid
+a person's (1000) or root's (0), its gid `admin`'s (10); `rescue.conf`
+without `identity = rescue`. None survives. Not mutated (Sumi-only code, no
+host test): `start_child`'s early return without the authority, and
+`rescued`'s `own_stamp` and start check (`main.rs`). Guest-only, untested:
+that the kernel stamps `rescued` and its programs with uid and gid 90, that
+`/tmp` (`1777`) takes their files, and that the rescue `kurafsd` shows them
+only files open to everyone.
 
 ### Owner rulings 2026-12-19 (6J–6M questions)
 
@@ -1272,6 +1337,20 @@ Later the same day the owner ruled on three more points:
     fails to answer the Shift ask, and about 1.5 s with a keyboard, about
     3 s without, on every normal boot (K-R3, recorded by the 6J-5
     follow-up).
+
+After 6J-6 was built the owner ruled on the console's identity. The
+coordinating session put a recommendation to the owner, and the owner
+answered "Agree with your recommendations" (2026-12-19); the ruling is that
+recommendation:
+
+20. The recovery console. **Ruled:** "Rescue console: run it as its own
+    unprivileged account, not as root. It must have no special rights and
+    no root bypass, so 'no password' exposes only files open to everyone.
+    Treat this as a new follow-up step, at the tier the diff calls for,
+    before the Stage 6 merge. Update the banner so it no longer lists root's
+    home or files once this lands. Passwordless access to private files
+    stays a later step with its own narrow recovery-read permission." Built
+    as 6J-6b.
 
 ### Rulings the owner has not yet seen (6J-5)
 
@@ -1361,7 +1440,8 @@ Defaults built; each can change without touching the disk format.
    `kurafsd`'s status: the cause is `init`'s decision (Asked,
    BadSystemConfig, a stricter access after a fallback), which `kurafsd`
    does not know, and `rescued` then needs no storage connection. It
-   took one two-line change in `user/init/src/main.rs` (restarts).
+   took one change in `user/init/src/main.rs`, three lines and a comment
+   (restarts).
 2. **No password at the recovery console.** The contract gives physical
    console access "passwordless access to all safely readable volumes" and
    asks for an explanation before browsing; the banner says
@@ -1392,14 +1472,14 @@ Defaults built; each can change without touching the disk format.
 8. **One console, `console1`**, a direct child of `init` (on a normal start
    the consoles are the second stage's `consoles` group). More consoles are
    one node each.
-9. **Sessions run as `rescued` itself**, that is as root (uid 0, the
-   system account `init`'s children run as), with no identity authority;
-   the environment says `USER=root`. No service decides anything by that
-   uid (N10), but the file system's owner/group/mode checks are N10's
-   exception: the rescue `kurafsd` applies them to the console's reads as
-   for anyone, with no special uid, so the console reads root's home folder
-   (`home/root`, made for uid 0) and root's own files, not other people's
-   (ruling 13).
+9. **Sessions run as `rescued` itself**, with no identity authority. In
+   6J-6 that was root (uid 0, the system account `init`'s children run
+   as); **superseded by 6J-6b** (owner ruling 20): `rescued`, and so every
+   session, runs as the recovery console's own unprivileged identity
+   (uid and gid 90, `USER=rescue`), so the file system's owner/group/mode
+   checks (N10's exception), which the rescue `kurafsd` applies as for
+   anyone, give the console files open to everyone and no more of root's
+   than anyone's (ruling 13).
 10. **`rescued` answers `RETICKET` with `OK`** and sets no screen mark: the
     marks connection is `logind`'s, and rescue has none.
 11. **The placeholder menu** prints the whole menu, each disabled action
@@ -1410,18 +1490,20 @@ Defaults built; each can change without touching the disk format.
     `init`'s cause and access reach `rescued`. 6J-7's menu asks the rescue
     storage service for them.
 13. **The contract's passwordless read of private files and service
-    storage is not built** (6J-6 fix waves). The console reads as root (the
-    system account) under each file's owner and mode, so root's home folder
-    and root's own files can be read, with files open to everyone, while
-    other people's home folders (each its owner's, `0700`) and their private
-    files cannot, and no service volume is served. Building it needs a narrow recovery-read
-    capability held by the rescue storage service's console connection,
-    never a uid-0 bypass (no root gates); a separate increment.
-    `CONSOLE_ACCESS` (the menu's Browse and Shell notice and the banner,
-    which shows it only when the pool is read) says what is served now:
-    what root may read, root's home folder, root's own files and files
-    open to everyone, and that other people's home folders, their private
-    files and service data cannot be read here yet.
+    storage is not built** (6J-6 fix waves; since 6J-6b the owner's ruling
+    20 makes it a later step). Since 6J-6b the console reads as its own
+    unprivileged identity under each file's owner and mode, so only files
+    open to everyone can be read; home folders (each its owner's, `0700`),
+    private files and service data cannot, and no service volume is
+    served. Building the read needs a narrow recovery-read permission held
+    by the rescue storage service's console connection, never a uid-0
+    bypass (no root gates); a separate increment. `CONSOLE_ACCESS` (the
+    menu's Browse and Shell notice, and the banner, which shows it whenever
+    the access after the menu's hold allows reads, `screen::reads`, not
+    when the pool is actually read: K-R4's gap) says what is served now:
+    anyone at the console can read, without a password, only files open to
+    everyone, and home folders, private files and service data cannot be
+    read here.
 14. **`rescued`'s start waits for `/boot` alone** (6J-6 fix wave): a new
     service key, `ns_optional`, names paths of `ns` a start may go on
     without. The keep wait still waits up to its 5 s for them; past it
@@ -1447,6 +1529,63 @@ Defaults built; each can change without touching the disk format.
 17. **`ns_optional` is the rescue stage's alone and never names `/boot`**
     (second fix wave): a normal start keeps failing on any unbound keep,
     as before 6J-6.
+
+### Rulings the owner has not yet seen (6J-6b)
+
+The owner's ruling (20 above) is built as given. These choices are the
+implementer's; each can change without touching the disk format.
+
+1. **The number is 90, uid and gid alike.** It is a system uid (below
+   1000), which `accountd` never gives a new user, and neither `kurafsd`
+   nor `ramfsd` makes it a home. It is below 100, where xtask starts
+   numbering extra groups, and is neither root's 0 nor `admin`'s 10. No
+   shipped or test accounts file uses it (the owner's local one neither).
+   `nobody` (65534) was not reused: `ramfsd` gives it to requests with no
+   stamp, and the console's files in `/tmp` should be its own.
+2. **No accounts file lists it.** The name `rescue` appears only in
+   `USER` and `LOGNAME`. Tools that name owners from `etc/passwd` show the
+   number.
+3. **The accounts parsers refuse the number** (a user's uid or primary gid,
+   a group's gid). A hand-made record that uses it no longer loads:
+   `accountd` refuses it, and xtask stops the build. Otherwise an account
+   holding 90 would open its files to anyone at the console.
+4. **`init` spawns `rescued` as the identity itself; `rescued` gets no
+   authority.** Considered: a kernel authority limited to one identity
+   (a `SPAWN_AS` grant for uid 90 alone), handed to `rescued`. Not built:
+   it would give `rescued` a power it does not need and change the kernel.
+   Linux does the first part the same way: PID 1 (systemd `User=`,
+   `DynamicUser=`) drops to a dedicated user before exec and keeps
+   capabilities narrow. Fuchsia and seL4 pass no ambient authority: a
+   child gets what its parent routes to it. Here the parent, `init`, routes
+   nothing, and the identity is fixed in the configuration by name, never
+   by number (`identity = rescue`, one value).
+5. **No authority, no start.** A node with `identity` whose supervisor holds
+   no identity authority fails its start at the step `identity` (access
+   denied) before its job, view or program is made, and is never started
+   as its supervisor. Only `init`
+   holds the authority, and `rescue_stage` keeps the key to `rescued`.
+6. **`rescued` checks itself and fails closed.** At start it reads its own
+   stamp (a message to itself). If that is not uid and gid 90, it logs the
+   uid and gid and exits with code 4 before it serves `/admin/login`. A
+   misbuilt start then shows no console (the supervisor restarts it, then
+   gives up) instead of a console running as root.
+7. **`rescued`'s view holds nothing of `/admin`**: its programs reach the
+   login node only through the session its publish took.
+8. **A node with `identity` takes `job` alone**, even one that replaces a
+   first-stage node, so no authority sits beside the identity.
+9. **The placeholder `rescue` always builds its menu with
+   `Install::Established`** (`user-std/rescue/src/lib.rs`), so it never
+   offers "Create the first administrator" (provisioning). The cause and
+   access reach it, the installation state does not. 6J-7's menu must ask
+   for it.
+10. **`/tmp` stays root's, mode `1777`.** Files the console writes there
+    are the rescue identity's. Every session has that identity, so with
+    more than one console they could read and remove each other's files.
+    The sticky bit protects only across owners. There is one console
+    today.
+11. **The notice drops "yet".** It says what is served now, and it will
+    change when the private-file read and its permission are built, so it
+    makes no promise about that step.
 
 ## 6K · File recovery and export · R04
 
@@ -2654,7 +2793,7 @@ change:
    not build.
 8. **Rescue is unchanged**: `/pool/sys` browses the volume named `sys`
    (nothing runs from `/pool`); it reads no latch and consumes nothing.
-   6J-6 or 6M may show the default, or every retained system, instead.
+   6J-7 or 6M may show the default, or every retained system, instead.
 9. **Quiet logs**: nothing for the default served as before; one line for
    a trial served, a retained system, a fallback, no latch (whatever the
    reason: none lent, unreadable, or empty and not writable), a failed

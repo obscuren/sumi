@@ -143,6 +143,10 @@ pub fn parse(file: &str, text: &str) -> Result<Vec<Account>, String> {
         if uid < sumi_accounts::FIRST_PERSON {
             return Err(err("uid under 1000 is a system uid"));
         }
+        // The recovery console reads as this group with no password (KuraFS 6J-6b).
+        if files::reserved(gid) {
+            return Err(err("gid is the recovery console's"));
+        }
         let mut list = Vec::new();
         for g in groups.split(',').filter(|g| !g.is_empty()) {
             if !files::valid_name(g) {
@@ -640,6 +644,7 @@ mod tests {
         // 1–999 are system uids (spec §16.2): a person gets no home there (final review M5).
         refused("a:5:5::/s::pw\n", "uid under 1000 is a system uid");
         refused("a:999:999::/s::pw\n", "uid under 1000 is a system uid");
+        refused("a:1000:90::/s::pw\n", "gid is the recovery console's");
         assert!(parse("f", "a:1000:5::/s::pw\n").is_ok());
         refused("a:x:5::/s::pw\n", "bad uid");
         refused("a:1005:+5::/s::pw\n", "bad gid");

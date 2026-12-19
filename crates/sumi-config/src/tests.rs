@@ -4594,6 +4594,8 @@ fn the_shipped_rescue_console() {
     assert_eq!(rescued.publish, [(String::new(), LOGIN_NODE.to_string())]);
     assert_eq!(rescued.grants, [Grant::Job]);
     assert_eq!(rescued.parent.as_deref(), Some(ROOT));
+    // 6J-6b: spawned as the recovery console's own identity, which owns nothing on the pool.
+    assert_eq!(rescued.identity, Some(NodeIdentity::Rescue));
     let mut keeps = vec!["/boot", "/tmp", "/dev/rtc0"];
     let pool: Vec<String> = RESCUE_NODES
         .iter()
@@ -4621,6 +4623,9 @@ fn the_shipped_rescue_console() {
     assert_eq!(ramfsd.limits.frames, Some(Amount::Exact(cap)));
     assert_eq!(ramfsd.publish, [("tmp".to_string(), "/tmp".to_string())]);
     assert!(ramfsd.grants.is_empty());
+    for n in stage.first.nodes.iter().chain(&stage.rescue.nodes) {
+        assert_eq!(n.identity.is_some(), n.name == RESCUE_LOGIN, "{}", n.name);
+    }
     for n in &stage.rescue.nodes {
         assert!(!n.grants.contains(&Grant::CodeAuthority), "{}", n.name);
         assert!(!n.grants.contains(&Grant::IdentityAuthority), "{}", n.name);
@@ -4718,18 +4723,33 @@ fn ns_optional_rules() {
     let e = parse("[supervisor s]\nparent = init\nns = /boot\nns_optional = /boot\n").unwrap_err();
     assert!(e.reason.contains("not allowed in a supervisor"), "{e:?}");
     // Never the boot module, a path in it or one holding it.
-    for (ns, optional) in [("/boot /tmp", "/boot"), ("/boot/etc /tmp", "/boot/etc"), ("/", "/")] {
+    for (ns, optional) in [
+        ("/boot /tmp", "/boot"),
+        ("/boot/etc /tmp", "/boot/etc"),
+        ("/", "/"),
+    ] {
         let e = service(ns, optional).unwrap_err();
-        assert!(e.reason.contains("ns_optional holds /boot"), "{optional}: {e:?}");
+        assert!(
+            e.reason.contains("ns_optional holds /boot"),
+            "{optional}: {e:?}"
+        );
     }
     // Outside the rescue stage: refused by every check.
     let e = c.check("/").unwrap_err();
-    assert!(e.reason.contains("ns_optional is for the rescue stage alone"), "{e:?}");
+    assert!(
+        e.reason
+            .contains("ns_optional is for the rescue stage alone"),
+        "{e:?}"
+    );
     assert_eq!(e.line, 5);
     let second = "[service a]\nparent = init\nprogram = /sys/services/a\nns = /boot /tmp\n\
                   ns_optional = /tmp\n";
     let e = two_stage(SHIPPED_FIRST, second).unwrap_err();
-    assert!(e.reason.contains("ns_optional is for the rescue stage alone"), "{e:?}");
+    assert!(
+        e.reason
+            .contains("ns_optional is for the rescue stage alone"),
+        "{e:?}"
+    );
     let first = SHIPPED_FIRST.replacen(
         "[service devd]",
         "[service early]\nparent = init\nprogram = /boot/bin/early\nns = /boot /tmp\n\
@@ -4738,7 +4758,11 @@ fn ns_optional_rules() {
     );
     assert_ne!(first, SHIPPED_FIRST);
     let e = rescue_stage(&first, SHIPPED_RESCUE).unwrap_err();
-    assert!(e.reason.contains("ns_optional is for the rescue stage alone"), "{e:?}");
+    assert!(
+        e.reason
+            .contains("ns_optional is for the rescue stage alone"),
+        "{e:?}"
+    );
     // `rescued` without one of its keeps in `ns_optional`.
     for missing in ["/tmp ", "/pool/var"] {
         let text = shipped_rescue_with(
@@ -4800,6 +4824,17 @@ fn rescue_stage_console_rules() {
         "ns = /boot /dev/blk0\ngrants = job\n",
     );
     rescue_stage(&first, &rescue_kurafsd("args = rescue\ngrants = job", "")).unwrap();
+    // Grants an added node may not take, too: a replacing node is held to the first stage's
+    // rules, not to "job alone".
+    for grant in ["private", "job app", "log_source"] {
+        let first = RESCUE_FIRST.replace(
+            "ns = /boot /dev/blk0\n",
+            &format!("ns = /boot /dev/blk0\ngrants = {grant}\n"),
+        );
+        let rescue = rescue_kurafsd(&format!("args = rescue\ngrants = {grant}"), "");
+        let stage = rescue_stage(&first, &rescue).unwrap_or_else(|e| panic!("{grant}: {e:?}"));
+        assert!(stage.held(DISK_HOLDER), "{grant}");
+    }
     // `rescued` publishes /admin/login and nothing else.
     for publish in ["/svc/rescue", "/admin/login other:/svc/other"] {
         let text = shipped_rescue_with(
@@ -4837,4 +4872,149 @@ fn rescue_stage_console_rules() {
         e.reason.contains("\"logind\" replaces no first-stage node"),
         "{e:?}"
     );
+}
+
+/// 6J-6b (owner ruling of 2026-12-19, invariant K-R4): `identity = rescue` is the one value of
+/// the key, a service's alone; only `rescued` in the rescue stage takes it, and it must; every
+/// other check refuses it; a node with it takes no grant but `job` (a replacing one included),
+/// and `rescued` keeps nothing of `/admin`. The identity is the recovery console's fixed one:
+/// not root, a system uid that no account may have.
+#[test]
+fn rescue_identity_rules() {
+    use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID};
+    let id = NodeIdentity::Rescue;
+    assert_eq!(
+        (id.word(), id.uid(), id.gid(), id.groups()),
+        ("rescue", RESCUE_UID, RESCUE_GID, &[][..])
+    );
+    assert_ne!(id.uid(), 0);
+    assert_ne!(id.gid(), 0);
+    assert!(sumi_accounts::system_account(id.uid()) && id.uid() != sumi_accounts::NOBODY);
+    assert!(id.uid() < sumi_accounts::FIRST_PERSON);
+    assert!(sumi_accounts::files::reserved(id.uid()) && sumi_accounts::files::reserved(id.gid()));
+    assert_ne!(id.uid(), sumi_ramfs::NOBODY);
+    let service = |value: &str| {
+        parse(&format!(
+            "[service a]\nparent = init\nprogram = /boot/bin/a\nidentity = {value}\n"
+        ))
+    };
+    assert_eq!(service("rescue").unwrap().nodes[0].identity, Some(id));
+    for bad in [
+        "root",
+        "0",
+        "90",
+        "1000",
+        "rescue rescue",
+        "Rescue",
+        "nobody",
+    ] {
+        let e = service(bad).unwrap_err();
+        assert!(e.reason.contains("bad identity"), "{bad}: {e:?}");
+        assert_eq!(e.line, 4, "{bad}");
+    }
+    for kind in [
+        "[supervisor s]\nparent = init\n",
+        "[driver d]\nprogram = /boot/bin/d\n",
+    ] {
+        let e = parse(&format!("{kind}identity = rescue\n")).unwrap_err();
+        assert!(
+            e.reason.contains("\"identity\" is not allowed"),
+            "{kind}: {e:?}"
+        );
+    }
+    // Outside the rescue stage: refused by every check.
+    let e = service("rescue").unwrap().check("/").unwrap_err();
+    assert!(
+        e.reason.contains("identity is for the rescue stage alone"),
+        "{e:?}"
+    );
+    assert_eq!(e.line, 4);
+    let second = "[service a]\nparent = init\nprogram = /sys/services/a\nidentity = rescue\n";
+    let e = two_stage(SHIPPED_FIRST, second).unwrap_err();
+    assert!(
+        e.reason.contains("identity is for the rescue stage alone"),
+        "{e:?}"
+    );
+    let first = SHIPPED_FIRST.replacen(
+        "[service devd]",
+        "[service early]\nparent = init\nprogram = /boot/bin/early\nidentity = rescue\n\n\
+         [service devd]",
+        1,
+    );
+    assert_ne!(first, SHIPPED_FIRST);
+    let e = rescue_stage(&first, SHIPPED_RESCUE).unwrap_err();
+    assert!(
+        e.reason.contains("identity is for the rescue stage alone"),
+        "{e:?}"
+    );
+    // `rescued` without it: never as init's identity.
+    let text = shipped_rescue_with("identity = rescue\n", "");
+    let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+    assert!(
+        e.reason.contains("rescued takes identity = rescue"),
+        "{e:?}"
+    );
+    // Any other rescue node with it.
+    for (from, to) in [
+        (
+            "program = /boot/bin/ramfsd\n",
+            "program = /boot/bin/ramfsd\nidentity = rescue\n",
+        ),
+        (
+            "program = /boot/bin/consoled\n",
+            "program = /boot/bin/consoled\nidentity = rescue\n",
+        ),
+        ("args = rescue\n", "args = rescue\nidentity = rescue\n"),
+    ] {
+        let text = shipped_rescue_with(from, to);
+        let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+        assert!(
+            e.reason
+                .contains("takes identity: in the rescue stage only rescued does"),
+            "{to}: {e:?}"
+        );
+    }
+    // With an identity, no grant but `job`, even on a node that replaces a first-stage one.
+    let late = "\n[service rescued]\nparent = init\nprogram = /boot/bin/rescued\nns = /boot\n\
+                publish = /admin/login\n";
+    let first = format!("{RESCUE_FIRST}{late}grants = private\n");
+    parse(&first).unwrap().check("/").unwrap();
+    for (grants, ok) in [
+        ("grants = private\n", false),
+        ("grants = job\n", true),
+        ("", true),
+    ] {
+        let rescue = format!(
+            "{}{late}identity = rescue\n{grants}",
+            rescue_kurafsd("args = rescue", "")
+        );
+        match rescue_stage(&first, &rescue) {
+            Ok(stage) => {
+                assert!(ok, "{grants:?}");
+                assert!(stage.held(RESCUE_LOGIN));
+            }
+            Err(e) => {
+                assert!(!ok, "{grants:?}: {e:?}");
+                assert!(
+                    e.reason.contains("takes identity and grant private"),
+                    "{e:?}"
+                );
+            }
+        }
+    }
+    // `rescued` keeps nothing at, in or above /admin (its programs' views derive from it).
+    for keep in ["/admin/login", "/admin/display", "/admin/accounts/verify"] {
+        let text = shipped_rescue_with("ns = /boot /tmp ", &format!("ns = /boot {keep} /tmp "));
+        let text = text.replace(
+            "ns_optional = /tmp ",
+            &format!("ns_optional = {keep} /tmp "),
+        );
+        let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+        assert!(
+            e.reason.contains(&format!(
+                "rescued keeps \"{keep}\": its view holds nothing of /admin"
+            )),
+            "{keep}: {e:?}"
+        );
+    }
 }

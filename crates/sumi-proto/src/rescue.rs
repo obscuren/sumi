@@ -15,9 +15,27 @@
 //! access, 1 to [`ACCESS_MAX`] (`sumi_rescue::Access::byte`, fixed per mode
 //! from 1). Every other byte, a nonzero `txid`, a status or anything more is
 //! [`BAD_MESSAGE`], so the console never shows a cause it does not know as one it does.
+//!
+//! **The rescue identity** (KuraFS 6J-6b; owner ruling of 2026-12-19: the console runs as its
+//! own unprivileged account, not as root): [`RESCUE_UID`] and [`RESCUE_GID`], with no
+//! supplementary groups, are what every message of `rescued` and of each program it starts is
+//! stamped with. `init` spawns `rescued` as it (`sumi_config::NodeIdentity::Rescue`), and the
+//! programs inherit it, since `rescued` holds no identity authority. The numbers are fixed and
+//! need no account service: `accountd` does not run in rescue, and no account may have them.
+//! The accounts files refuse a record that uses either (`sumi_accounts::files`), and the uid is
+//! a system uid (below 1000), which `accountd` never hands to a new user. The gid lies below
+//! the first group xtask numbers (100) and is not `admin`'s (10). So the file services' owner,
+//! group and mode checks give the console what they give anyone: files open to everyone.
 
 use crate::header::{Body, Header, Reader, Writer, codec};
 use crate::{BAD_MESSAGE, OK, Status};
+
+/// The uid of the recovery console (see the module docs): a system uid no account has.
+pub const RESCUE_UID: u32 = 90;
+/// The gid of the recovery console's own group: no account's group, no listed group.
+pub const RESCUE_GID: u32 = 90;
+/// The name the console's programs see in `USER` and `LOGNAME`. No accounts file lists it.
+pub const RESCUE_USER: &str = "rescue";
 
 /// [`RescueBoot`] (past the power protocol's 0x1900–0x1901 and the lifecycle's 0x1910: like
 /// them, a message from `init` to a service it started).

@@ -3,7 +3,12 @@
 //! every service gets (`debug_log`, `outgoing`, its view `ns`, `lifecycle`) it holds a job
 //! handle (`grants = job`, no `APP`) and its bootstrap handle `rescue` (`init`'s hand-off,
 //! [`rescued::handoff`]); no identity authority, no verify or marks connection, no storage
-//! connection.
+//! connection. `init` spawns it as the recovery console's own unprivileged identity (KuraFS
+//! 6J-6b, owner ruling of 2026-12-19: its own unprivileged account; the number is plan 6J-6b
+//! ruling 1, not yet seen by the owner: `identity = rescue`, `sumi_proto::rescue::RESCUE_UID`
+//! and `RESCUE_GID`, no other group), not as root. At its start it reads its own uid and gid
+//! (the stamp on a message it sends itself) and serves nothing unless they are that identity
+//! ([`rescued::session::is_rescue_identity`]), so no console ever runs as anyone else.
 //!
 //! - **`/admin/login`** (published as its bare path, as `logind`'s on a normal start): the
 //!   console hands its session connection over (`ATTACH_CONSOLE`), answered at once. A new
@@ -16,15 +21,18 @@
 //! - **A session**: a job of its own in `rescued`'s, the program in a leaf job inside it, with the
 //!   handles `tty`, `fd:0`–`fd:2` and `tty:job` (the console's, moved: `rescued` keeps no copy),
 //!   `job` (a duplicate with `JOB_RIGHTS`) and `ns` (a view derived from `rescued`'s,
-//!   [`rescued::view`]), as `rescued` itself, with no log handle. When the program ends, however
+//!   [`rescued::view`]), acting as `rescued` (the rescue identity: it holds no authority to
+//!   start anything as another), with no log handle. When the program ends, however
 //!   it ends, the session's job is killed and the console hangs up.
 //! - **The hand-off**: what comes on `rescue` is folded into what is known
 //!   ([`rescued::handoff::Told`]); every banner on screen is shown again.
 //!
 //! Logs: `rescue for <cause>, access <access>` (once told), `not told why (<why>)`,
-//! `session N on console C: <program>` and `session N ended (<code>)`.
+//! `session N on console C: <program>` and `session N ended (<code>)` (the exit code, or
+//! `no code` for a program that was killed or could not be waited for).
 //!
-//! Exit codes: 1 a bootstrap handle is missing; 2 no port, view or server; 3 the port failed.
+//! Exit codes: 1 a bootstrap handle is missing; 2 no port, view or server; 3 the port failed;
+//! 4 it does not run as the rescue identity, or cannot tell (logged with the uid and gid).
 
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 
@@ -39,6 +47,7 @@ mod program {
     use rescued::handoff::Told;
     use rescued::{session, view};
     use sumi_abi::{JOB_RIGHTS, JobLimits, LOG_ERROR, LOG_INFO, LOG_WARN, MSG_MAX_HANDLES};
+    use sumi_config::session_view::VIEW_QUOTA_PAGES;
     use sumi_proto::header::{Header, set_txid};
     use sumi_proto::term::{
         ATTACH_CONSOLE, AttachConsole, EVENT, EVENT_INTERRUPT, Event, JobOpened, OpenJob, RETICKET,
@@ -49,9 +58,9 @@ mod program {
     use sumi_rt::supervise::StatusName;
     use sumi_rt::{
         Error, Handle, MsgInfo, Packet, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER,
-        bootstrap, channel_read, channel_write, deadline_after, handle_close, handle_duplicate,
-        job_create, job_kill, log_write, ns, port_create, port_wait, quota_create, stream_read,
-        stream_write, wait_async,
+        bootstrap, channel_create, channel_read, channel_write, deadline_after, handle_close,
+        handle_duplicate, job_create, job_kill, log_write, ns, port_create, port_wait,
+        quota_create, stream_read, stream_write, wait_async,
     };
 
     const SECOND: u64 = 1_000_000_000;
@@ -73,6 +82,17 @@ mod program {
         for &h in handles {
             let _ = handle_close(h);
         }
+    }
+
+    /// The stamp the kernel puts on this process's messages (its uid and gid among them):
+    /// read from a message it sends itself through a fresh channel, as `own_pid` does.
+    fn own_stamp() -> Result<sumi_abi::Stamp, Error> {
+        let (a, b) = channel_create()?;
+        let mut info = MsgInfo::default();
+        let sent = channel_write(a, b"i", &[])
+            .and_then(|()| channel_read(b, &mut [0; 1], &mut [], &mut info));
+        close(&[a, b]);
+        sent.map(|()| info.stamp)
     }
 
     fn owned(h: Handle) -> OwnedHandle {
@@ -222,11 +242,15 @@ mod program {
             };
             let before = self.rescued.told();
             let mut told = before;
+            // Whether the first word was a message that does not decode (not a silent close).
+            let mut malformed = false;
             let gone = loop {
                 match read(h, &mut self.buf) {
                     Read::Message(bytes, handles) => {
                         close(&handles);
-                        told = told.after(&bytes);
+                        let next = told.after(&bytes);
+                        malformed |= told == Told::Waiting && next == Told::Lost;
+                        told = next;
                     }
                     Read::Empty => {
                         if wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, self.port, KEY_TOLD)
@@ -245,7 +269,12 @@ mod program {
                 told = told.closed();
             }
             if told != before {
-                self.tell(told, "init closed the hand-off without a word");
+                let why = if malformed {
+                    "init's hand-off message did not decode"
+                } else {
+                    "init closed the hand-off without a word"
+                };
+                self.tell(told, why);
             }
         }
 
@@ -494,8 +523,7 @@ mod program {
         fn view_for(&self, program: Program) -> Result<(Handle, Vec<String>), String> {
             let kept = view::keeps(program.access(), |dir| self.names_in(dir));
             let keep: Vec<&str> = kept.iter().map(String::as_str).collect();
-            let quota =
-                quota_create(view::VIEW_QUOTA_PAGES).map_err(|e| format!("quota: {e:?}"))?;
+            let quota = quota_create(VIEW_QUOTA_PAGES).map_err(|e| format!("quota: {e:?}"))?;
             ns::derive(self.view, &keep, &[], quota, deadline_after(NS_NS))
                 .map(|v| (v, kept))
                 .map_err(|s| format!("view: {}", StatusName(s)))
@@ -626,7 +654,8 @@ mod program {
             if let Some(c) = self.consoles.get_mut(&id) {
                 c.gate = Some(gate);
             }
-            self.say(LOG_INFO, format_args!("session {number} ended ({code:?})"));
+            let code = code.map_or_else(|| "no code".to_string(), |c| c.to_string());
+            self.say(LOG_INFO, format_args!("session {number} ended ({code})"));
             self.apply(id, acts);
         }
 
@@ -726,6 +755,29 @@ mod program {
             say(format_args!("a bootstrap handle is missing"));
             return ExitCode::from(1);
         };
+        // 6J-6b: the console serves only as the rescue identity, never as root or another.
+        match own_stamp() {
+            Ok(me) if session::is_rescue_identity(me.uid, me.gid) => {}
+            Ok(me) => {
+                let _ = log_write(
+                    log,
+                    LOG_ERROR,
+                    &format!(
+                        "runs as uid {} gid {}, not the rescue identity: no console",
+                        me.uid, me.gid
+                    ),
+                );
+                return ExitCode::from(4);
+            }
+            Err(e) => {
+                let _ = log_write(
+                    log,
+                    LOG_ERROR,
+                    &format!("cannot tell who it runs as ({e:?}): no console"),
+                );
+                return ExitCode::from(4);
+            }
+        }
         let told = boot.take(sumi_config::RESCUE_HANDOFF);
         let Ok(port) = port_create() else {
             say(format_args!("no port"));

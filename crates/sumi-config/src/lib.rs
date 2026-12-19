@@ -378,6 +378,45 @@ pub struct KeyLines {
     pub stop_wait: u32,
     pub raw_disk: u32,
     pub ns_optional: u32,
+    pub identity: u32,
+}
+
+/// Who a node's process acts as, when not as its supervisor (`identity`, KuraFS 6J-6b): one
+/// fixed identity per value, never an account's, so the configuration names no uid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeIdentity {
+    /// `identity = rescue`: the recovery console's own unprivileged identity (owner ruling of
+    /// 2026-12-19), uid `sumi_proto::rescue::RESCUE_UID`, gid `RESCUE_GID`, no supplementary
+    /// groups. [`rescue_stage`] requires it on [`RESCUE_LOGIN`] and allows it nowhere else.
+    Rescue,
+}
+
+impl NodeIdentity {
+    pub fn word(self) -> &'static str {
+        match self {
+            NodeIdentity::Rescue => "rescue",
+        }
+    }
+
+    pub fn uid(self) -> u32 {
+        match self {
+            NodeIdentity::Rescue => sumi_proto::rescue::RESCUE_UID,
+        }
+    }
+
+    /// Its primary group.
+    pub fn gid(self) -> u32 {
+        match self {
+            NodeIdentity::Rescue => sumi_proto::rescue::RESCUE_GID,
+        }
+    }
+
+    /// Its supplementary groups: none.
+    pub fn groups(self) -> &'static [u32] {
+        match self {
+            NodeIdentity::Rescue => &[],
+        }
+    }
 }
 
 /// Start policy for the optional windowd and appd services.
@@ -422,6 +461,12 @@ pub struct Node {
     /// everything but `/boot` this way, so that it appears when the rescue storage service or
     /// `ramfsd` never binds.
     pub ns_optional: Vec<String>,
+    /// `identity = rescue` (KuraFS 6J-6b): the identity its supervisor spawns it as, with the
+    /// identity authority, instead of the supervisor's own; `None` acts as its supervisor
+    /// does. Only `init` holds that authority, and only [`RESCUE_LOGIN`] in the rescue stage
+    /// takes the key ([`rescue_stage`]; every other check refuses it), so the programs the
+    /// recovery console starts inherit an identity that owns nothing on the pool.
+    pub identity: Option<NodeIdentity>,
     /// The bind scope it is given, as `ns_bind`.
     pub bind: Option<String>,
     /// `(node, path)` pairs. A service's `publish = /svc/x` is `("", "/svc/x")`; a driver's
@@ -528,10 +573,11 @@ enum Key {
     StopWait,
     RawDisk,
     NsOptional,
+    Identity,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 20] = [
+    const ALL: [(&'static str, Key); 21] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -552,6 +598,7 @@ impl Key {
         ("raw_disk", Key::RawDisk),
         ("stop_wait", Key::StopWait),
         ("ns_optional", Key::NsOptional),
+        ("identity", Key::Identity),
     ];
 
     fn from_word(word: &str) -> Option<Key> {
@@ -566,9 +613,10 @@ impl Key {
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
-            (Key::Desktop | Key::KeepReserve | Key::Storage | Key::NsOptional, k) => {
-                k == Kind::Service
-            }
+            (
+                Key::Desktop | Key::KeepReserve | Key::Storage | Key::NsOptional | Key::Identity,
+                k,
+            ) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
             (Key::Args | Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
@@ -932,6 +980,13 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             };
             lines.raw_disk = line;
         }
+        Key::Identity => {
+            node.identity = match value {
+                "rescue" => Some(NodeIdentity::Rescue),
+                _ => return Err(format!("bad identity \"{value}\" (rescue)")),
+            };
+            lines.identity = line;
+        }
     }
     Ok(())
 }
@@ -1140,7 +1195,9 @@ pub const RESCUE_ADDED: &[&str] = &["ramfsd", RESCUE_LOGIN, "console1"];
 /// stage's node that takes a console's session at [`LOGIN_NODE`], as `logind` does on a normal
 /// start, shows why the start went to rescue and starts the menu or the recovery shell on it.
 /// Physical console access is the authority (recovery contract "Entry and trust"): it asks for
-/// no password and holds no identity authority.
+/// no password and holds no identity authority. Since 6J-6b `init` spawns it as the recovery
+/// console's own unprivileged identity (`identity = rescue`, [`NodeIdentity::Rescue`]), which
+/// every program it starts inherits.
 pub const RESCUE_LOGIN: &str = "rescued";
 /// The bootstrap handle `init` gives each start of [`RESCUE_LOGIN`] (KuraFS 6J-6): a channel on
 /// which `init` writes the cause and access of the rescue (`sumi_proto::rescue::RescueBoot`).
@@ -1148,6 +1205,9 @@ pub const RESCUE_HANDOFF: &str = "rescue";
 /// Where a console hands its session over (consoles spec §12.2): `logind`'s node on a normal
 /// start, [`RESCUE_LOGIN`]'s in rescue.
 pub const LOGIN_NODE: &str = "/admin/login";
+/// The directory of the nodes only system services reach; [`RESCUE_LOGIN`]'s view keeps
+/// nothing at, in or above it (6J-6b).
+const ADMIN: &str = "/admin";
 
 /// The first stage and the rescue stage, checked together ([`rescue_stage`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1193,7 +1253,11 @@ impl Rescue {
 /// - [`LOGIN_NODE`] is published in the rescue stage only by [`RESCUE_LOGIN`], which publishes
 ///   it and nothing else (6J-6: a console hands its session to the recovery console alone);
 ///   every keep of [`RESCUE_LOGIN`]'s but `/boot` is in its `ns_optional`, so that the console
-///   starts when the rescue storage service or `ramfsd` never binds.
+///   starts when the rescue storage service or `ramfsd` never binds;
+/// - [`RESCUE_LOGIN`] takes `identity = rescue` ([`NodeIdentity::Rescue`]) and no grant but
+///   `job`, and no other node takes `identity` (6J-6b, owner ruling of 2026-12-19: `init`
+///   spawns the recovery console as its own unprivileged identity, and every program it starts
+///   inherits it; it holds no authority to act as anyone else).
 ///
 /// An error's line is the rescue stage's, but for a first-stage node's own rule.
 pub fn rescue_stage(first: &str, rescue: &str) -> Result<Rescue, ConfigError> {
@@ -1203,7 +1267,8 @@ pub fn rescue_stage(first: &str, rescue: &str) -> Result<Rescue, ConfigError> {
 /// The rescue stage's rules for one node (KuraFS 6J-6, invariant K-R4), `replaces` whether it
 /// replaces a first-stage node: no code authority; an added node takes no grant but `job`;
 /// [`LOGIN_NODE`] is [`RESCUE_LOGIN`]'s alone, and it publishes nothing else; its start waits
-/// for `/boot` alone.
+/// for `/boot` alone; it runs as [`NodeIdentity::Rescue`] with no grant but `job` (6J-6b),
+/// and no other node takes `identity`.
 fn check_rescue_node(node: &Node, replaces: bool) -> Result<(), ConfigError> {
     let grants = node.at(node.key_lines.grants);
     if node.grants.contains(&Grant::CodeAuthority) {
@@ -1250,10 +1315,57 @@ fn check_rescue_node(node: &Node, replaces: bool) -> Result<(), ConfigError> {
                 ),
             );
         }
+        // 6J-6b: nothing below `/admin` in its view, which every program it starts derives
+        // from; it reaches its own node only through its publish.
+        if let Some(k) = node
+            .ns
+            .iter()
+            .find(|k| inside(k, ADMIN) || inside(ADMIN, k))
+        {
+            return error(
+                node.at(node.key_lines.ns),
+                format!(
+                    "{RESCUE_LOGIN} keeps \"{k}\": its view holds nothing of {ADMIN}, and it \
+                     reaches {LOGIN_NODE} only through its own publish"
+                ),
+            );
+        }
     } else if login {
         return error(
             publish,
             format!("only {RESCUE_LOGIN} publishes {LOGIN_NODE} in the rescue stage"),
+        );
+    }
+    let identity = node.at(node.key_lines.identity);
+    if node.name == RESCUE_LOGIN && node.identity != Some(NodeIdentity::Rescue) {
+        return error(
+            identity,
+            format!(
+                "{RESCUE_LOGIN} takes identity = rescue: the recovery console runs as its own \
+                 unprivileged identity, never as init's"
+            ),
+        );
+    }
+    if node.name != RESCUE_LOGIN && node.identity.is_some() {
+        return error(
+            identity,
+            format!(
+                "\"{}\" takes identity: in the rescue stage only {RESCUE_LOGIN} does",
+                node.name
+            ),
+        );
+    }
+    // A node spawned with an identity holds no authority: with one it could act as another.
+    if node.identity.is_some()
+        && let Some(g) = node.grants.iter().find(|&&g| g != Grant::Job)
+    {
+        return error(
+            grants,
+            format!(
+                "\"{}\" takes identity and grant {}: a node with an identity takes job alone",
+                node.name,
+                g.word()
+            ),
         );
     }
     Ok(())
@@ -1488,25 +1600,35 @@ impl Config {
     /// `second_from` on are the second stage's, whose programs may also lie below [`SYS`] and
     /// whose parents are `init` or a supervisor of their own stage. `second_sys`: whether the
     /// second stage's programs may lie below [`SYS`] ([`two_stage`]: yes; [`rescue_stage`]: no,
-    /// rescue runs with no installed system). `second_optional`: whether the second stage's
-    /// nodes may take `ns_optional` ([`rescue_stage`] alone, KuraFS 6J-6: no other start goes on
-    /// without what its view names).
+    /// rescue runs with no installed system). `second_rescue`: whether the second stage is the
+    /// rescue stage ([`rescue_stage`] alone), whose nodes may take `ns_optional` (KuraFS 6J-6:
+    /// no other start goes on without what its view names) and `identity` (6J-6b: no other
+    /// node is spawned as anyone but its supervisor).
     fn check_stages(
         &self,
         root_scope: &str,
         second_from: usize,
         second_sys: bool,
-        second_optional: bool,
+        second_rescue: bool,
     ) -> Result<(), ConfigError> {
         let disk_holder = self.nodes.iter().any(|n| n.name == DISK_HOLDER);
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
             check_name(node, earlier)?;
-            if !node.ns_optional.is_empty() && !(second_optional && at >= second_from) {
+            let rescue = second_rescue && at >= second_from;
+            if !node.ns_optional.is_empty() && !rescue {
                 return error(
                     node.at(node.key_lines.ns_optional),
                     "ns_optional is for the rescue stage alone: every other start waits for \
                      what its view names"
+                        .to_string(),
+                );
+            }
+            if node.identity.is_some() && !rescue {
+                return error(
+                    node.at(node.key_lines.identity),
+                    "identity is for the rescue stage alone: every other node acts as its \
+                     supervisor"
                         .to_string(),
                 );
             }

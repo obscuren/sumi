@@ -25,6 +25,8 @@
 //!   `UNAVAILABLE` (starting or restarting, KuraFS 6J-5b), within the step's bound.
 //! - **The keep wait:** [`missing_keeps`] says which path a node's view keeps is not bound yet,
 //!   from its parent's listing (phase 10 stage 4, R85); `sumi-rt` waits until there is none.
+//! - **The identity:** [`spawn_identity`] says who a node's process is spawned as: its
+//!   supervisor's identity, or the fixed one its `identity` names (KuraFS 6J-6b).
 //! - **`Busy`:** [`BusyRetry`] paces the device manager's retries of a create call whose
 //!   resource the previous driver instance still holds (50 ms, doubling, for up to 2 s).
 //!
@@ -48,6 +50,7 @@ pub mod latch;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use sumi_abi::{MAX_GROUPS, SpawnIdentity};
 pub use sumi_config::Restart;
 use sumi_proto::{Status, UNAVAILABLE};
 
@@ -75,6 +78,42 @@ pub fn after_packet(awaited: bool, now: u64, deadline: u64) -> AfterPacket {
     } else {
         AfterPacket::Serve
     }
+}
+
+/// A node with an `identity` whose supervisor holds no identity authority: it is not started
+/// ([`spawn_identity`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoAuthority;
+
+/// The identity a node's process is spawned as (KuraFS 6J-6b), `identity` the node's
+/// `identity` and `authority` its supervisor's identity-authority handle, if it holds one
+/// (`init` alone does). `Ok(None)` for no `identity`: the child acts as its supervisor does
+/// (a null `SpawnArgs::identity`), whatever the supervisor holds. Otherwise the identity's
+/// fixed uid, gid and groups, spawned with `authority`, or [`NoAuthority`] without one: the
+/// node is then not started at all, never started as its supervisor instead.
+///
+/// The authority goes only into the spawn's identity, never into the child's handles, so a
+/// child started this way holds no authority to spawn as anyone else: what it starts acts as
+/// it (`rescued` and the recovery console's programs, owner ruling of 2026-12-19).
+pub fn spawn_identity(
+    identity: Option<sumi_config::NodeIdentity>,
+    authority: Option<u64>,
+) -> Result<Option<SpawnIdentity>, NoAuthority> {
+    let Some(identity) = identity else {
+        return Ok(None);
+    };
+    let authority = authority.ok_or(NoAuthority)?;
+    let mut groups = [0u32; MAX_GROUPS];
+    let own = identity.groups();
+    let n = own.len().min(MAX_GROUPS);
+    groups[..n].copy_from_slice(&own[..n]);
+    Ok(Some(SpawnIdentity {
+        authority,
+        uid: identity.uid(),
+        gid: identity.gid(),
+        ngroups: n as u32,
+        groups,
+    }))
 }
 
 /// The keep wait (phase 10 stage 4, R85): of a node's kept paths (`keeps`), the first that is

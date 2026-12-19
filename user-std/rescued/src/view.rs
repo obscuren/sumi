@@ -11,6 +11,9 @@
 //!   none of it;
 //! - never a raw device: no path at, below or above `/dev/blk0`. `rescued`'s own view keeps
 //!   none either (`sumi_config`'s K10 rule), so this list is the second fence.
+//! - never a path at or below `/admin`: `rescued`'s own view keeps none (`sumi_config`'s
+//!   `check_rescue_node`, 6J-6b), so the programs reach the login node only through the
+//!   console's session, which `rescued`'s publish took.
 
 use sumi_config::{RAW_DISK, RESCUE_NODES, RESCUE_POOL, STORAGE_NODE_NAME};
 use sumi_rescue::Access;
@@ -21,8 +24,6 @@ pub const BOOT: &str = "/boot";
 pub const TMP: &str = "/tmp";
 /// The clock, when its driver is bound.
 pub const CLOCK: &str = "/dev/rtc0";
-/// The deposit a view takes (as a session's, `sumi_config::session_view::VIEW_QUOTA_PAGES`).
-pub const VIEW_QUOTA_PAGES: u64 = 16;
 
 /// The pool's tree below `/pool`: `kurafsd rescue`'s nodes but the storage node.
 pub fn pool_paths() -> Vec<String> {

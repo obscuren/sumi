@@ -67,16 +67,17 @@ pub enum Confirmation {
     Typed,
 }
 
-/// What anyone at the physical console can read, said before browsing (contract, "Entry and
-/// trust"), as it is served today (KuraFS 6J-6): the console's programs run as root (uid 0,
-/// the system account `init`'s children run as), and the rescue storage service applies each
-/// file's owner and mode as for anyone else, with no special uid. So root's home folder
-/// (`home/root`, root's own) and every file root owns or everyone may read can be read; other
-/// people's home folders (each `0700`, its owner's) and their private files cannot, and
-/// service storage is not served at all. The contract's passwordless read of every safely
-/// readable volume, private files and service storage included, needs a narrow recovery-read
-/// capability (never a gate on uid 0); this text changes with it.
-pub const CONSOLE_ACCESS: &str = "Anyone at this console can read, without a password, what root (the system account) may read on the disk: root's home folder, root's own files and files open to everyone. Other people's home folders, their private files and service data cannot be read here yet.";
+/// What anyone at the physical console can read, said before browsing and before the shell
+/// (contract, "Entry and trust"), as it is served (KuraFS 6J-6b): the console's programs run
+/// as its own unprivileged identity (`sumi_proto::rescue::RESCUE_UID`, owner ruling of
+/// 2026-12-19), which owns no file and is in no account's group, and the rescue storage service
+/// applies each file's owner and mode as for anyone, with no special uid. So without a
+/// password the console reads only files open to everyone; home folders (each `0700`, its
+/// owner's), private files and service data cannot be read (no service volume is served at
+/// all). The contract's passwordless read of private files and service storage is a later
+/// step with its own narrow recovery-read permission (never a gate on uid 0); this text
+/// changes with it.
+pub const CONSOLE_ACCESS: &str = "Anyone at this console can read, without a password, only files open to everyone. Home folders, private files and service data cannot be read here.";
 
 impl Action {
     /// Every action, in menu order: by group, then as the contract lists them.
