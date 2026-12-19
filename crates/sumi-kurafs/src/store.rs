@@ -28,6 +28,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 mod rewrite;
+mod salvage;
 pub(crate) use rewrite::Rewrite;
 
 /// The pool's disk, its chunks and their allocation state.

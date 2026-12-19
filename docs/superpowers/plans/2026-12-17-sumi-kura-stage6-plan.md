@@ -572,6 +572,53 @@ console without a full scan, installed system, network or credentials.
   damage report pairing, interrupted copies, bulk continuation and failure
   to write the report. Compare source bytes before and after export.
 
+6K-2 salvage read (recovery spec "Export and partial recovery"; K-I1;
+numbered after the planned 6K-1, a second block device for the rescue
+stage, not yet built):
+`Pool::read_salvage` and its snapshot twin `Pool::snapshot_read_salvage`
+(`data/salvage.rs`) fill the buffer and answer a `Salvage` for the range
+read: `len`, and sorted, merged `verified`, `unreadable` and `holes` byte
+ranges that together cover exactly the bytes read, plus each
+`DamagedUnit` whole (its extent's file range, `whole_extent` when one
+checksum covers more than one block, and `Checksum`, `Unreadable` or
+`Decode`). Data damage never fails the call: a bad copy falls back to its
+twin; with no good copy the extent's bytes in the read are unreadable and read
+as zeros, and its damaged unit is the whole extent (a bad BIG extent is
+reported as all 128 KiB, even past the read); an item that
+does not decode marks every byte it could map (to the next item, at most a
+window where a BIG extent could start, else one block), and overlapping
+extents mark the later one. Holes (sparse ranges, bytes past an inline
+item) stay holes; inline data and dirty pages count as verified. Errors
+stay as `read` answers them: `Failed` (live reads only, as `snapshot_read`
+checks none), `NotFound`, `IsDir`, `Invalid`, a stale reader, damage to the
+inode or the tree nodes holding the file's items, and a lost device
+(`Disk(Gone)`, the twin not tried, as a check does). A disk error on every
+copy of one extent is local damage (`Unreadable`), where `read` fails with
+the disk's error. No repair, no evidence, no write: blocks go through
+`Store::salvage` (`store/salvage.rs`), which has no side effects, and the
+metadata lookups run under `Pool::hold_quiet` (`integrity/read_only.rs`,
+the guard `Pool::integrity` and `file_evidence` already used, moved there),
+the store held read-only and not observing, both switches restored on
+every return. A metadata node read under the hold stays cached, so its bad
+copy is queued only once the node leaves the cache and an ordinary read
+meets it, or a scrub finds it. Tests: engine `tests::salvage` (14 tests,
+twin fallback, whole-extent marks, mixed extents, inline and dirty data,
+holes, end of file, snapshot reader, read-only mount, a writable pool's
+disk attempts, the error classes (symlink, stale reader, both metadata
+copies bad), bad items, the switches restored on success and error on a
+writable pool, a read-only pool without the opt-in and an observing
+mount, offsets near the top of the range); 20 mutants (a queued repair, per-block
+marks, holes as damage, recorded evidence, no read-only hold, a lost
+device as damage, no stopped-pool check, inline as a hole, unzeroed
+damage, a live view for the snapshot twin, dirty pages ignored, the
+whole-extent flag, units before the read, overlap accepted, no twin
+fallback, swapped switches on restore, no restore after an error, no
+restore at all, two unsaturated bounds) all fail it. An inline item over
+`INLINE_MAX` cannot be built: no node that decodes holds a value over
+`VALUE_MAX`, which equals it, so that branch stays defensive, as in
+`read`. The export itself, its `.partial` artifact and
+`.damage.txt` report are still to come.
+
 Exit with both destination formats independently readable and no incomplete
 artifact advertised as a verified file.
 

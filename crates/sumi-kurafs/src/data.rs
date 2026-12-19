@@ -73,6 +73,8 @@
 //! released: it leaks (the check finds it), and the pool goes on.
 
 mod replace;
+mod salvage;
+pub use salvage::{DamagedUnit, Salvage};
 
 use crate::Event;
 use crate::allocator::{Need, Purpose};

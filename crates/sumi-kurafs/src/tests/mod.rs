@@ -14,6 +14,8 @@ mod pool;
 mod recovery;
 mod repair_authority;
 mod repair_worker;
+#[cfg(feature = "stage6-fixtures")]
+mod salvage;
 mod snapshot;
 mod soak;
 mod space;

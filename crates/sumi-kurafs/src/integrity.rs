@@ -36,6 +36,7 @@ pub(crate) use fault::NO_ROOM as FAULT_NO_ROOM;
 #[cfg(all(test, feature = "stage6-fixtures"))]
 pub(crate) use unsaved::NO_ROOM as UNSAVED_NO_ROOM;
 mod read_only;
+pub(crate) use read_only::Quiet;
 mod record;
 mod repair;
 mod retire;

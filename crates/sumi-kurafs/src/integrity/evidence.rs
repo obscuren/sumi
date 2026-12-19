@@ -7,7 +7,7 @@
 //! whatever the rule says. Restore candidates are a bounded hint found by
 //! the opener's saved relative path: a path grants no access, and every
 //! step is checked again under the caller's current rights.
-use super::{Detail, IntegrityRecord, Verified};
+use super::{Detail, IntegrityRecord, Quiet, Verified};
 use crate::{Disk, Error, FileRange, Guid, ObjId, ObjKind, Pool, Stat, VolId, format::STAGE6};
 use alloc::vec::Vec;
 
@@ -43,42 +43,17 @@ pub const HINT_COMPONENTS: usize = 8;
 /// caller has to each, so a page never walks an unbounded history.
 pub const RECENT: usize = 32;
 
-// Holds the store read-only, and not observing, for the whole resolution,
-// then restores both: resolving evidence records none, even on a read-only
-// mount that keeps its findings in memory (6I-10).
-struct Metadata<'a, D: Disk> {
-    pool: &'a mut Pool<D>,
-    read_only: bool,
-    observing: bool,
-}
-
-impl<D: Disk> Drop for Metadata<'_, D> {
-    fn drop(&mut self) {
-        self.pool.store.set_read_only(self.read_only);
-        self.pool.store.set_observing(self.observing);
-    }
-}
-
+// The whole resolution runs under `Pool::hold_quiet` (read_only.rs):
+// resolving evidence records none, even on a read-only mount that keeps its
+// findings in memory (6I-10).
 impl<D: Disk> Pool<D> {
-    fn evidence_metadata(&mut self) -> Metadata<'_, D> {
-        let read_only = self.store.is_read_only();
-        let observing = self.store.observing();
-        self.store.set_read_only(true);
-        self.store.set_observing(false);
-        Metadata {
-            pool: self,
-            read_only,
-            observing,
-        }
-    }
-
     /// Read private evidence for the live file only. Resolve its current
     /// identity through metadata with the store held read-only, so a bad
     /// metadata copy found here queues no repair. Never read file
     /// contents or walk history. The caller combines this with the
     /// volume's [`copy_policy`](Pool::copy_policy) for expected copies.
     pub fn integrity(&mut self, vol: VolId, obj: ObjId) -> Result<IntegrityRecord, Error> {
-        let metadata = self.evidence_metadata();
+        let metadata = self.hold_quiet();
         let stat = metadata.pool.stat(vol, obj)?;
         metadata.record(vol, obj, stat)
     }
@@ -101,7 +76,7 @@ impl<D: Disk> Pool<D> {
             return Ok(None);
         }
         let history = volume.kind == crate::VolumeKind::File;
-        let mut metadata = self.evidence_metadata();
+        let mut metadata = self.hold_quiet();
         let stat = metadata.pool.stat(vol, obj)?;
         if stat.kind != ObjKind::File || !allowed(stat, Access::ReadFile) {
             return Ok(None);
@@ -160,7 +135,7 @@ impl<D: Disk> Pool<D> {
     }
 }
 
-impl<D: Disk> Metadata<'_, D> {
+impl<D: Disk> Quiet<'_, D> {
     /// Whether `path` reaches `obj` from the volume root, live or in the
     /// saved cut `reader`, with every step allowed now.
     fn visible(
@@ -225,7 +200,7 @@ impl<D: Disk> Metadata<'_, D> {
             snapshot: None,
         };
         let dirty = !STAGE6
-            || self.read_only
+            || self.was_read_only()
             || self.pool.policy.preview
             || volume.tree.is_dirty()
             || volume.data.contains_key(&obj.0);

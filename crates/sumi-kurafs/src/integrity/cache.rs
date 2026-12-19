@@ -69,6 +69,7 @@ impl Marks {
 }
 
 #[derive(Default, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Cache {
     rows: BTreeMap<Key, IntegrityRecord>,
     /// Opened over existing storage: earlier evidence is gone, apart

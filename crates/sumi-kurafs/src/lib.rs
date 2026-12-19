@@ -77,6 +77,7 @@ mod volume;
 mod tests;
 
 pub use check::{CheckReport, CheckSteps, DamagedItem, FileRange, ReplicaFinding};
+pub use data::{DamagedUnit, Salvage};
 pub use dir::{DirEntry, DirPage};
 pub use disk::{Disk, DiskError, Partition};
 pub use format::history::{Guid, Kind as SnapshotKind};
