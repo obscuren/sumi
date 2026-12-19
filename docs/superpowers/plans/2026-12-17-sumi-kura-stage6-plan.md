@@ -1109,11 +1109,137 @@ boundary is `OpenError::Ineligible` before any tree is read or anything
 written (the ledger and both record copies are read to find the boundary); read-only `open_at` stays for preview. The purge scratch
 region now starts above block 77. Existing development pools must be
 recreated by the owner (phase 10 follow-ups). Left for later 6L steps:
-xtask does not yet set the default system or the boundary (6M owns
-provisioning); `remove_volume` does not yet protect the default or trial
-volume; the boot supervisor, `kura system keep` and the rescue action
-do not call the API yet; trial eligibility (schema and architecture
-compatibility) is not checked by the engine.
+xtask does not yet set the boundary (6M owns provisioning; the default
+system is set since 6L-2); the boot supervisor, `kura system keep` and
+the rescue action do not call the API yet; trial eligibility (schema and
+architecture compatibility) is not checked by the engine. Since 6L-2
+`remove_volume` keeps the default and trial volumes.
+
+**6L-2 (engine and xtask, built).** Retained sealed system volumes (ruling
+Q11; recovery spec "Selections across rewind"; format "Retained systems
+(6L-2)"; invariant K-L2). *Names.* The first system keeps the name `sys`
+(`NAMED_SYSTEM`); a system staged next to it is `system/` and its uuid in
+32 lowercase hex (`staged_system_name`, `staged_system_uuid`). Names never
+change (the engine has no volume rename, and a rename would live in a
+rewindable tree); the record's pointers alone say which system is the
+default, so after a promotion `sys` is only a name. *Resolution.*
+`Pool::system_to_serve(started_trial)`: the trial this start consumed
+(`Some(&StartedTrial)`, the token `consume_trial` returns, neither `Clone`
+nor `Copy` and made only in the crate, which must still be the record's
+consumed trial, else `NotTheTrial`), else the default pointer, else, with
+no default set, the volume named `sys` whatever the provisioning state
+(`NAMED_SYSTEM`, which `sumi_kurafs_serve::SYS_VOLUME` and xtask reuse).
+The rule that applies must name the one live, committed, attached sealed
+volume with that uuid (for the named rule `sys`'s own uuid), else
+`SystemError::Missing` or `Unusable` (two live volumes with one uuid
+included, by pointer or by name), and no later rule is tried; `NoSystem`, `NoRecord` and
+`Pool(Failed)` complete the set. No disk access. *Protection.*
+`remove_volume` answers `Busy`, writing nothing, for the default, an armed
+or consumed trial, and (no default set) the sealed `sys`. *Rewind.* A
+writable `open_at` below the newest root is `OpenError::Ineligible`, before
+anything is written, when the root lacks the default system as a committed
+sealed volume, missing or unusable alike, checked before the stale-copy
+repair and the reconciliation (read-only `open_at` of it answers `Missing`
+or `Unusable` from `system_to_serve`, for the preview; `rewind_eligible`
+checks only the Q13 boundary; `Pool::rewind_refusal` on a read-only
+`open_at` of the target previews both reasons, `RewindRefusal {
+before_provisioning, default_system }`, while the open answers
+`Ineligible` for either; the writable-only `Unsupported` refusal of unknown
+`ro_compat` bits is not previewed); on a pool with a default, a root below
+the newest can be opened writably only if it is at or above the Q13
+boundary and some uuid names a committed sealed system in both it and the
+newest root, as `set_default_system` and `promote_trial` accept only a
+system of the newest root: necessary, not sufficient, since the uuid must
+be the default when the open runs (a root holding the current default is
+reachable even with a trial armed, which the open disarms although
+`set_default_system` is `Busy`; else `set_default_system` can name it with
+no trial armed and other than the consumed trial, and `promote_trial` can
+make a consumed trial both roots hold the default), so with fresh uuids a
+root is lost to writable opens once the last system it holds, such as a
+promoted trial's predecessor, is removed from the newest root; a pool with
+no default follows the `sys` rule: only the boundary refuses and the
+rewound root's `sys` is served (`NoSystem` if it has none); otherwise,
+after the stale copies are repaired and before any slot is dropped, an armed trial is disarmed and a
+consumed trial whose system the root lacks is cleared, through the 6L-1
+write order (guards and both copies checked, 77 then N−78, each read back).
+A cut before the slots go leaves the newest root with the trial disarmed;
+`sealed_system` (arm, default, promote) now refuses ambiguous and detached
+volumes too. *xtask.* `make_image` names `sys` the default after its commit
+(generation 2). `kura::stage_system` writes a new sealed system from a
+`SysFile` list next to the current one, all or nothing (one commit, no
+retries, no clones; every check and write before its one commit, so any
+error commits nothing; the old after-commit "record unchanged" check is
+gone, as nothing staging calls writes the record), touching neither `sys`,
+another volume nor the record; no command calls it yet. `sync_sys` and `refresh_sys` write `sys` in place
+only while no trial is armed or consumed and `sys` is the served system
+(the default, or by name with none): else `refresh_sys` is `Unsafe` before
+any write and `sync_sys` an error. Tests: engine `pool::system::tests` (18:
+names, the resolution order on writable and read-only pools, every
+fail-closed case, no-default resolution, remove protection, rewind disarm
+for a trial armed at and after the target, consumed trial kept or cleared,
+refused target and its preview, a refused target with an armed trial to
+disarm and one holding an unusable volume with the default's uuid, both
+writing nothing, the rewind's write order, every cut through
+a rewind, refused record writes, a no-default `sys` sharing its uuid,
+a trial served only for its own start's token (stale, replaced and
+foreign tokens refused), the rewind preview agreeing with the writable
+open on every root, the newest root's default unchecked, the preview
+agreeing root by root with the writable open (`Ineligible` exactly when it
+names a refusal, success otherwise) on five more histories (no default, a
+root with no system, an unusable default, an armed trial whose default the
+target lacks, provisioned at the newest root), and a token kept in one
+process serving its trial across a reopen while the record says
+`Consumed`, the documented gap below), the four
+`compile_fail` `StartedTrial` doctests and one that reads a token; xtask `kura::system_tests` (3: staging
+leaves the record, the served system and every other volume's bytes and
+metadata unchanged; a failed staging commits nothing; the host never
+rewrites `sys` while a trial is armed or consumed or another system is the
+default) and `make_image_writes_a_clean_pool_with_the_system_volumes` (a
+default); three older xtask tests now make their no-`sys` and file-`sys`
+pools directly (`stage3_image_with`) instead of removing the protected
+`sys`. 31 mutants (an unchecked given trial, a record-only trial rule, a
+trial or default falling back, kind, commitment, detachment and uniqueness
+dropped from the volume check, the named rule unchecked, a failed pool
+answered, the trial, consumed trial, default or no-default `sys`
+unprotected, the check skipped, an armed trial kept or every or no consumed
+trial cleared on rewind, the record written after the slots, a missing
+default allowed or no default refused, the default check moved after the
+repair and reconciliation, only a missing (not an unusable) default refused, every writable open reconciling, the
+reconcile error ignored, the host guard blind to an armed trial, a
+consumed trial or another default, no default from `make_image`, a staging with retries, a staging
+into `sys`), and 11 more after the spec and quality reviews (the token check
+dropped, the token ignored for a record-only trial, `StartedTrial` made
+`Clone + Copy`, its constructor public, the named rule without the uuid
+uniqueness check, the preview checking the newest root, ignoring the
+boundary or ignoring the default, a staging that commits before its files,
+commits what it wrote on an error, or checks its list after making the
+volume), 42 in all, fail them. Rulings for the owner: the ten in K-L2's
+"Rulings the owner has not yet seen" (2, 6 and 10 among them: fail closed;
+the record before the slots; `sys` served with no default whatever the
+provisioning state, which lets a name in a rewindable tree choose the
+system); the format spec's "Retained systems (6L-2)" marks rulings 1–7, 9
+and 10 pending, and ruling 8 (the host refresh refusal), which concerns
+only xtask, lives in K-L2's Host bullet and its rulings list. Not built:
+`kurafsd` serving the resolved system (6L-2b, after the parallel kurafsd
+work lands; it still serves `sys` by name; 6L-2b must also define how the
+per-boot answer survives a `kurafsd` restart, as dispd's once-per-boot
+Shift latch does, since the `StartedTrial` token lives only in the process
+that consumed the trial: `a_token_kept_in_one_process_serves_its_trial_across_a_reopen`
+pins that a kept token serves across a reopen while a process without it
+gets the default); `kura system keep`, the rescue
+action and the trial boot (6L-3); a disarm/discard operation for an armed
+or consumed trial (6L-3; until then no operation other than a writable
+rewind to a root that holds the default disarms an armed trial, a failed
+trial blocks the host refresh of `sys` until a new trial replaces it or it
+is kept, and an armed trial plus a rewind target without the default
+leaves the operator stuck: the default check refuses before the
+reconciliation would disarm, `set_default_system` refuses while a trial is
+armed, so the ways out are a start that consumes the trial or a writable
+rewind to an intermediate root that holds the default, which disarms it at
+the cost of discarding the history above that root; latent until 6L-3
+arms anything); a command that stages
+(`stage_system` has no caller); run disks made before 6L-2 keep no default
+and are served `sys` by name until recreated.
 
 Exit when trial failure leaves the prior default available and no rewind
 can reintroduce a purged or ineligible root.

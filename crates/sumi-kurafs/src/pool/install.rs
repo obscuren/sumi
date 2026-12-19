@@ -7,10 +7,11 @@
 //! fresh open decides which copy survived, and both answers are whole.
 //! Consuming a trial returns only after both copies say `Consumed`, so a
 //! boot supervisor that hands off after it can never start the trial twice.
+use super::system::{Fault, StartedTrial};
 use super::{Disk, Error, Pool, STAGE6, checked_header};
 use crate::format::install::{InstallRecord, Place, Selected, TrialState, select};
 use crate::format::{Label, history::Guid};
-use crate::{BLOCK, Damage, DamageKind, DiskError, Event, OpenError, VolumeKind};
+use crate::{BLOCK, Damage, DamageKind, DiskError, Event, OpenError};
 
 fn place(label: &Label) -> Place {
     Place {
@@ -61,9 +62,14 @@ impl<D: Disk> Pool<D> {
         self.install
     }
 
-    /// Whether a writable rewind to `commit` is allowed by the record: a
-    /// root older than provisioning completion is not (owner ruling Q13).
-    /// The ring's own rules (`NoSuchRoot`) still apply on top.
+    /// Whether `commit` is at or past the record's provisioning boundary: a
+    /// writable rewind to a root older than provisioning completion is
+    /// refused (owner ruling Q13). This is the boundary check alone, not
+    /// the whole answer: a writable `open_at` also refuses a root that does
+    /// not hold the record's default system as a committed sealed volume
+    /// (6L-2, `rewind_keeps_default`), and the ring's own rules
+    /// (`NoSuchRoot`) apply on top. A rewind preview asks
+    /// `rewind_refusal` on a read-only open of that root, which checks both.
     pub fn rewind_eligible(&self, commit: u64) -> bool {
         self.install
             .and_then(|r| r.provisioned)
@@ -89,19 +95,20 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
-    /// The live sealed volume named `system`, committed in the newest root.
+    /// The one live sealed volume with uuid `system`, committed in the
+    /// newest root and attached (`system::Pool::system_volume`): `NotFound`
+    /// if no live volume has it, `Invalid` for anything else.
     fn sealed_system(&self, system: Guid) -> Result<(), Error> {
-        let found = self.vols.live.values().find(|v| v.uuid == system);
-        match found {
-            Some(v) if v.kind == VolumeKind::Sealed && v.disk_root.is_some() => Ok(()),
-            Some(_) => Err(Error::Invalid),
-            None => Err(Error::NotFound),
+        match self.system_volume(system) {
+            Ok(_) => Ok(()),
+            Err(Fault::Missing) => Err(Error::NotFound),
+            Err(Fault::Unusable) => Err(Error::Invalid),
         }
     }
 
     /// Every check that can refuse comes before the first write; a refusal
     /// leaves the pool and both copies as they were.
-    fn publish_install(
+    pub(super) fn publish_install(
         &mut self,
         change: impl FnOnce(&InstallRecord) -> Result<InstallRecord, Error>,
     ) -> Result<InstallRecord, Error> {
@@ -207,9 +214,10 @@ impl<D: Disk> Pool<D> {
 
     /// Before serving a start: an armed trial becomes consumed on disk
     /// (both copies flushed and read back) and its system is returned, to
-    /// be booted once. `None` when nothing is armed; nothing is written.
-    /// An error means the trial must not be started.
-    pub fn consume_trial(&mut self) -> Result<Option<Guid>, Error> {
+    /// be booted once, as a [`StartedTrial`] for this start's
+    /// `system_to_serve` (6L-2). `None` when nothing is armed; nothing is
+    /// written. An error means the trial must not be started.
+    pub fn consume_trial(&mut self) -> Result<Option<StartedTrial>, Error> {
         self.writable()?;
         let record = self.install.ok_or(Error::Invalid)?;
         let TrialState::Armed(system) = record.trial else {
@@ -221,7 +229,7 @@ impl<D: Disk> Pool<D> {
                 ..*r
             })
         })?;
-        Ok(Some(system))
+        Ok(Some(StartedTrial::new(system)))
     }
 
     /// Keep the consumed trial (`kura system keep`, or the rescue action):

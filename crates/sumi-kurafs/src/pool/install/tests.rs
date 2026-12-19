@@ -7,7 +7,7 @@ use crate::format::history::fence_blocks;
 use crate::format::install::INSTALL_INCOMPAT;
 use crate::ring::{COPIES, RING_SLOTS, slot_block};
 use crate::sim::{Attempt, Rng, SimDisk};
-use crate::{FormatOptions, MIN_POOL_BYTES, Mode, Owner};
+use crate::{FormatOptions, MIN_POOL_BYTES, Mode, Owner, VolumeKind};
 use alloc::{format, vec::Vec};
 
 const PAGE: u64 = BLOCK as u64;
@@ -53,6 +53,11 @@ fn systems() -> P {
     assert_eq!(p.commit(S), Ok(1));
     p.set_default_system(SYS).unwrap();
     p
+}
+
+/// `consume_trial`'s answer as the trial's uuid.
+fn consume<D: Disk>(p: &mut Pool<D>) -> Result<Option<Guid>, Error> {
+    p.consume_trial().map(|t| t.map(|t| t.uuid()))
 }
 
 fn copies() -> [u64; 2] {
@@ -280,7 +285,7 @@ fn armed_to_consumed_survives_a_crash_and_never_starts_twice() {
     let mut p = systems();
     p.arm_trial(TRY).unwrap();
     assert_eq!(p.install_record().unwrap().trial, TrialState::Armed(TRY));
-    assert_eq!(p.consume_trial(), Ok(Some(TRY)));
+    assert_eq!(consume(&mut p), Ok(Some(TRY)));
     let d = p.into_disk();
     for seed in 0..8 {
         let mut q = Pool::open(d.power_cut(&mut Rng::new(seed)), Mode::ReadWrite).unwrap();
@@ -288,7 +293,7 @@ fn armed_to_consumed_survives_a_crash_and_never_starts_twice() {
         assert_eq!(r.trial, TrialState::Consumed(TRY));
         assert_eq!(r.default_system, Some(SYS));
         q.disk_mut().start_attempts();
-        assert_eq!(q.consume_trial(), Ok(None));
+        assert_eq!(consume(&mut q), Ok(None));
         assert_eq!(writes(q.disk_mut()), 0);
     }
 }
@@ -319,7 +324,7 @@ fn a_cut_at_any_write_of_a_change_leaves_one_whole_answer() {
             } else {
                 q.disk_mut().arm_cut_after(case);
             }
-            let result = q.consume_trial();
+            let result = consume(&mut q);
             assert_eq!(result.is_ok(), case == 2, "case {case}");
             assert_eq!(q.is_failed(), result.is_err());
             if result.is_err() {
@@ -371,7 +376,7 @@ fn a_change_checks_then_writes_each_copy_in_order_and_reads_it_back() {
     let [a, b] = copies().map(|at| at * PAGE);
     let mut q = Pool::open(SimDisk::from_image(image), Mode::ReadWrite).unwrap();
     q.disk_mut().start_attempts();
-    assert_eq!(q.consume_trial(), Ok(Some(TRY)));
+    assert_eq!(consume(&mut q), Ok(Some(TRY)));
     let attempts = q.disk_mut().take_attempts();
     // The label and guards first (reads only), then exactly this.
     let first_copy = attempts
@@ -408,7 +413,7 @@ fn a_refused_write_fails_the_pool_and_the_next_open_decides() {
     for (which, want) in [(0, armed), (1, consumed)] {
         let mut q = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadWrite).unwrap();
         q.disk_mut().fail_writes(copies()[which] * PAGE, PAGE);
-        assert_eq!(q.consume_trial(), Err(Error::Disk(DiskError::Io)));
+        assert_eq!(consume(&mut q), Err(Error::Disk(DiskError::Io)));
         assert!(q.is_failed());
         assert_eq!(q.arm_trial(TRY), Err(Error::Failed));
         let durable = q.into_disk().image().to_vec();
@@ -442,7 +447,7 @@ fn a_changed_copy_guard_or_exhausted_generation_refuses_before_writing() {
             }
         }
         q.disk_mut().start_attempts();
-        assert_eq!(q.consume_trial(), Err(Error::ReadOnly), "case {case}");
+        assert_eq!(consume(&mut q), Err(Error::ReadOnly), "case {case}");
         assert_eq!(writes(q.disk_mut()), 0);
         assert!(!q.is_failed());
     }
@@ -463,7 +468,7 @@ fn trial_and_default_rules_refuse_without_writing() {
     assert_eq!(p.set_default_system(TRY), Err(Error::NotFound));
     assert_eq!(p.arm_trial(SYS), Err(Error::NotFound));
     assert_eq!(p.promote_trial(), Err(Error::Invalid));
-    assert_eq!(p.consume_trial(), Ok(None));
+    assert_eq!(consume(&mut p), Ok(None));
     assert_eq!(writes(p.disk_mut()), 0);
     p.create_volume("sys-next", TRY, VolumeKind::Sealed, ROOT, 1)
         .unwrap();
@@ -478,7 +483,7 @@ fn trial_and_default_rules_refuse_without_writing() {
     assert_eq!(p.set_default_system(SYS), Err(Error::Busy));
     assert_eq!(p.promote_trial(), Err(Error::Invalid));
     assert_eq!(writes(p.disk_mut()), 0);
-    assert_eq!(p.consume_trial(), Ok(Some(TRY)));
+    assert_eq!(consume(&mut p), Ok(Some(TRY)));
     assert_eq!(p.set_default_system(TRY), Err(Error::Busy));
     assert_eq!(p.promote_trial(), Ok(TRY));
     let r = p.install_record().unwrap();
@@ -489,11 +494,11 @@ fn trial_and_default_rules_refuse_without_writing() {
     assert_eq!(r.install, INSTALL);
     // A consumed trial can be replaced by a new one.
     p.arm_trial(SYS).unwrap();
-    assert_eq!(p.consume_trial(), Ok(Some(SYS)));
+    assert_eq!(consume(&mut p), Ok(Some(SYS)));
     p.arm_trial(SYS).unwrap();
     assert_eq!(p.install_record().unwrap().trial, TrialState::Armed(SYS));
     let mut ro = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
-    assert_eq!(ro.consume_trial(), Err(Error::ReadOnly));
+    assert_eq!(consume(&mut ro), Err(Error::ReadOnly));
     assert_eq!(ro.promote_trial(), Err(Error::ReadOnly));
     assert_eq!(ro.arm_trial(TRY), Err(Error::ReadOnly));
     assert_eq!(ro.set_default_system(SYS), Err(Error::ReadOnly));
@@ -548,12 +553,12 @@ fn a_rewind_cannot_revive_a_consumed_trial() {
         .unwrap();
     assert_eq!(p.commit(2 * S), Ok(2));
     p.arm_trial(TRY).unwrap();
-    assert_eq!(p.consume_trial(), Ok(Some(TRY)));
+    assert_eq!(consume(&mut p), Ok(Some(TRY)));
     p.create_volume("w", [0xD4; 16], VolumeKind::File, ROOT, 1)
         .unwrap();
     assert_eq!(p.commit(3 * S), Ok(3));
     let mut q = Pool::open_at(p.into_disk(), 1, Mode::ReadWrite).unwrap();
     assert_eq!(q.last_commit(), 1);
     assert_eq!(q.install_record().unwrap().trial, TrialState::Consumed(TRY));
-    assert_eq!(q.consume_trial(), Ok(None));
+    assert_eq!(consume(&mut q), Ok(None));
 }

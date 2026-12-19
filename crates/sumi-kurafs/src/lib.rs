@@ -83,7 +83,10 @@ pub use disk::{Disk, DiskError, Partition};
 pub use format::history::{Guid, Kind as SnapshotKind};
 pub use format::install::{InstallRecord, TrialState};
 pub use object::Stat;
-pub use pool::{FormatOptions, Pool, RootInfo, Usage};
+pub use pool::{
+    FormatOptions, NAMED_SYSTEM, Pool, RewindRefusal, RootInfo, STAGED_SYSTEM_PREFIX, ServedSystem,
+    StartedTrial, SystemError, SystemRole, Usage, staged_system_name, staged_system_uuid,
+};
 pub use snapshot::timing::{
     Audit, Cadence, HealthDisposition, LiveHealth, NoticeFile, ReadOnlyWarning, Reason,
 };
@@ -213,7 +216,9 @@ pub enum OpenError {
     /// nothing is written. No tool upgrades or recreates it on its own.
     PredatesInstallRecord,
     /// A writable rewind to a root older than provisioning completion, which
-    /// the installation record forbids (owner ruling Q13). Nothing written.
+    /// the installation record forbids (owner ruling Q13), or to a root that
+    /// does not hold the record's default system as a committed sealed
+    /// volume (stage 6L-2). Nothing written.
     Ineligible,
 }
 
@@ -233,7 +238,8 @@ impl core::fmt::Display for OpenError {
                  recreates it on its own",
             ),
             OpenError::Ineligible => f.write_str(
-                "the root is older than provisioning completion and cannot be rewound to",
+                "the root is older than provisioning completion, or lacks the default system \
+                 volume, and cannot be rewound to",
             ),
         }
     }

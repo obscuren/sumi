@@ -757,7 +757,111 @@ boundary answers `OpenError::Ineligible` before reading a tree or writing
 anything, so `drop_newer` is never reached for it. The boundary itself is
 eligible and survives the rewind. `ReadOnly` `open_at` of an older root
 stays available for inspection and preview. Commit numbers recur only
-above the boundary, since no rewind may go below it.
+above the boundary, since no rewind may go below it. Since 6L-2 a writable
+rewind also keeps the record consistent with the root it selects
+("Retained systems (6L-2)" below).
+
+### Retained systems (6L-2)
+
+The record's bytes are unchanged; its pointers gain these meanings. The
+[engine](../../../crates/sumi-kurafs/src/pool/system.rs) implements them.
+
+**Names.** The first sealed system volume is named `sys`. A system staged
+next to it is named `system/` followed by its uuid in 32 lowercase hex
+digits. Names never change, so after a promotion `sys` can name a retained,
+non-default system; only the pointers say which system is the default or
+the trial.
+
+*Owner ruling pending (K-L2, ruling 9), not settled spec:* that names never
+change (the engine has no volume rename, and a rename would live in a
+rewindable tree), so `sys` stays `sys` after a promotion.
+
+**Which system a start serves.** In order: (1) the trial this start
+consumed, given as the `StartedTrial` token `consume_trial` returned (made
+only by the engine, neither copied nor cloned), whose uuid must equal the
+record's consumed trial; (2) else the default pointer; (3) else, only while
+no default is set, the volume named `sys`, whatever the provisioning state.
+The rule that applies must name the one live volume with that uuid (for
+rule 3, `sys`'s own uuid), sealed, committed in the newest durable root and
+attached; anything else is a typed error, and no later rule is tried. A
+consumed trial is served only to the start that consumed it: the record
+keeps it consumed until it is promoted or replaced, and a later start,
+which consumes nothing, gets the default, so a trial boots once. Until
+6L-2b, `kurafsd` does not ask this: it still serves the volume named `sys`
+by name.
+
+*Owner rulings pending (K-L2, rulings 1, 2 and 10), not settled spec:*
+that a start passes the trial it consumed as a `StartedTrial` token (1; a
+rule reading the record alone would serve a consumed trial on every start);
+that no later rule is tried when the one that applies names something
+unusable (2; fail closed: a broken trial or default never falls back to the
+default or `sys`); and rule 3 itself (10). Rule 3 lets a name in a
+rewindable tree choose the system on a pool with no default (disks made
+before 6L-2, and a cut between `make_image`'s commit and its
+`set_default_system`), against the recovery spec's "a pathname or a
+record in a rewindable tree alone cannot authorize a trial or first boot"
+and this spec's own reason for refusing rewinds below.
+
+**Protection.** Removing the default, an armed or consumed trial, or (while
+no default is set) the sealed `sys` is refused (`Busy`) before anything
+changes.
+
+*Owner ruling pending (K-L2, ruling 7), not settled spec:* that the sealed
+`sys` of a pool with no default is protected like a default.
+
+**Rewind.** A writable `open_at` below the newest root, after the
+provisioning check: the selected root must hold the default system (a
+committed sealed volume), else `OpenError::Ineligible` before anything is
+written. The record keeps no earlier default, and falling back to a name
+in a rewindable tree would let that tree choose the system, so the target
+is refused ("refuse such a target if the transition cannot be
+reconciled"). With no default set there is nothing to keep, and the rewind
+is not refused for it: rule 3 then serves the `sys` of the rewound root, so
+on such a pool the name does choose, after a rewind too (ruling 10,
+pending). `Pool::rewind_refusal`, asked on a read-only `open_at` of the
+target, previews both refusals (the provisioning boundary and the default)
+for that root.
+
+Making another system the default first can bring a refused root back
+within reach, but only through the newest root: `set_default_system` and
+`promote_trial` accept only a system committed there, and the default
+cannot be removed from it. So on a pool with a default, a root below the
+newest can be opened writably only if it is at or above the provisioning
+boundary (Q13) and some uuid names one committed, attached sealed system
+volume in both that root and the newest root. This is necessary, not
+sufficient: that uuid must be the default when the open runs. When the root
+already holds the current default, the record refuses nothing, even with a
+trial armed (the open disarms it, although `set_default_system` answers
+`Busy` while one is armed). Otherwise `set_default_system` can name the
+uuid while no trial is armed and it is not the consumed trial, and
+`promote_trial` can make a consumed trial that both roots hold the default.
+With a trial armed and the default missing from the target, neither can,
+until a start consumes the trial or a writable rewind to an intermediate
+root that holds the default disarms it, discarding the history above that
+root. A pool with no default follows the `sys` rule instead: only the
+boundary refuses, and the rewound root's `sys` is served (`NoSystem` if it
+has none). Once no uuid names a system in both roots, a pool with a default
+can open that root only read-only. The tools that make systems give each a
+fresh uuid, so in practice that happens when the last system the root holds
+is removed from the newest root, for example the previous default after a
+promoted trial replaced it. The owner should know this consequence (K-L2,
+gaps).
+
+Then, after a stale copy is repaired and before any newer slot is dropped,
+the trial is reconciled as one record change (the write order above),
+written before the slots are dropped: an armed trial becomes none (an old
+unconsumed selector must not start a trial, and the record cannot tell one
+armed before the root from one armed after it); a consumed trial whose
+system the root lacks becomes none; a consumed trial the root holds stays.
+A cut before the slots go leaves the newest root with the trial disarmed,
+never the older root with an armed trial. An open at the newest root, and
+any read-only open, reconciles nothing.
+
+*Owner rulings pending (K-L2, rulings 3, 4, 5 and 6), not settled spec:*
+refusing a target without the default rather than falling back (3);
+disarming every armed trial, whenever it was armed (4); keeping a consumed
+trial whose system the root holds (5); and writing the record before the
+slots are dropped (6).
 
 ## Repair, quarantine and relocation
 

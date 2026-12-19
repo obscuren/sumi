@@ -747,11 +747,16 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Removes volume `vol` (`NotFound` if it is not a live volume): its name is free at once;
-    /// its blocks are released by the commits after the next one (module header).
+    /// its blocks are released by the commits after the next one (module header). `Busy` for a
+    /// system the installation record selects (the default, an armed or consumed trial, and the
+    /// sealed `sys` while no default is set; stage 6L-2, pool/system.rs).
     pub fn remove_volume(&mut self, vol: VolId) -> Result<(), Error> {
         self.writable()?;
         self.check_attached(vol)?;
-        if self.stage_on(vol) || self.history.records.conversions.contains_key(&vol.0) {
+        if self.stage_on(vol)
+            || self.history.records.conversions.contains_key(&vol.0)
+            || self.protected_system(self.vol(vol)?)
+        {
             return Err(Error::Busy);
         }
         if self.has_history(vol) {

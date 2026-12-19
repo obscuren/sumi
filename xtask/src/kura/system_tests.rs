@@ -1,0 +1,197 @@
+//! KuraFS 6L-2: a new sealed system staged next to the current one leaves the default, its
+//! bytes and every other volume as they were; a failed staging commits nothing; and the host
+//! never rewrites `sys` in place while it is not the system a normal start serves or a trial
+//! is pending.
+use super::tests::{
+    Item, add_home_file, assert_sys_is, assert_volume_is, bytes, seed, sys_file, sys_list, temp,
+    tree,
+};
+use super::*;
+use crate::image::SysFile;
+use sumi_kurafs::{InstallRecord, ServedSystem, SystemRole};
+
+/// Every volume by name, each object with its metadata and bytes.
+type Everything = BTreeMap<String, (VolumeKind, Vec<(String, Stat, Vec<u8>)>)>;
+
+fn everything(p: &Path) -> Everything {
+    let infos = open_pool(p, Mode::ReadOnly).unwrap().volumes().unwrap();
+    infos
+        .into_iter()
+        .map(|v| {
+            let items = tree(p, &v.name)
+                .into_iter()
+                .map(|(path, Item { st, data, .. })| (path, st, data))
+                .collect();
+            (v.name, (v.kind, items))
+        })
+        .collect()
+}
+
+fn record(p: &Path) -> InstallRecord {
+    open_pool(p, Mode::ReadOnly)
+        .unwrap()
+        .install_record()
+        .unwrap()
+}
+
+fn served(p: &Path) -> ServedSystem {
+    open_pool(p, Mode::ReadOnly)
+        .unwrap()
+        .system_to_serve(None)
+        .unwrap()
+}
+
+/// A made disk (`sys` the default) whose `sys` holds [`sys_list`], with a home.
+fn made(name: &str) -> PathBuf {
+    let p = temp(name);
+    make_image(&p, KURA_DISK_BYTES, true, 1_000_000_000, &seed()).unwrap();
+    sync_sys(&p, &sys_list(), 2_000_000_000).unwrap();
+    add_home_file(&p, b"kept\n");
+    p
+}
+
+/// [`sys_list`] changed: one file rewritten, one gone, one new.
+fn next_list() -> Vec<SysFile> {
+    let mut files: Vec<SysFile> = sys_list()
+        .into_iter()
+        .filter(|f| f.path != "share/empty")
+        .collect();
+    files
+        .iter_mut()
+        .find(|f| f.path == "etc/image")
+        .unwrap()
+        .data = b"sumi system image 2\n".to_vec();
+    files.push(sys_file("share/new/file", 0o644, &bytes(7000, 9)));
+    files
+}
+
+#[test]
+fn staging_leaves_the_default_its_bytes_and_every_volume_unchanged() {
+    let p = made("stage");
+    let before = everything(&p);
+    let record_before = record(&p);
+    let default = served(&p);
+    assert_eq!(default.role, SystemRole::Default);
+    assert_eq!(record_before.default_system, Some(default.uuid));
+    let files = next_list();
+    let staged = stage_system(&p, &files, 3_000_000_000).unwrap();
+    assert_eq!(staged.name, staged_system_name(&staged.uuid));
+    assert_eq!(
+        (
+            staged.report.written,
+            staged.report.removed,
+            staged.report.kept
+        ),
+        (files.len(), 0, 0)
+    );
+    // The record, the system a start serves, and every volume but the new one.
+    assert_eq!(record(&p), record_before);
+    assert_eq!(served(&p), default);
+    let mut after = everything(&p);
+    let (kind, _) = after.remove(&staged.name).unwrap();
+    assert_eq!(kind, VolumeKind::Sealed);
+    assert!(after == before);
+    assert_sys_is(&p, &sys_list());
+    // The new system holds the list, a file with two names as two files.
+    assert_volume_is(&p, &staged.name, &files);
+    let st = {
+        let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
+        let vol = pool.volume(&staged.name).unwrap().unwrap();
+        pool.stat(vol, ROOT_OBJ).unwrap()
+    };
+    assert_eq!((st.uid, st.gid, st.mode), (0, 0, 0o755));
+    let new = tree(&p, &staged.name);
+    assert_ne!(new["lib/libc.so"].obj, new["lib/ld-musl-x86_64.so.1"].obj);
+    // A second staging makes another system; the engine accepts either as a trial.
+    let again = stage_system(&p, &files, 4_000_000_000).unwrap();
+    assert_ne!(again.uuid, staged.uuid);
+    let mut pool = open_pool(&p, Mode::ReadWrite).unwrap();
+    pool.arm_trial(staged.uuid).unwrap();
+    drop(pool);
+    assert!(check_image(&p).unwrap().is_clean());
+    std::fs::remove_file(&p).unwrap();
+}
+
+#[test]
+fn a_failed_staging_commits_nothing() {
+    let p = temp("stage-full");
+    make_image(&p, 40 << 20, true, 1_000_000_000, &seed()).unwrap();
+    let usable = {
+        let pool = open_pool(&p, Mode::ReadOnly).unwrap();
+        let u = pool.usage();
+        (u.free_blocks - u.margin_blocks) * 4096
+    };
+    let commit = open_pool(&p, Mode::ReadOnly).unwrap().last_commit();
+    let before = everything(&p);
+    let record_before = record(&p);
+    // More than the free space, with no commit to let anything go.
+    let each = (usable / 3) as usize;
+    let big: Vec<SysFile> = (0..4u8)
+        .map(|i| sys_file(&format!("share/big{i}"), 0o644, &bytes(each, i)))
+        .collect();
+    let mut twice = sys_list();
+    twice.push(sys_file("etc/image", 0o644, b"again\n"));
+    for files in [big, twice] {
+        assert!(stage_system(&p, &files, 3_000_000_000).is_err());
+        assert_eq!(open_pool(&p, Mode::ReadOnly).unwrap().last_commit(), commit);
+        assert!(everything(&p) == before);
+        assert_eq!(record(&p), record_before);
+    }
+    assert!(check_image(&p).unwrap().is_clean());
+    std::fs::remove_file(&p).unwrap();
+}
+
+#[test]
+fn the_host_never_rewrites_sys_while_it_is_not_the_served_system() {
+    let p = made("selected");
+    let staged = stage_system(&p, &next_list(), 3_000_000_000).unwrap();
+    // `sys` the default, nothing pending: a refresh goes ahead.
+    let mut refreshed = sys_list();
+    refreshed[0].data = b"sumi system image 1b\n".to_vec();
+    assert!(matches!(
+        refresh_sys(&p, &refreshed, 4_000_000_000),
+        Refresh::Refreshed(_)
+    ));
+    let listed = sys_list();
+    let unchanged = |p: &Path, what: &str| {
+        let sys = tree(p, "sys");
+        assert!(sys["etc/image"].data == b"sumi system image 1b\n", "{what}");
+    };
+    let refused = |p: &Path, what: &str| {
+        let bytes_before = std::fs::read(p).unwrap();
+        let commit = open_pool(p, Mode::ReadOnly).unwrap().last_commit();
+        match refresh_sys(p, &listed, 5_000_000_000) {
+            Refresh::Unsafe(why) => assert!(why.contains(&staged.name), "{what}: {why}"),
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(std::fs::read(p).unwrap() == bytes_before, "{what}");
+        let err = sync_sys(p, &listed, 5_000_000_000).unwrap_err();
+        assert!(err.contains(&staged.name), "{what}: {err}");
+        assert_eq!(
+            open_pool(p, Mode::ReadOnly).unwrap().last_commit(),
+            commit,
+            "{what}"
+        );
+        unchanged(p, what);
+    };
+    let change = |p: &Path, f: &dyn Fn(&mut KuraPool)| {
+        let mut pool = open_pool(p, Mode::ReadWrite).unwrap();
+        f(&mut pool);
+    };
+    change(&p, &|pool| pool.arm_trial(staged.uuid).unwrap());
+    refused(&p, "armed");
+    change(&p, &|pool| {
+        let started = pool.consume_trial().unwrap().unwrap();
+        assert_eq!(started.uuid(), staged.uuid);
+    });
+    refused(&p, "consumed");
+    change(&p, &|pool| {
+        assert_eq!(pool.promote_trial(), Ok(staged.uuid))
+    });
+    assert_eq!(served(&p).uuid, staged.uuid);
+    refused(&p, "another default");
+    // Staging stays allowed: it writes neither selected system.
+    let third = stage_system(&p, &sys_list(), 6_000_000_000).unwrap();
+    assert_volume_is(&p, &third.name, &sys_list());
+    std::fs::remove_file(&p).unwrap();
+}

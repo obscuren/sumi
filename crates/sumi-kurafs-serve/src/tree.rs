@@ -26,8 +26,9 @@ use crate::versions::{Ask, Budget, Version, VersionKey};
 /// The volumes `/home` lists are named `home/NAME`, `NAME` one component.
 pub const HOME_PREFIX: &str = "home/";
 /// The system volume (`/sys`): the one `GET_SLICE` answers on, and whose versions are charged
-/// to [`Budget::Sys`] (R88, R89).
-pub const SYS_VOLUME: &str = "sys";
+/// to [`Budget::Sys`] (R88, R89). The engine's [`sumi_kurafs::NAMED_SYSTEM`], one name for both
+/// (KuraFS 6L-2; until 6L-2b serves the record's system, this volume is the one served).
+pub const SYS_VOLUME: &str = sumi_kurafs::NAMED_SYSTEM;
 /// `/home` itself to the rule: root's, `rwxr-xr-x`.
 const HOMES_MODE: u16 = 0o755;
 /// The most entries one library `read_dir` call is asked for.

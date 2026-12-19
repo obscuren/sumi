@@ -2,7 +2,8 @@
 //! safe run disk, writes nothing else, and leaves every unsafe or missing disk untouched.
 use super::attach_tests::{damage, snapshot};
 use super::tests::{
-    Item, add_home_file, assert_sys_is, seed, stage3_image, strip_install_bit, sys_list, tree,
+    Item, add_home_file, assert_sys_is, seed, stage3_image, stage3_image_with, strip_install_bit,
+    sys_list, tree,
 };
 use super::*;
 
@@ -105,15 +106,16 @@ fn unsafe_disks_are_refused_without_writing_a_byte() {
     ] {
         let root = dir(&name.replace(' ', "-"));
         let path = run_disk_path(&root);
-        make_image(&path, 40 << 20, true, 1, &seed()).unwrap();
+        match name {
+            // 6L-2 keeps the system a start serves from `remove_volume`: made without one.
+            "no sealed sys" => stage3_image_with(&path, 40 << 20, None),
+            _ => make_image(&path, 40 << 20, true, 1, &seed())
+                .map(drop)
+                .unwrap(),
+        }
         match name {
             "no pool" => fs::write(&path, vec![0; 1 << 20]).unwrap(),
-            "no sealed sys" => {
-                let mut pool = open_pool(&path, Mode::ReadWrite).unwrap();
-                let sys = pool.volume("sys").unwrap().unwrap();
-                pool.remove_volume(sys).unwrap();
-                pool.commit(2).unwrap();
-            }
+            "no sealed sys" => {}
             _ => damage(name, &path),
         }
         let before = fs::read(&path).unwrap();
@@ -185,20 +187,8 @@ fn a_disk_that_opens_read_only_but_not_for_writing_is_attached_as_found() {
 fn a_sys_that_is_not_sealed_is_never_refreshed() {
     let root = dir("not-sealed");
     let path = run_disk_path(&root);
-    make_image(&path, 40 << 20, true, 1, &seed()).unwrap();
-    {
-        let mut pool = open_pool(&path, Mode::ReadWrite).unwrap();
-        let sys = pool.volume("sys").unwrap().unwrap();
-        pool.remove_volume(sys).unwrap();
-        let owner = Owner {
-            uid: 0,
-            gid: 0,
-            mode: 0o755,
-        };
-        pool.create_volume("sys", [9; 16], VolumeKind::File, owner, 2)
-            .unwrap();
-        pool.commit(3).unwrap();
-    }
+    // A `sys` that is a file volume (6L-2 no longer lets a test remove the sealed one).
+    stage3_image_with(&path, 40 << 20, Some(VolumeKind::File));
     let before = fs::read(&path).unwrap();
     let done = refresh_sys(&path, &sys_list(), 4);
     assert!(matches!(done, Refresh::Unsafe(_)), "{done:?}");

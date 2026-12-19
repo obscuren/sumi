@@ -225,7 +225,12 @@
 
 mod install;
 mod replacement;
+mod system;
 pub(crate) use replacement::Charge;
+pub use system::{
+    NAMED_SYSTEM, RewindRefusal, STAGED_SYSTEM_PREFIX, ServedSystem, StartedTrial, SystemError,
+    SystemRole, staged_system_name, staged_system_uuid,
+};
 
 use crate::allocator::{Need, Purpose};
 use crate::btree::{NodeCache, NodeRef, Tree};
@@ -831,6 +836,12 @@ impl<D: Disk> Pool<D> {
             events: Vec::new(),
         };
         let unreadable = pool.load(&slot).map_err(open_err)?;
+        // 6L-2: a writable rewind keeps the record's default system, or is
+        // refused before anything is written (pool/system.rs).
+        let rewind = mode == Mode::ReadWrite && chosen < newest.commit;
+        if rewind && !pool.rewind_keeps_default() {
+            return Err(OpenError::Ineligible);
+        }
         if slot.ro_compat & CLONE_RO != 0 {
             pool.store.space_mut().shared_floor();
         }
@@ -854,7 +865,10 @@ impl<D: Disk> Pool<D> {
         {
             pool.repair_install(selected.stale).map_err(open_err)?;
         }
-        if mode == Mode::ReadWrite && chosen < newest.commit {
+        if rewind {
+            // The record first: a cut before the slots go leaves the newest
+            // root with the trial disarmed, never the old root armed.
+            pool.reconcile_rewind().map_err(open_err)?;
             pool.drop_newer(chosen).map_err(open_err)?;
         }
         // One above the newest valid slot: after a read-write rewind to `r`, `r + 1` ("Numbers").
