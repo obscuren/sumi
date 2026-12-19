@@ -11,6 +11,7 @@ mod unit;
 
 use crate::{BLOCK, Error, FileRange, MAX_FILE, ROOT_OBJ, format::BlockPtr};
 use alloc::vec::Vec;
+pub(crate) use codec::TY_INTEGRITY;
 use unit::{Span, Unit};
 
 /// Most disjoint verified byte ranges held for one file generation.
@@ -400,7 +401,6 @@ impl IntegrityRecord {
     }
 }
 
-#[cfg(test)]
 mod codec;
 #[cfg(test)]
 mod tests;

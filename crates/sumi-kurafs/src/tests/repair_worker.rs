@@ -3,6 +3,7 @@
 #![cfg(feature = "stage6-fixtures")]
 
 mod conversion;
+mod durable;
 mod evacuation;
 mod fallback;
 mod integrity;

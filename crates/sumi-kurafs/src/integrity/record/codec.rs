@@ -1,6 +1,6 @@
-//! Test-only draft of the durable row and the checks every row passes.
-//! Durable evidence (6I-3) owns the format and must document item 38 in
-//! the stage 6 format spec before any of this leaves `cfg(test)`.
+//! The durable row of format item 38 and the checks every row passes.
+//! The stage 6 format spec documents the layout ("Revision 6 integrity
+//! evidence"); keep the two in step.
 //!
 //! (volume number, 38, object) under POLICY_RO. Header bytes 0..4 hold
 //! version, flags, span count and unit count. Owner is u32 at 4..8, UUID
@@ -9,6 +9,7 @@
 //! under an invalid clock. Each covered span is [start, end). Each
 //! 64-byte unit holds a full pointer identity and per-copy masks.
 //! Integers other than owner and one-byte tags are little-endian u64.
+//! A stored row holds only unresolved evidence ([`IntegrityRecord::durable`]).
 use super::{
     FIRST, IntegrityRecord, Issue, Repair, Replicas, SPANS, Span, State, UNITS, Unit, Verified,
 };
@@ -121,6 +122,45 @@ impl IntegrityRecord {
                     Issue::Repaired => repair != Repair::None,
                 }
         })
+    }
+
+    /// The part of this row that outlives the mount: unresolved findings,
+    /// summaries of lost findings and the incomplete marker. Coverage,
+    /// completion time, repaired copies and resolved units stay local to
+    /// the mount, so a restart never replays positive evidence. None when
+    /// nothing is unresolved.
+    pub(crate) fn durable(&self) -> Option<Self> {
+        if !self.unresolved() {
+            return None;
+        }
+        let mut row = self.clone();
+        row.covered.clear();
+        row.all_copies = false;
+        row.verified = Verified::Absent;
+        row.units.retain_mut(|u| {
+            u.repaired = 0;
+            u.bad != 0
+        });
+        Some(row)
+    }
+
+    /// Only the durable projection of a row is ever stored.
+    pub(crate) fn is_durable(&self) -> bool {
+        self.durable().as_ref() == Some(self)
+    }
+
+    /// Every pointer the row names was born at or before `commit`.
+    pub(crate) fn valid_at(&self, commit: u64) -> bool {
+        self.units.iter().all(|u| u.ptr.birth <= commit)
+    }
+
+    /// The same observations, whatever the revision. A read that only
+    /// moves the revision never needs a new durable row.
+    pub(crate) fn same_evidence(&self, other: &Self) -> bool {
+        Self {
+            revision: other.revision,
+            ..self.clone()
+        } == *other
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {

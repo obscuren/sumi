@@ -199,7 +199,7 @@ impl RepairWorker {
                     }
                     Ok(Proof::NoSource(vol)) => {
                         pool.store.repairs.require_rescan();
-                        // Evidence only for the unchanged cut it ran on.
+                        // Unreachable today: advance() retires a job on any commit; guards a future yield.
                         if Cut::of(pool).is_ok_and(|c| c == request.cut) && !pool.uncommitted() {
                             pool.note_no_source(&request.finding, Some(vol));
                         }

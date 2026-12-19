@@ -13,6 +13,7 @@ use crate::{
         history::{Kind, Shared, clear_fence, fence_blocks},
         ledger::{Device, Ledger},
     },
+    integrity::TY_INTEGRITY,
     object::Inode,
     pool::{KNOWN_RO_COMPAT, supports_incompat},
     ring::{RECENT_SLOTS, RING_SLOTS, recent_pos, slot_block},
@@ -224,6 +225,7 @@ pub struct Review {
     ledger: [u8; 32],
     data: Blocks,
     metadata: Blocks,
+    selected: BTreeSet<u64>,
     retained: Blocks,
     unchanged: Blocks,
     views: usize,
@@ -455,6 +457,7 @@ impl Review {
                 }
                 for obj in ids {
                     self.owners.insert(view.inode(*obj)?.uid);
+                    self.selected.insert(*obj);
                 }
                 for (key, value) in &view.items {
                     if !ids.contains(&key.obj) && entry != key {
@@ -523,6 +526,42 @@ impl Review {
     }
 }
 
+/// Only leaves contain the auxiliary values. Each admitted pool root
+/// contributes at most 256 records, each with at most two physical copies.
+fn integrity_leaves<D: Disk>(
+    p: &mut Pool<D>,
+    id: VolId,
+    leaves: &mut BTreeMap<u64, Blocks>,
+) -> Result<(), Error> {
+    let rows = &p.history.records.integrity;
+    let count = rows.range((id.0, 0)..=(id.0, u64::MAX)).count();
+    if count == 0 {
+        return Ok(());
+    }
+    let mut found = BTreeMap::new();
+    p.pool_tree
+        .walk(&mut p.cache, &mut p.store, &mut |ptr, node| {
+            if let Node::Leaf { items, .. } = node.ok_or(Error::Invalid)? {
+                for (key, value) in items {
+                    if key.obj == id.0 && key.ty == TY_INTEGRITY {
+                        let row = rows.get(&(id.0, key.off)).ok_or(Error::Invalid)?;
+                        if row.encode()? != *value || found.insert(key.off, *ptr).is_some() {
+                            return Err(Error::Invalid);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    if found.len() != count {
+        return Err(Error::Invalid);
+    }
+    for (obj, ptr) in found {
+        addresses(p, ptr, leaves.entry(obj).or_default())?;
+    }
+    Ok(())
+}
+
 /// Inspect one volume-relative path on a stopped partition. Kept roots
 /// are examined even when the name has already disappeared. No data
 /// returned by this function is sufficient to issue a disk write.
@@ -574,6 +613,7 @@ fn inspect_source(
         live_data: Blocks::new(),
         data: Blocks::new(),
         metadata: Blocks::new(),
+        selected: BTreeSet::new(),
         retained: Blocks::new(),
         unchanged: Blocks::new(),
         views: 0,
@@ -585,6 +625,9 @@ fn inspect_source(
     h.update(&uuid);
     h.update(&(path.len() as u64).to_le_bytes());
     h.update(path.as_bytes());
+    // A name can refer to an object for just one cut. Gather evidence
+    // independently so that earlier and later checksum copies are covered.
+    let mut leaves = BTreeMap::new();
     for c in kept {
         // The global census and integrity walk still cover the whole ring.
         // Clone work in system seed roots before this volume incarnation
@@ -607,7 +650,10 @@ fn inspect_source(
                 return Err(Error::Invalid);
             }
             out.visit(&mut p, v, &parts, &mut h)?;
-        } else if p.vols.live.values().any(|v| v.uuid == uuid) {
+            integrity_leaves(&mut p, v, &mut leaves)?;
+        } else if p.vols.live.values().any(|v| v.uuid == uuid)
+            || p.history.records.integrity.keys().any(|row| row.0 == id.0)
+        {
             return Err(Error::Invalid);
         }
     }
@@ -616,6 +662,24 @@ fn inspect_source(
     }
     if out.owners.is_empty() {
         return Err(Error::NotFound);
+    }
+    for (obj, copies) in leaves {
+        if out.selected.contains(&obj) {
+            h.update(&[TY_INTEGRITY]);
+            h.update(&obj.to_le_bytes());
+            h.update(&(copies.len() as u64).to_le_bytes());
+            for at in copies {
+                // A pool leaf cannot also be an untouched volume node.
+                if out.unchanged.contains(&at) {
+                    return Err(Error::Invalid);
+                }
+                h.update(&at.to_le_bytes());
+                out.metadata.insert(at);
+            }
+            if out.metadata.len() > MAX_BLOCKS {
+                return Err(Error::TooBig);
+            }
+        }
     }
     if !out.metadata.is_disjoint(&out.data)
         || !out.metadata.is_disjoint(&out.retained)

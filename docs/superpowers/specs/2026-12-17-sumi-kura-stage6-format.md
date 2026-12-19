@@ -317,6 +317,113 @@ pass and its allocation comparison. An unresolved pass keeps any prior
 success separate. A later fault during the same pass invalidates a clean
 result even after its repair request leaves the queue.
 
+### Revision 6 integrity evidence
+
+Store unresolved per-file findings as one [pool item](../../../crates/sumi-kurafs/src/integrity/record/codec.rs)
+per file under key `(volume ID, 38, object ID)`, with the policy read-only
+bit (16). The value is 64 bytes, then 16 bytes per covered span and 64
+bytes per unit, at most 1,024 bytes. Integers are little-endian u64
+unless stated. Hold at most 256 rows per root.
+
+| Bytes | Contents |
+| --- | --- |
+| 0, 1, 2, 3 | Version 1, flags, span count (at most 12), unit count (at most 12) |
+| 4..8 | Owner UID, little-endian u32 |
+| 8..24 | Volume UUID |
+| 24..32 | Object ID, equal to the key offset |
+| 32..40, 40..48 | Data generation and file length |
+| 48..56 | Evidence revision, nonzero for any finding or marker |
+| 56..64 | Last complete verification, UTC nanoseconds, zero unless dated |
+| 64.. | Covered spans `[start, end)`, sorted and disjoint, then units sorted by offset |
+
+| Unit bytes | Contents |
+| --- | --- |
+| 0..8 | Logical offset, a multiple of the extent size |
+| 8..16, 16..24 | Extent address and birth commit |
+| 24..56 | Expected BLAKE3-256 checksum |
+| 56 | Extent blocks (1 or 32) |
+| 57, 58, 59 | Bad, failed and repaired copy masks (bit 0 first copy, bit 1 second) |
+| 60 | Damaged: 1 when no copy verified, else 0 |
+| 61..64 | Zero |
+
+| Flag | Meaning |
+| --- | --- |
+| 1 | Every copy of every byte verified |
+| 2 | Incomplete: evidence was lost, recheck the whole file before reporting clean |
+| 4 | A damaged finding was lost; requires 2 |
+| 8 | A degraded finding was lost; requires 2 |
+| 16 | ClockInvalid: a complete verification under an unknown or regressed clock; the time is then zero |
+| 32..128 | Zero |
+
+Store only the durable projection of a row. Coverage, the completion
+time, repaired copies and resolved units stay with the mount, so a
+revision 6 row has zero spans, a zero time, flags 1 and 16 clear, zero
+repaired masks and a bad copy in every unit. A row with nothing
+unresolved is removed. Readers reject any other value, a unit born after
+the root's commit, duplicate or excess rows, and a row whose volume is
+missing, not a file volume, named `service/…`, of a different UUID or
+has not yet allocated the object. A pending home keeps its rows until
+its removal.
+
+The loss filter sits at `(0, 38, 0)` under the same bit. Require exactly
+528 bytes: version 1, seven zero bytes, the commit that last published
+the filter (from 1 to the root's commit), then 4,096 bits with at least
+one set. Bit n is bit n mod 8 of byte 16 + n / 8. An identity sets bit
+n = FNV-1a-64 over the volume ID (u64), volume UUID and object ID (u64),
+modulo 4,096. A marked identity starts its next row incomplete, as in
+the mount that lost its finding. Only collisions can mark an unrelated
+file, and only as unknown.
+
+The unsaved filter sits at `(0, 38, 1)` under the same bit:
+
+| Bytes | Field |
+|---|---|
+| 0..8 | Version 1, then seven zero bytes |
+| 8..520 | 4,096 bits, at least one set, mapped as in the loss filter from byte 8 |
+
+Require exactly 520 bytes. It names identities with unresolved evidence
+that no stored row held when its commit was made. Before writing its
+trees, every ordinary commit adds each such identity, and each lost one
+the loss filter does not show, then sets the bit; an ordinary commit
+never clears one. If the pool has no room for that one item, the commit
+proceeds without it and the next commit retries, so findings recorded
+since the last write of the filter are not named until then. A purge
+names them in its own commit from the live table, and its reload keeps
+the live table. Other maintenance publications never write the filter.
+Open adds the filter to the loss filter, so a restart cannot improve
+health (design Q3), and the next checkpoint saves the loss filter.
+Every checkpoint commit sets the unsaved filter exactly, and removes it
+when nothing is unsaved. Only an identity with a finding, a marker or a
+stored row is ever queued for a checkpoint or named; positive evidence
+never is.
+
+A bounded maintenance checkpoint reconciles one identity per commit
+through the maintenance publication. It waits while repairs are pending,
+never touches the repair queue, epoch or scrub record, and reads one
+inode. It publishes the filter first when a finding was lost, including
+one whose bit was already set, and when the rows are full. Open restores
+the rows and filter of the selected root and reviews every restored row
+once. Rows follow their commit: a rewind drops findings saved after the
+selected root. Clear a finding only with matching evidence. A new data
+generation, a partial rewrite included, or a new owner of a file with an
+unresolved finding keeps a bare incomplete row (flag 2, no units) for
+the current identity until a whole verification: every copy of every
+unit of that generation read back clean on one unchanged cut. The old findings never
+pass to it, and it never starts clean. Open applies the same rule to a
+restored row whose identity no longer matches, and a row the live table
+lost stays as stored or becomes such a marker. An unlink,
+a purge and a volume removal retire rows in their own commit. For an
+unlink, the commit removes the row of every object whose inode it
+deleted, before writing its trees; if the pool has no room for that, the
+row stays queued and the next checkpoint retires it. Purge
+review wipes both copies of every pool leaf that held a selected
+object's row in any kept root. Service volumes never have rows. A clean
+scrub whose cut is at or after the filter's commit retires the filter;
+a whole verification of one file never clears a bit, which other
+identities may share. A finding with no commit after it is lost at an
+unclean stop, as the repair queue is, and a read or scrub finds the
+damage again.
+
 ## Repair, quarantine and relocation
 
 1. Fence against purge, conversion and conflicting publication. Establish

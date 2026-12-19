@@ -61,12 +61,14 @@ impl<D: Disk> Pool<D> {
         }
     }
 
-    /// The rewrite did not verify or its result is uncertain.
+    /// The rewrite did not verify or its result is uncertain. The target
+    /// was bad before the attempt even if no read of this mount saw it,
+    /// as for a scrub finding, so record that first.
     pub(crate) fn note_repair_failed(&mut self, f: &ReplicaFinding, live: Option<VolId>) {
         if let Some((vol, file)) = live.zip(f.file) {
-            self.store
-                .integrity
-                .failed(vol, file, f.pointer, f.fault.replica);
+            let integrity = &mut self.store.integrity;
+            integrity.note_fault(vol, file, f.pointer, f.fault.replica, false);
+            integrity.failed(vol, file, f.pointer, f.fault.replica);
         }
     }
 }

@@ -185,6 +185,14 @@ generation and background work eventually advances.
 Exit with matching owner, stranger, admin and service observations across
 restart. No raw private paths in public output.
 
+Engine evidence so far (`sumi-kurafs`, invariant K-I1): 6I-1 wire
+contracts in `sumi-proto`; 6I-2 `integrity::record::tests`,
+`integrity::tests` and `tests::repair_worker::integrity` (including
+`generation::`); 6I-3 `integrity::durable::tests`,
+`integrity::checkpoint::tests` with `rulings::`, `loss::` and
+`unsaved::`, `integrity::verify::tests`, `integrity::retire::tests` and
+`tests::repair_worker::durable`.
+
 ## 6J · Independent rescue startup · R01, I04
 
 - [ ] Inventory both architecture entry paths, early input and boot image

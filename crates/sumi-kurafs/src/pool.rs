@@ -804,6 +804,7 @@ impl<D: Disk> Pool<D> {
         // makes (R32): the rebuilt chunks', then those of every chunk changed.
         pool.reserve_rebuilt(rebuilt);
         pool.reserve_freed_pages();
+        pool.store.integrity.restore(&pool.history.records);
         pool.bind_repairs(true);
         Ok((pool, publication_room))
     }
@@ -942,6 +943,12 @@ impl<D: Disk> Pool<D> {
                             TY_RANGE | TY_REMOVAL if slot.ro_compat & WORK_RO != 0 => {
                                 records.add_work(*k, v).map_err(w)?
                             }
+                            crate::integrity::TY_INTEGRITY
+                                if STAGE6
+                                    && slot.ro_compat & crate::format::history::POLICY_RO != 0 =>
+                            {
+                                records.add_integrity(*k, v, slot.commit).map_err(w)?;
+                            }
                             crate::scrub::TY_SCRUB
                                 if STAGE6
                                     && slot.ro_compat & crate::format::history::POLICY_RO != 0 =>
@@ -985,6 +992,9 @@ impl<D: Disk> Pool<D> {
         // Volume trees are covered by the bitmaps. Check the ancestor path
         // of a persisted removal before a writer can act on its cursor.
         self.vols = Volumes::load(&volumes)?;
+        records
+            .validate_integrity(&self.vols)
+            .map_err(|_| bad(root))?;
         records
             .validate_conversions(self.uuid(), &self.vols)
             .map_err(|_| bad(root))?;
@@ -1419,6 +1429,7 @@ impl<D: Disk> Pool<D> {
         self.pool_tree = pool_tree;
         self.vols = vols;
         self.history = history;
+        self.store.integrity.restore(&self.history.records);
         self.label = label;
         self.mode = mode;
         self.scrub = scrub;
@@ -1532,6 +1543,7 @@ impl<D: Disk> Pool<D> {
         self.publish_result()?;
         self.publish_event()?;
         self.step_work(n)?;
+        self.stage_unsaved()?;
         let wrote = match self.write_trees(n) {
             Err(Error::NoSpace) if !self.history.restoring => {
                 #[cfg(test)]

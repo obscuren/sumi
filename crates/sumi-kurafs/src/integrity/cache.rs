@@ -4,7 +4,10 @@
 //! next open. No other file's answer changes.
 use super::record::{IntegrityRecord, Repair};
 use crate::{Error, FileRange, Guid, ObjId, VolId, format::BlockPtr};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
+
+mod pending;
+pub(super) use pending::{Desired, marker};
 
 /// Most files with evidence held at once. A row costs at most about 2.1
 /// KiB: 184 bytes inline, and vectors cloned per change that can double
@@ -20,17 +23,20 @@ pub const MARK_BITS: usize = 4096;
 const _: () = assert!(MARK_BITS.is_multiple_of(64));
 
 // Volume numbers disambiguate even an accidentally reused UUID.
-type Key = (VolId, Guid, ObjId);
+pub(super) type Key = (VolId, Guid, ObjId);
 
 enum Source {
     Read,
     Fault,
     Outcome,
+    /// A whole-file verification (verify.rs).
+    Whole,
 }
 
-/// A fixed-size set of identities. Cleared only at the next open.
-#[derive(Clone)]
-struct Marks([u64; MARK_BITS / 64]);
+/// A fixed-size set of identities. The loss filter is also stored as
+/// the overflow marker (pending.rs), so it survives an open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Marks([u64; MARK_BITS / 64]);
 
 impl Default for Marks {
     fn default() -> Self {
@@ -62,16 +68,25 @@ impl Marks {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Cache {
     rows: BTreeMap<Key, IntegrityRecord>,
-    /// Opened over existing storage: earlier evidence is gone.
+    /// Opened over existing storage: earlier evidence is gone, apart
+    /// from the restored durable rows and loss filter.
     reopened: bool,
     /// Identities whose positive evidence was dropped for room.
     dropped: Marks,
     /// Identities that lost a finding or an incomplete marker. Their next
     /// row starts incomplete and needs a whole verification.
     lost: Marks,
+    /// A finding was lost since the loss filter was last made durable,
+    /// even one whose bit was already set.
+    lost_since: bool,
+    /// Identities with a finding or a stored row whose durable row may
+    /// differ from this table. Positive evidence alone is never queued.
+    pending: BTreeSet<Key>,
+    /// Removed objects whose stored rows the next commit retires.
+    unlinked: BTreeSet<Key>,
     sequence: u64,
 }
 
@@ -161,12 +176,17 @@ impl Cache {
         if !self.rows.contains_key(&key) && self.rows.len() >= ROWS && !self.evict() {
             // Every row holds a finding. Keep them, and mark this file.
             match source {
-                Source::Fault => self.lost.set(key),
-                Source::Read | Source::Outcome => self.dropped.set(key),
+                Source::Fault => self.lose(key),
+                Source::Read | Source::Outcome | Source::Whole => self.dropped.set(key),
             }
             return;
         }
-        let result = (|| -> Result<(), Error> {
+        // Only a finding, before or after, is at stake. A replaced
+        // generation or owner of one, and any changed finding, may change
+        // the durable row. Successful reads and positive rows never do.
+        let before = self.rows.get(&key).is_some_and(|r| r.unresolved());
+        let read = matches!(source, Source::Read);
+        let result = (|| -> Result<bool, Error> {
             if !current {
                 let mut next = IntegrityRecord::new(file)?;
                 // A finding belongs to its generation and owner, but a new
@@ -180,16 +200,32 @@ impl Cache {
                 self.rows.insert(key, next);
             }
             let row = self.rows.get_mut(&key).ok_or(Error::Invalid)?;
-            if change(row)? || !current {
+            let changed = change(row)? || !current;
+            if changed {
                 // Reserve revisions zero and one for uncached queries.
                 self.sequence = self.sequence.max(1).checked_add(1).ok_or(Error::Invalid)?;
                 row.revision = self.sequence;
             }
-            Ok(())
+            Ok(changed)
         })();
-        if result.is_err() {
-            self.rows.remove(&key);
-            self.lost.set(key);
+        let after = self.rows.get(&key).is_some_and(|r| r.unresolved());
+        let queue = if read {
+            !current && before
+        } else {
+            before || after
+        };
+        match result {
+            Ok(true) if queue => self.enqueue(key),
+            Ok(_) => {}
+            Err(_) => {
+                self.rows.remove(&key);
+                if before || matches!(source, Source::Fault) {
+                    self.lose(key);
+                    self.enqueue(key);
+                } else {
+                    self.dropped.set(key);
+                }
+            }
         }
     }
 
@@ -236,6 +272,14 @@ impl Cache {
                 r.mark_known_good(file, utc_ns)?;
             }
             Ok(changed)
+        });
+    }
+
+    /// Every placed copy of every unit of this generation read back clean
+    /// on one unchanged cut: the recheck that clears an incomplete marker.
+    pub(crate) fn whole(&mut self, vol: VolId, file: FileRange, utc_ns: u64) {
+        self.update(vol, file, Source::Whole, |r| {
+            r.mark_known_good(file, utc_ns)
         });
     }
 

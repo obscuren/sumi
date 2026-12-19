@@ -124,6 +124,9 @@ impl History {
 
 #[derive(Default, Clone)]
 pub(crate) struct Records {
+    pub(crate) integrity: BTreeMap<(u64, u64), crate::integrity::IntegrityRecord>,
+    pub(crate) integrity_loss: Option<crate::integrity::Loss>,
+    pub(crate) integrity_unsaved: Option<crate::integrity::Unsaved>,
     pub(crate) scrub: Option<crate::scrub::ScrubRecord>,
     pub(crate) conversions: BTreeMap<u64, crate::protection::Conversion>,
     pub(crate) recoveries: BTreeMap<Guid, crate::recovery::ResultRow>,

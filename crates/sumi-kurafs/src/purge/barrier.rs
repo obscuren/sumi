@@ -526,8 +526,13 @@ impl<D: Disk> Pool<D> {
         let label = pool_label(self.store.disk_mut())?;
         let n = label.pool_blocks;
         let [lo, hi] = scratch_bounds(&label)?;
+        // The live evidence, so the purge commit names what is unsaved
+        // and the reload below keeps it (K-I1).
+        let live = self.store.integrity.clone();
         let mut trial = self.trial();
+        trial.store.integrity = live;
         let generation = rebuild::stage(&mut trial, vol, &request)?;
+        let live = core::mem::take(&mut trial.store.integrity);
         let usage = trial.volume_usage(vol, generation)?;
         if usage.limits.limit != 0 && usage.charged() > usage.limits.limit {
             return Err(Error::NoSpace);
@@ -626,6 +631,7 @@ impl<D: Disk> Pool<D> {
         self.failed = true;
         m.finish(disk, 0)?;
         self.reload(generation)?;
+        self.store.integrity.carry(live);
         Ok(generation)
     }
 }

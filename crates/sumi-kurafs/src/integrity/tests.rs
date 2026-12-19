@@ -197,15 +197,30 @@ fn a_new_owner_or_generation_gets_a_marker_not_findings() {
 }
 
 #[test]
-fn reopen_forgets_evidence_and_marks_but_never_reuses_a_revision() {
+fn a_reopen_never_improves_an_identity_its_root_names_unsaved() {
+    use super::{Unsaved, cache::Marks};
     let mut cache = Cache::default();
     for n in 0..=ROWS {
         cache.read(VOL, file(n), PAGE, NOW);
     }
-    let before = cache.lookup(VOL, file(ROWS), false).unwrap().revision();
-    cache.reopen();
+    let bad = file(ROWS);
+    cache.note_fault(VOL, bad, PTR, 0, true);
+    let before = cache.lookup(VOL, bad, false).unwrap().revision();
+    // An ordinary commit names the finding that awaits its checkpoint
+    // (unsaved.rs); positive evidence is never named.
+    let unsaved = cache.unsaved(|_, _| false);
+    assert_eq!(unsaved, Marks::of(&[(VOL, bad.volume, bad.object)]));
+    let mut records = crate::snapshot::Records::default();
+    records.integrity_unsaved = Some(Unsaved(unsaved));
+    cache.restore(&records);
     assert_eq!(cache.len(), 0);
     assert_eq!(state(&cache, file(ROWS + 10)), State::Unknown);
+    // The finding is gone with the mount, but its file never reads
+    // better than it did: it stays incomplete until a whole verification.
+    cache.read(VOL, bad, PAGE, NOW);
+    let row = cache.lookup(VOL, bad, false).unwrap();
+    assert_eq!((row.state(), row.incomplete()), (State::Unknown, true));
+    // A file with no unsaved evidence starts afresh.
     cache.read(VOL, file(0), PAGE, NOW);
     let after = cache.lookup(VOL, file(0), false).unwrap();
     assert_eq!(after.state(), State::Verified);

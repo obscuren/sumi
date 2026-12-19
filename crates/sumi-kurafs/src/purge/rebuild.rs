@@ -115,7 +115,10 @@ pub(super) fn stage<D: Disk>(
             })?;
         }
     }
-    let estimate = 64 + (r.points.len() as u64 + 1) * 8 + (r.keys as u64).div_ceil(4);
+    let estimate = 64
+        + (r.points.len() as u64 + 1) * 8
+        + (r.keys as u64).div_ceil(4)
+        + p.integrity_removal_cost(vol, Some(&r.selected));
     p.store.space_mut().reserve_quiet(
         Need {
             meta: estimate,
@@ -125,6 +128,9 @@ pub(super) fn stage<D: Disk>(
         Purpose::Normal,
     )?;
     p.store.space_mut().set_logging(false);
+    // Copy surviving pool rows out of any shared leaf before the barrier
+    // retires that page, even for an object selected only in an old root.
+    p.retire_integrity(vol, Some(&r.selected))?;
     for (root, point) in roots {
         let mut view = View::load(p, vol, root, &mut budget)?;
         view.pointers(&mut old)?;
@@ -205,5 +211,7 @@ pub(super) fn stage<D: Disk>(
     if !cuts.is_empty() {
         return Err(Error::Invalid);
     }
+    // A trial commit skips the hook. Name unsaved evidence here.
+    p.grow_unsaved()?;
     p.commit(now)
 }

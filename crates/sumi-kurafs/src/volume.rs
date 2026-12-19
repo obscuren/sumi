@@ -766,6 +766,7 @@ impl<D: Disk> Pool<D> {
         let removed_in = self.next_commit()?;
         // Its blocks are released by the walk, a commit's background work (COMMIT_RESERVE).
         let mut need = Need::call(0, 0);
+        need.meta += self.integrity_removal_cost(vol, None);
         if self.has_bucket(vol.0) {
             need.meta += 2 * crate::format::MAX_HEIGHT as u64 + 1;
         }
@@ -780,6 +781,7 @@ impl<D: Disk> Pool<D> {
         cookie: Option<u64>,
         removed_in: u64,
     ) -> Result<(), Error> {
+        self.retire_integrity(VolId(id), None)?;
         self.forget_bucket(id)?;
         self.policy.owners.discard(VolId(id));
         let v = self.vols.live.remove(&id).ok_or(Error::Invalid)?;
@@ -869,17 +871,27 @@ impl<D: Disk> Pool<D> {
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .insert(&mut self.cache, &mut self.store, key, value)
-            .map(|_| ())
-            .map_err(|e| in_vol(e, vol, None))
+            .map_err(|e| in_vol(e, vol, None))?;
+        if key.ty == crate::format::TY_INODE {
+            let uuid = v.uuid;
+            self.note_inode(vol, uuid, key.obj, false);
+        }
+        Ok(())
     }
 
     /// Removes `key` from volume `vol`'s tree; returns its value.
     pub(crate) fn vdel(&mut self, vol: VolId, key: &Key) -> Result<Option<Vec<u8>>, Error> {
         self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
-        v.tree
+        let removed = v
+            .tree
             .remove(&mut self.cache, &mut self.store, key)
-            .map_err(|e| in_vol(e, vol, None))
+            .map_err(|e| in_vol(e, vol, None))?;
+        if removed.is_some() && key.ty == crate::format::TY_INODE {
+            let uuid = v.uuid;
+            self.note_inode(vol, uuid, key.obj, true);
+        }
+        Ok(removed)
     }
 
     /// The items of volume `vol`'s tree from `from` (inclusive) to `to` (exclusive), at most

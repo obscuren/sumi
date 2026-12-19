@@ -903,6 +903,14 @@ impl Walk {
                         table.push((k, v, r.pool.addr));
                     }
                 }
+                crate::integrity::TY_INTEGRITY
+                    if crate::format::STAGE6
+                        && r.history & crate::format::history::POLICY_RO != 0 =>
+                {
+                    if let Err(what) = records.add_integrity(k, &v, r.commit) {
+                        self.pool_item(what);
+                    }
+                }
                 crate::scrub::TY_SCRUB
                     if crate::format::STAGE6
                         && r.history & crate::format::history::POLICY_RO != 0 =>
@@ -989,6 +997,9 @@ impl Walk {
         if r.history != 0 {
             match Volumes::load(&table) {
                 Ok(vs) => {
+                    if let Err(what) = records.validate_integrity(&vs) {
+                        self.pool_item(what);
+                    }
                     if let Err(what) = records.validate_conversions(pool_uuid, &vs) {
                         self.pool_item(what);
                     }
