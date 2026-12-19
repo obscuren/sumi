@@ -237,6 +237,49 @@ to discard. The cleanup command in the table applies to automatic points
 only. A saved point can still protect the home while its removal finishes.
 A logged-in user must also log out before removal.
 
+## Pool health and maintenance
+
+`kura status` prints the pool's state as one word and a plain line. Any
+user can run it. `kura status PATH` reports on one of your own files:
+whether its copies are good, when every byte was last read back, damaged
+ranges, and a saved version that may hold good data. Only the file's
+owner gets an answer. Group members and administrators are refused. Both
+read recorded evidence and never start a scan.
+
+| State | Meaning |
+|---|---|
+| Healthy | No known problem. It does not say how recently the pool was verified. |
+| Degraded | Some data needs repair. Files with a good copy keep working. |
+| Read-only | Files can be read. Every change is refused. |
+| Stopped | No safe view. The pool is not used until it is opened again. |
+| Unavailable | The storage device cannot be reached. |
+
+A known fault is saved with the pool. It stays Degraded across restarts,
+and after its repair, until a scrub completes clean. A restart never
+improves health.
+
+The commands below ask for an administrator's password in the trusted
+box every time. The approval is never remembered. Ordinary users are
+refused. VOLUME is `home/NAME`, `data/NAME`, or a system volume (`var`,
+`etc`, `usr`, `applications`), as in `kura snap`. Any other bare NAME
+means `data/NAME`, as in `kura volume limit`.
+
+| Command | Effect |
+|---|---|
+| `kura status --details` | Full pool report: coverage, last scrub, active work and pending repairs. |
+| `kura check` | Read-only check of the whole pool. No repairs. It runs only while the command stays attached. Stopping the command stops the check. |
+| `kura scrub [start\|pause\|resume\|cancel]` | Verify every copy and queue repairs from good copies. Kura also scrubs on its own about weekly. `start` is the default. |
+| `kura set copies=1\|2 VOLUME` | Set how many copies new data gets. Existing data keeps its copies until converted. |
+| `kura protect VOLUME [preview]` | Show what a conversion to the volume's policy would replace and cost. |
+| `kura protect VOLUME start\|pause\|resume\|cancel` | Run a conversion of existing data. Snapshots stay unchanged. |
+
+A request that does not fit is named and not retried: a scrub or
+conversion already running, nothing to pause, copies already at that
+number, or nothing to convert. A conversion does not start while some
+data has a quarantined damaged copy. Repair it first with a scrub. If the
+pool changed after you approved, nothing was changed. Run the command
+again.
+
 ## Inspect a stopped image
 
 Use `cargo xtask kura-check /path/to/stopped/disk.img` on the host. Pass
@@ -255,5 +298,4 @@ conflicts when it can load the pool.
 If a recognised partition refuses to open, preserve the original image
 and the exact error. Do not reinitialise it or clear a maintenance record
 by hand. Neither the host checker nor a rewind may bypass an uncertain
-maintenance state. Online scrub, operator repair, `kura status` and
-independent rescue boot remain Stage 6 work.
+maintenance state. Independent rescue boot remains Stage 6 work.

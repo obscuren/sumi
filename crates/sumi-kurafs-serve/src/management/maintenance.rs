@@ -137,14 +137,31 @@ fn action<A>(q: &Request, [pause, resume, cancel]: [A; 3]) -> Result<Option<A>, 
     })
 }
 
+/// Whether `control` fits the job's state (`paused`, None with no job). A misfit is lasting,
+/// so it is never `BUSY` (kept for a moved revision, an uncommitted pool or a request in
+/// flight, which clear by themselves): `EXISTS` when the job runs already or is already as
+/// asked, `NOT_FOUND` when there is no job to pause, resume or cancel.
 fn check_control(control: Control, paused: Option<bool>) -> Result<(), Status> {
     match (control, paused) {
         (Control::Start, None)
         | (Control::Pause, Some(false))
         | (Control::Resume, Some(true))
         | (Control::Cancel, Some(_)) => Ok(()),
-        _ => Err(BUSY),
+        (_, None) => Err(NOT_FOUND),
+        (_, Some(_)) => Err(EXISTS),
     }
+}
+
+/// Whether a conversion may start from preview `p`: `EXISTS` with nothing to convert,
+/// `DAMAGED` while a live mapping has a quarantined copy (it waits for a repair, not time).
+fn check_start(p: &Preview) -> Result<(), Status> {
+    if p.remaining_extents == 0 {
+        return Err(EXISTS);
+    }
+    if p.excluded_extents != 0 {
+        return Err(sumi_proto::DAMAGED);
+    }
+    Ok(())
 }
 
 impl<D: Disk> Fs<D> {
@@ -234,12 +251,7 @@ impl<D: Disk> Fs<D> {
                             .pool
                             .preview_conversion(target.volume)
                             .map_err(status)?;
-                        if p.remaining_extents == 0 {
-                            return Err(EXISTS);
-                        }
-                        if p.excluded_extents != 0 {
-                            return Err(BUSY);
-                        }
+                        check_start(&p)?;
                         preview = Some(Box::new(p));
                     }
                 }

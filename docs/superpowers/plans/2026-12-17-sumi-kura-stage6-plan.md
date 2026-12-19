@@ -262,6 +262,44 @@ Tests: `management::maintenance::tests` with `check::`, `degraded::` and
 `maintenance::dispatch::tests::hold`, privd
 `kura_maintenance_requests`, sumi-policy `parse_shipped_policy`.
 
+6I-6 `kura` CLI (item 2, client side): `kura status PATH` (the owner's
+evidence through `INTEGRITY`, buffered until every page matched; a stale
+continuation restarts from scratch at most three times, 64 pages in all,
+and mixed pages are never shown; the time is the service's validated one,
+"time unknown" for `ClockInvalid`, and an age only from a local clock past
+2000 and not behind it), `kura status` (public `Op::Health`: state word and
+one plain line) and `kura status --details` (approved `PoolStatus`),
+`kura check` (one approval, then polls with the token on the caller's /home
+connection, 5 ms apart, at most about six hours; it advances only while the
+command stays attached; a first turn the server turned away with `BUSY` is
+polled again for about twenty seconds, then the check "could not start"; a
+later `BUSY` ends it as interrupted). The server answers `BUSY` only for
+what clears by itself: a moved revision, an uncommitted pool, or another
+request in flight (privd's box, another check). Such a refusal comes before
+privd shows a box, so the command binds the new revision and asks again,
+250 ms apart, at most 40 times; a `BUSY` after the box is never retried and
+says the pool changed after the approval. A refusal that waiting does not
+clear is answered with its own status, asked once and named in a plain line:
+`EXISTS` for a scrub or conversion that already runs or is already as asked,
+for copies already at N, and for a conversion with nothing to convert;
+`NOT_FOUND` for pausing, resuming or cancelling a job that is not there (or
+a volume that is not); the new `DAMAGED` (-114) for a conversion start while
+a live mapping has a quarantined copy (repair first). The changes are
+`kura scrub [ACTION]`, `kura set copies=1|2 VOLUME` and
+`kura protect VOLUME [preview|ACTION]`; VOLUME is `home/USER`, `data/NAME`
+or a system volume as in `kura snap` (one shared rule, `named_volume`), and
+any other bare NAME is `data/NAME` as in `kura volume limit`. The start hint
+after a preview is printed only when it shows extents to convert, and the
+PATH of `kura status PATH` is printed escaped. Files
+`tools/src/bin/kura/integrity.rs`, `kura/maintenance.rs`, `kura/online.rs`
+(guest transport), their tests, and `specs.rs` help rows; serve
+`management/maintenance.rs` (`check_control`, `check_start`). Tests: `kura`
+`integrity::tests`, `maintenance::tests`, `maintenance::end_tests`,
+`maintenance_parse_tests`; serve
+`controls::a_control_that_does_not_fit_the_job_is_refused_for_good`,
+`controls::a_conversion_start_names_why_it_cannot_run`. Guide: `docs/kura.md`
+"Pool health and maintenance".
+
 ## 6J · Independent rescue startup · R01, I04
 
 - [ ] Inventory both architecture entry paths, early input and boot image

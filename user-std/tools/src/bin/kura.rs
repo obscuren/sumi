@@ -8,6 +8,11 @@ use tools::specs::KURA;
 #[cfg(any(test, target_os = "sumi"))]
 #[path = "kura/browser.rs"]
 mod browser;
+#[cfg(any(test, target_os = "sumi"))]
+#[path = "kura/integrity.rs"]
+mod integrity;
+#[path = "kura/maintenance.rs"]
+mod maintenance;
 #[path = "kura/restore.rs"]
 mod restore;
 fn size(s: &str) -> Option<u64> {
@@ -33,6 +38,26 @@ enum Command {
     Purge(String, bool),
     PurgeList(String),
     Versions(String),
+    /// `status PATH`: the caller's own file evidence.
+    Integrity(String),
+    /// `status`: the public pool state.
+    Health,
+}
+/// Whether `s` names a volume rather than a bare data volume or a snapshot
+/// label: a name with a `/` (`home/USER`, `data/NAME`) or one of the system
+/// volumes a new pool has (`SYSTEM_VOLUMES` in xtask). `snap` and the
+/// maintenance commands share this rule.
+fn named_volume(s: &str) -> bool {
+    s.contains('/') || matches!(s, "sys" | "usr" | "applications" | "etc" | "var")
+}
+/// A volume as `snap`, `set` and `protect` take it: a [`named_volume`] as
+/// given, any other bare NAME as `data/NAME`.
+fn volume_name(s: &str) -> String {
+    if named_volume(s) {
+        s.into()
+    } else {
+        managed(s)
+    }
 }
 fn managed(s: &str) -> String {
     if s.starts_with("data/") {
@@ -61,7 +86,7 @@ fn parse(a: &Parsed) -> Option<Command> {
             _ => None,
         };
     }
-    if a.has("force") {
+    if a.has("force") || a.has("details") && (cmd != "status" || !tail.is_empty()) {
         return None;
     }
     let flags = ["list", "info", "remove"]
@@ -91,6 +116,13 @@ fn parse(a: &Parsed) -> Option<Command> {
     }
     let mut q = Request::new(Op::Usage);
     match (cmd.as_str(), tail) {
+        ("status", []) if a.has("details") => q.op = Op::PoolStatus,
+        ("status", []) => return Some(Command::Health),
+        ("status", [path])
+            if !path.is_empty() && path.len() < sumi_proto::PATH_MAX && !path.contains('\0') =>
+        {
+            return Some(Command::Integrity(path.clone()));
+        }
         ("usage", []) => {}
         ("usage", [vol]) => q.volume = vol.clone(),
         ("versions", [path]) => return Some(Command::Versions(path.clone())),
@@ -147,15 +179,7 @@ fn parse(a: &Parsed) -> Option<Command> {
             q.op = Op::Save;
             match args {
                 [] => {}
-                [vol]
-                    if vol.contains('/')
-                        || matches!(
-                            vol.as_str(),
-                            "var" | "etc" | "usr" | "applications" | "sys"
-                        ) =>
-                {
-                    q.volume = vol.clone()
-                }
+                [vol] if named_volume(vol) => q.volume = vol.clone(),
                 [name] => q.label = name.clone(),
                 [vol, name] => {
                     q.volume = vol.clone();
@@ -164,7 +188,7 @@ fn parse(a: &Parsed) -> Option<Command> {
                 _ => return None,
             }
         }
-        _ => return None,
+        _ => return maintenance::parse(cmd, tail).map(Command::Manage),
     }
     Some(Command::Manage(q))
 }
@@ -190,175 +214,34 @@ fn main() -> ExitCode {
             Command::Paths(paths) => drop(paths),
             Command::Purge(path, force) => drop((path, force)),
             Command::PurgeList(path) => drop(path),
-            Command::Versions(path) => drop(path),
+            Command::Versions(path) | Command::Integrity(path) => drop(path),
+            Command::Health => {}
         }
         eprintln!("kura: requires a running Sumi system");
         ExitCode::FAILURE
     }
 }
 #[cfg(target_os = "sumi")]
+#[path = "kura/online.rs"]
+mod online;
+#[cfg(target_os = "sumi")]
 mod guest {
+    use super::online::{exchange, nonce, show, unprivileged};
     use super::*;
     use sumi_proto::{
-        BAD_MESSAGE, BUSY, OK, Status, UNAVAILABLE, dir, from_error,
-        header::Header,
-        kura::{MAX, Page, Row, VersionPage, Versions},
+        BAD_MESSAGE, BUSY, Status, UNAVAILABLE, dir, from_error,
+        kura::{MAX, Page, Versions},
     };
-    use sumi_rt::{Handle, call, deadline_after, handle_close, ns, privilege, random_get};
-    fn show(row: Row) {
-        match row {
-            Row::End => (),
-            Row::Volume {
-                name,
-                uuid,
-                logical,
-                live,
-                history,
-                automatic,
-                charged,
-                limit,
-                warning,
-                reserve,
-                jobs,
-                total,
-                free,
-                pending,
-                system,
-            } => {
-                println!(
-                    "{name} {:032x}  logical {logical}  live {live}  history {history}  automatic {automatic}",
-                    u128::from_be_bytes(uuid)
-                );
-                let state = if limit != 0 && charged > limit {
-                    " OVER LIMIT"
-                } else if warning != 0 && charged >= warning {
-                    " WARNING"
-                } else {
-                    ""
-                };
-                println!(
-                    "charged {charged}  limit {limit}  warning {warning}  reserve {reserve}  jobs {jobs}{state}"
-                );
-                println!("pool {total}  free {free}  pending {pending}  system reserve {system}");
-            }
-            Row::Point {
-                name,
-                guid,
-                number,
-                kind,
-                cut,
-                holds,
-                unique,
-                removed,
-                trace,
-            } => {
-                let ty = match kind {
-                    1 => "manual",
-                    2 => "automatic",
-                    3 => "protected",
-                    _ => "unknown",
-                };
-                let state = if removed { " removing" } else { "" };
-                println!(
-                    "{number} {name} {ty} {:032x} cut {cut} holds {holds} unique {unique}{state}",
-                    u128::from_be_bytes(guid)
-                );
-                if !trace.is_empty() {
-                    println!("  {trace}");
-                }
-            }
-            Row::Applied { id, commit } => {
-                println!("committed {commit} {:032x}", u128::from_be_bytes(id))
-            }
-            Row::Version {
-                name,
-                guid,
-                number,
-                identity,
-                size,
-                mtime,
-                ctime,
-            } => println!(
-                "{number} {name} {size} bytes modified {mtime} changed {ctime} {:032x} version {:032x}",
-                u128::from_be_bytes(guid),
-                u128::from_be_bytes(identity)
-            ),
-            Row::Report { text, .. } => println!("{text}"),
-            Row::Health { state, read_only } => {
-                let word = state.word();
-                let warning = if read_only && !word.contains("read-only") {
-                    "  READ-ONLY"
-                } else {
-                    ""
-                };
-                println!("pool {word}{warning}");
-            }
-        }
-    }
-    fn exchange(
-        h: Handle,
-        msg: &mut [u8],
-        versions: bool,
-        maintenance: bool,
-    ) -> Result<Page, Status> {
-        let mut b = [0; MAX];
-        let reply = call(
-            h,
-            msg,
-            &[],
-            &mut b,
-            &mut [],
-            deadline_after(if maintenance {
-                120_000_000_000
-            } else {
-                10_000_000_000
-            }),
-        );
-        let _ = handle_close(h);
-        let info = reply.map_err(|_| UNAVAILABLE)?;
-        let bytes = b.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?;
-        let header = Header::decode(bytes)?;
-        let req = Header::decode(msg)?;
-        if header.ordinal != req.ordinal
-            || header.txid != req.txid
-            || header.flags != 0
-            || info.handles != 0
-        {
-            return Err(BAD_MESSAGE);
-        }
-        if header.status != OK {
-            return Err(header.status);
-        }
-        if versions {
-            Ok(VersionPage::decode(bytes)?.0)
-        } else {
-            Page::decode(bytes)
-        }
-    }
-    fn unprivileged(view: Handle, q: &Request) -> Result<Page, Status> {
-        let mut b = [0; MAX];
-        let n = q.encode(&mut b)?;
-        let (h, _) = ns::open(view, "/home", dir::DIRECTORY, deadline_after(5_000_000_000))?;
-        exchange(h, &mut b[..n], false, q.op == Op::Purge)
-    }
+    use sumi_rt::{Handle, deadline_after, handle_close, ns};
     fn manage(view: Handle, q: &Request) -> Result<Page, Status> {
         let ordinary = unprivileged(view, q);
         if matches!(ordinary,Err(s) if s==from_error(sumi_rt::Error::AccessDenied)) {
-            let mut b = [0; MAX];
-            let n = q.encode(&mut b)?;
-            let h = privilege::request(
-                view,
-                q.op.action(),
-                &q.target(),
-                deadline_after(if q.op == Op::Purge {
-                    180_000_000_000
-                } else {
-                    120_000_000_000
-                }),
-            )?;
-            return exchange(h, &mut b[..n], false, q.op == Op::Purge);
+            return approved(view, q);
         }
         ordinary
+    }
+    fn approved(view: Handle, q: &Request) -> Result<Page, Status> {
+        super::online::approval(view, q).map_err(maintenance::Failure::status)
     }
     pub fn run(cmd: Command) -> Result<(), Status> {
         let view = ns::root().ok_or(UNAVAILABLE)?;
@@ -452,11 +335,12 @@ mod guest {
                     return Err(s);
                 }
             }
+            Command::Integrity(path) => return super::online::file_status(view, path),
+            Command::Health => return super::online::health(view),
+            Command::Manage(q) if q.op.maintenance() => return super::online::online(view, q),
             Command::Manage(mut q) => {
                 if q.op.changes() {
-                    let mut b = [0; 8];
-                    random_get(&mut b).map_err(from_error)?;
-                    q.nonce = u64::from_le_bytes(b).max(1);
+                    q.nonce = nonce()?;
                     q.revision = manage(view, &Request::new(Op::Volumes))?.revision;
                 }
                 loop {
@@ -581,3 +465,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "kura/maintenance/parse_tests.rs"]
+mod maintenance_parse_tests;

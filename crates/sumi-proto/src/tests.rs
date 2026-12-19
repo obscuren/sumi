@@ -762,6 +762,7 @@ fn read_dir_cursor_is_u64() {
 fn cross_device_is_its_own_status() {
     assert_eq!(crate::CROSS_DEVICE, -112);
     assert_eq!(crate::HAS_HISTORY, -113);
+    assert_eq!(crate::DAMAGED, -114);
     let others = [
         crate::OK,
         crate::NOT_FOUND,
@@ -780,7 +781,7 @@ fn cross_device_is_its_own_status() {
     assert!(
         others
             .iter()
-            .all(|&s| s != crate::CROSS_DEVICE && s != crate::HAS_HISTORY)
+            .all(|&s| s != crate::CROSS_DEVICE && s != crate::HAS_HISTORY && s != crate::DAMAGED)
     );
     assert_eq!(dir::CREATE_MODE_BITS, 0o777);
 }

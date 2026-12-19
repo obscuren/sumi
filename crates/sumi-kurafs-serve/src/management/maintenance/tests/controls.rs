@@ -6,6 +6,8 @@ fn control(fs: &mut Fs<Device>, op: Op, volume: &str, c: Control) -> Page {
     let q = change(fs, op, volume, c as u64);
     let page = execute(fs, &q).unwrap();
     assert!(matches!(page.row, Row::Applied { commit, .. } if commit == page.revision));
+    // `kura` accepts an applied change only at a commit after the one it bound.
+    assert!(page.revision > q.revision, "{:?}", q.op);
     page
 }
 
@@ -74,4 +76,62 @@ fn only_an_unexpired_maintenance_approval_holds_maintenance() {
     let other = Request::new(Op::Volumes);
     let a = fs.prepare(grant(&other), NOW, 10).unwrap();
     assert_eq!(a.holds_maintenance(10), None, "not maintenance");
+}
+
+/// A control that does not fit the job's state is refused at prepare with a lasting status,
+/// never `BUSY` (which `kura` asks again for): `NOT_FOUND` with no job to pause, resume or
+/// cancel, `EXISTS` with a job already running or already as asked.
+#[test]
+fn a_control_that_does_not_fit_the_job_is_refused_for_good() {
+    let (mut fs, ..) = fresh(1);
+    let prepare = |fs: &mut Fs<Device>, op, volume, c: Control| {
+        let q = change(fs, op, volume, c as u64);
+        fs.prepare(grant(&q), NOW, 0).map(|_| ())
+    };
+    for c in [Control::Pause, Control::Resume, Control::Cancel] {
+        assert_eq!(prepare(&mut fs, Op::Scrub, "", c), Err(NOT_FOUND), "{c:?}");
+        assert_eq!(
+            prepare(&mut fs, Op::Protect, "home/test", c),
+            Err(NOT_FOUND),
+            "{c:?}"
+        );
+    }
+    control(&mut fs, Op::Scrub, "", Control::Start);
+    assert_eq!(prepare(&mut fs, Op::Scrub, "", Control::Start), Err(EXISTS));
+    assert_eq!(
+        prepare(&mut fs, Op::Scrub, "", Control::Resume),
+        Err(EXISTS)
+    );
+    control(&mut fs, Op::Scrub, "", Control::Pause);
+    assert_eq!(prepare(&mut fs, Op::Scrub, "", Control::Pause), Err(EXISTS));
+    let copies = change(&fs, Op::Copies, "home/test", 2);
+    execute(&mut fs, &copies).unwrap();
+    control(&mut fs, Op::Protect, "home/test", Control::Start);
+    assert_eq!(
+        prepare(&mut fs, Op::Protect, "home/test", Control::Start),
+        Err(EXISTS)
+    );
+    assert_eq!(
+        prepare(&mut fs, Op::Protect, "home/test", Control::Resume),
+        Err(EXISTS)
+    );
+}
+
+/// A conversion does not start with nothing to convert (`EXISTS`) or while a live mapping has
+/// a quarantined copy (`DAMAGED`: it waits for a repair, not for time).
+#[test]
+fn a_conversion_start_names_why_it_cannot_run() {
+    let (mut fs, _, v, _) = fresh(1);
+    let none = fs.pool_mut().preview_conversion(v).unwrap();
+    assert_eq!(none.remaining_extents, 0);
+    assert_eq!(super::super::check_start(&none), Err(EXISTS));
+    let q = change(&fs, Op::Protect, "home/test", Control::Start as u64);
+    assert_eq!(fs.prepare(grant(&q), NOW, 0).map(|_| ()), Err(EXISTS));
+    let copies = change(&fs, Op::Copies, "home/test", 2);
+    execute(&mut fs, &copies).unwrap();
+    let mut p = fs.pool_mut().preview_conversion(v).unwrap();
+    assert_ne!(p.remaining_extents, 0);
+    assert_eq!(super::super::check_start(&p), Ok(()));
+    p.excluded_extents = 1;
+    assert_eq!(super::super::check_start(&p), Err(sumi_proto::DAMAGED));
 }

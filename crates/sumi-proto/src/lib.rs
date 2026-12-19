@@ -96,6 +96,9 @@ pub const CANCELLED: Status = -111;
 pub const CROSS_DEVICE: Status = -112;
 /// Account removal would discard saved home history, including a point still draining.
 pub const HAS_HISTORY: Status = -113;
+/// The request would copy data with a copy quarantined as damaged (Kura protection): repair
+/// or scrub it first. It does not clear by waiting, unlike [`BUSY`].
+pub const DAMAGED: Status = -114;
 
 /// The status that passes the kernel error `e` through.
 pub const fn from_error(e: Error) -> Status {
