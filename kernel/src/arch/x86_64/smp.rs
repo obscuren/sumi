@@ -27,7 +27,10 @@
 //! logged (by APIC id) as failed and stays out for good, even if it reports in later (it then
 //! parks itself). Once `MAX_CPUS` cores are up, or after [`MAX_AP_STARTS`] attempts, the rest
 //! are left parked in the bootloader. Each AP's boot stack is abandoned once it switches to its
-//! idle thread (or parks), and never freed.
+//! idle thread (or parks), and never freed. The bootloader's memory goes back to the frame
+//! allocator after this only if every AP it listed came up ([`boot_cores_accounted`]): an AP
+//! left parked, given up on or left out may still run or poll that memory (its start-up code,
+//! its `MpInfo`, its GDT and IDT).
 //!
 //! # IPIs
 //!
@@ -63,7 +66,7 @@ use x86_64::instructions::{hlt, interrupts};
 use super::percpu::{self, MAX_CPUS};
 use super::trap::TrapFrame;
 use super::{apic, cpu, idt, tlb};
-use crate::boot::{self, MpInfo};
+use crate::boot::{self, Cpu, MpInfo};
 use crate::klog::{kok, kwarn};
 use crate::mm::{kstack, vmm};
 use crate::sched;
@@ -245,6 +248,30 @@ pub fn start_aps() {
     }
 }
 
+/// Whether every processor the bootloader listed came up (the bootstrap core included), so
+/// none still runs in or polls the bootloader's memory (`mm::boot_memory`): `Err` with how
+/// many came up of how many were listed if not. Call after [`start_aps`]. True with no MP
+/// response: the bootloader then started no AP (each still waits for the firmware's start-up
+/// signal, outside its memory).
+pub fn boot_cores_accounted() -> Result<(), (usize, usize)> {
+    let Some(mp) = boot::mp() else {
+        return Ok(());
+    };
+    let up = cores() as usize;
+    let aps = mp
+        .cpus
+        .iter()
+        .filter(|c| c.lapic_id != mp.bsp_lapic_id)
+        .count();
+    // Each AP listed is started at most once, and only one that comes up counts in `cores()`;
+    // the bootstrap core is listed once (and is no AP).
+    if mp.cpus.len() == mp.reported && aps + 1 == mp.reported && up == mp.reported {
+        Ok(())
+    } else {
+        Err((up, mp.reported))
+    }
+}
+
 /// How [`start_aps`] numbers the APs: each start gets the next slot, and offers the next free
 /// core index, which only a start that succeeds uses up. So the cores that come up are
 /// numbered 1, 2, ... without a gap, whichever starts fail.
@@ -300,7 +327,7 @@ impl Numbering {
 /// `index`, and waits for it to come up. Returns whether it did. With `fail` (a ktest boot
 /// with [`TEST_FAIL_STARTS`]), slot 0 is given up on before it starts and slot 1 leaves itself
 /// out.
-fn start(slot: usize, index: u32, info: &'static MpInfo, fail: bool) -> bool {
+fn start(slot: usize, index: u32, info: &'static Cpu, fail: bool) -> bool {
     let apic_id = info.lapic_id;
     let Some(stack) = kstack::alloc() else {
         kwarn!(tag: "cpu", "APIC id {apic_id}: no memory for a boot stack");
@@ -419,7 +446,8 @@ unsafe extern "C" fn ap_entry(info: *const MpInfo) -> ! {
 /// The AP's set-up, on its boot stack, from start-up slot `slot` (see the module docs). Never
 /// returns.
 extern "C" fn ap_main(info: *const MpInfo, slot: u64) -> ! {
-    // SAFETY: the bootloader passes this AP's own `MpInfo`, which lives for good.
+    // SAFETY: the bootloader passes this AP's own `MpInfo`, which lives until the bootloader's
+    // memory is returned, and that waits for every AP to come up (`boot_cores_accounted`).
     let apic_id = unsafe { (*info).lapic_id };
     let slot = slot as usize;
     // Until it registers, no panic can stop this core with an NMI: it says it runs instead, and
@@ -766,6 +794,7 @@ mod tests {
                 .collect();
             let states = |slot: usize| AP_STATES[slot].load(Ordering::SeqCst);
             assert_eq!(aps.len(), 3);
+            assert_eq!(boot_cores_accounted(), Err((2, 4)));
             assert_eq!([states(0), states(1), states(2)], [FAILED, LEFT_OUT, UP]);
             // Index 1 was offered to each in turn; the third took it.
             let indices: [u32; 3] = core::array::from_fn(|s| AP_INDICES[s].load(Ordering::SeqCst));
@@ -773,7 +802,11 @@ mod tests {
             // Neither failed AP is registered; the third is core 1.
             assert!(!apic_ids.contains(&aps[0]) && !apic_ids.contains(&aps[1]));
             assert_eq!(apic_ids[1], aps[2]);
+        } else {
+            assert_eq!(boot_cores_accounted(), Ok(()));
         }
+        // The bootloader's memory went back only if every AP came up.
+        crate::mm::boot_memory::assert_reclaim_follows_ap_starts(failing());
     });
 
     ktest!(numbering_skips_no_index, {

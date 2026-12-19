@@ -1887,6 +1887,30 @@ mod tests {
                 );
             }
         }
+        // Bootloader-reclaimable memory the frame allocator manages since boot was done
+        // (`mm::boot_memory`) is refused too, every returned page of it: RAM the kernel hands out.
+        let returned = crate::mm::boot_memory::outcome()
+            .is_some_and(|o| matches!(o, crate::mm::boot_memory::Outcome::Released { .. }));
+        assert!(returned, "QEMU's boots return the boot memory");
+        let mut checked = 0;
+        for e in boot::memory_map() {
+            if e.kind != boot::memmap::BOOTLOADER_RECLAIMABLE {
+                continue;
+            }
+            let first = e.base.next_multiple_of(PAGE_SIZE).max(PAGE_SIZE);
+            let end = (e.base + e.length) & !(PAGE_SIZE - 1);
+            for page in (first..end).step_by(PAGE_SIZE as usize) {
+                if pmm::is_managed(page) {
+                    assert_eq!(
+                        create(page, PAGE_SIZE),
+                        Some(Error::AccessDenied),
+                        "returned boot page {page:#x}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "no boot page was returned");
         // Nothing was charged.
         assert_eq!(job.usage(), JobLimits::default());
     });

@@ -884,8 +884,11 @@ extern "C" fn thread_start(entry: usize) -> ! {
 }
 
 /// The idle thread: runs whenever nothing else is ready. Never queued, never exits. Before it
-/// halts it looks for work on the other cores ([`pull`]).
+/// halts it looks for work on the other cores ([`pull`]). On aarch64 it first says that its
+/// core runs on a kernel stack: an AP's first code off Limine's stack (`smp::left_boot_stack`).
 fn idle_loop() {
+    #[cfg(target_arch = "aarch64")]
+    smp::left_boot_stack();
     loop {
         interrupts::disable();
         let cpu = percpu::current();

@@ -2420,8 +2420,11 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// that boot checks no floor. The owner's local build with Doom is the shipped image with
 /// the same files added (about 92 400 frames by arithmetic, above the number by about 400),
 /// but no test boots it: nothing says so if it falls under (the follow-ups, phase 7.8's
-/// measurements).
-const ROOT_FRAMES_FLOOR: u64 = 92_000;
+/// measurements). Since the kernel returns the bootloader's memory once boot is done
+/// (invariant M16) every boot's root job has about 13 000 to 15 000 frames more (login 109 174
+/// on x86 with the VirtIO GPU, 109 386 on aarch64), and both numbers went up to 109 000, the
+/// login N rounded down to a thousand as for every move before.
+const ROOT_FRAMES_FLOOR: u64 = 109_000;
 
 /// The frames the root job has at least in the Doom boot (the login image with Doom and the
 /// owner's WAD added; `doom_boot_script`'s first step after the password check, on the same
@@ -2435,7 +2438,12 @@ const ROOT_FRAMES_FLOOR: u64 = 92_000;
 /// less a margin of about 600 for what a later change to the images costs: 90 627, rounded down
 /// to 90 600. Not the ktest boots' number (88 073), which are other images. If the owner's
 /// measurement is above or far below this, set the floor to it less the same margin.
-const DOOM_ROOT_FRAMES_FLOOR: u64 = 90_600;
+///
+/// Raised with [`ROOT_FRAMES_FLOOR`] when the kernel began returning the bootloader's memory
+/// (invariant M16), by the same arithmetic and still unmeasured: the login boot's 109 174
+/// (x86, VirtIO GPU) less the Doom files' 1 152 (92 820 - 91 668 at phase 7.8's close) less the
+/// 600 margin is 107 422, rounded down to 107 400. The ktest boots now have about 108 000.
+const DOOM_ROOT_FRAMES_FLOOR: u64 = 107_400;
 
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
 /// (`user/testconf/accounts`: root, `test`, `guest` and Fude's `shelltest`, which the fude

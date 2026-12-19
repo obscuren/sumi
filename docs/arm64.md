@@ -51,6 +51,11 @@ TCG and `host` for HVF. The supported core counts are one through four.
 - Kernel mappings stay in TTBR1. The user root in TTBR0 uses broadcast
   invalidation across cores. EL0 faults follow the shared VM, process,
   accounting and signal paths. CPU-local state includes FP and TLS.
+- The TTBR1 root and its upper tables are Limine's. Once every AP runs
+  on its idle thread's stack, the kernel returns Limine's other
+  bootloader-reclaimable memory to the frame allocator and keeps only
+  the live tables. An AP that was never started or declined keeps all
+  of it (invariant M16).
 - The BSP owns the ITS collection. The disk at slot 2 and the keyboard
   and mouse at slots 4 and 5 each have one exclusive MSI-X route. The
   optional GPU has one at slot 6. Slot 3 is the firmware boot disk. The

@@ -17,6 +17,16 @@ pub enum FreeError {
     NotAllocated,
 }
 
+/// Why [`FrameAllocator::adopt`] refused a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdoptError {
+    NotAligned,
+    /// Frame 0, or a frame outside the span the allocator was built over.
+    OutsideSpan,
+    /// The frame is managed already (free or handed out).
+    Managed,
+}
+
 /// Whole, aligned frames inside `r` as a half-open frame-number range; frame 0 is excluded.
 fn frame_range(r: &Region) -> Option<(u64, u64)> {
     let end = r.start.saturating_add(r.len);
@@ -192,6 +202,69 @@ impl<'a> FrameAllocator<'a> {
 
     pub fn free_frames(&self) -> usize {
         self.free
+    }
+
+    /// Takes every whole frame inside `[start, start + len)` out of management, as if no
+    /// region had covered it: it is used, [`free`](Self::free) refuses it (`NotManaged`) and
+    /// [`manages_any`](Self::manages_any) no longer sees it, until [`adopt`](Self::adopt) hands
+    /// it over. For memory inside the span that something else still holds (the kernel's
+    /// bootloader-reclaimable memory until boot is done); a frame shared with the range only in
+    /// part is left as it is. A frame that was free stops counting as free; one handed out is
+    /// simply forgotten (its holder can no longer free it), so withhold only frames nobody was
+    /// given.
+    pub fn withhold(&mut self, start: u64, len: u64) {
+        let Some((first, last)) = frame_range(&Region { start, len }) else {
+            return;
+        };
+        let first = first.max(self.base);
+        let last = last.min(self.base + self.frames);
+        for f in first..last.max(first) {
+            let i = f - self.base;
+            let (w, b) = ((i / 64) as usize, i % 64);
+            if self.bitmap[self.plane + w] & (1 << b) == 0 {
+                continue;
+            }
+            self.bitmap[self.plane + w] &= !(1 << b);
+            if self.bitmap[w] & (1 << b) == 0 {
+                self.bitmap[w] |= 1 << b;
+                self.free -= 1;
+            }
+        }
+    }
+
+    /// Brings the unmanaged frame at `addr` (one [`withhold`](Self::withhold) took out, or any
+    /// other frame of the span no region covered) under management as a free frame. The
+    /// caller vouches that nothing uses the frame any more.
+    pub fn adopt(&mut self, addr: u64) -> Result<(), AdoptError> {
+        if !addr.is_multiple_of(FRAME_SIZE) {
+            return Err(AdoptError::NotAligned);
+        }
+        let f = addr / FRAME_SIZE;
+        if f == 0 || f < self.base || f >= self.base + self.frames {
+            return Err(AdoptError::OutsideSpan);
+        }
+        let i = f - self.base;
+        let (w, b) = ((i / 64) as usize, i % 64);
+        if self.bitmap[self.plane + w] & (1 << b) != 0 {
+            return Err(AdoptError::Managed);
+        }
+        self.bitmap[self.plane + w] |= 1 << b;
+        // An unmanaged frame is always marked used (`new` and `withhold` keep it so).
+        debug_assert!(self.bitmap[w] & (1 << b) != 0);
+        self.bitmap[w] &= !(1 << b);
+        self.free += 1;
+        self.hint = self.hint.min(i);
+        Ok(())
+    }
+
+    /// Whether the frame at `addr` (any address inside it) is managed: free or handed out.
+    pub fn is_managed(&self, addr: u64) -> bool {
+        let f = addr / FRAME_SIZE;
+        if f < self.base || f >= self.base + self.frames {
+            return false;
+        }
+        let i = f - self.base;
+        self.bitmap[self.plane + (i / 64) as usize] & (1 << (i % 64)) != 0
     }
 
     /// Whether the frame at `addr` (any address inside it) is one this allocator manages and
@@ -453,6 +526,101 @@ mod tests {
         let all = drain(&mut a);
         assert_eq!(all.len(), 65);
         assert_eq!(all.last(), Some(&(65 * FRAME_SIZE)));
+    }
+
+    /// Usable memory at 0x1000..0x4000 and 0x8000..0xa000, bootloader memory 0x4000..0x8000 in
+    /// between: the allocator spans all three, the middle withheld until it is adopted.
+    fn with_withheld() -> (Vec<u64>, [Region; 3]) {
+        let regions = [r(0x1000, 0x3000), r(0x8000, 0x2000), r(0x4000, 0x4000)];
+        let (bm, _) = make(&regions);
+        (bm, regions)
+    }
+
+    #[test]
+    fn withheld_frames_are_neither_free_nor_freeable() {
+        let (mut bm, regions) = with_withheld();
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        assert_eq!(a.free_frames(), 9);
+        a.withhold(0x4000, 0x4000);
+        assert_eq!(a.free_frames(), 5);
+        assert!(!a.manages_any(0x4000, 0x4000));
+        assert!(a.manages_any(0x3000, 0x2000));
+        for f in [0x4000, 0x5000, 0x7000] {
+            assert!(!a.is_managed(f) && !a.is_allocated(f));
+            assert_eq!(a.free(f), Err(FreeError::NotManaged));
+        }
+        assert_eq!(
+            drain(&mut a),
+            [0x1000, 0x2000, 0x3000, 0x8000, 0x9000],
+            "nothing withheld is handed out"
+        );
+        // Withholding again, or over unmanaged memory, changes nothing.
+        a.withhold(0x4000, 0x4000);
+        a.withhold(0, 0x1000);
+        assert_eq!(a.free_frames(), 0);
+    }
+
+    #[test]
+    fn withhold_leaves_partly_covered_frames_alone() {
+        let (mut bm, regions) = with_withheld();
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        // 0x3800..0x6800 wholly covers only 0x4000 and 0x5000.
+        a.withhold(0x3800, 0x3000);
+        assert!(a.is_managed(0x3000) && a.is_managed(0x6000));
+        assert!(!a.is_managed(0x4000) && !a.is_managed(0x5000));
+        assert_eq!(a.free_frames(), 7);
+        a.withhold(0x4000, 0);
+        assert_eq!(a.free_frames(), 7);
+    }
+
+    #[test]
+    fn adopted_frames_are_free_and_freeable() {
+        let (mut bm, regions) = with_withheld();
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        a.withhold(0x4000, 0x4000);
+        drain(&mut a);
+        assert_eq!(a.adopt(0x5000), Ok(()));
+        assert!(a.is_managed(0x5000) && !a.is_allocated(0x5000));
+        assert_eq!(a.free_frames(), 1);
+        assert_eq!(a.alloc(), Some(0x5000));
+        assert!(a.is_allocated(0x5000));
+        assert_eq!(a.free(0x5000), Ok(()));
+        assert_eq!(a.free(0x5000), Err(FreeError::NotAllocated));
+        // A frame adopted (or ever managed) is not adopted twice.
+        assert_eq!(a.adopt(0x5000), Err(AdoptError::Managed));
+        assert_eq!(a.adopt(0x1000), Err(AdoptError::Managed));
+        // The rest of the withheld range is still out.
+        assert_eq!(a.free(0x4000), Err(FreeError::NotManaged));
+        assert_eq!(a.free_frames(), 1);
+    }
+
+    #[test]
+    fn adopt_refuses_what_is_outside_the_span_or_unaligned() {
+        let (mut bm, regions) = with_withheld();
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        a.withhold(0x4000, 0x4000);
+        assert_eq!(a.adopt(0x4800), Err(AdoptError::NotAligned));
+        assert_eq!(a.adopt(0), Err(AdoptError::OutsideSpan));
+        assert_eq!(a.adopt(0xa000), Err(AdoptError::OutsideSpan));
+        assert_eq!(a.adopt(u64::MAX & !0xfff), Err(AdoptError::OutsideSpan));
+        assert_eq!(a.free_frames(), 5);
+    }
+
+    #[test]
+    fn adopting_every_withheld_frame_restores_the_whole_span() {
+        let (mut bm, regions) = with_withheld();
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        a.withhold(0x4000, 0x4000);
+        // Keep one frame back, as the kernel keeps live page tables.
+        for f in [0x4000, 0x5000, 0x7000] {
+            a.adopt(f).unwrap();
+        }
+        assert_eq!(a.free_frames(), 8);
+        assert!(!a.is_managed(0x6000));
+        let all = drain(&mut a);
+        assert_eq!(all.len(), 8);
+        assert!(!all.contains(&0x6000));
+        assert!(all.contains(&0x4000) && all.contains(&0x7000));
     }
 
     #[test]

@@ -1,4 +1,10 @@
 //! Exercise Limine's AP handoff before installing the scheduler.
+//!
+//! An AP runs [`secondary`] on Limine's stack, with Limine's TTBR1 root, until
+//! `sched::run_ap` switches it to its idle thread; it says so from there
+//! ([`left_boot_stack`]). The bootloader's memory goes back to the frame allocator only once
+//! every AP listed has ([`boot_cores_accounted`]): one never started, declining or still
+//! waiting runs in or polls that memory.
 use super::percpu;
 use crate::boot::{Mp, MpInfo};
 use core::{
@@ -34,6 +40,62 @@ pub fn start_schedulers() {
 static READY: AtomicU64 = AtomicU64::new(0);
 const AFFINITY: u64 = 0xff00_ffffff;
 
+/// The cores (by index) that run on a kernel stack of their own: set by each from its idle
+/// thread ([`left_boot_stack`]).
+static OFF_BOOT_STACK: AtomicU64 = AtomicU64::new(0);
+/// Each AP's TTBR1 as it found it, by core index (0: none; the bootstrap core's is read
+/// directly), for the walk of the tables boot memory must keep (`mm::boot_memory`).
+static BOOT_TTBR1: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// How long [`boot_cores_accounted`] waits for the started APs to reach their idle threads.
+const OFF_BOOT_STACK_TIMEOUT_NS: u64 = 5_000_000_000;
+
+/// Records that the running core runs on a kernel stack: called first thing by every idle
+/// thread (`sched::idle_loop`), the first code an AP runs off Limine's stack.
+#[cfg_attr(arm_boot_check, allow(dead_code))]
+pub fn left_boot_stack() {
+    OFF_BOOT_STACK.fetch_or(1 << percpu::index(), Ordering::Release);
+}
+
+/// Whether every processor the bootloader listed is off its boot stack and code: the
+/// bootstrap core (in a kernel thread by now), and every AP started, once it confirmed it
+/// runs on its idle thread's stack (waited for up to 5 s). `Err` with how many are accounted
+/// for of how many were listed if not. Call after [`start_schedulers`].
+#[cfg_attr(arm_boot_check, allow(dead_code))]
+pub fn boot_cores_accounted() -> Result<(), (usize, usize)> {
+    let listed = crate::boot::mp().map_or(1, |mp| mp.reported);
+    let ready = READY.load(Ordering::Acquire) as usize;
+    // Cores 1 to `ready`.
+    let want = (u64::MAX >> (63 - ready)) & !1;
+    let mut deadline = crate::time::SpinDeadline::after(OFF_BOOT_STACK_TIMEOUT_NS, 1);
+    loop {
+        let off = OFF_BOOT_STACK.load(Ordering::Acquire) & want;
+        if off == want {
+            break;
+        }
+        if deadline.passed() {
+            return Err((1 + off.count_ones() as usize, listed));
+        }
+        core::hint::spin_loop();
+    }
+    if 1 + ready == listed {
+        Ok(())
+    } else {
+        Err((1 + ready, listed))
+    }
+}
+
+/// Calls `root` with the TTBR1 each AP that came up found (for `mm::boot_memory`).
+#[cfg_attr(arm_boot_check, allow(dead_code))]
+pub fn boot_ttbr1s(root: &mut impl FnMut(u64)) {
+    let ready = READY.load(Ordering::Acquire) as usize;
+    for slot in &BOOT_TTBR1[1..=ready.min(MAX_CPUS - 1)] {
+        match slot.load(Ordering::Acquire) {
+            0 => {}
+            ttbr1 => root(ttbr1),
+        }
+    }
+}
+
 pub(super) fn affinity() -> u64 {
     let v: u64;
     // SAFETY: MPIDR_EL1 is readable by the kernel on virt.
@@ -47,7 +109,12 @@ unsafe extern "C" fn secondary(info: *const MpInfo) -> ! {
     // SAFETY: Limine passes the original record in x0 and keeps its stack live.
     let record = unsafe { &*info };
     if record.mpidr & AFFINITY == affinity() {
-        percpu::init(READY.load(Ordering::Acquire) as usize + 1);
+        let index = READY.load(Ordering::Acquire) as usize + 1;
+        percpu::init(index);
+        BOOT_TTBR1[index].store(
+            super::vm::kernel().start_address().as_u64(),
+            Ordering::Release,
+        );
         // SAFETY: the boot CPU publishes tables before releasing this AP.
         unsafe {
             super::interrupts::disable();
@@ -75,7 +142,8 @@ unsafe extern "C" fn secondary(info: *const MpInfo) -> ! {
 }
 
 /// # Safety
-/// Called once on the BSP before reclaiming any Limine memory.
+/// Called once on the BSP before reclaiming any Limine memory (`mm::boot_memory` waits for
+/// [`boot_cores_accounted`]).
 pub unsafe fn start(mp: &Mp) {
     assert_eq!(affinity(), mp.bsp_mpidr & AFFINITY);
     assert!(mp.cpus.len() <= percpu::MAX_CPUS);
@@ -183,6 +251,8 @@ mod tests {
     ktest!(core_indices_stay_dense, {
         assert_eq!(cores(), if failing() { 2 } else { 4 });
         assert_eq!(DECLINED.load(Ordering::Acquire), failing());
+        // The bootloader's memory went back only if every AP came up.
+        crate::mm::boot_memory::assert_reclaim_follows_ap_starts(failing());
         for i in 0..cores() {
             let cpu = percpu::get(i).unwrap();
             assert_eq!(i, cpu.index());

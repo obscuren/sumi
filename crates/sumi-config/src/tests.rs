@@ -1744,7 +1744,11 @@ fn kurafsd_is_configured() {
 /// xtask's test `the_root_frames_floor_is_the_configs_number` reads the line below). The
 /// Doom boot (the login image with Doom and a WAD added, never shared) has fewer, 92846 at
 /// phase 7.7's close, and checks no floor: this number is not a bound for that boot.
-const ROOT_FRAMES: u64 = 92_000;
+/// Since the kernel returns the bootloader's memory once boot is done (invariant M16) the root
+/// job has about 13 000 to 15 000 frames more (the x86 login boot 91918 at the shutdown
+/// phase's Task 2; with the reclaim 109174 on x86 with the VirtIO GPU, 109386 on aarch64, and
+/// the x86 normal boot 109256): raised to 109 000, the login N rounded down.
+const ROOT_FRAMES: u64 = 109_000;
 const DESKTOP_SYSTEM: &str = include_str!("../../../user/testconf/desktop-system.conf");
 const DESKTOP_TEST_SYSTEM: &str = concat!(
     include_str!("../../../user/testconf/desktop-system.conf"),

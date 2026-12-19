@@ -102,6 +102,7 @@ pub extern "C" fn kmain() -> ! {
     assert_eq!(el, 4);
     assert_ne!(hz, 0);
     assert!(boot::BASE_REVISION.is_supported());
+    boot::init();
     let tree = boot::take_device_tree().expect("Limine DTB");
     let board = dtb::discover(tree).expect("unsupported virt device tree");
     writeln!(Console, "DTB {board:?}").unwrap();
@@ -196,7 +197,7 @@ pub extern "C" fn kmain() -> ! {
     }
     // SAFETY: the single bootstrap entry owns the complete CPU list.
     unsafe {
-        smp::start(&mp);
+        smp::start(mp);
     }
     #[cfg(arm_boot_check)]
     {
@@ -235,9 +236,13 @@ pub extern "C" fn kmain() -> ! {
     .unwrap();
     #[cfg(arm_boot_check)]
     assert_eq!(boot::cmdline(), "arm-boot-check");
-    let root = crate::object::job::Job::init_root().limits();
-    crate::klog::kok!(tag: "job", "root job: {} MiB kernel heap, {} frames",
-        root.kernel_bytes >> 20, root.frames);
+    // The boot check returns no boot memory: its root job is made here.
+    #[cfg(arm_boot_check)]
+    {
+        let root = crate::object::job::Job::init_root().limits();
+        crate::klog::kok!(tag: "job", "root job: {} MiB kernel heap, {} frames",
+            root.kernel_bytes >> 20, root.frames);
+    }
     crate::object::authority::init();
     #[cfg(arm_boot_check)]
     {
@@ -253,6 +258,8 @@ pub extern "C" fn kmain() -> ! {
 fn system() {
     gic::start_periodic();
     smp::start_schedulers();
+    crate::mm::boot_memory::reclaim();
+    crate::init_root_job();
     #[cfg(feature = "ktest")]
     crate::ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]

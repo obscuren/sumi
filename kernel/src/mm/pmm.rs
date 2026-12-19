@@ -1,39 +1,52 @@
-//! Kernel physical frame allocator: `sumi-pmm` over the bootloader's usable memory.
+//! Kernel physical frame allocator: `sumi-pmm` over the bootloader's usable memory, and, once
+//! boot is done, its bootloader-reclaimable memory (`mm::boot_memory`).
 
 use crate::arch::vm::PhysAddr;
-use sumi_pmm::{FRAME_SIZE, FrameAllocator, FreeError, Region, bitmap_words_needed};
+use sumi_pmm::{AdoptError, FRAME_SIZE, FrameAllocator, FreeError, Region, bitmap_words_needed};
 
 use crate::boot;
 
 use crate::sync::IrqSpinLock;
 
-/// Upper bound on usable memory-map entries we can track.
-const MAX_REGIONS: usize = 128;
+/// Upper bound on the usable and bootloader-reclaimable memory-map entries we can track (the
+/// boot snapshot keeps at most 256 entries of every kind).
+const MAX_REGIONS: usize = 256;
 
 static PMM: IrqSpinLock<Option<FrameAllocator<'static>>> = IrqSpinLock::new(None);
 
-/// Builds the allocator from `USABLE` memory-map entries only; every other type (reserved,
-/// ACPI, bootloader-reclaimable, unknown values) is treated as not usable. The panic's kept
-/// page (`panic_page::kept_page`, found usable by `panic_page::init`, which runs first) is
-/// taken out before anything is handed out, and the bitmap is never placed on it. Call once: a
-/// second call panics (it would hand out every allocated frame again).
+/// Builds the allocator from `USABLE` memory-map entries; every other type (reserved, ACPI,
+/// unknown values) is treated as not usable. Bootloader-reclaimable entries are in the
+/// allocator's span but withheld (not managed: never handed out, and `free_frame` on one
+/// panics) until [`release_boot_memory`] hands them over. The panic's kept page
+/// (`panic_page::kept_page`, found usable by `panic_page::init`, which runs first) is taken out
+/// before anything is handed out, and the bitmap is never placed on it (nor anywhere but in
+/// usable memory). Call once: a second call panics (it would hand out every allocated frame
+/// again).
 pub fn init(kept: Option<u64>) -> usize {
     assert!(PMM.lock().is_none(), "pmm::init called twice");
-    let mut regions = [Region { start: 0, len: 0 }; MAX_REGIONS];
+    let mut spans = [Region { start: 0, len: 0 }; MAX_REGIONS];
     let mut n = 0;
-    for e in boot::memory_map() {
-        if e.kind == boot::memmap::USABLE {
-            assert!(n < MAX_REGIONS, "pmm: too many usable memory regions");
-            regions[n] = Region {
-                start: e.base,
-                len: e.length,
-            };
-            n += 1;
+    let mut usable_count = 0;
+    // Usable regions first (the bitmap goes in one of them), then the reclaimable ones.
+    for want in [boot::memmap::USABLE, boot::memmap::BOOTLOADER_RECLAIMABLE] {
+        for e in boot::memory_map() {
+            if e.kind == want {
+                assert!(n < MAX_REGIONS, "pmm: too many memory regions");
+                spans[n] = Region {
+                    start: e.base,
+                    len: e.length,
+                };
+                n += 1;
+            }
+        }
+        if want == boot::memmap::USABLE {
+            usable_count = n;
         }
     }
-    let regions = &regions[..n];
+    let spans = &spans[..n];
+    let regions = &spans[..usable_count];
 
-    let words = bitmap_words_needed(regions);
+    let words = bitmap_words_needed(spans);
     let bytes = words as u64 * 8;
     // Place the bitmap in the first usable region that can hold it (frame 0 is never used),
     // after the kept page if it would cover it.
@@ -57,7 +70,10 @@ pub fn init(kept: Option<u64>) -> usize {
     let bitmap: &'static mut [u64] = unsafe {
         core::slice::from_raw_parts_mut((boot::hhdm_offset() + bitmap_phys) as *mut u64, words)
     };
-    let mut alloc = FrameAllocator::new(regions, bitmap);
+    let mut alloc = FrameAllocator::new(spans, bitmap);
+    for r in &spans[usable_count..] {
+        alloc.withhold(r.start, r.len);
+    }
     alloc.reserve(bitmap_phys, bytes);
     if let Some(k) = kept {
         alloc.reserve(k, FRAME_SIZE);
@@ -101,7 +117,7 @@ pub fn init(kept: Option<u64>) -> usize {
         if let Some(k) = kept {
             assert!(alloc.is_allocated(k));
         }
-        crate::klog::kok!(tag: "pmm", "high frame above 4 GiB verified, {n} usable regions");
+        crate::klog::kok!(tag: "pmm", "high frame above 4 GiB verified, {usable_count} usable regions");
     }
     *PMM.lock() = Some(alloc);
     free
@@ -133,11 +149,49 @@ pub fn free_frames() -> usize {
     with(|a| a.free_frames())
 }
 
+/// Hands every whole bootloader-reclaimable frame for which `keep` is false over to the
+/// allocator, free, and returns how many it handed over and how many it kept (withheld for
+/// good). Only `mm::boot_memory` calls it, once, when nothing uses those frames any more but
+/// the ones it keeps.
+#[cfg_attr(arm_boot_check, allow(dead_code))]
+pub fn release_boot_memory(keep: impl Fn(u64) -> bool) -> (usize, usize) {
+    let (mut freed, mut kept) = (0, 0);
+    for e in boot::memory_map() {
+        if e.kind != boot::memmap::BOOTLOADER_RECLAIMABLE {
+            continue;
+        }
+        let first = e.base.next_multiple_of(FRAME_SIZE).max(FRAME_SIZE);
+        let end = e.base.saturating_add(e.length) & !(FRAME_SIZE - 1);
+        with(|a| {
+            for frame in (first..end).step_by(FRAME_SIZE as usize) {
+                if keep(frame) {
+                    kept += 1;
+                    continue;
+                }
+                match a.adopt(frame) {
+                    Ok(()) => freed += 1,
+                    Err(AdoptError::Managed) => {
+                        panic!("pmm: boot frame {frame:#x} was managed before its release")
+                    }
+                    Err(e) => panic!("pmm: boot frame {frame:#x} cannot be adopted: {e:?}"),
+                }
+            }
+        });
+    }
+    (freed, kept)
+}
+
 /// Whether `frame` is allocated: handed out and not freed since (ktest builds; false for a
 /// frame the allocator does not manage).
 #[cfg(feature = "ktest")]
 pub fn is_allocated(frame: PhysAddr) -> bool {
     with(|a| a.is_allocated(frame.as_u64()))
+}
+
+/// Whether the allocator manages `frame`: free or handed out (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn is_managed(frame: u64) -> bool {
+    with(|a| a.is_managed(frame))
 }
 
 #[cfg(feature = "ktest")]
