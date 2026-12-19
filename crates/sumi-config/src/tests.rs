@@ -4224,7 +4224,12 @@ fn rescue_stage_replaces_the_storage_service() {
     assert_eq!(RESCUE_CONFIG, "/boot/etc/rescue.conf");
     assert_eq!(RESCUE_ARG, "rescue");
     let added = "\n[service probe]\nparent = init\nprogram = /boot/bin/probe\n";
-    let stage = rescue_stage(RESCUE_FIRST, &rescue_kurafsd("args = rescue", added)).unwrap();
+    let stage = rescue_stage_with(
+        RESCUE_FIRST,
+        &rescue_kurafsd("args = rescue", added),
+        &["probe"],
+    )
+    .unwrap();
     let names = |c: &Config| c.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&stage.first), ["devd", "dispd", "kurafsd"]);
     assert_eq!(names(&stage.rescue), ["kurafsd", "probe"]);
@@ -4343,6 +4348,42 @@ fn rescue_stage_kurafsd_is_rescue_mode_only() {
         1,
         "the rescue stage has no kurafsd",
     );
+    // 6J-5b: no code authority (nothing on /pool runs).
+    let text = rescue_kurafsd("args = rescue\ngrants = code_authority", "");
+    rescue_fails(
+        rescue_stage(RESCUE_FIRST, &text),
+        5,
+        "takes no code_authority",
+    );
+    // 6J-5b: a tree node under /admin (where only init's view reaches) is refused too.
+    for to in ["sys:/admin/sys", "home:/admin/kurafs-home"] {
+        let from = to.split(':').next().unwrap();
+        let text = rescue_kurafsd("args = rescue", "").replace(&format!("{from}:/pool/{from}"), to);
+        rescue_fails(rescue_stage(RESCUE_FIRST, &text), 5, "below /pool");
+    }
+}
+
+/// 6J-5b: the rescue stage starts only what the recovery contract lists: a node that replaces
+/// nothing is refused unless `RESCUE_ADDED` names it (none yet: 6J-6 names the console's).
+#[test]
+fn rescue_stage_adds_only_listed_nodes() {
+    assert!(RESCUE_ADDED.is_empty());
+    let added = "\n[service probe]\nparent = init\nprogram = /boot/bin/probe\n";
+    let text = rescue_kurafsd("args = rescue", added);
+    rescue_fails(
+        rescue_stage(RESCUE_FIRST, &text),
+        8,
+        "\"probe\" replaces no first-stage node",
+    );
+    rescue_fails(
+        rescue_stage_with(RESCUE_FIRST, &text, &["other"]),
+        8,
+        "RESCUE_ADDED: other",
+    );
+    let stage = rescue_stage_with(RESCUE_FIRST, &text, &["probe"]).unwrap();
+    assert_eq!(stage.rescue.nodes.len(), 2);
+    // A replacing node needs no listing.
+    rescue_stage(RESCUE_FIRST, &rescue_kurafsd("args = rescue", "")).unwrap();
 }
 
 /// 6J-5: a rescue stage needs a first stage with `kurafsd` and its storage node, and a first

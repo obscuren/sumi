@@ -589,6 +589,28 @@ fn guards_and_purges_are_not_replayed() {
     assert_eq!(u.open(&args(Some(1), 2, "motd", 0, None)), Err(IO));
 }
 
+/// 6J-5b: `Refused.denied` counts what the open tried, through the counter it took before the
+/// disk went into the partition: an open made to try a guard replay between its two halves
+/// (as a normal start would) reports the refused writes, so the zero above is evidence.
+#[test]
+fn refused_counts_what_the_open_tried() {
+    let image = interrupted_purge();
+    let (mut part, denied) = rescue_partition(device(&image)).unwrap();
+    let replayed = sumi_kurafs::purge::resume(&mut part).is_err();
+    let got = rescue_pool(part, &denied);
+    assert!(replayed, "the read-only disk let the replay through");
+    let Err(Refused { why, denied, .. }) = got else {
+        panic!("the guarded pool opened");
+    };
+    assert!(denied > 0, "the refused replay was not counted");
+    assert_eq!(
+        classify(why),
+        StorageReport::Stopped(StopCause::ActiveGuard)
+    );
+    // The image is untouched: the same guard is there.
+    assert!(resumable(&image));
+}
+
 /// Each class the disk gives has its report, its status (a pool exactly when mounted), and
 /// the rescue model's access: uncertain disks (unreadable, a damaged table, no label, an
 /// unsupported pool) are never read further, formatted or erased; a guard is stopped; only a

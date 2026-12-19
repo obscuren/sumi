@@ -21,7 +21,12 @@ pub(super) struct Startup<H> {
     started: bool,
     splash: bool,
     total: u16,
-    complete: alloc::collections::BTreeSet<usize>,
+    /// The first stage's direct services, by name (`total` of them), and those started at
+    /// least once: by name, as one group's indices are not another's (the held `kurafsd` is
+    /// index 0 of its own group, as `devd` is of the first; KuraFS 6J-5b), and the second
+    /// stage's services are not counted.
+    expected: alloc::collections::BTreeSet<String>,
+    complete: alloc::collections::BTreeSet<String>,
 }
 
 impl<H: Hooks> Startup<H> {
@@ -42,9 +47,12 @@ impl<H: Hooks> Startup<H> {
                 }
             }
         }
+        let expected: alloc::collections::BTreeSet<String> =
+            nodes.iter().map(|n| n.name.clone()).collect();
         Self {
             splash: splash && mode == Some(Desktop::Boot),
-            total: u16::try_from(nodes.len()).unwrap_or(0),
+            total: u16::try_from(expected.len()).unwrap_or(0),
+            expected,
             complete: Default::default(),
             inner,
             mode,
@@ -110,7 +118,7 @@ impl<H: Hooks> Startup<H> {
                     "/tmp",
                     "/etc",
                     "/home",
-                    "/svc/accounts",
+                    sumi_config::ACCOUNTS_NODE,
                     "/svc/privilege",
                     "/admin/window/admission",
                     "/admin/display/consent",
@@ -232,9 +240,12 @@ impl<H: Hooks> Hooks for Startup<H> {
     }
     fn started(&mut self, ctx: &Ctx, i: usize, node: &Node) {
         if self.splash
-            // The second supervisor reuses indices and has its own service list.
-            && node.program.as_deref().is_some_and(|p| p.starts_with("/boot/"))
-            && self.complete.insert(i)
+            && node
+                .program
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/boot/"))
+            && self.expected.contains(&node.name)
+            && self.complete.insert(node.name.clone())
             && let Some(h) = self.waiting
         {
             // Bounded, best-effort progress. Count each direct service

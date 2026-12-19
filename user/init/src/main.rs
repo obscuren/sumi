@@ -28,14 +28,24 @@
 //!    keeps `admin`'s client end as its own system-view connection (scope `/`). `nsd` is never
 //!    restarted (§11.7): when it ends, `init` logs it, kills `system` and waits forever.
 //! 5. Parses `etc/services.conf`; on an error logs `services.conf:N: reason` and starts
-//!    nothing from it. Once it has started that, the second stage from `/sys` ([`system`]).
-//! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating),
-//!    then runs its loop on one port: `/boot` requests, children's exits, `nsd`'s exit and the
-//!    restart timer. A child with `storage = own` (phase 10 stage 3, Task 11) gets its own
+//!    nothing from it. With a rescue stage (`etc/rescue.conf`, KuraFS 6J-5, [`rescue`]) the
+//!    first stage's nodes that it replaces (`kurafsd`) are held back.
+//! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating). With
+//!    a rescue stage, then runs the boot decision ([`boot`], `sumi_supervise::boot`): the Shift
+//!    answer from `dispd`, the held `kurafsd` and its storage report, then the second stage
+//!    from `/sys` ([`system`]), or the rescue stage instead (with a teardown of the normal
+//!    start when it began). Without one (the test images) the held nodes and the second stage
+//!    start as before 6J-5. Then it runs its loop on one port: `/boot` requests, children's
+//!    exits, `nsd`'s exit and the restart timer; the account service given up there goes to
+//!    rescue too. A child with `storage = own` (phase 10 stage 3, Task 11) gets its own
 //!    volume from `kurafsd`'s storage node, which `init` opens once in its own view and keeps
-//!    (`Ctx::storage`). While a start waits for `kurafsd` (at most
-//!    `supervise::STORAGE_WAIT_NS` each time) `init` goes on serving `/boot`, which `kurafsd`
-//!    reads as it starts ([`serve_until`]); every other packet waits for the loop.
+//!    (`Ctx::storage`); a `kurafsd` still starting holds the request until its pool is open
+//!    (KuraFS 6J-5b), and the start waits for it, with any retry, at most
+//!    `supervise::STORAGE_WAIT_NS`. While a
+//!    start, the second stage's read or a boot ask waits for a service (the storage ask as
+//!    long as `kurafsd` answers `Pending`: `sumi_supervise::boot`) `init` goes on serving
+//!    `/boot`, which `kurafsd` reads as it starts ([`serve_until`]); every other packet,
+//!    children's exits included, waits for the loop.
 //! 7. Watches the whole machine's use (phase 7.8 Task 1, pre-flight A7): every
 //!    [`USAGE_LOOK_NS`] it reads the root job's usage and cap, and logs
 //!    `root job uses <u> of its <l> frames, <f> free` the first time and whenever the usage
@@ -50,6 +60,7 @@
 
 extern crate alloc;
 
+mod boot;
 mod rescue;
 mod system;
 
@@ -71,10 +82,7 @@ use sumi_rt::{
     port_wait, process_status, rights, spawn, vm, vmo_create, vmo_freeze, vmo_read, vmo_write,
     wait_async,
 };
-use sumi_supervise::boot::{
-    Boot as Decision, Cause, Next, SecondStage, Step, Teardown, accounts_gave_up, accounts_node,
-    second_of, shift_of, storage_after, storage_exited,
-};
+use sumi_supervise::boot::{Next, SecondStage, accounts_gave_up};
 use sumi_supervise::{AfterPacket, after_packet};
 
 #[cfg(feature = "desktop-tests")]
@@ -96,9 +104,6 @@ const CHILDREN_KEY: u64 = 0x100;
 /// (`system::SYSTEM_CHILDREN_KEY`).
 const HELD_KEY: u64 = CHILDREN_KEY + 0x2_0000;
 const RESCUE_KEY: u64 = CHILDREN_KEY + 0x3_0000;
-/// The reason the boot decision's teardown passes in each `STOP` (KuraFS 6J-5): the normal
-/// start ends as for a restart.
-const TEARDOWN_REASON: u8 = sumi_proto::power::ACTION_REBOOT;
 /// The namespace service's job (spec §11.5): its caps and its reserve both from `sumi-ns`,
 /// where a host test checks the reserve against the caps (`nsd_reserve_covers_its_budgets`).
 const NSD_LIMITS: JobLimits = JobLimits {
@@ -665,61 +670,27 @@ fn main() -> i64 {
         .as_ref()
         .is_some_and(|(c, _)| c.publishes(sumi_config::SYS));
     let mut second: Option<Children> = None;
-    // The boot decision, with a rescue stage; and the index of the account service in the
-    // second stage, whose give-up falls back to rescue.
-    let mut decision: Option<Decision> = None;
-    let mut accounts: Option<usize> = None;
+    // The boot decision, with a rescue stage: where it ended (the decision, the account
+    // service's index in the second stage, whose give-up falls back to rescue, and the cause
+    // and access the console is to show).
+    let mut decided: Option<boot::Decided> = None;
     match (&first, &rescue_stage) {
         (Some((c, text)), Some(_)) => {
-            let (mut boot, mut next) = Decision::new(c.publishes(sumi_config::STARTUP_KEY_NODE));
-            loop {
-                match next {
-                    Next::AskShift => next = boot.shift(shift_of(rescue::ask_shift(&ctx))),
-                    Next::StartStorage => {
-                        let _ = held_group.start_with(&ctx, &mut hooks);
-                        let storage = storage_after(rescue::ask_storage(&ctx, "normal"));
-                        next = boot.storage(storage);
-                    }
-                    Next::StartSecond => {
-                        if let Some(warning) = boot.warning() {
-                            ctx.log(format_args!("boot: {warning}"));
-                        }
-                        next = match system::second_stage(&ctx, c, text, log, &mut hooks) {
-                            Ok(Some(started)) => {
-                                let direct: Vec<_> = (0..started.len())
-                                    .filter_map(|i| started.node(i).cloned())
-                                    .collect();
-                                accounts = accounts_node(&direct);
-                                second = Some(started);
-                                boot.second(SecondStage::Started)
-                            }
-                            // No `/sys` in the first stage: nothing more to decide.
-                            Ok(None) => Next::Run,
-                            Err(failure) => boot.second(second_of(failure)),
-                        };
-                    }
-                    Next::Run | Next::Stay => break,
-                    Next::Rescue { cause, teardown } => {
-                        go_rescue(
-                            &ctx,
-                            &boot,
-                            cause,
-                            teardown,
-                            &mut hooks,
-                            &mut second,
-                            &mut held_group,
-                            &mut rescue_group,
-                        );
-                        break;
-                    }
-                }
-            }
-            decision = Some(boot);
+            let mut stages = boot::Stages {
+                ctx: &ctx,
+                hooks: &mut hooks,
+                first: &children,
+                held: &mut held_group,
+                rescue: &mut rescue_group,
+                second: &mut second,
+            };
+            decided = Some(stages.decide(c, text));
         }
         (Some((c, text)), None) => {
             // No rescue stage (the test images): the start as before 6J-5.
             let _ = held_group.start_with(&ctx, &mut hooks);
-            second = system::second_stage(&ctx, c, text, log, &mut hooks)
+            // The cause is not used here (no rescue to fall back to).
+            second = system::second_stage(&ctx, c, text, log, &mut hooks, || true)
                 .ok()
                 .flatten();
             if needs_system && second.is_none() {
@@ -801,95 +772,29 @@ fn main() -> i64 {
         } else if let Some(group) = second.as_mut().filter(|s| s.owns(packet.key)) {
             let _ = group.packet_with(&ctx, &packet, &mut hooks);
             // Account storage given up (6J-5, owner ruling Q5): rescue, after a teardown.
-            let gave_up = accounts.is_some_and(|i| accounts_gave_up(group.state(i)));
-            if gave_up
-                && let Some(boot) = decision.as_mut()
-                && let Next::Rescue { cause, teardown } = boot.second(SecondStage::AccountsMissing)
-            {
-                accounts = None;
-                go_rescue(
-                    &ctx,
-                    boot,
-                    cause,
-                    teardown,
-                    &mut hooks,
-                    &mut second,
-                    &mut held_group,
-                    &mut rescue_group,
-                );
-            }
-        }
-    }
-}
-
-/// Goes to rescue for `cause` (KuraFS 6J-5). With `teardown` the normal start's services run:
-/// they are stopped in order (the desktop group, the second stage, then the held nodes, each
-/// last started first), and the rescue stage starts in place only if the storage service
-/// exited within its `stop_wait` and the block driver confirms it drained (owner ruling Q6,
-/// `sumi_supervise::boot::Teardown`); otherwise `init` logs the "restart holding Shift" line and
-/// starts nothing more. Once the rescue storage service reports, logs the cause and access the
-/// console is to show (the console itself is 6J-6 and 6J-7).
-///
-/// Lines: `boot: rescue (<cause>)`; `boot: stopping the normal start`; `boot: rescue in place`
-/// or `boot: restart holding Shift to open the recovery menu (<why>)`; `boot: rescue for
-/// <cause>, access <access>`.
-#[allow(clippy::too_many_arguments)]
-fn go_rescue<H: sumi_rt::supervise::Hooks>(
-    ctx: &Ctx,
-    boot: &Decision,
-    cause: Cause,
-    teardown: bool,
-    hooks: &mut graphical::Startup<H>,
-    second: &mut Option<Children>,
-    held: &mut Children,
-    rescue_group: &mut Children,
-) {
-    ctx.log(format_args!("boot: rescue ({cause:?})"));
-    if teardown {
-        ctx.log(format_args!("boot: stopping the normal start"));
-        hooks.stop(ctx, TEARDOWN_REASON);
-        if let Some(mut group) = second.take() {
-            let _ = group.stop_all(ctx, TEARDOWN_REASON);
-        }
-        let killed = held.stop_all(ctx, TEARDOWN_REASON);
-        let names = killed
-            .iter()
-            .filter_map(|&i| held.node(i))
-            .map(|n| n.name.as_str());
-        let (t, mut step) = Teardown::stopped(storage_exited(names), clock_get());
-        let step = loop {
-            match step {
-                Step::Probe(at) => {
-                    if at > clock_get() {
-                        system::pause(ctx, at);
+            let gave_up = decided
+                .as_ref()
+                .and_then(|d| d.accounts)
+                .is_some_and(|i| accounts_gave_up(group.state(i)));
+            if gave_up && let Some(d) = decided.as_mut() {
+                d.accounts = None;
+                match d.decision.second(SecondStage::AccountsMissing) {
+                    Next::Rescue { cause, teardown } => {
+                        let mut stages = boot::Stages {
+                            ctx: &ctx,
+                            hooks: &mut hooks,
+                            first: &children,
+                            held: &mut held_group,
+                            rescue: &mut rescue_group,
+                            second: &mut second,
+                        };
+                        d.rescue = stages.go_rescue(&d.decision, cause, teardown);
                     }
-                    step = t.probed(rescue::probe(ctx), clock_get());
+                    next => ctx.log(format_args!(
+                        "boot: decision input out of turn (account storage given up: {next:?})"
+                    )),
                 }
-                done => break done,
             }
-        };
-        match step {
-            Step::Screen(why) => {
-                ctx.log(format_args!(
-                    "boot: restart holding Shift to open the recovery menu ({})",
-                    why.word()
-                ));
-                hooks.no_system();
-                return;
-            }
-            _ => ctx.log(format_args!("boot: rescue in place")),
         }
-    }
-    // The stopped storage service's connection is dead: the rescue one is opened afresh.
-    if let Some(conn) = ctx.storage.take() {
-        close(&[conn]);
-    }
-    hooks.no_system();
-    let _ = rescue_group.start_with(ctx, hooks);
-    let storage = storage_after(rescue::ask_storage(ctx, "rescue"));
-    if let Some((cause, access)) = boot.rescue_report(storage) {
-        ctx.log(format_args!(
-            "boot: rescue for {cause:?}, access {access:?}"
-        ));
     }
 }

@@ -85,8 +85,8 @@ pub enum StopCause {
 /// How `kurafsd`'s start ended (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageReport {
-    /// Not decided yet. Today's `kurafsd` never sends it (it serves only once its start has
-    /// decided); a client holds it while it has no answer.
+    /// Not decided yet. `kurafsd` sends it from before it opens the pool until its start ends,
+    /// on every start (KuraFS 6J-5b); a client asks again until it has another answer.
     Pending,
     /// A pool is served.
     Mounted(Mounted),

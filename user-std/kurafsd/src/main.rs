@@ -7,6 +7,16 @@
 //! clock, the pool's open and the homes), the loop (`serve.rs`) and its timing (`cadence.rs`:
 //! the commit timer, the maintenance hold and the health turns).
 //!
+//! 0. **Early answers** (6J-5b; `starting.rs`, `serve::Early`, invariant K-R3). Before
+//!    anything else, a thread of its own serves the nodes while the start below runs: the
+//!    supervisor's publish opens are taken, `StartupState` on a storage connection answers
+//!    `Pending`, and everything else waits: the published nodes are held (their opens wait in
+//!    their channels) and the storage connections' other requests are held in order (at most
+//!    `starting::HELD_MAX`, past which `UNAVAILABLE`). So `init`'s storage ask keeps waiting
+//!    through a slow start (a long guarded purge resume), on the first start as on a restart,
+//!    and nothing reaches the pool before it is open. When the start ends the thread stops and
+//!    its connections and held requests go to the handler that serves from then on (the pool,
+//!    the no-pool or stopped state, rescue), and the held nodes are watched again.
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
 //!    `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
@@ -130,8 +140,9 @@
 //! every change answers `ACCESS_DENIED`, and a storage connection opens no volume. On a storage
 //! connection `StartupState` answers the class and `kura::rescue::GetStatus` the rescue status
 //! (class, pool UUID and commit, mounted read-only). Without a pool it serves as the stopped
-//! state does, with the status. `STOP` exits 0 at once. `init` does not start it yet: 6J-5
-//! gives it a service entry of its own with `args = rescue`.
+//! state does, with the status. `STOP` exits 0 at once. `init` starts it from the rescue stage
+//! (6J-5, `/boot/etc/rescue.conf`: a service entry of its own with `args = rescue`). Its start
+//! answers `Pending` too (item 0).
 //!
 //! **A read-only mount** keeps its health findings in memory only (owner ruling 2026-12-19
 //! (b), design Q10): right after the open `Fs::observe_read_only_mount` opts in, so reads
@@ -168,6 +179,8 @@ mod report;
 mod rescue;
 #[cfg(target_os = "sumi")]
 mod serve;
+#[cfg(any(test, target_os = "sumi"))]
+mod starting;
 mod versions;
 
 #[cfg(target_os = "sumi")]
@@ -176,17 +189,17 @@ fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
     use sumi_kurafs_serve::health::Health;
-    use sumi_rt::serve::Server;
     use sumi_rt::supervise::StatusName;
-    use sumi_rt::{bootstrap, clock_get, debug_format, debug_write, port_create, timer_create};
+    use sumi_rt::{bootstrap, clock_get, debug_format, debug_write, timer_create};
 
     use crate::cadence::Cadence;
     use crate::conn::Kurafsd;
     use crate::decide::{Start, TestArgs, start_args};
     use crate::maintenance::dispatch::Maintenance;
     use crate::mount::{TEST_MARKER, homes, mount, now, pool_file, read_clock};
-    use crate::open::OPENS_PER_APP;
-    use crate::serve::{KEY_LIFECYCLE, Serving, run, serve_no_pool, serve_rescue};
+    use crate::serve::{
+        Early, KEY_LIFECYCLE, Serving, hand_over, run, serve_no_pool, serve_rescue,
+    };
     use crate::versions::VersionStore;
 
     let mut boot = bootstrap();
@@ -206,6 +219,11 @@ fn main() -> std::process::ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The storage node answers `Pending` from here until the start ends (6J-5b, item 1).
+    let early = match Early::start(log, outgoing, matches!(start, Start::Rescue)) {
+        Ok(early) => early,
+        Err(code) => return code,
+    };
     read_clock(log);
     let TestArgs {
         exit_after_commit: exit_after,
@@ -214,11 +232,11 @@ fn main() -> std::process::ExitCode {
     } = match start {
         Start::Normal(a) => a,
         // Rescue mode (6J-4b): nothing of the normal start below runs.
-        Start::Rescue => return serve_rescue(log, outgoing),
+        Start::Rescue => return serve_rescue(log, early),
     };
     let mut fs = match mount(log, mount_read_only) {
         Ok(fs) => fs,
-        Err(report) => return serve_no_pool(log, outgoing, report),
+        Err(report) => return serve_no_pool(log, early, report),
     };
     if let Some(ns) = commit_interval_ns {
         fs.set_commit_interval(ns);
@@ -229,15 +247,17 @@ fn main() -> std::process::ExitCode {
     };
     let marked = pool_file(&mut fs, "var", &TEST_MARKER).is_some();
     let exit_after = exit_after.filter(|_| made == 0 && !marked);
-    let (Ok(port), Ok(timer)) = (port_create(), timer_create()) else {
-        let _ = debug_write(log, "no port or timer");
+    let Some((port, mut server, starting)) = early.finish() else {
+        let _ = debug_write(
+            log,
+            "the early answers ended; cannot serve /home, /etc and /var",
+        );
         return ExitCode::from(3);
     };
-    let Ok(mut server) = Server::with_allowance(port, outgoing, OPENS_PER_APP) else {
-        let _ = debug_write(log, "cannot serve /home, /etc and /var");
+    let Ok(timer) = timer_create() else {
+        let _ = debug_write(log, "no timer");
         return ExitCode::from(3);
     };
-    server.set_log(log);
     let _ = debug_write(log, "serving /sys /bin /usr /applications");
     // The shared versions' two quotas (R88); without them every start pays for its copy.
     let versions = code.and_then(|code| match VersionStore::new(code) {
@@ -273,7 +293,7 @@ fn main() -> std::process::ExitCode {
     }
     let health = Health::new(fs.pool(), alert::instances(random, clock_get()));
     let admins = crate::mount::admins(&mut fs, log);
-    let k = Kurafsd {
+    let mut k = Kurafsd {
         recovery_task: None,
         log,
         fs,
@@ -294,6 +314,12 @@ fn main() -> std::process::ExitCode {
         checks: Default::default(),
         health,
     };
+    // What the start took (6J-5b): the storage node, `init`'s storage connections and their
+    // held requests (each `OpenStorage` adopted as after a packet) and the held published
+    // nodes, now served by the pool.
+    hand_over(&mut server, starting, &mut k, |server, k| {
+        k.adopt_storage(server)
+    });
     let cadence = Cadence {
         port,
         timer,

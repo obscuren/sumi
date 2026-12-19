@@ -950,6 +950,114 @@ watched (a crash loop of another second-stage service is not one);
 after a teardown in place, a later `kurafsd rescue` failure restarts
 it, with no second fallback.
 
+6J-5b fix wave (the five reviews of 6J-5; invariant K-R3). **Liveness**:
+`kurafsd` served nothing until its pool was open and its homes made, so a
+start slower than `init`'s 30 s storage wait (a long guarded purge resume
+under slow QEMU) was torn down, and the next boot did the same. Now a
+thread of its own (`serve::Early`, `starting.rs`) serves the nodes from
+before the start: the supervisor's publish opens and storage connections
+are taken, `StartupState` there answers `Pending`, every other open and
+request `UNAVAILABLE` (nothing reaches a volume, a file or a service's
+storage before the pool is open); when the start ends the thread stops and
+each connection is offered to the handler that serves next (`hand_over`,
+`replay`), one it refuses closed (`Server::close`, new). Rescue mode does
+the same with its own nodes. In `init` the storage ask is
+`Asking::renewing`: 30 s for the first answer, then each `Pending` renews
+the wait by `PENDING_RENEW_NS` (30 s) while `kurafsd` stays alive; no
+total bound. **Child exits during the asks**: every ask now also takes the
+asked service's liveness (`Children::alive`, new: its process has not
+exited, looked at without waiting); a `dispd` that is not running ends the
+Shift ask at once (not held, `GaveUp::Gone`), a `kurafsd` that is not
+running is a failed storage service, as before but sooner. **Second-stage
+failures**: only `NOT_FOUND` is NoSystem (and, since the verifier fixes
+below, `UNAVAILABLE` while `kurafsd` runs); `UNAVAILABLE`, `IO`, a timeout or
+a closed peer at the open or the read is ServiceFailed (`open_failure`,
+`read_failure`, `SecondFailure::StorageFailed`, `Decision::second_failed`);
+anything else (`ACCESS_DENIED`) is BadSystemConfig. **Splash progress**
+counts the first stage's services by name, so the held `kurafsd` (index 0
+of its group) no longer collides with `devd`. **Probe**: `UNAVAILABLE` is
+busy until the deadline, only `NOT_FOUND` is no device, and the line says
+which (`boot: rescue in place (drained|no device)`). **API for 6J-6**:
+`sumi_supervise::boot::Boot` is `Decision`, `Unsafe` is `NotInPlace`;
+`Step::InPlace` carries its probe; `Decision::without_second` models a
+first stage without `/sys`, and `Next::Stay` is logged (`boot: decision
+input out of turn`); the boot loop and `go_rescue` moved to
+`user/init/src/boot.rs` (`Stages::decide`, `Stages::go_rescue`, which
+returns the cause and access; `init` keeps them in `Decided` beside the
+decision). **Smaller**: `rescue_stage` refuses the code authority on the
+rescue `kurafsd` and any rescue node that replaces nothing unless
+`RESCUE_ADDED` (empty) names it; `etc/rescue.conf` is derived from
+`RESCUE_CONFIG`; `sumi_config::ACCOUNTS_NODE` is the one `/svc/accounts`
+for `sumi-config`, `sumi-supervise` and `init`; the teardown's `STOP`
+reason stays `ACTION_REBOOT` (the lifecycle wire has only the two power
+actions; no service the teardown stops reads it); `devdemo`'s opens and
+`selftest`'s `/dev/blk0` reader opens retry `BUSY` (5 s); stale docs
+fixed (`init`'s module docs, `system.rs`, `kurafsd`'s rescue paragraph,
+`virtio-blk`'s line). **6J-4b gap**: `refused_counts_what_the_open_tried`
+makes the rescue open try a guard replay between its two halves
+(`rescue_partition`, `rescue_pool`; first a test-only hook, replaced in
+the second verifier fixes) and sees `Refused.denied > 0`. Tests: `sumi-supervise`
+`boot::tests` `pending_keeps_the_storage_wait_alive`,
+`a_dispd_that_is_gone_ends_the_shift_ask`,
+`the_second_stage_open_and_read_failures`,
+`no_second_stage_runs_the_first_alone` (and the old ones on the new API);
+`kurafsd` `starting::tests` (5) and `rescue::tests::refused_counts_what_the_open_tried`;
+`sumi-config` `rescue_stage_adds_only_listed_nodes` and two more cases in
+`rescue_stage_kurafsd_is_rescue_mode_only` (the code authority, a tree node
+under `/admin`). 16 mutants all fail them: the renewal, `Pending` read as
+"not yet", no `Pending` while starting, an open below a node while
+starting, a refused connection kept, a closed one replayed, liveness
+ignored, every open failure as no system, a storage failure as a bad
+configuration, no storage failure seen, `UNAVAILABLE` as no device,
+`without_second` ignored, the code authority allowed, added nodes allowed,
+the list ignored, and the denied count not shared. Guest-only, untested:
+the early thread (`serve::Early`, `hand_over`, `conn::Early`), `init`'s
+`boot.rs`, the asks' liveness, the splash count and the `BUSY` retries
+compile for their targets but have not run. Gaps: no total bound on the
+storage wait while `kurafsd` answers `Pending`; a `STOP` during
+`kurafsd`'s start is read once the start ends.
+
+6J-5b verifier fixes. **Storage steps during the start**: `kurafsd`'s
+early answers made `OpenStorage` and `OpenLimited` answer `UNAVAILABLE`,
+which `supervise::storage_request` took as final, so a `storage = own`
+service started right after `kurafsd` (`kurafstest` in the Kura image)
+failed at once. `open_storage` now asks again every 50 ms within
+`supervise::STORAGE_WAIT_NS` (10 s, the old wait) on `UNAVAILABLE` from
+the storage node's open or the request (`sumi_supervise::storage_again`,
+host-tested), through `Ctx::wait` (`supervise::pause`, now shared with the
+keep wait). The other clients were checked (ruling 11). **No `sys`
+volume**: an `UNAVAILABLE` at the second stage's open is NoSystem while
+`kurafsd` still runs (its `/sys` publish refused, the mount dead) and
+ServiceFailed once it is gone (`open_failure(status, storage_alive)`,
+ruling 9). **Docs**: K9's storage report names the early window; the
+`PENDING_RENEW_NS` docs say `Pending` shows only that the early thread
+lives; K-R3's gap says a Shift-held reboot still reaches rescue. Tests:
+`sumi-supervise` `a_storage_step_asks_again_while_kurafsd_starts`,
+`a_dead_sys_mount_is_no_system_while_kurafsd_runs` and the extended
+`the_second_stage_open_and_read_failures`.
+
+6J-5b second verifier fixes. **Restarts**: a `kurafsd` restart (`restart
+= always`) opens the early window too, and refusing every open below a
+node with `UNAVAILABLE` broke what waited before 6J-5b (a `std` open waits
+for ever; `kurafstest` rereads its note for only 5 s across the R62
+restart). Now the window holds instead of refusing: `Server` gains
+`Handler::holds` (a held connection is not watched, so what comes on it
+waits in its channel) and `Server::release`; `Starting` holds the
+published nodes and keeps a storage connection's other requests, with
+their handles (`conn::HeldRequest`), at most `HELD_MAX` (32), and
+`hand_over` gives the next handler the connections, then the held
+requests in order (`to_serve`; the pool adopts each `OpenStorage`'s end
+after it), then releases the nodes. `storage_again` stays, for the bound
+and a dead mount. **Minors**: `open_storage`'s waits and retries share one
+10 s deadline (it could take 20 s); a renew shorter than the first wait is
+tested (the `max` in `Asking::after`); the rescue open is split into
+`rescue_partition` and `rescue_pool`, so the test makes the replay
+between them and no test hook ships. Tests: `kurafsd` `starting::tests`
+`a_start_answers_pending_and_holds_the_rest`, `held_requests_are_bounded`,
+`held_requests_are_served_in_order`, the closed-connection test with a
+held request; `sumi-supervise` `pending_keeps_the_storage_wait_alive`
+(the short renew).
+
 ### Owner rulings 2026-12-19 (6J–6M questions)
 
 "Use the defaults for anything not answered." Answers, with the default
@@ -1019,20 +1127,65 @@ change:
    `init` asks nothing and starts as before.
 3. **No Shift answer within 40 s counts as not held**, and no storage
    report within 30 s as a failed storage service (rescue). A missing or
-   unreadable answer never guesses Held.
+   unreadable answer never guesses Held. **The Shift wait was accepted by
+   the owner 2026-12-19**, with its normal-boot cost (about 1.5 s with a
+   keyboard, 3 s without, up to 40 s when `dispd` never answers); the
+   storage report's 30 s, as ruling 8 changed it, is still pending. 6J-5b: the 30 s
+   bounds the first answer only; each `Pending` renews it while `kurafsd`
+   is alive (ruling 8), and a service that is not running ends its ask at
+   once.
 4. **"Account storage given up"** is the supervisor giving up on the
    second stage's `storage = own` service that publishes `/svc/accounts`
    (its `max_restarts` spent), not one crash.
 5. **Drain confirmation** is an open of `/dev/blk0` without `WRITE`
    admitted within 2 s, given `sumi-blk`'s new rule (one writer alone, or
    readers; a closing writer with requests in flight still counts); no
-   `/dev/blk0` at all also counts as drained.
+   `/dev/blk0` node at all (`NOT_FOUND`) also counts as drained. 6J-5b:
+   `UNAVAILABLE` (the driver restarting) is busy, probed again until the
+   deadline, never drained.
 6. **Exclusivity holds in every boot**, not only rescue: a writer is
    refused (`BUSY`) while any client is open, and a reader while a writer
-   is. Only `selftest`'s write test meets it (it retries `BUSY`).
+   is. `selftest`'s write test retries `BUSY`; since 6J-5b so do
+   `devdemo`'s opens and `selftest`'s `/dev/blk0` reader opens (5 s), which
+   meet a writer that is open or still draining in the services boot.
 7. **The "restart holding Shift" screen** is a log line for now
    (`boot: restart holding Shift to open the recovery menu (<why>)`), shown
    by the log screen; `init` starts nothing more.
+
+Made in the 6J-5b fix wave, also unseen:
+
+8. **No total bound on the storage wait while `kurafsd` answers
+   `Pending`**: each `Pending` renews 30 s, for as long as `kurafsd` is
+   alive; a long guarded purge resume must finish rather than be cut at
+   the same point every boot.
+9. **A second stage the storage service did not serve** (`IO`, a timeout,
+   a closed peer, or `UNAVAILABLE` once `kurafsd` is gone) is
+   ServiceFailed, not NoSystem; `UNAVAILABLE` while `kurafsd` still runs
+   is NoSystem (a pool with no `sys` volume: `kurafsd` refuses the `/sys`
+   publish at the end of its start, so the mount is dead; after the
+   30 s second-stage wait); `ACCESS_DENIED` and any other refusal is
+   BadSystemConfig.
+10. **A `dispd` that is not running counts as Shift not held at once**,
+    and a `kurafsd` that is not running as a failed storage service at
+    once; neither is restarted during the asks.
+11. **While `kurafsd` starts**, on every start (the first and each
+    restart: `restart = always`, and the Kura image restarts it on purpose,
+    R62), only `StartupState` is answered (`Pending`); everything else
+    waits, as before 6J-5b: the published nodes are held (not watched, so
+    every open below them waits in their channel, a `std` open of a file
+    included), and a storage connection's other requests are held in
+    order, at most 32 in all (`HELD_MAX`; past that `UNAVAILABLE`, which a
+    start's storage step asks again every 50 ms within its 10 s,
+    `sumi_supervise::storage_again`). When the start ends, the connections
+    go to the next handler, then the held requests in order, then the
+    nodes are watched again. Opens below the storage node or a storage
+    connection, and requests on the storage node, answer `UNAVAILABLE`
+    (only `init` can send them, C2). A `STOP` waits for the start to end.
+12. **The rescue stage adds nothing yet**: a node that replaces nothing is
+    refused unless `RESCUE_ADDED` names it (empty until 6J-6), and the
+    rescue `kurafsd` takes no code authority.
+13. **The teardown's `STOP` reason is `ACTION_REBOOT`**: the wire has no
+    "switching to rescue", and no stopped service reads the reason.
 
 ## 6K · File recovery and export · R04
 

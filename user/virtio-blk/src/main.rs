@@ -20,8 +20,9 @@
 //!    host-tested): raises its thread to its job's ceiling, arms the interrupt, and only then
 //!    reads `outgoing`. The disk is held by one writer alone or by readers (KuraFS 6J-5,
 //!    `sumi_blk::Blk::open`): an open with `WRITE` is `BUSY` while any client is there, and
-//!    every open is `BUSY` while a writer is, until its last request in flight completes. Requests that go to the device are answered when they complete, in
-//!    completion order ([`Server::send_reply`]).
+//!    every open is `BUSY` while a writer is, until its last request in flight completes.
+//!    Requests that go to the device are answered when they complete, in completion order
+//!    ([`Server::send_reply`]).
 //! 4. **The loop** (spec §6.3): an interrupt's packet → acknowledge → take every finished
 //!    request (replies, objects to unpin) → send waiting requests → notify → re-arm.
 //!

@@ -32,8 +32,8 @@ const CLASSES: [(Storage, Option<Cause>); 15] = [
 ];
 
 /// A boot that asked the key and got `shift`.
-fn after_shift(shift: Shift) -> (Boot, Next) {
-    let (mut boot, next) = Boot::new(true);
+fn after_shift(shift: Shift) -> (Decision, Next) {
+    let (mut boot, next) = Decision::new(true);
     assert_eq!(next, Next::AskShift);
     let next = boot.shift(shift);
     (boot, next)
@@ -96,7 +96,7 @@ fn no_keyboard_starts_the_storage_service() {
         assert_eq!(next, Next::StartStorage, "{answer:?}");
         assert_eq!(boot.normal_storage(), None);
     }
-    let (mut boot, next) = Boot::new(false);
+    let (mut boot, next) = Decision::new(false);
     assert_eq!(next, Next::StartStorage);
     assert_eq!(
         boot.shift(Shift::Held),
@@ -159,23 +159,33 @@ fn a_timeout_is_a_failed_storage_service() {
             teardown: true
         }
     );
-    // The ask itself: `Pending` and "not bound yet" are asked again until the deadline, then
-    // given up; a refusal gives up at once; an answer ends it.
-    let ask = Asking::new(1000, STORAGE_WAIT_NS);
+    // The ask itself: "not bound yet" is asked again until the deadline, then given up; a
+    // refusal gives up at once; an answer ends it, even past the deadline.
+    let mut ask = Asking::new(1000, STORAGE_WAIT_NS);
     assert_eq!(ask.deadline(), 1000 + 30 * S);
-    let pending = storage_of(StorageReport::Pending).map_or(Try::NotYet, Try::Answer);
-    assert_eq!(ask.after(1000, pending), Asked::Again(1000 + ASK_AGAIN_NS));
     let late = ask.deadline() - ASK_AGAIN_NS;
-    assert_eq!(ask.after::<Storage>(late, Try::NotYet), Asked::GaveUp);
     assert_eq!(
-        ask.after::<Storage>(late - 1, Try::NotYet),
+        ask.after::<Storage>(late, Try::NotYet, true),
+        Asked::GaveUp(GaveUp::Deadline)
+    );
+    assert_eq!(
+        ask.after::<Storage>(late - 1, Try::NotYet, true),
         Asked::Again(ask.deadline() - 1)
     );
-    assert_eq!(ask.after::<Storage>(1000, Try::Refused), Asked::GaveUp);
     assert_eq!(
-        ask.after(ask.deadline() + 5, Try::Answer(Storage::Blank)),
+        ask.after::<Storage>(1000, Try::Refused, true),
+        Asked::GaveUp(GaveUp::Refused)
+    );
+    assert_eq!(
+        ask.after(ask.deadline() + 5, Try::Answer(Storage::Blank), true),
         Asked::Got(Storage::Blank)
     );
+    // Without renewal a `Pending` is asked again, but the deadline holds.
+    assert_eq!(
+        ask.after::<Storage>(late, Try::Pending, true),
+        Asked::GaveUp(GaveUp::Deadline)
+    );
+    assert!(ask.pending());
     // The Shift wait outlasts dispd's worst start and its keyboard wait and window.
     const { assert!(SHIFT_WAIT_NS >= 5 * S + 3 * 10 * S + 3 * S + 3 * S / 2) };
     assert_eq!(
@@ -189,25 +199,30 @@ fn a_timeout_is_a_failed_storage_service() {
 /// back the same way.
 #[test]
 fn a_second_stage_missing_or_invalid_falls_back() {
-    assert_eq!(second_of(SecondFailure::NoFile), SecondStage::NoSystem);
+    assert_eq!(second_of(SecondFailure::NoFile), Ok(SecondStage::NoSystem));
     assert_eq!(
         second_of(SecondFailure::Unusable),
-        SecondStage::BadSystemConfig
+        Ok(SecondStage::BadSystemConfig)
     );
     assert_eq!(
         second_of(SecondFailure::CannotSupervise),
-        SecondStage::BadSystemConfig
+        Ok(SecondStage::BadSystemConfig)
+    );
+    assert_eq!(
+        second_of(SecondFailure::StorageFailed),
+        Err(Cause::ServiceFailed)
     );
     for storage in [Storage::Healthy, Storage::Degraded, Storage::ReadOnly] {
         for (failure, cause) in [
             (SecondFailure::NoFile, Cause::NoSystem),
             (SecondFailure::Unusable, Cause::BadSystemConfig),
             (SecondFailure::CannotSupervise, Cause::BadSystemConfig),
+            (SecondFailure::StorageFailed, Cause::ServiceFailed),
         ] {
             let (mut boot, _) = after_shift(Shift::NotHeld);
             assert_eq!(boot.storage(storage), Next::StartSecond);
             assert_eq!(
-                boot.second(second_of(failure)),
+                boot.second_failed(failure),
                 Next::Rescue {
                     cause,
                     teardown: true
@@ -220,6 +235,207 @@ fn a_second_stage_missing_or_invalid_falls_back() {
     // Out of turn: before the storage report there is no second stage to judge.
     let (mut boot, _) = after_shift(Shift::NotHeld);
     assert_eq!(boot.second(SecondStage::NoSystem), Next::Stay);
+    assert_eq!(boot.second_failed(SecondFailure::StorageFailed), Next::Stay);
+    assert_eq!(boot.without_second(), Next::Stay);
+}
+
+/// 6J-5b: `NOT_FOUND` is no system, and so is `UNAVAILABLE` while the storage service runs
+/// (a pool with no `sys` volume: its `/sys` publish was refused); a storage service that is
+/// gone, or does not serve the file otherwise, is a failed one; any other refusal is an
+/// unusable configuration.
+#[test]
+fn the_second_stage_open_and_read_failures() {
+    use sumi_proto::IO;
+    let access_denied = from_error(Error::AccessDenied);
+    let timed_out = from_error(Error::TimedOut);
+    let gone = from_error(Error::PeerClosed);
+    for alive in [true, false] {
+        assert_eq!(open_failure(NOT_FOUND, alive), SecondFailure::NoFile);
+    }
+    assert_eq!(open_failure(UNAVAILABLE, true), SecondFailure::NoFile);
+    assert_eq!(
+        open_failure(UNAVAILABLE, false),
+        SecondFailure::StorageFailed
+    );
+    for status in [IO, timed_out, gone] {
+        for alive in [true, false] {
+            assert_eq!(
+                open_failure(status, alive),
+                SecondFailure::StorageFailed,
+                "{status} {alive}"
+            );
+        }
+    }
+    for status in [UNAVAILABLE, IO, timed_out, gone] {
+        assert_eq!(
+            read_failure(status),
+            SecondFailure::StorageFailed,
+            "{status}"
+        );
+    }
+    for status in [access_denied, BUSY, from_error(Error::Invalid)] {
+        for alive in [true, false] {
+            assert_eq!(
+                open_failure(status, alive),
+                SecondFailure::Unusable,
+                "{status} {alive}"
+            );
+        }
+    }
+    for status in [access_denied, NOT_FOUND, from_error(Error::Invalid)] {
+        assert_eq!(read_failure(status), SecondFailure::Unusable, "{status}");
+    }
+}
+
+/// 6J-5b: a pool with no `sys` volume (a running `kurafsd` whose `/sys` mount is dead) falls
+/// back to rescue as no system; a `kurafsd` that is gone as a failed storage service.
+#[test]
+fn a_dead_sys_mount_is_no_system_while_kurafsd_runs() {
+    let (mut boot, _) = after_shift(Shift::NotHeld);
+    assert_eq!(boot.storage(Storage::Healthy), Next::StartSecond);
+    let next = boot.second_failed(open_failure(UNAVAILABLE, true));
+    assert!(
+        matches!(
+            next,
+            Next::Rescue {
+                cause: Cause::NoSystem,
+                teardown: true
+            }
+        ),
+        "{next:?}"
+    );
+    let (mut boot, _) = after_shift(Shift::NotHeld);
+    assert_eq!(boot.storage(Storage::Healthy), Next::StartSecond);
+    let next = boot.second_failed(open_failure(UNAVAILABLE, false));
+    assert!(
+        matches!(
+            next,
+            Next::Rescue {
+                cause: Cause::ServiceFailed,
+                teardown: true
+            }
+        ),
+        "{next:?}"
+    );
+}
+
+/// 6J-5b: a first stage without `/sys` has no second stage: the start runs, and nothing later
+/// is judged as a second-stage failure.
+#[test]
+fn no_second_stage_runs_the_first_alone() {
+    let (mut boot, _) = after_shift(Shift::NotHeld);
+    assert!(boot.has_second());
+    assert_eq!(boot.storage(Storage::Healthy), Next::StartSecond);
+    assert_eq!(boot.without_second(), Next::Run);
+    assert!(!boot.has_second());
+    assert_eq!(boot.without_second(), Next::Stay, "once");
+    assert_eq!(boot.second(SecondStage::AccountsMissing), Next::Stay);
+    assert_eq!(boot.second(SecondStage::Started), Next::Stay);
+    assert_eq!(boot.second_failed(SecondFailure::NoFile), Next::Stay);
+    assert_eq!(boot.rescue_report(Storage::Healthy), None);
+}
+
+/// 6J-5b, the slow start: once `kurafsd` answers `Pending`, each `Pending` keeps the storage
+/// wait alive past the first 30 s while `kurafsd` stays alive; a crash, a refusal or no
+/// answer for [`PENDING_RENEW_NS`] still end it.
+#[test]
+fn pending_keeps_the_storage_wait_alive() {
+    let start = 1000;
+    let mut ask = Asking::renewing(start, STORAGE_WAIT_NS, PENDING_RENEW_NS);
+    assert_eq!(ask.deadline(), start + STORAGE_WAIT_NS);
+    assert!(!ask.pending());
+    // "Not bound yet" never renews.
+    let late = ask.deadline() - ASK_AGAIN_NS;
+    let mut copy = ask;
+    assert_eq!(
+        copy.after::<Storage>(late, Try::NotYet, true),
+        Asked::GaveUp(GaveUp::Deadline)
+    );
+    // A `Pending` every 50 ms for ten minutes: never given up.
+    let mut now = start;
+    while now < start + 600 * S {
+        match ask.after::<Storage>(now, Try::Pending, true) {
+            Asked::Again(at) => now = at,
+            other => panic!("{other:?} at {now}"),
+        }
+    }
+    assert!(ask.pending());
+    assert_eq!(ask.deadline(), now - ASK_AGAIN_NS + PENDING_RENEW_NS);
+    // Then the answer.
+    assert_eq!(
+        ask.after(now, Try::Answer(Storage::Healthy), true),
+        Asked::Got(Storage::Healthy)
+    );
+    // A `kurafsd` that stops answering (not bound, restarting) is given up once the last
+    // `Pending`'s renewal runs out.
+    let mut ask = Asking::renewing(start, STORAGE_WAIT_NS, PENDING_RENEW_NS);
+    let at = start + 100 * S;
+    ask.after::<Storage>(start, Try::Pending, true);
+    ask.after::<Storage>(at, Try::Pending, true);
+    assert_eq!(ask.deadline(), at + PENDING_RENEW_NS);
+    let quiet = at + PENDING_RENEW_NS - ASK_AGAIN_NS;
+    assert_eq!(
+        ask.after::<Storage>(quiet - 1, Try::NotYet, true),
+        Asked::Again(quiet - 1 + ASK_AGAIN_NS)
+    );
+    assert_eq!(
+        ask.after::<Storage>(quiet, Try::NotYet, true),
+        Asked::GaveUp(GaveUp::Deadline)
+    );
+    // A renewal never shortens the wait: with a renew shorter than the first wait, an early
+    // `Pending` keeps the first deadline, and a late one moves it on.
+    let mut ask = Asking::renewing(start, 30 * S, 5 * S);
+    ask.after::<Storage>(start + S, Try::Pending, true);
+    assert_eq!(ask.deadline(), start + 30 * S, "an early Pending");
+    assert_eq!(
+        ask.after::<Storage>(start + 20 * S, Try::NotYet, true),
+        Asked::Again(start + 20 * S + ASK_AGAIN_NS)
+    );
+    ask.after::<Storage>(start + 28 * S, Try::Pending, true);
+    assert_eq!(ask.deadline(), start + 33 * S, "a late Pending");
+    // A crash (not alive) ends it at once, whatever came before; so does a refusal.
+    let mut ask = Asking::renewing(start, STORAGE_WAIT_NS, PENDING_RENEW_NS);
+    ask.after::<Storage>(start, Try::Pending, true);
+    assert_eq!(
+        ask.after::<Storage>(start + S, Try::Pending, false),
+        Asked::GaveUp(GaveUp::Gone)
+    );
+    assert_eq!(
+        ask.after::<Storage>(start + S, Try::NotYet, false),
+        Asked::GaveUp(GaveUp::Gone)
+    );
+    assert_eq!(
+        ask.after::<Storage>(start + S, Try::Refused, true),
+        Asked::GaveUp(GaveUp::Refused)
+    );
+    // An answer counts even from a service that has just ended.
+    assert_eq!(
+        ask.after(start + S, Try::Answer(Storage::Blank), false),
+        Asked::Got(Storage::Blank)
+    );
+    // Each ending: a failed storage service.
+    assert_eq!(storage_after(None), Storage::ServiceFailed);
+    for why in [GaveUp::Deadline, GaveUp::Refused, GaveUp::Gone] {
+        assert!(!why.word().is_empty());
+    }
+}
+
+/// 6J-5b: a `dispd` that is not running ends the Shift ask at once, without the 40 s: not
+/// held.
+#[test]
+fn a_dispd_that_is_gone_ends_the_shift_ask() {
+    let mut ask = Asking::new(0, SHIFT_WAIT_NS);
+    assert_eq!(
+        ask.after::<StartupShift>(0, Try::NotYet, false),
+        Asked::GaveUp(GaveUp::Gone)
+    );
+    assert_eq!(shift_of(None), Shift::NotHeld);
+    // Alive and not bound yet: asked again.
+    let mut ask = Asking::new(0, SHIFT_WAIT_NS);
+    assert_eq!(
+        ask.after::<StartupShift>(0, Try::NotYet, true),
+        Asked::Again(ASK_AGAIN_NS)
+    );
 }
 
 /// Account storage given up while the system runs: rescue with a teardown. Only a give-up
@@ -367,9 +583,18 @@ fn a_fallback_shows_the_stricter_access() {
 fn teardown_in_place_or_the_screen() {
     let (t, step) = Teardown::stopped(true, 100);
     assert_eq!(step, Step::Probe(100));
-    assert_eq!(t.probed(Probe::Admitted, 100), Step::InPlace);
-    assert_eq!(t.probed(Probe::NoDevice, 100), Step::InPlace);
-    assert_eq!(t.probed(Probe::Refused, 100), Step::Screen(Unsafe::Refused));
+    assert_eq!(
+        t.probed(Probe::Admitted, 100),
+        Step::InPlace(Probe::Admitted)
+    );
+    assert_eq!(
+        t.probed(Probe::NoDevice, 100),
+        Step::InPlace(Probe::NoDevice)
+    );
+    assert_eq!(
+        t.probed(Probe::Refused, 100),
+        Step::Screen(NotInPlace::Refused)
+    );
     assert_eq!(
         t.probed(Probe::Busy, 100),
         Step::Probe(100 + DRAIN_AGAIN_NS)
@@ -381,7 +606,7 @@ fn teardown_in_place_or_the_screen() {
     );
     assert_eq!(
         t.probed(Probe::Busy, last),
-        Step::Screen(Unsafe::NotDrained)
+        Step::Screen(NotInPlace::NotDrained)
     );
     // A busy driver that frees the disk inside the window is in place.
     let mut now = 100;
@@ -393,11 +618,18 @@ fn teardown_in_place_or_the_screen() {
         now = at;
         step = t.probed(Probe::Busy, now);
     }
-    assert_eq!(t.probed(Probe::Admitted, now), Step::InPlace);
+    assert_eq!(
+        t.probed(Probe::Admitted, now),
+        Step::InPlace(Probe::Admitted)
+    );
     // Killed: the screen, without a probe.
     let (_, step) = Teardown::stopped(false, 100);
-    assert_eq!(step, Step::Screen(Unsafe::Killed));
-    for why in [Unsafe::Killed, Unsafe::NotDrained, Unsafe::Refused] {
+    assert_eq!(step, Step::Screen(NotInPlace::Killed));
+    for why in [
+        NotInPlace::Killed,
+        NotInPlace::NotDrained,
+        NotInPlace::Refused,
+    ] {
         assert!(!why.word().is_empty());
     }
     assert_eq!(DRAIN_WAIT_NS, 2 * S);
@@ -431,18 +663,31 @@ fn not_bound_and_restarting_are_asked_again() {
         assert_eq!(try_of::<()>(status, Some(Some(()))), Try::Refused);
     }
     assert_eq!(try_of(OK, Some(Some(7))), Try::Answer(7));
-    assert_eq!(try_of::<u8>(OK, Some(None)), Try::NotYet, "Pending");
+    assert_eq!(try_of::<u8>(OK, Some(None)), Try::Pending, "Pending");
     assert_eq!(try_of::<u8>(OK, None), Try::Refused, "a malformed answer");
 }
 
-/// The probe's refusals: busy waits, no device is drained, anything else cannot be confirmed.
+/// The probe's refusals: busy and a restarting driver wait, only no node is no device (and
+/// drained), anything else cannot be confirmed.
 #[test]
 fn the_probe_refusals() {
     use sumi_proto::IO;
     let access_denied = from_error(Error::AccessDenied);
     assert_eq!(probe_of(BUSY), Probe::Busy);
     assert_eq!(probe_of(NOT_FOUND), Probe::NoDevice);
-    assert_eq!(probe_of(UNAVAILABLE), Probe::NoDevice);
+    assert_eq!(probe_of(UNAVAILABLE), Probe::Busy);
+    // A driver restarting until the deadline is not in place.
+    let (t, _) = Teardown::stopped(true, 0);
+    assert_eq!(
+        t.probed(probe_of(UNAVAILABLE), DRAIN_WAIT_NS - DRAIN_AGAIN_NS),
+        Step::Screen(NotInPlace::NotDrained)
+    );
+    assert_eq!(
+        t.probed(probe_of(NOT_FOUND), 0),
+        Step::InPlace(Probe::NoDevice)
+    );
+    assert_eq!(Probe::Admitted.word(), "drained");
+    assert_eq!(Probe::NoDevice.word(), "no device");
     for status in [IO, access_denied, from_error(Error::TimedOut)] {
         assert_eq!(probe_of(status), Probe::Refused, "{status}");
     }

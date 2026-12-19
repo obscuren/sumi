@@ -27,6 +27,10 @@
 //!   channel: its message stays queued and nothing watches it until the server has let go of
 //!   something (closed a connection or handles it was sent), when stalled channels are watched
 //!   again. So a stall never spins.
+//! - **Holding** (KuraFS 6J-5b): a connection the handler holds ([`Handler::holds`], asked
+//!   once it accepted the open) is not watched: what comes on it waits in its channel, as if
+//!   the server were not serving yet, until [`Server::release`] watches every held connection
+//!   (`kurafsd` holds its published nodes while its pool opens).
 //!
 //! The server uses the port keys from [`KEY_BASE`] up; a program may watch other things on
 //! the same port with keys below it and pass the server only its own packets
@@ -136,6 +140,12 @@ pub trait Handler {
 
     /// The connection `conn` is gone (its client closed it, or the server shed it).
     fn closed(&mut self, _conn: u64) {}
+
+    /// Whether the connection `conn`, just accepted, is held (module docs): not watched until
+    /// [`Server::release`]. The default holds nothing.
+    fn holds(&self, _conn: u64) -> bool {
+        false
+    }
 }
 
 /// Zeroes `bytes` in a way the compiler may not drop as a dead store.
@@ -169,6 +179,8 @@ pub struct Server {
     buf: Vec<u8>,
     /// The keys of stalled channels (see the module docs).
     stalled: BTreeSet<u64>,
+    /// The keys of held connections, not watched until [`Server::release`] (module docs).
+    held: BTreeSet<u64>,
     /// Whether the server let go of something since stalled channels were last watched again.
     released: bool,
     /// Where stalls are logged (none: not logged).
@@ -201,6 +213,7 @@ impl Server {
             next: KEY_BASE + 1,
             buf: vec![0u8; MSG_MAX_BYTES],
             stalled: BTreeSet::new(),
+            held: BTreeSet::new(),
             released: false,
             log: None,
         })
@@ -279,6 +292,22 @@ impl Server {
         let conn = self.adopt(end, app).map_err(from_error)?;
         self.node_conns.insert(conn);
         Ok(())
+    }
+
+    /// Closes the accepted connection `conn` and tells `handler` (nothing if there is none):
+    /// for a program that hands its connections from one handler to another and finds one the
+    /// new handler does not take (`kurafsd`'s early storage answers, KuraFS 6J-5b).
+    pub fn close(&mut self, conn: u64, handler: &mut impl Handler) {
+        self.drop_end(Some(conn), handler);
+        self.retry(handler);
+    }
+
+    /// Watches every held connection (module docs), so that what waited in its channel is
+    /// served from now on, by the handler then in use.
+    pub fn release(&mut self, handler: &mut impl Handler) {
+        for key in core::mem::take(&mut self.held) {
+            self.watch(key, handler);
+        }
     }
 
     /// Writes an event (a whole message, no handles) on the accepted connection `conn`
@@ -454,6 +483,7 @@ impl Server {
             Some(conn) => {
                 if let Some(c) = self.conns.remove(&conn) {
                     self.node_conns.remove(&conn);
+                    self.held.remove(&conn);
                     let _ = handle_close(c.end);
                     self.admission.closed(c.app);
                     handler.closed(conn);
@@ -546,7 +576,11 @@ impl Server {
         if is_trusted_node(from, open.flags) {
             self.node_conns.insert(conn);
         }
-        self.watch(conn, handler);
+        if handler.holds(conn) {
+            self.held.insert(conn);
+        } else {
+            self.watch(conn, handler);
+        }
     }
 
     /// Writes `reply` on `conn`; sheds the connection if that fails.

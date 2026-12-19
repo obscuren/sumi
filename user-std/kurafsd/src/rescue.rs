@@ -135,30 +135,71 @@ pub struct Refused {
 /// The pool on `disk`'s Kura partition, opened read-only with nothing replayed (module docs);
 /// else why not ([`Refused`]).
 pub fn open_read_only<D: Disk>(disk: D) -> Result<Pool<RescueDisk<D>>, Refused> {
-    let mut disk = ReadOnlyDisk::new(disk);
-    let denied = disk.counter();
-    let refused = |why, words| Refused {
+    let (part, denied) = rescue_partition(disk)?;
+    rescue_pool(part, &denied)
+}
+
+/// The count of refused writes and flushes, as a [`Refused`] reports it.
+type Denied = Arc<AtomicU64>;
+
+/// A refusal for `why`, with `denied`'s count so far.
+fn refusal(denied: &Denied, why: NoPool, words: String) -> Refused {
+    Refused {
         why,
         words,
         denied: denied.load(Ordering::Relaxed),
-    };
+    }
+}
+
+/// The first half of [`open_read_only`]: `disk` behind the read-only wrapper, its Kura
+/// partition found, and the wrapper's shared count of refused writes (taken before the disk
+/// goes into the partition, so the tests can make the open try writes between the halves).
+fn rescue_partition<D: Disk>(disk: D) -> Result<(RescueDisk<D>, Denied), Refused> {
+    let mut disk = ReadOnlyDisk::new(disk);
+    let denied = disk.counter();
     let (start, len) = match gpt::find(&mut disk, &KURA_POOL_TYPE) {
         Ok(Some(found)) => found,
-        Ok(None) => return Err(refused(NoPool::NoPartition, "no Kura partition".into())),
+        Ok(None) => {
+            return Err(refusal(
+                &denied,
+                NoPool::NoPartition,
+                "no Kura partition".into(),
+            ));
+        }
         Err(GptError::NoGpt) => {
-            return Err(refused(
+            return Err(refusal(
+                &denied,
                 NoPool::Gpt(GptError::NoGpt),
                 "no partition table".into(),
             ));
         }
-        Err(e) => return Err(refused(NoPool::Gpt(e), format!("partition table: {e:?}"))),
+        Err(e) => {
+            return Err(refusal(
+                &denied,
+                NoPool::Gpt(e),
+                format!("partition table: {e:?}"),
+            ));
+        }
     };
     let part = Partition::new(disk, start, len)
-        .map_err(|e| refused(NoPool::Partition, format!("Kura partition: {e:?}")))?;
+        .map_err(|e| refusal(&denied, NoPool::Partition, format!("Kura partition: {e:?}")))?;
+    Ok((part, denied))
+}
+
+/// The second half of [`open_read_only`]: the pool on `part`, read-only with nothing replayed.
+fn rescue_pool<D: Disk>(
+    part: RescueDisk<D>,
+    denied: &Denied,
+) -> Result<Pool<RescueDisk<D>>, Refused> {
     // A damaged block at a purge guard is a guard that is not clear; no replay ran.
     let guards = fence_blocks(part.size() / BLOCK as u64);
-    Pool::open(part, Mode::ReadOnly)
-        .map_err(|e| refused(opened(e, guards, Replay::NotRun), format!("pool: {e:?}")))
+    Pool::open(part, Mode::ReadOnly).map_err(|e| {
+        refusal(
+            denied,
+            opened(e, guards, Replay::NotRun),
+            format!("pool: {e:?}"),
+        )
+    })
 }
 
 /// The status of a rescue start that mounted no pool, `report` (`decide::classify`'s).

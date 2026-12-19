@@ -27,7 +27,7 @@ pub const KEEP: &[&str] = &[
     "/bin",
     "/usr",
     "/applications",
-    "/svc/accounts",
+    crate::ACCOUNTS_NODE,
     "/svc/privilege",
     "/svc/devices",
     "/svc/log",

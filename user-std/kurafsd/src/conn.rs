@@ -1173,6 +1173,81 @@ impl Handler for NoPool {
     }
 }
 
+/// A request held while the pool opens (6J-5b; `starting.rs`): its message, what the read
+/// said about it and its handles, for the handler that serves next. Dropped unserved (its
+/// connection closed), its handles are closed.
+pub struct HeldRequest {
+    pub msg: Vec<u8>,
+    pub info: MsgInfo,
+    pub handles: Vec<Handle>,
+}
+
+impl Drop for HeldRequest {
+    fn drop(&mut self) {
+        close(&self.handles);
+    }
+}
+
+/// The handler of the start (6J-5b; `starting.rs`): while the pool opens, the supervisor's
+/// publish opens and storage connections are taken and the published nodes held,
+/// `StartupState` on a storage connection answers `Pending`, and the other requests there are
+/// held with their handles; every other open and request answers `UNAVAILABLE` (handles closed
+/// unread).
+pub struct Early(pub crate::starting::Starting<HeldRequest>);
+
+impl Handler for Early {
+    /// Every flag, as with a pool: `Starting` decides (a write open on the storage node is
+    /// refused as with a pool; opens below the held nodes wait for the next handler).
+    fn open_flags(&self) -> u32 {
+        dir::OPEN_FLAGS
+    }
+
+    fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
+        self.0.open(&OpenArgs {
+            from: open.from,
+            conn: open.conn,
+            path: open.path,
+            flags: open.flags,
+            mode: open.mode,
+            on_behalf_of: open.on_behalf_of,
+        })
+    }
+
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
+        let Ok(header) = Header::decode(msg) else {
+            close(handles);
+            return Some(Reply::status(&Header::new(0), BAD_MESSAGE));
+        };
+        let answer = self
+            .0
+            .request(conn, &header, msg, handles.len(), || HeldRequest {
+                msg: msg.to_vec(),
+                info: *info,
+                handles: handles.to_vec(),
+            })?;
+        close(handles);
+        Some(match answer {
+            Answer::Report(report) => report_reply(&header, report),
+            Answer::Status(status) => Reply::status(&header, status),
+            Answer::Rescue(status) => reply_with(&header, kura::rescue::MAX, |b| status.encode(b)),
+        })
+    }
+
+    fn closed(&mut self, conn: u64) {
+        self.0.closed(conn);
+    }
+
+    fn holds(&self, conn: u64) -> bool {
+        self.0.holds(conn)
+    }
+}
+
 /// The handler of rescue mode with a pool (6J-4b; `rescue.rs`): the read-only view and the
 /// rescue status, decided by `rescue::Served` (host-tested); handles are closed unread.
 pub struct Rescue(pub crate::rescue::Served<crate::mount::RescuePoolDisk>);

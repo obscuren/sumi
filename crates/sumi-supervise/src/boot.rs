@@ -7,23 +7,31 @@
 //!
 //! 1. The first stage's nodes the rescue stage does not replace start (`devd`, `dispd`, the
 //!    log screen). The replaced ones (`kurafsd`) are held back.
-//! 2. [`Boot::new`]: ask `dispd` whether Shift was held (`STARTUP_KEY`), when the first stage
-//!    publishes the startup-key node; else Shift is not held. The answer comes when `dispd`'s
-//!    latch decides: 1.5 s after the keyboard attached, or 3 s after `dispd` started with no
-//!    keyboard (Q4), later if its devices open slowly ([`SHIFT_WAIT_NS`] bounds the wait; no
-//!    answer counts as not held, as no keyboard does).
-//! 3. [`Boot::shift`]: Held goes to rescue at once, before the normal `kurafsd` ever opens the
-//!    disk for writing (nothing to tear down). Otherwise the held nodes start and `init` reads
-//!    the storage report (`STARTUP_STATE`, [`STORAGE_WAIT_NS`]; `Pending` waits, no answer is
-//!    `ServiceFailed`).
-//! 4. [`Boot::storage`]: `sumi_rescue::decide` with the report. A report that cannot support a
-//!    normal start falls back to rescue (Q5: no pool, a stopped pool, a failed service); the
-//!    normal `kurafsd` runs, so the fallback tears it down. Degraded and read-only start
-//!    normally, with [`Boot::warning`].
-//! 5. [`Boot::second`]: the second stage's outcome, at its start (no system, a bad
-//!    configuration: [`second_of`]) and while it runs (account storage given up:
-//!    [`accounts_gave_up`]). A failure falls back to rescue with a teardown.
-//! 6. [`Boot::rescue_report`]: once the rescue `kurafsd` reports, the cause and access the
+//! 2. [`Decision::new`]: ask `dispd` whether Shift was held (`STARTUP_KEY`), when the first
+//!    stage publishes the startup-key node; else Shift is not held. The answer comes when
+//!    `dispd`'s latch decides: 1.5 s after the keyboard attached, or 3 s after `dispd` started
+//!    with no keyboard (Q4), later if its devices open slowly ([`SHIFT_WAIT_NS`] bounds the
+//!    wait; no answer counts as not held, as no keyboard does). A `dispd` that is not running
+//!    (it crashed, or its start failed) ends the ask at once ([`Asking::after`]'s `alive`):
+//!    not held, without the 40 s.
+//! 3. [`Decision::shift`]: Held goes to rescue at once, before the normal `kurafsd` ever opens
+//!    the disk for writing (nothing to tear down). Otherwise the held nodes start and `init`
+//!    reads the storage report (`STARTUP_STATE`, [`Asking::renewing`]): [`STORAGE_WAIT_NS`]
+//!    for the first answer; each `Pending` (`kurafsd` serves the storage node while it opens
+//!    the pool, resumes a guarded purge and makes the homes) renews the wait by
+//!    [`PENDING_RENEW_NS`], for as long as `kurafsd` keeps answering and stays alive; no
+//!    answer in time, a refusal or a `kurafsd` that is gone (crashed: its restart waits for
+//!    `init`'s loop) is `ServiceFailed`.
+//! 4. [`Decision::storage`]: `sumi_rescue::decide` with the report. A report that cannot
+//!    support a normal start falls back to rescue (Q5: no pool, a stopped pool, a failed
+//!    service); the normal `kurafsd` runs, so the fallback tears it down. Degraded and
+//!    read-only start normally, with [`Decision::warning`].
+//! 5. [`Decision::second`]: the second stage's outcome, at its start (no system, a bad
+//!    configuration, a storage service that failed to serve it: [`Decision::second_failed`],
+//!    [`open_failure`], [`read_failure`]) and while it runs (account storage given up:
+//!    [`accounts_gave_up`]). A failure falls back to rescue with a teardown. A first stage
+//!    that publishes no `/sys` has no second stage: [`Decision::without_second`].
+//! 6. [`Decision::rescue_report`]: once the rescue `kurafsd` reports, the cause and access the
 //!    console shows. With Shift held, `decide` with the rescue report (a disk that cannot
 //!    start normally keeps its own cause); after a fallback the fallback's cause, and the
 //!    stricter access of the two reports ([`Access::stricter`]).
@@ -32,14 +40,16 @@
 //! the second stage, then the held nodes, each last started first). If the storage service
 //! exited within its `stop_wait` and the block driver confirms it drained (an open of the raw
 //! disk without `WRITE` is admitted: `sumi-blk` admits a reader only with no writer left, open
-//! or closing with requests in flight), the rescue stage starts in place. Otherwise `init`
-//! shows the "restart holding Shift" state and starts nothing more.
+//! or closing with requests in flight; or there is no disk node at all, `NOT_FOUND`), the
+//! rescue stage starts in place. `BUSY` and `UNAVAILABLE` (the driver restarting) are probed
+//! again until [`DRAIN_WAIT_NS`]. Otherwise `init` shows the "restart holding Shift" state
+//! ([`NotInPlace`]) and starts nothing more.
 
 use sumi_abi::Error;
 use sumi_config::{Node, ROOT, Storage as OwnStorage};
 use sumi_proto::screen::startup::StartupShift;
 use sumi_proto::storage::{Mounted, NoPoolClass, StopCause, StorageReport};
-use sumi_proto::{BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, from_error};
+use sumi_proto::{BUSY, IO, NOT_FOUND, OK, Status, UNAVAILABLE, from_error};
 pub use sumi_rescue::{Access, Cause, SecondStage, Shift, Startup, Storage};
 
 use crate::{ChildState, NS_PER_MS, NS_PER_S};
@@ -48,9 +58,20 @@ use crate::{ChildState, NS_PER_MS, NS_PER_S};
 /// start (5 s to claim the screen, then three device opens of 10 s each) and its 3 s keyboard
 /// wait and 1.5 s window, with margin. Only a `dispd` that never answers costs this much.
 pub const SHIFT_WAIT_NS: u64 = 40 * NS_PER_S;
-/// How long `init` waits for the storage report, from its first ask: `kurafsd`'s bounded
-/// retries (about 1.5 s) and its pool open, as long as the second stage's wait.
+/// How long `init` waits for the first answer to the storage report, from its first ask:
+/// `kurafsd` serves the storage node before it opens the pool, so this covers its start alone
+/// (as long as the second stage's wait).
 pub const STORAGE_WAIT_NS: u64 = 30 * NS_PER_S;
+/// How long each `Pending` storage report keeps the wait alive ([`Asking::renewing`]):
+/// `kurafsd`'s early thread answers `Pending` at once while the main thread opens the pool, so
+/// a `kurafsd` that is alive but gives no answer for this long is given up. `Pending` shows
+/// only that the early thread is alive, not that the start is moving: a main thread stuck for
+/// ever (a disk read that never completes, a loop) holds the boot for ever, with the splash
+/// up. No total bound all the same: a long guarded purge resume on a slow machine must finish,
+/// or every boot would stop it at the same point. Rebooting with Shift held still reaches
+/// rescue: the Shift ask comes before the storage ask, and Held never starts the normal
+/// `kurafsd`.
+pub const PENDING_RENEW_NS: u64 = 30 * NS_PER_S;
 /// How often an ask that got no answer yet is tried again.
 pub const ASK_AGAIN_NS: u64 = 50 * NS_PER_MS;
 /// How long the block driver has to confirm it drained the stopped storage service.
@@ -58,19 +79,44 @@ pub const DRAIN_WAIT_NS: u64 = 2 * NS_PER_S;
 /// How often the drain is probed again.
 pub const DRAIN_AGAIN_NS: u64 = 50 * NS_PER_MS;
 /// Where the account service publishes (`accountd`, consoles spec §16.2).
-pub const ACCOUNTS: &str = "/svc/accounts";
+pub const ACCOUNTS: &str = sumi_config::ACCOUNTS_NODE;
 
 /// What one ask came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Try<T> {
     /// An answer.
     Answer(T),
-    /// Nothing yet: the node is not bound, its server is (re)starting or the answer is
-    /// `Pending`. Asked again until the deadline.
+    /// The server answered "not yet" (`Pending`): it is alive and working. Asked again; a
+    /// renewing ask ([`Asking::renewing`]) also moves its deadline.
+    Pending,
+    /// Nothing yet: the node is not bound, or its server is (re)starting or busy. Asked again
+    /// until the deadline.
     NotYet,
     /// A refusal that asking again will not change (a status other than not bound or gone, a
-    /// malformed answer): the ask ends now.
+    /// malformed answer, a try that ran into the deadline): the ask ends now.
     Refused,
+}
+
+/// Why an ask ended without an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GaveUp {
+    /// The deadline passed.
+    Deadline,
+    /// The server refused, or answered something that does not decode.
+    Refused,
+    /// The server is not running (it crashed, or its start failed): nothing will answer.
+    Gone,
+}
+
+impl GaveUp {
+    /// A few words for the log line.
+    pub fn word(self) -> &'static str {
+        match self {
+            GaveUp::Deadline => "no answer in time",
+            GaveUp::Refused => "refused",
+            GaveUp::Gone => "the service is not running",
+        }
+    }
 }
 
 /// What to do after an ask ([`Asking::after`]).
@@ -79,14 +125,18 @@ pub enum Asked<T> {
     Got(T),
     /// Ask again at this time.
     Again(u64),
-    /// No answer: the deadline passed, or the ask was refused.
-    GaveUp,
+    /// No answer, and why.
+    GaveUp(GaveUp),
 }
 
-/// A bounded ask: tried until a deadline, every [`ASK_AGAIN_NS`].
+/// A bounded ask: tried until a deadline, every [`ASK_AGAIN_NS`], while its server is alive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Asking {
     deadline: u64,
+    /// How far each `Pending` pushes the deadline (a renewing ask), if at all.
+    renew: Option<u64>,
+    /// Whether a `Pending` came.
+    pending: bool,
 }
 
 impl Asking {
@@ -94,6 +144,17 @@ impl Asking {
     pub fn new(now: u64, wait: u64) -> Asking {
         Asking {
             deadline: now.saturating_add(wait),
+            renew: None,
+            pending: false,
+        }
+    }
+
+    /// An ask first made at `now` whose first answer comes within `wait`, and where each
+    /// `Pending` keeps it going for `renew` more from when it came (the storage report).
+    pub fn renewing(now: u64, wait: u64, renew: u64) -> Asking {
+        Asking {
+            renew: Some(renew),
+            ..Asking::new(now, wait)
         }
     }
 
@@ -102,19 +163,32 @@ impl Asking {
         self.deadline
     }
 
-    /// A try that ended at `now` with `got`.
-    pub fn after<T>(&self, now: u64, got: Try<T>) -> Asked<T> {
+    /// Whether a `Pending` came (the server is working on it).
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+
+    /// A try that ended at `now` with `got`, its server `alive` then (still running: a
+    /// server that is gone will not answer, so the ask ends at once rather than at the
+    /// deadline). An answer is taken whatever `alive` says.
+    pub fn after<T>(&mut self, now: u64, got: Try<T>, alive: bool) -> Asked<T> {
         match got {
-            Try::Answer(t) => Asked::Got(t),
-            Try::Refused => Asked::GaveUp,
-            Try::NotYet => {
-                let at = now.saturating_add(ASK_AGAIN_NS);
-                if at >= self.deadline {
-                    Asked::GaveUp
-                } else {
-                    Asked::Again(at)
+            Try::Answer(t) => return Asked::Got(t),
+            Try::Refused => return Asked::GaveUp(GaveUp::Refused),
+            _ if !alive => return Asked::GaveUp(GaveUp::Gone),
+            Try::Pending => {
+                self.pending = true;
+                if let Some(renew) = self.renew {
+                    self.deadline = self.deadline.max(now.saturating_add(renew));
                 }
             }
+            Try::NotYet => {}
+        }
+        let at = now.saturating_add(ASK_AGAIN_NS);
+        if at >= self.deadline {
+            Asked::GaveUp(GaveUp::Deadline)
+        } else {
+            Asked::Again(at)
         }
     }
 }
@@ -131,8 +205,8 @@ pub fn asks_again(status: Status) -> bool {
 }
 
 /// What one ask that came back with `status` (and, for `OK`, the answer `decoded` from the
-/// reply) is, for [`Asking::after`]. `decoded` is `None` for a reply that does not decode, or
-/// for an answer that says "not yet" (`Pending`).
+/// reply) is, for [`Asking::after`]. `decoded` is `None` for a reply that does not decode, and
+/// `Some(None)` for an answer that says "not yet" (`Pending`).
 pub fn try_of<T>(status: Status, decoded: Option<Option<T>>) -> Try<T> {
     if status != OK {
         return if asks_again(status) {
@@ -143,7 +217,7 @@ pub fn try_of<T>(status: Status, decoded: Option<Option<T>>) -> Try<T> {
     }
     match decoded {
         Some(Some(t)) => Try::Answer(t),
-        Some(None) => Try::NotYet,
+        Some(None) => Try::Pending,
         None => Try::Refused,
     }
 }
@@ -183,7 +257,7 @@ pub fn storage_of(report: StorageReport) -> Option<Storage> {
 }
 
 /// The storage after a bounded ask: the report's, or [`Storage::ServiceFailed`] when none
-/// came (a timeout, a refusal, `Pending` to the end).
+/// came (a timeout, a refusal, a `kurafsd` that is gone, `Pending` that stopped coming).
 pub fn storage_after(asked: Option<Storage>) -> Storage {
     asked.unwrap_or(Storage::ServiceFailed)
 }
@@ -191,20 +265,67 @@ pub fn storage_after(asked: Option<Storage>) -> Storage {
 /// Why the second stage did not start (`init`'s `system::second_stage`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecondFailure {
-    /// `/sys/etc/services.conf` could not be opened: no system on the pool.
+    /// `/sys/etc/services.conf` is not there (`NOT_FOUND`), or `/sys` is not served while the
+    /// storage service runs (`UNAVAILABLE`: a pool with no `sys` volume): no system on the
+    /// pool.
     NoFile,
-    /// It opened but could not be read, is not UTF-8 or does not load with the first stage.
+    /// The storage service did not serve it (`UNAVAILABLE`, `IO`, `TIMED_OUT`, `PEER_CLOSED`
+    /// at its open or read): the storage service failed after its report.
+    StorageFailed,
+    /// It could not be opened for another reason (`ACCESS_DENIED`, ...), or opened but could
+    /// not be read whole (too large), is not UTF-8 or does not load with the first stage.
     Unusable,
     /// Its children could not be supervised (no timer).
     CannotSupervise,
 }
 
-/// The second stage's outcome for [`Boot::second`]: a missing file is no system; anything
-/// else that stops it is an unusable system configuration.
-pub fn second_of(failure: SecondFailure) -> SecondStage {
+/// Whether `status` says the storage service failed to serve a file, rather than that the
+/// file is missing or unusable.
+fn storage_failed(status: Status) -> bool {
+    status == UNAVAILABLE
+        || status == IO
+        || status == from_error(Error::TimedOut)
+        || status == from_error(Error::PeerClosed)
+}
+
+/// Why `/sys/etc/services.conf` could not be opened, its last try's `status`, with whether the
+/// storage service was still running then (`storage_alive`, `Children::alive`): `NOT_FOUND` is
+/// no system. `UNAVAILABLE` from a running storage service is no system too (6J-5b): a pool
+/// with no `sys` volume, whose `/sys` publish `kurafsd` refused at the end of its start, so
+/// the mount is dead while `kurafsd` serves the rest. From a storage service that is gone, and
+/// for the other statuses of one that does not serve, it is a failed one; anything else (such
+/// as `ACCESS_DENIED`) is an unusable system configuration.
+pub fn open_failure(status: Status, storage_alive: bool) -> SecondFailure {
+    if status == NOT_FOUND || (status == UNAVAILABLE && storage_alive) {
+        SecondFailure::NoFile
+    } else if storage_failed(status) {
+        SecondFailure::StorageFailed
+    } else {
+        SecondFailure::Unusable
+    }
+}
+
+/// Why `/sys/etc/services.conf`, opened, could not be read whole (`status`): a storage service
+/// that does not serve is a failed one; anything else (too large) is unusable.
+pub fn read_failure(status: Status) -> SecondFailure {
+    if storage_failed(status) {
+        SecondFailure::StorageFailed
+    } else {
+        SecondFailure::Unusable
+    }
+}
+
+/// The second stage's outcome for [`Decision::second`]: a missing file is no system; a
+/// configuration that cannot be used or supervised is a bad one. A storage service that failed
+/// to serve it is no second-stage outcome: `Err(Cause::ServiceFailed)`
+/// ([`Decision::second_failed`]).
+pub fn second_of(failure: SecondFailure) -> Result<SecondStage, Cause> {
     match failure {
-        SecondFailure::NoFile => SecondStage::NoSystem,
-        SecondFailure::Unusable | SecondFailure::CannotSupervise => SecondStage::BadSystemConfig,
+        SecondFailure::NoFile => Ok(SecondStage::NoSystem),
+        SecondFailure::Unusable | SecondFailure::CannotSupervise => {
+            Ok(SecondStage::BadSystemConfig)
+        }
+        SecondFailure::StorageFailed => Err(Cause::ServiceFailed),
     }
 }
 
@@ -238,38 +359,44 @@ enum Phase {
 /// What `init` does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
-    /// Ask `dispd` for the Shift answer, then call [`Boot::shift`].
+    /// Ask `dispd` for the Shift answer, then call [`Decision::shift`].
     AskShift,
-    /// Start the held nodes and ask the storage report, then call [`Boot::storage`].
+    /// Start the held nodes and ask the storage report, then call [`Decision::storage`].
     StartStorage,
-    /// Start the second stage, then call [`Boot::second`] with its outcome.
+    /// Start the second stage, then call [`Decision::second`] with its outcome
+    /// ([`Decision::second_failed`] for a failure, [`Decision::without_second`] for none).
     StartSecond,
     /// The normal start goes on: nothing more to decide unless the second stage fails.
     Run,
     /// Start the rescue stage for `cause`. `teardown`: the normal start's services run and
     /// must be stopped first ([`Teardown`]).
     Rescue { cause: Cause, teardown: bool },
-    /// The input came out of turn (after the decision, or twice): nothing to do.
+    /// The input came out of turn (after the decision, or twice): nothing to do. `init`
+    /// logs it (a bug in its wiring) and goes on as decided.
     Stay,
 }
 
 /// `init`'s boot decision (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Boot {
+pub struct Decision {
     phase: Phase,
     shift: Shift,
     storage: Option<Storage>,
+    /// Whether the first stage has a second stage at all (`false` after
+    /// [`Decision::without_second`]).
+    second: bool,
     cause: Option<Cause>,
 }
 
-impl Boot {
+impl Decision {
     /// A boot whose first stage publishes the startup-key node (`asks_key`) or not, and what
     /// to do first.
-    pub fn new(asks_key: bool) -> (Boot, Next) {
-        let mut boot = Boot {
+    pub fn new(asks_key: bool) -> (Decision, Next) {
+        let mut boot = Decision {
             phase: Phase::Shift,
             shift: Shift::NotHeld,
             storage: None,
+            second: true,
             cause: None,
         };
         if asks_key {
@@ -311,7 +438,7 @@ impl Boot {
     /// The second stage's outcome: [`SecondStage::Started`] at its start, or a failure at its
     /// start ([`second_of`]) or later ([`SecondStage::AccountsMissing`]).
     pub fn second(&mut self, second: SecondStage) -> Next {
-        if !matches!(self.phase, Phase::Second | Phase::Running) {
+        if !matches!(self.phase, Phase::Second | Phase::Running) || !self.second {
             return Next::Stay;
         }
         let Some(storage) = self.storage else {
@@ -326,6 +453,28 @@ impl Boot {
         }
     }
 
+    /// The second stage did not start, for `failure` ([`second_of`]): rescue with a teardown,
+    /// as a bad or missing system, or as a failed storage service when it did not serve the
+    /// file.
+    pub fn second_failed(&mut self, failure: SecondFailure) -> Next {
+        match second_of(failure) {
+            Ok(second) => self.second(second),
+            Err(cause) if self.phase == Phase::Second => self.rescue(cause, true),
+            Err(_) => Next::Stay,
+        }
+    }
+
+    /// The first stage publishes no `/sys`: there is no second stage, so the normal start
+    /// goes on with the first stage alone, and no later second-stage failure is judged.
+    pub fn without_second(&mut self) -> Next {
+        if self.phase != Phase::Second {
+            return Next::Stay;
+        }
+        self.second = false;
+        self.phase = Phase::Running;
+        Next::Run
+    }
+
     fn rescue(&mut self, cause: Cause, teardown: bool) -> Next {
         self.phase = Phase::Rescue;
         self.cause = Some(cause);
@@ -335,6 +484,12 @@ impl Boot {
     /// The normal start's storage report, once there is one.
     pub fn normal_storage(&self) -> Option<Storage> {
         self.storage
+    }
+
+    /// Whether the decision has a second stage to watch (`false` once
+    /// [`Decision::without_second`] said there is none).
+    pub fn has_second(&self) -> bool {
+        self.second
     }
 
     /// The warning a normal start shows (owner ruling Q5): a read-only pool starts normally,
@@ -375,28 +530,41 @@ impl Boot {
 pub enum Probe {
     /// Admitted: the driver holds no writer, open or closing with requests in flight.
     Admitted,
-    /// `BUSY`: a writer is still there (or the driver has every client slot in use).
+    /// `BUSY` (a writer is still there, or the driver has every client slot in use) or
+    /// `UNAVAILABLE` (the driver is restarting): probed again until the deadline.
     Busy,
-    /// No device (`NOT_FOUND` or `UNAVAILABLE`): no driver, so no writer and nothing in flight.
+    /// No device (`NOT_FOUND`): no disk node, so no driver, no writer and nothing in flight.
     NoDevice,
     /// Any other refusal: the drain cannot be confirmed.
     Refused,
 }
 
+impl Probe {
+    /// A few words for the log line.
+    pub fn word(self) -> &'static str {
+        match self {
+            Probe::Admitted => "drained",
+            Probe::Busy => "busy",
+            Probe::NoDevice => "no device",
+            Probe::Refused => "refused",
+        }
+    }
+}
+
 /// The probe's open of the raw disk refused with `status`.
 pub fn probe_of(status: Status) -> Probe {
-    if status == BUSY {
+    if status == BUSY || status == UNAVAILABLE {
         Probe::Busy
-    } else if status == NOT_FOUND || status == UNAVAILABLE {
+    } else if status == NOT_FOUND {
         Probe::NoDevice
     } else {
         Probe::Refused
     }
 }
 
-/// Why the teardown ends on the "restart holding Shift" screen.
+/// Why the teardown ends on the "restart holding Shift" screen, not in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unsafe {
+pub enum NotInPlace {
     /// The storage service did not exit within its `stop_wait` and was killed.
     Killed,
     /// The driver did not confirm the drain within [`DRAIN_WAIT_NS`].
@@ -405,13 +573,13 @@ pub enum Unsafe {
     Refused,
 }
 
-impl Unsafe {
+impl NotInPlace {
     /// A few words for the log line.
     pub fn word(self) -> &'static str {
         match self {
-            Unsafe::Killed => "the storage service did not stop in time",
-            Unsafe::NotDrained => "the disk driver did not confirm the disk is free",
-            Unsafe::Refused => "the disk could not be checked",
+            NotInPlace::Killed => "the storage service did not stop in time",
+            NotInPlace::NotDrained => "the disk driver did not confirm the disk is free",
+            NotInPlace::Refused => "the disk could not be checked",
         }
     }
 }
@@ -421,10 +589,11 @@ impl Unsafe {
 pub enum Step {
     /// Probe the raw disk at this time, then call [`Teardown::probed`].
     Probe(u64),
-    /// Exclusivity is confirmed: start the rescue stage in place.
-    InPlace,
+    /// Exclusivity is confirmed by this probe ([`Probe::Admitted`] or [`Probe::NoDevice`]):
+    /// start the rescue stage in place.
+    InPlace(Probe),
     /// Exclusivity is uncertain: show the "restart holding Shift" screen, start nothing more.
-    Screen(Unsafe),
+    Screen(NotInPlace),
 }
 
 /// The teardown after a late failure (owner ruling Q6; see the module docs).
@@ -444,19 +613,19 @@ impl Teardown {
         if storage_exited {
             (t, Step::Probe(now))
         } else {
-            (t, Step::Screen(Unsafe::Killed))
+            (t, Step::Screen(NotInPlace::Killed))
         }
     }
 
     /// The probe at `now` came to `probe`.
     pub fn probed(&self, probe: Probe, now: u64) -> Step {
         match probe {
-            Probe::Admitted | Probe::NoDevice => Step::InPlace,
-            Probe::Refused => Step::Screen(Unsafe::Refused),
+            Probe::Admitted | Probe::NoDevice => Step::InPlace(probe),
+            Probe::Refused => Step::Screen(NotInPlace::Refused),
             Probe::Busy => {
                 let at = now.saturating_add(DRAIN_AGAIN_NS);
                 if at >= self.deadline {
-                    Step::Screen(Unsafe::NotDrained)
+                    Step::Screen(NotInPlace::NotDrained)
                 } else {
                     Step::Probe(at)
                 }

@@ -456,3 +456,34 @@ fn start_after_stop_all_starts_nothing() {
     assert_eq!(s.state(1), Stopped);
     assert_eq!(s.tick(100 * S), []);
 }
+
+/// A storage step answered `UNAVAILABLE` (a `kurafsd` still starting, KuraFS 6J-5b) is asked
+/// again 50 ms later while that is before the deadline; any other answer is final, and so is
+/// `UNAVAILABLE` once the next try would not start before the deadline.
+#[test]
+fn a_storage_step_asks_again_while_kurafsd_starts() {
+    use sumi_abi::Error;
+    use sumi_proto::{BUSY, NOT_FOUND, OK, UNAVAILABLE, from_error};
+    let deadline = 10 * S;
+    assert_eq!(storage_again(UNAVAILABLE, 0, deadline), Some(50 * MS));
+    assert_eq!(
+        storage_again(UNAVAILABLE, 9 * S, deadline),
+        Some(9 * S + 50 * MS)
+    );
+    assert_eq!(
+        storage_again(UNAVAILABLE, deadline - 50 * MS, deadline),
+        None
+    );
+    assert_eq!(storage_again(UNAVAILABLE, deadline, deadline), None);
+    assert_eq!(storage_again(UNAVAILABLE, u64::MAX, deadline), None);
+    for status in [
+        OK,
+        NOT_FOUND,
+        BUSY,
+        from_error(Error::AccessDenied),
+        from_error(Error::PeerClosed),
+        from_error(Error::TimedOut),
+    ] {
+        assert_eq!(storage_again(status, 0, deadline), None, "{status:?}");
+    }
+}

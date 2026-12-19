@@ -25,8 +25,11 @@
 //! [`start_child`] opens [`STORAGE_NODE`] in the supervisor's view once and keeps it
 //! ([`Ctx::storage`]), sends `OpenStorage { name }` on it with the server end of a new channel,
 //! adds the client end to the child's view at [`STORAGE_VIEW_PREFIX`]`NAME` (Derive's `add`),
-//! and opens that path through the new view as the start handle `storage`. Each wait for
-//! `kurafsd` takes at most [`STORAGE_WAIT_NS`], through [`Ctx::wait`].
+//! and opens that path through the new view as the start handle `storage`. Steps 1 and 2
+//! together wait for `kurafsd` at most [`STORAGE_WAIT_NS`], step 4 as long again, through
+//! [`Ctx::wait`]. A `kurafsd` still starting (KuraFS 6J-5b) holds `OpenStorage` until its pool
+//! is open; an `UNAVAILABLE` (more held than it keeps, or its mount dead while it restarts) is
+//! asked again within the same bound (`sumi_supervise::storage_again`).
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -47,7 +50,9 @@ use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::lifecycle::Stop as LifecycleStop;
 use sumi_proto::storage::{self, OpenStorage};
 use sumi_proto::{NOT_DIR, OK, Status, from_error, kind};
-use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor, missing_keeps};
+use sumi_supervise::{
+    Action, ChildSpec, ChildState, Ended, Policy, Supervisor, missing_keeps, storage_again,
+};
 
 use crate::{
     Error, Handle, KILL_BY_MANAGE, Packet, ProcessStatus, SIG_EXITED, SIG_PEER_CLOSED,
@@ -61,8 +66,9 @@ const MS: u64 = 1_000_000;
 const S: u64 = 1_000 * MS;
 /// How long one request to the namespace service or `/boot` may take (carried item 7).
 pub const REQUEST_NS: u64 = 5_000 * MS;
-/// How long each storage step waits for `kurafsd` (phase 10 stage 3, decision C1): opening
-/// [`STORAGE_NODE`], the answer to `OpenStorage`, and opening the storage through the new view.
+/// How long a start waits for `kurafsd` (phase 10 stage 3, decision C1): opening
+/// [`STORAGE_NODE`] and the answer to `OpenStorage` together, their retries included (6J-5b),
+/// and then opening the storage through the new view.
 pub const STORAGE_WAIT_NS: u64 = 10_000_000_000;
 /// How long a start waits for the paths its view keeps to be bound (phase 10 stage 4, R85):
 /// with `/dev` no longer kept whole, `dispd` keeps `/dev/kbd0`, which `devd` binds once it has
@@ -579,7 +585,7 @@ fn start_steps(
         .map_err(protocol("derive"))?;
         boot.push("ns", view);
         if let Some((path, _)) = &storage {
-            let conn = open_waiting(ctx, view, path, true)?;
+            let conn = open_waiting(ctx, view, path)?;
             boot.push("storage", conn);
         }
     } else if node.storage.is_some() {
@@ -799,22 +805,29 @@ fn wait_for_keeps(ctx: &Ctx, node: &Node) -> Result<(), StartError> {
                 unbound: Some(path),
             });
         }
-        let until = deadline_after(KEEP_POLL_NS).min(deadline);
-        let timer = timer_create().map_err(kernel("ns"))?;
-        let set = timer_set(timer, until);
-        if set.is_ok() {
-            match ctx.wait {
-                Some(wait) => {
-                    let _ = wait(timer, SIG_SIGNALED, until);
-                }
-                None => {
-                    let _ = wait_one(timer, SIG_SIGNALED, until.saturating_add(STOP_NS));
-                }
+        pause(ctx, deadline_after(KEEP_POLL_NS).min(deadline)).map_err(kernel("ns"))?;
+    }
+}
+
+/// Waits until `until` on a timer of its own, as `ctx` says ([`Ctx::wait`]: `init` serves
+/// `/boot` meanwhile), a fresh one each time so that no observation is left on it; else it
+/// sleeps on it. A wait that ends early (`init`'s may) is not waited again: the callers look
+/// again, which is harmless early. The timer's error if none could be made or set.
+fn pause(ctx: &Ctx, until: u64) -> Result<(), Error> {
+    let timer = timer_create()?;
+    let set = timer_set(timer, until);
+    if set.is_ok() {
+        match ctx.wait {
+            Some(wait) => {
+                let _ = wait(timer, SIG_SIGNALED, until);
+            }
+            None => {
+                let _ = wait_one(timer, SIG_SIGNALED, until.saturating_add(STOP_NS));
             }
         }
-        close(&[timer]);
-        set.map_err(kernel("ns"))?;
     }
+    close(&[timer]);
+    set
 }
 
 /// The names the directory `dir` of `ctx.view` lists, for [`missing_keeps`]; `None` when it
@@ -893,15 +906,15 @@ pub fn read_all_in_view(
 const REPLY_SIGNALS: u32 = SIG_READABLE | SIG_PEER_CLOSED;
 
 /// Opens `path` through `dir`, waiting for `kurafsd` at most [`STORAGE_WAIT_NS`] as `ctx`
-/// says: the storage node (step 1), or a child's storage through its view (step 4, which must
-/// be a directory: `dir_only`).
-fn open_waiting(ctx: &Ctx, dir: Handle, path: &str, dir_only: bool) -> Result<Handle, StartError> {
+/// says: a child's storage through its view (step 4), which must be a directory. One try: the
+/// volume it names was opened in step 2, once `kurafsd` served.
+fn open_waiting(ctx: &Ctx, dir: Handle, path: &str) -> Result<Handle, StartError> {
     let deadline = deadline_after(STORAGE_WAIT_NS);
     let (conn, got) = ns::open_with(dir, path, 0, 0, deadline, |h, d| {
         wait_for(ctx, h, REPLY_SIGNALS, d)
     })
     .map_err(protocol("storage"))?;
-    if dir_only && got != kind::DIR {
+    if got != kind::DIR {
         close(&[conn]);
         return Err(protocol("storage")(NOT_DIR));
     }
@@ -925,36 +938,63 @@ enum StorageTarget<'a> {
 /// end of a new channel; the client end once `kurafsd` answers `OK`, a node connection on the
 /// volume `service/NAME`. A kept connection whose server is gone is closed and opened again,
 /// once.
+///
+/// Every wait here, and the retries, end at one deadline, [`STORAGE_WAIT_NS`] from the call.
+/// `UNAVAILABLE`, from the open or the request, is tried again every
+/// `sumi_supervise::STORAGE_AGAIN_NS` until then (`sumi_supervise::storage_again`, KuraFS
+/// 6J-5b): a starting `kurafsd` holds the request until its pool is open (invariant K-R3) and
+/// answers it only past `starting::HELD_MAX` held requests, and its mount answers it while it
+/// restarts.
 fn open_storage(ctx: &Ctx, target: StorageTarget<'_>) -> Result<Handle, StartError> {
     let gone = from_error(Error::PeerClosed);
+    let deadline = deadline_after(STORAGE_WAIT_NS);
     let mut fresh = false;
     loop {
-        let conn = match ctx.storage.get() {
-            Some(conn) => conn,
-            None => {
-                let conn = open_waiting(ctx, ctx.view, STORAGE_NODE, false)?;
+        let result = match ctx.storage.get() {
+            Some(conn) => Ok(conn),
+            None => open_storage_node(ctx, deadline),
+        };
+        let result = result.and_then(|conn| {
+            if ctx.storage.get().is_none() {
                 ctx.storage.set(Some(conn));
                 fresh = true;
-                conn
             }
-        };
-        match storage_request(ctx, conn, target) {
-            Err(status) if status == gone => {
-                ctx.storage.set(None);
-                close(&[conn]);
-                if fresh {
-                    return Err(protocol("storage")(status));
+            storage_request(ctx, conn, target, deadline).inspect_err(|&status| {
+                if status == gone {
+                    ctx.storage.set(None);
+                    close(&[conn]);
                 }
-                fresh = true;
-            }
-            result => return result.map_err(protocol("storage")),
+            })
+        });
+        match result {
+            Ok(volume) => return Ok(volume),
+            Err(status) if status == gone && !fresh => fresh = true,
+            Err(status) => match storage_again(status, clock_get(), deadline) {
+                Some(at) => pause(ctx, at).map_err(kernel("storage"))?,
+                None => return Err(protocol("storage")(status)),
+            },
         }
     }
 }
 
+/// Opens [`STORAGE_NODE`] in `ctx.view` (step 1), waiting for the answer until `deadline_ns`
+/// as `ctx` says; the status if it fails.
+fn open_storage_node(ctx: &Ctx, deadline_ns: u64) -> Result<Handle, Status> {
+    ns::open_with(ctx.view, STORAGE_NODE, 0, 0, deadline_ns, |h, d| {
+        wait_for(ctx, h, REPLY_SIGNALS, d)
+    })
+    .map(|(conn, _)| conn)
+}
+
 /// Step 2 on the storage connection `conn`: sends `OpenStorage { name }` with the server end of
-/// a new channel and waits for its bare status; the client end on `OK` (else it is closed).
-fn storage_request(ctx: &Ctx, conn: Handle, target: StorageTarget<'_>) -> Result<Handle, Status> {
+/// a new channel and waits for its bare status until `deadline_ns`; the client end on `OK`
+/// (else it is closed).
+fn storage_request(
+    ctx: &Ctx,
+    conn: Handle,
+    target: StorageTarget<'_>,
+    deadline_ns: u64,
+) -> Result<Handle, Status> {
     let mut msg = [0u8; HEADER_LEN + 1 + storage::NAME_MAX + 8];
     let n = match target {
         StorageTarget::Service(name, Some(limit)) => {
@@ -973,9 +1013,8 @@ fn storage_request(ctx: &Ctx, conn: Handle, target: StorageTarget<'_>) -> Result
     };
     let mut reply = [0u8; HEADER_LEN];
     let mut handles = [Handle(0); MSG_MAX_HANDLES];
-    let deadline = deadline_after(STORAGE_WAIT_NS);
     let answer =
-        crate::call::wait_reply_with(conn, txid, &mut reply, &mut handles, deadline, |h, d| {
+        crate::call::wait_reply_with(conn, txid, &mut reply, &mut handles, deadline_ns, |h, d| {
             wait_for(ctx, h, REPLY_SIGNALS, d)
         })
         .map_err(from_error)
@@ -1272,6 +1311,21 @@ impl Children {
     /// Child `i`'s restarts within its window ([`Supervisor::restarts`]).
     pub fn restarts(&self, i: usize) -> u32 {
         self.supervisor.restarts(i)
+    }
+
+    /// The index of the child named `name`, if it has one.
+    pub fn index(&self, name: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.name == name)
+    }
+
+    /// Whether child `i` has an instance running now: started, and its process has not exited
+    /// (looked at without waiting, so its exit packet need not have been handled yet: KuraFS
+    /// 6J-5b, `init`'s asks end at once when the child they ask has ended).
+    pub fn alive(&self, i: usize) -> bool {
+        match self.running.get(i) {
+            Some(Some(running)) => wait_one(running.process, SIG_EXITED, 0).is_err(),
+            _ => false,
+        }
     }
 
     /// The pid of child `i`'s running instance.

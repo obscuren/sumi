@@ -1,33 +1,196 @@
 //! The serving loop (crate docs, items 3 to 6): one packet waited for, then the drain, the
 //! drain's commit and its `SYNC` replies, one maintenance or health turn and the history cut;
 //! on each tick the shown state fed to the pool alerts (K-I4); every exit 5 through [`fail`];
-//! `STOP`'s last commit; the no-pool and stopped states (R96; 6J-4a); and rescue mode (6J-4b).
+//! `STOP`'s last commit; the no-pool and stopped states (R96; 6J-4a); rescue mode (6J-4b); and
+//! the early storage answers while the pool opens ([`Early`], 6J-5b; `starting.rs`).
 
 use std::process::ExitCode;
 
 use sumi_kurafs_serve::health::Dates;
 use sumi_proto::Status;
+use sumi_proto::dir;
 use sumi_proto::storage::StorageReport;
-use sumi_rt::serve::{Reply, Server};
+use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Handle, Packet, WAIT_FOREVER, clock_get, deadline_after, debug_format, debug_write,
-    port_create, port_wait,
+    Handle, Packet, SIG_PEER_CLOSED, WAIT_FOREVER, channel_create, clock_get, deadline_after,
+    debug_format, debug_write, handle_close, port_create, port_wait, wait_async,
 };
 
 use crate::cadence::{Cadence, foreground_changes, health_step, hold};
+use crate::conn::HeldRequest;
 use crate::conn::{self, Kurafsd};
 use crate::decide::sync_status;
 use crate::maintenance::dispatch::Maintenance;
 use crate::mount::{now, random_id};
 use crate::open::OPENS_PER_APP;
 use crate::report::Unmounted;
+use crate::starting::{Starting, replay, to_serve};
 
 /// The most packets taken without waiting after each one, before the commit.
 const DRAIN: usize = 64;
 /// The timer's port key (below the server's keys).
 pub const KEY_TIMER: u64 = 1;
 pub const KEY_LIFECYCLE: u64 = 2;
+/// The key of the early server's stop ([`Early::finish`]: the main thread closed its end).
+const KEY_STARTED: u64 = 3;
+/// The early server's thread's stack: it serves only the start's few requests.
+const EARLY_STACK: usize = 256 << 10;
+
+/// The early storage answers (6J-5b; `starting.rs`, invariant K-R3): the server, made before
+/// the pool opens, served by a thread of its own with `conn::Early` while the main thread opens
+/// the pool, resumes a guarded purge and makes the homes; [`Early::finish`] stops the thread
+/// and hands the server and what it took to the main thread. `STOP` is not watched meanwhile:
+/// a `STOP` that comes while the pool opens is read once it is served (the start cannot be cut
+/// short: the purge resume runs to its end).
+pub struct Early {
+    port: Handle,
+    /// The main thread's end of the stop channel (closed to stop the thread).
+    stop: Option<Handle>,
+    thread: Option<std::thread::JoinHandle<Option<(Server, Starting<HeldRequest>)>>>,
+    /// The server and its state, when no thread serves them (it could not be made).
+    kept: Option<(Server, Starting<HeldRequest>)>,
+}
+
+impl Early {
+    /// Makes the port and the server on `outgoing` and starts serving them (`rescue`: rescue
+    /// mode's nodes alone). Exit 3 without a port or a server; a thread that cannot be made is
+    /// logged, and the start then answers nothing until the pool is open, as before 6J-5b (the
+    /// main thread keeps the server).
+    pub fn start(log: Handle, outgoing: Handle, rescue: bool) -> Result<Early, ExitCode> {
+        let Ok(port) = port_create() else {
+            let _ = debug_write(log, "no port");
+            return Err(ExitCode::from(3));
+        };
+        let Ok(mut server) = Server::with_allowance(port, outgoing, OPENS_PER_APP) else {
+            let _ = debug_write(log, "cannot answer on the nodes");
+            return Err(ExitCode::from(3));
+        };
+        server.set_log(log);
+        let starting = Starting::new(rescue);
+        let ends = channel_create().and_then(|(stop, watched)| {
+            match wait_async(watched, SIG_PEER_CLOSED, port, KEY_STARTED) {
+                Ok(()) => Ok((stop, watched)),
+                Err(e) => {
+                    let _ = handle_close(stop);
+                    let _ = handle_close(watched);
+                    Err(e)
+                }
+            }
+        });
+        let (stop, watched) = match ends {
+            Ok(ends) => ends,
+            Err(e) => {
+                let _ = debug_format(log, format_args!("no early storage answers: {e:?}"));
+                return Ok(Early {
+                    port,
+                    stop: None,
+                    thread: None,
+                    kept: Some((server, starting)),
+                });
+            }
+        };
+        // The thread takes both out of `shared` when it runs; a spawn that fails leaves them
+        // there, for the main thread to serve once the pool is open.
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Some((server, starting))));
+        let theirs = std::sync::Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("kurafsd-early".into())
+            .stack_size(EARLY_STACK)
+            .spawn(move || {
+                let taken = theirs.lock().ok().and_then(|mut s| s.take());
+                let (mut server, starting) = taken?;
+                let mut handler = conn::Early(starting);
+                loop {
+                    match port_wait(port, WAIT_FOREVER) {
+                        Ok(p) if p.key == KEY_STARTED => break,
+                        Ok(p) if server.owns(p.key) => server.dispatch(&p, &mut handler),
+                        Ok(_) => {}
+                        Err(e) => {
+                            let _ = debug_format(log, format_args!("early answers: port {e:?}"));
+                            break;
+                        }
+                    }
+                }
+                let _ = handle_close(watched);
+                Some((server, handler.0))
+            });
+        match spawned {
+            Ok(thread) => Ok(Early {
+                port,
+                stop: Some(stop),
+                thread: Some(thread),
+                kept: None,
+            }),
+            Err(e) => {
+                let _ = handle_close(stop);
+                let _ = handle_close(watched);
+                let _ = debug_format(log, format_args!("no early storage answers: {e}"));
+                let kept = shared.lock().ok().and_then(|mut s| s.take());
+                Ok(Early {
+                    port,
+                    stop: None,
+                    thread: None,
+                    kept,
+                })
+            }
+        }
+    }
+
+    /// Stops the early thread (after the request it is serving) and returns the port, the
+    /// server and what the start took, to serve on from here.
+    pub fn finish(mut self) -> Option<(Handle, Server, Starting<HeldRequest>)> {
+        if let Some(stop) = self.stop.take() {
+            let _ = handle_close(stop);
+        }
+        let got = match self.thread.take() {
+            Some(thread) => thread.join().ok().flatten(),
+            None => self.kept.take(),
+        };
+        got.map(|(server, starting)| (self.port, server, starting))
+    }
+}
+
+/// Hands what the start took (`starting`) to `handler`, which serves from here
+/// (`starting.rs`): each open offered again as it came, through the open flags it honours, and
+/// a connection it refuses closed; then each held request of the connections it kept, in the
+/// order they came, its reply written and `after` run (`kurafsd`'s pool adopts the storage
+/// ends an `OpenStorage` opened); then the held nodes watched again (`Server::release`), so
+/// that the opens waiting on them are served.
+pub fn hand_over<H: Handler>(
+    server: &mut Server,
+    starting: Starting<HeldRequest>,
+    handler: &mut H,
+    mut after: impl FnMut(&mut Server, &mut H),
+) {
+    let (opens, held) = starting.into_parts();
+    let honoured = handler.open_flags();
+    let refused = replay(&opens, |o| {
+        if let Some(status) = dir::open_refused(o.flags, honoured) {
+            return Err(status);
+        }
+        handler.open(&OpenRequest {
+            from: o.from,
+            conn: o.conn,
+            path: o.path,
+            flags: o.flags,
+            mode: o.mode,
+            on_behalf_of: o.on_behalf_of,
+        })
+    });
+    for &conn in &refused {
+        server.close(conn, handler);
+    }
+    for (conn, mut request) in to_serve(held, &refused) {
+        // The handler owns the handles from here (it keeps or closes them).
+        let handles = std::mem::take(&mut request.handles);
+        if let Some(reply) = handler.request(conn, &request.msg, &request.info, &handles) {
+            server.send_reply(conn, reply, handler);
+        }
+        after(server, handler);
+    }
+    server.release(handler);
+}
 
 /// Whether `packet` is the lifecycle channel's and carries a `STOP` (shutdown spec §6.5;
 /// else it is watched again).
@@ -130,38 +293,31 @@ fn handle(
 /// The no-pool state (R96) and the stopped state (6J-4a), alike but for `report`: serves its
 /// nodes with `conn::NoPool` until a `STOP` or the port fails (the storage report on a
 /// storage connection, every other request `IO`; its supervisor's publish opens accepted, so
-/// nothing hangs).
-pub fn serve_no_pool(log: Handle, outgoing: Handle, report: StorageReport) -> ExitCode {
-    serve_plain(log, outgoing, &mut conn::NoPool(Unmounted::new(report)))
+/// nothing hangs), from the server the start answered on (`early`).
+pub fn serve_no_pool(log: Handle, early: Early, report: StorageReport) -> ExitCode {
+    serve_plain(log, early, &mut conn::NoPool(Unmounted::new(report)))
 }
 
 /// Rescue mode (6J-4b; `rescue.rs`): the pool opened read-only with nothing replayed
 /// (`mount::mount_rescue`) and served read-only with `conn::Rescue`, or, without one, the
 /// rescue no-pool state (`Unmounted::rescue`), until a `STOP` or the port fails. Nothing is
-/// committed: a `STOP` exits 0 at once.
-pub fn serve_rescue(log: Handle, outgoing: Handle) -> ExitCode {
+/// committed: a `STOP` exits 0 at once. The start answers `Pending` meanwhile (`early`).
+pub fn serve_rescue(log: Handle, early: Early) -> ExitCode {
     match crate::mount::mount_rescue(log) {
-        Ok(served) => serve_plain(log, outgoing, &mut conn::Rescue(served)),
-        Err(report) => serve_plain(log, outgoing, &mut conn::NoPool(Unmounted::rescue(report))),
+        Ok(served) => serve_plain(log, early, &mut conn::Rescue(served)),
+        Err(report) => serve_plain(log, early, &mut conn::NoPool(Unmounted::rescue(report))),
     }
 }
 
 /// Serves `handler` with no timer, commit or maintenance until a `STOP` (exit 0) or the
-/// port fails (exit 4): the no-pool, stopped and rescue states.
-fn serve_plain(
-    log: Handle,
-    outgoing: Handle,
-    handler: &mut impl sumi_rt::serve::Handler,
-) -> ExitCode {
-    let Ok(port) = port_create() else {
-        let _ = debug_write(log, "no port");
+/// port fails (exit 4): the no-pool, stopped and rescue states. The connections the start
+/// took go to `handler` first ([`hand_over`]).
+fn serve_plain(log: Handle, early: Early, handler: &mut impl Handler) -> ExitCode {
+    let Some((port, mut server, starting)) = early.finish() else {
+        let _ = debug_write(log, "the early answers ended; cannot answer on the nodes");
         return ExitCode::from(3);
     };
-    let Ok(mut server) = Server::with_allowance(port, outgoing, OPENS_PER_APP) else {
-        let _ = debug_write(log, "cannot answer on the nodes");
-        return ExitCode::from(3);
-    };
-    server.set_log(log);
+    hand_over(&mut server, starting, handler, |_, _| {});
     let own = sumi_rt::lifecycle::take();
     if let Some(h) = own
         && sumi_rt::lifecycle::watch(h, port, KEY_LIFECYCLE).is_err()

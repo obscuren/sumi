@@ -83,6 +83,10 @@ pub const NOTICE_NODE: &str = "/admin/display/notice";
 /// startup?). Only `init`'s view reaches it, as [`NOTICE_NODE`]: [`Config::check`] refuses
 /// any other node's view that keeps it, a path inside it, or one above it.
 pub const STARTUP_KEY_NODE: &str = "/admin/display/startup-key";
+/// Where the account service publishes (`accountd`, consoles spec §16.2): sessions keep it
+/// ([`session_view::KEEP`]), and `init`'s boot decision watches the service that publishes it
+/// (KuraFS 6J-5, account storage given up).
+pub const ACCOUNTS_NODE: &str = "/svc/accounts";
 /// How long a service gets to stop when `init` asks it to, in seconds, when no `stop_wait`
 /// says otherwise (shutdown spec §6.4.1).
 pub const DEFAULT_STOP_WAIT_S: u32 = 2;
@@ -1087,6 +1091,12 @@ pub const RESCUE_NODES: [&str; 8] = [
     STORAGE_NODE_NAME,
 ];
 
+/// The nodes the rescue stage may add, beyond those that replace a first-stage node (KuraFS
+/// 6J-5b; recovery contract "Entry and trust": rescue starts only what the contract lists).
+/// None yet: the console's pieces (`rescued`, the menu, `ramfsd` for `/tmp`) come with 6J-6 and
+/// 6J-7, which name them here.
+pub const RESCUE_ADDED: &[&str] = &[];
+
 /// The first stage and the rescue stage, checked together ([`rescue_stage`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rescue {
@@ -1113,7 +1123,8 @@ impl Rescue {
 ///   `init` and publishes [`STORAGE_NODE`] (the boot decision reads the storage report there);
 /// - the rescue stage holds [`DISK_HOLDER`] with exactly `args = rescue` ([`RESCUE_ARG`]),
 ///   publishing only [`RESCUE_NODES`] and the storage node at [`STORAGE_NODE`], so the storage
-///   service of rescue never opens the disk for writing (invariant K-R2);
+///   service of rescue never opens the disk for writing (invariant K-R2), and without the
+///   code authority (nothing on the read-only pool runs);
 /// - its tree's nodes are published below [`RESCUE_POOL`];
 /// - every rescue-stage node is a service and a direct child of `init` (a supervisor reads its
 ///   children from `services.conf`, which does not name them), and takes no `storage = own`
@@ -1122,10 +1133,17 @@ impl Rescue {
 ///   decision waits for that answer), and every direct child of `init` after it in the first
 ///   stage is replaced too, so the held nodes are the first stage's last;
 /// - the first stage without the replaced nodes, then the rescue stage, pass [`Config::check`]
-///   as one configuration with programs below `/boot` alone.
+///   as one configuration with programs below `/boot` alone;
+/// - every rescue-stage node replaces a first-stage node, or is named in [`RESCUE_ADDED`]
+///   (none yet).
 ///
 /// An error's line is the rescue stage's, but for a first-stage node's own rule.
 pub fn rescue_stage(first: &str, rescue: &str) -> Result<Rescue, ConfigError> {
+    rescue_stage_with(first, rescue, RESCUE_ADDED)
+}
+
+/// [`rescue_stage`] with `added` as the nodes the rescue stage may add.
+fn rescue_stage_with(first: &str, rescue: &str, added: &[&str]) -> Result<Rescue, ConfigError> {
     let first = parse(first)?;
     first.check("/")?;
     let rescue = parse(rescue)?;
@@ -1149,6 +1167,15 @@ pub fn rescue_stage(first: &str, rescue: &str) -> Result<Rescue, ConfigError> {
         return error(
             store.line,
             format!("{DISK_HOLDER} in the rescue stage takes exactly args = {RESCUE_ARG}"),
+        );
+    }
+    if store.grants.contains(&Grant::CodeAuthority) {
+        return error(
+            store.at(store.key_lines.grants),
+            format!(
+                "{DISK_HOLDER} in the rescue stage takes no code_authority: nothing on the \
+                 read-only pool runs"
+            ),
         );
     }
     if let Some((name, _)) = store
@@ -1253,6 +1280,23 @@ pub fn rescue_stage(first: &str, rescue: &str) -> Result<Rescue, ConfigError> {
             .collect(),
     };
     both.check_stages("/", kept_len, false)?;
+    if let Some(node) = rescue.nodes.iter().find(|n| {
+        !first.nodes.iter().any(|f| f.name == n.name) && !added.contains(&n.name.as_str())
+    }) {
+        return error(
+            node.line,
+            format!(
+                "\"{}\" replaces no first-stage node: the rescue stage starts only what the \
+                 recovery contract lists (RESCUE_ADDED: {})",
+                node.name,
+                if added.is_empty() {
+                    "none yet".to_string()
+                } else {
+                    added.join(", ")
+                }
+            ),
+        );
+    }
     Ok(Rescue { first, rescue })
 }
 

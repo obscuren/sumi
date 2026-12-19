@@ -14,7 +14,13 @@
 //! file) is tried again every [`RETRY_NS`] for at most [`SYSTEM_WAIT_NS`]; any other status
 //! ends the wait at once, as the `IO` of a `kurafsd` with no Kura pool does (R96: no system,
 //! and nothing waits for it). Without a second stage `init` logs
-//! `no system on Kura (<status>); nothing more to start` and goes on with the first.
+//! `no system on Kura (<status>); nothing more to start`. Without a rescue stage (the test
+//! images) it goes on with the first stage; with one (KuraFS 6J-5) the boot decision falls back
+//! to rescue, its cause from the last status (`sumi_supervise::boot::open_failure`, 6J-5b):
+//! `NOT_FOUND` is no system, and so is `UNAVAILABLE` while `kurafsd` still runs (a pool with
+//! no `sys` volume: its `/sys` publish was refused, so the mount is dead); a storage service
+//! that is gone, or did not serve otherwise (`IO`, a timeout, a closed peer), is a failed
+//! storage service, and anything else (`ACCESS_DENIED`) a bad system configuration.
 //!
 //! Lines: `second stage: <n> services from /sys/etc/services.conf` (`n`: its direct children of
 //! `init`); `no system on Kura (<status>); nothing more to start` (the file cannot be opened);
@@ -30,7 +36,7 @@ use sumi_rt::supervise::{self, Children, Ctx, REQUEST_NS, StatusName};
 use sumi_rt::{
     Handle, clock_get, deadline_after, debug_format, handle_close, timer_create, timer_set,
 };
-use sumi_supervise::boot::SecondFailure;
+use sumi_supervise::boot::{SecondFailure, open_failure, read_failure};
 
 use crate::CHILDREN_KEY;
 
@@ -47,14 +53,17 @@ const SYSTEM_CONFIG_MAX: usize = 64 << 10;
 /// Reads and starts the second stage (see the module docs) when `first` (whose text is
 /// `first_text`) publishes `/sys`; its children, started, for the loop to route their packets
 /// to. `Ok(None)` when `first` does not publish `/sys` (nothing logged); why it did not start
-/// otherwise (KuraFS 6J-5: the boot decision falls back to rescue on it): the file cannot be
-/// opened (`NoFile`), it cannot be used (`Unusable`), or no `Children` (`CannotSupervise`).
+/// otherwise (KuraFS 6J-5: the boot decision falls back to rescue on it): the file is not there
+/// (`NoFile`), the storage service did not serve it (`StorageFailed`), it cannot be used
+/// (`Unusable`), or no `Children` (`CannotSupervise`). `storage_alive` says, when the open
+/// failed, whether the storage service still runs (`open_failure`).
 pub fn second_stage(
     ctx: &Ctx,
     first: &Config,
     first_text: &str,
     log: Handle,
     hooks: &mut impl supervise::Hooks,
+    storage_alive: impl Fn() -> bool,
 ) -> Result<Option<Children>, SecondFailure> {
     if !first.publishes(SYS) {
         return Ok(None);
@@ -69,14 +78,14 @@ pub fn second_stage(
                     StatusName(status)
                 ),
             );
-            return Err(SecondFailure::NoFile);
+            return Err(open_failure(status, storage_alive()));
         }
         Err(Failed::Read(status)) => {
             let _ = debug_format(
                 log,
                 format_args!("services.conf: {SYSTEM_CONFIG}: {}", StatusName(status)),
             );
-            return Err(SecondFailure::Unusable);
+            return Err(read_failure(status));
         }
     };
     let Ok(text) = core::str::from_utf8(&text) else {

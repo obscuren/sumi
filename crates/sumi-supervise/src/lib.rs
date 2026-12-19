@@ -21,6 +21,8 @@
 //!
 //! - **Serving waits:** [`after_packet`] ends a wait that serves meanwhile at its deadline,
 //!   whatever keeps arriving (`init`'s storage steps, phase 10 stage 3).
+//! - **Storage steps:** [`storage_again`] asks `kurafsd` again while it answers
+//!   `UNAVAILABLE` (starting or restarting, KuraFS 6J-5b), within the step's bound.
 //! - **The keep wait:** [`missing_keeps`] says which path a node's view keeps is not bound yet,
 //!   from its parent's listing (phase 10 stage 4, R85); `sumi-rt` waits until there is none.
 //! - **`Busy`:** [`BusyRetry`] paces the device manager's retries of a create call whose
@@ -46,6 +48,7 @@ pub mod boot;
 use alloc::string::String;
 use alloc::vec::Vec;
 pub use sumi_config::Restart;
+use sumi_proto::{Status, UNAVAILABLE};
 
 /// What a wait that serves meanwhile (`init`'s, while a start waits for `kurafsd`: phase 10
 /// stage 3, Task 11) does with a packet it took off its port ([`after_packet`]).
@@ -95,6 +98,21 @@ pub fn missing_keeps(
             listed(dir, name) != Some(true)
         })
         .map(|path| String::from(*path))
+}
+
+/// How long a storage step of a start waits before it asks again ([`storage_again`]).
+pub const STORAGE_AGAIN_NS: u64 = 50 * NS_PER_MS;
+
+/// Whether a storage step of a start (`sumi-rt`'s `open_storage`: the open of the storage
+/// node, then `OpenStorage`, `OpenLimited` or `OpenDesktop` on it) that was answered `status`
+/// at `now` is tried again, and when (KuraFS 6J-5b). `UNAVAILABLE` says `kurafsd` is starting
+/// and holds more requests than it keeps (it holds a volume request until its pool is open,
+/// at most `HELD_MAX`: invariant K9) or restarting (its mount is dead until it publishes
+/// again): asked again [`STORAGE_AGAIN_NS`] later, while that is before `deadline`. Every
+/// other status is the answer.
+pub fn storage_again(status: Status, now: u64, deadline: u64) -> Option<u64> {
+    let at = now.saturating_add(STORAGE_AGAIN_NS);
+    (status == UNAVAILABLE && at < deadline).then_some(at)
 }
 
 /// The exit code of a supervisor that escalates (§12.4): its own supervisor sees a crash.
