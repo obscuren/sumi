@@ -16,7 +16,7 @@ const SCRUB: Owed = Owed {
 fn a_full_queue_counts_its_losses_durably_and_forgets_the_file() {
     let (mut fs, v, f) = fresh();
     let r = range(&mut fs, v, f);
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.owed = (0..OWED).map(|_| SCRUB).collect();
     h.note(damaged(r));
     assert_eq!((h.owed.len(), h.lost()), (OWED, 1));
@@ -35,7 +35,7 @@ fn a_full_queue_counts_its_losses_durably_and_forgets_the_file() {
 #[test]
 fn uncounted_losses_alone_owe_an_alert_that_counts_them() {
     let (mut fs, ..) = fresh();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.lost = 2;
     assert_eq!(h.deadline(fs.pool()), Some(0));
     let before = fs.pool().dropped_diagnostics();
@@ -53,7 +53,7 @@ fn uncounted_losses_alone_owe_an_alert_that_counts_them() {
 #[test]
 fn losses_the_engine_will_not_take_are_given_up_without_spinning() {
     let (mut fs, ..) = fresh();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.lost = 2;
     super::super::REFUSE.with(|c| c.set(Some(Error::Invalid)));
     assert_eq!(h.turn(fs.pool_mut(), 0, at(NOW)), Ok(false));
@@ -63,7 +63,7 @@ fn losses_the_engine_will_not_take_are_given_up_without_spinning() {
 #[test]
 fn the_suppressed_count_saturates_and_never_refuses_an_event() {
     let (mut fs, ..) = fresh();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.lost = 1;
     assert_eq!(h.turn(fs.pool_mut(), 0, at(NOW)), Ok(true));
     assert_ne!(fs.pool().dropped_diagnostics(), 0);
@@ -76,7 +76,7 @@ fn the_suppressed_count_saturates_and_never_refuses_an_event() {
 fn rewritten_contents_are_reported_again() {
     let (mut fs, v, f) = fresh();
     let r = range(&mut fs, v, f);
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.note(damaged(r));
     h.note(damaged(r));
     let rewritten = FileRange {
@@ -110,7 +110,7 @@ fn service_file(fs: &mut TestFs) -> FileRange {
 fn service_storage_damage_alerts_the_administrator_without_a_notice() {
     let (mut fs, ..) = fresh();
     let r = service_file(&mut fs);
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.note(damaged(r));
     let commit = fs.pool().last_commit();
     assert_eq!(h.turn(fs.pool_mut(), 0, at(NOW)), Ok(false));
@@ -146,7 +146,7 @@ fn service_storage_damage_alerts_the_administrator_without_a_notice() {
 fn an_unreadable_file_is_retired_with_an_alert_not_an_exit() {
     let (mut fs, disk, v, f) = fresh_on();
     let r = range(&mut fs, v, f);
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.note(damaged(r));
     super::super::REFUSE.with(|c| c.set(Some(Error::Disk(DiskError::Io))));
     assert_eq!(h.turn(fs.pool_mut(), 0, at(NOW)), Ok(false));
@@ -171,7 +171,7 @@ fn a_held_acknowledgement_is_owed_and_later_notices_still_show() {
     let (mut fs, v, f) = fresh();
     let g = file(fs.pool_mut(), v, ROOT_OBJ, b"second");
     fs.pool_mut().commit(NOW).unwrap();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     let (a, b) = (range(&mut fs, v, f), range(&mut fs, v, g));
     h.note(damaged(a));
     h.note(damaged(b));

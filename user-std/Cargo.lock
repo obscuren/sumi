@@ -380,9 +380,11 @@ name = "kurafsd"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-accounts",
  "sumi-kurafs",
  "sumi-kurafs-serve",
  "sumi-ns",
+ "sumi-policy",
  "sumi-proto",
  "sumi-ramfs",
  "sumi-rt",

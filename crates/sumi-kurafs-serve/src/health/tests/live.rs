@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn a_failed_pool_never_arms_a_turn() {
     let (mut fs, disk, v, f) = fresh_on();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.note(Signal::Scrub(Phase::Clean));
     disk.1.set(true);
     fs.pool_mut().write(v, f, 0, b"x", NOW).unwrap();
@@ -21,7 +21,7 @@ fn read_only_is_shown_from_memory_and_recorded_once_writable() {
     let (mut fs, disk, ..) = fresh_on();
     let ro = Pool::open(disk.clone(), Mode::ReadOnly).unwrap();
     let mut ro = Fs::new(ro, [1; 16], || Ok([6; 16]));
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     let w = h.observe(ro.pool(), NOW).unwrap();
     assert!(!w.failed && w.since == NOW);
     assert_eq!(h.read_only(), Some(w));

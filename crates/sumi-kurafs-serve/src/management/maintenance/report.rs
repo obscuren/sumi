@@ -73,7 +73,7 @@ impl<D: Disk> Fs<D> {
     /// The public, redacted state: the same answer for every caller, with
     /// no names and no counts (owner ruling 2026-12-18).
     pub(crate) fn health(&self) -> Page {
-        let state = self.shown_state();
+        let state = self.state();
         let read_only = state != PoolState::Healthy && state != PoolState::Degraded;
         Page {
             revision: 0,
@@ -84,8 +84,9 @@ impl<D: Disk> Fs<D> {
 
     /// The pool's state with the service's in-memory read-only warning
     /// (6I-8), which never names what failed: the public state and the
-    /// administrator's report agree.
-    fn shown_state(&self) -> PoolState {
+    /// administrator's report agree. `kurafsd` feeds it to the pool alerts
+    /// on every loop tick (K-I4).
+    pub fn state(&self) -> PoolState {
         let state = state(&self.pool);
         if self.read_only_warning && matches!(state, PoolState::Healthy | PoolState::Degraded) {
             return PoolState::ReadOnly;
@@ -97,7 +98,7 @@ impl<D: Disk> Fs<D> {
     pub(super) fn pool_report(&self, wall: u64, check: bool) -> Result<Page, Status> {
         let p = &self.pool;
         let head = p.last_commit();
-        let state = self.shown_state();
+        let state = self.state();
         let ro = if state == PoolState::ReadOnly || state == PoolState::Stopped {
             " Writes are refused."
         } else {

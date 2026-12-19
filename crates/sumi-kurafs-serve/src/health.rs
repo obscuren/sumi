@@ -34,7 +34,9 @@ mod ack;
 mod alert;
 mod notice;
 mod pace;
-pub use alert::{AlertAnswer, Alerts, OWNERS, RING, WINDOW_NS, Waiters, Woken};
+pub use alert::{
+    AlertAnswer, Alerts, Audience, Instances, OWNERS, RING, WINDOW_NS, Waited, Waiters, Woken,
+};
 pub use notice::{UNREACHABLE, notice_detail};
 
 /// Events waiting for their commit. Beyond it a new event is counted in
@@ -105,7 +107,6 @@ enum Act {
     Idle,
 }
 
-#[derive(Default)]
 pub struct Health {
     owed: VecDeque<Owed>,
     reported: VecDeque<(Reason, Guid, ObjId, u64)>,
@@ -131,22 +132,30 @@ fn ready<D: Disk>(pool: &Pool<D>) -> bool {
 impl Health {
     /// Exclusions no scrub has confirmed yet come from a run that may have
     /// stopped before its warning was recorded, so they are reported again.
-    pub fn new<D: Disk>(pool: &Pool<D>) -> Self {
+    /// `instances` are this run's random alert instances, one per audience
+    /// (K-I4): there is no default, so a service cannot forget them.
+    pub fn new<D: Disk>(pool: &Pool<D>, instances: Instances) -> Self {
         let regions = if pool.unscrubbed_exclusions() {
             1
         } else {
             pool.quarantined_regions()
         };
-        Self {
-            regions,
-            ..Self::default()
-        }
+        Self::build(regions, instances)
     }
 
-    /// The same, with this run's random alert instance (never zero).
-    pub fn with_alerts(mut self, instance: u64) -> Self {
-        self.alerts = Alerts::new(instance);
-        self
+    fn build(regions: usize, instances: Instances) -> Self {
+        Self {
+            owed: VecDeque::new(),
+            reported: VecDeque::new(),
+            dropped: VecDeque::new(),
+            acks: Vec::new(),
+            live: LiveHealth::default(),
+            regions,
+            next: 0,
+            delay: 0,
+            lost: 0,
+            alerts: Alerts::new(instances),
+        }
     }
 
     pub fn alerts(&self) -> &Alerts {

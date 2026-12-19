@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn one_alert_per_class_per_hour_to_the_nanosecond() {
-    let mut a = Alerts::new(ID);
+    let mut a = Alerts::new(IDS);
     let t = 5 * SECOND;
     assert!(a.observe_state(Degraded, false, t, NOW));
     a.observe_state(Healthy, false, t + 1, NOW);
@@ -21,7 +21,7 @@ fn one_alert_per_class_per_hour_to_the_nanosecond() {
 
 #[test]
 fn repeats_inside_the_window_are_carried_by_the_next_alert() {
-    let mut a = Alerts::new(ID);
+    let mut a = Alerts::new(IDS);
     a.observe_state(Degraded, false, 0, NOW);
     for n in 1..=5 {
         a.observe_state(Healthy, false, n, NOW);
@@ -37,7 +37,7 @@ fn repeats_inside_the_window_are_carried_by_the_next_alert() {
 
 #[test]
 fn classes_have_their_own_limits() {
-    let mut a = Alerts::new(ID);
+    let mut a = Alerts::new(IDS);
     assert!(a.observe_state(Degraded, false, 0, NOW));
     assert!(a.observe_state(ReadOnly, true, 1, NOW));
     a.damage();
@@ -54,14 +54,14 @@ fn classes_have_their_own_limits() {
 
 #[test]
 fn flapping_within_the_hour_is_one_alert() {
-    let mut a = Alerts::new(ID);
+    let mut a = Alerts::new(IDS);
     let mut emitted = 0;
     for n in 0..100u64 {
         let state = if n % 2 == 0 { Degraded } else { Healthy };
         emitted += usize::from(a.observe_state(state, false, n * 30 * SECOND, NOW));
     }
     assert_eq!(emitted, 1);
-    assert_eq!(a.latest(), 1);
+    assert_eq!(a.latest(Admins), 1);
     // Staying in the state is not a repeat.
     for n in 0..10 {
         assert!(!a.observe_state(Healthy, false, HOUR + n, NOW));
@@ -72,21 +72,21 @@ fn flapping_within_the_hour_is_one_alert() {
 
 #[test]
 fn a_pool_that_starts_degraded_alerts_once() {
-    let mut a = Alerts::new(ID);
+    let mut a = Alerts::new(IDS);
     assert!(a.observe_state(Degraded, false, 0, NOW));
     for n in 1..1000 {
         assert!(!a.observe_state(Degraded, false, n * HOUR, NOW));
     }
-    assert_eq!(a.latest(), 1);
+    assert_eq!(a.latest(Admins), 1);
     // A healthy start alerts nothing.
-    let mut b = Alerts::new(ID);
+    let mut b = Alerts::new(IDS);
     assert!(!b.observe_state(Healthy, false, 0, NOW));
-    assert_eq!(b.latest(), 0);
+    assert_eq!(b.latest(Admins), 0);
 }
 
 #[test]
 fn stopped_after_degraded_within_the_hour_still_emits() {
-    let mut a = Alerts::new(ID);
+    let mut a = Alerts::new(IDS);
     a.observe_state(Degraded, false, 0, NOW);
     assert!(a.fail(1, NOW));
     assert_eq!(classes(&a), [(DEGRADED, 0), (STOPPED, 0)]);
@@ -98,14 +98,14 @@ fn stopped_after_degraded_within_the_hour_still_emits() {
 
     // A failure after a stop the limit dropped still alerts, whatever
     // the limit says.
-    let mut b = Alerts::new(ID);
+    let mut b = Alerts::new(IDS);
     assert!(b.observe_state(Stopped, true, 0, NOW));
     b.observe_state(Degraded, false, 1, NOW);
     assert!(!b.observe_state(Stopped, true, 2, NOW));
     assert!(b.fail(3, NOW));
     assert_eq!(classes(&b), [(STOPPED, 0), (DEGRADED, 0), (STOPPED, 1)]);
     // A failure before any observation alerts too.
-    let mut c = Alerts::new(ID);
+    let mut c = Alerts::new(IDS);
     assert!(c.fail(0, 0));
     assert_eq!(classes(&c), [(STOPPED, 0)]);
 }
@@ -125,7 +125,7 @@ fn damage_comes_from_no_source_unresolved_and_repeated_damage() {
         Signal::Repair(RepairSubject::Metadata, P::NoSource),
         Signal::Scrub(Phase::Unresolved),
     ] {
-        let mut h = Health::new(fs.pool()).with_alerts(ID);
+        let mut h = Health::new(fs.pool(), IDS);
         h.note(signal);
         assert!(h.alerts_mut().observe_state(Degraded, false, 0, NOW));
         assert_eq!(
@@ -141,19 +141,19 @@ fn damage_comes_from_no_source_unresolved_and_repeated_damage() {
         Signal::Scrub(Phase::Failed),
         Signal::Repair(RepairSubject::File(live), P::Stale),
     ] {
-        let mut h = Health::new(fs.pool()).with_alerts(ID);
+        let mut h = Health::new(fs.pool(), IDS);
         h.note(signal);
         h.alerts_mut().observe_state(Healthy, false, 0, NOW);
-        assert_eq!(h.alerts().latest(), 0, "{signal:?}");
+        assert_eq!(h.alerts().latest(Admins), 0, "{signal:?}");
     }
-    let mut h = Health::new(fs.pool()).with_alerts(ID);
+    let mut h = Health::new(fs.pool(), IDS);
     h.quarantine(2);
     h.alerts_mut().observe_state(Healthy, false, 0, NOW);
     assert_eq!(classes(h.alerts()), [(DAMAGE, 0)]);
     // Several outcomes in one tick are one alert; repeats inside the hour
     // are dropped. A live file's same contents are not raised again
     // even after the hour; other damage is.
-    let mut h = Health::new(fs.pool()).with_alerts(ID);
+    let mut h = Health::new(fs.pool(), IDS);
     let nosource = Signal::Repair(RepairSubject::File(live), P::NoSource);
     h.note(nosource);
     h.note(nosource);
@@ -178,7 +178,7 @@ fn damage_comes_from_no_source_unresolved_and_repeated_damage() {
 /// carries one; the state classes count public transitions only.
 #[test]
 fn damage_alerts_carry_no_count() {
-    let mut a = Alerts::new(ID);
+    let mut a = Alerts::new(IDS);
     a.damage();
     assert!(a.observe_state(Degraded, false, 0, NOW));
     for n in 1..=20 {
@@ -207,7 +207,7 @@ fn damage_alerts_carry_no_count() {
 fn a_state_that_refuses_writes_always_says_read_only() {
     // The shown state wins over a missing warning, so the alert encodes.
     for state in [ReadOnly, Stopped, PoolState::Unavailable] {
-        let mut a = Alerts::new(ID);
+        let mut a = Alerts::new(IDS);
         a.damage();
         a.observe_state(state, false, 0, NOW);
         assert!(!kept(&a).is_empty(), "{state:?}");
@@ -216,7 +216,7 @@ fn a_state_that_refuses_writes_always_says_read_only() {
         for x in kept(&a) {
             let k = Wake {
                 instance: ID,
-                latest: a.latest(),
+                latest: a.latest(Admins),
                 notices: 0,
                 lost: false,
                 alert: Some(x),
@@ -225,7 +225,7 @@ fn a_state_that_refuses_writes_always_says_read_only() {
         }
     }
     // A writable state keeps the warning as given.
-    let mut a = Alerts::new(ID);
+    let mut a = Alerts::new(IDS);
     a.observe_state(Degraded, false, 0, NOW);
     a.damage();
     a.observe_state(Degraded, true, 1, NOW);

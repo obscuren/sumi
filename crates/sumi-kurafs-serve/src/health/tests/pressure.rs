@@ -26,7 +26,7 @@ pub(super) fn crowded() -> (TestFs, Health, VolId, ObjId, u64) {
         }
     }
     fs.pool_mut().commit(NOW).unwrap();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     // Owed in two batches: at most 64 wait at once.
     for &obj in &files[..64] {
         damage(&mut h, &mut fs, v, obj);
@@ -171,7 +171,7 @@ fn repair_all(fs: &mut TestFs) -> Vec<(RepairSubject, RepairProgress)> {
 #[test]
 fn an_acknowledgement_waits_for_repairs_without_refusing_the_client() {
     let (mut fs, disk, v, f) = fresh_on();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     damage(&mut h, &mut fs, v, f);
     drain(&mut h, &mut fs, 0, 4);
     let seq = fs.pool().notice(7).unwrap().seq;
@@ -222,7 +222,7 @@ fn an_acknowledgement_waits_for_repairs_without_refusing_the_client() {
 #[test]
 fn owed_acknowledgements_are_bounded() {
     let (mut fs, disk, v, f) = fresh_on();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     damage(&mut h, &mut fs, v, f);
     drain(&mut h, &mut fs, 0, 4);
     let seq = fs.pool().notice(7).unwrap().seq;
@@ -253,7 +253,7 @@ fn a_stepped_over_notice_is_owed_behind_the_first_while_repairs_wait() {
         .create(v, ROOT_OBJ, b"empty", ObjKind::File, OWNER, NOW)
         .unwrap();
     fs.pool_mut().commit(NOW).unwrap();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     damage(&mut h, &mut fs, v, f);
     damage(&mut h, &mut fs, v, g);
     drain(&mut h, &mut fs, 0, 4);

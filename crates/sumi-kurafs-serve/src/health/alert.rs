@@ -23,6 +23,19 @@
 //! seen. Nothing here is saved:
 //! a restart resets the limit and the ring (K-I4 gaps).
 //!
+//! **Audiences** (owner ruling 2026-12-19, "Admins only"): Degraded,
+//! ReadOnly and Stopped go to every logged-in session ([`Audience::Everyone`]);
+//! Damage goes only to administrator sessions ([`Audience::Admins`], who
+//! also get the rest). Each audience has its own instance, ring and
+//! sequence ([`Instances`]), so a session's sequence, `latest`, `lost`
+//! and replay are computed from its own audience's alerts only: a hidden
+//! Damage alert leaves no gap, no early `lost` and no shorter replay for
+//! anyone else. The rate limits and `suppressed` are shared per class,
+//! and [`Alerts::changes`] is one counter: a Damage alert makes the other
+//! audience's waits answer `Park` again. Who is an administrator is the
+//! service's to say (`kurafsd` reads `privd`'s policy), never this
+//! module's.
+//!
 //! Each uid also has a notice count, bumped when its file notice (code
 //! 18 or 19) is recorded. A wake carries only the caller's own count, so
 //! the client knows to fetch through `NOTICE`; the alert itself names
@@ -34,7 +47,7 @@ use sumi_proto::kura::{
 };
 
 mod waiters;
-pub use waiters::{Waiters, Woken};
+pub use waiters::{Waited, Waiters, Woken};
 
 /// Alerts kept for late waiters.
 pub const RING: usize = 16;
@@ -44,6 +57,79 @@ pub const WINDOW_NS: u64 = 3600 * 1_000_000_000;
 pub const OWNERS: usize = 256;
 /// The only pool so far.
 const POOL: u8 = 0;
+
+/// Who an alert is for: a session's audience is decided by the service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Audience {
+    /// Every logged-in session: Degraded, ReadOnly and Stopped.
+    Everyone,
+    /// Administrator sessions: every class, Damage included.
+    Admins,
+}
+
+/// This run's instances, one per audience: nonzero and distinct, so a
+/// cursor from one audience reads as foreign in the other. Random per
+/// start; [`Health::new`](super::Health::new) requires them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Instances {
+    everyone: u64,
+    admins: u64,
+}
+
+impl Instances {
+    /// Zero becomes one (zero means "register" on the wire), and an
+    /// `admins` equal to `everyone` is moved off it.
+    pub const fn new(everyone: u64, admins: u64) -> Self {
+        let everyone = if everyone == 0 { 1 } else { everyone };
+        let admins = if admins == 0 || admins == everyone {
+            if everyone == u64::MAX {
+                1
+            } else {
+                everyone + 1
+            }
+        } else {
+            admins
+        };
+        Self { everyone, admins }
+    }
+
+    pub fn of(&self, audience: Audience) -> u64 {
+        match audience {
+            Audience::Everyone => self.everyone,
+            Audience::Admins => self.admins,
+        }
+    }
+}
+
+/// One audience's alerts: its instance, its ring and its newest sequence.
+#[derive(Debug)]
+struct Feed {
+    instance: u64,
+    ring: VecDeque<Alert>,
+    latest: u64,
+}
+
+impl Feed {
+    fn new(instance: u64) -> Self {
+        Self {
+            instance,
+            ring: VecDeque::with_capacity(RING),
+            latest: 0,
+        }
+    }
+
+    /// `alert` numbered next in this feed.
+    fn push(&mut self, alert: Alert) {
+        self.latest += 1;
+        if self.ring.len() == RING {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(Alert {
+            seq: self.latest,
+            ..alert
+        });
+    }
+}
 
 /// What a [`Wait`] gets now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,9 +149,8 @@ struct Limit {
 
 #[derive(Debug)]
 pub struct Alerts {
-    instance: u64,
-    ring: VecDeque<Alert>,
-    latest: u64,
+    everyone: Feed,
+    admins: Feed,
     /// The shown state last observed; None before the first.
     shown: Option<PoolState>,
     /// A Stopped alert was emitted since the state last entered Stopped.
@@ -83,22 +168,12 @@ pub struct Alerts {
     changes: u64,
 }
 
-impl Default for Alerts {
-    /// Instance 1. The service must pass a random one
-    /// (`Health::with_alerts`); `kurafsd` will once it routes `ALERT`.
-    fn default() -> Self {
-        Self::new(1)
-    }
-}
-
 impl Alerts {
-    /// `instance` is random per start; zero becomes one, as zero means
-    /// "register" on the wire.
-    pub fn new(instance: u64) -> Self {
+    /// No default: the instances are random per start ([`Instances`]).
+    pub fn new(instances: Instances) -> Self {
         Self {
-            instance: instance.max(1),
-            ring: VecDeque::with_capacity(RING),
-            latest: 0,
+            everyone: Feed::new(instances.everyone),
+            admins: Feed::new(instances.admins),
             shown: None,
             stop_alerted: false,
             limits: [Limit::default(); 4],
@@ -109,13 +184,20 @@ impl Alerts {
         }
     }
 
-    pub fn instance(&self) -> u64 {
-        self.instance
+    fn feed(&self, audience: Audience) -> &Feed {
+        match audience {
+            Audience::Everyone => &self.everyone,
+            Audience::Admins => &self.admins,
+        }
     }
 
-    /// The newest alert's sequence, zero before the first.
-    pub fn latest(&self) -> u64 {
-        self.latest
+    pub fn instance(&self, audience: Audience) -> u64 {
+        self.feed(audience).instance
+    }
+
+    /// The newest sequence in `audience`'s feed, zero before its first.
+    pub fn latest(&self, audience: Audience) -> u64 {
+        self.feed(audience).latest
     }
 
     /// A counter that moves (wrapping) on every emitted alert, a failure's
@@ -167,10 +249,14 @@ impl Alerts {
 
     /// The pool failed: raise Stopped whatever the rate limit says, unless
     /// one already stands for this stop, so Stopped is emitted once per
-    /// start before the service exits. True when it emitted one.
+    /// start before the service exits. True when it emitted one. Damage
+    /// noted since the last observation is dropped, not raised: the
+    /// service exits next, so a parked administrator wait must be answered
+    /// with Stopped, and a Damage alert after it would never be read.
     pub fn fail(&mut self, mono: u64, utc: u64) -> bool {
         let standing = self.shown == Some(PoolState::Stopped) && self.stop_alerted;
         self.shown = Some(PoolState::Stopped);
+        self.damage = false;
         !standing && self.raise(STOPPED, true, mono, utc, true)
     }
 
@@ -204,20 +290,22 @@ impl Alerts {
         }
         let suppressed = core::mem::take(&mut limit.suppressed);
         limit.last = Some(mono);
-        self.latest += 1;
         self.changes = self.changes.wrapping_add(1);
-        if self.ring.len() == RING {
-            self.ring.pop_front();
-        }
-        self.ring.push_back(Alert {
-            seq: self.latest,
+        let alert = Alert {
+            seq: 0,
             pool: POOL,
             class,
             state,
             read_only: read_only || state.refuses_writes(),
             utc,
             suppressed,
-        });
+        };
+        // Damage is for administrators only ("Admins only"); each feed
+        // numbers its own alerts.
+        self.admins.push(alert);
+        if class != DAMAGE {
+            self.everyone.push(alert);
+        }
         if class == STOPPED {
             self.stop_alerted = true;
         }
@@ -259,15 +347,17 @@ impl Alerts {
         self.changes = self.changes.wrapping_add(1);
     }
 
-    /// The answer to `wait` from `uid`, read from memory only (module doc
-    /// and format spec "ALERT"). Never changes anything, so answering, or
-    /// a client seeing the answer, never affects what is emitted.
-    pub fn answer(&self, wait: &Wait, uid: u32) -> AlertAnswer {
+    /// The answer to `wait` from `uid` in `audience`, read from memory
+    /// only (module doc and format spec "ALERT"): from that audience's
+    /// feed alone. Never changes anything, so answering, or a client
+    /// seeing the answer, never affects what is emitted.
+    pub fn answer(&self, wait: &Wait, uid: u32, audience: Audience) -> AlertAnswer {
         let notices = self.notices(uid);
+        let feed = self.feed(audience);
         let now = |alert: Option<&Alert>, lost: bool| {
             AlertAnswer::Now(Wake {
-                instance: self.instance,
-                latest: self.latest,
+                instance: feed.instance,
+                latest: feed.latest,
                 notices,
                 lost,
                 alert: alert.copied(),
@@ -276,13 +366,14 @@ impl Alerts {
         if wait.instance == 0 {
             return now(None, false);
         }
-        if wait.instance != self.instance || wait.after > self.latest {
-            // A previous run's client, or one ahead of this run (it can
-            // only have made that up): from the oldest alert still kept.
-            let first = self.ring.front();
+        if wait.instance != feed.instance || wait.after > feed.latest {
+            // A previous run's client, another audience's cursor (the
+            // caller's audience changed), or one ahead of this feed (it
+            // can only have made that up): from the oldest alert kept.
+            let first = feed.ring.front();
             return now(first, first.is_some_and(|a| a.seq > 1));
         }
-        if let Some(a) = self.ring.iter().find(|a| a.seq > wait.after) {
+        if let Some(a) = feed.ring.iter().find(|a| a.seq > wait.after) {
             return now(Some(a), a.seq - wait.after > 1);
         }
         if notices > wait.notices || wait.flags & NOWAIT != 0 {

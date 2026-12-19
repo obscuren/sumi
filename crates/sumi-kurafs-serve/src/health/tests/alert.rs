@@ -2,8 +2,10 @@
 //! state entries and damage raise one alert per class per hour, state
 //! repeats are counted and damage repeats never are (`limits`); answers
 //! never change what is emitted, and an owner's notice count moves only
-//! for a recorded file notice (`answers`).
+//! for a recorded file notice (`answers`); Damage reaches only the
+//! administrators' feed, and each audience numbers its own (`audiences`).
 mod answers;
+mod audiences;
 mod limits;
 
 use super::*;
@@ -12,19 +14,23 @@ use sumi_proto::kura::{
     alert::{DAMAGE, DEGRADED, NOWAIT, READ_ONLY, STOPPED},
 };
 
+/// The administrators' instance in `IDS`: these tests read as an administrator
+/// unless they say otherwise.
 const ID: u64 = 0xfeed;
+const EVERYONE: u64 = 0xe0e0;
 const HOUR: u64 = WINDOW_NS;
+use Audience::{Admins, Everyone};
 use PoolState::{Degraded, Healthy, ReadOnly, Stopped};
 
 /// The wake a registered client gets, or None when it would park.
 fn wake(a: &Alerts, after: u64, notices: u64, uid: u32) -> Option<Wake> {
     let wait = Wait {
-        instance: a.instance(),
+        instance: a.instance(Admins),
         after,
         notices,
         flags: 0,
     };
-    match a.answer(&wait, uid) {
+    match a.answer(&wait, uid, Admins) {
         AlertAnswer::Now(w) => Some(w),
         AlertAnswer::Park => None,
     }

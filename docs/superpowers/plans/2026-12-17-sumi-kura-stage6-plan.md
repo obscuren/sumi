@@ -428,20 +428,51 @@ repeats dropped, never counted or deferred: `suppressed` zero); a ring
 of 16; a per-uid notice count (256 uids, the oldest evicted and then read as
 bumped), bumped only when a file notice is recorded. `Alerts::answer` is
 pure, so delivery never changes emission; `Waiters` keeps one parked
-wait per connection. Nothing is routed yet: `kurafsd`, sumi-rt, appd,
-the panel and `fude` are the next 6I-11 steps. Audience (owner ruling
-2026-12-19, "Admins only"): Damage alerts go only to administrator
-sessions (privd's `kura.maintenance` policy, never uid 0), state alerts
-to every logged-in session, redacted; the routing step builds the
-separate audiences, each with its own sequence. Defaults until the owner
-says otherwise: no "resolved"
-class; `pool` 0 on the wire; Stage 5 notices not pushed; the rate limit
-not persisted (a K-I4 gap); a failure forces one Stopped per start, even
-inside the hour. `Alerts::changes` moves on every alert and owner bump,
-and `kurafsd` must call `Waiters::ready` whenever it moved, after both
-the health turn and `observe_state` (or `fail`); a wait whose `after` is beyond the
+wait per connection. Audience (owner ruling 2026-12-19, "Admins
+only"): Damage alerts go only to administrator sessions (privd's
+`kura.maintenance` policy, never uid 0), state alerts to every
+logged-in session, redacted; 6I-11b builds the separate audiences.
+Defaults until the owner says otherwise: no "resolved" class; `pool` 0
+on the wire; Stage 5 notices not pushed; the rate limit not persisted (a
+K-I4 gap); a failure forces one Stopped per start, even inside the hour.
+`Alerts::changes` moves on every alert and owner bump, and `kurafsd`
+must call `Waiters::ready` whenever it moved, after both the health turn
+and `observe_state` (or `fail`); a wait whose `after` is beyond the
 newest sequence is answered at once from the oldest kept. Tests:
 `sumi-proto` `kura::tests::alert`; serve `health::tests::alert`.
+
+6I-11b audiences and `kurafsd` routing (K-I4). `main.rs` split first,
+behaviour unchanged (`mount.rs`: the clock, the pool's open with its
+mode and the read-only opt-in, the homes at start, the policy read;
+`cadence.rs`: the timer, the drain commit, the hold and the health
+turns; `serve.rs`: the loop, `STOP` and the no-pool state). Audiences
+("Admins only") in the serve source: `Everyone` and `Admins` feeds, each
+with its own random instance (`Instances`, required by `Health::new`; no
+default), ring of 16 and sequence; state alerts go to both, Damage to the
+administrators' only; rate limits, `suppressed` and `changes` stay
+shared; `Waiters::wait` answers before it parks (one per connection, a
+cap per uid); `Alerts::fail` drops damage noted since the last tick, so
+Stopped answers every parked wait. The administrators (`admins.rs`):
+whoever `privd`'s policy (`/boot/etc/policy.conf`, `sumi_policy`) lets
+approve `kura.maintenance`, on the request's stamped uid and groups,
+never uid 0 as such; names resolved at start from the `etc` volume's
+`passwd` and `group` (else `/boot/etc`'s); an unreadable policy or an
+unknown group makes nobody an administrator, logged. `ALERT` is taken on
+`NOTICE`'s connections with its checks (the sender's own stamped
+connection on `/home` itself; the uid and the audience are the
+stamp's), answered now or parked as a deferred reply
+(`Kurafsd::alert_waiting`, 8 per uid, else `BUSY`, counted in the
+measured connection cost, dropped on close). At the top of every loop
+pass the shown state (`Fs::state`, now public) and the validated wall
+time feed `observe_state`, and the parked waits are asked again when
+`Alerts::changes` moved. The instances are random at start (clock
+fallback). Every exit 5 while serving goes through `serve::fail`: Stopped
+recorded, parked waits answered, then the exit. Tests: serve
+`health::tests::alert::audiences`; `kurafsd` `admins::tests`,
+`alert::tests`, `open::tests::connection_cost_is_measured`. Gaps (K-I4):
+the policy is read once per start, and after a change a client's cursor
+reads as foreign, as after a restart. Guest evidence (row I07) and the
+clients (sumi-rt, appd and the panel, `fude`) are next.
 
 Open, to settle before 6I closes:
 
@@ -457,9 +488,10 @@ Open, to settle before 6I closes:
     go to administrators only; state alerts to every logged-in session,
     redacted (owner, 2026-12-19: "Admins only"). Owner file
     notices stay, and delivery at login or shell start stays as the
-    catch-up. The source and the `ALERT` wire are built (6I-11a);
-    delivery through `kurafsd` and the clients is coming (6I-8 delivers
-    only at login and shows the warning only through `kura status`).
+    catch-up. The source and the `ALERT` wire are built (6I-11a), the
+    audiences and `kurafsd`'s routing too (6I-11b); delivery through the
+    clients is coming (6I-8 delivers only at login and shows the warning
+    only through `kura status`).
   - (b) A read-only mount keeps its health findings in memory (design
     Q10). Built in 6I-10 (the mount's opt-in, `Store::observing`); lost
     at unmount (K-I1 gap). Its guest evidence (row I07, `mount_read_only`)

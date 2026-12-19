@@ -86,7 +86,7 @@ fn an_unset_clock_dates_a_repair_as_unknown() {
 #[test]
 fn unconfirmed_regions_after_a_restart_renew_the_device_warning_once() {
     use sumi_kurafs::{Mode, Reason};
-    use sumi_kurafs_serve::health::{Dates, Health};
+    use sumi_kurafs_serve::health::{Dates, Health, Instances};
     let (mut pool, _) = fresh();
     add(&mut pool, 3, VolumeKind::Service);
     let mut m = Maintenance::new(&pool, 0, UTC);
@@ -96,7 +96,7 @@ fn unconfirmed_regions_after_a_restart_renew_the_device_warning_once() {
     let mut pool = Pool::open(disk, Mode::ReadWrite).unwrap();
     assert!(pool.unscrubbed_exclusions() && pool.quarantined_regions() == 2);
     // The run that recorded them may have stopped before its warning.
-    let mut h = Health::new(&pool);
+    let mut h = Health::new(&pool, Instances::new(1, 2));
     h.observe(&pool, UTC + at);
     assert_eq!(h.deadline(&pool), Some(0));
     let dates = Dates {
@@ -115,7 +115,7 @@ fn unconfirmed_regions_after_a_restart_renew_the_device_warning_once() {
     let mut m = Maintenance::new(&pool, at, UTC + at);
     finish_new_pass(&mut m, &mut pool, at);
     assert!(!pool.unscrubbed_exclusions());
-    let mut h = Health::new(&pool);
+    let mut h = Health::new(&pool, Instances::new(1, 2));
     h.observe(&pool, UTC + at);
     assert_eq!(h.deadline(&pool), None);
 }

@@ -18,6 +18,8 @@ use sumi_kurafs::{
 use sumi_ramfs::Who;
 
 const NOW: u64 = 1_800_000_000_000_000_000;
+/// The alert instances of every test's `Health`: everyone's, then the administrators'.
+const IDS: Instances = Instances::new(0xe0e0, 0xfeed);
 const SECOND: u64 = 1_000_000_000;
 const OWNER: Owner = Owner {
     uid: 7,
@@ -176,7 +178,7 @@ fn each_outcome_owes_its_event_and_others_owe_nothing() {
         (Signal::Scrub(Phase::Cancelled), None),
     ];
     for (signal, want) in cases {
-        let mut h = Health::new(fs.pool());
+        let mut h = Health::new(fs.pool(), IDS);
         h.note(signal);
         assert_eq!(
             reasons(&h),
@@ -185,7 +187,7 @@ fn each_outcome_owes_its_event_and_others_owe_nothing() {
         );
     }
     for p in [P::Idle, P::Checking, P::Stale, P::Blocked, P::AlreadyGood] {
-        let mut h = Health::default();
+        let mut h = Health::build(0, IDS);
         h.note(Signal::Repair(RepairSubject::File(live), p));
         h.note(Signal::Repair(RepairSubject::Metadata, p));
         assert!(h.owed.is_empty(), "{p:?}");
@@ -196,7 +198,7 @@ fn each_outcome_owes_its_event_and_others_owe_nothing() {
 fn repeats_coalesce_and_the_owed_list_is_bounded() {
     let (mut fs, v, f) = fresh();
     let r = range(&mut fs, v, f);
-    let mut h = Health::default();
+    let mut h = Health::build(0, IDS);
     let damaged = Signal::Repair(RepairSubject::File(r), RepairProgress::NoSource);
     h.note(damaged);
     h.note(damaged);
@@ -237,7 +239,7 @@ fn repeats_coalesce_and_the_owed_list_is_bounded() {
 #[test]
 fn a_stale_owed_acknowledgement_is_retired_without_a_commit() {
     let (mut fs, ..) = fresh();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.acks.push((7, 999));
     let commit = fs.pool().last_commit();
     assert_eq!(h.deadline(fs.pool()), Some(0));
@@ -249,7 +251,7 @@ fn a_stale_owed_acknowledgement_is_retired_without_a_commit() {
 #[test]
 fn repeated_damage_follows_the_quarantine_count() {
     let (fs, ..) = fresh();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     assert_eq!(h.regions, 0);
     h.quarantine(1);
     assert!(h.owed.is_empty());
@@ -265,7 +267,7 @@ fn repeated_damage_follows_the_quarantine_count() {
 
 #[test]
 fn a_refusal_backs_off_and_work_paces_the_next_turn() {
-    let mut h = Health::default();
+    let mut h = Health::build(0, IDS);
     assert_eq!(h.settle(5, Err(Error::Busy)), Ok(Act::Idle));
     assert_eq!(h.next, 5 + RETRY_NS);
     assert_eq!(h.settle(6, Err(Error::NoSpace)), Ok(Act::Idle));
@@ -293,7 +295,7 @@ fn a_refusal_backs_off_and_work_paces_the_next_turn() {
 #[test]
 fn owed_events_commit_one_per_turn_without_scrub_credit() {
     let (mut fs, v, f) = fresh();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     assert_eq!(h.deadline(fs.pool()), None);
     h.note(Signal::Scrub(Phase::Clean));
     h.note(Signal::Repair(
@@ -348,7 +350,7 @@ fn owed_events_commit_one_per_turn_without_scrub_credit() {
 fn a_gone_file_is_retired_and_alerts_the_administrator() {
     let (mut fs, v, f) = fresh();
     let r = range(&mut fs, v, f);
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.note(Signal::Repair(
         RepairSubject::File(r),
         RepairProgress::NoSource,
@@ -373,7 +375,7 @@ fn a_gone_file_is_retired_and_alerts_the_administrator() {
 #[test]
 fn a_stop_applies_owed_work_within_its_budget() {
     let (mut fs, ..) = fresh();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.note(Signal::Scrub(Phase::Clean));
     h.note(Signal::Scrub(Phase::Unresolved));
     h.next = u64::MAX;

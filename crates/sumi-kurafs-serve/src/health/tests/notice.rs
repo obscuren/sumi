@@ -235,7 +235,7 @@ fn the_walk_is_bounded_by_directories_and_entries() {
 #[test]
 fn a_queued_file_notice_is_delivered_named_and_acknowledged_even_when_gone() {
     let (mut fs, v, f) = fresh();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     let r = range(&mut fs, v, f);
     h.note(Signal::Repair(
         RepairSubject::File(r),

@@ -1,0 +1,286 @@
+//! The start (crate docs, items 1 and 2): the wall clock read once, the pool on `/dev/blk0`'s
+//! Kura partition opened read-write or, with `mount_read_only`, read-only (and then opted in to
+//! keeping its findings in memory), the files read from it, the homes made at start, and who
+//! gets Damage alerts (`privd`'s policy, `admins.rs`).
+
+use std::process::ExitCode;
+use std::time::SystemTime;
+
+use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
+use sumi_kurafs::{Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ};
+use sumi_kurafs_serve::{Fs, SkelEntry};
+use sumi_proto::Status;
+use sumi_rt::supervise::StatusName;
+use sumi_rt::{Handle, deadline_after, debug_format, debug_write, handle_close, ns};
+
+use crate::admins::Admins;
+use crate::blk::{BlkDisk, open_blk0};
+use crate::decide::{NoPool, no_pool};
+
+const SECOND: u64 = 1_000_000_000;
+/// How long `/dev/blk0` may take to appear.
+const BLK_WAIT_NS: u64 = 5 * SECOND;
+/// How long the wall clock may take to appear (as `ramfsd`).
+const RTC_WAIT_NS: u64 = 2 * SECOND;
+/// The account files on `/boot`, read when the `etc` volume does not hold one.
+const BOOT_ETC: &str = "/boot/etc";
+/// `privd`'s policy: its `kura.maintenance` rule names who gets Damage alerts.
+const POLICY: &str = "/boot/etc/policy.conf";
+/// Where a new home's start files come from, and the ones it copies.
+const SKEL: &str = "/boot/share/skel";
+const SKEL_FILES: &[&str] = &[".config/fude/init"];
+/// The most bytes of a start file, or of the `etc` volume's `passwd`, read.
+const FILE_MAX: u64 = 1 << 20;
+/// The owner of what `kurafsd` makes itself (the test argument's marker's directories).
+const SYSTEM_OWNER: Owner = Owner {
+    uid: 0,
+    gid: 0,
+    mode: 0o755,
+};
+/// The test argument's marker file (ruling R62), below the volume `var`.
+pub const TEST_MARKER: [&str; 3] = ["state", "kurafsd", "test-exit"];
+
+/// The disk the pool is on: the Kura partition of `/dev/blk0`.
+pub type PoolDisk = crate::device::Device;
+
+/// Nanoseconds since 1970 now (since boot if the wall clock was not read).
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Sixteen random bytes: new identities (a history point, a clone's object).
+pub fn random_id() -> Result<[u8; 16], Status> {
+    let mut id = [0; 16];
+    sumi_rt::random_get(&mut id).map_err(sumi_proto::from_error)?;
+    Ok(id)
+}
+
+/// Reads the wall clock once, after waiting for `/dev/rtc0` (std keeps its first reading).
+pub fn read_clock(log: Handle) {
+    let rtc = ns::root().map(|view| {
+        let got = ns::open_wait(view, "/dev/rtc0", 0, deadline_after(RTC_WAIT_NS));
+        let _ = handle_close(view);
+        got
+    });
+    match rtc {
+        Some(Ok((conn, _))) => {
+            let _ = handle_close(conn);
+        }
+        _ => {
+            let _ = debug_write(log, "no wall clock: file times count from 1970");
+        }
+    }
+    let _ = SystemTime::now();
+}
+
+/// How the start ended when it did not give a pool.
+pub enum NotMounted {
+    /// No Kura disk (R73, R96): serve the no-pool state.
+    NoPool,
+    /// Anything else, which may hide a pool that is there: exit 5, and the restart tries again.
+    Failed,
+}
+
+/// The pool, in `Fs`, read-only when `read_only` (the test argument), with its line logged;
+/// else why not, logged (crate docs, item 1). A read-only mount keeps its findings in memory
+/// only (crate docs).
+pub fn mount(log: Handle, read_only: bool) -> Result<Fs<PoolDisk>, NotMounted> {
+    let mode = if read_only {
+        Mode::ReadOnly
+    } else {
+        Mode::ReadWrite
+    };
+    let pool = match open_disk_pool(mode) {
+        Ok(pool) => pool,
+        Err((no, why)) if no_pool(no) => {
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "no Kura pool on blk0 ({why}); nothing to log in to until the rescue console"
+                ),
+            );
+            return Err(NotMounted::NoPool);
+        }
+        Err((_, why)) => {
+            let _ = debug_format(
+                log,
+                format_args!("blk0: {why}; stopping (a restart tries again)"),
+            );
+            return Err(NotMounted::Failed);
+        }
+    };
+    let n = pool.last_commit();
+    let ro = if pool.mode() == Mode::ReadOnly {
+        ", read-only"
+    } else {
+        ""
+    };
+    let _ = debug_format(log, format_args!("pool on blk0 at commit {n}{ro}"));
+    let uuid = pool.uuid();
+    let mut fs = Fs::new(pool, uuid, random_id);
+    if fs.pool().mode() == Mode::ReadOnly
+        && let Err(s) = fs.observe_read_only_mount()
+    {
+        let _ = debug_format(
+            log,
+            format_args!("read-only findings not kept: {}", StatusName(s)),
+        );
+    }
+    Ok(fs)
+}
+
+/// The pool on `/dev/blk0`'s Kura partition, in `mode`; else why not, with words for the
+/// log ([`no_pool`] decides what that means).
+fn open_disk_pool(mode: Mode) -> Result<Pool<PoolDisk>, (NoPool, String)> {
+    let channel = open_blk0(BLK_WAIT_NS)
+        .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
+    let mut disk = BlkDisk::open(channel).map_err(|why| (NoPool::Disk, why))?;
+    let (start, len) = match gpt::find(&mut disk, &KURA_POOL_TYPE) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Err((NoPool::NoPartition, "no Kura partition".into())),
+        Err(GptError::NoGpt) => {
+            return Err((NoPool::Gpt(GptError::NoGpt), "no partition table".into()));
+        }
+        Err(e) => return Err((NoPool::Gpt(e), format!("partition table: {e:?}"))),
+    };
+    let mut part = Partition::new(disk, start, len)
+        .map_err(|e| (NoPool::Partition, format!("Kura partition: {e:?}")))?;
+    // A malformed maintenance sector must keep the original open error
+    // and its address. Never continue a failed recovery via a normal open.
+    // A read-only mount writes nothing: it resumes no recovery, and a
+    // pool that needs one refuses its open.
+    if mode == Mode::ReadWrite
+        && let Err(e) = sumi_kurafs::purge::resume(&mut part)
+    {
+        let why = Pool::open(&mut part, Mode::ReadOnly).err();
+        if let Some(why) = why {
+            return Err((NoPool::Open(why), format!("pool: {why:?}")));
+        }
+        return Err((
+            NoPool::Disk,
+            format!("pool: maintenance recovery refused: {e:?}"),
+        ));
+    }
+    Pool::open(PoolDisk::new(part), mode).map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
+}
+
+/// Every missing home made (crate docs, item 2), with the skeleton it was made from: how many
+/// it made, or exit 5 when that left the pool failed.
+pub fn homes(fs: &mut Fs<PoolDisk>, log: Handle) -> Result<(Vec<SkelEntry>, usize), ExitCode> {
+    let skel = skel_files();
+    let passwd = fs
+        .reconcile_homes(now())
+        .map(|r| r.unwrap_or_else(|| etc_text(fs, "passwd")));
+    let made = match passwd.and_then(|passwd| fs.homes_from(&passwd, &skel, now())) {
+        Ok((_, made)) => {
+            // Quiet when every home is there: a line only for a start that made some.
+            if made > 0 {
+                let _ = debug_format(log, format_args!("homes made: {made}"));
+            }
+            made
+        }
+        Err(s) if fs.pool().is_failed() => {
+            let _ = debug_format(log, format_args!("homes: {}; pool failed", StatusName(s)));
+            return Err(ExitCode::from(5));
+        }
+        Err(s) => {
+            let _ = debug_format(log, format_args!("passwd: {}; no homes", StatusName(s)));
+            0
+        }
+    };
+    Ok((skel, made))
+}
+
+/// The account file `name` of the `etc` volume (`accountd`'s public copy), else `/boot/etc`'s;
+/// empty if neither is there.
+fn etc_text(fs: &mut Fs<PoolDisk>, name: &str) -> String {
+    pool_file(fs, "etc", &[name])
+        .or_else(|| std::fs::read(format!("{BOOT_ETC}/{name}")).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
+
+/// Who gets Damage alerts, read once at start (K-I4, `admins.rs`); why nobody does, or which
+/// of the policy's names match nobody, is logged.
+pub fn admins(fs: &mut Fs<PoolDisk>, log: Handle) -> Admins {
+    let text = std::fs::read_to_string(POLICY).map_err(|e| e.to_string());
+    let passwd = etc_text(fs, "passwd");
+    let group = etc_text(fs, "group");
+    let (admins, lines) = Admins::load(text.as_deref().map_err(Clone::clone), &passwd, &group);
+    for line in lines {
+        let _ = debug_format(log, format_args!("pool alerts: {POLICY}: {line}"));
+    }
+    admins
+}
+
+/// The file at `path` below the root of volume `vol` of `fs`'s pool, if it is there (at
+/// most [`FILE_MAX`] bytes of it).
+pub fn pool_file(fs: &mut Fs<PoolDisk>, vol: &str, path: &[&str]) -> Option<Vec<u8>> {
+    let pool = fs.pool_mut();
+    let vol = pool.volume(vol).ok()??;
+    let mut obj = ROOT_OBJ;
+    for name in path {
+        obj = pool.lookup(vol, obj, name.as_bytes()).ok()??;
+    }
+    let size = pool.stat(vol, obj).ok()?.size.min(FILE_MAX);
+    let mut buf = vec![0u8; usize::try_from(size).ok()?];
+    let n = pool.read(vol, obj, 0, &mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+/// Makes the test argument's marker file (ruling R62) in `var`, root's.
+pub fn make_marker(fs: &mut Fs<PoolDisk>, now: u64) -> Result<(), String> {
+    let pool = fs.pool_mut();
+    let vol = pool
+        .volume("var")
+        .ok()
+        .flatten()
+        .ok_or_else(|| "no volume var".to_string())?;
+    let mut at = ROOT_OBJ;
+    for (i, name) in TEST_MARKER.iter().enumerate() {
+        let kind = if i + 1 == TEST_MARKER.len() {
+            ObjKind::File
+        } else {
+            ObjKind::Dir
+        };
+        let mode = if kind == ObjKind::File { 0o644 } else { 0o755 };
+        at = match pool.lookup(vol, at, name.as_bytes()) {
+            Ok(Some(obj)) => obj,
+            Ok(None) => pool
+                .create(
+                    vol,
+                    at,
+                    name.as_bytes(),
+                    kind,
+                    Owner {
+                        mode,
+                        ..SYSTEM_OWNER
+                    },
+                    now,
+                )
+                .map_err(|e| format!("{name}: {e:?}"))?,
+            Err(e) => return Err(format!("{name}: {e:?}")),
+        };
+    }
+    Ok(())
+}
+
+/// The start files of a new home, read once.
+fn skel_files() -> Vec<SkelEntry> {
+    let mut out = Vec::new();
+    for &rel in SKEL_FILES {
+        let path = format!("{SKEL}/{rel}");
+        let small = std::fs::metadata(&path).is_ok_and(|m| m.len() <= FILE_MAX);
+        if small && let Ok(data) = std::fs::read(&path) {
+            out.push(SkelEntry {
+                path: rel.to_string(),
+                dir: false,
+                data,
+            });
+        }
+    }
+    out
+}

@@ -182,9 +182,16 @@ diagnosis runs exactly when writes are unsafe.
 
 Owner rulings (2026-12-19). Immediate alerts, as ZFS's zed delivers them:
 pool and device events (the pool turning Degraded or Stopped (failed), the
-read-only warning, unrecoverable damage) alert the administrator at once,
-at most once per event class per pool per hour (a coming 6I step); owner file notices stay,
-and delivery at login or shell start stays as the catch-up. A read-only
+read-only warning, unrecoverable damage) alert at once, at most once per
+event class per pool per hour (source and wire built in 6I-11a, audiences
+and `kurafsd`'s routing in 6I-11b; delivery to the clients coming); owner
+file notices stay, and delivery at login or shell start stays as the
+catch-up. Audiences ("Admins only"): Damage alerts go only to
+administrator sessions (those `privd`'s `kura.maintenance` rule matches on
+the stamp, never uid 0 as such); Degraded, read-only and Stopped alerts go
+to every logged-in session, redacted like the public state. Each audience
+has its own instance and sequence, so no session sees a gap where a hidden
+alert was. A read-only
 mount keeps its health findings in memory (Q10; built in 6I-10). A
 completed `kura check`
 with findings turns the pool Degraded (built in 6I-9: the scan writes

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use sumi_abi::VMO_SLICE_RIGHTS;
+use sumi_kurafs_serve::health::Woken;
 use sumi_kurafs_serve::{Ask, Fs, Node, STORAGE_PREFIX, SkelEntry};
 use sumi_proto::dir::{self, Entry, Mkdir, ReadDir, ReadDirReply, Rename, SetMode, Unlink};
 use sumi_proto::file::{
@@ -52,6 +53,13 @@ pub struct Kurafsd {
     pub versions: Option<VersionStore>,
     /// The `SYNC`s waiting for the commit after the drain, and their headers.
     pub waiting: BTreeMap<u64, (Header, dir::watch::Request)>,
+    /// The parked `ALERT` waits, at most one per connection (`alert.rs`, K-I4): answered by
+    /// the loop's tick or its stop, dropped when their connection closes.
+    pub alert_waiting: crate::alert::Parked,
+    /// `Alerts::changes` when the parked waits were last asked (`alert::tick`).
+    pub alert_seen: u64,
+    /// Who gets Damage alerts: `privd`'s `kura.maintenance` rule, read at start (`admins.rs`).
+    pub admins: crate::admins::Admins,
     pub syncs: Vec<(u64, Header)>,
     pub copies: crate::cloning::Copies,
     pub stages: BTreeMap<u64, (u64, dir::publish::Assembly)>,
@@ -65,7 +73,8 @@ pub struct Kurafsd {
     /// D1). The loop's timer expires it, releasing its pin, once its client stops polling.
     pub checks: sumi_kurafs_serve::Checks,
     /// Health events, integrity checkpoints, owed acknowledgements and the in-memory
-    /// read-only warning (6I-8): driven by the loop, read by `NOTICE`.
+    /// read-only warning (6I-8): driven by the loop, read by `NOTICE`. It owns the run's pool
+    /// alerts (K-I4), read by `ALERT`.
     pub health: sumi_kurafs_serve::health::Health,
 }
 
@@ -134,6 +143,15 @@ impl Kurafsd {
                 Err(s) => Reply::status(&header, s),
             };
             server.send_reply(key, reply, self);
+        }
+    }
+
+    /// Answers the parked `ALERT` waits the source answered (`alert::tick`, `alert::fail`).
+    /// send_reply closes stalled connections.
+    pub fn send_wakes(&mut self, server: &mut Server, woken: Vec<Woken<Header>>) {
+        for w in woken {
+            let reply = reply_with(&w.token, kura::alert::MAX, |b| w.wake.encode(b));
+            server.send_reply(w.conn, reply, self);
         }
     }
 
@@ -638,6 +656,7 @@ impl Handler for Kurafsd {
                         | kura::recovery::BROWSE
                         | kura::recovery::TRANSACT
                         | kura::NOTICE
+                        | kura::ALERT
                         | kura::integrity::INTEGRITY
                         | dir::watch::WATCH
                         | dir::publish::PUBLISH
@@ -771,6 +790,30 @@ impl Handler for Kurafsd {
                     }
                 })();
                 result.unwrap_or_else(|s| Some(Reply::status(&header, s)))
+            }
+            // On `NOTICE`'s connections, with its checks; a wait with nothing new is parked
+            // (a deferred reply, as `WATCH`'s) until the loop answers it (K-I4).
+            (Ok(()), At::Tree(_)) if header.ordinal == kura::ALERT => {
+                let alerts = self.health.alerts();
+                let parked = &mut self.alert_waiting;
+                let r = crate::alert::request(
+                    alerts,
+                    parked,
+                    &self.admins,
+                    conn,
+                    &c,
+                    &header,
+                    msg,
+                    &info.stamp,
+                    handles.len(),
+                );
+                match r {
+                    Ok(Some(wake)) => {
+                        Some(reply_with(&header, kura::alert::MAX, |b| wake.encode(b)))
+                    }
+                    Ok(None) => None,
+                    Err(s) => Some(Reply::status(&header, s)),
+                }
             }
             (Ok(()), At::Tree(node))
                 if matches!(
@@ -1066,6 +1109,7 @@ impl Handler for Kurafsd {
         self.checks.closed(conn);
         self.copies.closed(conn);
         self.waiting.remove(&conn);
+        self.alert_waiting.close(conn);
         self.fs.unwatch(conn);
         self.stages.remove(&conn);
         // A sync whose connection went needs no answer.

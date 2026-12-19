@@ -598,10 +598,13 @@ a new run with an empty ring and a fresh rate limit. `kura::ALERT`
 (0x1128) is accepted only on a stamped personal `/home` connection, as
 `NOTICE` is. All integers are little-endian; every message has a fixed
 size, with no string or list. 6I-11a builds the wire and the event
-source; routing `ALERT` in `kurafsd` is the next 6I-11 step, then the
-clients. Damage alerts go only to administrator sessions (owner ruling
-"Admins only"); the routing step gives each audience its own sequence,
-so a non-administrator never sees a gap left by a hidden alert.
+source, 6I-11b the audiences and the routing in `kurafsd`; the clients
+come next. Damage alerts go only to administrator sessions (owner ruling
+"Admins only": a session `privd`'s `kura.maintenance` rule matches on
+its stamp); Degraded, ReadOnly and Stopped go to every session. Each
+audience has its own instance, sequence and ring, so a
+non-administrator never sees a gap, an early `lost` or a shorter replay
+left by a hidden alert. The wire is the same for both.
 
 | Message | Body | Bytes |
 |---|---|---|
@@ -619,17 +622,21 @@ so a non-administrator never sees a gap left by a hidden alert.
   any value. `seq` is never zero. A Damage alert with a nonzero
   `suppressed` is refused.
 - A wake's `instance` is never zero, an alert's `seq` is at most
-  `latest`, and `lost` needs an alert. Booleans are 0 or 1.
+  `latest`, and `lost` needs an alert. Booleans are 0 or 1. `instance`,
+  `latest` and `seq` are those of the caller's audience: `latest` is the
+  newest sequence in that audience's feed, which counts Damage alerts
+  only for administrators.
 - `notices` in a wake is the caller's own count of recorded file
   notices; it says only "fetch through `NOTICE`".
 
 The service answers a wait at once when the instance is zero (no
-replay), when it is another run's or its `after` is beyond this run's
-newest sequence (both from the oldest alert kept), when an
+replay), when it is another run's or another audience's (the caller's
+audience changed) or its `after` is beyond the feed's newest sequence
+(all from the oldest alert the caller's feed keeps), when an
 alert after `after` is kept (the oldest such, `lost` if any after
 `after` was overwritten; the ring keeps 16), when the caller's count is
 above `notices`, or for `NOWAIT`; otherwise it parks the wait, one per
-connection (a second answers `BUSY`). At most one alert per class per
+connection and at most 8 per uid (more answer `BUSY`). At most one alert per class per
 pool is emitted per hour of monotonic time; a repeat inside the hour is
 dropped, never emitted later. Repeats of Degraded,
 ReadOnly and Stopped are counted in the next alert's `suppressed`; a

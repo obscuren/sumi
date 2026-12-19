@@ -5,8 +5,9 @@
 //!
 //! **The open allowance** (item 7): `kurafsd` serves [`OPENS_PER_APP`] connections per client
 //! app (`ramfsd` keeps `CONNECTIONS_PER_APP`, 64). One connection costs at most
-//! [`CONN_COST_MAX`] bytes of heap: its [`Conn`], the server's entry for it and its admission
-//! count, measured by the test. So 64 apps at the full allowance stay within a quarter of
+//! [`CONN_COST_MAX`] bytes of heap: its [`Conn`], the server's entry for it, its admission
+//! count and the `ALERT` wait it may park (`alert.rs`: one per connection), measured by the
+//! test. So 64 apps at the full allowance stay within a quarter of
 //! `kurafsd`'s frames cap (`frames:32768` in its configuration; checked below at compile
 //! time). The kernel memory of each connection's channel is its creator's, not `kurafsd`'s.
 
@@ -140,6 +141,17 @@ impl Conn {
             kind,
             read: false,
             write: false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Conn {
+    /// A connection at `at` as `who` with normal access, for other modules' tests.
+    pub(crate) fn for_test(at: At, kind: u32, who: Who) -> Conn {
+        Conn {
+            who,
+            ..Conn::bare(at, kind)
         }
     }
 }
@@ -346,6 +358,7 @@ mod tests {
     use sumi_abi::{Error, Handle, MAX_GROUPS, Stamp};
     use sumi_kurafs::sim::SimDisk;
     use sumi_kurafs::{FormatOptions, ObjKind, Owner, Pool, ROOT_OBJ, VolumeKind};
+    use sumi_kurafs_serve::health::{Alerts, Audience, Instances, Waited};
     use sumi_kurafs_serve::{Fs, Node};
     use sumi_ns::admission::Admission;
     use sumi_proto::dir::{self, CREATE, NODE, WRITE};
@@ -895,8 +908,9 @@ mod tests {
     /// allocator. [`OPENS_PER_APP`] opens of root's `note` as `kurafstest` makes them (`nsd`
     /// forwards each on the `home` node connection, for a client with every group a stamp
     /// carries), each through the admission and the handler's own [`open`], and the server's
-    /// entry for it. The growth over those opens, per open, is at most [`CONN_COST_MAX`]; the
-    /// next open is refused by the allowance.
+    /// entry for it, and an `ALERT` wait parked on each (one per connection, 6I-11b). The
+    /// growth over those opens, per open, is at most [`CONN_COST_MAX`]; the next open is
+    /// refused by the allowance.
     #[test]
     fn connection_cost_is_measured() {
         let mut fs = fs();
@@ -943,6 +957,14 @@ mod tests {
             })
         };
 
+        // Each connection's own uid, so the per-uid cap does not refuse the measurement.
+        let mut parked = crate::alert::parked();
+        let alerts = Alerts::new(Instances::new(1, 2));
+        let wait = sumi_proto::kura::Wait {
+            instance: 1,
+            ..Default::default()
+        };
+        let header = sumi_proto::header::Header::new(sumi_proto::kura::ALERT);
         COUNTING.with(|on| on.set(true));
         for i in 0..OPENS_PER_APP as u64 {
             let key = 2 + i;
@@ -955,6 +977,8 @@ mod tests {
                     app: opened.app,
                 },
             );
+            let waited = parked.wait(&alerts, Audience::Everyone, key, key as u32, wait, header);
+            assert_eq!(waited, Waited::Parked);
         }
         COUNTING.with(|on| on.set(false));
         let held = HELD.with(Cell::get);
@@ -962,6 +986,7 @@ mod tests {
         let refused = admit(9999, &mut fs, &mut conns).map(|_| ());
         assert_eq!(refused, Err(from_error(Error::NoMemory)));
         assert_eq!(conns.len(), 1 + OPENS_PER_APP);
+        assert_eq!(parked.len(), OPENS_PER_APP);
         let c = &conns[&2];
         assert!(matches!(c.at, At::Tree(_)) && c.read && !c.write);
         // The client's identity, every group of its stamp with it.

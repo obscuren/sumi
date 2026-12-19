@@ -17,7 +17,7 @@ fn a_stage5_acknowledgement_is_dated_by_the_raw_clock() {
         reserve: 0,
     };
     fs.pool_mut().set_limits(v, warn, NOW).unwrap();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     let n = fs
         .notice_reply(&mut h, &who(), 0, (NOW, NOW, 0), false)
         .unwrap();
@@ -44,7 +44,7 @@ fn an_owed_stage5_acknowledgement_is_dated_by_its_turn() {
         reserve: 0,
     };
     fs.pool_mut().set_limits(v, warn, NOW).unwrap();
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     let n = fs
         .notice_reply(&mut h, &who(), 0, (NOW, NOW, 0), false)
         .unwrap();
@@ -65,7 +65,7 @@ fn an_owed_stage5_acknowledgement_is_dated_by_its_turn() {
 fn a_file_health_acknowledgement_is_dated_by_the_validated_stamp() {
     let (mut fs, v, f) = fresh();
     let r = range(&mut fs, v, f);
-    let mut h = Health::new(fs.pool());
+    let mut h = Health::new(fs.pool(), IDS);
     h.note(Signal::Repair(
         RepairSubject::File(r),
         RepairProgress::NoSource,
