@@ -6,6 +6,7 @@
 //! rewind writes, stale confirmations refused, identity across recurring
 //! commit numbers, and nothing written by any of it.
 use super::*;
+use crate::pool::compat::{put_manifest, this_manifest};
 use crate::ring::{recent_pos, slot_block};
 use crate::sim::{Attempt, SimDisk};
 use crate::{
@@ -60,8 +61,11 @@ fn installed_as(pool: Guid) -> P {
     let mut p = fresh_as(pool);
     p.create_volume(NAMED_SYSTEM, SYS, VolumeKind::Sealed, ROOT, S)
         .unwrap();
-    p.create_volume(&staged_system_name(&TRY), TRY, VolumeKind::Sealed, ROOT, S)
+    let tried = p
+        .create_volume(&staged_system_name(&TRY), TRY, VolumeKind::Sealed, ROOT, S)
         .unwrap();
+    // 6L-3b: a system made for this one, so it can be tried.
+    put_manifest(&mut p, tried, this_manifest().encode().as_bytes());
     let alice = p
         .create_volume("home/alice", ALICE, VolumeKind::File, ROOT, S)
         .unwrap();
@@ -770,14 +774,16 @@ fn the_trial_effect_is_what_the_rewind_writes() {
     drop(q);
     // Consumed, and the target lacks it: cleared.
     let mut p = grown(4);
-    p.create_volume(
-        &staged_system_name(&NEXT),
-        NEXT,
-        VolumeKind::Sealed,
-        ROOT,
-        S,
-    )
-    .unwrap();
+    let next = p
+        .create_volume(
+            &staged_system_name(&NEXT),
+            NEXT,
+            VolumeKind::Sealed,
+            ROOT,
+            S,
+        )
+        .unwrap();
+    put_manifest(&mut p, next, this_manifest().encode().as_bytes());
     assert_eq!(p.commit(5 * S), Ok(5));
     p.arm_trial(NEXT).unwrap();
     assert_eq!(p.consume_trial().unwrap().map(|t| t.uuid()), Some(NEXT));

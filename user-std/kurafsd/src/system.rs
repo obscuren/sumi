@@ -9,13 +9,17 @@
 //! **The choice** ([`choose`]), by what the latch holds:
 //! - [`Latch::Empty`]: this boot's first start to choose. A writable pool with a default
 //!   consumes an armed trial (`Pool::consume_trial`, once) and serves it (`system_to_serve`
-//!   with the token); a trial that turns out missing or unusable falls back to the default
-//!   (`system_to_serve(None)`), the recovery spec's "a failed trial returns to the previous
-//!   safe default". A read-only pool cannot consume: the default. Whatever is served is to be
+//!   with the token); a trial that turns out missing, unusable or incompatible with this
+//!   system and pool (KuraFS 6L-3b, owner ruling 2026-12-19: `SystemError::Incompatible`, the
+//!   engine's compatibility check) falls back to the default (`system_to_serve(None)`), the
+//!   recovery spec's "a failed trial returns to the previous safe default". The trial stays
+//!   consumed, as for any failed trial: it is not booted again, and `kura system keep` refuses
+//!   it. A read-only pool cannot consume: the default. Whatever is served is to be
 //!   recorded in the latch ([`Choice::record`]).
 //! - [`Latch::System`]: a restart within the boot. It consumes nothing (a trial armed during
 //!   this boot is for the next one) and serves the latched system again
-//!   (`Pool::system_to_serve_again`) as long as it is one usable sealed volume, else nothing:
+//!   (`Pool::system_to_serve_again`) as long as it is one usable sealed volume, and, for a
+//!   latched trial, still compatible with this system and pool (KuraFS 6L-3b), else nothing:
 //!   never the default or another system swapped in under the running boot. A selection the
 //!   record made during the boot (another default, another trial) waits for the next boot.
 //! - [`Latch::Damaged`]: nothing, never a guess.
@@ -72,7 +76,8 @@ pub struct Choice {
     pub record: Option<Guid>,
     /// The trial this start consumed, if it tried: `Ok(None)` when none was armed.
     pub consumed: Option<Result<Option<Guid>, Error>>,
-    /// The consumed trial could not be served (missing or unusable), so the default was.
+    /// The consumed trial could not be served (missing, unusable or incompatible), so the
+    /// default was.
     pub fell_back: Option<SystemError>,
 }
 
@@ -119,6 +124,10 @@ pub fn choose<D: Disk>(pool: &mut Pool<D>, latch: Option<Latch>) -> Choice {
                     ..
                 }
                 | SystemError::Unusable {
+                    role: SystemRole::Trial,
+                    ..
+                }
+                | SystemError::Incompatible {
                     role: SystemRole::Trial,
                     ..
                 }),

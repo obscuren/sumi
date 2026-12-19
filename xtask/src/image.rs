@@ -238,7 +238,10 @@ pub(crate) fn program_mode(path: &str) -> u16 {
 /// volume `sys` too). `programs` is `(path, built file)` for each program of the build
 /// (`bin/<name>`, Doom's and its WAD included), `made` the files xtask makes for it (Fude's
 /// completion files, [`made_sys_files`]). Every build gets the made file `etc/image`, which
-/// names the system image's layout. Every program in `bin/` must be position-independent and
+/// names the system image's layout, and the made file `etc/system`, the system manifest
+/// ([`system_manifest`], KuraFS 6L-3b) that says which architecture, pool format and feature
+/// bits the system was built for, so the storage engine offers and boots it as a trial only
+/// where it can run. Every program in `bin/` must be position-independent and
 /// laid out as its kind must be ([`crate::pie::check_image`], invariant M9), and a build that
 /// is given files must have a program there (every build's has the tools at least; with none
 /// the checks would pass over nothing).
@@ -262,7 +265,26 @@ pub(crate) fn sys_files(
     sys_files_for(programs, made, library, crate::guest::Guest::X86)
 }
 
-fn sys_files_for(
+/// The system manifest of a build for `guest` (KuraFS 6L-3b, owner ruling 2026-12-19; format
+/// spec "System manifest (6L-3b)"): `etc/system`, mode `0o644`, the bytes
+/// `sumi_kurafs::SystemManifest::for_arch` encodes for the guest's architecture with the pool
+/// format and feature bits of the engine xtask links, which is the engine the build's
+/// `kurafsd` runs. A sealed system without it is never offered, armed or booted as a trial.
+pub(crate) fn system_manifest(guest: crate::guest::Guest) -> SysFile {
+    let arch = match guest {
+        crate::guest::Guest::X86 => sumi_kurafs::SystemArch::X86_64,
+        crate::guest::Guest::Arm => sumi_kurafs::SystemArch::Aarch64,
+    };
+    SysFile {
+        path: sumi_kurafs::format::system::MANIFEST_PATH.into(),
+        mode: 0o644,
+        data: sumi_kurafs::SystemManifest::for_arch(arch)
+            .encode()
+            .into_bytes(),
+    }
+}
+
+pub(crate) fn sys_files_for(
     programs: &[(&str, PathBuf)],
     made: &[(String, Vec<u8>)],
     library: Option<&CLibrary>,
@@ -278,11 +300,14 @@ fn sys_files_for(
         "xtask: image checks: {pie}, {interpreters}, {first_load} passed over {} files of bin/ ({} dynamic)",
         checked.files, checked.dynamic
     );
-    let mut files = vec![SysFile {
-        path: "etc/image".into(),
-        mode: 0o644,
-        data: b"sumi system image 1\n".to_vec(),
-    }];
+    let mut files = vec![
+        SysFile {
+            path: "etc/image".into(),
+            mode: 0o644,
+            data: b"sumi system image 1\n".to_vec(),
+        },
+        system_manifest(guest),
+    ];
     for (path, src) in programs {
         let data = fs::read(src).map_err(|e| {
             if crate::doom::is_wad(path) {
@@ -1869,6 +1894,7 @@ mod tests {
                 "bin/tcc",
                 "etc/image",
                 "etc/ld-musl-x86_64.path",
+                "etc/system",
                 "include/stdio.h",
                 "lib/Scrt1.o",
                 "lib/ld-musl-x86_64.so.1",
@@ -2308,6 +2334,7 @@ mod tests {
             got,
             [
                 ("etc/image", 0o644),
+                ("etc/system", 0o644),
                 ("bin/init", 0o755),
                 ("services/accountd", 0o755),
                 ("share/test/t", 0o755),
@@ -2329,20 +2356,51 @@ mod tests {
     }
 
     /// Every build's `/sys` (phase 10 stage 4, Task 10: the volume `sys` of the builds that
-    /// hold one, [`holds_sys`]), whatever its programs, has the made file `etc/image`, and with
-    /// nothing else given that file alone.
+    /// hold one, [`holds_sys`]), whatever its programs, has the made files `etc/image` and
+    /// (KuraFS 6L-3b) `etc/system`, and with nothing else given those two alone.
     #[test]
     fn every_build_with_sys_has_one() {
         assert_eq!(
             sys_files(&[], &[], None).unwrap(),
-            [SysFile {
-                path: "etc/image".into(),
-                mode: 0o644,
-                data: b"sumi system image 1\n".to_vec(),
-            }]
+            [
+                SysFile {
+                    path: "etc/image".into(),
+                    mode: 0o644,
+                    data: b"sumi system image 1\n".to_vec(),
+                },
+                system_manifest(crate::guest::Guest::X86),
+            ]
         );
         for which in [Ramdisk::Normal, Ramdisk::Login, Ramdisk::Doom] {
             assert!(holds_sys(which, false), "{which:?}");
+        }
+    }
+
+    /// KuraFS 6L-3b: each architecture's `/sys` holds its system manifest, `etc/system`, mode
+    /// `0o644`, with exactly these bytes (the pool format and feature bits of the engine xtask
+    /// links: revision 6, incompat bits 0 and 1, ro_compat bits 1 to 7), once, whatever else
+    /// the build holds.
+    #[test]
+    fn each_architecture_s_sys_holds_its_exact_system_manifest() {
+        use crate::guest::Guest;
+        let header = "sumi system manifest 1\n";
+        let bits = "format 00010006\nincompat 0000000000000003\nro_compat 00000000000000fe\n";
+        for (guest, arch) in [(Guest::X86, "x86_64"), (Guest::Arm, "aarch64")] {
+            let made = [("share/fude/completions/ls".to_string(), b"-a".to_vec())];
+            let files = sys_files_for(&[], &made, None, guest).unwrap();
+            let manifests: Vec<&SysFile> =
+                files.iter().filter(|f| f.path == "etc/system").collect();
+            assert_eq!(manifests.len(), 1, "{guest:?}");
+            assert_eq!(manifests[0].mode, 0o644, "{guest:?}");
+            let want = format!("{header}arch {arch}\n{bits}");
+            assert_eq!(
+                String::from_utf8(manifests[0].data.clone()).unwrap(),
+                want,
+                "{guest:?}"
+            );
+            assert_eq!(*manifests[0], system_manifest(guest));
+            let decoded = sumi_kurafs::SystemManifest::decode(want.as_bytes()).unwrap();
+            assert_eq!(decoded.arch.name(), arch);
         }
     }
 

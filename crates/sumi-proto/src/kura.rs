@@ -44,7 +44,7 @@ pub use notice::{NOTICE, Notice};
 use op::OPS;
 pub use op::{Control, Op};
 pub use page::{Page, PoolState, REPORT_MAX, Row, VersionPage};
-pub use system::{SYSTEMS_MAX, SystemRow, SystemTrial, row_carries, system_name};
+pub use system::{SYSTEMS_MAX, SystemCheck, SystemRow, SystemTrial, row_carries, system_name};
 pub const MANAGE: u32 = 0x1120;
 pub const PREPARE: u32 = 0x1121;
 pub const VERSIONS: u32 = 0x1122;

@@ -2179,7 +2179,8 @@ recreated by the owner (phase 10 follow-ups). Left for later 6L steps:
 xtask does not yet set the boundary (6M owns provisioning; the default
 system is set since 6L-2); the boot supervisor, `kura system keep` and
 the rescue action do not call the API yet; trial eligibility (schema and
-architecture compatibility) is not checked by the engine. Since 6L-2
+architecture compatibility) is not checked by the engine (since 6L-3b the
+architecture, format and feature bits are, below). Since 6L-2
 `remove_volume` keeps the default and trial volumes.
 
 **6L-2 (engine and xtask, built).** Retained sealed system volumes (ruling
@@ -2348,7 +2349,8 @@ in the newest root), and the rewind is eligible. Trial compatibility
 (boot module, architecture, storage format, account and service schemas)
 is **not** checked: a sealed volume carries no such information, so any
 committed, attached sealed volume other than the default can be tried
-(gap below). *Serve and wire* (crates/sumi-kurafs-serve/src/management/maintenance/system.rs,
+(gap below; since 6L-3b the architecture, storage format and feature bits
+are checked, 6L-3b below). *Serve and wire* (crates/sumi-kurafs-serve/src/management/maintenance/system.rs,
 crates/sumi-proto/src/kura/system.rs). Four operations appended to `Op`,
 all `kura.maintenance`, versioned and strict: `Systems` (tag 21, verb
 `system-list`, a read), `SystemTry` (22, `system-try`, the volume `sys` or
@@ -2450,7 +2452,8 @@ boot it (6L-2b's trial boot) and `keep` it; the host refresh
 of `sys` is freed by the `discard` alone); removal of a retained system (a discarded trial or
 an old default after a keep is no longer protected, but no command removes
 it); trial compatibility checks (needs a system manifest, e.g. with
-staging in 6M); a command that stages (`stage_system` still has no
+staging in 6M; built in 6L-3b for the architecture, format and feature
+bits); a command that stages (`stage_system` still has no
 caller); no guest run.
 
 ### Rulings the owner has not yet seen (6L-3)
@@ -2481,21 +2484,19 @@ change:
    `system/` and 32 lowercase hex on the wire (the CLI also takes a staged
    system's bare 32-hex uuid, either case, as `system/HEX`). A sealed volume with any other name is listed but
    cannot be tried.
-7. **No compatibility check.** Sealed volumes carry no schema or
-   architecture information, so arming does not check them; the gap stays
-   in K-L1 until a system manifest exists. This departs from the recovery
-   spec's "Trial system" item, which says "Offer only retained, sealed
-   systems compatible with this boot module, architecture, storage format,
-   account and service schemas" and "Reject trials requiring irreversible
-   migrations": neither is checked. With 6L-2b's trial boot, an
-   online `kura system try` boots any usable sealed volume other than the
-   default, compatible or not; the start falls back to the default only
-   when the trial is `Missing` or `Unusable`, not when it is incompatible.
+7. **No compatibility check.** Superseded by the owner ruling of
+   2026-12-19; built in 6L-3b. (It had armed and booted any usable sealed
+   volume other than the default, compatible or not, departing from the
+   recovery spec's "Trial system" item.)
 8. **No online set-default or system removal.** No online `set-default`
    and no system removal; the stuck operator is freed in the engine
    (discard, then `set_default_system`), and from `kura` alone through
    discard, then try, boot (6L-2b's trial boot) and keep (the
-   host refresh of `sys` is freed by the discard alone).
+   host refresh of `sys` is freed by the discard alone). Since 6L-3b the
+   try needs the old system to carry a compatible manifest: one sealed
+   before 6L-3b, or built for an earlier pool format, cannot be tried
+   back, and then only the engine's `set_default_system` frees the
+   operator.
 9. **Statuses.** `UNSUPPORTED` for no record or no default (one status;
    `kura` says one line true for both: the pool keeps no installation
    record or names no default system, so no trial can be chosen, and only
@@ -2509,6 +2510,9 @@ change:
    asks again on before any box; `ACCESS_DENIED` is a missing grant or a
    read-only mount everywhere). A status need not carry the whole reason:
    `kura` prints a plain line for each refusal (`system::explain`).
+   Partly superseded by 6L-3b's unseen ruling 9, which adds one new
+   status, `INCOMPATIBLE`, for a system not made for this one; the rest
+   stands.
 10. **One answer, at most eight systems.** Every `kura system` request
     answers one `Row::Systems` of at most eight, the default and the trial
     first, with the count of the rest; a change answers at the revision it
@@ -2560,6 +2564,189 @@ skipping the unsaved-changes check, F10 staleness ignoring the generation,
 F11 an empty name refused on a usable row again, F12 `row_carries` without
 its 64-byte bound, F13 an uncarried name printed as `(no volume)`, F14 the
 old no-default-only `UNSUPPORTED` line.
+
+**6L-3b (engine, serve, proto, `kurafsd`, `kura` and xtask, built; host only).**
+Owner ruling 2026-12-19: "Add a compatibility check to `kura system try`,
+and to any trial choice, before the Stage 6 merge. Offer or boot only
+sealed systems for this architecture whose pool format and feature bits
+this system can read, as the recovery spec requires. Refuse others with a
+clear message." It supersedes 6L-3's unseen ruling 7 (invariant K-L2,
+"Compatibility"; format spec "System manifest (6L-3b)"). *Metadata.* A
+sealed volume recorded nothing of what it was built for (`etc/image` is
+one fixed line that `stdfs` checks), so a system now carries a manifest in
+its own tree, `etc/system` (crates/sumi-kurafs/src/format/system.rs,
+`SystemManifest`, `SystemArch`): five strict text lines, at most 128
+bytes, decoded only in their one canonical form. It is a file, not a pool
+structure, so the pool format and feature bits do not change. *The
+predicate* (crates/sumi-kurafs/src/pool/compat.rs, `Pool::compatibility`,
+`judge`): the manifest reads and decodes; its architecture is the one the
+engine was compiled for; its format is the engine's `FORMAT_VERSION` and
+the pool's; it declares no bit the engine does not know; it reads every
+incompat and current ro_compat bit of the pool. Otherwise an
+`Incompatibility` (`NoManifest`, `Unreadable`, `Malformed`, `Arch`,
+`Format`, `UnknownFeatures`, `MissingFeatures`), each with a plain message.
+*Every path uses it:* `Pool::systems` marks each usable system other than
+the default (`SystemEntry::compatibility`); `trial_refusal` (so
+`choose_trial`) refuses a try or keep with `TrialRefusal::Incompatible`
+after its other rules; `arm_trial` and `promote_trial` answer `Invalid`
+(after the record's own rules, so their earlier answers stand);
+`system_to_serve` answers `SystemError::Incompatible` for the start's
+trial; `system_to_serve_again` for a latched system in the role `Trial`.
+These now take `&mut self` (the check reads the tree). *At boot*
+(user-std/kurafsd/src/system.rs) an incompatible consumed trial is treated
+like a missing or unusable one, 6L-2b's unseen ruling 6: the same start
+serves and latches the default, logs `trial not served: the trial system
+was not made for this system: <why>; serving the default system`, and the
+trial stays consumed (not booted again; `keep` refuses it, `discard`
+drops it). *Wire* (changes, stage 6 unmerged, so `MAINTENANCE_VERSION`
+stays): each `Row::Systems` row gains one byte after its flags,
+`SystemCheck` (0 not checked, 1 compatible, 2–8 the seven reasons), strict:
+any other byte, or a check that disagrees with the row (not checked
+exactly when the row is the default or unusable), is `BAD_MESSAGE`; and a
+new status `INCOMPATIBLE` (−115) answers a refused `system-try` or
+`system-keep` before any box. *Serve*
+(crates/sumi-kurafs-serve/src/management/maintenance/system.rs)
+`refusal_status` and `system_check`; *`kura`*
+(user-std/tools/src/bin/kura/system.rs) prints each refused system's
+reason in the list (`not made for this system, cannot be tried: it was
+built for another architecture`, and a started incompatible trial as
+`trial, started: discard it`) and one line for each `INCOMPATIBLE`. The
+6L-2, 6L-2b, 6L-3 and 6L-4 fixtures now give their staged systems a
+manifest (engine, the 6L-4 rewind tests' TRY and NEXT, serve, `kurafsd`
+system and rescue tests, xtask `kura::system_tests::next_list`); 6L-4's
+expectations are unchanged. *xtask* (xtask/src/image.rs,
+`system_manifest`) adds `etc/system` = `SystemManifest::for_arch(guest
+arch).encode()`, mode 0644, right after `etc/image` in `sys_files_for`,
+which builds every `sys` list, x86 and ARM (the pressure image appends
+to one), so `make_image`, `refresh_sys`, `sync_sys` and `stage_system`
+write it; a run disk made before gets it in `sys` at its next refresh.
+`Pool::compatibility` is public so the host can ask it. The guest's
+`stdfs` check of `/sys/etc` now expects `system` and its header and arch
+line. Tests: `sumi-kurafs` `pool::compat::tests` (8: the
+manifest's one form; the judgement on every rule; a compatible system
+listed, tried, armed, started and kept; a wrong architecture refused in
+the list, the try, the arming and a read-only open; a wrong architecture
+never served at a start or a restart nor kept, discard allowed; unknown
+and missing feature bits and another format refused; seven kinds of
+missing or malformed manifest refused; a manifest under a damaged node
+`Unreadable`); `sumi-kurafs-serve`
+`an_incompatible_system_is_listed_with_why_and_refused_before_any_box`;
+`sumi-proto` `kura::tests::system` (the byte pinned, every byte value,
+every contradiction) and `INCOMPATIBLE` distinct; `kurafsd`
+`an_incompatible_trial_falls_back_to_the_default_and_records_it` (a wrong
+architecture and no manifest: the default served and latched, the trial
+consumed, a restart and the next boot serving the default); `kura` list
+reasons and refusal lines; xtask
+`image::tests::each_architecture_s_sys_holds_its_exact_system_manifest`
+(each guest's list holds `etc/system` once, mode 0644, with the exact
+bytes) and `every_build_with_sys_has_one`, and
+`kura::system_tests::a_staged_build_carries_its_manifest_and_passes_the_engine_s_check`
+(a system staged from the host architecture's build list passes
+`Pool::compatibility`, is listed compatible, armed, consumed and served;
+the other architecture's is refused as `Arch`; the made `sys` of the test
+list, with no manifest, as `NoManifest`). Mutants: below. Not built: account and service
+schema checks and irreversible-migration refusal (no versions exist);
+a check of the default (never checked); no guest run (the
+`stdfs` change included).
+
+### Rulings the owner has not yet seen (6L-3b)
+
+Made while building 6L-3b; each is in the code and the tests, and each can
+change:
+
+1. **The manifest is a file in the sealed tree**, `etc/system`, not a pool
+   or volume record, so no feature bit and no format change (Q10 not
+   touched), and it is sealed with the system it describes. `etc/image`
+   is left as it is (`stdfs` checks its exact line).
+2. **Exact match, both ways.** The candidate's format must equal this
+   engine's and the pool's; its declared bits must all be known to this
+   engine; and it must read every bit the pool requires or carries now.
+   So a system built by a newer engine (a later format or a new bit) is
+   refused as well as an older one: "can read" is read as "the running
+   engine reads everything the system will use, and the system reads
+   everything the pool holds". A newer format will need a migration rule
+   of its own.
+3. **Unknown means refused.** No manifest, an unreadable one and a
+   malformed one (a later manifest version included) are three refusals,
+   never compatible. **Systems sealed before 6L-3b** have no manifest and
+   cannot be tried or kept; as default they still boot. xtask writes a
+   manifest into every build since 6L-3b, so this is every system staged
+   before it.
+4. **The default is never checked**, nor `set_default_system`: the default
+   is the system that was made or kept, and refusing it would stop a boot
+   the owner's ruling does not address. A keep is checked, so an
+   incompatible trial cannot become an unchecked default.
+5. **An incompatible trial at boot is a failed trial** (6L-2b unseen
+   ruling 6): the default is served in the same start and latched, and the
+   trial stays consumed, so it is not booted again and keep refuses it.
+   A restart re-checks only a latched trial; a latched retained or default
+   system is not checked again (it was checked, or never needed it), and a
+   latched trial that fails the check on a restart serves nothing, as
+   6L-2b's restart rule does for any unusable latched system. That can
+   happen even though the first start passed it: the check compares the
+   trial against the pool's current ro_compat bits, which the running
+   engine may set during the boot (snapshots, scrub, timing), so a trial
+   whose manifest lacks such a bit would serve no `/sys` on a restart in
+   that boot; the next boot serves the default. No build today makes such
+   a trial, since every manifest declares all the bits its engine knows.
+6. **"This system" is the running storage engine**, which on Sumi is the
+   boot module's `kurafsd` (it serves `kura system` and makes the start's
+   choice); the rest of the boot module is not checked. Checking it
+   would mean the kernel and its system call ABI, the supervisor and the
+   other boot-module programs against the trial's userland (its `std`, C
+   library and services), which needs an ABI version the kernel and every
+   build declare and a rule for what each side may require of the other;
+   none exists yet. Every system today is built from one tree with the
+   boot module it runs under, and a failed trial returns to the default
+   at the next boot, so this step leaves it out; the K-L1 and K-L2 gaps
+   and the format spec's "Not covered" say so.
+7. **Refusal order.** The compatibility refusal comes after every earlier
+   rule (no record, no default, unsaved changes, the default, an armed
+   trial, no such or an unusable system), so answers that existed before
+   are unchanged; `arm_trial` and `promote_trial` answer `Invalid`.
+8. **The list marks why**: one byte per row, not checked exactly for the
+   default and for unusable systems; `kura` prints the reason and does not
+   offer `keep` for an incompatible started trial.
+9. **A new status**, `INCOMPATIBLE` (−115), not `DAMAGED` or `UNSUPPORTED`:
+   the system is sound and the pool supported, and the CLI needs to say
+   "kura system list says why".
+10. **Account and service schemas and irreversible migrations are not
+    checked** (nothing records their versions, and no migration says
+    whether it can be undone); the K-L1 and K-L2 gaps say so.
+11. **Every build carries the manifest**, the default `sys` included
+    (harmless: the default is never checked, and a `sys` that is later a
+    retained system can then be tried again); a run disk made before
+    6L-3b gets it in `sys` at its next host refresh, while a system
+    already staged keeps none. The engine's `Pool::compatibility` is
+    public, a read-only check the host tests ask.
+12. **The guest's `stdfs` check expects `/sys/etc/system`** and checks
+    only its header and arch line (the engine checks the rest).
+
+Mutants (34 written, 33 fail at least one of the tests above): engine
+E1 the architecture not judged, E2 the format not judged, E3 the pool's
+format ignored, E4 the engine's format ignored, E5 unknown incompat bits
+accepted, E6 unknown ro_compat bits accepted, E7 the pool's incompat bits
+not required, E8 its ro_compat bits not required, E9 a manifest decoded
+without the canonical round trip, E10 an `etc` that is no directory
+called unreadable, E11 a read error called no manifest, E13
+`system_to_serve` serving an incompatible trial, E14 a restart checking no
+role, E15 a restart checking every role, E16 `trial_refusal` without the
+check, E17 a keep previewed without it, E18 a try previewed without it,
+E19 the list marking every system compatible, E20 the list checking the
+default, E21 `arm_trial` without the check, E22 `promote_trial` without
+it; `kurafsd` K1 no fallback for an incompatible trial; serve S1
+`DAMAGED` for an incompatible system, S2 a wrong architecture's row byte
+`Compatible`; wire P1 the check-versus-row rule dropped, P2 an unknown
+check byte read as not checked; `kura` C1 no line for a refused try, C2
+the list not saying why, C3 `keep` still offered for an incompatible
+started trial; xtask X1 the staged fixture without a manifest, X2 the
+build list without it, X3 the ARM manifest written as x86, X4 its mode
+0o755. E4, E15 and
+a first E10 (a missing manifest called unreadable, which showed the
+`NotFound` arm unreachable, so it was removed) survived the first run and
+are killed by tests added after it. Equivalent: E12, the kind check
+dropped, since a directory's size is 0 and so reads as an empty, malformed
+manifest anyway.
 
 **6L-2b (kurafsd, init, built).** `kurafsd` serves the system the
 installation record selects instead of the volume named `sys` (K-L2,

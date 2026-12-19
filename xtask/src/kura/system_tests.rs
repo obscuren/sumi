@@ -50,7 +50,9 @@ fn made(name: &str) -> PathBuf {
     p
 }
 
-/// [`sys_list`] changed: one file rewritten, one gone, one new.
+/// [`sys_list`] changed: one file rewritten, one gone, one new, and a system manifest this
+/// host's engine accepts as a trial (6L-3b: a build's own list has it from
+/// `image::sys_files_for`; [`sys_list`] stands for a disk made before it).
 fn next_list() -> Vec<SysFile> {
     let mut files: Vec<SysFile> = sys_list()
         .into_iter()
@@ -62,6 +64,12 @@ fn next_list() -> Vec<SysFile> {
         .unwrap()
         .data = b"sumi system image 2\n".to_vec();
     files.push(sys_file("share/new/file", 0o644, &bytes(7000, 9)));
+    let manifest = sumi_kurafs::SystemManifest::for_arch(sumi_kurafs::SystemArch::this().unwrap());
+    files.push(sys_file(
+        sumi_kurafs::format::system::MANIFEST_PATH,
+        0o644,
+        manifest.encode().as_bytes(),
+    ));
     files
 }
 
@@ -107,6 +115,64 @@ fn staging_leaves_the_default_its_bytes_and_every_volume_unchanged() {
     assert_ne!(again.uuid, staged.uuid);
     let mut pool = open_pool(&p, Mode::ReadWrite).unwrap();
     pool.arm_trial(staged.uuid).unwrap();
+    drop(pool);
+    assert!(check_image(&p).unwrap().is_clean());
+    std::fs::remove_file(&p).unwrap();
+}
+
+/// KuraFS 6L-3b: a system staged from a build's own `/sys` list carries the build's system
+/// manifest, so the engine offers, arms and boots it as a trial where the engine runs on the
+/// build's architecture (this host's, here) and refuses the other architecture's by name.
+/// The `sys` of a made disk (from [`sys_list`], no manifest) is refused as having none.
+#[test]
+fn a_staged_build_carries_its_manifest_and_passes_the_engine_s_check() {
+    use crate::guest::Guest;
+    use sumi_kurafs::{Compatibility, Incompatibility, SystemArch, TrialChoice};
+    let p = made("manifest");
+    let host = match SystemArch::this().unwrap() {
+        SystemArch::X86_64 => Guest::X86,
+        SystemArch::Aarch64 => Guest::Arm,
+    };
+    let other = match host {
+        Guest::X86 => Guest::Arm,
+        Guest::Arm => Guest::X86,
+    };
+    let built = |guest| crate::image::sys_files_for(&[], &[], None, guest).unwrap();
+    let ours = stage_system(&p, &built(host), 3_000_000_000).unwrap();
+    let theirs = stage_system(&p, &built(other), 4_000_000_000).unwrap();
+    assert_volume_is(&p, &ours.name, &built(host));
+    let mut pool = open_pool(&p, Mode::ReadWrite).unwrap();
+    let vol = pool.volume(&ours.name).unwrap().unwrap();
+    assert_eq!(pool.compatibility(vol), Ok(()));
+    let wrong = match other {
+        Guest::X86 => SystemArch::X86_64,
+        Guest::Arm => SystemArch::Aarch64,
+    };
+    let vol = pool.volume(&theirs.name).unwrap().unwrap();
+    assert_eq!(pool.compatibility(vol), Err(Incompatibility::Arch(wrong)));
+    let sys = pool.volume("sys").unwrap().unwrap();
+    assert_eq!(pool.compatibility(sys), Err(Incompatibility::NoManifest));
+    let listed = |pool: &mut KuraPool, uuid| {
+        pool.systems()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.uuid == uuid)
+            .unwrap()
+            .compatibility
+    };
+    assert_eq!(listed(&mut pool, ours.uuid), Compatibility::Compatible);
+    assert_eq!(
+        listed(&mut pool, theirs.uuid),
+        Compatibility::Incompatible(Incompatibility::Arch(wrong))
+    );
+    assert!(pool.trial_refusal(TrialChoice::Try(theirs.uuid)).is_some());
+    assert_eq!(pool.trial_refusal(TrialChoice::Try(ours.uuid)), None);
+    pool.arm_trial(ours.uuid).unwrap();
+    let started = pool.consume_trial().unwrap().unwrap();
+    assert_eq!(
+        pool.system_to_serve(Some(&started)).unwrap().uuid,
+        ours.uuid
+    );
     drop(pool);
     assert!(check_image(&p).unwrap().is_clean());
     std::fs::remove_file(&p).unwrap();

@@ -17,6 +17,13 @@
 //! `..` components, a request does not); a count of the rest only when the
 //! row is full. A flag byte other than those defined is
 //! [`BAD_MESSAGE`](super::BAD_MESSAGE).
+//!
+//! Each row also carries what the trial compatibility check found
+//! ([`SystemCheck`], KuraFS 6L-3b, owner ruling 2026-12-19): not checked
+//! exactly for the default and for a system that is not usable, else
+//! compatible or the reason it is refused; any other byte, or a check that
+//! contradicts the row, is `BAD_MESSAGE`. A try or keep the check refuses
+//! answers [`INCOMPATIBLE`](crate::INCOMPATIBLE) before any box.
 use super::{BAD_MESSAGE, Id, Reader, Status, String, Vec, Writer, component, id};
 
 /// The most systems one answer lists. The default and the trial come first.
@@ -34,6 +41,54 @@ pub enum SystemTrial {
     Consumed,
 }
 
+/// What the trial compatibility check found for one system (6L-3b): the
+/// engine's `Compatibility`, one byte on the wire.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SystemCheck {
+    /// 0: the default system, or one that is not usable.
+    NotChecked = 0,
+    /// 1: it can be tried and kept.
+    Compatible = 1,
+    /// 2: it carries no system manifest (sealed before 6L-3b).
+    NoManifest = 2,
+    /// 3: its manifest cannot be read.
+    Unreadable = 3,
+    /// 4: its manifest is not one this system understands.
+    Malformed = 4,
+    /// 5: built for another architecture.
+    Arch = 5,
+    /// 6: built for another pool format revision.
+    Format = 6,
+    /// 7: it uses pool features this system cannot read.
+    UnknownFeatures = 7,
+    /// 8: it cannot read pool features this pool carries.
+    MissingFeatures = 8,
+}
+
+impl SystemCheck {
+    const ALL: [SystemCheck; 9] = [
+        SystemCheck::NotChecked,
+        SystemCheck::Compatible,
+        SystemCheck::NoManifest,
+        SystemCheck::Unreadable,
+        SystemCheck::Malformed,
+        SystemCheck::Arch,
+        SystemCheck::Format,
+        SystemCheck::UnknownFeatures,
+        SystemCheck::MissingFeatures,
+    ];
+
+    /// The check a byte names, else `None`.
+    pub fn from_byte(b: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(b)).copied()
+    }
+
+    /// Whether it refuses a try or keep.
+    pub fn refuses(self) -> bool {
+        !matches!(self, SystemCheck::NotChecked | SystemCheck::Compatible)
+    }
+}
+
 /// One system: its volume name, uuid and what the record says of it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SystemRow {
@@ -46,6 +101,9 @@ pub struct SystemRow {
     pub trial: SystemTrial,
     /// One committed, attached sealed volume: it can be served or tried.
     pub usable: bool,
+    /// The compatibility check: `NotChecked` exactly when `default` or not
+    /// `usable` (6L-3b).
+    pub check: SystemCheck,
 }
 
 const DEFAULT: u8 = 1;
@@ -79,7 +137,9 @@ fn valid(systems: &[SystemRow], more: u32) -> Result<(), Status> {
         return Err(BAD_MESSAGE);
     }
     for (i, s) in systems.iter().enumerate() {
+        let unchecked = s.default || !s.usable;
         if s.uuid == [0; 16]
+            || unchecked != (s.check == SystemCheck::NotChecked)
             || s.default && s.trial != SystemTrial::None
             || !s.name.is_empty() && !row_carries(&s.name)
             || systems[..i].iter().any(|t| t.uuid == s.uuid)
@@ -105,6 +165,7 @@ pub(super) fn write(w: &mut Writer<'_>, systems: &[SystemRow], more: u32) -> Res
         let default = if s.default { DEFAULT } else { 0 };
         let usable = if s.usable { USABLE } else { 0 };
         w.u8(default | trial | usable)?;
+        w.u8(s.check as u8)?;
     }
     Ok(())
 }
@@ -129,12 +190,14 @@ pub(super) fn read(r: &mut Reader<'_>) -> Result<(Vec<SystemRow>, u32), Status> 
         if flags & !(DEFAULT | ARMED | CONSUMED | USABLE) != 0 {
             return Err(BAD_MESSAGE);
         }
+        let check = SystemCheck::from_byte(r.u8()?).ok_or(BAD_MESSAGE)?;
         systems.push(SystemRow {
             name,
             uuid,
             default: flags & DEFAULT != 0,
             trial,
             usable: flags & USABLE != 0,
+            check,
         });
     }
     valid(&systems, more)?;

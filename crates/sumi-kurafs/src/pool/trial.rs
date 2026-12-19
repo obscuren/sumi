@@ -21,13 +21,15 @@
 //! The serve operations (`kura system`) and the rescue menu (6J-7) both call
 //! these. Each change is one record change in K-L1's write order.
 //!
-//! Not checked: whether a system is compatible with this boot module,
-//! architecture, storage format and account and service schemas (recovery
-//! spec "Trial system"; unseen 6L-3 ruling 7). A sealed volume carries no
-//! such information today, so any committed, attached sealed volume other
-//! than the default can be tried. The start (6L-2b's hook) falls back to
-//! the default only when the trial is `Missing` or `Unusable`; an
-//! incompatible but usable trial is booted.
+//! Compatibility (6L-3b, owner ruling 2026-12-19, which superseded 6L-3's
+//! unseen ruling 7): a system is offered, tried and kept only if
+//! [`Pool::compatibility`] accepts it (its architecture, the pool format
+//! revision and the feature bits, from the manifest in its tree); the list
+//! marks every other system other than the default as refused, with why;
+//! and the start falls back to the default for an incompatible trial as for
+//! a missing or unusable one. Not covered: account and service schemas and
+//! irreversible migrations, which have no version to compare yet.
+use super::compat::{Compatibility, Incompatibility};
 use super::system::Fault;
 use super::{Disk, Error, Pool};
 use crate::VolId;
@@ -60,6 +62,10 @@ pub struct SystemEntry {
     /// Whether it can be served or tried: the one live, committed, attached
     /// sealed volume with this uuid (6L-2, `system_to_serve`).
     pub usable: bool,
+    /// Whether this system can try it (6L-3b, [`Pool::compatibility`]):
+    /// checked for every usable system other than the default, else
+    /// `NotChecked`.
+    pub compatibility: Compatibility,
 }
 
 /// One of the operator's choices ([`Pool::choose_trial`]).
@@ -94,6 +100,9 @@ pub enum TrialRefusal {
     IsDefault(Guid),
     /// Try: this trial is armed already; discard it first.
     AlreadyArmed(Guid),
+    /// Try or keep: the system is not compatible with this system and pool
+    /// (6L-3b, owner ruling 2026-12-19).
+    Incompatible(Guid, Incompatibility),
     /// Keep or discard: there is no trial.
     NoTrial,
     /// Keep: this trial is armed and no start has tried it yet.
@@ -105,6 +114,13 @@ pub enum TrialRefusal {
 impl core::fmt::Display for TrialRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            TrialRefusal::Incompatible(_, why) => {
+                return write!(
+                    f,
+                    "the system was not made for this system, so it cannot be tried or kept: \
+                     {why}"
+                );
+            }
             TrialRefusal::NoRecord => "the pool has no installation record",
             TrialRefusal::NoDefault => {
                 "the pool's installation record names no default system, so it serves nothing \
@@ -144,8 +160,10 @@ pub enum TrialError {
 impl<D: Disk> Pool<D> {
     /// The systems this pool keeps: one entry per uuid, for every live sealed
     /// volume and every system the record names. The default first, then the
-    /// trial, then the rest by volume name. Reads nothing from the disk.
-    pub fn systems(&self) -> Result<Vec<SystemEntry>, Error> {
+    /// trial, then the rest by volume name. Writes nothing; reads from the
+    /// disk the manifest of every usable system other than the default
+    /// (`compatibility`, 6L-3b).
+    pub fn systems(&mut self) -> Result<Vec<SystemEntry>, Error> {
         self.usable()?;
         let record = self.install;
         let default = record.and_then(|r| r.default_system);
@@ -184,7 +202,16 @@ impl<D: Disk> Pool<D> {
                 default: default == Some(uuid),
                 trial: trial.filter(|(t, _)| *t == uuid).map(|(_, m)| m),
                 usable: self.system_volume(uuid).is_ok(),
+                compatibility: Compatibility::NotChecked,
             });
+        }
+        for entry in &mut out {
+            if let (false, Ok(vol)) = (entry.default, self.system_volume(entry.uuid)) {
+                entry.compatibility = match self.compatibility(vol) {
+                    Ok(()) => Compatibility::Compatible,
+                    Err(why) => Compatibility::Incompatible(why),
+                };
+            }
         }
         Ok(out)
     }
@@ -193,13 +220,18 @@ impl<D: Disk> Pool<D> {
     /// if the record allows it. The rescue menu shows each refusal next to
     /// its disabled choice. It does not check the mode, so a read-only pool
     /// previews what a writable one would do; [`Pool::choose_trial`] answers
-    /// `ReadOnly` there. Reads nothing from the disk.
-    pub fn trial_refusal(&self, choice: TrialChoice) -> Option<TrialRefusal> {
+    /// `ReadOnly` there. A try or keep of a usable system is refused last if
+    /// it is not compatible (6L-3b). Writes nothing; reads from the disk
+    /// only that system's manifest.
+    pub fn trial_refusal(&mut self, choice: TrialChoice) -> Option<TrialRefusal> {
         let Some(record) = self.install else {
             return Some(TrialRefusal::NoRecord);
         };
-        let volume = |uuid| match self.system_volume(uuid) {
-            Ok(_) => None,
+        let volume = |p: &mut Self, uuid| match p.system_volume(uuid) {
+            Ok(vol) => p
+                .compatibility(vol)
+                .err()
+                .map(|why| TrialRefusal::Incompatible(uuid, why)),
             Err(Fault::Missing) => Some(TrialRefusal::NoSuchSystem(uuid)),
             Err(Fault::Unusable) => Some(TrialRefusal::Unusable(uuid)),
         };
@@ -217,13 +249,13 @@ impl<D: Disk> Pool<D> {
                 if let TrialState::Armed(armed) = trial {
                     return Some(TrialRefusal::AlreadyArmed(armed));
                 }
-                volume(uuid)
+                volume(self, uuid)
             }
             (TrialChoice::Keep | TrialChoice::Discard, TrialState::None) => {
                 Some(TrialRefusal::NoTrial)
             }
             (TrialChoice::Keep, TrialState::Armed(armed)) => Some(TrialRefusal::NotStarted(armed)),
-            (TrialChoice::Keep, TrialState::Consumed(trial)) => volume(trial),
+            (TrialChoice::Keep, TrialState::Consumed(trial)) => volume(self, trial),
             (TrialChoice::Discard, _) => None,
         }
     }

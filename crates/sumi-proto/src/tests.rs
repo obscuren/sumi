@@ -763,6 +763,7 @@ fn cross_device_is_its_own_status() {
     assert_eq!(crate::CROSS_DEVICE, -112);
     assert_eq!(crate::HAS_HISTORY, -113);
     assert_eq!(crate::DAMAGED, -114);
+    assert_eq!(crate::INCOMPATIBLE, -115);
     let others = [
         crate::OK,
         crate::NOT_FOUND,
@@ -778,11 +779,14 @@ fn cross_device_is_its_own_status() {
         crate::NOT_EMPTY,
         crate::CANCELLED,
     ];
-    assert!(
-        others
-            .iter()
-            .all(|&s| s != crate::CROSS_DEVICE && s != crate::HAS_HISTORY && s != crate::DAMAGED)
-    );
+    let own = [
+        crate::CROSS_DEVICE,
+        crate::HAS_HISTORY,
+        crate::DAMAGED,
+        crate::INCOMPATIBLE,
+    ];
+    assert!(others.iter().all(|s| !own.contains(s)));
+    assert!(own.iter().enumerate().all(|(i, s)| !own[..i].contains(s)));
     assert_eq!(dir::CREATE_MODE_BITS, 0o777);
 }
 

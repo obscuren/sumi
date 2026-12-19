@@ -39,6 +39,18 @@ fn options(install_uuid: Guid) -> FormatOptions {
     }
 }
 
+/// A sealed system volume holding a manifest this system can try (6L-3b).
+fn sealed(p: &mut P, name: &str, uuid: Guid) {
+    let vol = p
+        .create_volume(name, uuid, VolumeKind::Sealed, ROOT, 1)
+        .unwrap();
+    crate::pool::compat::put_manifest(
+        p,
+        vol,
+        crate::pool::compat::this_manifest().encode().as_bytes(),
+    );
+}
+
 fn fresh() -> P {
     Pool::format(SimDisk::new(MIN_POOL_BYTES), &options(INSTALL)).unwrap()
 }
@@ -46,10 +58,8 @@ fn fresh() -> P {
 /// Two committed sealed systems (commit 1), `SYS` the default (generation 2).
 fn systems() -> P {
     let mut p = fresh();
-    p.create_volume("sys", SYS, VolumeKind::Sealed, ROOT, 1)
-        .unwrap();
-    p.create_volume("sys-next", TRY, VolumeKind::Sealed, ROOT, 1)
-        .unwrap();
+    sealed(&mut p, "sys", SYS);
+    sealed(&mut p, "sys-next", TRY);
     assert_eq!(p.commit(S), Ok(1));
     p.set_default_system(SYS).unwrap();
     p
@@ -456,8 +466,7 @@ fn a_changed_copy_guard_or_exhausted_generation_refuses_before_writing() {
 #[test]
 fn trial_and_default_rules_refuse_without_writing() {
     let mut p = fresh();
-    p.create_volume("sys", SYS, VolumeKind::Sealed, ROOT, 1)
-        .unwrap();
+    sealed(&mut p, "sys", SYS);
     p.create_volume("home", HOME, VolumeKind::File, ROOT, 1)
         .unwrap();
     assert_eq!(p.set_default_system(SYS), Err(Error::Busy));
@@ -470,8 +479,7 @@ fn trial_and_default_rules_refuse_without_writing() {
     assert_eq!(p.promote_trial(), Err(Error::Invalid));
     assert_eq!(consume(&mut p), Ok(None));
     assert_eq!(writes(p.disk_mut()), 0);
-    p.create_volume("sys-next", TRY, VolumeKind::Sealed, ROOT, 1)
-        .unwrap();
+    sealed(&mut p, "sys-next", TRY);
     p.commit(2 * S).unwrap();
     p.set_default_system(SYS).unwrap();
     p.disk_mut().start_attempts();

@@ -147,6 +147,8 @@ fn system_requests_refuse_every_spare_or_unbound_field() {
     assert!(system_name("sys") && system_name(STAGED));
 }
 
+/// A row whose check is the one its flags allow: not checked for the
+/// default or an unusable system, else compatible.
 fn row(name: &str, uuid: u8, default: bool, trial: SystemTrial, usable: bool) -> SystemRow {
     SystemRow {
         name: name.into(),
@@ -154,6 +156,15 @@ fn row(name: &str, uuid: u8, default: bool, trial: SystemTrial, usable: bool) ->
         default,
         trial,
         usable,
+        check: checked(default, usable),
+    }
+}
+
+fn checked(default: bool, usable: bool) -> SystemCheck {
+    if default || !usable {
+        SystemCheck::NotChecked
+    } else {
+        SystemCheck::Compatible
     }
 }
 
@@ -166,9 +177,11 @@ fn page(systems: Vec<SystemRow>, more: u32) -> Page {
 }
 
 fn listed() -> Vec<SystemRow> {
+    let mut started = row(STAGED, 2, false, SystemTrial::Consumed, true);
+    started.check = SystemCheck::Arch;
     alloc::vec![
         row("sys", 1, true, SystemTrial::None, true),
-        row(STAGED, 2, false, SystemTrial::Consumed, true),
+        started,
         row("system/old", 3, false, SystemTrial::None, false),
     ]
 }
@@ -180,7 +193,7 @@ fn the_systems_row_round_trips_with_pinned_bytes() {
     let n = p.encode(&mut b).unwrap();
     assert_eq!(Page::decode(&b[..n]), Ok(p.clone()));
     // revision, next, tag 7, version 1, count, more, then per row: name,
-    // uuid, flags (1 default, 2 armed, 4 consumed, 8 usable).
+    // uuid, flags (1 default, 2 armed, 4 consumed, 8 usable), check (6L-3b).
     let body = &b[HEADER_LEN..n];
     assert_eq!(
         &body[..16],
@@ -190,8 +203,11 @@ fn the_systems_row_round_trips_with_pinned_bytes() {
     assert_eq!(&body[23..27], &[3, b's', b'y', b's']);
     assert_eq!(&body[27..43], &[1; 16]);
     assert_eq!(body[43], 1 | 8);
-    assert_eq!(body[44 + 1 + STAGED.len() + 16], 4 | 8);
-    assert_eq!(body[n - HEADER_LEN - 1], 0);
+    assert_eq!(body[44], 0, "the default is not checked");
+    assert_eq!(body[45 + 1 + STAGED.len() + 16], 4 | 8);
+    assert_eq!(body[45 + 1 + STAGED.len() + 17], 5, "another architecture");
+    assert_eq!(body[n - HEADER_LEN - 2], 0, "unusable");
+    assert_eq!(body[n - HEADER_LEN - 1], 0, "not checked");
     for end in 0..n {
         assert_eq!(Page::decode(&b[..end]), Err(BAD_MESSAGE));
     }
@@ -202,10 +218,43 @@ fn the_systems_row_round_trips_with_pinned_bytes() {
         let mut c = b;
         c[flags] = f;
         // Undefined bits, armed and consumed at once, and any trial bit (a
-        // second trial beside the consumed row below) are malformed.
-        let ok = f & !(1 | 8) == 0;
+        // second trial beside the consumed row below) are malformed, and so
+        // is a usable row that is not the default with its check unset.
+        let ok = f & !(1 | 8) == 0 && f != 8;
         assert_eq!(Page::decode(&c[..n]).is_ok(), ok, "flags {f:#x}");
     }
+    // Every check byte: defined ones on a usable, non-default row, and
+    // nothing but not checked on the default.
+    let started = HEADER_LEN + 45 + 1 + STAGED.len() + 17;
+    for byte in 0..=255u8 {
+        let mut c = b;
+        c[started] = byte;
+        assert_eq!(
+            Page::decode(&c[..n]).is_ok(),
+            (1..=8).contains(&byte),
+            "{byte}"
+        );
+        let mut c = b;
+        c[HEADER_LEN + 44] = byte;
+        assert_eq!(Page::decode(&c[..n]).is_ok(), byte == 0, "{byte}");
+    }
+    let all = [
+        SystemCheck::NotChecked,
+        SystemCheck::Compatible,
+        SystemCheck::NoManifest,
+        SystemCheck::Unreadable,
+        SystemCheck::Malformed,
+        SystemCheck::Arch,
+        SystemCheck::Format,
+        SystemCheck::UnknownFeatures,
+        SystemCheck::MissingFeatures,
+    ];
+    for (byte, check) in all.into_iter().enumerate() {
+        assert_eq!(check as usize, byte);
+        assert_eq!(SystemCheck::from_byte(byte as u8), Some(check));
+        assert_eq!(check.refuses(), byte >= 2);
+    }
+    assert_eq!(SystemCheck::from_byte(9), None);
     // Management only, never paginated, never another version.
     let mut c = b;
     c[HEADER_LEN + 17] = 2;
@@ -259,6 +308,19 @@ fn the_systems_row_refuses_every_contradiction() {
     let mut zero = listed();
     zero[2].uuid = [0; 16];
     bad(zero, 0);
+    // The check contradicting the row: a checked default or unusable
+    // system, an unchecked usable one (6L-3b).
+    for (at, check) in [
+        (0, SystemCheck::Compatible),
+        (0, SystemCheck::NoManifest),
+        (2, SystemCheck::Compatible),
+        (2, SystemCheck::Arch),
+        (1, SystemCheck::NotChecked),
+    ] {
+        let mut wrong = listed();
+        wrong[at].check = check;
+        bad(wrong, 0);
+    }
     for name in ["home/../x", "a//b", "/sys", &"a".repeat(65), "sp ace"] {
         let mut named = listed();
         named[2].name = name.into();
@@ -271,6 +333,7 @@ fn the_systems_row_refuses_every_contradiction() {
             let mut unnamed = listed();
             unnamed[at].name.clear();
             unnamed[at].usable = usable;
+            unnamed[at].check = checked(unnamed[at].default, usable);
             let ok = page(unnamed, 0);
             let mut b = [0; MAX];
             let n = ok.encode(&mut b).unwrap();

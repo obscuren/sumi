@@ -100,6 +100,10 @@ pub const HAS_HISTORY: Status = -113;
 /// The request would copy data with a copy quarantined as damaged (Kura protection): repair
 /// or scrub it first. It does not clear by waiting, unlike [`BUSY`].
 pub const DAMAGED: Status = -114;
+/// The thing named was not made for this system: a trial system whose architecture, pool
+/// format or feature bits this system cannot use, or that carries no manifest saying so (KuraFS
+/// 6L-3b, `kura system try` and `keep`). Waiting does not clear it.
+pub const INCOMPATIBLE: Status = -115;
 
 /// The status that passes the kernel error `e` through.
 pub const fn from_error(e: Error) -> Status {

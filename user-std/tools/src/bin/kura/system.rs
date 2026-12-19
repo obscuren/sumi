@@ -9,7 +9,9 @@
 //! takes one privd approval under `kura.maintenance` for the exact request
 //! (`maintenance::run`), and each ends with the systems as they now stand.
 //! Nothing detects that a trial started well: keeping it is the operator's
-//! explicit choice.
+//! explicit choice. Only a system made for this one can be tried or kept
+//! (KuraFS 6L-3b, owner ruling 2026-12-19): the list says why any other
+//! system is refused, and a refused `try` or `keep` says to look there.
 use sumi_proto::kura::{Op, Request, system_name};
 
 /// A system as the command line names it: `sys`, `system/HEX`, or a staged
@@ -50,9 +52,25 @@ pub(super) fn parse(args: &[String]) -> Option<Request> {
 
 #[cfg(any(test, target_os = "sumi"))]
 use sumi_proto::{
-    BUSY, DAMAGED, EXISTS, NOT_EMPTY, NOT_FOUND, UNSUPPORTED, from_error,
-    kura::{SystemRow, SystemTrial},
+    BUSY, DAMAGED, EXISTS, INCOMPATIBLE, NOT_EMPTY, NOT_FOUND, UNSUPPORTED, from_error,
+    kura::{SystemCheck, SystemRow, SystemTrial},
 };
+
+/// Why the compatibility check refuses a system, for the list (6L-3b), or
+/// `None` when it does not.
+#[cfg(any(test, target_os = "sumi"))]
+fn refused_because(check: SystemCheck) -> Option<&'static str> {
+    Some(match check {
+        SystemCheck::NotChecked | SystemCheck::Compatible => return None,
+        SystemCheck::NoManifest => "it has no system manifest (sealed before KuraFS 6L-3b)",
+        SystemCheck::Unreadable => "its system manifest cannot be read",
+        SystemCheck::Malformed => "its system manifest is not one this system understands",
+        SystemCheck::Arch => "it was built for another architecture",
+        SystemCheck::Format => "it was built for another pool format",
+        SystemCheck::UnknownFeatures => "it uses pool features this system cannot read",
+        SystemCheck::MissingFeatures => "it cannot read features this pool carries",
+    })
+}
 
 /// One line per system, then how many were not shown.
 #[cfg(any(test, target_os = "sumi"))]
@@ -63,22 +81,29 @@ pub(super) fn lines(systems: &[SystemRow], more: u32) -> Vec<String> {
     let mut out: Vec<String> = systems
         .iter()
         .map(|s| {
-            let mut what = Vec::new();
+            let mut what: Vec<String> = Vec::new();
             if s.default {
-                what.push("default");
+                what.push("default".into());
             }
+            let refused = refused_because(s.check);
             match s.trial {
                 SystemTrial::None => {}
                 SystemTrial::Armed => {
-                    what.push("trial, armed for the next start that consumes trials")
+                    what.push("trial, armed for the next start that consumes trials".into())
                 }
-                SystemTrial::Consumed => what.push("trial, started: keep or discard it"),
+                SystemTrial::Consumed if refused.is_some() => {
+                    what.push("trial, started: discard it".into())
+                }
+                SystemTrial::Consumed => what.push("trial, started: keep or discard it".into()),
             }
             if !s.usable {
-                what.push("not usable");
+                what.push("not usable".into());
             }
             if what.is_empty() {
-                what.push("retained");
+                what.push("retained".into());
+            }
+            if let Some(why) = refused {
+                what.push(format!("not made for this system, cannot be tried: {why}"));
             }
             let name = match (s.name.is_empty(), s.usable) {
                 (false, _) => &s.name,
@@ -133,11 +158,17 @@ pub(super) fn explain(q: &Request, status: sumi_proto::Status, after_box: bool) 
         (Op::SystemTry, DAMAGED) => format!(
             "{name} is not one committed, attached sealed volume, so it cannot be tried."
         ),
+        (Op::SystemTry, INCOMPATIBLE) => format!(
+            "{name} was not made for this system, so it cannot be tried. kura system list says why."
+        ),
         (Op::SystemKeep, NOT_FOUND) => {
             "There is no started trial to keep: a trial is kept after the start that tried it. An armed trial can be dropped with kura system discard.".into()
         }
         (Op::SystemKeep, DAMAGED) => {
             "The started trial is not one committed, attached sealed volume, so it cannot become the default. kura system discard drops it.".into()
+        }
+        (Op::SystemKeep, INCOMPATIBLE) => {
+            "The started trial was not made for this system, so it cannot become the default. kura system list says why; kura system discard drops it.".into()
         }
         (Op::SystemDiscard, NOT_FOUND) => "There is no trial to discard.".into(),
         (_, s) if s == from_error(sumi_abi::Error::AccessDenied) => {

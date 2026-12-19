@@ -488,6 +488,17 @@ fn rescue_sys_is_still_the_volume_named_sys() {
         let named = pool
             .create_volume("sys", [4; 16], VolumeKind::Sealed, owner(0, 0o755), NOW)
             .unwrap();
+        // A manifest this system can try, so `sys` can be armed (6L-3b).
+        let etc = pool
+            .create(named, ROOT_OBJ, b"etc", ObjKind::Dir, owner(0, 0o755), NOW)
+            .unwrap();
+        let manifest = pool
+            .create(named, etc, b"system", ObjKind::File, owner(0, 0o644), NOW)
+            .unwrap();
+        let this = sumi_kurafs::SystemArch::this().unwrap();
+        let bytes = sumi_kurafs::SystemManifest::for_arch(this).encode();
+        pool.write(named, manifest, 0, bytes.as_bytes(), NOW)
+            .unwrap();
         pool.create_volume(
             &sumi_kurafs::staged_system_name(&[5; 16]),
             [5; 16],

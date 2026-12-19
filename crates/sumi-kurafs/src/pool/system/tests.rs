@@ -4,6 +4,7 @@
 //! (disarmed trial, cleared consumed trial, refused target), through cuts.
 use super::*;
 use crate::format::install::Place;
+use crate::pool::compat::{put_manifest, this_manifest};
 use crate::sim::{Attempt, Rng, SimDisk};
 use crate::{BLOCK, DiskError, FormatOptions, MIN_POOL_BYTES, Mode, OpenError, Owner};
 use alloc::{format, vec::Vec};
@@ -43,9 +44,13 @@ fn copies() -> [u64; 2] {
     .unwrap()
 }
 
+/// A sealed system volume holding a manifest this system can try (6L-3b).
 fn sealed(p: &mut P, name: &str, uuid: Guid) -> VolId {
-    p.create_volume(name, uuid, VolumeKind::Sealed, ROOT, 1)
-        .unwrap()
+    let vol = p
+        .create_volume(name, uuid, VolumeKind::Sealed, ROOT, 1)
+        .unwrap();
+    put_manifest(p, vol, this_manifest().encode().as_bytes());
+    vol
 }
 
 /// `sys` (SYS) and the staged `system/b2…` (TRY), committed at 1; no default.
@@ -154,7 +159,7 @@ fn a_start_serves_its_own_trial_then_the_default_and_never_sys_by_name() {
     // The same answers on a read-only open, which writes nothing.
     let mut d = p.into_disk();
     d.start_attempts();
-    let ro = Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    let mut ro = Pool::open(&mut d, Mode::ReadOnly).unwrap();
     assert_eq!(
         ro.system_to_serve(started.as_ref()),
         served(SystemRole::Trial, TRY, tried)
@@ -297,7 +302,7 @@ fn without_a_default_nothing_is_served_not_even_sys() {
     // The same on a read-only open, at the newest root and an older one.
     let mut d = p.into_disk();
     for commit in [2, 1] {
-        let ro = Pool::open_at(&mut d, commit, Mode::ReadOnly).unwrap();
+        let mut ro = Pool::open_at(&mut d, commit, Mode::ReadOnly).unwrap();
         assert_eq!(ro.system_to_serve(None), Err(SystemError::NoDefault));
     }
     // Naming the default is what makes it servable.
@@ -444,7 +449,7 @@ fn a_token_kept_in_one_process_serves_its_trial_across_a_reopen() {
     // Reopened read-only, then writable: the record still says `Consumed`,
     // and the kept token still serves the trial.
     let mut d = p.into_disk();
-    let ro = Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    let mut ro = Pool::open(&mut d, Mode::ReadOnly).unwrap();
     assert_eq!(
         ro.system_to_serve(Some(&started)),
         served(SystemRole::Trial, TRY, tried)
@@ -469,7 +474,7 @@ fn a_token_kept_in_one_process_serves_its_trial_across_a_reopen() {
     );
     // Once the record no longer says `Consumed`, the token is refused.
     assert_eq!(p.promote_trial(), Ok(TRY));
-    let p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    let mut p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
     assert_eq!(
         p.system_to_serve(Some(&started)),
         Err(SystemError::NotTheTrial(TRY))
@@ -526,7 +531,7 @@ fn a_restart_serves_again_the_system_the_boot_started_with() {
     // The answers read and write nothing, on a read-only open too.
     let mut d = p.into_disk();
     d.start_attempts();
-    let ro = Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    let mut ro = Pool::open(&mut d, Mode::ReadOnly).unwrap();
     assert_eq!(
         ro.system_to_serve_again(TRY),
         served(SystemRole::Trial, TRY, tried)
@@ -795,7 +800,7 @@ fn a_rewind_to_a_root_without_the_default_is_refused_untouched() {
     assert_eq!(writes(&mut d), 0);
     assert_eq!(d.image(), &before[..]);
     // The preview of that root says why.
-    let ro = Pool::open_at(&mut d, 1, Mode::ReadOnly).unwrap();
+    let mut ro = Pool::open_at(&mut d, 1, Mode::ReadOnly).unwrap();
     assert_eq!(
         ro.system_to_serve(None),
         Err(SystemError::Missing {
@@ -896,7 +901,7 @@ fn a_rewind_to_a_root_with_an_unusable_default_is_refused_untouched() {
     assert_eq!(writes(&mut d), 0);
     assert_eq!(d.image(), &before[..]);
     // The preview of that root says why: the uuid is there, but no system.
-    let ro = Pool::open_at(&mut d, 1, Mode::ReadOnly).unwrap();
+    let mut ro = Pool::open_at(&mut d, 1, Mode::ReadOnly).unwrap();
     let unusable = SystemError::Unusable {
         role: SystemRole::Default,
         uuid: TRY,
@@ -1000,12 +1005,12 @@ fn the_rewind_preview_names_every_reason_the_open_refuses() {
         .unwrap();
     assert_eq!(p.commit(2 * S), Ok(2));
     let image = p.into_disk().image().to_vec();
-    let ro = Pool::open_at(SimDisk::from_image(image.clone()), 1, Mode::ReadOnly).unwrap();
+    let mut ro = Pool::open_at(SimDisk::from_image(image.clone()), 1, Mode::ReadOnly).unwrap();
     assert_eq!(ro.rewind_refusal(), None);
     assert_eq!(ro.system_to_serve(None), Err(SystemError::NoDefault));
-    let ro = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadOnly).unwrap();
+    let mut ro = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadOnly).unwrap();
     assert_eq!(ro.system_to_serve(None), Err(SystemError::NoDefault));
-    let rw = Pool::open_at(SimDisk::from_image(image), 1, Mode::ReadWrite).unwrap();
+    let mut rw = Pool::open_at(SimDisk::from_image(image), 1, Mode::ReadWrite).unwrap();
     assert_eq!(rw.last_commit(), 1);
     assert_eq!(rw.system_to_serve(None), Err(SystemError::NoDefault));
 }

@@ -223,11 +223,13 @@
 //! change fails the pool (`settled`). A failed pool's disk holds the last commit that returned
 //! `Ok`, or the one that failed if its slot went through: the owner reopens it.
 
+mod compat;
 mod install;
 mod replacement;
 mod rewind;
 mod system;
 mod trial;
+pub use compat::{Compatibility, Incompatibility};
 pub use install::read_install_record;
 pub(crate) use replacement::Charge;
 pub use rewind::{
@@ -290,7 +292,7 @@ pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO
 /// Bit 1 (stage 6L-1) says the pool keeps an installation record; a pool
 /// without it predates the record and is refused in every mode.
 pub(crate) const REQUIRED_INCOMPAT: u64 = if STAGE6 { 1 | INSTALL_INCOMPAT } else { 0 };
-const KNOWN_INCOMPAT: u64 = REQUIRED_INCOMPAT;
+pub(crate) const KNOWN_INCOMPAT: u64 = REQUIRED_INCOMPAT;
 
 /// The slots would be supported if every counting copy carried the
 /// installation bit, and none does: a revision 6 pool from before 6L-1.

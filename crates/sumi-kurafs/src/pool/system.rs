@@ -9,7 +9,9 @@
 //! a start serves is decided by the record's pointers alone, never by a name
 //! (owner ruling 2026-12-19, K-L2 ruling 10): a pool whose record names no
 //! default is not served at all ([`SystemError::NoDefault`]) and must be
-//! recreated ([`Pool::system_to_serve`]).
+//! recreated ([`Pool::system_to_serve`]). A trial is served only if it is
+//! compatible with this system and pool (6L-3b, owner ruling 2026-12-19,
+//! [`Pool::compatibility`]); the default is not checked.
 //!
 //! The selected systems are protected: `remove_volume` refuses the default,
 //! an armed or consumed trial, and, with no default set, the sealed `sys`
@@ -19,6 +21,7 @@
 //! [`Pool::reconcile_rewind`]; recovery spec "Selections across rewind"),
 //! and [`Pool::rewind_refusal`] previews a refusal on a read-only open of
 //! the target.
+use super::compat::Incompatibility;
 use super::{Disk, Error, Pool};
 use crate::format::history::Guid;
 use crate::format::install::{InstallRecord, TrialState};
@@ -162,6 +165,15 @@ pub enum SystemError {
     /// the newest durable root, is detached, or shares its uuid with
     /// another live volume.
     Unusable { role: SystemRole, uuid: Guid },
+    /// The pointer of `role` names one usable sealed volume whose system
+    /// is not compatible with this system and pool (6L-3b, owner ruling
+    /// 2026-12-19, [`Pool::compatibility`]): only a trial is checked, so
+    /// `role` is [`SystemRole::Trial`]. A start falls back to the default.
+    Incompatible {
+        role: SystemRole,
+        uuid: Guid,
+        why: Incompatibility,
+    },
     /// The record names no default system (owner ruling 2026-12-19): a disk
     /// made before 6L-2, or one cut between `make_image`'s commit and its
     /// `set_default_system`. Nothing is served from it, not `sys` by name
@@ -190,6 +202,11 @@ impl core::fmt::Display for SystemError {
             SystemError::Unusable { role: r, .. } => write!(
                 f,
                 "the {} system is not one committed, attached sealed volume",
+                role(r)
+            ),
+            SystemError::Incompatible { role: r, why, .. } => write!(
+                f,
+                "the {} system was not made for this system: {why}",
                 role(r)
             ),
             SystemError::NoDefault => f.write_str(
@@ -240,11 +257,34 @@ impl<D: Disk> Pool<D> {
         Ok(VolId(id))
     }
 
+    /// `uuid` as the system of `role`: the one usable sealed volume with it,
+    /// else `Missing` or `Unusable`.
+    fn pick(&self, role: SystemRole, uuid: Guid) -> Result<ServedSystem, SystemError> {
+        match self.system_volume(uuid) {
+            Ok(vol) => Ok(ServedSystem { role, uuid, vol }),
+            Err(Fault::Missing) => Err(SystemError::Missing { role, uuid }),
+            Err(Fault::Unusable) => Err(SystemError::Unusable { role, uuid }),
+        }
+    }
+
+    /// A trial picked by [`Pool::pick`], if this system can use it
+    /// ([`Pool::compatibility`]), else `Incompatible`.
+    fn compatible_trial(&mut self, served: ServedSystem) -> Result<ServedSystem, SystemError> {
+        self.compatibility(served.vol)
+            .map_err(|why| SystemError::Incompatible {
+                role: served.role,
+                uuid: served.uuid,
+                why,
+            })?;
+        Ok(served)
+    }
+
     /// The sealed system a start serves, in this order:
     ///
     /// 1. `started_trial`, the [`StartedTrial`] this start's `consume_trial`
     ///    gave, when it is some: it must still be the record's consumed
-    ///    trial (else `NotTheTrial`). A consumed trial is served only to the start
+    ///    trial (else `NotTheTrial`), and compatible with this system and
+    ///    pool (else `Incompatible`, 6L-3b). A consumed trial is served only to the start
     ///    that consumed it; a later start passes `None` and gets the default,
     ///    so a trial that is never promoted boots exactly once.
     /// 2. Else the record's default pointer.
@@ -260,29 +300,26 @@ impl<D: Disk> Pool<D> {
     /// sealed volume with that uuid; anything else is a typed error and no
     /// later rule is tried. A supervisor whose trial is refused may ask
     /// again with `None` for the default (the recovery spec's "a failed
-    /// trial returns to the previous safe default or recovery"). Reads
-    /// nothing from the disk and writes nothing; a read-only preview of an
+    /// trial returns to the previous safe default or recovery"). Writes
+    /// nothing; reads from the disk only a trial's manifest (6L-3b), not
+    /// for the default. A read-only preview of an
     /// older root answers for that root, so it shows whether a writable
     /// rewind there would keep its default ([`Pool::rewind_keeps_default`]).
     pub fn system_to_serve(
-        &self,
+        &mut self,
         started_trial: Option<&StartedTrial>,
     ) -> Result<ServedSystem, SystemError> {
         self.usable().map_err(SystemError::Pool)?;
         let record = self.install.ok_or(SystemError::NoRecord)?;
         let default = record.default_system.ok_or(SystemError::NoDefault)?;
-        let pick = |role, uuid| match self.system_volume(uuid) {
-            Ok(vol) => Ok(ServedSystem { role, uuid, vol }),
-            Err(Fault::Missing) => Err(SystemError::Missing { role, uuid }),
-            Err(Fault::Unusable) => Err(SystemError::Unusable { role, uuid }),
-        };
         if let Some(trial) = started_trial.map(StartedTrial::uuid) {
             if record.trial != TrialState::Consumed(trial) {
                 return Err(SystemError::NotTheTrial(trial));
             }
-            return pick(SystemRole::Trial, trial);
+            let served = self.pick(SystemRole::Trial, trial)?;
+            return self.compatible_trial(served);
         }
-        pick(SystemRole::Default, default)
+        self.pick(SystemRole::Default, default)
     }
 
     /// The system a restart of the storage service serves again within the
@@ -303,6 +340,15 @@ impl<D: Disk> Pool<D> {
     ///    boot (another default named, another trial armed), which takes
     ///    effect at the next boot, as a new selection does. Only homes are
     ///    removed while `kurafsd` runs, so a retained system stays in place.
+    /// 4. In the role [`SystemRole::Trial`] it must still be compatible with
+    ///    this system and pool (6L-3b), else `Incompatible`, with no
+    ///    fallback. The first start checked it before serving it, but this
+    ///    can still fail: its manifest changed since, or the running engine
+    ///    set a ro_compat bit on the pool during the boot (snapshots, scrub,
+    ///    timing) that the manifest does not declare (no build today makes
+    ///    such a trial: every manifest declares all known bits). A retained
+    ///    system is not checked again (it was the default, or a trial checked
+    ///    at the start).
     ///
     /// **This qualifies owner 6L-2 ruling 1 for restarts within one boot**
     /// (6L-2b's unseen ruling 10, the stage 6 plan): unlike
@@ -314,8 +360,8 @@ impl<D: Disk> Pool<D> {
     /// trial would boot again. `kurafsd` passes only what `init`'s boot latch
     /// holds, a memory object that only `init` makes, once per boot, never on
     /// disk, and lends writable to one start; nothing else may call this.
-    /// Reads nothing from the disk and writes nothing.
-    pub fn system_to_serve_again(&self, latched: Guid) -> Result<ServedSystem, SystemError> {
+    /// Writes nothing; reads from the disk only a trial's manifest.
+    pub fn system_to_serve_again(&mut self, latched: Guid) -> Result<ServedSystem, SystemError> {
         self.usable().map_err(SystemError::Pool)?;
         let record = self.install.ok_or(SystemError::NoRecord)?;
         let default = record.default_system.ok_or(SystemError::NoDefault)?;
@@ -326,21 +372,11 @@ impl<D: Disk> Pool<D> {
         } else {
             SystemRole::Retained
         };
-        match self.system_volume(latched) {
-            Ok(vol) => Ok(ServedSystem {
-                role,
-                uuid: latched,
-                vol,
-            }),
-            Err(Fault::Missing) => Err(SystemError::Missing {
-                role,
-                uuid: latched,
-            }),
-            Err(Fault::Unusable) => Err(SystemError::Unusable {
-                role,
-                uuid: latched,
-            }),
+        let served = self.pick(role, latched)?;
+        if role == SystemRole::Trial {
+            return self.compatible_trial(served);
         }
+        Ok(served)
     }
 
     /// The rewind preview (recovery spec "Whole-pool rewind": "Preview via

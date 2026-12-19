@@ -1,16 +1,52 @@
 //! `kura system` (6L-3): every request needs a `kura.maintenance` approval,
 //! whoever asks; try, keep and discard through approvals; typed refusals
-//! before any box; a record that moved after the box refuses the change.
-use super::super::system::refusal_status;
+//! before any box; a record that moved after the box refuses the change;
+//! and (6L-3b) each system's compatibility check in the list, an
+//! incompatible try or keep refused before any box.
+use super::super::system::{refusal_status, system_check};
 use super::*;
-use sumi_kurafs::{InstallRecord, NAMED_SYSTEM, TrialRefusal, TrialState, staged_system_name};
+use sumi_kurafs::{
+    Compatibility, Incompatibility, InstallRecord, NAMED_SYSTEM, SystemArch, SystemManifest,
+    TrialRefusal, TrialState, VolId, staged_system_name,
+};
 use sumi_proto::{
-    BUSY, DAMAGED, EXISTS, NOT_EMPTY, NOT_FOUND, UNSUPPORTED, from_error,
-    kura::{SYSTEMS_MAX, SystemRow, SystemTrial},
+    BUSY, DAMAGED, EXISTS, INCOMPATIBLE, NOT_EMPTY, NOT_FOUND, UNSUPPORTED, from_error,
+    kura::{SYSTEMS_MAX, SystemCheck, SystemRow, SystemTrial},
 };
 
 const SYS: [u8; 16] = [0xA1; 16];
 const TRY: [u8; 16] = [0xB2; 16];
+
+/// A manifest this system can try (6L-3b).
+fn compatible() -> String {
+    SystemManifest::for_arch(SystemArch::this().unwrap()).encode()
+}
+
+/// Put `bytes` as `vol`'s system manifest, `etc/system` (6L-3b).
+fn put_manifest(pool: &mut Pool<Device>, vol: VolId, bytes: &[u8]) {
+    let root = sumi_kurafs::ROOT_OBJ;
+    let etc = match pool.lookup(vol, root, b"etc").unwrap() {
+        Some(etc) => etc,
+        None => pool
+            .create(vol, root, b"etc", ObjKind::Dir, ROOT, NOW)
+            .unwrap(),
+    };
+    if pool.lookup(vol, etc, b"system").unwrap().is_some() {
+        pool.unlink(vol, etc, b"system", NOW).unwrap();
+    }
+    let file = pool
+        .create(vol, etc, b"system", ObjKind::File, ROOT, NOW)
+        .unwrap();
+    pool.write(vol, file, 0, bytes, NOW).unwrap();
+}
+
+/// A sealed system volume holding a compatible manifest.
+fn sealed(pool: &mut Pool<Device>, name: &str, uuid: [u8; 16]) {
+    let vol = pool
+        .create_volume(name, uuid, VolumeKind::Sealed, ROOT, NOW)
+        .unwrap();
+    put_manifest(pool, vol, compatible().as_bytes());
+}
 
 /// `sys` (the default) and one staged system, committed.
 fn systems(default: bool) -> (Fs<Device>, Device, String) {
@@ -27,10 +63,8 @@ fn systems(default: bool) -> (Fs<Device>, Device, String) {
     };
     let mut pool = Pool::format(disk.clone(), &opts).unwrap();
     let staged = staged_system_name(&TRY);
-    pool.create_volume(NAMED_SYSTEM, SYS, VolumeKind::Sealed, ROOT, NOW)
-        .unwrap();
-    pool.create_volume(&staged, TRY, VolumeKind::Sealed, ROOT, NOW)
-        .unwrap();
+    sealed(&mut pool, NAMED_SYSTEM, SYS);
+    sealed(&mut pool, &staged, TRY);
     pool.create_volume("home/test", [3; 16], VolumeKind::File, ROOT, NOW)
         .unwrap();
     pool.commit(NOW).unwrap();
@@ -68,6 +102,7 @@ fn rows(page: &Page) -> &[SystemRow] {
     systems
 }
 
+/// A usable system's row: the default not checked, any other compatible.
 fn row(name: &str, uuid: [u8; 16], default: bool, trial: SystemTrial) -> SystemRow {
     SystemRow {
         name: name.into(),
@@ -75,6 +110,11 @@ fn row(name: &str, uuid: [u8; 16], default: bool, trial: SystemTrial) -> SystemR
         default,
         trial,
         usable: true,
+        check: if default {
+            SystemCheck::NotChecked
+        } else {
+            SystemCheck::Compatible
+        },
     }
 }
 
@@ -241,6 +281,10 @@ fn refusals_are_typed_and_come_before_any_box() {
         (TrialRefusal::Unusable(TRY), DAMAGED),
         (TrialRefusal::IsDefault(SYS), EXISTS),
         (TrialRefusal::AlreadyArmed(TRY), NOT_EMPTY),
+        (
+            TrialRefusal::Incompatible(TRY, Incompatibility::NoManifest),
+            INCOMPATIBLE,
+        ),
     ] {
         assert_eq!(refusal_status(r), want, "{r:?}");
     }
@@ -300,8 +344,7 @@ fn named(names: [&str; 3]) -> (Fs<Device>, Device, [[u8; 16]; 3]) {
     let mut pool = Pool::format(disk.clone(), &opts).unwrap();
     let uuids = [SYS, TRY, [0xC3; 16]];
     for (name, uuid) in names.into_iter().zip(uuids) {
-        pool.create_volume(name, uuid, VolumeKind::Sealed, ROOT, NOW)
-            .unwrap();
+        sealed(&mut pool, name, uuid);
     }
     pool.create_volume("home/test", [3; 16], VolumeKind::File, ROOT, NOW)
         .unwrap();
@@ -446,4 +489,93 @@ fn a_change_approved_before_unsaved_changes_waits_for_the_commit() {
         fs.sync(NOW).unwrap();
     }
     assert_eq!(record(&fs).trial, TrialState::Consumed(TRY));
+}
+
+/// 6L-3b: the list carries each system's check, and a try or keep the
+/// check refuses is `INCOMPATIBLE` before any box, writing nothing.
+#[test]
+fn an_incompatible_system_is_listed_with_why_and_refused_before_any_box() {
+    let other = match SystemArch::this().unwrap() {
+        SystemArch::X86_64 => SystemArch::Aarch64,
+        SystemArch::Aarch64 => SystemArch::X86_64,
+    };
+    let wrong = SystemManifest::for_arch(other).encode();
+    let (mut fs, disk, staged) = systems(true);
+    let vol = fs.pool_mut().volume(&staged).unwrap().unwrap();
+    put_manifest(fs.pool_mut(), vol, wrong.as_bytes());
+    fs.sync(NOW).unwrap();
+    let page = execute(&mut fs, &list()).unwrap();
+    assert_eq!(
+        rows(&page),
+        [
+            row(NAMED_SYSTEM, SYS, true, SystemTrial::None),
+            SystemRow {
+                check: SystemCheck::Arch,
+                ..row(&staged, TRY, false, SystemTrial::None)
+            },
+        ]
+    );
+    let before = record(&fs);
+    disk.quiet();
+    let q = try_(&fs, &staged);
+    assert_eq!(fs.prepare(grant(&q), NOW, 0).map(|_| ()), Err(INCOMPATIBLE));
+    assert_eq!(disk.io().1, 0);
+    assert_eq!(record(&fs), before);
+    // A trial armed while compatible and changed since: started, then
+    // refused as a keep; a discard still drops it.
+    let (mut fs, _, staged) = systems(true);
+    applied(&mut fs, Op::SystemTry, &staged);
+    let vol = fs.pool_mut().volume(&staged).unwrap().unwrap();
+    put_manifest(fs.pool_mut(), vol, b"sumi system manifest 2\n");
+    fs.sync(NOW).unwrap();
+    fs.pool_mut().consume_trial().unwrap().unwrap();
+    let page = execute(&mut fs, &list()).unwrap();
+    assert_eq!(rows(&page)[1].check, SystemCheck::Malformed);
+    assert_eq!(rows(&page)[1].trial, SystemTrial::Consumed);
+    let q = change(&fs, Op::SystemKeep, "", 0);
+    assert_eq!(fs.prepare(grant(&q), NOW, 0).map(|_| ()), Err(INCOMPATIBLE));
+    let page = applied(&mut fs, Op::SystemDiscard, "");
+    assert_eq!(rows(&page)[1].trial, SystemTrial::None);
+    assert_eq!(record(&fs).default_system, Some(SYS));
+    // Every check the engine makes has its own byte.
+    for (c, want) in [
+        (Compatibility::NotChecked, SystemCheck::NotChecked),
+        (Compatibility::Compatible, SystemCheck::Compatible),
+        (
+            Compatibility::Incompatible(Incompatibility::NoManifest),
+            SystemCheck::NoManifest,
+        ),
+        (
+            Compatibility::Incompatible(Incompatibility::Unreadable),
+            SystemCheck::Unreadable,
+        ),
+        (
+            Compatibility::Incompatible(Incompatibility::Malformed),
+            SystemCheck::Malformed,
+        ),
+        (
+            Compatibility::Incompatible(Incompatibility::Arch(other)),
+            SystemCheck::Arch,
+        ),
+        (
+            Compatibility::Incompatible(Incompatibility::Format(7)),
+            SystemCheck::Format,
+        ),
+        (
+            Compatibility::Incompatible(Incompatibility::UnknownFeatures {
+                incompat: 4,
+                ro_compat: 0,
+            }),
+            SystemCheck::UnknownFeatures,
+        ),
+        (
+            Compatibility::Incompatible(Incompatibility::MissingFeatures {
+                incompat: 0,
+                ro_compat: 2,
+            }),
+            SystemCheck::MissingFeatures,
+        ),
+    ] {
+        assert_eq!(system_check(c), want, "{c:?}");
+    }
 }

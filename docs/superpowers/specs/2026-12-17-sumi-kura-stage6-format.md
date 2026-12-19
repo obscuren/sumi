@@ -879,6 +879,66 @@ armed trial, whenever it was armed (4); keeping a consumed trial whose
 system the root holds (5); and writing the record before the slots are
 dropped (6).
 
+### System manifest (6L-3b)
+
+Owner ruling 2026-12-19: a trial is offered or booted only when it is a
+sealed system for this architecture whose pool format and feature bits
+this system can read; others are refused with a clear message (invariant
+K-L2, "Compatibility"). A sealed volume recorded nothing of the kind
+(`etc/image` is the one fixed line `stdfs` checks), so each system says it
+in a file in its own tree, `etc/system` (`MANIFEST_PATH`,
+crates/sumi-kurafs/src/format/system.rs). It is a file, not a pool
+structure: no feature bit, no format change, and an older engine ignores
+it.
+
+The file is at most 128 bytes of UTF-8 text, five lines, each ended by one
+`\n`, in this order and with nothing else:
+
+```
+sumi system manifest 1
+arch x86_64
+format 00010006
+incompat 0000000000000003
+ro_compat 00000000000000fe
+```
+
+(the values are an example). `arch` is `x86_64` or `aarch64`; `format` is
+the pool format revision the system's engine reads, 8 lowercase hex
+digits; `incompat` and `ro_compat` are the pool feature bits that engine
+reads, 16 lowercase hex digits each. A manifest decodes only when its
+bytes are exactly the canonical encoding of what it says
+(`SystemManifest::decode`): another header (a later manifest version
+included), a missing, repeated, reordered or extra line, upper case, short
+or long digits, a missing final newline or more than 128 bytes is not a
+manifest. `SystemManifest::for_arch(arch)` is what a build of this engine
+writes.
+
+A system is compatible (`Pool::compatibility`) only when its manifest is
+read and decodes and: its `arch` is the one the running engine was
+compiled for; its `format` equals the engine's `FORMAT_VERSION` and the
+pool label's; it declares no incompat or ro_compat bit the engine does not
+know; and it reads every incompat bit the pool requires and every
+ro_compat bit the pool carries now. No manifest, an unreadable one (an
+error below the lookup or the read) or a malformed one is refused, never
+assumed compatible; a system sealed before 6L-3b has none. The default
+system is never checked: it is the system that was made or kept (this, and
+the exact-match reading above, are among the choices the owner has not yet
+seen: the stage 6 plan, "Rulings the owner has not yet seen (6L-3b)",
+rulings 2 to 4).
+
+Not covered: account and service schemas and irreversible migrations
+(the recovery spec's "Trial system" item names them; nothing records
+their versions yet), and the boot module beyond its storage engine (the
+kernel and its ABI against the trial's userland: plan, 6L-3b unseen
+ruling 6). The host writes the manifest: `cargo xtask` adds
+`etc/system` with `SystemManifest::for_arch(guest arch).encode()`, mode
+0644, to every build's `sys` file list, x86 and ARM
+(xtask/src/image.rs, `system_manifest` in `sys_files_for`), so
+`make_image`, `refresh_sys`, `sync_sys` and `stage_system` write it. A
+disk made before 6L-3b gets it in `sys` at its next refresh; a system
+sealed and staged before then has none and stays refused as a trial. Not
+yet run in a guest.
+
 ## Repair, quarantine and relocation
 
 1. Fence against purge, conversion and conflicting publication. Establish

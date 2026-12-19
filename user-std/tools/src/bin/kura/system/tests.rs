@@ -98,6 +98,7 @@ fn systems(trial: SystemTrial) -> Row {
                 default: true,
                 trial: SystemTrial::None,
                 usable: true,
+                check: SystemCheck::NotChecked,
             },
             SystemRow {
                 name: format!("system/{HEX}"),
@@ -105,6 +106,7 @@ fn systems(trial: SystemTrial) -> Row {
                 default: false,
                 trial,
                 usable: true,
+                check: SystemCheck::Compatible,
             },
         ],
         more: 0,
@@ -189,6 +191,16 @@ fn each_refusal_says_what_to_do() {
         ("system try sys", DAMAGED, "cannot be tried"),
         (
             "system try sys",
+            INCOMPATIBLE,
+            "sys was not made for this system, so it cannot be tried. kura system list says why",
+        ),
+        (
+            "system keep",
+            INCOMPATIBLE,
+            "cannot become the default. kura system list says why; kura system discard drops it",
+        ),
+        (
+            "system try sys",
             UNSUPPORTED,
             "no installation record or names no default",
         ),
@@ -244,6 +256,7 @@ fn the_list_and_the_done_lines_are_plain() {
         default: false,
         trial: SystemTrial::None,
         usable: false,
+        check: SystemCheck::NotChecked,
     });
     let out = lines(&more, 4);
     assert!(
@@ -260,6 +273,55 @@ fn the_list_and_the_done_lines_are_plain() {
     retained[1].trial = SystemTrial::None;
     assert!(lines(&retained, 0)[1].ends_with("  retained"));
     assert_eq!(lines(&[], 0), ["No sealed systems."]);
+    // 6L-3b: a system the check refuses says why; a started one is only
+    // discarded; a compatible or unchecked one says nothing of it.
+    assert!(
+        !lines(&rows, 0)
+            .concat()
+            .contains("not made for this system")
+    );
+    for (check, why) in [
+        (
+            SystemCheck::NoManifest,
+            "no system manifest (sealed before KuraFS 6L-3b)",
+        ),
+        (SystemCheck::Unreadable, "manifest cannot be read"),
+        (SystemCheck::Malformed, "not one this system understands"),
+        (SystemCheck::Arch, "built for another architecture"),
+        (SystemCheck::Format, "built for another pool format"),
+        (
+            SystemCheck::UnknownFeatures,
+            "uses pool features this system cannot read",
+        ),
+        (
+            SystemCheck::MissingFeatures,
+            "cannot read features this pool carries",
+        ),
+    ] {
+        let mut refused = retained.clone();
+        refused[1].check = check;
+        let out = lines(&refused, 0);
+        assert!(
+            out[1].ends_with(&format!(
+                "retained; not made for this system, cannot be tried: {}",
+                refused_because(check).unwrap()
+            )),
+            "{}",
+            out[1]
+        );
+        assert!(out[1].contains(why), "{}", out[1]);
+        let mut started = rows.clone();
+        started[1].check = check;
+        let out = lines(&started, 0);
+        assert!(
+            out[1].contains("trial, started: discard it; not made"),
+            "{}",
+            out[1]
+        );
+        assert!(!out[1].contains("keep"), "{}", out[1]);
+    }
+    assert_eq!(refused_because(SystemCheck::Compatible), None);
+    assert_eq!(refused_because(SystemCheck::NotChecked), None);
     let tried = done(&line("system try sys").unwrap());
     assert!(tried.contains("kura system keep"));
     assert!(tried.contains("start once, at the next boot"), "{tried}");

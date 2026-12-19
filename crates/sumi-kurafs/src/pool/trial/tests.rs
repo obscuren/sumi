@@ -5,6 +5,7 @@
 //! new state, and the system list.
 use super::*;
 use crate::format::install::Place;
+use crate::pool::compat::{put_manifest, this_manifest};
 use crate::sim::{Attempt, Rng, SimDisk};
 use crate::{
     BLOCK, FormatOptions, MIN_POOL_BYTES, Mode, NAMED_SYSTEM, OpenError, Owner, SystemError,
@@ -43,9 +44,13 @@ fn fresh() -> P {
     Pool::format(SimDisk::new(MIN_POOL_BYTES), &opts).unwrap()
 }
 
+/// A sealed system volume holding a manifest this system can try (6L-3b).
 fn sealed(p: &mut P, name: &str, uuid: Guid) -> VolId {
-    p.create_volume(name, uuid, VolumeKind::Sealed, ROOT, 1)
-        .unwrap()
+    let vol = p
+        .create_volume(name, uuid, VolumeKind::Sealed, ROOT, 1)
+        .unwrap();
+    put_manifest(p, vol, this_manifest().encode().as_bytes());
+    vol
 }
 
 /// `sys` (SYS, the default) and two staged systems (TRY, NEXT), committed at 1.
@@ -362,7 +367,7 @@ fn the_stuck_operator_of_6l2_now_has_a_way_out() {
     assert_eq!(q.choose_trial(TrialChoice::Discard, &seen), Ok(NEXT));
     q.set_default_system(SYS).unwrap();
     drop(q);
-    let q = Pool::open_at(&mut d, 1, Mode::ReadWrite).unwrap();
+    let mut q = Pool::open_at(&mut d, 1, Mode::ReadWrite).unwrap();
     assert_eq!(q.last_commit(), 1);
     assert_eq!(q.system_to_serve(None).map(|s| s.uuid), Ok(SYS));
     assert_eq!(q.install_record().unwrap().trial, TrialState::None);
@@ -539,7 +544,7 @@ fn a_rewind_meets_each_new_state() {
     );
     assert_eq!(writes(&mut d), 0);
     assert_eq!(d.image(), &before[..]);
-    let ro = Pool::open_at(&mut d, 1, Mode::ReadOnly).unwrap();
+    let mut ro = Pool::open_at(&mut d, 1, Mode::ReadOnly).unwrap();
     assert_eq!(
         ro.system_to_serve(None),
         Err(SystemError::Missing {
@@ -560,12 +565,18 @@ fn systems_lists_each_once_the_default_then_the_trial_then_by_name() {
     let next = p.volume(&staged_system_name(&NEXT)).unwrap().unwrap();
     p.create_volume("home", HOME, VolumeKind::File, ROOT, 1)
         .unwrap();
+    // The default is not checked; every other usable system is (6L-3b).
     let entry = |uuid, vol: VolId, name: String, default, trial| SystemEntry {
         uuid,
         volume: Some((vol, name)),
         default,
         trial,
         usable: true,
+        compatibility: if default {
+            Compatibility::NotChecked
+        } else {
+            Compatibility::Compatible
+        },
     };
     let listed = vec![
         entry(SYS, sys, NAMED_SYSTEM.into(), true, None),
@@ -594,6 +605,7 @@ fn systems_lists_each_once_the_default_then_the_trial_then_by_name() {
             default: false,
             trial: None,
             usable: false,
+            compatibility: Compatibility::NotChecked,
         })
     );
     // A pointer naming no live volume, or a volume of another kind, is
@@ -617,6 +629,7 @@ fn systems_lists_each_once_the_default_then_the_trial_then_by_name() {
             default: true,
             trial: None,
             usable: false,
+            compatibility: Compatibility::NotChecked,
         }
     );
     assert_eq!(
@@ -627,6 +640,7 @@ fn systems_lists_each_once_the_default_then_the_trial_then_by_name() {
             default: false,
             trial: Some(TrialMark::Consumed),
             usable: false,
+            compatibility: Compatibility::NotChecked,
         }
     );
     assert!(got[2..].iter().all(|e| !e.default && e.trial.is_none()));

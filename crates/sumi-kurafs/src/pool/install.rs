@@ -120,6 +120,16 @@ impl<D: Disk> Pool<D> {
         }
     }
 
+    /// Whether the sealed system `system` (found by
+    /// [`Pool::sealed_system`]) may be a trial (arm, keep): compatible with
+    /// this system and pool (6L-3b, owner ruling 2026-12-19,
+    /// [`Pool::compatibility`]), else `Invalid`. Reads its manifest; writes
+    /// nothing.
+    fn compatible_system(&mut self, system: Guid) -> Result<(), Error> {
+        let vol = self.system_volume(system).map_err(|_| Error::Invalid)?;
+        self.compatibility(vol).map_err(|_| Error::Invalid)
+    }
+
     /// Every check that can refuse comes before the first write; a refusal
     /// leaves the pool and both copies as they were.
     pub(super) fn publish_install(
@@ -205,20 +215,23 @@ impl<D: Disk> Pool<D> {
         Ok(boundary)
     }
 
-    /// Select `system` (a committed sealed volume other than the default)
-    /// for exactly one start. Needs a default to fall back on; a second
-    /// arm while one is armed is `Busy`; a consumed trial is replaced.
+    /// Select `system` (a committed sealed volume other than the default,
+    /// compatible with this system and pool, 6L-3b: else `Invalid`, checked
+    /// after the record's rules) for exactly one start. Needs a default to
+    /// fall back on; a second arm while one is armed is `Busy`; a consumed
+    /// trial is replaced.
     pub fn arm_trial(&mut self, system: Guid) -> Result<(), Error> {
         self.writable()?;
         if self.uncommitted() {
             return Err(Error::Busy);
         }
         self.sealed_system(system)?;
+        let compatible = self.compatible_system(system);
         self.publish_install(|r| match (r.default_system, r.trial) {
             (None, _) => Err(Error::NotFound),
             (Some(d), _) if d == system => Err(Error::Invalid),
             (_, TrialState::Armed(_)) => Err(Error::Busy),
-            _ => Ok(InstallRecord {
+            _ => compatible.map(|()| InstallRecord {
                 trial: TrialState::Armed(system),
                 ..*r
             }),
@@ -248,13 +261,16 @@ impl<D: Disk> Pool<D> {
 
     /// Keep the consumed trial (`kura system keep`, or the rescue action):
     /// it becomes the default and the selector clears. Nothing detects a
-    /// successful start (owner ruling Q12); this is the explicit choice.
+    /// successful start (owner ruling Q12); this is the explicit choice. An
+    /// incompatible trial (6L-3b) is `Invalid`: it would become a default
+    /// no start checks.
     pub fn promote_trial(&mut self) -> Result<Guid, Error> {
         self.writable()?;
         let Some(TrialState::Consumed(system)) = self.install.map(|r| r.trial) else {
             return Err(Error::Invalid);
         };
         self.sealed_system(system)?;
+        self.compatible_system(system)?;
         self.publish_install(|r| {
             Ok(InstallRecord {
                 default_system: Some(system),

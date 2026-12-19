@@ -6,8 +6,8 @@
 use sumi_kurafs::format::install::Place;
 use sumi_kurafs::sim::SimDisk;
 use sumi_kurafs::{
-    BLOCK, FormatOptions, InstallRecord, Mode, NAMED_SYSTEM, Owner, Pool, ROOT_OBJ, TrialState,
-    VolId, VolumeKind, staged_system_name,
+    BLOCK, FormatOptions, Incompatibility, InstallRecord, Mode, NAMED_SYSTEM, ObjKind, Owner, Pool,
+    ROOT_OBJ, SystemArch, SystemManifest, TrialState, VolId, VolumeKind, staged_system_name,
 };
 use sumi_kurafs_serve::{Fs, Node};
 use sumi_proto::NOT_FOUND;
@@ -39,14 +39,38 @@ fn pool(default: Option<Guid>) -> Pool<SimDisk> {
         (staged_system_name(&TRY), TRY),
         (staged_system_name(&LATE), LATE),
     ] {
-        p.create_volume(&name, uuid, VolumeKind::Sealed, ROOT, NOW)
+        let vol = p
+            .create_volume(&name, uuid, VolumeKind::Sealed, ROOT, NOW)
             .unwrap();
+        put_manifest(&mut p, vol, compatible().as_bytes());
     }
     p.commit(NOW).unwrap();
     if let Some(d) = default {
         p.set_default_system(d).unwrap();
     }
     p
+}
+
+/// A manifest this system can try (6L-3b).
+fn compatible() -> String {
+    SystemManifest::for_arch(SystemArch::this().unwrap()).encode()
+}
+
+/// Put `bytes` as `vol`'s system manifest, `etc/system` (6L-3b), uncommitted.
+fn put_manifest(p: &mut Pool<SimDisk>, vol: VolId, bytes: &[u8]) {
+    let etc = match p.lookup(vol, ROOT_OBJ, b"etc").unwrap() {
+        Some(etc) => etc,
+        None => p
+            .create(vol, ROOT_OBJ, b"etc", ObjKind::Dir, ROOT, NOW)
+            .unwrap(),
+    };
+    if p.lookup(vol, etc, b"system").unwrap().is_some() {
+        p.unlink(vol, etc, b"system", NOW).unwrap();
+    }
+    let file = p
+        .create(vol, etc, b"system", ObjKind::File, ROOT, NOW)
+        .unwrap();
+    p.write(vol, file, 0, bytes, NOW).unwrap();
 }
 
 fn fs_of(p: Pool<SimDisk>) -> Fs<SimDisk> {
@@ -288,6 +312,61 @@ fn a_missing_trial_falls_back_to_the_default_and_records_it() {
     let (again, lines) = start_system(&mut fs, latched(record));
     assert_eq!((again, lines.len()), (None, 0));
     assert_eq!(fs.served_system(), Some(vol(&mut fs, SYS)));
+}
+
+/// 6L-3b: a trial this system cannot use is never booted. Armed while compatible, its manifest
+/// then says another architecture (or, armed by a build before 6L-3b, it has none): the start
+/// consumes it, falls back to the default and records that, as for any failed trial; the
+/// boot's restarts serve the default too, and the trial stays consumed.
+#[test]
+fn an_incompatible_trial_falls_back_to_the_default_and_records_it() {
+    let other = match SystemArch::this().unwrap() {
+        SystemArch::X86_64 => SystemArch::Aarch64,
+        SystemArch::Aarch64 => SystemArch::X86_64,
+    };
+    let manifests = [
+        (
+            SystemManifest::for_arch(other).encode(),
+            Incompatibility::Arch(other),
+        ),
+        (String::new(), Incompatibility::NoManifest),
+    ];
+    for (manifest, why) in manifests {
+        let mut p = pool(Some(SYS));
+        p.arm_trial(TRY).unwrap();
+        let tried = p.volume(&staged_system_name(&TRY)).unwrap().unwrap();
+        if manifest.is_empty() {
+            let etc = p.lookup(tried, ROOT_OBJ, b"etc").unwrap().unwrap();
+            p.unlink(tried, etc, b"system", NOW).unwrap();
+        } else {
+            put_manifest(&mut p, tried, manifest.as_bytes());
+        }
+        p.commit(NOW + 1).unwrap();
+        let mut fs = fs_of(p);
+        let (record, lines) = start_system(&mut fs, Some(Latch::Empty));
+        assert_eq!(record, Some(SYS), "{why:?}");
+        assert_eq!(fs.served_system(), Some(vol(&mut fs, SYS)));
+        assert_eq!(trial(&fs), TrialState::Consumed(TRY));
+        let refused = SystemError::Incompatible {
+            role: SystemRole::Trial,
+            uuid: TRY,
+            why,
+        };
+        assert_eq!(
+            lines,
+            [format!(
+                "trial not served: {refused}; serving the default system"
+            )]
+        );
+        let mut fs = reopen(fs, Mode::ReadWrite);
+        let (again, lines) = start_system(&mut fs, latched(record));
+        assert_eq!((again, lines.len()), (None, 0));
+        assert_eq!(fs.served_system(), Some(vol(&mut fs, SYS)));
+        // The next boot serves the default: the trial was consumed.
+        let mut fs = reopen(fs, Mode::ReadWrite);
+        let (next, _) = start_system(&mut fs, Some(Latch::Empty));
+        assert_eq!(next, Some(SYS));
+    }
 }
 
 /// The latch `choose` is given: none without one; an unreadable one is none; a recorded or

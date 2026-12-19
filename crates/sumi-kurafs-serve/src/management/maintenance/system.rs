@@ -13,18 +13,21 @@
 //!
 //! Refusals are typed statuses, decided at prepare time before any box,
 //! from the engine's [`TrialRefusal`] (`refusal_status`); the `kura` command
-//! explains each. The answer is always the systems as they stand after the
+//! explains each. A try or keep of a system the engine's compatibility check
+//! refuses (6L-3b, owner ruling 2026-12-19) is `INCOMPATIBLE`, and the list
+//! carries each system's check (`SystemCheck`), so `kura system list` says
+//! why. The answer is always the systems as they stand after the
 //! operation, a `Row::Systems`; a change writes only the record (no commit),
 //! so its page's revision is the one it was approved at.
 use super::super::{Fs, status};
 use alloc::{format, string::String, vec::Vec};
 use sumi_kurafs::{
-    Disk, Error, InstallRecord, Mode, SystemEntry, TrialChoice, TrialError, TrialMark,
-    TrialRefusal, TrialState,
+    Compatibility, Disk, Error, Incompatibility, InstallRecord, Mode, SystemEntry, TrialChoice,
+    TrialError, TrialMark, TrialRefusal, TrialState,
 };
 use sumi_proto::{
-    BAD_MESSAGE, BUSY, DAMAGED, EXISTS, NOT_EMPTY, NOT_FOUND, Status, UNSUPPORTED,
-    kura::{Op, Page, Request, Row, SYSTEMS_MAX, SystemRow, SystemTrial, row_carries},
+    BAD_MESSAGE, BUSY, DAMAGED, EXISTS, INCOMPATIBLE, NOT_EMPTY, NOT_FOUND, Status, UNSUPPORTED,
+    kura::{Op, Page, Request, Row, SYSTEMS_MAX, SystemCheck, SystemRow, SystemTrial, row_carries},
 };
 
 /// What an approved `kura system` request does, and the record it saw.
@@ -51,6 +54,24 @@ pub(super) fn refusal_status(r: TrialRefusal) -> Status {
         TrialRefusal::Unusable(_) => DAMAGED,
         TrialRefusal::IsDefault(_) => EXISTS,
         TrialRefusal::AlreadyArmed(_) => NOT_EMPTY,
+        TrialRefusal::Incompatible(..) => INCOMPATIBLE,
+    }
+}
+
+/// The engine's compatibility check as the row's byte (6L-3b).
+pub(super) fn system_check(c: Compatibility) -> SystemCheck {
+    match c {
+        Compatibility::NotChecked => SystemCheck::NotChecked,
+        Compatibility::Compatible => SystemCheck::Compatible,
+        Compatibility::Incompatible(why) => match why {
+            Incompatibility::NoManifest => SystemCheck::NoManifest,
+            Incompatibility::Unreadable => SystemCheck::Unreadable,
+            Incompatibility::Malformed => SystemCheck::Malformed,
+            Incompatibility::Arch(_) => SystemCheck::Arch,
+            Incompatibility::Format(_) => SystemCheck::Format,
+            Incompatibility::UnknownFeatures { .. } => SystemCheck::UnknownFeatures,
+            Incompatibility::MissingFeatures { .. } => SystemCheck::MissingFeatures,
+        },
     }
 }
 
@@ -115,7 +136,7 @@ impl<D: Disk> Fs<D> {
     /// trial first (the engine's order), and how many more there are. A
     /// name the row cannot carry is sent empty (`row_carries`), so the
     /// answer never fails on a name the pool allows.
-    fn systems_page(&self) -> Result<Page, Status> {
+    fn systems_page(&mut self) -> Result<Page, Status> {
         let list = self.pool.systems().map_err(status)?;
         let more = u32::try_from(list.len().saturating_sub(SYSTEMS_MAX)).unwrap_or(u32::MAX);
         let systems: Vec<SystemRow> = list
@@ -135,6 +156,7 @@ impl<D: Disk> Fs<D> {
                     Some(TrialMark::Consumed) => SystemTrial::Consumed,
                 },
                 usable: e.usable,
+                check: system_check(e.compatibility),
             })
             .collect();
         Ok(Page {

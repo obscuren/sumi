@@ -44,6 +44,7 @@ pub const NODE_MAGIC: [u8; 4] = *b"KRND";
 pub mod history;
 pub mod install;
 pub mod ledger;
+pub mod system;
 
 /// Every linked tool and guest uses revision 6. Only a unit-test build
 /// with default features disabled can still run the revision 5 fixtures.
