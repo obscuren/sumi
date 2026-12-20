@@ -1,0 +1,19 @@
+[package]
+name = "netd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The network service (phase 11 networking spec §5.2): smoltcp, the interfaces, DHCP and the
+# socket protocol on `/svc/net`. Its decisions (the configuration, the per-app limits,
+# ephemeral ports, the UDP peer sets, who may bind where, and which stream ends it accepts) are
+# a library with no system calls, host-tested; the program (milestone 2 Task 6) runs them on
+# Sumi over the `sys::Sys` seam.
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }

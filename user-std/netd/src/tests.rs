@@ -1,0 +1,444 @@
+//! Host tests of `netd`'s decisions (milestone 2 plan, Task 5).
+
+use sumi_abi::{Error, STREAM_ONE_WAY, StreamInfo, rights};
+use sumi_proto::net::Proto;
+use sumi_proto::{BUSY, Status, from_error};
+
+use crate::access::{ListenGrant, Senders, may_bind};
+use crate::conf::{IfaceConf, Static, parse};
+use crate::ends::{Held, check_tcp_ends};
+use crate::limits::{BUFFERS_PER_APP, Ledger, SOCKETS_PER_APP, SOCKETS_TOTAL};
+use crate::peers::{PEERS_MAX, PeerSet};
+use crate::ports::{EPHEMERAL_FIRST, EPHEMERAL_LAST, Ephemeral};
+
+fn invalid() -> Status {
+    from_error(Error::Invalid)
+}
+
+fn denied() -> Status {
+    from_error(Error::AccessDenied)
+}
+
+fn no_memory() -> Status {
+    from_error(Error::NoMemory)
+}
+
+#[test]
+fn conf_parses_the_three_forms_and_refuses_the_rest() {
+    // No file: `net0 = dhcp`.
+    let none = parse("").expect("empty parses");
+    assert_eq!(none.get("net0"), Some(&IfaceConf::Dhcp { fallback: None }));
+
+    let conf = parse(
+        "# comment line\n\
+         net0 = static 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 1.1.1.1   # trailing\n\
+         \n\
+         net1 = dhcp\n\
+         net2 = dhcp fallback static 192.168.1.9/16\n",
+    )
+    .expect("parses");
+    assert_eq!(
+        conf.get("net0"),
+        Some(&IfaceConf::Static(Static {
+            addr: [10, 0, 2, 15],
+            prefix: 24,
+            gateway: Some([10, 0, 2, 2]),
+            dns: vec![[10, 0, 2, 3], [1, 1, 1, 1]],
+        }))
+    );
+    assert_eq!(conf.get("net1"), Some(&IfaceConf::Dhcp { fallback: None }));
+    assert_eq!(
+        conf.get("net2"),
+        Some(&IfaceConf::Dhcp {
+            fallback: Some(Static {
+                addr: [192, 168, 1, 9],
+                prefix: 16,
+                gateway: None,
+                dns: vec![],
+            })
+        })
+    );
+    // A file that names only net1 leaves net0 on DHCP.
+    let only1 = parse("net1 = static 10.1.1.1/8\n").expect("parses");
+    assert_eq!(only1.get("net0"), Some(&IfaceConf::Dhcp { fallback: None }));
+
+    // Each bad line is refused with its line number.
+    for (text, line) in [
+        ("eth0 = dhcp\n", 1),
+        ("lo = dhcp\n", 1),
+        ("net0 dhcp\n", 1),
+        ("\nnet0 = bootp\n", 2),
+        ("net0 = static 10.0.2.15\n", 1),
+        ("net0 = static 10.0.2.15/33\n", 1),
+        ("net0 = static 10.0.2.256/24\n", 1),
+        ("net0 = static 10.0.2/24\n", 1),
+        ("net0 = static 10.0.2.15/24 gateway\n", 1),
+        ("net0 = static 10.0.2.15/24 dns\n", 1),
+        (
+            "net0 = static 10.0.2.15/24 dns 1.1.1.1 2.2.2.2 3.3.3.3 4.4.4.4\n",
+            1,
+        ),
+        ("net0 = static 10.0.2.15/24 mtu 1500\n", 1),
+        (
+            "net0 = static 10.0.2.15/24 gateway 1.1.1.1 gateway 2.2.2.2\n",
+            1,
+        ),
+        ("net0 = dhcp fallback\n", 1),
+        ("net0 = dhcp fallback dhcp\n", 1),
+        ("net0 = dhcp extra\n", 1),
+        ("net0 = dhcp\nnet0 = dhcp\n", 2),
+        ("net0 =\n", 1),
+        ("net0 = static 127.0.0.5/8\n", 1),
+        ("net0 = static 0.1.2.3/8\n", 1),
+        ("net0 = static 224.0.0.1/4\n", 1),
+        ("net0 = static 255.255.255.255/32\n", 1),
+        ("net0 = static 10.0.2.15/24 gateway 127.0.0.1\n", 1),
+        ("net0 = static 10.0.2.15/24 gateway 255.255.255.255\n", 1),
+        ("net0 = static 10.0.2.15/24 dns 0.0.0.0\n", 1),
+        ("net0 = static 10.0.2.15/24 dns 224.0.0.251\n", 1),
+        ("net0 = dhcp fallback static 127.0.0.2/8\n", 1),
+    ] {
+        let e = parse(text).expect_err(text);
+        assert_eq!(e.line, line, "{text:?}: {e:?}");
+    }
+}
+
+#[test]
+fn per_app_limits_hold() {
+    let mut ledger = Ledger::new();
+    let first: Vec<_> = (0..SOCKETS_PER_APP)
+        .map(|_| ledger.open(1).expect("within the app's share"))
+        .collect();
+    // Socket 65 of app 1 is `NO_MEMORY`; app 2 still opens its first.
+    assert_eq!(ledger.open(1), Err(no_memory()));
+    let other = ledger.open(2).expect("another app");
+    // Closing one gives app 1 room again.
+    ledger.close(first[0]);
+    let again = ledger.open(1).expect("room after a close");
+    ledger.close(again);
+    ledger.close(other);
+    for id in &first[1..] {
+        ledger.close(*id);
+    }
+    assert_eq!(ledger.open_count(), 0);
+
+    // The total: 512 sockets over many apps, then `BUSY`.
+    let mut all = Vec::new();
+    for app in 0..(SOCKETS_TOTAL / SOCKETS_PER_APP) as u64 {
+        for _ in 0..SOCKETS_PER_APP {
+            all.push(ledger.open(100 + app).expect("within the total"));
+        }
+    }
+    assert_eq!(all.len(), SOCKETS_TOTAL);
+    assert_eq!(ledger.open(9999), Err(BUSY));
+
+    // Buffers: within the app's 4 MiB, over it refused and nothing charged.
+    let mut l = Ledger::new();
+    let a = l.open(5).unwrap();
+    let b = l.open(5).unwrap();
+    assert_eq!(BUFFERS_PER_APP, 4 << 20);
+    l.charge_buffers(a, 3 << 20).expect("3 MiB fits");
+    assert_eq!(l.charge_buffers(b, 2 << 20), Err(no_memory()));
+    assert_eq!(l.buffers(5), 3 << 20);
+    l.charge_buffers(b, 1 << 20).expect("exactly 4 MiB fits");
+    assert_eq!(l.charge_buffers(b, 1), Err(no_memory()));
+    // Another app has its own 4 MiB.
+    let c = l.open(6).unwrap();
+    l.charge_buffers(c, 4 << 20).expect("its own share");
+    // Closing a socket gives its buffers back.
+    l.close(a);
+    assert_eq!(l.buffers(5), 1 << 20);
+    l.charge_buffers(b, 3 << 20).expect("room again");
+    // An id no longer open is refused, and closing it twice changes nothing.
+    assert_eq!(l.charge_buffers(a, 1), Err(invalid()));
+    l.close(a);
+    assert_eq!(l.buffers(5), 4 << 20);
+}
+
+#[test]
+fn ephemeral_ports_skip_used_and_wrap() {
+    assert_eq!((EPHEMERAL_FIRST, EPHEMERAL_LAST), (49152, 65535));
+    let range = usize::from(EPHEMERAL_LAST - EPHEMERAL_FIRST) + 1;
+    // The seed picks the start.
+    let mut e = Ephemeral::new(u64::from(EPHEMERAL_LAST - EPHEMERAL_FIRST - 1));
+    assert_eq!(e.next(|_| false), Some(65534));
+    assert_eq!(e.next(|_| false), Some(65535));
+    // It wraps to the first port.
+    assert_eq!(e.next(|_| false), Some(49152));
+    // Ports in use are skipped.
+    assert_eq!(e.next(|p| p == 49153 || p == 49154), Some(49155));
+    // Every port in range, never one outside it.
+    let mut e = Ephemeral::new(12345);
+    for _ in 0..range * 2 {
+        let p = e.next(|_| false).unwrap();
+        assert!((EPHEMERAL_FIRST..=EPHEMERAL_LAST).contains(&p));
+    }
+    // All in use: none.
+    assert_eq!(e.next(|_| true), None);
+    // A huge seed still lands in range.
+    let mut e = Ephemeral::new(u64::MAX);
+    assert!((EPHEMERAL_FIRST..=EPHEMERAL_LAST).contains(&e.next(|_| false).unwrap()));
+}
+
+#[test]
+fn udp_peer_set_evicts_the_oldest() {
+    assert_eq!(PEERS_MAX, 64);
+    let mut set = PeerSet::new();
+    // Nothing outside reaches a socket that has sent to nobody.
+    assert!(!set.admits([10, 0, 2, 3], 53));
+    set.sent_to([10, 0, 2, 3], 53);
+    assert!(set.admits([10, 0, 2, 3], 53));
+    // The port matters, and so does the address.
+    assert!(!set.admits([10, 0, 2, 3], 54));
+    assert!(!set.admits([10, 0, 2, 4], 53));
+    // Sending to a peer again adds no second entry.
+    set.sent_to([10, 0, 2, 3], 53);
+    assert_eq!(set.len(), 1);
+
+    let peer = |i: usize| ([10, 0, (i / 256) as u8, (i % 256) as u8], 1000);
+    let mut set = PeerSet::new();
+    for i in 0..PEERS_MAX {
+        let (a, p) = peer(i);
+        set.sent_to(a, p);
+    }
+    let (a0, p0) = peer(0);
+    let (a1, p1) = peer(1);
+    assert!(set.admits(a0, p0));
+    // Sending to peer 0, the oldest, again makes it the most recent: the 65th peer then evicts
+    // peer 1, not peer 0.
+    set.sent_to(a0, p0);
+    assert_eq!(set.len(), PEERS_MAX);
+    let (a64, p64) = peer(PEERS_MAX);
+    set.sent_to(a64, p64);
+    assert!(
+        set.admits(a0, p0),
+        "a peer sent to again is the most recent"
+    );
+    assert!(
+        !set.admits(a1, p1),
+        "the oldest peer's late reply is refused"
+    );
+    assert!(set.admits(a64, p64));
+    assert_eq!(set.len(), PEERS_MAX);
+
+    // `connect` narrows to one peer.
+    set.connect([10, 0, 2, 2], 7);
+    assert!(set.admits([10, 0, 2, 2], 7));
+    assert!(!set.admits(a1, p1));
+    assert!(!set.admits([10, 0, 2, 2], 8));
+    // Sending elsewhere does not widen a connected socket.
+    set.sent_to(a1, p1);
+    assert!(!set.admits(a1, p1));
+}
+
+#[test]
+fn bind_needs_a_grant_outside_loopback() {
+    let ifaces = [[10, 0, 2, 15]];
+    let any = [0, 0, 0, 0];
+    let net0 = [10, 0, 2, 15];
+    let tcp8080 = ListenGrant {
+        proto: Proto::Tcp,
+        port: 8080,
+    };
+    let udp5353 = ListenGrant {
+        proto: Proto::Udp,
+        port: 5353,
+    };
+    // Loopback, any port, either protocol: free, and any (local) sender reaches it.
+    for addr in [[127, 0, 0, 1], [127, 1, 2, 3]] {
+        for proto in [Proto::Tcp, Proto::Udp] {
+            assert_eq!(may_bind(addr, 8080, proto, &ifaces, None), Ok(Senders::Any));
+            assert_eq!(may_bind(addr, 0, proto, &ifaces, None), Ok(Senders::Any));
+        }
+    }
+    // 0.0.0.0 or net0's address without a grant: `ACCESS_DENIED`.
+    for addr in [any, net0] {
+        assert_eq!(
+            may_bind(addr, 8080, Proto::Tcp, &ifaces, None),
+            Err(denied())
+        );
+        assert_eq!(
+            may_bind(addr, 5353, Proto::Udp, &ifaces, None),
+            Err(denied())
+        );
+        // A TCP listener on an ephemeral port is still reachable from outside.
+        assert_eq!(may_bind(addr, 0, Proto::Tcp, &ifaces, None), Err(denied()));
+        // A UDP socket on an ephemeral port is a client: it takes replies only from peers it
+        // sent to (NET4), so it needs no grant; an unrelated grant does not widen it.
+        assert_eq!(
+            may_bind(addr, 0, Proto::Udp, &ifaces, None),
+            Ok(Senders::PeersOnly)
+        );
+        assert_eq!(
+            may_bind(addr, 0, Proto::Udp, &ifaces, Some(&udp5353)),
+            Ok(Senders::PeersOnly)
+        );
+        // The grant's exact protocol and port, and then any sender.
+        assert_eq!(
+            may_bind(addr, 8080, Proto::Tcp, &ifaces, Some(&tcp8080)),
+            Ok(Senders::Any)
+        );
+        assert_eq!(
+            may_bind(addr, 5353, Proto::Udp, &ifaces, Some(&udp5353)),
+            Ok(Senders::Any)
+        );
+        assert_eq!(
+            may_bind(addr, 8081, Proto::Tcp, &ifaces, Some(&tcp8080)),
+            Err(denied())
+        );
+        assert_eq!(
+            may_bind(addr, 8080, Proto::Udp, &ifaces, Some(&tcp8080)),
+            Err(denied())
+        );
+        assert_eq!(
+            may_bind(addr, 0, Proto::Tcp, &ifaces, Some(&tcp8080)),
+            Err(denied())
+        );
+        // A grant for port 0 is no grant.
+        let tcp0 = ListenGrant {
+            proto: Proto::Tcp,
+            port: 0,
+        };
+        assert_eq!(
+            may_bind(addr, 0, Proto::Tcp, &ifaces, Some(&tcp0)),
+            Err(denied())
+        );
+    }
+    // An interface holding an address in 127/8 still needs a grant for it (review I1).
+    let odd = [[127, 0, 0, 5]];
+    assert_eq!(
+        may_bind([127, 0, 0, 5], 22, Proto::Tcp, &odd, None),
+        Err(denied())
+    );
+    assert_eq!(
+        may_bind([127, 0, 0, 1], 22, Proto::Tcp, &odd, None),
+        Ok(Senders::Any)
+    );
+    // An address that is none of the machine's: `INVALID`, grant or not.
+    for addr in [
+        [10, 0, 2, 16],
+        [8, 8, 8, 8],
+        [224, 0, 0, 1],
+        [255, 255, 255, 255],
+    ] {
+        assert_eq!(
+            may_bind(addr, 8080, Proto::Tcp, &ifaces, None),
+            Err(invalid())
+        );
+        assert_eq!(
+            may_bind(addr, 8080, Proto::Tcp, &ifaces, Some(&tcp8080)),
+            Err(invalid())
+        );
+    }
+    // With no interface address yet (DHCP pending), only loopback and 0.0.0.0 exist.
+    assert_eq!(
+        may_bind(net0, 8080, Proto::Tcp, &[], Some(&tcp8080)),
+        Err(invalid())
+    );
+    assert_eq!(
+        may_bind(any, 8080, Proto::Tcp, &[], Some(&tcp8080)),
+        Ok(Senders::Any)
+    );
+}
+
+fn info(id: u64, end: u32, flags: u32, rights: u32) -> StreamInfo {
+    StreamInfo {
+        id,
+        end,
+        flags,
+        rights,
+        reserved: 0,
+    }
+}
+
+const ONE_WAY: u32 = STREAM_ONE_WAY as u32;
+const WRITE_END: u32 = rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+const READ_END: u32 = rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+
+#[test]
+fn connect_refuses_bad_stream_ends() {
+    let rx = info(1, 0, ONE_WAY, WRITE_END);
+    let tx = info(2, 1, ONE_WAY, READ_END);
+    assert_eq!(check_tcp_ends(&rx, &tx), Ok(()));
+    // Narrowed further but still with what netd needs: fine.
+    let rx_bare = info(1, 0, ONE_WAY, rights::WRITE | rights::WAIT);
+    let tx_bare = info(2, 1, ONE_WAY, rights::READ | rights::WAIT);
+    assert_eq!(check_tcp_ends(&rx_bare, &tx_bare), Ok(()));
+    for (rx, tx, why) in [
+        (
+            info(1, 0, ONE_WAY, WRITE_END),
+            info(1, 1, ONE_WAY, READ_END),
+            "the same stream",
+        ),
+        (info(1, 0, 0, WRITE_END), tx, "a two-way receive stream"),
+        (rx, info(2, 1, 0, READ_END), "a two-way send stream"),
+        (
+            info(2, 1, ONE_WAY, READ_END),
+            info(1, 0, ONE_WAY, WRITE_END),
+            "swapped ends",
+        ),
+        (
+            info(1, 0, ONE_WAY, rights::WRITE | rights::DUPLICATE),
+            tx,
+            "rx without WAIT",
+        ),
+        (
+            rx,
+            info(2, 1, ONE_WAY, rights::READ | rights::TRANSFER),
+            "tx without WAIT",
+        ),
+        (
+            info(1, 0, ONE_WAY, WRITE_END | rights::READ),
+            tx,
+            "an extra READ on the write end",
+        ),
+        (
+            rx,
+            info(2, 1, ONE_WAY, READ_END | rights::WRITE),
+            "an extra WRITE on the read end",
+        ),
+        (
+            info(1, 0, ONE_WAY, WRITE_END | rights::MANAGE),
+            tx,
+            "a foreign right",
+        ),
+        (info(1, 0, ONE_WAY, rights::WAIT), tx, "rx without WRITE"),
+        (rx, info(2, 1, ONE_WAY, rights::WAIT), "tx without READ"),
+        (info(1, 0, ONE_WAY | 2, WRITE_END), tx, "an unknown flag"),
+    ] {
+        assert_eq!(check_tcp_ends(&rx, &tx), Err(invalid()), "{why}");
+    }
+}
+
+#[test]
+fn stream_ends_held_twice_are_refused() {
+    let mut held = Held::new();
+    let a = [
+        info(1, 0, ONE_WAY, WRITE_END),
+        info(2, 1, ONE_WAY, READ_END),
+    ];
+    held.admit(&a).expect("new ids");
+    // Another socket's Connect or Accept handing either id again: refused, nothing kept.
+    let b = [
+        info(3, 0, ONE_WAY, WRITE_END),
+        info(2, 1, ONE_WAY, READ_END),
+    ];
+    assert_eq!(held.admit(&b), Err(invalid()));
+    assert!(!held.holds(3), "a refused admit keeps nothing");
+    let c = [
+        info(1, 0, ONE_WAY, WRITE_END),
+        info(4, 1, ONE_WAY, READ_END),
+    ];
+    assert_eq!(held.admit(&c), Err(invalid()));
+    // One list naming an id twice is refused too.
+    let d = [
+        info(5, 0, ONE_WAY, WRITE_END),
+        info(5, 0, ONE_WAY, WRITE_END),
+    ];
+    assert_eq!(held.admit(&d), Err(invalid()));
+    assert!(!held.holds(5));
+    // Once released, the id is admitted again.
+    held.release(2);
+    held.admit(&b).expect("released id admitted again");
+    assert!(held.holds(1) && held.holds(2) && held.holds(3));
+}

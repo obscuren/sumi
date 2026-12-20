@@ -1,0 +1,26 @@
+//! `netd`, the network service (phase 11 networking spec §5.2–§5.4): the parts with no system
+//! calls, tested on the host. The program (milestone 2 Task 6) runs them on Sumi.
+//!
+//! - [`conf`]: `/etc/net.conf`, how each interface gets its address.
+//! - [`limits`]: the per-app share of sockets and buffer memory (NET6).
+//! - [`ports`]: ephemeral ports, 49152–65535 from a random start.
+//! - [`peers`]: the addresses a UDP socket without a listen grant takes datagrams from (NET4).
+//! - [`access`]: who may bind where (NET4, NET5): loopback is free, the outside needs a grant.
+//! - [`ends`]: the stream ends a client hands over for a TCP socket, checked before they are
+//!   kept (NET6).
+//! - [`sys`]: the seam every module that touches a handle goes through, so the host tests run
+//!   them against [`sys::Fake`].
+
+pub mod access;
+pub mod conf;
+pub mod ends;
+pub mod limits;
+pub mod peers;
+pub mod ports;
+pub mod sys;
+
+/// An IPv4 address, as the socket protocol carries it.
+pub type Ipv4 = [u8; 4];
+
+#[cfg(test)]
+mod tests;
