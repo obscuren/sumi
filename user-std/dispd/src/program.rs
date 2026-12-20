@@ -14,7 +14,7 @@ use dispd::state::{Action, BorrowIds, Event, Geometry, State};
 use dispd::status;
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_blit::Format;
-use sumi_config::console::Settings;
+use sumi_config::console::{DialogRow, Settings};
 use sumi_glyphs::GlyphCache;
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::input::DeviceMessage;
@@ -261,7 +261,7 @@ struct Display {
     seat_seq: u64,
     /// Where a presented buffer's rows are read to.
     scratch: Vec<u32>,
-    /// The backdrop of the dialogs up on F6: the desktop's frame when the first went up,
+    /// The backdrop of the dialogs up on F6: the desktop's frame at their first paint there,
     /// copied once (phase 9.11 K1d, [`Display::backdrop`]).
     frozen: dispd::dialog::Frozen,
     /// The admin boxes asked for and not answered: their prompt connection and request's
@@ -349,6 +349,18 @@ impl Display {
         }
     }
 
+    /// Phase 9.11 K1e: whether `dispd`'s status row goes at the top of the output now:
+    /// `dialog_row = top` in `console.conf` and one of its dialogs (an admin box, the consent
+    /// sheet) holds F6 in front. Never on a console, the greeter or the lock screen.
+    fn row_on_top(&self) -> bool {
+        dispd::dialog::row_on_top(self.settings.dialog_row == DialogRow::Top, &self.state)
+    }
+
+    /// Where the status row and the area under a dialog are now ([`Display::row_on_top`]).
+    fn bands(&self) -> dispd::dialog::Bands {
+        dispd::dialog::bands(self.row_on_top(), self.height, self.info.height)
+    }
+
     /// Draws the trusted row on consoles and during protected interaction.
     fn row(&mut self) {
         if self.output.private_busy() {
@@ -360,9 +372,13 @@ impl Display {
             return;
         }
         let stride = self.info.stride as usize;
+        // Phase 9.11 K1e: at the top while an F6 dialog holds the front with
+        // `dialog_row = top`. Closing the last dialog repaints the whole output (its `Clear`),
+        // so no row is left at the top.
+        let bands = self.bands();
         self.output.damage(screen::Rect {
             x: 0,
-            y: self.height,
+            y: bands.row.start,
             w: self.width,
             h: BAR,
         });
@@ -380,7 +396,7 @@ impl Display {
                 self.fb,
                 stride,
                 self.info.width,
-                self.height,
+                bands.row.start,
             );
         } else {
             let clock = status::clock(self.now_s(), &self.settings.timezone);
@@ -394,13 +410,13 @@ impl Display {
                 self.fb,
                 stride,
                 self.info.width,
-                self.height,
+                bands.row.start,
             );
         }
         // Phase 9.11 K1 (decision 3): the rim runs over the row's band too, also around the
         // greeter's Shut down… box (K1c).
         if self.state.rimmed() || self.greeter_power() {
-            self.rim(self.height..self.info.height);
+            self.rim(bands.row);
         }
     }
 
@@ -425,12 +441,12 @@ impl Display {
     }
 
     /// Fills the screen area with the terminal background, or, while a dialog is up on F6,
-    /// paints the frozen copy of the desktop's frame from when the first dialog went up, and
+    /// paints the frozen copy of the desktop's frame from the dialog's first paint there, and
     /// the rim, there ([`Display::backdrop`]).
     fn clear(&mut self) {
         self.output.full();
         // Phase 9.11 K1 (decision 3, K1d): on F6 a dialog comes over the desktop's frame as it
-        // was when the first dialog went up.
+        // was at the dialog's first paint there.
         if self.state.front() == dispd::state::DESKTOP && self.state.rimmed() {
             self.backdrop();
             return;

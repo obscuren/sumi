@@ -1,10 +1,10 @@
 //! What surrounds `dispd`'s dialogs, the admin box and the consent sheet (phase 9.11 K1,
 //! decision 3, invariants A7 and D7j): a red rim around the whole output while one is up,
-//! and on F6 the desktop's frame from when the first of them went up behind it.
+//! and on F6 the desktop's frame from their first paint there behind it.
 //!
 //! The backdrop is a frozen copy ([`Frozen`], phase 9.11 K1d) that `dispd` takes once, into
 //! its own memory, from the seat's slot it last presented ([`crate::seat::Presentation::shown`])
-//! when the first dialog goes up on F6, never from a frame the compositor sends while the
+//! at the first F6 paint of a dialog, never from a frame the compositor sends while the
 //! dialog is up: compositor input and presentation stay blocked until it closes. Every later
 //! repaint of the whole protected screen (the next box, the GPU blanked the private image, a
 //! returned head) paints that copy again and never reads the compositor's slots; it is let go
@@ -49,9 +49,46 @@ pub fn rim(
     }
 }
 
+/// The rows of the output that `dispd`'s status row and the screen area under a dialog take
+/// (phase 9.11 K1e, invariant D8): by default the row is the band under the screen area, at
+/// the bottom; with `dialog_row = top` in `console.conf` and one of `dispd`'s dialogs holding
+/// F6 in front, it is the band at the top and the dialog's area is the rest, below it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bands {
+    /// The status row's rows, the full width.
+    pub row: Range<u32>,
+    /// The rows the dialog is centred in, clear of the row.
+    pub area: Range<u32>,
+}
+
+/// Whether `dispd`'s status row goes at the top of the output now (phase 9.11 K1e): the
+/// setting says `top` (`dialog_row = top`) and one of `dispd`'s dialogs, an admin box or the
+/// consent sheet, holds F6 in front. Never on a console, and never while the greeter or the
+/// lock screen's form is up.
+pub fn row_on_top(top: bool, state: &crate::state::State) -> bool {
+    top && state.front() == crate::state::DESKTOP && state.rimmed() && state.form().is_none()
+}
+
+/// The [`Bands`] of an output `full_height` rows high whose screen area is `height` rows:
+/// `top` when the setting is `top` and a dialog holds F6 in front (only then).
+pub fn bands(top: bool, height: u32, full_height: u32) -> Bands {
+    let band = full_height.saturating_sub(height);
+    if top {
+        Bands {
+            row: 0..band,
+            area: band..full_height,
+        }
+    } else {
+        Bands {
+            row: height..full_height,
+            area: 0..height,
+        }
+    }
+}
+
 /// The backdrop of `dispd`'s dialogs on F6 (phase 9.11 K1d, invariants A7 and D7j): one
-/// copy, in `dispd`'s own memory, of the desktop's frame on screen when the first dialog went
-/// up, taken once ([`Frozen::take`]) and painted by every later repaint while a dialog stays
+/// copy, in `dispd`'s own memory, of the desktop's frame on screen at the first F6 paint of a
+/// dialog, taken once ([`Frozen::take`]) and painted by every later repaint while a dialog stays
 /// up ([`Frozen::paint`]: the next box, the GPU's blank, a returned head, the sheet's
 /// redraw), so nothing the compositor draws into its slots afterwards is ever shown. It is
 /// let go ([`Frozen::release`], its memory freed) when the last dialog on F6 closes.

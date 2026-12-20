@@ -6,7 +6,7 @@
 //! request names in Mono (decision 10). Lines are counted in the Mono cells they were checked
 //! in, so nothing the request names is cut. It keeps its own "■ app permissions" mark and its
 //! pointer answers inside it; the program draws the rim and, behind it, the frozen copy of
-//! the desktop's frame from when the first dialog went up (`State::rimmed`,
+//! the desktop's frame from the dialog's first F6 paint (`State::rimmed`,
 //! [`crate::dialog::Frozen`], phase 9.11 K1d).
 use super::*;
 use crate::paint::{Align, MONO, Page, UI, rgb};

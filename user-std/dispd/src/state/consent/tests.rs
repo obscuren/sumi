@@ -713,3 +713,149 @@ fn the_sheet_survives_a_second_backdrop() {
     assert_eq!(at(f.x / 2, f.y / 2), px(DESK), "the backdrop around it");
     assert_eq!(at(1, 1), px(SEAL), "the rim");
 }
+
+/// Phase 9.11 K1e (D8): by default the status row is the bottom band and a dialog's area the
+/// rows above it, as before. With `dialog_row = top` the row is the top band only while a
+/// dialog holds F6 in front (the sheet, then an admin box), and the bottom band again once
+/// it closes or a console is in front. Drawn as the program draws them (the row, then the
+/// sheet or the box into the area's rows), neither dialog touches the row's band, and each
+/// lies inside the area.
+#[test]
+fn the_row_moves_to_the_top_only_while_an_f6_dialog_is_up() {
+    use crate::dialog::{Bands, bands, row_on_top};
+    let format = sumi_blit::Format {
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+    };
+    let mut cache = GlyphCache::new(crate::status::FONT, sumi_style::FONT_MONO_PX, format);
+    let (w, h, full) = (1280u32, 770u32, 800u32);
+    assert_eq!(
+        bands(false, h, full),
+        Bands {
+            row: 770..800,
+            area: 0..770
+        }
+    );
+    assert_eq!(
+        bands(true, h, full),
+        Bands {
+            row: 0..30,
+            area: 30..800
+        }
+    );
+    let band = |fb: &[u32], rows: &std::ops::Range<u32>| {
+        fb[(rows.start * w) as usize..(rows.end * w) as usize].to_vec()
+    };
+    for setting in [false, true] {
+        let mut s = start();
+        assert!(!row_on_top(setting, &s), "no dialog");
+        s.review(review(), cache.cell_size()).unwrap();
+        s.take();
+        let top = row_on_top(setting, &s);
+        assert_eq!(top, setting, "the sheet is up");
+        let b = bands(top, h, full);
+        let mut fb = vec![0x0102_0304u32; (w * full) as usize];
+        let row = crate::status::row(&s, "sumi", "Sun 20 Dec 12:00");
+        crate::status::draw(&row, &mut cache, &mut fb, w as usize, w, b.row.start);
+        let drawn = band(&fb, &b.row);
+        assert!(drawn.iter().any(|&p| p != 0x0102_0304), "the row is drawn");
+        // The sheet, as `draw_review` places it.
+        let off = if top { full - h } else { 0 };
+        let c = s.review_view().unwrap();
+        assert!(c.draw(
+            &mut Text::default(),
+            format,
+            &mut fb[(off * w) as usize..],
+            w as usize,
+            (w, full - off)
+        ));
+        let f = c.frame;
+        assert!(f.y + off >= b.area.start && f.y + off + f.h <= b.area.end);
+        assert_eq!(band(&fb, &b.row), drawn, "the sheet keeps clear of the row");
+        // An admin box, as `draw_box` places it.
+        s.cancel_review();
+        s.take();
+        assert!(
+            !row_on_top(setting, &s),
+            "closed: the row is at the bottom again"
+        );
+        assert_eq!(
+            s.prompt(
+                5,
+                &[0; 16],
+                crate::state::Asked {
+                    program: "session 1".into(),
+                    user: "test".into(),
+                    action: "restart this computer now".into(),
+                }
+            ),
+            sumi_proto::OK
+        );
+        s.take();
+        assert_eq!(row_on_top(setting, &s), setting, "the box is up");
+        let mut fb = vec![0x0102_0304u32; (w * full) as usize];
+        crate::status::draw(&row, &mut cache, &mut fb, w as usize, w, b.row.start);
+        let view = s.shown_box(DESKTOP).unwrap();
+        crate::adminbox::draw(
+            &view,
+            &mut Text::default(),
+            format,
+            &mut fb[(b.area.start * w) as usize..],
+            w as usize,
+            w,
+            b.area.end - b.area.start,
+        );
+        assert_eq!(band(&fb, &b.row), drawn, "the box keeps clear of the row");
+        assert!(
+            band(&fb, &b.area).iter().any(|&p| p != 0x0102_0304),
+            "the box is in the area"
+        );
+        // A console in front: the row is the bottom band there.
+        s.switch(1, 20);
+        s.take();
+        assert!(!row_on_top(setting, &s));
+    }
+}
+
+/// Phase 9.11 K1e: whatever `dialog_row` says, closing the last F6 box and ending the consent
+/// sheet each repaint the whole output (`Action::Clear`) and leave no row at the top, so the
+/// band a top row took is never left behind.
+#[test]
+fn closing_the_last_f6_dialog_repaints_the_whole_output() {
+    use crate::dialog::row_on_top;
+    for setting in [false, true] {
+        let mut s = start();
+        s.review(review(), (9, 18)).unwrap();
+        s.take();
+        assert_eq!(row_on_top(setting, &s), setting);
+        s.cancel_review();
+        let a = s.take();
+        assert!(a.contains(&Action::Clear), "sheet ended: {a:?}");
+        assert!(!row_on_top(setting, &s) && !s.rimmed());
+        for answer in [false, true] {
+            assert_eq!(
+                s.prompt(
+                    6,
+                    &[0; 16],
+                    crate::state::Asked {
+                        program: "session 1".into(),
+                        user: "test".into(),
+                        action: "list every process".into(),
+                    }
+                ),
+                sumi_proto::OK
+            );
+            s.take();
+            assert_eq!(row_on_top(setting, &s), setting);
+            // Esc cancels; Enter answers (an empty password).
+            let code = if answer { 0x28 } else { 0x29 };
+            s.input(&event(input::KEY, code, 1));
+            let a = s.take();
+            assert!(a.contains(&Action::Clear), "box closed: {a:?}");
+            assert!(!row_on_top(setting, &s) && !s.rimmed());
+            s.input(&event(input::KEY, code, 0));
+            s.take();
+        }
+    }
+}

@@ -509,7 +509,7 @@ Each process sees only its own view. Who serves what:
 | grants `job`, `app`, `hardware_authority`, `identity_authority`, `log_source`, `framebuffer`, `private`, `system_image` | Extra handles a node gets | Sumi | |
 | `drivers.conf`: `match = isa:NAME` / `pci:VVVV:DDDD` | What `devd` starts | Linux | |
 | `policy.conf`: `ACTION group= user= password=yes remember=5m` | Who may do what (`privd`) | Sumi | |
-| `console.conf`: `hostname`, `keyboard`, `timezone`, `scrollback`, `test_log_frames`, `test_crash_key` | Console settings | Sumi | |
+| `console.conf`: `hostname`, `keyboard`, `timezone`, `scrollback`, `dialog_row`, `test_log_frames`, `test_crash_key` | Console settings | Sumi | |
 | `passwd` `name:uid:gid:full name:home:shell`; `group` `name:gid:members` | Accounts | Unix | |
 | `conf/accounts.local` `name:uid:gid:full name:shell:groups:password` | Host-side account source (field order differs from `passwd`) | Sumi | |
 

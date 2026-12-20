@@ -17,7 +17,7 @@ pub struct Presentation {
     /// The slot of the last frame put on screen, by copy or by direct scanout (a direct frame
     /// the driver presented counts even if it was no longer current: it was scanned out):
     /// the desktop's last frame, from which `dispd` takes its frozen copy, once, when a
-    /// dialog first goes up on F6 ([`crate::dialog::Frozen`]; phase 9.11 K1, decision 3,
+    /// dialog is first painted on F6 ([`crate::dialog::Frozen`]; phase 9.11 K1, decision 3,
     /// and K1d). The slot is the compositor's again once presented, so it is read only then,
     /// never again for that dialog.
     pub shown: Option<u8>,

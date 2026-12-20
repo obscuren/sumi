@@ -3009,6 +3009,26 @@ fn console_scrollback_key() {
     }
 }
 
+/// `dialog_row` (phase 9.11 K1e): `bottom` by default, `top` moves `dispd`'s status row to
+/// the top of the output while an F6 dialog is up; anything else is an error naming the key,
+/// and the default stands.
+#[test]
+fn console_dialog_row_key() {
+    use crate::console::{DialogRow, Settings, parse};
+    assert_eq!(Settings::default().dialog_row, DialogRow::Bottom);
+    for (value, row) in [("bottom", DialogRow::Bottom), ("top", DialogRow::Top)] {
+        let (s, errors) = parse(&format!("dialog_row = {value}\n"));
+        assert_eq!(errors, vec![], "{value}");
+        assert_eq!(s.dialog_row, row, "{value}");
+    }
+    for value in ["Top", "middle", "yes", "1"] {
+        let (s, errors) = parse(&format!("dialog_row = {value}\n"));
+        assert_eq!(errors.len(), 1, "{value}");
+        assert!(errors[0].reason.contains("dialog_row"), "{value}");
+        assert_eq!(s.dialog_row, DialogRow::Bottom, "{value}");
+    }
+}
+
 /// Every error names its line, and the setting keeps its default (or the value before it):
 /// unknown keys, bad values, a key given twice, a line without `=`. Errors never stop the
 /// rest of the file.
@@ -3032,6 +3052,7 @@ fn console_settings_errors_keep_defaults() {
         ("timezone = host", "timezone"),
         ("test_log_frames = maybe", "test_log_frames"),
         ("test_crash_key = f12", "test_crash_key"),
+        ("dialog_row = left", "dialog_row"),
         ("just words", "`key = value`"),
         ("= yes", "`key = value`"),
     ];
@@ -3106,6 +3127,8 @@ fn shipped_console_conf_loads() {
     assert!(!normal.test_log_frames);
     assert_eq!(normal.test_crash_key, None);
     assert_eq!(normal.scrollback, 8 << 20);
+    // Phase 9.11 K1e: the switch ships off (its line commented out).
+    assert_eq!(normal.dialog_row, crate::console::DialogRow::Bottom);
     let (test, errors) = parse(include_str!("../../../user/testconf/console.conf"));
     assert_eq!(errors, vec![]);
     assert_eq!(test.scrollback, 8 << 20);

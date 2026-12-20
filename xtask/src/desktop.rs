@@ -2041,8 +2041,9 @@ fn check_sheet(bytes: &[u8], expected: image::Resolution) -> Result<(), String> 
 
 /// Phase 9.11 K1d (A7, D7j): `bytes` captures one of `dispd`'s dialogs on F6, raised while
 /// the desktop showed windows. Behind it must be the desktop that raised it (the frozen copy
-/// of its frame), not the bare desk: outside the rim, the trusted row and the middle of the
-/// screen, where the dialog is drawn, at least one pixel in a hundred differs from the desk.
+/// of its frame), not the bare desk: outside the rim, the trusted row's band at the bottom and
+/// at the top (where `dialog_row = top` puts it, phase 9.11 K1e) and the middle of the screen,
+/// where the dialog is drawn, at least one pixel in a hundred differs from the desk.
 pub(crate) fn check_backdrop(bytes: &[u8], expected: image::Resolution) -> Result<(), String> {
     const DESK: [u8; 3] = [0x8f, 0x8e, 0x89];
     const RIM: usize = 4;
@@ -2052,7 +2053,7 @@ pub(crate) fn check_backdrop(bytes: &[u8], expected: image::Resolution) -> Resul
         return Err("unexpected dialog capture".into());
     }
     let (mut seen, mut other) = (0usize, 0usize);
-    for y in RIM..h - ROW {
+    for y in ROW..h - ROW {
         for x in RIM..w - RIM {
             if (w / 4..3 * w / 4).contains(&x) && (h / 4..3 * h / 4).contains(&y) {
                 continue;

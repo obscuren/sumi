@@ -649,7 +649,7 @@ impl Display {
         self.phase = None;
     }
     /// Phase 9.11 K1 (decision 3, D7j) and K1d: the backdrop of a dialog on F6, a frozen copy
-    /// of the desktop's frame on screen when the first dialog went up, then the rim. The copy
+    /// of the desktop's frame on screen at the dialog's first paint on F6, then the rim. The copy
     /// is taken here once ([`dispd::dialog::Frozen::take`]), from the seat slot `dispd` last
     /// put on screen (by copy or direct scanout), into `dispd`'s own memory; every later call
     /// while a dialog stays up (the next box, the GPU's blank, a returned head, the sheet's

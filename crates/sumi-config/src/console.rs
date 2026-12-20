@@ -16,7 +16,10 @@
 //! build time only**, and is refused here like any bad rule. The old `UTC+HH:MM` and
 //! `UTC-HH:MM` are refused with a message naming the POSIX rule, whose sign is the opposite), `scrollback` (the bytes a console's
 //! history may take: a number with `K` or `M`, or plain bytes, from 1 MiB to 256 MiB; default
-//! 8 MiB, which `consoled` checks fits its memory at start), and in test images only
+//! 8 MiB, which `consoled` checks fits its memory at start), `dialog_row` (`bottom`, the
+//! default, or `top`: where `dispd` draws its status row while one of its dialogs, the admin
+//! box or the consent sheet, is up on F6, so `top` leaves the desktop's own bottom panel
+//! visible behind it; phase 9.11 K1e, [`DialogRow`]), and in test images only
 //! `test_log_frames` (`yes` or `no`) and `test_crash_key` (`f11` or `none`). Spaces around
 //! words and `=` do not matter; blank lines are ignored.
 //!
@@ -55,6 +58,17 @@ pub enum CrashKey {
     F11,
 }
 
+/// Where `dispd`'s status row goes while one of its dialogs is up on F6 (`dialog_row`, phase
+/// 9.11 K1e). Consoles, the greeter and the lock screen always have it at the bottom.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DialogRow {
+    /// At the bottom, over the desktop's panel (the default).
+    #[default]
+    Bottom,
+    /// At the top, leaving the desktop's bottom panel visible behind the dialog.
+    Top,
+}
+
 /// The settings, each its default unless the file gave a good value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -70,6 +84,8 @@ pub struct Settings {
     pub test_crash_key: Option<CrashKey>,
     /// Bytes; default [`SCROLLBACK_DEFAULT`].
     pub scrollback: usize,
+    /// Default [`DialogRow::Bottom`].
+    pub dialog_row: DialogRow,
 }
 
 impl Default for Settings {
@@ -81,18 +97,20 @@ impl Default for Settings {
             test_log_frames: false,
             test_crash_key: None,
             scrollback: SCROLLBACK_DEFAULT,
+            dialog_row: DialogRow::Bottom,
         }
     }
 }
 
 /// The keys, in the order [`parse`] notes which it has seen.
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
     "hostname",
     "keyboard",
     "timezone",
     "test_log_frames",
     "test_crash_key",
     "scrollback",
+    "dialog_row",
 ];
 
 /// The file's bytes through `read` (a program's read of a path): [`ETC_PATH`]'s, or on any error
@@ -171,6 +189,12 @@ pub fn parse(text: &str) -> (Settings, Vec<ConfigError>) {
             "hostname" => hostname(value).map(|v| settings.hostname = v),
             "keyboard" => keyboard(value).map(|v| settings.keyboard = v),
             "scrollback" => scrollback(value).map(|v| settings.scrollback = v),
+            "dialog_row" => match value {
+                "bottom" => Ok(DialogRow::Bottom),
+                "top" => Ok(DialogRow::Top),
+                _ => Err("dialog_row is `bottom` or `top`"),
+            }
+            .map(|v| settings.dialog_row = v),
             "test_log_frames" => match value {
                 "yes" => Ok(true),
                 "no" => Ok(false),
