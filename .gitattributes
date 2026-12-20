@@ -1,4 +1,5 @@
 # Vendored from Cargo's cache byte for byte (invariant T7): upstream's line endings are kept
-# (crossterm's files end lines with CR LF), whatever `core.autocrlf` says.
+# (crossterm's files end lines with CR LF), whatever `core.autocrlf` says. Invariants T7, T10.
 /third_party/crossterm/** -text
 /third_party/reedline/** -text
+/third_party/smoltcp/** -text
