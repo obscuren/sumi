@@ -11,7 +11,8 @@
 //!   request carries (Review Focus 4): the box goes on that session's screen, or on the screen
 //!   in front for a requester in no session. Root is asked like anyone (N10).
 //! - [`device_grant`]: the `GRANT` asked of `devd`, which counts for the requester's app
-//!   (ruling K4).
+//!   (ruling K4); [`net_grant`]: the `GRANT` asked of `netd` for `net.listen` and
+//!   `net.configure` (phase 11 spec §5.4), counted for the requester's app the same way.
 //! - [`Pending`]: at most one request waiting per session, that is per requester's app
 //!   (ruling T5-I1): one program cannot hold every other user's box away; a request whose
 //!   connection closes is cancelled.
@@ -43,9 +44,11 @@ use sumi_proto::accounts::{
 };
 use sumi_proto::devices::{ACTION_RESTART, Grant};
 use sumi_proto::header::Header;
+use sumi_proto::net::{self, Action, IFACE_NAME_MAX, Proto};
 use sumi_proto::privilege::{
     ACCOUNTS_ADD, ACCOUNTS_CHANGE, ACCOUNTS_GROUPS, ACCOUNTS_REMOVE, DEVICES_RESTART,
-    PROCESSES_LIST, PROCESSES_PER_PART, ProcessesPart, RUN_AS_ROOT_ACTION,
+    NET_CONFIGURE, NET_LISTEN, PROCESSES_LIST, PROCESSES_PER_PART, ProcessesPart,
+    RUN_AS_ROOT_ACTION,
 };
 use sumi_proto::screen::Ticket;
 use sumi_proto::sessions::SessionReply;
@@ -116,6 +119,17 @@ pub enum Wanted {
     ListProcesses,
     Power {
         restart: bool,
+    },
+    /// `net.listen <proto>:<port>` (phase 11 spec §5.4): `netd`'s listen grant for that
+    /// protocol and port (1 to 65535), counted for the requester's app.
+    NetListen {
+        proto: Proto,
+        port: u16,
+    },
+    /// `net.configure <iface>`: `netd`'s configure grant for that interface (`net` and one
+    /// or more decimal digits, at most `IFACE_NAME_MAX` bytes).
+    NetConfigure {
+        iface: String,
     },
 }
 
@@ -194,6 +208,28 @@ impl Wanted {
             }
             PROCESSES_LIST if target.is_empty() => Ok(Wanted::ListProcesses),
             PROCESSES_LIST => Err(BAD_MESSAGE),
+            NET_LISTEN => {
+                let (proto, port) = target.split_once(':').ok_or(BAD_MESSAGE)?;
+                let proto = match proto {
+                    "tcp" => Proto::Tcp,
+                    "udp" => Proto::Udp,
+                    _ => return Err(BAD_MESSAGE),
+                };
+                // Decimal digits only (no sign, no space), 1 to 65535.
+                let port = (!port.is_empty()
+                    && port.len() <= 5
+                    && port.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| port.parse::<u16>().ok())
+                .flatten()
+                .filter(|&p| p != 0)
+                .ok_or(BAD_MESSAGE)?;
+                Ok(Wanted::NetListen { proto, port })
+            }
+            NET_CONFIGURE => iface_name(target)
+                .then(|| Wanted::NetConfigure {
+                    iface: target.to_string(),
+                })
+                .ok_or(BAD_MESSAGE),
             _ => Err(UNSUPPORTED),
         }
     }
@@ -234,6 +270,8 @@ impl Wanted {
             Wanted::SetGroups { .. } => ACCOUNTS_GROUPS,
             Wanted::RunAsRoot { .. } | Wanted::Power { .. } => RUN_AS_ROOT_ACTION,
             Wanted::ListProcesses => PROCESSES_LIST,
+            Wanted::NetListen { .. } => NET_LISTEN,
+            Wanted::NetConfigure { .. } => NET_CONFIGURE,
         }
     }
 
@@ -257,6 +295,10 @@ impl Wanted {
             }
             Wanted::Kura { request, .. } => Cow::Owned(request.description()),
             Wanted::ListProcesses => Cow::Borrowed(""),
+            Wanted::NetListen { proto, port } => {
+                Cow::Owned(format!("{}:{port}", proto_word(*proto)))
+            }
+            Wanted::NetConfigure { iface } => Cow::Borrowed(iface),
         }
     }
 
@@ -285,8 +327,31 @@ impl Wanted {
             }
             .into(),
             Wanted::ListProcesses => "list every process".to_string(),
+            Wanted::NetListen { proto, port } => {
+                format!("allow listening on {} port {port}", proto_word(*proto))
+            }
+            Wanted::NetConfigure { iface } => format!("change the network settings of {iface}"),
         }
     }
+}
+
+/// `tcp` or `udp`, as `net.listen`'s target and box name them.
+fn proto_word(proto: Proto) -> &'static str {
+    match proto {
+        Proto::Tcp => "tcp",
+        Proto::Udp => "udp",
+    }
+}
+
+/// Whether `name` is an interface's name as `net.configure` takes it: `netd`'s rule for a
+/// configure grant (`netd::conf::iface_name`), `net` and one or more decimal digits, at most
+/// `IFACE_NAME_MAX` bytes, so a name `netd` would refuse is refused before the box is shown
+/// (`netd` still decides which interfaces there are).
+fn iface_name(name: &str) -> bool {
+    name.len() <= IFACE_NAME_MAX
+        && name
+            .strip_prefix("net")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What `accounts.groups`' target says for no supplementary groups.
@@ -614,6 +679,26 @@ pub fn device_grant<'a>(who: &Who, driver: &'a str) -> Grant<'a> {
         action: ACTION_RESTART,
         app: who.app,
     }
+}
+
+/// The `GRANT` asked of `netd` on `/admin/net` for `wanted` (`net.listen` or
+/// `net.configure`), counted for `who`'s app, the app that will hold it (as
+/// [`device_grant`]); `None` for any other action.
+pub fn net_grant(who: &Who, wanted: &Wanted) -> Option<net::Grant> {
+    let action = match wanted {
+        Wanted::NetListen { proto, port } => Action::Listen {
+            proto: *proto,
+            port: *port,
+        },
+        Wanted::NetConfigure { iface } => Action::Configure {
+            iface: iface.clone(),
+        },
+        _ => return None,
+    };
+    Some(net::Grant {
+        action,
+        app: who.app,
+    })
 }
 
 /// How a grant was given.

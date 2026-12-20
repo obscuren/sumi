@@ -200,7 +200,8 @@ says anything that reaches in over the network must land in a small isolated par
 - **DHCP** [decided]: smoltcp's DHCPv4 client on `net0` when `/etc/net.conf` says `dhcp` (the
   default). It installs the address, gateway and DNS servers, renews, and on loss removes them.
   `/etc/net.conf` [ruling on format: `key = value` lines like `console.conf`]:
-  `net0 = dhcp` or `net0 = static 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3`. If DHCP gets no
+  `net0 = dhcp` or `net0 = static 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3`; `down` before
+  the setting (`net0 = down dhcp`) keeps the interface down (§5.6). If DHCP gets no
   answer for 10 s and a static fallback is written, it is used until DHCP answers. `/etc` is
   Kura's, so `netd` starts after `kurafsd`, in the second stage of `services.conf`.
 - **Restart.** If `netd` ends, every socket's channel and stream get peer-closed: clients see a
@@ -281,14 +282,16 @@ says anything that reaches in over the network must land in a small isolated par
 | Listen or bind a fixed port on `net0`'s address or on 0.0.0.0 | a **listen grant** for that protocol and port |
 | Change interface settings, routes, DNS servers, DHCP | a **configure grant**, or the `/admin/net` node |
 | Read status (`net`, `ifconfig`, `net sockets` for one's own app) | `/svc/net` |
-| List every app's sockets | the `/admin/net` node or a grant (as `ps -a`, A6) |
+| List every app's sockets | the `/admin/net` node (no grant lists them; how a person does, as `ps -a` through `privd`, is open for milestone 3) |
 
 - **Binding 0.0.0.0 without a grant is refused** (`ACCESS_DENIED`) rather than silently bound to
   loopback only [ruling]: the program learns at once why outsiders cannot reach it. Cost if
   wrong: programs that bind 0.0.0.0 by default need a flag to bind 127.0.0.1.
 - **A grant** is what `devd`'s restart grant is (D6): a channel `netd` serves, made through
   `/admin/net`'s `Grant { action, app }`, counted for the app that will hold it, good only for
-  the named action and app, and gone when closed. Actions: `listen tcp:<port>`,
+  the named action and app, and gone when closed. Authority is the connection: a socket made
+  by `Socket` on a listen grant may bind its port; `Bind` carries no handle [ruling, Task 8].
+  Actions: `listen tcp:<port>`,
   `listen udp:<port>` and `configure <iface>`. A listener opened through a listen grant lives
   as long as its socket; the grant may be kept to listen again (a server restarting its
   listener) until it is closed [ruling].
@@ -328,9 +331,10 @@ All in `user-std/tools`, using the client crate (§5.7) until `std::net` lands, 
 where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it supports.
 
 - **`net`**: `net` (summary), `net if`, `net route`, `net dns`, `net sockets` (own app's;
-  `-a` every app's, through a grant), `net grants`. Changes: `net dhcp net0`, `net static net0
+  `-a` every app's, which needs `/admin/net`; how a person gets it is open for milestone 3), `net grants`. Changes: `net dhcp net0`, `net static net0
   10.0.2.15/24 gateway 10.0.2.2 [dns …]`, `net up|down net0`, written to `/etc/net.conf` by
-  `netd` so they last [ruling].
+  `netd` so they last [ruling] (`down` before an interface's setting marks it down:
+  `net0 = down dhcp`; an interface is up unless marked).
 - **`ifconfig`**: the BSD/macOS subset: `ifconfig`, `ifconfig -a`, `ifconfig net0`,
   `ifconfig net0 inet 10.0.0.5/24`, `ifconfig net0 inet 10.0.0.5 netmask 255.255.255.0`,
   `ifconfig net0 up|down`, `ifconfig net0 dhcp`.
@@ -395,8 +399,8 @@ The plan names the task that builds each; `docs/invariants.md` gets the entries 
   0.0.0.0 without one is refused; with no listener, TCP answers RST. A UDP socket without a
   grant takes datagrams only from addresses it has sent to (§5.3).
 - **NET5. `netd` decides by the handle a request arrives on, never by uid.** A plain `/svc/net`
-  connection, a grant, or the admin node; configure and every-app listing need the node or a
-  grant.
+  connection, a grant, or the admin node; configure needs the node or a configure grant, and
+  listing every app's sockets needs the `/admin/net` node.
 - **NET6. No client can stall `netd` or take more than its app's share.** Every per-socket kernel
   object is created, and so paid for, by the client; sockets and `netd`'s heap per app are bounded; a full client stream closes that socket's receive window and never
   blocks the loop. A socket held open because its client does not drain its control channel

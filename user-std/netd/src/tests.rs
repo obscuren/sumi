@@ -97,10 +97,78 @@ fn conf_parses_the_three_forms_and_refuses_the_rest() {
         ("net0 = static 10.0.2.15/24 dns 0.0.0.0\n", 1),
         ("net0 = static 10.0.2.15/24 dns 224.0.0.251\n", 1),
         ("net0 = dhcp fallback static 127.0.0.2/8\n", 1),
+        ("net0 = down\n", 1),
+        ("net0 = down down dhcp\n", 1),
+        ("net0 = dhcp down\n", 1),
+        ("net0 = static 10.0.2.15/24 down\n", 1),
+        ("net0 = Down dhcp\n", 1),
+        ("net0 = up dhcp\n", 1),
     ] {
         let e = parse(text).expect_err(text);
         assert_eq!(e.line, line, "{text:?}: {e:?}");
     }
+}
+
+/// Task 8: the text `netd` writes back reads as the settings it wrote, for every form, and
+/// [`crate::conf::save`] replaces the file through a `.new` file renamed over it.
+#[test]
+fn conf_text_round_trips_and_saves() {
+    let text = "net0 = static 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 1.1.1.1\n\
+                net1 = dhcp\n\
+                net2 = dhcp fallback static 192.168.1.9/16 dns 127.0.0.53\n\
+                net3 = dhcp fallback static 172.16.0.2/12 gateway 172.16.0.1\n";
+    let conf = parse(text).expect("parses");
+    let written = conf.text();
+    assert_eq!(parse(&written).expect("its own text parses"), conf);
+    assert!(written.starts_with('#'));
+    let mut changed = conf.clone();
+    changed.set("net0", IfaceConf::Dhcp { fallback: None });
+    assert_eq!(parse(&changed.text()).unwrap(), changed);
+    assert_ne!(changed, conf);
+    // An interface marked down reads back down, its setting kept; one not marked is up.
+    let down =
+        parse("net0 = down static 10.0.2.15/24\nnet1 = down dhcp\nnet2 = dhcp\n").expect("parses");
+    assert!(down.is_down("net0") && down.is_down("net1") && !down.is_down("net2"));
+    assert!(!conf.is_down("net0"));
+    assert_eq!(
+        down.get("net0"),
+        Some(&IfaceConf::Static(Static {
+            addr: [10, 0, 2, 15],
+            prefix: 24,
+            gateway: None,
+            dns: vec![],
+        }))
+    );
+    let written_down = down.text();
+    assert!(written_down.contains("net0 = down static 10.0.2.15/24\n"));
+    assert!(written_down.contains("net1 = down dhcp\n"));
+    assert!(written_down.contains("net2 = dhcp\n"));
+    assert_eq!(parse(&written_down).unwrap(), down);
+    // Marking net0 down with no line for it writes its DHCP default, down; a new setting
+    // keeps the mark; up again drops the word.
+    let mut marked = parse("").unwrap();
+    marked.set_down("net0", true);
+    assert!(marked.is_down("net0"));
+    assert_eq!(marked.text().lines().nth(1), Some("net0 = down dhcp"));
+    marked.set("net0", IfaceConf::Dhcp { fallback: None });
+    assert!(marked.is_down("net0"));
+    marked.set_down("net0", false);
+    assert!(!marked.is_down("net0"));
+    assert_eq!(marked.text().lines().nth(1), Some("net0 = dhcp"));
+    assert_eq!(parse(&marked.text()).unwrap(), marked);
+    // An empty file's settings write a file with no line, which reads as DHCP on net0.
+    let empty = parse("").unwrap();
+    assert_eq!(parse(&empty.text()).unwrap(), empty);
+
+    let dir = std::env::temp_dir().join(format!("netd-conf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("net.conf");
+    std::fs::write(&path, "net0 = dhcp\n").unwrap();
+    crate::conf::save(&path, &written).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    assert!(!dir.join("net.conf.new").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

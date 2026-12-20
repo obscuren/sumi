@@ -220,16 +220,10 @@ impl<K: Kernel> Control<K> {
         self.request_ok(msg, &[], deadline_ns)
     }
 
-    /// `Bind`, handing over `grant` (consumed).
-    fn bind(
-        &mut self,
-        addr: Ipv4,
-        port: u16,
-        grant: Option<Handle>,
-        deadline_ns: u64,
-    ) -> Result<(), NetError> {
+    /// `Bind` (it carries no handle: a grant is the connection the socket was made on).
+    fn bind(&mut self, addr: Ipv4, port: u16, deadline_ns: u64) -> Result<(), NetError> {
         let msg = encode(SMALL, |b| Bind { addr, port }.encode(b));
-        self.request_ok(msg, grant.as_slice(), deadline_ns)
+        self.request_ok(msg, &[], deadline_ns)
     }
 }
 
@@ -239,20 +233,15 @@ impl<K: Kernel> Drop for Control<K> {
     }
 }
 
-/// Opens a socket of `kind` on `net`; `grant` (consumed) is closed if it fails.
+/// Opens a socket of `kind` on `net`, or on the listen grant `grant` (borrowed).
 fn open<K: Kernel>(
     net: &Net<K>,
     kind: Kind,
-    grant: Option<Handle>,
+    grant: Option<&Handle>,
     deadline_ns: u64,
 ) -> Result<Control<K>, NetError> {
-    match net.socket(kind, deadline_ns) {
-        Ok(ch) => Ok(Control::new(net.k.clone(), ch)),
-        Err(e) => {
-            grant.into_iter().for_each(|g| net.k.close(g));
-            Err(e)
-        }
-    }
+    let ch = net.socket(kind, grant, deadline_ns)?;
+    Ok(Control::new(net.k.clone(), ch))
 }
 
 /// The client's halves of a TCP socket's two one-way streams, and the far ends for `netd`.
@@ -439,17 +428,18 @@ pub struct TcpListener<K: Kernel> {
 }
 
 impl<K: Kernel> TcpListener<K> {
-    /// Opens a listener bound to `addr:port` (port 0: an ephemeral one). `grant` (consumed: sent
-    /// or closed) is a listen grant, needed for 0.0.0.0 or an interface's address.
+    /// Opens a listener bound to `addr:port` (port 0: an ephemeral one). `grant` is a listen
+    /// grant for TCP and `port` (borrowed: the caller keeps it, to listen again later), needed
+    /// for 0.0.0.0 or an interface's address: the socket is made on it.
     pub fn bind(
         net: &Net<K>,
         addr: Ipv4,
         port: u16,
-        grant: Option<Handle>,
+        grant: Option<&Handle>,
         deadline_ns: u64,
     ) -> Result<TcpListener<K>, NetError> {
         let mut control = open(net, Kind::TcpListener, grant, deadline_ns)?;
-        control.bind(addr, port, grant, deadline_ns)?;
+        control.bind(addr, port, deadline_ns)?;
         Ok(TcpListener { control })
     }
 
@@ -519,18 +509,19 @@ pub struct UdpSocket<K: Kernel> {
 }
 
 impl<K: Kernel> UdpSocket<K> {
-    /// Opens a UDP socket bound to `addr:port` (port 0: an ephemeral one). `grant` (consumed)
-    /// is a listen grant: needed for 0.0.0.0 or an interface's address with a fixed port, and
-    /// it lets datagrams in from any sender (without one, only from peers sent to).
+    /// Opens a UDP socket bound to `addr:port` (port 0: an ephemeral one). `grant` is a listen
+    /// grant for UDP and `port` (borrowed, as for [`TcpListener::bind`]): needed for 0.0.0.0
+    /// or an interface's address with a fixed port, and it lets datagrams in from any sender
+    /// (without one, only from peers sent to).
     pub fn bind(
         net: &Net<K>,
         addr: Ipv4,
         port: u16,
-        grant: Option<Handle>,
+        grant: Option<&Handle>,
         deadline_ns: u64,
     ) -> Result<UdpSocket<K>, NetError> {
         let mut control = open(net, Kind::Udp, grant, deadline_ns)?;
-        control.bind(addr, port, grant, deadline_ns)?;
+        control.bind(addr, port, deadline_ns)?;
         Ok(UdpSocket { control })
     }
 

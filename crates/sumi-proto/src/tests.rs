@@ -4696,7 +4696,7 @@ fn net_round_trips() {
             Accept::HANDLES,
             Grant::REPLY_HANDLES
         ),
-        (1, 2, 1, 3, 1)
+        (1, 2, 0, 3, 1)
     );
     let addr = [10, 0, 2, 15];
     for (seed, kind) in [

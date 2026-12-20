@@ -5,7 +5,11 @@
 //! net0 = dhcp
 //! net0 = static A.B.C.D/N [gateway G] [dns D …]
 //! net0 = dhcp fallback static A.B.C.D/N [gateway G] [dns D …]
+//! net0 = down static A.B.C.D/N …
 //! ```
+//!
+//! The word `down` before the setting marks the interface down (`net down net0`, spec §5.6):
+//! `netd` starts it with no address, no route and no DHCP. An interface is up unless marked.
 //!
 //! `dns` takes one to [`DNS_MAX`] addresses and ends the line, so `gateway` comes before it. An
 //! interface's address and gateway must be a host's (not in 0/8, 127/8, multicast, reserved
@@ -14,8 +18,20 @@
 //! after its frame device (`net` and a number); `lo` is fixed and is no key. An unknown key, a
 //! second line for one interface or anything else malformed is an error naming its line, and
 //! the whole file is refused. With no file, or no line for `net0`, `net0` uses DHCP.
+//!
+//! `netd` writes the file back when a `Configure` changes a setting or takes an interface down
+//! or up ([`NetConf::text`]: one line per interface named, in this format, under a heading
+//! comment; comments of the file it read are not kept), so that the change lasts across
+//! restarts (spec §5.6).
 
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+#[cfg(target_os = "sumi")]
+use std::os::sumi::fs::OpenOptionsExt;
+#[cfg(not(target_os = "sumi"))]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 use crate::Ipv4;
 
@@ -45,10 +61,18 @@ pub enum IfaceConf {
     Static(Static),
 }
 
+/// One interface's line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Line {
+    conf: IfaceConf,
+    /// Marked `down`.
+    down: bool,
+}
+
 /// The file's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetConf {
-    ifaces: BTreeMap<String, IfaceConf>,
+    ifaces: BTreeMap<String, Line>,
 }
 
 impl NetConf {
@@ -56,11 +80,86 @@ impl NetConf {
     pub fn get(&self, iface: &str) -> Option<&IfaceConf> {
         const DEFAULT: IfaceConf = IfaceConf::Dhcp { fallback: None };
         match self.ifaces.get(iface) {
-            Some(conf) => Some(conf),
+            Some(line) => Some(&line.conf),
             None if iface == "net0" => Some(&DEFAULT),
             None => None,
         }
     }
+
+    /// `iface` gets its address by `conf` from now on; a `down` mark stays.
+    pub fn set(&mut self, iface: &str, conf: IfaceConf) {
+        self.ifaces
+            .entry(iface.to_owned())
+            .and_modify(|line| line.conf = conf.clone())
+            .or_insert(Line { conf, down: false });
+    }
+
+    /// Whether `iface`'s line marks it down.
+    pub fn is_down(&self, iface: &str) -> bool {
+        self.ifaces.get(iface).is_some_and(|line| line.down)
+    }
+
+    /// Marks `iface` down or up. An interface with no line gets one with its setting now
+    /// ([`NetConf::get`]); one with no setting at all (not `net0`, no line) is left as it is.
+    pub fn set_down(&mut self, iface: &str, down: bool) {
+        if let Some(line) = self.ifaces.get_mut(iface) {
+            line.down = down;
+        } else if let Some(conf) = self.get(iface).cloned() {
+            self.ifaces.insert(iface.to_owned(), Line { conf, down });
+        }
+    }
+
+    /// The file's text for these settings (module docs): [`parse`] reads it back as they are.
+    pub fn text(&self) -> String {
+        let mut t = String::from("# Written by netd when a setting changes (net, ifconfig).\n");
+        for (iface, Line { conf, down }) in &self.ifaces {
+            let setting = match conf {
+                IfaceConf::Dhcp { fallback: None } => "dhcp".to_string(),
+                IfaceConf::Dhcp { fallback: Some(s) } => {
+                    format!("dhcp fallback static {}", static_text(s))
+                }
+                IfaceConf::Static(s) => format!("static {}", static_text(s)),
+            };
+            let mark = if *down { "down " } else { "" };
+            t += &format!("{iface} = {mark}{setting}\n");
+        }
+        t
+    }
+}
+
+/// Writes `text` as the file `path` (mode 0644): into `path` with `.new` added first, synced,
+/// then renamed over `path`, so that a restart in between finds the old file or the new one,
+/// never half of one (spec §5.6).
+pub fn save(path: &Path, text: &str) -> io::Result<()> {
+    let mut new = path.as_os_str().to_owned();
+    new.push(".new");
+    let new = Path::new(&new);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(new)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(new, path)
+}
+
+/// `A.B.C.D/N [gateway G] [dns D …]`, as [`parse_static`] reads it.
+fn static_text(s: &Static) -> String {
+    let dotted = |a: Ipv4| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+    let mut t = format!("{}/{}", dotted(s.addr), s.prefix);
+    if let Some(g) = s.gateway {
+        t += &format!(" gateway {}", dotted(g));
+    }
+    if !s.dns.is_empty() {
+        t += " dns";
+        for d in &s.dns {
+            t += &format!(" {}", dotted(*d));
+        }
+    }
+    t
 }
 
 /// A line of the file that is refused.
@@ -88,8 +187,12 @@ pub fn parse(text: &str) -> Result<NetConf, ConfError> {
         if !iface_name(key) {
             return Err(err("unknown interface"));
         }
-        let words: Vec<&str> = value.split_whitespace().collect();
-        let conf = match words.as_slice() {
+        let mut words: &[&str] = &value.split_whitespace().collect::<Vec<_>>();
+        let down = words.first() == Some(&"down");
+        if down {
+            words = &words[1..];
+        }
+        let conf = match words {
             ["dhcp"] => IfaceConf::Dhcp { fallback: None },
             ["dhcp", "fallback", "static", rest @ ..] => IfaceConf::Dhcp {
                 fallback: Some(parse_static(rest).map_err(err)?),
@@ -98,7 +201,7 @@ pub fn parse(text: &str) -> Result<NetConf, ConfError> {
             [] => return Err(err("missing setting")),
             _ => return Err(err("expected dhcp, static or dhcp fallback static")),
         };
-        if ifaces.insert(key.to_owned(), conf).is_some() {
+        if ifaces.insert(key.to_owned(), Line { conf, down }).is_some() {
             return Err(err("interface named twice"));
         }
     }
@@ -107,7 +210,7 @@ pub fn parse(text: &str) -> Result<NetConf, ConfError> {
 
 /// Whether `name` is a frame device's interface: `net` and a decimal number, at most
 /// [`IFACE_NAME_MAX`] bytes.
-fn iface_name(name: &str) -> bool {
+pub fn iface_name(name: &str) -> bool {
     name.len() <= IFACE_NAME_MAX
         && name
             .strip_prefix("net")

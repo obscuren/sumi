@@ -15,6 +15,10 @@
 //!   `txid` 0 is an event: an `Error` or `Connected` goes into the socket's [`ErrorState`], a
 //!   datagram or echo reply into its inbox; a reply is matched by its `txid`, and a stale one is
 //!   discarded (its handles closed).
+//! - **A listen grant is a connection.** `netd` serves it (spec §5.4); [`TcpListener::bind`] and
+//!   [`UdpSocket::bind`] borrow it and send their `Socket` on it instead of on `/svc/net`, so
+//!   the socket may bind the grant's protocol and port outside loopback. `Bind` carries no
+//!   handle, and the grant stays the caller's for the next socket.
 //! - **End of input.** A reader that meets end of input (or a writer `PeerClosed`) drains the
 //!   control channel without waiting and looks at the state: an `Error` is
 //!   [`NetError::Reset`], [`Refused`](NetError::Refused), [`TimedOut`](NetError::TimedOut) or
@@ -380,15 +384,22 @@ impl<K: Kernel> Net<K> {
         StatusReply::decode(&reply.bytes).map_err(NetError::from_status)
     }
 
-    /// Opens a socket of `kind`: creates its control channel and hands `netd` the server end.
-    /// Returns the client end.
-    pub(crate) fn socket(&self, kind: Kind, deadline_ns: u64) -> Result<Handle, NetError> {
+    /// Opens a socket of `kind`: creates its control channel and hands `netd` the server end,
+    /// on the plain connection, or on the listen grant `grant` (a connection `netd` serves,
+    /// borrowed: the caller keeps it) so that the socket may bind the grant's protocol and port
+    /// outside loopback (spec §5.4). Returns the client end.
+    pub(crate) fn socket(
+        &self,
+        kind: Kind,
+        grant: Option<&Handle>,
+        deadline_ns: u64,
+    ) -> Result<Handle, NetError> {
         let mut msg =
             encode(SMALL, |buf| Socket { kind }.encode(buf)).map_err(NetError::from_status)?;
         let (client, server) = self.k.channel_create().map_err(NetError::from_error)?;
         let reply = call(
             &self.k,
-            self.conn,
+            grant.copied().unwrap_or(self.conn),
             &mut msg,
             &[server],
             deadline_ns,

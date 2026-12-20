@@ -16,6 +16,11 @@
 //!   packet for 127.0.0.0/8: loopback is `lo`'s alone.
 //! - **Who may bind** ([`crate::access::may_bind`]) is decided over [`Stack::frame_addrs`]:
 //!   the frame devices' addresses, never `lo`'s.
+//! - **Changes** (`Configure`, [`crate::configure`]): [`Stack::reconfigure`] replaces `net0`'s
+//!   setting and starts its addressing over; [`Stack::set_down`] takes `net0` down (no
+//!   address, no route, no DHCP; its sockets stay) or up again; a `net0` marked `down` in
+//!   `/etc/net.conf` starts so ([`Stack::new`]). One DHCP client is made with
+//!   `net0` and kept for its life, parked outside the socket set while it is not used.
 //!
 //! - **Loopback** ([`LoopDev`]): `lo`'s frames go round a queue `netd` can see, so a turn
 //!   polls `lo` until the queue is empty (at most [`LO_ROUNDS`] times; past that,
@@ -356,7 +361,10 @@ struct Lo {
 struct Net0 {
     iface: Interface,
     sockets: SocketSet<'static>,
+    /// The DHCP client, in the socket set while `net0` uses DHCP and is up.
     dhcp: Option<SocketHandle>,
+    /// The DHCP client otherwise (module docs, "Changes"): kept with its packet buffer.
+    parked: Option<dhcpv4::Socket<'static>>,
     addressing: Addressing,
     mac: [u8; 6],
 }
@@ -367,13 +375,15 @@ pub struct Stack {
     net0: Option<Net0>,
     dev: NetDevice,
     conf: IfaceConf,
+    /// `net0` taken down (`Configure`'s `Down`) until it is brought up again.
+    down: bool,
     seed: u64,
     log: Vec<String>,
 }
 
 impl Stack {
-    /// `lo` alone (`net0` comes with its device), with `conf`'s settings for `net0` and
-    /// smoltcp's random seed.
+    /// `lo` alone (`net0` comes with its device), with `conf`'s settings for `net0` (down if
+    /// its line is marked so) and smoltcp's random seed.
     pub fn new(conf: &NetConf, seed: u64, now: u64) -> Stack {
         let mut dev = LoopDev::default();
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(LO_MAC)));
@@ -394,9 +404,66 @@ impl Stack {
                 .get(NET0)
                 .cloned()
                 .unwrap_or(IfaceConf::Dhcp { fallback: None }),
+            down: conf.is_down(NET0),
             seed,
             log: Vec::new(),
         }
+    }
+
+    /// `net0`'s setting now.
+    pub fn net0_conf(&self) -> &IfaceConf {
+        &self.conf
+    }
+
+    /// Whether `net0` was taken down ([`Stack::set_down`]).
+    pub fn is_down(&self) -> bool {
+        self.down
+    }
+
+    /// `net0` gets its address by `conf` from `now` (module docs, "Changes"): what was
+    /// applied goes, and the new setting starts as at a start (a static address at once, DHCP
+    /// asked again). Kept for `net0` if its device has not answered yet.
+    pub fn reconfigure(&mut self, conf: IfaceConf, now: u64) {
+        self.conf = conf;
+        self.renew(now);
+        self.log.push(format!("netd: {NET0} reconfigured"));
+    }
+
+    /// Takes `net0` down (`true`: no address, no route, no DHCP; its sockets stay) or brings it
+    /// up again (its setting starts over). Nothing if it is so already.
+    pub fn set_down(&mut self, down: bool, now: u64) {
+        if self.down == down {
+            return;
+        }
+        self.down = down;
+        self.renew(now);
+        let word = if down { "down" } else { "up" };
+        self.log.push(format!("netd: {NET0} taken {word}"));
+    }
+
+    /// Starts `net0`'s addressing over from its setting and whether it is down.
+    fn renew(&mut self, now: u64) {
+        let down = self.down;
+        let Some(n) = &mut self.net0 else {
+            return;
+        };
+        if let Some(h) = n.dhcp.take()
+            && let smoltcp::socket::Socket::Dhcpv4(socket) = n.sockets.remove(h)
+        {
+            n.parked = Some(socket);
+        }
+        n.addressing = Addressing::new(self.conf.clone(), now);
+        if n.addressing.dhcp()
+            && !down
+            && let Some(mut socket) = n.parked.take()
+        {
+            socket.reset();
+            n.dhcp = Some(n.sockets.add(socket));
+        }
+        apply(
+            &mut n.iface,
+            if down { None } else { n.addressing.applied() },
+        );
     }
 
     /// The log lines since the last call.
@@ -454,21 +521,29 @@ impl Stack {
         let mut iface = Interface::new(config, &mut self.dev.phy(sys), instant(now));
         let mut sockets = SocketSet::new(Vec::new());
         let addressing = Addressing::new(self.conf.clone(), now);
-        let dhcp = addressing.dhcp().then(|| {
-            let mut socket = dhcpv4::Socket::new();
-            // The packet is kept to read the lease time; one buffer for `netd`'s life.
-            let buf: &'static mut [u8] = Box::leak(vec![0u8; DHCP_PACKET_MAX].into_boxed_slice());
-            socket.set_receive_packet_buffer(buf);
-            sockets.add(socket)
-        });
-        apply(&mut iface, addressing.applied());
-        if let Some(a) = addressing.applied() {
+        let mut socket = dhcpv4::Socket::new();
+        // The packet is kept to read the lease time; one buffer for `netd`'s life.
+        let buf: &'static mut [u8] = Box::leak(vec![0u8; DHCP_PACKET_MAX].into_boxed_slice());
+        socket.set_receive_packet_buffer(buf);
+        let (dhcp, parked) = if addressing.dhcp() && !self.down {
+            (Some(sockets.add(socket)), None)
+        } else {
+            (None, Some(socket))
+        };
+        let applied = if self.down {
+            None
+        } else {
+            addressing.applied()
+        };
+        apply(&mut iface, applied);
+        if let Some(a) = applied {
             self.log.push(format!("netd: {NET0} static {}", a.text()));
         }
         self.net0 = Some(Net0 {
             iface,
             sockets,
             dhcp,
+            parked,
             addressing,
             mac,
         });
@@ -555,6 +630,7 @@ impl Stack {
             None => {}
         }
         if let Some(n) = &mut self.net0
+            && !self.down
             && n.addressing.tick(now)
         {
             apply(&mut n.iface, n.addressing.applied());
@@ -595,7 +671,9 @@ impl Stack {
             // brings the next turn instead.
             let net0 = n.iface.poll_at(t, &n.sockets).map(ns);
             earliest(net0.filter(|&a| a > now || self.dev.can_transmit()));
-            earliest(n.addressing.deadline());
+            if !self.down {
+                earliest(n.addressing.deadline());
+            }
         }
         at.map(|a| a.max(now))
     }
@@ -661,7 +739,11 @@ impl Stack {
             rx_dropped: 0,
         }];
         if let Some(n) = &self.net0 {
-            let applied = n.addressing.applied();
+            let applied = if self.down {
+                None
+            } else {
+                n.addressing.applied()
+            };
             let c = self.dev.counters();
             let (dhcp, lease_s) = match applied.map(|a| a.source) {
                 Some(Source::Dhcp { since, lease_s }) => {
@@ -676,7 +758,7 @@ impl Stack {
             interfaces.push(Iface {
                 name: NET0.to_string(),
                 mac: n.mac,
-                up: self.dev.up(),
+                up: self.dev.up() && !self.down,
                 addr: applied.map(|a| (a.addr, a.prefix)),
                 gateway: applied.and_then(|a| a.gateway),
                 dns: applied.map(|a| a.dns.clone()).unwrap_or_default(),
@@ -883,6 +965,24 @@ mod tests {
         assert!(s.up);
         assert_eq!(s.addr, Some(([10, 0, 2, 15], 24)));
         assert!(!s.dhcp);
+    }
+
+    /// A file that marks `net0` down starts it down: no address, not up, and no DHCP asked
+    /// however long it waits (spec §5.6: `net down` lasts across restarts).
+    #[test]
+    fn net0_marked_down_starts_down() {
+        let (mut stack, mut fake) = up("net0 = down dhcp\n", 0);
+        assert!(stack.is_down());
+        stack.poll(&mut fake, 0);
+        stack.poll(&mut fake, 60 * S);
+        assert!(!fake.sent.iter().any(|(c, b, _)| *c == CONN
+            && sumi_proto::header::Header::decode(b).unwrap().ordinal == netdev::TRANSMIT));
+        let s = net0(&stack, 60 * S);
+        assert!(!s.up);
+        assert!(s.addr.is_none());
+        let (stack, _fake) = up("net0 = down static 10.0.2.15/24\n", 0);
+        assert!(stack.frame_addrs().is_empty());
+        assert!(!net0(&stack, 0).up);
     }
 
     /// A driver restart keeps `net0`, its addresses and its socket set (NET7); the device

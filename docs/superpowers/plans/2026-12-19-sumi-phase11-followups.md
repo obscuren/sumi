@@ -19,8 +19,23 @@ belongs. Spec: `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design
 - **NET1 for every `/dev/net*`.** The rule names `/dev/net0`. Generalise it before a second
   card exists.
 - **Listen grants reach `Bind`.** Milestone 2's plan must say how a grant from
-  `services.conf` or `privd` reaches a socket's `Bind` (spec §5.3, NET5).
+  `services.conf` or `privd` reaches a socket's `Bind` (spec §5.3, NET5). Settled in milestone
+  2 Task 8: the socket is made by `Socket` on the grant's connection; `Bind` carries no handle.
 - **`devd`'s `stop_wait` on ARM** stays 7 (`arm-boot-services.conf`) until ARM has the card.
+- **How a person lists every app's sockets** (`net sockets -a`): only `/admin/net` may list
+  them, and no grant does. Whether `privd` mediates it (an action like `processes.list` for
+  `ps -a`) or something else is open for milestone 3, or an owner ruling (spec §5.4, NET5).
+
+## Milestone 2 Task 8: noted, not changed
+
+- A failed `/etc/net.conf` save still replies `OK` to the `Configure` and is only logged (the
+  change holds until `netd` restarts), and it can leave `net.conf.new` behind.
+- The save runs synchronously in `netd`'s loop (write, sync, rename); acceptable because only
+  an administrator configures, rarely.
+- A malformed or commented `/etc/net.conf` is overwritten on the first `Configure` (`netd`
+  writes the settings it runs with, which for a refused file are the defaults; comments go).
+- Remembered `privd` approvals are keyed by action, so `remember=5m` on `net.listen` covers
+  any port for those 5 minutes, not just the one approved. Owner call.
 
 ## For the first guest run (after the rebase onto main, 20 December 2026)
 

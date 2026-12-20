@@ -2418,6 +2418,7 @@ fn privd_is_configured() {
                 "/var",
                 "/dev/rtc0",
                 "/admin/devices",
+                "/admin/net",
                 "/admin/accounts/verify",
                 "/admin/accounts/admin",
                 "/admin/homes",

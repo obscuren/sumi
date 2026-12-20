@@ -16,9 +16,12 @@
 //! [`Connected`]. `netd` queues an [`Error`] before it closes a socket's stream ends, so a
 //! client that reads end of input finds it there (spec §5.3).
 //!
-//! On `/admin/net` (and on a grant channel, spec §5.4) there are [`Grant`], [`Configure`] and
-//! [`Sockets`]. Who may send what is `netd`'s to decide by the handle a request arrives on,
-//! never by the stamp's uid; the codec checks only the form.
+//! On `/admin/net` there are [`Grant`], [`Configure`] and [`Sockets`]. A **grant** (spec §5.4)
+//! is a connection `netd` serves, made by [`Grant`]: on a listen grant the holder sends
+//! [`Socket`] as on a plain connection, and the socket made there may bind the grant's
+//! protocol and port outside loopback; on a configure grant, [`Configure`] for its interface.
+//! Who may send what is `netd`'s to decide by the connection a request arrives on, never by
+//! the stamp's uid; the codec checks only the form.
 //!
 //! Addresses are IPv4 ([`Ipv4`], network order); ports are host numbers, little-endian on the
 //! wire like every other field. An `Option` is a bool byte and, when present, the value. Byte
@@ -278,7 +281,8 @@ fn read_opt_addr(r: &mut Reader<'_>) -> Result<Option<Ipv4>, Status> {
 }
 
 /// Opens a socket of `kind`. Carries one handle: the server end of the channel that becomes
-/// the socket's control channel, served for the sender's app.
+/// the socket's control channel, served for the sender's app on a plain connection, or for the
+/// grant's app on a listen grant (whose protocol the kind must match).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Socket {
     pub kind: Kind,
@@ -444,9 +448,9 @@ impl<'a> Body<'a> for Connect {
 
 codec!(Connect);
 
-/// Binds the socket to `addr:port` (port 0: an ephemeral one). Carries no handle, or one: a
-/// listen grant, needed for 0.0.0.0 or an interface's address (spec §5.4; 127.0.0.0/8 needs
-/// none).
+/// Binds the socket to `addr:port` (port 0: an ephemeral one). Carries no handle
+/// ([`Bind::MAX_HANDLES`]): 0.0.0.0 or an interface's address needs the socket to have been
+/// made on a listen grant for that protocol and port (spec §5.4; 127.0.0.0/8 needs none).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bind {
     pub addr: Ipv4,
@@ -454,8 +458,8 @@ pub struct Bind {
 }
 
 impl Bind {
-    /// The most handles it carries: a listen grant.
-    pub const MAX_HANDLES: usize = 1;
+    /// The handles it carries: none (a grant is the connection the socket was made on).
+    pub const MAX_HANDLES: usize = 0;
 }
 
 impl<'a> Body<'a> for Bind {
@@ -789,7 +793,10 @@ pub enum Action {
 
 /// Asks for a new grant channel that allows `action` for `app` (spec §5.4), counted for that
 /// app and gone when closed. Accepted on `/admin/net` only. Answered by a status header that
-/// carries, on `OK`, the grant channel ([`Grant::REPLY_HANDLES`]) and nothing else.
+/// carries, on `OK`, the grant channel ([`Grant::REPLY_HANDLES`]) and nothing else: a
+/// connection `netd` serves, on which a listen grant takes [`Socket`] (the socket may then
+/// bind the grant's protocol and port anywhere) and a configure grant takes [`Configure`] for
+/// its interface. Both take [`GetStatus`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
     pub action: Action,
@@ -919,8 +926,9 @@ impl<'a> Body<'a> for Configure {
 codec!(Configure);
 
 empty_message!(
-    /// Asks for the open sockets. Answered by [`SocketList`]: every app's on `/admin/net` (or
-    /// a grant), the asking app's own on a plain connection (`netd`'s rule, not the codec's).
+    /// Asks for the open sockets. Answered by [`SocketList`]: every app's on `/admin/net`, the
+    /// asking app's own on a plain connection; refused on a grant (`netd`'s rule, not the
+    /// codec's).
     Sockets = SOCKETS
 );
 

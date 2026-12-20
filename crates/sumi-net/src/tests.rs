@@ -699,12 +699,15 @@ fn listen_backlog_zero_is_one_and_large_is_capped() {
     }
 }
 
+/// Task 8: a listen grant is a connection `netd` serves. The `Socket` goes on the grant, not
+/// on the plain connection; the `Bind` carries no handle; the grant stays the caller's, open,
+/// for the next listener (the same for UDP).
 #[test]
 fn bind_hands_over_the_grant() {
     let fake = Fake::new(netd(None));
     let net = fake.net();
     let (grant, _keep) = fake.with(|w| w.new_channel());
-    let _l = TcpListener::bind(&net, [0; 4], 8080, Some(grant), FOREVER).unwrap();
+    let _l = TcpListener::bind(&net, [0; 4], 8080, Some(&grant), FOREVER).unwrap();
     fake.with(|w| {
         let m = w
             .written
@@ -718,18 +721,42 @@ fn bind_hands_over_the_grant() {
                 port: 8080
             }
         );
-        assert_eq!(m.handles, vec![grant]);
+        assert!(m.handles.is_empty());
+        assert_eq!(w.written[0].on, grant, "the Socket goes on the grant");
         assert_eq!(
             Socket::decode(&w.written[0].bytes).unwrap().kind,
             Kind::TcpListener
         );
+        assert!(w.end(grant).is_ok(), "the grant stays open");
+    });
+    let _u = UdpSocket::bind(&net, [0; 4], 53, Some(&grant), FOREVER).unwrap();
+    fake.with(|w| {
+        let sockets: Vec<&Written> = w
+            .written
+            .iter()
+            .filter(|m| m.header().ordinal == net::SOCKET)
+            .collect();
+        assert_eq!(sockets.len(), 2);
+        assert_eq!(sockets[1].on, grant);
+        assert_eq!(Socket::decode(&sockets[1].bytes).unwrap().kind, Kind::Udp);
+        assert!(w.end(grant).is_ok());
+    });
+    // Without a grant the `Socket` goes on the plain connection.
+    let _p = TcpListener::bind(&net, [127, 0, 0, 1], 8081, None, FOREVER).unwrap();
+    fake.with(|w| {
+        let last = w
+            .written
+            .iter()
+            .rfind(|m| m.header().ordinal == net::SOCKET)
+            .unwrap();
+        assert_ne!(last.on, grant);
     });
 }
 
 #[test]
-fn refused_bind_closes_the_grant_it_could_not_send() {
-    // The control channel's peer is gone before Bind: the write fails, and the grant (still
-    // the client's) is closed, not leaked.
+fn refused_bind_leaves_the_grant_open() {
+    // The control channel's peer is gone before Bind: the write fails, and the grant (borrowed,
+    // never sent) is still the caller's, open, to try again.
     let fake = Fake::new(|w: &mut World, req: &Written| {
         if req.header().ordinal == net::SOCKET {
             let ctl = req.handles[0];
@@ -740,10 +767,10 @@ fn refused_bind_closes_the_grant_it_could_not_send() {
     let net = fake.net();
     let (grant, _keep) = fake.with(|w| w.new_channel());
     assert_eq!(
-        TcpListener::bind(&net, [0; 4], 8080, Some(grant), FOREVER).err(),
+        TcpListener::bind(&net, [0; 4], 8080, Some(&grant), FOREVER).err(),
         Some(NetError::Reset)
     );
-    fake.with(|w| assert!(w.end(grant).is_err()));
+    fake.with(|w| assert!(w.end(grant).is_ok()));
 }
 
 #[test]

@@ -1,5 +1,5 @@
-//! What `netd` answers on a connection to `/svc/net` (phase 11 spec §5.4; invariant NET5),
-//! and the one rule both its server and its socket table go by: only a request is answered.
+//! The one rule `netd`'s connections ([`crate::conns`]) and its socket table go by: only a
+//! request is answered (phase 11 spec §5.4; invariant NET5); and the status reply.
 //!
 //! **Only a request is answered** ([`is_request`]). `netd` never checks what kind of object a
 //! client hands it as a socket's control channel or an open's server end: it only ever writes
@@ -14,8 +14,8 @@
 //! ends within a hop or two.
 
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
-use sumi_proto::net::{GetStatus, STATUS};
-use sumi_proto::{BAD_MESSAGE, OK, UNSUPPORTED};
+use sumi_proto::net::GetStatus;
+use sumi_proto::{BAD_MESSAGE, OK};
 
 use crate::iface::Stack;
 
@@ -32,85 +32,19 @@ pub fn status_reply(header: &Header, status: sumi_proto::Status) -> Vec<u8> {
     b
 }
 
-/// The answer to `msg` on a plain `/svc/net` connection, other than `Socket` (which the
-/// program hands to [`crate::sockets::Table::open`]): `GetStatus` gets the status of every
-/// interface; anything else `UNSUPPORTED`. `None` for a message that is not a request
-/// ([`is_request`]) or has no header.
-pub fn plain(stack: &Stack, msg: &[u8], now: u64) -> Option<Vec<u8>> {
-    let header = Header::decode(msg).ok()?;
-    if !is_request(&header) {
-        return None;
+/// The reply to the `GetStatus` request `msg` with `header` (any connection may ask,
+/// [`crate::conns`]): the status of every interface, or `BAD_MESSAGE` if it is no `GetStatus`.
+pub fn get_status(stack: &Stack, header: &Header, msg: &[u8], now: u64) -> Vec<u8> {
+    if GetStatus::decode(msg).is_err() {
+        return status_reply(header, BAD_MESSAGE);
     }
-    Some(match header.ordinal {
-        STATUS if GetStatus::decode(msg).is_ok() => {
-            let mut bytes = vec![0u8; 2048];
-            match stack.status(now).encode(&mut bytes) {
-                Ok(n) => {
-                    bytes.truncate(n);
-                    let _ = set_txid(&mut bytes, header.txid);
-                    bytes
-                }
-                Err(s) => status_reply(&header, s),
-            }
+    let mut bytes = vec![0u8; 2048];
+    match stack.status(now).encode(&mut bytes) {
+        Ok(n) => {
+            bytes.truncate(n);
+            let _ = set_txid(&mut bytes, header.txid);
+            bytes
         }
-        STATUS => status_reply(&header, BAD_MESSAGE),
-        _ => status_reply(&header, UNSUPPORTED),
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use sumi_proto::dir::OnOpen;
-    use sumi_proto::kind;
-
-    use super::*;
-    use crate::conf::parse;
-
-    /// Two plain connections joined by the client (one's client end handed as the server end
-    /// of another open): what one answers the other reads. Starting from `first`, the number
-    /// of messages written before the exchange stops (at most `cap`).
-    fn exchange(first: Vec<u8>, cap: usize) -> usize {
-        let stack = Stack::new(&parse("").unwrap(), 1, 0);
-        let mut msg = first;
-        let mut written = 0;
-        while written < cap {
-            let Some(answer) = plain(&stack, &msg, 0) else {
-                break;
-            };
-            written += 1;
-            msg = answer;
-        }
-        written
-    }
-
-    /// Blocker 1 of the Task 7 review, between two plain connections: the `OnOpen` event the
-    /// server writes on a connection whose server end is another connection's client end is
-    /// not answered, and a `GetStatus` read back ends after its reply's `BAD_MESSAGE`.
-    #[test]
-    fn plain_connections_joined_never_loop() {
-        let mut on_open = vec![0u8; 64];
-        let n = OnOpen {
-            status: OK,
-            kind: kind::SERVICE,
-        }
-        .encode(&mut on_open)
-        .unwrap();
-        on_open.truncate(n);
-        assert_eq!(exchange(on_open, 100), 0);
-        let mut refused = vec![0u8; 64];
-        let n = OnOpen {
-            status: UNSUPPORTED,
-            kind: 0,
-        }
-        .encode(&mut refused)
-        .unwrap();
-        refused.truncate(n);
-        assert_eq!(exchange(refused, 100), 0);
-        let mut get = vec![0u8; 64];
-        let n = GetStatus.encode(&mut get).unwrap();
-        get.truncate(n);
-        set_txid(&mut get, 9).unwrap();
-        // The status reply, then `BAD_MESSAGE` (a reply is no `GetStatus`), then nothing.
-        assert_eq!(exchange(get, 100), 2);
+        Err(s) => status_reply(header, s),
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use sumi_proto::net::Proto;
 use sumi_proto::sessions::SessionReply;
 
 const SHIPPED: &str = include_str!("../../../user/conf/policy.conf");
@@ -328,6 +329,159 @@ fn grant_counts_for_the_requesters_app() {
     assert_eq!(g.app, 4242);
     assert_eq!(g.name, "i8042");
     assert_eq!(g.action, sumi_proto::devices::ACTION_RESTART);
+}
+
+/// Phase 11 Task 8 (spec §5.4): `net.listen tcp:8080` / `udp:53` and `net.configure net0`,
+/// their targets as the log names them, the box's words verbatim, the shipped and the login
+/// boot's policy asking an administrator (with a password) and refusing anyone else, and the
+/// grant asked of `netd` counted for the requester's app.
+#[test]
+fn net_actions_parse_and_word() {
+    let cases = [
+        (
+            "net.listen",
+            "tcp:8080",
+            Wanted::NetListen {
+                proto: Proto::Tcp,
+                port: 8080,
+            },
+            "allow listening on tcp port 8080",
+        ),
+        (
+            "net.listen",
+            "udp:53",
+            Wanted::NetListen {
+                proto: Proto::Udp,
+                port: 53,
+            },
+            "allow listening on udp port 53",
+        ),
+        (
+            "net.listen",
+            "tcp:65535",
+            Wanted::NetListen {
+                proto: Proto::Tcp,
+                port: 65535,
+            },
+            "allow listening on tcp port 65535",
+        ),
+        (
+            "net.configure",
+            "net0",
+            Wanted::NetConfigure {
+                iface: "net0".into(),
+            },
+            "change the network settings of net0",
+        ),
+    ];
+    for (action, target, wanted, words) in cases {
+        assert_eq!(Wanted::from_request(action, target).as_ref(), Ok(&wanted));
+        assert_eq!((wanted.action(), &*wanted.target()), (action, target));
+        assert_eq!(wanted.words(), words);
+        for text in [SHIPPED, TESTCONF] {
+            let p = privilege(text);
+            let admin = who(1000, &[ADMIN], 77);
+            match p.decide(&admin, NOW, Some(&session(2, 4)), &wanted, 0) {
+                Decision::Ask(ask) => {
+                    assert_eq!(ask.action, words);
+                    assert!(ask.rule.password);
+                }
+                other => panic!("{action} {target}: {other:?}"),
+            }
+            let guest = who(1001, &[], 5);
+            assert_eq!(
+                p.decide(&guest, NOW, Some(&session(2, 3)), &wanted, 0),
+                Decision::Refused
+            );
+        }
+        let g = net_grant(&who(1000, &[ADMIN], 4242), &wanted).unwrap();
+        assert_eq!(g.app, 4242);
+        let expected = match &wanted {
+            Wanted::NetListen { proto, port } => sumi_proto::net::Action::Listen {
+                proto: *proto,
+                port: *port,
+            },
+            Wanted::NetConfigure { iface } => sumi_proto::net::Action::Configure {
+                iface: iface.clone(),
+            },
+            _ => unreachable!(),
+        };
+        assert_eq!(g.action, expected);
+    }
+    // The shipped file remembers a net grant for 5 minutes, the login boot's never.
+    let p = privilege(SHIPPED);
+    let wanted = Wanted::NetListen {
+        proto: Proto::Tcp,
+        port: 8080,
+    };
+    let Decision::Ask(ask) = p.decide(&who(1000, &[ADMIN], 77), NOW, None, &wanted, 0) else {
+        panic!()
+    };
+    assert_eq!(ask.rule.remember_ns, 300 * SECOND);
+    let t = privilege(TESTCONF);
+    let Decision::Ask(ask) = t.decide(&who(1000, &[ADMIN], 77), NOW, None, &wanted, 0) else {
+        panic!()
+    };
+    assert_eq!(ask.rule.remember_ns, 0);
+    assert_eq!(net_grant(&who(1000, &[ADMIN], 1), &devctl()), None);
+}
+
+/// Phase 11 Task 8: a `net.listen` target is `tcp:` or `udp:` and a decimal port 1 to 65535,
+/// nothing else; a `net.configure` target is `netd`'s interface name: `net` and one or more
+/// decimal digits, at most 15 bytes (so `eth0` is refused here, not after the box).
+#[test]
+fn bad_net_targets_are_refused() {
+    for target in [
+        "tcp:0",
+        "tcp:70000",
+        "tcp:65536",
+        "sctp:1",
+        "TCP:80",
+        "tcp",
+        "tcp:",
+        ":80",
+        "tcp:+80",
+        "tcp:-1",
+        "tcp: 80",
+        "tcp:80 ",
+        "tcp:8o",
+        "tcp:000080",
+        "udp:1:2",
+        "",
+        "tcp:99999999999",
+    ] {
+        assert_eq!(
+            Wanted::from_request("net.listen", target),
+            Err(BAD_MESSAGE),
+            "{target:?}"
+        );
+    }
+    for target in [
+        "",
+        "net00000000000000",
+        "abcdefghijklmnop",
+        "0net",
+        "Net0",
+        "net 0",
+        "net/0",
+        "net0\n",
+        "net-0",
+        "net.0",
+        "eth0",
+        "net",
+        "abcdefghijklmno",
+        "net0a",
+        "lo",
+    ] {
+        assert_eq!(
+            Wanted::from_request("net.configure", target),
+            Err(BAD_MESSAGE),
+            "{target:?}"
+        );
+    }
+    // 15 bytes is the most.
+    assert!(Wanted::from_request("net.configure", "net012345678901").is_ok());
+    assert!(Wanted::from_request("net.configure", "net0").is_ok());
 }
 
 #[test]

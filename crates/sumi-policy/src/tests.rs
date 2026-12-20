@@ -78,6 +78,9 @@ fn parse_shipped_policy() {
             ("run-as-root", None, Some("admin"), true, 5 * MINUTE),
             // Phase 7.6 (spec §5.4): `ps -a`, remembered as `run-as-root` (ruling 76-C7).
             ("processes.list", None, Some("admin"), true, 5 * MINUTE),
+            // Phase 11 (spec §5.4): listen and configure grants from `netd`.
+            ("net.listen", None, Some("admin"), true, 5 * MINUTE),
+            ("net.configure", None, Some("admin"), true, 5 * MINUTE),
         ]
     );
     // The test policy: the same lines, remembering nothing (ruling K24).

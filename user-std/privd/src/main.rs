@@ -6,7 +6,7 @@
 //! `/admin/accounts/admin` (each by itself since KuraFS 6M-3b: `/admin/accounts` whole would
 //! hold the setup node, which only `logind`'s view keeps), `/admin/homes`
 //! (phase 7.6: the homes node, `ramfsd`'s then and `kurafsd`'s since phase 10 stage 3, in its
-//! view alone), `/admin/sessions` and
+//! view alone), `/admin/sessions`, `/admin/net` (phase 11: `netd`'s grants) and
 //! `/admin/display/prompt`; it serves `/svc/privilege` ([`sumi_proto::privilege`]).
 //!
 //! 1. At start it reads `/boot/etc/policy.conf` ([`sumi_policy`]) and finds its users' and
@@ -29,6 +29,10 @@
 //!    `VERIFY` of the **requester's** name on `/admin/accounts/verify`; then the grant:
 //!    - `devices.restart <driver>`: `devd`'s `GRANT { driver, ACTION_RESTART, app }` on
 //!      `/admin/devices`, counted for the requester's app (ruling K4), handed over;
+//!    - `net.listen tcp:<port>` / `udp:<port>` ("allow listening on tcp port 8080") and
+//!      `net.configure <iface>` ("change the network settings of net0"), phase 11 spec §5.4:
+//!      `netd`'s `GRANT { action, app }` on `/admin/net`, counted for the requester's app,
+//!      handed over (a connection `netd` serves until it is closed);
 //!    - `accounts.change <user>` ("set the password of <user>", ruling T5-I2), and since
 //!      phase 7.6 `accounts.add <user>`, `accounts.remove <user>` (or `<user> -r`) and
 //!      `accounts.groups <user> <list>` (spec §5.2): a connection `privd` serves itself

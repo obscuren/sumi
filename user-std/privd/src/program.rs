@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use privd::{
     AccountChanges, AccountGrant, Decision, How, Names, Outcome, Pending, Privilege, RootAccount,
-    RootViews, Snapshots, Wanted, Who, add_user_request, device_grant, home_of, outcome_line,
-    root_environment, startup_parts,
+    RootViews, Snapshots, Wanted, Who, add_user_request, device_grant, home_of, net_grant,
+    outcome_line, root_environment, startup_parts,
 };
 use sumi_abi::{JOB_RIGHTS, LOG_INFO, LOG_WARN, OPENED_PROCESS_RIGHTS, rights};
 use sumi_accounts::Zeroizing;
@@ -83,6 +83,8 @@ const ACCOUNTS_PATH: &str = "/svc/accounts";
 const VERIFY_PATH: &str = "/admin/accounts/verify";
 const ADMIN_ACCOUNTS_PATH: &str = "/admin/accounts/admin";
 const DEVICES_PATH: &str = "/admin/devices";
+/// `netd`'s admin node (phase 11 spec §5.4): listen and configure grants.
+const NETD_PATH: &str = "/admin/net";
 const SESSIONS_PATH: &str = "/admin/sessions";
 /// `kurafsd`'s homes node (phase 7.6 spec §5.2), in `privd`'s view alone (F1).
 const HOMES_PATH: &str = "/admin/homes";
@@ -585,6 +587,31 @@ impl Shared {
                 close(&handles);
                 let s = if status == OK { BAD_MESSAGE } else { status };
                 Err((s, format!("devd: {}", StatusName(s))))
+            }
+        }
+    }
+
+    /// `netd`'s grant for `wanted` (`net.listen`, `net.configure`), counted for `who`'s app:
+    /// a connection `netd` serves, handed to the requester as `devd`'s restart grant is.
+    fn grant_net(&self, who: &Who, wanted: &Wanted) -> Result<Handle, (Status, String)> {
+        let grant = net_grant(who, wanted).ok_or((BAD_MESSAGE, "not a net action".into()))?;
+        let mut req = encode(|b| grant.encode(b)).map_err(|w| (UNAVAILABLE, w))?;
+        let mut reply = vec![0u8; REPLY_MAX];
+        let (status, _, handles) = self
+            .call(
+                NETD_PATH,
+                &mut req,
+                &[],
+                &mut reply,
+                deadline_after(CALL_NS),
+            )
+            .map_err(|w| (UNAVAILABLE, w))?;
+        match (status, handles.as_slice()) {
+            (OK, &[granted]) => Ok(granted),
+            _ => {
+                close(&handles);
+                let s = if status == OK { BAD_MESSAGE } else { status };
+                Err((s, format!("netd: {}", StatusName(s))))
             }
         }
     }
@@ -1686,6 +1713,10 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
         }
         Wanted::Restart(driver) => shared
             .grant_restart(&who, driver)
+            .map(|h| (0, vec![h]))
+            .map_err(|(s, why)| (s, why, None)),
+        Wanted::NetListen { .. } | Wanted::NetConfigure { .. } => shared
+            .grant_net(&who, &wanted)
             .map(|h| (0, vec![h]))
             .map_err(|(s, why)| (s, why, None)),
         // Ruling T5-I2, phase 7.6 spec §5.2: a connection `privd` serves, good for the one

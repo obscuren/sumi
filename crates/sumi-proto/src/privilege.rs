@@ -28,6 +28,9 @@
 //!   end of a fresh channel on which `privd` has written a snapshot of every process, as
 //!   [`ProcessesPart`]s (the last one says so), and closed its end. Never the root job's
 //!   handle: one look, which is what the box asked about.
+//! - [`NET_LISTEN`] and [`NET_CONFIGURE`] (phase 11 spec §5.4): the grant is `netd`'s, a
+//!   connection it serves for the requester's app, good for that port or interface until
+//!   closed.
 
 use sumi_abi::ProcessInfo;
 
@@ -67,6 +70,13 @@ pub const SYSTEM_POWER:&str="system.power";
 /// The action listing every process on the system (phase 7.6 spec §5.4, `ps -a`; target:
 /// empty). The grant carries the list ([`ProcessesPart`]).
 pub const PROCESSES_LIST: &str = "processes.list";
+/// The action listening on a port (phase 11 spec §5.4; target: `tcp:PORT` or `udp:PORT`,
+/// PORT 1 to 65535). The grant is `netd`'s listen grant: a connection on which a socket made
+/// may bind that protocol and port on any address of the machine.
+pub const NET_LISTEN: &str = "net.listen";
+/// The action changing an interface's settings (phase 11 spec §5.4; target: the interface's
+/// name, such as `net0`). The grant is `netd`'s configure grant for that interface.
+pub const NET_CONFIGURE: &str = "net.configure";
 
 /// Whether `a` is an action's name: 1 to [`ACTION_MAX`] bytes of `a-z`, `0-9`, `.` and `-`.
 pub fn valid_action(a: &str) -> bool {

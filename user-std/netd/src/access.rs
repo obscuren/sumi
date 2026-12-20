@@ -1,5 +1,7 @@
 //! Who may bind where (phase 11 spec §5.4; invariants NET4 and NET5). `netd` decides by the
-//! handle a request arrives on, never by uid: a `Bind` carries a listen grant or none.
+//! connection a request arrives on, never by uid: a socket's listen grant, if any, is the one
+//! whose connection the socket was made on (`Socket` on a listen grant, [`crate::conns`]);
+//! `Bind` itself carries no handle.
 //!
 //! In this order:
 //! - An interface's address, or 0.0.0.0: only with a listen grant for exactly that protocol and
@@ -41,7 +43,8 @@ pub enum Senders {
 
 /// Whether a socket of `proto` may bind `addr:port`, given the frame-device interfaces'
 /// addresses now (`net0`'s and the like: never `lo`'s 127.0.0.1, which would then need a grant)
-/// and the listen grant its `Bind` carried, if any, and whom it then takes. See the module docs.
+/// and the listen grant of the connection the socket was made on, if any, and whom it then
+/// takes. See the module docs.
 pub fn may_bind(
     addr: Ipv4,
     port: u16,

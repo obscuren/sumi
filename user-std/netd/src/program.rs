@@ -1,19 +1,22 @@
 //! The program (see the crate docs of `main.rs`): the kernel behind `netd::sys::Sys`, the
-//! server's handler, and the port loop. Every decision is the library's.
+//! server's handler, and the port loop. Every decision is the library's: who may do what on
+//! each connection is `netd::conns`'s; the program serves a new grant's channel
+//! (`Server::adopt`, as `devd`'s `serve_grants`) and saves `/etc/net.conf`.
 
-use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
 
 use netd::conf::{self, NetConf};
+use netd::configure;
+use netd::conns::{Access, Answer, Conns};
 use netd::device::{FirstOpen, first_open};
 use netd::iface::{NET0, Stack};
-use netd::serve;
 use netd::sockets::{self, Table};
 use netd::sys::Sys;
 use sumi_proto::dir::{OnOpen, Open};
 use sumi_proto::header::Header;
-use sumi_proto::net::{self, CONFIGURE, Configure, SOCKET, Setting, Socket};
-use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNSUPPORTED, dir, from_error, kind};
+use sumi_proto::net::{Configure, Setting};
+use sumi_proto::{OK, Status, dir, from_error, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, StreamInfo,
@@ -119,22 +122,26 @@ impl Sys for Kernel {
     }
 }
 
-/// What a connection may do: decided by how it was opened (NET5), never by a uid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Access {
-    /// `/svc/net`.
-    Plain,
-    /// The node `admin`, from the supervisor's `NODE` open.
-    AdminNode,
-    /// `/admin/net`: an open of `""` on the node.
-    Admin,
+/// A grant `Conns::request` asked for: the main loop serves its `server` end for `app` with
+/// `access` (`Server::adopt`, which the handler cannot reach) and answers `header` on `conn`
+/// with `client`, or with the error, both ends closed.
+struct PendingGrant {
+    conn: u64,
+    header: Header,
+    app: u64,
+    access: Access,
+    server: Handle,
+    client: Handle,
 }
 
 struct Netd {
     stack: Stack,
     table: Table,
     kernel: Kernel,
-    access: BTreeMap<u64, Access>,
+    conns: Conns,
+    /// The settings of `/etc/net.conf`, as read and as changed since.
+    conf: NetConf,
+    pending: Vec<PendingGrant>,
     /// Started without `/dev/net0` (none was bound in its view).
     no_device: bool,
     exit: Option<u8>,
@@ -147,52 +154,45 @@ fn close(handles: &[Handle]) {
 }
 
 impl Netd {
-    /// `Socket` on a plain connection: the one handle is the socket's control channel, served
-    /// for the sender's app (spec §5.3). Kept only if the table takes it.
-    fn socket(&mut self, header: &Header, msg: &[u8], app: u64, handles: &[Handle]) -> Reply {
-        let (Ok(m), [control]) = (Socket::decode(msg), handles) else {
-            close(handles);
-            return Reply::status(header, BAD_MESSAGE);
-        };
-        match self.table.open(&mut self.kernel, app, m.kind, *control) {
-            Ok(()) => Reply::status(header, OK),
-            Err(status) => {
-                close(handles);
-                Reply::status(header, status)
+    /// A `Configure` the connection may send (`netd::conns`): carried out, and the file saved
+    /// if what it writes changed (a setting, or `net0` marked down or up). A failed save is
+    /// logged; the change holds until `netd` starts again.
+    fn configure(&mut self, header: &Header, c: &Configure, log: Handle) -> Reply {
+        // The recovery of a start without a device: exit to be started again, with a `down`
+        // mark taken off first so that the next start brings `net0` up as asked.
+        if c.iface == NET0 && c.setting == Setting::Up && self.no_device {
+            if self.conf.is_down(NET0) {
+                self.conf.set_down(NET0, false);
+                save_conf(&self.conf.text(), log);
             }
+            self.exit = Some(EXIT_RESTART);
+            return Reply::status(header, OK);
         }
-    }
-
-    fn admin(&mut self, header: &Header, msg: &[u8]) -> Reply {
-        match (header.ordinal, Configure::decode(msg)) {
-            // The recovery of a start without a device: exit to be started again.
-            (CONFIGURE, Ok(c)) if c.iface == NET0 && c.setting == Setting::Up && self.no_device => {
-                self.exit = Some(EXIT_RESTART);
+        match configure::apply(&mut self.stack, &mut self.conf, c, clock_get()) {
+            Ok(Some(text)) => {
+                save_conf(&text, log);
                 Reply::status(header, OK)
             }
-            // Grants, configuration and the socket list: milestone 2 Task 8.
-            _ => Reply::status(header, UNSUPPORTED),
+            Ok(None) => Reply::status(header, OK),
+            Err(status) => Reply::status(header, status),
         }
     }
 }
 
-impl Handler for Netd {
+/// The handler: `Netd` and the log, for one dispatch.
+struct Conn<'a> {
+    n: &'a mut Netd,
+    log: Handle,
+}
+
+impl Handler for Conn<'_> {
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
         let node = open.flags & dir::NODE != 0;
-        let access = match (open.from, open.path, node) {
-            (None, "", false) => Access::Plain,
-            // Only its supervisor sends a `NODE` open on `outgoing`, and on its own behalf.
-            (None, net::ADMIN_NODE, true) if open.on_behalf_of.is_none() => Access::AdminNode,
-            (None, _, _) => return Err(NOT_FOUND),
-            // `/admin/net` is an open of `""` without `NODE` on the node: a `NODE` open of it
-            // is refused, as `devd` refuses one.
-            (Some(from), path, node) => match self.access.get(&from) {
-                Some(Access::AdminNode) if path.is_empty() && !node => Access::Admin,
-                Some(Access::AdminNode) => return Err(NOT_FOUND),
-                _ => return Err(UNSUPPORTED),
-            },
-        };
-        self.access.insert(open.conn, access);
+        let access =
+            self.n
+                .conns
+                .open_access(open.from, open.path, node, open.on_behalf_of.is_some())?;
+        self.n.conns.opened(open.conn, access);
         Ok(kind::SERVICE)
     }
 
@@ -203,37 +203,89 @@ impl Handler for Netd {
         info: &MsgInfo,
         handles: &[Handle],
     ) -> Option<Reply> {
-        // Only a request is answered, on every connection (`netd::serve`): a client that
-        // joins two of `netd`'s ends so that it reads back its own replies gets no endless
-        // exchange.
-        let header = match Header::decode(msg) {
-            Ok(h) if serve::is_request(&h) => h,
-            _ => {
-                close(handles);
-                return None;
-            }
-        };
-        let access = self.access.get(&conn).copied();
-        if access == Some(Access::Plain) && header.ordinal == SOCKET {
-            return Some(self.socket(&header, msg, info.stamp.app, handles));
-        }
-        // Nothing else keeps a handle a client sends.
-        close(handles);
-        Some(match access {
-            Some(Access::Plain) => match serve::plain(&self.stack, msg, clock_get()) {
-                Some(bytes) => Reply {
-                    bytes,
-                    handles: Vec::new(),
-                },
-                None => return None,
+        let n = &mut *self.n;
+        let answer = n.conns.request(
+            conn,
+            msg,
+            info.stamp.app,
+            handles,
+            &n.stack,
+            &mut n.table,
+            &mut n.kernel,
+            clock_get(),
+        );
+        match answer {
+            Answer::None => None,
+            Answer::Reply(bytes) => Some(Reply {
+                bytes,
+                handles: Vec::new(),
+            }),
+            // Answered by the main loop once the grant is served (`serve_grants`).
+            Answer::Grant {
+                header,
+                app,
+                access,
+            } => match channel_create() {
+                Ok((server, client)) => {
+                    n.pending.push(PendingGrant {
+                        conn,
+                        header,
+                        app,
+                        access,
+                        server,
+                        client,
+                    });
+                    None
+                }
+                Err(e) => {
+                    n.conns.grant_failed(app);
+                    Some(Reply::status(&header, from_error(e)))
+                }
             },
-            Some(Access::Admin) => self.admin(&header, msg),
-            Some(Access::AdminNode) | None => Reply::status(&header, UNSUPPORTED),
-        })
+            Answer::Configure { header, configure } => {
+                Some(n.configure(&header, &configure, self.log))
+            }
+        }
     }
 
     fn closed(&mut self, conn: u64) {
-        self.access.remove(&conn);
+        self.n.conns.closed(conn);
+    }
+}
+
+/// Serves and answers the grants the last dispatch asked for (see [`PendingGrant`]): a grant
+/// whose server end cannot be served (its app is at the server's cap: `NoMemory`) is answered
+/// with that error, both ends closed, and its count goes.
+fn serve_grants(server: &mut Server, handler: &mut Conn<'_>) {
+    for grant in std::mem::take(&mut handler.n.pending) {
+        let reply = match server.adopt(grant.server, grant.app) {
+            Ok(key) => {
+                handler.n.conns.grant_served(key, grant.access);
+                Reply {
+                    handles: vec![grant.client],
+                    ..Reply::status(&grant.header, OK)
+                }
+            }
+            Err(e) => {
+                close(&[grant.server, grant.client]);
+                handler.n.conns.grant_failed(grant.app);
+                Reply::status(&grant.header, from_error(e))
+            }
+        };
+        // A requester that is gone takes the client end with it (closed), and the grant ends
+        // when its server end reads `PEER_CLOSED` (`Conns::closed`).
+        server.send_reply(grant.conn, reply, handler);
+    }
+}
+
+/// Saves `text` as `/etc/net.conf`; a failure is logged only (the change holds until a
+/// restart).
+fn save_conf(text: &str, log: Handle) {
+    if let Err(e) = conf::save(Path::new(CONF_PATH), text) {
+        let _ = debug_format(
+            log,
+            format_args!("netd: cannot write {CONF_PATH}: {e}; the change holds until a restart"),
+        );
     }
 }
 
@@ -473,7 +525,11 @@ fn handle(l: &mut Loop, n: &mut Netd, server: &mut Server, packet: &Packet) {
             n.table
                 .packet(key, &mut n.stack, &mut n.kernel, clock_get());
         }
-        key if server.owns(key) => server.dispatch(packet, n),
+        key if server.owns(key) => {
+            let mut handler = Conn { n, log: l.log };
+            server.dispatch(packet, &mut handler);
+            serve_grants(server, &mut handler);
+        }
         _ => {}
     }
 }
@@ -517,7 +573,9 @@ pub fn main() -> ExitCode {
             buf: vec![0u8; sumi_abi::MSG_MAX_BYTES],
             port,
         },
-        access: BTreeMap::new(),
+        conns: Conns::new(),
+        conf,
+        pending: Vec::new(),
         no_device: false,
         exit: None,
     };

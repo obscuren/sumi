@@ -134,7 +134,7 @@
   - `STATUS = 0x1701`: `Status {}`, answered by `StatusReply { interfaces: Vec<Iface> }`, where `Iface { name: String /* ≤15 */, mac: [u8; 6], up: bool, addr: Option<(Ipv4, u8)>, gateway: Option<Ipv4>, dns: Vec<Ipv4> /* ≤3 */, dhcp: bool, lease_s: u32, rx_frames: u64, tx_frames: u64, rx_dropped: u64 }`.
 - Requests on a socket's control channel:
   - `CONNECT = 0x1710`: `Connect { addr: Ipv4, port: u16 }`. For TCP it carries `HANDLES = 2`: the write end of the client's receive stream (`netd` writes) and the read end of its send stream (`netd` reads). For UDP it carries none.
-  - `BIND = 0x1711`: `Bind { addr: Ipv4, port: u16 }`, with 0 or 1 handles (a listen grant).
+  - `BIND = 0x1711`: `Bind { addr: Ipv4, port: u16 }`, with no handle (Task 8: a socket has a listen grant if it was made on the grant's connection).
   - `LISTEN = 0x1712`: `Listen { backlog: u16 }`.
   - `ACCEPT = 0x1713`: `Accept {}` with 3 handles (the new socket's control server end, its receive stream's write end, its send stream's read end); the reply is `Accepted { addr, port }`.
   - `SEND_TO = 0x1714`: `SendTo { addr, port, bytes: Vec<u8> /* ≤ 65507 */ }`.
@@ -189,7 +189,7 @@
 **The seam** *[plan]*: every module that touches a handle (`device`, `iface`, `sockets`, `tcp`, `udp`, `echo`, from Tasks 6–7) is a library module over one trait, `sys::Sys`: `stream_read`, `stream_write`, `channel_write`, `close`, the pool's bytes, and `now`. `program.rs` implements it over `sumi_rt`, and the host tests use `sys::Fake`. The library never calls the kernel itself, as `privd`'s library does not.
 
 **Interfaces:**
-- `conf::parse(text) -> Result<NetConf, ConfError>` reads `/etc/net.conf` lines `net0 = dhcp` | `net0 = static A.B.C.D/N [gateway G] [dns D …≤3]` | `net0 = dhcp fallback static …`; a `#` starts a comment, and unknown keys are errors with line numbers. With no file the default is `net0 = dhcp`.
+- `conf::parse(text) -> Result<NetConf, ConfError>` reads `/etc/net.conf` lines `net0 = dhcp` | `net0 = static A.B.C.D/N [gateway G] [dns D …≤3]` | `net0 = dhcp fallback static …`, each optionally with `down` before the setting (`net0 = down dhcp`: marked down; Task 8 fix round, spec §5.6); a `#` starts a comment, and unknown keys are errors with line numbers. With no file the default is `net0 = dhcp`.
 - `limits::Ledger`: `open(app) -> Result<SocketId, Status>` (64 per app → `NO_MEMORY`; 512 total → `BUSY`), `close(id)`, and `charge_buffers(app, bytes) -> Result<(), Status>` within 4 MiB.
 - `ports::Ephemeral::new(seed)`: `next(in_use: impl Fn(u16) -> bool) -> Option<u16>` over 49152–65535 from a random start.
 - `peers::PeerSet` (64, oldest evicted): `sent_to(addr, port)`, `admits(addr, port) -> bool`, `connect(addr, port)` (narrows to one peer).
@@ -301,8 +301,8 @@
   - `docs/invariants.md`: NET4, NET5; privd's action list (near line 1335).
 
 **Interfaces:**
-- `Configure` also rewrites `/etc/net.conf` (written to a new file, then renamed), so a change lasts across restarts (spec §5.6). `netd` keeps `/etc` already.
-- A listen grant is a channel `netd` serves. Its handle in `Bind` lets a socket bind exactly that protocol and port on 0.0.0.0 or `net0`'s address. The socket keeps a duplicate, so the grant may be reused until it is closed. A configure grant takes `Configure` for its interface only.
+- `Configure` also rewrites `/etc/net.conf` (written to a new file, then renamed), so a change lasts across restarts (spec §5.6): a new setting, and `Up`/`Down` as the line's `down` mark, which `netd` honours at its start. A `Configure` that changes nothing (`Dhcp` on DHCP, `Down` when down, `Up` when up) writes nothing. `netd` keeps `/etc` already.
+- A grant is a channel `netd` serves (`Server::adopt`), and authority is the connection a request arrives on (coordinator's ruling: Sumi cannot tell which channel a passed handle names, so `Bind` carries no handle, `Bind::MAX_HANDLES = 0`, and a `Bind` with one is `INVALID`). On a listen grant the holder sends `Socket` as on a plain connection, charged to the grant's app, for a kind of the grant's protocol (TCP: listener or stream; UDP: UDP; else `UNSUPPORTED`); the socket keeps the grant for its life, so it may bind exactly that protocol and port on 0.0.0.0 or `net0`'s address. The grant is not used up: it makes sockets until it is closed, and a socket made on it outlives it. A configure grant takes `Configure` for its interface only. Both take `GetStatus`; nothing else (`ACCESS_DENIED`). Grants count per app (`GRANTS_PER_APP` = 16, `BUSY` past it) until closed. A plain connection's `Sockets` lists its own app's sockets, `/admin/net`'s every app's. `sumi-net`'s `bind` borrows the grant and sends `Socket` on it.
 
 - [ ] **Step 1:** Failing tests:
   - privd: `net_actions_parse_and_word`, `bad_net_targets_are_refused` (`tcp:0`, `tcp:70000`, `sctp:1`, an interface name over 15 bytes);
