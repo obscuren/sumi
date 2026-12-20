@@ -1269,12 +1269,26 @@ impl Handler for Rescue {
         })
     }
 
-    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
         close(handles);
         let Ok(header) = Header::decode(msg) else {
             return Some(Reply::status(&Header::new(0), BAD_MESSAGE));
         };
-        let bytes = self.0.request(conn, &header, msg, handles.len())?;
+        // The menu's check and status report (6J-7): the asker's stamp, the validated wall
+        // time and the monotonic clock.
+        let t = now();
+        let asker = crate::rescue::Asker {
+            stamp: &info.stamp,
+            wall: crate::maintenance::wall::Wall::default().stamp(t),
+            clock: sumi_rt::clock_get(),
+        };
+        let bytes = self.0.request(conn, &header, msg, handles.len(), asker)?;
         Some(Reply {
             bytes,
             handles: Vec::new(),

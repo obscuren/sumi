@@ -4,12 +4,17 @@
 //! (`Cause::explain`, `Access::explain`), what anyone at the console can read
 //! (`sumi_rescue::CONSOLE_ACCESS`, said before browsing or the shell) when the access after the
 //! menu's hold allows reads, else [`NOTHING_READ`], and the prompt. The device, the pool's
-//! identity and the last verified information are not shown yet (only `init` can ask the
-//! rescue storage service for them; the menu, 6J-7).
+//! identity and the last verified information are not shown here or by the menu, which shows
+//! the public pool state alone and keeps the administrator's reads behind
+//! `sumi_rescue::ADMIN_READS`, off pending the owner (6J-7; invariants K-R4 and K-R5, gaps).
 
 use sumi_rescue::{Access, CONSOLE_ACCESS, Cause};
 
 use crate::handoff::Told;
+
+/// Written when a menu session ends (6J-7): normal colors, the cursor shown, the alternate
+/// screen left. The menu puts these back itself, but a panic aborts before it can.
+pub const MENU_RESET: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
 
 /// The banner's first line.
 pub const TITLE: &str = "Sumi recovery";

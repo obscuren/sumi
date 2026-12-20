@@ -45,6 +45,27 @@ enum Command {
     /// `status`: the public pool state.
     Health,
 }
+/// What `kura` says in the recovery console (KuraFS 6J-7, invariant K-R5) to a command it does
+/// not run there: `status` alone, as [`rescue_allows`] while `sumi_rescue::ADMIN_READS` is off.
+/// Turning the switch on must add `status --details` and `check` here (the test pins it).
+#[cfg(any(test, target_os = "sumi"))]
+const RESCUE_ONLY: &str = "in the recovery console only `kura status` works (the public pool \
+     state), and it changes nothing on the disk";
+/// Whether `cmd` runs in the recovery console (6J-7): the public state, which `kurafsd rescue`
+/// answers read-only on its tree connections with no approval; the administrator's report and
+/// a check only with `sumi_rescue::ADMIN_READS` (off pending the owner: ruling 20 lets the
+/// passwordless console read only what is open to everyone). Everything else needs the
+/// installed system's `privd`, `/home` or a writable pool, none of which rescue has.
+#[cfg(any(test, target_os = "sumi"))]
+fn rescue_allows(cmd: &Command) -> bool {
+    match cmd {
+        Command::Health => true,
+        Command::Manage(q) => {
+            sumi_rescue::ADMIN_READS && matches!(q.op, Op::PoolStatus | Op::Check)
+        }
+        _ => false,
+    }
+}
 /// Whether `s` names a volume rather than a bare data volume or a snapshot
 /// label: a name with a `/` (`home/USER`, `data/NAME`) or one of the system
 /// volumes a new pool has (`SYSTEM_VOLUMES` in xtask). `snap` and the
@@ -248,9 +269,30 @@ mod guest {
     }
     pub fn run(cmd: Command) -> Result<(), Status> {
         let view = ns::root().ok_or(UNAVAILABLE)?;
-        let result = run_on(view, cmd);
+        // In the recovery console (6J-7) there is no `/home`; the rescue tree answers.
+        let result = match super::online::rescue_tree(view) {
+            Some(tree) => {
+                let r = if rescue_allows(&cmd) {
+                    rescue(tree, cmd)
+                } else {
+                    eprintln!("kura: {RESCUE_ONLY}");
+                    Err(from_error(sumi_rt::Error::AccessDenied))
+                };
+                let _ = handle_close(tree);
+                r
+            }
+            None => run_on(view, cmd),
+        };
         let _ = handle_close(view);
         result
+    }
+    /// A [`rescue_allows`] command on the rescue tree connection `tree`.
+    fn rescue(tree: Handle, cmd: Command) -> Result<(), Status> {
+        match cmd {
+            Command::Health => super::online::health_on(tree),
+            Command::Manage(q) => super::online::maintain(None, q, Some(tree)),
+            _ => Err(BAD_MESSAGE),
+        }
     }
     fn purge_names(path: &str) -> Result<(), Status> {
         let history = std::path::Path::new(path).join(".versions");
@@ -340,7 +382,9 @@ mod guest {
             }
             Command::Integrity(path) => return super::online::file_status(view, path),
             Command::Health => return super::online::health(view),
-            Command::Manage(q) if q.op.maintenance() => return super::online::online(view, q),
+            Command::Manage(q) if q.op.maintenance() => {
+                return super::online::maintain(Some(view), q, None);
+            }
             Command::Manage(mut q) => {
                 if q.op.changes() {
                     q.nonce = nonce()?;
@@ -403,6 +447,54 @@ mod guest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 6J-7: in the recovery console `kura` runs only the public state (the administrator's
+    /// report and a check wait for the owner, `sumi_rescue::ADMIN_READS`); every other command
+    /// is refused before anything is sent.
+    #[test]
+    fn the_recovery_console_runs_only_the_public_status() {
+        let cmd = |s: &str| {
+            KURA.parse(s.split_whitespace().map(str::to_string))
+                .ok()
+                .and_then(|a| parse(&a))
+                .unwrap()
+        };
+        assert!(rescue_allows(&cmd("status")));
+        for admin in ["status --details", "check"] {
+            assert_eq!(
+                rescue_allows(&cmd(admin)),
+                sumi_rescue::ADMIN_READS,
+                "{admin}"
+            );
+        }
+        for refused in [
+            "usage",
+            "volumes",
+            "snapshots",
+            "scrub",
+            "scrub start",
+            "system",
+            "system keep",
+            "system discard",
+            "status /etc/motd",
+            "versions /etc/motd",
+            "purge --list /etc",
+            "clean /etc",
+            "protect home/alice",
+            "copies home/alice",
+        ] {
+            let Some(a) = KURA
+                .parse(refused.split_whitespace().map(str::to_string))
+                .ok()
+            else {
+                continue;
+            };
+            if let Some(c) = parse(&a) {
+                assert!(!rescue_allows(&c), "{refused}");
+            }
+        }
+        assert!(RESCUE_ONLY.contains("`kura status`") && RESCUE_ONLY.contains("changes nothing"));
+        assert_eq!(RESCUE_ONLY.contains("--details"), sumi_rescue::ADMIN_READS);
+    }
     fn q(args: &str) -> Option<Request> {
         let a = KURA
             .parse(args.split_whitespace().map(str::to_string))

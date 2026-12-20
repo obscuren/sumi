@@ -105,11 +105,26 @@ impl<D: Disk> Fs<D> {
         q: &Request,
         clock: u64,
     ) -> Result<Page, Status> {
+        let random = (self.random_id)()?;
+        self.begin_check_with(checks, s, q, clock, random)
+    }
+
+    /// [`begin_check`](Self::begin_check) with the session's token taken from `random`'s
+    /// first eight bytes: rescue mode, whose `Fs` makes no identity, passes its own random
+    /// bytes (KuraFS 6J-7).
+    pub(super) fn begin_check_with(
+        &mut self,
+        checks: &mut Checks,
+        s: &Stamp,
+        q: &Request,
+        clock: u64,
+        random: [u8; 16],
+    ) -> Result<Page, Status> {
         checks.expire(clock);
         if checks.active() {
             return Err(BUSY);
         }
-        let token = u64::from_le_bytes(*(self.random_id)()?.first_chunk().ok_or(IO)?);
+        let token = u64::from_le_bytes(*random.first_chunk().ok_or(IO)?);
         if token == 0 {
             return Err(IO);
         }

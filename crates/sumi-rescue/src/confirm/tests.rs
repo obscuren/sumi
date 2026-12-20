@@ -39,10 +39,6 @@ fn the_phrase_names_the_action_and_the_short_id() {
     assert_eq!(erase().phrase(), Some("ERASE 7C42-A891"));
     let t = target();
     assert_eq!(
-        Confirm::new(Action::Rewind, &t).unwrap().phrase(),
-        Some("REWIND 7C42-A891")
-    );
-    assert_eq!(
         Confirm::new(Action::Format, &t).unwrap().phrase(),
         Some("FORMAT 7C42-A891")
     );
@@ -76,13 +72,14 @@ fn a_format_on_a_blank_disk_names_the_disk() {
         Err(Refusal::Stale)
     );
     // There is nothing to rewind without a pool.
-    assert_eq!(Confirm::new(Action::Rewind, &t), None);
+    assert_eq!(Confirm::rewind(&t, "REWIND 1A2B-3C4D"), None);
 }
 
 #[test]
 fn every_action_that_asks_gets_a_prompt() {
     for action in Action::ALL {
-        let asks = action.confirmation() != Confirmation::None;
+        // A rewind's code is its preview's (`rewind_takes_the_previews_code`).
+        let asks = action.confirmation() != Confirmation::None && action != Action::Rewind;
         assert_eq!(
             Confirm::new(action, &target()).is_some(),
             asks,
@@ -129,10 +126,12 @@ fn wrong_text_is_refused() {
 
 #[test]
 fn a_plain_yes_never_confirms_a_typed_action() {
-    for action in [Action::Rewind, Action::Format, Action::EraseInstall] {
+    for action in [Action::Format, Action::EraseInstall] {
         let c = Confirm::new(action, &target()).unwrap();
         assert_eq!(c.check(Answer::Yes, &target()), Err(Refusal::Wrong));
     }
+    let rewind = Confirm::rewind(&target(), "REWIND 1A2B-3C4D").unwrap();
+    assert_eq!(rewind.check(Answer::Yes, &target()), Err(Refusal::Wrong));
 }
 
 #[test]
@@ -245,5 +244,52 @@ fn each_action_takes_the_confirmation_the_contract_names() {
     for action in Action::ALL.iter().filter(|a| !named.contains(a)) {
         assert_eq!(action.confirmation(), Confirmation::None, "{action:?}");
         assert!(!action.writes(), "{action:?}");
+    }
+}
+
+/// 6L-4 ruling 5 (6J-7): a rewind is confirmed with the code of the engine's preview
+/// (`RewindToken::confirmation`), never with the pool's short id; this model takes only a code
+/// of that form, and it binds the target like any other.
+#[test]
+fn rewind_takes_the_previews_code() {
+    assert_eq!(Confirm::new(Action::Rewind, &target()), None);
+    let c = Confirm::rewind(&target(), "REWIND 1A2B-3C4D").unwrap();
+    assert_eq!(c.action(), Action::Rewind);
+    assert_eq!(c.kind(), Confirmation::Typed);
+    assert_eq!(c.phrase(), Some("REWIND 1A2B-3C4D"));
+    assert_eq!(
+        c.check(Answer::Typed("REWIND 1A2B-3C4D"), &target()),
+        Ok(Action::Rewind)
+    );
+    assert_eq!(
+        c.check(Answer::Typed("rewind 1a2b-3c4d"), &target()),
+        Err(Refusal::Case)
+    );
+    assert_eq!(
+        c.check(Answer::Typed("REWIND 7C42-A891"), &target()),
+        Err(Refusal::Wrong)
+    );
+    let mut replugged = target();
+    replugged.generation += 1;
+    assert_eq!(
+        c.check(Answer::Typed("REWIND 1A2B-3C4D"), &replugged),
+        Err(Refusal::Stale)
+    );
+    for bad in [
+        "",
+        "REWIND",
+        "REWIND ",
+        "REWIND 1A2B3C4D",
+        "REWIND 1a2b-3c4d",
+        "REWIND 1A2B-3C4",
+        "REWIND 1A2B-3C4DE",
+        "REWIND 1A2B_3C4D",
+        "REWIND 1A2G-3C4D",
+        " REWIND 1A2B-3C4D",
+        "REWIND  1A2B-3C4D",
+        "ERASE 1A2B-3C4D",
+        "REWIND 7C42-A891 ",
+    ] {
+        assert_eq!(Confirm::rewind(&target(), bad), None, "{bad:?}");
     }
 }

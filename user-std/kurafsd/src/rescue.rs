@@ -30,19 +30,31 @@
 //!   and that it is mounted read-only. A mounted pool's class is its health from its
 //!   recorded evidence (`Fs::recorded_state`), not `ReadOnly` for the mount, so the rescue
 //!   model gives it the access of its health (`sumi_rescue::Access`).
+//! - **The menu's requests** (6J-7, invariant K-R5). On a tree connection, before the
+//!   read-only confinement looks at it, two read-only requests are answered with no approval
+//!   (rescue has no `privd`): `kura::MANAGE` (`Fs::inspect_read_only`: the public state,
+//!   `Health`, and only with `sumi_rescue::ADMIN_READS`, off pending the owner, the
+//!   administrator's report and a check; every other operation and any writable mount refused)
+//!   and, only with the same switch, `kura::rescue::RewindAsk` (`rewind_view`, the engine's
+//!   read-only rewind preview on a second handle to the same read-only disk; `ACCESS_DENIED`
+//!   without it). Neither writes: the pool is read-only and the disk below it refuses every
+//!   write ([`ReadOnlyDisk`]).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use sumi_abi::Stamp;
 
 use sumi_kurafs::format::history::fence_blocks;
 use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
 use sumi_kurafs::{BLOCK, Disk, DiskError, Mode, Partition, Pool};
-use sumi_kurafs_serve::Fs;
+use sumi_kurafs_serve::{Checks, Fs};
 use sumi_proto::dir::{self, Entry, ReadDir, ReadDirReply};
 use sumi_proto::file::{self, READ_MAX, Read, ReadReply, Stat, StatReply};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
-use sumi_proto::kura::rescue::{self, GetStatus, Mount, RescueStatus};
+use sumi_proto::kura::rescue::{self, GetStatus, Mount, RescueStatus, RewindAsk};
+use sumi_proto::kura::{self as kura_wire, Request as KuraRequest};
 use sumi_proto::storage::{
     OPEN_DESKTOP, OPEN_LIMITED, OPEN_STORAGE, REPORT_LEN, STARTUP_STATE, StorageReport,
 };
@@ -67,15 +79,29 @@ pub fn denied() -> Status {
 /// on (module docs). The second boundary below the read-only mount, as the engine's
 /// offline inspection keeps one (`sumi_kurafs::health`). The count is shared with whoever
 /// holds [`ReadOnlyDisk::counter`], so it outlives a disk an open that failed dropped.
+/// A clone is a second handle to the same device and count, refusing writes alike (6J-7: the
+/// rewind view and a check's scan read through one), one read at a time.
 pub struct ReadOnlyDisk<D> {
-    inner: D,
+    inner: Arc<Mutex<D>>,
+    bytes: u64,
     denied: Arc<AtomicU64>,
+}
+
+impl<D> Clone for ReadOnlyDisk<D> {
+    fn clone(&self) -> Self {
+        ReadOnlyDisk {
+            inner: self.inner.clone(),
+            bytes: self.bytes,
+            denied: self.denied.clone(),
+        }
+    }
 }
 
 impl<D: Disk> ReadOnlyDisk<D> {
     pub fn new(inner: D) -> Self {
         ReadOnlyDisk {
-            inner,
+            bytes: inner.size(),
+            inner: Arc::new(Mutex::new(inner)),
             denied: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -101,11 +127,14 @@ impl<D: Disk> ReadOnlyDisk<D> {
 
 impl<D: Disk> Disk for ReadOnlyDisk<D> {
     fn size(&self) -> u64 {
-        self.inner.size()
+        self.bytes
     }
 
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        self.inner.read(off, buf)
+        self.inner
+            .lock()
+            .map_err(|_| DiskError::Gone)?
+            .read(off, buf)
     }
 
     fn write(&mut self, _: u64, _: &[u8]) -> Result<(), DiskError> {
@@ -133,11 +162,13 @@ pub struct Refused {
     pub denied: u64,
 }
 
-/// The pool on `disk`'s Kura partition, opened read-only with nothing replayed (module docs);
-/// else why not ([`Refused`]).
-pub fn open_read_only<D: Disk>(disk: D) -> Result<Pool<RescueDisk<D>>, Refused> {
+/// The pool on `disk`'s Kura partition, opened read-only with nothing replayed (module docs),
+/// and a second handle to that partition (the same read-only disk) for the rewind view; else
+/// why not ([`Refused`]).
+pub fn open_read_only<D: Disk>(disk: D) -> Result<(Pool<RescueDisk<D>>, RescueDisk<D>), Refused> {
     let (part, denied) = rescue_partition(disk)?;
-    rescue_pool(part, &denied)
+    let view = part.clone();
+    Ok((rescue_pool(part, &denied)?, view))
 }
 
 /// The count of refused writes and flushes, as a [`Refused`] reports it.
@@ -297,17 +328,39 @@ fn no_ids() -> Result<[u8; 16], Status> {
     Err(denied())
 }
 
+/// Who asks and when (6J-7): the kernel's stamp of a request and the clocks a check needs
+/// (the validated wall time for the status report's ages, and the monotonic clock that bounds
+/// a check session).
+#[derive(Clone, Copy, Debug)]
+pub struct Asker<'a> {
+    pub stamp: &'a Stamp,
+    pub wall: u64,
+    pub clock: u64,
+}
+
+/// Sixteen random bytes, for a check session's token.
+pub type Random = fn() -> Result<[u8; 16], Status>;
+
 /// The handler state of a rescue mount (module docs): the read-only pool's tree and its
-/// connections, each confined read-only.
+/// connections, each confined read-only; the one check session; and a second handle to the
+/// pool's read-only disk, for the rewind view.
 pub struct Served<D: Disk> {
     fs: Fs<D>,
     conns: BTreeMap<u64, Conn>,
     mount: Mount,
+    checks: Checks,
+    view: D,
+    random: Random,
+    /// Whether the menu's requests may read what administrators read
+    /// (`sumi_rescue::ADMIN_READS`; tests turn it on to keep that path tested).
+    admin_reads: bool,
 }
 
-impl<D: Disk> Served<D> {
-    /// The view of `pool` (rescue opens it read-only; `Mount::read_only` says how it is).
-    pub fn new(pool: Pool<D>) -> Self {
+impl<D: Disk + Clone + 'static> Served<D> {
+    /// The view of `pool` (rescue opens it read-only; `Mount::read_only` says how it is), with
+    /// `view` a second handle to its disk ([`open_read_only`]'s) and `random` the source of a
+    /// check's token.
+    pub fn new(pool: Pool<D>, view: D, random: Random) -> Self {
         let mount = Mount {
             uuid: pool.uuid(),
             commit: pool.last_commit(),
@@ -325,6 +378,10 @@ impl<D: Disk> Served<D> {
             fs,
             conns: BTreeMap::new(),
             mount,
+            checks: Checks::default(),
+            view,
+            random,
+            admin_reads: sumi_rescue::ADMIN_READS,
         }
     }
 
@@ -349,14 +406,15 @@ impl<D: Disk> Served<D> {
         Ok(got)
     }
 
-    /// The whole reply to the request `msg` (whose `header` decoded) on `conn`, with `handles`
-    /// handles (closed by the caller); `None` for a connection it does not know.
+    /// The whole reply to the request `msg` (whose `header` decoded) on `conn` from `asker`,
+    /// with `handles` handles (closed by the caller); `None` for a connection it does not know.
     pub fn request(
         &mut self,
         conn: u64,
         header: &Header,
         msg: &[u8],
         handles: usize,
+        asker: Asker<'_>,
     ) -> Option<Vec<u8>> {
         let status = self.status();
         let c = self.conns.get_mut(&conn)?;
@@ -371,6 +429,12 @@ impl<D: Disk> Served<D> {
             // A node connection only opens.
             _ => return Some(status_bytes(header, UNSUPPORTED)),
         };
+        // The menu's read-only requests (module docs), before the confinement, which refuses
+        // everything but reads of the tree.
+        if let Some(reply) = self.menu_request(conn, header, msg, handles, asker) {
+            return Some(reply);
+        }
+        let c = self.conns.get_mut(&conn)?;
         if let Some(code) = c.access.intercept(*header, msg, handles) {
             return Some(status_bytes(header, code));
         }
@@ -432,9 +496,65 @@ impl<D: Disk> Served<D> {
         })
     }
 
-    /// The connection `conn` closed.
+    /// The reply to one of the menu's read-only requests on a tree connection (module docs),
+    /// or `None` when `header` names none of them. A request with handles is `BAD_MESSAGE`; the
+    /// rewind view is `ACCESS_DENIED` without the administrator's reads (it names the pool, its
+    /// commits, the homes that change and integrity findings); either may grow the heap, so it
+    /// finds room first (`NO_SPACE`, as `conn.rs` does).
+    fn menu_request(
+        &mut self,
+        conn: u64,
+        header: &Header,
+        msg: &[u8],
+        handles: usize,
+        asker: Asker<'_>,
+    ) -> Option<Vec<u8>> {
+        let ordinal = header.ordinal;
+        if ![kura_wire::MANAGE, rescue::REWIND].contains(&ordinal) {
+            return None;
+        }
+        if handles != 0 {
+            return Some(status_bytes(header, BAD_MESSAGE));
+        }
+        if ordinal == rescue::REWIND && !self.admin_reads {
+            return Some(status_bytes(header, denied()));
+        }
+        if let Err(s) = heap_room() {
+            return Some(status_bytes(header, s));
+        }
+        Some(match ordinal {
+            rescue::REWIND => match RewindAsk::decode(msg) {
+                Ok(ask) => {
+                    let view = crate::rewind_view::answer(&mut self.view, ask);
+                    encoded(header, rescue::REWIND_MAX, |b| view.encode(b))
+                }
+                Err(s) => status_bytes(header, s),
+            },
+            _ => {
+                let page = KuraRequest::decode(msg).and_then(|q| {
+                    self.fs.inspect_read_only(
+                        &mut self.checks,
+                        conn,
+                        asker.stamp,
+                        &q,
+                        self.admin_reads,
+                        asker.wall,
+                        asker.clock,
+                        self.random,
+                    )
+                });
+                match page {
+                    Ok(p) => encoded(header, kura_wire::MAX, |b| p.encode(b)),
+                    Err(s) => status_bytes(header, s),
+                }
+            }
+        })
+    }
+
+    /// The connection `conn` closed: a check its starter last polled on ends with it.
     pub fn closed(&mut self, conn: u64) {
         self.conns.remove(&conn);
+        self.checks.closed(conn);
     }
 
     /// The pool back (tests: what its disk refused).

@@ -46,7 +46,7 @@ enum In {
 /// The programs the shipped boot module holds for the rescue stage (KuraFS 6J-6; recovery
 /// contract "Entry and trust": "Use the early boot module for … one local console, storage
 /// tools, recovery UI, Fude and the boot-resident `kura` command"; owner ruling Q7): Fude, the
-/// `kura` tool, the menu (`rescue`, a placeholder until 6J-7), the console's login piece
+/// `kura` tool, the menu (`rescue`, 6J-7), the console's login piece
 /// (`rescued`) and `ramfsd` for the volatile `/tmp`. Fude, `kura` and `ramfsd` are in `sys` as
 /// well, for a normal start: these are second copies, in `bin/` of the boot module.
 // Only the tests read it (they check `PROGRAMS` against it); it names the set for the docs.
@@ -338,7 +338,7 @@ const PROGRAMS: &[Program] = &[
         place: Some((Where::Boot, "bin/kurafsd", In::Pools)),
     },
     // The rescue stage's programs (KuraFS 6J-6, [`RESCUE_SET`]): the console's login piece, the
-    // menu (a placeholder until 6J-7), and second copies of `ramfsd`, the `kura` tool and Fude
+    // menu (6J-7), and second copies of `ramfsd`, the `kura` tool and Fude
     // (below), in the shipped boot module alone.
     Program {
         package: "rescued",

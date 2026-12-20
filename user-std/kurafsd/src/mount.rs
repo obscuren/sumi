@@ -167,7 +167,7 @@ fn open_with_retries<P>(
 /// normal start's bounded retries, `rescue: pool on blk0 at commit {n}, read-only`; else the
 /// report, its cause logged once.
 pub fn mount_rescue(log: Handle) -> Result<Served<RescuePoolDisk>, StorageReport> {
-    let pool = open_with_retries(log, NOTHING_TO_BROWSE, || {
+    let (pool, view) = open_with_retries(log, NOTHING_TO_BROWSE, || {
         let channel = open_blk0(BLK_WAIT_NS, RESCUE_BLK_FLAGS)
             .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
         let disk = BlkDisk::open(channel).map_err(|why| (NoPool::Disk, why))?;
@@ -178,7 +178,7 @@ pub fn mount_rescue(log: Handle) -> Result<Served<RescuePoolDisk>, StorageReport
         log,
         format_args!("rescue: pool on blk0 at commit {n}, read-only"),
     );
-    Ok(Served::new(pool))
+    Ok(Served::new(pool, view, random_id))
 }
 
 /// The pool on `/dev/blk0`'s Kura partition, in `mode`; else why not, with words for the

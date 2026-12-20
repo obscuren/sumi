@@ -171,11 +171,19 @@ impl Rescued {
         let Stage::Running(program) = gate.stage else {
             return Vec::new();
         };
-        if matches!(program, Program::Menu(..)) && code == Some(i32::from(MENU_EXIT_SHELL)) {
+        let menu = matches!(program, Program::Menu(..));
+        if menu && code == Some(i32::from(MENU_EXIT_SHELL)) {
             self.shell_next.insert(gate.console);
         }
         gate.stage = Stage::Done;
-        vec![Act::HangUp]
+        // The menu draws in raw mode on the alternate screen; whatever ended it, the console
+        // is left readable (6J-7).
+        let mut acts = Vec::new();
+        if menu {
+            acts.push(Act::Write(crate::screen::MENU_RESET.into()));
+        }
+        acts.push(Act::HangUp);
+        acts
     }
 
     /// `gate`'s console went away (it hung up or restarted): nothing is owed to it but the
@@ -188,7 +196,7 @@ impl Rescued {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screen::{PROMPT_MENU, PROMPT_SHELL, PROMPT_WAITING};
+    use crate::screen::{MENU_RESET, PROMPT_MENU, PROMPT_SHELL, PROMPT_WAITING};
 
     const KNOWN: Told = Told::Known(Cause::NoSystem, Access::Admitted);
 
@@ -219,7 +227,10 @@ mod tests {
         assert!(!g.wants_line());
         // A second line is the menu's, not the banner's.
         assert!(r.line(&mut g).is_empty());
-        assert_eq!(r.ended(&mut g, Some(0)), [Act::HangUp]);
+        assert_eq!(
+            r.ended(&mut g, Some(0)),
+            [Act::Write(MENU_RESET.into()), Act::HangUp]
+        );
         assert_eq!(g.stage(), Stage::Done);
         let (g, acts) = r.attach(1);
         assert_eq!(g.stage(), Stage::Banner);
@@ -236,7 +247,7 @@ mod tests {
         r.line(&mut g);
         assert_eq!(
             r.ended(&mut g, Some(i32::from(MENU_EXIT_SHELL))),
-            [Act::HangUp]
+            [Act::Write(MENU_RESET.into()), Act::HangUp]
         );
         let (other, acts) = r.attach(2);
         assert_eq!(other.stage(), Stage::Banner, "{acts:?}");

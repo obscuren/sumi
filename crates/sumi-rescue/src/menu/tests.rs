@@ -12,14 +12,21 @@ const ACCESSES: [Access; 7] = [
     Access::Admitted,
 ];
 
-/// Always reachable: the shell, the device diagnostics and power.
-const ALWAYS: [Action; 5] = [
-    Action::Shell,
+/// Always reachable: the shell; and the device diagnostics and power, which no access
+/// refuses but which have no route in this version (6J-7).
+const ALWAYS: [Action; 1] = [Action::Shell];
+const NO_ROUTE: [Action; 4] = [
     Action::Rescan,
     Action::History,
     Action::Restart,
     Action::ShutDown,
 ];
+
+/// Inspect's and Check's reason when the pool reads: none once the owner allows the console
+/// the administrator's reads ([`ADMIN_READS`]), else [`NO_RECOVERY_READ`].
+fn admin_reason() -> Option<&'static str> {
+    (!ADMIN_READS).then_some(NO_RECOVERY_READ)
+}
 
 fn reason(menu: &Menu, action: Action) -> Option<&'static str> {
     menu.items()
@@ -56,6 +63,13 @@ fn every_action_stays_visible_and_every_disabled_one_says_why() {
                     "{cause:?} {access:?} {action:?}"
                 );
             }
+            for action in NO_ROUTE {
+                assert_eq!(
+                    reason(&menu, action),
+                    Some(NOT_IN_THIS_VERSION),
+                    "{cause:?} {access:?} {action:?}"
+                );
+            }
         }
     }
 }
@@ -81,7 +95,6 @@ fn later_increments_say_not_in_this_version() {
         Action::Repair,
         Action::Export,
         Action::Trial,
-        Action::Rewind,
         Action::Reinstall,
         Action::Format,
         Action::EraseInstall,
@@ -92,10 +105,16 @@ fn later_increments_say_not_in_this_version() {
             "{action:?}"
         );
     }
+    // The rewind waits for the recovery read first (its preview shows administrators' data).
+    assert_eq!(
+        reason(&menu, Action::Rewind),
+        admin_reason().or(Some(NOT_IN_THIS_VERSION))
+    );
     let fresh = Menu::new(Cause::FreshInstall, Access::Admitted, Install::Fresh);
     assert_eq!(reason(&fresh, Action::Provision), Some(NOT_IN_THIS_VERSION));
-    for action in [Action::Inspect, Action::Check, Action::Browse] {
-        assert_eq!(reason(&menu, action), None, "{action:?}");
+    assert_eq!(reason(&menu, Action::Browse), None);
+    for action in [Action::Inspect, Action::Check] {
+        assert_eq!(reason(&menu, action), admin_reason(), "{action:?}");
     }
 }
 
@@ -184,7 +203,7 @@ fn an_uncertain_disk_is_never_read_formatted_or_erased() {
 }
 
 #[test]
-fn guard_states_leave_only_diagnostics_the_shell_and_power() {
+fn guard_states_leave_only_the_shell() {
     for cause in [
         Cause::ActiveGuard,
         Cause::AmbiguousGuard,
@@ -213,8 +232,9 @@ fn guard_states_leave_only_diagnostics_the_shell_and_power() {
 #[test]
 fn read_only_reads_but_never_repairs_formats_or_rewinds() {
     let menu = Menu::new(Cause::Asked, Access::ReadOnly, Install::Established);
-    for action in [Action::Inspect, Action::Check, Action::Browse] {
-        assert_eq!(reason(&menu, action), None, "{action:?}");
+    assert_eq!(reason(&menu, Action::Browse), None);
+    for action in [Action::Inspect, Action::Check] {
+        assert_eq!(reason(&menu, action), admin_reason(), "{action:?}");
     }
     let unsafe_ = Access::ReadOnly.no_write().unwrap();
     for action in [
@@ -278,7 +298,9 @@ fn browsing_and_the_shell_say_what_the_console_can_read() {
 fn up_and_down_wrap_and_visit_every_item() {
     let mut menu = Menu::new(Cause::Asked, Access::Admitted, Install::Established);
     let n = menu.items().len();
-    assert_eq!(menu.focus(), 0, "starts on the first enabled item");
+    let first = menu.items().iter().position(|i| i.enabled()).unwrap();
+    assert_eq!(menu.focus(), first, "starts on the first enabled item");
+    menu.focus = 0;
     let mut seen = Vec::new();
     for _ in 0..n {
         seen.push(menu.focus());
@@ -321,6 +343,15 @@ fn enter_asks_to_confirm_an_action_that_writes() {
     menu.items[at].reason = None;
     menu.focus = at;
     assert_eq!(menu.key(Key::Enter), Effect::Confirm(Action::Rewind));
+    // Disabled, it shows the read-only preview with the reason (6J-7), once the recovery read
+    // allows the preview.
+    menu.items[at].reason = Some(NOT_IN_THIS_VERSION);
+    let want = if ADMIN_READS {
+        Effect::Preview(NOT_IN_THIS_VERSION)
+    } else {
+        Effect::Disabled(NOT_IN_THIS_VERSION)
+    };
+    assert_eq!(menu.key(Key::Enter), want);
     // An affirmative writer asks too, once it is enabled.
     let repair = menu
         .items()
@@ -356,4 +387,78 @@ fn explanations_are_plain() {
     causes.sort();
     causes.dedup();
     assert_eq!(causes.len(), Cause::ALL.len());
+}
+
+/// 6J-7 (K-R5, 6L-4 ruling 10): the rewind never runs in this version; Enter on it shows the
+/// read-only preview exactly when the pool can be read and the recovery read allows it
+/// ([`ADMIN_READS`]), with the reason the rewind cannot run (the safety reason on a ReadOnly
+/// pool), and explains it as disabled otherwise. No other action previews.
+#[test]
+fn the_rewind_previews_when_the_pool_reads_and_never_runs() {
+    for cause in Cause::ALL {
+        for access in ACCESSES {
+            let mut menu = Menu::new(cause, access, Install::Established);
+            let held = menu.access();
+            assert_eq!(
+                preview_gate(cause, access),
+                held.no_read().or(admin_reason())
+            );
+            let at = menu
+                .items()
+                .iter()
+                .position(|i| i.action == Action::Rewind)
+                .unwrap();
+            menu.focus = at;
+            let why = menu.focused().reason.expect("rewind is never enabled");
+            let want = if held.no_read().is_none() && ADMIN_READS {
+                Effect::Preview(why)
+            } else {
+                Effect::Disabled(why)
+            };
+            assert_eq!(menu.key(Key::Enter), want, "{cause:?} {access:?}");
+            for i in 0..menu.items().len() {
+                menu.focus = i;
+                let effect = menu.key(Key::Enter);
+                if i != at {
+                    assert!(!matches!(effect, Effect::Preview(_)), "{effect:?}");
+                }
+                // Nothing that writes runs or asks to confirm.
+                if let Effect::Run(a) | Effect::Confirm(a) = effect {
+                    assert!(!a.writes(), "{cause:?} {access:?} {a:?}");
+                }
+            }
+        }
+    }
+    let ro = Menu::new(Cause::Asked, Access::ReadOnly, Install::Established);
+    assert_eq!(reason(&ro, Action::Rewind), Access::ReadOnly.no_write());
+}
+
+/// 6J-7, pending the owner: while [`ADMIN_READS`] is off, Inspect and Check say the recovery
+/// read is not built wherever the pool reads, and a safety reason still wins where it does not;
+/// Browse is unaffected. With the switch on they follow the access alone.
+#[test]
+fn inspect_and_check_wait_for_the_recovery_read() {
+    for cause in Cause::ALL {
+        for access in ACCESSES {
+            let menu = Menu::new(cause, access, Install::Established);
+            let held = menu.access();
+            for action in [Action::Inspect, Action::Check] {
+                let want = held.no_read().or(admin_reason());
+                assert_eq!(
+                    reason(&menu, action),
+                    want,
+                    "{cause:?} {access:?} {action:?}"
+                );
+            }
+            assert_eq!(reason(&menu, Action::Browse), held.no_read());
+        }
+    }
+    assert!(NO_RECOVERY_READ.ends_with('.') && NO_RECOVERY_READ.len() > 10);
+}
+
+/// 6J-7: the administrator's reads stay off until the owner rules (ruling 20, the 6I
+/// audience). Turning them on is [`ADMIN_READS`] and this test.
+#[test]
+fn the_administrators_reads_wait_for_the_owner() {
+    const { assert!(!ADMIN_READS) }
 }

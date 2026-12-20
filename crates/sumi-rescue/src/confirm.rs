@@ -1,9 +1,10 @@
 //! Confirmation bound to a target (contract, "Menu and confirmation"). An action that writes
 //! asks first: repair, restore (export), reinstall, a trial start and provisioning take an
-//! explanation and an affirmative answer; rewind, format and erase take the action and the
-//! target's identifier typed exactly, for example `ERASE 7C42-A891`. Either kind is for one device, pool
-//! and media generation; a replug or a changed disk makes it stale. Cancel is the default: an
-//! empty answer or Escape does nothing.
+//! explanation and an affirmative answer; format and erase take the action and the target's
+//! identifier typed exactly, for example `ERASE 7C42-A891`; a rewind takes the code of the
+//! engine's preview typed exactly, `REWIND XXXX-XXXX` ([`Confirm::rewind`], 6L-4 ruling 5).
+//! Either kind is for one device, pool and media generation; a replug or a changed disk makes it
+//! stale. Cancel is the default: an empty answer or Escape does nothing.
 
 use alloc::format;
 use alloc::string::String;
@@ -122,20 +123,37 @@ pub struct Confirm {
 
 impl Confirm {
     /// The confirmation of `action` on `target`, or `None` when `action` needs no confirmation
-    /// ([`Confirmation::None`]) or `target` has nothing for it: a rewind needs a pool.
+    /// ([`Confirmation::None`]) or is a rewind, whose code is its preview's
+    /// ([`Confirm::rewind`]), not the target's.
     pub fn new(action: Action, target: &Target) -> Option<Confirm> {
         let phrase = match action.confirmation() {
             Confirmation::None => return None,
             Confirmation::Affirm => None,
-            Confirmation::Typed if action == Action::Rewind && target.pool.is_none() => {
-                return None;
-            }
+            Confirmation::Typed if action == Action::Rewind => return None,
             Confirmation::Typed => Some(format!("{} {}", action.verb()?, target.short_id())),
         };
         Some(Confirm {
             action,
             target: *target,
             phrase,
+        })
+    }
+
+    /// The rewind's confirmation on `target`, typed as `phrase`, the code of the engine's
+    /// preview (`sumi_kurafs::RewindToken::confirmation`, 6L-4 ruling 5): `REWIND` and four
+    /// bytes in uppercase hexadecimal, `REWIND 1A2B-3C4D`. The code names that preview (pool,
+    /// installation record, newest root and target), so a changed pool gives another. `None`
+    /// without a pool on `target` or for any other `phrase`: this model never makes the code
+    /// up, and the engine still compares its whole binding after the phrase matches.
+    pub fn rewind(target: &Target, phrase: &str) -> Option<Confirm> {
+        target.pool?;
+        let code = phrase.strip_prefix("REWIND ")?.as_bytes();
+        let hex = |b: &u8| b.is_ascii_digit() || (b'A'..=b'F').contains(b);
+        let ok = code.len() == 9 && code[4] == b'-' && code[..4].iter().chain(&code[5..]).all(hex);
+        ok.then(|| Confirm {
+            action: Action::Rewind,
+            target: *target,
+            phrase: Some(phrase.into()),
         })
     }
 

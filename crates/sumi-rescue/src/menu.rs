@@ -11,6 +11,20 @@ use crate::cause::Cause;
 /// provisioning, format, erase, repair). Owner ruling (Q3 default, 2026-12-19).
 pub const NOT_IN_THIS_VERSION: &str = "Not available in this version.";
 
+/// Whether the recovery console may read what only administrators read online: the
+/// administrator's pool report (Inspect health), a check's result (Check for damage) and the
+/// rewind list and preview (the pool's identity, commits and root digests, the trial's system,
+/// the homes and volumes that change with their counts, the maintenance records that go back,
+/// integrity findings among them). **Off, pending the owner** (6J-7): owner ruling 20 of
+/// 2026-12-19 lets "no password" expose only what is open to everyone, and the 6I rulings show
+/// damage details to administrators alone. The one switch: the menu's gates ([`gate`],
+/// [`preview_gate`]), `kurafsd`'s rescue answers (`Fs::inspect_read_only` and the rewind view)
+/// and `kura` in rescue all follow it.
+pub const ADMIN_READS: bool = false;
+
+/// The reason shown on Inspect and Check while [`ADMIN_READS`] is off.
+pub const NO_RECOVERY_READ: &str = "Needs a recovery-read permission that is not built yet.";
+
 /// The reason shown on provisioning anywhere but a fresh installation: a missing account
 /// database on an existing system is never a first boot.
 const ONLY_FRESH: &str = "Only a new installation can create its first administrator.";
@@ -46,8 +60,19 @@ pub enum Effect {
     /// Run this action now: it needs no confirmation ([`Confirmation::None`]).
     Run(Action),
     /// Ask for this action's confirmation first ([`Action::confirmation`], built with
-    /// [`Confirm::new`](crate::Confirm::new)); nothing runs until it confirms.
+    /// [`Confirm::new`](crate::Confirm::new), or for a rewind with
+    /// [`Confirm::rewind`](crate::Confirm::rewind) from the engine's preview); nothing runs
+    /// until it confirms. No access enables a writer in 6J-7, so the menu never gets it. When
+    /// 6L-5 enables the rewind, it must show the preview first and build the confirmation from
+    /// that preview's own code (`RewindToken::confirmation`, beside the target's commit, root
+    /// digest and pool), revalidate the target before writing, and have `kurafsd` compare the
+    /// token it holds, never trust the menu's.
     Confirm(Action),
+    /// Enter on the rewind while it cannot run but the pool can be read (6J-7, invariant
+    /// K-R5): show the read-only rewind preview, with `why` the rewind itself cannot run. The
+    /// preview writes nothing and confirms nothing. Once 6L-5 enables the rewind, Enter gives
+    /// [`Effect::Confirm`] instead, which must still start from this preview.
+    Preview(&'static str),
 }
 
 /// One line of the menu.
@@ -129,7 +154,8 @@ impl Menu {
 
     /// Apply one key. Up and down move one item and wrap; disabled items take the focus so
     /// their reason shows. Enter runs or asks to confirm an enabled action and explains a
-    /// disabled one.
+    /// disabled one; on a disabled rewind whose pool can be read ([`preview_gate`]) it shows
+    /// the preview instead.
     pub fn key(&mut self, key: Key) -> Effect {
         let n = self.items.len();
         match key {
@@ -145,6 +171,12 @@ impl Menu {
             Key::Enter => {
                 let item = self.focused();
                 match item.reason {
+                    Some(why)
+                        if item.action == Action::Rewind
+                            && preview_gate(self.cause, self.access).is_none() =>
+                    {
+                        Effect::Preview(why)
+                    }
                     Some(why) => Effect::Disabled(why),
                     None if item.action.confirmation() == Confirmation::None => {
                         Effect::Run(item.action)
@@ -178,14 +210,24 @@ pub fn gate(
     let access = held(cause, access);
     let later = Some(NOT_IN_THIS_VERSION);
     match action {
-        Action::Shell | Action::Rescan | Action::History | Action::Restart | Action::ShutDown => {
-            None
-        }
-        Action::Inspect | Action::Check | Action::Browse => access.no_read(),
+        Action::Shell => None,
+        // The contract keeps these reachable under every access, so no safety reason applies;
+        // none has a route in this version (6J-7): a rescan must re-decide from a new storage
+        // report, which only `init` asks for; there is no diagnostic history record yet; and
+        // power is `init`'s node, held only by `privd`, which rescue does not start.
+        Action::Rescan | Action::History | Action::Restart | Action::ShutDown => later,
+        Action::Inspect | Action::Check => access
+            .no_read()
+            .or((!ADMIN_READS).then_some(NO_RECOVERY_READ)),
+        Action::Browse => access.no_read(),
         Action::Export => access.no_read().or(later),
-        Action::Repair | Action::Trial | Action::Rewind | Action::Reinstall => {
-            access.no_write().or(later)
-        }
+        // The rewind's preview names homes, volumes, commits and integrity findings, so while
+        // the administrator's reads are off it says so (6J-7, invariant K-R5).
+        Action::Rewind => access
+            .no_write()
+            .or((!ADMIN_READS).then_some(NO_RECOVERY_READ))
+            .or(later),
+        Action::Repair | Action::Trial | Action::Reinstall => access.no_write().or(later),
         // Missing accounts on an established system are never a first boot (contract,
         // "Provisioning"), whatever `install` says.
         Action::Provision if install != Install::Fresh || cause == Cause::AccountsMissing => {
@@ -194,6 +236,17 @@ pub fn gate(
         Action::Provision => access.no_write().or(later),
         Action::Format | Action::EraseInstall => access.no_format().or(later),
     }
+}
+
+/// Why the read-only rewind preview cannot be shown for `cause` under `access`, or `None`
+/// when it can (6J-7, invariant K-R5): it reads the pool and writes nothing, so it needs what
+/// browsing needs ([`Access::no_read`]), never a write; and, since it shows the pool's
+/// identity, commits, the homes that change and integrity findings, the administrator's reads
+/// ([`ADMIN_READS`], else [`NO_RECOVERY_READ`]). The rewind itself stays [`gate`]'s.
+pub fn preview_gate(cause: Cause, access: Access) -> Option<&'static str> {
+    held(cause, access)
+        .no_read()
+        .or((!ADMIN_READS).then_some(NO_RECOVERY_READ))
 }
 
 #[cfg(test)]

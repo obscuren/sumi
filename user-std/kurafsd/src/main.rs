@@ -192,6 +192,8 @@ mod open;
 mod report;
 #[cfg(any(test, target_os = "sumi"))]
 mod rescue;
+#[cfg(any(test, target_os = "sumi"))]
+mod rewind_view;
 #[cfg(target_os = "sumi")]
 mod serve;
 #[cfg(any(test, target_os = "sumi"))]

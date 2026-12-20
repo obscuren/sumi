@@ -13,7 +13,7 @@ use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID, RESCUE_USER};
 
 use crate::gate::Program;
 
-/// The menu program (6J-7; a placeholder in 6J-6).
+/// The menu program (6J-7).
 pub const MENU: &str = "/boot/bin/rescue";
 /// The recovery shell: Fude from the boot module (owner ruling Q7).
 pub const SHELL: &str = "/boot/bin/fude";

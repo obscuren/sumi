@@ -21,11 +21,33 @@
 //! all zero. `Pending` is never sent (rescue answers only once its start has decided). Every
 //! other byte string is [`BAD_MESSAGE`], and so is an answer whose header status is not
 //! [`OK`] (a refusal is a bare status) or that carries anything more.
+//!
+//! **The recovery menu's requests (KuraFS 6J-7).** On a connection to `kurafsd rescue`'s
+//! read-only tree (any of its tree nodes, published below `/pool` and kept in the console's
+//! view only where the menu's access allows reads), the rescue service answers two more
+//! requests, both read-only, with no approval and no handles ([`GetStatus`] stays the storage
+//! connection's). What only administrators read online is answered only while the rescue
+//! model's switch allows it (`sumi_rescue::ADMIN_READS`, off pending the owner), else
+//! `ACCESS_DENIED`:
+//!
+//! - `kura::MANAGE` with `Op::Health` (the public state, always) or, with the switch,
+//!   `Op::PoolStatus` or `Op::Check` (start and polls), as a `/home` connection and an
+//!   approval answer them (`Fs::inspect_read_only`); every other operation is
+//!   `ACCESS_DENIED`;
+//! - with the switch, [`RewindAsk`] at [`REWIND`]: the retained roots a rewind could go back
+//!   to, or the preview of one of them, answered [`RewindView`] under the same ordinal (the
+//!   pool's identity, commits, homes and integrity findings; `ACCESS_DENIED` without the
+//!   switch): the roots listed
+//!   (each its commit, its slot digest and whether a rewind there is eligible) and the text
+//!   the menu shows. A preview never carries the typed confirmation; the rewind itself is
+//!   not served (KuraFS 6L-5).
 
 use super::{BAD_MESSAGE, Body, Header, Id, OK, Reader, Status, Writer, codec, id};
 use crate::HEADER_LEN;
 use crate::header::empty_message;
 use crate::storage::{Mounted, REPORT_LEN, StorageReport};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// [`GetStatus`] and its answer, [`RescueStatus`]: the `kura` range's next ordinal (after
 /// `ALERT`, 0x1128; 0x1124 is `dir::watch::WATCH`).
@@ -126,3 +148,137 @@ impl<'a> Body<'a> for RescueStatus {
 }
 
 codec!(RescueStatus);
+
+/// [`RewindAsk`] and its answer, [`RewindView`] (KuraFS 6J-7): the next ordinal after
+/// [`STATUS`].
+pub const REWIND: u32 = 0x112A;
+
+/// The most roots a [`RewindView`] lists: more than a pool retains (64 recent and 10 timed
+/// ring slots).
+pub const ROOTS_MAX: usize = 80;
+/// The most text a [`RewindView`] carries, in bytes.
+pub const TEXT_MAX: usize = 16 * 1024;
+/// A whole [`RewindView`] at its largest.
+pub const REWIND_MAX: usize = HEADER_LEN + 1 + ROOTS_MAX * (8 + 32 + 1) + 2 + TEXT_MAX;
+
+/// A retained root as the engine names it: its commit number and its slot digest (commit
+/// numbers recur after a rewind, so the number alone names nothing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootRef {
+    pub commit: u64,
+    pub digest: [u8; 32],
+}
+
+/// The menu's question: the roots (`root` none), or the preview of `root`.
+///
+/// Body: a kind byte (0 the list, 1 a preview), the commit (little-endian) and the digest;
+/// for the list both are zero. Anything else is [`BAD_MESSAGE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RewindAsk {
+    pub root: Option<RootRef>,
+}
+
+impl<'a> Body<'a> for RewindAsk {
+    const ORDINAL: u32 = REWIND;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        let none = RootRef {
+            commit: 0,
+            digest: [0; 32],
+        };
+        let root = self.root.unwrap_or(none);
+        w.u8(u8::from(self.root.is_some()))?;
+        w.u64(root.commit)?;
+        w.bytes(&root.digest)
+    }
+
+    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        if h.status != OK {
+            return Err(BAD_MESSAGE);
+        }
+        let kind = r.u8()?;
+        let root = RootRef {
+            commit: r.u64()?,
+            digest: r.take(32)?.try_into().map_err(|_| BAD_MESSAGE)?,
+        };
+        match kind {
+            0 if root.commit == 0 && root.digest == [0; 32] => Ok(RewindAsk { root: None }),
+            1 => Ok(RewindAsk { root: Some(root) }),
+            _ => Err(BAD_MESSAGE),
+        }
+    }
+}
+
+codec!(RewindAsk);
+
+/// The answer to a [`RewindAsk`]: the roots it lists, each with whether a rewind there is
+/// eligible (the list's; a preview lists none), and the text the menu shows.
+///
+/// Body: the count (at most [`ROOTS_MAX`]), each root's commit, digest and eligible byte,
+/// then the text (two-byte length, at most [`TEXT_MAX`] bytes): not empty, lines separated by
+/// `\n`, no other control character. Two roots with one digest, or anything else, are
+/// [`BAD_MESSAGE`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewindView {
+    pub roots: Vec<(RootRef, bool)>,
+    pub text: String,
+}
+
+impl RewindView {
+    fn valid(&self) -> bool {
+        let digests = |i: usize| self.roots[i].0.digest;
+        self.roots.len() <= ROOTS_MAX
+            && (0..self.roots.len()).all(|i| (0..i).all(|j| digests(j) != digests(i)))
+            && text_ok(&self.text)
+    }
+}
+
+/// Text a [`RewindView`] may carry: see its docs.
+fn text_ok(text: &str) -> bool {
+    !text.is_empty() && text.len() <= TEXT_MAX && !text.chars().any(|c| c.is_control() && c != '\n')
+}
+
+impl<'a> Body<'a> for RewindView {
+    const ORDINAL: u32 = REWIND;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if !self.valid() {
+            return Err(BAD_MESSAGE);
+        }
+        w.u8(u8::try_from(self.roots.len()).map_err(|_| BAD_MESSAGE)?)?;
+        for (root, eligible) in &self.roots {
+            w.u64(root.commit)?;
+            w.bytes(&root.digest)?;
+            w.bool(*eligible)?;
+        }
+        w.str16(&self.text, TEXT_MAX)
+    }
+
+    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        if h.status != OK {
+            return Err(BAD_MESSAGE);
+        }
+        let n = usize::from(r.u8()?);
+        if n > ROOTS_MAX {
+            return Err(BAD_MESSAGE);
+        }
+        let mut roots = Vec::with_capacity(n);
+        for _ in 0..n {
+            let root = RootRef {
+                commit: r.u64()?,
+                digest: r.take(32)?.try_into().map_err(|_| BAD_MESSAGE)?,
+            };
+            roots.push((root, r.bool()?));
+        }
+        let view = RewindView {
+            roots,
+            text: r.str16(TEXT_MAX)?.into(),
+        };
+        if !view.valid() {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(view)
+    }
+}
+
+codec!(RewindView);

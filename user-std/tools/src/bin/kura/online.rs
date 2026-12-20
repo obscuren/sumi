@@ -80,7 +80,48 @@ pub(super) fn health(view: Handle) -> Result<(), Status> {
     Ok(())
 }
 
-pub(super) fn online(view: Handle, q: Request) -> Result<(), Status> {
+/// `status` in the recovery console (6J-7): the public state from the rescue tree
+/// connection `tree`.
+pub(super) fn health_on(tree: Handle) -> Result<(), Status> {
+    let page = ask(tree, |b| Request::new(Op::Health).encode(b), Page::decode)?;
+    for line in maintenance::public_state(page)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The recovery console's rescue tree connection (6J-7): the first node below
+/// `sumi_config::RESCUE_POOL` that opens, when the view has no `/home` (the installed system
+/// always has one); `None` otherwise.
+pub(super) fn rescue_tree(view: Handle) -> Option<Handle> {
+    match ns::open(view, "/home", dir::DIRECTORY, deadline_after(5_000_000_000)) {
+        Ok((h, _)) => {
+            let _ = handle_close(h);
+            return None;
+        }
+        Err(s) if s != sumi_proto::NOT_FOUND => return None,
+        Err(_) => {}
+    }
+    sumi_config::RESCUE_NODES
+        .iter()
+        .filter(|n| **n != sumi_config::STORAGE_NODE_NAME)
+        .find_map(|node| {
+            let path = format!("{}/{node}", sumi_config::RESCUE_POOL);
+            ns::open(view, &path, dir::DIRECTORY, deadline_after(5_000_000_000))
+                .ok()
+                .map(|(h, _)| h)
+        })
+}
+
+/// A maintenance command: on the installed system through `view` (privd's approval, the
+/// caller's `/home` for polls), or in the recovery console on `tree`, which answers the
+/// report and a check read-only with no approval once `sumi_rescue::ADMIN_READS` allows them
+/// (6J-7; off pending the owner, so `kura` does not route them there today).
+pub(super) fn maintain(
+    view: Option<Handle>,
+    q: Request,
+    tree: Option<Handle>,
+) -> Result<(), Status> {
     let asked = q.clone();
     if q.op == Op::Check {
         eprintln!("Checking the pool. Keep this running: the check stops when this command stops.");
@@ -90,10 +131,16 @@ pub(super) fn online(view: Handle, q: Request) -> Result<(), Status> {
         q,
         nonce,
         || std::thread::sleep(PREPARE_PACE),
-        |route, q| match route {
-            Route::Revision => Ok(unprivileged(view, q)?),
-            Route::Approval => approval(view, q),
-            Route::Poll => {
+        |route, q| match (route, view, tree) {
+            (_, _, Some(tree)) => {
+                if route == Route::Poll {
+                    std::thread::sleep(POLL_PACE);
+                }
+                Ok(ask(tree, |b| q.encode(b), Page::decode)?)
+            }
+            (Route::Revision, Some(view), None) => Ok(unprivileged(view, q)?),
+            (Route::Approval, Some(view), None) => approval(view, q),
+            (Route::Poll, Some(view), None) => {
                 let h = match poll_conn {
                     Some(h) => h,
                     None => *poll_conn.insert(home(view)?),
@@ -101,6 +148,7 @@ pub(super) fn online(view: Handle, q: Request) -> Result<(), Status> {
                 std::thread::sleep(POLL_PACE);
                 Ok(ask(h, |b| q.encode(b), Page::decode)?)
             }
+            (_, None, None) => Err(UNAVAILABLE.into()),
         },
     );
     if let Some(h) = poll_conn {

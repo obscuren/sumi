@@ -63,6 +63,18 @@ pub struct Partition<D: Disk> {
     len: u64,
 }
 
+/// A partition of a shared disk is shared too: `kurafsd`'s rescue mode keeps a second handle
+/// to its read-only pool's partition for the read-only rewind preview (KuraFS 6J-7).
+impl<D: Disk + Clone> Clone for Partition<D> {
+    fn clone(&self) -> Self {
+        Partition {
+            disk: self.disk.clone(),
+            start: self.start,
+            len: self.len,
+        }
+    }
+}
+
 impl<D: Disk> Partition<D> {
     /// The `len` bytes of `disk` from `start`; both multiples of [`SECTOR`], inside the disk.
     pub fn new(disk: D, start: u64, len: u64) -> Result<Self, DiskError> {

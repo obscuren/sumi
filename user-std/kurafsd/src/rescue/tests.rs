@@ -198,6 +198,30 @@ fn interrupted_purge() -> Vec<u8> {
     panic!("no cut left a resumable guard");
 }
 
+/// The console's asker in these tests: alice's stamp.
+const ASKER: Stamp = Stamp {
+    pid: 40,
+    app: 40,
+    uid: ALICE,
+    gid: ALICE,
+    ngroups: 0,
+    groups: [0; MAX_GROUPS],
+};
+
+/// `stamp` asking at [`NOW`], monotonic time 1 s.
+fn asker(stamp: &Stamp) -> Asker<'_> {
+    Asker {
+        stamp,
+        wall: NOW,
+        clock: 1_000_000_000,
+    }
+}
+
+/// A check's token source: fixed bytes.
+fn random() -> Result<[u8; 16], Status> {
+    Ok([0x5c; 16])
+}
+
 fn stamp(uid: u32) -> Stamp {
     Stamp {
         pid: 40,
@@ -242,7 +266,7 @@ fn status_of(reply: &[u8]) -> Status {
 
 fn ask(served: &mut Served<RescueDisk<NoWrites>>, conn: u64, m: &[u8]) -> Vec<u8> {
     let reply = served
-        .request(conn, &Header::decode(m).unwrap(), m, 0)
+        .request(conn, &Header::decode(m).unwrap(), m, 0, asker(&ASKER))
         .expect("a reply");
     // Every reply is to the request: its txid and ordinal.
     let (h, r) = (Header::decode(m).unwrap(), Header::decode(&reply).unwrap());
@@ -254,8 +278,8 @@ fn ask(served: &mut Served<RescueDisk<NoWrites>>, conn: u64, m: &[u8]) -> Vec<u8
 /// published, a storage connection (4), and `etc/motd` opened as alice (5).
 fn served() -> Served<RescueDisk<NoWrites>> {
     let (image, _) = pool_image(None);
-    let pool = open_read_only(device(&image)).unwrap();
-    let mut s = Served::new(pool);
+    let (pool, view) = open_read_only(device(&image)).unwrap();
+    let mut s = Served::new(pool, view, random);
     assert_eq!(s.open(&args(None, 1, "etc", NODE, None)), Ok(kind::DIR));
     assert_eq!(s.open(&args(None, 2, "var", NODE, None)), Ok(kind::DIR));
     assert_eq!(
@@ -298,8 +322,8 @@ fn model(report: StorageReport) -> Option<Storage> {
 /// The status rescue gives a disk: a mount's, or the class of the failed open.
 fn rescue_status(image: &[u8]) -> RescueStatus {
     match open_read_only(device(image)) {
-        Ok(pool) => {
-            let served = Served::new(pool);
+        Ok((pool, view)) => {
+            let served = Served::new(pool, view, random);
             let status = served.status();
             assert_eq!(served.into_pool().into_disk().into_inner().denied(), 0);
             status
@@ -339,7 +363,7 @@ fn the_read_only_disk_refuses_and_counts_every_write() {
 #[test]
 fn a_rescue_mount_is_read_only_and_never_writes() {
     let (image, _) = pool_image(None);
-    let pool = open_read_only(device(&image)).unwrap();
+    let (pool, _) = open_read_only(device(&image)).unwrap();
     assert_eq!(pool.mode(), Mode::ReadOnly);
     let commit = pool.last_commit();
     let mut s = served();
@@ -508,8 +532,9 @@ fn rescue_sys_is_still_the_volume_named_sys() {
             pool.arm_trial([4; 16]).unwrap();
         }
         let record = pool.install_record();
-        let pool = Pool::open(pool.into_disk(), Mode::ReadOnly).unwrap();
-        let mut s = Served::new(pool);
+        let disk = ReadOnlyDisk::new(pool.into_disk());
+        let pool = Pool::open(disk.clone(), Mode::ReadOnly).unwrap();
+        let mut s = Served::new(pool, disk, random);
         assert_eq!(s.open(&args(None, 1, "sys", NODE, None)), Ok(kind::DIR));
         assert_eq!(
             s.conns[&1].at,
@@ -576,7 +601,7 @@ fn the_storage_connection_answers_the_status() {
     assert_eq!(RescueStatus::decode(&reply), Ok(status));
     for m in [&startup, &get] {
         let h = Header::decode(m).unwrap();
-        let reply = s.request(4, &h, m, 1).unwrap();
+        let reply = s.request(4, &h, m, 1, asker(&ASKER)).unwrap();
         assert_eq!(status_of(&reply), BAD_MESSAGE);
         let mut long = m.clone();
         long.push(0);
@@ -595,7 +620,10 @@ fn the_storage_connection_answers_the_status() {
     ];
     for m in &opens {
         let h = Header::decode(m).unwrap();
-        assert_eq!(status_of(&s.request(4, &h, m, 1).unwrap()), denied());
+        assert_eq!(
+            status_of(&s.request(4, &h, m, 1, asker(&ASKER)).unwrap()),
+            denied()
+        );
     }
     let read = msg(|b| Read { offset: 0, len: 1 }.encode(b));
     assert_eq!(status_of(&ask(&mut s, 4, &read)), UNSUPPORTED);
@@ -604,12 +632,12 @@ fn the_storage_connection_answers_the_status() {
         assert_ne!(status_of(&ask(&mut s, conn, &get)), OK, "{conn}");
     }
     assert!(
-        s.request(99, &Header::decode(&get).unwrap(), &get, 0)
+        s.request(99, &Header::decode(&get).unwrap(), &get, 0, asker(&ASKER))
             .is_none()
     );
     s.closed(4);
     assert!(
-        s.request(4, &Header::decode(&get).unwrap(), &get, 0)
+        s.request(4, &Header::decode(&get).unwrap(), &get, 0, asker(&ASKER))
             .is_none()
     );
 }
@@ -792,4 +820,145 @@ fn each_storage_class_has_its_report_and_access() {
     let get = msg(|b| GetStatus.encode(b));
     let h = Header::decode(&get).unwrap();
     assert_eq!(n.request(2, &h, &get, 0), Unanswer::Status(IO));
+}
+
+/// A `kura::MANAGE` page from `conn`, or its refusal.
+fn manage_page(
+    s: &mut Served<RescueDisk<NoWrites>>,
+    conn: u64,
+    q: &sumi_proto::kura::Request,
+) -> Result<sumi_proto::kura::Page, Status> {
+    let reply = ask(s, conn, &msg(|b| q.encode(b)));
+    match Header::decode(&reply).unwrap().status {
+        OK => Ok(sumi_proto::kura::Page::decode(&reply).unwrap()),
+        st => Err(st),
+    }
+}
+
+/// `served()` with a tree connection 6 on `etc`'s directory.
+fn served_tree() -> Served<RescueDisk<NoWrites>> {
+    let mut s = served();
+    assert_eq!(
+        s.open(&args(Some(1), 6, "", dir::DIRECTORY, None)),
+        Ok(kind::DIR)
+    );
+    s
+}
+
+/// 6J-7: on a tree connection the menu's read-only requests are answered with no approval:
+/// the public state. The administrator's report, a check and the rewind view are
+/// `ACCESS_DENIED` while the rescue model's switch is off (pending the owner), as is every
+/// other `kura` operation and `GetStatus`; a request with a handle is `BAD_MESSAGE`, a node
+/// connection answers none of them, and nothing is written or even tried.
+#[test]
+fn the_menu_inspects_without_writing() {
+    use sumi_proto::kura::rescue::RewindAsk;
+    use sumi_proto::kura::{Control, Op, Request, Row};
+    let mut s = served_tree();
+    assert_eq!(s.admin_reads, sumi_rescue::ADMIN_READS);
+    s.admin_reads = false;
+    let health = manage_page(&mut s, 6, &Request::new(Op::Health)).unwrap();
+    assert!(matches!(health.row, Row::Health { .. }));
+    let status = msg(|b| GetStatus.encode(b));
+    assert_eq!(status_of(&ask(&mut s, 6, &status)), denied());
+    // The administrator's reads wait for the owner; everything else is refused either way.
+    let mut poll = Request::new(Op::Check);
+    poll.value = 5;
+    let mut scrub = Request::new(Op::Scrub);
+    scrub.value = Control::Start as u64;
+    scrub.revision = 1;
+    scrub.nonce = 1;
+    for q in [
+        Request::new(Op::PoolStatus),
+        Request::new(Op::Check),
+        poll,
+        Request::new(Op::Usage),
+        Request::new(Op::Volumes),
+        Request::new(Op::Systems),
+        scrub,
+    ] {
+        assert_eq!(manage_page(&mut s, 6, &q), Err(denied()), "{q:?}");
+    }
+    assert!(!s.checks.active());
+    // The rewind view, the list and a preview alike.
+    for root in [
+        None,
+        Some(sumi_proto::kura::rescue::RootRef {
+            commit: 1,
+            digest: [1; 32],
+        }),
+    ] {
+        let reply = ask(&mut s, 6, &msg(|b| RewindAsk { root }.encode(b)));
+        assert_eq!(status_of(&reply), denied(), "{root:?}");
+    }
+    // A handle is refused; a node connection answers none of these.
+    let rewind = msg(|b| RewindAsk { root: None }.encode(b));
+    for m in [msg(|b| Request::new(Op::Health).encode(b)), rewind] {
+        let h = Header::decode(&m).unwrap();
+        let reply = s.request(6, &h, &m, 1, asker(&ASKER)).unwrap();
+        assert_eq!(status_of(&reply), BAD_MESSAGE);
+        assert_eq!(status_of(&ask(&mut s, 1, &m)), UNSUPPORTED);
+    }
+    s.closed(6);
+    assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
+}
+
+/// 6J-7, the switch on (as the owner's "yes" would make it): the report and a check are
+/// answered, the check is tied to the connection that started it (closing it ends the check,
+/// another connection's close does not), and the rewind list, a preview and a malformed ask
+/// get their answers; nothing is written or tried.
+#[test]
+fn with_the_admin_reads_the_menu_reports_checks_and_previews() {
+    use sumi_proto::header::HEADER_LEN;
+    use sumi_proto::kura::rescue::{REWIND_MAX, RewindAsk, RewindView, RootRef};
+    use sumi_proto::kura::{Op, Request, Row};
+    let mut s = served_tree();
+    s.admin_reads = true;
+    let report = manage_page(&mut s, 6, &Request::new(Op::PoolStatus)).unwrap();
+    assert!(
+        matches!(report.row, Row::Report { poll: 0, .. }),
+        "{report:?}"
+    );
+    let started = manage_page(&mut s, 6, &Request::new(Op::Check)).unwrap();
+    assert!(matches!(started.row, Row::Report { poll, .. } if poll != 0));
+    assert!(s.checks.active());
+    s.closed(5);
+    assert!(s.checks.active());
+    s.closed(6);
+    assert!(!s.checks.active());
+    // The list, then a preview of its first root (or of a commit not kept).
+    assert_eq!(
+        s.open(&args(Some(1), 7, "", dir::DIRECTORY, None)),
+        Ok(kind::DIR)
+    );
+    let list = ask(&mut s, 7, &msg(|b| RewindAsk { root: None }.encode(b)));
+    assert!(list.len() <= REWIND_MAX);
+    let view = RewindView::decode(&list).unwrap();
+    assert!(view.text.starts_with("Pool "), "{}", view.text);
+    let root = view.roots.first().map_or(
+        RootRef {
+            commit: 999,
+            digest: [9; 32],
+        },
+        |r| r.0,
+    );
+    let reply = ask(
+        &mut s,
+        7,
+        &msg(|b| RewindAsk { root: Some(root) }.encode(b)),
+    );
+    let preview = RewindView::decode(&reply).unwrap();
+    assert!(preview.roots.is_empty());
+    assert!(
+        preview.text.contains("\nBack to commit ") || preview.text.starts_with("No preview: "),
+        "{}",
+        preview.text
+    );
+    assert!(!preview.text.contains("REWIND "), "{}", preview.text);
+    // A malformed ask.
+    let mut bad = msg(|b| RewindAsk { root: None }.encode(b));
+    bad[HEADER_LEN] = 2;
+    assert_eq!(status_of(&ask(&mut s, 7, &bad)), BAD_MESSAGE);
+    s.closed(7);
+    assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
 }

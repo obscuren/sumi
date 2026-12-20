@@ -385,6 +385,70 @@ impl<D: Disk> Fs<D> {
     }
 }
 
+impl<D: Disk> Fs<D> {
+    /// The recovery console's read-only inspection (KuraFS 6J-7; recovery contract "Menu and
+    /// confirmation": "Inspection and `kura check` never write"), answered by `kurafsd`'s
+    /// rescue mode on a connection to its read-only tree, with no approval: in rescue there is
+    /// no `privd`, and physical access to the console is what the contract trusts for reads.
+    /// Only on a read-only mount (else `ACCESS_DENIED`, before anything is read):
+    ///
+    /// - `Health`: the public state, as any caller gets it;
+    /// - with `admin_reads` only (`sumi_rescue::ADMIN_READS`, off pending the owner: ruling 20
+    ///   lets the passwordless console read only what is open to everyone, and damage details
+    ///   are administrators' alone; otherwise `ACCESS_DENIED`):
+    ///   - `PoolStatus`: the administrator's summary (`kura status --details`), at the mount's
+    ///     commit (a request naming another revision is `BUSY`);
+    ///   - `Check` with no token (`value` 0): a new read-only check session, its token taken
+    ///     from `random`, attached to `conn` at once (closing it before the first poll ends
+    ///     it); with a token: one poll of the starter's session on `conn`, as a `/home` poll is
+    ///     (only the starter's stamp and token advance it). On a read-only mount the fault a
+    ///     check diagnoses is noted in memory only, as any read-only finding is (6I-10);
+    /// - anything else, `ACCESS_DENIED`.
+    ///
+    /// Nothing here writes: a read-only pool cannot (`Mode::ReadOnly`), and rescue mode's disk
+    /// refuses every write below it (K-R2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_read_only(
+        &mut self,
+        checks: &mut Checks,
+        conn: u64,
+        s: &Stamp,
+        q: &Request,
+        admin_reads: bool,
+        wall: u64,
+        clock: u64,
+        random: impl FnOnce() -> Result<[u8; 16], Status>,
+    ) -> Result<Page, Status>
+    where
+        D: Clone + 'static,
+    {
+        q.validate()?;
+        if self.pool.mode() != sumi_kurafs::Mode::ReadOnly {
+            return Err(denied());
+        }
+        match q.op {
+            Op::Health => Ok(self.health()),
+            _ if !admin_reads => Err(denied()),
+            Op::PoolStatus => {
+                if q.revision != 0 && q.revision != self.pool.last_commit() {
+                    return Err(BUSY);
+                }
+                checks.expire(clock);
+                self.pool_report(wall, checks.active())
+            }
+            // No `is_failed` refusal as online: only a write fails a pool (`Pool::commit`,
+            // `settled`), and a read-only pool refuses every write first.
+            Op::Check if q.value == 0 => {
+                let page = self.begin_check_with(checks, s, q, clock, random()?)?;
+                checks.attach(conn);
+                Ok(page)
+            }
+            Op::Check => self.poll_check_on(checks, conn, s, q, clock),
+            _ => Err(denied()),
+        }
+    }
+}
+
 impl Approval {
     /// Until when this unconsumed approval holds publishing maintenance.
     /// A maintenance approval binds the exact committed revision, so the

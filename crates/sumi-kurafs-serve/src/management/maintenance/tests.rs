@@ -4,6 +4,7 @@ mod controls;
 mod degraded;
 mod diagnosed;
 mod memory;
+mod rescue;
 mod system;
 mod unwritten;
 

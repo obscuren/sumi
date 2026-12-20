@@ -598,6 +598,11 @@ Open, to settle before 6I closes:
   identity; still no guest run.)
 - [ ] Add menu navigation, reasoned disabled actions, target-bound
   confirmation and independent read-only inspection. Exercise cancellation.
+  (6J-7: the menu and its reasons are built and host-tested; inspection,
+  check with progress and cancel, and the read-only rewind preview are
+  built but switched off pending the owner (unseen ruling 19 of 6J-7: owner
+  ruling 20 and the 6I audience); the trial action is not built (unseen
+  ruling 1), and nothing has run in a guest, so the box stays open.)
 
 6J-3 startup Shift latch (recovery spec "Entry and trust"; owner ruling
 2026-12-19, Q4; invariant D14): `dispd`, the only keyboard reader (D7),
@@ -1286,6 +1291,134 @@ that the kernel stamps `rescued` and its programs with uid and gid 90, that
 `/tmp` (`1777`) takes their files, and that the rescue `kurafsd` shows them
 only files open to everyone.
 
+6J-7 the recovery menu (owner rulings Q2 and Q3 of 2026-12-19, and
+ruling 20 of 2026-12-19, under which it reads only what is open to
+everyone; Q12's rescue action not built; recovery contract "Menu and
+confirmation"; invariant K-R5, K-R2's read-only confinement exception and
+6J-7 note). **The program** (`user-std/rescue`) replaces the
+placeholder: `sumi_rescue::Menu` for the cause and access `rescued` passes,
+on an established installation (`install`: nothing records a validated
+fresh one before 6M; unseen ruling 6), drawn in raw mode with the cause,
+the access and, when the pool may be read, the public pool state. Up,
+down, Enter and Escape move through every action; a disabled one shows its
+reason while focused. **The model** (`sumi-rescue`): rescan, diagnostic
+history, restart and shut down now say "Not available in this version."
+(no route in rescue; unseen ruling 5), so only the shell is always enabled;
+`Effect::Preview` and `preview_gate` let Enter on the disabled rewind show
+the read-only preview when the pool can be read and the switch allows it
+(unseen rulings 4 and 19);
+`Confirm::new` builds no rewind confirmation and `Confirm::rewind` takes
+only a code of the engine's form, so 6L-5 must use
+`RewindToken::confirmation` (6L-4 ruling 5; unseen ruling 8), as
+`Effect::Confirm` and `Effect::Preview` now say. **The recovery read**
+(review rounds 1 and 2; unseen ruling 19): the administrator's report, a
+check and the rewind list and preview stay behind one switch,
+`sumi_rescue::ADMIN_READS`, off pending the owner; Inspect health, Check
+for damage and Rewind are disabled with "Needs a recovery-read permission
+that is not built yet." (after any safety reason), `kurafsd rescue`
+refuses all three, and `kura` in rescue runs only `status`. **Jobs** run on worker threads, each on its own connection to
+the first tree node below `/pool`, with ids that drop late answers: the
+pool line (`Health` alone) and, with the switch on, the rewind list and
+preview (one question at a time, a list once read shown again: unseen
+ruling 20), Inspect (the administrator's report, counts only) and Check
+(start, poll with the token, progress, Escape cancels and the closed
+connection ends the check, which `kurafsd` attaches to the starting
+connection at once). **`kurafsd rescue`** answers, on a tree connection
+and before the read-only confinement, `kura::MANAGE` (`Fs::inspect_read_only`:
+a read-only mount only, no approval, `Health` alone while the switch is
+off, `PoolStatus` and `Check` only with it, every other operation
+`ACCESS_DENIED`; unseen rulings 2, 9, 10 and 19) and the new
+`kura::rescue::RewindAsk` (0x112A, list or one root; answered by
+`rewind_view` from `rewind_targets` and `preview_rewind` on a second
+handle to the same `ReadOnlyDisk`, which now shares one device and one
+refusal count; only with the switch; unseen rulings 3, 11, 12 and 17); a
+request with a handle is `BAD_MESSAGE`, either request finds heap room
+first, and `GetStatus` stays on the storage connection.
+**`rescued`** writes `MENU_RESET` when a menu session ends, since a panic
+aborts before the menu puts the console back (unseen ruling 22).
+**`kura` in rescue**: with no `/home`, it asks the first rescue tree node
+and runs only `status` (unseen ruling 7), which closes K-R4's gap on
+`kura` for the public state. **Stopped short: the trial-system action**
+(Q12's "plus a rescue action", 6L-3's "rescue interface"). It is the
+first rescue write, and it needs a writable `Pool`: `choose_trial` and
+`discard_trial` refuse a read-only one. The rescue `kurafsd` holds
+`/dev/blk0` without `WRITE` (`sumi-blk` admits a writer only alone, so the
+read-only pool and every tree connection would have to close first), its
+disk refuses every write, and a writable `Pool::open` writes more than the
+record (a stale install-record copy, due extents released and flushed, the
+ledger confirmed, bad copies repaired) and must be preceded by the purge
+interlock, which K-R2 forbids; the confirmation's `Target` also has no
+source for the device identity and media generation yet. All three of
+K-R2's refusals would have to be lifted, or the engine given a
+record-only write path: more than a narrow amendment, so it is not built,
+and K-R2's rule is unchanged; its confinement gained only the read-only
+exception for the menu's answers (unseen ruling 1). **Not met, recorded
+as K-R5 gaps:** "The menu runs diagnosis first" and "last verified
+information when available" (both wait for the recovery read), the
+device line, the capacity a rewind preview should show, and "End recovery
+by rebooting" from the menu (only the machine's power ends rescue).
+Tests: `sumi-rescue` (54; new `the_rewind_previews_when_the_pool_reads_and_never_runs`,
+`rewind_takes_the_previews_code`, `inspect_and_check_wait_for_the_recovery_read`,
+`the_administrators_reads_wait_for_the_owner`, others amended), `rescue`
+(11, new), `rescued` `gate::tests` (amended for the reset), `kurafsd`
+`rescue::tests::the_menu_inspects_without_writing` and `rewind_view::tests`
+(4) and `with_the_admin_reads_the_menu_reports_checks_and_previews`,
+`sumi-kurafs-serve` `maintenance::tests::rescue` (5), `sumi-proto`
+`kura::tests::rescue::rewind` (3), `tools` `kura`
+`the_recovery_console_runs_only_the_public_status`. Commands:
+`cargo test --no-fail-fast -p sumi-rescue -p sumi-proto -p sumi-kurafs-serve -p sumi-kurafs`
+(the four known `sumi-kurafs` failures and the one known
+`sumi-kurafs-serve` failure only),
+`cargo test --manifest-path user-std/Cargo.toml -p kurafsd -p rescue -p rescued -p tools`,
+clippy and rustfmt on the changed files, and the guest `cargo check` of
+`rescue`, `kurafsd`, `tools` and `rescued`. 33 mutants in the first round, all killed (two only after
+their tests were tightened: a stopped check's late answer reaching the
+next check's page, and a poll answering another token, which the fake
+first refused for an empty text): in `sumi-rescue`, the writers' version
+reason dropped, the no-route actions enabled, `preview_gate` always open,
+the preview ignoring it, any disabled action previewing, the old rewind
+phrase, a rewind confirmation without a pool, in lowercase or of any shape;
+in `sumi-kurafs-serve`, the inspection on any mount, other operations
+answered, a stale revision answered, a fixed token; in `kurafsd`, a handle
+accepted, the rewind or the status not answered on tree connections, a
+closed connection keeping its check, the read-only disk passing writes, the
+preview carrying the code, every root eligible, refusal reasons dropped; in
+the menu, the notice exiting 0, the pool asked without reads, Escape not
+cancelling, stale updates applied, a refused root previewing, a lone Escape
+lost, the pool line from any job, cancel ignored, any token accepted, a
+busy start polled; in `kura`, every command or `scrub` allowed in rescue.
+(Since review round 1, "the status not answered on tree connections" no
+longer applies: `GetStatus` moved to the storage connection only.) 25
+mutants in review round 1, all killed (two only after their tests were
+tightened: a refusal answered under another ordinal, which the decoders
+alone would have taken as this question's, and another job's late answer
+ending the outstanding rewind question): the switch turned on (the pinning
+test), the recovery read dropped from the gate or put before the safety
+reason; in `sumi-kurafs-serve`, the switch ignored, `Health` refused, a
+check not attached to its connection at its start; `kurafsd` bypassing the
+switch; in the menu, the header showing a wrong answer or dropping the
+writes note, the reply's ordinal not checked, a second rewind question
+asked, the outstanding one not adopted, the list read again or not kept,
+an answered question kept or any id ending it, the still-asking note not
+shown, the byte after an Escape lost, the Escape itself lost, an Escape
+inside a sequence not restarting it, a narrow console drawn; in `rescued`,
+no reset after the menu or one after the shell; in `kura`, the switch
+bypassed or `status` refused. 11 mutants in review round 2, all killed:
+the rewind's recovery-read reason dropped from the gate, `preview_gate`
+without the switch (caught by `sumi-rescue` and by the menu program's
+tests), `kurafsd`'s rewind gate dropped or always refusing, the seam read
+as on, `kura::MANAGE` ignoring the seam, a closed connection keeping its
+check (now caught at the `kurafsd` level), a preview's answer kept as the
+list, the rewind view's singular dropped, `kura`'s refusal text naming
+`--details` while the switch is off. Not mutated: `menu_request`'s
+`heap_room()` probe (the host's heap always has room; `conn.rs`'s probes
+are untested alike).
+Equivalent, not run: the menu's arm for `Effect::Run` of an action without
+a route and for `Effect::Confirm`, which no access reaches (the model
+enables no writer). No guest run: the
+raw-mode loop, the workers' connections, `kura`'s rescue route and
+`conn::Rescue`'s caller glue compile for the guest only.
+
 ### Owner rulings 2026-12-19 (6J–6M questions)
 
 "Use the defaults for anything not answered." Answers, with the default
@@ -1488,7 +1621,8 @@ Defaults built; each can change without touching the disk format.
 12. **The banner shows no device, pool identity or last verified state
     yet** (the contract's "Show cause, device, pool, access mode"): only
     `init`'s cause and access reach `rescued`. 6J-7's menu asks the rescue
-    storage service for them.
+    storage service for them. *6J-7:* it deliberately does not; it shows
+    the public pool state alone, pending the owner (6J-7 unseen ruling 19).
 13. **The contract's passwordless read of private files and service
     storage is not built** (6J-6 fix waves; since 6J-6b the owner's ruling
     20 makes it a later step). Since 6J-6b the console reads as its own
@@ -1577,7 +1711,8 @@ implementer's; each can change without touching the disk format.
    `Install::Established`** (`user-std/rescue/src/lib.rs`), so it never
    offers "Create the first administrator" (provisioning). The cause and
    access reach it, the installation state does not. 6J-7's menu must ask
-   for it.
+   for it. *6J-7:* nothing records it before 6M, so the menu is still for
+   an established installation (6J-7 unseen ruling 6).
 10. **`/tmp` stays root's, mode `1777`.** Files the console writes there
     are the rescue identity's. Every session has that identity, so with
     more than one console they could read and remove each other's files.
@@ -1586,6 +1721,168 @@ implementer's; each can change without touching the disk format.
 11. **The notice drops "yet".** It says what is served now, and it will
     change when the private-file read and its permission are built, so it
     makes no promise about that step.
+
+### Rulings the owner has not yet seen (6J-7)
+
+Made while building 6J-7 and its first review round; each is in the code
+and the tests, and each can change. The owner's own rulings used are Q2,
+Q3 and Q12 (2026-12-19), ruling 20 of 2026-12-19 (the console as its own
+unprivileged account: "'no password' exposes only files open to
+everyone") and the 6I alert audience ("Admins only"), and 6L-4's rulings,
+which are themselves unseen.
+
+1. **The trial-system action is not built** (Q12's rescue action). It
+   needs a writable pool, and rescue opens none (K-R2); see the 6J-7
+   paragraph. Choices for the owner: (a) a rescue write session: close the
+   read-only pool and every tree connection, reopen `/dev/blk0` with
+   `WRITE` alone, run the purge interlock, open writably, keep or discard,
+   then reopen read-only, with K-R2 amended for exactly that window;
+   (b) a new engine call that writes only the installation record's copies
+   below a read-only mount, through a disk that admits writes to those
+   extents alone; (c) none: `kura system keep` and `discard` online (6L-3)
+   and a failed trial's automatic fallback (6L-2b) are enough. **(c)
+   reverses Q12's "plus a rescue action"**: the owner would have to change
+   Q12 to take it. Recommended to the owner (by the coordinating session):
+   (a), built with 6L-5, whose rewind needs the same writable window. The
+   menu shows the action disabled with the access's reason, else "Not
+   available in this version."
+2. **The menu's transport is the rescue pool's tree connections, with no
+   approval.** Rescue has no `privd`. Two requests, both read-only and
+   answered only on a read-only mount: `kura::MANAGE` (the public state;
+   the administrator's report and a check only with the recovery read,
+   ruling 19) and `RewindAsk` (only with the recovery read, ruling 19). `GetStatus` (the pool's UUID and commit)
+   stays the storage connection's, for `rescued`, not the console's
+   programs. Considered: a separate rescue node (more namespace and
+   configuration rules for the same answers).
+3. **A new wire request, `kura::rescue::RewindAsk` (0x112A),** although
+   6L-4 ruling 1 said "no wire": the menu is a separate unprivileged
+   process with no disk, so it cannot call the engine directly; only the
+   rescue `kurafsd` holds the disk. It is answered only by `kurafsd rescue`,
+   never online, and carries no confirmation.
+4. **The preview is shown whenever the pool can be read**, ReadOnly and
+   Degraded included (the browse gate), while the rewind itself stays
+   disabled: 6L-4 ruling 10 is read as forbidding the offer of the action,
+   not the information. *Review round 2:* the preview is shown only with
+   the recovery read (ruling 19), since it names the pool, the homes that
+   change and integrity findings; with it, this ruling applies.
+5. **Rescan, diagnostic history, restart and shut down are disabled**
+   ("Not available in this version."), changing `sumi-rescue`'s "always
+   reachable" for them: rescue has no route for any (a rescan is a new
+   storage report only `init` asks for; no history record exists; the power
+   node is `init`'s, held only by `privd`). The shell stays always enabled.
+   The boot module's shell has no power tool either, so only the machine's
+   power ends rescue, short of the contract's "End recovery by rebooting"
+   (a K-R5 gap).
+6. **The installation state is always "established"** (`install`). 6J-6b
+   ruling 9 said the menu must ask for it; nothing records a validated
+   fresh installation before 6M (`provisioned` is unset on every xtask
+   pool, so it cannot mean fresh), and guessing fresh would offer
+   provisioning on an existing system.
+7. **`kura` in rescue runs only `status`** (the public state), found by
+   the absence of `/home` and the first rescue tree node that opens;
+   `status --details` and `check` only with the recovery read (ruling 19);
+   every other command prints that only `status` works and sends nothing.
+8. **The rewind confirmation is the engine's code only**: `Confirm::new`
+   returns none for a rewind and `Confirm::rewind` takes a phrase of the
+   engine's form on a target with a pool. The code never crosses the wire
+   in 6J-7; 6L-5 must keep the preview's token in `kurafsd` (or send it)
+   and compare it there.
+9. **A console check is built but switched off** (ruling 19). Online,
+   `kura check` needs `kura.maintenance`, and its result is damage
+   information, which the 6I ruling gives administrators only. With the
+   switch on it would need no approval: it reads only, reports counts,
+   runs one at a time, is attached at its start to the connection that
+   started it and ends when the connection that last polled it closes,
+   and only the process that started it may poll it.
+10. **The administrator's report is built but switched off** (ruling 19):
+    it holds counts only, never a name, but online it needs
+    `kura.maintenance`, and ruling 20 lets the passwordless console read
+    only what is open to everyone. The header shows the public state
+    (`Health`) alone, no UUID or commit.
+11. **`kurafsd` formats the rewind text** (English, one line per state,
+    starting `  commit `) beside the structured roots; the menu matches
+    lines to roots by that prefix and makes its own when they do not match.
+    At most 80 roots and 16 KiB of text, cut at a line end with "(more not
+    shown)". A refusal is text, not a status.
+12. **Times are shown in UTC** (`2026-12-20 09:05 UTC`; "time unknown" for
+    zero): rescue reads no time zone.
+13. **No device line**: the header shows the public pool state but no
+    device, which has no identity source yet.
+14. **The menu repeats `CONSOLE_ACCESS` before the shell and Browse**, and
+    Browse is the shell (files are below `/pool`), although `rescued`'s
+    banner showed the notice already. Reasons: the contract says to explain
+    the passwordless read "before browsing", and the banner may have
+    scrolled away or been read long before; and browsing in the shell keeps
+    one gate for both (the contract's "identical gates") instead of a second
+    file browser with its own rules.
+15. **Escape on the top menu does nothing**: the session ends through the
+    shell or when the console goes; without a terminal the program exits as
+    the placeholder did.
+16. **One worker and one connection per job**, the pool line's included;
+    job ids drop late answers; Escape on a running check sets its cancel
+    flag. Rewind questions are limited to one at a time (ruling 20).
+17. **`ReadOnlyDisk` is shareable** (one device behind a lock, one refusal
+    count for every clone), and the engine's `Partition` gains `Clone`, so
+    the rewind view and a check read beside the open pool.
+18. **The report's ages use a fresh wall mark per request** in rescue (a
+    time from 2000 on is valid; rescue keeps no durable floor).
+19. **The console reads only the public pool state, pending the owner**
+    (review rounds 1 and 2). Reasons: owner ruling 20 ("'no password'
+    exposes only files open to everyone"; passwordless private reads wait
+    for "a narrow recovery-read permission") and the 6I audience ruling
+    (damage details to administrators only). One switch,
+    `sumi_rescue::ADMIN_READS`, off, covers:
+    - Inspect health: the administrator's report (`PoolStatus`), counts
+      only;
+    - Check for damage: a check's progress and result (`Check`);
+    - the rewind list and preview (`RewindAsk`), which would show the pool's
+      UUID, the head's and each target's commit, time and root digest, every
+      reason a state is refused, the trial's system UUIDs, the names of the
+      home folders that change, each changed volume with its change count
+      (homes included), whether account records change, the snapshots lost
+      and restored, and the maintenance records that go back, integrity
+      findings among them.
+    It drives the menu's gates (Inspect, Check and Rewind disabled with
+    "Needs a recovery-read permission that is not built yet.", after any
+    safety reason; `preview_gate` refuses the preview with it),
+    `Fs::inspect_read_only` (`PoolStatus` and `Check` `ACCESS_DENIED`),
+    `kurafsd rescue`'s `RewindAsk` (`ACCESS_DENIED`) and `kura`'s rescue
+    route (`status` only). An owner "yes" is that line, its pinning test
+    (`the_administrators_reads_wait_for_the_owner`) and `kura`'s
+    `RESCUE_ONLY` text (pinned too). The code behind the switch stays and
+    stays tested at its layer (serve with `admin_reads`, `kurafsd` through
+    `Served`'s test seam, the menu's screens opened directly).
+    Consequences, K-R5 gaps: the contract's "The menu runs diagnosis
+    first" and "last verified information when available" are not met, and
+    no rewind information reaches the console.
+20. **One rewind question at a time, and the list kept.** Coming back to
+    the rewind while its list is asked adopts that job; a list once read
+    is shown again without asking (the rescue pool is read-only, so it
+    cannot change); a preview asked while another is still answered asks
+    nothing and says "Still answering the last question. Try again in a
+    moment." A failed list is asked again. Considered: cancelling the
+    outstanding question (the engine's preview has no cancel).
+21. **An Escape followed at once by a byte that starts no sequence** (another
+    Escape, Enter, a letter) counts as Escape, and the byte is read afresh;
+    an Escape inside a sequence cuts it and starts its own. Reasons: no
+    terminal sequence the menu reads has those bytes after Escape, so the
+    person pressed Escape and then another key (fast typing or a paste),
+    and dropping either key would act on fewer keys than were pressed; an
+    Escape mid-sequence means the sequence was cut, and the new Escape is a
+    key of its own.
+22. **`rescued` puts the console back after a menu session**
+    (`MENU_RESET`: normal colors, the cursor shown, the main screen), whatever
+    ended it, since `panic = "abort"` skips the menu's own guard. Not after
+    a shell, which draws no alternate screen. The terminal's modes are not
+    reset by `rescued` (it has no call for them; the console's next session
+    sets its own).
+23. **A console narrower than 20 columns** shows "Widen the console to 20
+    columns." instead of a menu cut beyond reading (the group column and the
+    mark need about 12).
+24. **No `is_failed` refusal before a rescue check**: online `kura check`
+    refuses a failed pool, but only a write fails a pool (`Pool::commit`,
+    `settled`) and a read-only pool refuses every write first, so the guard
+    could not be reached or tested.
 
 ## 6K · File recovery and export · R04
 
@@ -2595,7 +2892,8 @@ token still lives only in the process that consumed the trial, as
 `a_token_kept_in_one_process_serves_its_trial_across_a_reopen` pins);
 `kura system keep` and a disarm/discard operation for an armed or consumed
 trial, which closed the "operator stuck" gap (6L-3, below); the trial boot
-(6L-2b). Still not built: the rescue action (6J-7); a command that stages
+(6L-2b). Still not built: the rescue action (6J-7 stopped short of it,
+its unseen ruling 1); a command that stages
 (`stage_system` has no caller). Run disks made before 6L-2 keep no default,
 are not served (6L-2b) and must be recreated.
 
@@ -2677,16 +2975,18 @@ the system's uuid (32 hex digits). *`kura`*
 `discard`; `maintenance::run` accepts only `Row::Systems` for them, and a
 change's answer only at exactly the revision it bound; each refusal has its
 own plain line (`system::explain`), then the systems are printed. *Rescue
-interface.* The rescue menu (6J-7) is to call the same three engine
-functions (not built yet): `systems` for the list, `trial_refusal` for each
-choice it shows (a refused choice to stay visible with its reason: an
-extension of owner ruling 3 of 2026-12-19, which names later actions, not
-refused choices: "Later actions (export, rewind, reinstall) shown disabled
-with a reason: yes (default)", item 3 of "Owner rulings 2026-12-19 (6J–6M
-questions)" above; the extension is a choice the owner has not yet seen,
-6L-3 unseen ruling 14), and `choose_trial` with the record it
-showed, so that a stale confirmation is refused. `kurafsd rescue` mounts read-only (6J-4b), where `choose_trial`
-answers `ReadOnly`: the menu needs a writable open for the action (6J-7).
+interface.* The rescue menu was to call the same three engine functions:
+`systems` for the list, `trial_refusal` for each choice it shows (a refused
+choice to stay visible with its reason: an extension of owner ruling 3 of
+2026-12-19, which names later actions, not refused choices: "Later actions
+(export, rewind, reinstall) shown disabled with a reason: yes (default)",
+item 3 of "Owner rulings 2026-12-19 (6J–6M questions)" above; the
+extension is a choice the owner has not yet seen, 6L-3 unseen ruling 14),
+and `choose_trial` with the record it showed, so that a stale confirmation
+is refused. Not built: `kurafsd rescue` mounts read-only (6J-4b), where
+`choose_trial` answers `ReadOnly`, so the action needs a writable open,
+which 6J-7 found to be more than a narrow amendment of K-R2 and did not
+build (its unseen ruling 1 gives the owner's choices).
 *The trial boot hook* was specified here and is built by 6L-2b (below):
 after the pool opens writably and before any tree node is served, the
 boot's first `kurafsd` start consumes an armed trial once, serves it, and
@@ -2734,7 +3034,8 @@ or a staged system refused). 34 mutants of the engine (16), serve (7),
 wire (6) and `kura` (5) fail these tests, and 14 more of the fix
 round (listed under "Rulings the owner has not yet seen (6L-3)"). No on-disk change: the
 record gains no state, so no feature bit (Q10). Not built: the rescue
-menu and its writable open (6J-7); an online
+menu's trial action and its writable open (6J-7 stopped short of it, its
+unseen ruling 1); an online
 `set_default_system` (the stuck operator's second step has no command:
 from `kura` alone the way out is `discard`, then `try` the old system,
 boot it (6L-2b's trial boot) and `keep` it; the host refresh
@@ -3435,17 +3736,22 @@ a second token comparison after the preview, was redundant and removed.
 Commands: `cargo test --no-fail-fast -p sumi-kurafs` (the four known
 failures only) and `-p sumi-kurafs-serve` (the one known failure only),
 clippy and rustfmt on the changed files. Not built: `sumi-rescue`'s rewind
-`Confirm` taking `RewindToken::confirmation()` (6J-7, ruling 5); the rewind (6L-5: it
+`Confirm` taking `RewindToken::confirmation()` (6J-7, ruling 5; *since
+6J-7* `Confirm::rewind` takes only a phrase of that form, and the menu
+builds none: 6J-7 unseen ruling 8); the rewind (6L-5: it
 must call `confirm_rewind`, then the writable `open_at`, with nothing in
 between; the open does not take the token, does not check traces and
 runs the ownership validation and the publication-room check that the
 preview does not: `open_inner` in crates/sumi-kurafs/src/pool.rs refuses a
 writable open as damage when the space map's `publication_room` (the
 commit reserve while blocks are excluded) is short), reopen and verify after it, the
-menu and its export offer (6J-7); no guest run. The token names no device:
-the same pool unplugged and plugged back unchanged, or a byte-identical
-copy on another disk, is not stale, so the rescue menu's confirmation
-target (`sumi-rescue`'s `Confirm`, 6J-7) must bind the device.
+menu and its export offer (6J-7; *since 6J-7* the menu can show the list
+and the preview read-only, behind the recovery-read switch that is off
+pending the owner, and the export offer disabled until 6K-6); no guest
+run. The token names no device: the same pool unplugged and plugged back
+unchanged, or a byte-identical copy on another disk, is not stale, so the
+rescue menu's confirmation target (`sumi-rescue`'s `Confirm`, which 6L-5
+builds: 6J-7 builds none) must bind the device.
 
 ### Rulings the owner has not yet seen (6L-4)
 
@@ -3457,7 +3763,10 @@ change:
    6L-3's rescue interface is; rewind is rescue-only, and a list of
    rewind targets online would only invite a rewind the online service
    cannot do. A read-only `kura` listing can be added later if the owner
-   wants one.
+   wants one. *Superseded in part by 6J-7 unseen ruling 3:* the menu has
+   no disk, so the rescue `kurafsd` answers a read-only rescue request
+   (`kura::rescue::RewindAsk`, only with the recovery read, 6J-7 ruling
+   19); still no `kura` command and nothing online.
 2. **Refused roots are listed with their reasons**, every reason that
    applies; only eligible roots preview. The spec says "Enumerate only
    eligible retained commits": this reads `RewindTargets::eligible` as that
@@ -3491,7 +3800,9 @@ change:
    code, so the operator sees what the code stands for. The other choice,
    for the owner: keep 6J-2's `REWIND <pool short id>` and compare the
    token behind it, which names the pool the operator recognises but not
-   the preview.
+   the preview. *6J-7:* `Confirm::rewind` takes only the engine's form; the
+   `Confirm` itself and the commit, digest and pool beside the code are
+   6L-5's (6J-7 unseen ruling 8).
 6. **The purge boundary is the ring's**, plus a trace check stricter than
    the writable open (which does not look at traces); 6L-5 inherits it by
    calling `confirm_rewind` first.

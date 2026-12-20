@@ -279,3 +279,159 @@ fn malformed_answers_are_refused() {
     flagged[12] = 1;
     assert_eq!(RescueStatus::decode(&flagged), Err(BAD_MESSAGE));
 }
+
+mod rewind {
+    //! The recovery menu's rewind view (6J-7): the question at 0x112A, a list (both fields
+    //! zero) or a preview of one root; the answer's roots and text, strict.
+    use super::*;
+    use crate::kura::rescue::{
+        REWIND, REWIND_MAX, ROOTS_MAX, RewindAsk, RewindView, RootRef, TEXT_MAX,
+    };
+
+    fn root(n: u8) -> RootRef {
+        RootRef {
+            commit: u64::from(n) * 7,
+            digest: [n; 32],
+        }
+    }
+
+    fn bytes_of(v: &RewindView) -> Vec<u8> {
+        let mut buf = vec![0u8; REWIND_MAX];
+        let n = v.encode(&mut buf).unwrap();
+        buf.truncate(n);
+        buf
+    }
+
+    /// The question: its ordinal is the next after `STATUS`, a list has zero fields, a preview
+    /// any root; every other kind byte and a list with a field set are refused.
+    #[test]
+    fn the_question_is_a_list_or_one_root() {
+        assert_eq!(REWIND, STATUS + 1);
+        for other in [
+            MANAGE,
+            PREPARE,
+            VERSIONS,
+            NOTICE,
+            ALERT,
+            integrity::INTEGRITY,
+        ] {
+            assert_ne!(REWIND, other);
+        }
+        let mut buf = [0u8; 128];
+        for ask in [
+            RewindAsk { root: None },
+            RewindAsk {
+                root: Some(root(3)),
+            },
+            RewindAsk {
+                root: Some(RootRef {
+                    commit: 0,
+                    digest: [0; 32],
+                }),
+            },
+        ] {
+            let n = ask.encode(&mut buf).unwrap();
+            assert_eq!(n, HEADER_LEN + 41);
+            assert_eq!(RewindAsk::decode(&buf[..n]), Ok(ask));
+            assert_eq!(RewindAsk::decode(&buf[..n - 1]), Err(BAD_MESSAGE));
+        }
+        let n = RewindAsk { root: None }.encode(&mut buf).unwrap();
+        for at in HEADER_LEN..n {
+            let mut b = buf[..n].to_vec();
+            b[at] = 2;
+            assert_eq!(RewindAsk::decode(&b), Err(BAD_MESSAGE), "{at}");
+        }
+        // Not the status's request, nor the status's answer.
+        assert_eq!(GetStatus::decode(&buf[..n]), Err(BAD_MESSAGE));
+        let m = GetStatus.encode(&mut buf).unwrap();
+        assert_eq!(RewindAsk::decode(&buf[..m]), Err(BAD_MESSAGE));
+    }
+
+    /// The answer round-trips with its roots in order and its text; the most roots and the
+    /// longest text fit [`REWIND_MAX`].
+    #[test]
+    fn the_answer_round_trips() {
+        let v = RewindView {
+            roots: vec![(root(1), true), (root(2), false)],
+            text: "line one\nline two".into(),
+        };
+        let b = bytes_of(&v);
+        assert_eq!(RewindView::decode(&b), Ok(v.clone()));
+        assert_eq!(b[HEADER_LEN], 2);
+        assert_eq!(&b[HEADER_LEN + 1..HEADER_LEN + 9], &7u64.to_le_bytes());
+        assert_eq!(b[HEADER_LEN + 41], 1);
+        assert_eq!(b[HEADER_LEN + 82], 0);
+        let full = RewindView {
+            roots: (1..=ROOTS_MAX as u8)
+                .map(|n| (root(n), n % 2 == 0))
+                .collect(),
+            text: "x".repeat(TEXT_MAX),
+        };
+        let b = bytes_of(&full);
+        assert_eq!(b.len(), REWIND_MAX);
+        assert_eq!(RewindView::decode(&b), Ok(full));
+        for end in [0, HEADER_LEN, HEADER_LEN + 5] {
+            assert_eq!(RewindView::decode(&b[..end]), Err(BAD_MESSAGE));
+        }
+    }
+
+    /// Too many roots, two with one digest, an empty text, a control character other than a
+    /// line end, text past [`TEXT_MAX`], a bad eligible byte and a refusal status are all
+    /// refused, on both sides.
+    #[test]
+    fn malformed_answers_are_refused() {
+        let mut buf = vec![0u8; REWIND_MAX + 64];
+        let ok = RewindView {
+            roots: vec![(root(1), true)],
+            text: "a".into(),
+        };
+        let bad = [
+            RewindView {
+                roots: (0..=ROOTS_MAX as u8).map(|n| (root(n), true)).collect(),
+                ..ok.clone()
+            },
+            RewindView {
+                roots: vec![(root(1), true), (root(1), false)],
+                ..ok.clone()
+            },
+            RewindView {
+                text: String::new(),
+                ..ok.clone()
+            },
+            RewindView {
+                text: "a\tb".into(),
+                ..ok.clone()
+            },
+            RewindView {
+                text: "a\rb".into(),
+                ..ok.clone()
+            },
+            RewindView {
+                text: "y".repeat(TEXT_MAX + 1),
+                ..ok.clone()
+            },
+        ];
+        for v in &bad {
+            assert_eq!(v.encode(&mut buf), Err(BAD_MESSAGE), "{:?}", v.roots.len());
+        }
+        let good = bytes_of(&ok);
+        let mut flag = good.clone();
+        flag[HEADER_LEN + 41] = 2;
+        assert_eq!(RewindView::decode(&flag), Err(BAD_MESSAGE));
+        let mut count = good.clone();
+        count[HEADER_LEN] = ROOTS_MAX as u8 + 1;
+        assert_eq!(RewindView::decode(&count), Err(BAD_MESSAGE));
+        let mut tab = good.clone();
+        let last = tab.len() - 1;
+        tab[last] = b'\t';
+        assert_eq!(RewindView::decode(&tab), Err(BAD_MESSAGE));
+        let mut refused = good.clone();
+        let mut h = Header::decode(&refused).unwrap();
+        h.status = crate::NOT_FOUND;
+        h.encode(&mut refused).unwrap();
+        assert_eq!(RewindView::decode(&refused), Err(BAD_MESSAGE));
+        let mut longer = good;
+        longer.push(0);
+        assert_eq!(RewindView::decode(&longer), Err(BAD_MESSAGE));
+    }
+}
