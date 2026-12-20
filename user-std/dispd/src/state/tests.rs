@@ -544,6 +544,7 @@ fn log_screen_until_console_one() {
 mod borrow;
 
 mod login;
+mod power;
 mod prompt;
 
 #[test]

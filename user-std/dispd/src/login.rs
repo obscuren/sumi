@@ -30,6 +30,9 @@ pub const USER_FIELD: (u32, u32, u32, u32) = (116, 44, 244, 24);
 pub const PASSWORD_FIELD: (u32, u32, u32, u32) = (116, 78, 244, 24);
 /// The default button (Log in or Unlock), ringed by the theme's outline.
 pub const DEFAULT_BUTTON: (u32, u32, u32, u32) = (272, 120, 88, 26);
+/// Shut down… (V03-3, phase 9.11 K1c): left of the default button, in the slot the layout
+/// button left (decision 1; mockup 03).
+pub const SHUTDOWN_BUTTON: (u32, u32, u32, u32) = (164, 120, 100, 26);
 /// The status line ("Login incorrect", "Checking…"), padded inside the box.
 const STATUS_Y: u32 = 150;
 /// The desk hint's colour: `desk_text` at 75 % over the desk, as mockup 03 shows it.
@@ -108,6 +111,18 @@ pub fn status(phase: Phase) -> &'static str {
     }
 }
 
+/// The Shut down… box's status line (phase 9.11 K1c): one error for every refusal.
+pub fn power_status(phase: Phase, restart: bool) -> &'static str {
+    match phase {
+        Phase::PowerChecking => "Checking…",
+        Phase::PowerRefused => crate::adminbox::POWER_REFUSED,
+        Phase::PowerUnavailable => "Shut down is not available now",
+        Phase::PowerGoing if restart => "Restarting…",
+        Phase::PowerGoing => "Shutting down…",
+        _ => "",
+    }
+}
+
 /// The layout indicator's text in the bar for a layout name (F8 cycles them).
 pub fn layout_label(layout: &str) -> &'static str {
     match layout {
@@ -164,6 +179,39 @@ pub fn draw(
         },
     }
     .logo();
+    let bar = BAR_HEIGHT_PX as u32;
+    // Phase 9.11 K1c: the Shut down… box takes the form's place over the desk (never over
+    // the locked desktop's picture), keys only; the caller draws the rim around it all.
+    if let Some(power) = &form.power {
+        drop(p);
+        crate::adminbox::draw_power(
+            &crate::adminbox::PowerView {
+                admin: power.admin,
+                dots: form.dots,
+                on_admin: power.on_admin,
+                restart: power.restart,
+                entry: matches!(
+                    form.phase,
+                    Phase::Power | Phase::PowerRefused | Phase::PowerUnavailable
+                ),
+                status: power_status(form.phase, power.restart),
+            },
+            text,
+            format,
+            fb,
+            stride,
+            width,
+            height.saturating_sub(bar),
+        );
+        // The arrow may be drawn over it, but it stays where it was: the box takes keys
+        // only (A7).
+        if let Some(at) = form.pointer
+            && let Some(mut p) = Page::new(fb, stride, width, height, format, text)
+        {
+            p.arrow(at, form.held, 0..height.saturating_sub(bar));
+        }
+        return true;
+    }
     let (x, y) = origin(width, height);
     // The frame (`.win.active`): shadow, outline, inner bevel, face, title bar.
     p.tint(
@@ -213,7 +261,7 @@ pub fn draw(
                 dots = "•".repeat(form.dots.min(64));
                 &dots
             };
-            let caret = entry && form.password == (i == 1);
+            let caret = entry && !form.shutdown_focus && form.password == (i == 1);
             p.field((fx, fy, fw, fh), value, fixed, caret);
         }
         p.text(
@@ -224,20 +272,26 @@ pub fn draw(
             Align::Left,
         );
         if entry {
-            // V03-7: the default button is ringed by the theme's 1 px outline. The slot to
-            // its left stays empty until Shut down… (V03-3) is built.
+            // V03-7: the button Enter acts on is ringed by the theme's 1 px outline: the
+            // default button, or Shut down… (V03-3) while Tab gave it the focus.
             let (bx, by, bw, bh) = DEFAULT_BUTTON;
             p.button(
                 (x + bx, y + by, bw, bh),
                 if form.locked { "Unlock" } else { "Log in" },
-                true,
+                !form.shutdown_focus,
+                false,
+            );
+            let (sx, sy, sw, sh) = SHUTDOWN_BUTTON;
+            p.button(
+                (x + sx, y + sy, sw, sh),
+                "Shut down…",
+                form.shutdown_focus,
                 false,
             );
         }
     }
     // V03-8: the desk hint in Plex, in the mockup's dim colour (`.hint`, 52 px from the
     // bottom of the screen).
-    let bar = BAR_HEIGHT_PX as u32;
     p.text(
         (0, height.saturating_sub(bar + 22 + 17), width, 17),
         "Ctrl+Alt+F1–F5 or Super+F1–F5 for text consoles",
@@ -257,6 +311,8 @@ pub struct Bar<'a> {
     pub host: &'a str,
     /// `■ login`, exactly when the status row would show it (D8).
     pub login: bool,
+    /// `■ admin`, while the Shut down… box is up (phase 9.11 K1c; D8, A7).
+    pub admin: bool,
     /// The keyboard layout's name (F8 cycles it).
     pub layout: &'static str,
     /// The locked session's user, empty before login.
@@ -279,6 +335,7 @@ impl<'a> Bar<'a> {
         Some(Bar {
             host,
             login: state.mark(DESKTOP) == Mark::Login,
+            admin: state.mark(DESKTOP) == Mark::Admin,
             layout: g.layout,
             user: state.user(DESKTOP),
             clock,
@@ -291,6 +348,9 @@ impl<'a> Bar<'a> {
         let mut s = format!("Sumi · {}", self.host);
         if self.login {
             s.push_str("  ■ login");
+        }
+        if self.admin {
+            s.push_str("  ■ admin");
         }
         s
     }
@@ -342,16 +402,12 @@ pub fn draw_bar(
         rgb(INK),
         Align::Left,
     );
-    if bar.login {
-        let x = 34 + w + 18;
-        p.rect(x, top + 11, 9, 9, SEAL);
-        p.text(
-            (x + 15, top + 4, 60, 22),
-            "login",
-            UI,
-            rgb(INK),
-            Align::Left,
-        );
+    for (shown, word) in [(bar.login, "login"), (bar.admin, "admin")] {
+        if shown {
+            let x = 34 + w + 18;
+            p.rect(x, top + 11, 9, 9, SEAL);
+            p.text((x + 15, top + 4, 60, 22), word, UI, rgb(INK), Align::Left);
+        }
     }
     // Right to left: the sunken date box, the layout indicator, a countdown.
     let measure = |s: &str| layout(s, Face::Ui, UI_PX, 1).map_or(0, |l| l.width());

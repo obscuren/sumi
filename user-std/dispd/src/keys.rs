@@ -16,6 +16,9 @@ pub mod usage {
     pub const ENTER: u16 = 0x28;
     pub const ESCAPE: u16 = 0x29;
     pub const BACKSPACE: u16 = 0x2A;
+    pub const TAB: u16 = 0x2B;
+    pub const RIGHT: u16 = 0x4F;
+    pub const LEFT: u16 = 0x50;
     pub const F1: u16 = 0x3A;
     pub const F5: u16 = 0x3E;
     pub const F6: u16 = 0x3F;

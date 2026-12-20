@@ -253,6 +253,136 @@ pub fn draw(
     p.button(at(allow), "Allow", true, false);
 }
 
+/// The Shut down… box (phase 9.11 K1c, owner decisions 2 and 11): the admin box's frame,
+/// opened by `dispd` itself from the greeter's or the lock screen's Shut down… button and by
+/// nothing else. Its User field is the only editable one any box has, for an administrator's
+/// name; it offers Cancel, Restart and the default Shut down, the ring on the one Enter
+/// answers with (← Restart, → Shut down):
+///
+/// ```text
+/// │ ■ Administrator permission                    │
+/// │ [▣]  Shut down or restart this computer       │  SemiBold
+/// │      Only an administrator can allow this.    │  dim
+/// │ User        [jeff|                         ]  │  editable (paper, caret)
+/// │ Password    [••••                          ]  │
+/// │ Incorrect administrator name or password      │  the status line
+/// │              [ Cancel ] [ Restart ] [[Shut down]] │
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerView<'a> {
+    /// The administrator's name as typed.
+    pub admin: &'a str,
+    /// The password's length in characters (shown as dots).
+    pub dots: usize,
+    /// The focus is on the User field, else on the Password field.
+    pub on_admin: bool,
+    /// The ring is on Restart, else on Shut down.
+    pub restart: bool,
+    /// The box takes keys (no caret while its answer is with `privd`, or once granted).
+    pub entry: bool,
+    /// The status line (empty: none).
+    pub status: &'a str,
+}
+
+/// The Shut down… box's line under its icon.
+pub const POWER_ACTION: &str = "Shut down or restart this computer";
+/// What the Shut down… box shows for every refusal (decision 11: one error for an unknown
+/// name, a non-administrator and a wrong password).
+pub const POWER_REFUSED: &str = "Incorrect administrator name or password";
+
+/// The Shut down… box's size: as wide and as tall as an admin box with a one-row action.
+pub const fn power_size() -> (u32, u32) {
+    (MIN_W, height(1))
+}
+
+/// The Shut down… box's buttons inside it, relative to it: (Cancel, Restart, Shut down).
+pub fn power_buttons() -> (Rect, Rect, Rect) {
+    let (w, h) = power_size();
+    let (bw, bh) = BUTTON;
+    let y = h - (bh + 9);
+    let at = |x| Rect { x, y, w: bw, h: bh };
+    (
+        at(w - 9 - 3 * bw - 16),
+        at(w - 9 - 2 * bw - 8),
+        at(w - 9 - bw),
+    )
+}
+
+/// Draws the Shut down… box for `view` centred on the `width` × `height` area at the top
+/// left of `dst`; nothing outside it is touched.
+pub fn draw_power(
+    view: &PowerView<'_>,
+    text: &mut Text,
+    format: Format,
+    dst: &mut [u32],
+    stride: usize,
+    width: u32,
+    height: u32,
+) {
+    let width = width.min(stride as u32);
+    let height = height.min((dst.len() / stride.max(1)) as u32);
+    let (w, h) = power_size();
+    if width < w || height < h {
+        return;
+    }
+    let Some(mut p) = Page::new(dst, stride, width, height, format, text) else {
+        return;
+    };
+    let (x, y) = ((width - w) / 2, (height - h) / 2);
+    let at = |r: Rect| (x + r.x, y + r.y, r.w, r.h);
+    p.window((x, y, w, h), TITLE);
+    p.rect(x + 20, y + ACTION_Y, 32, 32, OUTLINE);
+    p.rect(x + 21, y + ACTION_Y + 1, 30, 30, TITLE_ACTIVE);
+    p.rect(x + 31, y + ACTION_Y + 11, 10, 10, SEAL);
+    let room = w - TEXT_X - MARGIN;
+    p.text(
+        (x + TEXT_X, y + ACTION_Y, room, ROW_H),
+        POWER_ACTION,
+        BOLD,
+        rgb(INK),
+        Align::Left,
+    );
+    p.text(
+        (x + TEXT_X, y + ACTION_Y + ROW_H + 2, room, ROW_H),
+        SCOPE,
+        UI,
+        rgb(INK_DIM),
+        Align::Left,
+    );
+    let (user, password) = fields(1, w);
+    let dots = "•".repeat(view.dots.min(DOTS_MAX));
+    for (label, field, value, focused) in [
+        ("User", user, view.admin, view.on_admin),
+        ("Password", password, dots.as_str(), !view.on_admin),
+    ] {
+        p.text(
+            (x + MARGIN, y + field.y, FIELD_X - MARGIN, field.h),
+            label,
+            UI,
+            rgb(INK),
+            Align::Left,
+        );
+        // Both fields editable: the User field too, in this box alone (decision 11).
+        p.field(at(field), value, false, view.entry && focused);
+    }
+    p.text(
+        (
+            x + MARGIN,
+            y + password.y + password.h + 6,
+            w - 2 * MARGIN,
+            ROW_H,
+        ),
+        view.status,
+        UI,
+        rgb(INK),
+        Align::Left,
+    );
+    let (cancel, restart, off) = power_buttons();
+    p.button(at(cancel), "Cancel", false, false);
+    p.button(at(restart), "Restart", view.restart, false);
+    p.button(at(off), "Shut down", !view.restart, false);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +616,75 @@ mod tests {
         let mut small = vec![0u32; 40 * 10];
         draw(&view(3), &mut text, FORMAT, &mut small, 40, 40, 10);
         draw(&view(3), &mut text, FORMAT, &mut small, 40, 9999, 9999);
+    }
+
+    fn power(restart: bool) -> PowerView<'static> {
+        PowerView {
+            admin: "jeff",
+            dots: 3,
+            on_admin: true,
+            restart,
+            entry: true,
+            status: POWER_REFUSED,
+        }
+    }
+
+    /// Phase 9.11 K1c (decision 11): the Shut down… box is the admin box's frame with its
+    /// User field editable (paper, as the Password field), Cancel, Restart and Shut down,
+    /// the ring on the one Enter answers with, and nothing around it touched.
+    #[test]
+    fn the_power_box_has_an_editable_user_field_and_two_actions() {
+        let (w, h) = (1280usize, 800usize);
+        let mut text = Text::default();
+        for restart in [false, true] {
+            let mut buf = vec![7u32; w * h];
+            draw_power(
+                &power(restart),
+                &mut text,
+                FORMAT,
+                &mut buf,
+                w,
+                w as u32,
+                h as u32,
+            );
+            let (bw, bh) = power_size();
+            assert_eq!((bw, bh), (MIN_W, height(1)));
+            let (x, y) = ((w as u32 - bw) / 2, (h as u32 - bh) / 2);
+            let at = |x: u32, y: u32| buf[y as usize * w + x as usize];
+            assert_eq!(at(x, y), px(OUTLINE));
+            assert_eq!(at(x + 15, y + 15), px(SEAL), "the seal");
+            let (user, password) = fields(1, bw);
+            assert_eq!(at(x + user.x + 3, y + user.y + 3), px(PAPER), "editable");
+            assert_eq!(at(x + password.x + 3, y + password.y + 3), px(PAPER));
+            let (cancel, re, off) = power_buttons();
+            let ring = |r: Rect| at(x + r.x - 1, y + r.y + 5);
+            assert_eq!(ring(cancel), px(FACE), "Cancel is never ringed");
+            assert_eq!(ring(re) == px(OUTLINE), restart, "Restart");
+            assert_eq!(ring(off) == px(OUTLINE), !restart, "Shut down");
+            assert!(cancel.x + cancel.w < re.x && re.x + re.w < off.x && off.x + off.w < bw);
+            for (i, &p) in buf.iter().enumerate() {
+                let (px_, py) = ((i % w) as u32, (i / w) as u32);
+                if !(x..x + bw).contains(&px_) || !(y..y + bh).contains(&py) {
+                    assert_eq!(p, 7, "pixel ({px_}, {py}) outside the box");
+                }
+            }
+        }
+        // The admin box `privd` asks for keeps its User field fixed.
+        let mut buf = vec![7u32; w * h];
+        draw(&view(0), &mut text, FORMAT, &mut buf, w, w as u32, h as u32);
+        let f = frame(&view(0), w as u32, h as u32);
+        let (user, _) = fields(1, f.w);
+        assert_eq!(
+            buf[(f.y + user.y + 3) as usize * w + (f.x + user.x + 3) as usize],
+            px(FACE)
+        );
+        // Its texts fit the box's column uncut.
+        for s in [POWER_ACTION, POWER_REFUSED] {
+            assert!(measure(s, BOLD) <= MIN_W - TEXT_X - MARGIN, "{s}");
+        }
+        // Too small an area: nothing drawn, nothing broken.
+        let mut small = vec![0u32; 40 * 10];
+        draw_power(&power(false), &mut text, FORMAT, &mut small, 40, 40, 10);
+        assert!(small.iter().all(|&p| p == 0));
     }
 }

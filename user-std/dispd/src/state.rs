@@ -59,7 +59,7 @@ mod consent;
 pub use consent::Consent;
 mod desktop;
 mod greeter;
-pub use greeter::{Form, Phase};
+pub use greeter::{Form, Phase, PowerForm};
 mod prompt;
 mod startup;
 pub use desktop::DESKTOP;
@@ -401,7 +401,12 @@ impl State {
     /// Screen `n`'s mark: `Admin` while an admin box is shown on it.
     pub fn mark(&self, n: u8) -> Mark {
         if n == DESKTOP && self.protected() {
-            return Mark::Login;
+            // The Shut down… box (phase 9.11 K1c) is `dispd`'s own admin box: `■ admin`.
+            return if self.power_box() {
+                Mark::Admin
+            } else {
+                Mark::Login
+            };
         }
         match self.screen(n) {
             Some(s) if !s.boxes.is_empty() => Mark::Admin,

@@ -77,6 +77,7 @@ mod desktop;
 mod devices;
 mod login;
 mod output;
+mod power;
 mod prompt;
 mod startup_key;
 
@@ -253,6 +254,8 @@ struct Display {
     #[cfg(feature = "desktop-tests")]
     changing: Option<desktop::Changing>,
     login: Option<login::Link>,
+    /// The power route from `privd` (phase 9.11 K1c).
+    power: Option<power::Link>,
     graphical: bool,
     phase: Option<dispd::state::Phase>,
     seat_seq: u64,
@@ -391,10 +394,17 @@ impl Display {
                 self.height,
             );
         }
-        // Phase 9.11 K1 (decision 3): the rim runs over the row's band too.
-        if self.state.rimmed() {
+        // Phase 9.11 K1 (decision 3): the rim runs over the row's band too, also around the
+        // greeter's Shut down… box (K1c).
+        if self.state.rimmed() || self.greeter_power() {
             self.rim(self.height..self.info.height);
         }
+    }
+
+    /// The greeter's Shut down… box is up on F6 in front (phase 9.11 K1c): rimmed like the
+    /// admin box, over the desk the greeter paints (never the desktop's last frame).
+    fn greeter_power(&self) -> bool {
+        self.state.front() == dispd::state::DESKTOP && self.state.power_box()
     }
 
     /// The red rim around the whole output while one of `dispd`'s dialogs is up
@@ -727,6 +737,10 @@ impl Handler for Display {
             self.attach_login(info, msg, handles);
             return None;
         }
+        // Phase 9.11 K1c: `privd` hands over the power route on its prompt connection.
+        if access == Some(Access::Prompt) && header.ordinal == screen::power::ROUTE {
+            return self.attach_power(info, &header, msg, handles);
+        }
         if access == Some(Access::Screen) && header.ordinal == BORROW && header.txid != 0 {
             return Some(self.borrow(conn, &header, msg, handles));
         }
@@ -877,6 +891,7 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
             }
         }
         login::KEY => d.login_event(),
+        power::KEY => d.power_event(),
         // A `STOP` was dealt with by the loop; anything else on it is dropped there too.
         KEY_LIFECYCLE => {}
         KEY_MINUTE => {
@@ -1117,6 +1132,7 @@ fn run() -> u8 {
         #[cfg(feature = "desktop-tests")]
         changing: None,
         login: None,
+        power: None,
         graphical: std::env::args().nth(1).as_deref() == Some("graphical"),
         phase: None,
         seat_seq: 0,
@@ -1288,6 +1304,7 @@ fn run() -> u8 {
         }
         d.state.poll_login(clock_get());
         d.send_login();
+        d.send_power();
         match d.state.poll_start(clock_get()) {
             Ok(true) => d.say(format_args!("desktop registration complete")),
             Err(_) => d.say(format_args!("desktop startup timed out")),

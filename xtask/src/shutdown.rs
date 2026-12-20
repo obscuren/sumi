@@ -408,6 +408,40 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
             text: "protected form Entry",
         },
         Pause(300),
+        // Phase 9.11 K1c (decision 11): Shut down… on the greeter opens dispd's own box
+        // (Tab to the button, Enter). The test administrator with a wrong password gets the
+        // one refusal after the login delay and the machine stays up; Esc returns to the form.
+        Monitor("sendkey tab"),
+        Pause(150),
+        Monitor("sendkey tab"),
+        Pause(150),
+        enter,
+        Within(8),
+        Expect {
+            tag: "dispd",
+            text: "protected form Power",
+        },
+        Pause(300),
+        Type("shelltest\n"),
+        Pause(200),
+        Type("not-the-test-password\n"),
+        Within(10),
+        Expect {
+            tag: "privd",
+            text: "system.power shutdown before login: refused",
+        },
+        Expect {
+            tag: "dispd",
+            text: "protected form PowerRefused",
+        },
+        Pause(300),
+        esc,
+        Within(8),
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Pause(300),
         Type("shelltest\n"),
         pass,
         Within(12),

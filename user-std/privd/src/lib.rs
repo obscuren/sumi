@@ -479,6 +479,14 @@ impl Privilege {
         Decision::Ask(ask)
     }
 
+    /// Whether the policy's line for `wanted`'s action matches the account `uid` with `groups`
+    /// (as `accountd` gives them now): the policy test of a Shut down… before login (phase
+    /// 9.11 K1c, decision 11), which has no requester's stamp to test, only the typed and
+    /// verified administrator's account.
+    pub fn admits(&self, wanted: &Wanted, uid: u32, groups: &[u32]) -> bool {
+        self.policy.decide(wanted.action(), uid, groups).is_some()
+    }
+
     /// `wanted` was granted to `who` under `rule` at `now_ns`: remembered for that user in
     /// that session (its app), if it is in one.
     pub fn granted(
@@ -495,6 +503,107 @@ impl Privilege {
                 .grant((who.app, who.uid), wanted.action(), now_ns, rule);
         }
     }
+}
+
+/// How long a refused Shut down… before login waits before it is answered (phase 9.11 K1c,
+/// owner decision 11): `logind`'s login failure delay (`dialogue::DELAY_NS`, 2 s), whatever
+/// was refused.
+pub const REFUSAL_DELAY_NS: u64 = 2_000_000_000;
+
+/// Why a Shut down… before login was refused: for the log only. Every one of them is answered
+/// the same (`ACCESS_DENIED` after [`REFUSAL_DELAY_NS`]), so the box shows one error for an
+/// unknown name, a non-administrator and a wrong password (decision 11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The typed name is no account name (`files::valid_name`): nothing was asked.
+    BadName,
+    /// `VERIFY` refused the name and the password: an unknown name (`accountd` verifies a
+    /// dummy hash for it) or a wrong password, which nobody may tell apart.
+    Password,
+    /// The password is right, but the policy's power line does not match the account with the
+    /// groups `accountd` gives it now.
+    Policy,
+    /// A check could not be made (`accountd` did not answer); refused like the others.
+    Failed(String),
+}
+
+/// What a Shut down… asked on the power route wants: `Ask::action`, a fixed power action
+/// (decision 2); `BAD_MESSAGE` for anything else.
+pub fn power_wanted(action: u8) -> Result<Wanted, Status> {
+    use sumi_proto::screen::power::{ACTION_POWER_OFF, ACTION_REBOOT};
+    match action {
+        ACTION_POWER_OFF => Ok(Wanted::Power { restart: false }),
+        ACTION_REBOOT => Ok(Wanted::Power { restart: true }),
+        _ => Err(BAD_MESSAGE),
+    }
+}
+
+/// Decides a Shut down… or Restart asked by `dispd`'s own box on the greeter or the lock
+/// screen (phase 9.11 K1c, owner decision 11; invariants O2, A6): `name` is the administrator's
+/// name as typed, never a session's, a ticket's or a stamp's. `verify` checks the password of
+/// a name with `accountd`'s `VERIFY` and gives the account's uid (`None`: refused);
+/// `groups_of` gives that uid's groups as `accountd` has them now (`None`: no answer);
+/// `admits` is the policy's word on that uid with those groups ([`Privilege::admits`] of the
+/// [`Wanted::Power`] asked: the `sudo` rule, [`RUN_AS_ROOT_ACTION`]). Passes only if the
+/// password is right and the policy admits the account. The locked user, if any, plays no
+/// part. (No lock is held across `verify`, which may wait for `accountd`'s rate limit.)
+pub fn power_before_login(
+    name: &str,
+    verify: impl FnOnce(&str) -> Result<Option<u32>, String>,
+    groups_of: impl FnOnce(u32) -> Option<Vec<u32>>,
+    admits: impl FnOnce(u32, &[u32]) -> bool,
+) -> Result<u32, Refusal> {
+    if !valid_name(name) {
+        return Err(Refusal::BadName);
+    }
+    let uid = match verify(name) {
+        Ok(Some(uid)) => uid,
+        Ok(None) => return Err(Refusal::Password),
+        Err(why) => return Err(Refusal::Failed(why)),
+    };
+    // Live membership (as O2 and A6 have it): only `accountd`'s answer now counts; no answer
+    // passes no group test.
+    let Some(groups) = groups_of(uid) else {
+        return Err(Refusal::Failed("groups: no answer".into()));
+    };
+    if !admits(uid, &groups) {
+        return Err(Refusal::Policy);
+    }
+    Ok(uid)
+}
+
+/// The line logged for a Shut down… before login: `system.power shutdown before login for
+/// jeff: granted (password)`. A refused one names nobody: the name might be a password typed
+/// into the User field (as `logind` never logs one, ruling T4-I1).
+pub fn before_login_line(wanted: &Wanted, outcome: Result<&str, &Refusal>) -> String {
+    let what = sumi_proto::privilege::SYSTEM_POWER;
+    let target = wanted.target();
+    match outcome {
+        Ok(name) => format!("{what} {target} before login for {name}: granted (password)"),
+        Err(Refusal::Failed(why)) => format!("{what} {target} before login: refused ({why})"),
+        Err(_) => format!("{what} {target} before login: refused"),
+    }
+}
+
+/// Reads a message from the power route: `ASK` from `owner` (the stamp of `dispd`'s answer to
+/// the route, noted when the route was handed over) with no handles, else `BAD_MESSAGE` (a
+/// message any other process wrote, which cannot happen while only `dispd` holds the other
+/// end, is never decided). Gives its header (the `txid` to answer under) and the ask.
+pub fn route_ask<'a>(
+    owner: &sumi_abi::Stamp,
+    stamp: &sumi_abi::Stamp,
+    handles: u32,
+    msg: &'a [u8],
+) -> Result<(Header, sumi_proto::screen::power::Ask<'a>), Status> {
+    if stamp != owner || handles != 0 {
+        return Err(BAD_MESSAGE);
+    }
+    let header = Header::decode(msg)?;
+    if header.txid == 0 {
+        return Err(BAD_MESSAGE);
+    }
+    let ask = sumi_proto::screen::power::Ask::decode(msg)?;
+    Ok((header, ask))
 }
 
 /// The `GRANT` for one restart of `driver`, counted for the requester's app (ruling K4).

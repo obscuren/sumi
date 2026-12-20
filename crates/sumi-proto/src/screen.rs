@@ -37,8 +37,13 @@
 //! **On the startup-key connection** (`/admin/display/startup-key`, which only `init`'s view
 //! keeps; KuraFS 6J-3): [`startup::StartupKey`] asks whether Shift was held at startup and is
 //! answered by [`startup::StartupShift`] once `dispd` has latched it.
+//!
+//! **The power route** (phase 9.11 K1c, owner decision 11): on a prompt connection `privd`
+//! hands `dispd` one end of a channel with [`power::Route`]; on it `dispd`'s own Shut down…
+//! box on the greeter and the lock screen sends [`power::Ask`] (see [`power`]).
 
 pub mod login;
+pub mod power;
 pub mod startup;
 use alloc::vec::Vec;
 

@@ -30,6 +30,8 @@ fn form<'a>(phase: Phase, name: &'a str, locked: bool) -> Form<'a> {
         locked,
         pointer: None,
         held: false,
+        shutdown_focus: false,
+        power: None,
     }
 }
 
@@ -80,6 +82,22 @@ fn the_setup_lines_fit_the_form() {
         // Three lines of 24 px from the top of the text area stay inside the box.
         assert!(44 + 24 * lines(phase).len() as u32 <= BOX_H - 8);
     }
+    // Phase 9.11 K1c: the Shut down… box's status lines fit its column.
+    for phase in [
+        Phase::Power,
+        Phase::PowerChecking,
+        Phase::PowerRefused,
+        Phase::PowerUnavailable,
+        Phase::PowerGoing,
+    ] {
+        for restart in [false, true] {
+            let line = power_status(phase, restart);
+            assert!(
+                crate::paint::measure(line, UI) <= crate::adminbox::MIN_W - 40,
+                "{line}"
+            );
+        }
+    }
 }
 
 // V03-6: the status line is padded inside the box, under the button row.
@@ -112,16 +130,23 @@ fn the_greeter_draws_the_desktop_arrow_and_no_wedge() {
     assert_eq!(at(&fb, 61, 62), px(DESK));
 }
 
-/// V03-5, V03-7: the layout button is gone from the box (its slot left of the default
-/// button is plain face) and the default button is ringed by a 1 px outline, not a 2 px
-/// ink border.
+/// V03-5, V03-7, V03-3: the layout button is gone from the box; its slot left of the
+/// default button holds Shut down… (decision 1, mockup 03), plain raised and unringed, with
+/// plain face left of it; the default button is ringed by a 1 px outline, not a 2 px ink
+/// border. Tab's focus on Shut down… moves the ring to it.
 #[test]
-fn the_box_has_no_layout_button_and_a_ringed_default_button() {
+fn the_box_has_shut_down_left_of_a_ringed_default_button() {
     let fb = screen(&form(Phase::Entry, "jeff", false), XRGB);
     let (x, y) = origin(W, H);
     let (bx, by, bw, bh) = DEFAULT_BUTTON;
+    let (sx, sy, sw, sh) = SHUTDOWN_BUTTON;
+    assert_eq!((sy, sh), (by, bh), "one row");
+    assert!(
+        sx + sw + 4 <= bx,
+        "left of the default button, apart from its ring"
+    );
     for yy in y + by - 2..y + by + bh + 2 {
-        for xx in x + 8..x + bx - 2 {
+        for xx in x + 8..x + sx - 2 {
             assert_eq!(at(&fb, xx, yy), px(FACE), "({}, {})", xx - x, yy - y);
         }
     }
@@ -131,15 +156,30 @@ fn the_box_has_no_layout_button_and_a_ringed_default_button() {
     assert_eq!(at(&fb, x + bx, mid), px(BEVEL_LIGHT));
     assert_eq!(at(&fb, x + bx + bw, mid), px(OUTLINE));
     assert_eq!(at(&fb, x + bx + bw - 1, mid), px(BEVEL_SHADOW));
-    // Text is drawn on the button, in ink (blended: some pixel is pure ink).
-    let label = (y + by..y + by + bh)
-        .flat_map(|yy| (x + bx + 1..x + bx + bw - 1).map(move |xx| (xx, yy)))
-        .filter(|&(xx, yy)| at(&fb, xx, yy) != px(FACE))
-        .count();
-    assert!(label > 20, "{label}");
+    // Shut down…: raised, not ringed.
+    assert_eq!(at(&fb, x + sx - 1, mid), px(FACE));
+    assert_eq!(at(&fb, x + sx, mid), px(BEVEL_LIGHT));
+    // Text is drawn on both buttons, in ink (blended: some pixel is pure ink).
+    for (lx, lw) in [(bx, bw), (sx, sw)] {
+        let label = (y + by..y + by + bh)
+            .flat_map(|yy| (x + lx + 1..x + lx + lw - 1).map(move |xx| (xx, yy)))
+            .filter(|&(xx, yy)| at(&fb, xx, yy) != px(FACE))
+            .count();
+        assert!(label > 20, "{label}");
+    }
+    // The focus on Shut down… rings it instead of the default button.
+    let mut f = form(Phase::Entry, "jeff", false);
+    f.shutdown_focus = true;
+    let fb = screen(&f, XRGB);
+    assert_eq!(at(&fb, x + sx - 1, mid), px(OUTLINE));
+    assert_eq!(at(&fb, x + bx - 1, mid), px(FACE));
+    // The lock screen has it too.
+    let fb = screen(&form(Phase::Entry, "jeff", true), XRGB);
+    assert_eq!(at(&fb, x + sx, mid), px(BEVEL_LIGHT));
     // Not while checking: no buttons at all.
     let fb = screen(&form(Phase::Checking, "jeff", false), XRGB);
     assert_eq!(at(&fb, x + bx - 1, mid), px(FACE));
+    assert_eq!(at(&fb, x + sx, mid), px(FACE));
 }
 
 /// V03-9: while locked the user field is fixed: a face-coloured well, no paper.
@@ -303,6 +343,52 @@ fn clicks_follow_the_drawn_form() {
     chord(&mut s, &[4]);
     click(&mut s, (x + DEFAULT_BUTTON.0 + 4, y + DEFAULT_BUTTON.1 + 4));
     assert!(s.form().unwrap().password);
+    // Shut down… (V03-3) opens `dispd`'s own box, `■ admin` in the bar; after that the
+    // mouse does nothing (keys only, A7).
+    let mut s = greeter();
+    click(
+        &mut s,
+        (x + SHUTDOWN_BUTTON.0 + 4, y + SHUTDOWN_BUTTON.1 + 4),
+    );
+    let f = s.greeter().unwrap();
+    assert_eq!(f.phase, Phase::Power);
+    assert!(f.power.is_some());
+    let bar = Bar::of(&s, "sumi", "").unwrap();
+    assert!(bar.admin && !bar.login);
+    assert_eq!(bar.left_text(), "Sumi · sumi  ■ admin");
+    s.login_painted();
+    let before = s.greeter().unwrap().pointer;
+    s.input(&mouse(input::REL, 0, 30));
+    assert_eq!(s.greeter().unwrap().pointer, before);
+}
+
+/// Phase 9.11 K1c: the Shut down… box takes the form's place, centred over the desk and
+/// never over a picture of the locked desktop; the form's own frame is not drawn.
+#[test]
+fn the_shut_down_box_replaces_the_form_over_the_desk() {
+    let mut f = form(Phase::Power, "jeff", true);
+    f.power = Some(crate::state::PowerForm {
+        admin: "root",
+        on_admin: true,
+        restart: false,
+    });
+    let fb = screen(&f, XRGB);
+    let (bw, bh) = crate::adminbox::power_size();
+    let area = H - 30;
+    let (bx, by) = ((W - bw) / 2, (area - bh) / 2);
+    assert_eq!(at(&fb, bx, by), px(OUTLINE));
+    assert_eq!(at(&fb, bx + 15, by + 15), px(SEAL));
+    let (user, _) = crate::adminbox::fields(1, bw);
+    assert_eq!(
+        at(&fb, bx + user.x + 3, by + user.y + 3),
+        px(PAPER),
+        "editable"
+    );
+    // The desk all round it (the login form's frame below centre is gone).
+    let (x, y) = origin(W, H);
+    assert_eq!(at(&fb, 2, 2), px(DESK));
+    assert_eq!(at(&fb, x, y + BOX_H - 1), px(DESK));
+    assert_eq!(at(&fb, bx - 3, by + bh / 2), px(DESK));
 }
 
 /// The bar draws the desktop look in its band only: face, the light top line, the seal
@@ -314,6 +400,7 @@ fn the_bar_draws_in_its_band_only() {
     let mut bar = Bar {
         host: "sumi",
         login: false,
+        admin: false,
         layout: "us",
         user: "",
         clock: "Sat 6 Dec · 14:02",
@@ -369,11 +456,18 @@ fn captures() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/k1-captures");
     std::fs::create_dir_all(&dir).unwrap();
     for (w, h) in [(1920u32, 1200u32), (1280, 800)] {
-        let cases: [(&str, Form<'_>, bool); 4] = [
+        let mut power = form(Phase::PowerRefused, "jeff", true);
+        power.power = Some(crate::state::PowerForm {
+            admin: "root",
+            on_admin: false,
+            restart: false,
+        });
+        let cases: [(&str, Form<'_>, bool); 5] = [
             ("entry", form(Phase::Entry, "jeff", false), false),
             ("refused", form(Phase::Refused, "jeff", false), false),
             ("locked", form(Phase::Entry, "jeff", true), false),
             ("setup", form(Phase::Setup, "", false), false),
+            ("shutdown", power, false),
         ];
         for (name, mut f, _) in cases {
             if name == "entry" {
@@ -384,7 +478,8 @@ fn captures() {
             assert!(draw(&f, "sumi", &mut text, XRGB, &mut fb, w as usize, w, h));
             let bar = Bar {
                 host: "sumi",
-                login: true,
+                login: f.power.is_none(),
+                admin: f.power.is_some(),
                 layout: f.layout,
                 user: if f.locked { "jeff" } else { "" },
                 clock: "Sat 6 Dec · 14:02",

@@ -1809,3 +1809,155 @@ fn kura_maintenance_requests() {
         Err(UNSUPPORTED)
     );
 }
+
+/// Phase 9.11 K1c (owner decision 11): Shut down… before login names its administrator by
+/// the typed name, verified and checked against the policy with `accountd`'s groups now; an
+/// unknown name, a non-administrator and a wrong password are refused alike, and no stamp,
+/// session or ticket plays a part.
+#[test]
+fn power_before_login_needs_a_verified_administrator() {
+    for text in [SHIPPED, TESTCONF] {
+        let p = privilege(text);
+        for restart in [false, true] {
+            let wanted = Wanted::Power { restart };
+            // The administrator, with the right password.
+            let mut asked = Vec::new();
+            let admits = |uid: u32, g: &[u32]| p.admits(&wanted, uid, g);
+            let got = power_before_login(
+                "jeff",
+                |n| {
+                    asked.push(n.to_string());
+                    Ok(Some(1000))
+                },
+                |uid| (uid == 1000).then(|| vec![1000, ADMIN]),
+                admits,
+            );
+            assert_eq!(got, Ok(1000));
+            assert_eq!(asked, ["jeff"], "the typed name, and only it, is verified");
+            // A wrong password, or an unknown name (`accountd` refuses both alike).
+            assert_eq!(
+                power_before_login("jeff", |_| Ok(None), |_| unreachable!(), admits),
+                Err(Refusal::Password)
+            );
+            // The right password of someone not in `admin` now (taken out since login too).
+            assert_eq!(
+                power_before_login("guest", |_| Ok(Some(1001)), |_| Some(vec![1001]), admits),
+                Err(Refusal::Policy)
+            );
+            // No answer on the groups passes no group test; nor does a failed check.
+            assert!(matches!(
+                power_before_login("jeff", |_| Ok(Some(1000)), |_| None, admits),
+                Err(Refusal::Failed(_))
+            ));
+            assert!(matches!(
+                power_before_login(
+                    "jeff",
+                    |_| Err("verify: UNAVAILABLE".into()),
+                    |_| unreachable!(),
+                    admits
+                ),
+                Err(Refusal::Failed(_))
+            ));
+            // A name no account may have is refused before anything is asked.
+            for name in ["", "Not A Name", "a/b", "x\n"] {
+                assert_eq!(
+                    power_before_login(name, |_| unreachable!(), |_| unreachable!(), admits),
+                    Err(Refusal::BadName)
+                );
+            }
+        }
+    }
+}
+
+/// The ask carries only the fixed actions (decision 2), its log line names the administrator
+/// only once granted, and the refusal waits logind's failure delay.
+#[test]
+fn power_before_login_actions_lines_and_delay() {
+    use sumi_proto::screen::power::{ACTION_POWER_OFF, ACTION_REBOOT};
+    assert_eq!(REFUSAL_DELAY_NS, 2 * SECOND);
+    assert_eq!(
+        power_wanted(ACTION_POWER_OFF),
+        Ok(Wanted::Power { restart: false })
+    );
+    assert_eq!(
+        power_wanted(ACTION_REBOOT),
+        Ok(Wanted::Power { restart: true })
+    );
+    for bad in [0, 3, 255] {
+        assert_eq!(power_wanted(bad), Err(BAD_MESSAGE));
+    }
+    let off = Wanted::Power { restart: false };
+    assert_eq!(
+        before_login_line(&off, Ok("jeff")),
+        "system.power shutdown before login for jeff: granted (password)"
+    );
+    for r in [Refusal::BadName, Refusal::Password, Refusal::Policy] {
+        assert_eq!(
+            before_login_line(&Wanted::Power { restart: true }, Err(&r)),
+            "system.power reboot before login: refused"
+        );
+    }
+    assert_eq!(
+        before_login_line(&off, Err(&Refusal::Failed("groups: no answer".into()))),
+        "system.power shutdown before login: refused (groups: no answer)"
+    );
+}
+
+/// Only `dispd`, by the stamp noted when it took the route, is heard on it: another stamp,
+/// a message with handles, an event (`txid` 0) or anything but `ASK` is refused.
+#[test]
+fn only_dispds_stamp_is_heard_on_the_power_route() {
+    use sumi_abi::Stamp;
+    use sumi_proto::header::set_txid;
+    use sumi_proto::screen::power::{ACTION_REBOOT, Ask};
+    let dispd = Stamp {
+        pid: 40,
+        app: 4,
+        uid: 0,
+        ..Stamp::default()
+    };
+    let mut buf = [0u8; 128];
+    let n = Ask {
+        action: ACTION_REBOOT,
+        name: "jeff",
+        password: b"pw",
+    }
+    .encode(&mut buf)
+    .unwrap();
+    set_txid(&mut buf[..n], 3).unwrap();
+    let (h, ask) = route_ask(&dispd, &dispd, 0, &buf[..n]).unwrap();
+    assert_eq!((h.txid, ask.action, ask.name), (3, ACTION_REBOOT, "jeff"));
+    // Another process (even one with dispd's uid and app), or one that also sends handles.
+    for other in [
+        Stamp { pid: 41, ..dispd },
+        Stamp { app: 5, ..dispd },
+        Stamp { uid: 1000, ..dispd },
+    ] {
+        assert_eq!(
+            route_ask(&dispd, &other, 0, &buf[..n]).err(),
+            Some(BAD_MESSAGE)
+        );
+    }
+    assert_eq!(
+        route_ask(&dispd, &dispd, 1, &buf[..n]).err(),
+        Some(BAD_MESSAGE)
+    );
+    set_txid(&mut buf[..n], 0).unwrap();
+    assert_eq!(
+        route_ask(&dispd, &dispd, 0, &buf[..n]).err(),
+        Some(BAD_MESSAGE)
+    );
+    // A `REQUEST` written on the route is not an ask.
+    let mut req = [0u8; 128];
+    let m = sumi_proto::privilege::Request {
+        action: sumi_proto::privilege::SYSTEM_POWER,
+        target: "shutdown",
+    }
+    .encode(&mut req)
+    .unwrap();
+    set_txid(&mut req[..m], 4).unwrap();
+    assert_eq!(
+        route_ask(&dispd, &dispd, 0, &req[..m]).err(),
+        Some(BAD_MESSAGE)
+    );
+}
