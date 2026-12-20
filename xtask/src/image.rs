@@ -1296,11 +1296,17 @@ pub fn console_conf_of(initrd: &[u8]) -> Result<Vec<u8>, String> {
 pub fn normal_seed(root: &Path) -> Result<crate::kura::Seed, String> {
     let accounts =
         crate::accounts::files_for(root, crate::accounts::source(Ramdisk::Normal, true))?;
-    let console_conf = console_conf_of(&ramdisk(root, &[], Ramdisk::Normal, false, &[])?)?;
+    let console_conf = normal_console_conf(root)?;
     Ok(crate::kura::Seed {
         accounts,
         console_conf,
     })
+}
+
+/// The `console.conf` of the normal ramdisk under `root`, resolved: what `cargo xtask
+/// kura-image --first-boot` writes into its fresh pool (KuraFS 6M-3), reading no account file.
+pub fn normal_console_conf(root: &Path) -> Result<Vec<u8>, String> {
+    console_conf_of(&ramdisk(root, &[], Ramdisk::Normal, false, &[])?)
 }
 
 /// Builds the kernel (`ktest` or not) and the ramdisk `which` ([`Ramdisk`]: its programs and
@@ -2840,6 +2846,53 @@ mod tests {
             b"fixture-pw"
         ));
         assert_eq!(owner.console_conf, alone.console_conf);
+        let _ = fs::remove_dir_all(&fixture);
+    }
+
+    /// KuraFS 6M-3: `cargo xtask kura-image --first-boot` makes a fresh installation from the
+    /// normal ramdisk's `console.conf` and reads no account file: under a fixture root whose
+    /// `conf/accounts.local` does not parse it still succeeds, while the seeded form, which
+    /// reads the file, refuses it. The root is a fixture folder, never the checkout's `conf/`.
+    #[test]
+    fn kura_image_first_boot_reads_no_account_file() {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let fixture = scratch("first-boot");
+        fs::create_dir_all(fixture.join("user/conf")).unwrap();
+        for (_, src) in config_files(Ramdisk::Normal, false) {
+            fs::copy(checkout.join(src), fixture.join(src)).unwrap();
+        }
+        fs::create_dir_all(fixture.join("conf")).unwrap();
+        let local = fixture.join(crate::accounts::LOCAL);
+        fs::write(local, "not an account line\n").unwrap();
+        let usage = "usage";
+        let args = |a: &[&str]| {
+            a.iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let guest = crate::guest::Guest::X86;
+        // The seeded form reads the account file, and its refusal names it.
+        let e = crate::kura::image_command(&fixture, guest, args(&[]), usage).unwrap_err();
+        assert!(e.contains(crate::accounts::LOCAL), "{e}");
+        assert_eq!(
+            crate::kura::image_command(&fixture, guest, args(&["--first-boot"]), usage),
+            Ok(true)
+        );
+        let disk = fixture.join(crate::kura::KURA_IMAGE);
+        let pool = crate::kura::open_pool(&disk, sumi_kurafs::Mode::ReadOnly).unwrap();
+        let record = pool.install_record().unwrap();
+        assert!(record.fresh && record.provisioned.is_none());
+        drop(pool);
+        // The disk exists now: a first-boot disk replaces it only with `--fresh`.
+        let e = crate::kura::image_command(&fixture, guest, args(&["--first-boot"]), usage)
+            .unwrap_err();
+        assert!(e.contains("--first-boot --fresh"), "{e}");
+        assert_eq!(
+            crate::kura::image_command(&fixture, guest, args(&["--first-boot", "--fresh"]), usage),
+            Ok(true)
+        );
+        assert!(crate::kura::image_command(&fixture, guest, args(&["--bogus"]), usage).is_err());
         let _ = fs::remove_dir_all(&fixture);
     }
 

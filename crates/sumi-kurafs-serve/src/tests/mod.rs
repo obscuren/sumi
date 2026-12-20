@@ -1,11 +1,13 @@
 //! Host tests: F1 on Kura (`f1.rs`, `sumi-ramfs`'s tests carried scenario by scenario), the
 //! tree's own rules (`tree.rs`: `/home`, renames, stat ids, cookies, damage, statuses), homes
-//! and service storage as volumes (`homes.rs`), the commit policy (`policy.rs`) and frozen
-//! versions (`versions.rs`).
+//! and service storage as volumes (`homes.rs`), the installation state `accountd` asks for
+//! (`install.rs`, KuraFS 6M-3), the commit policy (`policy.rs`) and frozen versions
+//! (`versions.rs`).
 
 mod account_lifecycle;
 mod f1;
 mod homes;
+mod install;
 mod management;
 mod history;
 mod policy;
@@ -128,8 +130,8 @@ pub(crate) fn world() -> World {
 }
 
 /// Opens (making it) `path` below `from` for writing as `who`, and writes `bytes` at 0.
-pub(crate) fn put(
-    fs: &mut Fs<SimDisk>,
+pub(crate) fn put<D: sumi_kurafs::Disk>(
+    fs: &mut Fs<D>,
     from: Node,
     path: &str,
     who: &Who,

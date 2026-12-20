@@ -958,9 +958,38 @@ fn all_zero(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// How a new pool gets its first administrator (KuraFS 6M-3).
+#[derive(Clone, Copy)]
+pub enum Provision<'a> {
+    /// A development or test pool: xtask writes `seed`'s accounts into it ([`write_seed`]) and
+    /// marks provisioning complete once they are committed (the completion evidence).
+    Seed(&'a Seed),
+    /// An explicitly initialized fresh installation (`Pool::format_fresh_install`): no
+    /// account, no `service/accountd`, only `etc/console.conf`, and no provisioning mark. Its
+    /// first administrator is to be made at the console on its first boot, which then marks
+    /// provisioning complete; until KuraFS 6M-3b builds that, such a disk boots to the recovery
+    /// console for missing accounts (`accountd` finds no record and exits 6, invariant K-R6).
+    /// An existing Kura disk is never kept for it: only `fresh` replaces one.
+    FirstBoot { console_conf: &'a [u8] },
+}
+
+/// [`make_image_as`] for a development or test pool, seeded with `seed` and marked
+/// provisioned ([`Provision::Seed`]).
+pub fn make_image(
+    path: &Path,
+    bytes: u64,
+    fresh: bool,
+    now_ns: u64,
+    seed: &Seed,
+) -> Result<Made, String> {
+    make_image_as(path, bytes, fresh, now_ns, Provision::Seed(seed))
+}
+
 /// Makes the Kura disk at `path`: `bytes` long, a GPT with one pool partition, the system
-/// volumes, `seed` ([`write_seed`]), one commit, then `sys` named the default system in the
-/// installation record (KuraFS 6L-2). An existing Kura disk is kept (`fresh` false),
+/// volumes, the accounts or the fresh state of `provision`, one commit, then `sys` named the
+/// default system in the installation record (KuraFS 6L-2), and, for a seeded pool, its
+/// provisioning marked complete (KuraFS 6M-3: the boundary is the commit that holds the
+/// accounts, and no writable rewind goes below it). An existing Kura disk is kept (`fresh` false),
 /// unseeded, unless its record names no default system: the guest is to serve nothing from
 /// it (owner ruling 2026-12-19; kurafsd from 6L-2b), so it is refused with the way to recreate it, and left as it
 /// is. A file that is not a Kura disk and not all zeros is refused, and only `fresh` replaces
@@ -968,13 +997,14 @@ fn all_zero(path: &Path) -> Result<bool, String> {
 ///
 /// A cut between the commit and the default leaves such a disk, unservable: a later
 /// `make_image` without `fresh`, [`sync_sys`] and [`refresh_sys`] all refuse it with that way
-/// to recreate it.
-pub fn make_image(
+/// to recreate it. A cut between the default and the mark leaves a seeded pool with its
+/// accounts and no boundary, which its first boot marks (`accountd`, KuraFS 6M-3b).
+pub fn make_image_as(
     path: &Path,
     bytes: u64,
     fresh: bool,
     now_ns: u64,
-    seed: &Seed,
+    provision: Provision<'_>,
 ) -> Result<Made, String> {
     if !fresh && path.exists() {
         match open_pool(path, Mode::ReadOnly) {
@@ -985,6 +1015,14 @@ pub fn make_image(
                     .is_some_and(|r| r.default_system.is_none()) =>
             {
                 return Err(format!("{}: {}", path.display(), no_default()));
+            }
+            // A kept disk is whatever it was (seeded, provisioned): never a first-boot disk.
+            Ok(_) if matches!(provision, Provision::FirstBoot { .. }) => {
+                return Err(format!(
+                    "{} is a Kura disk already: a first-boot disk replaces it only with \
+                     cargo xtask kura-image --first-boot --fresh",
+                    path.display()
+                ));
             }
             Ok(_) => return Ok(Made::Kept),
             Err(PoolError::Unsupported(why) | PoolError::Other(why)) => return Err(why),
@@ -1016,15 +1054,16 @@ pub fn make_image(
     let (start, len) = gpt::write_one(&mut disk, &KURA_POOL_TYPE, random16(), random16())
         .map_err(|e| fail("partition table", &e))?;
     let part = Partition::new(disk, start, len).map_err(|e| fail("Kura partition", &e))?;
-    let mut pool = Pool::format(
-        part,
-        &FormatOptions {
-            pool_uuid: random16(),
-            device_uuid: random16(),
-            install_uuid: random16(),
-            now_ns,
-        },
-    )
+    let options = FormatOptions {
+        pool_uuid: random16(),
+        device_uuid: random16(),
+        install_uuid: random16(),
+        now_ns,
+    };
+    let mut pool = match provision {
+        Provision::Seed(_) => Pool::format(part, &options),
+        Provision::FirstBoot { .. } => Pool::format_fresh_install(part, &options),
+    }
     .map_err(|e| fail("format", &e))?;
     let root = Owner {
         uid: 0,
@@ -1049,7 +1088,13 @@ pub fn make_image(
             .map_err(|e| fail(&format!("var/{name}"), &e))?;
     }
     make_usr_dirs(&mut pool, now_ns).map_err(|e| format!("{}: {e}", path.display()))?;
-    write_seed(&mut pool, seed, now_ns).map_err(|e| format!("{}: {e}", path.display()))?;
+    match provision {
+        Provision::Seed(seed) => write_seed(&mut pool, seed, now_ns),
+        Provision::FirstBoot { console_conf } => {
+            write_console_conf(&mut pool, console_conf, now_ns)
+        }
+    }
+    .map_err(|e| format!("{}: {e}", path.display()))?;
     pool.commit(now_ns).map_err(|e| fail("commit", &e))?;
     // KuraFS 6L-2: the record names `sys` the default system (a committed sealed volume, so
     // after the commit). A cut before this leaves a disk with no default, which the guest is
@@ -1058,7 +1103,51 @@ pub fn make_image(
     let sys = sys.ok_or_else(|| fail("volume sys", &"missing"))?;
     pool.set_default_system(sys)
         .map_err(|e| fail("default system", &e))?;
+    // KuraFS 6M-3: the completion evidence of a seeded pool, at the commit above, which holds
+    // its accounts. A first-boot pool stays fresh until its console makes the administrator.
+    if let Provision::Seed(_) = provision {
+        pool.mark_provisioned()
+            .map_err(|e| fail("provisioning boundary", &e))?;
+    }
     Ok(Made::Made)
+}
+
+/// Writes `console_conf` as `etc/console.conf` (`0/0/0o644`): for a seeded pool beside its
+/// accounts ([`write_seed`]), and for a first-boot pool ([`Provision::FirstBoot`]) the only
+/// file it gets beyond the system volumes (no account file, no `service/accountd`: `kurafsd`
+/// makes the storage volume when `accountd` first asks).
+fn write_console_conf<D: Disk>(
+    pool: &mut Pool<D>,
+    console_conf: &[u8],
+    now_ns: u64,
+) -> Result<(), String> {
+    let etc = etc_volume(pool)?;
+    let file = (etc, "etc", "console.conf", console_conf, PUBLIC_FILE);
+    write_files(pool, [file], now_ns)
+}
+
+/// The volume `etc` of a new pool.
+fn etc_volume<D: Disk>(pool: &mut Pool<D>) -> Result<VolId, String> {
+    pool.volume("etc")
+        .map_err(|e| format!("volume etc: {e:?}"))?
+        .ok_or_else(|| "volume etc: missing".to_string())
+}
+
+/// Creates each `(volume, volume name, file name, bytes, owner)` at the volume's root and
+/// writes its bytes. Not committed.
+fn write_files<'a, D: Disk>(
+    pool: &mut Pool<D>,
+    files: impl IntoIterator<Item = (VolId, &'a str, &'a str, &'a [u8], Owner)>,
+    now_ns: u64,
+) -> Result<(), String> {
+    for (vol, at, name, data, owner) in files {
+        let obj = pool
+            .create(vol, ROOT_OBJ, name.as_bytes(), ObjKind::File, owner, now_ns)
+            .map_err(|e| format!("{at}/{name}: {e:?}"))?;
+        pool.write(vol, obj, 0, data, now_ns)
+            .map_err(|e| format!("{at}/{name}: {e:?}"))?;
+    }
+    Ok(())
 }
 
 /// Makes each of [`USR_DIRS`] that is missing in the volume `usr`, a directory `0/0/0o755`
@@ -1114,32 +1203,19 @@ fn write_seed<D: Disk>(pool: &mut Pool<D>, seed: &Seed, now_ns: u64) -> Result<(
             now_ns,
         )
         .map_err(|e| format!("volume {ACCOUNTD_STORAGE}: {e:?}"))?;
-    let etc = pool
-        .volume("etc")
-        .map_err(|e| format!("volume etc: {e:?}"))?
-        .ok_or("volume etc: missing")?;
-    let files: [(_, &str, &[u8], Owner); 7] = [
-        (storage, "passwd", a.passwd.as_bytes(), PRIVATE_FILE),
-        (storage, "group", a.group.as_bytes(), PRIVATE_FILE),
-        (storage, "hashes", a.hashes.as_bytes(), PRIVATE_FILE),
-        (storage, "retired", b"", PRIVATE_FILE),
-        (etc, "passwd", a.passwd.as_bytes(), PUBLIC_FILE),
-        (etc, "group", a.group.as_bytes(), PUBLIC_FILE),
-        (etc, "console.conf", &seed.console_conf, PUBLIC_FILE),
+    let etc = etc_volume(pool)?;
+    let private = |name, data| (storage, ACCOUNTD_STORAGE, name, data, PRIVATE_FILE);
+    let public = |name, data| (etc, "etc", name, data, PUBLIC_FILE);
+    let files: [(VolId, &str, &str, &[u8], Owner); 6] = [
+        private("passwd", a.passwd.as_bytes()),
+        private("group", a.group.as_bytes()),
+        private("hashes", a.hashes.as_bytes()),
+        private("retired", b""),
+        public("passwd", a.passwd.as_bytes()),
+        public("group", a.group.as_bytes()),
     ];
-    for (vol, name, data, owner) in files {
-        let at = if vol == storage {
-            ACCOUNTD_STORAGE
-        } else {
-            "etc"
-        };
-        let obj = pool
-            .create(vol, ROOT_OBJ, name.as_bytes(), ObjKind::File, owner, now_ns)
-            .map_err(|e| format!("{at}/{name}: {e:?}"))?;
-        pool.write(vol, obj, 0, data, now_ns)
-            .map_err(|e| format!("{at}/{name}: {e:?}"))?;
-    }
-    Ok(())
+    write_files(pool, files, now_ns)?;
+    write_console_conf(pool, &seed.console_conf, now_ns)
 }
 
 /// The four files of `accountd`'s record in its storage ([`write_seed`]).
@@ -1381,8 +1457,12 @@ pub fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// `cargo xtask kura-image [--fresh]`: a new disk is seeded as the normal image `cargo xtask
-/// build` makes would seed it ([`crate::image::normal_seed`]).
+/// `cargo xtask kura-image [--fresh] [--first-boot]`: a new disk is seeded as the normal image
+/// `cargo xtask build` makes would seed it ([`crate::image::normal_seed`]) and marked
+/// provisioned; with `--first-boot` it is a fresh installation instead
+/// ([`Provision::FirstBoot`], reading no account file), which until KuraFS 6M-3b boots to the
+/// recovery console for missing accounts, and which replaces an existing Kura disk only with
+/// `--fresh`.
 pub fn image_command(
     root: &Path,
     guest: crate::guest::Guest,
@@ -1390,16 +1470,40 @@ pub fn image_command(
     usage: &str,
 ) -> Result<bool, String> {
     let mut fresh = false;
+    let mut first_boot = false;
     for arg in args {
         match arg.as_str() {
             "--fresh" => fresh = true,
+            "--first-boot" => first_boot = true,
             _ => return Err(format!("unknown argument `{arg}`\n{usage}")),
         }
     }
     let image = guest_image(guest);
     let path = root.join(image);
-    let seed = crate::image::normal_seed(root)?;
-    match make_image(&path, KURA_DISK_BYTES, fresh, now_ns(), &seed)? {
+    let made = if first_boot {
+        // KuraFS 6M-3: a fresh installation, with no account. `conf/accounts.local` is not
+        // read.
+        let console_conf = crate::image::normal_console_conf(root)?;
+        make_image_as(
+            &path,
+            KURA_DISK_BYTES,
+            fresh,
+            now_ns(),
+            Provision::FirstBoot {
+                console_conf: &console_conf,
+            },
+        )?
+    } else {
+        let seed = crate::image::normal_seed(root)?;
+        make_image(&path, KURA_DISK_BYTES, fresh, now_ns(), &seed)?
+    };
+    match made {
+        Made::Made if first_boot => println!(
+            "kura: made {image} ({} MiB), a first-boot disk with no account: until console \
+             setup is built (KuraFS 6M-3b) it boots to the recovery console for missing \
+             accounts",
+            KURA_DISK_BYTES >> 20
+        ),
         Made::Made => println!("kura: made {image} ({} MiB)", KURA_DISK_BYTES >> 20),
         Made::Kept => println!("kura: kept {image}"),
     }
@@ -1516,9 +1620,25 @@ mod tests {
             .unwrap();
         assert_ne!(record.install, [0; 16]);
         assert_eq!(record.trial, sumi_kurafs::TrialState::None);
-        assert_eq!(record.provisioned, None);
-        // 6L-2: the one change after the format names `sys` the default system.
-        assert_eq!(record.generation, 2);
+        // 6L-2: the first change after the format names `sys` the default system; 6M-3: the
+        // second marks provisioning complete at the commit that holds the accounts, and the
+        // pool was never fresh.
+        assert_eq!(record.generation, 3);
+        assert!(!record.fresh);
+        let boundary = record.provisioned.unwrap();
+        let at = sumi_kurafs::Pool::open_at(
+            pool_partition(&p, Mode::ReadOnly).unwrap(),
+            boundary,
+            Mode::ReadOnly,
+        );
+        let mut at = at.unwrap();
+        let storage = at.volume(ACCOUNTD_STORAGE).unwrap().unwrap();
+        for name in RECORD_FILES {
+            let found = at.lookup(storage, ROOT_OBJ, name.as_bytes()).unwrap();
+            assert!(found.is_some());
+        }
+        assert_eq!(at.last_commit(), boundary);
+        drop(at);
         let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
         let sys = pool.volume("sys").unwrap().unwrap();
         let uuid = pool
@@ -1620,6 +1740,75 @@ mod tests {
             Ok(Made::Made)
         );
         assert!(!volumes(&p).iter().any(|(n, _)| n == "extra"));
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// KuraFS 6M-3: a first-boot disk is a fresh installation: the record's fresh flag, no
+    /// boundary, `sys` the default, no account file and no `service/accountd`, and only
+    /// `etc/console.conf` in `etc`.
+    #[test]
+    fn a_first_boot_disk_is_fresh_and_holds_no_account() {
+        let p = temp("first-boot");
+        let made = make_image_as(
+            &p,
+            KURA_DISK_BYTES,
+            false,
+            1_000_000_000,
+            Provision::FirstBoot {
+                console_conf: b"timezone = UTC\n",
+            },
+        );
+        assert_eq!(made, Ok(Made::Made));
+        assert!(check_image(&p).unwrap().is_clean());
+        let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
+        let record = pool.install_record().unwrap();
+        assert!(record.fresh);
+        assert_eq!(record.provisioned, None);
+        assert_eq!(record.generation, 2);
+        assert!(record.default_system.is_some());
+        assert!(pool.awaiting_first_administrator());
+        assert!(pool.volume(ACCOUNTD_STORAGE).unwrap().is_none());
+        let etc = pool.volume("etc").unwrap().unwrap();
+        let names: Vec<Vec<u8>> = pool
+            .read_dir(etc, ROOT_OBJ, 0, 64)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, [b"console.conf".to_vec()]);
+        drop(pool);
+        // No file anywhere on the pool holds an account file's name or a hash.
+        let image = std::fs::read(&p).unwrap();
+        assert!(!image.windows(9).any(|w| w == b"$argon2id"));
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// KuraFS 6M-3: an existing Kura disk is never kept as a first-boot disk; without `fresh`
+    /// it is refused and left as it is, and `fresh` replaces it.
+    #[test]
+    fn a_first_boot_disk_replaces_a_kura_disk_only_when_fresh() {
+        let p = temp("first-boot-kept");
+        let first_boot = Provision::FirstBoot {
+            console_conf: b"timezone = UTC\n",
+        };
+        let now = 1_000_000_000;
+        assert_eq!(
+            make_image(&p, KURA_DISK_BYTES, false, now, &seed()),
+            Ok(Made::Made)
+        );
+        let before = std::fs::read(&p).unwrap();
+        let e = make_image_as(&p, KURA_DISK_BYTES, false, now, first_boot).unwrap_err();
+        assert!(e.contains("--first-boot --fresh"), "{e}");
+        assert!(e.contains(p.to_str().unwrap()), "{e}");
+        assert!(std::fs::read(&p).unwrap() == before);
+        assert_eq!(
+            make_image_as(&p, KURA_DISK_BYTES, true, now, first_boot),
+            Ok(Made::Made)
+        );
+        let pool = open_pool(&p, Mode::ReadOnly).unwrap();
+        assert!(pool.install_record().unwrap().fresh);
+        drop(pool);
         std::fs::remove_file(&p).unwrap();
     }
 

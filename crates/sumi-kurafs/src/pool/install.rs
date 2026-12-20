@@ -90,6 +90,15 @@ impl<D: Disk> Pool<D> {
             .is_none_or(|boundary| commit >= boundary)
     }
 
+    /// Whether the record says this is an explicitly initialized fresh
+    /// installation that has no first administrator yet (6M-3): set only by
+    /// [`Pool::format_fresh_install`], cleared by [`Pool::mark_provisioned`].
+    /// While it is, a writable `open_at` of any root but the newest is
+    /// `OpenError::Ineligible`.
+    pub fn awaiting_first_administrator(&self) -> bool {
+        self.install.is_some_and(|r| r.fresh)
+    }
+
     /// Rewrite the copies a writable open found stale, from the selected
     /// record. Called after the ownership checks, before any rewind.
     pub(super) fn repair_install(&mut self, stale: [bool; 2]) -> Result<(), Error> {
@@ -198,7 +207,11 @@ impl<D: Disk> Pool<D> {
 
     /// Record provisioning as complete at the newest durable commit, which
     /// becomes the oldest root a rewind may select. Once only: `Exists`
-    /// after that. Refused while changes are uncommitted.
+    /// after that. Refused while changes are uncommitted. On a fresh
+    /// installation (6M-3) the same record change clears `fresh`, so the
+    /// completion evidence and the end of the fresh state are one durable
+    /// write in K-L1's order: a cut leaves fresh without a boundary, or a
+    /// boundary without fresh, never both and never neither.
     pub fn mark_provisioned(&mut self) -> Result<u64, Error> {
         self.writable()?;
         if self.uncommitted() {
@@ -209,6 +222,7 @@ impl<D: Disk> Pool<D> {
             Some(_) => Err(Error::Exists),
             None => Ok(InstallRecord {
                 provisioned: Some(boundary),
+                fresh: false,
                 ..*r
             }),
         })?;

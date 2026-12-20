@@ -570,3 +570,216 @@ fn a_rewind_cannot_revive_a_consumed_trial() {
     assert_eq!(q.install_record().unwrap().trial, TrialState::Consumed(TRY));
     assert_eq!(consume(&mut q), Ok(None));
 }
+
+// 6M-3: the fresh-install state.
+
+fn fresh_install() -> P {
+    Pool::format_fresh_install(SimDisk::new(MIN_POOL_BYTES), &options(INSTALL)).unwrap()
+}
+
+#[test]
+fn format_fresh_install_sets_only_the_flag() {
+    assert_eq!(
+        Pool::format_fresh_install(SimDisk::new(MIN_POOL_BYTES), &options([0; 16])).err(),
+        Some(Error::Invalid)
+    );
+    let mut p = fresh_install();
+    let first = InstallRecord::initial_fresh(INSTALL);
+    assert_eq!(
+        first,
+        InstallRecord {
+            fresh: true,
+            ..InstallRecord::initial(INSTALL)
+        }
+    );
+    assert_eq!(p.install_record(), Some(first));
+    assert!(p.awaiting_first_administrator());
+    assert_eq!(p.commit(S), Ok(1));
+    let mut d = p.into_disk();
+    assert_eq!(on_disk(&mut d), [Ok(first), Ok(first)]);
+    for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+        let q = Pool::open(&mut d, mode).unwrap();
+        assert_eq!(q.install_record(), Some(first));
+        assert!(q.awaiting_first_administrator());
+    }
+    // A plain format is never fresh.
+    let plain = fresh();
+    assert!(!plain.install_record().unwrap().fresh);
+    assert!(!plain.awaiting_first_administrator());
+}
+
+#[test]
+fn mark_provisioned_clears_fresh_in_one_change() {
+    let mut p = fresh_install();
+    sealed(&mut p, "sys", SYS);
+    assert_eq!(p.commit(S), Ok(1));
+    p.set_default_system(SYS).unwrap();
+    // Setting the default keeps the fresh state.
+    assert!(p.awaiting_first_administrator());
+    let before = p.install_record().unwrap();
+    let mut d = p.into_disk();
+    d.start_attempts();
+    let mut p = Pool::open(&mut d, Mode::ReadWrite).unwrap();
+    assert_eq!(p.mark_provisioned(), Ok(1));
+    let after = p.install_record().unwrap();
+    assert_eq!(
+        after,
+        InstallRecord {
+            generation: before.generation + 1,
+            provisioned: Some(1),
+            fresh: false,
+            ..before
+        }
+    );
+    assert!(!p.awaiting_first_administrator());
+    assert_eq!(p.mark_provisioned(), Err(Error::Exists));
+    drop(p);
+    assert_eq!(on_disk(&mut d), [Ok(after), Ok(after)]);
+}
+
+#[test]
+fn a_cut_while_marking_a_fresh_pool_leaves_fresh_or_provisioned() {
+    let mut p = fresh_install();
+    sealed(&mut p, "sys", SYS);
+    assert_eq!(p.commit(S), Ok(1));
+    p.set_default_system(SYS).unwrap();
+    let before = p.install_record().unwrap();
+    let after = InstallRecord {
+        generation: before.generation + 1,
+        provisioned: Some(1),
+        fresh: false,
+        ..before
+    };
+    let image = p.into_disk().image().to_vec();
+    // Cases 0–2: a cut after that many writes; 3: the first flush fails; 4: the first copy is
+    // flushed (durable) and the second copy's flush fails, so the cut leaves it unflushed or
+    // torn.
+    for case in 0..=4u64 {
+        for seed in 0..8 {
+            let mut q = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadWrite).unwrap();
+            if case == 3 {
+                q.disk_mut().fail_flush_after(0);
+            } else if case == 4 {
+                q.disk_mut().fail_flush_after(1);
+            } else {
+                q.disk_mut().arm_cut_after(case);
+            }
+            let result = q.mark_provisioned();
+            assert_eq!(result.is_ok(), case == 2, "case {case}");
+            if result.is_err() {
+                assert_eq!(q.install_record(), Some(before));
+            }
+            let cut = q.into_disk().power_cut(&mut Rng::new(seed));
+            let mut r = Pool::open(cut, Mode::ReadWrite).unwrap();
+            let got = r.install_record().unwrap();
+            match case {
+                0 => assert_eq!(got, before),
+                1 | 2 | 4 => assert_eq!(got, after, "case {case} seed {seed}"),
+                _ => assert!(got == before || got == after),
+            }
+            // Never both, never neither.
+            assert_ne!(
+                got.fresh,
+                got.provisioned.is_some(),
+                "case {case} seed {seed}"
+            );
+            assert_eq!(on_disk(r.disk_mut()), [Ok(got), Ok(got)]);
+        }
+    }
+}
+
+#[test]
+fn nothing_sets_fresh_again() {
+    // Every record change after provisioning, and every rewind, keeps it clear.
+    let mut p = fresh_install();
+    sealed(&mut p, "sys", SYS);
+    sealed(&mut p, "sys-next", TRY);
+    assert_eq!(p.commit(S), Ok(1));
+    p.set_default_system(SYS).unwrap();
+    assert_eq!(p.mark_provisioned(), Ok(1));
+    fn clear<D: Disk>(p: &Pool<D>) {
+        assert!(!p.install_record().unwrap().fresh);
+    }
+    p.create_volume("v", HOME, VolumeKind::File, ROOT, 1)
+        .unwrap();
+    assert_eq!(p.commit(2 * S), Ok(2));
+    p.arm_trial(TRY).unwrap();
+    clear(&p);
+    assert_eq!(consume(&mut p), Ok(Some(TRY)));
+    clear(&p);
+    p.promote_trial().unwrap();
+    clear(&p);
+    p.arm_trial(SYS).unwrap();
+    clear(&p);
+    p.discard_trial().unwrap();
+    clear(&p);
+    p.set_default_system(SYS).unwrap();
+    clear(&p);
+    assert_eq!(p.mark_provisioned(), Err(Error::Exists));
+    clear(&p);
+    let mut d = p.into_disk();
+    // A read-only look at the root from before provisioning shows the
+    // record as it is now: the record is in no tree.
+    let old = Pool::open_at(&mut d, 0, Mode::ReadOnly).unwrap();
+    assert_eq!(old.install_record().unwrap().provisioned, Some(1));
+    clear(&old);
+    drop(old);
+    // A writable rewind to the boundary keeps the record as it is.
+    let at = Pool::open_at(&mut d, 1, Mode::ReadWrite).unwrap();
+    clear(&at);
+    assert_eq!(at.install_record().unwrap().provisioned, Some(1));
+}
+
+#[test]
+fn a_fresh_pool_refuses_every_writable_rewind() {
+    let mut p = fresh_install();
+    for i in 1..=3u8 {
+        p.create_volume(&format!("v{i}"), [i; 16], VolumeKind::File, ROOT, 1)
+            .unwrap();
+        assert_eq!(p.commit(u64::from(i) * S), Ok(u64::from(i)));
+    }
+    let mut d = p.into_disk();
+    let before = d.image().to_vec();
+    d.start_attempts();
+    for commit in [0, 1, 2] {
+        assert_eq!(
+            Pool::open_at(&mut d, commit, Mode::ReadWrite).err(),
+            Some(OpenError::Ineligible),
+            "commit {commit}"
+        );
+    }
+    only_reads(&mut d);
+    assert_eq!(d.image(), &before[..]);
+    // Reading an older root is no rewind, and the newest opens writable.
+    let mut old = Pool::open_at(&mut d, 1, Mode::ReadOnly).unwrap();
+    assert!(old.volume("v2").unwrap().is_none());
+    assert_eq!(
+        old.rewind_refusal().map(|r| r.awaiting_first_administrator),
+        Some(true)
+    );
+    drop(old);
+    let newest = Pool::open_at(&mut d, 3, Mode::ReadWrite).unwrap();
+    assert!(newest.awaiting_first_administrator());
+    assert_eq!(newest.rewind_refusal(), None);
+    drop(newest);
+    // Once provisioned, the boundary alone decides.
+    let mut q = Pool::open(&mut d, Mode::ReadWrite).unwrap();
+    assert_eq!(q.mark_provisioned(), Ok(3));
+    drop(q);
+    assert_eq!(
+        Pool::open_at(&mut d, 2, Mode::ReadWrite).err(),
+        Some(OpenError::Ineligible)
+    );
+    // A plain pool, never fresh, with no boundary rewinds as before.
+    let mut plain = fresh();
+    plain
+        .create_volume("v1", [1; 16], VolumeKind::File, ROOT, 1)
+        .unwrap();
+    assert_eq!(plain.commit(S), Ok(1));
+    plain
+        .create_volume("v2", [2; 16], VolumeKind::File, ROOT, 1)
+        .unwrap();
+    assert_eq!(plain.commit(2 * S), Ok(2));
+    let at = Pool::open_at(plain.into_disk(), 1, Mode::ReadWrite).unwrap();
+    assert_eq!(at.last_commit(), 1);
+}

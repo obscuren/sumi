@@ -257,6 +257,89 @@ fn targets_list_every_retained_root_newest_first_with_every_reason() {
     assert_eq!(digests.len(), 6);
 }
 
+/// 6M-3: a fresh installation, waiting for its first administrator, has no
+/// rewind target at all, and the writable open agrees on every root.
+#[test]
+fn a_fresh_installation_is_never_a_rewind_target() {
+    let opts = FormatOptions {
+        pool_uuid: POOL,
+        device_uuid: [0x22; 16],
+        install_uuid: [0x49; 16],
+        now_ns: 1,
+    };
+    let mut p = Pool::format_fresh_install(SimDisk::new(MIN_POOL_BYTES), &opts).unwrap();
+    p.create_volume(NAMED_SYSTEM, SYS, VolumeKind::Sealed, ROOT, S)
+        .unwrap();
+    assert_eq!(p.commit(S), Ok(1));
+    p.set_default_system(SYS).unwrap();
+    let home = p
+        .create_volume("home/alice", ALICE, VolumeKind::File, ROOT, S)
+        .unwrap();
+    for c in 2..=3 {
+        file(&mut p, home, &format!("f{c}"), b"x");
+        assert_eq!(p.commit(c * S), Ok(c));
+    }
+    let mut d = p.into_disk();
+    let t = targets(&mut d);
+    let fresh = RewindIneligible::AwaitingFirstAdministrator;
+    let no_sys = RewindIneligible::DefaultSystem(SystemError::Missing {
+        role: SystemRole::Default,
+        uuid: SYS,
+    });
+    let reasons: Vec<(u64, &[RewindIneligible])> = t
+        .targets
+        .iter()
+        .map(|t| (t.root.commit, t.refusals.as_slice()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            (2, &[fresh][..]),
+            (1, &[fresh][..]),
+            (0, &[fresh, no_sys][..])
+        ]
+    );
+    assert_eq!(t.eligible().count(), 0);
+    for target in &t.targets {
+        let (open, _) = rewinds(&d, target.root.commit);
+        let commit = target.root.commit;
+        assert_eq!(open, Err(OpenError::Ineligible), "commit {commit}");
+        assert_eq!(
+            preview(&mut d, target.root.commit).err(),
+            Some(RewindError::Ineligible(target.refusals.clone()))
+        );
+    }
+    assert!(format!("{fresh}").contains("no first administrator yet"));
+    // A root that does not read still names the fresh state.
+    let mut damaged = copy(&d);
+    for at in pool_root_copies(&mut damaged, 1) {
+        damaged.corrupt(at * PAGE + 100, &[0x5A; 16]);
+    }
+    let t = targets(&mut damaged);
+    assert!(matches!(
+        target_of(&t, 1).refusals.as_slice(),
+        [
+            RewindIneligible::AwaitingFirstAdministrator,
+            RewindIneligible::Unreadable(_)
+        ]
+    ));
+    // Once provisioned, the newer roots are eligible again, the older not.
+    let mut q = Pool::open(&mut d, Mode::ReadWrite).unwrap();
+    assert_eq!(q.mark_provisioned(), Ok(3));
+    drop(q);
+    let mut q = Pool::open(&mut d, Mode::ReadWrite).unwrap();
+    let alice = vol(&mut q, "home/alice");
+    file(&mut q, alice, "f4", b"x");
+    assert_eq!(q.commit(4 * S), Ok(4));
+    drop(q);
+    let t = targets(&mut d);
+    assert!(target_of(&t, 3).eligible());
+    assert_eq!(
+        target_of(&t, 2).refusals,
+        [RewindIneligible::BeforeProvisioning { boundary: 3 }]
+    );
+}
+
 #[test]
 fn a_root_that_fell_out_of_the_ring_is_not_retained() {
     let mut p = installed_as(POOL);

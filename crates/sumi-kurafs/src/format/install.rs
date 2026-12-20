@@ -2,6 +2,10 @@
 //! sealed system boots by default, the one-shot trial selector and the
 //! provisioning boundary. It lives outside every rewindable tree, so a
 //! rewind can neither revive a consumed trial nor forget provisioning.
+//! Since 6M-3 it also says whether the installation was explicitly made
+//! fresh, waiting for its first administrator: only a format sets that
+//! flag, and the change that records the provisioning boundary clears it,
+//! so a rewind cannot bring it back either.
 //!
 //! Two copies sit one block inward from the ledger pages: blocks 77 and
 //! N−78 of an N-block pool. Each copy is sealed over its first 4064 bytes
@@ -19,7 +23,9 @@
 //! 0..8      "KURAFS\0I"
 //! 8..10     record version (1)
 //! 10        trial: 0 none, 1 armed, 2 consumed
-//! 11        flags: bit 0 provisioned, bit 1 default system; others zero
+//! 11        flags: bit 0 provisioned, bit 1 default system, bit 2 fresh
+//!           (awaiting its first administrator; never with bit 0, 6M-3);
+//!           others zero
 //! 12..16    zero
 //! 16..32    pool UUID (the label's)
 //! 32..40    pool blocks (the label's)
@@ -47,6 +53,9 @@ pub const MAGIC: [u8; 8] = *b"KURAFS\0I";
 pub const VERSION: u16 = 1;
 const PROVISIONED: u8 = 1;
 const DEFAULT: u8 = 2;
+/// Flag bit 2 (6M-3): an explicitly initialized fresh installation, waiting
+/// for its first administrator. A record from before 6M-3 has it clear.
+const FRESH: u8 = 4;
 const END: usize = 112;
 const BAD: DamageKind = DamageKind::Decode;
 type Page = [u8; BLOCK];
@@ -80,6 +89,13 @@ pub struct InstallRecord {
     /// The newest durable commit when provisioning completed. A rewind to
     /// an older root is refused (owner ruling Q13).
     pub provisioned: Option<u64>,
+    /// An explicitly initialized fresh installation, waiting for its first
+    /// administrator (6M-3; recovery spec "First boot": "a separately
+    /// validated fresh-install state"). Only `Pool::format_fresh_install`
+    /// sets it, and `Pool::mark_provisioned` clears it in the same change
+    /// that records the boundary, so it is never set beside `provisioned`
+    /// and nothing sets it again. A pool without it is never a first boot.
+    pub fresh: bool,
 }
 
 /// Where a pool keeps its two copies: bound to the label's identity.
@@ -116,6 +132,16 @@ impl InstallRecord {
             default_system: None,
             trial: TrialState::None,
             provisioned: None,
+            fresh: false,
+        }
+    }
+
+    /// What `Pool::format_fresh_install` writes: [`InstallRecord::initial`]
+    /// marked fresh, waiting for its first administrator (6M-3).
+    pub fn initial_fresh(install: Guid) -> Self {
+        Self {
+            fresh: true,
+            ..Self::initial(install)
         }
     }
 
@@ -126,6 +152,7 @@ impl InstallRecord {
             || self.default_system == Some([0; 16])
             || trial == Some([0; 16])
             || (trial.is_some() && (self.default_system.is_none() || trial == self.default_system))
+            || (self.fresh && self.provisioned.is_some())
         {
             return Err(BAD);
         }
@@ -154,7 +181,7 @@ impl InstallRecord {
             DEFAULT
         } else {
             0
-        };
+        } | if self.fresh { FRESH } else { 0 };
         b[16..32].copy_from_slice(&place.pool);
         b[32..40].copy_from_slice(&place.blocks.to_le_bytes());
         b[40..48].copy_from_slice(&at.to_le_bytes());
@@ -179,7 +206,7 @@ impl InstallRecord {
         let flags = b[11];
         if b[..8] != MAGIC
             || rd16(b, 8) != VERSION
-            || flags & !(PROVISIONED | DEFAULT) != 0
+            || flags & !(PROVISIONED | DEFAULT | FRESH) != 0
             || !all_zero(&b[12..16])
             || !all_zero(&b[END..SUM_AT])
         {
@@ -203,6 +230,7 @@ impl InstallRecord {
             default_system,
             trial,
             provisioned: (flags & PROVISIONED != 0).then(|| rd64(b, 104)),
+            fresh: flags & FRESH != 0,
         };
         // Canonical re-encoding checks the pool, size, own address, zero
         // fields and padding together.
@@ -273,6 +301,7 @@ mod tests {
             default_system: Some(A),
             trial,
             provisioned,
+            fresh: false,
         }
     }
 
@@ -345,6 +374,51 @@ mod tests {
     }
 
     #[test]
+    fn the_fresh_flag_is_bit_2_and_never_beside_provisioning() {
+        // 6M-3: fresh round-trips at both copies, alone and with a default.
+        let fresh = InstallRecord::initial_fresh([0x49; 16]);
+        assert!(fresh.fresh && fresh.provisioned.is_none() && fresh.generation == 1);
+        let with_default = InstallRecord {
+            fresh: true,
+            ..record(TrialState::Armed(B), None)
+        };
+        for (r, flags) in [(fresh, 4), (with_default, 6)] {
+            for at in P.copies().unwrap() {
+                let b = r.encode(P, at).unwrap();
+                assert_eq!(b[11], flags);
+                assert_eq!(InstallRecord::decode(P, at, &b), Ok(r));
+            }
+        }
+        // Never beside a boundary: not encoded, and refused when read.
+        let both = InstallRecord {
+            fresh: true,
+            ..record(TrialState::None, Some(3))
+        };
+        assert_eq!(both.encode(P, 77), Err(BAD));
+        let provisioned = record(TrialState::None, Some(3)).encode(P, 77).unwrap();
+        assert_eq!(provisioned[11], 3);
+        assert_eq!(
+            InstallRecord::decode(P, 77, &resealed(provisioned, 11, 7)),
+            Err(BAD)
+        );
+        // Bit 3 is still unknown.
+        let plain = fresh.encode(P, 77).unwrap();
+        for flags in [8, 12] {
+            assert_eq!(
+                InstallRecord::decode(P, 77, &resealed(plain, 11, flags)),
+                Err(BAD)
+            );
+        }
+        // A copy written before 6M-3 (flag bit 2 clear) reads as not fresh,
+        // and clearing the bit of a fresh copy is that record, not fresh.
+        let old = resealed(plain, 11, 0);
+        assert_eq!(
+            InstallRecord::decode(P, 77, &old),
+            Ok(InstallRecord::initial([0x49; 16]))
+        );
+    }
+
+    #[test]
     fn invalid_records_do_not_encode() {
         let bad = [
             InstallRecord {
@@ -394,7 +468,8 @@ mod tests {
             (10, 3),   // trial state
             (10, 0),   // trial none with a trial system
             (11, 1),   // default flag cleared with a default present
-            (11, 7),   // unknown flag
+            (11, 7),   // fresh beside provisioned
+            (11, 11),  // unknown flag (bit 3)
             (12, 1),   // reserved
             (15, 1),   // reserved
             (16, 2),   // pool

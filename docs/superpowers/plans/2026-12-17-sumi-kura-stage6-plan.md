@@ -5133,7 +5133,9 @@ change:
     so.
 14. **xtask writes no completion evidence in 6M-2:** 6M-3 defines it and
     must make `write_seed` write it too; the recreation of every pool at the
-    Stage 6 merge (6L-1) means no pool is left without it.
+    Stage 6 merge (6L-1) means no pool is left without it. *Delivered by
+    6M-3a:* `make_image` marks every pool it seeds provisioned once its
+    accounts are committed (6M-3a, "xtask").
 15. **Fude's `/boot/etc` fallback for `passwd` and `group` is removed (brush
     patch 22), the one for `console.conf` kept** (review round 1): the same
     reason as choice 6; `console.conf` is configuration and still in the
@@ -5157,7 +5159,9 @@ change:
     console provisioning exists before 6M-3, so without this the owner's
     disk would have no account at all. 6M-3's fresh-install state and
     console creation replace it; the owner recreates the disk at the Stage
-    6 merge anyway (6L-1).
+    6 merge anyway (6L-1). *Revisited by 6M-3a ruling 10:* the run disk is
+    still seeded by default, pending owner question Q1 (`kura-image
+    --first-boot` is optional), and seeded pools are now marked provisioned.
 
 ### 6G-R · Fixes from the first AArch64 guest run (2026-12-20)
 
@@ -5438,6 +5442,201 @@ Each is in the code, the tests or the open gaps, and each can change:
    first; `rescued` logs its line only after the hand-off, but the two run
    side by side. A normal console before the decision would come with a
    second stage, whose own failing line catches it.
+
+### 6M-3a · The fresh-install state and its completion evidence (2026-12-20)
+
+Recovery spec "First boot" and the paragraph after the table ("Use a
+separately validated fresh-install state. Publish the protected account
+record and completion evidence durably before enabling login"), "Selections
+across rewind" ("A pre-provisioning root must not re-enable administrator
+creation"); invariants K-L1 (amended, "Fresh"), K-L3 (a new reason) and K-R6
+(amended). The first half of 6M-3, "provision the first administrator at the
+console"; its design note was approved by the coordinator with every choice
+at its default. 6M-3b builds `accountd`'s setup mode, `logind`'s dialogue,
+the configuration rule, the boots and the rest of the documents on top.
+
+**The record.** Flag bit 2 of byte 11 of the installation record marks a
+fresh installation (`InstallRecord::fresh`, `FRESH`). Only
+`Pool::format_fresh_install` sets it (`InstallRecord::initial_fresh`;
+`format` and `format_fresh_install` share `format_with`; without the
+`stage6` feature it is `Invalid`, as there is no record to carry it).
+`mark_provisioned` clears it in the change that records the boundary, so the
+completion evidence and the end of the fresh state are one record change
+(K-L1's write order: a cut leaves one or the other). `validate` refuses
+fresh beside a boundary, `decode` refuses it and every unknown bit, and a
+copy written before 6M-3 (bit 2 clear) reads as not fresh; no version or
+feature bit changes. Nothing else sets the flag, and a rewind never touches
+the record, so no rewind makes an installation fresh again.
+
+**Rewind.** While the flag is set, `open_inner` refuses a writable open of
+any root but the newest with `OpenError::Ineligible`, after the boundary
+check and before reading a tree, and `rewind_targets`/`preview_rewind` give
+every other root the reason `RewindIneligible::AwaitingFirstAdministrator`
+(from the record in `judge`'s damaged-root branch, from
+`RewindRefusal::awaiting_first_administrator` in its readable branch, so
+the preview and the writable open agree). A first administrator saved before
+its provisioning was marked could otherwise be rewound away, and creation
+offered a second time. `Pool::awaiting_first_administrator` reports the flag.
+
+**The service.** `Fs::install_state` answers the record as `Fresh`,
+`Unprovisioned` (flag clear, no boundary: every seeded pool from before
+6M-3a, and a pool whose first start has not marked it yet) or
+`Provisioned`, and whether the pool is writable (open read-write and not
+failed). `Fs::provision(now)` on a pool already provisioned answers that it
+was marked before and writes nothing, also on a read-only pool; otherwise it
+calls `mark_provisioned`, and when that is `Busy` (work since the last
+commit: the account record `accountd` just saved, its copies, a home) it
+commits that work, so the boundary covers it, and marks. `kurafsd` serves
+one request at a time, so nothing lands between the commit and the mark; a
+read-only or failed pool gets the pool's own refusal (`ACCESS_DENIED`), a
+failed commit `IO`. It answers the boundary when this call made the mark.
+`kurafsd` answers the new `homes` requests `INSTALL_STATE` (0x1003, reply
+`InstallState`: installation byte 1–3 and a writable byte) and `PROVISION`
+(0x1004, bare status) only on `accountd`'s storage connection at its volume
+root, as `REMOVE_HOME` and `RECONCILE` are
+(`user-std/kurafsd/src/install.rs`): on any other tree connection, or below
+that root, they are `ACCESS_DENIED`, and on an admin, control or storage
+handle or a tree-node handle they meet the earlier `UNSUPPORTED` arm, as
+every tree request does; a request with handles, a body, a zero
+transaction id, flags or a status is `BAD_MESSAGE` before anything is
+written. The `PROVISION` that makes the mark logs `installation
+provisioned at commit <n>`, once; a repeated one logs nothing. Nothing on
+Sumi asks yet.
+
+**xtask.** `make_image` is now `make_image_as(.., Provision::Seed(seed))`:
+after naming `sys` the default system it marks provisioning complete, at the
+commit that holds the accounts (6M-2 choice 14's promise; record generation
+3). `Provision::FirstBoot { console_conf }` formats with
+`format_fresh_install`, writes only `etc/console.conf` (no account file, no
+`service/accountd`; `kurafsd` makes the storage volume when `accountd`
+first opens it) and marks nothing; `write_seed` writes its `console.conf`
+the same way (`write_console_conf`, `write_files`). An existing Kura disk is
+never kept as a first-boot disk: without `--fresh` it is refused, untouched.
+`cargo xtask kura-image --first-boot` makes such a disk from the normal
+ramdisk's `console.conf` (`image::normal_console_conf`, which `normal_seed`
+now uses too) and reads no account file; its line, the usage and the docs
+say that until 6M-3b the disk boots to the recovery console for missing
+accounts. Without the flag `kura-image` is unchanged (Q1).
+
+Tests: sumi-kurafs `format::install::tests::the_fresh_flag_is_bit_2_and_never_beside_provisioning`
+(pinned flag byte at both copies, fresh beside provisioned refused by
+`encode` and `decode`, bit 3 refused, a pre-6M-3 copy not fresh) and the
+two new flag bytes in `every_malformed_copy_is_refused`;
+`pool::install::tests::format_fresh_install_sets_only_the_flag`,
+`mark_provisioned_clears_fresh_in_one_change`,
+`a_cut_while_marking_a_fresh_pool_leaves_fresh_or_provisioned` (a cut
+after each write, a failed first flush, and the first copy durable with the
+second unflushed or torn),
+`nothing_sets_fresh_again`, `a_fresh_pool_refuses_every_writable_rewind`;
+`tests::pool::a_fresh_install_needs_the_installation_record` (legacy
+fixtures); `pool::rewind::tests::a_fresh_installation_is_never_a_rewind_target`;
+sumi-kurafs-serve `tests::install::each_record_state_is_answered`,
+`provision_commits_the_record_then_ends_the_fresh_state`,
+`a_read_only_pool_is_not_provisioned`,
+`a_read_only_pool_already_provisioned_answers_ok`,
+`a_failed_pool_is_not_writable_and_is_not_provisioned`; kurafsd
+`install::tests::only_accountd_s_storage_root_is_answered`,
+`a_malformed_request_is_refused_before_anything_is_written`; sumi-proto
+`tests::install_state_round_trips`; xtask
+`kura::tests::make_image_writes_a_clean_pool_with_the_system_volumes`
+(now generation 3, a boundary at the commit holding the account record,
+never fresh), `a_first_boot_disk_is_fresh_and_holds_no_account`,
+`a_first_boot_disk_replaces_a_kura_disk_only_when_fresh`,
+`image::tests::kura_image_first_boot_reads_no_account_file` (a fixture root
+whose account file does not parse, never the checkout's `conf/`; the
+seeded form's refusal names the file, and a second `--first-boot` needs
+`--fresh`).
+
+Gaps: the `conn.rs` arm runs only on Sumi (the guest `cargo check` builds
+it; its decision is `install::answer`, host-tested). No guest boot: the
+first-boot and cut boots come with 6M-3b. A first-boot disk boots today to
+the recovery console for missing accounts (`accountd` exits 6, K-R6) until
+6M-3b's setup mode reads the flag. The recovery stage writes nothing for any
+of 6M-3 (it does not depend on the rescue write window).
+
+### Rulings the owner has not yet seen (6M-3a)
+
+Made while designing 6M-3. The coordinator approved the design note with
+every choice at its default and sent Q1 and Q2 to the owner; the owner has
+not answered, and none of these has the owner's approval. The choices of
+the note that 6M-3a builds:
+
+1. **The fresh flag sits in the installation record** (bit 2), set only by
+   a format and cleared only by `mark_provisioned`: outside every tree and
+   bound to the installation; a marker in a tree could come back with a
+   rewind.
+2. **No version or feature-bit bump.** Old pools read as not fresh, and a
+   build from before 6M-3 refuses a fresh record as damage, failing closed.
+   Pools are recreated at the Stage 6 merge (6L-1). The alternative is
+   record version 2.
+3. **The completion evidence is the record's `provisioned` boundary,** not
+   a separate file: it exists, is durable in two copies and cannot be
+   rewound. 6M-3b sets it only after the account record is durable, read
+   back and its public copies published.
+5. **`kurafsd` answers `INSTALL_STATE` and `PROVISION` only on
+   `accountd`'s storage connection,** as new `homes` ordinals: that
+   connection already carries `accountd`'s authority (N10), so no new grant
+   or node exists.
+9. **A fresh pool refuses every writable rewind until provisioned,** with
+   the reason `AwaitingFirstAdministrator`: it closes the "a rewind
+   un-saves the administrator" path before 6L-5 builds rewind execution.
+   Rejected: refusing only below the boundary, as for a provisioned pool; a
+   fresh pool has no boundary, so every root would stay a target.
+10. **xtask keeps seeding test and development pools, now marked
+    provisioned; `kura-image` stays seeded until Q1 is answered,** with
+    `--first-boot` optional: the owner's commands stay the same by default.
+    This revisits 6M-2 choice 17: the run disk is still a development pool
+    xtask provisions, now with completion evidence.
+11. **A record with the flag clear and no boundary is reconciled by marking
+    it provisioned** (`Unprovisioned`): marking only narrows what a rewind
+    may do, and it upgrades pre-6M-3a disks in place. 6M-3a gives the means
+    (`PROVISION` on such a pool marks it); `accountd` calling it at its
+    first start is 6M-3b's. Rejected: leaving such pools unmarked (any root
+    stays a rewind target, also one from before the accounts), or refusing
+    them (every disk made before 6M-3a would stop booting).
+
+Made while building 6M-3a, not in the note:
+
+15. **`PROVISION` marks, and when the pool holds uncommitted work
+    (`Busy`) commits it first and marks once more; on a pool already
+    provisioned it answers OK and writes nothing:** the boundary must cover
+    what `accountd` wrote, and the call must be safe to repeat after a lost
+    reply (spec: "Reconcile ambiguous completion without rerunning
+    administrator creation"). `kurafsd` serves one request at a time, so the
+    second mark meets no new work. Review round 1 replaced an earlier form
+    (a `SYNC` first, then a retry after `Busy`), whose two steps each hid
+    the other from the tests. Rejected: no commit (the boundary would miss
+    the record `accountd` just saved, and every call would answer `BUSY`),
+    or failing a repeated call as `EXISTS` (a retry after a lost reply would
+    look like a failure).
+16. **`INSTALL_STATE` also tells whether the pool is writable,** so 6M-3b's
+    `accountd` can tell a fresh pool it cannot provision (choice 12, exit 6)
+    without trying a write. Rejected: a trial write (it would write on a
+    pool that is to be left alone, and a failed one could fail the pool).
+17. **`format_fresh_install` is `Invalid` without the `stage6` feature:**
+    no record exists to carry the flag, and a pool claiming to be fresh
+    without one would fall back to "no record means first boot".
+18. **A first-boot disk has no `service/accountd` volume at all:** `kurafsd`
+    makes it when `accountd` first opens its storage, as for any service.
+    Rejected: an empty `service/accountd` made in advance (one more thing a
+    first-boot disk must hold, and an empty storage is what a lost database
+    looks like).
+19. **`kura-image --first-boot` refuses an existing Kura disk without
+    `--fresh`** (review round 1): keeping it would print "kept" over a disk
+    that is seeded and provisioned, not a first-boot disk.
+
+Choices 4, 6–8, 12–14 (where provisioning runs, text consoles only, the
+rescue menu, the password rule, a fresh read-only pool, the first
+administrator's shape, the setup node) belong to 6M-3b.
+
+**Owner questions still open (asked through the coordinator; defaults in
+force until answered):**
+
+- **Q1.** Should `kura-image` make a first-boot disk by default (6M-2
+  choice 17's promise), keeping seeding only for automated or disposable
+  disks? Default until answered: no; `--first-boot` is optional.
+- **Q2.** Should the first administrator's password have a minimum length
+  (and then `passwd` too)? Default until answered: no new rule (6M-3b).
 
 ## 6N · Qualification and closeout · R07, C01–C06, all rows
 

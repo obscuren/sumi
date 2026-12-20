@@ -184,6 +184,8 @@ mod conn;
 mod decide;
 #[cfg(target_os = "sumi")]
 mod device;
+#[cfg(any(test, target_os = "sumi"))]
+mod install;
 mod maintenance;
 #[cfg(target_os = "sumi")]
 mod mount;

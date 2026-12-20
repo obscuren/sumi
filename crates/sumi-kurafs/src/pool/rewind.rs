@@ -111,6 +111,10 @@ pub enum RewindIneligible {
     Unsupported,
     /// Older than provisioning completion (K-L1, owner ruling Q13).
     BeforeProvisioning { boundary: u64 },
+    /// The installation is fresh and has no first administrator yet
+    /// (6M-3): no root but the newest may be rewound to until provisioning
+    /// completes.
+    AwaitingFirstAdministrator,
     /// The root does not open read-only (its trees do not read or are
     /// damaged), so nothing about it can be shown or trusted.
     Unreadable(OpenError),
@@ -133,6 +137,10 @@ impl core::fmt::Display for RewindIneligible {
                 f,
                 "this commit is older than the installation's setup (commit {boundary}), and a \
                  rewind never goes back past it"
+            ),
+            RewindIneligible::AwaitingFirstAdministrator => f.write_str(
+                "this installation has no first administrator yet, and it cannot be rewound \
+                 until its setup is complete",
             ),
             RewindIneligible::Unreadable(e) => {
                 write!(
@@ -585,6 +593,10 @@ fn judge<D: Disk>(
             if let Some(boundary) = boundary.filter(|&b| target < b) {
                 out.push(RewindIneligible::BeforeProvisioning { boundary });
             }
+            // So is the fresh state (6M-3): any root but the newest.
+            if head.record.is_some_and(|r| r.fresh) && target != head.commit {
+                out.push(RewindIneligible::AwaitingFirstAdministrator);
+            }
             out.push(RewindIneligible::Unreadable(e));
             (out, None)
         }
@@ -596,6 +608,9 @@ fn judge<D: Disk>(
                     out.push(RewindIneligible::BeforeProvisioning {
                         boundary: boundary.unwrap_or(0),
                     });
+                }
+                if why.awaiting_first_administrator {
+                    out.push(RewindIneligible::AwaitingFirstAdministrator);
                 }
                 if let Some(e) = why.default_system {
                     out.push(RewindIneligible::DefaultSystem(e));

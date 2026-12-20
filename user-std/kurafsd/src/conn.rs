@@ -16,7 +16,7 @@ use sumi_proto::file::{
     SET_TIMES_NOW, SetSize, SetTimes, Stat, StatReply, Sync, Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
-use sumi_proto::homes::{MAKE_HOME, MakeHome, RECONCILE, REMOVE_HOME, RemoveHome};
+use sumi_proto::homes::{InstallState, MAKE_HOME, MakeHome, RECONCILE, REMOVE_HOME, RemoveHome};
 use sumi_proto::kura;
 use sumi_proto::storage::{
     OPEN_DESKTOP, OPEN_LIMITED, OPEN_STORAGE, OpenDesktop, OpenLimited, OpenStorage, REPORT_LEN,
@@ -1075,6 +1075,43 @@ impl Handler for Kurafsd {
                     self.copies
                         .request(&mut self.fs, r, now(), dir::cloning::ENABLED),
                 ))
+            }
+            // KuraFS 6M-3: the installation state and the completion evidence, for
+            // `accountd`'s storage root alone (`install.rs`); `ACCESS_DENIED` elsewhere.
+            (Ok(()), At::Tree(node)) if crate::install::handles(header.ordinal) => {
+                let account_root = c.account
+                    && matches!(
+                        node,
+                        Node::In {
+                            obj: sumi_kurafs::ROOT_OBJ,
+                            ..
+                        }
+                    );
+                let r = heap_room().and_then(|()| {
+                    crate::install::answer(
+                        account_root,
+                        &header,
+                        msg,
+                        handles.len(),
+                        &mut self.fs,
+                        now(),
+                    )
+                });
+                Some(match r {
+                    Ok(crate::install::Answer::State(state)) => {
+                        reply_with(&header, InstallState::LEN, |b| state.encode(b))
+                    }
+                    Ok(crate::install::Answer::Provisioned(marked)) => {
+                        // Logged once, by the request that made the mark.
+                        if let Some(boundary) = marked {
+                            self.say(format_args!(
+                                "installation provisioned at commit {boundary}"
+                            ));
+                        }
+                        Reply::status(&header, OK)
+                    }
+                    Err(s) => Reply::status(&header, s),
+                })
             }
             (
                 Ok(()),

@@ -621,6 +621,22 @@ impl<D: Disk> Pool<D> {
     /// size, a multiple of `BLOCK` of at least `MIN_POOL_BYTES`, else `Invalid`. Writes commit 0
     /// at `opts.now_ns`, then the labels.
     pub fn format(disk: D, opts: &FormatOptions) -> Result<Pool<D>, Error> {
+        Self::format_with(disk, opts, false)
+    }
+
+    /// [`Pool::format`], with the installation record marked fresh: an
+    /// explicitly initialized fresh installation, waiting for its first
+    /// administrator (6M-3; recovery spec "First boot"). This is the only
+    /// way the record's `fresh` flag is ever set; [`Pool::mark_provisioned`]
+    /// clears it. `Invalid` on a build without the record (revision 5).
+    pub fn format_fresh_install(disk: D, opts: &FormatOptions) -> Result<Pool<D>, Error> {
+        if !STAGE6 {
+            return Err(Error::Invalid);
+        }
+        Self::format_with(disk, opts, true)
+    }
+
+    fn format_with(disk: D, opts: &FormatOptions, fresh: bool) -> Result<Pool<D>, Error> {
         let size = disk.size();
         if size < MIN_POOL_BYTES
             || !size.is_multiple_of(BLOCK as u64)
@@ -633,6 +649,11 @@ impl<D: Disk> Pool<D> {
             .checked_sub(DATA_START + DATA_TAIL)
             .ok_or(Error::Invalid)?;
         let chunk_blocks = chunk_blocks_for(region);
+        let record = if fresh {
+            InstallRecord::initial_fresh(opts.install_uuid)
+        } else {
+            InstallRecord::initial(opts.install_uuid)
+        };
         let mut store = Store::new(disk, ChunkMap::for_pool(n, chunk_blocks)?)?;
         let label = Label {
             version: FORMAT_VERSION,
@@ -666,7 +687,6 @@ impl<D: Disk> Pool<D> {
                 pool: opts.pool_uuid,
                 blocks: n,
             };
-            let record = InstallRecord::initial(opts.install_uuid);
             for at in place.copies().map_err(|_| Error::Invalid)? {
                 let bytes = record.encode(place, at).map_err(|_| Error::Invalid)?;
                 store.write_block(at, &bytes)?;
@@ -718,7 +738,7 @@ impl<D: Disk> Pool<D> {
             space_rebuilt: None,
             freed_pages: 0,
             unread_bitmaps: BTreeSet::new(),
-            install: STAGE6.then(|| InstallRecord::initial(opts.install_uuid)),
+            install: STAGE6.then_some(record),
             #[cfg(test)]
             fallbacks: 0,
             events: Vec::new(),
@@ -806,6 +826,15 @@ impl<D: Disk> Pool<D> {
         if mode == Mode::ReadWrite
             && let Some(boundary) = install.and_then(|s| s.record.provisioned)
             && chosen < boundary
+        {
+            return Err(OpenError::Ineligible);
+        }
+        // 6M-3: a fresh installation (no first administrator yet) is never
+        // rewound: a rewind could drop an administrator's record saved before
+        // its provisioning was marked, and offer creation a second time.
+        if mode == Mode::ReadWrite
+            && install.is_some_and(|s| s.record.fresh)
+            && chosen != newest.commit
         {
             return Err(OpenError::Ineligible);
         }

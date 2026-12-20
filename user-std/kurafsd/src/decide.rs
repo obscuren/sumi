@@ -95,9 +95,10 @@ pub fn classify(why: NoPool) -> StorageReport {
             Absent(NoPoolClass::Unsupported)
         }
         NoPool::Open(OpenError::Damaged(_)) => Stopped(StopCause::Damaged),
-        // `Ineligible` comes only from a writable open of a kept root older than the
-        // provisioning boundary (`open_at`), which a start does not make; were it given, no
-        // root this start may write is safe.
+        // `Ineligible` comes only from a writable open (`open_at`) of a kept root older than
+        // the provisioning boundary or, since KuraFS 6M-3a, of any root but the newest of a
+        // fresh installation, neither of which a start makes; were it given, no root this
+        // start may write is safe.
         NoPool::Open(OpenError::NoSuchRoot | OpenError::Ineligible) => {
             Stopped(StopCause::NoSafeRoot)
         }

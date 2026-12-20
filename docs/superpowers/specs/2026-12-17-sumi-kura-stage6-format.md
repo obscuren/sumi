@@ -702,7 +702,7 @@ data off an old pool with a build from before 6L-1.
 | 0..8 | `KURAFS\0I` |
 | 8..10 | Record version 1 |
 | 10 | Trial: 0 none, 1 armed, 2 consumed |
-| 11 | Flags: bit 0 provisioned, bit 1 default system; other bits zero |
+| 11 | Flags: bit 0 provisioned, bit 1 default system, bit 2 fresh installation (6M-3a, never beside bit 0); other bits zero |
 | 12..16 | Zero |
 | 16..32 | Pool UUID (the label's) |
 | 32..40 | Pool blocks (the label's) |
@@ -763,6 +763,19 @@ stays available for inspection and preview. Commit numbers recur only
 above the boundary, since no rewind may go below it. Since 6L-2 a writable
 rewind also keeps the record consistent with the root it selects
 ("Retained systems (6L-2)" below).
+
+**Fresh installation (6M-3a).** Flag bit 2 marks an explicitly initialized
+fresh installation that has no first administrator yet. Only
+`Pool::format_fresh_install` sets it; `mark_provisioned` clears it in the
+same change that records the boundary, and no other change touches it, so a
+cut leaves fresh or provisioned, never both and never neither. Fresh beside
+bit 0 is refused like any malformed copy; a copy without bit 2 (every record
+written before 6M-3) is not fresh, and a build from before 6M-3 refuses a
+fresh copy as an unknown flag. While the flag is set, `open_at` in
+`ReadWrite` of any root but the newest answers `OpenError::Ineligible`
+before reading a tree, and the rewind preview gives every other root the
+reason `AwaitingFirstAdministrator`. No byte layout changes and no feature
+bit is added.
 
 ### Retained systems (6L-2)
 

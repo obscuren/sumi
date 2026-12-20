@@ -3732,6 +3732,51 @@ fn end_sessions_of_uid_round_trips() {
     assert_ne!(END_SESSIONS_OF_UID, SESSIONS_OF_UID);
 }
 
+/// The installation state on `accountd`'s storage connection (KuraFS 6M-3): the ordinals
+/// follow `RECONCILE`, every state round-trips both ways with the reply's fixed length, and
+/// any other state byte, a non-boolean or a trailing byte is refused.
+#[test]
+fn install_state_round_trips() {
+    use crate::homes::{INSTALL_STATE, InstallState, Installation, PROVISION, RECONCILE};
+    assert_eq!(
+        (RECONCILE, INSTALL_STATE, PROVISION),
+        (0x1002, 0x1003, 0x1004)
+    );
+    let mut seed = 930;
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    for installation in [
+        Installation::Fresh,
+        Installation::Unprovisioned,
+        Installation::Provisioned,
+    ] {
+        for writable in [false, true] {
+            let m = InstallState {
+                installation,
+                writable,
+            };
+            check_message!(seed, InstallState, m);
+            seed += 1;
+            assert_eq!(m.encode(&mut buf), Ok(InstallState::LEN));
+        }
+    }
+    let n = InstallState {
+        installation: Installation::Fresh,
+        writable: true,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(&buf[HEADER_LEN..n], &[1, 1]);
+    for (at, value) in [(HEADER_LEN, 0), (HEADER_LEN, 4), (HEADER_LEN + 1, 2)] {
+        let mut bad = buf[..n].to_vec();
+        bad[at] = value;
+        assert_eq!(InstallState::decode(&bad), Err(BAD_MESSAGE), "{at} {value}");
+    }
+    let mut long = buf[..n].to_vec();
+    long.push(0);
+    assert!(InstallState::decode(&long).is_err());
+    assert!(InstallState::decode(&buf[..n - 1]).is_err());
+}
+
 /// The homes protocol (phase 7.6 spec §5.2, `/admin/homes`): both messages round-trip with
 /// `again` and `recursive` both ways; a name that is no single component (`/` in it, `.`,
 /// `..`, empty, too long, a control character) is refused both ways.

@@ -278,6 +278,7 @@ fn only_a_record_without_a_default_stops_before_the_open() {
         default_system,
         trial: TrialState::None,
         provisioned: None,
+        fresh: false,
     };
     assert_eq!(before_open(Ok(record(None))), Some(NoPool::NoSystem));
     assert_eq!(before_open(Ok(record(Some([0xa1; 16])))), None);

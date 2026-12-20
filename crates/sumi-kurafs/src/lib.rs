@@ -226,7 +226,8 @@ pub enum OpenError {
     /// A writable rewind to a root older than provisioning completion, which
     /// the installation record forbids (owner ruling Q13), or to a root that
     /// does not hold the record's default system as a committed sealed
-    /// volume (stage 6L-2). Nothing written.
+    /// volume (stage 6L-2), or any writable rewind of a fresh installation
+    /// that has no first administrator yet (6M-3). Nothing written.
     Ineligible,
 }
 
@@ -247,7 +248,8 @@ impl core::fmt::Display for OpenError {
             ),
             OpenError::Ineligible => f.write_str(
                 "the root is older than provisioning completion, or lacks the default system \
-                 volume, and cannot be rewound to",
+                 volume, or the installation has no first administrator yet, and cannot be \
+                 rewound to",
             ),
         }
     }

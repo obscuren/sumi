@@ -27,6 +27,9 @@
 //! - **Homes and storage** (`homes.rs`): a home is the `File` volume `home/NAME`
 //!   ([`Fs::make_home`], [`Fs::remove_home`] with 7.6's rules, [`Fs::homes_from`] at start); a
 //!   service's storage is the `Service` volume `service/NAME` ([`Fs::open_storage`]).
+//! - **The installation state** (`install.rs`, KuraFS 6M-3): what `accountd` asks before it
+//!   serves ([`Fs::install_state`]) and the completion evidence it asks for once its record is
+//!   durable ([`Fs::provision`]).
 //! - **The commit policy** (`policy.rs`): when `kurafsd` commits ([`Fs::commit_due`],
 //!   [`COMMIT_INTERVAL_NS`], [`BATCH_OPS`], [`DIRTY_COMMIT_BLOCKS`], [`Fs::sync`]), and
 //!   [`Fs::with_room`], which every changing call goes through: on `NO_SPACE` it commits once
@@ -47,6 +50,7 @@ extern crate std;
 pub mod export;
 pub mod health;
 mod homes;
+mod install;
 mod management;
 mod policy;
 mod status;

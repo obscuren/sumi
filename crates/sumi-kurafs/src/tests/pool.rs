@@ -1961,3 +1961,15 @@ fn emergency_capacity_survives_reopen_and_malformed_budgets_stop_writes() {
         disk.flush().unwrap();
     }
 }
+
+/// KuraFS 6M-3a: a legacy unit-fixture pool has no installation record, so nothing can carry
+/// the fresh flag, and `format_fresh_install` refuses before formatting; a fresh pool
+/// with no record would read as "no record means first boot".
+#[cfg(not(feature = "stage6-fixtures"))]
+#[test]
+fn a_fresh_install_needs_the_installation_record() {
+    assert!(matches!(
+        Pool::format_fresh_install(SimDisk::new(POOL), &opts(1_000)),
+        Err(Error::Invalid)
+    ));
+}

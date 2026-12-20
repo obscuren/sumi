@@ -242,6 +242,9 @@ impl core::fmt::Display for SystemError {
 pub struct RewindRefusal {
     /// The root is older than provisioning completion (owner ruling Q13).
     pub before_provisioning: bool,
+    /// The installation is fresh, with no first administrator yet, and the
+    /// root is not the newest (6M-3): no rewind until provisioning is done.
+    pub awaiting_first_administrator: bool,
     /// The root lacks the record's default system as a committed sealed
     /// volume: [`SystemError::Missing`] or [`SystemError::Unusable`], role
     /// [`SystemRole::Default`] (6L-2).
@@ -411,6 +414,7 @@ impl<D: Disk> Pool<D> {
     pub fn rewind_refusal(&self) -> Option<RewindRefusal> {
         let before_provisioning = !self.rewind_eligible(self.last);
         let below_newest = self.ring.newest().is_some_and(|h| self.last < h.commit);
+        let awaiting_first_administrator = self.awaiting_first_administrator() && below_newest;
         let default_system = self
             .install
             .and_then(|r| r.default_system)
@@ -426,8 +430,11 @@ impl<D: Disk> Pool<D> {
                     uuid,
                 }),
             });
-        (before_provisioning || default_system.is_some()).then_some(RewindRefusal {
+        let refused =
+            before_provisioning || awaiting_first_administrator || default_system.is_some();
+        refused.then_some(RewindRefusal {
             before_provisioning,
+            awaiting_first_administrator,
             default_system,
         })
     }

@@ -911,6 +911,7 @@ fn a_rewind_to_a_root_with_an_unusable_default_is_refused_untouched() {
         ro.rewind_refusal(),
         Some(RewindRefusal {
             before_provisioning: false,
+            awaiting_first_administrator: false,
             default_system: Some(unusable),
         })
     );
@@ -948,10 +949,12 @@ fn the_rewind_preview_names_every_reason_the_open_refuses() {
     let want = [
         Some(RewindRefusal {
             before_provisioning: true,
+            awaiting_first_administrator: false,
             default_system: missing,
         }),
         Some(RewindRefusal {
             before_provisioning: false,
+            awaiting_first_administrator: false,
             default_system: missing,
         }),
         None,
@@ -991,6 +994,7 @@ fn the_rewind_preview_names_every_reason_the_open_refuses() {
         ro.rewind_refusal(),
         Some(RewindRefusal {
             before_provisioning: false,
+            awaiting_first_administrator: false,
             default_system: Some(SystemError::Missing {
                 role: SystemRole::Default,
                 uuid: [0xEE; 16],
