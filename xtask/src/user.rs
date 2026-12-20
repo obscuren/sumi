@@ -1521,6 +1521,15 @@ fn boot_bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
     names_in_bin(PROGRAMS.iter().filter_map(|p| p.in_ramdisk(ramdisk)))
 }
 
+/// The paths of the programs a `guest` build of `ramdisk` packs into its ramdisk, for the image
+/// build's tests (KuraFS 6M-1b: the boot module with its installation pin).
+#[cfg(test)]
+pub(crate) fn ramdisk_paths(guest: crate::guest::Guest, ramdisk: Ramdisk) -> Vec<&'static str> {
+    programs_for(guest)
+        .filter_map(|p| p.in_ramdisk(ramdisk))
+        .collect()
+}
+
 fn names_in_bin(paths: impl Iterator<Item = &'static str>) -> Vec<&'static str> {
     let mut names: Vec<&'static str> = paths
         .filter_map(|path| path.strip_prefix("bin/"))

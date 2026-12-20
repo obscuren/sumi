@@ -15,7 +15,10 @@
 //! logs `log incomplete`. Both `FAILED` and `log incomplete` are fail-on lines of the boot.
 //!
 //! At start it logs where it was placed (`loaded at 0x… stack 0x… heap 0x…`: phase 7.5b Task 3,
-//! for the check that two boots place it apart).
+//! for the check that two boots place it apart), then reads the boot module's installation pin
+//! (`/boot/etc/install.pin`, KuraFS 6M-1b) with `sumi_install::Pin::decode`, which takes only
+//! the three lines xtask writes: `install pin parses: arch <name>`, or `FAILED: install pin: …`
+//! if it is missing or anything else.
 //!
 //! Exit codes: 1 the log handle is missing.
 
@@ -181,12 +184,36 @@ fn log_addresses(log: Handle) {
     );
 }
 
+/// The boot module's installation pin (KuraFS 6M-1b; invariant K-R1): logs whether
+/// `/boot/etc/install.pin` is there and parses strictly. Nothing on Sumi trusts it yet (6M-4's
+/// rescue media reader will).
+fn log_install_pin(log: Handle) {
+    let path = format!("/boot/{}", sumi_install::PIN_PATH);
+    match std::fs::read(&path) {
+        Ok(bytes) => match sumi_install::Pin::decode(&bytes) {
+            Ok(pin) => {
+                let _ = debug_format(
+                    log,
+                    format_args!("install pin parses: arch {}", pin.arch.name()),
+                );
+            }
+            Err(e) => {
+                let _ = debug_format(log, format_args!("FAILED: install pin: {path}: {e:?}"));
+            }
+        },
+        Err(e) => {
+            let _ = debug_format(log, format_args!("FAILED: install pin: {path}: {e}"));
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut boot = bootstrap();
     let Some(log) = boot.take("debug_log") else {
         return ExitCode::from(1);
     };
     log_addresses(log);
+    log_install_pin(log);
     let mut seen = BTreeMap::new();
     let mut pending = BTreeMap::new();
     loop {

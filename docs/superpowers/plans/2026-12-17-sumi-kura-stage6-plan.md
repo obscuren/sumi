@@ -3514,7 +3514,7 @@ digest check, no architecture check after a match, no size check, one
 digest context, a wrapping total, extra pin lines, uppercase pin hex, no
 sort, a control character in the label, an unbounded `identify`, no
 wrong-architecture hint, swapped xtask architectures, dropped modes) all
-fail them. Not wired into the image build: 6M-1b packs the pin into the
+fail them. Not wired into the image build in 6M-1: 6M-1b (below) packs the pin into the
 boot module once `sys` is final before the ramdisk (today the ramdisk is
 packed first, and the pressure image adds to `sys` afterwards), with a host
 test and a guest check that the boot module's program set stays the early
@@ -3525,6 +3525,83 @@ pool's format and its account and service schemas checked against the
 payload before a write, an incompatible preservation refused, fixtures for
 both), 6M-5 is erase-and-install, and 6M-6 writes the journey harness and
 the 6N campaigns (not run here).
+
+6M-1b the pin in the boot module (owner ruling Q14; invariant K-R1): the
+image build now settles `sys` before it packs the ramdisk. `compile_with`
+(x86) and `arm_contents` (AArch64) make `sys` first (`sys_files_for`, the
+6L-3b system manifest `etc/system` included), then call `boot_module`,
+which adds any test files the image is given (`extra`: each at a path
+`sys` does not hold, the whole within the version budget, and only for a
+build that holds `sys`), then, for a build that holds `sys` on Kura
+(`holds_sys`), packs into the ramdisk the made file `etc/install.pin`, the
+pin of `install_manifest` of that final `sys` (labelled by
+`install_label`, `sumi <architecture> <ramdisk>`). The pressure image's
+Kura test client (`bin/kuraqual`) is built first and handed to the build
+as such a file (`test_image_adding`, `ArmImages::compile_adding`), so its
+pin covers the client. Nothing reads the pin on Sumi yet but `checker`
+(6M-4's rescue media reader will). Tests (xtask):
+`image::tests::the_boot_module_pins_its_own_sys` (both architectures: the
+boot module's pin verifies the manifest of the returned `sys`, the added
+file included, and not that of `sys` before it was added; the manifest
+describes every file; a change to any file's bytes, mode or path, the
+added file's included, gives a new pin, all distinct; a build without
+`sys` gets no pin and no added files; an added path `sys` already holds
+and added code over the version budget are refused) and
+`the_pin_adds_no_program_to_the_boot_module` (the shipped x86 boot module
+packed from the program table with and without the pin differs only by
+`etc/install.pin`, which parses; its `bin/` is still the early ten and the
+rescue set, plus the GPU driver on a VirtIO GPU build, as
+`user::tests::boot_module_is_the_early_set` pins in the table). Guest
+check, written but **not run, queued for a guest run**: `checker` (login,
+fude and Doom images) reads `/boot/etc/install.pin` at start with
+`sumi_install::Pin::decode` and logs `install pin parses: arch <name>`, or
+`FAILED: install pin: …` (a fail-on line of those boots); the login boot
+(`LOGIN_BOOT`) waits for the first. 15 mutants of the pin and the order
+(the pin made before the added files, no pin, a pin without `sys`, the
+ramdisk packed without it, a pin of the first file only or of all but the
+last, added files dropped, allowed without `sys` or twice, no budget
+check, a label without the ramdisk, the other architecture's manifest,
+the pin at another path, modes dropped from the manifest, a second pin
+file) all fail them. Two glue mutants survive the host tests, as the
+builds they change need the kernel and the guest toolchains: `compile_with`
+or `arm_contents` telling `boot_module` that the build holds no `sys`
+(so no pin). The queued guest check catches them for the login image on
+the architecture it boots; the shipped image's pin has no guest check.
+
+### Rulings the owner has not yet seen (6M-1b)
+
+Made while building 6M-1b; each is in the code and the tests, and each can
+change:
+
+1. **The pressure image's client comes before the pin, not out of the
+   manifest.** It is added to `sys` before the boot module is packed, so
+   the pin is that of the `sys` the image's disks get (`sync_sys` writes
+   `Image::sys`). Excluding it would make a second meaning of "the build's
+   `sys`" and leave a pin that the image's own disk content does not match;
+   the image is a disposable test image either way.
+2. **Only builds that hold `sys` on Kura carry a pin** (`holds_sys`: the
+   shipped, login, Doom and desktop builds, never a kernel test build or
+   the services, consoles and Kura boots). The others have no sealed
+   system to reinstall. The AArch64 boot check's hand-made scratch `sys`
+   boots a kernel test ramdisk, which carries none.
+3. **The label is `sumi <architecture> <ramdisk>`** (such as `sumi x86_64
+   normal`), with no commit or date. It only informs (K-R1); the digest
+   already tells builds apart, and a fixed label keeps the pin a function
+   of `sys` alone. Showing which build made a medium can come with 6M-4's
+   display.
+4. **Ramdisks rewritten after the build keep their pin.** The shutdown
+   test image (its `services.conf`) and the SDK bundle (its application)
+   change only the ramdisk, never `sys`, and copy every other entry, so the
+   pin still names their `sys`.
+5. **The guest check is `checker`'s,** in the images that hold it (login,
+   fude, Doom), with the strict reader on Sumi itself; `checker` now links
+   `sumi-install`. The shipped boot module is not booted with a check of
+   its pin.
+6. **The program set is checked on the host only.** The plan asked for a
+   guest check that the boot module's program set stays the early ten; the
+   closest check written is the host test that packs the shipped boot
+   module from the program table with and without the pin. No guest test
+   lists `/boot/bin` of the shipped image.
 
 Exit through the full R06 keyboard journey on both targets. No recreation
 of a lost administrator on an existing installation.

@@ -414,6 +414,74 @@ fn holds_sys(which: Ramdisk, ktest: bool) -> bool {
     !ktest && system_config(which).is_some()
 }
 
+/// The label of the installation manifest of a `guest` build of `which` (KuraFS 6M-1b):
+/// `sumi <architecture> <ramdisk>`, such as `sumi x86_64 normal`. It only informs (invariant
+/// K-R1): the pin's digest decides.
+pub(crate) fn install_label(guest: crate::guest::Guest, which: Ramdisk) -> String {
+    format!(
+        "sumi {} {}",
+        guest.name(),
+        format!("{which:?}").to_lowercase()
+    )
+}
+
+/// The installation manifest of a `guest` build of `which` whose final `sys` is `sys` (KuraFS
+/// 6M-1b; owner ruling Q14): the one its boot module's pin names ([`boot_module`]), and so the
+/// one media of the build must carry.
+pub(crate) fn install_manifest(
+    sys: &[SysFile],
+    guest: crate::guest::Guest,
+    which: Ramdisk,
+) -> Result<sumi_install::Manifest, String> {
+    crate::install::manifest_of(sys, guest, &install_label(guest, which))
+}
+
+/// Settles a build's `sys`, then packs its boot module (KuraFS 6M-1b; owner ruling Q14). `sys`
+/// is what [`sys_files_for`] made; the test files `extra` (the pressure image's client) are
+/// added to it first, each at a path `sys` does not hold, the whole within its version budget
+/// ([`check_version_budget`]), and only a build that holds `sys` on Kura (`holds`,
+/// [`holds_sys`]) may be given any. That `sys` is final: for a build that holds it, the
+/// ramdisk ([`ramdisk_for`] of `programs`, `made` and the configuration files) also carries,
+/// as the made file `etc/install.pin` ([`crate::install::pin_file`]), the pin of its manifest
+/// ([`install_manifest`]). A build that does not hold `sys` gets no pin. Returns the ramdisk
+/// and the final `sys`.
+#[expect(clippy::too_many_arguments, reason = "one boot module, said once")]
+fn boot_module(
+    root: &Path,
+    programs: &[(&str, PathBuf)],
+    which: Ramdisk,
+    local: bool,
+    made: &[(String, Vec<u8>)],
+    guest: crate::guest::Guest,
+    mut sys: Vec<SysFile>,
+    extra: Vec<SysFile>,
+    holds: bool,
+) -> Result<(Vec<u8>, Vec<SysFile>), String> {
+    if !extra.is_empty() {
+        if !holds {
+            return Err(format!("the {which:?} image has no sys to add files to"));
+        }
+        for file in extra {
+            if sys.iter().any(|f| f.path == file.path) {
+                return Err(format!(
+                    "the {which:?} image's sys holds {} already",
+                    file.path
+                ));
+            }
+            sys.push(file);
+        }
+        check_version_budget(&sys)?;
+    }
+    let mut made = made.to_vec();
+    if holds {
+        made.push(crate::install::pin_file(&install_manifest(
+            &sys, guest, which,
+        )?));
+    }
+    let initrd = ramdisk_for(root, programs, which, local, &made, guest)?;
+    Ok((initrd, sys))
+}
+
 /// Which ramdisk a build packs (plan 7c ruling H21): its programs (`user::In`) and its
 /// configuration files ([`config_files`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1071,6 +1139,7 @@ pub fn compile(root: &Path, ktest: bool, which: Ramdisk) -> Result<Image, String
         which,
         crate::accounts::source(which, false),
         None,
+        Vec::new(),
     )
 }
 
@@ -1084,6 +1153,7 @@ pub fn compile_graphical(root: &Path, headless: bool) -> Result<Image, String> {
         which,
         crate::accounts::source(which, !headless),
         local_doom(root, which, !headless)?.as_ref(),
+        Vec::new(),
     )
 }
 
@@ -1096,6 +1166,7 @@ pub fn compile_doom(root: &Path, doom: &crate::doom::Doom) -> Result<(Image, Ima
         which,
         crate::accounts::source(which, false),
         Some(doom),
+        Vec::new(),
     );
     Ok((build(Ramdisk::Doom)?, build(Ramdisk::Graphical)?))
 }
@@ -1107,17 +1178,38 @@ pub(super) fn test_image(
     guest: crate::guest::Guest,
     which: Ramdisk,
 ) -> Result<Image, String> {
+    test_image_adding(root, guest, which, Vec::new())
+}
+
+/// [`test_image`] with the files `extra` added to its `sys` before its boot module is packed
+/// ([`boot_module`]), so the boot module's installation pin covers them (KuraFS 6M-1b).
+fn test_image_adding(
+    root: &Path,
+    guest: crate::guest::Guest,
+    which: Ramdisk,
+    extra: Vec<SysFile>,
+) -> Result<Image, String> {
     match guest {
-        crate::guest::Guest::X86 => compile(root, false, which),
+        crate::guest::Guest::X86 => compile_with(
+            root,
+            false,
+            which,
+            crate::accounts::source(which, false),
+            None,
+            extra,
+        ),
         crate::guest::Guest::Arm => {
             let _lock = crate::lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
-            ArmImages::new(root)?.compile(root, which)
+            ArmImages::new(root)?.compile_adding(root, which, None, extra)
         }
     }
 }
 
+/// The desktop pressure image: the graphical test image with the Kura test client in its `sys`
+/// as `bin/kuraqual`. The client is built and added before the image's boot module is packed
+/// (KuraFS 6M-1b), so the boot module's installation pin is that of the `sys` this image's
+/// disks get, client included.
 pub(super) fn pressure_image(root: &Path, guest: crate::guest::Guest) -> Result<Image, String> {
-    let mut image = test_image(root, guest, Ramdisk::Graphical)?;
     let test = crate::user::build_for(root, false, Ramdisk::Kura, guest)?;
     let (_, elf) = test
         .ramdisk
@@ -1126,27 +1218,24 @@ pub(super) fn pressure_image(root: &Path, guest: crate::guest::Guest) -> Result<
         .ok_or("missing Kura guest test client")?;
     let path = "bin/kuraqual";
     crate::pie::check_image_for(guest, &[(path, elf.clone())])?;
-    let sys = image.sys.as_mut().ok_or("missing desktop system volume")?;
-    if sys.iter().any(|f| f.path == path) {
-        return Err("duplicate Kura test client".into());
-    }
-    sys.push(SysFile {
+    // Read now: the graphical image's build below must not change what was checked.
+    let client = SysFile {
         path: path.into(),
         mode: 0o755,
         data: fs::read(&elf).map_err(|e| format!("Kura test client: {e}"))?,
-    });
-    check_version_budget(sys)?;
-    Ok(image)
+    };
+    test_image_adding(root, guest, Ramdisk::Graphical, vec![client])
 }
 
-/// [`compile`] with the accounts of `accounts`, and with Doom and its WAD in the ramdisk if
-/// `doom` is given.
+/// [`compile`] with the accounts of `accounts`, with Doom and its WAD in the ramdisk if
+/// `doom` is given, and with the files `extra` added to `sys` ([`boot_module`]).
 fn compile_with(
     root: &Path,
     ktest: bool,
     which: Ramdisk,
     accounts: crate::accounts::Source,
     doom: Option<&crate::doom::Doom>,
+    extra: Vec<SysFile>,
 ) -> Result<Image, String> {
     let (mut cargo, programs, sys_programs) = kernel_cargo(root, "build", ktest, which)?;
     run(&mut cargo)?;
@@ -1197,8 +1286,7 @@ fn compile_with(
     let made = made_files(root, accounts)?;
     let made_sys = system_data(root, which)?;
     let interactive = accounts == crate::accounts::Source::GraphicalOwner;
-    let initrd = ramdisk(root, &programs, which, interactive, &made)?;
-    validate_desktop(which, &initrd, &made_sys, crate::guest::Guest::X86, interactive)?;
+    // `sys` first, final, then the boot module with its pin (KuraFS 6M-1b).
     let sys = sys_files(
         &sys_programs,
         &made_sys,
@@ -1208,12 +1296,26 @@ fn compile_with(
             .as_ref(),
     )
     .map_err(|e| format!("the {which:?} image: {e}"))?;
+    let guest = crate::guest::Guest::X86;
+    let holds = holds_sys(which, ktest);
+    let (initrd, sys) = boot_module(
+        root,
+        &programs,
+        which,
+        interactive,
+        &made,
+        guest,
+        sys,
+        extra,
+        holds,
+    )?;
+    validate_desktop(which, &initrd, &made_sys, guest, interactive)?;
     Ok(Image {
         guest: crate::guest::Guest::X86,
         kernel,
         seed: seed_of(&initrd)?,
         initrd,
-        sys: holds_sys(which, ktest).then_some(sys),
+        sys: holds.then_some(sys),
     })
 }
 
@@ -1288,8 +1390,18 @@ impl ArmImages {
         which: Ramdisk,
         doom: Option<&crate::doom::Doom>,
     ) -> Result<Image, String> {
+        self.compile_adding(root, which, doom, Vec::new())
+    }
+    /// [`ArmImages::compile_with`] with the files `extra` added to `sys` ([`boot_module`]).
+    fn compile_adding(
+        &self,
+        root: &Path,
+        which: Ramdisk,
+        doom: Option<&crate::doom::Doom>,
+        extra: Vec<SysFile>,
+    ) -> Result<Image, String> {
         let library = holds_c_library(which, false).then_some(&self.library);
-        let (initrd, sys) = arm_contents(root, which, false, library, doom)?;
+        let (initrd, sys) = arm_contents(root, which, false, library, doom, extra)?;
         Ok(Image {
             guest: crate::guest::Guest::Arm,
             kernel: self.kernel.clone(),
@@ -1316,7 +1428,14 @@ pub fn arm_files(
 ) -> Result<(Vec<u8>, Vec<SysFile>), String> {
     let library = arm_library(root)?;
     let doom = local_doom(root, which, local)?;
-    arm_contents(root, which, local, Some(&library), doom.as_ref())
+    arm_contents(
+        root,
+        which,
+        local,
+        Some(&library),
+        doom.as_ref(),
+        Vec::new(),
+    )
 }
 
 fn arm_contents(
@@ -1325,13 +1444,12 @@ fn arm_contents(
     local: bool,
     library: Option<&CLibrary>,
     doom: Option<&crate::doom::Doom>,
+    extra: Vec<SysFile>,
 ) -> Result<(Vec<u8>, Vec<SysFile>), String> {
     let guest = crate::guest::Guest::Arm;
     let built = crate::user::build_for(root, false, which, guest)?;
     let made = made_files(root, crate::accounts::source(which, local))?;
-    let initrd = ramdisk_for(root, &built.ramdisk, which, local, &made, guest)?;
     let made_sys = system_data(root, which)?;
-    validate_desktop(which, &initrd, &made_sys, crate::guest::Guest::Arm, local)?;
     let game = doom
         .map(|game| crate::doom::image_files(root, game, guest))
         .transpose()?
@@ -1341,7 +1459,20 @@ fn arm_contents(
         game.iter()
             .map(|(name, path)| (name.as_str(), path.clone())),
     );
+    // `sys` first, final, then the boot module with its pin (KuraFS 6M-1b).
     let system = sys_files_for(&programs, &made_sys, library, guest)?;
+    let (initrd, system) = boot_module(
+        root,
+        &built.ramdisk,
+        which,
+        local,
+        &made,
+        guest,
+        system,
+        extra,
+        holds_sys(which, false),
+    )?;
+    validate_desktop(which, &initrd, &made_sys, guest, local)?;
     Ok((initrd, system))
 }
 
@@ -1533,6 +1664,7 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<
         which,
         crate::accounts::source(which, true),
         doom.as_ref(),
+        Vec::new(),
     )?;
     assemble(root, &image, cmdline, None, &Files::shared())?;
     Ok(image)
@@ -1704,6 +1836,241 @@ mod tests {
         assert_eq!(
             archive.find("private/accountd/hashes"),
             Some(&b"root:\n"[..])
+        );
+    }
+
+    /// The entries of the ramdisk `bytes`: `(path, bytes)` (a directory's are empty).
+    fn ramdisk_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        sumi_initrd::Archive::new(bytes)
+            .entries()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.path().to_string(), e.data.to_vec())
+            })
+            .collect()
+    }
+
+    /// The pin a boot module carries, if any.
+    fn pin_in(initrd: &[u8]) -> Option<sumi_install::Pin> {
+        sumi_initrd::Archive::new(initrd)
+            .find(sumi_install::PIN_PATH)
+            .map(|bytes| sumi_install::Pin::decode(bytes).unwrap())
+    }
+
+    /// KuraFS 6M-1b (owner ruling Q14, invariant K-R1): a build that holds `sys` packs its boot
+    /// module once `sys` is final, files added to it included (the pressure image's client),
+    /// and the boot module carries the pin of that very `sys`: the pin verifies the manifest
+    /// of the returned `sys` and no other, the manifest describes each file of it, and a change
+    /// to any one file's bytes, mode or path, or to an added file, changes the pin. A build
+    /// that does not hold `sys` carries no pin, and may be given no files to add.
+    #[test]
+    fn the_boot_module_pins_its_own_sys() {
+        use crate::guest::Guest;
+        use sumi_install::{verify_entry, verify_manifest};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
+        let client = SysFile {
+            path: "bin/kuraqual".into(),
+            mode: 0o755,
+            data: b"the client".to_vec(),
+        };
+        for (guest, which) in [(Guest::X86, Ramdisk::Normal), (Guest::Arm, Ramdisk::Login)] {
+            let mut made_sys = made_sys_files(&root).unwrap();
+            made_sys.extend(system_config_files(&root, which).unwrap());
+            let sys = sys_files_for(&[], &made_sys, None, guest).unwrap();
+            let pack = |sys: Vec<SysFile>, extra: Vec<SysFile>| {
+                boot_module(&root, &[], which, false, &made, guest, sys, extra, true).unwrap()
+            };
+            let (initrd, last) = pack(sys.clone(), vec![client.clone()]);
+            assert_eq!(last.len(), sys.len() + 1, "{guest:?}");
+            assert_eq!(last.last(), Some(&client));
+            let pin = pin_in(&initrd).expect("a pin");
+            let manifest = install_manifest(&last, guest, which).unwrap();
+            let verified = verify_manifest(&manifest.encode(), &pin).unwrap();
+            assert_eq!(verified.identity().arch, crate::install::arch_of(guest));
+            assert_eq!(
+                verified.identity().label,
+                format!(
+                    "sumi {} {}",
+                    guest.name(),
+                    format!("{which:?}").to_lowercase()
+                )
+            );
+            assert_eq!(verified.entries().len(), last.len());
+            for f in &last {
+                let e = verified.entry(&f.path).unwrap();
+                assert_eq!(e.mode, f.mode, "{}", f.path);
+                assert_eq!(verify_entry(e, &f.data), Ok(()), "{}", f.path);
+            }
+            // Not the `sys` before the client was added: the pin is made after.
+            let before = install_manifest(&sys, guest, which).unwrap();
+            assert!(verify_manifest(&before.encode(), &pin).is_err());
+            // Every change to any file, the added one included, changes the pin.
+            let mut pins = std::collections::BTreeSet::from([pin.digest]);
+            let mut changed = 0;
+            for i in 0..=sys.len() {
+                for change in 0..3 {
+                    let mut base = sys.clone();
+                    let mut extra = vec![client.clone()];
+                    let f = if i < sys.len() {
+                        &mut base[i]
+                    } else {
+                        &mut extra[0]
+                    };
+                    match change {
+                        0 => f.data.push(b'!'),
+                        1 => f.mode ^= 0o020,
+                        _ => f.path.push('~'),
+                    }
+                    let (initrd, _) = pack(base, extra);
+                    assert!(pins.insert(pin_in(&initrd).unwrap().digest), "{i} {change}");
+                    changed += 1;
+                }
+            }
+            assert_eq!(pins.len(), changed + 1);
+            // A build that does not hold `sys`: no pin, and nothing to add to.
+            let (initrd, kept) = boot_module(
+                &root,
+                &[],
+                which,
+                false,
+                &made,
+                guest,
+                sys.clone(),
+                vec![],
+                false,
+            )
+            .unwrap();
+            assert_eq!(pin_in(&initrd), None);
+            assert_eq!(kept, sys);
+            let e = boot_module(
+                &root,
+                &[],
+                which,
+                false,
+                &made,
+                guest,
+                sys.clone(),
+                vec![client.clone()],
+                false,
+            )
+            .unwrap_err();
+            assert!(e.contains("has no sys to add files to"), "{e}");
+            // An added file at a path `sys` holds is refused.
+            let mut twice = client.clone();
+            twice.path = "etc/image".into();
+            let e = boot_module(
+                &root,
+                &[],
+                which,
+                false,
+                &made,
+                guest,
+                sys.clone(),
+                vec![twice],
+                true,
+            )
+            .unwrap_err();
+            assert!(e.contains("holds etc/image already"), "{e}");
+            // Added code counts against `sys`'s version budget.
+            let frames = sumi_kurafs_serve::versions::SYS_VERSION_FRAMES as usize;
+            let big = SysFile {
+                path: "lib/big.so".into(),
+                mode: 0o755,
+                data: vec![0x5a; frames * 4096 + 1],
+            };
+            let e = boot_module(
+                &root,
+                &[],
+                which,
+                false,
+                &made,
+                guest,
+                sys.clone(),
+                vec![big],
+                true,
+            )
+            .unwrap_err();
+            assert!(e.contains("over its version budget"), "{e}");
+        }
+    }
+
+    /// KuraFS 6M-1b: the pin adds one file to the boot module and no program. The shipped
+    /// boot module packed with its pin holds exactly what it holds without it, and
+    /// `etc/install.pin`; its programs are still the early ten (phase 10 stage 4, R94:
+    /// `init`, `nsd`, `supervisor`, `devd`, `i8042`, `rtc`, `virtio-blk`, `dispd`, `consoled`
+    /// and `kurafsd`) and the rescue set (KuraFS 6J-6), which
+    /// `crate::user`'s `boot_module_is_the_early_set` pins in the program table.
+    #[test]
+    fn the_pin_adds_no_program_to_the_boot_module() {
+        use crate::guest::Guest;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dir = scratch("pin-programs");
+        let pie = dir.join("program");
+        fs::write(&pie, crate::pie::testing::static_pie()).unwrap();
+        let paths = crate::user::ramdisk_paths(Guest::X86, Ramdisk::Normal);
+        let programs: Vec<(&str, PathBuf)> = paths.iter().map(|&p| (p, pie.clone())).collect();
+        let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
+        let sys = sys_files_for(&[], &made_sys_files(&root).unwrap(), None, Guest::X86).unwrap();
+        let pack = |holds| {
+            let (initrd, _) = boot_module(
+                &root,
+                &programs,
+                Ramdisk::Normal,
+                false,
+                &made,
+                Guest::X86,
+                sys.clone(),
+                vec![],
+                holds,
+            )
+            .unwrap();
+            ramdisk_entries(&initrd)
+        };
+        let (pinned, plain) = (pack(true), pack(false));
+        let mut added: Vec<&(String, Vec<u8>)> =
+            pinned.iter().filter(|e| !plain.contains(e)).collect();
+        assert_eq!(
+            added.len(),
+            1,
+            "{:?}",
+            added.iter().map(|e| &e.0).collect::<Vec<_>>()
+        );
+        let (path, bytes) = added.pop().unwrap();
+        assert_eq!(path, sumi_install::PIN_PATH);
+        assert!(sumi_install::Pin::decode(bytes).is_ok());
+        assert!(plain.iter().all(|e| pinned.contains(e)));
+        let bin = |entries: &[(String, Vec<u8>)]| {
+            let mut names: Vec<String> = entries
+                .iter()
+                .filter_map(|(p, _)| p.strip_prefix("bin/"))
+                .map(String::from)
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        let names = bin(&pinned);
+        assert_eq!(names, bin(&plain));
+        let early = [
+            "init",
+            "nsd",
+            "supervisor",
+            "devd",
+            "i8042",
+            "rtc",
+            "virtio-blk",
+            "dispd",
+            "consoled",
+            "kurafsd",
+        ];
+        for name in early.iter().chain(&crate::user::RESCUE_SET) {
+            assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+        }
+        // A VirtIO GPU build adds its driver.
+        assert_eq!(
+            names.len(),
+            15 + usize::from(crate::gpu::enabled()),
+            "{names:?}"
         );
     }
 

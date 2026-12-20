@@ -2447,6 +2447,10 @@ const ROOT_FRAMES_FLOOR: u64 = 92_000;
 /// measurement is above or far below this, set the floor to it less the same margin.
 const DOOM_ROOT_FRAMES_FLOOR: u64 = 90_600;
 
+/// What `checker` logs once it has read the boot module's installation pin with the strict
+/// reader (KuraFS 6M-1b; user-std/checker): the architecture's name follows.
+const INSTALL_PIN_PARSES: &str = "install pin parses: arch ";
+
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
 /// (`user/testconf/accounts`: root, `test`, `guest` and Fude's `shelltest`, which the fude
 /// boots log in, [`FUDE_BOOTS`]), `kurafsd` makes their homes (`ramfsd` serves `/tmp`), and
@@ -2521,6 +2525,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Seen {
         tag: "init",
         text: LOGIN_SECOND_STAGE,
+    },
+    // KuraFS 6M-1b (invariant K-R1): the boot module carries its installation pin, and
+    // `checker` reads it with the strict reader (a missing or malformed pin logs `FAILED`).
+    qemu::Step::Seen {
+        tag: "checker",
+        text: INSTALL_PIN_PARSES,
     },
     // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24),
     // on Kura since phase 10 stage 3 (Task 10); `ramfsd` keeps `/tmp`.

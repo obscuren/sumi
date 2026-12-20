@@ -230,7 +230,11 @@ content and the ESP stays with xtask (Q16). Increment 6M-1 defines the
 format and the check in the `no_std` crate
 [`sumi-install`](../../../crates/sumi-install/src/lib.rs) and builds them
 from the `sys` file list in [xtask](../../../xtask/src/install.rs)
-(invariant K-R1).
+(invariant K-R1). Increment 6M-1b packs the pin into the boot module of
+every build that holds `sys` on Kura, once that `sys` is final
+([`boot_module`](../../../xtask/src/image.rs)). Status: host-tested; the
+guest check (`checker` reads `/boot/etc/install.pin` strictly in the login
+boot) is written and queued for a guest run, not run.
 
 * **Layout.** The volume `install` holds the manifest at `manifest` and
   each entry's bytes at `sys/<path>`. Nothing else on the media is read.
@@ -252,8 +256,10 @@ from the `sys` file list in [xtask](../../../xtask/src/install.rs)
   digest is BLAKE3 keyed with `org.sumi.install.content.v1` over a file's
   bytes. BLAKE3 is the hash the pool's own checksums use; the keys keep the
   two digests apart.
-* **Pin.** The boot module is to carry `etc/install.pin` (6M-1b), three
-  lines each ended by a newline: `sumi install pin 1`, `arch
+* **Pin.** The boot module carries `etc/install.pin` (6M-1b), made from
+  the manifest of the build's final `sys` (test files an image adds
+  included, the system manifest `etc/system` too), three lines each ended
+  by a newline: `sumi install pin 1`, `arch
   <x86_64|aarch64>` and `manifest <64 lowercase hex digits>`. Any other form
   is refused.
 * **Verification.** Refuse a manifest over 4 MiB unread. Compare its digest
@@ -263,8 +269,7 @@ from the `sys` file list in [xtask](../../../xtask/src/install.rs)
   is not the pin's. Before writing a file, check its length against its
   entry, then its digest; content may be hashed as it streams. Refuse
   missing, corrupt and wrong-architecture media before any write.
-* **Still to build.** The pin in the boot module (6M-1b, with `sys` final
-  before the ramdisk is packed); writing media, reading it in the rescue
+* **Still to build.** Writing media, reading it in the rescue
   system, staging and selection (6M-4 for a preserving reinstall, 6M-5 for
   erase-and-install). Payload compatibility is not built either, and the
   manifest carries no field for it beyond its format version: before a

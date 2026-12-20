@@ -159,6 +159,7 @@ name = "checker"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-install",
  "sumi-proto",
  "sumi-rt",
 ]
@@ -845,6 +846,13 @@ version = "0.1.0"
 dependencies = [
  "sumi-abi",
  "sumi-proto",
+]
+
+[[package]]
+name = "sumi-install"
+version = "0.1.0"
+dependencies = [
+ "blake3",
 ]
 
 [[package]]

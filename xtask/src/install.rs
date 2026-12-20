@@ -1,17 +1,11 @@
 //! Trusted installation media (KuraFS stage 6, increment 6M-1; owner rulings Q14-Q16 of
 //! 2026-12-19): the manifest of a build's sealed system content, made from the very file list
 //! [`crate::kura::sync_sys`] writes into the volume `sys` ([`crate::image::Image::sys`]), and
-//! the pin the build's boot module is to carry ([`sumi_install::PIN_PATH`]).
+//! the pin the build's boot module carries ([`sumi_install::PIN_PATH`]).
 //!
-//! Nothing here writes a disk or an image yet: putting the pin into the boot module (a made
-//! file of the ramdisk, after `sys` is final) and writing media are later increments.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "6M-1 builds the pure pieces; 6M-1b puts the pin into the boot module"
-    )
-)]
+//! Since 6M-1b the image build packs the pin into the boot module, as a made file of the
+//! ramdisk, once `sys` is final ([`crate::image::install_manifest`]); writing media is a later
+//! increment (6M-4).
 
 use sumi_install::{Arch, Entry, Identity, Manifest};
 
