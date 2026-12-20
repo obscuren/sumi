@@ -6576,9 +6576,10 @@ No format freeze follows from closure.
 
 ## Moved to Stage 7
 
-2026-12-20. The owner ruled that Stage 6 stops after 6K-6a: "finish
-what's in flight… nearing credit limits". What follows moves to Stage 7,
-each piece as planned above unless it says otherwise.
+2026-12-20. The owner ruled that Stage 6 stops after 6K-6a: "Finish
+what's in flight right now. We are nearing credit limits too". What
+follows moves to Stage 7, each piece as planned above unless it says
+otherwise.
 
 - **6K-6b: the run.** Run, Poll and Cancel on the export connection, the
   worker over a second read-only pool, the `Watch`. Fold in the round-3
@@ -6605,7 +6606,18 @@ each piece as planned above unless it says otherwise.
   no constant names the largest request. 6M-3b-2's: `Cause::text` for
   `explain` in docs/invariants.md (~1860); the `dispd` test's doc at
   login.rs:631; K-R7's Checked-by misses two tests; the paused "asked" log
-  is untested; the `replay` doc at qemu.rs:1020.
+  is untested; the `replay` doc at qemu.rs:1020; the `dispd` tripwire in
+  `the_first_boot_scripts_take_only_their_own_logs` covers only
+  Expect/Seen/Await steps; the second and cut first-boot scripts can lose
+  the typed name if `accountd` has not answered `SETUP_STATE` within the
+  2 s pause (the console pauses on `WAITING` and flushes the line).
+  6K-6a's verifier: `select_public` takes a folder as reachable because
+  the console's own lookup reached it (rescue.rs:687), so public files
+  under a folder above that only uid or gid 90 may search (not `o+x`)
+  would be exported — the public-only claims (K-E3, the spec's 6K-6a
+  status) hold with that qualification until it is fixed; `ExportAsk::read`'s
+  header-status check is untested; no `select_public` test for set-id,
+  sticky or symlink entries; no known-answer vector pins `job_id`.
 - **Known failing host tests, to investigate:** `sumi-kurafs`
   `list_splits_shared_subtrees_and_sparse_rewrites`,
   `service_wipes_do_not_cross_the_saved_volume_boundary`,
@@ -6619,12 +6631,18 @@ each piece as planned above unless it says otherwise.
   `normal-firstboot`, `normal-firstboot-cut`, `rescue-export`,
   `rescue-export-pool`, the 6G-R boots' re-runs, `normal-noaccounts` and
   the x86 suite; and the Sumi-only mutants listed as owed in 6M-3 and
-  6K-6a.
+  6K-6a. The Stage 6 checks were host tests and guest `cargo check` builds
+  only; no boot ran.
 - **Owner questions open, each with its default in force:** G1 (the
   graphical recovery gap) and H1; 6J-7 Q12; the administrator-read
   password; the write window (6J-7 ruling 1); 6K-4b's cross-kind fix on
   ordinary pools; 6M-3 Q1 (`kura-image` first-boot by default; default
   no) and Q2 (a password minimum; default none); 6K-1 Q1 (the 5 s rescue
-  wait with no export disk; default accepted); 6K-6 Q1–Q4. Rulings the
+  wait with no export disk; default accepted); 6K-6 Q1–Q4 (public files
+  only; the K-R4/K-R5 amendment; Cancel only; the derived job id). The
+  defaults of the others are recorded where each question is asked
+  above (G1/H1 with 6G-R; Q12, the write window and the
+  administrator-read password, `ADMIN_READS`, with 6J-7; the cross-kind
+  fix with 6K-4b). Rulings the
   owner has not seen: 6K-1b choices 1–11, the 6M-3 choices and rulings
   20–32, and 6K-6a's 13 choices.
