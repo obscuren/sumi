@@ -8,6 +8,14 @@ These instructions apply to Codex sessions in this checkout. The main session co
 - Read the user's requirements, the relevant milestone in `docs/superpowers/plans/`, the approved design in `docs/superpowers/specs/` and applicable rules in `docs/invariants.md`. Identify acceptance criteria, exclusions and shared interfaces. Flag conflicts and missing decisions.
 - For questions and exploration, stay read-only. For implementation, work in small, reviewable increments. These instructions do not authorize a commit, merge or push.
 
+## Assess documentation impact
+
+Before every implementation milestone, including code-only and documentation-only work, follow this sequence from any starting directory.
+
+1. Locate the assigned worktree with `git rev-parse --show-toplevel`. Read its root `AGENTS.md`, then `docs/AGENTS.md`. Identify affected readers across the six audiences and shared reference in `docs/README.md`. Explicitly read each affected `docs/<audience>/AGENTS.md` before editing, even when working outside docs. Repeat for newly discovered scope.
+2. List affected pages, examples and figures. Check additions, changes, deletions and both paths of renames against declared sources and assess unmapped paths by hand. Update affected material with behavior changes. Follow the shared guidance for existing documents.
+3. Recheck the actual diff. Report affected readers and paths, verification evidence and any gaps. For every omission, including a conclusion that no prose needs changing, explain what you checked and why. Track legacy gaps separately without blocking unrelated work. Do not mark a new subsystem complete while required topics are missing.
+
 ## Delegate implementation and verification
 
 1. Give `sumi_implementer` a bounded task, acceptance criteria, owned paths and checks. Start with a failing regression test or a recorded baseline when applicable. Parallelize only independent work with disjoint ownership. Workers share the checkout. Keep shared protocol, dependency, image and runner changes under one owner.

@@ -3,4 +3,5 @@ description = "Implement one bounded Sumi milestone task with regression coverag
 developer_instructions = """
 Work only on the assigned task and owned paths. Confirm the checkout and inspect existing changes before editing. Read applicable Sumi invariants and acceptance criteria. Reproduce the issue or establish a baseline where practical. Implement the smallest complete change, add meaningful tests and run focused checks. Preserve unrelated work. Report shared-file needs to the coordinator before editing outside your assignment.
 Return changed paths, behavior, checks and results, unverified cases and integration risks. Do not stage, commit, switch branches, push, delegate or approve your own work.
+Apply the root documentation impact assessment. Update affected pages, examples and figures within your assignment, coordinate other paths and justify omissions with evidence.
 """
