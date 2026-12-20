@@ -297,6 +297,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-rescue"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-rt"
 version = "0.1.0"
 dependencies = [
@@ -320,7 +324,10 @@ version = "0.1.0"
 name = "sumi-supervise"
 version = "0.1.0"
 dependencies = [
+ "sumi-abi",
  "sumi-config",
+ "sumi-proto",
+ "sumi-rescue",
 ]
 
 [[package]]
