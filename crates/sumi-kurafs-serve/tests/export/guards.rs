@@ -361,6 +361,26 @@ fn a_file_whose_rename_fails_takes_its_staging_file_with_it() {
 }
 
 #[test]
+fn an_unexpected_answer_stops_the_job_as_a_loss() {
+    // A destination answering what the export never expects of it (Kura: `NotEmpty`, `Busy`,
+    // `Invalid`) stops the job: nothing more is written, and what was renamed is unconfirmed.
+    let (mut src, sels) = world(&[("a.txt", pattern(1, 300)), ("b", pattern(2, 100))]);
+    let j = job(sels);
+    let mut dev = fresh();
+    let r = spy_export(&mut dev, &mut src, &j, |s| {
+        s.fail_rename = Some(("a.txt", export::DestFault::Unexpected))
+    });
+    assert_eq!(
+        r.stopped,
+        Some(Stop::DestinationLost(export::DestFault::Unexpected))
+    );
+    assert!(
+        r.files.iter().all(|f| f.outcome != Outcome::Exported),
+        "{r:#?}"
+    );
+}
+
+#[test]
 fn no_room_for_the_batch_record_takes_the_batch_back() {
     let (mut src, sels) = world(&[("a", pattern(1, 300)), ("b", pattern(2, 100))]);
     let j = job(sels);

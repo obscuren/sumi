@@ -40,7 +40,7 @@ use sumi_kurafs::{BLOCK, Disk, DiskError};
 use sumi_tz::Rule;
 
 use super::admit::Layout;
-use super::dest::{DestEntry, DestFault, Destination, Fidelity};
+use super::dest::{DestEntry, DestFault, Destination, Fidelity, NewFile};
 
 const SECTOR: u64 = sumi_fat::SECTOR as u64;
 
@@ -53,7 +53,9 @@ const BASIC_DATA_TYPE: [u8; 16] = [
 /// Why a device cannot be the export disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenRefusal {
-    /// It holds a Kura pool (installation media is one): never written by an export.
+    /// It holds a Kura pool (installation media is one). [`FatDestination`] never writes one;
+    /// admission ([`super::inspect`]) then asks whether it is a Kura export disk
+    /// ([`super::KuraDestination`]), and refuses it with this when it is not.
     KuraPool,
     /// No FAT32 volume on it. Nothing is ever formatted.
     NotFat32,
@@ -82,8 +84,10 @@ impl OpenRefusal {
     pub fn message(&self) -> &'static str {
         match self {
             OpenRefusal::KuraPool => {
-                "This disk holds a Kura pool (a system disk or installation media). An export \
-                 never writes to one: choose another disk."
+                "This disk holds a Kura pool that is not an export disk (a system disk, \
+                 installation media, another pool, or one that does not open). An export \
+                 writes to a Kura pool only when it holds one volume, named export, and \
+                 nothing else: choose another disk."
             }
             OpenRefusal::NotFat32 => {
                 "No FAT32 volume was found on this disk. Recovery never formats a disk: format \
@@ -505,6 +509,7 @@ impl<Dv: Device> Destination for FatDestination<Dv> {
             local_time: true,
             max_file: sumi_fat::MAX_FILE_SIZE,
             max_name: sumi_fat::MAX_NAME_UNITS,
+            name_bytes: false,
         }
     }
 
@@ -575,9 +580,9 @@ impl<Dv: Device> Destination for FatDestination<Dv> {
         &mut self,
         dir: Self::Dir,
         name: &str,
-        mtime_ns: u64,
+        new: NewFile,
     ) -> Result<Self::Writer, DestFault> {
-        let t = self.times(mtime_ns);
+        let t = self.times(new.mtime_ns);
         let r = self.vol.create_file(dir, name, t);
         self.seen(r)
     }

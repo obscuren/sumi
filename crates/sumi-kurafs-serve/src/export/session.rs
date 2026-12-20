@@ -25,7 +25,11 @@
 //!   ([`FatDestination::open_to_check`], [`super::Access::Check`]); opening the volume probes
 //!   it again and refuses a Kura pool or, for writing, a dirty volume. It goes to
 //!   [`super::prepare`] or [`super::check`], then to [`super::execute_watched`].
-//!   ([`Session::open_device`] gives the [`Guarded`] device alone.)
+//!   ([`Session::open_device`] gives the [`Guarded`] device alone.) A Kura export disk
+//!   ([`super::Format::Kura`], 6K-4b, K-E4) is opened with [`Session::open_kura`] instead: a
+//!   [`super::KuraDestination`] over the same [`Guarded`] device, its pool found and checked
+//!   again (a pool that is no longer an export disk, found elsewhere or of another UUID is
+//!   [`Stale::Changed`]); each call refuses the other format ([`SessionError::Format`]).
 //! - **Done.** The destination was closed or dropped (the engine closes it at the end of a
 //!   run): the device is released. Another export needs a new admission.
 //! - **Stale.** The device stopped being the confirmed disk, at the open (its identity read
@@ -92,8 +96,11 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use sumi_fat::{Device, DeviceError};
 use sumi_tz::Rule;
 
-use super::admit::{Access, AdmitRefusal, Candidate, Consent, Context, Identity, identity_digest};
+use super::admit::{
+    Access, AdmitRefusal, Candidate, Consent, Context, Format, Identity, identity_digest,
+};
 use super::fat::{FatDestination, OpenRefusal};
+use super::kura::{ExportOwner, KuraDestination};
 
 /// Where a session stands (module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +146,10 @@ pub enum SessionError {
     Expired,
     /// The disk is not the confirmed one any more.
     Stale(Stale),
+    /// The disk is of the other format: [`Session::open`] gives a FAT32 destination and
+    /// [`Session::open_kura`] a Kura one ([`Identity::format`]). Nothing was read; the session
+    /// is as it was.
+    Format,
 }
 
 const ADMITTED: u8 = 0;
@@ -300,7 +311,8 @@ impl<Dv: Device> Session<Dv> {
             });
         };
         let id = &self.identity;
-        let why = match identity_digest(&mut dev, &id.node, id.layout, id.offset, id.len) {
+        let why = match identity_digest(&mut dev, &id.node, id.format, id.layout, id.offset, id.len)
+        {
             Ok(d) if d == id.digest => None,
             Ok(_) => Some(Stale::Changed),
             Err(e) => Some(stale_for(e)),
@@ -332,6 +344,9 @@ impl<Dv: Device> Session<Dv> {
         zone: Rule,
         now_ns: u64,
     ) -> Result<FatDestination<Guarded<Dv>>, SessionError> {
+        if self.identity.format != Format::Fat32 {
+            return Err(SessionError::Format);
+        }
         let guarded = self.open_device(now_ns)?;
         let r = match self.access {
             Access::Write => FatDestination::open(guarded, zone),
@@ -344,6 +359,40 @@ impl<Dv: Device> Session<Dv> {
             Ok(_) => Stale::Changed,
             Err(OpenRefusal::Device(e)) => stale_for(e),
             // Admission opened it this way: any refusal now is a disk that changed.
+            Err(_) => Stale::Changed,
+        };
+        self.shared.stale(why);
+        Err(SessionError::Stale(why))
+    }
+
+    /// Gives the session's one destination on a Kura export disk (6K-4b, invariant K-E4):
+    /// [`Session::open_device`], then the pool on it, which is found and checked again
+    /// ([`KuraDestination::open`], or [`KuraDestination::open_to_check`] for a check session).
+    /// What the export makes for itself belongs to `ours`; `now_ns` is the time of every
+    /// change and commit. Reads only (the pool's writable open may settle what its last
+    /// session left, through the guarded device). A pool that no longer opens as admitted (not
+    /// an export disk any more, found elsewhere, another pool's UUID, or one this build cannot
+    /// write) is [`Stale::Changed`]; a device error there is [`Stale::Lost`] or
+    /// [`Stale::Unconfirmed`].
+    pub fn open_kura(
+        &mut self,
+        ours: ExportOwner,
+        now_ns: u64,
+    ) -> Result<KuraDestination<Guarded<Dv>>, SessionError> {
+        if self.identity.format != Format::Kura {
+            return Err(SessionError::Format);
+        }
+        let guarded = self.open_device(now_ns)?;
+        let r = match self.access {
+            Access::Write => KuraDestination::open(guarded, ours, now_ns),
+            Access::Check => KuraDestination::open_to_check(guarded, ours, now_ns),
+        };
+        let id = &self.identity;
+        let admitted = (id.offset, id.len, id.layout);
+        let why = match r {
+            Ok(d) if d.placed() == admitted && d.uuid() == id.pool => return Ok(d),
+            Ok(_) => Stale::Changed,
+            Err(OpenRefusal::Device(e)) => stale_for(e),
             Err(_) => Stale::Changed,
         };
         self.shared.stale(why);
@@ -386,7 +435,14 @@ impl<Dv: Device> Guarded<Dv> {
     fn revalidate(&mut self) -> Result<(), DeviceError> {
         self.shared.checks.fetch_add(1, Ordering::Relaxed);
         let id = &self.identity;
-        match identity_digest(&mut self.dev, &id.node, id.layout, id.offset, id.len) {
+        match identity_digest(
+            &mut self.dev,
+            &id.node,
+            id.format,
+            id.layout,
+            id.offset,
+            id.len,
+        ) {
             Ok(d) if d == id.digest => Ok(()),
             Ok(_) => {
                 self.shared.stale(Stale::Changed);
@@ -524,7 +580,7 @@ impl<Dv: Device> Sessions<Dv> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::export::admit::Layout;
+    use crate::export::admit::{Format, Layout};
     use alloc::vec;
     use alloc::vec::Vec;
     use core::cell::RefCell;
@@ -588,7 +644,8 @@ mod tests {
     fn guard(m: &Mem, offset: u64, write: bool) -> (Guarded<Mem>, Arc<Shared>) {
         let mut d = m.clone();
         let len = d.size() - offset;
-        let digest = identity_digest(&mut d, "/dev/blk1", Layout::Mbr, offset, len).unwrap();
+        let digest =
+            identity_digest(&mut d, "/dev/blk1", Format::Fat32, Layout::Mbr, offset, len).unwrap();
         let shared = Arc::new(Shared::default());
         shared.state.store(OPEN, Ordering::Release);
         shared.held.store(true, Ordering::Release);
@@ -597,11 +654,13 @@ mod tests {
             identity: Identity {
                 node: "/dev/blk1".into(),
                 size: m.size(),
+                format: Format::Fat32,
                 layout: Layout::Mbr,
                 offset,
                 len,
                 volume_id: 0,
                 label: [b' '; 11],
+                pool: [0; 16],
                 digest,
             },
             write,

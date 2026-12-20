@@ -13,13 +13,17 @@
 //!    volume `sumi-fat` cannot use, and a volume whose FAT copies disagree (owner ruling
 //!    2026-12-19: never opened, not even to read; export again). A Kura label carrying the
 //!    source pool's UUID is the pool's own disk reached through another node (an alias of
-//!    it): [`AdmitRefusal::SourceDisk`]. Any other Kura pool is [`OpenRefusal::KuraPool`]:
-//!    installation media is a Kura pool on `blk1` with the volume `install` (Q15), so it is
-//!    told apart from an export disk by the Kura label or GPT Kura partition the probe finds
-//!    before it looks for FAT at all; it is never opened further, as refusing it needs no
-//!    more. A dirty volume, or one with disk errors recorded, whose copies agree is admitted
-//!    for checking only ([`Access::Check`]). The answer is a [`Candidate`]: the disk's
-//!    [`Identity`], with the alias the operator is shown ([`Identity::alias`]).
+//!    it): [`AdmitRefusal::SourceDisk`]. Any other Kura pool is a Kura export disk
+//!    ([`Format::Kura`], 6K-4b, K-E4) only when it is shown to be one: its pool, raw on the
+//!    whole device or the only partition of a GPT, opens read-only and holds exactly one
+//!    live volume, a file volume `export` (a home being removed counts), no system, and no
+//!    installation record or one naming no default system, trial or provisioning (module
+//!    docs of `super::kura`); else it is [`OpenRefusal::KuraPool`]. Installation media is a
+//!    Kura pool on `blk1` with the volume `install` (Q15), so it fails that rule, and so
+//!    does every system disk. A dirty volume, or one with disk errors recorded, whose
+//!    copies agree is admitted for checking only ([`Access::Check`]). The answer is a
+//!    [`Candidate`]: the disk's [`Identity`], with the alias the operator is shown
+//!    ([`Identity::alias`]).
 //! 2. The operator is shown [`Identity::describe`] and confirms; that confirmation is a
 //!    [`Consent`], made from the identity shown and the access asked
 //!    ([`Consent::confirmed`]). It names the identity's digest, not the device: a consent
@@ -50,15 +54,20 @@
 //!
 //! # Identity
 //!
-//! [`Identity::digest`] is BLAKE3 in derive-key mode ([`IDENTITY_CONTEXT`]) over the node
-//! name, the device size, the layout, the volume's byte range, sector 0, sector 1 when the
-//! volume does not start at byte 0 (a GPT header, or the gap after an MBR), and the volume's
-//! boot sector. `sumi-fat` never writes any of these (it writes FATs, FSInfo, directories and
-//! clusters), so an export leaves the identity as it found it, and any change to them is a
-//! changed disk. Two disks whose identity sectors are equal byte for byte (a `dd` copy, or
-//! the same disk changed elsewhere) are the same disk to admission; inside a session the
-//! exclusive write connection, which the driver is to end on a detach, is the guard against
-//! a swap that keeps them (module docs of [`super::session`]).
+//! [`Identity::digest`] is BLAKE3 in derive-key mode ([`IDENTITY_CONTEXT`]) over the node name, the
+//! device size, the format ([`Format`]), the layout, the volume's byte range, sector 0, sector 1
+//! when the volume does not start at byte 0 (a GPT header, or the gap after an MBR), and the
+//! volume's boot sector. `sumi-fat` never writes any of these (it writes FATs, FSInfo, directories
+//! and clusters), so an export leaves the identity as it found it, and any change to them is a
+//! changed disk. Two disks whose identity sectors are equal byte for byte (a `dd` copy, or the same
+//! disk changed elsewhere) are the same disk to admission; inside a session the exclusive write
+//! connection, which the driver is to end on a detach, is the guard against a swap that keeps them
+//! (module docs of [`super::session`]).
+//!
+//! On a Kura export disk the "volume's boot sector" is the first sector of the pool's label
+//! (its magic, UUID, size and creation time), and on a GPT sector 1 is the GPT header. The
+//! Kura engine writes its label only when the pool is formatted, and an export writes only
+//! inside the pool's range, so a Kura export leaves the identity as it found it too.
 
 use alloc::format;
 use alloc::string::String;
@@ -86,15 +95,25 @@ pub const CONSENT_TTL_NS: u64 = 120_000_000_000;
 
 const SECTOR: u64 = sumi_fat::SECTOR as u64;
 
-/// Where the FAT32 volume lies on the device.
+/// Where the volume (FAT32) or pool (Kura) lies on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
-    /// The whole device is the volume.
+    /// The whole device is the volume or pool.
     Whole,
-    /// The one FAT32 partition of an MBR.
+    /// The one FAT32 partition of an MBR (FAT only).
     Mbr,
-    /// The one basic data partition of a GPT.
+    /// The one basic data partition of a GPT (FAT), or a GPT's only partition, of the Kura
+    /// type (Kura).
     Gpt,
+}
+
+/// What an export disk holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// A FAT32 volume ([`super::FatDestination`]).
+    Fat32,
+    /// A Kura pool holding one volume, `export` ([`super::KuraDestination`], 6K-4b).
+    Kura,
 }
 
 /// What a disk is, as admission saw it (module docs).
@@ -104,20 +123,25 @@ pub struct Identity {
     pub node: String,
     /// The device's size in bytes.
     pub size: u64,
+    pub format: Format,
     pub layout: Layout,
-    /// The volume's byte range on the device.
+    /// The volume's (or pool's) byte range on the device.
     pub offset: u64,
     pub len: u64,
-    /// The volume serial number and label from its boot sector.
+    /// FAT: the volume serial number and label from its boot sector. Kura: the first four
+    /// bytes of the pool's UUID (big-endian) and the volume's name, `export`.
     pub volume_id: u32,
     pub label: [u8; 11],
+    /// Kura: the pool's UUID (zero for FAT).
+    pub pool: [u8; 16],
     /// Binds everything above and the identity sectors (module docs).
     pub digest: [u8; 32],
 }
 
 impl Identity {
     /// The short name the operator is shown and may be asked to type: the volume serial as
-    /// other systems show it (`7C42-A891`). Not unique across disks; the digest is what binds.
+    /// other systems show it (`7C42-A891`), or a Kura pool's UUID's first four bytes in the
+    /// same form. Not unique across disks; the digest is what binds.
     pub fn alias(&self) -> String {
         format!(
             "{:04X}-{:04X}",
@@ -160,12 +184,21 @@ impl Identity {
             Layout::Mbr => "an MBR partition",
             Layout::Gpt => "a GPT partition",
         };
-        format!(
-            "FAT32 volume {name}, serial {}, {} on {} ({place}).",
-            self.alias(),
-            size_text(self.len),
-            self.node
-        )
+        match self.format {
+            Format::Fat32 => format!(
+                "FAT32 volume {name}, serial {}, {} on {} ({place}).",
+                self.alias(),
+                size_text(self.len),
+                self.node
+            ),
+            Format::Kura => format!(
+                "Kura export pool {}, volume {name}, {} on {} ({place}); files keep their \
+                 owners and permissions.",
+                self.alias(),
+                size_text(self.len),
+                self.node
+            ),
+        }
     }
 }
 
@@ -387,34 +420,78 @@ fn inspect_device<Dv: Device>(
     if node != EXPORT_NODE {
         return Err(AdmitRefusal::NotExportDisk);
     }
-    let (access, check, info, placed) = match FatDestination::open(&mut *dev, Rule::UTC) {
-        Ok(d) => (Access::Write, None, d.info(), d.placed()),
+    // (access, why check-only, format, volume id, label, pool UUID, placement)
+    let seen = match FatDestination::open(&mut *dev, Rule::UTC) {
+        Ok(d) => {
+            let i = d.info();
+            (
+                Access::Write,
+                None,
+                Format::Fat32,
+                i.volume_id,
+                i.label,
+                [0; 16],
+                d.placed(),
+            )
+        }
         Err(OpenRefusal::NeedsCheck(r)) => {
             let d = FatDestination::open_to_check(&mut *dev, Rule::UTC)
                 .map_err(AdmitRefusal::Volume)?;
-            (Access::Check, Some(r), d.info(), d.placed())
+            let i = d.info();
+            (
+                Access::Check,
+                Some(r),
+                Format::Fat32,
+                i.volume_id,
+                i.label,
+                [0; 16],
+                d.placed(),
+            )
         }
         Err(OpenRefusal::KuraPool) => {
-            return Err(match holds_pool(dev, &ctx.source_pool) {
-                Ok(true) => AdmitRefusal::SourceDisk,
-                Ok(false) => AdmitRefusal::Volume(OpenRefusal::KuraPool),
-                Err(e) => AdmitRefusal::Volume(OpenRefusal::Device(e)),
-            });
+            match holds_pool(dev, &ctx.source_pool) {
+                Ok(true) => return Err(AdmitRefusal::SourceDisk),
+                Ok(false) => {}
+                Err(e) => return Err(AdmitRefusal::Volume(OpenRefusal::Device(e))),
+            }
+            // Any other Kura pool is refused unless it is shown to be an export disk
+            // (installation media and system disks are not: `super::kura` module docs).
+            let k = super::kura::inspect(&mut *dev).map_err(AdmitRefusal::Volume)?;
+            let [a, b, c, d, ..] = k.uuid;
+            let mut label = [b' '; 11];
+            let name = super::kura::EXPORT_VOLUME.as_bytes();
+            label
+                .get_mut(..name.len())
+                .ok_or(AdmitRefusal::Volume(OpenRefusal::KuraPool))?
+                .copy_from_slice(name);
+            let id = u32::from_be_bytes([a, b, c, d]);
+            (
+                Access::Write,
+                None,
+                Format::Kura,
+                id,
+                label,
+                k.uuid,
+                k.placed,
+            )
         }
         Err(e) => return Err(AdmitRefusal::Volume(e)),
     };
+    let (access, check, format, volume_id, label, pool, placed) = seen;
     let (offset, len, layout) = placed;
-    let digest = identity_digest(dev, node, layout, offset, len)
+    let digest = identity_digest(dev, node, format, layout, offset, len)
         .map_err(|e| AdmitRefusal::Volume(OpenRefusal::Device(e)))?;
     Ok(Candidate {
         identity: Identity {
             node: String::from(node),
             size: dev.size(),
+            format,
             layout,
             offset,
             len,
-            volume_id: info.volume_id,
-            label: info.label,
+            volume_id,
+            label,
+            pool,
             digest,
         },
         access,
@@ -427,6 +504,7 @@ fn inspect_device<Dv: Device>(
 pub(crate) fn identity_digest<Dv: Device>(
     dev: &mut Dv,
     node: &str,
+    format: Format,
     layout: Layout,
     offset: u64,
     len: u64,
@@ -435,6 +513,10 @@ pub(crate) fn identity_digest<Dv: Device>(
     h.update(&(node.len() as u64).to_le_bytes());
     h.update(node.as_bytes());
     h.update(&dev.size().to_le_bytes());
+    h.update(&[match format {
+        Format::Fat32 => 0,
+        Format::Kura => 1,
+    }]);
     h.update(&[match layout {
         Layout::Whole => 0,
         Layout::Mbr => 1,

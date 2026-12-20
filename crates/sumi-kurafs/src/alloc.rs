@@ -42,9 +42,32 @@
 //! removal) only if it does not fit at all. Refused: `NoSpace`, nothing changed.
 //!
 //! A refusal also raises the **pressure** of each kind that is short of room even with nothing
-//! reserved but the next commit's reserve (what the calls since the last commit hold comes back
-//! at that commit by itself) and that has blocks pending release ([`Alloc::take_pressure`]): the
-//! next commit shortens the keep (pool.rs "Pressure", R18).
+//! reserved but the next commit's reserve (what the calls since the last commit hold comes back at
+//! that commit by itself) and that has blocks pending release ([`Alloc::take_pressure`]): the next
+//! commit shortens the keep (pool.rs "Pressure", R18). That is all on an ordinary pool.
+//!
+//! A pool that **gives history for room** ([`Alloc::give_history_for_room`]; only a Kura export
+//! destination opts in, KuraFS 6K-4b) is pressed in two more cases. When no short kind has blocks
+//! pending but the call (`Normal` or `Freeing`) would fit with what a keep shortened to the four
+//! newest roots frees ([`Alloc::freed`] up to `keep_floor`: a chunk whose every block is pending
+//! comes back as places, the rest add to their chunk's kind), the kinds holding those blocks are
+//! pressed instead: the kinds share the unplaced chunk places, so metadata pending release can
+//! hold the room of file data, and a deleted SINGLE file's chunks the room of DUP data. And its
+//! writer can press at will (`Pool::press_keep`, through [`Alloc::press`]).
+//!
+//! # Room
+//!
+//! [`Alloc::room_for`] answers, for a caller that plans (the export destination), the most one
+//! `Normal` call could take of one kind of file data, and of metadata, in logical blocks. It
+//! asks the reservation rule itself ([`Alloc::short`], binary search): with what the last
+//! commit holds ([`Alloc::settle`]) and the file data the calls since then reserved set aside
+//! (their metadata reservations come back at the next commit by themselves), the margin and
+//! every kind's floor kept, and as it would be with the blocks pending release at or below the
+//! floor commit `floor` free ([`Alloc::freed`]: what a keep shortened under pressure frees,
+//! pool.rs "Pressure"). A data call carries the metadata its pages need (pool.rs "Space") and
+//! `keep_meta` metadata blocks besides: the kinds share the unplaced chunk places, and a
+//! caller that will need metadata after the data (the next calls, a record) gets a data room
+//! that leaves it. The room moves as the pool's metadata grows; it is an answer for now.
 //!
 //! A whole window of file data is written as one BIG extent only if [`Alloc::big_fits_for`]: a
 //! DATA chunk has the run, or a new DATA chunk leaves room for what is still reserved. Else its
@@ -83,7 +106,7 @@ pub(crate) enum Purpose {
 
 /// Two fully split paths with a new root and descriptor each. For
 /// deeper directory edits volume_need additionally budgets four paths.
-pub(crate) const RESERVE_PER_OP: u64 = 2 * (2 * crate::format::MAX_HEIGHT as u64 + 2);
+pub const RESERVE_PER_OP: u64 = 2 * (2 * crate::format::MAX_HEIGHT as u64 + 2);
 /// Four pairs of paths for pool, chunk, pending and background metadata.
 /// Reserve changed bitmap pages and range batches separately.
 pub(crate) const COMMIT_RESERVE: u64 = 8 * crate::format::MAX_HEIGHT as u64;
@@ -258,6 +281,17 @@ pub(crate) struct Alloc {
     /// pending (R18): the next commit shortens the keep ([`Alloc::take_pressure`]).
     pressure: Kinds,
     refused: bool,
+    /// What a commit itself holds once it is done: `reserved` after its own reservations (the
+    /// bitmap pages the next commit rewrites, R32), `None` until a commit settles it
+    /// ([`Alloc::settle`]); the room leaves it out (module header "Room").
+    settled: Option<Need>,
+    /// Whether the pool gives saved history for room ([`Alloc::give_history_for_room`]): only
+    /// a Kura export destination opts in; every other pool keeps R18's pressure alone.
+    room_first: bool,
+    /// The newest commit a keep shortened to the four newest roots would release up to, as of
+    /// the last commit or open (`None`: no shortening releases anything, or the ring is
+    /// blind); fed by [`Alloc::settle`], used only when `room_first`.
+    keep_floor: Option<u64>,
     /// Blocks allocated since the last commit (less those freed at once), by kind: what the
     /// commit being written has drawn on `reserved`. Every allocation is a commit's.
     drawn: Need,
@@ -275,6 +309,18 @@ pub(crate) struct Alloc {
 pub(crate) struct Kinds {
     pub(crate) meta: bool,
     pub(crate) data: bool,
+}
+
+/// What a shortened keep would free ([`Alloc::freed`]).
+#[derive(Default)]
+struct Freed {
+    /// Blocks in chunks that stay, by kind.
+    free: Need,
+    /// Places of chunks that come back whole.
+    places: u64,
+    /// Whether any of it is metadata, and any file data.
+    meta: bool,
+    data: bool,
 }
 
 /// Keep the profile of a shortage until matching pending blocks have been
@@ -324,6 +370,9 @@ impl Alloc {
             reserved: HELD,
             pressure: Kinds::default(),
             refused: false,
+            settled: None,
+            room_first: false,
+            keep_floor: None,
             drawn: Need::default(),
             batch: false,
             #[cfg(test)]
@@ -875,6 +924,20 @@ impl Alloc {
                 self.pressure.meta |= fresh.meta && self.pending_in(ChunkKind::Meta) > 0;
                 self.pressure.data |= (fresh.data && self.pending_in(ChunkKind::Data) > 0)
                     || (fresh.dup && self.pending_in(ChunkKind::DataDup) > 0);
+                // On a pool that gives history for room (an export disk only): the kinds share
+                // the unplaced chunk places, so blocks of one kind pending release can hold
+                // another kind's room; when the call would fit with what a shortened keep
+                // frees, the kinds holding those blocks are pressed (module header).
+                if self.room_first && fresh.any() && !self.pressure.meta && !self.pressure.data {
+                    let f = self
+                        .keep_floor
+                        .map_or(Freed::default(), |fl| self.freed(fl));
+                    let fits = HELD
+                        .plus(need)
+                        .is_some_and(|r| !self.short_with(r, need, purpose, &f).any());
+                    self.pressure.meta |= fits && f.meta;
+                    self.pressure.data |= fits && f.data;
+                }
             }
             return Err(Error::NoSpace);
         }
@@ -885,7 +948,12 @@ impl Alloc {
     /// The kinds whose room does not hold `r` (outstanding, the call's `need` included), or for
     /// a `Normal` call would hold it with less than the margin left of a kind it needs.
     fn short(&self, r: Need, need: Need, purpose: Purpose) -> Short {
-        let Some(room) = self.rooms(r, None) else {
+        self.short_with(r, need, purpose, &Freed::default())
+    }
+
+    /// [`Alloc::short`] as it would be with the blocks `freed` free.
+    fn short_with(&self, r: Need, need: Need, purpose: Purpose, freed: &Freed) -> Short {
+        let Some(room) = self.rooms_with(r, None, freed) else {
             return Short {
                 dup: true,
                 meta: true,
@@ -931,6 +999,133 @@ impl Alloc {
         }
     }
 
+    /// Room for `Normal` calls (module header "Room"): `(metadata, file data of kind)`, in
+    /// logical blocks. `kind` is `Data` or `DataDup` (anything else answers no data room);
+    /// `floor` the commit at or below which a shortened keep frees what is pending; the data
+    /// room is what is left with `keep_meta` metadata blocks kept besides.
+    pub(crate) fn room_for(
+        &self,
+        kind: ChunkKind,
+        floor: Option<u64>,
+        keep_meta: u64,
+    ) -> (u64, u64) {
+        // The next commit's reserve and the dirty file data stay set aside; the calls' metadata
+        // reservations come back at that commit.
+        let base = Need {
+            meta: self.settled.unwrap_or(HELD).meta.max(HELD.meta),
+            data: self.reserved.data,
+            dup: self.reserved.dup,
+        };
+        let freed = floor.map_or(Freed::default(), |f| self.freed(f));
+        let fits = |need: Need| {
+            base.plus(need).is_some_and(|r| {
+                !self
+                    .short_with(self.outstanding(r), need, Purpose::Normal, &freed)
+                    .any()
+            })
+        };
+        // The most `n` for which `need(n)` fits (it fits less as `n` grows).
+        let most = |need: &dyn Fn(u64) -> Need| {
+            let (mut lo, mut hi) = (0u64, self.map.gross_region_blocks().saturating_add(1));
+            if !fits(need(0)) {
+                return 0;
+            }
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if fits(need(mid)) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let meta = most(&|n| Need {
+            meta: n,
+            data: 0,
+            dup: 0,
+        });
+        // One call writing `n` pages (pool.rs "Space": its metadata too), with `keep_meta`
+        // metadata blocks kept for later calls.
+        let call = |n: u64| {
+            let c = Need::call(n, 0);
+            Need {
+                meta: c.meta.saturating_add(keep_meta),
+                ..c
+            }
+        };
+        let data = match kind {
+            ChunkKind::Data => most(&call),
+            ChunkKind::DataDup => most(&|n| Need {
+                dup: n,
+                data: 0,
+                ..call(n)
+            }),
+            _ => 0,
+        };
+        (meta, data)
+    }
+
+    /// What a keep shortened to `floor` would free: the blocks pending release in commits at
+    /// or below it, in chunks usable for placement. A chunk whose every allocated block is
+    /// among them comes back whole, as places (one for SINGLE data, two for the others), as
+    /// [`Alloc::return_empty_chunks`] would return it: but for the last ordinary chunk of a
+    /// metadata kind, which that keeps (its blocks add to the kind's free blocks instead), as
+    /// do the blocks of every chunk not emptied.
+    fn freed(&self, floor: u64) -> Freed {
+        let cb = self.map.chunk_blocks();
+        let mut by_chunk: BTreeMap<u64, u64> = BTreeMap::new();
+        for (&(_, addr), &blocks) in self.pending.range(..=(floor, u64::MAX)) {
+            let n = by_chunk.entry(addr / cb).or_default();
+            *n = n.saturating_add(u64::from(blocks));
+        }
+        // The chunk return_empty_chunks would keep for each metadata kind: the highest-index
+        // ordinary one emptied, when no ordinary chunk of the kind stays in use.
+        let emptied = |index: &u64| {
+            self.spaces
+                .get(index)
+                .is_some_and(|s| by_chunk.get(index).is_some_and(|&b| b >= s.used))
+        };
+        let kept = |kind: ChunkKind| {
+            let ordinary = || {
+                self.map
+                    .iter()
+                    .filter(move |c| c.kind == kind && !self.map.is_claim(c))
+            };
+            if ordinary().any(|c| !emptied(&c.index)) {
+                None
+            } else {
+                ordinary().map(|c| c.index).max()
+            }
+        };
+        let keep = [kept(ChunkKind::Meta), kept(ChunkKind::System)];
+        let mut f = Freed::default();
+        for (index, blocks) in by_chunk.iter().map(|(&i, &b)| (i, b)) {
+            let Some(s) = self.spaces.get(&index) else {
+                continue;
+            };
+            if !self.usable_for_placement(index) {
+                continue;
+            }
+            if s.kind.is_data() {
+                f.data = true;
+            } else {
+                f.meta = true;
+            }
+            if blocks >= s.used && !keep.contains(&Some(index)) {
+                f.places += if s.kind == ChunkKind::Data { 1 } else { 2 };
+                continue;
+            }
+            let count = match s.kind {
+                ChunkKind::Data => &mut f.free.data,
+                ChunkKind::DataDup => &mut f.free.dup,
+                ChunkKind::Meta | ChunkKind::System => &mut f.free.meta,
+            };
+            *count = count.saturating_add(blocks);
+        }
+        f
+    }
+
     /// Whether a refused reservation raised the pressure since the last call (R18); clears it.
     pub(crate) fn take_pressure(&mut self) -> bool {
         let p = core::mem::take(&mut self.pressure);
@@ -942,10 +1137,21 @@ impl Alloc {
         self.pressure
     }
 
-    /// Tests: raises the metadata pressure as a refused reservation would.
-    #[cfg(test)]
+    /// Raises the metadata pressure as a refused reservation would: the next commit shortens
+    /// the keep. For tests, and for `Pool::press_keep` on a pool that gives history for room.
     pub(crate) fn press(&mut self) {
         self.pressure.meta = true;
+    }
+
+    /// Opts the pool in to giving saved history for room (`Pool::give_history_for_room`):
+    /// the pressure across kinds and `Pool::press_keep` (module header "Reservations").
+    pub(crate) fn give_history_for_room(&mut self) {
+        self.room_first = true;
+    }
+
+    /// Whether the pool gives saved history for room.
+    pub(crate) fn room_first(&self) -> bool {
+        self.room_first
     }
 
     /// Tests: each kind's room left beside what is reserved and not yet drawn (`None` when
@@ -994,6 +1200,16 @@ impl Alloc {
     pub(crate) fn batching(&self) -> bool {
         self.batch
     }
+    /// Records what the commit just done (or the open) holds (`settled`), and the newest
+    /// commit a keep shortened to four roots releases up to (`keep_floor`): called once a
+    /// commit's own reservations are made. Neither decides a reservation on an ordinary pool:
+    /// `settled` feeds only the room ([`Alloc::room_for`]), `keep_floor` only the pressure of
+    /// a pool that gives history for room.
+    pub(crate) fn settle(&mut self, keep_floor: Option<u64>) {
+        self.settled = Some(self.reserved);
+        self.keep_floor = keep_floor;
+    }
+
     pub(crate) fn reset_reserved(&mut self) {
         self.batch = false;
         #[cfg(test)]
@@ -1095,8 +1311,16 @@ impl Alloc {
     /// Room per class, optionally after placing one new chunk for a BIG extent.
     /// Two physical places for DUP buy just one chunk of logical room.
     fn rooms(&self, r: Need, made: Option<ChunkKind>) -> Option<Need> {
+        self.rooms_with(r, made, &Freed::default())
+    }
+
+    /// [`Alloc::rooms`] as it would be with the blocks `freed` free.
+    fn rooms_with(&self, r: Need, made: Option<ChunkKind>, freed: &Freed) -> Option<Need> {
         let cb = self.map.chunk_blocks();
         let mut free = self.free_by_kind();
+        free.meta = free.meta.saturating_add(freed.free.meta);
+        free.data = free.data.saturating_add(freed.free.data);
+        free.dup = free.dup.saturating_add(freed.free.dup);
         if self.emergency {
             // Neither ordinary margins nor an unplaced promise can fund
             // this trial. SYSTEM nodes must fit their existing chunks.
@@ -1114,7 +1338,8 @@ impl Alloc {
             .free_extents()
             .iter()
             .map(|&(a, b)| (b - a) / cb)
-            .sum();
+            .sum::<u64>()
+            .saturating_add(freed.places);
         match made {
             Some(ChunkKind::Data) => {
                 free.data = free.data.checked_add(cb)?;

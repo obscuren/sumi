@@ -5,10 +5,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::damage::{Damage, show_path};
-use super::dest::{DestFault, Destination};
+use super::dest::{DestFault, Destination, FileOwner, NewFile};
 use super::names::{
-    DAMAGE_SUFFIX, FOLDER_SLOTS, MAX_NUMBER, Own, PARTIAL_SUFFIX, numbered, pair_base, record_name,
-    staging_name,
+    DAMAGE_SUFFIX, FOLDER_SLOTS, Limit, MAX_NUMBER, Own, PARTIAL_SUFFIX, numbered, pair_base,
+    record_name, staging_name,
 };
 use super::plan::{DirPlan, Kind, Prepared, lost, soft, staged_ok};
 use super::record::{self, Artifact, MAX_RECORD, Record};
@@ -78,7 +78,14 @@ struct Staged<Dir> {
     /// Its final directory.
     dir: Dir,
     entry: record::Entry,
+    /// The full mode a complete file is published with, when its staging copy was made
+    /// without some of it (its set-id bits; [`Destination::publish`]).
+    keep_mode: Option<u32>,
 }
+
+/// The set-user-id and set-group-id bits: never on a copy that is not yet complete and
+/// verified, nor on a partial copy (the coordinator's direction of 2026-12-20).
+const SET_ID: u32 = 0o6000;
 
 struct Exec<'a, S: Source, D: Destination> {
     src: &'a mut S,
@@ -104,8 +111,13 @@ struct Exec<'a, S: Source, D: Destination> {
     records: Vec<String>,
     /// Every file published so far (the earlier runs' included), as the next record names it.
     published: Vec<record::Entry>,
+    /// The bytes their entries take in a record.
+    published_len: u64,
     batch: Vec<Staged<D::Dir>>,
     batch_bytes: u64,
+    /// The bytes the batch's entries take in a record, kept as it grows (staging checks it
+    /// for every file).
+    batch_len: u64,
     report: Report,
 }
 
@@ -113,10 +125,12 @@ struct Exec<'a, S: Source, D: Destination> {
 ///
 /// Before anything else it makes the missing target directories, removes the staging files
 /// this job's newest record identifies (nothing else it found: [`super::Left`]), and writes a
-/// record reserving the first batch's staging numbers. Each planned file is then, in job order: checked to fit
-/// ([`Destination::check_fits`]), streamed from the source into a staging file in the target
-/// (holes and unreadable ranges as zeros), its digest kept. Damage leaves the file out unless
-/// the job is best effort, which stages its `.damage.txt` too. At the end of each batch: a
+/// record reserving the first batch's staging numbers. Each planned file is then, in job
+/// order: checked to fit ([`Destination::check_fits`]) with the next two records' room kept
+/// besides (`NoSpace` for that file alone if not: K-E2), streamed from the source into a
+/// staging file in the target (holes and unreadable ranges as zeros), its digest kept.
+/// Damage leaves the file out unless the job is best effort, which stages its
+/// `.damage.txt` too. At the end of each batch: a
 /// flush; every staging file read back through the same volume and compared with the digest
 /// (a mismatch is removed, [`Outcome::VerifyFailed`]); a new record naming every file so far,
 /// reserving the next batch's staging numbers, flushed, read back, and this job's older
@@ -207,8 +221,10 @@ pub fn execute_watched<S: Source, D: Destination>(
                 .count(),
         generation: prep.generation,
         records: prep.records,
+        published_len: prep.kept_entries.iter().map(record::entry_len).sum(),
         published: prep.kept_entries,
         batch: Vec::new(),
+        batch_len: 0,
         batch_bytes: 0,
         report,
     };
@@ -470,7 +486,7 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
         if self.job.options.collisions == Collisions::Skip {
             return Err(Fail::File(Outcome::Refused(Refusal::Collision)));
         }
-        let max = self.dest.fidelity().max_name;
+        let max = Limit::of(&self.dest.fidelity());
         for n in 2..=99_999u32 {
             let Some(c) = numbered(&*self.dest, &p.name, n, max) else {
                 continue;
@@ -485,18 +501,13 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
 
     /// `<base>.partial` and `<base>.damage.txt`, both free, from the file's final name.
     fn pair_names(&mut self, p: &Planned, dir: D::Dir) -> Result<(String, String), Fail> {
-        let max = self.dest.fidelity().max_name;
+        let max = Limit::of(&self.dest.fidelity());
         let base = pair_base(&p.name, max);
         for n in 1..=99_999u32 {
             let b = if n == 1 {
                 Some(base.clone())
             } else {
-                numbered(
-                    &*self.dest,
-                    &base,
-                    n,
-                    max.saturating_sub(DAMAGE_SUFFIX.len()),
-                )
+                numbered(&*self.dest, &base, n, max.less(DAMAGE_SUFFIX))
             };
             let Some(b) = b else { continue };
             let partial = alloc::format!("{b}{PARTIAL_SUFFIX}");
@@ -513,6 +524,41 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
         Err(Fail::File(Outcome::Refused(Refusal::NoFreeName)))
     }
 
+    /// Whether a staging file of `len` bytes leaves room for the next two records, each naming
+    /// at most every file published, the batch staged so far, and the file being staged (at
+    /// most `entry_bound` bytes): `NoSpace` for this file if not, so a file that does not fit is
+    /// refused whole before it is written, and the record naming the batch always has its room
+    /// (K-E2). The destination's free space must be what file data can still take
+    /// ([`Destination::free_bytes`]).
+    fn leaves_record_room(&self, len: u64, entry_bound: u64) -> Result<(), Fail> {
+        // The running total is the batch's: checked in debug builds, on small batches only
+        // (summing every time is what the total saves).
+        debug_assert!(
+            self.batch.len() > 64
+                || self.batch_len
+                    == self
+                        .batch
+                        .iter()
+                        .map(|s| record::entry_len(&s.entry))
+                        .sum::<u64>()
+        );
+        let rec = record::RECORD_HEAD
+            .saturating_add(self.published_len)
+            .saturating_add(self.batch_len)
+            .saturating_add(entry_bound);
+        // Two records' room: the batch's, and the one after it (the next batch's or the
+        // closing one), written before the batch's is removed (on Kura its blocks then stay
+        // pending a while).
+        let need = self
+            .dest
+            .bytes_for(len)
+            .saturating_add(self.dest.bytes_for(rec).saturating_mul(2));
+        if need > self.dest.free_bytes() {
+            return Err(Fail::File(Outcome::NoSpace));
+        }
+        Ok(())
+    }
+
     /// Drops a writer after a failure, keeping the failure that matters.
     fn drop_writer(&mut self, w: D::Writer, why: Fail) -> Fail {
         match self.dest.abort(w) {
@@ -527,11 +573,21 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
         let sel = job.files.get(p.index).ok_or(Fail::Stop(Stop::BadTarget))?;
         let dir = self.ensure_dir(&p.dir)?;
         self.dest.check_fits(sel.len).map_err(dest_fail)?;
+        let entry_bound = record::entry_bound(&sel.path, &p.dir);
+        self.leaves_record_room(sel.len, entry_bound)?;
         let staging = self.next_staging_name(jd)?;
-        let mut w = self
-            .dest
-            .create(jd, &staging, sel.mtime_ns)
-            .map_err(dest_fail)?;
+        // The source's owner and mode go with the copy (a destination that keeps them, Kura,
+        // gives them; FAT keeps none), less the set-id bits until the copy is published whole.
+        let owner = FileOwner {
+            uid: sel.uid,
+            gid: sel.gid,
+            mode: sel.mode & 0o7777 & !SET_ID,
+        };
+        let new = NewFile {
+            mtime_ns: sel.mtime_ns,
+            owner: Some(owner),
+        };
+        let mut w = self.dest.create(jd, &staging, new).map_err(dest_fail)?;
         let mut h = record::hasher();
         let mut damage = Damage::default();
         let chunk = job.options.chunk.max(1);
@@ -585,6 +641,7 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
         };
         self.dest.finish(w).map_err(dest_fail)?;
         let hash = *h.finalize().as_bytes();
+        let mut keep_mode = None;
         let mut entry = record::Entry {
             source: sel.path.clone(),
             dir: p.dir.clone(),
@@ -601,6 +658,9 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
         };
         match (final_name, partial) {
             (Some((name, renamed)), _) => {
+                if self.dest.fidelity().mode && sel.mode & SET_ID != 0 {
+                    keep_mode = Some(sel.mode & 0o7777);
+                }
                 entry.file.name = name.clone();
                 entry.renamed |= renamed;
                 if let Some(f) = self.report.files.get_mut(line) {
@@ -611,7 +671,13 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             (None, Some((partial, report))) => {
                 entry.file.name = partial.clone();
                 let text = damage.text(&show_path(&sel.path), &partial, sel.len);
-                match self.stage_text(jd, text.as_bytes()) {
+                // The report names the file and its damage: it is the file's owner's, with
+                // the file's permission bits less execute, set-id and sticky.
+                let report_owner = FileOwner {
+                    mode: owner.mode & 0o666,
+                    ..owner
+                };
+                match self.stage_text(jd, text.as_bytes(), report_owner, entry_bound) {
                     Ok((rs, rhash)) => {
                         entry.report = Some((
                             Artifact {
@@ -632,18 +698,33 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             (None, None) => return Err(Fail::Stop(Stop::BadTarget)),
         }
         self.batch_bytes = self.batch_bytes.saturating_add(sel.len);
-        self.batch.push(Staged { line, dir, entry });
+        self.batch_len = self.batch_len.saturating_add(record::entry_len(&entry));
+        self.batch.push(Staged {
+            line,
+            dir,
+            entry,
+            keep_mode,
+        });
         Ok(())
     }
 
-    /// Stages `data` (a damage report) and answers its staging name and digest.
-    fn stage_text(&mut self, jd: D::Dir, data: &[u8]) -> Result<(String, [u8; 32]), Fail> {
+    /// Stages `data` (a damage report, owned as `owner` where the destination keeps owners)
+    /// and answers its staging name and digest.
+    fn stage_text(
+        &mut self,
+        jd: D::Dir,
+        data: &[u8],
+        owner: FileOwner,
+        entry_bound: u64,
+    ) -> Result<(String, [u8; 32]), Fail> {
         self.dest.check_fits(data.len() as u64).map_err(dest_fail)?;
+        self.leaves_record_room(data.len() as u64, entry_bound)?;
         let name = self.next_staging_name(jd)?;
-        let mut w = self
-            .dest
-            .create(jd, &name, self.job.now_ns)
-            .map_err(dest_fail)?;
+        let new = NewFile {
+            mtime_ns: self.job.now_ns,
+            owner: Some(owner),
+        };
+        let mut w = self.dest.create(jd, &name, new).map_err(dest_fail)?;
         if let Err(f) = self.dest.write(&mut w, data) {
             return Err(self.drop_writer(w, dest_fail(f)));
         }
@@ -670,6 +751,7 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
         self.dest.flush().map_err(lost)?;
         let batch = core::mem::take(&mut self.batch);
         self.batch_bytes = 0;
+        self.batch_len = 0;
         let mut good = Vec::new();
         for s in batch {
             let e = &s.entry;
@@ -729,13 +811,18 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             };
             self.set(s.line, o);
             s.entry.state = State::Published;
+            self.published_len = self
+                .published_len
+                .saturating_add(record::entry_len(&s.entry));
             self.published.push(s.entry);
         }
         Ok(())
     }
 
-    /// Moves a staged file (a partial pair's report first) to its final names. A failure that
-    /// does not stop the job removes what was moved and what is left staged.
+    /// Moves a staged file (a partial pair's report first) to its final names; a complete
+    /// file is published with the set-id bits its staging copy was made without, in one step
+    /// ([`Destination::publish`]). A failure that does not stop the job removes what was
+    /// moved and what is left staged.
     fn rename(&mut self, jd: D::Dir, s: &Staged<D::Dir>) -> Result<(), Fail> {
         let e = &s.entry;
         if let Some((r, _)) = &e.report
@@ -747,7 +834,11 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             }
             return Err(fail);
         }
-        if let Err(f) = self.dest.rename(jd, &e.file.staging, s.dir, &e.file.name) {
+        let to = &e.file.name;
+        if let Err(f) = self
+            .dest
+            .publish(jd, &e.file.staging, s.dir, to, s.keep_mode)
+        {
             let fail = dest_fail(f);
             if let Fail::File(_) = fail {
                 if let Some((r, _)) = &e.report {
@@ -806,7 +897,13 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             f => Stop::RecordNotWritten(f),
         };
         self.dest.check_fits(bytes.len() as u64).map_err(stop)?;
-        let mut w = self.dest.create(jd, &name, self.job.now_ns).map_err(stop)?;
+        // The engine's own file: no source owner (a Kura destination gives it the account it
+        // was opened for).
+        let new = NewFile {
+            mtime_ns: self.job.now_ns,
+            owner: None,
+        };
+        let mut w = self.dest.create(jd, &name, new).map_err(stop)?;
         for c in bytes.chunks(self.job.options.chunk.max(1)) {
             if let Err(f) = self.dest.write(&mut w, c) {
                 let _ = self.dest.abort(w);

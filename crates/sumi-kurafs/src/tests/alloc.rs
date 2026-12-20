@@ -154,3 +154,147 @@ fn single_fragmentation_must_not_consume_protected_dup_places() {
     a.reset_reserved();
     assert!(a.can_protect(0, 0, Need::default()));
 }
+
+/// An allocator whose metadata chunks besides the first are wholly pending release (freed in
+/// commit 1): their places hold data's room until a shortened keep frees them.
+fn metadata_pending() -> Alloc {
+    metadata_pending_at().0
+}
+
+/// [`metadata_pending`], with the extents pending.
+fn metadata_pending_at() -> (Alloc, Vec<u64>) {
+    let mut a = fresh();
+    a.reserve(
+        Need {
+            meta: 6 * CB,
+            ..Need::default()
+        },
+        Purpose::Freeing,
+    )
+    .unwrap();
+    let mut held = Vec::new();
+    while held.len() < (5 * CB / 32) as usize {
+        held.push(a.alloc(ChunkKind::Meta, 32, Purpose::Freeing).unwrap());
+    }
+    a.reset_reserved();
+    for &addr in &held {
+        a.release(addr, 32, 1).unwrap();
+    }
+    (a, held)
+}
+
+/// The most SINGLE data one `Normal` reservation could take once a shortened keep has freed
+/// what [`metadata_pending`] holds.
+fn most_data_freed() -> u64 {
+    let (mut a, held) = metadata_pending_at();
+    for addr in held {
+        a.make_free(addr, 32).unwrap();
+    }
+    a.return_empty_chunks();
+    most_data(&mut a)
+}
+
+/// The most SINGLE data blocks one `Normal` reservation can take now, found by trying; the
+/// trials leave nothing reserved and no pressure.
+fn most_data(a: &mut Alloc) -> u64 {
+    let (mut lo, mut hi) = (0, 64 * CB);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if a.reserve(data(mid, 0), Purpose::Normal).is_ok() {
+            a.reset_reserved();
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    a.take_pressure();
+    lo
+}
+
+#[test]
+fn an_ordinary_pool_is_pressed_by_its_own_kind_alone() {
+    // R18 as before 6K-4b: a data call refused while only metadata is pending, and that needs
+    // no metadata, raises no pressure on an ordinary pool, though the places it needs are
+    // held by that metadata.
+    let mut a = metadata_pending();
+    a.settle(Some(1));
+    let most = most_data(&mut a);
+    assert_eq!(
+        a.reserve(data(most + 1, 0), Purpose::Normal),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(a.pressure(), Kinds::default());
+    assert!(!a.take_pressure());
+}
+
+#[test]
+fn a_pool_giving_history_for_room_presses_the_kind_holding_the_places() {
+    // Metadata pending release holds the places a data call needs: on a pool that gives
+    // history for room the refusal presses metadata, so the next commit shortens the keep.
+    let mut a = metadata_pending();
+    a.give_history_for_room();
+    a.settle(Some(1));
+    let most = most_data(&mut a);
+    assert_eq!(
+        a.reserve(data(most + 1, 0), Purpose::Normal),
+        Err(Error::NoSpace)
+    );
+    assert!(a.pressure().meta && !a.pressure().data);
+    assert!(a.take_pressure());
+    // With the places those chunks hold back, it would fit; a call that would not fit even
+    // with every block a shortened keep frees raises nothing more than R18 does on an ordinary
+    // pool (here metadata's, for the call would break metadata's floor of places).
+    let freed = most_data_freed();
+    assert!(freed > most + CB, "{most} {freed}");
+    let mut ordinary = metadata_pending();
+    ordinary.settle(Some(1));
+    assert_eq!(
+        ordinary.reserve(data(freed + 1, 0), Purpose::Normal),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(
+        a.reserve(data(freed + 1, 0), Purpose::Normal),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(a.pressure(), ordinary.pressure(), "{most} {freed}");
+    a.take_pressure();
+    // Blocks pending in commits a shortened keep still holds (above the floor) count for
+    // nothing: with the floor below commit 1, or none, the first call presses nothing either.
+    for floor in [Some(0), None] {
+        a.settle(floor);
+        assert_eq!(
+            a.reserve(data(most + 1, 0), Purpose::Normal),
+            Err(Error::NoSpace)
+        );
+        assert!(!a.take_pressure(), "{floor:?}");
+    }
+}
+
+#[test]
+fn the_last_metadata_chunk_emptied_stays_as_free_blocks() {
+    // return_empty_chunks keeps the last ordinary chunk of a metadata kind: what a shortened
+    // keep frees counts it as free metadata blocks, not as places.
+    let mut a = fresh();
+    a.reserve(
+        Need {
+            meta: CB,
+            ..Need::default()
+        },
+        Purpose::Freeing,
+    )
+    .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(a.alloc(ChunkKind::Meta, 32, Purpose::Freeing).unwrap());
+    }
+    a.reset_reserved();
+    let chunks: BTreeSet<u64> = held.iter().map(|addr| addr / CB).collect();
+    assert_eq!(chunks.len(), 1, "one metadata chunk");
+    for &addr in &held {
+        a.release(addr, 32, 1).unwrap();
+    }
+    let f = a.freed(1);
+    assert_eq!(f.places, 0);
+    assert_eq!(f.free.meta, 4 * 32);
+    assert!(f.meta && !f.data);
+}

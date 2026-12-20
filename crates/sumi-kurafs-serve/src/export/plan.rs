@@ -839,7 +839,7 @@ fn choose<D: Destination>(
     wanted: &str,
     kind: Kind,
 ) -> Result<Result<(String, bool), Refusal>, Stop> {
-    let max = dest.fidelity().max_name;
+    let max = super::names::Limit::of(&dest.fidelity());
     let top = dir.is_empty();
     // Candidates are judged against the folded names; `dir_state` is looked up once.
     dir_state(dest, p, dir)?;

@@ -122,6 +122,59 @@ fn put_artifact(b: &mut Vec<u8>, a: &Artifact) {
     b.extend_from_slice(&a.hash);
 }
 
+fn put_entry(b: &mut Vec<u8>, e: &Entry) {
+    put16(b, e.source.len() as u16);
+    for c in &e.source {
+        put_bytes(b, c);
+    }
+    put16(b, e.dir.len() as u16);
+    for c in &e.dir {
+        put_bytes(b, c.as_bytes());
+    }
+    b.push(match e.state {
+        State::Staged => 1,
+        State::Published => 2,
+    });
+    b.push(e.name_changes);
+    b.push(u8::from(e.renamed));
+    put_artifact(b, &e.file);
+    match &e.report {
+        None => b.push(0),
+        Some((a, d)) => {
+            b.push(1);
+            put_artifact(b, a);
+            put64(b, d.len);
+            put64(b, d.unreadable);
+            put64(b, d.holes);
+        }
+    }
+}
+
+/// The bytes of a record but its entries: the header, the entry count and the digest.
+pub(crate) const RECORD_HEAD: u64 = 8 + 2 + 2 + 16 + 16 + 8 + 8 + 8 + 8 + 4 + 32;
+
+/// The bytes entry `e` takes in a record.
+pub(crate) fn entry_len(e: &Entry) -> u64 {
+    let mut b = Vec::new();
+    put_entry(&mut b, e);
+    b.len() as u64
+}
+
+/// The most bytes an entry for a file at `source`, published in `dir`, can take in a record:
+/// its final and staging names as long as a name can be (255 characters of 4 bytes), with a
+/// damage report.
+pub(crate) fn entry_bound(source: &[Vec<u8>], dir: &[String]) -> u64 {
+    const ARTIFACT: u64 = 2 + 4 * 255 + 2 + 4 * 255 + 8 + 32;
+    let path = |n: usize, bytes: usize| 2 + 2 * n as u64 + bytes as u64;
+    path(source.len(), source.iter().map(Vec::len).sum())
+        + path(dir.len(), dir.iter().map(String::len).sum())
+        + 3
+        + ARTIFACT
+        + 1
+        + ARTIFACT
+        + 24
+}
+
 impl Record {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut b = Vec::new();
@@ -136,31 +189,7 @@ impl Record {
         put64(&mut b, self.reserve.1);
         b.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for e in &self.entries {
-            put16(&mut b, e.source.len() as u16);
-            for c in &e.source {
-                put_bytes(&mut b, c);
-            }
-            put16(&mut b, e.dir.len() as u16);
-            for c in &e.dir {
-                put_bytes(&mut b, c.as_bytes());
-            }
-            b.push(match e.state {
-                State::Staged => 1,
-                State::Published => 2,
-            });
-            b.push(e.name_changes);
-            b.push(u8::from(e.renamed));
-            put_artifact(&mut b, &e.file);
-            match &e.report {
-                None => b.push(0),
-                Some((a, d)) => {
-                    b.push(1);
-                    put_artifact(&mut b, a);
-                    put64(&mut b, d.len);
-                    put64(&mut b, d.unreadable);
-                    put64(&mut b, d.holes);
-                }
-            }
+            put_entry(&mut b, e);
         }
         let digest = blake3::Hasher::new_derive_key(RECORD_KEY)
             .update(&b)

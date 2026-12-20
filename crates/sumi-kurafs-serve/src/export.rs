@@ -8,9 +8,10 @@
 //!   [`PoolSource`] over a pool's live view (read-only in rescue, K-R2) or a pinned snapshot.
 //!   [`select`] walks a directory into a [`Job`]'s files.
 //! - A [`Destination`] is the export disk: [`FatDestination`] over our own FAT32 writer
-//!   (`sumi-fat`, 6K-3, K-E1). A KuraFS destination is not built (module `dest`: it needs a second
-//!   writable pool in recovery, which the spec forbids except for export, and an owner decision
-//!   on what ownership exported files take). [`FatDestination::open`] probes the device first
+//!   (`sumi-fat`, 6K-3, K-E1), or [`KuraDestination`] over a second, separately opened writable
+//!   Kura pool holding one volume, `export` (6K-4b, K-E4): exported files keep the source's
+//!   owner, mode and exact times there (owner-accepted by default 2026-12-19), files over 4 GiB
+//!   fit, and each flush is at least one commit. [`FatDestination::open`] probes the device first
 //!   ([`probe`]): a Kura pool (installation media is one, Q15) is refused, and so is a volume
 //!   whose FAT copies disagree: recovery never opens or trusts one, and the way out is to
 //!   export again (owner ruling 2026-12-19). A volume that is dirty (or records disk errors)
@@ -42,7 +43,9 @@
 //! ([`Stop::DestinationDamaged`]): format it on another computer and export again. Only device
 //! errors are the disk's loss ([`Stop::DestinationLost`]). The spec asks to continue independent
 //! files after localized errors and to stop affected writes; on a damaged disk every write is
-//! affected, so this narrows the first rule to planning and validation (a 6K-4 ruling).
+//! affected, so this narrows the first rule to planning and validation (6K-4 ruling 17,
+//! accepted by the owner 2026-12-19). A Kura destination keeps the same rule: once a read
+//! of its pool finds damage, it refuses every change and commits nothing more.
 //!
 //! Destination admission (aliases, the source device, overlapping partitions, `kurafsd`
 //! sessions) is 6K-5, and `kura copy-out` and the menu 6K-6: they call [`probe`],
@@ -51,11 +54,13 @@
 //! - Since 6K-5 (invariant K-E3) `kurafsd` is to reach the export disk only through admission
 //!   and a session ([`FatDestination::open`] stays public for the engine's own tests):
 //!   [`inspect`] looks at the device read-only and refuses what may not be written
-//!   (the pool's own disk, installation media and other pools, every node but
-//!   [`EXPORT_NODE`], and every volume [`FatDestination::open`] refuses), the operator's
+//!   (the pool's own disk, installation media and every Kura pool not shown to be an export
+//!   disk, every node but [`EXPORT_NODE`], and every volume [`FatDestination::open`]
+//!   refuses), the operator's
 //!   [`Consent`] names the [`Identity`] shown, [`Candidate::admit`] checks the write-enabled
 //!   device against it, and the [`Session`] hands out one destination over a [`Guarded`]
-//!   device that checks the disk's identity again before every write phase.
+//!   device that checks the disk's identity again before every write phase
+//!   ([`Session::open`] for FAT32, [`Session::open_kura`] for a Kura export disk).
 //!
 //! # Names on the export disk
 //!
@@ -109,6 +114,7 @@ mod admit;
 mod damage;
 mod dest;
 mod fat;
+mod kura;
 mod names;
 mod plan;
 mod record;
@@ -120,12 +126,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub use admit::{
-    Access, AdmitRefusal, CONSENT_TTL_NS, Candidate, Consent, Context, EXPORT_NODE,
+    Access, AdmitRefusal, CONSENT_TTL_NS, Candidate, Consent, Context, EXPORT_NODE, Format,
     IDENTITY_CONTEXT, Identity, Layout, inspect,
 };
 pub use damage::DamageSummary;
-pub use dest::{DestEntry, DestFault, Destination, Fidelity};
+pub use dest::{DestEntry, DestFault, Destination, Fidelity, FileOwner, NewFile};
 pub use fat::{FatDestination, OpenRefusal, probe};
+pub use kura::{
+    EXPORT_VOLUME, ExportOwner, KuraDestination, KuraWriter, OWN_DIR_MODE, OWN_FILE_MODE,
+};
 pub use plan::{Checked, Planned, Prepared, check, prepare};
 pub use run::{execute, execute_watched};
 pub use session::{Guarded, Session, SessionError, SessionState, Sessions, Stale};
@@ -418,7 +427,8 @@ pub struct Progress {
     pub bytes_total: u64,
 }
 
-/// What the user must know before exporting: what the destination drops.
+/// What the user must know before exporting: what the destination drops, and who may read
+/// what it keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Warnings {
     /// The destination keeps no owner or permissions: anyone who has the disk can read every
@@ -434,10 +444,12 @@ pub struct Warnings {
 }
 
 impl Warnings {
-    /// The private-data warning applies: the destination is unprotected and some file was
-    /// private, or belongs to someone else, on the source.
+    /// The private-data warning applies: some file was private, or belongs to someone else,
+    /// on the source. On a destination that keeps owners and permissions (Kura) it applies
+    /// too: they protect a file only where a system enforces them, and anyone who has the
+    /// disk can read it with other tools (a 6K-4b ruling).
     pub fn private_data(&self) -> bool {
-        self.unprotected && (self.private_files > 0 || self.other_owners > 0)
+        self.private_files > 0 || self.other_owners > 0
     }
 
     /// The warning's text, for 6K-6 to show before it asks to go on.
@@ -455,12 +467,24 @@ impl Warnings {
                     self.private_files
                 ));
             }
-            if self.other_owners > 0 {
+        } else if self.private_data() {
+            s.push_str(
+                "The export disk keeps owners and permissions, but only a system that enforces \
+                 them protects the files: anyone who has the disk can read every exported file \
+                 with other tools.",
+            );
+            if self.private_files > 0 {
                 s.push_str(&alloc::format!(
-                    " {} of the files belong to other accounts.",
-                    self.other_owners
+                    " {} of the files are private on this system.",
+                    self.private_files
                 ));
             }
+        }
+        if self.other_owners > 0 {
+            s.push_str(&alloc::format!(
+                " {} of the files belong to other accounts.",
+                self.other_owners
+            ));
         }
         if self.coarse_times {
             if !s.is_empty() {

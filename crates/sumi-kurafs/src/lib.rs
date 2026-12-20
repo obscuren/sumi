@@ -43,6 +43,8 @@ pub mod sim;
 // crate.
 #[path = "alloc.rs"]
 mod allocator;
+/// The metadata blocks every changing call reserves until the next commit (pool.rs "Space").
+pub use allocator::RESERVE_PER_OP;
 mod btree;
 mod check;
 mod chunks;
@@ -87,7 +89,7 @@ pub use object::Stat;
 pub use pool::{
     CHANGE_NODES, ChangeCount, Compatibility, FormatOptions, Incompatibility, Maintenance,
     NAMED_SYSTEM, Pool, REWIND_ACTION, REWIND_WARNING, RewindError, RewindIneligible,
-    RewindPreview, RewindRefusal, RewindTarget, RewindTargets, RewindToken, RootId, RootInfo,
+    RewindPreview, RewindRefusal, RewindTarget, RewindTargets, RewindToken, Room, RootId, RootInfo,
     STAGED_SYSTEM_PREFIX, ServedSystem, StartedTrial, SystemEntry, SystemError, SystemRole,
     TrialChoice, TrialEffect, TrialError, TrialMark, TrialRefusal, Usage, VolumeChange,
     VolumeEffect, confirm_rewind, preview_rewind, read_install_record, rewind_targets,

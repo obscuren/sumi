@@ -13,6 +13,7 @@ mod cuts;
 mod destination;
 mod files;
 mod guards;
+mod kura;
 mod pool;
 
 use std::cell::RefCell;
@@ -392,7 +393,7 @@ impl Destination for Spy<'_> {
         &mut self,
         dir: Self::Dir,
         name: &str,
-        t: u64,
+        t: export::NewFile,
     ) -> Result<Self::Writer, export::DestFault> {
         self.change()?;
         if name.ends_with(".TMP") {

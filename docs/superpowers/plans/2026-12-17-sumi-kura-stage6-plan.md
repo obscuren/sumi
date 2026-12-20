@@ -1900,8 +1900,9 @@ which are themselves unseen.
   to write the report. Compare source bytes before and after export.
 
 Steps: 6K-1 blk1 in rescue (Q8: one export disk, blk1, rescue only), 6K-2
-salvage read, 6K-3 FAT writer, 6K-4 export engine, 6K-5 destination
-admission and sessions in kurafsd, 6K-6 `kura copy-out` and the menu.
+salvage read, 6K-3 FAT writer, 6K-4 export engine, 6K-4b KuraFS export
+destination, 6K-5 destination admission and sessions in kurafsd, 6K-6
+`kura copy-out` and the menu.
 6K-1 and 6K-5 will have to amend K-R2 (rescue "never writes" becomes "never
 writes blk0"), K-R3 and `rescue.conf` (blk1's driver and a writable export
 session); 6K-5's admission must also say how installation media (Q15, also
@@ -2318,11 +2319,10 @@ flag on a short readback is unreachable with `sumi-fat` (it answers
 `Corrupt` itself, which sets the flag, before a read can come up short;
 kept as defence in depth). `execute`'s read-only guard, equivalent in the
 first passes, is now killed: it gives `Stop::ReadOnly`. Gaps: no KuraFS
-destination yet (the trait is shaped for it, but a Kura destination is a
-second, writable pool with its own opener, which `probe` refuses by design,
-and its sessions and admission belong with 6K-5; Q8 gives rescue one export
-disk): an open item, proposed as its own step 6K-4b after 6K-5, needing the
-owner's answer on what ownership exported files take; no guest run
+destination in 6K-4 (a Kura destination is a second, writable pool with its
+own opener, which `probe` refuses by design, and its sessions and admission
+belong with 6K-5; Q8 gives rescue one export disk): built as its own step,
+6K-4b, after 6K-5 (below); no guest run
 (6K-1's blk1 does not exist); extended MBR partitions are not followed and
 GPT is trusted after the probe's checks only; empty source directories are
 not exported; verification reads back through the same `sumi-fat` volume,
@@ -2335,7 +2335,8 @@ never cleaned up by the job; a disk where damage was found takes no writes
 at all (format it on another computer and export again), and damage the job
 never reads is not found; the spec asks to continue independent files after
 localized errors and to stop affected writes, and on a damaged disk this
-reads every write as affected (ruling 17), so the first rule holds for
+reads every write as affected (ruling 17, accepted by the owner
+2026-12-19), so the first rule holds for
 validation and planning only; the engine cannot tell a checker-repaired
 volume that is clean with agreeing copies from one closed cleanly, so it
 writes to it after validation, while a volume whose copies disagree (what
@@ -2514,8 +2515,367 @@ writes (the next phase is refused); the identity is not checked before
 reads, only before writes (reads change nothing, and a run is stopped at
 its next write); `FatDestination::open` stays public (6K-4's tests use it),
 so that `kurafsd` reaches the export disk only through a session is for
-6K-1's and 6K-6's reviews to check; no KuraFS destination is admitted
-(6K-4b).
+6K-1's and 6K-6's reviews to check; Kura export disks are admitted since
+6K-4b (below).
+
+6K-4b a KuraFS export destination (recovery spec "Export and partial
+recovery": `kura copy-out` may target "a distinct writable KuraFS or FAT32
+disk", and on KuraFS "retain representable attributes under explicit
+destination authority"; invariant K-E4 new, K-E2 and K-E3 amended; owner
+rulings Q8, Q15, 6K-4 ruling 17 and the default below): module
+`export::kura` of `crates/sumi-kurafs-serve`, beside the FAT destination
+(no new crate, no new dependency, no wire change; the guest check of
+`kurafsd` covers it). **What exported files keep is owner-accepted by
+default, 2026-12-19** (the owner's standing instruction "use the defaults
+for anything not answered"): a file exported to a Kura-format disk keeps
+the source's owner, group, mode and exact modification time. That is the
+only owner decision made for 6K-4b. That no incomplete copy keeps set-id
+bits is the coordinator's direction of 2026-12-20 (review round 1), not an
+owner ruling; every other choice below is the implementer's (rulings, next
+section). *Authority*: the "explicit destination authority" the spec asks
+for is the operator's K-E3 consent, given on the `describe` line that ends
+"files keep their owners and permissions", for a disk admitted under
+K-E4's content rule (ruling 14). *Which pool*: after the FAT probe found a Kura
+pool and the source pool's label was ruled out (`SourceDisk`, unchanged),
+admission asks `kura::inspect`: the pool raw on the whole device (its label
+at block 0, no GPT backup header at the end) or the only, Kura-type,
+block-aligned partition of a GPT; opened `ReadOnly` through a view that
+refuses every write; and holding exactly one live volume, a file volume
+named `export` (a home being removed, which `Pool::volumes` leaves out,
+counts: `Pool::pending_homes` must be empty), no system, and no
+installation record or one with no default system, trial or provisioning.
+A raw pool's range is its label's own size, which may be less than the
+device's (shown so in `describe`). Anything else stays `Volume(KuraPool)`:
+installation media (Q15), system disks, other pools, a pool that does not
+open. The candidate is `Format::Kura`, `Access::Write`, its alias the pool
+UUID's first four bytes, its `Identity::pool` the UUID; the identity digest
+now binds a format byte. *Sessions*: `Session::open_kura(ours, now)` beside
+`Session::open`, each refusing the other format (`SessionError::Format`,
+nothing read); it checks the identity as `open` does, then
+`KuraDestination::open` (or `open_to_check` for a check consent) finds the
+pool again, applies the rule read-only, opens it `ReadWrite` and applies the
+rule again; a pool found elsewhere or of another UUID is `Stale(Changed)`.
+The `Guarded` device, consent, `Sessions` and their checks are unchanged.
+*The destination*: its own `Pool` over the guarded device's window, its own
+commit policy (each `flush` a commit, refused while a writer is open; the
+close is the last; and, since review rounds 1 and 2, a changing call
+commits first once the pool holds `DIRTY_COMMIT_BLOCKS` (8 MiB) changed
+blocks or its reserving pool calls would pass `BATCH_OPS` (64) since the
+last commit, every reserving call counted, writers open or not; a call
+refused for room commits and retries (pool.rs "Space"), as `kurafsd`
+does, and since review round 3 with the keep shortened to four roots
+first (`Pool::press_keep`, new; since round 4 it works only on a pool
+opted in with `Pool::give_history_for_room`, which the destination alone
+does, ruling 24); nothing else commits; a commit error latches as the
+disk's damage or loss), the engine's job folder, staging files and records
+kept as on FAT. Its free space (since review round 3) is the volume's data
+room as the pool's own reservation rule answers it (`Pool::room`, new in
+`sumi-kurafs`), the call's own metadata counted, and `check_fits` asks the
+same room. Each staging file is
+created with the source's uid, gid and mode less the set-id bits and
+finished with the source's mtime; a complete file whose readback matched
+is published with its full mode (`Destination::publish`: the mode set on
+the staging copy, then the rename, each retried after a commit like any
+call, since review round 3); a partial copy never has set-id bits, and
+`create` clears them whatever it is asked; a damage report takes the
+owner with `mode & 0o666`; directories,
+the job folder and records belong to the `ExportOwner` the destination was
+opened for, mode 0700/0600. `Fidelity`: owner and mode kept, 1 ns, UTC,
+files to 16 TiB, names to 255 bytes (`name_bytes`). Names map only what
+Kura or its record refuses (`/`, `\`, control characters, bytes that are
+not UTF-8, `.versions`, empty and dot names, and names over 255 bytes, cut
+by bytes keeping the extension). `rename` refuses a taken name (Kura's own
+rename replaces). An engine `Damaged` latches and refuses every later
+change and commit (6K-4 ruling 17, as on FAT); `NotEmpty`, `Busy` and `Invalid`
+are the new `DestFault::Unexpected`, which stops the job as a loss does.
+*The engine*: `execute`, `execute_watched` and `prepare` keep their control
+flow; five changes were needed and are recorded here (the fifth since
+review round 3: before each staging file the engine checks that the file
+leaves two records' room, `Exec::leaves_record_room`, so a file that does
+not fit is refused alone and no batch loses its record; it holds on FAT
+too, K-E2);
+`Destination::create` takes a `NewFile` (mtime, and the source's
+`FileOwner` for an exported file, its partial copy and its damage report)
+instead of a bare mtime; a complete file is published with the set-id bits
+its staging copy was made without, in one step with its rename
+(`Destination::publish`, whose default, FAT's, is the rename alone;
+`Staged::keep_mode`); names are measured by a `names::Limit`
+(UTF-16 units on FAT, bytes on Kura); and `Warnings::private_data` no
+longer requires an unprotected destination, with a sentence for a disk that
+keeps owners. Tests: crates/sumi-kurafs-serve/tests/export/kura.rs (13):
+owner, group, mode with set-id and sticky bits and nanosecond times kept,
+the export's own directories and records 0700/0600 for the export owner; a
+partial copy and its report; fidelity and the warning text, a 5 GiB file
+planned and refused for space only; byte names, case kept apart, the
+unsafe ones changed, a 254-byte name numbered within 255 bytes; rename
+never replacing; every cut of a recorded six-file export (none, all or half
+the unflushed writes kept: each kept file's bytes the source's, none twice,
+the kept set never shrinking, each resumed run completing with the uncut
+run's files); admission whole and on GPT; installation media raw and on GPT,
+system-disk shapes, a service volume, another name, no volume, a
+provisioned pool, the source pool raw and on GPT, a second or non-Kura GPT
+partition, a raw pool beside a GPT backup header, a backup label alone all
+refused; a session through the guarded device (nothing written before the
+run, the label never written, the format refused both ways); a check
+session writing nothing; another pool or a second volume before admission,
+after it and after the open (stale, nothing written, the new disk never
+written); damage stopping every write and commit, the close refused; and a
+direct open of media refused with nothing written (a bad installation-record
+copy, which a writable open would repair, stays bad). The FAT suite is
+unchanged but for the `NewFile` argument. Mutants: 44, written by hand in a
+`git checkout-index` copy (23 on admission and sessions: partition count,
+type and label, the GPT backup header, the volume count, name and kind,
+provisioning, systems, default and trial, the source check's order, the
+access, the old rule, both format checks, staleness, the read-only first
+look, the rule after the writable open, the alias, a writable inspection,
+the UUID comparison, the digest's format byte; 21 on fidelity, names and
+damage: owner, group, set-id bits, mtime, the export's own modes and
+owner, the engine passing no owner, the report's mode, the fidelity
+fields, `\` and `.versions`, rename replacing, damage not latched or not
+refused, the warning, case folding, FAT's size limit, flush with a writer,
+a read-only close). 38 fail the tests; the 6 that pass are equivalent
+through the public API and kept as defence in depth: the volume name and
+the record's system, default and trial checks (a lone volume is found again
+by name; a pool with one file volume cannot hold a system the record names,
+since a selected system cannot be removed), the rule after the writable
+open (nothing changes the pool between the two opens), `open_kura`'s UUID
+comparison (the UUID is in the label sector the digest covers) and the
+format byte (no disk has the same identity sectors in both formats). Gaps: no
+guest run and no CLI or menu (6K-6 picks `open` or `open_kura` by
+`Identity::format` and gives the `ExportOwner`); no tool prepares a Kura
+export disk; directories the export makes do not keep the source
+directories' owners and modes; restart validation checks bytes, not
+owner, mode or time; the data room is the pool's answer for now, so
+metadata made later can still shrink it past what the destination keeps
+(a file then meets `NoSpace` in its write, refused whole, or a record
+`NoSpaceForRecord`; review round 3's sweep of 220 cases reached neither); with one
+`now_ns` for every commit, blocks released during an export are freed only
+through the keep shortened under pressure; verification reads back through
+the destination's own `Pool` and its node cache (as on FAT, what the
+engine believes it wrote, not the medium);
+the short-read check in `read_file` cannot be reached through a real pool
+(kept as defence in depth); a name on the disk that is
+not UTF-8 is listed lossily; a pool this build reads but cannot write
+(unknown `ro_compat`) is admitted and then `Stale(Changed)` at the open;
+the writable open may settle what the pool's last session left, through the
+guarded device after the identity check.
+
+6K-4b review round 1 (verifier FAIL, quality and spec BLOCK; fixed): a pool
+with `export` and a home being removed was admitted, as `Pool::volumes`
+hides it (now refused by `pending_homes`); one file was held in memory
+whole until the next flush (now the dirty bound), and a batch could
+exhaust the metadata each call reserves (the call bound narrowed it; it
+held only after round 2 counted every reserving call and retried a refused
+one after a commit: the round-1 claim that it "never runs out" was wrong); staging and partial
+copies kept set-id bits (now cleared until publication, the coordinator's
+direction); the authority the spec names is now tied to the K-E3 consent
+(ruling 14); `NotEmpty`, `Busy` and `Invalid` are `Unexpected`, not `Lost`;
+a raw pool smaller than its device is placed and shown at its own size;
+docs fixed (the record wording, the export owner's files, names, times).
+New tests in tests/export/kura.rs (22 in all): a pending home refused by
+inspection and by a direct open with nothing written; a raw pool smaller
+than its device; the cut test over set-id files (no staging copy with
+set-id bits at any cut, published set-id files whole, kept and resumed
+files' owner, group, mode and time the uncut run's); a long-file cut test
+(9 MiB, commits inside its write, cuts around every flush and a stride);
+dirty blocks bounded over a 12 MiB write with the writer open; 120 set-id
+files in one batch; a full disk mid-job refusing files whole; `Lost`
+latching after a gone device answers again; a multibyte extension near 255
+bytes, cut and numbered; a `.versions` target `BadTarget`; a failed finish
+(full pool) unlinking the file. Mutants: 20 more, by hand in a `git checkout-index` copy
+(the pending-home check, the pool's own size, each commit bound, the
+call count and its reset, a commit error's latch, `set_mode` committing
+first, staging keeping set-id bits, set-id never given back or given to a
+partial copy, `set_mode` doing nothing or keeping only the set-id bits,
+`set_mode` before the rename, a failed finish keeping its file, `Lost` and
+`Unexpected` latching and stopping, `Busy` as a plain fault, pacing skipped
+in writes or renames); 17 fail the tests. The 3 that pass: a commit error
+not latched (equivalent: a failed commit fails the pool, whose every later
+call answers `Failed`, already `Lost`), and `Unexpected` not stopping the
+job or `Busy` taken as a plain fault (no state the export makes earns
+`NotEmpty`, `Busy` or `Invalid`, so no test reaches them). The first
+round's 44 were not run again; the code they mutate is unchanged but for
+the fault map, `flush`'s commit and the pacing before each changing call.
+
+6K-4b review round 2 (verifier and spec PASS, quality BLOCK; fixed): small
+pools refused most files `NoSpace` (a 32 MiB pool, 50 files each in a new
+directory: 26 refused; seven-level paths: 104 of 120), since the call bound
+counted pace calls, not the pool calls that reserve room (a directory made
+two, a set-id mode and a finish's fallback unlink none), and no `NoSpace`
+was retried after a commit as the pool's caller rule asks. Now every
+reserving pool call goes through `reserving`, which counts it and on
+`NoSpace` commits and retries once; `pace(n)` commits first when a call's
+`n` reserving calls would pass the bound. The rename and the kept mode are
+one step, `Destination::publish(from_dir, from, to_dir, to, mode)`, which
+replaces `set_mode`: on Kura it commits first, renames (a rename refused
+for room commits and retries, nothing of the step being done yet), then
+sets the mode with no commit between; a refused mode unlinks the file
+uncommitted (an unlink draws on the freeing margin a refused mode cannot
+take), and should that be refused the disk is latched lost so nothing more
+commits. A rename back to the staging name was tried first and dropped: on
+the probe pools it was refused whenever the mode was (both draw on the same
+room), and the disk was lost. This also closes the verifier's M1 (a failed
+mode followed by a pacing `remove` could commit the file without its mode).
+Minors: a finish whose fallback unlink fails answers its first fault (the
+staging file stays for restart to remove); a commit answering `Damaged`
+latches damage only, and `change` checks damage before loss; "each flush is
+one commit" became "at least one"; `create` masks set-id bits as a second
+guard; `Unexpected` is reached by a unit test (map and latch) and an engine
+test (the job stops), and no export-disk state earns it from the calls made
+today (`Busy` only from calls never made, `Invalid` from symlinks the pool
+cannot make or a directory moved into itself), so admission needs no rule
+for it. Docs: K-E4's heading states the pending-home rule; its "Commits",
+the module docs and the gaps say what is built (the free-space estimate
+stays optimistic: near full a batch can leave no room for its record, and
+the job stops `NoSpaceForRecord`, as on FAT). New tests (tests/export/kura.rs,
+28 in all; two unit tests in export/kura.rs; one in tests/export/guards.rs):
+a nearly full disk taking eight files only through the retry; a full disk
+mid-job in batches of one keeping what it published and stopping
+truthfully; 50 new directories and 120 seven-level paths on 32 and 40 MiB
+pools, all exported; 40 set-id files on a pool with almost no metadata room,
+some refused their mode, never durable without it at any commit; a finish on
+a full pool committing and retrying; a failed finish answering its own
+fault; 120 files in one batch committing by the call bound alone; `Unexpected` mapped, latched and stopping the job; `create` never
+making a set-id file. `a_failed_finish_leaves_no_file` and the old full-disk
+test were replaced (with the retry a finish on a full pool succeeds, and a
+nearly full disk now ends in a record stop rather than file refusals).
+Mutants: 24, by hand in a `git checkout-index` copy (the retry
+removed or without its commit; reserving calls uncounted; `pace` ignoring
+the call's count; a directory paced as one call; a directory's time, a
+write or a finish's time neither counted nor retried; publish without its
+first commit, with its mode able to commit and retry, keeping a file whose
+mode was refused, ignoring the mode, or keeping only set-id bits; the
+engine passing no mode; a refused undo not latching; loss checked before
+damage; a damaged commit latching loss; a finish answering the unlink's
+fault or keeping its file; `create` keeping set-id bits; a publish's later
+calls uncounted; the retry not resetting the count; `remove` not paced; a
+mode-less publish skipping the bound). 17 fail the tests. The 7 that pass:
+five move a bound commit by a call or a few (`pace` without the call's
+count, a directory paced as one call, a publish's later calls uncounted,
+the retry not resetting the count, `remove` not paced), which the retry
+makes invisible in every outcome, kept for exactness; a refused unlink
+after a refused mode not latching (unreachable: the unlink draws on the
+freeing margin the mode cannot take); and a commit answering `Damaged`
+latching loss instead of damage (no test makes a commit find damage).
+
+6K-4b review round 3 (spec PASS, verifier FAIL, quality BLOCK; fixed): an
+overflowing job stopped instead of refusing file by file (I1), and set-id
+files met a spurious `NoSpace` (D1/M4). I1: the destination's free space was
+an estimate (free blocks less a share for metadata) that the pool's own rule
+did not keep, so near full a batch took its record's room and the job
+stopped `NoSpaceForRecord`. Now `sumi-kurafs` answers the room exactly
+(`Pool::room`, `Room`: a binary search on the reservation rule itself,
+counting what a keep shortened to four roots frees and leaving out what
+the last commit holds; rulings 20, 22), the destination's free space is that
+room with eight calls' metadata kept (`META_KEPT`) and `check_fits` keeps
+the file's own two calls (`FILE_KEPT`); the engine keeps two records' room
+out of the free space before each staging file, on FAT too (ruling 21); a
+retry asks the pool to shorten its keep before its commit (`Pool::press_keep`,
+ruling 23), since on a nearly full disk each commit's replaced metadata
+otherwise waited 64 commits and took the room records needed; and a refused
+call presses the kinds whose pending blocks would make it fit (ruling 22:
+the kinds share the chunk places). D1/M4: `publish` set the mode after the
+rename, and a refused mode unlinked the file, refused as `NoSpace`; now the
+mode goes on the staging copy first, then the rename, each refused call
+retried after a commit (ruling 19), so the name never exists without its
+mode and no unlink is needed (the review's Damaged-vs-Lost minor on that
+unlink is moot). Tried and dropped during the round: a chunk of headroom off
+the free space (it refused files the commit makes room for on nearly full
+disks), a second retry, and taking a refusal right after a commit as
+lasting pressure (neither needed once the keep is shortened before the
+retry). New tests (tests/export/kura.rs, 32 in all; three unit tests in
+export/kura.rs; six in sumi-kurafs tests/space.rs; one in
+tests/export/files.rs): with default batches, an empty 32 MiB disk with
+48 files of 1 MiB and 20 of 4 MiB and a 256 MiB disk with 80 of 5 MiB each
+exporting what fits and refusing the rest with no stop; 1000 tiny files
+seven levels deep onto 32 MiB, all exported and the closing record
+written; 300 set-id files on 32 MiB, flat and in new directories, all
+exported with their modes; six disk and file sizes that each once stopped
+for a record; the call bound committing exactly when the next calls would
+pass it (a model of the count); a commit finding damage latching damage;
+`publish` onto an existing name refused `Exists` and changing nothing; the
+room exact, page for page, with dirty data and not dirty metadata, with
+what a shortened keep frees, with the metadata asked kept, right after a
+commit, and with emptied data chunks counted for metadata; and on FAT, every last-file size near the record-room boundary
+refused alone with no stop. A sweep of 220 cases (10 disk sizes from 32 to
+96 MiB, 11 file sizes from 10 KiB to 5 MiB, flat and two levels deep,
+default batches) found no stop; it is not kept as a test (70 s).
+Minors: dest.rs's `publish` doc; long lines in admit.rs and kura.rs;
+K-E4's heading and the spec status line name the publish order; "6K-4
+ruling 17" where ruling 17 meant 6K-4's; the readback caveat (it reads
+through the destination's own pool and node cache) in K-E4's gaps; ruling
+6's credit; the round labels. Mutants: 34, by hand in a `git checkout-index` copy (the room: ignoring
+the metadata kept, what a shortened keep frees, what the commit holds, the
+floor, or keeping the search's top; the free space as free blocks, without
+`META_KEPT`, `check_fits` keeping eight calls, none, or never refusing for
+room; the record room unchecked, or ignoring what is published, the batch,
+the file's entry, the file, or the second record, or published entries
+uncounted; no cross-kind pressure, emptied chunks giving no places, the
+retry without shortening the keep, `press_keep` raising nothing, no retry;
+the rename before the mode, no mode, publish over an existing name, the
+mode or the rename without retry, `create` keeping set-id bits; the call
+bound `>=`, ignoring the calls, a directory paced as one call, a commit
+keeping the count, a damaged commit latching loss, the retry keeping the
+count). 29 fail the tests (emptied chunks giving no places only after
+`room_counts_emptied_chunks_for_every_kind` was added for it). The 5 that
+pass: `META_KEPT` at 0 (a margin no case has shown needed, ruling 20),
+`check_fits` keeping eight calls, none, or never refusing for room (the
+engine's two-records check, which asks less room, decides first, so
+`check_fits` refuses nothing it would let through), and the retry keeping
+the count (moves a bound commit by a call, as in round 2). Built on
+faa94e08; the coordinator rebased it onto 5ebc8296 (KuraFS 6M-2), and round
+4 was rebased onto 934b0c7e (6G-R) before its work.
+
+6K-4b review round 4 (verifier PASS, spec BLOCK, quality BLOCK; fixed;
+rebased onto 934b0c7e first). The coordinator's direction: ordinary pools
+must not change when they drop saved history. Round 3's cross-kind
+pressure and `Pool::press_keep` are now opt-in (`Pool::give_history_for_room`,
+an `Alloc` flag), and only `KuraDestination::open_in` opts in (ruling 24);
+every other pool is pressed by R18 and the last resort alone, as at the base,
+so the known serve failure `a_full_pool_answers_no_space_and_recovers` is
+back (curing it on ordinary pools is the owner's call, raised separately).
+`Pool::room` and `Alloc::settle` stay: they record and answer and decide no
+allocation. Spec: K4 names the opt-in as its third case (the library does
+not limit who opts in; one caller does), with `press_keep`, `freed` and the
+tests in its Where and Checked by; the overclaims went (the spec's status
+line, K-E2's body and K-E4's heading now say the record room is checked and
+held in every case tried, and K-E2 names FAT's job-folder cluster that
+`bytes_for(rec)` does not count); minors M1-M9 (6K-4 ruling 17 by name;
+K-E2's test count 112; this plan's rebase note; K7's "`Normal` or
+`Freeing`"; the 6K steps line; "6K-4 rulings 21 to 23"; K-E2's heading
+amended by 6K-4b; the sweep not a kept test; a set-id staging copy left by
+a failed publish's soft removal). Quality: the four room tests that count
+pages exactly under `STAGE6` are gated by `stage6-fixtures` (`cargo test -p
+sumi-kurafs --no-default-features --lib` passes, 367); the cross-kind check
+counts only what a keep shortened to four roots frees (`keep_floor`, the
+fourth-newest kept root's commit, set by `settle` at each commit and open,
+the same floor as `Pool::room`); `freed` keeps the last ordinary chunk of a
+metadata kind as free blocks, as `return_empty_chunks` keeps it; the batch's
+record length is a running total (`Exec::batch_len`); the test-only
+`Alloc::press` and `press_keep` are one. Verifier gaps: `META_KEPT` and
+`FILE_KEPT` dropped (ruling 20: no case needed them; the 220-case sweep passes
+without them); new tests for a damage report's record room on FAT (the
+report staged past the room stopped the job), the room right after open,
+blocks pending in the four newest roots left out of the room, metadata
+pending release holding data's room, and the opt-in on both sides
+(tests/alloc.rs: an ordinary pool not pressed, an opted-in pool pressed,
+nothing for a call that would not fit with everything freed beyond R18,
+nothing above the floor; tests/space.rs: `press_keep` a no-op on an
+ordinary pool keeping every root, and shortening the keep once opted in).
+Mutants: 34, by hand in a `git checkout-index` copy (the opt-in: the
+destination not opting in, `press_keep` ignoring it or never pressing, the
+cross-kind rule on every pool, every pool opted in; the floor and `freed`:
+the pressure counting every pending block, commits setting no floor, open
+not settling, the room counting every pending block, the last metadata
+chunk as places, `freed` never flagging metadata, emptied chunks giving no
+places; round 3's room, record-room, pressure, retry and publish mutants
+again on the new code, the record room for a damage report, and the
+batch's running total never growing or never reset). 33 fail the tests
+(the running total never reset only after a debug assertion compares it
+with the batch's sum on batches of up to 64 files). The one that passes:
+`check_fits` never refusing for room (equivalent while the engine's
+two-records check, which asks less room, runs first; kept as the
+destination's own answer).
 
 
 Exit with both destination formats independently readable and no incomplete
@@ -2524,7 +2884,9 @@ artifact advertised as a verified file.
 ### Rulings the owner has not yet seen (6K-4)
 
 Made while building 6K-4; each is in the code and the tests, and each can
-change:
+change. Since 2026-12-19 6K-4 ruling 17 is accepted by the owner, and 6K-4
+rulings 21 to 23 are owner-accepted by default (the owner's standing instruction
+"use the defaults for anything not answered"); the others are still unseen.
 
 1. **Where the engine lives**: module `export` of `sumi-kurafs-serve`, not
    a crate of its own (kurafsd links serve; the pool source and 6K-5's
@@ -2544,6 +2906,8 @@ change:
    space for the record stops the job (nothing more can be published).
 6. **The probe refuses any disk holding a Kura pool** (a label or a GPT
    Kura partition), not only installation media, and every ambiguous table.
+   (6K-4b keeps this for `FatDestination`; admission then asks whether the
+   pool is a Kura export disk, 6K-4b ruling 1.)
 7. **A dirty FAT volume whose copies agree** (and one with disk errors
    recorded) is checked read-only and never written. **Owner question
    (open): may recovery resume writing to such a dirty volume?** Until the
@@ -2599,7 +2963,8 @@ change:
     narrows the spec's "continue independent files after localized errors"
     to validation and planning, reading its "stop affected writes" as all
     writes, since on such a disk any write may land on a cluster the FAT
-    wrongly lists as free.
+    wrongly lists as free. **Accepted by the owner, 2026-12-19.** 6K-4b
+    keeps it for a Kura export disk.
 18. **A published entry's staging name is not the job's any more**: once
     renamed, a file under that name is someone else's and is left.
 19. **A whole-disk boot sector beside an MBR FAT32 partition that starts
@@ -2612,14 +2977,18 @@ change:
     and compare" reads each staged file back through the `sumi-fat` volume
     that wrote it (blk1 answers `BUSY` to a second open under 6J-5), so it
     proves what the device returns for what the writer believes it wrote,
-    not an independent reopen.
+    not an independent reopen. *Owner-accepted by default, 2026-12-19*
+    (the owner's standing instruction "use the defaults for anything not
+    answered").
 22. **A cancel publishes what is staged first**: `Watch::should_stop`
     drops only the file being copied; the batch already staged is verified,
     recorded and published, a record reserving nothing is written and the
     disk is closed cleanly (`Stop::Cancelled`), so a rerun goes on.
+    *Owner-accepted by default, 2026-12-19* (as 21).
 23. **A record that cannot be made for a reason other than space or loss**
     (a full job folder) stops the job with `RecordNotWritten`, takes the
     unrecorded batch back and still closes the disk cleanly.
+    *Owner-accepted by default, 2026-12-19* (as 21).
 
 ### Rulings the owner has not yet seen (6K-5)
 
@@ -2643,7 +3012,8 @@ ruling; none of the choices below is the owner's.
    the source pool's UUID at block 0, the last block or any GPT partition's
    start is `SourceDisk`; any other Kura pool, installation media included,
    is refused as a Kura pool (6K-4's message names both), never opened to
-   see which.
+   see which (6K-4b: opened read-only to see whether it is a Kura export
+   disk, 6K-4b rulings 1, 3).
 5. **Write rights come after the consent**: inspection uses a device
    without write rights; admission opens a second, write-enabled device
    (through an opener, ruling 17) and inspects it again, so another disk, a
@@ -2728,6 +3098,259 @@ Fix round 1 (review of tree 20b8deb6) added these:
     `Label::decode` (magic and seal), so bytes that merely look like a
     label with the source UUID are another Kura pool (`Volume(KuraPool)`),
     still refused; it also looks at a GPT Kura partition's last block.
+
+### Rulings the owner has not yet seen (6K-4b)
+
+Made while building 6K-4b; each is in the code and the tests, and each can
+change. The owner's decisions used are Q8, Q15, 6K-4 ruling 17 (accepted
+2026-12-19) and the default that exported files keep the source's owner,
+mode and exact times (owner-accepted by default, 2026-12-19); ruling 6's
+set-id rule is the coordinator's direction of 2026-12-20, not the owner's;
+none of the other choices below is the owner's.
+
+1. **A Kura export disk is told apart by its content, not a new field**: a
+   pool holding exactly one live volume (a home being removed counts,
+   though `Pool::volumes` hides it), a file volume `export`, with no system
+   and no installation record or one naming no default system, trial or
+   provisioning. Reason: it needs no on-disk format change or feature bit,
+   and every pool Sumi installs or boots fails it (media holds `install`, a
+   system disk holds `sys` and homes and is provisioned), so it is the most
+   conservative rule that admits anything; "any pool that is neither the
+   source nor media" would admit another machine's system disk. A pool that
+   does not open is refused, as it cannot be told apart from media.
+2. **Two layouts only**: the pool raw on the whole device, or the only
+   partition of a GPT, of the Kura type and block-aligned. Reason: the
+   pool's label and a GPT both claim the device's ends; a raw label beside
+   a GPT backup header, a second partition, or a pool known by a backup
+   label alone is ambiguous, and admission never guesses (6K-4 rulings 6,
+   14).
+3. **The rule is applied read-only before the writable open, and again
+   after it**: `KuraDestination::open` opens the pool `ReadOnly` through a
+   view that refuses writes, checks it, and only then opens it
+   `ReadWrite`. Reason: a writable open may settle what the pool's last
+   session left, which must never happen to media or a system disk.
+4. **The job folder, staging names and records stay on Kura**, though a
+   Kura rename is atomic in a commit, and **each flush is a commit**, the
+   close the last; besides, **a changing call commits first at
+   `kurafsd`'s bounds** (`DIRTY_COMMIT_BLOCKS`, 8 MiB, or `BATCH_OPS`, 64
+   reserving pool calls, since the last commit, every reserving call
+   counted), writers open or not, and **a call refused for room commits and
+   retries once** (pool.rs "Space"; since review round 3 with the keep
+   shortened first, ruling 23)
+   (changed in review round 1: "nothing else commits" held one file of N
+   bytes in memory until the flush; in review round 2: counting pace calls
+   instead of reserving calls, without the retry, refused most files on
+   small pools; review round 2's commit before a set-id file's publication
+   went in review round 3 with the new publish order, ruling 19). Reason: one engine path and one set of restart
+   rules for both formats; a pool snapshot per batch would need a second
+   restart model and leave snapshots behind on the user's disk; the retry
+   is the pool's own caller rule. Such a commit makes durable only what a
+   cut on FAT may leave too (a staging file under a reserved number, an
+   incomplete record, part of a batch's renames, or a verified staging copy
+   with its mode inside a publish step), which K-E2's restart rules handle.
+5. **What the export makes belongs to the account it was opened for**
+   (`ExportOwner`, given by 6K-6), directories and the job folder 0700,
+   records 0600; directories on the way to a file do not take the source
+   directories' attributes. Reason: the job names files, not directories;
+   a private default never widens access, and the exporting account can
+   always read its own records.
+6. **A damage report takes the file's owner with `mode & 0o666`**, and a
+   kept mode includes the sticky bit and, **only for a complete file whose
+   readback matched, the set-id bits**: every staging and partial copy is
+   created without them (and `create` clears them whatever it is asked),
+   and the engine publishes a complete file with its full mode
+   (`publish`: the mode on the staging copy, then the rename, ruling 19).
+   The set-id rule is the coordinator's direction of 2026-12-20 (review
+   round 1), not an owner ruling; giving the mode in the publish step was
+   a review-round-2 recommendation, and its order is ruling 19. Reason: a set-id bit grants the file's owner's or
+   group's rights to whoever runs it; an incomplete or damaged copy is not
+   the program its owner marked, so it must never carry that grant, even
+   briefly or after a cut. The report is about that file and as private as
+   it; it is text, never executable. The default says the mode is kept, so
+   a verified file keeps it whole.
+7. **Names are bytes, up to 255**; `map_name` changes only: each `/`,
+   `\`, control character or invalid UTF-8 sequence to `_`; an empty name,
+   `.` and `..` to underscores (one per character, at least one);
+   `.versions` to `_.versions`; and a name over 255 bytes, cut by bytes at
+   a character boundary keeping its extension. Reason: what Kura and its
+   record refuse; everything else round-trips, so case-distinct names stay
+   distinct.
+8. **The private-data warning applies on Kura too**, with its own text.
+   Reason: owners and modes protect only on a system that enforces them;
+   the disk can be read anywhere.
+9. **Damage latches on the destination pool** as on FAT (6K-4 ruling 17),
+   and **a rename never replaces**. Reason: the same reason as 6K-4 ruling
+   17; and the
+   engine's rule that no file is replaced (6K-4 rulings 4, 8) must hold
+   though Kura's own rename replaces.
+10. **The identity digest binds the format** (one byte after the size), and
+    a Kura identity's "boot sector" is its label's first sector. Reason: a
+    consent given for a FAT volume must not admit a pool in the same place;
+    Kura writes its label only when it formats the pool, so the identity is
+    stable across an export.
+11. **`open_kura` is a separate call and `SessionError::Format` refuses
+    the other format**, reading nothing. Reason: the caller chooses by
+    `Identity::format` and a wrong call cannot open the disk as the other
+    format; a pool this build cannot write is `Stale(Changed)` at the open,
+    as admission saw a writable-looking pool.
+12. **The space estimate is the file's data blocks against the pool's
+    data room** (`Pool::room`, ruling 20; replaced "the file's blocks and
+    one more" against free blocks less the margin in review round 3,
+    which counted metadata room as data room and let a batch take its
+    record's room). Reason: the engine's estimate is a plan, and a file
+    that does not fit is refused whole either way (6K-4 ruling 5); the
+    plan must not promise what the pool's reservation rule refuses.
+13. **Names on the disk that are not UTF-8 are listed lossily**: they take
+    their lossy name in planning (so nothing is written over them) and are
+    never matched by lookup. Reason: the engine works in `str`; taking the
+    name is the conservative side.
+14. **The "explicit destination authority" is the operator's K-E3
+    consent**, given on the `describe` line that ends "files keep their
+    owners and permissions", for a disk admitted under K-E4's content rule.
+    Reason: that consent is already explicit, names this disk and session
+    alone, is spent by one admission and is shown with the line saying what
+    is kept; the content rule means no disk becomes such a destination by
+    accident. Rejected: a separate keep-owners consent (a second question on
+    the same disk and session that adds no information the first did not
+    show, and an operator who declines it has no Kura destination to export
+    to that keeps less), and keeping owners only for the exporting account's
+    files (it would give other accounts' files to the exporting account on
+    the disk, widening access, and lose the very attributes the default
+    keeps).
+15. **`NotEmpty`, `Busy` and `Invalid` from the destination pool are
+    `DestFault::Unexpected`**, a new fault that stops the job as a loss
+    does and latches. Reason: the export never makes a state that earns
+    them, so they mean a bug or a pool changed under it; calling them
+    `Lost` told the operator the disk was gone.
+16. **A raw pool's range is its label's size**, not the device's. Reason:
+    a pool may be smaller than its device; the window, the identity and the
+    size shown must be the pool's.
+17. **A Kura candidate's alias is its pool UUID's first four bytes**, shown
+    in a FAT serial's form (`XXXX-XXXX`). Reason: the operator compares the
+    alias against what another tool shows of the disk, and the UUID is the
+    one name that tells Kura pools apart (the identity's volume label is
+    the volume name, `export`, on every export disk); four bytes keep the
+    line as short as FAT's, and the full UUID is in `Identity::pool` and
+    bound by the digest, so the alias is never what admits a disk.
+18. **A Kura candidate is always `Access::Write`**, never `CheckOnly`.
+    Reason: FAT's `CheckOnly` exists for a dirty volume, which must not be
+    written before a check; a Kura pool has no such state (an interrupted
+    session is settled by its own open, which the read-only first look
+    before the writable open guards, ruling 3), and a pool this build
+    cannot write is `Stale(Changed)` at the open. A check consent still
+    opens it read-only (`open_to_check`) when the operator asks for one.
+19. **A set-id file's mode is set on its staging copy before the rename
+    that names it** (review round 3; it replaced review round 2's commit,
+    rename, mode, and unlink on a refused mode). Reason: the copy is
+    complete and its readback matched when the engine asks to publish it,
+    so the mode can go first; then neither call needs a guard against the
+    other, each is retried after a commit like any call (the old order
+    refused the mode on small pools where a commit would have made room:
+    4 of 200 set-id files on 32 MiB), and the unlink path and its loss
+    latch are gone. A commit or a cut between the two leaves a verified
+    copy with its set-id bits under its staging name in the job folder;
+    restart removes the staging file of every entry still staged (plan.rs
+    `sort_staging`: it goes to the leftovers, which are removed), so it is
+    never kept or named. The invariant is now: no staging copy has set-id
+    bits but a complete, verified one in its publish step. Rejected: rename,
+    then a mode with a "retry this file" answer or a room check (both keep
+    a window where the file has its name without its mode, closed only by
+    an uncommitted undo).
+20. **The destination's free space is the pool's data room, asked of the
+    pool's own reservation rule**: a new `sumi-kurafs` call,
+    `Pool::room(vol, keep_meta)` (`Room { data, meta }`), which finds by
+    binary search the most one `Normal` call could write with every
+    kind's floor kept and `keep_meta` metadata blocks left, counting what a
+    keep shortened under pressure would free; the destination asks it with
+    no metadata kept (`room(vol, 0)`; the call's own metadata is counted),
+    for its free space and for `check_fits` alike. Review round 3 kept
+    metadata room besides (`META_KEPT`, eight calls, for the free space;
+    `FILE_KEPT`, two, for `check_fits`); no test and no case of the
+    220-case sweep needed either (mutants setting them to 0, or `check_fits`
+    to any other room, survived, the engine's two-records check deciding
+    first), so review round 4 dropped both rather than keep an unpinned
+    margin. Reason: the free-block count includes free
+    metadata blocks and the places the kinds share, so a check against it
+    never refused anything; only the reservation rule knows its own
+    floors (a SINGLE data write is refused when it would take the places
+    the DUP or metadata floors keep), and a simple subtraction overestimated
+    by whole chunks. Rejected: a fixed fraction of free blocks (wrong on
+    every pool size), and a reserved file freed before each record (its
+    blocks would stay pending for 64 commits).
+21. **The engine keeps two records' room out of the free space before each
+    staging file** (`Exec::leaves_record_room`: twice the record's header,
+    every published entry, the batch's entries so far and this file's entry
+    at its longest, `record::entry_bound`), on FAT too. Two, because a
+    record is written before the one it replaces is removed (on Kura the
+    removed one's blocks stay pending a while), and the closing record
+    follows the last batch's at once; one record's room left the closing
+    record refused on a sweep case. Reason: a batch that takes its own
+    record's room is taken back whole and stops the job; refusing the one file that does not fit keeps the batch and
+    goes on with smaller files, which is what FAT's users get from its
+    exact cluster count. The bound for the file's own entry takes names at
+    255 four-byte characters and a damage report, so it never undercounts.
+    Rejected: shrinking a batch after its record is refused (the files are
+    already staged and read back, and on Kura their freed blocks stay
+    pending, so the record gains nothing at once).
+22. **A pool that gives history for room presses across kinds**
+    (`sumi-kurafs`, K4 and K7 amended; opt-in since review round 4, ruling
+    24): a refused call that no rule pressed before raises the pressure of
+    the kinds holding pending blocks when it would fit with what a keep
+    shortened to four roots frees (`Alloc::freed` up to the fourth-newest
+    kept root's commit, `keep_floor`, set at each commit and open: blocks
+    pending in the four newest roots, which a shortening cannot free, count
+    for nothing; a chunk whose every block is pending counted as places,
+    but the last ordinary chunk of a metadata kind, which
+    `return_empty_chunks` keeps; the rest as its kind's free blocks).
+    Review round 3 counted every pending block (`freed(u64::MAX)`) and
+    every chunk as places; round 4 narrowed both. Reason: the kinds share the
+    unplaced chunk places, so a deleted SINGLE file's chunks can hold the
+    room a DUP write needs, and metadata pending release the room file data
+    needs, and R18 pressed only the kind that was short; the room
+    (`Pool::room`) counts what a shortened keep frees, so the pool must
+    shorten it when that is what a refusal needs. On an ordinary pool the
+    same holding happens: the known host failure
+    `tests::policy::a_full_pool_answers_no_space_and_recovers` of
+    `sumi-kurafs-serve` passed with round 3's pool-wide rule and fails again
+    with the opt-in; curing it on ordinary pools is the owner's decision,
+    raised separately. Rejected: shortening the keep on every
+    refusal (it would cost kept roots for transient refusals), and taking a
+    refusal right after a commit as lasting (tried during the round; the
+    destination's own request, ruling 23, made it unnecessary, so it was
+    dropped to keep the change to R18 small).
+23. **Before its retry commit the destination asks the pool to shorten its
+    keep to four roots** (`Pool::press_keep`, a new `sumi-kurafs` call that
+    raises the pressure the next commit acts on, as R18's refusal does; it
+    does nothing on a pool that has not opted in, ruling 24).
+    Reason: on a nearly full export disk nearly every call commits, and
+    each commit's replaced metadata waited 64 commits (over 1000 blocks on
+    36 MiB), taking the chunk places file data and records needed, so a
+    disk that had taken every file stopped for its closing record. An
+    export disk needs no history: restart validation reads its newest
+    commit only, and the export is the one writer. Rejected: shortening
+    the keep at every commit (no need while room is plenty), relying on
+    ruling 22's pressure alone (a refusal that a commit cures raises none,
+    so the keep never shortened), and a second retry (a sweep of 220 cases
+    found none that needed it once the keep is shortened before the first).
+24. **Giving history for room is opt-in, and only the export destination
+    opts in** (`Pool::give_history_for_room`, called by
+    `KuraDestination::open_in` once the pool passed the export-disk rule;
+    an `Alloc` flag, `room_first`, that rulings 22 and 23 read): every other
+    pool, the normal boot's `kurafsd` root, homes, service volumes and
+    snapshots included, is pressed by R18 and the last resort alone, as
+    before 6K-4b. This records the coordinator's direction of review round
+    4 (2026-12-20), not an owner ruling: "ordinary pools must not change
+    when they drop saved history". Reason: the keep is what a power cut, a
+    rewind and a later backup fall back to (K4); a rule that drops it more
+    often must not reach pools whose history someone reads, without the
+    owner deciding so. The library does not limit who calls it (it cannot
+    tell an export disk from another pool); the caller decides that its
+    pool needs no history, and K4 names the one caller. `Pool::room` and
+    `Alloc::settle` stay for every pool: they only record and answer
+    (`settled` feeds `room_for`, `keep_floor` only an opted-in pool's
+    pressure) and decide no allocation. Rejected: a pool format flag (the
+    choice is the writer's, per open, not the disk's), and a separate pool
+    type (the destination needs the whole engine).
 
 ## 6L · Trial boot and rewind · R02, R03
 

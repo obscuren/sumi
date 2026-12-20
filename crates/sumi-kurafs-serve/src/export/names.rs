@@ -15,39 +15,80 @@ pub(crate) fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
-/// `s` cut to at most `units` UTF-16 units, on a character boundary.
-pub(crate) fn cut(s: &str, units: usize) -> String {
+/// How long a name may be on a destination: [`Fidelity::max_name`] UTF-16 units (FAT) or
+/// UTF-8 bytes (Kura, [`Fidelity::name_bytes`]).
+///
+/// [`Fidelity::max_name`]: super::Fidelity::max_name
+/// [`Fidelity::name_bytes`]: super::Fidelity::name_bytes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Limit {
+    pub(crate) max: usize,
+    pub(crate) bytes: bool,
+}
+
+impl Limit {
+    pub(crate) fn of(f: &super::Fidelity) -> Self {
+        Limit {
+            max: f.max_name,
+            bytes: f.name_bytes,
+        }
+    }
+
+    /// How much of the limit `s` takes.
+    fn len(&self, s: &str) -> usize {
+        if self.bytes {
+            s.len()
+        } else {
+            s.encode_utf16().count()
+        }
+    }
+
+    fn char_len(&self, c: char) -> usize {
+        if self.bytes {
+            c.len_utf8()
+        } else {
+            c.len_utf16()
+        }
+    }
+
+    /// The limit with room left for `s` after the name.
+    pub(crate) fn less(self, s: &str) -> Self {
+        Limit {
+            max: self.max.saturating_sub(self.len(s)),
+            ..self
+        }
+    }
+}
+
+/// `s` cut to at most `limit`, on a character boundary.
+pub(crate) fn cut(s: &str, limit: Limit) -> String {
     let mut out = String::new();
     let mut used = 0;
     for c in s.chars() {
-        if used + c.len_utf16() > units {
+        if used + limit.char_len(c) > limit.max {
             break;
         }
-        used += c.len_utf16();
+        used += limit.char_len(c);
         out.push(c);
     }
     out
 }
 
-fn units(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-
-/// `name` with ` (n)` before its extension, the stem cut so the whole fits `max` units, or
+/// `name` with ` (n)` before its extension, the stem cut so the whole fits `limit`, or
 /// `None` when the result is not a valid name.
-pub(crate) fn numbered<D: Destination>(d: &D, name: &str, n: u32, max: usize) -> Option<String> {
+pub(crate) fn numbered<D: Destination>(d: &D, name: &str, n: u32, limit: Limit) -> Option<String> {
     let (stem, ext) = split_ext(name);
     let suffix = format!(" ({n})");
-    let room = max.checked_sub(units(&suffix) + units(ext))?;
-    let mut c = cut(stem, room);
+    let room = limit.max.checked_sub(limit.len(&suffix) + limit.len(ext))?;
+    let mut c = cut(stem, Limit { max: room, ..limit });
     c.push_str(&suffix);
     c.push_str(ext);
     d.valid(&c).then_some(c)
 }
 
-/// The base of a partial pair: `name` cut so `<base>.damage.txt` fits `max` units.
-pub(crate) fn pair_base(name: &str, max: usize) -> String {
-    cut(name, max.saturating_sub(units(DAMAGE_SUFFIX)))
+/// The base of a partial pair: `name` cut so `<base>.damage.txt` fits `limit`.
+pub(crate) fn pair_base(name: &str, limit: Limit) -> String {
+    cut(name, limit.less(DAMAGE_SUFFIX))
 }
 
 pub(crate) const PARTIAL_SUFFIX: &str = ".partial";

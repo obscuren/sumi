@@ -785,7 +785,11 @@ fn names_taken_after_the_plan_are_still_never_overwritten() {
     assert_eq!(p.plan[0].name, "a");
     // Someone else takes the planned name and the first numbered one before the run.
     for (n, body) in [("A", b"theirs".as_slice()), ("a (2)", b"theirs too")] {
-        let mut w = d.create(rec, n, NOW).unwrap();
+        let new = export::NewFile {
+            mtime_ns: NOW,
+            owner: None,
+        };
+        let mut w = d.create(rec, n, new).unwrap();
         d.write(&mut w, body).unwrap();
         d.finish(w).unwrap();
     }
@@ -1218,4 +1222,114 @@ fn source_paths_that_are_not_kura_names_are_refused() {
         export::check(&mut d, &job(Vec::new())).unwrap().kept.len(),
         1
     );
+}
+
+/// A FAT export of 60 small files and one of `big` bytes, in one batch: whether the big file
+/// was exported, and whether the job stopped.
+fn small_files_and_one_big(big: usize) -> (bool, Option<Stop>) {
+    let mut files: Vec<(String, Vec<u8>)> = (0..60)
+        .map(|i| (format!("small{i}"), pattern(i, 100)))
+        .collect();
+    files.push((String::from("big"), pattern(99, big)));
+    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect();
+    let (mut src, sels) = world(&refs);
+    let mut j = job(sels);
+    j.options.batch_files = 1000;
+    let mut dev = fresh();
+    let r = export(&mut dev, &mut src, &j);
+    let big = r
+        .files
+        .iter()
+        .any(|f| f.name == "big" && f.outcome == Outcome::Exported);
+    (big, r.stopped)
+}
+
+#[test]
+fn a_file_that_would_leave_no_record_room_is_refused_alone() {
+    // K-E2's record room: past the largest file that fits beside two records (naming the
+    // batch's 60 small files and itself), every larger one is refused alone, and the job
+    // never stops for its record. Found by halving; then every 1 KiB step of the next 16 KiB
+    // (a record's entry is about 100 bytes, a file's entry at its longest about 2 KiB).
+    let (mut lo, mut hi) = (30usize << 20, 36usize << 20);
+    assert!(small_files_and_one_big(lo).0);
+    assert!(!small_files_and_one_big(hi).0);
+    while hi - lo > 512 {
+        let mid = lo + (hi - lo) / 2;
+        let (exported, stopped) = small_files_and_one_big(mid);
+        assert_eq!(stopped, None, "{mid}");
+        if exported {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    for big in (lo + 1..lo + (16 << 10)).step_by(1024) {
+        let (exported, stopped) = small_files_and_one_big(big);
+        assert_eq!(stopped, None, "{big}");
+        assert!(!exported || big <= lo + 512, "{big}");
+    }
+}
+
+/// A best-effort FAT export, in one batch, of a `filler`-byte file and then a 1 MiB file with
+/// 1024 unreadable ranges (a long damage report): whether the filler was exported, whether
+/// the damaged file was (as a partial with its report), the report's length if written, and
+/// whether the job stopped.
+fn filler_and_a_damaged_file(filler: usize) -> (bool, bool, usize, Option<Stop>) {
+    let mut f = FakeFile::new(pattern(7, 1 << 20));
+    f.unreadable = (0..1024u64).map(|i| i * 1024..i * 1024 + 512).collect();
+    let mut src = FakeSource::default();
+    src.files.insert(10, FakeFile::new(pattern(8, filler)));
+    src.files.insert(11, f);
+    let sels = vec![
+        sel("filler", 10, filler as u64),
+        sel("damaged", 11, 1 << 20),
+    ];
+    let mut j = job(sels);
+    j.options.best_effort = true;
+    j.options.batch_files = 1000;
+    let mut dev = fresh();
+    let r = export(&mut dev, &mut src, &j);
+    let exported = outcome(&r, "filler") == &Outcome::Exported;
+    let partial = matches!(outcome(&r, "damaged"), Outcome::Partial { .. });
+    let report = files_below(&oracle(&dev), "/Recovered")
+        .get("/Recovered/damaged.damage.txt")
+        .map_or(0, Vec::len);
+    (exported, partial, report, r.stopped)
+}
+
+/// The largest `x` in `lo..hi` for which `holds` (true at `lo`, false at `hi`, true below
+/// some point and false above it), to within 512.
+fn last_holding(mut lo: usize, mut hi: usize, mut holds: impl FnMut(usize) -> bool) -> usize {
+    assert!(holds(lo) && !holds(hi));
+    while hi - lo > 512 {
+        let mid = lo + (hi - lo) / 2;
+        if holds(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[test]
+fn a_damage_report_that_would_leave_no_record_room_is_refused_with_its_partial() {
+    // The record room is kept for a damage report too (K-E2): past the largest filler that
+    // leaves room for the partial, its long report and two records, the damaged file is
+    // refused whole, and the job never stops for its record. Found by halving below the
+    // largest filler the disk takes; then every 4 KiB step across the report's length.
+    let (exported, partial, report, stopped) = filler_and_a_damaged_file(20 << 20);
+    assert!(exported && partial && stopped.is_none());
+    assert!(report > 32 << 10, "{report}");
+    let cap = last_holding(20 << 20, 40 << 20, |f| filler_and_a_damaged_file(f).0);
+    let lo = last_holding(20 << 20, cap, |f| {
+        let (_, partial, _, stopped) = filler_and_a_damaged_file(f);
+        assert_eq!(stopped, None, "{f}");
+        partial
+    });
+    for filler in (lo + 1..(lo + report + (16 << 10)).min(cap)).step_by(4096) {
+        let (_, partial, _, stopped) = filler_and_a_damaged_file(filler);
+        assert_eq!(stopped, None, "{filler}");
+        assert!(!partial || filler <= lo + 512, "{filler}");
+    }
 }

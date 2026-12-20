@@ -108,12 +108,16 @@
 //! let the stale root count again, though the pool has reused its blocks (R37). It happens in
 //! two places:
 //!
-//! - Under pending pressure (R18). A call refused for room of a kind (metadata or data) that
-//!   blocks of that kind pending release hold raises that kind's pressure (alloc.rs
-//!   "Reservations"); the call itself is `NoSpace` with nothing changed. The next commit, once
-//!   its root is durable, shortens the keep and clears the pressure: once, whether or not that
-//!   freed anything of the kind (no loop). A refusal that the commit cures by itself (room held
-//!   by the calls since the last commit) raises nothing.
+//! - Under pending pressure (R18). A call refused for room that blocks pending release of its
+//!   own kind hold raises the pressure (alloc.rs "Reservations"); the call itself is `NoSpace`
+//!   with nothing changed. The next commit, once its root is durable, shortens the keep and
+//!   clears the pressure: once, whether or not that freed anything of the kind (no loop). A
+//!   refusal that the commit cures by itself (room held by the calls since the last commit)
+//!   raises nothing. A pool that gives history for room ([`Pool::give_history_for_room`]: only
+//!   the Kura export destination opts in) is pressed also by a refusal that blocks of another
+//!   kind hold (their chunks hold the places it needs), and at its writer's request
+//!   ([`Pool::press_keep`], the export destination before its retry); every other pool is
+//!   pressed by R18 alone, as before 6K-4b.
 //! - The last resort, which reservations ("Space") keep an honest disk from reaching: when a
 //!   commit runs out of space anyway (an allocation finds no room at all; a commit allocates as
 //!   `Freeing`), the commit shortens the keep and tries once more: the second attempt goes on
@@ -385,6 +389,16 @@ pub struct Usage {
     pub margin_blocks: u64,
     /// Blocks released but still kept for older roots.
     pub pending_blocks: u64,
+}
+
+/// What a `Normal` call could still take of a volume's file data and of the pool's metadata,
+/// in logical blocks ([`Pool::room`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// File data of the volume's kind (SINGLE or DUP): what one more call could write.
+    pub data: u64,
+    /// Metadata.
+    pub meta: u64,
 }
 
 mod journal;
@@ -899,6 +913,8 @@ impl<D: Disk> Pool<D> {
         // makes (R32): the rebuilt chunks', then those of every chunk changed.
         pool.reserve_rebuilt(rebuilt);
         pool.reserve_freed_pages();
+        let floor = pool.shortened_floor();
+        pool.store.space_mut().settle(floor);
         pool.store.integrity.restore(&pool.history.records);
         pool.bind_repairs(true);
         Ok((pool, publication_room))
@@ -1431,6 +1447,57 @@ impl<D: Disk> Pool<D> {
         }
     }
 
+    /// The most one `Normal` call could take now of `vol`'s file data, with `keep_meta`
+    /// metadata blocks left for later calls, and of metadata, in logical blocks (alloc.rs
+    /// "Room"): asked of the reservation rule, with the margin and every kind's floor kept,
+    /// and counting what a keep shortened to the four (`KEEP_FLOOR`) newest roots would free:
+    /// on a pool that gives history for room ([`Pool::give_history_for_room`]) its writer
+    /// gets that by pressing ([`Pool::press_keep`]) and committing ("Pressure"); an ordinary
+    /// pool is pressed by R18 alone, which does not always reach it, so the room is a figure
+    /// for such a pool's writer only. For
+    /// planning: the room moves as metadata grows, and the calls still decide. `NotFound` for
+    /// a volume the pool does not hold. Asks only: no allocation decision depends on it.
+    pub fn room(&self, vol: crate::VolId, keep_meta: u64) -> Result<Room, Error> {
+        let kind = self.data_kind(vol)?;
+        let floor = self.shortened_floor();
+        let (meta, data) = self.store.space().room_for(kind, floor, keep_meta);
+        Ok(Room { data, meta })
+    }
+
+    /// The newest commit whose releases a keep shortened to the [`KEEP_FLOOR`] newest roots
+    /// would free: the fourth-newest kept root's (blocks pending in the newest four stay
+    /// pending). `None` while fewer roots are kept, or the ring is blind.
+    fn shortened_floor(&self) -> Option<u64> {
+        let kept = self.ring.kept();
+        kept.len()
+            .checked_sub(KEEP_FLOOR)
+            .and_then(|i| kept.get(i))
+            .map(|h| h.commit)
+            .filter(|_| !self.ring.blind())
+    }
+
+    /// Opts this pool in to giving saved history for room, until it is closed: a call refused
+    /// for room that blocks of another kind pending release hold presses too, and
+    /// [`Pool::press_keep`] works ("Pressure"). For a disk whose history nobody reads: the Kura
+    /// export destination opts in at open (its restart reads the newest commit only). Every
+    /// other pool, `kurafsd`'s included, keeps R18 alone. The library does not limit who calls
+    /// it; the caller decides that its pool needs no history.
+    pub fn give_history_for_room(&mut self) {
+        self.store.space_mut().give_history_for_room();
+    }
+
+    /// Asks the next commit to shorten the keep to the four (`KEEP_FLOOR`) newest roots once its
+    /// root is durable, as a call refused for room under pending pressure does ("Pressure",
+    /// R18), so what older roots hold comes free: for the writer of a pool that gives history
+    /// for room ([`Pool::give_history_for_room`]), before it retries a call refused for room.
+    /// On any other pool it does nothing.
+    pub fn press_keep(&mut self) {
+        let space = self.store.space_mut();
+        if space.room_first() {
+            space.press();
+        }
+    }
+
     /// What the pool did by itself since the last call: repairs, a shortened keep.
     pub fn take_events(&mut self) -> Vec<Event> {
         let mut out = self.store.take_events();
@@ -1801,6 +1868,8 @@ impl<D: Disk> Pool<D> {
             Err(_) => {}
         }
         self.reserve_freed_pages();
+        let floor = self.shortened_floor();
+        self.store.space_mut().settle(floor);
     }
 
     /// After a release (at a commit, and at open): reserves, quietly as `Freeing` (R24), the
