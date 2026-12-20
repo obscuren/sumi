@@ -398,7 +398,13 @@ fn boot_devices(
 
 /// The QEMU command for a boot check: [`base_command`] on `cores` cores, without a display.
 pub fn headless_command(root: &Path, files: &Files, cores: u32) -> Command {
-    let mut cmd = base_command(root, files, cores);
+    headless_command_with(root, files, cores, NetProfile::Check)
+}
+
+/// [`headless_command`] with the network `net` (the login boot's forwards, phase 11
+/// milestone 2 Task 10).
+pub fn headless_command_with(root: &Path, files: &Files, cores: u32, net: NetProfile) -> Command {
+    let mut cmd = machine_command(root, files, cores, false, net);
     cmd.args(["-display", "none"]);
     cmd
 }

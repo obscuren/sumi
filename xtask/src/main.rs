@@ -914,7 +914,11 @@ fn guest_steps<'a>(guest: guest::Guest, steps: &[qemu::Step<'a>]) -> Vec<qemu::S
     for mut step in steps.iter().copied() {
         if guest == guest::Guest::Arm {
             // No network card on the ARM machine yet: no driver lines, and `netraw` says so.
-            if [NET_BOUND, NET_UP, NETRAW_REOPEN, NETRAW_RESTART].contains(&step) {
+            if [NET_BOUND, NET_UP, NETRAW_REOPEN, NETRAW_RESTART, NETD_LEASE].contains(&step) {
+                continue;
+            }
+            if step == NETCHECK {
+                result.push(NETCHECK_NO_CARD);
                 continue;
             }
             if step == NETRAW_ARP {
@@ -1075,6 +1079,49 @@ const NETRAW_RESTART: qemu::Step = qemu::Step::Seen {
     text: "arp after restart: 10.0.2.2 is at",
 };
 
+/// `netd`'s lease from QEMU's DHCP server (phase 11 milestone 2): the start of its line
+/// `netd: net0 lease 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (<n> s)`. x86 only: the ARM
+/// machine has no card ([`guest_steps`]).
+const NETD_LEASE: qemu::Step = qemu::Step::Seen {
+    tag: "netd",
+    text: "netd: net0 lease 10.0.2.15/24",
+};
+
+/// `netcheck`'s lines (phase 11 milestone 2, Task 10; user/testprogs/src/bin/netcheck.rs), in
+/// the order it logs them. The listen step's host half is [`net::host_echo`], which
+/// [`login_boot_check`] runs beside the boot and checks after it. On ARM (no card) they are
+/// [`NETCHECK_NO_CARD`] ([`guest_steps`]).
+const NETCHECK: qemu::Step = qemu::Step::InOrder(&[
+    ("netcheck", "netcheck: ping 10.0.2.2 ok"),
+    ("netcheck", "netcheck: loopback tcp ok"),
+    ("netcheck", "netcheck: echo through 10.0.2.100:7 ok"),
+    ("netcheck", "netcheck: bind 0.0.0.0:7071 refused"),
+    ("netcheck", "netcheck: listen 0.0.0.0:7070 with grant ok"),
+    ("netcheck", "netcheck: echoed 30 bytes for the host"),
+    ("netcheck", "netcheck: done"),
+]);
+
+/// `netcheck` on a machine without a network card: the steps that need none.
+const NETCHECK_NO_CARD: qemu::Step = qemu::Step::InOrder(&[
+    ("netcheck", "netcheck: loopback tcp ok"),
+    ("netcheck", "netcheck: bind 0.0.0.0:7071 refused"),
+    ("netcheck", "netcheck: no network card"),
+    ("netcheck", "netcheck: done"),
+]);
+
+/// What the host sends through `hostfwd` in `netcheck`'s listen step, and gets back: 30
+/// bytes, the count [`NETCHECK`]'s line names (`netcheck_steps_match_the_program`).
+const NETCHECK_HOST_PAYLOAD: &[u8] = b"netcheck: hello from the host\n";
+
+/// Lines that fail the login boot (not the other boots of its image, which run `netcheck`
+/// without the forwards, so it fails there by design): a failed `netcheck` step, or
+/// `netcheck` ending any way but exit 0.
+const NETCHECK_FAIL_ON: &[(&str, &str)] = &[
+    ("netcheck", "netcheck: FAIL "),
+    ("init", "netcheck crashed"),
+    ("init", "cannot start netcheck"),
+];
+
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
 /// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost and consoles boots ask for another),
 /// the random source seeded from the CPU's instructions, the ramdisk, the namespace service
@@ -1173,9 +1220,9 @@ const KURAFSD_SERVING: qemu::Step = qemu::Step::Seen {
 /// `/sys`.
 const NORMAL_SECOND_STAGE: &str = "second stage: 6 services from /sys/etc/services.conf";
 
-/// `init`'s line for the login boot's second stage (Task 9): the shipped six, and `checker`
-/// and `verifytest`.
-const LOGIN_SECOND_STAGE: &str = "second stage: 8 services from /sys/etc/services.conf";
+/// `init`'s line for the login boot's second stage (Task 9): the shipped six, `checker`,
+/// `verifytest` and (phase 11 milestone 2) `netcheck`.
+const LOGIN_SECOND_STAGE: &str = "second stage: 9 services from /sys/etc/services.conf";
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
 /// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17
@@ -3179,8 +3226,10 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// measurements). Since the kernel returns the bootloader's memory once boot is done
 /// (invariant M16) every boot's root job has about 13 000 to 15 000 frames more (login 109 174
 /// on x86 with the VirtIO GPU, 109 386 on aarch64), and both numbers went up to 109 000, the
-/// login N rounded down to a thousand as for every move before.
-const ROOT_FRAMES_FLOOR: u64 = 109_000;
+/// login N rounded down to a thousand as for every move before. Phase 11 (the network card
+/// driver, `netd` and smoltcp in the image) took the login boot to 108 174 on x86 and
+/// 108 485 on aarch64, and both numbers went to 108 000.
+const ROOT_FRAMES_FLOOR: u64 = 108_000;
 
 /// The frames the root job has at least in the Doom boot (the login image with Doom and the
 /// owner's WAD added; `doom_boot_script`'s first step after the password check, on the same
@@ -3199,7 +3248,10 @@ const ROOT_FRAMES_FLOOR: u64 = 109_000;
 /// (invariant M16), by the same arithmetic and still unmeasured: the login boot's 109 174
 /// (x86, VirtIO GPU) less the Doom files' 1 152 (92 820 - 91 668 at phase 7.8's close) less the
 /// 600 margin is 107 422, rounded down to 107 400. The ktest boots now have about 108 000.
-const DOOM_ROOT_FRAMES_FLOOR: u64 = 107_400;
+/// Lowered with [`ROOT_FRAMES_FLOOR`] by phase 11 (the network card driver, `netd` and smoltcp
+/// in the image), by the same arithmetic and still unmeasured: the login boot's 108 174 (x86)
+/// less 1 152 less 600 is 106 422, rounded down to 106 400.
+const DOOM_ROOT_FRAMES_FLOOR: u64 = 106_400;
 
 /// What `checker` logs once it has read the boot module's installation pin with the strict
 /// reader (KuraFS 6M-1b; user-std/checker): the architecture's name follows.
@@ -3309,6 +3361,10 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "verifytest",
         text: "hashes hidden",
     },
+    // Phase 11 milestone 2, Task 10: `netd`'s lease and `netcheck` (only this boot of the
+    // login image has the forwards it uses: `login_boot_check`).
+    NETD_LEASE,
+    NETCHECK,
     qemu::Step::Expect {
         tag: "dispd",
         text: "claimed the screen 1920x1200",
@@ -4088,14 +4144,48 @@ const LOGIN_BOOT_TIMEOUT: u64 = 300;
 /// Boots the normal kernel with the login ramdisk (`image`: `user/testconf/login.conf`, the
 /// test fixture's accounts and `user/testconf/console.conf`) at 1920×1200 in `place`, with a
 /// QEMU monitor, and checks [`LOGIN_BOOT`].
+///
+/// On x86 the boot also gets `netcheck`'s forwards (phase 11 milestone 2, Task 10:
+/// [`net::Forwards`]): a host echo server started before QEMU, reached by `guestfwd`, and a
+/// free port for `hostfwd`, through which [`net::host_echo`] runs beside the boot, trying
+/// until `netcheck` listens; the boot passes only if that echo came back too. `netcheck`'s
+/// failures fail this boot alone ([`NETCHECK_FAIL_ON`]). The ARM machine has no card: no
+/// forwards, and `netcheck` says so ([`guest_steps`]).
 fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
-    monitored_login_boot(
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fail = fail_on(&[LOGIN_BOOT_FAIL_ON, NETCHECK_FAIL_ON].concat());
+    if image.guest != guest::Guest::X86 {
+        return monitored_login_boot(place, image, LOGIN_BOOT, &fail, LOGIN_BOOT_TIMEOUT);
+    }
+    let echo = net::EchoServer::start()?;
+    let forwards = net::Forwards {
+        host_port: net::free_port()?,
+        echo_port: echo.port(),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let host = {
+        let stop = stop.clone();
+        let end = Instant::now() + Duration::from_secs(LOGIN_BOOT_TIMEOUT);
+        std::thread::spawn(move || {
+            net::host_echo(forwards.host_port, NETCHECK_HOST_PAYLOAD, end, &stop)
+        })
+    };
+    let booted = monitored_login_boot_with(
         place,
         image,
         LOGIN_BOOT,
-        &fail_on(LOGIN_BOOT_FAIL_ON),
+        &fail,
         LOGIN_BOOT_TIMEOUT,
-    )
+        net::NetProfile::Forwarded(forwards),
+    );
+    stop.store(true, Ordering::Relaxed);
+    let echoed = host
+        .join()
+        .unwrap_or_else(|_| Err("the host's thread panicked".into()));
+    drop(echo);
+    booted?;
+    echoed.map_err(|e| format!("netcheck: no echo through hostfwd: {e}"))
 }
 
 /// Boots the login image (`image`) in `place` as [`login_boot_check`] does, and checks
@@ -4119,6 +4209,18 @@ fn monitored_login_boot(
     fail: &[(&str, &str)],
     timeout: u64,
 ) -> Result<(), String> {
+    monitored_login_boot_with(place, image, script, fail, timeout, net::NetProfile::Check)
+}
+
+/// [`monitored_login_boot`] with the network `net`.
+fn monitored_login_boot_with(
+    place: &Place,
+    image: &image::Image,
+    script: &[qemu::Step],
+    fail: &[(&str, &str)],
+    timeout: u64,
+    net: net::NetProfile,
+) -> Result<(), String> {
     let resolution = services_resolution(image::Ramdisk::Login);
     image::assemble(place.root, image, "", resolution, &place.files)?;
     let dir = place
@@ -4127,7 +4229,7 @@ fn monitored_login_boot(
         .parent()
         .expect("a boot's ESP is in its directory");
     let monitor = place.root.join(dir).join(MONITOR_SOCKET);
-    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    let mut cmd = qemu::headless_command_with(place.root, &place.files, qemu::CORES, net);
     if dir.ends_with("login-accounts") {
         // Exercise real automatic cuts in one UTC bucket. Crossing an hour
         // between explicit trim and removal would legitimately protect a new cut.
@@ -13695,6 +13797,67 @@ mod tests {
         assert!(addresses_differ(&[("login", "loaded at 0x1000 stack 0x2000")]).is_err());
         assert!(addresses_differ(&[("login", "loaded at 0x1000 stack zz heap 0x3")]).is_err());
         assert!(addresses_differ(&[("login", "nothing")]).is_err());
+    }
+
+    /// `netcheck`'s steps (phase 11 milestone 2, Task 10) are lines the program logs, in the
+    /// login boot on x86 and as the no-card lines on ARM; the host's payload is the count the
+    /// echo line names; the ports and the echo address agree with the program, its
+    /// configuration and the forwards; and no step's line fails the boot.
+    #[test]
+    fn netcheck_steps_match_the_program() {
+        let program = include_str!("../../user/testprogs/src/bin/netcheck.rs");
+        let conf = include_str!("../../user/testconf/login-system.conf");
+        let lines = |step: qemu::Step<'static>| match step {
+            qemu::Step::InOrder(lines) => lines,
+            other => panic!("not in order: {other:?}"),
+        };
+        let fail = [LOGIN_BOOT_FAIL_ON, NETCHECK_FAIL_ON, SERVICES_FAIL_ON].concat();
+        for &(tag, text) in lines(NETCHECK).iter().chain(lines(NETCHECK_NO_CARD)) {
+            assert_eq!(tag, "netcheck");
+            let logged = text.replace(
+                &format!("echoed {} bytes", NETCHECK_HOST_PAYLOAD.len()),
+                "echoed {echoed} bytes",
+            );
+            assert!(program.contains(&format!("\"{logged}\"")), "{text}");
+            for &(t, x) in &fail {
+                assert!(!((t.is_empty() || t == tag) && text.contains(x)), "{text}");
+            }
+        }
+        assert!(
+            lines(NETCHECK)
+                .iter()
+                .any(|(_, t)| *t == "netcheck: echoed 30 bytes for the host")
+        );
+        assert_eq!(NETCHECK_HOST_PAYLOAD.len(), 30);
+        assert!(program.contains(&format!(
+            "const GRANTED_PORT: u16 = {};",
+            net::GUEST_LISTEN_PORT
+        )));
+        assert!(program.contains(&format!("const HOST_ECHO_PORT: u16 = {};", net::ECHO_PORT)));
+        let echo_addr = net::ECHO_ADDR.replace('.', ", ");
+        assert!(program.contains(&format!("const HOST_ECHO: [u8; 4] = [{echo_addr}];")));
+        let service = conf
+            .split("[service netcheck]")
+            .nth(1)
+            .expect("login-system.conf has netcheck");
+        assert!(service.contains(&format!("net_listen = tcp:{}", net::GUEST_LISTEN_PORT)));
+        // `netd`'s lease line starts with the step's text.
+        let netd = include_str!("../../user-std/netd/src/iface.rs");
+        assert!(netd.contains("format!(\"netd: {NET0} lease {} ({lease_s} s)\", a.text())"));
+        assert!(netd.contains("let mut t = format!(\"{}/{}\", dotted(self.addr), self.prefix);"));
+        // x86 checks the lease and every step; ARM, with no card, the no-card lines alone.
+        let x86 = guest_steps(guest::Guest::X86, LOGIN_BOOT);
+        let arm = guest_steps(guest::Guest::Arm, LOGIN_BOOT);
+        assert!(x86.contains(&NETD_LEASE) && x86.contains(&NETCHECK));
+        assert!(!x86.contains(&NETCHECK_NO_CARD));
+        assert!(arm.contains(&NETCHECK_NO_CARD));
+        assert!(!arm.contains(&NETD_LEASE) && !arm.contains(&NETCHECK));
+        // `login-admin` runs `netcheck` without the forwards: its failure fails no boot but
+        // the login boot.
+        assert!(!LOGIN_ADMIN_BOOT.contains(&NETCHECK));
+        for line in NETCHECK_FAIL_ON {
+            assert!(!LOGIN_BOOT_FAIL_ON.contains(line), "{line:?}");
+        }
     }
 
     /// No line the login boot waits for would fail it: no fail-on text of its tag (or of any

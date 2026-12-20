@@ -424,6 +424,8 @@ sumi-config = { path = "../../crates/sumi-config" }
 sumi-elf = { path = "../../crates/sumi-elf" }
 # `netraw` builds its ARP request and reads the reply with `sumi_netdev::arp`.
 sumi-netdev = { path = "../../crates/sumi-netdev" }
+# `netcheck` speaks to `netd` through the socket client.
+sumi-net = { path = "../../crates/sumi-net" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../sumi-rt" }
 
@@ -437,5 +439,12 @@ bench = false
 [[bin]]
 name = "netraw"
 path = "src/bin/netraw.rs"
+test = false
+bench = false
+
+# `netd`'s guest check (phase 11 networking plan, milestone 2, Task 10): the login boot only.
+[[bin]]
+name = "netcheck"
+path = "src/bin/netcheck.rs"
 test = false
 bench = false

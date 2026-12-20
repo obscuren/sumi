@@ -57,6 +57,20 @@ belongs. Spec: `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design
   on this branch; not a networking test.
 - Optional: match the card as `pci:1af4:1041@00:07.0`, as main now does for the disks.
 
+## From the first guest run (milestone 2 Task 10)
+
+- **For the owner:** the guest step "driver restart mid-transfer" is left out of `netcheck`.
+  A restart needs `/admin/devices`, which D6 keeps from every test program in the login
+  configuration. Options: a one-time restart grant from `privd` for `virtio-net` (D6 allows
+  a restart through one, A6; needs a policy line or the admin box in the login test
+  config), or the step in a configuration without that rule. Until then `netd` keeping TCP
+  across a driver restart is host-tested only (NET7).
+- The network stack took the login boot to 108 174 frames on x86 and 108 485 on aarch64:
+  `ROOT_FRAMES` and `ROOT_FRAMES_FLOOR` went to 108 000, and the Doom boot's floor estimate
+  to 106 400, still unmeasured (the owner's `cargo xtask doom-boot` would measure it).
+- `netcheck` runs in every boot of the login image; only the login boot has the forwards,
+  so the others log `netcheck: FAIL … ` and `netcheck crashed (exited with 1)` by design.
+
 ## Minor review findings
 
 Settled in milestone 1's fix wave:

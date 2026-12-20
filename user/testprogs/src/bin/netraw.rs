@@ -114,9 +114,11 @@ struct Net {
 }
 
 impl Net {
-    /// Opens `/dev/net0` (until `end`, while it is not there yet or answers `BUSY` because
-    /// the driver has not yet seen this program's last connection close).
+    /// Opens `/dev/net0` (until `end`, while it is not there yet, answers `BUSY` because
+    /// the driver has not yet seen this program's last connection close, or closes the open
+    /// unanswered because the driver is being stopped for a restart).
     fn open(view: Handle, end: u64) -> Result<Net, String> {
+        let gone = sumi_proto::from_error(Error::PeerClosed);
         loop {
             match ns::open_wait(view, NET, 0, end) {
                 Ok((conn, _)) => {
@@ -125,7 +127,7 @@ impl Net {
                         events: VecDeque::new(),
                     });
                 }
-                Err(BUSY) if clock_get() < end => sleep(20 * MS),
+                Err(s) if (s == BUSY || s == gone) && clock_get() < end => sleep(20 * MS),
                 Err(s) => return Err(format!("open {NET}: {}", st(s))),
             }
         }

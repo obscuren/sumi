@@ -1619,9 +1619,16 @@ fn accountd_is_configured() {
             "console4",
             "console5",
             "checker",
-            "verifytest"
+            "verifytest",
+            "netcheck"
         ]
     );
+    // `netd`'s guest check (phase 11 milestone 2, Task 10): `/svc/net` and its one listen
+    // grant, nothing more.
+    let n = login.nodes.iter().find(|n| n.name == "netcheck").unwrap();
+    assert!(n.grants.is_empty());
+    assert_eq!(n.ns, ["/boot", "/svc/net"]);
+    assert_eq!(n.net_listen, [(Proto::Tcp, 7070)]);
     let v = login.nodes.iter().find(|n| n.name == "verifytest").unwrap();
     assert!(v.grants.is_empty());
     assert_eq!(v.ns, ["/boot", "/admin/accounts/verify"]);
@@ -1836,8 +1843,10 @@ fn kurafsd_is_configured() {
 /// Since the kernel returns the bootloader's memory once boot is done (invariant M16) the root
 /// job has about 13 000 to 15 000 frames more (the x86 login boot 91918 at the shutdown
 /// phase's Task 2; with the reclaim 109174 on x86 with the VirtIO GPU, 109386 on aarch64, and
-/// the x86 normal boot 109256): raised to 109 000, the login N rounded down.
-const ROOT_FRAMES: u64 = 109_000;
+/// the x86 normal boot 109256): raised to 109 000, the login N rounded down. Phase 11's
+/// network card driver, `netd` and smoltcp took the login boot to 108174 on x86 and 108485 on
+/// aarch64 (milestone 2's first guest run): lowered to 108 000.
+const ROOT_FRAMES: u64 = 108_000;
 const DESKTOP_SYSTEM: &str = include_str!("../../../user/testconf/desktop-system.conf");
 const DESKTOP_TEST_SYSTEM: &str = concat!(
     include_str!("../../../user/testconf/desktop-system.conf"),
@@ -4252,7 +4261,7 @@ fn shipped_two_stages_check() {
         (
             include_str!("../../../user/testconf/login.conf"),
             include_str!("../../../user/testconf/login-system.conf"),
-            &["checker", "verifytest"][..],
+            &["checker", "verifytest", "netcheck"][..],
         ),
     ] {
         let (first, second) = two_stage(first, second).unwrap();

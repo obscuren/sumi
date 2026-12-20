@@ -60,7 +60,7 @@
    - Test: `bind_needs_a_grant_outside_loopback` and `udp_peer_set_evicts_the_oldest` (Task 5).
 5. **The driver restarting under traffic.**
    - Expected: `netd` sees the channel close, opens `/dev/net0` again with a fresh pool (never the old one: DMA quarantine), keeps every smoltcp socket, and TCP retransmits.
-   - Test: `driver_restart_takes_a_fresh_pool` (Task 6), and the guest check's restart step (Task 10).
+   - Test: `driver_restart_takes_a_fresh_pool` (Task 6). The guest check's restart step (Task 10) was left out when it was built (see Task 10); it waits for the owner's ruling.
 
 ---
 
@@ -342,6 +342,8 @@
 6. `netcheck: listen 0.0.0.0:7070 with grant ok`, then the host connects through `hostfwd` and gets the echo;
 7. `netcheck: driver restart mid-transfer ok` (1 MiB through the host echo while `devd` restarts `virtio-net`);
 8. `netcheck: done`.
+
+As built (first guest run, 20 December 2026): step 7 is left out. Restarting the driver needs `/admin/devices`, and D6 keeps that node from every test program in the login configuration (`admin_devices_only_in_privds_view` refused it). Milestone 1's `netraw` covers a driver restart under a raw client in the services boot; `netd`'s side is host-tested (`driver_restart_takes_a_fresh_pool`, `driver_restart_keeps_net0`). The step waits for the owner's ruling: a one-time restart grant from `privd` (D6 allows a restart through one, A6), or a configuration without that rule. Step 6 prints `netcheck: echoed <n> bytes for the host` before `done`. `netcheck` runs in every boot of the login image; only the login boot has the forwards and checks it, so the others log a `netcheck: FAIL` line by design.
 
 NET7's other half (a `netd` restart resets every socket) has no guest step here: nothing can restart `netd` for a test yet. Task 4's `netd_gone_is_reset` covers the client's side: control channel and streams peer-closed with no `Error` event read as `ConnectionReset`, not a clean end. The follow-ups record the guest step for milestone 4, where `ifconfig net0 up` restarts a `netd` that started without a device.
 

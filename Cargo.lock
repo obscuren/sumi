@@ -918,6 +918,7 @@ dependencies = [
  "sumi-blit",
  "sumi-config",
  "sumi-elf",
+ "sumi-net",
  "sumi-netdev",
  "sumi-proto",
  "sumi-rt",

@@ -1263,6 +1263,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/verifytest", In::Login)),
     },
+    // `netd`'s guest check (phase 11 milestone 2, Task 10): the login boot only, which has
+    // `netd` (NET1 keeps the raw device from every other view there).
+    Program {
+        package: "testprogs",
+        bin: "netcheck",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        place: Some((Where::Boot, "bin/netcheck", In::Login)),
+    },
     // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
     // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
     Program {

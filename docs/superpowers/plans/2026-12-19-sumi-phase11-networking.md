@@ -309,7 +309,7 @@
   - the `net_listen` config key;
   - `privd`'s `net.listen` and `net.configure` actions;
   - restart behaviour (driver restart keeps sockets, a fresh pool per driver instance).
-- Guest checks: lease, ping 10.0.2.2, loopback TCP, TCP through a `hostfwd` echo server, a refused 0.0.0.0 bind without a grant, a driver restart mid-transfer.
+- Guest checks: lease, ping 10.0.2.2, loopback TCP, TCP through a `hostfwd` echo server, a refused 0.0.0.0 bind without a grant, a driver restart mid-transfer (left out of milestone 2 Task 10 pending the owner's ruling: D6 keeps `/admin/devices` from test programs in the login configuration).
 
 **Milestone 3: `dnsd`** (spec §5.5, NET9): `/svc/dns`, `/etc/hosts`, the cache, the resolver against `netd`'s DNS servers, a host-fuzzed parser. (Milestone 2's host tests name the UDP peer set's eviction: the oldest of 64 peers dropped, and a late reply from it refused.) Guest check: a name resolved through a `guestfwd` fake DNS server.
 
