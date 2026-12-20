@@ -137,7 +137,7 @@ impl<D: Disk> Fs<D> {
     /// validated time (zero when unset), dates only a file-health
     /// acknowledgement, a health commit. An owed acknowledgement is dated by
     /// the clocks of the turn that applies it. `mono` is the monotonic clock.
-    /// `held` says a maintenance hold is in force: an acknowledgement is
+    /// `held` says a hold (K-I2) is in force: an acknowledgement is
     /// then owed, not published (K-I2, K-I3). A notice whose
     /// acknowledgement is owed is skipped for the owner's next one.
     pub fn notice_reply(

@@ -34,10 +34,10 @@
 //!    a rescue stage, then runs the boot decision ([`boot`], `sumi_supervise::boot`): the Shift
 //!    answer from `dispd`, the held `kurafsd` and its storage report, then the second stage
 //!    from `/sys` ([`system`]), or the rescue stage instead (with a teardown of the normal
-//!    start when it began). Without one (the test images) the held nodes and the second stage
-//!    start as before 6J-5. Then it runs its loop on one port: `/boot` requests, children's
-//!    exits, `nsd`'s exit and the restart timer; the account service given up there goes to
-//!    rescue too. A child with `storage = own` (phase 10 stage 3, Task 11) gets its own
+//!    start when it began). Without one (the test images and the graphical image) the held
+//!    nodes and the second stage start as before 6J-5. Then it runs its loop on one port:
+//!    `/boot` requests, children's exits, `nsd`'s exit and the restart timer; the account
+//!    service given up there goes to rescue too, with a rescue stage. A child with `storage = own` (phase 10 stage 3, Task 11) gets its own
 //!    volume from `kurafsd`'s storage node, which `init` opens once in its own view and keeps
 //!    (`Ctx::storage`); a `kurafsd` still starting holds the request until its pool is open
 //!    (KuraFS 6J-5b), and the start waits for it, with any retry, at most
@@ -703,7 +703,8 @@ fn main() -> i64 {
             decided = Some(stages.decide(c, text));
         }
         (Some((c, text)), None) => {
-            // No rescue stage (the test images): the start as before 6J-5.
+            // No rescue stage (the test images and the graphical image): the start as before
+            // 6J-5.
             let _ = held_group.start_with(&ctx, &mut hooks);
             // The cause is not used here (no rescue to fall back to).
             second = system::second_stage(&ctx, c, text, log, &mut hooks, || true)

@@ -244,13 +244,18 @@ pool. The last commit before a clean stop counts every pending repair
 request, so a conversion's observation survives the restart too. So neither a refused repair nor a restart turns a
 known fault back into healthy (Q3, I07). Status shows "Unresolved fault
 known" to admins (recorded, or learned since the last commit), and lost evidence stays a separate field. While any connection holds an unconsumed, unexpired
-maintenance approval, `kurafsd` takes no scrub, repair, conversion or history
-turn and no background-only commit (`Maintenance::hold`), so the exact-commit
-binding survives the password box; consumption, the connection's close or the
-120 s expiry ends it, and the timer wakes at the expiry. Holds share a budget
-of 120 s in any 240 s window; once spent, none holds again until maintenance
-has been free 120 s and run a turn. Any client's writes or uncommitted changes
-can still break a non-status approval; the CLI retries. Pause and cancel compare the job's
+approval (a maintenance one until 6G-R; any approval since, since every one
+binds the commit), `kurafsd` takes no scrub, repair, conversion, history or
+health turn and no background-only commit (`Maintenance::hold`), so the
+exact-commit binding survives the password box; consumption, the connection's
+close or the 120 s expiry ends it, and the timer wakes at the expiry. Holds
+share a budget of 120 s in any 240 s window; once spent, none holds again until
+maintenance has been free 120 s and run a turn, which bounds the starvation a
+hold can cause. Any client's writes or uncommitted changes can still break a
+non-status approval (`BUSY`); on a `BUSY` after the box `kura` does not ask
+again, it says the pool changed after the approval and to run the command
+again (a volume removal says the volume may be in use instead), and before
+any box it asks again, at most 40 times (6G-R). Pause and cancel compare the job's
 identity, not its progress. The plain `consume` is test-only and refuses
 maintenance. A check binds the cut its first step pins, so a commit before
 that step costs no second approval, and an unstarted check holds nothing. A
@@ -345,7 +350,8 @@ record forward; a read-only
 transition keeps its first observation as the event's time and dates the
 commit now. An acknowledgement alone reserves from the freeing allowance,
 so a full pool takes it. `kurafsd` (`cadence.rs`) runs a health turn only
-outside a maintenance hold (an acknowledgement made under one is owed), alternates it with a busy worker, gives it the
+outside a hold (any waiting approval since 6G-R, within the K-I2 budget; an
+acknowledgement made under one is owed), alternates it with a busy worker, gives it the
 first turn after every drain commit, and applies owed work for at most
 250 ms at a clean stop. `NOTICE` (`health/notice.rs`, routed in `conn.rs`)
 names the file to its owner (owner ruling 2026-12-18) by its current path
@@ -4361,6 +4367,286 @@ change:
     disk would have no account at all. 6M-3's fresh-install state and
     console creation replace it; the owner recreates the disk at the Stage
     6 merge anyway (6L-1).
+
+### 6G-R · Fixes from the first AArch64 guest run (2026-12-20)
+
+**What failed.** The first `cargo xtask test --boots` run on AArch64, at
+`faa94e08`, passed 50 boots and failed 3: `normal-nopool`, `graphical-nopool`
+and `login-persist`. (Its log, kept outside the tree, is named as if the run
+were x86; it was AArch64.) A host investigation found one cause for each.
+
+1. **`normal-nopool`: a stale failing line.** The boot reached everything its
+   script asks for (`kurafsd`'s no-pool line, `init`'s rescue for Blank in
+   place, the rescue `kurafsd`, `boot: rescue for Blank, access NoPool`,
+   `rescued`'s banner) and failed at 2.349 s on `console1 attached 1`.
+   `NORMAL_NOPOOL_FAIL_ON` still listed it from before 6J-6 and 6J-7, which
+   made the recovery console attach console 1 by design.
+2. **`graphical-nopool`: a script shared with the wrong image.** The
+   graphical image is `Ramdisk::Graphical`, and only `Ramdisk::Normal`
+   carries `etc/rescue.conf` (`each_ramdisk_has_its_config_files`), so its
+   `init` has no recovery stage and takes the start the test images take:
+   `init no system on Kura (IO); nothing more to start`, then `dispd no
+   system, leaving boot log visible`. 6J-5 (`ac53e777`) rewrote the shared
+   `NORMAL_NOPOOL_BOOT` to expect `boot: rescue (Blank)`, so this boot
+   timed out waiting for a rescue that image cannot start.
+3. **`login-persist`: a product bug.** An approved `kura clean` answered
+   `BUSY` (`kc.out: kura clean "old" failed BUSY`, right after privd granted
+   it). The cause is inferred, not seen: `kurafsd` logs no scrub start, and
+   nothing was re-run. `Fs::prepare` binds every approval to the last commit and
+   `consume_with` refuses `BUSY` once the pool has moved, so a background
+   publication while the box was up (the first scrub is one such) breaks it; Stage 6 added
+   background publishers (the 6H scrub, due at mount on a pool with no scrub
+   record; 6E repair; 6F/6G conversion; 6I-8 health events), and the K-I2
+   hold paused them only for maintenance approvals
+   (`Approval::holds_maintenance`). A clean, purge, quota, volume or snapshot
+   approval, and an approved read, had no protection, and `kura` does not
+   ask again after a password box. The plan (6I-5) and K-I2 said "the CLI
+   retries"; it never did after a box.
+
+**Fixes.** Host only; no guest run.
+
+- `normal-nopool`: `("console1", "attached 1")` leaves
+  `NORMAL_NOPOOL_FAIL_ON`, and the script waits for it instead
+  (`RECOVERY_CONSOLE_ATTACHED`, an `Await`: console 1 starts with the rescue
+  stage, before `init` asks the rescue storage, so it may come before
+  `init`'s report line; user/init/src/boot.rs). It also waits for `rescued`
+  told the cause and access (`RESCUED_TOLD`, `rescued  rescue for Blank,
+  access NoPool`, an `Await` too), and `rescued`'s line when the hand-off told
+  it nothing (`rescued  not told why (…)`, `RESCUED_NOT_TOLD`) fails it, as
+  does console 1 attaching a second time (a `Forbid` after the wait). The
+  second stage, the Shift lines, the desktop and its password box, a pool
+  found, `kurafsd` stopping and every normal-boot failure but the no-pool and
+  rescue lines still fail it.
+- `graphical-nopool`: its own script, `GRAPHICAL_NOPOOL_BOOT`, the pre-6J-5
+  one with the `dispd` wait it had then: `kurafsd`'s no-pool line, `init`'s
+  "no system on Kura (IO); nothing more to start" within 10 s, the log
+  screen, `dispd`'s "no system, leaving boot log visible", then the 5 s quiet
+  window. Its list, `graphical_nopool_fail_on`, keeps `init`'s `boot: rescue
+  (` failing (from `NORMAL_BOOT_FAIL_ON`) and adds console 1 attaching
+  (`GRAPHICAL_NOPOOL_FAIL_ON`) to the shared no-pool list.
+  `no_pool_boot_check` takes both from `no_pool_script`, chosen by the
+  command line (`GRAPHICAL_CMDLINE`). B14 no longer counts
+  `graphical-nopool` as tested, and says what each no-pool boot checks.
+- `login-persist`: `Approval::holds_background` (renamed from
+  `holds_maintenance`, and moved to management.rs) holds background
+  publication for every unexpired approval, maintenance or not, since every
+  approval binds its commit (choice H1). `kurafsd`'s hold
+  (`maintenance::waiting::hold`, `cadence::hold`) asks it unchanged, so the
+  existing budget, at most 120 s of hold in any 240 s, still bounds what the
+  wider hold can starve. After a password box, a change outside maintenance
+  that the server refuses `BUSY` now prints the line maintenance already
+  had: "The pool changed after the approval, so nothing was changed. Run the
+  command again." (`Failure::after_approval`), before the bare status; a
+  volume removal, which stays `BUSY` while the volume has saved versions or a
+  membership change in progress (`Pool::busy_volume`), says "Nothing was
+  changed: the pool changed after the approval, or <volume> still has saved
+  versions or a change in progress." instead. Before any box, every request
+  outside maintenance is now asked again as maintenance is
+  (`maintenance::ask_ordinary`: on `Unprepared(BUSY)`, after 250 ms, at most
+  40 times, a change bound to a fresh revision from the volume list each
+  time); a change's lost reply (`UNAVAILABLE`) is asked once more as before,
+  which may show privd's box again. `NOTICE` decides whether a health
+  acknowledgement is owed by the hold budget, as the loop does: `cadence::hold`
+  copies `Maintenance`'s budget into `Kurafsd::hold_budget`, and
+  `Waiting::would_hold` asks it as `set` would decide at that moment, so an
+  approval prepared in the same drain counts and one made with the budget
+  spent does not. K-I2's Hold text and 6I-5's above say what is true now.
+
+Tests: xtask `each_no_pool_boot_passes_its_real_log_and_fails_on_a_forbidden_line`
+(both scripts replayed over the real lines of that run, `Within` and `Pause`
+left out: each passes its own tail, the normal one only once console 1 has
+attached and the graphical one only with `dispd`'s line; each fails on a
+second stage, the Shift lines, the desktop, its password box, a pool,
+`kurafsd` stopping, a crash, a give-up or a start failure put in, and the
+graphical one on a rescue or console 1 attaching; the normal script waits on
+the graphical lines and the graphical script fails at the normal rescue line,
+the two failures of the run), with `homes_are_on_kura_with_or_without_a_pool`
+and `the_demos_run_in_the_services_boot` updated; serve
+`tests::management::a_scrub_between_prepare_and_consume_breaks_a_clean_so_the_clean_holds_it`,
+`tests::management::every_approval_binds_its_commit_and_holds_background_work`
+(the administrator's report, clean, purge, quota, a volume's create, limit,
+reserve and remove, a snapshot's save and drop, usage, info and the snapshot
+and volume lists: each holds until its expiry and not from it, a scrub's start
+before its consume answers `BUSY`, and with nothing published it is consumed),
+`controls::every_unexpired_approval_holds_background_work` (was
+`only_an_unexpired_maintenance_approval_holds_maintenance`, whose name no
+longer held); `kurafsd` `maintenance::dispatch::tests::hold`
+`a_waiting_clean_holds_the_first_scrub_and_then_applies` and
+`a_clean_approved_with_the_budget_spent_is_broken_by_the_scrub` (the real
+`Maintenance` scheduler on a pool with no scrub record); `kura`
+`maintenance::end_tests::a_change_refused_after_its_box_says_to_run_it_again`.
+The other hold tests keep their meaning (a pause or cancel is a maintenance
+approval, which holds as before). 25 mutants, run in a `git checkout-index` copy with its own target
+directories, all fail them (round 1's are below): the hold for maintenance approvals only, for
+maintenance or `op.changes()` (leaving out the approved reads), through its
+expiry, or never (4); the after-box line for any `BUSY`, for reads, for
+maintenance, or never (4); console 1 failing the normal boot again, the
+recovery-console step dropped or made unordered (`Seen`), the normal rescue
+line left failing (4); each of the seven shared no-pool failing lines
+dropped (7); the graphical boot allowing console 1 or a rescue, losing the
+shared list, getting the normal script for its command line, losing the
+`dispd` wait, or expecting the rescue again (6). The replay test alone
+catches all of the script mutants but the unordered step, which the
+script's pin in `homes_are_on_kura_with_or_without_a_pool` catches. Commands: `cargo test
+--no-fail-fast -p xtask -p sumi-kurafs-serve -p sumi-kurafs` (only the known
+failures, which fail at `5ebc8296` too: `sumi-kurafs`
+`list_splits_shared_subtrees_and_sparse_rewrites`,
+`service_wipes_do_not_cross_the_saved_volume_boundary`,
+`commits_draw_below_the_margin` and `a_bad_volume_id_counter_is_named_by_the_check`;
+serve `a_full_pool_answers_no_space_and_recovers`; xtask
+`kura::tests::sync_retries_when_full`), `cargo test --manifest-path
+user-std/Cargo.toml -p kurafsd -p tools`, the guest `cargo check` of `kurafsd`
+and `tools`, clippy on xtask, `sumi-kurafs-serve`, `kurafsd` and `tools` with
+all targets (the same warnings as at `5ebc8296`) and rustfmt (no new
+difference). Not reached by host tests: `kurafsd`'s `cadence::hold` and the
+loop that calls it, `NOTICE`'s handler, and `kura`'s guest wiring of
+`ask_ordinary` and the after-box line; the guest `cargo check` compiles them.
+
+Review round 1 (the spec review blocked round 0 on the docs) added: the
+pre-box retry, `NOTICE` on the budget, the removal's wording, the `rescued`
+checks and the unordered console step, `Op::Trim` in the per-operation test,
+G1 widened to the three paths, and stale "maintenance hold" wording fixed.
+Its tests: `kura` `an_ordinary_request_is_asked_again_only_before_any_box`
+(two refusals then the change, a fresh revision each ask; 40 retries then
+given up; a `BUSY` after a box, another refusal and access denied asked once;
+a lost reply asked once more unchanged, a read's not; a read asked again with
+no revision) and the removal's line in
+`a_change_refused_after_its_box_says_to_run_it_again`; `kurafsd`
+`a_notice_sees_a_hold_only_within_the_budget`; the replay test now also
+waits for `rescued` told, fails on `rescued  not told why`, passes with
+console 1 before `init`'s report line, and does not complete when the
+graphical `init` line names another cause (`NOT_FOUND`) or another end, with
+a check that `rescued`'s source logs both lines. The replay test's check
+that the boot waits for console 1 now drops that one line from the whole
+log: a log cut short proved nothing, since the script reports done only on
+the line after its monitor command. 26 more mutants, in the same kind of
+copy, all fail the tests: the pre-box retry never, after a box too, for any
+refusal before a box, one try too many, with no pause, with no fresh
+revision, binding reads; a lost reply asked again for reads or never (9);
+`NOTICE`'s budget question without the budget, only the hold in force, or
+never held (3); the removal given the generic line, a line for any `BUSY`,
+no volume named, or "run the command again" (4); `rescued` told dropped,
+made ordered, with the wrong access, `not told why` no longer failing or
+under `init`'s tag; console 1 back to an ordered step or dropped (7); the
+graphical `init` line cut to "no system on Kura (" or to "(IO)" with no end
+(2, round 0's survivor M13); the hold leaving out a trim (1). The replay
+test alone catches all of the script mutants but `rescued` told made
+ordered, which the real log cannot tell apart and the script's pin catches.
+Not reached by host tests: `cadence::hold`'s copy of the budget and
+`NOTICE`'s handler in conn.rs (`Waiting::would_hold` is tested), and `kura`'s
+guest wiring of `ask_ordinary`.
+
+Review round 2 (all three reviews found the same point) fixed the caller's
+own connection. `kura` asks it before privd, and it is the only route for an
+owner's own `kura snap save` or `drop`; the server refuses those `BUSY` at
+once on a moved revision or a dirty pool, and round 1 turned that into a
+`Failed(BUSY)`: no retry, and the after-box line though no box was shown.
+Now `maintenance::ask_own_then_approved` holds the route and makes a `BUSY`
+there `Unprepared`, so it is asked again with a fresh revision like any
+refusal before a box; a revision that could not be read is `Unprepared` too
+(asked again on `BUSY`, never sent stale). Once the retries run out,
+`Failure::ordinary_line` prints the line maintenance gives ("The pool kept
+changing or another request was waiting, so nothing was asked or changed.
+Try again."), for a refusal that lasts (a purge's barrier, a clean during a
+membership change, privd's or `dispd`'s limits) as much as for a busy pool.
+The normal no-pool boot fails on console 1 attaching twice. Docs: 6I-8's
+health turn, K-I2's hold, B14's quiet window, K-R3 and `init`'s item 6 (the
+graphical image has no rescue stage either). Tests: `kura`
+`a_busy_on_the_own_connection_is_asked_again_with_no_box` (the route: `BUSY`
+is `Unprepared` and asks privd nothing, access denied asks privd, other
+statuses are `Failed`, privd's answer passes as it came; an owner's own save
+refused twice then saved with a fresh revision each time and no box; the
+line after the retries), `an_ordinary_request_given_up_says_why`, and a
+revision read refused or lost in `an_ordinary_request_is_asked_again_only_before_any_box`;
+the after-box test's save and drop rows are now a volume not the caller's own
+(privd approves those; an owner's own never ends `Failed(BUSY)`); `kurafsd`
+`a_notice_after_the_approval_was_consumed_sees_no_hold` (an approval
+consumed since the loop's last call holds nothing for `NOTICE`); the replay
+test fails to complete when `rescued` is told another cause and access
+(`rescue for Damaged, access Stopped`), and fails on a second console 1
+attach, also after an early first one. 11 more mutants, all failing the
+tests: the own connection's `BUSY` left `Failed`, every refusal there made
+`Unprepared`, or its `BUSY` sent to privd; a failed revision read made
+`Failed`, or a lost one sent anyway (5); the line before any box never, for
+any refusal, or for maintenance too (3); `NOTICE` keeping a hold whose
+approval was consumed (1); `rescued` told cut to "rescue for " (1); a second
+console 1 attach allowed (1). Not reached by host tests: `kura`'s guest
+wiring of `ask_own_then_approved` and `ordinary_line`.
+
+Gaps. **None of the three boots has been re-run**, on either architecture,
+and **the x86 boot suite has not run at all** at `faa94e08` or since; the
+whole suite is owed on both. The no-pool scripts are replayed only over
+AArch64 lines. The hold covers the password box only: `kura` binds a change
+to the revision a `Volumes` request read just before privd prepares it; a
+background commit in that moment, or before the caller's own connection
+answers, is asked again since rounds 1 and 2, so only a revision that keeps
+moving for about ten seconds, or a refusal that lasts, still ends a request
+`BUSY` before any box, with the line above after about ten seconds; privd
+logs a "Kura plan rejected" line for each of the up to 41 asks (K-I2 open
+gap). `kurafsd`'s no-pool line on the graphical image still names a rescue
+console that image lacks (choice 3). Follow-ups, out of 6G-R's scope: one
+owner for the hold budget (`Waiting` lives in `Maintenance`, and `NOTICE`
+asks a copy `cadence::hold` refreshes, so the two can differ for the instant
+between the loop's second `hold` and a `NOTICE` in the next drain), and a
+`busy_volume` check in `prepare` for a volume removal, so a removal that
+cannot succeed is refused before its box rather than after.
+
+### Rulings the owner has not yet seen (6G-R)
+
+The owner has not answered G1 or H1; the defaults below were used under the
+owner's standing instruction, "use the defaults for anything not answered".
+Each is in the code, the tests or the open gaps, and each can change:
+
+1. **G1: the graphical image carries no recovery stage.** Without
+   `etc/rescue.conf` its `init` runs no boot decision at all
+   (user/init/src/main.rs, item 6), so three paths have no recovery there: a
+   graphical install with no pool or a broken system shows the boot log and
+   never reaches the recovery console; holding Shift does nothing (`dispd`
+   runs its detection window, but nobody asks); and an account service given
+   up (a missing record included) has no fallback. That falls short of the
+   recovery spec's "a missing block binding, failed storage service or
+   unusable second-stage configuration must reach recovery" and of its Shift
+   entry tested on both architectures, for graphical installs. Recorded as a
+   gap (invariants, Open gaps, B14); the owner was asked (G1) and told all
+   three paths. 6G-R only makes the boot check say what that image
+   does; adding a recovery stage to the graphical image is a design change
+   (its boot module, `init`'s hand-off from the desktop, the console over the
+   splash) that no step has planned.
+2. **H1: every approval that binds a revision holds background publication
+   under the K-I2 budget** (owner asked, H1; default chosen). Every approval
+   `Fs::prepare` gives binds one (`consume_with` answers `BUSY` once the pool
+   has moved), so `holds_background` needs no per-operation rule. That
+   includes the approved reads (usage, a snapshot's information, the
+   snapshot and volume lists), which a rule of "maintenance or `op.changes()`"
+   would leave out though they break the same way. The budget, unchanged,
+   bounds how long background work can wait: any approval a process may ask
+   privd for now spends it, as only `kura.maintenance` ones did. That
+   includes the health turns, and with them the immediate damage alerts of
+   2026-12-19: they can now wait up to 120 s behind any administrator's
+   approval box (within the budget), not only a maintenance one; an
+   acknowledgement made meanwhile is owed (`NOTICE`, on the same budget).
+3. **`kurafsd`'s no-pool line is unchanged** ("nothing to log in to until
+   the rescue console", also on the graphical image): `kurafsd` does not know
+   whether a rescue stage exists, and the cheap way to learn it, a read of
+   `/boot/etc/rescue.conf` on the start path, would be guest-only code that
+   no host test reaches and no guest run has checked. Recorded with G1's gap.
+4. **The after-box line is for changes outside maintenance only:** a `BUSY`
+   before any box, from privd or the caller's own connection, is asked again
+   and, once the retries run out, gets maintenance's line instead ("nothing
+   was asked or changed"); an approved read's `BUSY` after its box and every
+   other status keep the bare status, as before; maintenance already printed
+   its own lines (`maintain`).
+   An approved read gets none because it changed nothing and promises
+   nothing: "nothing was changed" would be true but beside the point, and its
+   bare `BUSY` already says to ask again. A volume removal gets its own line,
+   since its `BUSY` can last (saved versions, a membership change).
+5. **The normal no-pool boot waits for console 1 attaching and `rescued`
+   told at any time before the quiet window** (`Await`), not as ordered steps
+   after `init`'s report: console 1 starts with the rescue stage, before
+   `init` asks the rescue storage (user/init/src/boot.rs), so it may come
+   first; `rescued` logs its line only after the hand-off, but the two run
+   side by side. A normal console before the decision would come with a
+   second stage, whose own failing line catches it.
 
 ## 6N · Qualification and closeout · R07, C01–C06, all rows
 

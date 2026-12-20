@@ -1,8 +1,9 @@
 //! Health acknowledgements that must wait (6I-8).
 //!
 //! A notice acknowledgement publishes a commit. While repairs are pending
-//! (the engine answers `Busy`), the pool is short of space, or a
-//! maintenance approval holds background commits (K-I2, K-I3), it is owed
+//! (the engine answers `Busy`), the pool is short of space, or a waiting
+//! approval holds background commits (K-I2, K-I3; any approval since 6G-R,
+//! within the hold budget), it is owed
 //! instead of refusing the client and applied on a later [`Health`] turn.
 //! Until then the notice is not delivered again and delivery steps over it
 //! to the owner's next notice. The engine takes only the owner's oldest
@@ -29,8 +30,8 @@ impl Health {
         }
     }
 
-    /// `NOTICE` with a nonzero ID (module header). `held` says a
-    /// maintenance hold is in force: the acknowledgement is owed untried, as
+    /// `NOTICE` with a nonzero ID (module header). `held` says a hold
+    /// (K-I2) is in force: the acknowledgement is owed untried, as
     /// it is behind an owed one of the same owner. A notice the owner does
     /// not have answers `NotFound`.
     pub fn acknowledge<D: Disk>(

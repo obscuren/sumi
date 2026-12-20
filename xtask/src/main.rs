@@ -1083,18 +1083,22 @@ const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
 };
 
 /// The no-pool boot's script (phase 10 stage 3, Task 10; stage 4, Task 11: rulings R96, R97,
-/// Review Focus 5; KuraFS 6J-5: the automatic fallback, owner ruling Q5): the normal image on a
-/// disk of zeros ([`zero_disk`]: no GPT, so no Kura pool). There is no pool in RAM: the normal
-/// `kurafsd` says so and stays up, reporting `NoPool(Blank)` to `init`'s `STARTUP_STATE`, so
-/// (within 10 s of its line) `init` decides rescue, stops the normal start (`kurafsd` alone:
-/// no second stage started), confirms the block driver drained it and starts `kurafsd rescue`
-/// in place, which finds no pool either; `init` then logs the cause and access the console is
-/// to show. The log screen, in front since `dispd` started, shows the lines. Then a quiet
-/// window of [`NORMAL_NOPOOL_QUIET_MS`], held open by a harmless monitor command, in which
-/// nothing more may start or stop ([`normal_nopool_fail_on`]: console 1 attaching, a pool
-/// found, a second stage, the "restart holding Shift" line, a crash). With no pool there is no
-/// second stage, so `accountd` never starts here. Not yet run: the 6J-5 lines are expected,
-/// not seen (no guest run since).
+/// Review Focus 5; KuraFS 6J-5: the automatic fallback, owner ruling Q5; 6G-R: the recovery
+/// console): the normal image on a disk of zeros ([`zero_disk`]: no GPT, so no Kura pool).
+/// There is no pool in RAM: the normal `kurafsd` says so and stays up, reporting
+/// `NoPool(Blank)` to `init`'s `STARTUP_STATE`, so (within 10 s of its line) `init` decides
+/// rescue, stops the normal start (`kurafsd` alone: no second stage started), confirms the
+/// block driver drained it and starts `kurafsd rescue` in place, which finds no pool either;
+/// `init` then logs the cause and access the console is to show and hands them to `rescued`,
+/// which logs them, and the recovery console attaches console 1, once (6J-6, 6J-7: `rescued`
+/// and its console, by design; these two may come in either order with `init`'s report line).
+/// The log screen, in front since `dispd` started, shows the lines. Then a quiet window of
+/// [`NORMAL_NOPOOL_QUIET_MS`], held open by a harmless monitor command, in which nothing more
+/// may start or stop ([`normal_nopool_fail_on`]: a pool found, a second stage, the Shift lines,
+/// the desktop asked for or its password box, `kurafsd` stopping, `rescued` not told why, a
+/// crash; console 1 attaching again). With no pool there is no second stage, so `accountd`
+/// never starts here. The first AArch64 run of the boot suite (at faa94e08) failed this boot only on
+/// console 1 attaching, which the list then still forbade (6G-R); the script has not run since.
 const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1123,6 +1127,13 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
         tag: "init",
         text: "boot: rescue for Blank, access NoPool",
     },
+    RESCUED_TOLD,
+    RECOVERY_CONSOLE_ATTACHED,
+    // One recovery console: console 1 attaching again (a restart) fails the boot.
+    qemu::Step::Forbid {
+        tag: "console1",
+        text: "attached 1",
+    },
     qemu::Step::Await {
         tag: "logscreen",
         text: "attached 12",
@@ -1131,32 +1142,130 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Monitor("info status"),
 ];
 
-/// The no-pool boot's quiet window, in milliseconds: [`NORMAL_NOPOOL_BOOT`]'s last monitor
-/// command waits this long, and the lines that came meanwhile are checked as the run ends.
+/// `rescued` told the cause and access by `init`'s hand-off (6J-6): the no-pool boot waits
+/// for its line, at any time before the quiet window (it follows `init`'s report line, but the
+/// two run side by side); `rescued` not told ([`RESCUED_NOT_TOLD`]) fails it.
+const RESCUED_TOLD: qemu::Step = qemu::Step::Await {
+    tag: "rescued",
+    text: "rescue for Blank, access NoPool",
+};
+
+/// `rescued`'s line when `init`'s hand-off told it nothing (6J-6: `not told why (<why>)`):
+/// the recovery console then shows that the disk's state is not known.
+const RESCUED_NOT_TOLD: (&str, &str) = ("rescued", "not told why");
+
+/// The recovery console attaching console 1 (6J-6, 6J-7): the normal no-pool boot waits for
+/// it at any time before the quiet window, since console 1 starts with the rescue stage,
+/// before `init` asks the rescue storage, so it may come before `init`'s report line; the
+/// graphical image, which has no recovery stage, fails on it ([`GRAPHICAL_NOPOOL_FAIL_ON`]).
+const RECOVERY_CONSOLE_ATTACHED: qemu::Step = qemu::Step::Await {
+    tag: "console1",
+    text: "attached 1",
+};
+
+/// The no-pool boots' quiet window, in milliseconds: [`NORMAL_NOPOOL_BOOT`]'s and
+/// [`GRAPHICAL_NOPOOL_BOOT`]'s last monitor command waits this long, and the lines that came
+/// meanwhile are checked as the run ends.
 const NORMAL_NOPOOL_QUIET_MS: u64 = 5000;
 
-/// Lines that fail the no-pool boot at once (besides [`NORMAL_BOOT_FAIL_ON`]): console 1
-/// attaching (no second stage starts), a pool found on the disk of zeros, `kurafsd`
-/// stopping on its own (on a disk error, or out of the no-pool state), and the teardown not
-/// switching in place (6J-5).
+/// Lines that fail the no-pool boots at once (besides [`NORMAL_BOOT_FAIL_ON`]): a second stage
+/// (none starts without a pool), the Shift lines (`init` asks before storage and does not ask
+/// again), the desktop asked for or its password box, a pool found on the disk of zeros,
+/// `kurafsd` stopping on its own (on a disk error, or out of the no-pool state), `rescued` not
+/// told why it started (none starts on the graphical image, so there it never shows). Console 1
+/// attaching is not here since 6G-R: on the normal image the recovery console attaches it by
+/// design ([`RECOVERY_CONSOLE_ATTACHED`]); the graphical boot adds it
+/// ([`GRAPHICAL_NOPOOL_FAIL_ON`]).
 const NORMAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[
     ("init", "second stage:"),
     ("init", "boot: restart holding Shift"),
     ("init", "boot: Shift held"),
     ("init", "desktop start requested"),
     ("dispd", "protected form Entry"),
-    ("console1", "attached 1"),
     ("kurafsd", "pool on blk0 at commit"),
     ("kurafsd", "stopping"),
+    RESCUED_NOT_TOLD,
 ];
 
-/// The no-pool boot's failing lines: [`SERVICES_FAIL_ON`], [`NORMAL_BOOT_FAIL_ON`] but its
-/// no-pool and rescue lines, which this boot waits for, and [`NORMAL_NOPOOL_FAIL_ON`].
+/// The normal no-pool boot's failing lines: [`SERVICES_FAIL_ON`], [`NORMAL_BOOT_FAIL_ON`] but
+/// its no-pool and rescue lines, which this boot waits for, and [`NORMAL_NOPOOL_FAIL_ON`].
 fn normal_nopool_fail_on() -> Vec<(&'static str, &'static str)> {
     let mut fail = fail_on(NORMAL_BOOT_FAIL_ON);
     fail.retain(|&line| line != KURAFSD_NO_POOL && line != INIT_RESCUE);
     fail.extend(NORMAL_NOPOOL_FAIL_ON);
     fail
+}
+
+/// The graphical no-pool boot's script (KuraFS 6G-R; the script all no-pool boots had before
+/// 6J-5): the graphical image on a disk of zeros. Only the normal image carries
+/// `etc/rescue.conf` (`Ramdisk::Normal`), so the graphical `init` has no recovery stage and
+/// starts as the test images do: its wait for `/sys/etc/services.conf` ends on `kurafsd`'s
+/// no-pool answer (`IO`) at once, within 10 s of `kurafsd`'s line, and it starts nothing more;
+/// `dispd`, asked for no desktop, leaves the boot log in front. Then the quiet window, as in
+/// [`NORMAL_NOPOOL_BOOT`] ([`graphical_nopool_fail_on`]: a rescue, console 1 attaching, a
+/// second stage, a pool found, a crash). 6J-5 gave this boot the normal image's rescue script,
+/// on which the first AArch64 run (at faa94e08) timed out; this script has not run yet.
+const GRAPHICAL_NOPOOL_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "nsd",
+        text: "namespace up",
+    },
+    BLK_BOUND,
+    BLK_UP,
+    qemu::Step::Await {
+        tag: "kurafsd",
+        text: "no Kura pool on blk0 (",
+    },
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "init",
+        text: "no system on Kura (IO); nothing more to start",
+    },
+    qemu::Step::Await {
+        tag: "logscreen",
+        text: "attached 12",
+    },
+    // The splash must yield to the log before the quiet interval.
+    qemu::Step::Await {
+        tag: "dispd",
+        text: "no system, leaving boot log visible",
+    },
+    qemu::Step::Pause(NORMAL_NOPOOL_QUIET_MS),
+    qemu::Step::Monitor("info status"),
+];
+
+/// Lines that fail the graphical no-pool boot besides [`NORMAL_NOPOOL_FAIL_ON`]: console 1
+/// attaching (the graphical image has no recovery console, and no second stage starts). Its
+/// rescue line, [`INIT_RESCUE`], stays failing from [`NORMAL_BOOT_FAIL_ON`].
+const GRAPHICAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[("console1", "attached 1")];
+
+/// The graphical no-pool boot's failing lines: [`SERVICES_FAIL_ON`], [`NORMAL_BOOT_FAIL_ON`]
+/// but its no-pool line (so `init` going to rescue fails it), [`NORMAL_NOPOOL_FAIL_ON`] and
+/// [`GRAPHICAL_NOPOOL_FAIL_ON`].
+fn graphical_nopool_fail_on() -> Vec<(&'static str, &'static str)> {
+    let mut fail = fail_on(NORMAL_BOOT_FAIL_ON);
+    fail.retain(|&line| line != KURAFSD_NO_POOL);
+    fail.extend(NORMAL_NOPOOL_FAIL_ON);
+    fail.extend(GRAPHICAL_NOPOOL_FAIL_ON);
+    fail
+}
+
+/// The kernel command line of the graphical boots.
+const GRAPHICAL_CMDLINE: &str = "sumi.boot=graphical";
+
+/// The no-pool boot's script and failing lines for an image booted with `cmdline`: the
+/// graphical ones for [`GRAPHICAL_CMDLINE`] (no recovery stage), else the normal image's.
+fn no_pool_script(
+    cmdline: &str,
+) -> (
+    &'static [qemu::Step<'static>],
+    Vec<(&'static str, &'static str)>,
+) {
+    if cmdline == GRAPHICAL_CMDLINE {
+        (GRAPHICAL_NOPOOL_BOOT, graphical_nopool_fail_on())
+    } else {
+        (NORMAL_NOPOOL_BOOT, normal_nopool_fail_on())
+    }
 }
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
@@ -1270,8 +1379,9 @@ fn zero_disk(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot size {}: {e}", path.display()))
 }
 
-/// Boots the normal kernel and ramdisk (`image`) in `place` on a disk of zeros, with a monitor
-/// socket for the script's last command, and checks [`NORMAL_NOPOOL_BOOT`].
+/// Boots `image` with `cmdline` in `place` on a disk of zeros, with a monitor socket for the
+/// script's last command, and checks [`NORMAL_NOPOOL_BOOT`], or [`GRAPHICAL_NOPOOL_BOOT`] for
+/// the graphical image ([`no_pool_script`]).
 fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Result<(), String> {
     zero_disk(&place.root.join(&place.files.disk))?;
     image::assemble(place.root, image, cmdline, None, &place.files)?;
@@ -1284,19 +1394,11 @@ fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Res
     let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
-    let mut steps = NORMAL_NOPOOL_BOOT.to_vec();
-    if cmdline == "sumi.boot=graphical" {
-        // The splash must yield to the log before the quiet interval.
-        let pause = steps.iter().position(|s| matches!(s, qemu::Step::Pause(_))).unwrap();
-        steps.insert(pause, qemu::Step::Await {
-            tag: "dispd",
-            text: "no system, leaving boot log visible",
-        });
-    }
+    let (steps, fail) = no_pool_script(cmdline);
     qemu::run_until(
         cmd,
-        &steps,
-        &normal_nopool_fail_on(),
+        steps,
+        &fail,
         false,
         Duration::from_secs(NORMAL_BOOT_TIMEOUT),
         Some(&monitor),
@@ -8544,7 +8646,7 @@ impl ServiceImages {
 }
 
 /// The normal boot check ([`normal_boot_check`]), the no-pool boot
-/// ([`normal_nopool_boot_check`]), the services boot ([`services_boot_check`]),
+/// ([`no_pool_boot_check`]), the services boot ([`services_boot_check`]),
 /// the consoles boot ([`consoles_boot_check`]), the login boot ([`login_boot_check`]), the
 /// fude boots ([`fude_boot_check`], from the login boot's image), the Kura boot
 /// ([`kura_boot_check`]) and, if Doom is configured, the Doom boot ([`doom_boot_check`]) as
@@ -8666,7 +8768,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         }));
     }
     boots.push(boot(root, live, "graphical-nopool".into(), graphical, move |_, place, o| {
-        no_pool_boot_check(place, graphical, "sumi.boot=graphical")?;
+        no_pool_boot_check(place, graphical, GRAPHICAL_CMDLINE)?;
         o.pass("xtask: graphical-nopool boot check passed".into());
         Ok(())
     }));
@@ -9790,7 +9892,7 @@ mod tests {
         for (tag, text) in lines {
             assert!(tagged(SERVICES_BOOT, tag, text), "{tag}: {text}");
         }
-        for steps in [NORMAL_BOOT, NORMAL_NOPOOL_BOOT] {
+        for steps in [NORMAL_BOOT, NORMAL_NOPOOL_BOOT, GRAPHICAL_NOPOOL_BOOT] {
             assert!(!steps.iter().any(|s| matches!(
                 s,
                 qemu::Step::Seen { tag, .. } | qemu::Step::Expect { tag, .. }
@@ -9946,11 +10048,11 @@ mod tests {
 
     /// Phase 10 stage 3, Task 10: the normal boot finds the pool on its Kura disk and makes
     /// root's home there, with `/tmp` in `ramfsd`. Stage 4, Task 11 (R96, R97): the no-pool
-    /// boot, on a disk of zeros, has no pool at all (no pool in RAM): `kurafsd` says so, `init`
-    /// finds no second stage at once (within 10 s of that line, not after its 30 s wait), the
-    /// log screen is up, and for a quiet window of 5 s nothing more starts (console 1 attaching
-    /// fails it), no pool appears and `kurafsd` does not stop; the no-pool line fails every
-    /// other normal boot.
+    /// boot, on a disk of zeros, has no pool at all (no pool in RAM): `kurafsd` says so; since
+    /// 6J-5 `init` goes to rescue within 10 s of that line and since 6G-R the boot waits for the
+    /// recovery console attaching console 1, which no longer fails it; the log screen is up,
+    /// and for a quiet window of 5 s no second stage starts, no pool appears and `kurafsd` does
+    /// not stop; the no-pool line fails every other normal boot.
     #[test]
     fn homes_are_on_kura_with_or_without_a_pool() {
         let seen = |steps: &[qemu::Step], tag: &str, text: &str| {
@@ -10000,6 +10102,18 @@ mod tests {
                     text: "boot: rescue for Blank, access NoPool",
                 },
                 qemu::Step::Await {
+                    tag: "rescued",
+                    text: "rescue for Blank, access NoPool",
+                },
+                qemu::Step::Await {
+                    tag: "console1",
+                    text: "attached 1",
+                },
+                qemu::Step::Forbid {
+                    tag: "console1",
+                    text: "attached 1",
+                },
+                qemu::Step::Await {
                     tag: "logscreen",
                     text: "attached 12",
                 },
@@ -10012,10 +10126,17 @@ mod tests {
         assert!(!fail.contains(&no_pool));
         assert!(NORMAL_BOOT_FAIL_ON.contains(&INIT_RESCUE));
         assert!(!fail.contains(&INIT_RESCUE));
+        assert!(
+            !fail.contains(&("console1", "attached 1")),
+            "the recovery console"
+        );
         for line in [
-            ("console1", "attached 1"),
+            ("init", "second stage:"),
+            ("init", "desktop start requested"),
+            ("dispd", "protected form Entry"),
             ("kurafsd", "pool on blk0 at commit"),
             ("kurafsd", "stopping"),
+            ("rescued", "not told why"),
             ("", " crashed ("),
             ("", "cannot start "),
             ("", "gave up on "),
@@ -10029,6 +10150,251 @@ mod tests {
         for steps in [LOGIN_BOOT, FUDE_LOGIN] {
             assert!(seen(steps, "kurafsd", "homes made: 4"));
             assert!(seen(steps, "ramfsd", tmp));
+        }
+    }
+
+    /// The normal no-pool boot's lines in the first AArch64 run of the boot suite (at
+    /// faa94e08), with the escape codes taken out: the rescue, `rescued` and the recovery
+    /// console attaching console 1, which then failed the boot.
+    const NOPOOL_NORMAL_LOG: &[&str] = &[
+        "  0.068  nsd      namespace up",
+        "  0.135  devd     virtio-blk → /dev/blk0",
+        "  0.142  devd     keyboard → /dev/kbd0",
+        "  0.142  virtio-blk blk0: 262144 sectors of 512 bytes",
+        "  0.148  devd     mouse → /dev/mouse0",
+        "  0.230  dispd    claimed the screen 1280x800",
+        "  0.454  logscreen attached 12",
+        "  1.879  dispd    startup key: not held",
+        "  1.880  init     boot: Shift not held",
+        "  1.881  init     kurafsd: reserve held across restarts",
+        "  1.943  init     boot: normal storage pending",
+        "  1.956  kurafsd  no Kura pool on blk0 (no partition table); nothing to log in to until \
+         the rescue console",
+        "  1.996  init     boot: normal storage Blank",
+        "  1.997  init     boot: rescue (Blank)",
+        "  1.997  init     boot: stopping the normal start",
+        "  2.019  init     stopped kurafsd (exited with 0) in 19 ms",
+        "  2.021  init     boot: rescue in place (drained)",
+        "  2.023  init     kurafsd: reserve held across restarts",
+        "  2.121  ramfsd   /tmp: 16 MiB and at most 10915 files per user",
+        "  2.138  kurafsd  no Kura pool on blk0 (no partition table); rescue: nothing to browse",
+        "  2.163  init     boot: rescue storage Blank",
+        "  2.163  init     boot: rescue for Blank, access NoPool",
+        "  2.165  init     root job uses 10040 of its 97510 frames, 87470 free",
+        "  2.178  rescued  rescue for Blank, access NoPool",
+        "  2.349  console1 attached 1",
+        "  2.362  console1 session handed to /admin/login",
+        "  4.170  init     root job uses 14933 of its 97510 frames, 82577 free",
+    ];
+
+    /// The graphical no-pool boot's lines in the same run: no recovery stage, so `init` starts
+    /// nothing more and `dispd` leaves the boot log in front; the run then timed out waiting
+    /// for the rescue.
+    const NOPOOL_GRAPHICAL_LOG: &[&str] = &[
+        "  0.063  nsd      namespace up",
+        "  0.087  init     desktop waiting desk-splash",
+        "  0.136  devd     virtio-blk → /dev/blk0",
+        "  0.143  devd     keyboard → /dev/kbd0",
+        "  0.145  virtio-blk blk0: 262144 sectors of 512 bytes",
+        "  0.152  devd     mouse → /dev/mouse0",
+        "  0.221  init     kurafsd: reserve held across restarts",
+        "  0.261  dispd    claimed the screen 1280x800",
+        "  0.278  kurafsd  no Kura pool on blk0 (no partition table); nothing to log in to until \
+         the rescue console",
+        "  0.285  init     no system on Kura (IO); nothing more to start",
+        "  0.286  init     root job uses 2565 of its 97136 frames, 94571 free",
+        "  0.321  dispd    keyboard open",
+        "  0.326  dispd    desktop request failed",
+        "  0.327  dispd    no system, leaving boot log visible",
+        "  0.418  logscreen attached 12",
+        "  0.476  dispd    front 12 matches its buffer",
+        "  1.822  dispd    startup key: not held",
+        "  2.288  init     root job uses 9501 of its 97136 frames, 87635 free",
+    ];
+
+    /// KuraFS 6G-R: each no-pool boot gets its own script, chosen by the command line, and
+    /// each, replayed over the real lines of the first AArch64 run (its `Within` and `Pause`
+    /// steps, which bound time only, left out), passes that run's tail: the normal boot only
+    /// once the recovery console has attached console 1, which no longer fails it; the
+    /// graphical boot on `init`'s "nothing more to start" and `dispd`'s boot log. Each fails at
+    /// once when a forbidden line is put in: a second stage, the Shift lines, the desktop or
+    /// its password box, a pool, `kurafsd` stopping, a crash; and on the graphical image a
+    /// rescue or console 1 attaching. The old mix-ups fail as the run did: the normal script
+    /// waits for ever on the graphical lines, and the graphical script fails at the normal
+    /// image's rescue line.
+    #[test]
+    fn each_no_pool_boot_passes_its_real_log_and_fails_on_a_forbidden_line() {
+        let (normal, normal_fail) = no_pool_script("");
+        let (graphical, graphical_fail) = no_pool_script(GRAPHICAL_CMDLINE);
+        assert_eq!(normal, NORMAL_NOPOOL_BOOT);
+        assert_eq!(graphical, GRAPHICAL_NOPOOL_BOOT);
+        assert_eq!(normal_fail, normal_nopool_fail_on());
+        assert_eq!(graphical_fail, graphical_nopool_fail_on());
+        assert_eq!(GRAPHICAL_CMDLINE, "sumi.boot=graphical");
+        // The timing steps: within 10 s of `kurafsd`'s line, then the quiet window last.
+        for steps in [normal, graphical] {
+            let within = steps
+                .iter()
+                .position(|s| *s == qemu::Step::Within(10))
+                .unwrap();
+            assert!(matches!(
+                steps[within - 1],
+                qemu::Step::Await { tag: "kurafsd", .. }
+            ));
+            assert!(matches!(
+                steps[within + 1],
+                qemu::Step::Expect { tag: "init", .. }
+            ));
+            assert_eq!(
+                steps[steps.len() - 2..],
+                [
+                    qemu::Step::Pause(NORMAL_NOPOOL_QUIET_MS),
+                    qemu::Step::Monitor("info status")
+                ]
+            );
+        }
+        let untimed = |steps: &[qemu::Step<'static>]| -> Vec<qemu::Step<'static>> {
+            steps
+                .iter()
+                .copied()
+                .filter(|s| !matches!(s, qemu::Step::Within(_) | qemu::Step::Pause(_)))
+                .collect()
+        };
+        let normal = untimed(normal);
+        let graphical = untimed(graphical);
+        let normal_replay = |lines: &[&str]| qemu::replay(&normal, &normal_fail, lines);
+        let graphical_replay = |lines: &[&str]| qemu::replay(&graphical, &graphical_fail, lines);
+        assert_eq!(normal_replay(NOPOOL_NORMAL_LOG), Ok(true));
+        assert_eq!(graphical_replay(NOPOOL_GRAPHICAL_LOG), Ok(true));
+        // The normal boot waits for the recovery console and for `rescued` told: the whole
+        // log less either line does not complete. (A log cut short proves nothing: the
+        // script reports done only on the line after its monitor command.)
+        let attached = NOPOOL_NORMAL_LOG
+            .iter()
+            .position(|l| l.contains("console1 attached 1"))
+            .unwrap();
+        let without = |text: &str| -> Vec<&'static str> {
+            NOPOOL_NORMAL_LOG
+                .iter()
+                .copied()
+                .filter(|l| !l.contains(text))
+                .collect()
+        };
+        assert_eq!(normal_replay(&without("console1 attached 1")), Ok(false));
+        assert_eq!(normal_replay(&without("rescued  rescue for")), Ok(false));
+        // Console 1 starts with the rescue stage, before `init` asks the rescue storage: it
+        // may come before `init`'s report line, and the boot still passes.
+        let mut early = without("console1 attached 1");
+        let report = early
+            .iter()
+            .position(|l| l.contains("init     boot: rescue storage Blank"))
+            .unwrap();
+        early.insert(report, "  2.150  console1 attached 1");
+        assert_eq!(normal_replay(&early), Ok(true));
+        // `rescued` told another cause or access is not the boot's: it does not complete.
+        let other: Vec<&str> = NOPOOL_NORMAL_LOG
+            .iter()
+            .map(|l| {
+                if l.contains("rescued  rescue for") {
+                    "  2.178  rescued  rescue for Damaged, access Stopped"
+                } else {
+                    l
+                }
+            })
+            .collect();
+        assert_eq!(normal_replay(&other), Ok(false));
+        // A second recovery console attaching fails it, also when the first came early.
+        let mut again = NOPOOL_NORMAL_LOG.to_vec();
+        again.push("  3.000  console1 attached 1");
+        let e = normal_replay(&again).unwrap_err();
+        assert!(e.contains("console1 attached 1"), "{e}");
+        let mut again = early.clone();
+        again.push("  3.000  console1 attached 1");
+        assert!(normal_replay(&again).is_err());
+        // `rescued`'s lines are the ones it logs.
+        let rescued = include_str!("../../user-std/rescued/src/main.rs");
+        assert!(rescued.contains(r#"format_args!("not told why ({why})")"#));
+        assert!(
+            rescued.contains(r#"format_args!("rescue for {}, access {}", c.name(), a.name())"#)
+        );
+        assert_eq!(RESCUED_NOT_TOLD, ("rescued", "not told why"));
+        // `rescued` not told why: failed, in place of its told line too.
+        let lost = "  2.178  rescued  not told why (PEER_CLOSED)";
+        let mut log = without("rescued  rescue for");
+        log.insert(attached - 1, lost);
+        let e = normal_replay(&log).unwrap_err();
+        assert!(e.contains("not told why (PEER_CLOSED)"), "{e}");
+        // The graphical boot waits for exactly `init`'s line: another cause is not it.
+        let other: Vec<&str> = NOPOOL_GRAPHICAL_LOG
+            .iter()
+            .map(|l| {
+                if l.contains("no system on Kura (IO)") {
+                    "  0.285  init     no system on Kura (NOT_FOUND); nothing more to start"
+                } else {
+                    l
+                }
+            })
+            .collect();
+        assert_eq!(graphical_replay(&other), Ok(false));
+        let other: Vec<&str> = NOPOOL_GRAPHICAL_LOG
+            .iter()
+            .map(|l| {
+                if l.contains("no system on Kura (IO)") {
+                    "  0.285  init     no system on Kura (IO); starting the rescue"
+                } else {
+                    l
+                }
+            })
+            .collect();
+        assert_eq!(graphical_replay(&other), Ok(false));
+        // The graphical boot waits for `dispd` to leave the boot log in front.
+        let log: Vec<&str> = NOPOOL_GRAPHICAL_LOG
+            .iter()
+            .copied()
+            .filter(|l| !l.contains("leaving boot log visible"))
+            .collect();
+        assert_eq!(graphical_replay(&log), Ok(false));
+        // The mix-ups of the first run.
+        assert_eq!(normal_replay(NOPOOL_GRAPHICAL_LOG), Ok(false));
+        let e = graphical_replay(NOPOOL_NORMAL_LOG).unwrap_err();
+        assert!(e.contains("boot: rescue (Blank)"), "{e}");
+        // A forbidden line, put in after the last ordered step's line.
+        let with = |log: &[&'static str], after: &str, bad: &'static str| -> Vec<&'static str> {
+            let at = log.iter().position(|l| l.contains(after)).unwrap() + 1;
+            let mut log = log.to_vec();
+            log.insert(at, bad);
+            log
+        };
+        let both = [
+            "  2.500  init     second stage: 5 services from /sys/etc/services.conf",
+            "  2.500  init     boot: restart holding Shift reaches the recovery console",
+            "  2.500  init     boot: Shift held",
+            "  2.500  init     desktop start requested",
+            "  2.500  dispd    protected form Entry",
+            "  2.500  kurafsd  pool on blk0 at commit 7",
+            "  2.500  kurafsd  stopping",
+            "  2.500  init     rescued crashed (exited with 1); restart 1 of 5 in 100 ms",
+            "  2.500  init     gave up on rescued",
+            "  2.500  init     cannot start rescued",
+            "  2.500  rescued  not told why (PEER_CLOSED)",
+        ];
+        for bad in both {
+            let text = &bad[18..];
+            let log = with(NOPOOL_NORMAL_LOG, "console1 attached 1", bad);
+            let e = normal_replay(&log).unwrap_err();
+            assert!(e.contains(text), "normal {bad}: {e}");
+            let log = with(NOPOOL_GRAPHICAL_LOG, "leaving boot log visible", bad);
+            let e = graphical_replay(&log).unwrap_err();
+            assert!(e.contains(text), "graphical {bad}: {e}");
+        }
+        for bad in [
+            "  2.500  init     boot: rescue (Blank)",
+            "  2.500  console1 attached 1",
+        ] {
+            let text = &bad[18..];
+            let log = with(NOPOOL_GRAPHICAL_LOG, "leaving boot log visible", bad);
+            let e = graphical_replay(&log).unwrap_err();
+            assert!(e.contains(text), "graphical {bad}: {e}");
         }
     }
 

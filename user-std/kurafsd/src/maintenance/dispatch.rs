@@ -55,7 +55,7 @@ pub(crate) struct Maintenance {
     convert_at: u64,
     prefer_conversion: bool,
     owed_history: bool,
-    /// While an unconsumed maintenance approval waits, within its budget.
+    /// While an unconsumed approval waits, within its budget.
     waiting: super::waiting::Waiting,
     /// Repair and scrub outcomes for health events (6I-8), taken each loop.
     signals: Vec<Signal>,
@@ -100,10 +100,11 @@ impl Maintenance {
         }
     }
 
-    /// An approval binds the exact committed revision, and every scrub,
-    /// repair or conversion step can publish. While one waits for its
-    /// password box (`until` at `mono`, from `hold`), take no turn, within
-    /// the hold budget; its expiry lifts the hold without other traffic (K-I2).
+    /// Every approval binds the exact committed revision, and every scrub,
+    /// repair or conversion step can publish. While one, maintenance or not,
+    /// waits for its password box (`until` at `mono`, from `hold`), take no
+    /// turn, within the hold budget; its expiry lifts the hold without other
+    /// traffic (K-I2; KuraFS 6G-R).
     pub(crate) fn hold(&mut self, until: Option<u64>, mono: u64) {
         self.waiting.set(until, mono);
     }
@@ -111,6 +112,12 @@ impl Maintenance {
     /// The end of a hold in force at `mono`.
     pub(crate) fn held(&self, mono: u64) -> Option<u64> {
         self.waiting.held(mono)
+    }
+
+    /// The hold budget as the last [`Maintenance::hold`] left it (`Kurafsd::hold_budget`).
+    #[cfg(any(target_os = "sumi", test))]
+    pub(crate) fn budget(&self) -> &super::waiting::Waiting {
+        &self.waiting
     }
 
     /// The outcomes since the last call, oldest first: at most one per turn.

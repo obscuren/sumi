@@ -5,7 +5,7 @@
 //! wire (`conn.rs`, with its open path in `open.rs` and its pool alerts in `alert.rs`), the
 //! shared versions (`versions.rs`), the block adapter (`blk.rs`), the start (`mount.rs`: the
 //! clock, the pool's open and the homes), the loop (`serve.rs`) and its timing (`cadence.rs`:
-//! the commit timer, the maintenance hold and the health turns).
+//! the commit timer, the hold on background work and the health turns).
 //!
 //! 0. **Early answers** (6J-5b; `starting.rs`, `serve::Early`, invariant K-R3). Before
 //!    anything else, a thread of its own serves the nodes while the start below runs: the
@@ -111,9 +111,9 @@
 //!    After the drain's replies, one maintenance turn may run. A due
 //!    repair takes priority over scrub and conversion. No worker runs
 //!    after a stop request or a failed commit. While a connection holds an
-//!    unconsumed, unexpired `kura.maintenance` approval, no maintenance turn,
-//!    history cut or background-only commit runs (K-I2); the timer wakes at
-//!    its expiry.
+//!    unconsumed, unexpired approval (any action, KuraFS 6G-R), no maintenance
+//!    turn, history cut, health turn or background-only commit runs, within the
+//!    hold budget (K-I2); the timer wakes at its expiry.
 //! 5. **Failure** (§7.4). A pool that failed (a failed commit, `commit {n} failed: {error}`, or
 //!    a disk error or `Gone` in any call: library rule) is logged; the replies already made are
 //!    sent, and it exits with 5. Every exit 5 while serving (a failed pool, maintenance or
@@ -357,6 +357,7 @@ fn main() -> std::process::ExitCode {
         wall: maintenance.wall(),
         checks: Default::default(),
         health,
+        hold_budget: Default::default(),
     };
     // What the start took (6J-5b): the storage node, `init`'s storage connections and their
     // held requests (each `OpenStorage` adopted as after a packet) and the held published

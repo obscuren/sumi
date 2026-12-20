@@ -1,5 +1,5 @@
 //! Every approved control's success path, the plain `consume` refusal, and the hold an
-//! unconsumed approval puts on publishing maintenance (K-I2).
+//! unconsumed approval puts on background publication (K-I2).
 use super::*;
 
 fn control(fs: &mut Fs<Device>, op: Op, volume: &str, c: Control) -> Page {
@@ -65,17 +65,25 @@ fn plain_consume_refuses_maintenance_untouched() {
     );
 }
 
+/// Every unexpired approval holds background work, a maintenance one as any other (6G-R:
+/// before it only maintenance approvals did, and a clean's broke under a scrub); its expiry
+/// releases it. The other families: `tests::management`.
 #[test]
-fn only_an_unexpired_maintenance_approval_holds_maintenance() {
+fn every_unexpired_approval_holds_background_work() {
     let (mut fs, ..) = fresh(1);
     let q = Request::new(Op::PoolStatus);
     let a = fs.prepare(grant(&q), NOW, 10).unwrap();
-    assert_eq!(a.holds_maintenance(10), Some(10 + TTL));
-    assert_eq!(a.holds_maintenance(9 + TTL), Some(10 + TTL));
-    assert_eq!(a.holds_maintenance(10 + TTL), None, "expiry releases it");
+    assert_eq!(a.holds_background(10), Some(10 + TTL));
+    assert_eq!(a.holds_background(9 + TTL), Some(10 + TTL));
+    assert_eq!(a.holds_background(10 + TTL), None, "expiry releases it");
     let other = Request::new(Op::Volumes);
     let a = fs.prepare(grant(&other), NOW, 10).unwrap();
-    assert_eq!(a.holds_maintenance(10), None, "not maintenance");
+    assert_eq!(
+        a.holds_background(10),
+        Some(10 + TTL),
+        "not maintenance, held too"
+    );
+    assert_eq!(a.holds_background(10 + TTL), None);
 }
 
 /// A control that does not fit the job's state is refused at prepare with a lasting status,

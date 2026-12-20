@@ -14,7 +14,7 @@ use sumi_rt::{Handle, call, deadline_after, handle_close, ns, privilege, random_
 /// Between polls of a running check.
 const POLL_PACE: std::time::Duration = std::time::Duration::from_millis(5);
 /// Before asking again for a request the server would not prepare.
-const PREPARE_PACE: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const PREPARE_PACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// privd fails a request before its box (the server would not prepare it)
 /// or after; only the first may be asked again at no cost.

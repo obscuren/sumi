@@ -153,6 +153,43 @@ impl Failure {
         }
     }
 
+    /// The plain line for a change outside maintenance (`clean`, `purge`,
+    /// `quota`, `volume`, `snap`) that the server refused `BUSY` after the
+    /// approval's box (KuraFS 6G-R): nothing was applied, and `kura` does not
+    /// ask again after a `BUSY` there, which would need a second password.
+    /// Mostly the pool moved, so running the command again helps; but a
+    /// volume removal is also `BUSY` for as long as the volume has saved
+    /// versions or a membership change in progress (`Pool::busy_volume`), so
+    /// its line does not promise that. An approved read gets none: it changed
+    /// nothing, and its bare `BUSY` already says to ask again. None for
+    /// anything else, which the status names alone.
+    pub(super) fn after_approval(self, q: &Request) -> Option<String> {
+        if self != Failure::Failed(BUSY) || !q.op.changes() || q.op.maintenance() {
+            return None;
+        }
+        if q.op == Op::Remove {
+            return Some(format!(
+                "Nothing was changed: the pool changed after the approval, or {} still has saved versions or a change in progress.",
+                q.volume
+            ));
+        }
+        self.explain(q)
+    }
+
+    /// The plain line for a request outside maintenance that `kura` gave up
+    /// on (KuraFS 6G-R): after an approval's box, [`Failure::after_approval`];
+    /// before any box, once the retries of [`ask_ordinary`] ran out on `BUSY`,
+    /// the line maintenance gives (the pool kept changing, or other work held
+    /// it the whole time: a purge waits for background work and pinned
+    /// history, a clean for a membership change, privd for its own limits).
+    /// None for anything else, which the status names alone.
+    pub(super) fn ordinary_line(self, q: &Request) -> Option<String> {
+        if self == Failure::Unprepared(BUSY) && !q.op.maintenance() {
+            return self.explain(q);
+        }
+        self.after_approval(q)
+    }
+
     /// A plain line for how request `q` ended, if the status alone would
     /// not say it.
     pub(super) fn explain(self, q: &Request) -> Option<String> {
@@ -242,6 +279,71 @@ pub(super) const MAX_WAITS: usize = 4000;
 /// a pool with uncommitted changes commits them in time.
 #[cfg(any(test, target_os = "sumi"))]
 pub(super) const MAX_PREPARES: usize = 40;
+
+/// One ask of a request outside maintenance (KuraFS 6G-R): the caller's own
+/// connection first (`own`), and privd's approval (`approve`) only when that
+/// denies access (`denied`). A `BUSY` from the own connection is
+/// `Unprepared`: no box was shown (an owner's own `kura snap save` or `drop`
+/// goes only this way, and the server answers `BUSY` at once on a moved
+/// revision or a dirty pool), so [`ask_ordinary`] asks it again and no
+/// after-box line is printed. Any other status from it is `Failed`.
+#[cfg(any(test, target_os = "sumi"))]
+pub(super) fn ask_own_then_approved(
+    own: impl FnOnce() -> Result<Page, Status>,
+    denied: Status,
+    approve: impl FnOnce() -> Result<Page, Failure>,
+) -> Result<Page, Failure> {
+    match own() {
+        Err(s) if s == denied => approve(),
+        Err(BUSY) => Err(Failure::Unprepared(BUSY)),
+        reply => Ok(reply?),
+    }
+}
+
+/// One page of a request outside maintenance, as `kura` asks it (KuraFS
+/// 6G-R): `send` is [`ask_own_then_approved`] (`Unprepared` when nothing
+/// showed a box). A change is first bound to the current revision
+/// (`revision`, an unprivileged volume list), and again before each new ask;
+/// a failed read of it is `Unprepared` too, as no box was shown. A request
+/// the server would not prepare (`Unprepared(BUSY)`: a commit moved the
+/// revision, the pool has uncommitted changes, or another request was in
+/// flight) is asked again after `pause`, at most [`MAX_PREPARES`] times, as
+/// maintenance is: no box was shown, so it costs no password. A reply lost
+/// after it was sent (`Failed(UNAVAILABLE)`) is asked once more, for a change
+/// only, as it was (the server answers a replay from its record; privd may
+/// show its box again). Any other end, a `BUSY` after a box included, is the
+/// caller's.
+#[cfg(any(test, target_os = "sumi"))]
+pub(super) fn ask_ordinary(
+    q: &mut Request,
+    bind: bool,
+    mut pause: impl FnMut(),
+    mut revision: impl FnMut() -> Result<u64, Status>,
+    mut send: impl FnMut(&Request) -> Result<Page, Failure>,
+) -> Result<Page, Failure> {
+    let mut tries = 0;
+    loop {
+        let reply = if bind {
+            match revision() {
+                Ok(r) => {
+                    q.revision = r;
+                    send(q)
+                }
+                Err(s) => Err(Failure::Unprepared(s)),
+            }
+        } else {
+            send(q)
+        };
+        match reply {
+            Err(Failure::Unprepared(BUSY)) if tries < MAX_PREPARES => {
+                tries += 1;
+                pause();
+            }
+            Err(Failure::Failed(sumi_proto::UNAVAILABLE)) if q.op.changes() => return send(q),
+            reply => return reply,
+        }
+    }
+}
 
 #[cfg(any(test, target_os = "sumi"))]
 pub(super) fn run(

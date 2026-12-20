@@ -40,6 +40,18 @@ pub struct Approval {
     expires: u64,
 }
 impl Approval {
+    /// Until when this unconsumed approval holds background publication
+    /// (K-I2; KuraFS 6G-R). Every approval binds the exact committed
+    /// revision it was prepared at, and [`Fs::consume_with`] answers `BUSY`
+    /// once the pool has moved: maintenance, a change (clean, purge, quota,
+    /// a volume, a snapshot) and an approved read (usage, info, a snapshot
+    /// list) alike. So while one waits for its password box the server
+    /// takes no scrub, repair, conversion, history or health turn and no
+    /// commit that only background work asked for: at most one approval
+    /// lifetime, within `kurafsd`'s hold budget. None from its expiry on.
+    pub fn holds_background(&self, clock: u64) -> Option<u64> {
+        (clock < self.expires).then_some(self.expires)
+    }
     pub fn preview(&self) -> sumi_proto::kura::Preview {
         let q = &self.grant.request;
         if let Some((_, plan)) = &self.maintenance {

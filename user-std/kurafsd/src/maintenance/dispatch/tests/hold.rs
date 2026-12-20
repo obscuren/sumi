@@ -1,5 +1,6 @@
-//! An unconsumed `kura.maintenance` approval holds every publishing turn until it is consumed
-//! or expires (K-I2), so a pause or cancel of a running conversion can bind the exact commit.
+//! An unconsumed approval, maintenance or not (KuraFS 6G-R), holds every publishing turn until
+//! it is consumed or expires, within the hold budget (K-I2), so a pause or cancel of a running
+//! conversion, or a clean, can bind the exact commit.
 use super::*;
 use crate::maintenance::hold;
 use sumi_abi::Stamp;
@@ -203,4 +204,119 @@ fn a_hold_ended_early_frees_from_then() {
         Some(195 * SECOND),
         "70 s of budget left"
     );
+}
+
+/// A pool with no scrub record, so its first scrub is due at once, and an approved `kura clean`
+/// of `v3`'s file waiting for its password box (prepared at `mono`).
+fn clean_waiting(mono: u64) -> (Fs<Shared>, Maintenance, Request, Approval) {
+    let (mut pool, _disk) = fresh();
+    add(&mut pool, 3, VolumeKind::File);
+    let m = Maintenance::new(&pool, 0, UTC);
+    let mut fs = Fs::new(pool, [1; 16], || Ok([6; 16]));
+    assert!(fs.pool().scrub_status().is_none());
+    let mut q = Request::new(Op::Clean);
+    q.volume = "/v3/record".into();
+    q.revision = fs.pool().last_commit();
+    q.nonce = 77;
+    let a = prepare(&mut fs, &q, mono);
+    (fs, m, q, a)
+}
+
+/// KuraFS 6G-R (the `login-persist` boot of the first AArch64 guest run): a waiting clean
+/// approval holds the first scrub of a pool with no scrub record, so the scrub publishes
+/// nothing while the password box is up and the consume applies; the scrub runs after it.
+#[test]
+fn a_waiting_clean_holds_the_first_scrub_and_then_applies() {
+    let (mut fs, mut m, q, a) = clean_waiting(0);
+    m.hold(hold([&a], 0), 0);
+    assert_eq!(m.held(0), Some(TTL));
+    let head = fs.pool().last_commit();
+    // The box is up for two seconds with no other traffic.
+    assert!(!turns(&mut m, &mut fs, 0, 2 * SECOND), "the scrub is held");
+    assert_eq!(fs.pool().last_commit(), head);
+    consume(&mut fs, a, &q, 2 * SECOND).unwrap();
+    assert!(fs.pool().last_commit() > head, "the clean applied");
+    assert!(fs.pool().scrub_status().is_none());
+    m.hold(None, 2 * SECOND);
+    assert!(
+        turns(&mut m, &mut fs, 2 * SECOND, 2 * SECOND),
+        "the scrub resumes"
+    );
+    assert!(fs.pool().scrub_status().is_some());
+}
+
+/// The budget still bounds the hold (K-I2, K-M1): a clean approval made once one budget of
+/// hold is spent holds nothing, the first scrub publishes while its box is up, and its consume
+/// answers `BUSY` with nothing applied (what every clean met before 6G-R).
+#[test]
+fn a_clean_approved_with_the_budget_spent_is_broken_by_the_scrub() {
+    let end = TTL;
+    let (mut fs, mut m, q, a) = clean_waiting(end);
+    m.hold(Some(TTL), 0);
+    assert_eq!(m.held(0), Some(TTL));
+    m.hold(hold([&a], end), end);
+    assert_eq!(
+        hold([&a], end),
+        Some(end + TTL),
+        "the approval asks for a hold"
+    );
+    assert_eq!(m.held(end), None, "the budget is spent");
+    let head = fs.pool().last_commit();
+    assert!(turns(&mut m, &mut fs, end, 2 * SECOND), "the scrub runs");
+    assert!(fs.pool().last_commit() > head, "and publishes");
+    assert_eq!(
+        consume(&mut fs, a, &q, end + 2 * SECOND),
+        Err(sumi_proto::BUSY)
+    );
+}
+
+/// KuraFS 6G-R: `NOTICE` owes a health acknowledgement only while a hold is really in force.
+/// It asks the loop's budget as the loop would set it now (`Waiting::would_hold`), so an
+/// approval prepared since the loop's last call holds there too, but one made once the budget
+/// is spent does not, exactly as `Maintenance::hold` then decides; asking accounts nothing.
+#[test]
+fn a_notice_sees_a_hold_only_within_the_budget() {
+    let (mut fs, mut m, q, a) = clean_waiting(0);
+    assert!(
+        m.budget().would_hold(hold([&a], 0), 0),
+        "prepared in this drain"
+    );
+    assert!(!m.budget().would_hold(None, 0));
+    let before = format!("{:?}", m.budget());
+    assert!(m.budget().would_hold(Some(TTL), 0));
+    assert_eq!(
+        format!("{:?}", m.budget()),
+        before,
+        "asking accounts nothing"
+    );
+    m.hold(hold([&a], 0), 0);
+    assert!(m.budget().would_hold(hold([&a], SECOND), SECOND));
+    // The budget is spent at the approval's expiry; a new box there holds nothing.
+    let end = TTL;
+    let late = prepare(&mut fs, &q, end);
+    assert_eq!(
+        hold([&late], end),
+        Some(end + TTL),
+        "the approval asks for a hold"
+    );
+    assert!(
+        !m.budget().would_hold(hold([&late], end), end),
+        "the budget is spent"
+    );
+    m.hold(hold([&late], end), end);
+    assert_eq!(m.held(end), None, "as the loop decides");
+}
+
+/// KuraFS 6G-R: an approval consumed in the drain since the loop's last call ends the hold
+/// for `NOTICE` at once, though the loop's copy of the budget still shows it running.
+#[test]
+fn a_notice_after_the_approval_was_consumed_sees_no_hold() {
+    let (_fs, mut m, _q, a) = clean_waiting(0);
+    m.hold(hold([&a], 0), 0);
+    assert!(m.held(SECOND).is_some(), "the loop's hold still runs");
+    assert!(
+        !m.budget().would_hold(None, SECOND),
+        "nothing waits any more"
+    );
+    assert!(m.budget().would_hold(hold([&a], SECOND), SECOND));
 }

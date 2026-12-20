@@ -1,20 +1,23 @@
-//! The hold that waiting `kura.maintenance` approvals put on publishing
-//! maintenance (K-I2), and the budget that keeps it from starving that
-//! maintenance (K-M1). privd prepares before its password box, so a process
-//! in the admin group could otherwise chain approvals, each holding for its
-//! whole lifetime, without ever typing a password.
+//! The hold that waiting approvals put on background publication (K-I2), and
+//! the budget that keeps it from starving maintenance (K-M1). Every approval
+//! binds the commit it was prepared at, maintenance or not (KuraFS 6G-R: a
+//! clean's broke under the first scrub before), so every unconsumed one holds.
+//! privd prepares before its password box, so a process that may ask privd
+//! could otherwise chain approvals, each holding for its whole lifetime,
+//! without ever typing a password.
 
 /// Most hold time before maintenance must run again: one approval lifetime.
 pub(crate) const BUDGET: u64 = 120_000_000_000;
 
-/// The latest expiry among the unconsumed maintenance approvals at `clock`.
+/// The latest expiry among the unconsumed approvals at `clock`
+/// (`Approval::holds_background`).
 pub(crate) fn hold<'a>(
     permits: impl IntoIterator<Item = &'a sumi_kurafs_serve::Approval>,
     clock: u64,
 ) -> Option<u64> {
     permits
         .into_iter()
-        .filter_map(|a| a.holds_maintenance(clock))
+        .filter_map(|a| a.holds_background(clock))
         .max()
 }
 
@@ -22,8 +25,10 @@ pub(crate) fn hold<'a>(
 /// passes with none in force and a maintenance turn runs in that time. So
 /// no window of twice the budget holds for more than the budget. An
 /// approval made while the budget is spent still works, but maintenance may
-/// move its commit first: the client gets `BUSY` and retries.
-#[derive(Debug, Default)]
+/// move its commit first: the client gets `BUSY` and nothing is applied
+/// (`kura` does not ask again on a `BUSY` after a password box; it says to
+/// run the command again).
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Waiting {
     /// The end of the hold in force, if any.
     end: Option<u64>,
@@ -67,6 +72,17 @@ impl Waiting {
     /// The end of a hold in force at `mono`.
     pub(crate) fn held(&self, mono: u64) -> Option<u64> {
         self.end.filter(|&t| mono < t)
+    }
+
+    /// Whether approvals waiting until `until` would hold at `mono` under this budget, as
+    /// [`Waiting::set`] would decide, without accounting anything: `NOTICE` asks it between
+    /// the loop's own calls (a health acknowledgement is owed only while a hold is really in
+    /// force, K-I2, K-I3; KuraFS 6G-R).
+    #[cfg(any(target_os = "sumi", test))]
+    pub(crate) fn would_hold(&self, until: Option<u64>, mono: u64) -> bool {
+        let mut w = self.clone();
+        w.set(until, mono);
+        w.held(mono).is_some()
     }
 
     /// A maintenance turn ran at `mono`, with no hold in force.

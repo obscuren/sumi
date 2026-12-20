@@ -257,15 +257,12 @@ mod guest {
         kura::{MAX, Page, Versions},
     };
     use sumi_rt::{Handle, deadline_after, handle_close, ns};
-    fn manage(view: Handle, q: &Request) -> Result<Page, Status> {
-        let ordinary = unprivileged(view, q);
-        if matches!(ordinary,Err(s) if s==from_error(sumi_rt::Error::AccessDenied)) {
-            return approved(view, q);
-        }
-        ordinary
-    }
-    fn approved(view: Handle, q: &Request) -> Result<Page, Status> {
-        super::online::approval(view, q).map_err(maintenance::Failure::status)
+    fn manage(view: Handle, q: &Request) -> Result<Page, maintenance::Failure> {
+        maintenance::ask_own_then_approved(
+            || unprivileged(view, q),
+            from_error(sumi_rt::Error::AccessDenied),
+            || super::online::approval(view, q),
+        )
     }
     pub fn run(cmd: Command) -> Result<(), Status> {
         let view = ns::root().ok_or(UNAVAILABLE)?;
@@ -388,13 +385,27 @@ mod guest {
             Command::Manage(mut q) => {
                 if q.op.changes() {
                     q.nonce = nonce()?;
-                    q.revision = manage(view, &Request::new(Op::Volumes))?.revision;
                 }
                 loop {
-                    let p = match manage(view, &q) {
-                        Err(UNAVAILABLE) if q.op.changes() => manage(view, &q)?,
-                        r => r?,
-                    };
+                    let bind = q.op.changes() && q.cursor == 0;
+                    let p = maintenance::ask_ordinary(
+                        &mut q,
+                        bind,
+                        || std::thread::sleep(super::online::PREPARE_PACE),
+                        || {
+                            let list = Request::new(Op::Volumes);
+                            Ok(manage(view, &list)
+                                .map_err(maintenance::Failure::status)?
+                                .revision)
+                        },
+                        |q| manage(view, q),
+                    )
+                    .map_err(|f| {
+                        if let Some(line) = f.ordinary_line(&q) {
+                            eprintln!("kura: {line}");
+                        }
+                        f.status()
+                    })?;
                     show(p.row);
                     if p.next == 0 {
                         break;

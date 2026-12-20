@@ -358,7 +358,7 @@ pub fn run(mut k: Kurafsd, serving: Serving) -> ExitCode {
     let log = k.log;
     let mut history = sumi_kurafs::Cadence::default();
     loop {
-        hold(&k, &mut maintenance);
+        hold(&mut k, &mut maintenance);
         // The in-memory read-only warning, shown by the public state (6I-8).
         let wall = k.wall.stamp(now());
         k.health.observe(k.fs.pool(), wall);
@@ -433,7 +433,7 @@ pub fn run(mut k: Kurafsd, serving: Serving) -> ExitCode {
         let syncs = std::mem::take(&mut k.syncs);
         let changed = foreground_changes(&k);
         // The drain may have prepared or consumed an approval.
-        hold(&k, &mut maintenance);
+        hold(&mut k, &mut maintenance);
         let held = maintenance.held(now_mono).is_some();
         let mut stop = None;
         let mut result: Result<(), Status> = Ok(());

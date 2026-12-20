@@ -80,6 +80,9 @@ pub struct Kurafsd {
     /// read-only warning (6I-8): driven by the loop, read by `NOTICE`. It owns the run's pool
     /// alerts (K-I4), read by `ALERT`.
     pub health: sumi_kurafs_serve::health::Health,
+    /// The hold budget as the loop's last `cadence::hold` left it (K-I2): `NOTICE` asks it
+    /// whether the waiting approvals really hold, so an acknowledgement is owed only then.
+    pub hold_budget: crate::maintenance::waiting::Waiting,
 }
 
 /// A storage end to serve (Task 11): the storage connection `conn` and the request's
@@ -1011,17 +1014,24 @@ impl Handler for Kurafsd {
                             return Err(BAD_MESSAGE);
                         }
                         // A file notice names the file under the owner's rights; a
-                        // health acknowledgement that must wait, as under a maintenance
-                        // hold (K-I2, K-I3), is owed (6I-8).
+                        // health acknowledgement that must wait, as under a hold (any
+                        // waiting approval, within the hold budget: K-I2, K-I3), is owed
+                        // (6I-8). The budget is the loop's last one, asked as the loop
+                        // would set it now, so an approval prepared in this drain counts.
+                        // The loop sets it for real only after the drain (its second
+                        // `hold`), a moment later: at a hold's very end, or as the budget
+                        // runs out, the two can differ by that moment.
                         let t = now();
                         let mono = sumi_rt::clock_get();
                         let clocks = (t, self.wall.stamp(t), mono);
                         let permits = self.conns.values().chain([&c]);
-                        let held = crate::maintenance::hold(
-                            permits.filter_map(|c| c.permit.as_deref()),
+                        let held = self.hold_budget.would_hold(
+                            crate::maintenance::hold(
+                                permits.filter_map(|c| c.permit.as_deref()),
+                                mono,
+                            ),
                             mono,
-                        )
-                        .is_some();
+                        );
                         let out =
                             self.fs
                                 .notice_reply(&mut self.health, &c.who, q.id, clocks, held)?;
@@ -1118,7 +1128,7 @@ impl Handler for Kurafsd {
     }
 
     fn closed(&mut self, conn: u64) {
-        // Its permit goes with it, and so does any maintenance hold it made.
+        // Its permit goes with it, and so does any hold it made.
         self.conns.remove(&conn);
         self.checks.closed(conn);
         self.copies.closed(conn);

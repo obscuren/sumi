@@ -449,17 +449,6 @@ impl<D: Disk> Fs<D> {
     }
 }
 
-impl Approval {
-    /// Until when this unconsumed approval holds publishing maintenance.
-    /// A maintenance approval binds the exact committed revision, so the
-    /// server takes no scrub, repair, conversion or history turn while one
-    /// waits for its password box, at most one approval lifetime (K-I2).
-    /// None for any other approval, and from its expiry on.
-    pub fn holds_maintenance(&self, clock: u64) -> Option<u64> {
-        (self.maintenance.is_some() && clock < self.expires).then_some(self.expires)
-    }
-}
-
 /// Whether `mount` is this server's mounted instance.
 pub(super) fn same_mount<D: Disk>(fs: &Fs<D>, mount: &Arc<()>) -> bool {
     Arc::ptr_eq(mount, &fs.identity)

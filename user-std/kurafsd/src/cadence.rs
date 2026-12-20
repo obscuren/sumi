@@ -106,7 +106,7 @@ impl Cadence {
 }
 
 /// Whether clients changed anything since the last commit: such a commit is due even
-/// under a maintenance hold (an approval it breaks is retried).
+/// under a hold (an approval it breaks answers `BUSY`; `kura` says to run the command again).
 pub fn foreground_changes(k: &Kurafsd) -> bool {
     k.fs.changed_calls() > 0 || k.fs.pool().dirty_blocks() > 0
 }
@@ -140,10 +140,13 @@ pub fn health_step(k: &mut Kurafsd, maintenance: &Maintenance, cadence: &Cadence
     Some(done)
 }
 
-/// Hold publishing maintenance while any connection's maintenance approval waits for
-/// its consume (K-I2). Expiry or the connection's close releases it.
-pub fn hold(k: &Kurafsd, maintenance: &mut Maintenance) {
+/// Hold background publication while any connection's approval, maintenance or not, waits
+/// for its consume (K-I2; KuraFS 6G-R), within the hold budget (`maintenance::waiting`).
+/// Consumption, expiry or the connection's close releases it.
+pub fn hold(k: &mut Kurafsd, maintenance: &mut Maintenance) {
     let permits = k.conns.values().filter_map(|c| c.permit.as_deref());
     let mono = clock_get();
     maintenance.hold(crate::maintenance::hold(permits, mono), mono);
+    // `NOTICE` decides by the same budget (`Waiting::would_hold`).
+    k.hold_budget = maintenance.budget().clone();
 }

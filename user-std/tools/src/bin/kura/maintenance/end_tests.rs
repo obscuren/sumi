@@ -34,6 +34,210 @@ fn a_busy_end_says_what_happened() {
     assert_eq!(failed(UNAVAILABLE).explain(&scrub), None);
 }
 
+/// KuraFS 6G-R: a change outside maintenance (clean, purge, quota, a volume, a snapshot) that
+/// the server refused `BUSY` after the approval's box says the pool changed after the approval
+/// and to run the command again, since `kura` asks no second password; before the box, for
+/// another status, for a read, or for maintenance (whose own line `maintain` prints), nothing
+/// is added there.
+#[test]
+fn a_change_refused_after_its_box_says_to_run_it_again() {
+    let line =
+        "The pool changed after the approval, so nothing was changed. Run the command again.";
+    for (op, volume) in [
+        (Op::Clean, "/home/carol/old"),
+        (Op::Purge, "/home/carol/old"),
+        (Op::Quota, "home/carol"),
+        (Op::Create, "data/docs"),
+        // A save or drop of a volume not the caller's own, which privd approves: an owner's
+        // own goes only by their own connection, whose `BUSY` is never `Failed` (below).
+        (Op::Save, "data/docs"),
+        (Op::Drop, "data/docs"),
+        (Op::Trim, "home/carol"),
+    ] {
+        let mut q = Request::new(op);
+        q.volume = volume.into();
+        assert_eq!(
+            failed(BUSY).after_approval(&q).as_deref(),
+            Some(line),
+            "{op:?}"
+        );
+        assert_eq!(Failure::Unprepared(BUSY).after_approval(&q), None, "{op:?}");
+        assert_eq!(failed(UNAVAILABLE).after_approval(&q), None, "{op:?}");
+    }
+    // A removal can be `BUSY` for good (saved versions, a membership change): no promise
+    // that running it again helps.
+    let mut remove = Request::new(Op::Remove);
+    remove.volume = "data/docs".into();
+    let said = failed(BUSY).after_approval(&remove).unwrap();
+    assert_eq!(
+        said,
+        "Nothing was changed: the pool changed after the approval, or data/docs still has saved \
+         versions or a change in progress."
+    );
+    assert!(!said.contains("again"), "{said}");
+    assert_eq!(Failure::Unprepared(BUSY).after_approval(&remove), None);
+    for op in [Op::Usage, Op::Info, Op::Points, Op::Volumes] {
+        assert_eq!(
+            failed(BUSY).after_approval(&Request::new(op)),
+            None,
+            "{op:?}"
+        );
+    }
+    assert_eq!(
+        failed(BUSY).after_approval(&asked("set copies=2 docs")),
+        None
+    );
+}
+
+/// KuraFS 6G-R: a request outside maintenance that the server would not prepare (privd
+/// answered `BUSY` before any box) is asked again after a pause, a change bound to a fresh
+/// revision each time, at most `MAX_PREPARES` times; a `BUSY` after a box and any other
+/// end are not; a change's lost reply is asked once more unchanged, a read's not.
+#[test]
+fn an_ordinary_request_is_asked_again_only_before_any_box() {
+    let applied = page(
+        9,
+        Row::Applied {
+            id: [1; 16],
+            commit: 9,
+        },
+    );
+    let mut clean = Request::new(Op::Clean);
+    clean.volume = "/home/carol/old".into();
+    clean.nonce = 5;
+    // Two refusals before any box, then the box and the change.
+    let mut replies = [
+        Err(Failure::Unprepared(BUSY)),
+        Err(Failure::Unprepared(BUSY)),
+        Ok(applied.clone()),
+    ]
+    .into_iter();
+    let (mut pauses, mut revisions, mut sent) = (0, 6, Vec::new());
+    let mut q = clean.clone();
+    let got = ask_ordinary(
+        &mut q,
+        true,
+        || pauses += 1,
+        || {
+            revisions += 1;
+            Ok(revisions)
+        },
+        |q| {
+            sent.push(q.revision);
+            replies.next().unwrap()
+        },
+    );
+    assert_eq!(got, Ok(applied.clone()));
+    assert_eq!(pauses, 2);
+    assert_eq!(sent, [7, 8, 9], "a fresh revision for each ask");
+    // Refused before any box every time: asked `MAX_PREPARES` more times, then given up.
+    let (mut pauses, mut sends) = (0, 0);
+    let got = ask_ordinary(
+        &mut clean.clone(),
+        true,
+        || pauses += 1,
+        || Ok(7),
+        |_| {
+            sends += 1;
+            Err(Failure::Unprepared(BUSY))
+        },
+    );
+    assert_eq!(got, Err(Failure::Unprepared(BUSY)));
+    assert_eq!((pauses, sends), (MAX_PREPARES, MAX_PREPARES + 1));
+    // After a box, or any other refusal: asked once.
+    for end in [
+        failed(BUSY),
+        Failure::Unprepared(NOT_FOUND),
+        failed(from_error(sumi_abi::Error::AccessDenied)),
+    ] {
+        let mut sends = 0;
+        let got = ask_ordinary(
+            &mut clean.clone(),
+            true,
+            never,
+            || Ok(7),
+            |_| {
+                sends += 1;
+                Err(end)
+            },
+        );
+        assert_eq!((got, sends), (Err(end), 1), "{end:?}");
+    }
+    // A change's lost reply: asked once more with the same revision, then its end stands.
+    for second in [Ok(applied.clone()), Err(failed(UNAVAILABLE))] {
+        let mut replies = [Err(failed(UNAVAILABLE)), second.clone()].into_iter();
+        let mut sent = Vec::new();
+        let mut revisions = 0;
+        let got = ask_ordinary(
+            &mut clean.clone(),
+            true,
+            never,
+            || {
+                revisions += 1;
+                Ok(7)
+            },
+            |q| {
+                sent.push(q.revision);
+                replies.next().unwrap()
+            },
+        );
+        assert_eq!(got, second);
+        assert_eq!((sent, revisions), (vec![7, 7], 1));
+    }
+    // A revision that could not be read showed no box: `Unprepared`, asked again on `BUSY`,
+    // and a lost one is not sent with a stale revision.
+    let mut reads = [Err(BUSY), Ok(8)].into_iter();
+    let mut sent = Vec::new();
+    let got = ask_ordinary(
+        &mut clean.clone(),
+        true,
+        || {},
+        || reads.next().unwrap(),
+        |q| {
+            sent.push(q.revision);
+            Ok(applied.clone())
+        },
+    );
+    assert_eq!((got, sent), (Ok(applied.clone()), vec![8]));
+    let got = ask_ordinary(
+        &mut clean.clone(),
+        true,
+        never,
+        || Err(UNAVAILABLE),
+        |_| panic!("not sent without a revision"),
+    );
+    assert_eq!(got, Err(Failure::Unprepared(UNAVAILABLE)));
+    // A read binds no revision and is asked again before a box too; its lost reply is not.
+    let mut usage = Request::new(Op::Usage);
+    usage.volume = "home/carol".into();
+    let listed = page(3, Row::End);
+    let mut replies = [Err(Failure::Unprepared(BUSY)), Ok(listed.clone())].into_iter();
+    let mut pauses = 0;
+    let got = ask_ordinary(
+        &mut usage.clone(),
+        false,
+        || pauses += 1,
+        || panic!("a read binds no revision"),
+        |q| {
+            assert_eq!(q.revision, 0);
+            replies.next().unwrap()
+        },
+    );
+    assert_eq!((got, pauses), (Ok(listed), 1));
+    let mut sends = 0;
+    let got = ask_ordinary(
+        &mut usage.clone(),
+        false,
+        never,
+        || Ok(0),
+        |_| {
+            sends += 1;
+            Err(failed(UNAVAILABLE))
+        },
+    );
+    assert_eq!((got, sends), (Err(failed(UNAVAILABLE)), 1));
+}
+
 /// A refusal that waiting does not clear (`EXISTS`, `NOT_FOUND`, `DAMAGED`, `UNSUPPORTED`,
 /// access denied) is asked once and named in a plain line; only `BUSY` is asked again.
 #[test]
@@ -231,4 +435,107 @@ fn a_check_with_findings_shows_the_servers_report() {
     );
     assert_eq!(got, Ok(end.row));
     assert_eq!(calls, 2, "one approval and one poll");
+}
+
+/// KuraFS 6G-R: the caller's own connection is asked first and privd only when it denies
+/// access. Its `BUSY` (an owner's own `kura snap save` or `drop` on a moved revision or a dirty
+/// pool) showed no box: it is `Unprepared`, so it is asked again with a fresh revision, and
+/// gets no after-box line.
+#[test]
+fn a_busy_on_the_own_connection_is_asked_again_with_no_box() {
+    let denied = from_error(sumi_abi::Error::AccessDenied);
+    let applied = page(
+        9,
+        Row::Applied {
+            id: [1; 16],
+            commit: 9,
+        },
+    );
+    let own = |r: Result<Page, Status>| {
+        let mut approvals = 0;
+        let got = ask_own_then_approved(
+            || r,
+            denied,
+            || {
+                approvals += 1;
+                Ok(applied.clone())
+            },
+        );
+        (got, approvals)
+    };
+    assert_eq!(own(Err(BUSY)), (Err(Failure::Unprepared(BUSY)), 0));
+    assert_eq!(own(Err(denied)), (Ok(applied.clone()), 1));
+    assert_eq!(own(Ok(applied.clone())), (Ok(applied.clone()), 0));
+    for s in [NOT_FOUND, UNAVAILABLE, EXISTS] {
+        assert_eq!(own(Err(s)), (Err(failed(s)), 0), "{s}");
+    }
+    // privd's answer is the caller's as it came.
+    for f in [Failure::Unprepared(BUSY), failed(BUSY)] {
+        assert_eq!(
+            ask_own_then_approved(|| Err(denied), denied, || Err(f)),
+            Err(f)
+        );
+    }
+    // An owner's own save: refused `BUSY` twice on the own connection, then saved, each
+    // ask bound to a fresh revision, with no box and nothing printed.
+    let mut save = Request::new(Op::Save);
+    save.nonce = 5;
+    let mut replies = [Err(BUSY), Err(BUSY), Ok(applied.clone())].into_iter();
+    let (mut pauses, mut revisions, mut sent) = (0, 6, Vec::new());
+    let got = ask_ordinary(
+        &mut save,
+        true,
+        || pauses += 1,
+        || {
+            revisions += 1;
+            Ok(revisions)
+        },
+        |q| {
+            sent.push(q.revision);
+            let r = replies.next().unwrap();
+            ask_own_then_approved(|| r, denied, || panic!("no box for an owner's own save"))
+        },
+    );
+    assert_eq!(got, Ok(applied));
+    assert_eq!((pauses, sent), (2, vec![7, 8, 9]));
+    // Still refused after every retry: the line before any box, not the after-box one.
+    let line = Failure::Unprepared(BUSY).ordinary_line(&save).unwrap();
+    assert_eq!(
+        line,
+        "The pool kept changing or another request was waiting, so nothing was asked or changed. Try again."
+    );
+    assert_eq!(Failure::Unprepared(BUSY).after_approval(&save), None);
+}
+
+/// KuraFS 6G-R: the line `kura` prints for a request outside maintenance it gave up on: the
+/// after-box line after a box, the line maintenance gives once the retries before any box ran
+/// out on `BUSY` (reads too: privd's limits and a purge's barrier can last), and none for any
+/// other status or for maintenance, which `maintain` explains itself.
+#[test]
+fn an_ordinary_request_given_up_says_why() {
+    let before = "The pool kept changing or another request was waiting, so nothing was asked or changed. Try again.";
+    let after =
+        "The pool changed after the approval, so nothing was changed. Run the command again.";
+    let mut purge = Request::new(Op::Purge);
+    purge.volume = "/home/carol/old".into();
+    let mut usage = Request::new(Op::Usage);
+    usage.volume = "home/carol".into();
+    for q in [&purge, &usage] {
+        assert_eq!(
+            Failure::Unprepared(BUSY).ordinary_line(q).as_deref(),
+            Some(before),
+            "{:?}",
+            q.op
+        );
+        for s in [NOT_FOUND, UNAVAILABLE] {
+            assert_eq!(Failure::Unprepared(s).ordinary_line(q), None);
+            assert_eq!(failed(s).ordinary_line(q), None);
+        }
+    }
+    assert_eq!(failed(BUSY).ordinary_line(&purge).as_deref(), Some(after));
+    assert_eq!(failed(BUSY).ordinary_line(&usage), None);
+    assert_eq!(
+        Failure::Unprepared(BUSY).ordinary_line(&asked("scrub")),
+        None
+    );
 }
