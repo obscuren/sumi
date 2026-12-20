@@ -1,0 +1,33 @@
+[package]
+name = "sumi-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The socket client (phase 11 networking spec §5.3, §5.7): opens `/svc/net` and speaks
+# `sumi_proto::net` over control channels and one-way streams the client creates and pays for.
+# `no_std` + `alloc`, free of `sumi-rt`: tools, `dnsd` and later `std::net` (as `std`'s fifth
+# Sumi crate) share it. The kernel calls go through the `Kernel` trait: `sumi-sys` on the target,
+# a fake in the host tests.
+
+[dependencies]
+sumi-abi = { path = "../sumi-abi" }
+sumi-proto = { path = "../sumi-proto" }
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+alloc = { version = "1.0.0", optional = true, package = "rustc-std-workspace-alloc" }
+
+[target.'cfg(any(target_os = "none", target_os = "sumi"))'.dependencies]
+sumi-sys = { path = "../../user/sumi-sys" }
+
+[features]
+# Only when built as a dependency of the standard library (`-Zbuild-std`).
+rustc-dep-of-std = [
+    "core",
+    "alloc",
+    "sumi-abi/rustc-dep-of-std",
+    "sumi-proto/rustc-dep-of-std",
+    "sumi-sys/rustc-dep-of-std",
+]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

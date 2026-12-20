@@ -1,0 +1,658 @@
+//! The sockets: a control channel each ([`Control`]), and for TCP two one-way streams.
+//!
+//! Every call that waits takes an absolute `deadline_ns` (as `wait_one`'s: 0 polls once,
+//! `WAIT_FOREVER` never runs out); a wait that runs out is [`NetError::Deadline`]. Handles a
+//! call hands `netd` are consumed: sent, or closed if they could not be.
+
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use sumi_abi::{Error, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE};
+use sumi_proto::HEADER_LEN;
+use sumi_proto::header::Header;
+use sumi_proto::net::{
+    self, Accept, Accepted, Bind, Connect, EchoReply, Ipv4, Kind, Listen, LocalAddr,
+    LocalAddrReply, MAX_BACKLOG, Opt, PeerAddr, PeerAddrReply, Received, SendTo, SetOption,
+};
+
+use crate::{ErrorState, Failure, Handle, Kernel, Message, Net, NetError, SMALL, call, encode};
+
+/// The most datagrams or echo replies a socket keeps unread; later ones are dropped (UDP and
+/// ICMP are lossy), so a peer cannot grow the client's heap without bound.
+pub const INBOX_MAX: usize = 256;
+
+/// The backlog [`TcpListener::listen`] sends for `asked`: at least 1 (0 means "the smallest"),
+/// at most [`MAX_BACKLOG`] (`std` asks for 128).
+pub fn backlog(asked: u32) -> u16 {
+    // Clamped to 1..=32 first: fits.
+    asked.clamp(1, u32::from(MAX_BACKLOG)) as u16
+}
+
+/// A UDP datagram that arrived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Datagram {
+    pub addr: Ipv4,
+    pub port: u16,
+    pub bytes: Vec<u8>,
+}
+
+/// An event kept for a later `recv`.
+enum Inbound {
+    Datagram(Datagram),
+    Echo(EchoReply),
+}
+
+/// A socket's control channel (the client end), its error state and its inbox.
+pub(crate) struct Control<K: Kernel> {
+    pub(crate) k: K,
+    pub(crate) ch: Handle,
+    state: Arc<ErrorState>,
+    inbox: VecDeque<Inbound>,
+}
+
+impl<K: Kernel> Control<K> {
+    fn new(k: K, ch: Handle) -> Control<K> {
+        Control {
+            k,
+            ch,
+            state: Arc::new(ErrorState::default()),
+            inbox: VecDeque::new(),
+        }
+    }
+
+    /// Takes an event (`txid` 0) into the state or the inbox. An event of any other ordinal,
+    /// or one that does not decode, is dropped; handles an event carries are closed.
+    fn event(k: &K, state: &ErrorState, inbox: &mut VecDeque<Inbound>, h: Header, m: Message) {
+        for &x in &m.handles {
+            k.close(x);
+        }
+        let inbound = match h.ordinal {
+            net::ERROR => {
+                if let Ok(e) = net::Error::decode(&m.bytes) {
+                    state.set_error(e.kind);
+                }
+                return;
+            }
+            net::CONNECTED => {
+                if net::Connected::decode(&m.bytes).is_ok() {
+                    state.set_connected();
+                }
+                return;
+            }
+            net::RECEIVED => match Received::decode(&m.bytes) {
+                Ok(r) => Inbound::Datagram(Datagram {
+                    addr: r.addr,
+                    port: r.port,
+                    bytes: r.bytes,
+                }),
+                Err(_) => return,
+            },
+            net::ECHO_REPLY => match EchoReply::decode(&m.bytes) {
+                Ok(r) => Inbound::Echo(r),
+                Err(_) => return,
+            },
+            _ => return,
+        };
+        if inbox.len() < INBOX_MAX {
+            inbox.push_back(inbound);
+        }
+    }
+
+    /// Takes one message, a stale reply or an event, waiting until `deadline_ns` for one.
+    /// `Reset` once `netd` has closed the control channel.
+    fn pump(&mut self, deadline_ns: u64) -> Result<(), NetError> {
+        match self.k.channel_read(self.ch) {
+            Ok(m) => {
+                self.take(m);
+                Ok(())
+            }
+            Err(Error::ShouldWait) => self
+                .k
+                .wait_one(self.ch, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)
+                .map(drop)
+                .map_err(NetError::from_error),
+            Err(e) => {
+                self.state.set_gone();
+                Err(NetError::from_error(e))
+            }
+        }
+    }
+
+    /// Sorts a message read outside a request: an event, or a stale reply (discarded).
+    fn take(&mut self, m: Message) {
+        match Header::decode(&m.bytes) {
+            Ok(h) if h.txid == 0 => Self::event(&self.k, &self.state, &mut self.inbox, h, m),
+            _ => m.handles.iter().for_each(|&x| self.k.close(x)),
+        }
+    }
+
+    /// Reads every queued message without waiting. Returns whether the control channel still
+    /// stands (`false` once `netd` closed it).
+    fn drain(&mut self) -> bool {
+        loop {
+            match self.k.channel_read(self.ch) {
+                Ok(m) => self.take(m),
+                Err(Error::ShouldWait) => return true,
+                Err(_) => {
+                    self.state.set_gone();
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// What ended a stream with no error of its own: the `Error` event drained from the
+    /// control channel, else `Reset` if `netd` is gone, else `None` (a clean end).
+    fn end_verdict(&mut self) -> Option<NetError> {
+        let stands = self.drain();
+        if let Some(kind) = self.state.error() {
+            Some(NetError::from_kind(kind))
+        } else if !stands {
+            Some(NetError::Reset)
+        } else {
+            None
+        }
+    }
+
+    /// Sends the request `msg` with `handles` (consumed) and waits for its reply, sorting
+    /// events into the state and the inbox meanwhile. A reply's handles are the caller's.
+    fn request(
+        &mut self,
+        mut msg: Vec<u8>,
+        handles: &[Handle],
+        deadline_ns: u64,
+    ) -> Result<Message, NetError> {
+        let Control {
+            k,
+            ch,
+            state,
+            inbox,
+        } = self;
+        let result = call(k, *ch, &mut msg, handles, deadline_ns, |h, m| {
+            Self::event(k, state, inbox, h, m)
+        });
+        result.map_err(|f| {
+            if f == Failure::Kernel(Error::PeerClosed) {
+                state.set_gone();
+            }
+            f.into()
+        })
+    }
+
+    /// A request answered by a bare status header.
+    fn request_ok(
+        &mut self,
+        msg: Result<Vec<u8>, sumi_proto::Status>,
+        handles: &[Handle],
+        deadline_ns: u64,
+    ) -> Result<(), NetError> {
+        let msg = match msg {
+            Ok(msg) => msg,
+            Err(status) => {
+                handles.iter().for_each(|&x| self.k.close(x));
+                return Err(NetError::from_status(status));
+            }
+        };
+        let reply = self.request(msg, handles, deadline_ns)?;
+        reply.handles.iter().for_each(|&x| self.k.close(x));
+        Ok(())
+    }
+
+    fn local_addr(&mut self, deadline_ns: u64) -> Result<(Ipv4, u16), NetError> {
+        let msg = encode(SMALL, |b| LocalAddr.encode(b)).map_err(NetError::from_status)?;
+        let reply = self.request(msg, &[], deadline_ns)?;
+        reply.handles.iter().for_each(|&x| self.k.close(x));
+        let a = LocalAddrReply::decode(&reply.bytes).map_err(NetError::from_status)?;
+        Ok((a.addr, a.port))
+    }
+
+    fn peer_addr(&mut self, deadline_ns: u64) -> Result<(Ipv4, u16), NetError> {
+        let msg = encode(SMALL, |b| PeerAddr.encode(b)).map_err(NetError::from_status)?;
+        let reply = self.request(msg, &[], deadline_ns)?;
+        reply.handles.iter().for_each(|&x| self.k.close(x));
+        let a = PeerAddrReply::decode(&reply.bytes).map_err(NetError::from_status)?;
+        Ok((a.addr, a.port))
+    }
+
+    fn set_option(&mut self, option: Opt, value: u32, deadline_ns: u64) -> Result<(), NetError> {
+        let msg = encode(SMALL, |b| SetOption { option, value }.encode(b));
+        self.request_ok(msg, &[], deadline_ns)
+    }
+
+    /// `Bind`, handing over `grant` (consumed).
+    fn bind(
+        &mut self,
+        addr: Ipv4,
+        port: u16,
+        grant: Option<Handle>,
+        deadline_ns: u64,
+    ) -> Result<(), NetError> {
+        let msg = encode(SMALL, |b| Bind { addr, port }.encode(b));
+        self.request_ok(msg, grant.as_slice(), deadline_ns)
+    }
+}
+
+impl<K: Kernel> Drop for Control<K> {
+    fn drop(&mut self) {
+        self.k.close(self.ch);
+    }
+}
+
+/// Opens a socket of `kind` on `net`; `grant` (consumed) is closed if it fails.
+fn open<K: Kernel>(
+    net: &Net<K>,
+    kind: Kind,
+    grant: Option<Handle>,
+    deadline_ns: u64,
+) -> Result<Control<K>, NetError> {
+    match net.socket(kind, deadline_ns) {
+        Ok(ch) => Ok(Control::new(net.k.clone(), ch)),
+        Err(e) => {
+            grant.into_iter().for_each(|g| net.k.close(g));
+            Err(e)
+        }
+    }
+}
+
+/// The client's halves of a TCP socket's two one-way streams, and the far ends for `netd`.
+struct Streams {
+    /// The receive stream's read end (the client keeps it).
+    rx: Handle,
+    /// The send stream's write end (the client keeps it).
+    tx: Handle,
+    /// The receive stream's write end (for `netd`).
+    rx_far: Handle,
+    /// The send stream's read end (for `netd`).
+    tx_far: Handle,
+}
+
+impl Streams {
+    /// Creates both streams. A one-way stream's ends already carry exactly one direction's
+    /// rights (`STREAM_WRITE_END_RIGHTS`, `STREAM_READ_END_RIGHTS`), which is what `netd`
+    /// checks: nothing to narrow.
+    fn create<K: Kernel>(k: &K) -> Result<Streams, NetError> {
+        let (rx_far, rx) = k.stream_create_one_way().map_err(NetError::from_error)?;
+        let (tx, tx_far) = match k.stream_create_one_way() {
+            Ok(ends) => ends,
+            Err(e) => {
+                k.close(rx_far);
+                k.close(rx);
+                return Err(NetError::from_error(e));
+            }
+        };
+        Ok(Streams {
+            rx,
+            tx,
+            rx_far,
+            tx_far,
+        })
+    }
+}
+
+/// A TCP connection: its control channel and the client's ends of its two one-way streams.
+pub struct TcpStream<K: Kernel> {
+    pub(crate) control: Control<K>,
+    /// The receive stream's read end.
+    pub(crate) rx: Handle,
+    /// The send stream's write end; `None` once the write side is shut down.
+    pub(crate) tx: Option<Handle>,
+}
+
+impl<K: Kernel> TcpStream<K> {
+    /// Connects to `addr:port`, waiting until `deadline_ns` for the handshake to end
+    /// (`Connected`, or an `Error` event's error).
+    pub fn connect(
+        net: &Net<K>,
+        addr: Ipv4,
+        port: u16,
+        deadline_ns: u64,
+    ) -> Result<TcpStream<K>, NetError> {
+        let control = open(net, Kind::TcpStream, None, deadline_ns)?;
+        let streams = Streams::create(&control.k)?;
+        let mut stream = TcpStream {
+            control,
+            rx: streams.rx,
+            tx: Some(streams.tx),
+        };
+        // From here on dropping `stream` closes the client's ends.
+        let msg = encode(SMALL, |b| Connect { addr, port }.encode(b));
+        stream
+            .control
+            .request_ok(msg, &[streams.rx_far, streams.tx_far], deadline_ns)?;
+        loop {
+            if let Some(kind) = stream.control.state.error() {
+                return Err(NetError::from_kind(kind));
+            }
+            if stream.control.state.is_connected() {
+                return Ok(stream);
+            }
+            stream.control.pump(deadline_ns)?;
+        }
+    }
+
+    /// The socket's error state.
+    pub fn state(&self) -> &Arc<ErrorState> {
+        &self.control.state
+    }
+
+    /// Reads what arrived into `buf`, waiting on the receive stream alone until
+    /// `deadline_ns`. `Ok(0)` is a clean end (the peer's FIN); an `Error` event or `netd`
+    /// gone is its error (spec §5.3).
+    pub fn read(&mut self, buf: &mut [u8], deadline_ns: u64) -> Result<usize, NetError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match self.control.k.stream_read(self.rx, buf) {
+                Ok(n) => return Ok(n),
+                Err(Error::ShouldWait) => {
+                    self.control
+                        .k
+                        .wait_one(self.rx, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)
+                        .map_err(NetError::from_error)?;
+                }
+                Err(Error::PeerClosed) => {
+                    return match self.control.end_verdict() {
+                        Some(e) => Err(e),
+                        None => Ok(0),
+                    };
+                }
+                Err(e) => return Err(NetError::from_error(e)),
+            }
+        }
+    }
+
+    /// Writes some of `bytes` (how many is returned), waiting on the send stream alone until
+    /// `deadline_ns` for room. A send stream `netd` no longer reads is the `Error` event's
+    /// error, `Reset` if `netd` is gone, else [`NetError::Closed`].
+    pub fn write(&mut self, bytes: &[u8], deadline_ns: u64) -> Result<usize, NetError> {
+        let Some(tx) = self.tx else {
+            return Err(NetError::Closed);
+        };
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match self.control.k.stream_write(tx, bytes) {
+                Ok(n) => return Ok(n),
+                Err(Error::ShouldWait) => {
+                    self.control
+                        .k
+                        .wait_one(tx, SIG_WRITABLE | SIG_PEER_CLOSED, deadline_ns)
+                        .map_err(NetError::from_error)?;
+                }
+                Err(Error::PeerClosed) => {
+                    return Err(self.control.end_verdict().unwrap_or(NetError::Closed));
+                }
+                Err(e) => return Err(NetError::from_error(e)),
+            }
+        }
+    }
+
+    /// Shuts down reading, writing or both (`net::SHUT_*`). Shutting down writing also closes
+    /// the send stream's write end here, so `netd` sends FIN once it has drained the stream.
+    pub fn shutdown(&mut self, how: u8, deadline_ns: u64) -> Result<(), NetError> {
+        let msg = encode(SMALL, |b| net::Shutdown { how }.encode(b));
+        self.control.request_ok(msg, &[], deadline_ns)?;
+        if how & net::SHUT_WRITE != 0
+            && let Some(tx) = self.tx.take()
+        {
+            self.control.k.close(tx);
+        }
+        Ok(())
+    }
+
+    /// The connection's own address and port.
+    pub fn local_addr(&mut self, deadline_ns: u64) -> Result<(Ipv4, u16), NetError> {
+        self.control.local_addr(deadline_ns)
+    }
+
+    /// The peer's address and port.
+    pub fn peer_addr(&mut self, deadline_ns: u64) -> Result<(Ipv4, u16), NetError> {
+        self.control.peer_addr(deadline_ns)
+    }
+
+    /// Sets one of the connection's options.
+    pub fn set_option(
+        &mut self,
+        option: Opt,
+        value: u32,
+        deadline_ns: u64,
+    ) -> Result<(), NetError> {
+        self.control.set_option(option, value, deadline_ns)
+    }
+}
+
+impl<K: Kernel> Drop for TcpStream<K> {
+    fn drop(&mut self) {
+        self.control.k.close(self.rx);
+        if let Some(tx) = self.tx.take() {
+            self.control.k.close(tx);
+        }
+    }
+}
+
+/// A TCP listener.
+pub struct TcpListener<K: Kernel> {
+    control: Control<K>,
+}
+
+impl<K: Kernel> TcpListener<K> {
+    /// Opens a listener bound to `addr:port` (port 0: an ephemeral one). `grant` (consumed: sent
+    /// or closed) is a listen grant, needed for 0.0.0.0 or an interface's address.
+    pub fn bind(
+        net: &Net<K>,
+        addr: Ipv4,
+        port: u16,
+        grant: Option<Handle>,
+        deadline_ns: u64,
+    ) -> Result<TcpListener<K>, NetError> {
+        let mut control = open(net, Kind::TcpListener, grant, deadline_ns)?;
+        control.bind(addr, port, grant, deadline_ns)?;
+        Ok(TcpListener { control })
+    }
+
+    /// Starts listening, with up to [`backlog`]`(asked)` connections waiting.
+    pub fn listen(&mut self, asked: u32, deadline_ns: u64) -> Result<(), NetError> {
+        let msg = encode(SMALL, |b| {
+            Listen {
+                backlog: backlog(asked),
+            }
+            .encode(b)
+        });
+        self.control.request_ok(msg, &[], deadline_ns)
+    }
+
+    /// Accepts the next connection, waiting until `deadline_ns`: the new socket's objects are
+    /// created here and handed to `netd`. If the wait runs out, `netd` still holds the request;
+    /// the client's ends are closed, so `netd` finds them gone and drops it.
+    pub fn accept(&mut self, deadline_ns: u64) -> Result<(TcpStream<K>, (Ipv4, u16)), NetError> {
+        let k = self.control.k.clone();
+        let (client, server) = k.channel_create().map_err(NetError::from_error)?;
+        let streams = match Streams::create(&k) {
+            Ok(s) => s,
+            Err(e) => {
+                k.close(client);
+                k.close(server);
+                return Err(e);
+            }
+        };
+        let stream = TcpStream {
+            control: Control::new(k.clone(), client),
+            rx: streams.rx,
+            tx: Some(streams.tx),
+        };
+        let msg = encode(SMALL, |b| Accept.encode(b)).map_err(NetError::from_status);
+        let msg = match msg {
+            Ok(m) => m,
+            Err(e) => {
+                [server, streams.rx_far, streams.tx_far]
+                    .iter()
+                    .for_each(|&x| k.close(x));
+                return Err(e);
+            }
+        };
+        let reply =
+            self.control
+                .request(msg, &[server, streams.rx_far, streams.tx_far], deadline_ns)?;
+        reply.handles.iter().for_each(|&x| k.close(x));
+        let peer = Accepted::decode(&reply.bytes).map_err(NetError::from_status)?;
+        stream.control.state.set_connected();
+        Ok((stream, (peer.addr, peer.port)))
+    }
+
+    /// The listener's own address and port.
+    pub fn local_addr(&mut self, deadline_ns: u64) -> Result<(Ipv4, u16), NetError> {
+        self.control.local_addr(deadline_ns)
+    }
+
+    /// The listener's error state.
+    pub fn state(&self) -> &Arc<ErrorState> {
+        &self.control.state
+    }
+}
+
+/// A UDP socket: datagrams travel as messages on its control channel.
+pub struct UdpSocket<K: Kernel> {
+    control: Control<K>,
+}
+
+impl<K: Kernel> UdpSocket<K> {
+    /// Opens a UDP socket bound to `addr:port` (port 0: an ephemeral one). `grant` (consumed)
+    /// is a listen grant: needed for 0.0.0.0 or an interface's address with a fixed port, and
+    /// it lets datagrams in from any sender (without one, only from peers sent to).
+    pub fn bind(
+        net: &Net<K>,
+        addr: Ipv4,
+        port: u16,
+        grant: Option<Handle>,
+        deadline_ns: u64,
+    ) -> Result<UdpSocket<K>, NetError> {
+        let mut control = open(net, Kind::Udp, grant, deadline_ns)?;
+        control.bind(addr, port, grant, deadline_ns)?;
+        Ok(UdpSocket { control })
+    }
+
+    /// Sends one datagram (at most `net::MAX_DATAGRAM` bytes) to `addr:port`.
+    pub fn send_to(
+        &mut self,
+        addr: Ipv4,
+        port: u16,
+        bytes: &[u8],
+        deadline_ns: u64,
+    ) -> Result<(), NetError> {
+        let msg = encode(HEADER_LEN + 10 + bytes.len(), |b| {
+            SendTo {
+                addr,
+                port,
+                bytes: bytes.to_vec(),
+            }
+            .encode(b)
+        });
+        self.control.request_ok(msg, &[], deadline_ns)
+    }
+
+    /// The next datagram, waiting until `deadline_ns`. An `Error` event (e.g. `Unreachable`)
+    /// is returned once no datagram is waiting.
+    pub fn recv_from(&mut self, deadline_ns: u64) -> Result<Datagram, NetError> {
+        loop {
+            while let Some(inbound) = self.control.inbox.pop_front() {
+                if let Inbound::Datagram(d) = inbound {
+                    return Ok(d);
+                }
+            }
+            if let Some(kind) = self.control.state.error() {
+                return Err(NetError::from_kind(kind));
+            }
+            self.control.pump(deadline_ns)?;
+        }
+    }
+
+    /// Narrows the socket to the one peer `addr:port`.
+    pub fn connect(&mut self, addr: Ipv4, port: u16, deadline_ns: u64) -> Result<(), NetError> {
+        let msg = encode(SMALL, |b| Connect { addr, port }.encode(b));
+        self.control.request_ok(msg, &[], deadline_ns)
+    }
+
+    /// The socket's own address and port.
+    pub fn local_addr(&mut self, deadline_ns: u64) -> Result<(Ipv4, u16), NetError> {
+        self.control.local_addr(deadline_ns)
+    }
+
+    /// The connected peer's address and port.
+    pub fn peer_addr(&mut self, deadline_ns: u64) -> Result<(Ipv4, u16), NetError> {
+        self.control.peer_addr(deadline_ns)
+    }
+
+    /// Sets one of the socket's options.
+    pub fn set_option(
+        &mut self,
+        option: Opt,
+        value: u32,
+        deadline_ns: u64,
+    ) -> Result<(), NetError> {
+        self.control.set_option(option, value, deadline_ns)
+    }
+
+    /// The socket's error state.
+    pub fn state(&self) -> &Arc<ErrorState> {
+        &self.control.state
+    }
+}
+
+/// An ICMP echo socket (`ping`).
+pub struct Echo<K: Kernel> {
+    control: Control<K>,
+}
+
+impl<K: Kernel> Echo<K> {
+    /// Opens an echo socket.
+    pub fn open(net: &Net<K>, deadline_ns: u64) -> Result<Echo<K>, NetError> {
+        Ok(Echo {
+            control: open(net, Kind::Echo, None, deadline_ns)?,
+        })
+    }
+
+    /// Sends an echo request to `addr` (at most `net::MAX_ECHO_PAYLOAD` bytes of payload).
+    pub fn send(
+        &mut self,
+        addr: Ipv4,
+        id: u16,
+        seq: u16,
+        payload: &[u8],
+        deadline_ns: u64,
+    ) -> Result<(), NetError> {
+        let msg = encode(HEADER_LEN + 12 + payload.len(), |b| {
+            net::Echo {
+                addr,
+                id,
+                seq,
+                payload: payload.to_vec(),
+            }
+            .encode(b)
+        });
+        self.control.request_ok(msg, &[], deadline_ns)
+    }
+
+    /// The next echo reply, waiting until `deadline_ns`. An `Error` event is returned once no
+    /// reply is waiting.
+    pub fn recv(&mut self, deadline_ns: u64) -> Result<EchoReply, NetError> {
+        loop {
+            while let Some(inbound) = self.control.inbox.pop_front() {
+                if let Inbound::Echo(r) = inbound {
+                    return Ok(r);
+                }
+            }
+            if let Some(kind) = self.control.state.error() {
+                return Err(NetError::from_kind(kind));
+            }
+            self.control.pump(deadline_ns)?;
+        }
+    }
+
+    /// The socket's error state.
+    pub fn state(&self) -> &Arc<ErrorState> {
+        &self.control.state
+    }
+}

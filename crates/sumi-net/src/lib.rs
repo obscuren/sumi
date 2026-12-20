@@ -1,0 +1,503 @@
+//! The socket client (phase 11 networking spec §5.3, §5.7): what a program uses to reach `netd`
+//! on `/svc/net`.
+//!
+//! - **The client creates and pays.** Every per-socket kernel object is created here and one end
+//!   handed to `netd`: the control channel ([`Net`] sends its server end in `Socket`) and, for
+//!   TCP, two one-way streams ([`TcpStream::connect`], [`TcpListener::accept`]). The kernel
+//!   charges each to the job that created it, so a client that never reads fills only its own
+//!   job.
+//! - **TCP is a control channel and two one-way streams.** `Connect` hands `netd` the write end
+//!   of the receive stream and the read end of the send stream; the client keeps the other two.
+//!   A one-way stream's ends carry exactly one direction's rights from creation
+//!   (`STREAM_WRITE_END_RIGHTS`, `STREAM_READ_END_RIGHTS`), which is what `netd` checks, so no
+//!   end needs narrowing.
+//! - **Events are kept apart from replies.** Every message read from a control channel with
+//!   `txid` 0 is an event: an `Error` or `Connected` goes into the socket's [`ErrorState`], a
+//!   datagram or echo reply into its inbox; a reply is matched by its `txid`, and a stale one is
+//!   discarded (its handles closed).
+//! - **End of input.** A reader that meets end of input (or a writer `PeerClosed`) drains the
+//!   control channel without waiting and looks at the state: an `Error` is
+//!   [`NetError::Reset`], [`Refused`](NetError::Refused), [`TimedOut`](NetError::TimedOut) or
+//!   [`Unreachable`](NetError::Unreachable); a control channel that `netd` closed with no event
+//!   (`netd` gone) is [`NetError::Reset`]; nothing, with the control channel still standing, is
+//!   a clean end (`Ok(0)` for a reader, [`NetError::Closed`] for a writer). `netd` queues the
+//!   event before it closes the stream ends, so it is always there by then.
+//!
+//! **One thread at a time** may use a socket (each call takes `&mut self`) or a [`Net`] (not
+//! `Sync`), as for `sumi-rt`'s `call`: a second reader of a channel would take the first's
+//! reply.
+//!
+//! `no_std` + `alloc` and free of `sumi-rt`: tools, `dnsd` and later `std::net` share it. The
+//! kernel calls go through [`Kernel`], implemented for the target by `Sys` (over `sumi-sys`).
+#![no_std]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+mod socket;
+#[cfg(test)]
+mod tests;
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::Cell;
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
+pub use sumi_abi::{Error, Handle};
+use sumi_abi::{SIG_PEER_CLOSED, SIG_READABLE};
+use sumi_proto::dir::{OnOpen, Open};
+use sumi_proto::header::{Header, set_txid};
+pub use sumi_proto::net::{EchoReply, ErrKind, Iface, Ipv4, Opt, StatusReply};
+use sumi_proto::net::{GetStatus, Kind, Socket};
+use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, from_error};
+
+pub use socket::{Datagram, Echo, INBOX_MAX, TcpListener, TcpStream, UdpSocket, backlog};
+
+/// The path [`Net::open`] opens through the caller's view.
+pub const PATH: &str = "/svc/net";
+
+/// A message read from a channel: its bytes and the handles it carried (now the caller's).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Message {
+    pub bytes: Vec<u8>,
+    pub handles: Vec<Handle>,
+}
+
+/// The kernel calls the client makes. `Sys` implements them over `sumi-sys` on the target;
+/// the host tests use a fake. Each returns the kernel's [`Error`] as the system call does.
+pub trait Kernel: Clone {
+    /// A new channel's two ends.
+    fn channel_create(&self) -> Result<(Handle, Handle), Error>;
+    /// A new one-way stream's ends: end 0 (the write end, `STREAM_WRITE_END_RIGHTS`), then
+    /// end 1 (the read end, `STREAM_READ_END_RIGHTS`).
+    fn stream_create_one_way(&self) -> Result<(Handle, Handle), Error>;
+    /// Sends `bytes` and `handles` on the channel end `h`. On success the handles are no
+    /// longer the caller's; on an error they all still are.
+    fn channel_write(&self, h: Handle, bytes: &[u8], handles: &[Handle]) -> Result<(), Error>;
+    /// The oldest message queued for `h`, whatever its size. Never blocks: `ShouldWait` if none
+    /// is queued, `PeerClosed` once the peer is gone and everything it wrote has been read.
+    fn channel_read(&self, h: Handle) -> Result<Message, Error>;
+    /// Reads from a stream end (`ShouldWait` if empty, `PeerClosed` at end of input).
+    fn stream_read(&self, h: Handle, buf: &mut [u8]) -> Result<usize, Error>;
+    /// Writes to a stream end; may write fewer bytes than given (`ShouldWait` if full,
+    /// `PeerClosed` if the reader is gone).
+    fn stream_write(&self, h: Handle, bytes: &[u8]) -> Result<usize, Error>;
+    /// Waits until `h` asserts any of `signals` or the clock reaches `deadline_ns`
+    /// (`TimedOut`).
+    fn wait_one(&self, h: Handle, signals: u32, deadline_ns: u64) -> Result<u32, Error>;
+    /// Closes `h` (an error is ignored: the handle is gone either way).
+    fn close(&self, h: Handle);
+}
+
+/// Why a network call failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetError {
+    /// The connection was reset, or `netd` went away (its control channel closed with no
+    /// event).
+    Reset,
+    /// The peer refused the connection.
+    Refused,
+    /// The connection timed out (`netd`'s verdict, an `Error` event).
+    TimedOut,
+    /// No route to the address.
+    Unreachable,
+    /// `ACCESS_DENIED`: e.g. a bind outside loopback without a grant.
+    AccessDenied,
+    /// `NO_MEMORY`: the app's sockets or buffers are used up, or the kernel's.
+    NoMemory,
+    /// `BUSY`: `netd`'s sockets in all are used up, or the port is taken.
+    Busy,
+    /// `INVALID` (or `BAD_MESSAGE`): the request was refused as malformed.
+    Invalid,
+    /// A writer met the far end gone with no `Error` (the stream was shut down), or the
+    /// socket's write side was shut down here.
+    Closed,
+    /// The caller's deadline passed before the answer came.
+    Deadline,
+    /// Any other status.
+    Other(Status),
+}
+
+impl NetError {
+    /// The error an `Error` event's kind means.
+    pub const fn from_kind(kind: ErrKind) -> NetError {
+        match kind {
+            ErrKind::Reset => NetError::Reset,
+            ErrKind::Refused => NetError::Refused,
+            ErrKind::TimedOut => NetError::TimedOut,
+            ErrKind::Unreachable => NetError::Unreachable,
+        }
+    }
+
+    /// The error a reply's status (or a kernel error's code) means. `OK` is not an error:
+    /// it reads as `Other(OK)`.
+    pub const fn from_status(status: Status) -> NetError {
+        const ACCESS_DENIED: Status = from_error(Error::AccessDenied);
+        const NO_MEMORY: Status = from_error(Error::NoMemory);
+        const KERNEL_BUSY: Status = from_error(Error::Busy);
+        const INVALID: Status = from_error(Error::Invalid);
+        const PEER_CLOSED: Status = from_error(Error::PeerClosed);
+        const TIMED_OUT: Status = from_error(Error::TimedOut);
+        match status {
+            ACCESS_DENIED => NetError::AccessDenied,
+            NO_MEMORY => NetError::NoMemory,
+            BUSY | KERNEL_BUSY => NetError::Busy,
+            INVALID | BAD_MESSAGE => NetError::Invalid,
+            // The far end of the connection (`netd`) is gone.
+            PEER_CLOSED => NetError::Reset,
+            // A wait of the caller's ran out.
+            TIMED_OUT => NetError::Deadline,
+            other => NetError::Other(other),
+        }
+    }
+
+    /// The error a kernel error means (as [`from_status`](Self::from_status) of its code).
+    pub const fn from_error(e: Error) -> NetError {
+        NetError::from_status(from_error(e))
+    }
+}
+
+/// One socket's error state (spec §5.3): what the events on its control channel said, kept
+/// apart from replies. Shared (`Arc`) by every handle of the socket in this process.
+#[derive(Debug, Default)]
+pub struct ErrorState {
+    /// 0, or the first `Error` event's kind.
+    error: AtomicU8,
+    /// A `Connected` event arrived (or the socket came from `Accept`).
+    connected: AtomicBool,
+    /// The control channel's peer (`netd`) is gone.
+    gone: AtomicBool,
+}
+
+impl ErrorState {
+    /// The first `Error` event's kind, if one arrived.
+    pub fn error(&self) -> Option<ErrKind> {
+        // Relaxed throughout: each flag stands alone, and one thread at a time drains.
+        match self.error.load(Ordering::Relaxed) {
+            1 => Some(ErrKind::Reset),
+            2 => Some(ErrKind::Refused),
+            3 => Some(ErrKind::TimedOut),
+            4 => Some(ErrKind::Unreachable),
+            _ => None,
+        }
+    }
+
+    /// Whether a `Connected` event arrived (or the socket was accepted).
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    /// Whether `netd` closed the control channel.
+    pub fn netd_gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
+    }
+
+    /// Records an `Error` event; the first one stays.
+    fn set_error(&self, kind: ErrKind) {
+        let _ = self
+            .error
+            .compare_exchange(0, kind as u8, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    fn set_connected(&self) {
+        self.connected.store(true, Ordering::Relaxed);
+    }
+
+    fn set_gone(&self) {
+        self.gone.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The next `txid` a request gets (0 is skipped: it marks events).
+static NEXT_TXID: AtomicU32 = AtomicU32::new(1);
+
+/// A `txid` no other request of this process has in flight: never 0.
+fn fresh_txid() -> u32 {
+    loop {
+        // Relaxed: only uniqueness matters.
+        let txid = NEXT_TXID.fetch_add(1, Ordering::Relaxed);
+        if txid != 0 {
+            return txid;
+        }
+    }
+}
+
+/// How a request failed, before it is turned into a [`NetError`]: a kernel error of the
+/// channel (`PeerClosed` tells that `netd` is gone) or the reply's status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Kernel(Error),
+    Status(Status),
+}
+
+impl From<Failure> for NetError {
+    fn from(f: Failure) -> NetError {
+        match f {
+            Failure::Kernel(e) => NetError::from_error(e),
+            Failure::Status(s) => NetError::from_status(s),
+        }
+    }
+}
+
+fn close_all<K: Kernel>(k: &K, handles: &[Handle]) {
+    for &h in handles {
+        k.close(h);
+    }
+}
+
+/// Sends the encoded request `msg` with `handles` on `ch` and waits until `deadline_ns` for
+/// the reply with its `txid`. `handles` are consumed: sent, or closed if the write failed.
+/// Every other message read meanwhile goes to `other` (events, `txid` 0) or is discarded with
+/// its handles closed (a stale reply). A reply whose status is not `OK` is
+/// `Failure::Status` (its handles closed).
+pub(crate) fn call<K: Kernel>(
+    k: &K,
+    ch: Handle,
+    msg: &mut [u8],
+    handles: &[Handle],
+    deadline_ns: u64,
+    mut other: impl FnMut(Header, Message),
+) -> Result<Message, Failure> {
+    let txid = fresh_txid();
+    if set_txid(msg, txid).is_err() {
+        close_all(k, handles);
+        return Err(Failure::Status(BAD_MESSAGE));
+    }
+    if let Err(e) = k.channel_write(ch, msg, handles) {
+        close_all(k, handles);
+        return Err(Failure::Kernel(e));
+    }
+    loop {
+        match k.channel_read(ch) {
+            Ok(m) => match Header::decode(&m.bytes) {
+                Ok(h) if h.txid == txid => {
+                    if h.status != OK {
+                        close_all(k, &m.handles);
+                        return Err(Failure::Status(h.status));
+                    }
+                    return Ok(m);
+                }
+                Ok(h) if h.txid == 0 => other(h, m),
+                // A stale reply, or something shorter than a header.
+                _ => close_all(k, &m.handles),
+            },
+            Err(Error::ShouldWait) => {
+                k.wait_one(ch, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)
+                    .map_err(Failure::Kernel)?;
+            }
+            Err(e) => return Err(Failure::Kernel(e)),
+        }
+    }
+}
+
+/// The room every fixed-size request here fits in (the largest, `Bind` or `Connect`, is a
+/// header and 6 bytes).
+pub(crate) const SMALL: usize = 64;
+
+/// Encodes a message into a fresh buffer of `cap` bytes (at least what it needs), trimmed to
+/// its length.
+pub(crate) fn encode(
+    cap: usize,
+    f: impl Fn(&mut [u8]) -> Result<usize, Status>,
+) -> Result<Vec<u8>, Status> {
+    let mut buf = vec![0u8; cap];
+    let n = f(&mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+/// A connection to `netd`'s `/svc/net`: opens sockets and asks for the status.
+///
+/// **One thread at a time.** Every request reads its reply from the one connection, so two
+/// threads calling at once would each take the other's reply and one would wait out its
+/// deadline. A `Net` may move to another thread (`Send`) but is not `Sync`, so the compiler
+/// refuses to share it; a program with several threads opens one `Net` per thread or puts it
+/// behind a lock.
+///
+/// ```compile_fail
+/// fn shared<K: sumi_net::Kernel + Sync>() {
+///     fn sync<T: Sync>() {}
+///     sync::<sumi_net::Net<K>>();
+/// }
+/// ```
+pub struct Net<K: Kernel> {
+    pub(crate) k: K,
+    conn: Handle,
+    /// Not `Sync`: see the type's docs.
+    one_thread: PhantomData<Cell<()>>,
+}
+
+impl<K: Kernel> Net<K> {
+    /// Opens [`PATH`] through the caller's view `view` (a directory connection to the root of
+    /// its view, which it keeps), waiting until `deadline_ns` for the open's answer. Returns
+    /// the open's status on failure: `NOT_FOUND` when the view does not hold `/svc/net`, a
+    /// kernel error's (`TimedOut`, `PeerClosed`) otherwise.
+    pub fn open(k: K, view: Handle, deadline_ns: u64) -> Result<Net<K>, Status> {
+        let open = Open {
+            flags: 0,
+            mode: 0,
+            path: PATH,
+            on_behalf_of: None,
+        };
+        let msg = encode(open.encoded_len(), |buf| open.encode(buf))?;
+        let (client, server) = k.channel_create().map_err(from_error)?;
+        if let Err(e) = k.channel_write(view, &msg, &[server]) {
+            close_all(&k, &[client, server]);
+            return Err(from_error(e));
+        }
+        match await_on_open(&k, client, deadline_ns) {
+            Ok(()) => Ok(Net {
+                k,
+                conn: client,
+                one_thread: PhantomData,
+            }),
+            Err(status) => {
+                k.close(client);
+                Err(status)
+            }
+        }
+    }
+
+    /// A `Net` over `conn`, a connection to `/svc/net` the caller opened itself (taken over:
+    /// closed when the `Net` drops).
+    pub fn from_connection(k: K, conn: Handle) -> Net<K> {
+        Net {
+            k,
+            conn,
+            one_thread: PhantomData,
+        }
+    }
+
+    /// Every interface's settings and counters, waiting until `deadline_ns`.
+    pub fn status(&self, deadline_ns: u64) -> Result<StatusReply, NetError> {
+        let mut msg = encode(SMALL, |buf| GetStatus.encode(buf)).map_err(NetError::from_status)?;
+        let reply = call(&self.k, self.conn, &mut msg, &[], deadline_ns, |_, m| {
+            close_all(&self.k, &m.handles)
+        })?;
+        close_all(&self.k, &reply.handles);
+        StatusReply::decode(&reply.bytes).map_err(NetError::from_status)
+    }
+
+    /// Opens a socket of `kind`: creates its control channel and hands `netd` the server end.
+    /// Returns the client end.
+    pub(crate) fn socket(&self, kind: Kind, deadline_ns: u64) -> Result<Handle, NetError> {
+        let mut msg =
+            encode(SMALL, |buf| Socket { kind }.encode(buf)).map_err(NetError::from_status)?;
+        let (client, server) = self.k.channel_create().map_err(NetError::from_error)?;
+        let reply = call(
+            &self.k,
+            self.conn,
+            &mut msg,
+            &[server],
+            deadline_ns,
+            |_, m| close_all(&self.k, &m.handles),
+        );
+        match reply {
+            Ok(m) => {
+                close_all(&self.k, &m.handles);
+                Ok(client)
+            }
+            Err(f) => {
+                self.k.close(client);
+                Err(f.into())
+            }
+        }
+    }
+}
+
+impl<K: Kernel> Drop for Net<K> {
+    fn drop(&mut self) {
+        self.k.close(self.conn);
+    }
+}
+
+/// Waits for the `OnOpen` on `client`: `Ok` for `OK`, else the open's status.
+fn await_on_open<K: Kernel>(k: &K, client: Handle, deadline_ns: u64) -> Result<(), Status> {
+    loop {
+        match k.channel_read(client) {
+            Ok(m) => {
+                close_all(k, &m.handles);
+                let on_open = OnOpen::decode(&m.bytes)?;
+                return if on_open.status == OK {
+                    Ok(())
+                } else {
+                    Err(on_open.status)
+                };
+            }
+            Err(Error::ShouldWait) => {
+                k.wait_one(client, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)
+                    .map_err(from_error)?;
+            }
+            Err(e) => return Err(from_error(e)),
+        }
+    }
+}
+
+/// The target's kernel: [`Kernel`] over `sumi-sys`.
+#[cfg(all(not(test), any(target_os = "none", target_os = "sumi")))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sys;
+
+#[cfg(all(not(test), any(target_os = "none", target_os = "sumi")))]
+impl Kernel for Sys {
+    fn channel_create(&self) -> Result<(Handle, Handle), Error> {
+        sumi_sys::channel_create()
+    }
+
+    fn stream_create_one_way(&self) -> Result<(Handle, Handle), Error> {
+        sumi_sys::stream_create_one_way()
+    }
+
+    fn channel_write(&self, h: Handle, bytes: &[u8], handles: &[Handle]) -> Result<(), Error> {
+        sumi_sys::channel_write(h, bytes, handles)
+    }
+
+    fn channel_read(&self, h: Handle) -> Result<Message, Error> {
+        use sumi_abi::{MSG_MAX_HANDLES, MsgInfo};
+        let mut small = [0u8; 512];
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        let mut info = MsgInfo::default();
+        match sumi_sys::channel_read(h, &mut small, &mut handles, &mut info) {
+            Ok(()) => {
+                let n = (info.bytes as usize).min(small.len());
+                let nh = (info.handles as usize).min(MSG_MAX_HANDLES);
+                Ok(Message {
+                    bytes: small[..n].to_vec(),
+                    handles: handles[..nh].to_vec(),
+                })
+            }
+            // Larger than `small` (a handle count past MSG_MAX_HANDLES cannot be): read it
+            // again into a buffer of its size. It stays the oldest message: one reader.
+            Err(Error::Invalid) if info.bytes as usize > small.len() => {
+                let mut big = vec![0u8; info.bytes as usize];
+                let mut info2 = MsgInfo::default();
+                sumi_sys::channel_read(h, &mut big, &mut handles, &mut info2)?;
+                big.truncate(info2.bytes as usize);
+                let nh = (info2.handles as usize).min(MSG_MAX_HANDLES);
+                Ok(Message {
+                    bytes: big,
+                    handles: handles[..nh].to_vec(),
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn stream_read(&self, h: Handle, buf: &mut [u8]) -> Result<usize, Error> {
+        sumi_sys::stream_read(h, buf)
+    }
+
+    fn stream_write(&self, h: Handle, bytes: &[u8]) -> Result<usize, Error> {
+        sumi_sys::stream_write(h, bytes)
+    }
+
+    fn wait_one(&self, h: Handle, signals: u32, deadline_ns: u64) -> Result<u32, Error> {
+        sumi_sys::wait_one(h, signals, deadline_ns)
+    }
+
+    fn close(&self, h: Handle) {
+        let _ = sumi_sys::handle_close(h);
+    }
+}
