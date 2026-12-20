@@ -10,10 +10,12 @@
 //! # Rules
 //!
 //! - **Rings.** `rings[s]` is the inbound ring of end `s`: end `1 - s` writes it, end `s`
-//!   reads it. A write puts in as much as fits and returns the count (`ShouldWait` when none
-//!   fits, `PeerClosed` once the reader is gone); a read takes what is there, up to the
-//!   buffer (`ShouldWait` when empty and the writer lives, `PeerClosed` when empty and it is
-//!   gone: end of input, after everything it wrote has been read). Zero bytes is `Ok(0)`.
+//!   reads it. A one-way stream ([`create_one_way`], phase 11) has only `rings[1]`: end 0
+//!   writes, end 1 reads, and the other direction is `AccessDenied`. A write puts in as
+//!   much as fits and returns the count (`ShouldWait` when none fits, `PeerClosed` once the
+//!   reader is gone); a read takes what is there, up to the buffer (`ShouldWait` when empty
+//!   and the writer lives, `PeerClosed` when empty and it is gone: end of input, after
+//!   everything it wrote has been read). Zero bytes is `Ok(0)`.
 //! - **Rounds.** A read or write moves at most [`BOUNCE_BYTES`] (4 KiB) per round through a
 //!   kernel buffer on the caller's stack, so the copy from or to user memory happens with no
 //!   spinning lock held and interrupts on, and the ring's lock is held only to copy one
@@ -32,9 +34,9 @@
 //!   grows while its writer holds its turn), copies user → buffer, and publishes only once
 //!   that copy succeeded; a fault publishes nothing for that round. So one write call's bytes
 //!   go in together, never interleaved with another writer's.
-//! - **Accounting.** A stream (its shared state, both rings and both ends) is charged to the
-//!   job that created it, whoever writes, until both ends are gone and nothing watches it
-//!   ([`create`], [`STREAM_HEADROOM`]). Nothing is charged after creation (bytes in flight
+//! - **Accounting.** A stream (its shared state, both rings and both ends; a one-way stream's
+//!   one ring, [`ONE_WAY_HEADROOM`]) is charged to the job that created it, whoever writes,
+//!   until both ends are gone and nothing watches it ([`create`], [`STREAM_HEADROOM`]). Nothing is charged after creation (bytes in flight
 //!   live in the rings, already paid for), so the stream keeps no reference to the job: its
 //!   heap pages do (see `heap`'s "Jobs"). Each ring is an allocation of its own of exactly
 //!   [`STREAM_CAPACITY`] bytes, a 64 KiB buddy block (pre-flight ruling F21: inside a larger
@@ -66,7 +68,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-use sumi_abi::{Error, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, STREAM_CAPACITY};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use sumi_abi::{
+    Error, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, STREAM_CAPACITY, STREAM_ONE_WAY,
+};
 
 use super::job::Job;
 use super::wait::{OBSERVER_LIST_HEADROOM, ObserverList, WaiterList};
@@ -91,9 +97,20 @@ const END_HEADROOM: u64 = heap::arc_headroom::<End>();
 /// The headroom of a whole stream, which [`create`] allocates in one scope: its shared state,
 /// both rings and both ends.
 pub const STREAM_HEADROOM: u64 = CORE_HEADROOM + 2 * RING_HEADROOM + 2 * END_HEADROOM;
+/// The headroom of a one-way stream ([`create_one_way`]): its shared state, its one ring and
+/// both ends.
+pub const ONE_WAY_HEADROOM: u64 = CORE_HEADROOM + RING_HEADROOM + 2 * END_HEADROOM;
+
+/// The next stream's id: ids are never reused for the kernel's life (a `u64` does not run
+/// out).
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The state both ends of a stream share.
 struct Core {
+    /// The stream's id, the same for both ends ([`End::id`]).
+    id: u64,
+    /// Its creation flags: 0, or [`STREAM_ONE_WAY`] (end 0 writes, end 1 reads).
+    flags: u32,
     state: IrqSpinLock<State>,
     /// `readers[s]`: the turn of the readers of ring `s` (reads on end `s`).
     readers: [Mutex<()>; 2],
@@ -107,8 +124,9 @@ struct Core {
 }
 
 struct State {
-    /// `rings[s]`: the inbound ring of end `s`.
-    rings: [Ring; 2],
+    /// `rings[s]`: the inbound ring of end `s`; `None` for end 0 of a one-way stream, which
+    /// only writes.
+    rings: [Option<Ring>; 2],
     /// Whether end `s` is still open.
     open: [bool; 2],
 }
@@ -197,8 +215,28 @@ impl fmt::Debug for End {
 pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
     heap::charging(job, STREAM_HEADROOM, || {
         // A ring made before the other one fails is freed here, inside the scope.
-        let rings = [Ring::new()?, Ring::new()?];
+        let rings = [Some(Ring::new()?), Some(Ring::new()?)];
+        Ok(make(rings, 0))
+    })?
+}
+
+/// Creates a one-way stream charged to `job` (phase 11: its state, its one ring and both ends,
+/// in one charging scope of [`ONE_WAY_HEADROOM`]): end 0 writes and end 1 reads; the other
+/// direction has no ring, and a read on end 0 or a write on end 1 is `AccessDenied` (the
+/// handles' rights already refuse them: `stream_create`). `NoMemory` as for [`create`].
+pub fn create_one_way(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
+    heap::charging(job, ONE_WAY_HEADROOM, || {
+        let rings = [None, Some(Ring::new()?)];
+        Ok(make(rings, STREAM_ONE_WAY as u32))
+    })?
+}
+
+/// The two ends of a new stream with these rings and flags, in the caller's charging scope.
+fn make(rings: [Option<Ring>; 2], flags: u32) -> (Arc<End>, Arc<End>) {
+    {
         let core = Arc::new(Core {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            flags,
             state: IrqSpinLock::new(State {
                 rings,
                 open: [true, true],
@@ -212,20 +250,20 @@ pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
             core: core.clone(),
             side: 0,
         });
-        Ok((a, Arc::new(End { core, side: 1 })))
-    })?
+        (a, Arc::new(End { core, side: 1 }))
+    }
 }
 
 /// The signals end `side` asserts, from its stream's state.
 fn signals(state: &State, side: usize) -> u32 {
     let peer = 1 - side;
     let mut signals = 0;
-    if state.rings[side].len > 0 {
+    if state.rings[side].as_ref().is_some_and(|r| r.len > 0) {
         signals |= SIG_READABLE;
     }
     if !state.open[peer] {
         signals |= SIG_PEER_CLOSED;
-    } else if !state.rings[peer].is_full() {
+    } else if state.rings[peer].as_ref().is_some_and(|r| !r.is_full()) {
         signals |= SIG_WRITABLE;
     }
     signals
@@ -255,6 +293,31 @@ fn partial(done: usize, error: Error) -> Result<usize, Error> {
 impl End {
     fn peer(&self) -> usize {
         1 - self.side
+    }
+
+    /// The stream's id: the same for both ends, never another stream's.
+    pub fn id(&self) -> u64 {
+        self.core.id
+    }
+
+    /// Which end this is: 0 or 1.
+    pub fn side(&self) -> usize {
+        self.side
+    }
+
+    /// The stream's creation flags (0 or [`STREAM_ONE_WAY`]).
+    pub fn flags(&self) -> u32 {
+        self.core.flags
+    }
+
+    /// Whether this end's peer has an inbound ring (this end may write) and this end has one
+    /// (it may read). Fixed at creation.
+    fn directions(&self) -> (bool, bool) {
+        let state = self.core.state.lock();
+        (
+            state.rings[self.peer()].is_some(),
+            state.rings[self.side].is_some(),
+        )
     }
 
     /// The signals this end asserts now (see the module docs).
@@ -319,6 +382,9 @@ impl End {
         if len == 0 {
             return Ok(0);
         }
+        if !self.directions().0 {
+            return Err(Error::AccessDenied);
+        }
         let to = self.peer();
         let _turn = self.core.writers[to].lock();
         let mut bounce = [0u8; BOUNCE_BYTES];
@@ -331,7 +397,7 @@ impl End {
                 if !state.open[to] {
                     return partial(done, Error::PeerClosed);
                 }
-                state.rings[to].room()
+                state.rings[to].as_ref().map_or(0, Ring::room)
             };
             if room == 0 {
                 return partial(done, Error::ShouldWait);
@@ -351,7 +417,9 @@ impl End {
                 if !state.open[to] {
                     return partial(done, Error::PeerClosed);
                 }
-                let ring = &mut state.rings[to];
+                let Some(ring) = state.rings[to].as_mut() else {
+                    unreachable!("stream: a ring checked at the start went away")
+                };
                 let was_empty = ring.len == 0;
                 // At most 4 KiB copied with interrupts off: constant work (L7).
                 ring.push(round);
@@ -385,6 +453,9 @@ impl End {
         if len == 0 {
             return Ok(0);
         }
+        if !self.directions().1 {
+            return Err(Error::AccessDenied);
+        }
         let from = self.side;
         let _turn = self.core.readers[from].lock();
         let mut bounce = [0u8; BOUNCE_BYTES];
@@ -394,7 +465,9 @@ impl End {
         while done < limit {
             let n = {
                 let state = self.core.state.lock();
-                let ring = &state.rings[from];
+                let Some(ring) = state.rings[from].as_ref() else {
+                    unreachable!("stream: a ring checked at the start went away")
+                };
                 if ring.len == 0 {
                     let empty = if state.open[self.peer()] {
                         Error::ShouldWait
@@ -419,7 +492,9 @@ impl End {
             }
             let was_full = {
                 let mut state = self.core.state.lock();
-                let ring = &mut state.rings[from];
+                let Some(ring) = state.rings[from].as_mut() else {
+                    unreachable!("stream: a ring checked at the start went away")
+                };
                 let was_full = ring.is_full();
                 // Still the bytes peeked: only this reader takes bytes off while it holds its
                 // turn, and writers only add after them.
@@ -810,5 +885,87 @@ mod tests {
         }
         assert_eq!(counts, [WRITER_TOTAL; 2], "every byte of both, once");
         assert!(WRITERS.lock().is_empty());
+    });
+    ktest!(one_way_stream_charges_one_ring, {
+        // Phase 11 M2: one ring, so at least one ring's bytes and less than two rings'.
+        let job = job();
+        let before = job.usage().kernel_bytes;
+        let (w, r) = create_one_way(&job).expect("room for a stream");
+        let charged = job.usage().kernel_bytes;
+        assert!(
+            charged >= before + STREAM_CAPACITY as u64,
+            "charged {charged}, from {before}"
+        );
+        assert!(
+            charged < before + 2 * STREAM_CAPACITY as u64,
+            "charged {charged}, from {before}: two rings"
+        );
+        assert_eq!(charged, heap::held(&job), "charged exactly its pages");
+        drop((w, r));
+        heap::settle_releases();
+        assert_eq!(job.usage().kernel_bytes, before);
+        assert_eq!(heap::overruns(), 0);
+    });
+
+    ktest!(one_way_stream_moves_bytes_one_way, {
+        // End 0 writes, end 1 reads, in order; end 1 is never writable, end 0 never readable,
+        // and each refuses the other direction.
+        let job = job();
+        let (w, r) = create_one_way(&job).expect("room for a stream");
+        assert_eq!(w.signals(), SIG_WRITABLE);
+        assert_eq!(r.signals(), 0);
+        let bytes = pattern(0, 70_000);
+        assert_eq!(w.write(&bytes), Ok(STREAM_CAPACITY));
+        assert_eq!(w.signals(), 0, "full: not writable");
+        assert_eq!(r.signals(), SIG_READABLE, "the read end is never writable");
+        assert_eq!(r.write(&[1]), Err(Error::AccessDenied));
+        let mut buf = vec![0u8; STREAM_CAPACITY];
+        assert_eq!(w.read(&mut buf), Err(Error::AccessDenied));
+        assert_eq!(r.read(&mut buf[..10]), Ok(10));
+        assert_eq!(buf[..10], bytes[..10]);
+        assert_eq!(w.signals(), SIG_WRITABLE);
+        assert_eq!(
+            w.write(&bytes[STREAM_CAPACITY..STREAM_CAPACITY + 10]),
+            Ok(10)
+        );
+        assert_eq!(r.read(&mut buf), Ok(STREAM_CAPACITY));
+        assert_eq!(buf[..STREAM_CAPACITY - 10], bytes[10..STREAM_CAPACITY]);
+        assert_eq!(
+            buf[STREAM_CAPACITY - 10..],
+            bytes[STREAM_CAPACITY..STREAM_CAPACITY + 10]
+        );
+        assert_eq!(r.read(&mut buf), Err(Error::ShouldWait));
+        assert_eq!(w.signals() & SIG_READABLE, 0);
+        assert_eq!(r.signals() & SIG_WRITABLE, 0);
+    });
+
+    ktest!(one_way_eof_when_writer_gone, {
+        // The read end reads what was written, then end of input; the write end sees its
+        // reader go as `PeerClosed`.
+        let job = job();
+        let (w, r) = create_one_way(&job).expect("room for a stream");
+        assert_eq!(w.write(b"last"), Ok(4));
+        drop(w);
+        assert_eq!(r.signals(), SIG_READABLE | SIG_PEER_CLOSED);
+        let mut buf = [0u8; 8];
+        assert_eq!(r.read(&mut buf), Ok(4));
+        assert_eq!(&buf[..4], b"last");
+        assert_eq!(r.read(&mut buf), Err(Error::PeerClosed));
+        let (w, r) = create_one_way(&job).expect("room for a stream");
+        drop(r);
+        assert_eq!(w.signals(), SIG_PEER_CLOSED);
+        assert_eq!(w.write(b"x"), Err(Error::PeerClosed));
+    });
+
+    ktest!(stream_ids_differ_and_match, {
+        // Each stream has its own id, both ends of one the same; flags and sides as made.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a stream");
+        let (w, r) = create_one_way(&job).expect("room for a stream");
+        assert_eq!(a.id(), b.id());
+        assert_eq!(w.id(), r.id());
+        assert_ne!(a.id(), w.id());
+        assert_eq!((a.side(), b.side(), w.side(), r.side()), (0, 1, 0, 1));
+        assert_eq!((a.flags(), w.flags()), (0, sumi_abi::STREAM_ONE_WAY as u32));
     });
 }

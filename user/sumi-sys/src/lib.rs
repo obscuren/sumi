@@ -24,9 +24,10 @@ pub use sumi_abi::{
     PROCESS_LIST_RIGHTS, PROCESS_RIGHTS, PROCESS_RUNNING, PROCESS_SUSPENDED, Packet, ProcessInfo,
     ProcessStatus, QUOTA_RIGHTS, RANDOM_GET_MAX, RESTART, SESSION_RIGHTS, SIG_EXITED,
     SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE, SPAWN_CMDLINE_MAX, STATUS_EXITED,
-    STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY, STREAM_RIGHTS, SUSPEND_TOKEN_RIGHTS,
-    SYSTEM_IMAGES, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS,
-    TIMERS_PER_PROCESS, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, WAIT_FOREVER, cmdline_of, rights,
+    STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY, STREAM_ONE_WAY, STREAM_READ_END_RIGHTS,
+    STREAM_RIGHTS, STREAM_WRITE_END_RIGHTS, SUSPEND_TOKEN_RIGHTS, SYSTEM_IMAGES, SpawnArgs,
+    SpawnIdentity, Stamp, StreamInfo, THREAD_RIGHTS, TIMER_RIGHTS, TIMERS_PER_PROCESS,
+    VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, WAIT_FOREVER, cmdline_of, rights,
 };
 use sumi_abi::{
     SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_CLOCK_GET, SYS_CPU_CURRENT,
@@ -246,6 +247,30 @@ pub fn stream_create() -> Result<(Handle, Handle), Error> {
 /// negative [`Error`] code.
 pub fn stream_create_raw(flags: u64, out: u64) -> i64 {
     syscall6(SYS_STREAM_CREATE, [flags, out, 0, 0, 0, 0])
+}
+
+/// Creates a one-way stream (phase 11, a socket's stream): returns `(write end, read end)`,
+/// the first with [`sumi_abi::STREAM_WRITE_END_RIGHTS`], the second with
+/// [`sumi_abi::STREAM_READ_END_RIGHTS`]. One ring of [`sumi_abi::STREAM_CAPACITY`] bytes,
+/// charged to the caller's job.
+pub fn stream_create_one_way() -> Result<(Handle, Handle), Error> {
+    let mut out = [0u64; 2];
+    check(stream_create_raw(STREAM_ONE_WAY, out.as_mut_ptr() as u64))?;
+    Ok((Handle(out[0]), Handle(out[1])))
+}
+
+/// What the stream end `h` is: its stream's id, which end, the creation flags and this
+/// handle's rights. Needs no right. `WrongType` if `h` is not a stream end.
+pub fn stream_info(h: Handle) -> Result<StreamInfo, Error> {
+    let mut out = [0u8; size_of::<StreamInfo>()];
+    check(stream_info_raw(h, out.as_mut_ptr() as u64))?;
+    Ok(StreamInfo::from_bytes(&out))
+}
+
+/// The raw `stream_info(h, out)` system call, with any arguments: returns 0 or a negative
+/// [`Error`] code.
+pub fn stream_info_raw(h: Handle, out: u64) -> i64 {
+    syscall6(sumi_abi::SYS_STREAM_INFO, [h.0, out, 0, 0, 0, 0])
 }
 
 /// Writes as much of `bytes` as fits through the stream end `h`; returns how much it wrote

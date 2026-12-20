@@ -770,9 +770,16 @@ pub const SYS_LOG_PANIC_REPORT: u64 = 65;
 /// while its peer lives and the peer's ring has room, and [`SIG_PEER_CLOSED`] once its peer is
 /// gone.
 ///
-/// Errors, in order: `Invalid` if `flags` is not 0; `Fault` if `out` is not writable user
-/// memory; `NoMemory` if the caller's job or handle table has no room (then nothing stays
-/// charged and no handle is left in the table).
+/// With `flags` [`STREAM_ONE_WAY`] the stream has one direction and one ring (phase 11, a
+/// socket's stream: half the kernel bytes): end 0 is the write end and gets
+/// [`STREAM_WRITE_END_RIGHTS`], end 1 the read end and gets [`STREAM_READ_END_RIGHTS`]. Its
+/// ends' rights are fixed at creation, so neither can be used the other way. End 0 asserts
+/// [`SIG_WRITABLE`] while the ring has room and its peer lives, end 1 [`SIG_READABLE`] while
+/// bytes wait; each asserts [`SIG_PEER_CLOSED`] once the other is gone.
+///
+/// Errors, in order: `Invalid` if `flags` has a bit other than [`STREAM_ONE_WAY`]; `Fault` if
+/// `out` is not writable user memory; `NoMemory` if the caller's job or handle table has no
+/// room (then nothing stays charged and no handle is left in the table).
 pub const SYS_STREAM_CREATE: u64 = 66;
 /// `stream_write(h, ptr, len)`: writes as many of the `len` bytes at `ptr` as fit in the ring
 /// toward the peer of the stream end `h` (which needs [`rights::WRITE`]) and returns how many
@@ -1061,6 +1068,16 @@ pub fn system_image(tag: u64) -> Option<&'static str> {
         .get(usize::try_from(tag.checked_sub(1)?).ok()?)
         .copied()
 }
+
+/// `stream_info(h, out: *mut StreamInfo)`: writes what the stream end `h` is to `out`: the
+/// stream's id (unique for the kernel's life, never reused, the same for both ends), which end
+/// (0 or 1), the stream's creation flags and this handle's rights. Returns 0. Needs no right:
+/// it reveals nothing but what the handle itself is, so holding it is enough (a server that
+/// is handed ends can check what they are, and that two ends are not of one stream).
+///
+/// Errors, in order: `BadHandle`; `WrongType` if `h` is not a stream end; `Fault` if `out` is
+/// not writable user memory.
+pub const SYS_STREAM_INFO: u64 = 81;
 /// [`SYS_SYSTEM_POWER`]'s `op`: turn the machine off (ACPI S5).
 pub const POWER_OFF: u64 = 1;
 /// [`SYS_SYSTEM_POWER`]'s `op`: restart the machine.
@@ -1269,6 +1286,58 @@ pub const STREAM_CAPACITY: usize = 65_536;
 /// each end to one direction) and pass on.
 pub const STREAM_RIGHTS: u32 =
     rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+/// [`SYS_STREAM_CREATE`]'s flag: a one-way stream, end 0 writing and end 1 reading.
+pub const STREAM_ONE_WAY: u64 = 1;
+/// The rights of a one-way stream's end 0, its write end.
+pub const STREAM_WRITE_END_RIGHTS: u32 =
+    rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a one-way stream's end 1, its read end.
+pub const STREAM_READ_END_RIGHTS: u32 =
+    rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+
+/// What [`SYS_STREAM_INFO`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamInfo {
+    /// The stream's id: the same for both ends, never reused.
+    pub id: u64,
+    /// Which end: 0 or 1.
+    pub end: u32,
+    /// The flags the stream was created with ([`STREAM_ONE_WAY`] or 0).
+    pub flags: u32,
+    /// This handle's rights.
+    pub rights: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+impl StreamInfo {
+    /// The bytes of this value as user space sees it (it has no padding). The kernel copies
+    /// this image.
+    pub fn to_bytes(&self) -> [u8; size_of::<StreamInfo>()] {
+        let mut out = [0u8; size_of::<StreamInfo>()];
+        out[0..8].copy_from_slice(&self.id.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.end.to_ne_bytes());
+        out[12..16].copy_from_slice(&self.flags.to_ne_bytes());
+        out[16..20].copy_from_slice(&self.rights.to_ne_bytes());
+        out[20..24].copy_from_slice(&self.reserved.to_ne_bytes());
+        out
+    }
+
+    /// The value [`StreamInfo::to_bytes`] made these bytes from.
+    pub fn from_bytes(b: &[u8; size_of::<StreamInfo>()]) -> StreamInfo {
+        let u32_at = |i: usize| u32::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let mut id = [0u8; 8];
+        id.copy_from_slice(&b[0..8]);
+        StreamInfo {
+            id: u64::from_ne_bytes(id),
+            end: u32_at(8),
+            flags: u32_at(12),
+            rights: u32_at(16),
+            reserved: u32_at(20),
+        }
+    }
+}
 
 /// The rights of a new suspend token ([`SYS_JOB_SUSPEND`]): duplicate it and pass it on. It
 /// does nothing but exist: closing its last handle resumes the job.
@@ -3372,6 +3441,28 @@ mod tests {
         );
         // The signals a stream end asserts are the channel's.
         assert_eq!((SIG_READABLE, SIG_WRITABLE, SIG_PEER_CLOSED), (1, 2, 4));
+        // Phase 11 M2: one-way streams and `stream_info`.
+        assert_eq!((STREAM_ONE_WAY, SYS_STREAM_INFO), (1, 81));
+        assert_eq!(
+            STREAM_WRITE_END_RIGHTS,
+            rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(
+            STREAM_READ_END_RIGHTS,
+            rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(core::mem::size_of::<StreamInfo>(), 24);
+        assert_eq!(core::mem::align_of::<StreamInfo>(), 8);
+        assert_eq!(core::mem::offset_of!(StreamInfo, end), 8);
+        assert_eq!(core::mem::offset_of!(StreamInfo, reserved), 20);
+        let info = StreamInfo {
+            id: 0x0102_0304_0506_0708,
+            end: 1,
+            flags: 1,
+            rights: 0x13,
+            reserved: 0,
+        };
+        assert_eq!(StreamInfo::from_bytes(&info.to_bytes()), info);
     }
 
     #[test]
@@ -3740,6 +3831,7 @@ mod tests {
             SYS_PROCESS_INFO,
             SYS_SYSTEM_POWER,
             SYS_PROCESS_IMAGE,
+            SYS_STREAM_INFO,
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(!(10..=13).contains(a), "{a} is a retired number");
@@ -3747,7 +3839,7 @@ mod tests {
                 assert_ne!(a, b, "two calls share number {a}");
             }
         }
-        assert_eq!(all.iter().max(), Some(&SYS_PROCESS_IMAGE));
+        assert_eq!(all.iter().max(), Some(&SYS_STREAM_INFO));
     }
 
     /// A frozen object's handle never has `WRITE` (invariant M15), and the authority's has

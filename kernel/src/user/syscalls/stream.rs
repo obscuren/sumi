@@ -1,8 +1,12 @@
-//! Stream system calls: `stream_create`, `stream_write` and `stream_read` (invariant C6).
+//! Stream system calls: `stream_create`, `stream_write`, `stream_read` (invariant C6) and
+//! `stream_info` (invariant C7).
 
 use alloc::sync::Arc;
 
-use sumi_abi::{Error, Handle, STREAM_CAPACITY, STREAM_RIGHTS, rights};
+use sumi_abi::{
+    Error, Handle, STREAM_CAPACITY, STREAM_ONE_WAY, STREAM_READ_END_RIGHTS, STREAM_RIGHTS,
+    STREAM_WRITE_END_RIGHTS, StreamInfo, rights,
+};
 
 use super::{handle_arg, lookup};
 use crate::object::Object;
@@ -28,11 +32,12 @@ fn stream_end(h: Handle, required: u32) -> Result<Arc<End>, Error> {
 }
 
 /// `stream_create(flags, out)`: creates a stream charged to the caller's job, puts both ends
-/// in its table (each with `STREAM_RIGHTS`) and writes their handles to `out` (two `u64`s).
-/// Returns 0. All or nothing: on error no handle is left in the table and nothing stays
-/// charged.
+/// in its table (each with `STREAM_RIGHTS`; with `STREAM_ONE_WAY` a one-way stream, end 0
+/// with `STREAM_WRITE_END_RIGHTS` and end 1 with `STREAM_READ_END_RIGHTS`) and writes their
+/// handles to `out` (two `u64`s). Returns 0. All or nothing: on error no handle is left in the
+/// table and nothing stays charged.
 ///
-/// Order of checks: `flags` (`Invalid` unless 0); `out` (`Fault`; or `NoMemory` if it lies in
+/// Order of checks: `flags` (`Invalid` unless 0 or `STREAM_ONE_WAY`); `out` (`Fault`; or `NoMemory` if it lies in
 /// pages that are filled when touched and the job has no room for them:
 /// `usercopy::fill_user`), so a bad pointer costs no
 /// stream; the room in the job (`NoMemory`); the room in the table (`NoMemory`). The handle
@@ -40,21 +45,32 @@ fn stream_end(h: Handle, required: u32) -> Result<Arc<End>, Error> {
 /// `usercopy`): if another thread unmapped `out` meanwhile, they come out again under the
 /// same lock before any other thread of the process can use them.
 pub(super) fn stream_create(flags: u64, out: u64) -> Result<u64, Error> {
-    if flags != 0 {
-        return Err(Error::Invalid);
-    }
+    let one_way = match flags {
+        0 => false,
+        STREAM_ONE_WAY => true,
+        _ => return Err(Error::Invalid),
+    };
     let process = sched::current_process().ok_or(Error::Fault)?;
     fill_user(out, 16, true)?;
-    let (a, b) = stream::create(&process.job)?;
+    let (a, b) = if one_way {
+        stream::create_one_way(&process.job)?
+    } else {
+        stream::create(&process.job)?
+    };
+    let (rights_a, rights_b) = if one_way {
+        (STREAM_WRITE_END_RIGHTS, STREAM_READ_END_RIGHTS)
+    } else {
+        (STREAM_RIGHTS, STREAM_RIGHTS)
+    };
     let mut table = process.handles.lock();
     // The table gets clones, so whatever it drops tears nothing down under the lock; `a`, `b`
     // and anything taken back out are dropped after it (an end's last reference closes it,
     // which wakes and notifies: never under a spinning lock).
     let mut removed = [None, None];
     let result = table
-        .insert(Object::Stream(a.clone()), STREAM_RIGHTS)
+        .insert(Object::Stream(a.clone()), rights_a)
         .and_then(
-            |ha| match table.insert(Object::Stream(b.clone()), STREAM_RIGHTS) {
+            |ha| match table.insert(Object::Stream(b.clone()), rights_b) {
                 Ok(hb) => Ok((ha, hb)),
                 Err(e) => {
                     removed[0] = table.remove(ha).ok();
@@ -131,4 +147,38 @@ pub(super) fn stream_read(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
     // With no lock held, as in `stream_write`.
     drop(end);
     result.map(|n| n as u64)
+}
+
+/// `stream_info(h, out)`: writes what the stream end `h` is ([`StreamInfo`]: the stream's id,
+/// the end, the creation flags and this handle's rights) to `out`. Returns 0. Needs no right:
+/// it reveals only what the handle itself is (invariant C7).
+///
+/// Order of checks: `h` (`BadHandle`, `WrongType`); `out` (`Fault`). The table's lock is held
+/// only for the look-up; the copy runs with no lock held.
+pub(super) fn stream_info(h: u64, out: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let (end, have) = {
+        let table = process.handles.lock();
+        let (object, have) = table.get(handle_arg(h)?, 0)?;
+        match object {
+            Object::Stream(end) => (end, have),
+            // Dropped after the table's lock (the table still holds the object).
+            other => {
+                drop(table);
+                drop(other);
+                return Err(Error::WrongType);
+            }
+        }
+    };
+    let info = StreamInfo {
+        id: end.id(),
+        end: end.side() as u32,
+        flags: end.flags(),
+        rights: have,
+        reserved: 0,
+    };
+    // With no lock held: this may be the end's last reference.
+    drop(end);
+    copy_to_user(out, &info.to_bytes())?;
+    Ok(0)
 }

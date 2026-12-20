@@ -89,7 +89,7 @@
 
 **Files:**
 - Modify:
-  - `crates/sumi-abi/src/lib.rs`: `STREAM_ONE_WAY: u64 = 1`, `SYS_STREAM_INFO: u64 = 80`, `#[repr(C)] pub struct StreamInfo { pub id: u64, pub end: u32, pub flags: u32, pub rights: u32, pub reserved: u32 }`, the `stream_create` doc, and the number tests `stream_numbers_are_stable` and the syscall list;
+  - `crates/sumi-abi/src/lib.rs`: `STREAM_ONE_WAY: u64 = 1`, `SYS_STREAM_INFO: u64 = 81` (80 at first; renumbered when the branch was rebased onto main, whose phase 9.11 K1 took 80 for `process_image`), `#[repr(C)] pub struct StreamInfo { pub id: u64, pub end: u32, pub flags: u32, pub rights: u32, pub reserved: u32 }`, the `stream_create` doc, and the number tests `stream_numbers_are_stable` and the syscall list;
   - `kernel/src/object/stream.rs`: an optional ring (`rings: [Option<Ring>; 2]`), `create(job, one_way)`, the headroom for one ring, the signals of a one-way stream, and an id from a global counter;
   - `kernel/src/user/syscalls/stream.rs`: `stream_create` accepts the bit, `stream_info`;
   - `kernel/src/user/syscalls/mod.rs`: dispatch and the unit check;
