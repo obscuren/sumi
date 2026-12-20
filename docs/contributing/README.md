@@ -1,0 +1,16 @@
+# Sumi Contributor Guide
+
+To prepare a change for review, collect the intended behavior and the
+evidence that would demonstrate it.
+
+1. Read [Get involved](../../README.md#get-involved) and the
+   [repository workflow for Codex](../../AGENTS.md).
+2. Find the relevant [design](../superpowers/specs/) and
+   [milestone](../superpowers/plans/). Use the [invariants](../invariants.md)
+   to locate implementation paths and regression checks.
+3. Identify affected readers. Use the [writing instructions](../AGENTS.md)
+   and [templates](../templates/README.md) for new pages.
+4. Run the affected checks. For a worked example of reporting the build,
+   target and limits, see [graphics validation](../graphics-validation.md).
+
+[All Sumi documentation](../README.md)

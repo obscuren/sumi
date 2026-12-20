@@ -1,0 +1,12 @@
+# Sumi Technical Reference
+
+Use these existing sources to look up a term, path or rule. For a guarantee,
+check its scope and status before relying on it.
+
+1. Resolve a product or service name in [Sumi names](../names.md).
+2. Locate a path or service in the [file hierarchy](../hierarchy.md).
+3. Look up the relevant identifier in the [system invariants](../invariants.md).
+   Read the status key first. A measured margin alone establishes no bound.
+4. For ARM-specific rules, consult the [platform invariants](../arm64.md#platform-invariants).
+
+[All Sumi documentation](../README.md)

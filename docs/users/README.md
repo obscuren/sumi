@@ -1,0 +1,12 @@
+# Sumi User Guide
+
+If someone has already set up Sumi for you, begin with step 2.
+
+1. Check what you need to [try Sumi](../../README.md#try-sumi), then
+   [start a desktop session](../desktop.md#start-a-session).
+2. [Try an application](../desktop.md#try-an-application) and explore
+   [Preferences](../desktop.md#preferences).
+3. Find out [where your files live](../hierarchy.md) before saving your work.
+4. Save your changes, then [shut down or restart](../desktop.md#shut-down-or-restart).
+
+[All Sumi documentation](../README.md)

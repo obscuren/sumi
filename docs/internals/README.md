@@ -1,0 +1,13 @@
+# Sumi Internals
+
+When can the desktop reuse a display buffer? Follow this question through
+the existing VirtIO GPU design and its integration evidence.
+
+1. Identify the components on either side of the
+   [display interface](../virtio-gpu.md#interface-and-ownership).
+2. Trace [who owns each buffer](../virtio-gpu.md#seat-and-buffer-ownership)
+   and what [device completion](../virtio-gpu.md#virtio-completion) means.
+3. Compare the model with the [observations from desktop integration](../graphics-validation.md#ownership-and-measurement).
+   Which parts did the checks exercise, and on which build?
+
+[All Sumi documentation](../README.md)
