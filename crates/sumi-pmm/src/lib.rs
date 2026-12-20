@@ -234,7 +234,9 @@ impl<'a> FrameAllocator<'a> {
 
     /// Brings the unmanaged frame at `addr` (one [`withhold`](Self::withhold) took out, or any
     /// other frame of the span no region covered) under management as a free frame. The
-    /// caller vouches that nothing uses the frame any more.
+    /// caller vouches that nothing uses the frame any more. The next-fit hint stays where it
+    /// is: the scan reaches an adopted frame in its turn (one below the hint once it wraps),
+    /// so frames handed out afterwards keep the order they had.
     pub fn adopt(&mut self, addr: u64) -> Result<(), AdoptError> {
         if !addr.is_multiple_of(FRAME_SIZE) {
             return Err(AdoptError::NotAligned);
@@ -253,7 +255,6 @@ impl<'a> FrameAllocator<'a> {
         debug_assert!(self.bitmap[w] & (1 << b) != 0);
         self.bitmap[w] &= !(1 << b);
         self.free += 1;
-        self.hint = self.hint.min(i);
         Ok(())
     }
 
@@ -595,6 +596,27 @@ mod tests {
     }
 
     #[test]
+    fn adopting_leaves_the_next_fit_order_alone() {
+        // The kernel's 8 GiB boot moves the hint above 4 GiB before it returns the low boot
+        // memory; devices started afterwards must still get high frames first.
+        let (mut bm, regions) = only_free();
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        let frame = |i: u64| 0x1000 + i * FRAME_SIZE;
+        a.withhold(frame(0), 8 * FRAME_SIZE);
+        // The scan goes by 64-frame word, so the high frame starts the second word.
+        assert_eq!(a.alloc_at_or_above(frame(64)), Some(frame(64)));
+        assert_eq!(a.free(frame(64)), Ok(()));
+        for i in 0..8 {
+            a.adopt(frame(i)).unwrap();
+        }
+        assert_eq!(a.alloc(), Some(frame(64)));
+        assert_eq!(a.alloc(), Some(frame(65)));
+        // The adopted frames come round once the scan wraps.
+        let rest = drain(&mut a);
+        assert!((0..8).all(|i| rest.contains(&frame(i))));
+    }
+
+    #[test]
     fn adopt_refuses_what_is_outside_the_span_or_unaligned() {
         let (mut bm, regions) = with_withheld();
         let mut a = FrameAllocator::new(&regions, &mut bm);
@@ -602,7 +624,7 @@ mod tests {
         assert_eq!(a.adopt(0x4800), Err(AdoptError::NotAligned));
         assert_eq!(a.adopt(0), Err(AdoptError::OutsideSpan));
         assert_eq!(a.adopt(0xa000), Err(AdoptError::OutsideSpan));
-        assert_eq!(a.adopt(u64::MAX & !0xfff), Err(AdoptError::OutsideSpan));
+        assert_eq!(a.adopt(!0xfff), Err(AdoptError::OutsideSpan));
         assert_eq!(a.free_frames(), 5);
     }
 
