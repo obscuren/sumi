@@ -1143,8 +1143,8 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     // `/sys` and `/bin` from the sealed volume `sys` (phase 10 stage 4, Task 7; the system
     // image's file service before), with `/usr` and `/applications`.
     KURAFSD_SERVING,
-    // The second stage from `/sys` (Task 9, R94): `accountd`, `ramfsd`, `logind`, `privd` and
-    // the consoles' supervisor, `init`'s children there.
+    // The second stage from `/sys` (Task 9, R94): `accountd`, `netd`, `ramfsd`, `logind`,
+    // `privd` and the consoles' supervisor, `init`'s children there.
     qemu::Step::Seen {
         tag: "init",
         text: NORMAL_SECOND_STAGE,
@@ -1168,13 +1168,14 @@ const KURAFSD_SERVING: qemu::Step = qemu::Step::Seen {
     text: "serving /sys /bin /usr /applications",
 };
 
-/// `init`'s line for the shipped second stage (phase 10 stage 4, Task 9, R94): its five children
-/// of `init`, `accountd`, `ramfsd`, `logind`, `privd` and `consoles`, from `/sys`.
-const NORMAL_SECOND_STAGE: &str = "second stage: 5 services from /sys/etc/services.conf";
+/// `init`'s line for the shipped second stage (phase 10 stage 4, Task 9, R94): its six children
+/// of `init`, `accountd`, `netd` (phase 11), `ramfsd`, `logind`, `privd` and `consoles`, from
+/// `/sys`.
+const NORMAL_SECOND_STAGE: &str = "second stage: 6 services from /sys/etc/services.conf";
 
-/// `init`'s line for the login boot's second stage (Task 9): the shipped five, and `checker`
+/// `init`'s line for the login boot's second stage (Task 9): the shipped six, and `checker`
 /// and `verifytest`.
-const LOGIN_SECOND_STAGE: &str = "second stage: 7 services from /sys/etc/services.conf";
+const LOGIN_SECOND_STAGE: &str = "second stage: 8 services from /sys/etc/services.conf";
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
 /// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17

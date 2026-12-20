@@ -151,7 +151,7 @@ fn parse_static(words: &[&str]) -> Result<Static, &'static str> {
                     // A local resolver on loopback is fine; nothing that names no one host.
                     dns.push(
                         parse_ipv4(d)
-                            .filter(|&a| host_address(a) || a[0] == 127)
+                            .filter(|&a| dns_address(a))
                             .ok_or("bad DNS server address")?,
                     );
                 }
@@ -170,9 +170,15 @@ fn parse_static(words: &[&str]) -> Result<Static, &'static str> {
 
 /// Whether `a` can be a host's address on a network: not in 0.0.0.0/8 ("this network"),
 /// 127.0.0.0/8 (loopback, which is `lo`'s alone) or 224.0.0.0/3 (multicast, reserved and the
-/// broadcast address).
-fn host_address(a: Ipv4) -> bool {
+/// broadcast address). The DHCP client applies the same rule to a lease (`iface`).
+pub(crate) fn host_address(a: Ipv4) -> bool {
     a[0] != 0 && a[0] != 127 && a[0] < 224
+}
+
+/// Whether `a` can be a DNS server's address: a host's ([`host_address`]) or a local resolver
+/// on loopback. The DHCP client applies the same rule to a lease's servers (`iface`).
+pub(crate) fn dns_address(a: Ipv4) -> bool {
+    host_address(a) || a[0] == 127
 }
 
 /// A dotted quad of decimal numbers 0 to 255, each of one to three digits.

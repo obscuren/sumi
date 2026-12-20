@@ -1691,7 +1691,8 @@ impl Config {
     /// second stage's programs may lie below [`SYS`] ([`two_stage`]: yes; [`rescue_stage`]: no,
     /// rescue runs with no installed system). `second_rescue`: whether the second stage is the
     /// rescue stage ([`rescue_stage`] alone), whose nodes may take `ns_optional` (KuraFS 6J-6:
-    /// no other start goes on without what its view names) and `identity` (6J-6b: no other
+    /// no other start goes on without what its view names; the one exception is
+    /// [`NET_HOLDER`]'s [`RAW_NET`], [`net_device_optional`]) and `identity` (6J-6b: no other
     /// node is spawned as anyone but its supervisor).
     fn check_stages(
         &self,
@@ -1706,12 +1707,13 @@ impl Config {
             let earlier = &self.nodes[..at];
             check_name(node, earlier)?;
             let rescue = second_rescue && at >= second_from;
-            if !node.ns_optional.is_empty() && !rescue {
+            if !node.ns_optional.is_empty() && !rescue && !net_device_optional(node) {
                 return error(
                     node.at(node.key_lines.ns_optional),
-                    "ns_optional is for the rescue stage alone: every other start waits for \
-                     what its view names"
-                        .to_string(),
+                    format!(
+                        "ns_optional is for the rescue stage alone (and {NET_HOLDER}'s \
+                         {RAW_NET}): every other start waits for what its view names"
+                    ),
                 );
             }
             if node.identity.is_some() && !rescue {
@@ -2245,6 +2247,15 @@ fn check_raw_disk(node: &Node, disk_holder: bool, rescue: bool) -> Result<(), Co
         ),
         None => Ok(()),
     }
+}
+
+/// Whether `node` is [`NET_HOLDER`] taking exactly [`RAW_NET`] as `ns_optional` (phase 11
+/// milestone 2, Task 6): the one optional keep outside the rescue stage. A machine without a
+/// network card (ARM, for now) starts `netd` after the keep wait without the device, and it
+/// serves loopback alone; the path must still be in its `ns` ([`finish`]), so NET1's
+/// [`check_raw_net`] sees it as a keep.
+fn net_device_optional(node: &Node) -> bool {
+    node.name == NET_HOLDER && node.ns_optional.iter().all(|p| p == RAW_NET)
 }
 
 /// The network device (NET1), as [`check_raw_disk`] for the disk: `raw_net` only in a

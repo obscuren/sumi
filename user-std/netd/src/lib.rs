@@ -1,5 +1,5 @@
 //! `netd`, the network service (phase 11 networking spec §5.2–§5.4): the parts with no system
-//! calls, tested on the host. The program (milestone 2 Task 6) runs them on Sumi.
+//! calls, tested on the host. The program (`main.rs`, `program.rs`) runs them on Sumi.
 //!
 //! - [`conf`]: `/etc/net.conf`, how each interface gets its address.
 //! - [`limits`]: the per-app share of sockets and buffer memory (NET6).
@@ -8,12 +8,17 @@
 //! - [`access`]: who may bind where (NET4, NET5): loopback is free, the outside needs a grant.
 //! - [`ends`]: the stream ends a client hands over for a TCP socket, checked before they are
 //!   kept (NET6).
+//! - [`device`]: the frame protocol to `/dev/net0` and smoltcp's device over it (NET3,
+//!   NET7: a fresh pool after every driver restart).
+//! - [`iface`]: the interfaces `lo` and `net0`, DHCP, the static fallback, and the status.
 //! - [`sys`]: the seam every module that touches a handle goes through, so the host tests run
 //!   them against [`sys::Fake`].
 
 pub mod access;
 pub mod conf;
+pub mod device;
 pub mod ends;
+pub mod iface;
 pub mod limits;
 pub mod peers;
 pub mod ports;

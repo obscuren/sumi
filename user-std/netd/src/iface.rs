@@ -1,0 +1,784 @@
+//! The interfaces (phase 11 spec §5.2): `lo` (127.0.0.1/8 over smoltcp's loopback device) and
+//! `net0` over the frame device ([`NetDevice`]), each its own smoltcp interface with its own
+//! socket set, so nothing bound to one is reached through the other.
+//!
+//! - **`net0`** exists once the device first answered its handshake (its MAC is known). It is
+//!   kept across driver restarts with its sockets and addresses (invariant NET7): only the
+//!   device starts over, with a fresh pool.
+//! - **Addresses** ([`Addressing`]): `static` from `/etc/net.conf` at once; `dhcp` from
+//!   smoltcp's DHCPv4 client, with a written fallback applied after [`FALLBACK_AFTER_NS`]
+//!   without a lease and kept until a lease comes. A lease that is lost removes its address,
+//!   gateway and DNS servers (and starts the fallback's wait again).
+//! - **Leases are untrusted.** A lease is applied only if its address, and its gateway if it
+//!   names one, are a host's (`conf`'s rule: not 0/8, 127/8 or 224/3); otherwise it is logged
+//!   and ignored. A DNS server outside `conf`'s DNS rule (0/8, 224/3) is logged and left out.
+//!   So `net0` never holds a loopback address, and since `any_ip` is never set it takes no
+//!   packet for 127.0.0.0/8: loopback is `lo`'s alone.
+//! - **Who may bind** ([`crate::access::may_bind`]) is decided over [`Stack::frame_addrs`]:
+//!   the frame devices' addresses, never `lo`'s.
+//!
+//! Log lines are kept for the program ([`Stack::take_log`]).
+
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Loopback, Medium};
+use smoltcp::socket::dhcpv4;
+use smoltcp::time::Instant;
+use smoltcp::wire::{DhcpRepr, EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use sumi_abi::{Error, Handle};
+use sumi_proto::net::{Iface, StatusReply};
+
+use crate::Ipv4;
+use crate::conf::{IfaceConf, NetConf, Static, dns_address, host_address};
+use crate::device::{NetDevice, Note};
+use crate::sys::Sys;
+
+/// How long DHCP may go unanswered before a written fallback is applied.
+pub const FALLBACK_AFTER_NS: u64 = 10_000_000_000;
+/// The frame device's interface.
+pub const NET0: &str = "net0";
+/// The loopback interface.
+pub const LO: &str = "lo";
+/// `lo`'s (made-up, locally administered) Ethernet address: smoltcp's loopback device carries
+/// Ethernet frames, since `netd` builds smoltcp without `medium-ip`.
+const LO_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
+/// The bytes kept of the last DHCP packet, to read its lease time.
+const DHCP_PACKET_MAX: usize = 1500;
+const NS_PER_S: u64 = 1_000_000_000;
+
+fn instant(ns: u64) -> Instant {
+    Instant::from_micros(i64::try_from(ns / 1000).unwrap_or(i64::MAX))
+}
+
+fn ns(at: Instant) -> u64 {
+    u64::try_from(at.total_micros())
+        .unwrap_or(0)
+        .saturating_mul(1000)
+}
+
+/// `a.b.c.d`.
+pub fn dotted(a: Ipv4) -> String {
+    format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
+}
+
+fn mac_text(m: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        m[0], m[1], m[2], m[3], m[4], m[5]
+    )
+}
+
+/// What a DHCP server offered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub addr: Ipv4,
+    pub prefix: u8,
+    pub gateway: Option<Ipv4>,
+    pub dns: Vec<Ipv4>,
+    /// The lease time the server gave, in seconds (0 if it gave none).
+    pub lease_s: u32,
+}
+
+/// Checks a lease (module docs, "Leases are untrusted"): `Err` why it is refused, or the DNS
+/// servers left out of it.
+pub fn check_lease(lease: &mut Lease) -> Result<Vec<Ipv4>, &'static str> {
+    if !host_address(lease.addr) || lease.prefix > 32 {
+        return Err("not a host's address");
+    }
+    if lease.gateway.is_some_and(|g| !host_address(g)) {
+        return Err("the gateway is not a host's address");
+    }
+    let dropped = lease
+        .dns
+        .iter()
+        .copied()
+        .filter(|&d| !dns_address(d))
+        .collect();
+    lease.dns.retain(|&d| dns_address(d));
+    lease.dns.truncate(crate::conf::DNS_MAX);
+    Ok(dropped)
+}
+
+/// Where an interface's address came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A lease taken at `since` (ns) for `lease_s` seconds.
+    Dhcp {
+        since: u64,
+        lease_s: u32,
+    },
+    Static,
+    /// The written fallback, after DHCP went unanswered.
+    Fallback,
+}
+
+/// An address and what goes with it, as applied to an interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
+    pub addr: Ipv4,
+    pub prefix: u8,
+    pub gateway: Option<Ipv4>,
+    pub dns: Vec<Ipv4>,
+    pub source: Source,
+}
+
+impl Applied {
+    fn of(s: &Static, source: Source) -> Applied {
+        Applied {
+            addr: s.addr,
+            prefix: s.prefix,
+            gateway: s.gateway,
+            dns: s.dns.clone(),
+            source,
+        }
+    }
+
+    /// `A.B.C.D/N [gateway G] [dns D …]`.
+    fn text(&self) -> String {
+        let mut t = format!("{}/{}", dotted(self.addr), self.prefix);
+        if let Some(g) = self.gateway {
+            t += &format!(" gateway {}", dotted(g));
+        }
+        if !self.dns.is_empty() {
+            t += " dns";
+            for d in &self.dns {
+                t += &format!(" {}", dotted(*d));
+            }
+        }
+        t
+    }
+}
+
+/// How one interface gets its address over time (module docs, "Addresses"): no smoltcp here,
+/// so the host tests drive it with a hand-set clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Addressing {
+    conf: IfaceConf,
+    applied: Option<Applied>,
+    /// When the fallback is applied if no lease came by then.
+    fallback_at: Option<u64>,
+}
+
+impl Addressing {
+    /// Starts at `now`: a static address is applied at once; DHCP waits for a lease, and its
+    /// fallback (if written) for [`FALLBACK_AFTER_NS`].
+    pub fn new(conf: IfaceConf, now: u64) -> Addressing {
+        let mut a = Addressing {
+            conf,
+            applied: None,
+            fallback_at: None,
+        };
+        match &a.conf {
+            IfaceConf::Static(s) => a.applied = Some(Applied::of(s, Source::Static)),
+            IfaceConf::Dhcp { .. } => a.wait_for_fallback(now),
+        }
+        a
+    }
+
+    fn wait_for_fallback(&mut self, now: u64) {
+        if let IfaceConf::Dhcp { fallback: Some(_) } = self.conf {
+            self.fallback_at = Some(now.saturating_add(FALLBACK_AFTER_NS));
+        }
+    }
+
+    pub fn applied(&self) -> Option<&Applied> {
+        self.applied.as_ref()
+    }
+
+    /// Whether the interface runs a DHCP client.
+    pub fn dhcp(&self) -> bool {
+        matches!(self.conf, IfaceConf::Dhcp { .. })
+    }
+
+    /// When [`Addressing::tick`] has something to do.
+    pub fn deadline(&self) -> Option<u64> {
+        self.fallback_at
+    }
+
+    /// Applies the fallback if its wait is over: whether the address changed.
+    pub fn tick(&mut self, now: u64) -> bool {
+        if !self.fallback_at.is_some_and(|at| at <= now) {
+            return false;
+        }
+        self.fallback_at = None;
+        match &self.conf {
+            IfaceConf::Dhcp { fallback: Some(s) } if self.applied.is_none() => {
+                self.applied = Some(Applied::of(s, Source::Fallback));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A lease, already checked ([`check_lease`]), replaces whatever is applied.
+    pub fn lease(&mut self, lease: Lease, now: u64) {
+        self.fallback_at = None;
+        self.applied = Some(Applied {
+            addr: lease.addr,
+            prefix: lease.prefix,
+            gateway: lease.gateway,
+            dns: lease.dns,
+            source: Source::Dhcp {
+                since: now,
+                lease_s: lease.lease_s,
+            },
+        });
+    }
+
+    /// The lease is lost: its address goes, and the fallback's wait starts again. Whether
+    /// anything changed.
+    pub fn lost(&mut self, now: u64) -> bool {
+        if !matches!(
+            self.applied,
+            Some(Applied {
+                source: Source::Dhcp { .. },
+                ..
+            })
+        ) {
+            return false;
+        }
+        self.applied = None;
+        self.wait_for_fallback(now);
+        true
+    }
+}
+
+/// Puts `applied`'s address and default route on `iface` (or takes them off).
+fn apply(iface: &mut Interface, applied: Option<&Applied>) {
+    iface.update_ip_addrs(|addrs| {
+        addrs.clear();
+        if let Some(a) = applied {
+            let [b0, b1, b2, b3] = a.addr;
+            let cidr = Ipv4Cidr::new(Ipv4Address::new(b0, b1, b2, b3), a.prefix);
+            // One address in an empty list: always fits.
+            let _ = addrs.push(IpCidr::Ipv4(cidr));
+        }
+    });
+    let routes = iface.routes_mut();
+    routes.remove_default_ipv4_route();
+    if let Some(g) = applied.and_then(|a| a.gateway) {
+        // The default route replaces the one just removed: always fits.
+        let _ = routes.add_default_ipv4_route(Ipv4Address::from(g));
+    }
+}
+
+struct Lo {
+    iface: Interface,
+    dev: Loopback,
+    sockets: SocketSet<'static>,
+}
+
+struct Net0 {
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dhcp: Option<SocketHandle>,
+    addressing: Addressing,
+    mac: [u8; 6],
+}
+
+/// `lo`, `net0` and the frame device (see the module docs).
+pub struct Stack {
+    lo: Lo,
+    net0: Option<Net0>,
+    dev: NetDevice,
+    conf: IfaceConf,
+    seed: u64,
+    log: Vec<String>,
+}
+
+impl Stack {
+    /// `lo` alone (`net0` comes with its device), with `conf`'s settings for `net0` and
+    /// smoltcp's random seed.
+    pub fn new(conf: &NetConf, seed: u64, now: u64) -> Stack {
+        let mut dev = Loopback::new(Medium::Ethernet);
+        let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(LO_MAC)));
+        config.random_seed = seed;
+        let mut iface = Interface::new(config, &mut dev, instant(now));
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8)));
+        });
+        Stack {
+            lo: Lo {
+                iface,
+                dev,
+                sockets: SocketSet::new(Vec::new()),
+            },
+            net0: None,
+            dev: NetDevice::new(),
+            conf: conf
+                .get(NET0)
+                .cloned()
+                .unwrap_or(IfaceConf::Dhcp { fallback: None }),
+            seed,
+            log: Vec::new(),
+        }
+    }
+
+    /// The log lines since the last call.
+    pub fn take_log(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.log)
+    }
+
+    /// The frame device's connection, while there is one.
+    pub fn driver(&self) -> Option<Handle> {
+        self.dev.conn()
+    }
+
+    /// Starts on the new connection `conn` to `/dev/net0`: the first, or the next driver's
+    /// (with a fresh pool, [`NetDevice::open`]).
+    pub fn attach(&mut self, sys: &mut impl Sys, conn: Handle) -> Result<(), Error> {
+        self.dev.open(sys, conn)
+    }
+
+    /// The driver's connection closed: the device lets go of it and of its pool at once;
+    /// `net0` and its sockets stay (NET7).
+    pub fn driver_gone(&mut self, sys: &mut impl Sys) {
+        self.dev.gone(sys);
+        self.log
+            .push("netd: driver gone; reopening /dev/net0".to_string());
+    }
+
+    /// One message from the driver.
+    pub fn driver_message(&mut self, sys: &mut impl Sys, msg: &[u8], now: u64) {
+        for note in self.dev.message(msg, now) {
+            match note {
+                Note::Ready { mac, .. } => self.net0_ready(sys, mac, now),
+                Note::Link(up) => self.log.push(format!(
+                    "netd: net0 link {}",
+                    if up { "up" } else { "down" }
+                )),
+                Note::Trouble(why) => self.log.push(format!("netd: net0: {why}")),
+            }
+        }
+    }
+
+    /// The device moves frames: `net0` is made the first time, and keeps everything after.
+    fn net0_ready(&mut self, sys: &mut impl Sys, mac: [u8; 6], now: u64) {
+        self.log
+            .push(format!("netd: {NET0} up, mac {}", mac_text(mac)));
+        if let Some(n) = &mut self.net0 {
+            if n.mac != mac {
+                n.mac = mac;
+                n.iface
+                    .set_hardware_addr(HardwareAddress::Ethernet(EthernetAddress(mac)));
+            }
+            return;
+        }
+        let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+        config.random_seed = self.seed ^ 0x6e65_7430;
+        let mut iface = Interface::new(config, &mut self.dev.phy(sys), instant(now));
+        let mut sockets = SocketSet::new(Vec::new());
+        let addressing = Addressing::new(self.conf.clone(), now);
+        let dhcp = addressing.dhcp().then(|| {
+            let mut socket = dhcpv4::Socket::new();
+            // The packet is kept to read the lease time; one buffer for `netd`'s life.
+            let buf: &'static mut [u8] = Box::leak(vec![0u8; DHCP_PACKET_MAX].into_boxed_slice());
+            socket.set_receive_packet_buffer(buf);
+            sockets.add(socket)
+        });
+        apply(&mut iface, addressing.applied());
+        if let Some(a) = addressing.applied() {
+            self.log.push(format!("netd: {NET0} static {}", a.text()));
+        }
+        self.net0 = Some(Net0 {
+            iface,
+            sockets,
+            dhcp,
+            addressing,
+            mac,
+        });
+    }
+
+    /// A lease from the DHCP client: checked, then applied or ignored (module docs).
+    pub(crate) fn take_lease(&mut self, mut lease: Lease, now: u64) {
+        let Some(n) = &mut self.net0 else {
+            return;
+        };
+        let offered = format!("{}/{}", dotted(lease.addr), lease.prefix);
+        match check_lease(&mut lease) {
+            Err(why) => {
+                self.log
+                    .push(format!("netd: {NET0} lease {offered} ignored: {why}"));
+            }
+            Ok(dropped) => {
+                for d in dropped {
+                    self.log.push(format!(
+                        "netd: {NET0} lease: DNS server {} ignored",
+                        dotted(d)
+                    ));
+                }
+                let lease_s = lease.lease_s;
+                n.addressing.lease(lease, now);
+                apply(&mut n.iface, n.addressing.applied());
+                if let Some(a) = n.addressing.applied() {
+                    self.log
+                        .push(format!("netd: {NET0} lease {} ({lease_s} s)", a.text()));
+                }
+            }
+        }
+    }
+
+    /// The DHCP client lost its lease.
+    pub(crate) fn lease_lost(&mut self, now: u64) {
+        if let Some(n) = &mut self.net0
+            && n.addressing.lost(now)
+        {
+            apply(&mut n.iface, None);
+            self.log.push(format!("netd: {NET0} lease lost"));
+        }
+    }
+
+    /// One turn: the loopback, the device's wait, `net0` and its DHCP client, the fallback's
+    /// wait, then what the device has to send.
+    pub fn poll(&mut self, sys: &mut impl Sys, now: u64) {
+        let t = instant(now);
+        let lo = &mut self.lo;
+        lo.iface.poll(t, &mut lo.dev, &mut lo.sockets);
+        self.dev.tick(sys, now);
+        let mut event = None;
+        if let Some(n) = &mut self.net0 {
+            n.iface.poll(t, &mut self.dev.phy(sys), &mut n.sockets);
+            if let Some(h) = n.dhcp {
+                event = match n.sockets.get_mut::<dhcpv4::Socket>(h).poll() {
+                    None => None,
+                    Some(dhcpv4::Event::Deconfigured) => Some(None),
+                    Some(dhcpv4::Event::Configured(c)) => {
+                        let lease_s = c
+                            .packet
+                            .and_then(|p| DhcpRepr::parse(&p).ok().and_then(|r| r.lease_duration))
+                            .unwrap_or(0);
+                        Some(Some(Lease {
+                            addr: c.address.address().octets(),
+                            prefix: c.address.prefix_len(),
+                            gateway: c.router.map(|r| r.octets()),
+                            dns: c.dns_servers.iter().map(|d| d.octets()).collect(),
+                            lease_s,
+                        }))
+                    }
+                };
+            }
+        }
+        match event {
+            Some(Some(lease)) => self.take_lease(lease, now),
+            Some(None) => self.lease_lost(now),
+            None => {}
+        }
+        if let Some(n) = &mut self.net0
+            && n.addressing.tick(now)
+        {
+            apply(&mut n.iface, n.addressing.applied());
+            if let Some(a) = n.addressing.applied() {
+                self.log.push(format!(
+                    "netd: {NET0} fallback {} (no DHCP answer in {} s)",
+                    a.text(),
+                    FALLBACK_AFTER_NS / NS_PER_S
+                ));
+            }
+        }
+        // What this turn queued on `net0` goes out now.
+        if let Some(n) = &mut self.net0 {
+            n.iface.poll(t, &mut self.dev.phy(sys), &mut n.sockets);
+        }
+        self.dev.flush(sys);
+    }
+
+    /// When [`Stack::poll`] must run next (absolute ns), if nothing comes before.
+    pub fn poll_at(&mut self, now: u64) -> Option<u64> {
+        let t = instant(now);
+        let lo = &mut self.lo;
+        let mut at = lo.iface.poll_at(t, &lo.sockets).map(ns);
+        let mut earliest = |x: Option<u64>| {
+            if let Some(x) = x {
+                at = Some(at.map_or(x, |a| a.min(x)));
+            }
+        };
+        earliest(self.dev.poll_at());
+        if let Some(n) = &mut self.net0 {
+            // smoltcp asks for a poll at once while it has frames to send; with no transmit
+            // slot free (or no driver) that would spin: the driver's `Sent` (or the reopen)
+            // brings the next turn instead.
+            let net0 = n.iface.poll_at(t, &n.sockets).map(ns);
+            earliest(net0.filter(|&a| a > now || self.dev.can_transmit()));
+            earliest(n.addressing.deadline());
+        }
+        at.map(|a| a.max(now))
+    }
+
+    /// The frame devices' interfaces' addresses (`net0`'s), never `lo`'s: what
+    /// [`crate::access::may_bind`] takes as `iface_addrs`.
+    pub fn frame_addrs(&self) -> Vec<Ipv4> {
+        self.net0
+            .iter()
+            .flat_map(|n| n.iface.ip_addrs())
+            .map(|c| match c.address() {
+                smoltcp::wire::IpAddress::Ipv4(a) => a.octets(),
+            })
+            .collect()
+    }
+
+    /// Every interface, for a `Status` request.
+    pub fn status(&self, now: u64) -> StatusReply {
+        let mut interfaces = vec![Iface {
+            name: LO.to_string(),
+            mac: [0; 6],
+            up: true,
+            addr: Some(([127, 0, 0, 1], 8)),
+            gateway: None,
+            dns: Vec::new(),
+            dhcp: false,
+            lease_s: 0,
+            rx_frames: 0,
+            tx_frames: 0,
+            rx_dropped: 0,
+        }];
+        if let Some(n) = &self.net0 {
+            let applied = n.addressing.applied();
+            let c = self.dev.counters();
+            let (dhcp, lease_s) = match applied.map(|a| a.source) {
+                Some(Source::Dhcp { since, lease_s }) => {
+                    let held = now.saturating_sub(since) / NS_PER_S;
+                    (
+                        true,
+                        lease_s.saturating_sub(u32::try_from(held).unwrap_or(u32::MAX)),
+                    )
+                }
+                _ => (false, 0),
+            };
+            interfaces.push(Iface {
+                name: NET0.to_string(),
+                mac: n.mac,
+                up: self.dev.up(),
+                addr: applied.map(|a| (a.addr, a.prefix)),
+                gateway: applied.and_then(|a| a.gateway),
+                dns: applied.map(|a| a.dns.clone()).unwrap_or_default(),
+                dhcp,
+                lease_s,
+                rx_frames: c.rx_frames,
+                tx_frames: c.tx_frames,
+                rx_dropped: c.rx_dropped,
+            });
+        }
+        StatusReply { interfaces }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sumi_abi::Handle;
+    use sumi_proto::OK;
+    use sumi_proto::netdev;
+
+    use super::*;
+    use crate::conf::parse;
+    use crate::device::testing::{MAC, info_reply, last, status_reply};
+    use crate::sys::Fake;
+
+    const CONN: u64 = 7;
+    const S: u64 = NS_PER_S;
+
+    /// A stack whose `net0` came up at `now` over a fake driver.
+    fn up(conf: &str, now: u64) -> (Stack, Fake) {
+        let mut fake = Fake::default();
+        let mut stack = Stack::new(&parse(conf).unwrap(), 1, now);
+        stack.attach(&mut fake, Handle(CONN)).unwrap();
+        let (info, _, _) = last(&fake, CONN, netdev::GET_INFO);
+        let (attach, _, _) = last(&fake, CONN, netdev::ATTACH_POOL);
+        stack.driver_message(&mut fake, &info_reply(&info, true), now);
+        stack.driver_message(&mut fake, &status_reply(&attach, OK), now);
+        (stack, fake)
+    }
+
+    fn net0(stack: &Stack, now: u64) -> Iface {
+        stack.status(now).interfaces[1].clone()
+    }
+
+    /// With `dhcp fallback static`, nothing answering DHCP for 10 s applies the fallback (and
+    /// not a moment before); a lease then replaces it, and losing the lease starts the wait
+    /// again.
+    #[test]
+    fn static_fallback_after_10s() {
+        let t0 = 5 * S;
+        let (mut stack, mut fake) = up(
+            "net0 = dhcp fallback static 192.168.1.9/16 gateway 192.168.1.1 dns 192.168.1.1\n",
+            t0,
+        );
+        assert!(
+            stack
+                .take_log()
+                .contains(&"netd: net0 up, mac 52:54:00:12:34:56".to_string())
+        );
+        stack.poll(&mut fake, t0);
+        // DHCP asked (a discover went out); no address yet.
+        assert!(fake.sent.iter().any(|(c, b, _)| *c == CONN
+            && sumi_proto::header::Header::decode(b).unwrap().ordinal == netdev::TRANSMIT));
+        stack.poll(&mut fake, t0 + FALLBACK_AFTER_NS - 1);
+        assert!(stack.frame_addrs().is_empty());
+        assert_eq!(net0(&stack, t0).addr, None);
+        assert!(stack.poll_at(t0 + 1).unwrap() <= t0 + FALLBACK_AFTER_NS);
+        stack.poll(&mut fake, t0 + FALLBACK_AFTER_NS);
+        assert_eq!(stack.frame_addrs(), [[192, 168, 1, 9]]);
+        let s = net0(&stack, t0 + FALLBACK_AFTER_NS);
+        assert_eq!(s.addr, Some(([192, 168, 1, 9], 16)));
+        assert_eq!(s.gateway, Some([192, 168, 1, 1]));
+        assert_eq!(s.dns, [[192, 168, 1, 1]]);
+        assert!(!s.dhcp);
+        assert!(
+            stack.take_log().contains(
+                &"netd: net0 fallback 192.168.1.9/16 gateway 192.168.1.1 dns 192.168.1.1 \
+              (no DHCP answer in 10 s)"
+                    .to_string()
+            )
+        );
+        // DHCP answers at last: the lease replaces the fallback.
+        let t1 = t0 + 20 * S;
+        stack.take_lease(
+            Lease {
+                addr: [10, 0, 2, 15],
+                prefix: 24,
+                gateway: Some([10, 0, 2, 2]),
+                dns: vec![[10, 0, 2, 3]],
+                lease_s: 86400,
+            },
+            t1,
+        );
+        assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
+        assert_eq!(
+            stack.take_log(),
+            ["netd: net0 lease 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (86400 s)"]
+        );
+        let s = net0(&stack, t1 + 100 * S);
+        assert!(s.dhcp);
+        assert_eq!(s.lease_s, 86300);
+        // Lost: no address, and the fallback again 10 s later.
+        stack.lease_lost(t1 + S);
+        assert!(stack.frame_addrs().is_empty());
+        assert_eq!(stack.take_log(), ["netd: net0 lease lost"]);
+        stack.poll(&mut fake, t1 + S + FALLBACK_AFTER_NS - 1);
+        assert!(stack.frame_addrs().is_empty());
+        stack.poll(&mut fake, t1 + S + FALLBACK_AFTER_NS);
+        assert_eq!(stack.frame_addrs(), [[192, 168, 1, 9]]);
+    }
+
+    /// Plain `dhcp` has no fallback: no address however long DHCP is silent.
+    #[test]
+    fn dhcp_without_fallback_waits() {
+        let (mut stack, mut fake) = up("", 0);
+        stack.poll(&mut fake, 0);
+        stack.poll(&mut fake, 60 * S);
+        assert!(stack.frame_addrs().is_empty());
+        assert!(net0(&stack, 60 * S).addr.is_none());
+    }
+
+    /// A lease whose address or gateway is no host's (0/8, 127/8, 224/3) is ignored, the
+    /// address before it kept; a DNS server outside the DNS rule is left out, the rest kept.
+    #[test]
+    fn leases_outside_the_host_rule_are_ignored() {
+        let (mut stack, _fake) = up("net0 = static 10.0.2.15/24\n", 0);
+        stack.take_log();
+        let lease = |addr, gateway, dns: Vec<Ipv4>| Lease {
+            addr,
+            prefix: 8,
+            gateway,
+            dns,
+            lease_s: 60,
+        };
+        for (bad, why) in [
+            (lease([127, 0, 0, 5], None, vec![]), "not a host's address"),
+            (lease([0, 1, 2, 3], None, vec![]), "not a host's address"),
+            (lease([224, 0, 0, 1], None, vec![]), "not a host's address"),
+            (
+                lease([255, 255, 255, 255], None, vec![]),
+                "not a host's address",
+            ),
+            (
+                lease([10, 0, 0, 9], Some([127, 0, 0, 1]), vec![]),
+                "the gateway is not a host's address",
+            ),
+            (
+                lease([10, 0, 0, 9], Some([0, 0, 0, 0]), vec![]),
+                "the gateway is not a host's address",
+            ),
+            (
+                lease([10, 0, 0, 9], Some([239, 1, 1, 1]), vec![]),
+                "the gateway is not a host's address",
+            ),
+        ] {
+            let offered = format!("{}/8", dotted(bad.addr));
+            stack.take_lease(bad, 0);
+            assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
+            assert_eq!(
+                stack.take_log(),
+                [format!("netd: net0 lease {offered} ignored: {why}")]
+            );
+        }
+        stack.take_lease(
+            lease(
+                [10, 0, 0, 9],
+                Some([10, 0, 0, 1]),
+                vec![
+                    [0, 0, 0, 1],
+                    [10, 0, 0, 1],
+                    [224, 0, 0, 251],
+                    [127, 0, 0, 53],
+                ],
+            ),
+            0,
+        );
+        assert_eq!(stack.frame_addrs(), [[10, 0, 0, 9]]);
+        assert_eq!(net0(&stack, 0).dns, [[10, 0, 0, 1], [127, 0, 0, 53]]);
+        assert_eq!(
+            stack.take_log(),
+            [
+                "netd: net0 lease: DNS server 0.0.0.1 ignored",
+                "netd: net0 lease: DNS server 224.0.0.251 ignored",
+                "netd: net0 lease 10.0.0.9/8 gateway 10.0.0.1 dns 10.0.0.1 127.0.0.53 (60 s)",
+            ]
+        );
+    }
+
+    /// `frame_addrs` is the frame devices' addresses: never `lo`'s 127.0.0.1, which `status`
+    /// still shows; nothing without a device.
+    #[test]
+    fn frame_addrs_leave_out_lo() {
+        let stack = Stack::new(&parse("").unwrap(), 1, 0);
+        assert!(stack.frame_addrs().is_empty());
+        let s = stack.status(0);
+        assert_eq!(s.interfaces.len(), 1);
+        assert_eq!(s.interfaces[0].name, "lo");
+        assert_eq!(s.interfaces[0].addr, Some(([127, 0, 0, 1], 8)));
+        let (stack, _fake) = up("net0 = static 10.0.2.15/24 gateway 10.0.2.2\n", 0);
+        assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
+        let s = net0(&stack, 0);
+        assert_eq!(s.name, "net0");
+        assert_eq!(s.mac, MAC);
+        assert!(s.up);
+        assert_eq!(s.addr, Some(([10, 0, 2, 15], 24)));
+        assert!(!s.dhcp);
+    }
+
+    /// A driver restart keeps `net0`, its addresses and its socket set (NET7); the device
+    /// alone starts over on the new connection.
+    #[test]
+    fn driver_restart_keeps_net0() {
+        let (mut stack, mut fake) = up("net0 = static 10.0.2.15/24\n", 0);
+        stack.driver_gone(&mut fake);
+        assert_eq!(
+            stack.take_log(),
+            [
+                "netd: net0 up, mac 52:54:00:12:34:56",
+                "netd: net0 static 10.0.2.15/24",
+                "netd: driver gone; reopening /dev/net0"
+            ]
+        );
+        assert!(!net0(&stack, 0).up);
+        assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
+        stack.poll(&mut fake, S);
+        stack.attach(&mut fake, Handle(CONN + 1)).unwrap();
+        let (info, _, _) = last(&fake, CONN + 1, netdev::GET_INFO);
+        let (attach, _, _) = last(&fake, CONN + 1, netdev::ATTACH_POOL);
+        stack.driver_message(&mut fake, &info_reply(&info, true), S);
+        stack.driver_message(&mut fake, &status_reply(&attach, OK), S);
+        assert!(net0(&stack, S).up);
+        assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
+        assert_eq!(stack.driver(), Some(Handle(CONN + 1)));
+    }
+}

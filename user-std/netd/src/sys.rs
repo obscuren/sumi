@@ -18,8 +18,16 @@ pub trait Sys {
     fn channel_write(&mut self, h: Handle, bytes: &[u8], handles: &[Handle]) -> Result<(), Error>;
     /// Closes `h`.
     fn close(&mut self, h: Handle);
-    /// The frame pool's bytes (the memory object lent to the driver, mapped by `netd`).
-    fn pool(&mut self) -> &mut [u8];
+    /// Makes a frame pool of `bytes` bytes: a fresh memory object, returned as `netd`'s own
+    /// handle (`READ | WRITE`) and a duplicate to lend to the driver (`READ | WRITE |
+    /// TRANSFER`). The pool is read and written through [`Sys::pool_read`] and
+    /// [`Sys::pool_write`], never mapped: closing `netd`'s handle after the driver is gone
+    /// leaves it nothing of the old pool (spec §5.1, "Restart").
+    fn pool_create(&mut self, bytes: u64) -> Result<(Handle, Handle), Error>;
+    /// Reads `buf.len()` bytes of the pool `pool` at `at`.
+    fn pool_read(&mut self, pool: Handle, at: u64, buf: &mut [u8]) -> Result<(), Error>;
+    /// Writes `bytes` into the pool `pool` at `at`.
+    fn pool_write(&mut self, pool: Handle, at: u64, bytes: &[u8]) -> Result<(), Error>;
     /// Monotonic nanoseconds.
     fn now(&self) -> u64;
 }
@@ -39,8 +47,14 @@ pub struct Fake {
     pub sent: Vec<(u64, Vec<u8>, Vec<u64>)>,
     /// Handles closed, in order.
     pub closed: Vec<u64>,
-    /// The frame pool.
-    pub pool: Vec<u8>,
+    /// The pools made, by `netd`'s handle: their bytes. A closed handle's pool is gone.
+    pub pools: HashMap<u64, Vec<u8>>,
+    /// Every pool made, in order: `netd`'s handle and the lent duplicate.
+    pub pools_made: Vec<(u64, u64)>,
+    /// Every pool access, in order: the handle read or written.
+    pub pool_access: Vec<u64>,
+    /// The next handle number [`Sys::pool_create`] gives (from 1000 when 0).
+    pub next_handle: u64,
     /// The clock.
     pub now: u64,
 }
@@ -88,10 +102,38 @@ impl Sys for Fake {
 
     fn close(&mut self, h: Handle) {
         self.closed.push(h.0);
+        self.pools.remove(&h.0);
     }
 
-    fn pool(&mut self) -> &mut [u8] {
-        &mut self.pool
+    fn pool_create(&mut self, bytes: u64) -> Result<(Handle, Handle), Error> {
+        let size = usize::try_from(bytes).map_err(|_| Error::NoMemory)?;
+        let own = self.next_handle.max(1000);
+        self.next_handle = own + 2;
+        self.pools.insert(own, vec![0; size]);
+        self.pools_made.push((own, own + 1));
+        Ok((Handle(own), Handle(own + 1)))
+    }
+
+    fn pool_read(&mut self, pool: Handle, at: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.pool_access.push(pool.0);
+        let bytes = self.pools.get(&pool.0).ok_or(Error::BadHandle)?;
+        let at = usize::try_from(at).map_err(|_| Error::Invalid)?;
+        let src = bytes
+            .get(at..at.saturating_add(buf.len()))
+            .ok_or(Error::Invalid)?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn pool_write(&mut self, pool: Handle, at: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.pool_access.push(pool.0);
+        let held = self.pools.get_mut(&pool.0).ok_or(Error::BadHandle)?;
+        let at = usize::try_from(at).map_err(|_| Error::Invalid)?;
+        let dst = held
+            .get_mut(at..at.saturating_add(bytes.len()))
+            .ok_or(Error::Invalid)?;
+        dst.copy_from_slice(bytes);
+        Ok(())
     }
 
     fn now(&self) -> u64 {

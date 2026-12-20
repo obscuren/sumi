@@ -2161,8 +2161,10 @@ the network device.
 `crates/sumi-config/src/lib.rs`; `Nic::open` in `crates/sumi-netdev`.
 *Checked by* — `only_netd_keeps_dev_net0`, `raw_net_only_without_netd`,
 `dev_keep_needs_raw_net_even_without_netd`,
-`shipped_views_keep_no_raw_disk` (which also checks `raw_net` and that
-no configuration has `netd` yet) and `second_client_is_busy`.
+`shipped_views_keep_no_raw_disk` (which also checks `raw_net`, and that
+only the configurations with a second stage have `netd`, which keeps the
+device), `netd_is_configured`, `netd_may_keep_net0_optionally` and
+`second_client_is_busy`.
 *Status* — **tested** (the configuration rule and the single client).
 
 **NET2. The network card is untrusted input to its driver.** `virtio-net`
@@ -2213,6 +2215,37 @@ in `crates/sumi-netdev/src/lib.rs`, `SplitQueue::reset` in
 `reset_starts_over_as_new`.
 *Status* — **tested** on the host; the guest check (`netraw`'s reopen and
 restart steps) runs once the owner clears it.
+
+**NET7. A driver restart keeps TCP connections; a `netd` restart resets
+every socket.** When `/dev/net0`'s connection closes (the driver crashed
+or was restarted), `netd` closes its handle to the frame pool at once
+and forgets every slot: it never reads, writes or lends that pool again,
+since the dead driver's device may still write into the slots it held
+until its DMA object's quarantine ends (X9, D2), and the pool is never
+mapped, so closing the handle leaves `netd` nothing of it. It opens the
+node again every 200 ms and lends the next driver a fresh pool (a pool
+answered `BUSY`, the old DMA object not gone yet, is given up for
+another fresh one after 100 ms). The interfaces, their addresses and
+every smoltcp socket stay, so TCP retransmits what was lost in between
+and connections go on. If `netd` itself ends, every socket's control
+channel and streams are peer-closed, which a client reads as a reset
+(milestone 2 Task 4's `netd_gone_is_reset`); its supervisor starts it
+again, and the driver lets the new instance in once the old connection
+is gone. `netd`'s view keeps `/dev/net0` as an optional keep (the one
+`ns_optional` outside the rescue stage, for `netd` and that path alone):
+on a machine without a card it starts after the keep wait without the
+device and serves `lo` alone.
+
+*Where* — `NetDevice::gone` and `NetDevice::open` in
+`user-std/netd/src/device.rs`, `Stack::driver_gone` in
+`user-std/netd/src/iface.rs`, the reopen in `user-std/netd/src/program.rs`;
+`net_device_optional` in `crates/sumi-config/src/lib.rs`.
+*Checked by* — `driver_restart_takes_a_fresh_pool`,
+`driver_restart_keeps_net0`, `netd_may_keep_net0_optionally`,
+`ns_optional_elsewhere_is_still_refused`.
+*Status* — **tested** on the host (the device and the interfaces); the
+guest check's restart step (milestone 2 Task 10) runs once the owner
+clears a guest run. The `netd` restart half has no guest step yet.
 
 ## Trust assumptions
 

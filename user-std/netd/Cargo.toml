@@ -7,13 +7,32 @@ publish = false
 
 # The network service (phase 11 networking spec §5.2): smoltcp, the interfaces, DHCP and the
 # socket protocol on `/svc/net`. Its decisions (the configuration, the per-app limits,
-# ephemeral ports, the UDP peer sets, who may bind where, and which stream ends it accepts) are
-# a library with no system calls, host-tested; the program (milestone 2 Task 6) runs them on
-# Sumi over the `sys::Sys` seam.
+# ephemeral ports, the UDP peer sets, who may bind where, and which stream ends it accepts),
+# the frame device and the interfaces are a library with no system calls, host-tested over
+# the `sys::Sys` seam; the program (`src/main.rs`, `src/program.rs`) runs them on Sumi.
 
 [lib]
 path = "src/lib.rs"
 
+[[bin]]
+name = "netd"
+path = "src/main.rs"
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-proto = { path = "../../crates/sumi-proto" }
+# Vendored byte for byte (invariant T10, `third_party/smoltcp/SUMI.md`): IPv4 only, no logging.
+smoltcp = { path = "../../third_party/smoltcp", default-features = false, features = [
+    "alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4",
+    "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4",
+] }
+
+# The system calls and the server: only on Sumi (the library is host-tested).
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

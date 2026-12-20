@@ -1,0 +1,41 @@
+//! `netd`, the network service (phase 11 networking spec §5.2; milestone 2 plan, Task 6). `init`
+//! starts it in the second stage, after `accountd` and before `privd` (whose view must find
+//! `/admin/net` published), with a view of `/boot`, `/etc` and `/dev/net0`, the last an
+//! optional keep: a machine without a network card starts it after the keep wait without one.
+//!
+//! 1. Reads `/etc/net.conf` (`netd::conf`). With no file, `net0` uses DHCP; a file that is
+//!    refused is logged with its line and `net0` uses DHCP too.
+//! 2. Opens `/dev/net0` (waiting up to 2 s for it, should the driver be restarting) and starts
+//!    the frame protocol (`netd::device`): `GetInfo`, a fresh pool lent with `AttachPool`, the
+//!    receive slots posted. Without the node it logs `netd: no network device` once and serves
+//!    `lo` alone; a `Configure { net0, Up }` on `/admin/net` then exits it (code 7) so that its
+//!    `restart = always` starts it again with the card (the plan's recovery).
+//! 3. Serves `/svc/net` (an open of `""` on `outgoing`: `Status`; sockets come with Task 7) and
+//!    `/admin/net` (the node `admin`, opened by its supervisor alone; grants, configuration
+//!    and the socket list come with Task 8).
+//! 4. One port loop (`program`): the driver's connection, a timer for smoltcp's next deadline
+//!    and the device's and the fallback's waits, the lifecycle channel (`STOP`), and the
+//!    server. Each turn reads the driver's messages into the device, polls the interfaces
+//!    (`netd::iface`) and sends what waits. When the driver's connection closes, the device
+//!    lets go of the pool at once and the node is opened again every 200 ms; `net0` keeps its
+//!    sockets and addresses (invariant NET7).
+//!
+//! Logs: `netd: net0 up, mac <mac>`; `netd: net0 lease <addr>/<n> gateway <g> dns <d> (<n> s)`;
+//! `netd: net0 lease lost`; `netd: driver gone; reopening /dev/net0`.
+//!
+//! Exit codes: 0 a `STOP`; 1 a bootstrap handle is missing; 3 no port, timer or server; 4 the
+//! port failed; 7 `net0` was asked up while `netd` has no device (to be started again).
+
+#[cfg(target_os = "sumi")]
+mod program;
+
+#[cfg(target_os = "sumi")]
+fn main() -> std::process::ExitCode {
+    program::main()
+}
+
+/// `netd` runs only on Sumi; on the host its library is what is tested.
+#[cfg(not(target_os = "sumi"))]
+fn main() {
+    eprintln!("netd runs on Sumi");
+}

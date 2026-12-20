@@ -1233,6 +1233,7 @@ fn shipped_configs_load() {
             "logscreen",
             "kurafsd",
             "accountd",
+            "netd",
             "ramfsd",
             "logind",
             "privd",
@@ -1607,6 +1608,7 @@ fn accountd_is_configured() {
             "logscreen",
             "kurafsd",
             "accountd",
+            "netd",
             "ramfsd",
             "logind",
             "privd",
@@ -1786,6 +1788,9 @@ fn kurafsd_is_configured() {
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
         assert!(at("devd") < at("kurafsd"));
         assert!(at("kurafsd") < at("accountd") && at("accountd") < at("ramfsd"));
+        // `netd` keeps Kura's /etc, and `privd`'s view must find /admin/net bound.
+        assert!(at("kurafsd") < at("netd") && at("accountd") < at("netd"));
+        assert!(at("netd") < at("privd"));
         let r = config.nodes.iter().find(|n| n.name == "ramfsd").unwrap();
         assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
         for path in [
@@ -3830,15 +3835,103 @@ fn dev_keep_needs_raw_net_even_without_netd() {
     fails(load(&dev_net0), 4, "network device");
 }
 
+/// Phase 11 milestone 2 (Task 6): `netd` may name exactly [`RAW_NET`] as `ns_optional`, in
+/// one stage or in the second, so a machine without a network card starts it after the keep
+/// wait; the path is still a keep of `ns`, so NET1 still refuses any other view keeping it.
+#[test]
+fn netd_may_keep_net0_optionally() {
+    let one = "[service netd]\nparent = init\nprogram = /boot/bin/netd\nns = /boot /dev/net0\n\
+               ns_optional = /dev/net0\n";
+    let config = load(one).unwrap();
+    assert_eq!(config.nodes[0].ns_optional, [RAW_NET]);
+    assert_eq!(config.nodes[0].view_keeps(), ["/boot", RAW_NET]);
+    let second = "[service netd]\nparent = init\nprogram = /sys/services/netd\n\
+                  ns = /boot /etc /dev/net0\nns_optional = /dev/net0\n";
+    let (_, second) = two_stage(SHIPPED_FIRST, second).unwrap();
+    assert_eq!(second.nodes[0].ns_optional, [RAW_NET]);
+    // NET1 is unchanged: another view keeping the device is refused.
+    fails(
+        load(&format!("{one}\n{}", keeper("other", "/boot /dev/net0"))),
+        10,
+        "network device",
+    );
+}
+
+/// The allowance is that one case alone: another node naming `/dev/net0`, or `netd` naming
+/// any other path (with or beside the device), is still refused outside the rescue stage, in
+/// one stage and in the second; and the path must be one of `ns`.
+#[test]
+fn ns_optional_elsewhere_is_still_refused() {
+    let svc = |name: &str, ns: &str, optional: &str| {
+        format!(
+            "[service {name}]\nparent = init\nprogram = /boot/bin/{name}\nns = {ns}\n\
+             ns_optional = {optional}\n"
+        )
+    };
+    let alone = "ns_optional is for the rescue stage alone";
+    for text in [
+        svc("other", "/boot /dev/net0", "/dev/net0"),
+        svc("netd", "/boot /etc /dev/net0", "/etc"),
+        svc("netd", "/boot /etc /dev/net0", "/etc /dev/net0"),
+        svc("netd", "/boot /dev/rtc0 /dev/net0", "/dev/rtc0"),
+    ] {
+        fails(load(&text), 5, alone);
+    }
+    let second = svc("other", "/boot /dev/net0", "/dev/net0").replace("/boot/bin/", "/sys/services/");
+    let e = two_stage(SHIPPED_FIRST, &second).unwrap_err();
+    assert!(e.reason.contains(alone), "{e:?}");
+    let e = parse(&svc("netd", "/boot", "/dev/net0")).unwrap_err();
+    assert!(e.reason.contains("is not one of ns"), "{e:?}");
+}
+
+/// Phase 11 milestone 2 (Task 6): `netd` in the shipped and test second stages, as the plan
+/// gives it: from `/sys/services`, restarted always, its view `/boot`, `/etc` and the network
+/// device (optional), publishing `/svc/net` and `/admin/net`.
+#[test]
+fn netd_is_configured() {
+    for config in [shipped_normal(), shipped_login(), whole(DESKTOP_CONFIG)] {
+        let n = config.nodes.iter().find(|n| n.name == NET_HOLDER).unwrap();
+        assert_eq!(n.parent.as_deref(), Some(ROOT));
+        assert_eq!(n.program.as_deref(), Some("/sys/services/netd"));
+        assert_eq!(n.restart, Restart::Always);
+        assert!(n.grants.is_empty());
+        assert_eq!(n.ns, ["/boot", "/etc", RAW_NET]);
+        assert_eq!(n.ns_optional, [RAW_NET]);
+        assert_eq!(
+            n.publish,
+            [
+                (String::new(), "/svc/net".to_string()),
+                ("admin".to_string(), "/admin/net".to_string())
+            ]
+        );
+        assert_eq!(n.limits.frames, Some(Amount::Exact(12288)));
+        assert_eq!(n.limits.reserve_frames, Some(Amount::Exact(2048)));
+        assert_eq!(n.limits.reserve_kernel_bytes, Some(Amount::Exact(1 << 20)));
+        // NET1: no other view keeps the device.
+        for other in config.nodes.iter().filter(|o| o.name != NET_HOLDER) {
+            assert!(
+                !other
+                    .view_keeps()
+                    .iter()
+                    .any(|k| inside(RAW_NET, k) || inside(k, RAW_NET)),
+                "{}",
+                other.name
+            );
+        }
+    }
+}
+
 /// R81 (R85), P11: every shipped and test configuration checks, and the `/dev` keeps are the
 /// stage 4 table: `dispd` the keyboard, the mouse and the clock, `kurafsd` the disk and the
-/// clock, `ramfsd`, `logind` and `privd` the clock; only the services boot's `tests`,
+/// clock, `netd` the network device (phase 11, NET1), `ramfsd`, `logind` and `privd` the clock; only the services boot's `tests`,
 /// `devdemo` and `selftest` keep `/dev` whole, with `raw_disk = yes`, in a configuration
 /// without `kurafsd`.
 #[test]
 fn shipped_views_keep_no_raw_disk() {
     let dispd = ("dispd", vec!["/dev/kbd0", "/dev/mouse0", "/dev/rtc0"]);
     let kurafsd = ("kurafsd", vec!["/dev/blk0", "/dev/rtc0"]);
+    // Phase 11 milestone 2 (Task 6): the network service, in the second stages.
+    let net0 = ("netd", vec!["/dev/net0"]);
     let clock = |name| (name, vec!["/dev/rtc0"]);
     let dev_whole = |name| (name, vec!["/dev"]);
     for (name, text, want, raw) in [
@@ -3848,6 +3941,7 @@ fn shipped_views_keep_no_raw_disk() {
             vec![
                 dispd.clone(),
                 kurafsd.clone(),
+                net0.clone(),
                 clock("ramfsd"),
                 clock("logind"),
                 clock("privd"),
@@ -3878,6 +3972,7 @@ fn shipped_views_keep_no_raw_disk() {
             vec![
                 dispd.clone(),
                 kurafsd.clone(),
+                net0.clone(),
                 clock("ramfsd"),
                 clock("logind"),
                 clock("privd"),
@@ -3914,7 +4009,8 @@ fn shipped_views_keep_no_raw_disk() {
             .collect();
         assert_eq!(got_raw, raw, "{name}");
         // NET1: the same nodes say `raw_net = yes` (their `/dev` holds the network device), and
-        // no configuration has a `netd` yet (phase 11 milestone 2).
+        // only the configurations with a second stage have a `netd` (phase 11 milestone 2,
+        // Task 6), never one with a `raw_net` node.
         let got_raw_net: Vec<&str> = config
             .nodes
             .iter()
@@ -3922,7 +4018,11 @@ fn shipped_views_keep_no_raw_disk() {
             .map(|n| n.name.as_str())
             .collect();
         assert_eq!(got_raw_net, raw, "{name}");
-        assert!(!config.nodes.iter().any(|n| n.name == NET_HOLDER), "{name}");
+        assert_eq!(
+            config.nodes.iter().any(|n| n.name == NET_HOLDER),
+            name == "services.conf" || name == "login.conf",
+            "{name}"
+        );
         assert_eq!(
             config.nodes.iter().any(|n| n.name == DISK_HOLDER),
             raw.is_empty() && name != "consoles.conf",
@@ -4151,7 +4251,7 @@ fn shipped_two_stages_check() {
         let (first, second) = two_stage(first, second).unwrap();
         assert!(first.publishes(SYS));
         assert_eq!(names(&first), ["devd", "dispd", "logscreen", "kurafsd"]);
-        let mut want_roots = vec!["accountd", "ramfsd", "logind", "privd", "consoles"];
+        let mut want_roots = vec!["accountd", "netd", "ramfsd", "logind", "privd", "consoles"];
         want_roots.extend(extra);
         assert_eq!(roots(&second), want_roots);
         assert_eq!(
@@ -4164,7 +4264,7 @@ fn shipped_two_stages_check() {
         for node in &second.nodes {
             let program = node.program.as_deref();
             match node.name.as_str() {
-                "accountd" | "ramfsd" | "logind" | "privd" => assert_eq!(
+                "accountd" | "netd" | "ramfsd" | "logind" | "privd" => assert_eq!(
                     program,
                     Some(format!("/sys/services/{}", node.name).as_str())
                 ),
