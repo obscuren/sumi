@@ -102,6 +102,12 @@ fn classify_every_variant() {
             NoPool::Open(OpenError::Ineligible),
             stopped(StopCause::NoSafeRoot),
         ),
+        // Only a read-write open gives it, and `next_step` opens read-only instead; were it
+        // ever classified (a read-only open broke its contract), the service failed.
+        (
+            NoPool::Open(OpenError::ReadOnly),
+            stopped(StopCause::Failed),
+        ),
         (NoPool::Open(damaged(0)), stopped(StopCause::Damaged)),
         (
             NoPool::Open(damaged(GUARDS[0])),
@@ -299,4 +305,18 @@ fn only_a_record_without_a_default_stops_before_the_open() {
     let stop = classify(NoPool::NoSystem);
     assert_eq!(stop, stopped(StopCause::NoDefaultSystem));
     assert_eq!(next_step(NoPool::NoSystem, 1), Step::Give(stop));
+}
+
+/// A sound pool that refuses writable admission (KuraFS Stage 6 quarantine: a full ledger, an
+/// exhausted generation or no room for the next commit) is opened again read-only, whatever
+/// the count, instead of being reported damaged; the owner's choice of 2026-12-20.
+#[test]
+fn a_pool_that_refuses_writers_is_opened_read_only() {
+    let why = NoPool::Open(OpenError::ReadOnly);
+    assert!(!transient(why));
+    for tries in [1, OPEN_TRIES, OPEN_TRIES + 1] {
+        assert_eq!(next_step(why, tries), Step::ReadOnly, "{tries}");
+    }
+    // Not at a guard: `opened` keeps it the open's own error.
+    assert_eq!(opened(OpenError::ReadOnly, GUARDS, Replay::Ran), why);
 }

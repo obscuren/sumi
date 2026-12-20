@@ -64,6 +64,10 @@ pub enum Step {
     Retry(u64),
     /// Stays up without a pool and reports this (`NoPool` or `Stopped`).
     Give(StorageReport),
+    /// Opens again from the start, read-only, once: the pool is sound but refuses writable
+    /// admission (`OpenError::ReadOnly`, KuraFS Stage 6 quarantine), so it is served
+    /// `Mounted(ReadOnly)` rather than reported damaged (owner's choice, 2026-12-20).
+    ReadOnly,
 }
 
 /// What a start that did not open a pool reports (6J-4a; the classes line up with
@@ -102,6 +106,9 @@ pub fn classify(why: NoPool) -> StorageReport {
         NoPool::Open(OpenError::NoSuchRoot | OpenError::Ineligible) => {
             Stopped(StopCause::NoSafeRoot)
         }
+        // Only a read-write open gives it, and [`next_step`] opens read-only instead; a
+        // read-only open never gives it. Were it classified anyway, the service failed.
+        NoPool::Open(OpenError::ReadOnly) => Stopped(StopCause::Failed),
         NoPool::Guard(replay) => Stopped(guard_cause(replay)),
         NoPool::Replay(Error::Disk(_)) => Stopped(StopCause::Unreadable),
         NoPool::Replay(_) => Stopped(StopCause::AmbiguousGuard),
@@ -153,11 +160,13 @@ pub fn transient(why: NoPool) -> bool {
 }
 
 /// What the start does after its `tries`-th failed open (from 1), which failed with `why`:
-/// tries again after [`RETRY_FIRST_NS`], doubled after each try, while `why` is
-/// [`transient`] and fewer than [`OPEN_TRIES`] were made; else stays up and reports
-/// [`classify`]'s answer.
+/// opens read-only ([`Step::ReadOnly`]) a pool that refuses only writable admission; tries
+/// again after [`RETRY_FIRST_NS`], doubled after each try, while `why` is [`transient`] and
+/// fewer than [`OPEN_TRIES`] were made; else stays up and reports [`classify`]'s answer.
 pub fn next_step(why: NoPool, tries: u32) -> Step {
-    if transient(why) && tries < OPEN_TRIES {
+    if why == NoPool::Open(OpenError::ReadOnly) {
+        Step::ReadOnly
+    } else if transient(why) && tries < OPEN_TRIES {
         Step::Retry(RETRY_FIRST_NS << tries.saturating_sub(1))
     } else {
         Step::Give(classify(why))

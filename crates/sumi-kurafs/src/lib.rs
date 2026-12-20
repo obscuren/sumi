@@ -229,6 +229,11 @@ pub enum OpenError {
     /// volume (stage 6L-2), or any writable rewind of a fresh installation
     /// that has no first administrator yet (6M-3). Nothing written.
     Ineligible,
+    /// A sound pool that refuses writable admission and opens only read-only (Stage 6
+    /// quarantine): its ledger is full or its generation exhausted, or the excluded ranges
+    /// leave no room for the next commit. Only a `ReadWrite` open or rewind gives it, before
+    /// anything is written; the same pool opens in `ReadOnly`, which never gives it.
+    ReadOnly,
 }
 
 impl core::fmt::Display for OpenError {
@@ -250,6 +255,10 @@ impl core::fmt::Display for OpenError {
                 "the root is older than provisioning completion, or lacks the default system \
                  volume, or the installation has no first administrator yet, and cannot be \
                  rewound to",
+            ),
+            OpenError::ReadOnly => f.write_str(
+                "the pool's quarantine leaves no room to write (a full ledger, an exhausted \
+                 generation or no space for the next commit); it opens only read-only",
             ),
         }
     }

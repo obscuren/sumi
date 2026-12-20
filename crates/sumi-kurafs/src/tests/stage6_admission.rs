@@ -123,7 +123,7 @@ fn interrupted_ledger_publication_stops_rewind_until_both_copies_agree() {
 #[test]
 fn exhausted_exclusions_or_generation_never_admit_writers() {
     let mut p = fresh();
-    p.commit(2).unwrap();
+    let latest = p.commit(2).unwrap();
     let mut d = p.into_disk();
     for (generation, count) in [(u64::MAX, 0), (2, crate::format::ledger::CAPACITY)] {
         let q = Ledger {
@@ -143,8 +143,76 @@ fn exhausted_exclusions_or_generation_never_admit_writers() {
             d.flush().unwrap();
         }
         rejects_writes(&mut d);
+        // The pool is intact: the refusal says it opens only read-only, not
+        // that it is damaged, and the read-only open it points to works.
+        d.start_attempts();
+        assert_eq!(
+            Pool::open(&mut d, Mode::ReadWrite).err(),
+            Some(OpenError::ReadOnly)
+        );
+        assert_eq!(
+            Pool::open_at(&mut d, latest, Mode::ReadWrite).err(),
+            Some(OpenError::ReadOnly)
+        );
+        only_reads(&mut d);
         Pool::open(&mut d, Mode::ReadOnly).unwrap();
     }
+}
+
+#[test]
+fn a_quarantine_without_commit_room_opens_read_only() {
+    let mut p = fresh();
+    let latest = p.commit(2).unwrap();
+    // One bad block in each chunk retires it for placement, and the free
+    // extents leave nowhere for a successor: the next commit has no room.
+    let mut ranges: Vec<(u64, u64)> = p
+        .store
+        .chunks()
+        .iter()
+        .flat_map(|c| c.used_stripes().iter().map(|&s| (s, 1)))
+        .chain(
+            p.store
+                .chunks()
+                .free_extents()
+                .into_iter()
+                .map(|(start, end)| (start, end - start)),
+        )
+        .collect();
+    ranges.sort_unstable();
+    let ledger = Ledger {
+        generation: 2,
+        exclusions: ranges
+            .into_iter()
+            .enumerate()
+            .map(|(i, (start, blocks))| Exclusion {
+                start,
+                blocks,
+                incident: i as u64 + 1,
+                occurrences: 2,
+                reason: Reason::Io,
+            })
+            .collect(),
+    };
+    assert!(!ledger.exhausted());
+    let mut d = p.into_disk();
+    for at in DEVICE.pages().unwrap() {
+        d.write(at * PAGE, &ledger.encode(DEVICE, at).unwrap())
+            .unwrap();
+        d.flush().unwrap();
+    }
+    d.start_attempts();
+    assert_eq!(
+        Pool::open(&mut d, Mode::ReadWrite).err(),
+        Some(OpenError::ReadOnly)
+    );
+    assert_eq!(
+        Pool::open_at(&mut d, latest, Mode::ReadWrite).err(),
+        Some(OpenError::ReadOnly)
+    );
+    only_reads(&mut d);
+    let view = Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    assert!(!view.store.space().publication_room());
+    assert_eq!(view.last_commit(), latest);
 }
 
 #[test]

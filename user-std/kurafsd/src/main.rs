@@ -23,6 +23,11 @@
 //!    opens it with `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
 //!    its last commit (read-only with the test argument `mount_read_only`): `pool on blk0 at
 //!    commit {n}`. A read-write start first runs the purge guard replay (`purge::resume`).
+//!    A sound pool that refuses writable admission (`OpenError::ReadOnly`: its quarantine
+//!    ledger is full or its generation exhausted, or the excluded ranges leave no room for the
+//!    next commit) is opened again read-only, once (`decide::Step::ReadOnly`; owner's choice
+//!    2026-12-20): it logs `blk0: {why}; opening it read-only`, then `pool on blk0 at commit
+//!    {n}, read-only`, and reports `Mounted(ReadOnly)` instead of a damaged pool.
 //!    A start that gives no pool stays up without one, in one of two states served alike
 //!    (6J-4a; `decide::classify`, `report.rs`): it answers every open below its nodes and
 //!    every request `IO` (`conn::NoPool`; its supervisor's publish opens are accepted, so

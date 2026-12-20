@@ -498,6 +498,16 @@ fn open_damaged(addr: u64) -> OpenError {
     })
 }
 
+/// [`open_err`] for a step of a writable open that refuses with `ReadOnly` only because the
+/// quarantine ledger stops writable admission ([`read_ledger`]): the pool is sound and opens
+/// read-only, so the refusal says so instead of reporting damage.
+fn admission_err(e: Error) -> OpenError {
+    match e {
+        Error::ReadOnly => OpenError::ReadOnly,
+        e => open_err(e),
+    }
+}
+
 /// An error met while opening, as the open's error.
 fn open_err(e: Error) -> OpenError {
     match e {
@@ -808,7 +818,7 @@ impl<D: Disk> Pool<D> {
                 return Err(open_damaged(0));
             }
             let device = found.common_device.ok_or(open_damaged(0))?;
-            map.set_ledger(read_ledger(&mut disk, &label, device, mode).map_err(open_err)?);
+            map.set_ledger(read_ledger(&mut disk, &label, device, mode).map_err(admission_err)?);
             let selected = install::read_install(&mut disk, &label)?;
             // A boundary past every root contradicts the ring: fail closed.
             if let Some(boundary) = selected.record.provisioned
@@ -905,8 +915,9 @@ impl<D: Disk> Pool<D> {
         let mut rebuilt = None;
         let publication_room = pool.store.space().publication_room();
         if mode == Mode::ReadWrite {
+            // Sound but full: a read-only open of the same pool still works.
             if !publication_room {
-                return Err(open_damaged(0));
+                return Err(OpenError::ReadOnly);
             }
             rebuilt = pool
                 .validate_ownership_before_write(&found.slots, &unreadable)

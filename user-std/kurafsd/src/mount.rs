@@ -20,7 +20,7 @@ use sumi_rt::{Handle, deadline_after, debug_format, debug_write, handle_close, n
 
 use crate::admins::Admins;
 use crate::blk::{BlkDisk, Channel, NORMAL_BLK_FLAGS, RESCUE_BLK_FLAGS, open_blk0};
-use crate::decide::{NoPool, OPEN_TRIES, Replay, Step, before_open, next_step, opened};
+use crate::decide::{NoPool, OPEN_TRIES, Replay, Step, before_open, classify, next_step, opened};
 use crate::rescue::{RescueDisk, Served, open_read_only};
 
 const SECOND: u64 = 1_000_000_000;
@@ -88,15 +88,17 @@ pub fn read_clock(log: Handle) {
 
 /// The pool, in `Fs`, read-only when `read_only` (the test argument), with its line logged;
 /// else the report of the start that gave none, its cause logged once (crate docs, item 1). A
-/// transient failure is tried again a bounded number of times first (`decide::next_step`). A
+/// transient failure is tried again a bounded number of times first (`decide::next_step`),
+/// and a sound pool that refuses writable admission is opened read-only instead. A
 /// read-only mount keeps its findings in memory only (crate docs).
 pub fn mount(log: Handle, read_only: bool) -> Result<Fs<PoolDisk>, StorageReport> {
-    let mode = if read_only {
-        Mode::ReadOnly
-    } else {
-        Mode::ReadWrite
-    };
-    let pool = open_with_retries(log, UNTIL_RESCUE, || open_disk_pool(mode))?;
+    let pool = open_with_retries(log, UNTIL_RESCUE, |fallback| {
+        open_disk_pool(if read_only || fallback {
+            Mode::ReadOnly
+        } else {
+            Mode::ReadWrite
+        })
+    })?;
     let n = pool.last_commit();
     let ro = if pool.mode() == Mode::ReadOnly {
         ", read-only"
@@ -119,15 +121,18 @@ pub fn mount(log: Handle, read_only: bool) -> Result<Fs<PoolDisk>, StorageReport
 
 /// What `open` gives, tried again a bounded number of times while it fails transiently
 /// (`decide::next_step`); else the report of the start that gave no pool, its cause logged
-/// once, the line ending with `until`.
+/// once, the line ending with `until`. `open`'s argument is whether it must open read-only:
+/// false at first, true from the one fallback `Step::ReadOnly` asks for (logged), after which
+/// the tries count afresh.
 fn open_with_retries<P>(
     log: Handle,
     until: &str,
-    mut open: impl FnMut() -> Result<P, (NoPool, String)>,
+    mut open: impl FnMut(bool) -> Result<P, (NoPool, String)>,
 ) -> Result<P, StorageReport> {
     let mut tries = 0;
+    let mut fallback = false;
     loop {
-        let (no, why) = match open() {
+        let (no, why) = match open(fallback) {
             Ok(pool) => return Ok(pool),
             Err(failed) => failed,
         };
@@ -137,6 +142,14 @@ fn open_with_retries<P>(
                 sumi_rt::supervise::sleep(ns);
                 continue;
             }
+            Step::ReadOnly if !fallback => {
+                let _ = debug_format(log, format_args!("blk0: {why}; opening it read-only"));
+                fallback = true;
+                tries = 0;
+                continue;
+            }
+            // A read-only open never refuses writers; if one did, report it, never loop.
+            Step::ReadOnly => classify(no),
             Step::Give(report) => report,
         };
         match report {
@@ -165,7 +178,8 @@ fn open_with_retries<P>(
 /// normal start's bounded retries, `rescue: pool on blk0 at commit {n}, read-only`; else the
 /// report, its cause logged once.
 pub fn mount_rescue(log: Handle) -> Result<Served<RescuePoolDisk>, StorageReport> {
-    let (pool, view) = open_with_retries(log, NOTHING_TO_BROWSE, || {
+    // Already read-only: the fallback argument changes nothing.
+    let (pool, view) = open_with_retries(log, NOTHING_TO_BROWSE, |_| {
         let channel = open_blk0(BLK_WAIT_NS, RESCUE_BLK_FLAGS)
             .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
         let disk = BlkDisk::open(channel).map_err(|why| (NoPool::Disk, why))?;
