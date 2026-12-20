@@ -161,6 +161,18 @@ pub fn check_image_for(
     Ok(checked)
 }
 
+/// [`check_image_for`] over files already in memory (`(path in the image, bytes)`): the checks
+/// of [`IMAGE_CHECKS`] made here, on those in `bin/` only, as for an image's own programs (a
+/// file outside `bin/` is not looked at). No error for a list with none in `bin/`: the image
+/// build's own call has checked its programs already (KuraFS 6M-1c, the files a test image adds
+/// to `sys`).
+pub fn check_image_bytes_for(
+    guest: crate::guest::Guest,
+    files: &[(&str, &[u8])],
+) -> Result<ImageChecked, String> {
+    check_image_bin_for(guest, files)
+}
+
 fn is_in_bin(path: &str) -> bool {
     path.starts_with("bin/")
 }
@@ -409,6 +421,13 @@ pub mod testing {
     /// image's `bin/` may hold.
     pub fn static_pie() -> Vec<u8> {
         super::tests::build(3, &super::tests::good())
+    }
+
+    /// [`static_pie`] for `guest`'s machine.
+    pub fn static_pie_for(guest: crate::guest::Guest) -> Vec<u8> {
+        let mut elf = static_pie();
+        elf[18..20].copy_from_slice(&guest.machine().to_le_bytes());
+        elf
     }
 
     /// A shared object of one segment (the whole file, at address 0) with a dynamic section:

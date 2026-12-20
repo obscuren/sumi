@@ -285,6 +285,15 @@ fn refusals_are_typed_and_come_before_any_box() {
             TrialRefusal::Incompatible(TRY, Incompatibility::NoManifest),
             INCOMPATIBLE,
         ),
+        // Clean-up wave A: an unreadable manifest is damage, not another system.
+        (
+            TrialRefusal::Incompatible(TRY, Incompatibility::Unreadable),
+            DAMAGED,
+        ),
+        (
+            TrialRefusal::Incompatible(TRY, Incompatibility::Malformed),
+            INCOMPATIBLE,
+        ),
     ] {
         assert_eq!(refusal_status(r), want, "{r:?}");
     }

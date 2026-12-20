@@ -241,6 +241,7 @@ impl fmt::Display for StatusName {
             sumi_proto::CANCELLED => "CANCELLED",
             sumi_proto::HAS_HISTORY => "HAS_HISTORY",
             sumi_proto::DAMAGED => "DAMAGED",
+            sumi_proto::INCOMPATIBLE => "INCOMPATIBLE",
             code => {
                 return match Error::from_code(i64::from(code)) {
                     Some(e) => write!(f, "{e:?}"),

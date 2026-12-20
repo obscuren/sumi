@@ -23,7 +23,7 @@
 //!
 //! Compatibility (6L-3b, owner ruling 2026-12-19, which superseded 6L-3's
 //! unseen ruling 7): a system is offered, tried and kept only if
-//! [`Pool::compatibility`] accepts it (its architecture, the pool format
+//! `Pool::compatibility` accepts it (its architecture, the pool format
 //! revision and the feature bits, from the manifest in its tree); the list
 //! marks every other system other than the default as refused, with why;
 //! and the start falls back to the default for an incompatible trial as for
@@ -62,7 +62,7 @@ pub struct SystemEntry {
     /// Whether it can be served or tried: the one live, committed, attached
     /// sealed volume with this uuid (6L-2, `system_to_serve`).
     pub usable: bool,
-    /// Whether this system can try it (6L-3b, [`Pool::compatibility`]):
+    /// Whether this system can try it (6L-3b, `Pool::compatibility`):
     /// checked for every usable system other than the default, else
     /// `NotChecked`.
     pub compatibility: Compatibility,
@@ -101,7 +101,9 @@ pub enum TrialRefusal {
     /// Try: this trial is armed already; discard it first.
     AlreadyArmed(Guid),
     /// Try or keep: the system is not compatible with this system and pool
-    /// (6L-3b, owner ruling 2026-12-19).
+    /// (6L-3b, owner ruling 2026-12-19). With [`Incompatibility::Unreadable`]
+    /// it is damage, not a judgement: what the system was made for is
+    /// unknown until the damage is repaired, and its `Display` says so.
     Incompatible(Guid, Incompatibility),
     /// Keep or discard: there is no trial.
     NoTrial,
@@ -114,6 +116,11 @@ pub enum TrialRefusal {
 impl core::fmt::Display for TrialRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            TrialRefusal::Incompatible(_, Incompatibility::Unreadable) => {
+                "the system's manifest (etc/system) cannot be read, a sign of damage, so what \
+                 it was made for is unknown and it cannot be tried or kept until the damage is \
+                 repaired; a scrub finds such damage"
+            }
             TrialRefusal::Incompatible(_, why) => {
                 return write!(
                     f,

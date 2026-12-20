@@ -51,13 +51,15 @@ fn pool(default: Option<Guid>) -> Pool<SimDisk> {
     p
 }
 
-/// A manifest this system can try (6L-3b).
-fn compatible() -> String {
+/// A manifest this system can try (6L-3b); the rescue tests use it too.
+pub(crate) fn compatible() -> String {
     SystemManifest::for_arch(SystemArch::this().unwrap()).encode()
 }
 
-/// Put `bytes` as `vol`'s system manifest, `etc/system` (6L-3b), uncommitted.
-fn put_manifest(p: &mut Pool<SimDisk>, vol: VolId, bytes: &[u8]) {
+/// Put `bytes` as `vol`'s system manifest, `etc/system` (6L-3b), uncommitted. The rescue
+/// tests use it too (one copy per crate: `sumi-kurafs` keeps its own, test-only, and
+/// `sumi-kurafs-serve`'s tests theirs, as neither crate's tests are visible to another).
+pub(crate) fn put_manifest(p: &mut Pool<SimDisk>, vol: VolId, bytes: &[u8]) {
     let etc = match p.lookup(vol, ROOT_OBJ, b"etc").unwrap() {
         Some(etc) => etc,
         None => p

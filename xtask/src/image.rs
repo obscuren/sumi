@@ -439,47 +439,103 @@ pub(crate) fn install_manifest(
 /// Settles a build's `sys`, then packs its boot module (KuraFS 6M-1b; owner ruling Q14). `sys`
 /// is what [`sys_files_for`] made; the test files `extra` (the pressure image's client) are
 /// added to it first, each at a path `sys` does not hold, the whole within its version budget
-/// ([`check_version_budget`]), and only a build that holds `sys` on Kura (`holds`,
-/// [`holds_sys`]) may be given any. That `sys` is final: for a build that holds it, the
-/// ramdisk ([`ramdisk_for`] of `programs`, `made` and the configuration files) also carries,
-/// as the made file `etc/install.pin` ([`crate::install::pin_file`]), the pin of its manifest
+/// ([`check_version_budget`]), each of them with an execute bit, if it is in `bin/`, passing
+/// the image checks ([`crate::pie::check_image_bytes_for`]; unlike [`sys_files_for`], an added
+/// file without an execute bit is not looked at, even in `bin/`), and only a
+/// build that holds `sys` on Kura ([`holds_sys`] of `which` and `ktest`, decided here, not by
+/// the caller) may be given any. That `sys` is final: for a build that holds it, the ramdisk
+/// ([`ramdisk_for`] of `programs`, `made` and the configuration files) also carries, as the
+/// made file `etc/install.pin` ([`crate::install::pin_file`]), the pin of its manifest
 /// ([`install_manifest`]). A build that does not hold `sys` gets no pin. Returns the ramdisk
-/// and the final `sys`.
+/// and the final `sys`; every refusal names the image, as [`sys_files`]' callers do.
 #[expect(clippy::too_many_arguments, reason = "one boot module, said once")]
 fn boot_module(
     root: &Path,
     programs: &[(&str, PathBuf)],
     which: Ramdisk,
+    ktest: bool,
     local: bool,
     made: &[(String, Vec<u8>)],
     guest: crate::guest::Guest,
     mut sys: Vec<SysFile>,
     extra: Vec<SysFile>,
-    holds: bool,
 ) -> Result<(Vec<u8>, Vec<SysFile>), String> {
+    let image = |e: String| format!("the {which:?} image: {e}");
+    let holds = holds_sys(which, ktest);
     if !extra.is_empty() {
         if !holds {
-            return Err(format!("the {which:?} image has no sys to add files to"));
+            return Err(image("it has no sys to add files to".into()));
         }
+        let code: Vec<(&str, &[u8])> = extra
+            .iter()
+            .filter(|f| f.mode & 0o111 != 0)
+            .map(|f| (f.path.as_str(), f.data.as_slice()))
+            .collect();
+        crate::pie::check_image_bytes_for(guest, &code).map_err(image)?;
         for file in extra {
             if sys.iter().any(|f| f.path == file.path) {
-                return Err(format!(
-                    "the {which:?} image's sys holds {} already",
-                    file.path
-                ));
+                return Err(image(format!("its sys holds {} already", file.path)));
             }
             sys.push(file);
         }
-        check_version_budget(&sys)?;
+        check_version_budget(&sys).map_err(image)?;
     }
     let mut made = made.to_vec();
     if holds {
-        made.push(crate::install::pin_file(&install_manifest(
-            &sys, guest, which,
-        )?));
+        made.push(crate::install::pin_file(
+            &install_manifest(&sys, guest, which).map_err(image)?,
+        ));
     }
     let initrd = ramdisk_for(root, programs, which, local, &made, guest)?;
     Ok((initrd, sys))
+}
+
+/// The [`Image`] of a build of `which` (with the kernel's tests or not) from its kernel copy,
+/// its boot module and the final `sys` [`boot_module`] returned: the image keeps that `sys`,
+/// added files included, when it holds `sys` on Kura ([`holds_sys`]), and its seed is read from
+/// the boot module ([`seed_of`]). Both architectures' builds end here (KuraFS 6M-1c).
+fn image_of(
+    guest: crate::guest::Guest,
+    kernel: PathBuf,
+    which: Ramdisk,
+    ktest: bool,
+    initrd: Vec<u8>,
+    sys: Vec<SysFile>,
+) -> Result<Image, String> {
+    Ok(Image {
+        guest,
+        kernel,
+        seed: seed_of(&initrd)?,
+        initrd,
+        sys: holds_sys(which, ktest).then_some(sys),
+    })
+}
+
+/// Whether the boot module of `image` (a build of `which`) carries the pin of exactly the
+/// image's `sys` (KuraFS 6M-1c): an image that holds `sys` must carry a pin that verifies the
+/// manifest of that `sys` ([`install_manifest`], [`sumi_install::verify_manifest`]), and one that
+/// holds none must carry no pin.
+fn check_pinned(image: &Image, which: Ramdisk) -> Result<(), String> {
+    let found = sumi_initrd::Archive::new(&image.initrd).find(sumi_install::PIN_PATH);
+    match (&image.sys, found) {
+        (None, None) => Ok(()),
+        (Some(sys), Some(bytes)) => {
+            let pin = sumi_install::Pin::decode(bytes)
+                .map_err(|e| format!("the {which:?} image's installation pin: {e:?}"))?;
+            let manifest = install_manifest(sys, image.guest, which)?;
+            sumi_install::verify_manifest(&manifest.encode(), &pin)
+                .map(|_| ())
+                .map_err(|e| {
+                    format!("the {which:?} image's installation pin does not name its sys: {e:?}")
+                })
+        }
+        (Some(_), None) => Err(format!(
+            "the {which:?} image holds sys and its boot module carries no installation pin"
+        )),
+        (None, Some(_)) => Err(format!(
+            "the {which:?} image holds no sys and its boot module carries an installation pin"
+        )),
+    }
 }
 
 /// Which ramdisk a build packs (plan 7c ruling H21): its programs (`user::In`) and its
@@ -1216,15 +1272,40 @@ pub(super) fn pressure_image(root: &Path, guest: crate::guest::Guest) -> Result<
         .into_iter()
         .find(|(path, _)| *path == "bin/kurafstest")
         .ok_or("missing Kura guest test client")?;
-    let path = "bin/kuraqual";
-    crate::pie::check_image_for(guest, &[(path, elf.clone())])?;
-    // Read now: the graphical image's build below must not change what was checked.
+    // Read now: the graphical image's build below must not change these bytes, which
+    // `boot_module` checks as a program of `bin/` before it adds them.
     let client = SysFile {
-        path: path.into(),
+        path: "bin/kuraqual".into(),
         mode: 0o755,
         data: fs::read(&elf).map_err(|e| format!("Kura test client: {e}"))?,
     };
-    test_image_adding(root, guest, Ramdisk::Graphical, vec![client])
+    with_client(Ramdisk::Graphical, client, |extra| {
+        test_image_adding(root, guest, Ramdisk::Graphical, extra)
+    })
+}
+
+/// The pressure image's glue (KuraFS 6M-1c): `build` makes the image of `which` with `client`
+/// handed in as the one file added to its `sys` (`extra`, [`boot_module`]), and the image it
+/// answers must hold the client in its `sys` and carry the pin of exactly that `sys`
+/// ([`check_pinned`]), else the build fails. So a client added after the pin, or dropped on
+/// the way to [`Image::sys`] in a build's own glue (`test_image_adding`, `compile_with`,
+/// `ArmImages::compile_adding`, `arm_contents`, which need the kernel and guest toolchains and
+/// no host test reaches), fails the pressure image's build rather than giving disks a `sys`
+/// that the pin does not name.
+fn with_client(
+    which: Ramdisk,
+    client: SysFile,
+    build: impl FnOnce(Vec<SysFile>) -> Result<Image, String>,
+) -> Result<Image, String> {
+    let image = build(vec![client.clone()])?;
+    if !image.sys.as_ref().is_some_and(|sys| sys.contains(&client)) {
+        return Err(format!(
+            "the {which:?} image's sys does not hold the added {}",
+            client.path
+        ));
+    }
+    check_pinned(&image, which)?;
+    Ok(image)
 }
 
 /// [`compile`] with the accounts of `accounts`, with Doom and its WAD in the ramdisk if
@@ -1297,26 +1378,19 @@ fn compile_with(
     )
     .map_err(|e| format!("the {which:?} image: {e}"))?;
     let guest = crate::guest::Guest::X86;
-    let holds = holds_sys(which, ktest);
     let (initrd, sys) = boot_module(
         root,
         &programs,
         which,
+        ktest,
         interactive,
         &made,
         guest,
         sys,
         extra,
-        holds,
     )?;
     validate_desktop(which, &initrd, &made_sys, guest, interactive)?;
-    Ok(Image {
-        guest: crate::guest::Guest::X86,
-        kernel,
-        seed: seed_of(&initrd)?,
-        initrd,
-        sys: holds.then_some(sys),
-    })
+    image_of(guest, kernel, which, ktest, initrd, sys)
 }
 
 /// The files xtask makes for a ramdisk: the accounts files of `accounts`
@@ -1402,13 +1476,14 @@ impl ArmImages {
     ) -> Result<Image, String> {
         let library = holds_c_library(which, false).then_some(&self.library);
         let (initrd, sys) = arm_contents(root, which, false, library, doom, extra)?;
-        Ok(Image {
-            guest: crate::guest::Guest::Arm,
-            kernel: self.kernel.clone(),
-            seed: seed_of(&initrd)?,
+        image_of(
+            crate::guest::Guest::Arm,
+            self.kernel.clone(),
+            which,
+            false,
             initrd,
-            sys: holds_sys(which, false).then_some(sys),
-        })
+            sys,
+        )
     }
 }
 
@@ -1465,12 +1540,12 @@ fn arm_contents(
         root,
         &built.ramdisk,
         which,
+        false,
         local,
         &made,
         guest,
         system,
         extra,
-        holds_sys(which, false),
     )?;
     validate_desktop(which, &initrd, &made_sys, guest, local)?;
     Ok((initrd, system))
@@ -1869,17 +1944,13 @@ mod tests {
         use sumi_install::{verify_entry, verify_manifest};
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
-        let client = SysFile {
-            path: "bin/kuraqual".into(),
-            mode: 0o755,
-            data: b"the client".to_vec(),
-        };
         for (guest, which) in [(Guest::X86, Ramdisk::Normal), (Guest::Arm, Ramdisk::Login)] {
+            let client = client_for(guest);
             let mut made_sys = made_sys_files(&root).unwrap();
             made_sys.extend(system_config_files(&root, which).unwrap());
             let sys = sys_files_for(&[], &made_sys, None, guest).unwrap();
             let pack = |sys: Vec<SysFile>, extra: Vec<SysFile>| {
-                boot_module(&root, &[], which, false, &made, guest, sys, extra, true).unwrap()
+                boot_module(&root, &[], which, false, false, &made, guest, sys, extra).unwrap()
             };
             let (initrd, last) = pack(sys.clone(), vec![client.clone()]);
             assert_eq!(last.len(), sys.len() + 1, "{guest:?}");
@@ -1928,17 +1999,18 @@ mod tests {
                 }
             }
             assert_eq!(pins.len(), changed + 1);
-            // A build that does not hold `sys`: no pin, and nothing to add to.
+            // A build that does not hold `sys` (here the kernel's test build of the same
+            // ramdisk, which `boot_module` itself decides): no pin, and nothing to add to.
             let (initrd, kept) = boot_module(
                 &root,
                 &[],
                 which,
+                true,
                 false,
                 &made,
                 guest,
                 sys.clone(),
                 vec![],
-                false,
             )
             .unwrap();
             assert_eq!(pin_in(&initrd), None);
@@ -1947,15 +2019,16 @@ mod tests {
                 &root,
                 &[],
                 which,
+                true,
                 false,
                 &made,
                 guest,
                 sys.clone(),
                 vec![client.clone()],
-                false,
             )
             .unwrap_err();
             assert!(e.contains("has no sys to add files to"), "{e}");
+            assert!(e.starts_with(&format!("the {which:?} image: ")), "{e}");
             // An added file at a path `sys` holds is refused.
             let mut twice = client.clone();
             twice.path = "etc/image".into();
@@ -1964,11 +2037,11 @@ mod tests {
                 &[],
                 which,
                 false,
+                false,
                 &made,
                 guest,
                 sys.clone(),
                 vec![twice],
-                true,
             )
             .unwrap_err();
             assert!(e.contains("holds etc/image already"), "{e}");
@@ -1984,14 +2057,175 @@ mod tests {
                 &[],
                 which,
                 false,
+                false,
                 &made,
                 guest,
                 sys.clone(),
                 vec![big],
-                true,
             )
             .unwrap_err();
             assert!(e.contains("over its version budget"), "{e}");
+            assert!(e.starts_with(&format!("the {which:?} image: ")), "{e}");
+            // An added program of `bin/` passes the image checks as `sys`'s own do (KuraFS
+            // 6M-1c): one that is not position-independent, or built for the other
+            // architecture, is refused, naming the image; added data is not looked at.
+            let other = match guest {
+                Guest::X86 => Guest::Arm,
+                Guest::Arm => Guest::X86,
+            };
+            let mut fixed = client_for(guest);
+            fixed.data[16] = 2; // ET_EXEC
+            for bad in [fixed, client_for(other)] {
+                let e = boot_module(
+                    &root,
+                    &[],
+                    which,
+                    false,
+                    false,
+                    &made,
+                    guest,
+                    sys.clone(),
+                    vec![bad],
+                )
+                .unwrap_err();
+                assert!(e.starts_with(&format!("the {which:?} image: ")), "{e}");
+                assert!(e.contains("bin/kuraqual"), "{e}");
+            }
+            let data = SysFile {
+                path: "share/kuraqual.txt".into(),
+                mode: 0o644,
+                data: b"not a program".to_vec(),
+            };
+            let (_, with_data) = pack(sys.clone(), vec![data.clone()]);
+            assert_eq!(with_data.last(), Some(&data));
+            // An install manifest the added files make impossible is refused, naming the image.
+            let mut holds = client_for(guest);
+            holds.path = "etc/image/inside".into();
+            holds.mode = 0o644;
+            let e = boot_module(
+                &root,
+                &[],
+                which,
+                false,
+                false,
+                &made,
+                guest,
+                sys.clone(),
+                vec![holds],
+            )
+            .unwrap_err();
+            assert!(e.starts_with(&format!("the {which:?} image: ")), "{e}");
+            assert!(e.contains("installation manifest"), "{e}");
+        }
+    }
+
+    /// A program for `guest` as the pressure image's Kura client: `bin/kuraqual`, a static-pie.
+    fn client_for(guest: crate::guest::Guest) -> SysFile {
+        SysFile {
+            path: "bin/kuraqual".into(),
+            mode: 0o755,
+            data: crate::pie::testing::static_pie_for(guest),
+        }
+    }
+
+    /// KuraFS 6M-1c: the pressure image's glue. A build that hands the client to `boot_module`
+    /// as `extra` and keeps the returned `sys` in its image ([`image_of`], as both
+    /// architectures' builds do) passes [`with_client`]: the image's `sys` holds the client
+    /// and its boot module carries the pin of exactly that `sys`. A build that adds the client
+    /// after the boot module is packed (the order before 6M-1b), drops it, keeps the `sys` from
+    /// before it was added, or gives the image no `sys` fails, and so would fail the pressure
+    /// image's build. [`check_pinned`] also refuses a pin where an image holds no `sys`.
+    #[test]
+    fn the_pressure_image_s_client_reaches_sys_under_the_pin() {
+        use crate::guest::Guest;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
+        let kernel = PathBuf::from("kernel");
+        for (guest, which) in [(Guest::X86, Ramdisk::Normal), (Guest::Arm, Ramdisk::Login)] {
+            let client = client_for(guest);
+            let mut made_sys = made_sys_files(&root).unwrap();
+            made_sys.extend(system_config_files(&root, which).unwrap());
+            let sys = sys_files_for(&[], &made_sys, None, guest).unwrap();
+            let pack = |extra: Vec<SysFile>| {
+                boot_module(
+                    &root,
+                    &[],
+                    which,
+                    false,
+                    false,
+                    &made,
+                    guest,
+                    sys.clone(),
+                    extra,
+                )
+                .unwrap()
+            };
+            // As the builds do: the extra in, the returned `sys` into the image.
+            let good = with_client(which, client.clone(), |extra| {
+                let (initrd, sys) = pack(extra);
+                image_of(guest, kernel.clone(), which, false, initrd, sys)
+            })
+            .unwrap();
+            assert!(good.sys().unwrap().contains(&client), "{guest:?}");
+            assert_eq!(check_pinned(&good, which), Ok(()));
+            assert!(!good.seed().accounts.passwd.is_empty());
+            // The client pushed after the pin: refused.
+            let e = with_client(which, client.clone(), |extra| {
+                let (initrd, sys) = pack(Vec::new());
+                let mut image = image_of(guest, kernel.clone(), which, false, initrd, sys)?;
+                image.sys.as_mut().unwrap().extend(extra);
+                Ok(image)
+            })
+            .err()
+            .expect("refused");
+            assert!(e.contains("does not name its sys"), "{e}");
+            // The client dropped, or the `sys` from before it was added kept: refused.
+            let e = with_client(which, client.clone(), |_| {
+                let (initrd, sys) = pack(Vec::new());
+                image_of(guest, kernel.clone(), which, false, initrd, sys)
+            })
+            .err()
+            .expect("refused");
+            assert!(e.contains("does not hold the added bin/kuraqual"), "{e}");
+            let e = with_client(which, client.clone(), |extra| {
+                let (initrd, _) = pack(extra);
+                image_of(guest, kernel.clone(), which, false, initrd, sys.clone())
+            })
+            .err()
+            .expect("refused");
+            assert!(e.contains("does not hold the added bin/kuraqual"), "{e}");
+            // No `sys` in the image (a build of the kernel's tests): refused.
+            let e = with_client(which, client.clone(), |extra| {
+                let (initrd, sys) = pack(extra);
+                image_of(guest, kernel.clone(), which, true, initrd, sys)
+            })
+            .err()
+            .expect("refused");
+            assert!(e.contains("does not hold the added bin/kuraqual"), "{e}");
+            let (initrd, added) = pack(vec![client.clone()]);
+            let image = image_of(guest, kernel.clone(), which, true, initrd, added).unwrap();
+            assert!(image.sys().is_none());
+            let e = check_pinned(&image, which).unwrap_err();
+            assert!(
+                e.contains("holds no sys and its boot module carries"),
+                "{e}"
+            );
+            // And `sys` with no pin.
+            let (initrd, unpinned) = boot_module(
+                &root,
+                &[],
+                which,
+                true,
+                false,
+                &made,
+                guest,
+                sys.clone(),
+                Vec::new(),
+            )
+            .unwrap();
+            let image = image_of(guest, kernel.clone(), which, false, initrd, unpinned).unwrap();
+            let e = check_pinned(&image, which).unwrap_err();
+            assert!(e.contains("carries no installation pin"), "{e}");
         }
     }
 
@@ -2012,22 +2246,25 @@ mod tests {
         let programs: Vec<(&str, PathBuf)> = paths.iter().map(|&p| (p, pie.clone())).collect();
         let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
         let sys = sys_files_for(&[], &made_sys_files(&root).unwrap(), None, Guest::X86).unwrap();
-        let pack = |holds| {
+        let pack = |ktest| {
             let (initrd, _) = boot_module(
                 &root,
                 &programs,
                 Ramdisk::Normal,
+                ktest,
                 false,
                 &made,
                 Guest::X86,
                 sys.clone(),
                 vec![],
-                holds,
             )
             .unwrap();
             ramdisk_entries(&initrd)
         };
-        let (pinned, plain) = (pack(true), pack(false));
+        // The shipped build (no kernel tests) carries a pin; its kernel-test build none.
+        let (pinned, plain) = (pack(false), pack(true));
+        assert!(pinned.iter().any(|(p, _)| p == sumi_install::PIN_PATH));
+        assert!(!plain.iter().any(|(p, _)| p == sumi_install::PIN_PATH));
         let mut added: Vec<&(String, Vec<u8>)> =
             pinned.iter().filter(|e| !plain.contains(e)).collect();
         assert_eq!(
@@ -2069,7 +2306,7 @@ mod tests {
         // A VirtIO GPU build adds its driver.
         assert_eq!(
             names.len(),
-            15 + usize::from(crate::gpu::enabled()),
+            early.len() + crate::user::RESCUE_SET.len() + usize::from(crate::gpu::enabled()),
             "{names:?}"
         );
     }

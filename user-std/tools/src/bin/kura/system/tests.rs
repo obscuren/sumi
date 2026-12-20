@@ -188,7 +188,17 @@ fn each_refusal_says_what_to_do() {
         ("system try sys", NOT_FOUND, "There is no system sys"),
         ("system try sys", EXISTS, "sys is already the default"),
         ("system try sys", NOT_EMPTY, "Run kura system discard first"),
-        ("system try sys", DAMAGED, "cannot be tried"),
+        ("system try sys", DAMAGED, "sys cannot be tried"),
+        (
+            "system try sys",
+            DAMAGED,
+            "or its system manifest cannot be read (kura system list says which)",
+        ),
+        (
+            "system keep",
+            DAMAGED,
+            "or its system manifest cannot be read (kura system list says which)",
+        ),
         (
             "system try sys",
             INCOMPATIBLE,
@@ -264,11 +274,22 @@ fn the_list_and_the_done_lines_are_plain() {
         "{}",
         out[1]
     );
-    assert!(out[2].starts_with("(no volume)"), "{}", out[2]);
+    // An empty name on a row that is neither the default nor the trial is a volume whose name
+    // the row could not carry (6L-3 ruling 12), usable or not.
+    assert!(out[2].starts_with("(name not shown)"), "{}", out[2]);
     assert_eq!(out[3], "and 4 more not shown");
-    // A usable volume whose name the row could not carry.
     more[2].usable = true;
     assert!(lines(&more, 4)[2].starts_with("(name not shown)"));
+    // An unusable pointer (here the armed trial) with no name: no live volume, or a name
+    // not carried; the row cannot tell which.
+    more[1].name = String::new();
+    assert!(
+        lines(&more, 4)[1].starts_with("(no volume, or name not shown)"),
+        "{}",
+        lines(&more, 4)[1]
+    );
+    more[1].usable = true;
+    assert!(lines(&more, 4)[1].starts_with("(name not shown)"));
     let mut retained = rows.clone();
     retained[1].trial = SystemTrial::None;
     assert!(lines(&retained, 0)[1].ends_with("  retained"));
@@ -280,6 +301,8 @@ fn the_list_and_the_done_lines_are_plain() {
             .concat()
             .contains("not made for this system")
     );
+    // A system the check refuses: "not made for this system", or "damaged" when its manifest
+    // cannot be read; a started trial "cannot be kept", any other "cannot be tried".
     for (check, why) in [
         (
             SystemCheck::NoManifest,
@@ -298,12 +321,17 @@ fn the_list_and_the_done_lines_are_plain() {
             "cannot read features this pool carries",
         ),
     ] {
+        let what = if check == SystemCheck::Unreadable {
+            "damaged"
+        } else {
+            "not made for this system"
+        };
         let mut refused = retained.clone();
         refused[1].check = check;
         let out = lines(&refused, 0);
         assert!(
             out[1].ends_with(&format!(
-                "retained; not made for this system, cannot be tried: {}",
+                "retained; {what}, cannot be tried: {}",
                 refused_because(check).unwrap()
             )),
             "{}",
@@ -314,12 +342,24 @@ fn the_list_and_the_done_lines_are_plain() {
         started[1].check = check;
         let out = lines(&started, 0);
         assert!(
-            out[1].contains("trial, started: discard it; not made"),
+            out[1].contains(&format!(
+                "trial, started: discard it; {what}, cannot be kept: "
+            )),
             "{}",
             out[1]
         );
         assert!(!out[1].contains("keep"), "{}", out[1]);
+        assert!(!out[1].contains("cannot be tried"), "{}", out[1]);
+        let mut armed = rows.clone();
+        armed[1].trial = SystemTrial::Armed;
+        armed[1].check = check;
+        assert!(lines(&armed, 0)[1].contains(&format!("{what}, cannot be tried: ")));
     }
+    assert!(
+        refused_because(SystemCheck::Unreadable)
+            .unwrap()
+            .contains("a repair may clear")
+    );
     assert_eq!(refused_because(SystemCheck::Compatible), None);
     assert_eq!(refused_because(SystemCheck::NotChecked), None);
     let tried = done(&line("system try sys").unwrap());

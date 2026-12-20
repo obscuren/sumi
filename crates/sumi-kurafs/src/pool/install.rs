@@ -123,7 +123,7 @@ impl<D: Disk> Pool<D> {
     /// Whether the sealed system `system` (found by
     /// [`Pool::sealed_system`]) may be a trial (arm, keep): compatible with
     /// this system and pool (6L-3b, owner ruling 2026-12-19,
-    /// [`Pool::compatibility`]), else `Invalid`. Reads its manifest; writes
+    /// `Pool::compatibility`), else `Invalid`. Reads its manifest; writes
     /// nothing.
     fn compatible_system(&mut self, system: Guid) -> Result<(), Error> {
         let vol = self.system_volume(system).map_err(|_| Error::Invalid)?;

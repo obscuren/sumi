@@ -14,7 +14,9 @@
 //! Refusals are typed statuses, decided at prepare time before any box,
 //! from the engine's [`TrialRefusal`] (`refusal_status`); the `kura` command
 //! explains each. A try or keep of a system the engine's compatibility check
-//! refuses (6L-3b, owner ruling 2026-12-19) is `INCOMPATIBLE`, and the list
+//! refuses (6L-3b, owner ruling 2026-12-19) is `INCOMPATIBLE`, but one whose
+//! manifest cannot be read is `DAMAGED` (clean-up wave A: damage a repair may
+//! clear, not a system made for another, as for an unusable system), and the list
 //! carries each system's check (`SystemCheck`), so `kura system list` says
 //! why. The answer is always the systems as they stand after the
 //! operation, a `Row::Systems`; a change writes only the record (no commit),
@@ -51,7 +53,9 @@ pub(super) fn refusal_status(r: TrialRefusal) -> Status {
         TrialRefusal::NoSuchSystem(_) | TrialRefusal::NoTrial | TrialRefusal::NotStarted(_) => {
             NOT_FOUND
         }
-        TrialRefusal::Unusable(_) => DAMAGED,
+        TrialRefusal::Unusable(_) | TrialRefusal::Incompatible(_, Incompatibility::Unreadable) => {
+            DAMAGED
+        }
         TrialRefusal::IsDefault(_) => EXISTS,
         TrialRefusal::AlreadyArmed(_) => NOT_EMPTY,
         TrialRefusal::Incompatible(..) => INCOMPATIBLE,

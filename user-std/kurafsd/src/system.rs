@@ -18,10 +18,15 @@
 //!   recorded in the latch ([`Choice::record`]).
 //! - [`Latch::System`]: a restart within the boot. It consumes nothing (a trial armed during
 //!   this boot is for the next one) and serves the latched system again
-//!   (`Pool::system_to_serve_again`) as long as it is one usable sealed volume, and, for a
-//!   latched trial, still compatible with this system and pool (KuraFS 6L-3b), else nothing:
-//!   never the default or another system swapped in under the running boot. A selection the
-//!   record made during the boot (another default, another trial) waits for the next boot.
+//!   (`Pool::system_to_serve_again`) as long as it is one usable sealed volume, else nothing:
+//!   never the default or another system swapped in under the running boot. A volume that
+//!   stopped being usable during the boot cannot be served whatever chose it, so that check
+//!   stays. A latched trial is not checked for compatibility again (KuraFS 6L-3b ruling 5,
+//!   revised 2026-12-20 to follow the owner-accepted 6L-2b ruling 10): the first start
+//!   checked it, the latch carries that decision, and sealed manifests are not written
+//!   in a boot, so checking again could only refuse it over a ro_compat bit this engine set
+//!   during the boot. A selection the record made during the boot (another default, another
+//!   trial) waits for the next boot.
 //! - [`Latch::Damaged`]: nothing, never a guess.
 //! - No latch at all (`init` lent none, it could not be read, or it is empty and could not be
 //!   written, [`latch_to_use`]: `init` lends it writable to one start only, so a later start
@@ -265,4 +270,4 @@ pub fn start_system<D: Disk>(fs: &mut Fs<D>, latch: Option<Latch>) -> (Option<Gu
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

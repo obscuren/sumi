@@ -133,6 +133,42 @@ pub(crate) struct Room {
 }
 
 impl Room {
+    /// Whether `self` and `other` hold the same settings (copies, policy
+    /// generation, limit, reserve, warning, flags, key slot): everything but
+    /// the snapshot numbering, which moves with every snapshot taken or
+    /// removed and is not a setting (the rewind preview counts snapshots on
+    /// their own, KuraFS 6L-4).
+    pub(crate) fn same_settings(&self, other: &Room) -> bool {
+        let Room {
+            copies,
+            policy_generation,
+            limit,
+            reserve,
+            newest_snapshot: _,
+            next_snapshot: _,
+            warning,
+            flags,
+            key_slot,
+        } = self;
+        (
+            copies,
+            policy_generation,
+            limit,
+            reserve,
+            warning,
+            flags,
+            key_slot,
+        ) == (
+            &other.copies,
+            &other.policy_generation,
+            &other.limit,
+            &other.reserve,
+            &other.warning,
+            &other.flags,
+            &other.key_slot,
+        )
+    }
+
     fn new(kind: VolumeKind) -> Self {
         Self {
             copies: if STAGE6 && kind == VolumeKind::Service {

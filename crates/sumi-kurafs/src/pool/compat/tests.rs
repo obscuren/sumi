@@ -275,7 +275,7 @@ fn a_compatible_system_is_listed_tried_armed_started_and_kept() {
     });
     assert_eq!(p.system_to_serve(Some(&started)), trial);
     assert_eq!(p.system_to_serve_again(TRY), trial);
-    // A restart re-checks only a trial: the default `sys` has no manifest.
+    // A restart checks no role: the default `sys` has no manifest.
     let sys = p.volume(NAMED_SYSTEM).unwrap().unwrap();
     let default = |role| {
         Ok(ServedSystem {
@@ -345,8 +345,17 @@ fn a_wrong_architecture_never_boots_or_becomes_the_default() {
             vol: sys
         })
     );
-    // A restart naming it as the boot's trial is refused too, no fallback.
-    assert_eq!(p.system_to_serve_again(TRY), Err(incompatible));
+    // A restart is never asked for it: the start that refused it latched the
+    // default (kurafsd). Asked anyway, a restart checks nothing (6L-3b ruling
+    // 5, revised 2026-12-20): the latch is the first start's decision.
+    assert_eq!(
+        p.system_to_serve_again(TRY),
+        Ok(ServedSystem {
+            role: SystemRole::Trial,
+            uuid: TRY,
+            vol: try_vol(&mut p)
+        })
+    );
     // The trial stays consumed; it cannot be kept, only discarded.
     let before = record(&p);
     assert_eq!(before.trial, TrialState::Consumed(TRY));
@@ -540,5 +549,263 @@ fn an_unreadable_manifest_is_refused() {
     assert_eq!(
         ro.trial_refusal(TrialChoice::Try(TRY)),
         Some(TrialRefusal::Incompatible(TRY, Incompatibility::Unreadable))
+    );
+}
+
+/// 6L-3b ruling 7: `arm_trial` judges compatibility after the record's own
+/// rules, so an incompatible system meets the answers that existed before:
+/// unsaved changes `Busy`, no default `NotFound`, an armed trial `Busy`;
+/// only then `Invalid`. The preview orders the same way. Each writes nothing.
+#[test]
+fn arming_judges_compatibility_after_the_record_s_rules() {
+    let wrong = wrong_arch().encode();
+    // Unsaved changes first.
+    let mut p = pool_with(Some(wrong.as_bytes()));
+    p.create_volume("home/new", [0x5E; 16], VolumeKind::File, ROOT, 2 * S)
+        .unwrap();
+    assert_eq!(p.arm_trial(TRY), Err(Error::Busy));
+    assert_eq!(
+        p.trial_refusal(TrialChoice::Try(TRY)),
+        Some(TrialRefusal::Uncommitted)
+    );
+    p.commit(2 * S).unwrap();
+    assert_eq!(p.arm_trial(TRY), Err(Error::Invalid));
+    // An armed trial: `Busy`, not `Invalid`.
+    let next: Guid = [0xC3; 16];
+    let staged = p
+        .create_volume(
+            &staged_system_name(&next),
+            next,
+            VolumeKind::Sealed,
+            ROOT,
+            3 * S,
+        )
+        .unwrap();
+    put_manifest(&mut p, staged, this_manifest().encode().as_bytes());
+    p.commit(3 * S).unwrap();
+    p.arm_trial(next).unwrap();
+    let before = record(&p);
+    p.disk_mut().start_attempts();
+    assert_eq!(p.arm_trial(TRY), Err(Error::Busy));
+    assert_eq!(
+        p.trial_refusal(TrialChoice::Try(TRY)),
+        Some(TrialRefusal::AlreadyArmed(next))
+    );
+    assert_eq!(writes(p.disk_mut()), 0);
+    assert_eq!(record(&p), before);
+    // No default: `NotFound`, not `Invalid`.
+    let opts = FormatOptions {
+        pool_uuid: [0x11; 16],
+        device_uuid: [0x22; 16],
+        install_uuid: [0x49; 16],
+        now_ns: 1,
+    };
+    let mut p = Pool::format(SimDisk::new(MIN_POOL_BYTES), &opts).unwrap();
+    p.create_volume(NAMED_SYSTEM, SYS, VolumeKind::Sealed, ROOT, 1)
+        .unwrap();
+    let vol = p
+        .create_volume(&staged_system_name(&TRY), TRY, VolumeKind::Sealed, ROOT, 1)
+        .unwrap();
+    put_manifest(&mut p, vol, wrong.as_bytes());
+    assert_eq!(p.commit(S), Ok(1));
+    assert_eq!(record(&p).default_system, None);
+    p.disk_mut().start_attempts();
+    assert_eq!(p.arm_trial(TRY), Err(Error::NotFound));
+    assert_eq!(
+        p.trial_refusal(TrialChoice::Try(TRY)),
+        Some(TrialRefusal::NoDefault)
+    );
+    assert_eq!(writes(p.disk_mut()), 0);
+}
+
+/// A pool whose TRY holds a compatible manifest made after 400 other files
+/// (in `x`), so the manifest file's own records (keyed by its object id, the
+/// newest) lie in tree leaves apart from `etc`'s and its name's, and the
+/// reads to fail so that those records (its stat and its read, after `etc`
+/// and its name were looked up) do not read, on every copy, while the
+/// lookups still do. Answers the disk (no read failing yet), TRY's volume
+/// and the reads to fail, `(offset, length)`.
+fn manifest_records_fail() -> (SimDisk, VolId, Vec<(u64, usize)>) {
+    let mut p = pool_with(None);
+    let vol = try_vol(&mut p);
+    p.create(vol, ROOT_OBJ, MANIFEST_DIR, ObjKind::Dir, ROOT, 1)
+        .unwrap();
+    let x = p
+        .create(vol, ROOT_OBJ, b"x", ObjKind::Dir, ROOT, 1)
+        .unwrap();
+    for i in 0..400u64 {
+        let name = format!("n{i:03}");
+        p.create(vol, x, name.as_bytes(), ObjKind::File, ROOT, 1)
+            .unwrap();
+        if i % 40 == 39 {
+            p.commit((2 + i) * S).unwrap();
+        }
+    }
+    put_manifest(&mut p, vol, this_manifest().encode().as_bytes());
+    p.commit(500 * S).unwrap();
+    p.lookup(vol, ROOT_OBJ, MANIFEST_DIR).unwrap().unwrap();
+    let mut d = p.into_disk();
+    let clean = SimDisk::from_image(d.image().to_vec());
+    let mut failed = Vec::new();
+    let reads = |d: &mut SimDisk| -> Vec<(u64, usize)> {
+        d.take_attempts()
+            .into_iter()
+            .filter_map(|a| match a {
+                Attempt::Read(at, len) => Some((at, len)),
+                _ => None,
+            })
+            .collect()
+    };
+    // What the lookups read, from a cold cache.
+    let mut q = Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    q.cache = NodeCache::new();
+    q.disk_mut().start_attempts();
+    let etc = q.lookup(vol, ROOT_OBJ, MANIFEST_DIR).unwrap().unwrap();
+    let file = q.lookup(vol, etc, MANIFEST_FILE).unwrap().unwrap();
+    let lookups = reads(q.disk_mut());
+    drop(q);
+    // Fail what the file's own records add, then any copy read in its place.
+    for _ in 0..4 {
+        let mut q = Pool::open(&mut d, Mode::ReadOnly).unwrap();
+        q.cache = NodeCache::new();
+        assert_eq!(q.lookup(vol, ROOT_OBJ, MANIFEST_DIR), Ok(Some(etc)));
+        assert_eq!(q.lookup(vol, etc, MANIFEST_FILE), Ok(Some(file)));
+        q.disk_mut().start_attempts();
+        let stat = q.stat(vol, file);
+        let read = stat
+            .as_ref()
+            .ok()
+            .map(|_| q.read(vol, file, 0, &mut [0; MANIFEST_MAX]));
+        let own: Vec<(u64, usize)> = reads(q.disk_mut())
+            .into_iter()
+            .filter(|r| !lookups.contains(r))
+            .collect();
+        drop(q);
+        if stat.is_err() || read.is_some_and(|r| r.is_err()) {
+            return (clean, vol, failed);
+        }
+        assert!(
+            !own.is_empty(),
+            "the manifest's records share a node with the lookups"
+        );
+        for (at, len) in own {
+            d.fail_reads(at, len as u64);
+            failed.push((at, len));
+        }
+    }
+    panic!("the manifest's records still read");
+}
+
+/// A read error on the manifest file itself (its own records, after `etc`
+/// and its name were found), not on the volume root: `Unreadable`, on a
+/// read-only and on a writable open, refused by the list, the preview, the
+/// choice and the arming, worded as damage, and nothing written.
+#[test]
+fn a_read_error_on_the_manifest_itself_is_unreadable_read_only_or_writable() {
+    for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+        let (d, vol, fail) = manifest_records_fail();
+        // A writable open reads more than a read-only one: the records fail after it.
+        let mut p = Pool::open(d, mode).unwrap();
+        for &(at, len) in &fail {
+            p.disk_mut().fail_reads(at, len as u64);
+        }
+        p.cache = NodeCache::new();
+        // `etc` and its name still read: the error is the file's own.
+        let etc = p.lookup(vol, ROOT_OBJ, MANIFEST_DIR).unwrap().unwrap();
+        assert!(p.lookup(vol, etc, MANIFEST_FILE).unwrap().is_some());
+        p.cache = NodeCache::new();
+        assert_eq!(p.compatibility(vol), Err(Incompatibility::Unreadable));
+        p.cache = NodeCache::new();
+        let why = Incompatibility::Unreadable;
+        let entry = listed(&mut p);
+        assert_eq!(entry.compatibility, Compatibility::Incompatible(why));
+        let before = record(&p);
+        let refusal = TrialRefusal::Incompatible(TRY, why);
+        p.disk_mut().start_attempts();
+        p.cache = NodeCache::new();
+        assert_eq!(p.trial_refusal(TrialChoice::Try(TRY)), Some(refusal));
+        p.cache = NodeCache::new();
+        let chosen = p.choose_trial(TrialChoice::Try(TRY), &before);
+        p.cache = NodeCache::new();
+        let armed = p.arm_trial(TRY);
+        if mode == Mode::ReadWrite {
+            assert_eq!(chosen, Err(TrialError::Refused(refusal)));
+            assert_eq!(armed, Err(Error::Invalid));
+        } else {
+            assert_eq!(chosen, Err(TrialError::Pool(Error::ReadOnly)));
+            assert_eq!(armed, Err(Error::ReadOnly));
+        }
+        assert_eq!(writes(p.disk_mut()), 0);
+        assert_eq!(record(&p), before);
+        // Worded as damage, not as a system made for another.
+        let text = format!("{refusal}");
+        assert!(text.contains("cannot be read, a sign of damage"), "{text}");
+        assert!(!text.contains("not made for this system"), "{text}");
+        let start = format!(
+            "{}",
+            SystemError::Incompatible {
+                role: SystemRole::Trial,
+                uuid: TRY,
+                why
+            }
+        );
+        assert!(
+            start.contains("cannot be read, a sign of damage"),
+            "{start}"
+        );
+        assert!(!start.contains("not made for this system"), "{start}");
+    }
+}
+
+/// 6L-3b ruling 5, revised 2026-12-20 to follow the owner-accepted 6L-2b
+/// ruling 10: a restart within the boot serves the latched trial without
+/// checking it again, even once the pool carries a ro_compat bit (set by the
+/// running engine: a snapshot, a scrub) that the trial's manifest lacks;
+/// the start's own check, and so a later boot's fallback, are unchanged;
+/// and a latched trial whose volume became unusable still serves nothing.
+#[test]
+fn a_restart_serves_its_latched_trial_without_a_second_check() {
+    let m = this_manifest();
+    let no_snapshots = SystemManifest {
+        ro_compat: m.ro_compat & !SNAPSHOT_RO,
+        ..m
+    };
+    let mut p = pool_with(Some(no_snapshots.encode().as_bytes()));
+    p.ro_compat &= !SNAPSHOT_RO;
+    p.arm_trial(TRY).unwrap();
+    let started = p.consume_trial().unwrap().unwrap();
+    let vol = try_vol(&mut p);
+    let trial = Ok(ServedSystem {
+        role: SystemRole::Trial,
+        uuid: TRY,
+        vol,
+    });
+    assert_eq!(p.system_to_serve(Some(&started)), trial);
+    // The running engine sets a ro_compat bit during the boot.
+    p.ro_compat |= SNAPSHOT_RO;
+    let missing = Incompatibility::MissingFeatures {
+        incompat: 0,
+        ro_compat: SNAPSHOT_RO,
+    };
+    assert_eq!(p.compatibility(vol), Err(missing));
+    // The start's check still refuses it, as a later boot's start would.
+    assert_eq!(
+        p.system_to_serve(Some(&started)),
+        Err(SystemError::Incompatible {
+            role: SystemRole::Trial,
+            uuid: TRY,
+            why: missing
+        })
+    );
+    // A restart serves the boot's trial.
+    assert_eq!(p.system_to_serve_again(TRY), trial);
+    // Unusable mid-boot (here detached): nothing, no fallback.
+    p.vols.live.get_mut(&vol.0).unwrap().room.flags = 1;
+    assert_eq!(
+        p.system_to_serve_again(TRY),
+        Err(SystemError::Unusable {
+            role: SystemRole::Trial,
+            uuid: TRY
+        })
     );
 }

@@ -130,8 +130,13 @@ fn preview(d: &mut SimDisk, commit: u64) -> Result<RewindPreview, RewindError> {
     } else {
         root_of(&t, commit)
     };
+    preview_of(d, &root)
+}
+
+/// `preview_rewind` of `root` on `d`, which must write nothing.
+fn preview_of(d: &mut SimDisk, root: &RootId) -> Result<RewindPreview, RewindError> {
     d.start_attempts();
-    let p = preview_rewind(&mut *d, &root);
+    let p = preview_rewind(&mut *d, root);
     assert_eq!(writes(d), 0);
     p
 }
@@ -241,7 +246,7 @@ fn targets_list_every_retained_root_newest_first_with_every_reason() {
         digest: [0; 32],
     };
     assert_eq!(
-        preview_rewind(&mut d, &missing).err(),
+        preview_of(&mut d, &missing).err(),
         Some(RewindError::NotRetained(99))
     );
     // Distinct roots, distinct identities.
@@ -273,7 +278,7 @@ fn a_root_that_fell_out_of_the_ring_is_not_retained() {
         digest: [0; 32],
     };
     assert_eq!(
-        preview_rewind(&mut d, &root).err(),
+        preview_of(&mut d, &root).err(),
         Some(RewindError::NotRetained(gone))
     );
 }
@@ -318,7 +323,7 @@ fn a_damaged_root_is_unreadable_and_a_damaged_twin_changes_nothing() {
     ));
     assert!(target_of(&t, 4).eligible());
     assert!(matches!(
-        preview_rewind(&mut d, &three),
+        preview_of(&mut d, &three),
         Err(RewindError::Ineligible(r))
             if matches!(r.as_slice(), [RewindIneligible::Unreadable(_)])
     ));
@@ -376,7 +381,7 @@ fn a_root_older_than_a_purge_is_never_a_target() {
             digest: [0; 32],
         };
         assert_eq!(
-            preview_rewind(&mut d, &root).err(),
+            preview_of(&mut d, &root).err(),
             Some(RewindError::NotRetained(old))
         );
     }
@@ -732,14 +737,14 @@ fn commit_numbers_recur_after_a_rewind_and_identity_tells_them_apart() {
     assert_ne!(new_three, old_three);
     // The root shown before is refused by its identity, not its number.
     assert_eq!(
-        preview_rewind(&mut d, &old_three).err(),
+        preview_of(&mut d, &old_three).err(),
         Some(RewindError::Stale)
     );
     assert_eq!(
         confirm(&mut d, &shown.token, &phrase),
         Err(RewindError::Stale)
     );
-    let fresh = preview_rewind(&mut d, &new_three).unwrap();
+    let fresh = preview_of(&mut d, &new_three).unwrap();
     assert_eq!(fresh.token.target(), new_three);
     assert_ne!(fresh.token, shown.token);
     assert_eq!(
@@ -832,6 +837,11 @@ fn snapshots_and_maintenance_records_that_revert_are_named() {
     let shown = preview(&mut d, 4).unwrap();
     assert_eq!((shown.snapshots_lost, shown.snapshots_restored), (1, 0));
     assert_eq!(shown.maintenance, []);
+    // The snapshot moved alice's snapshot numbering, which is no setting:
+    // nothing else changed, so no volume and no account is named.
+    assert_eq!(shown.volumes, []);
+    assert!(shown.accounts.is_empty());
+    assert!(!shown.credentials);
     let shown = preview(&mut d, 3).unwrap();
     assert_eq!((shown.snapshots_lost, shown.snapshots_restored), (2, 0));
     // The earlier snapshot is removed: the rewind brings it back.
@@ -914,6 +924,55 @@ fn a_count_that_cannot_be_made_is_unknown_never_a_guess() {
     );
 }
 
+/// Clean-up wave A: the count budget goes to every volume that is not a
+/// sealed system first, so a large change to a system image (here `sys`,
+/// the lowest volume id) cannot leave the homes and the credentials
+/// `Unknown`; the system's own count is the one that runs out.
+#[test]
+fn the_budget_goes_to_homes_and_services_before_sealed_systems() {
+    let mut p = grown(3);
+    let sys = vol(&mut p, NAMED_SYSTEM);
+    for f in 0..400u64 {
+        file(&mut p, sys, &format!("s{f:03}"), b"s");
+        if f % 10 == 9 {
+            p.commit(4 * S).unwrap();
+        }
+    }
+    let alice = vol(&mut p, "home/alice");
+    file(&mut p, alice, "late", b"l");
+    let accounts = vol(&mut p, "service/accountd");
+    file(&mut p, accounts, "shadow", b"h");
+    p.commit(5 * S).unwrap();
+    let mut d = p.into_disk();
+    let root = root_of(&targets(&mut d), 3);
+    d.start_attempts();
+    let s = survey(&mut d, &root).unwrap();
+    assert!(s.refusals.is_empty());
+    let shown = details_within(&mut d, s, 16).unwrap();
+    assert_eq!(writes(&mut d), 0);
+    let seen: Vec<(&str, ChangeCount)> = shown
+        .volumes
+        .iter()
+        .map(|v| (v.name.as_str(), v.objects))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("home/alice", ChangeCount::Known(2)),
+            ("service/accountd", ChangeCount::Known(2)),
+            ("sys", ChangeCount::Unknown),
+        ]
+    );
+    // With the full budget `sys` is counted too: its root directory and the
+    // 400 files.
+    let shown = preview(&mut d, 3).unwrap();
+    let sys = shown.volumes.iter().find(|v| v.name == "sys").unwrap();
+    assert_eq!(sys.objects, ChangeCount::Known(401));
+}
+
+/// The comparison itself, on the in-memory pool that made the trees (its
+/// own store, not the newest root's read-only one that `preview_rewind`
+/// counts through; the budget and the sharing are the same either way).
 #[test]
 fn the_comparison_stops_at_its_budget_and_skips_what_both_trees_share() {
     let mut p = grown(2);

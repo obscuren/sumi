@@ -98,11 +98,14 @@ pub const CROSS_DEVICE: Status = -112;
 /// Account removal would discard saved home history, including a point still draining.
 pub const HAS_HISTORY: Status = -113;
 /// The request would copy data with a copy quarantined as damaged (Kura protection): repair
-/// or scrub it first. It does not clear by waiting, unlike [`BUSY`].
+/// or scrub it first. It does not clear by waiting, unlike [`BUSY`]. `kura system try` and
+/// `keep` (KuraFS 6L-3) answer it too for a system that is not one committed, attached sealed
+/// volume, or whose manifest cannot be read (6L-3b, clean-up wave A), which a repair may clear.
 pub const DAMAGED: Status = -114;
 /// The thing named was not made for this system: a trial system whose architecture, pool
-/// format or feature bits this system cannot use, or that carries no manifest saying so (KuraFS
-/// 6L-3b, `kura system try` and `keep`). Waiting does not clear it.
+/// format or feature bits this system cannot use, or that carries no manifest or one in another
+/// form saying so (KuraFS 6L-3b, `kura system try` and `keep`). Waiting, a scrub or a repair
+/// does not clear it. A manifest that cannot be read is [`DAMAGED`] instead.
 pub const INCOMPATIBLE: Status = -115;
 
 /// The status that passes the kernel error `e` through.

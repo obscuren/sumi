@@ -1,14 +1,21 @@
 //! The trial system compatibility check (stage 6L-3b; owner ruling
-//! 2026-12-19: "Offer or boot only sealed systems for this architecture
-//! whose pool format and feature bits this system can read, as the recovery
-//! spec requires. Refuse others with a clear message"). One predicate,
-//! [`Pool::compatibility`], used by every path that offers, arms, keeps or
-//! boots a trial: [`Pool::systems`] (each system other than the default is
-//! marked), [`Pool::trial_refusal`] and so [`Pool::choose_trial`],
-//! [`Pool::arm_trial`] and [`Pool::promote_trial`], and the start's
-//! [`Pool::system_to_serve`] and [`Pool::system_to_serve_again`] for a
-//! trial. The default system is not checked: it is the system the pool was
-//! made or last kept with, and a trial is checked before it can be kept.
+//! 2026-12-19: "Compatibility check: add one to `kura system try`, and to any
+//! trial choice, before the Stage 6 merge"; its scope is the coordinator's
+//! recommendation, to which the owner answered "Agree with your
+//! recommendations": "Offer or boot only sealed systems for this
+//! architecture whose pool format and feature bits this system can read,
+//! as the recovery spec requires. Refuse others with a clear message.").
+//! One predicate,
+//! `Pool::compatibility`, crate-internal, used by every path that offers,
+//! arms, keeps or boots a trial: [`Pool::systems`] (each system other than
+//! the default is marked), [`Pool::trial_refusal`] and so
+//! [`Pool::choose_trial`], [`Pool::arm_trial`] and [`Pool::promote_trial`],
+//! and the start's [`Pool::system_to_serve`] for the trial it consumed. A
+//! restart within that boot does not check it again
+//! ([`Pool::system_to_serve_again`]: the boot latch carries the first
+//! start's decision). The default system is not checked: it is the system
+//! the pool was made or last kept with, and a trial is checked before it
+//! can be kept.
 //!
 //! A system is compatible only when its manifest (`etc/system` in its
 //! tree, [`crate::format::system`]) reads and decodes strictly, and:
@@ -37,6 +44,24 @@ use crate::{Error, ObjKind, ROOT_OBJ, VolId};
 
 /// Why a sealed system is not compatible with this system and pool. Each
 /// `Display` says what it means for the operator.
+///
+/// The check itself is crate-internal (KuraFS stage 6 clean-up wave A: it trusts
+/// that its volume is one usable sealed system volume, which every caller
+/// in the crate has found first); outside the crate a system is checked
+/// through the paths that find it ([`Pool::systems`],
+/// [`Pool::trial_refusal`]):
+///
+/// ```
+/// fn listed(p: &mut sumi_kurafs::Pool<sumi_kurafs::sim::SimDisk>) {
+///     let _ = p.systems().map(|list| list.into_iter().map(|e| e.compatibility));
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn direct(p: &mut sumi_kurafs::Pool<sumi_kurafs::sim::SimDisk>, v: sumi_kurafs::VolId) {
+///     let _ = p.compatibility(v);
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Incompatibility {
     /// No `etc/system` in its tree: a system sealed before KuraFS 6L-3b, or
@@ -105,7 +130,7 @@ impl core::fmt::Display for Incompatibility {
     }
 }
 
-/// How a listed system fared against [`Pool::compatibility`].
+/// How a listed system fared against `Pool::compatibility`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compatibility {
     /// Not checked: the default system, or a system that is not one usable
@@ -188,9 +213,10 @@ impl<D: Disk> Pool<D> {
     }
 
     /// The compatibility predicate ([module docs](self)) for the system in
-    /// volume `vol`, which the caller found to be one usable sealed volume.
-    /// Reads its manifest; writes nothing.
-    pub fn compatibility(&mut self, vol: VolId) -> Result<(), Incompatibility> {
+    /// volume `vol`, which the caller found to be one usable sealed volume
+    /// (`system_volume`): crate-internal, since it does not check that
+    /// itself. Reads its manifest; writes nothing.
+    pub(crate) fn compatibility(&mut self, vol: VolId) -> Result<(), Incompatibility> {
         let manifest = self.system_manifest(vol)?;
         judge(
             &manifest,

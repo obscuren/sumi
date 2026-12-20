@@ -47,7 +47,19 @@
 //! chunk is still mapped, K1); every read is checked against its pointer.
 //! A read that fails, a node that is not what its parent says, or more than
 //! [`CHANGE_NODES`] node reads in one preview make the count
-//! [`ChangeCount::Unknown`], never a guess.
+//! [`ChangeCount::Unknown`], never a guess. The budget is spent on the
+//! volumes whose loss the operator weighs first: every home, service and
+//! other non-sealed volume, by volume id, before any sealed system volume
+//! (clean-up wave A ruling: a system image's tree is large and changes only
+//! with a host refresh or a staging, so counting it first could leave the
+//! homes and the credentials `Unknown`). Each leaf item is kept as a
+//! digest of its value while the trees are compared, not the value itself.
+//!
+//! **Settings.** A volume's settings are its room but for its snapshot
+//! numbering ([`VolumeChange::settings`]): a snapshot taken or removed
+//! since the target moves that numbering and is counted in
+//! `snapshots_lost` and `snapshots_restored`, so on its own it lists no
+//! volume, account or credentials as changing.
 use super::system::SystemError;
 use super::{Disk, KNOWN_RO_COMPAT, Pool, RootInfo, checked_header};
 use crate::btree::read_checked;
@@ -200,7 +212,9 @@ pub struct VolumeChange {
     pub name: String,
     pub kind: VolumeKind,
     pub effect: VolumeEffect,
-    /// The volume's settings (copies, limits, snapshot numbering, flags)
+    /// The volume's settings (copies, policy generation, limit, reserve,
+    /// warning, flags, key slot, as `Room::same_settings` compares them, or
+    /// its kind; not its snapshot numbering, module header "Settings")
     /// differ, whether or not its files do.
     pub settings: bool,
     /// Files and directories whose contents or metadata differ.
@@ -698,7 +712,9 @@ fn ptr_key(p: &BlockPtr) -> PtrKey {
 /// The objects whose items differ between two versions of tree `tree`
 /// (`None`: no tree), skipping every subtree both share. `None` when a
 /// node does not read, is not what its parent says, or `budget` (node
-/// reads) runs out.
+/// reads) runs out. Each leaf item is kept as its key and a BLAKE3 digest
+/// of its value, so a comparison at the full budget holds digests, not up
+/// to [`CHANGE_NODES`] whole leaves.
 fn changed_objects<D: Disk>(
     pool: &mut Pool<D>,
     tree: u64,
@@ -712,7 +728,7 @@ fn changed_objects<D: Disk>(
             side.insert(ptr_key(&p), p);
         }
     }
-    let mut items: [BTreeMap<Key, Vec<u8>>; 2] = [BTreeMap::new(), BTreeMap::new()];
+    let mut items: [BTreeMap<Key, [u8; 32]>; 2] = [BTreeMap::new(), BTreeMap::new()];
     loop {
         // A subtree both trees reach is the same: drop it from both.
         let [left, right] = &mut sides;
@@ -736,7 +752,11 @@ fn changed_objects<D: Disk>(
                 let ptr = side.remove(&k)?;
                 *budget = budget.checked_sub(1)?;
                 match read_checked(&mut pool.store, tree, &ptr).ok()? {
-                    Node::Leaf { items, .. } if top == 0 => out.extend(items),
+                    Node::Leaf { items, .. } if top == 0 => out.extend(
+                        items
+                            .into_iter()
+                            .map(|(k, v)| (k, *blake3::hash(&v).as_bytes())),
+                    ),
                     Node::Interior { level, items, .. } if level == top && top > 0 => {
                         for (_, child) in items {
                             if usize::from(child.level) + 1 != usize::from(top) {
@@ -784,6 +804,15 @@ fn maintenance(head: &Kept, target: &Kept) -> Vec<Maintenance> {
 }
 
 fn details<D: Disk>(disk: &mut D, s: Survey) -> Result<RewindPreview, RewindError> {
+    details_within(disk, s, CHANGE_NODES)
+}
+
+/// [`details`] with `budget` node reads for the change counts.
+fn details_within<D: Disk>(
+    disk: &mut D,
+    s: Survey,
+    budget: usize,
+) -> Result<RewindPreview, RewindError> {
     let token = token(&s)?;
     let Some((target, trial_after)) = s.target_side else {
         return Err(RewindError::Pool(damaged()));
@@ -807,14 +836,16 @@ fn details<D: Disk>(disk: &mut D, s: Survey) -> Result<RewindPreview, RewindErro
                 None,
             )),
             Some(then)
-                if then.root != now.root || then.room != now.room || then.kind != now.kind =>
+                if then.root != now.root
+                    || !then.room.same_settings(&now.room)
+                    || then.kind != now.kind =>
             {
                 changes.push((
                     key.0,
                     key.1,
                     then.clone(),
                     VolumeEffect::Reverts,
-                    then.room != now.room || then.kind != now.kind,
+                    !then.room.same_settings(&now.room) || then.kind != now.kind,
                     now.root,
                 ));
             }
@@ -833,12 +864,14 @@ fn details<D: Disk>(disk: &mut D, s: Survey) -> Result<RewindPreview, RewindErro
             ));
         }
     }
-    // Count through the newest root's store (module header, "Counts").
+    // Count through the newest root's store (module header, "Counts"), every
+    // volume that is not a sealed system first.
+    changes.sort_by_key(|c| (c.2.kind == VolumeKind::Sealed, c.0));
     let mut pool = Pool::open(&mut *disk, Mode::ReadOnly).map_err(RewindError::Pool)?;
     if pool.last_commit() != s.head.commit {
         return Err(RewindError::Stale);
     }
-    let mut budget = CHANGE_NODES;
+    let mut budget = budget;
     let mut volumes = Vec::new();
     for (id, uuid, view, effect, settings, now_root) in changes {
         let (from, to) = match effect {
@@ -923,10 +956,14 @@ pub fn preview_rewind<D: Disk>(
 /// exactly the token's [`RewindToken::confirmation`] (else `Unconfirmed`,
 /// before any read), and a fresh look must find the same pool, the same
 /// installation record (generation included), the same newest root and the
-/// same target root (else `Stale`: a replug, a commit, a record change, a
-/// root that went), and the target still eligible. Answers the fresh
-/// preview, whose token equals `token`. 6L-5's rewind calls this, then the
-/// writable `open_at`, with nothing written in between. Writes nothing.
+/// same target root (else `Stale`: another pool plugged in, a commit, a
+/// record change, a root that went), and the target still eligible. Answers
+/// the fresh preview, whose token equals `token`. The token names no
+/// device: the same pool unplugged and plugged back unchanged, or a
+/// byte-identical copy of it on another disk, is not stale here, so the
+/// rescue menu's own confirmation target (`sumi-rescue`'s `Confirm`, 6J-7)
+/// must bind the device. 6L-5's rewind calls this, then the writable
+/// `open_at`, with nothing written in between. Writes nothing.
 pub fn confirm_rewind<D: Disk>(
     disk: &mut D,
     token: &RewindToken,

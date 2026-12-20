@@ -881,10 +881,17 @@ dropped (6).
 
 ### System manifest (6L-3b)
 
-Owner ruling 2026-12-19: a trial is offered or booted only when it is a
-sealed system for this architecture whose pool format and feature bits
-this system can read; others are refused with a clear message (invariant
-K-L2, "Compatibility"). A sealed volume recorded nothing of the kind
+Owner ruling 2026-12-19: "Compatibility check: add one to `kura system
+try`, and to any trial choice, before the Stage 6 merge." Its scope is
+the coordinator's recommendation, to which the owner answered "Agree with
+your recommendations": "Offer or boot only sealed systems for this
+architecture whose pool format and feature bits this system can read, as
+the recovery spec requires. Refuse others with a clear message."
+(invariant K-L2, "Compatibility"). Every choice this section makes that the
+owner has not seen is listed in the stage 6 plan
+(docs/superpowers/plans/2026-12-17-sumi-kura-stage6-plan.md), "Rulings the
+owner has not yet seen (6L-3b)", with the amendments of its "Clean-up wave
+A". A sealed volume recorded nothing of the kind
 (`etc/image` is the one fixed line `stdfs` checks), so each system says it
 in a file in its own tree, `etc/system` (`MANIFEST_PATH`,
 crates/sumi-kurafs/src/format/system.rs). It is a file, not a pool
@@ -919,8 +926,8 @@ compiled for; its `format` equals the engine's `FORMAT_VERSION` and the
 pool label's; it declares no incompat or ro_compat bit the engine does not
 know; and it reads every incompat bit the pool requires and every
 ro_compat bit the pool carries now. No manifest, an unreadable one (an
-error below the lookup or the read) or a malformed one is refused, never
-assumed compatible; a system sealed before 6L-3b has none. The default
+error below the lookup or the read: damage, answered `DAMAGED` online) or
+a malformed one is refused, never assumed compatible; a system sealed before 6L-3b has none. The default
 system is never checked: it is the system that was made or kept (this, and
 the exact-match reading above, are among the choices the owner has not yet
 seen: the stage 6 plan, "Rulings the owner has not yet seen (6L-3b)",

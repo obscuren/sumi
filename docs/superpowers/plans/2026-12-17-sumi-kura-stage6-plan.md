@@ -2600,7 +2600,11 @@ trial, which closed the "operator stuck" gap (6L-3, below); the trial boot
 are not served (6L-2b) and must be recreated.
 
 **6L-3 (engine, serve, proto and `kura`, built; host only).** Owner ruling
-Q12 ("`kura system keep` under `kura.maintenance`, plus a rescue action")
+Q12 (a default of the 6J–6M question list, which the owner answered on
+2026-12-19 with "Use the defaults for anything not answered"; recorded
+above under "Owner rulings 2026-12-19 (6J–6M questions)", item 12:
+"Promotion: online `kura system keep` under `kura.maintenance` approval
+plus a rescue action; "startup succeeded" is not detected: default.")
 covers `keep` and the rescue interface only. The online `list`, `try` and
 `discard` are 6L-3's own choices, not the owner's: unseen ruling 13 under
 "Rulings the owner has not yet seen (6L-3)" says why.
@@ -2673,11 +2677,15 @@ the system's uuid (32 hex digits). *`kura`*
 `discard`; `maintenance::run` accepts only `Row::Systems` for them, and a
 change's answer only at exactly the revision it bound; each refusal has its
 own plain line (`system::explain`), then the systems are printed. *Rescue
-interface.* The rescue menu (6J-7) calls the same three engine functions:
-`systems` for the list, `trial_refusal` for each choice it shows (a refused
-choice stays visible with its reason, owner ruling 3 of 2026-12-19), and
-`choose_trial` with the record it showed, so a stale confirmation is
-refused. `kurafsd rescue` mounts read-only (6J-4b), where `choose_trial`
+interface.* The rescue menu (6J-7) is to call the same three engine
+functions (not built yet): `systems` for the list, `trial_refusal` for each
+choice it shows (a refused choice to stay visible with its reason: an
+extension of owner ruling 3 of 2026-12-19, which names later actions, not
+refused choices: "Later actions (export, rewind, reinstall) shown disabled
+with a reason: yes (default)", item 3 of "Owner rulings 2026-12-19 (6J–6M
+questions)" above; the extension is a choice the owner has not yet seen,
+6L-3 unseen ruling 14), and `choose_trial` with the record it
+showed, so that a stale confirmation is refused. `kurafsd rescue` mounts read-only (6J-4b), where `choose_trial`
 answers `ReadOnly`: the menu needs a writable open for the action (6J-7).
 *The trial boot hook* was specified here and is built by 6L-2b (below):
 after the pool opens writably and before any tree node is served, the
@@ -2749,8 +2757,12 @@ change:
    first"), as 6L-1's `arm_trial` already was (`Busy`); a consumed trial is
    replaced by a new try, as in 6L-1.
 3. **Keep needs a started trial.** Keeping an armed trial that no start has
-   tried is refused (`NOT_FOUND`, "no started trial to keep"), since Q12's
-   keep follows the trial start.
+   tried is refused (`NOT_FOUND`, "no started trial to keep"), since the
+   proposal of the recovery spec's "Trial system" item retains the prior
+   default "until startup succeeds and the operator explicitly promotes
+   the trial": a
+   keep follows a start of the trial. (Q12 names the keep, not when it is
+   allowed.)
 4. **A choice binds the whole record it was shown.** The approval (and the
    rescue interface's `choose_trial`) is refused if the installation record
    changed at all since the preview, generation included, even when the
@@ -2807,7 +2819,12 @@ change:
     is not request components (the pool allows `.` and `..`) is listed
     with an empty name (`kura` prints `(name not shown)`; `(no volume)`
     stays for a pointer to no live volume), so a list never fails. Such a
-    system cannot be tried by name anyway (rule 6).
+    system cannot be tried by name anyway (rule 6). *Amended in clean-up
+    wave A:* a row cannot tell those two apart when it is an unusable
+    default or trial (no volume, or a volume whose name is not carried),
+    so `kura` prints `(no volume, or name not shown)` there; any other
+    empty name is `(name not shown)`, since only the default and the trial
+    are pointers and a usable row has a volume.
 13. **Online `list`, `try` and `discard` exist** (beyond Q12, which named
     only `keep` and a rescue action). `try`: something must arm a trial
     before the rescue menu (6J-7) exists, or `keep` would have nothing to
@@ -2816,6 +2833,11 @@ change:
     rewinds wait on it). `list`: a choice needs a list to choose from and
     to show what is armed or started. All three are under
     `kura.maintenance`, as `keep` is.
+14. **Refused trial choices stay visible in the rescue menu** (clean-up
+    wave A, recorded as a ruling): the menu (6J-7) is to show each trial
+    choice `trial_refusal` refuses, with its reason, rather than hide it.
+    Owner ruling 3 of 2026-12-19 names later actions shown disabled with a
+    reason, not refused choices; this extends it.
 
 Mutants (34, each failing at least one of the tests above): engine E1
 discard clears only an armed trial, E2 discard writes the trial back, E3
@@ -2847,11 +2869,17 @@ its 64-byte bound, F13 an uncarried name printed as `(no volume)`, F14 the
 old no-default-only `UNSUPPORTED` line.
 
 **6L-3b (engine, serve, proto, `kurafsd`, `kura` and xtask, built; host only).**
-Owner ruling 2026-12-19: "Add a compatibility check to `kura system try`,
-and to any trial choice, before the Stage 6 merge. Offer or boot only
-sealed systems for this architecture whose pool format and feature bits
-this system can read, as the recovery spec requires. Refuse others with a
-clear message." It supersedes 6L-3's unseen ruling 7 (invariant K-L2,
+Owner ruling 2026-12-19, word for word: "Compatibility check: add one to
+`kura system try`, and to any trial choice, before the Stage 6 merge."
+Its scope is the coordinator's recommendation, to which the owner answered
+"Agree with your recommendations": "Offer or boot only sealed systems for
+this architecture whose pool format and feature bits this system can
+read, as the recovery spec requires. Refuse others with a clear message."
+(the recovery spec's "Trial system" item: "Offer only retained, sealed
+systems compatible with this boot module, architecture, storage format,
+account and service schemas"). An earlier text of this plan quoted that
+recommendation as the owner's own words. It supersedes 6L-3's unseen
+ruling 7 (invariant K-L2,
 "Compatibility"; format spec "System manifest (6L-3b)"). *Metadata.* A
 sealed volume recorded nothing of what it was built for (`etc/image` is
 one fixed line that `stdfs` checks), so a system now carries a manifest in
@@ -2872,8 +2900,9 @@ the default (`SystemEntry::compatibility`); `trial_refusal` (so
 after its other rules; `arm_trial` and `promote_trial` answer `Invalid`
 (after the record's own rules, so their earlier answers stand);
 `system_to_serve` answers `SystemError::Incompatible` for the start's
-trial; `system_to_serve_again` for a latched system in the role `Trial`.
-These now take `&mut self` (the check reads the tree). *At boot*
+trial (`system_to_serve_again`, a restart, checked a latched trial too
+until clean-up wave A; ruling 5 below says why it no longer does). These
+now take `&mut self` (the check reads the tree). *At boot*
 (user-std/kurafsd/src/system.rs) an incompatible consumed trial is treated
 like a missing or unusable one, 6L-2b's unseen ruling 6: the same start
 serves and latches the default, logs `trial not served: the trial system
@@ -2901,7 +2930,8 @@ arch).encode()`, mode 0644, right after `etc/image` in `sys_files_for`,
 which builds every `sys` list, x86 and ARM (the pressure image appends
 to one), so `make_image`, `refresh_sys`, `sync_sys` and `stage_system`
 write it; a run disk made before gets it in `sys` at its next refresh.
-`Pool::compatibility` is public so the host can ask it. The guest's
+`Pool::compatibility` was public so the host could ask it; since clean-up
+wave A it is crate-internal (ruling 11) and the host asks `Pool::systems`. The guest's
 `stdfs` check of `/sys/etc` now expects `system` and its header and arch
 line. Tests: `sumi-kurafs` `pool::compat::tests` (8: the
 manifest's one form; the judgement on every rule; a compatible system
@@ -2960,16 +2990,17 @@ change:
 5. **An incompatible trial at boot is a failed trial** (6L-2b unseen
    ruling 6): the default is served in the same start and latched, and the
    trial stays consumed, so it is not booted again and keep refuses it.
-   A restart re-checks only a latched trial; a latched retained or default
-   system is not checked again (it was checked, or never needed it), and a
-   latched trial that fails the check on a restart serves nothing, as
-   6L-2b's restart rule does for any unusable latched system. That can
-   happen even though the first start passed it: the check compares the
-   trial against the pool's current ro_compat bits, which the running
-   engine may set during the boot (snapshots, scrub, timing), so a trial
-   whose manifest lacks such a bit would serve no `/sys` on a restart in
-   that boot; the next boot serves the default. No build today makes such
-   a trial, since every manifest declares all the bits its engine knows.
+   *Revised 2026-12-20 to follow the owner-accepted 6L-2b ruling 10, on
+   the coordinator's direction (not an owner ruling):* a restart checks no
+   role. The latch keeps the boot's trial for the boot, and the first
+   start already checked it; a re-check could only turn a trial the boot
+   runs into no `/sys`, since the running engine may set a ro_compat bit
+   during the boot (snapshots, scrub, timing) that the trial's manifest
+   lacks, and sealed manifests are not written in a boot. A restart still
+   serves nothing when the latched volume is no longer one live,
+   committed, attached sealed volume (6L-2b ruling 3), since then there is
+   nothing to serve. Before the revision a restart re-checked a latched
+   trial and served nothing when it failed.
 6. **"This system" is the running storage engine**, which on Sumi is the
    boot module's `kurafsd` (it serves `kura system` and makes the start's
    choice); the rest of the boot module is not checked. Checking it
@@ -2990,7 +3021,11 @@ change:
    offer `keep` for an incompatible started trial.
 9. **A new status**, `INCOMPATIBLE` (−115), not `DAMAGED` or `UNSUPPORTED`:
    the system is sound and the pool supported, and the CLI needs to say
-   "kura system list says why".
+   "kura system list says why". *Amended in clean-up wave A:* a manifest
+   that cannot be read (`Unreadable`) is damage a scrub may find, not a
+   system made for another, so a try or keep refused for it is `DAMAGED`,
+   worded as damage (`TrialRefusal`, `SystemError`, `kura`); the list keeps
+   its `SystemCheck::Unreadable` byte and `kura` prints it as damaged.
 10. **Account and service schemas and irreversible migrations are not
     checked** (nothing records their versions, and no migration says
     whether it can be undone); the K-L1 and K-L2 gaps say so.
@@ -2998,8 +3033,11 @@ change:
     (harmless: the default is never checked, and a `sys` that is later a
     retained system can then be tried again); a run disk made before
     6L-3b gets it in `sys` at its next host refresh, while a system
-    already staged keeps none. The engine's `Pool::compatibility` is
-    public, a read-only check the host tests ask.
+    already staged keeps none. The engine's `Pool::compatibility` was
+    public, a read-only check the host tests asked; *amended in clean-up
+    wave A:* it is `pub(crate)`, since it trusts its caller to pass one
+    usable sealed volume, and the host reads the check from
+    `Pool::systems`.
 12. **The guest's `stdfs` check expects `/sys/etc/system`** and checks
     only its header and arch line (the engine checks the rest).
 
@@ -3022,7 +3060,10 @@ check byte read as not checked; `kura` C1 no line for a refused try, C2
 the list not saying why, C3 `keep` still offered for an incompatible
 started trial; xtask X1 the staged fixture without a manifest, X2 the
 build list without it, X3 the ARM manifest written as x86, X4 its mode
-0o755. E4, E15 and
+0o755. (Clean-up wave A removed the restart check, so E14, a restart
+checking no role, is now the code itself; E15, a restart checking every
+role, is killed by
+`a_restart_serves_its_latched_trial_without_a_second_check`.) E4, E15 and
 a first E10 (a missing manifest called unreadable, which showed the
 `NotFound` arm unreachable, so it was removed) survived the first run and
 are killed by tests added after it. Equivalent: E12, the kind check
@@ -3201,7 +3242,7 @@ retained system", 6M) must not remove the system this boot runs.
 ### Rulings the owner has not yet seen (6L-2b)
 
 Made while building 6L-2b; each is in the code and the tests, and each can
-change:
+change. Ruling 10 is the exception: the owner accepted it on 2026-12-19.
 
 1. **The per-boot answer lives in `init`**, as a memory object it makes
    at boot and never closes (the boot latch), not on disk (Q10) and not in
@@ -3267,7 +3308,12 @@ change:
    reason: none lent, unreadable, or empty and not writable), a failed
    consume, an unwritten latch, a pool stopped for no default, and every
    case that serves nothing.
-10. **Restarts within a boot qualify owner 6L-2 ruling 1.** Ruling 1 gives
+10. **Restarts within a boot qualify owner 6L-2 ruling 1.** *Accepted by
+    the owner on 2026-12-19 ("Agree with your recommendations") as the
+    approved change to 6L-2 choice 1: "A kurafsd restart keeps that boot's
+    trial through init's one-boot latch instead of the one-time token." It
+    is no longer unseen; it stays here beside the rulings it qualifies.*
+    Ruling 1 gives
     a start the `StartedTrial` token so that a consumed trial is not
     served on every start; K-L2 says a caller cannot pass a `Consumed`
     guid or one kept from another start. A restart of `kurafsd` in the
@@ -3354,8 +3400,14 @@ snapshots lost and restored, a scrub and a copy policy (a settings change, not
 a conversion record) reverting; an
 `Unknown` count for a damaged tree; the comparison's budget and its
 skipping of shared subtrees; an unknown `ro_compat` bit refusing every
-target; every refusal's text); every call is checked to write nothing.
-49 mutants, run in a `git checkout-index` copy with its own target
+target; every refusal's text), 15 since clean-up wave A added
+`the_budget_goes_to_homes_and_services_before_sealed_systems` (the
+in-memory pool); every listing, preview and confirmation in them is
+checked to write nothing (since clean-up wave A: six previews called
+directly were not). Clean-up wave A also made the settings comparison
+leave out the snapshot counters (`Room::same_settings`), kept digests of
+leaf values instead of the values, and spends the node budget on homes and
+services before sealed systems (ruling 11). 49 mutants, run in a `git checkout-index` copy with its own target
 directory: R01 no `Current`, R02 `Unsupported` ignored, R03 the boundary
 dropped for an unreadable root, R04 `before_provisioning` ignored, R05
 the default ignored, R06 no purge check, R07 the purge check by presence
@@ -3386,8 +3438,14 @@ clippy and rustfmt on the changed files. Not built: `sumi-rescue`'s rewind
 `Confirm` taking `RewindToken::confirmation()` (6J-7, ruling 5); the rewind (6L-5: it
 must call `confirm_rewind`, then the writable `open_at`, with nothing in
 between; the open does not take the token, does not check traces and
-runs the ownership validation the preview does not), reopen and verify
-after it, the menu and its export offer (6J-7); no guest run.
+runs the ownership validation and the publication-room check that the
+preview does not: `open_inner` in crates/sumi-kurafs/src/pool.rs refuses a
+writable open as damage when the space map's `publication_room` (the
+commit reserve while blocks are excluded) is short), reopen and verify after it, the
+menu and its export offer (6J-7); no guest run. The token names no device:
+the same pool unplugged and plugged back unchanged, or a byte-identical
+copy on another disk, is not stale, so the rescue menu's confirmation
+target (`sumi-rescue`'s `Confirm`, 6J-7) must bind the device.
 
 ### Rulings the owner has not yet seen (6L-4)
 
@@ -3457,6 +3515,17 @@ change:
     blocks, which the status table forbids from incomplete evidence). The
     writable open's ownership validation is not previewed: an eligible
     root may still be refused there.
+11. **The node budget goes to homes and services first** (clean-up wave
+    A). The comparison counts changed volumes in this order: every volume
+    that is not a sealed system, then the sealed systems, each group by
+    volume id, so a large system refresh makes a system's count `Unknown`
+    before it makes an account's. Before, it went by volume id alone, and
+    sealed systems (made first) took the budget first.
+12. **Settings leave out snapshot numbering** (clean-up wave A): a volume's
+    `settings` flag compares its copies, policy generation, limit, reserve,
+    warning, flags and key slot (`Room::same_settings`) and its kind, not
+    its snapshot counters, so a snapshot taken since the target no longer marks
+    its account or `credentials` with no file changed.
 
 Exit when trial failure leaves the prior default available and no rewind
 can reintroduce a purged or ineligible root.
@@ -3562,11 +3631,22 @@ ramdisk packed without it, a pin of the first file only or of all but the
 last, added files dropped, allowed without `sys` or twice, no budget
 check, a label without the ramdisk, the other architecture's manifest,
 the pin at another path, modes dropped from the manifest, a second pin
-file) all fail them. Two glue mutants survive the host tests, as the
+file) all fail them. Two glue mutants survived the host tests, as the
 builds they change need the kernel and the guest toolchains: `compile_with`
 or `arm_contents` telling `boot_module` that the build holds no `sys`
-(so no pin). The queued guest check catches them for the login image on
-the architecture it boots; the shipped image's pin has no guest check.
+(so no pin). Clean-up wave A (6M-1c) removed that input: `boot_module`
+decides `holds_sys(which, ktest)` itself, and
+`the_pin_adds_no_program_to_the_boot_module` asserts that the Normal build
+without kernel tests carries a pin. What still needs the kernel is the
+`ktest` each build passes; the queued guest check covers it for the login
+image on the architecture it boots, and the shipped image's pin has no
+guest check. 6M-1c also made the pressure image's glue host-testable
+(`with_client`, `image_of`, `check_pinned`;
+`the_pressure_image_s_client_reaches_sys_under_the_pin`), runs the image
+checks on added programs of `bin/` inside `boot_module`
+(`pie::check_image_bytes_for`), names the image in every refusal that
+comes through it, and ties `INSTALL_PIN_PARSES` to `checker`'s log line
+(`the_install_pin_line_is_the_one_checker_logs`).
 
 ### Rulings the owner has not yet seen (6M-1b)
 
@@ -3592,7 +3672,11 @@ change:
 4. **Ramdisks rewritten after the build keep their pin.** The shutdown
    test image (its `services.conf`) and the SDK bundle (its application)
    change only the ramdisk, never `sys`, and copy every other entry, so the
-   pin still names their `sys`.
+   pin still names their `sys`. Two test boots do edit `sys` after the
+   build and sync it to the disk, so in those boots the disk does not
+   match the pin: `sdk::acceptance::check` (xtask/src/sdk/acceptance.rs)
+   and `alias_reboot_check` (xtask/src/main.rs). 6M-4 must not assume that
+   the disk always matches the pin in tests.
 5. **The guest check is `checker`'s,** in the images that hold it (login,
    fude, Doom), with the strict reader on Sumi itself; `checker` now links
    `sumi-install`. The shipped boot module is not booted with a check of
@@ -3601,10 +3685,101 @@ change:
    guest check that the boot module's program set stays the early ten; the
    closest check written is the host test that packs the shipped boot
    module from the program table with and without the pin. No guest test
-   lists `/boot/bin` of the shipped image.
+   lists `/boot/bin` of the shipped image. Why the host: a guest lister
+   would itself add a program to the shipped boot module, the thing it
+   checks; and the host test compares the packed archive with and without
+   the pin entry by entry, so it is exact. It covers x86 only; AArch64's
+   set is checked through the program table in
+   `user::tests::boot_module_is_the_early_set`.
 
 Exit through the full R06 keyboard journey on both targets. No recreation
 of a lost administrator on an existing installation.
+
+### Clean-up wave A (2026-12-20)
+
+Minor review findings of 6L-3, 6L-3b, 6L-4 and 6M-1b (6M-1c), and the
+owner's acceptance of 6L-2b ruling 10, fixed after those steps landed;
+host only, no guest run. Each fix is described beside its step above.
+Rulings the owner has not yet seen, made in this wave (each can change;
+the first five and the eighth are written beside the rulings they amend):
+
+1. **An unreadable system manifest is damage** (`DAMAGED`, not
+   `INCOMPATIBLE`; 6L-3b ruling 9, amended): a scrub may find and repair
+   it, so "not made for this system" would mislead.
+2. **`Pool::compatibility` is crate-internal** (6L-3b ruling 11, amended):
+   it trusts its caller to pass one usable sealed volume, which every
+   engine caller has checked; the host reads the check from
+   `Pool::systems`. A doctest pins that outside code cannot call it.
+3. **A restart checks no role** (6L-3b ruling 5, revised 2026-12-20 on the
+   coordinator's direction, to follow the owner-accepted 6L-2b ruling 10).
+4. **`(no volume, or name not shown)`** for an unusable default or trial
+   with an empty name (6L-3 ruling 12, amended).
+5. **The rewind preview's node budget goes to homes and services first,
+   and settings leave out snapshot numbering** (6L-4 rulings 11 and 12).
+6. **Added programs are checked as `sys`'s own** (6M-1c): `boot_module`
+   runs the image checks (`pie::check_image_bytes_for`) on every added file
+   with an execute bit, which look at `bin/` only, so an added file with
+   an execute bit elsewhere is not checked. Unlike `sys_files_for`, which
+   checks every program it puts in `bin/`, an added file in `bin/` without
+   an execute bit is not checked either (a code fix is left to a later
+   wave).
+7. **The pressure image checks its own glue at build time** (6M-1c):
+   `pressure_image` fails unless the image's `sys` holds the Kura client
+   and its boot module carries the pin of exactly that `sys`
+   (`with_client`, `check_pinned`), so the glue no host test reaches is
+   checked on every such build.
+8. **Refused trial choices stay visible in the rescue menu** (6L-3 unseen
+   ruling 14, written beside the 6L-3 rulings): an extension of owner
+   ruling 3, which names later actions.
+
+Tests added: xtask `image::tests::the_pressure_image_s_client_reaches_sys_under_the_pin`,
+`tests::the_install_pin_line_is_the_one_checker_logs`, and new cases in
+`the_boot_module_pins_its_own_sys` (an added program that is not
+position-independent or is for the other architecture, added data, a
+manifest the added files make impossible, each refusal naming the image)
+and `the_pin_adds_no_program_to_the_boot_module` (the Normal build without
+kernel tests carries a pin; the count from the early set and `RESCUE_SET`);
+`sumi-kurafs` `pool::compat::tests`
+`arming_judges_compatibility_after_the_record_s_rules`,
+`a_read_error_on_the_manifest_itself_is_unreadable_read_only_or_writable`
+and `a_restart_serves_its_latched_trial_without_a_second_check` (a latched
+trial served after the pool gained a ro_compat bit its manifest lacks, while
+the start's check still refuses it; an unusable latched trial serving
+nothing), `pool::rewind::tests::the_budget_goes_to_homes_and_services_before_sealed_systems`,
+a snapshot no longer marking settings, accounts or credentials, and the
+`compile_fail` doctest on `Incompatibility`; the serve, `kura` and xtask
+staged-build tests updated. 30 mutants, run in a `git checkout-index` copy
+with its own target directory, all fail them: `boot_module` ignoring
+`ktest` or forcing `holds` either way (3); `image_of` keeping `sys` always
+or ignoring `ktest`, `with_client` skipping its `sys` check or
+`check_pinned`, `check_pinned` accepting a pin without `sys`, `sys` without
+a pin, or a pin that does not verify (7); no image check on added
+programs, or the check on data instead of code (2); the budget and
+manifest errors without the image's name (2); `checker`'s line drifting
+from `INSTALL_PIN_PARSES` (1); the damage wording dropped from
+`TrialRefusal` and `SystemError`, serve answering `INCOMPATIBLE` for an
+unreadable manifest, `kura` printing it as "not made for this system" (4);
+`Pool::compatibility` public (1); compatibility judged before the
+record's rules in `arm_trial` or `trial_refusal`, a restart re-checking a
+trial, a restart serving an unusable latched system (4); settings
+comparing the snapshot counters, the budget spent by volume id, values
+compared by an empty digest, the budget argument ignored (4); `kura`
+saying "cannot be tried" for a started trial, its name rule ignoring
+whether the row is a pointer (2). `sumi-rt`'s `INCOMPATIBLE` name has no
+host test (`sumi-rt` builds only for Sumi; `cargo check` passes), and
+`pressure_image` itself, which needs the guest toolchains, is reached on
+the host only through `with_client`. Commands: `cargo test --no-fail-fast
+-p sumi-kurafs` (the four known failures, which fail at cf3a3e71 too),
+`-p sumi-kurafs-serve` (the one known failure), `-p xtask` (one known
+failure, `kura::tests::sync_retries_when_full`, failing at cf3a3e71 too),
+`-p sumi-proto`, `kurafsd` and `tools` host tests, the `sumi-kurafs`
+doctests, clippy on the changed crates (no new warning), and the guest
+`cargo check` of `kurafsd`, `tools` and `checker`.
+
+Not changed: the `put_manifest` test helper is now one copy per crate
+(`sumi-kurafs`, `sumi-kurafs-serve`, `kurafsd`), since a crate's test
+helpers are not visible to another crate's tests; `kurafsd`'s rescue tests
+use its system tests' copy.
 
 ## 6N · Qualification and closeout · R07, C01–C06, all rows
 

@@ -9473,6 +9473,17 @@ fn panicked_as_expected(output: &str, name: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// KuraFS 6M-1c: the line the login boot waits for is the one `checker` logs once it has
+    /// read the boot module's pin (its text, then the architecture's name), so neither side can
+    /// change its words alone.
+    #[test]
+    fn the_install_pin_line_is_the_one_checker_logs() {
+        let checker = include_str!("../../user-std/checker/src/main.rs");
+        let logged = format!("format_args!(\"{INSTALL_PIN_PARSES}{{}}\", pin.arch.name())");
+        assert_eq!(checker.matches(&logged).count(), 1, "{logged}");
+        assert!(INSTALL_PIN_PARSES.ends_with("arch "));
+    }
+
     #[test]
     fn arm_scripts_check_both_input_devices_and_restart_the_keyboard() {
         use guest::Guest;

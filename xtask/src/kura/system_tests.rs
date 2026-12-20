@@ -123,7 +123,8 @@ fn staging_leaves_the_default_its_bytes_and_every_volume_unchanged() {
 /// KuraFS 6L-3b: a system staged from a build's own `/sys` list carries the build's system
 /// manifest, so the engine offers, arms and boots it as a trial where the engine runs on the
 /// build's architecture (this host's, here) and refuses the other architecture's by name.
-/// The `sys` of a made disk (from [`sys_list`], no manifest) is refused as having none.
+/// The `sys` of a made disk (from [`sys_list`], no manifest), listed once it is no longer the
+/// default, is refused as having none.
 #[test]
 fn a_staged_build_carries_its_manifest_and_passes_the_engine_s_check() {
     use crate::guest::Guest;
@@ -142,16 +143,10 @@ fn a_staged_build_carries_its_manifest_and_passes_the_engine_s_check() {
     let theirs = stage_system(&p, &built(other), 4_000_000_000).unwrap();
     assert_volume_is(&p, &ours.name, &built(host));
     let mut pool = open_pool(&p, Mode::ReadWrite).unwrap();
-    let vol = pool.volume(&ours.name).unwrap().unwrap();
-    assert_eq!(pool.compatibility(vol), Ok(()));
     let wrong = match other {
         Guest::X86 => SystemArch::X86_64,
         Guest::Arm => SystemArch::Aarch64,
     };
-    let vol = pool.volume(&theirs.name).unwrap().unwrap();
-    assert_eq!(pool.compatibility(vol), Err(Incompatibility::Arch(wrong)));
-    let sys = pool.volume("sys").unwrap().unwrap();
-    assert_eq!(pool.compatibility(sys), Err(Incompatibility::NoManifest));
     let listed = |pool: &mut KuraPool, uuid| {
         pool.systems()
             .unwrap()
@@ -172,6 +167,18 @@ fn a_staged_build_carries_its_manifest_and_passes_the_engine_s_check() {
     assert_eq!(
         pool.system_to_serve(Some(&started)).unwrap().uuid,
         ours.uuid
+    );
+    // Kept, ours is the default; the made `sys`, a retained system now, is listed as
+    // carrying no manifest (the engine's check is crate-internal since 6M-1c's clean-up:
+    // the list is how the host asks it).
+    assert_eq!(pool.promote_trial(), Ok(ours.uuid));
+    let sys = pool.systems().unwrap();
+    let sys = sys
+        .iter()
+        .find(|e| e.volume.as_ref().is_some_and(|(_, n)| n == "sys"));
+    assert_eq!(
+        sys.unwrap().compatibility,
+        Compatibility::Incompatible(Incompatibility::NoManifest)
     );
     drop(pool);
     assert!(check_image(&p).unwrap().is_clean());

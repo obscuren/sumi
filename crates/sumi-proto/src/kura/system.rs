@@ -23,7 +23,8 @@
 //! exactly for the default and for a system that is not usable, else
 //! compatible or the reason it is refused; any other byte, or a check that
 //! contradicts the row, is `BAD_MESSAGE`. A try or keep the check refuses
-//! answers [`INCOMPATIBLE`](crate::INCOMPATIBLE) before any box.
+//! answers [`INCOMPATIBLE`](crate::INCOMPATIBLE) before any box, or
+//! [`DAMAGED`](crate::DAMAGED) when the manifest cannot be read.
 use super::{BAD_MESSAGE, Id, Reader, Status, String, Vec, Writer, component, id};
 
 /// The most systems one answer lists. The default and the trial come first.
