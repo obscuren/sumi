@@ -22,7 +22,7 @@ sources:
 
 Suppose an editor user wants yesterday's text beside today's document. Use
 the Sumi guest's `kura restore` command from Fude. For an application without
-a command runner, offer the [interactive procedure](../../kura.md#recover-an-item-or-a-tree)
+a command runner, offer the [interactive procedure](../../users/kurafs/file-recovery.md)
 to the user. The [recovery client](../../../user-std/sumi-recovery/src/guest.rs)
 is internal. Its Rust types and service messages carry no published SDK
 compatibility promise.

@@ -1,7 +1,7 @@
 # KuraFS
 
 If you lost a paragraph in `note`, keep today's file and recover a separate
-copy. Start with the [operator's version picker](../../kura.md#recover-an-item-or-a-tree).
+copy. Start with the [step-by-step guide](../../users/kurafs/file-recovery.md).
 If you want to understand why the earlier bytes survived the edit, follow
 the two roots in Sumi Internals below.
 
@@ -14,6 +14,7 @@ wider effect and is outside this guide.
 
 <!-- sumi:topics:start -->
 
+- users · [Get an earlier copy of a file](../../users/kurafs/file-recovery.md) (current)
 - developers · [Recover a saved file from a script](../../developers/kurafs/file-recovery.md) (current)
 - administration · [Decide whether a home can support recovery](../../administration/kurafs/file-recovery.md) (current)
 - internals · [How a saved file survives an edit](../../internals/kurafs/file-recovery.md) (current)

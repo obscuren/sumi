@@ -55,8 +55,9 @@ the path. End option processing with `--` before a leading dash, as in
 Both path arguments must be nonempty, shorter than 1,024 bytes and free
 of NUL and `.versions` components. Normalized paths, individual names and
 generated destinations must also fit service limits. The caller must be
-able to traverse and read the selected saved entry. Listings omit hidden
-children. A recursive action requires access to the whole selected tree.
+able to traverse and read the selected saved entry. The browser omits unreadable
+children. Scripted folder preview can fail on an unreadable child. A recursive
+action requires access to the whole selected tree.
 
 ## Actions and consent
 
@@ -100,7 +101,7 @@ nanoseconds. Unknown saved times are null. Metadata comprises `kind`
 | --- | --- |
 | `current` | `path`, `state` (`present` with metadata or `deleted` without it). |
 | `version` | `id`, `group` (first member GUID), `number`, `time`, `label`, `cut`, numeric `snapshot_kind`, metadata. |
-| `entry` | Relative `path`, metadata. The selected root has an empty path and `id`. |
+| `entry` | Relative `path`, metadata. The selected root has an empty path and its `id` holds the selected GUID. |
 | `text`, `hex`, `hunk` | Display string `data`, zero-based `line`, `direction` (`saved` or `saved_to_current`), `offset` for hex or null, `next` continuation offset or null, boolean `complete`. |
 | `effect` | Relative `path`, action strings `replace` and `merge`, boolean `conflict`, `reason` such as `live_only`, `content` or `type`. |
 | `outcome` | `operation`, `state`, `destination`, `commit`, `undo` GUID, `undo_number`, `time`, `manual_charge`, `changes` (created and removed counts plus `bytes`), `skipped`. Unavailable identifiers and commit can be null. Lookup returns null for `changes` and `skipped`. |

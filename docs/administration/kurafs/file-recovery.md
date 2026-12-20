@@ -48,7 +48,7 @@ kura restore note --list
 
 ## Decide what may change
 
-Prefer [a separate copy](../../kura.md#recover-an-item-or-a-tree) in an
+Prefer [a separate copy](../../users/kurafs/file-recovery.md) in an
 accessible, writable directory. It needs space for new data and metadata.
 New files use mode `0600` and directories `0700` under the caller's identity.
 Review sharing and executable requirements separately.
@@ -74,6 +74,13 @@ A quota limit, full catalogue or insufficient usable pool space can prevent
 undo even for a small file. Stop on refusal. Reassess a smaller selection
 or an independent copy. Never discard the only known good version to make
 room.
+
+For example, on a disposable ARM64 guest at `3dbc3d68`, a test home
+charged 47,104 bytes had a 1,024-byte limit. A new manual save failed.
+A request to replace `note` returned `insufficient_space_or_undo` (exit 5)
+with no operation ID. The live file still contained `changed`. This was
+a refusal before submission. A lost reply after submission needs a
+different check.
 
 ## Verify and retain a way back
 

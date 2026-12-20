@@ -72,12 +72,6 @@ sources = ["crates/sumi-ramfs/", "user-std/ramfsd/"]
 [owners.ramfs.documentation]
 internals = ["file-lifetime"]
 
-[owners.kurafs]
-name = "KuraFS"
-sources = ["crates/sumi-kurafs/", "crates/sumi-kurafs-serve/", "user-std/kurafsd/", "user-std/sumi-recovery/", "docs/superpowers/specs/2026-12-15-sumi-kura-stage5-m-restore-design.md"]
-[owners.kurafs.documentation]
-users = ["file-recovery"]
-
 [owners.rescue]
 name = "Rescue and installation"
 sources = ["user/conf/rescue.conf", "user-std/rescue/", "user-std/rescued/", "crates/sumi-rescue/", "crates/sumi-install/", "xtask/src/install.rs"]
