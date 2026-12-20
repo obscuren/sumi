@@ -109,6 +109,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 struct Core {
     /// The stream's id, the same for both ends ([`End::id`]).
     id: u64,
+    /// `end_ids[s]`: the id of end `s` alone (`handle_info`, invariant H9; [`End::end_id`]),
+    /// from [`super::new_end_ids`], the counter channel ends take theirs from too.
+    end_ids: [u64; 2],
     /// Its creation flags: 0, or [`STREAM_ONE_WAY`] (end 0 writes, end 1 reads).
     flags: u32,
     state: IrqSpinLock<State>,
@@ -236,6 +239,7 @@ fn make(rings: [Option<Ring>; 2], flags: u32) -> (Arc<End>, Arc<End>) {
     {
         let core = Arc::new(Core {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            end_ids: super::new_end_ids(),
             flags,
             state: IrqSpinLock::new(State {
                 rings,
@@ -298,6 +302,17 @@ impl End {
     /// The stream's id: the same for both ends, never another stream's.
     pub fn id(&self) -> u64 {
         self.core.id
+    }
+
+    /// This end's own id (`handle_info`, invariant H9): never another end's, of a stream or a
+    /// channel, and fixed at creation. Unlike [`End::id`], the two ends' differ.
+    pub fn end_id(&self) -> u64 {
+        self.core.end_ids[self.side]
+    }
+
+    /// The other end's own id, recorded at creation: the same whether or not it is still open.
+    pub fn peer_id(&self) -> u64 {
+        self.core.end_ids[self.peer()]
     }
 
     /// Which end this is: 0 or 1.
@@ -967,5 +982,23 @@ mod tests {
         assert_ne!(a.id(), w.id());
         assert_eq!((a.side(), b.side(), w.side(), r.side()), (0, 1, 0, 1));
         assert_eq!((a.flags(), w.flags()), (0, sumi_abi::STREAM_ONE_WAY as u32));
+    });
+
+    ktest!(stream_end_ids_pair_up, {
+        // `handle_info` (invariant H9): each end its own non-zero id, the peer the other's,
+        // another stream's ends others still, and the peer kept after the other end closes.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a stream");
+        let (w, r) = create_one_way(&job).expect("room for a stream");
+        assert!(a.end_id() != 0 && b.end_id() != 0);
+        assert_ne!(a.end_id(), b.end_id());
+        assert_eq!((a.peer_id(), b.peer_id()), (b.end_id(), a.end_id()));
+        assert_eq!((w.peer_id(), r.peer_id()), (r.end_id(), w.end_id()));
+        for id in [w.end_id(), r.end_id()] {
+            assert!(id != a.end_id() && id != b.end_id());
+        }
+        let (w_id, r_id) = (w.end_id(), r.end_id());
+        drop(r);
+        assert_eq!((w.end_id(), w.peer_id()), (w_id, r_id));
     });
 }

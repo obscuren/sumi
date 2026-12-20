@@ -163,6 +163,9 @@ const PAYLOAD_HEADROOM: u64 = heap::arc_headroom::<Vec<u8>>();
 
 /// The state both ends of a channel share.
 struct Core {
+    /// `ids[s]`: the id of end `s` (`handle_info`, invariant H9), from
+    /// [`super::new_end_ids`]: never reused for the kernel's life, fixed at creation.
+    ids: [u64; 2],
     state: IrqSpinLock<State>,
     /// `waiters[s]`: the threads waiting on end `s`.
     waiters: [WaiterList; 2],
@@ -357,11 +360,12 @@ impl Received {
     }
 }
 
-/// Creates a channel, charged to `job`; returns its two ends. `NoMemory` if the job has no
-/// room.
+/// Creates a channel, charged to `job`; returns its two ends, each with an id of its own
+/// ([`End::id`]). `NoMemory` if the job has no room.
 pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
     heap::charging(job, CHANNEL_HEADROOM, || {
         let core = Arc::new(Core {
+            ids: super::new_end_ids(),
             state: IrqSpinLock::new(State {
                 queues: [LinkedList::new(), LinkedList::new()],
                 open: [true, true],
@@ -384,6 +388,16 @@ pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
 impl End {
     fn peer(&self) -> usize {
         1 - self.side
+    }
+
+    /// This end's id (`handle_info`, invariant H9): never another end's, fixed at creation.
+    pub fn id(&self) -> u64 {
+        self.core.ids[self.side]
+    }
+
+    /// The other end's id, recorded at creation: the same whether or not it is still open.
+    pub fn peer_id(&self) -> u64 {
+        self.core.ids[self.peer()]
     }
 
     /// The signals this end asserts now (see the module docs).
@@ -1026,6 +1040,28 @@ mod tests {
         // The kernel's own messages carry app 0, as they carry pid 0.
         let kernel = Identity::ROOT.stamp(0, 0);
         assert_eq!((kernel.pid, kernel.app), (0, 0));
+    });
+
+    ktest!(channel_end_ids_pair_up, {
+        // `handle_info` (invariant H9): each end its own non-zero id and the other's as its
+        // peer; another channel's ends have others; `describe` tells the same; the peer is kept
+        // after the other end closes.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a channel");
+        let (c, d) = create(&job).expect("room for a channel");
+        assert!(a.id() != 0 && b.id() != 0 && a.id() != b.id());
+        assert_eq!((a.peer_id(), b.peer_id()), (b.id(), a.id()));
+        for id in [c.id(), d.id()] {
+            assert!(id != a.id() && id != b.id());
+        }
+        assert_eq!(
+            Object::Channel(a.clone()).describe(),
+            (sumi_abi::HANDLE_KIND_CHANNEL, a.id(), b.id())
+        );
+        let (a_id, b_id) = (a.id(), b.id());
+        drop(b);
+        assert_eq!((a.id(), a.peer_id()), (a_id, b_id));
+        drop((a, c, d));
     });
 
     ktest!(round_trip_moves_handles, {

@@ -1641,6 +1641,42 @@ mod tests {
         assert_eq!(root.usage(), root_before);
     });
 
+    ktest!(handle_info_tells_job_and_app_ids, {
+        // `handle_info` (invariant H9): a job handle's id is the job's id, which for a job that
+        // started an app is that app's id, the one stamped on its processes' messages; a job
+        // inside another's app has its own id, not the app's. A process handle's id is its pid.
+        let app = Job::new_child(&Job::root(), UNLIMITED, true).expect("room for a job");
+        let inner = Job::new_child(&app, UNLIMITED, false).expect("room for a job");
+        let (kind, id, peer) = Object::Job(app.clone()).describe();
+        assert_eq!((kind, peer), (sumi_abi::HANDLE_KIND_JOB, 0));
+        assert_eq!((id, app.app()), (app.id(), app.id()));
+        let (_, inner_id, _) = Object::Job(inner.clone()).describe();
+        assert_eq!((inner_id, inner.app()), (inner.id(), app.id()));
+        assert_ne!(inner_id, id);
+        let prepared = process::prepare(
+            &app,
+            TEST_EXIT_ZERO_ELF,
+            "exit_zero",
+            Identity::ROOT,
+            1,
+            b"debug_log\0",
+            0,
+        )
+        .expect("exit_zero loads");
+        let (_, process) = prepared.start([(Object::DebugLog, DEBUG_LOG_RIGHTS)]);
+        assert_eq!(
+            process.job.app(),
+            id,
+            "the app its messages are stamped with"
+        );
+        assert_eq!(
+            Object::Process(process.clone()).describe(),
+            (sumi_abi::HANDLE_KIND_PROCESS, process.pid, 0)
+        );
+        assert_eq!(process.wait_exit(), ExitStatus::Exited(0));
+        drop((process, inner, app));
+    });
+
     ktest!(job_kill_ends_subtree, {
         let job = child(&Job::root(), UNLIMITED);
         let below = child(&job, UNLIMITED);

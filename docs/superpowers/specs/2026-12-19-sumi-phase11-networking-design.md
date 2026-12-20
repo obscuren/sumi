@@ -252,6 +252,11 @@ says anything that reaches in over the network must land in a small isolated par
     idle. Milestone 2 adds a `stream_create` flag for a one-way stream that allocates only the
     ring it uses (a small kernel change with its own test and an update of C6) [ruling]. Cost if
     wrong: 128 KiB more per socket, charged to the client.
+  - **`handle_info`.** Milestone 2 also adds one kernel call, `handle_info` (syscall 82,
+    approved by the owner on 2026-12-20, invariant H9), which tells any handle's kind, rights,
+    never-reused id and, for a channel or stream end, its peer's id, so that `netd` can check
+    that a listen grant carried in a `Bind` is the other end of a grant channel it holds, and
+    `init` can learn a child job's app id before it spawns anything there.
 - **Accept** works the same way: the client sends `Accept { control_end, rx_end, tx_end }` with
   the objects of the new socket, and `netd` answers with the peer's address once a connection
   is there.

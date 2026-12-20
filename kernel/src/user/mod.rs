@@ -3042,7 +3042,8 @@ pub(crate) mod tests {
     ktest!(stream_rules_hold, {
         // Streams through the system calls (invariant C6), checked by `stream_rules` from
         // ring 3: order across 100 000 bytes, partial writes at the ring's capacity, end of
-        // input, a closed reader, rights, flags, a faulting read, `wait_async`.
+        // input, a closed reader, rights, flags, a faulting read, `wait_async`; then
+        // `handle_info`'s ids and peers of channel and stream ends (invariant H9).
         let job = child_job();
         let mut status = None;
         let log = crate::klog::capture(|| {

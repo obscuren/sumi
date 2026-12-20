@@ -1,11 +1,12 @@
 //! System calls on handles of any kind, and waits on the objects they name.
 
-use sumi_abi::{Error, Handle, rights};
+use sumi_abi::{Error, Handle, HandleInfo, rights};
 
 use super::{handle_arg, lookup};
 use crate::object::handle::HandleTable;
 use crate::object::wait::{self, Waitable};
 use crate::sched;
+use crate::user::usercopy::copy_to_user;
 
 /// `handle_close(h)`: removes `h` from the caller's table, cancels the observations made
 /// through it and wakes the threads waiting on its object (a wait through `h`, by another
@@ -52,4 +53,29 @@ pub(super) fn wait_one(h: u64, signals: u64, deadline_ns: u64) -> Result<u64, Er
     drop(object);
     let signals = signals_arg(signals)?;
     wait::wait_handle(&process, h, signals, deadline).map(u64::from)
+}
+
+/// `handle_info(h, out)`: writes what the handle `h` is ([`HandleInfo`]: the kind of object,
+/// this handle's rights, the object's id and, for one end of a pair, the other end's id) to
+/// `out`. Returns 0. Any kind of handle, and needs no right: it reveals only what the handle
+/// itself is (invariant H9).
+///
+/// Order of checks: `h` (`BadHandle`); `out` (`Fault`). The table's lock is held only for the
+/// look-up; the copy runs with no lock held.
+pub(super) fn handle_info(h: u64, out: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let (object, have) = process.handles.lock().get(h, 0)?;
+    let (kind, id, peer) = object.describe();
+    // With no lock held: another thread may have closed `h` meanwhile, making this the last
+    // reference.
+    drop(object);
+    let info = HandleInfo {
+        kind,
+        rights: have,
+        id,
+        peer,
+    };
+    copy_to_user(out, &info.to_bytes())?;
+    Ok(0)
 }

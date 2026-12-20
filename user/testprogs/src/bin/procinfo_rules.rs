@@ -11,7 +11,8 @@
 //! - `subtree`, with `job` and `elf`: a pid outside the handle's subtree, or of a process
 //!   that has ended, is not found ([`subtree`], from 100).
 //! - `fields`, with `job` and `elf`: a child's pid, name, command line, ids, app, threads and
-//!   state, and this program's own ([`fields`], from 200). It logs
+//!   state, and this program's own; and what `handle_info` tells of the child and the jobs
+//!   ([`fields`], from 200). It logs
 //!   `procinfo_rules: me pid P app A uid U gid G` for the test to check.
 //! - `cpu`, with `job`: a thread that spins for 200 ms raises the process's CPU time by at
 //!   least 100 ms, and the time stays once the thread has ended ([`cpu`], from 300).
@@ -33,6 +34,7 @@ use sumi_rt::{
     job_suspend, job_usage, own_pid, process_info, process_info_raw, process_kill, rights, spawn,
     spawn_raw, spawn_thread, spawn_with_cmdline, thread_exit, wait_one,
 };
+use sumi_rt::{HANDLE_KIND_JOB, HANDLE_KIND_PROCESS, handle_info};
 
 macro_rules! check {
     ($n:expr, $cond:expr) => {
@@ -283,6 +285,28 @@ fn fields(log: Handle, job: Handle, elf: Handle) -> Result<(), i64> {
         222,
         process_info(job, pid).is_ok_and(|i| i.state == PROCESS_RUNNING)
     );
+    // `handle_info` (phase 11 M2, invariant H9): a process handle's id is its pid; a job
+    // handle's is its job id, never another job's. These jobs started no app (the test's job is
+    // in the root's app, and `c` was made without `APP`), so their processes' app is not their
+    // own id: only a job made with `JOB_NEW_APP` has its id as its app (the kernel's
+    // `handle_info_tells_job_and_app_ids`).
+    let (Ok(ji), Ok(ci), Ok(pi)) = (handle_info(job), handle_info(c), handle_info(child)) else {
+        return Err(224);
+    };
+    check!(
+        225,
+        (pi.kind, pi.id, pi.peer) == (HANDLE_KIND_PROCESS, pid, 0)
+    );
+    check!(
+        226,
+        (ji.kind, ci.kind) == (HANDLE_KIND_JOB, HANDLE_KIND_JOB)
+            && ji.id != 0
+            && ci.id != 0
+            && ji.id != ci.id
+            && (ji.peer, ci.peer) == (0, 0)
+            && (ji.rights, ci.rights) == (JOB_RIGHTS, JOB_RIGHTS)
+    );
+    check!(227, own.app != ji.id && info.app != ci.id);
     check!(223, end(child));
     close(&[c]);
     Ok(())

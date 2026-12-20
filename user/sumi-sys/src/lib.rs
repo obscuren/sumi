@@ -13,12 +13,18 @@ use core::sync::atomic::AtomicU32;
 
 pub use sumi_abi::{
     APP_JOB_RIGHTS, CODE_AUTHORITY_RIGHTS, DEBUG_PROCESS_RIGHTS, DMA_RIGHTS, Error,
-    FRAMEBUFFER_MEMORY_RIGHTS, FRAMEBUFFER_RIGHTS, FramebufferInfo, HARDWARE_AUTHORITY_RIGHTS,
-    Handle, IOPORT_RIGHTS, IRQ_ISA, IRQ_MSI, IRQ_PCI_MSI, IRQ_RIGHTS, JOB_KERNEL_BYTES_MIN,
-    JOB_NEW_APP, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK,
-    LOG_READER_RIGHTS, LOG_READERS_MAX, LOG_RECORD_HEADER, LOG_RECORD_MAX, LOG_SOURCE_RIGHTS,
-    LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN, LogRecord, LogRecordView, MAP_EXEC, MAP_REPLACE,
-    MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo, OBSERVERS_PER_OBJECT,
+    FRAMEBUFFER_MEMORY_RIGHTS, FRAMEBUFFER_RIGHTS, FramebufferInfo, HANDLE_KIND_CHANNEL,
+    HANDLE_KIND_CODE_AUTHORITY, HANDLE_KIND_DEBUG_AUTHORITY, HANDLE_KIND_DEBUG_LOG,
+    HANDLE_KIND_DMA, HANDLE_KIND_FRAMEBUFFER, HANDLE_KIND_HARDWARE_AUTHORITY,
+    HANDLE_KIND_IDENTITY_AUTHORITY, HANDLE_KIND_IOPORTS, HANDLE_KIND_IRQ, HANDLE_KIND_JOB,
+    HANDLE_KIND_LOG_READER, HANDLE_KIND_LOG_SOURCE, HANDLE_KIND_MEMORY, HANDLE_KIND_PORT,
+    HANDLE_KIND_POWER_AUTHORITY, HANDLE_KIND_PROCESS, HANDLE_KIND_QUOTA, HANDLE_KIND_STREAM,
+    HANDLE_KIND_SUSPEND_TOKEN, HANDLE_KIND_THREAD, HANDLE_KIND_TIMER, HARDWARE_AUTHORITY_RIGHTS,
+    Handle, HandleInfo, IOPORT_RIGHTS, IRQ_ISA, IRQ_MSI, IRQ_PCI_MSI, IRQ_RIGHTS,
+    JOB_KERNEL_BYTES_MIN, JOB_NEW_APP, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, LOG_DEBUG, LOG_ERROR,
+    LOG_INFO, LOG_OK, LOG_READER_RIGHTS, LOG_READERS_MAX, LOG_RECORD_HEADER, LOG_RECORD_MAX,
+    LOG_SOURCE_RIGHTS, LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN, LogRecord, LogRecordView, MAP_EXEC,
+    MAP_REPLACE, MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo, OBSERVERS_PER_OBJECT,
     OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS, PORT_USER_PACKETS_MAX,
     POWER_AUTHORITY_RIGHTS, POWER_OFF, PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_ENDED,
     PROCESS_LIST_RIGHTS, PROCESS_RIGHTS, PROCESS_RUNNING, PROCESS_SUSPENDED, Packet, ProcessInfo,
@@ -318,6 +324,22 @@ pub fn handle_close(h: Handle) -> Result<(), Error> {
 pub fn handle_duplicate(h: Handle, rights: u32) -> Result<Handle, Error> {
     let new = check(syscall3(SYS_HANDLE_DUPLICATE, h.0, rights as u64, 0))?;
     Ok(Handle(new))
+}
+
+/// What the handle `h` is: the kind of object it names (a `HANDLE_KIND_*` code), this
+/// handle's rights, the object's id (a channel or stream end's own, a job's, a process's pid;
+/// 0 for other kinds) and, for one end of a pair, the other end's id. Any kind of handle;
+/// needs no right. `BadHandle` if `h` names nothing.
+pub fn handle_info(h: Handle) -> Result<HandleInfo, Error> {
+    let mut out = [0u8; size_of::<HandleInfo>()];
+    check(handle_info_raw(h, out.as_mut_ptr() as u64))?;
+    Ok(HandleInfo::from_bytes(&out))
+}
+
+/// The raw `handle_info(h, out)` system call, with any arguments: returns 0 or a negative
+/// [`Error`] code.
+pub fn handle_info_raw(h: Handle, out: u64) -> i64 {
+    syscall6(sumi_abi::SYS_HANDLE_INFO, [h.0, out, 0, 0, 0, 0])
 }
 
 /// Creates a channel; returns the handles of its two ends.

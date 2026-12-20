@@ -1078,6 +1078,29 @@ pub fn system_image(tag: u64) -> Option<&'static str> {
 /// Errors, in order: `BadHandle`; `WrongType` if `h` is not a stream end; `Fault` if `out` is
 /// not writable user memory.
 pub const SYS_STREAM_INFO: u64 = 81;
+/// `handle_info(h, out: *mut HandleInfo)`: writes what the handle `h` is to `out` (phase 11
+/// M2, like Zircon's `ZX_INFO_HANDLE_BASIC`): the kind of object it names (a `HANDLE_KIND_*`
+/// code), this handle's rights, the object's id and, for one end of a pair, the other end's
+/// id ([`HandleInfo`]). Returns 0. Works for a handle of any kind, and needs no right: it
+/// reveals nothing but what the handle itself is (an id is no secret: the kernel stamps a
+/// sender's app id, a job id, on every message), so an end narrowed to no rights can still be
+/// asked.
+///
+/// The ids are never reused for the kernel's life. A channel end and a stream end each have
+/// an id of their own, from one counter, given when the pair is created; an end's `peer` is the
+/// other end's id, recorded then, so it stays the same once the other end has closed. A job's
+/// id is its job id (the app id of the app it started, if it was made with [`JOB_NEW_APP`]);
+/// a process's is its pid. Every other kind has no id (0), and only the ends of a pair have a
+/// `peer` (else 0). Ids are unique within a kind (and channel and stream ends share theirs),
+/// not across kinds: compare the kind too.
+///
+/// What it is for: a server can tell that a handle it was handed is the other end of a
+/// channel it serves (that handle's `id` equals the `peer` of its own end), and a supervisor
+/// can learn a job's id, and so the app id the kernel will stamp on its processes' messages,
+/// from the job handle before anything runs in it.
+///
+/// Errors, in order: `BadHandle`; `Fault` if `out` is not writable user memory.
+pub const SYS_HANDLE_INFO: u64 = 82;
 /// [`SYS_SYSTEM_POWER`]'s `op`: turn the machine off (ACPI S5).
 pub const POWER_OFF: u64 = 1;
 /// [`SYS_SYSTEM_POWER`]'s `op`: restart the machine.
@@ -1335,6 +1358,97 @@ impl StreamInfo {
             flags: u32_at(12),
             rights: u32_at(16),
             reserved: u32_at(20),
+        }
+    }
+}
+
+/// [`HandleInfo::kind`] of the debug-log handle (no id).
+pub const HANDLE_KIND_DEBUG_LOG: u32 = 1;
+/// [`HandleInfo::kind`] of a channel end: its id is the end's own, its peer the other end's.
+pub const HANDLE_KIND_CHANNEL: u32 = 2;
+/// [`HandleInfo::kind`] of a port (no id).
+pub const HANDLE_KIND_PORT: u32 = 3;
+/// [`HandleInfo::kind`] of a timer (no id).
+pub const HANDLE_KIND_TIMER: u32 = 4;
+/// [`HandleInfo::kind`] of an interrupt (no id).
+pub const HANDLE_KIND_IRQ: u32 = 5;
+/// [`HandleInfo::kind`] of a range of I/O ports (no id).
+pub const HANDLE_KIND_IOPORTS: u32 = 6;
+/// [`HandleInfo::kind`] of a PCI function's DMA object (no id).
+pub const HANDLE_KIND_DMA: u32 = 7;
+/// [`HandleInfo::kind`] of a memory object (no id).
+pub const HANDLE_KIND_MEMORY: u32 = 8;
+/// [`HandleInfo::kind`] of a quota (no id).
+pub const HANDLE_KIND_QUOTA: u32 = 9;
+/// [`HandleInfo::kind`] of a job: its id is the job's id (the root's is 1).
+pub const HANDLE_KIND_JOB: u32 = 10;
+/// [`HandleInfo::kind`] of a process: its id is the pid.
+pub const HANDLE_KIND_PROCESS: u32 = 11;
+/// [`HandleInfo::kind`] of a user thread (no id).
+pub const HANDLE_KIND_THREAD: u32 = 12;
+/// [`HandleInfo::kind`] of the identity authority (no id).
+pub const HANDLE_KIND_IDENTITY_AUTHORITY: u32 = 13;
+/// [`HandleInfo::kind`] of the hardware authority (no id).
+pub const HANDLE_KIND_HARDWARE_AUTHORITY: u32 = 14;
+/// [`HandleInfo::kind`] of the code authority (no id).
+pub const HANDLE_KIND_CODE_AUTHORITY: u32 = 15;
+/// [`HandleInfo::kind`] of the power authority (no id).
+pub const HANDLE_KIND_POWER_AUTHORITY: u32 = 16;
+/// [`HandleInfo::kind`] of the debug authority (no id).
+pub const HANDLE_KIND_DEBUG_AUTHORITY: u32 = 17;
+/// [`HandleInfo::kind`] of the log source (no id).
+pub const HANDLE_KIND_LOG_SOURCE: u32 = 18;
+/// [`HandleInfo::kind`] of a log reader (no id).
+pub const HANDLE_KIND_LOG_READER: u32 = 19;
+/// [`HandleInfo::kind`] of the framebuffer (no id).
+pub const HANDLE_KIND_FRAMEBUFFER: u32 = 20;
+/// [`HandleInfo::kind`] of a stream end: its id is the end's own (not [`StreamInfo::id`], the
+/// stream's, which both ends share), its peer the other end's.
+pub const HANDLE_KIND_STREAM: u32 = 21;
+/// [`HandleInfo::kind`] of a suspend token (no id).
+pub const HANDLE_KIND_SUSPEND_TOKEN: u32 = 22;
+
+/// What [`SYS_HANDLE_INFO`] writes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HandleInfo {
+    /// The kind of object the handle names: a `HANDLE_KIND_*` code (never 0).
+    pub kind: u32,
+    /// This handle's rights.
+    pub rights: u32,
+    /// The object's id, never reused for the kernel's life: a channel or stream end's own id,
+    /// a job's id, a process's pid; 0 for a kind with no id.
+    pub id: u64,
+    /// For a channel or stream end, the other end's id (fixed when the pair was created,
+    /// whether or not that end is still open); else 0.
+    pub peer: u64,
+}
+
+impl HandleInfo {
+    /// The bytes of this value as user space sees it (it has no padding). The kernel copies
+    /// this image.
+    pub fn to_bytes(&self) -> [u8; size_of::<HandleInfo>()] {
+        let mut out = [0u8; size_of::<HandleInfo>()];
+        out[0..4].copy_from_slice(&self.kind.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.rights.to_ne_bytes());
+        out[8..16].copy_from_slice(&self.id.to_ne_bytes());
+        out[16..24].copy_from_slice(&self.peer.to_ne_bytes());
+        out
+    }
+
+    /// The value [`HandleInfo::to_bytes`] made these bytes from.
+    pub fn from_bytes(b: &[u8; size_of::<HandleInfo>()]) -> HandleInfo {
+        let u32_at = |i: usize| u32::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let u64_at = |i: usize| {
+            let mut v = [0u8; 8];
+            v.copy_from_slice(&b[i..i + 8]);
+            u64::from_ne_bytes(v)
+        };
+        HandleInfo {
+            kind: u32_at(0),
+            rights: u32_at(4),
+            id: u64_at(8),
+            peer: u64_at(16),
         }
     }
 }
@@ -3466,6 +3580,51 @@ mod tests {
     }
 
     #[test]
+    fn handle_info_numbers_are_stable() {
+        // Phase 11 M2: `handle_info`, its layout and its kind codes.
+        assert_eq!(SYS_HANDLE_INFO, 82);
+        assert_eq!(
+            [
+                HANDLE_KIND_DEBUG_LOG,
+                HANDLE_KIND_CHANNEL,
+                HANDLE_KIND_PORT,
+                HANDLE_KIND_TIMER,
+                HANDLE_KIND_IRQ,
+                HANDLE_KIND_IOPORTS,
+                HANDLE_KIND_DMA,
+                HANDLE_KIND_MEMORY,
+                HANDLE_KIND_QUOTA,
+                HANDLE_KIND_JOB,
+                HANDLE_KIND_PROCESS,
+                HANDLE_KIND_THREAD,
+                HANDLE_KIND_IDENTITY_AUTHORITY,
+                HANDLE_KIND_HARDWARE_AUTHORITY,
+                HANDLE_KIND_CODE_AUTHORITY,
+                HANDLE_KIND_POWER_AUTHORITY,
+                HANDLE_KIND_DEBUG_AUTHORITY,
+                HANDLE_KIND_LOG_SOURCE,
+                HANDLE_KIND_LOG_READER,
+                HANDLE_KIND_FRAMEBUFFER,
+                HANDLE_KIND_STREAM,
+                HANDLE_KIND_SUSPEND_TOKEN,
+            ],
+            core::array::from_fn(|i| i as u32 + 1)
+        );
+        assert_eq!(core::mem::size_of::<HandleInfo>(), 24);
+        assert_eq!(core::mem::align_of::<HandleInfo>(), 8);
+        assert_eq!(core::mem::offset_of!(HandleInfo, rights), 4);
+        assert_eq!(core::mem::offset_of!(HandleInfo, id), 8);
+        assert_eq!(core::mem::offset_of!(HandleInfo, peer), 16);
+        let info = HandleInfo {
+            kind: HANDLE_KIND_CHANNEL,
+            rights: 0x4b,
+            id: 0x0102_0304_0506_0708,
+            peer: 0x1112_1314_1516_1718,
+        };
+        assert_eq!(HandleInfo::from_bytes(&info.to_bytes()), info);
+    }
+
+    #[test]
     fn job_suspend_numbers_are_stable() {
         assert_eq!(SYS_JOB_SUSPEND, 69);
         assert_eq!(SUSPEND_TOKEN_RIGHTS, rights::DUPLICATE | rights::TRANSFER);
@@ -3832,6 +3991,7 @@ mod tests {
             SYS_SYSTEM_POWER,
             SYS_PROCESS_IMAGE,
             SYS_STREAM_INFO,
+            SYS_HANDLE_INFO,
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(!(10..=13).contains(a), "{a} is a retired number");
@@ -3839,7 +3999,7 @@ mod tests {
                 assert_ne!(a, b, "two calls share number {a}");
             }
         }
-        assert_eq!(all.iter().max(), Some(&SYS_STREAM_INFO));
+        assert_eq!(all.iter().max(), Some(&SYS_HANDLE_INFO));
     }
 
     /// A frozen object's handle never has `WRITE` (invariant M15), and the authority's has

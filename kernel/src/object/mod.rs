@@ -39,6 +39,7 @@ pub mod timer;
 pub mod wait;
 
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::rights;
 
@@ -104,6 +105,50 @@ pub enum Object {
         // Never read: the handle only holds it, and dropping it resumes the job.
         #[expect(dead_code, reason = "held only: its drop resumes the job")] Arc<job::SuspendToken>,
     ),
+}
+
+impl Object {
+    /// What `handle_info` tells of this object (invariant H9): its `HANDLE_KIND_*` code, its
+    /// id (0 for a kind with none) and, for one end of a pair, the other end's id (else 0).
+    pub fn describe(&self) -> (u32, u64, u64) {
+        use sumi_abi::*;
+        match self {
+            Object::DebugLog => (HANDLE_KIND_DEBUG_LOG, 0, 0),
+            Object::Channel(end) => (HANDLE_KIND_CHANNEL, end.id(), end.peer_id()),
+            Object::Port(_) => (HANDLE_KIND_PORT, 0, 0),
+            Object::Timer(_) => (HANDLE_KIND_TIMER, 0, 0),
+            Object::Irq(_) => (HANDLE_KIND_IRQ, 0, 0),
+            Object::IoPorts(_) => (HANDLE_KIND_IOPORTS, 0, 0),
+            Object::Dma(_) => (HANDLE_KIND_DMA, 0, 0),
+            Object::Memory(_) => (HANDLE_KIND_MEMORY, 0, 0),
+            Object::Quota(_) => (HANDLE_KIND_QUOTA, 0, 0),
+            Object::Job(job) => (HANDLE_KIND_JOB, job.id(), 0),
+            Object::Process(process) => (HANDLE_KIND_PROCESS, process.pid, 0),
+            Object::Thread(_) => (HANDLE_KIND_THREAD, 0, 0),
+            Object::IdentityAuthority(_) => (HANDLE_KIND_IDENTITY_AUTHORITY, 0, 0),
+            Object::HardwareAuthority(_) => (HANDLE_KIND_HARDWARE_AUTHORITY, 0, 0),
+            Object::CodeAuthority(_) => (HANDLE_KIND_CODE_AUTHORITY, 0, 0),
+            Object::PowerAuthority(_) => (HANDLE_KIND_POWER_AUTHORITY, 0, 0),
+            Object::DebugAuthority(_) => (HANDLE_KIND_DEBUG_AUTHORITY, 0, 0),
+            Object::LogSource(_) => (HANDLE_KIND_LOG_SOURCE, 0, 0),
+            Object::LogReader(_) => (HANDLE_KIND_LOG_READER, 0, 0),
+            Object::Framebuffer(_) => (HANDLE_KIND_FRAMEBUFFER, 0, 0),
+            Object::Stream(end) => (HANDLE_KIND_STREAM, end.end_id(), end.peer_id()),
+            Object::SuspendToken(_) => (HANDLE_KIND_SUSPEND_TOKEN, 0, 0),
+        }
+    }
+}
+
+/// The next id of an end of a pair (channel or stream): only ever goes up (64 bits never
+/// wrap in a boot), so no end's id is reused for the kernel's life, and no channel end shares
+/// one with a stream end. Starts at 1: 0 is "no id". `Relaxed`: only uniqueness matters.
+static NEXT_END_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The ids of the two ends of a new channel or stream (`handle_info`, invariant H9): two
+/// fresh ids, never reused for the kernel's life, `[end 0, end 1]`.
+pub fn new_end_ids() -> [u64; 2] {
+    let first = NEXT_END_ID.fetch_add(2, Ordering::Relaxed);
+    [first, first + 1]
 }
 
 /// The rights of the debug-log handle the kernel gives the programs it starts.

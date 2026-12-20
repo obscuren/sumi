@@ -5,7 +5,9 @@
 //! writing to a stream whose reader is gone is `PeerClosed`; an end narrowed to one direction
 //! cannot use the other; `flags` is 0 or `STREAM_ONE_WAY`; a fault copying in publishes nothing and a fault
 //! copying out loses nothing; `wait_async` posts after a write; a one-way stream's ends have
-//! one direction each and `stream_info` tells what an end is (phase 11 M2, invariant C7).
+//! one direction each and `stream_info` tells what an end is (phase 11 M2, invariant C7);
+//! `handle_info` tells each end of a channel or stream its own id and its peer's (phase 11
+//! M2, invariant H9).
 //! Exits with 0 if every rule held, otherwise with the number of the first check that failed
 //! (one number per check; 61 to 65: the reader thread of the first checks; 99: no debug log).
 //!
@@ -21,6 +23,10 @@ use sumi_rt::{
     handle_close, handle_duplicate, port_create, port_wait, rights, spawn_thread, stream_create,
     stream_create_one_way, stream_create_raw, stream_info, stream_info_raw, stream_read,
     stream_read_raw, stream_write, stream_write_raw, thread_exit, wait_async, wait_one,
+};
+use sumi_rt::{
+    HANDLE_KIND_CHANNEL, HANDLE_KIND_DEBUG_LOG, HANDLE_KIND_PORT, HANDLE_KIND_STREAM, MsgInfo,
+    channel_read, channel_write, handle_info, handle_info_raw,
 };
 use sumi_rt::{STREAM_ONE_WAY, STREAM_READ_END_RIGHTS, STREAM_RIGHTS, STREAM_WRITE_END_RIGHTS};
 
@@ -112,7 +118,10 @@ fn main() -> i64 {
     let Some(log) = boot.take("debug_log") else {
         return 99;
     };
-    let code = rules();
+    let mut code = rules();
+    if code == 0 {
+        code = handle_ids(log);
+    }
     if code == 0 {
         let _ = debug_write(log, "rules held");
     }
@@ -380,5 +389,96 @@ fn one_way() -> i64 {
         check!(80, handle_close(h).is_ok());
     }
     check!(81, stream_info(w).map(|_| ()) == Err(Error::BadHandle));
+    0
+}
+
+/// 82–98 (phase 11 M2, invariant H9): `handle_info` gives each end of a channel or stream an
+/// id of its own, non-zero and never another's, and the other end's id as its peer, kept once
+/// that end is gone and when an end moves through a message; it tells other kinds (a port,
+/// the debug log `log`) with no id, needs no right, and refuses a bad handle and a bad
+/// pointer.
+fn handle_ids(log: Handle) -> i64 {
+    let (Ok((c0, c1)), Ok((d0, d1))) = (channel_create(), channel_create()) else {
+        return 82;
+    };
+    let (Ok(i0), Ok(i1), Ok(j0), Ok(j1)) = (
+        handle_info(c0),
+        handle_info(c1),
+        handle_info(d0),
+        handle_info(d1),
+    ) else {
+        return 83;
+    };
+    check!(
+        84,
+        i0.kind == HANDLE_KIND_CHANNEL
+            && i1.kind == HANDLE_KIND_CHANNEL
+            && i0.rights == rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER
+            && i1.rights == i0.rights
+    );
+    check!(85, i0.id != 0 && i1.id != 0 && i0.id != i1.id);
+    check!(86, i0.peer == i1.id && i1.peer == i0.id);
+    check!(
+        87,
+        [j0.id, j1.id]
+            .iter()
+            .all(|&id| id != 0 && id != i0.id && id != i1.id)
+            && j0.id != j1.id
+            && j0.peer == j1.id
+    );
+    // An end handed over in a message is the same end: a server tells by its id that it is
+    // the peer of an end it holds.
+    check!(88, channel_write(d0, b"", &[c1]).is_ok());
+    let mut got = [Handle(0); 1];
+    let mut info = MsgInfo::default();
+    check!(89, channel_read(d1, &mut [], &mut got, &mut info).is_ok());
+    let moved = got[0];
+    check!(
+        90,
+        handle_info(moved).is_ok_and(|m| m.id == i1.id && m.id == i0.peer && m.peer == i0.id)
+    );
+    // The peer stays the other end's id once that end has closed.
+    check!(91, handle_close(moved).is_ok());
+    check!(
+        92,
+        handle_info(c0).is_ok_and(|m| (m.id, m.peer) == (i0.id, i1.id))
+    );
+    // A stream end's id is its own, not the stream's; a duplicate (channel ends have no
+    // `DUPLICATE`) is the same end, and needs no right to be asked.
+    let Ok((s0, s1)) = stream_create() else {
+        return 93;
+    };
+    let Ok(bare) = handle_duplicate(s0, 0) else {
+        return 93;
+    };
+    let (Ok(t0), Ok(t1), Ok(tb)) = (handle_info(s0), handle_info(s1), handle_info(bare)) else {
+        return 94;
+    };
+    check!(
+        94,
+        t0.kind == HANDLE_KIND_STREAM
+            && t0.id != 0
+            && t0.id != t1.id
+            && (t0.peer, t1.peer) == (t1.id, t0.id)
+            && [i0.id, i1.id, j0.id, j1.id]
+                .iter()
+                .all(|&id| id != t0.id && id != t1.id)
+            && (tb.kind, tb.rights, tb.id, tb.peer) == (HANDLE_KIND_STREAM, 0, t0.id, t0.peer)
+    );
+    // Kinds with no id; then `BadHandle`, and `Fault` for a bad pointer.
+    let Ok(port) = port_create() else {
+        return 95;
+    };
+    check!(
+        95,
+        handle_info(port).is_ok_and(|p| (p.kind, p.id, p.peer) == (HANDLE_KIND_PORT, 0, 0))
+            && handle_info(log)
+                .is_ok_and(|p| (p.kind, p.id, p.peer) == (HANDLE_KIND_DEBUG_LOG, 0, 0))
+    );
+    check!(96, handle_info_raw(c0, 0) == Error::Fault as i64);
+    for h in [c0, d0, d1, s0, s1, bare, port] {
+        check!(97, handle_close(h).is_ok());
+    }
+    check!(98, handle_info(c0).map(|_| ()) == Err(Error::BadHandle));
     0
 }
