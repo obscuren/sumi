@@ -1,16 +1,39 @@
 # Sumi roadmap — Kura handoff, desktop completion and applications
 
-**Discussion record and integration update · 15 December 2026**
+[Full Sumi roadmap · Phases 1–16](../specs/2026-12-06-os-design.md#7-roadmap-phases-each-ends-in-something-visible)
 
-**Roadmap update · 16 December 2026.** Desktop and applications → GPU
-integration → network integration → [local intelligence](#6-local-intelligence-after-network-integration).
+**20 December 2026 · main at `febcc8df`**
 
-The working desktop should match the supplied designs and support ordinary
-third-party applications. The owner authorized Stage 4 integration and
-graphical startup with Doom on a dedicated branch for review.
-`codex/phase9-1-graphical-api` at `00e16e0f` is the published Phase 9 base.
-Continue integrated work on `codex/kura-desktop-integration` in the same
-worktree. Keep this line separate from `main`.
+**Next desktop work is 9.11 K2**, the Sumi menu and tray. Recovery and
+release qualification remain open. On the storage side, start with the
+[Stage 7 carryover](#order-after-stage-4) and the
+[owner questions](2026-12-20-kurafs-open-questions.md).
+
+Checked items record work on main. Release decisions are tracked separately
+in the [desktop review](../../desktop-release.md) and
+[visual checklist](#5-visual-acceptance-checklist).
+
+- [x] **Kura Stages 1–5 and shutdown.** Integrated the sealed system,
+  graphical startup, history, watches and interactive restore. The
+  post-Stage 5 review and recovery fixes landed in `14ac1ff6`.
+- [x] **ARM64 and x86_64 desktop integration.** Both targets share the
+  Stage 1 graphics path (`5cc9875c`). See the [ARM guide](../../arm64.md).
+- [x] **Graphics 1.5.** VirtIO 2D landed in `a2a56e38`. VirtIO with the
+  cursor plane became the default in `2ad68a9b`.
+- [x] **Kura Stage 6 merge** (`4c4dfb3d`). The agreed stopping point was
+  6K-6a, covering export selection and planning. Guest qualification is open.
+- [x] **Desktop 9.11 through H and the K1 implementation.** See the
+  [desktop milestones](#desktop-milestones) for the remaining work.
+
+### Longer-term order
+
+Finish the desktop and [Phase 10 applications](#4-proposed-phase-10--desktop-applications).
+The GPU work originally scheduled after applications has already begun.
+[Physical hardware, Mesa and Vulkan](2026-12-16-sumi-graphics.md#stage-2)
+remain deferred pending a separate request. Networking precedes software
+distribution and package management, and
+[local intelligence](#6-local-intelligence-after-network-integration)
+depends on networking. Applications precede the installer.
 
 **Numbering.** In the current roadmap, KuraFS is Phase 8, the desktop is
 Phase 9 and desktop applications are Phase 10. The older Kura design,
@@ -18,7 +41,33 @@ plan filenames and Git branches call Kura *Phase 10*. Use the Kura stage
 number when referring to those sources. The older “10b” storage work is
 separate from the application milestones below.
 
-## 1. Where to resume Kura
+## 1. KuraFS
+
+### Order after Stage 4
+
+- [x] [Stage 5 A–L](2026-12-15-sumi-kura-stage5-plan.md) and
+  [M · Interactive restore](2026-12-15-sumi-kura-stage5-m-restore-plan.md).
+  See M.7 for the shared `sumi-recovery` evidence and the
+  [operator guide](../../kura.md) for bounded purge.
+- [x] Stage 6 landed integrity checks, repair, scrub, status, rescue
+  startup and parts of recovery and provisioning. The final tree had
+  host checks and guest builds only. No guest suite ran at merge.
+- [ ] **Stage 7 verification.** Investigate the listed host failures,
+  run the outstanding guest boots and complete the 6N campaigns.
+  Resolve Edit preinstallation across disk creation paths and rerun
+  `desktop_editor_bundles`.
+- [ ] **Stage 7 implementation.** Finish export execution, menus and
+  `kura copy-out`, rewind and rescue keep/discard, preserving reinstall,
+  erase-and-install and cleanup. Follow the
+  [full carryover list](2026-12-17-sumi-kura-stage6-plan.md#moved-to-stage-7)
+  and keep the [recorded defaults](2026-12-20-kurafs-open-questions.md)
+  in force pending owner decisions.
+
+Later work also includes the update service, second pools, adopt, send,
+serial rescue and configurable health notification actions after networking.
+
+<details>
+<summary>Historical Stage 4 handoff and integration review · 15 December 2026</summary>
 
 Claude paused during Task 11. The table records the two branches and
 working files **at handoff**, before integration.
@@ -53,38 +102,7 @@ The [shutdown design](../specs/2026-12-14-sumi-shutdown-design.md)
 now covers both service stages and the authenticated desktop. The
 [operator guide](../../desktop.md) covers the menu and Fude. Review
 `shutdown-boot` and `desktop-power` with the Stage 4 changes.
-The greeter, physical power button and rescue path remain separate work.
-
-### Order after Stage 4
-
-1. Review the combined branch, including accounts, both boot modes,
-   the service graph and the disk migration. Keep review fixes on the
-   integration line. The development default is independent of release
-   approval.
-2. Complete [Stage 5](2026-12-15-sumi-kura-stage5-plan.md).
-   A–L have verification records. The [operator guide](../../kura.md)
-   describes [bounded purge](../specs/2026-12-15-sumi-kura-purge-recovery.md).
-   [Interactive file and folder recovery](2026-12-15-sumi-kura-stage5-m-restore-plan.md)
-   uses the shared `sumi-recovery` library. See its M.7 evidence before
-   changing the history, permissions, purge or publication code.
-   Conduct the thorough KuraFS review after M and before Stage 6. Fresh
-   development pools are acceptable until KuraFS v2.
-3. Complete **Kura Stage 6** — integrity checks, repair from a second
-   copy, scrub, `kura status` and rescue boot. Verify degraded storage
-   and recovery to a working console independently of the desktop.
-4. Finish **9.11** and its release checks. Keep graphical login in a
-   protected session and make its fullscreen presentation, pointer and
-   redraw behaviour consistent with the desktop.
-5. Prioritise networking, then software distribution and package management.
-   Build the **Phase 10** applications before the installer.
-
-Write and review each remaining stage's design and implementation plan
-before coding. Verify and commit each milestone separately. Kura Stage 7,
-including the update service, second pools, adopt, send and serial rescue,
-remains a later project. Later Kura work also includes configurable
-notification actions like zed's zedlets (for example mailing an
-administrator, likely after networking); Stage 6 must keep the health
-event source hook-ready so they need no wire change.
+K1 subsequently added shutdown to the greeter and lock screen.
 
 ### Integration review checklist
 
@@ -105,6 +123,8 @@ Recompute them when the branches change.
   and F12. Measure the combined service budgets with five text sessions
   and a busy desktop on the 512 MiB machine.
 
+</details>
+
 ## 2. What the desktop already does
 
 The [Phase 9 master plan](2026-12-14-sumi-phase9-desktop-master.md),
@@ -124,50 +144,52 @@ remain the governing contracts.
   checks use test accounts on separate disks.
 - With the local engine and WAD configured, **Sumi → Doom** opens a
   dedicated Suzuri game window. The game uses terminal pixel borrowing.
-- Suzuri is the only verified system bundle in the authenticated image.
-  The broker sees `/boot/applications/Suzuri.app`. Fude cannot browse that
-  path. Use `app list --running` and `app run Suzuri` today. The system directory
-  `/applications` is mounted. Discovery there and in `~/applications`
-  is still pending.
-- The current limit is two ordinary top-level window families alongside
-  four shell roles. The test editor, reader, gallery and extensions
-  demonstrate individual APIs. They are separate from the installed apps
-  needed to reproduce the reference desktop.
+- Fude and the launcher use the installed application catalogue.
+  [Sumi Edit](../../desktop.md#install-and-open-an-application) comes
+  preinstalled only on fresh x86_64 `desktop --login` disks. Other
+  launch paths require installation if Edit is absent.
+- The 8 GiB login profile admits five ordinary applications alongside
+  the shell, with six window roots total. The small test profile retains
+  the two-family limit.
 - The 9.10 regression passed all eight desktop boot checks on `681cd5b4`.
   The subsequent account change passed 213 runner tests, an interactive
   VM check with a temporary local account and the scripted login boot.
   Those results predate the combined runs in the Stage 4 record.
 
-## 3. Proposed Phase 9.11 — finish the desktop
+<a id="3-proposed-phase-911--finish-the-desktop"></a>
+## 3. Phase 9.11 — finish the desktop
 
-**16 December update.** The [9.11 design](../specs/2026-12-16-sumi-phase9-11-desktop-design.md)
-and [implementation plan](2026-12-16-sumi-phase9-11-desktop-plan.md) supersede the
-initial proposal below. They include Kami UI, context menus, Sumi Edit,
-dynamic launch and the 8 GiB desktop target.
+### Desktop milestones
+
+The [design](../specs/2026-12-16-sumi-phase9-11-desktop-design.md),
+[implementation plan](2026-12-16-sumi-phase9-11-desktop-plan.md) and
+[verification record](2026-12-16-sumi-phase9-11-verification.md)
+supersede the original proposal.
+
+- [x] **0 and A–B.** Opt-in frame diagnostics, ordinary Rust and C
+  application launch, Cargo tooling, catalogue and installation management.
+- [x] **C–D.** Window admission, permissions, actions and accessibility.
+- [x] **E–F.** Data exchange, document API, Sumi Edit, shell and
+  protected UI functionality. Visual conformance has its own review.
+- [x] **G–H.** Session persistence and live catalogue updates.
+- [x] **K1 implementation** (`34048552`). Restyled login and lock,
+  framed admin and consent dialogs, frozen backdrop, shutdown controls
+  and status row placement.
+- [ ] **K2.** Match the Sumi menu and bar to the design and populate the tray.
+- [ ] **K3.** Correct frames, placement, window menu, launcher and switcher.
+- [ ] **K4.** Complete widgets, masks, fonts and layout.
+- [ ] **K5.** Compare captures at 1280×800 and 1920×1200 on both
+  architectures. Record owner decisions on differences, including K1.
+- [ ] **I · Recovery.** Exercise GPU fallback, service failures, startup
+  modes, missing and degraded pools, rescue console and return to normal boot.
+- [ ] **J · Qualification.** Close the [case ledger](2026-12-16-sumi-phase9-11-verification.md#case-ledger)
+  and long-session checks. J4 (`00629387`) records results on `924833c9`,
+  before the Stage 6 and K1 merges.
 
 **Acceptance goal.** A developer builds an ordinary Rust `std` application
 for Sumi, packages a Sumi App Bundle (`.app`), and launches it through
 Fude or the launcher. It can exchange data, respond to user commands and
 quit cleanly without a per-application change to the OS.
-
-| Milestone | Work and evidence |
-|---|---|
-| Cleanup · Frame diagnostics | On returning to desktop work after Kura, make per-frame timings opt-in. In `windowd::Client::shown` deliver the frame callback without a normal-session log write. Skip timing-only clock reads and bookkeeping while disabled. Preserve errors. Move `xtask/src/desktop.rs` frame assertions to explicit test diagnostics. Exercise continuous redraw and resize with logging off and on, check callback delivery and compare latency and serial output. |
-| A · General launch | Generalise the authenticated broker beyond Suzuri. Use one launch path for Fude, the launcher and other apps. Verify single and multiple instances, reopen, activation, clean exit, crash reporting and standalone ELF execution. |
-| B · Discovery and management | Make `/applications/Suzuri.app` and per-user installations browsable. Handle installation, replacement, removal, duplicate identities, default associations and grant invalidation. Support explicit refresh before live watches. Requires the Stage 4 views for installed apps. |
-| C · Window capacity | Replace the two-family cap with measured admission and per-app accounting. Exercise multiple windows per app, overlapping apps, workspace transfers, hidden windows and reclamation after crashes. Publish a capacity target from measurements on 8 GiB. |
-| D · Permissions and programmability | Bring grouped approval, quiet denials, scoped revocation, background controls, shortcuts, inspection, window management, capture, automation and accessibility into authenticated sessions. Verify trusted stop controls and protected input against concurrent clients. |
-| E · Cross-application work | Exercise rich clipboard offers, drag and drop, file associations, Open With, Open and Save dialogs, document handoff and failed moves. Cover cancellation, dead providers and authority expiry on account change. |
-| F · Shell and visual completion | Finish window frames, icons, menus, launcher, switcher, bar, tray, notification actions, keyboard layout, session controls, shutdown and restart. Use the visual checklist below. |
-| G · Persistent sessions | Build on the shared persistent disk and common home directories. Preserve applications, preferences, permissions, placement and opt-in restoration across reboots. Never replay previous shell commands. Depends on Stage 4. |
-| H · Live discovery | Connect Stage 5 watches. Test add, update, removal, event overflow, restart, bounded rescan and launch-time revalidation. |
-| I · Recovery and normal boot | Exercise Stage 6 rescue, full disk during logout, interrupted publication, device loss, broker and compositor failures, console recovery and all desktop startup modes. Require combined review before signing off graphical startup for release. |
-| J · Release qualification | Repeat G1–G12 and L1–L11 from the API and lifecycle contracts on the integrated branch. Recheck input latency, memory, long sessions, logout drain, account changes, visual results and the full regression. Record outstanding failures explicitly. |
-
-A graphical login test on 15 December emitted 1,010 `windowd` client-frame
-lines out of 1,076 `windowd` lines. They occupied 99,142 bytes after
-stripping terminal escapes. That sample measures log volume. Measure
-frame latency separately with diagnostics off and on during cleanup.
 
 ### Details that belong to the desktop
 
@@ -195,11 +217,35 @@ and [owner wishlist](../../desktop-wishlist.md) guide these choices.
   states. Use IBM Plex Sans for standard UI and JetBrains Mono for terminal
   text as shown in the references. Review glyph coverage and scaling.
 
-The proposed Fude command set includes `app list`, `app list --running`,
-`app info NAME`, `app run NAME`, `app activate NAME`, `app quit NAME`,
-`app permissions NAME` and `app actions NAME`. The current authenticated
-command subset is documented in the [guide](../../desktop.md). Confirm
-the public syntax and permission checks before publishing examples.
+See the [desktop guide](../../desktop.md) for current Fude commands,
+including `app list`, `app list --running` and `app permissions`.
+
+<details>
+<summary>Original 9.11 proposal and frame logging baseline · 15 December 2026</summary>
+
+This historical proposal uses the original milestone labels. Use the
+desktop milestones above for current scope and progress.
+
+| Milestone | Work and evidence |
+|---|---|
+| Cleanup · Frame diagnostics | On returning to desktop work after Kura, make per-frame timings opt-in. In `windowd::Client::shown` deliver the frame callback without a normal-session log write. Skip timing-only clock reads and bookkeeping while disabled. Preserve errors. Move `xtask/src/desktop.rs` frame assertions to explicit test diagnostics. Exercise continuous redraw and resize with logging off and on, check callback delivery and compare latency and serial output. |
+| A · General launch | Generalise the authenticated broker beyond Suzuri. Use one launch path for Fude, the launcher and other apps. Verify single and multiple instances, reopen, activation, clean exit, crash reporting and standalone ELF execution. |
+| B · Discovery and management | Make `/applications/Suzuri.app` and per-user installations browsable. Handle installation, replacement, removal, duplicate identities, default associations and grant invalidation. Support explicit refresh before live watches. Requires the Stage 4 views for installed apps. |
+| C · Window capacity | Replace the two-family cap with measured admission and per-app accounting. Exercise multiple windows per app, overlapping apps, workspace transfers, hidden windows and reclamation after crashes. Publish a capacity target from measurements on 8 GiB. |
+| D · Permissions and programmability | Bring grouped approval, quiet denials, scoped revocation, background controls, shortcuts, inspection, window management, capture, automation and accessibility into authenticated sessions. Verify trusted stop controls and protected input against concurrent clients. |
+| E · Cross-application work | Exercise rich clipboard offers, drag and drop, file associations, Open With, Open and Save dialogs, document handoff and failed moves. Cover cancellation, dead providers and authority expiry on account change. |
+| F · Shell and visual completion | Finish window frames, icons, menus, launcher, switcher, bar, tray, notification actions, keyboard layout, session controls, shutdown and restart. Use the visual checklist below. |
+| G · Persistent sessions | Build on the shared persistent disk and common home directories. Preserve applications, preferences, permissions, placement and opt-in restoration across reboots. Never replay previous shell commands. Depends on Stage 4. |
+| H · Live discovery | Connect Stage 5 watches. Test add, update, removal, event overflow, restart, bounded rescan and launch-time revalidation. |
+| I · Recovery and normal boot | Exercise Stage 6 rescue, full disk during logout, interrupted publication, device loss, broker and compositor failures, console recovery and all desktop startup modes. Require combined review before signing off graphical startup for release. |
+| J · Release qualification | Repeat G1–G12 and L1–L11 from the API and lifecycle contracts on the integrated branch. Recheck input latency, memory, long sessions, logout drain, account changes, visual results and the full regression. Record outstanding failures explicitly. |
+
+A graphical login test on 15 December emitted 1,010 `windowd` client-frame
+lines out of 1,076 `windowd` lines. They occupied 99,142 bytes after
+stripping terminal escapes. That sample measures log volume. Measure
+frame latency separately with diagnostics off and on during cleanup.
+
+</details>
 
 ## 4. Proposed Phase 10 — desktop applications
 

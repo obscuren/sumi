@@ -1,0 +1,98 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sumi — System icons</title>
+<style>
+@font-face{font-family:Plex;src:url(../2026-12-06-desktop-mockups/fonts/IBMPlexSans-Regular.ttf)}
+@font-face{font-family:Plex;font-weight:600;src:url(../2026-12-06-desktop-mockups/fonts/IBMPlexSans-SemiBold.ttf)}
+*{box-sizing:border-box}
+body{background:#8f8e89;color:#262624;font:14px Plex,sans-serif;margin:16px}
+main{max-width:1060px;margin:auto;background:#c9c8c3;border:1px solid #5e5e5a;box-shadow:inset 1px 1px #e4e3de,inset -1px -1px #8c8b86,3px 3px #0002;padding:4px}
+header,nav,footer{display:flex;align-items:center;gap:7px}
+header{background:#4a4a47;color:#ecebe6;padding:4px 8px;font-weight:600}
+header:before{content:'';background:#b8432e;width:9px;height:9px}
+small{margin-left:auto;font-weight:400;font-size:13px}
+nav{padding:6px 2px;flex-wrap:wrap}
+button,select{background:#c9c8c3;border:1px solid;border-color:#e4e3de #696863 #696863 #e4e3de;padding:3px 10px;color:inherit;font:inherit;border-radius:0}
+button[aria-pressed=true],button:active{border-color:#696863 #e4e3de #e4e3de #696863;background:#bdbcb7}
+#download{margin-left:auto}
+section,footer{border:1px solid;border-color:#8c8b86 #e4e3de #e4e3de #8c8b86}
+section{background:#d8d7d2;padding:4px 16px 14px;overflow:auto}
+h2{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:600;margin:9px 0 6px}
+h2:after{content:'';flex:1;border-top:1px solid #0003;border-bottom:1px solid #fff5}
+.row{display:grid;grid-template-columns:repeat(6,minmax(118px,1fr));gap:4px}
+figure{margin:0;display:grid;justify-items:center;gap:4px;padding:4px 0}
+canvas{display:block}
+footer{padding:3px 7px;margin-top:4px;font-size:13px}
+mark{background:none;color:inherit;font-weight:600;margin-left:3px}
+</style>
+<main>
+<header>Sumi — System icons <small>Study 01</small></header>
+<nav>Size <button>24</button><button>48</button><button aria-pressed="true">72</button><button>96</button>
+<label>Background <select><option value="#d8d7d2">Paper</option><option value="#8f8e89">Desktop</option><option value="#4a4a47">Selection</option></select></label>
+<button id="download" hidden>Save transparent sheet</button></nav>
+<section></section>
+<footer>30 icons · 6 columns × 5 rows <small>+ New study</small></footer>
+</main>
+<script>
+// Source rectangles are specified as centre x, centre y and square side.
+const apps = [238,653,1072,1526,1950].map(x=>[0,x,372,386])
+const files = [163,470,776,1088,170,477,781,1086,168,484,793,1086,168,472,779,1087]
+  .map((x,i)=>[1,x,[190,482,773,1085][i>>2],296])
+const system = [[224,256,355],[625,232,348],[1032,228,360],[230,635,348],
+  [620,632,345],[1043,638,350],[224,1028,340],[620,1028,400],[1034,1022,360]]
+  .map(rect=>[3,...rect])
+const groups = [
+  ['Applications',['Files',apps[0]],['Terminal',apps[1]],['Notes',apps[2]],['Settings',apps[3]],['Devices',system[0]],['System Monitor',system[1]]],
+  ['Places',['Home',system[2]],['Folder',files[0]],['Documents',files[1]],['Downloads',files[3]],['Pictures',[4,454,445,800]],['Trash',apps[4]]],
+  ['Documents',['Text',files[4]],['Markdown',files[10]],['Source code',files[5]],['Image',[4,1332,475,752]],['Audio',files[7]],['Archive',files[8]]],
+  ['Storage, network and input',['Kura disk',[2,627,627,1254]],['USB drive',files[13]],['Workstation',files[14]],['File server',files[15]],['Keyboard',system[7]],['Mouse',system[8]]],
+  ['System',['Configuration',files[9]],['Shell script',files[11]],['Launch',system[3]],['Lock',system[4]],['Log out',system[5]],['Shut down',system[6]]]
+]
+const sources=['applications.png','files.png','kura.png','system.png','fuji.png']
+const images=sources.map(src=>{const img=new Image();img.src=src;return img})
+const sheet=document.querySelector('section'), select=document.querySelector('select')
+const cells=[]
+for(const [heading,...entries] of groups){
+  const row=document.createElement('div')
+  row.className='row'
+  const title=document.createElement('h2')
+  title.textContent=heading
+  sheet.append(title,row)
+  for(const [name,rect] of entries){
+    const item=document.createElement('figure')
+    item.innerHTML='<canvas></canvas><figcaption>'+name+(rect[0]===3?'<mark>+</mark>':'')+'</figcaption>'
+    row.append(item)
+    cells.push([item.firstChild,rect])
+  }
+}
+function draw(size){
+  for(const [canvas,[index,x,y,width]] of cells){
+    canvas.width=canvas.height=size
+    const ctx=canvas.getContext('2d')
+    ctx.imageSmoothingQuality='high'
+    ctx.drawImage(images[index],x-width/2,y-width/2,width,width,0,0,size,size)
+  }
+}
+select.onchange=()=>{
+  sheet.style.background=select.value
+  sheet.style.color=select.selectedIndex===2?'#ecebe6':'#1f1f1e'
+}
+const buttons=document.querySelectorAll('nav button:not(#download)')
+for(const button of buttons)button.onclick=()=>{
+  for(const b of buttons)b.setAttribute('aria-pressed',String(b===button))
+  draw(Number(button.textContent))
+}
+const save=document.querySelector('#download')
+save.hidden=location.protocol==='file:'&&!sources[0].startsWith('data:')
+save.onclick=()=>{
+  const canvas=document.createElement('canvas'),size=cells[0][0].width
+  canvas.width=size*6;canvas.height=size*5
+  const ctx=canvas.getContext('2d')
+  cells.forEach(([icon],i)=>ctx.drawImage(icon,i%6*size,Math.floor(i/6)*size))
+  const link=document.createElement('a')
+  link.download='Sumi-'+size+'.png'
+  link.href=canvas.toDataURL()
+  link.click()
+}
+window.addEventListener("load",()=>draw(72))
+</script>

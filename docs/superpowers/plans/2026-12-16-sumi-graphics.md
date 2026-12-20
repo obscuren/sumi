@@ -8,7 +8,7 @@ Baseline `codex/virtio-gpu-2d` at `51316725`, one commit above the ARM64/HVF int
 | --- | --- | --- |
 | **1. Graphics architecture with current drivers** | A bounded, asynchronous presentation path for the existing CPU desktop. It runs on VirtIO GPU 2D and the shared VGA/Bochs framebuffer path. | The complete existing desktop runs through the new contracts on both architectures. Pixel, protection, lifetime, reset, memory and performance checks pass. No Mesa, Vulkan, host 3D or board is needed. **Stop here.** |
 | **1.5. Integration and presentation performance** | A hardware cursor plane, a leaner presentation pipeline and better damage scheduling on the same drivers, then qualification and a default decision. | [Stage 1.5](#stage-15) gates pass on the integrated desktop. Defaults change only on like-for-like evidence. |
-| **2. Mesa and Vulkan, deferred** | Native rendering on one physical GPU, Sumi window-system integration, accelerated applications and composition, with software recovery. | Real board tests prove device execution, safe sharing, correct presentation, recovery and sustained performance against a reference on the same board. Virtual acceleration has its own results. |
+| **2. Iro, Mesa and Vulkan, deferred** | Native rendering on one physical GPU, Sumi window-system integration, accelerated applications and composition, with software recovery. | Real board tests prove device execution, safe sharing, correct presentation, recovery and sustained performance against a reference on the same board. Virtual acceleration has its own results. |
 
 The [display architecture](../../virtio-gpu.md#stage-1-architecture) now includes leased images, asynchronous private uploads, direct transfers, protected transitions and driver recovery. The [evidence ledger](../../graphics-stage1.md) distinguishes implementation checkpoints from final qualification. The automatic selection stayed on VGA and Bochs until Stage 1.5 removed the cursor-only regression; since 1.5.5 it is VirtIO with the cursor plane.
 
@@ -38,7 +38,7 @@ The [OS design, section 7, phase 16](../specs/2026-12-06-os-design.md) names Ras
 | `windowd` | Scene, composition, damage, client accounting, visibility, software cursor, desktop input | Paint into a leased image and correlate outcomes. Keep UI policy independent of CPU versus GPU rendering. |
 | Applications and `sumi-window` | Surface lifecycle and bounded client buffers | Existing apps keep their protocol throughout Stage 1. Stage 2 adds an optional import route for rendered images. |
 | Display driver | Private device resources, scanout, transfers, cursor, interrupts and reset | Accept registered images and asynchronous presents. Keep PCI details and hardware identifiers local. |
-| Future render driver and Mesa | Contexts, submitted work, GPU resources and synchronization | Grant access per authorized client. A render connection never grants display control, raw MMIO, IRQs, DMA authority or another client's buffers. |
+| Iro client library and native render driver | Contexts, submitted work, GPU resources and synchronization | Grant access per authorized client. A render connection never grants display control, raw MMIO, IRQs, DMA authority or another client's buffers. |
 
 ```text
 Application pixels ──► windowd ──► desktop image + ready signal ──► dispd
@@ -335,9 +335,35 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 
 ## Stage 2
 
-**Mesa and Vulkan on physical hardware. Deferred.**
+**Iro, Mesa and Vulkan on physical hardware. Deferred.**
 
 **Entry** · Begin only on a later request. Use the accepted Stage 1 revision and its tests. Recheck hardware documentation, upstream versions, target ABI, licensing and device isolation before pinning dependencies. Software rendering remains a supported runtime and the reference for correctness.
+
+### Iro
+
+The [Iro design draft](../specs/2026-12-20-iro-design.md) compares Fuchsia’s
+Magma with Sumi and proposes a first connection protocol for review.
+
+[**Iro** (色, colour)](../../names.md#iro) is Sumi’s GPU driver architecture.
+An application using Vulkan will load a Mesa driver such as V3DV into its
+own process. That driver will use Iro to submit work to a separate, trusted
+userspace driver such as `v3d`.
+
+```text
+Application process                         Trusted driver process
+Vulkan → Mesa V3DV → libiro ── Iro IPC ──→ v3d → GPU
+```
+
+The C library is `libiro`, the Rust bindings are `iro` and the wire protocol
+lives in `sumi-proto::iro`. The client library runs with the caller’s rights.
+The trusted driver enforces ownership and quotas, schedules work and handles
+faults. Each Mesa adapter and its matching driver own the chip-specific
+commands. Future GPUs can reuse the common interface and its tests.
+
+`devd` discovers hardware and manages driver processes. The Vulkan loader
+selects the application-side driver under the startup policy in 2.4.
+Loading that library grants no GPU access. A client needs a separate render
+capability. Window presentation stays with `windowd` and `dispd` under 2.5.
 
 ### 2.1 Select one board and prove the physical prerequisites
 
@@ -365,6 +391,7 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 
 **Areas** · Proposed userspace `v3d` driver and private render protocol, `devd` device grants, per-client job accounting, admission and service configuration. The Stage 1 display interface stays independent of the render protocol.
 
+- [ ] Design the Iro interface before implementing the first render driver. Specify device queries, context lifetime, buffer allocation and import, mapping, submission, synchronization and device loss. Document which handles each operation consumes or returns. Exercise the same ownership, completion and reset cases through the C and Rust interfaces.
 - [ ] Build a feature inventory from the selected Mesa driver revision. Map its buffer-object, GPU address-space, job submission, synchronization, performance query, reset and capability needs onto Sumi objects. Keep generic lifecycle and wait operations shared. Keep chip-specific command layouts private to the matching driver and Mesa adapter.
 - [ ] Begin with a single trusted diagnostic client. Establish clock and reset sequences, hardware identity and safe MMU tables. Allocate a bounded context, run one known workload to a private offscreen image and verify exact readback. Add dependent bin, render, transfer and compute work as supported by that revision. Track each job's referenced storage, dependencies and completion.
 - [ ] Add bounded per-client queues, fair scheduling, cancellation, deadline enforcement, progress checks, hang recovery and generation loss. Preserve input and desktop progress under a saturated client. On reset retire all contexts, wake every waiter with an appropriate result, rebuild trusted resources and fall back to CPU rendering as needed.
@@ -380,7 +407,7 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 - [ ] Pin Mesa, Vulkan headers, the chosen loader or static dispatch arrangement, shader tools, required compiler pieces and build generators by immutable revision and checksum. Review licenses per component against Sumi's [source policy](../specs/2026-12-06-os-design.md). Keep reproducible patches, attribution, source provenance and build instructions. Use separate host tools and target outputs. Review firmware distribution separately.
 - [ ] Create Meson cross files for both Sumi ABIs. Audit libc, C/C++ runtime and unwinding, atomics, TLS, threads, monotonic clocks, shared objects, file descriptors, mapping, events, shader cache and code generation. For each dependency record existing support, a small required addition or a disabled optional feature. Keep Linux-only dependencies behind a narrow adapter. Do not copy a kernel driver into the tree or expose a general DRM ioctl passthrough.
 - [ ] Compile only selected drivers and supporting components. Reuse [Mesa's Vulkan runtime](https://docs.mesa3d.org/vulkan/index.html), compiler infrastructure and V3DV for the selected board. Keep architecture-independent Vulkan headers, loader glue and application tests buildable on x86_64. Report absence of a native x86 GPU honestly until a backend exists.
-- [ ] Implement the required Mesa operating-system hooks for allocation, import, mapping, GPU addresses, job submission, synchronization, cache maintenance and error translation. Audit all assumptions about DRM file descriptors, shared Linux sync objects and implicit synchronization. The adapter may emulate a narrow semantic requirement internally. Sumi handles remain the authority.
+- [ ] Connect V3DV to `libiro` through the Sumi Mesa adapter. Implement the required Mesa operating-system hooks for allocation, import, mapping, GPU addresses, job submission, synchronization, cache maintenance and error translation. Audit all assumptions about DRM file descriptors, shared Linux sync objects and implicit synchronization. The adapter may emulate a narrow semantic requirement internally. Sumi handles remain the authority.
 - [ ] Use a startup-controlled allowlist for driver selection and code loading. Cache compiled shaders by device, compiler and ABI identity with per-job bounds. Treat cache contents as untrusted. Keep a working cache-disabled path. Prove a cold, offline rebuild from the pinned input cache.
 
 **Gate** · Build and link on both targets. On the board, enumerate the actual hardware driver, create a device and queue, allocate and bind memory, clear an image, draw an offscreen triangle, sample a texture and verify readback. Confirm that software fallback was not selected. Unsupported features return documented errors.

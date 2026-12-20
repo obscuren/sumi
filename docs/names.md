@@ -61,3 +61,9 @@ The original product names were approved on 2026-12-06 and revised on 2026-12-07
 | Recovery console login piece: physical console access without `logind` | `rescued` (approved: owner ruling Q2, 2026-12-19) | phase 10 stage 6 (6J-6) |
 
 The phase 6 renames were made early in phase 7 (consoles spec §4); older plans and specs keep the old names, because they record what was built then.
+
+## Iro
+
+**Iro** (色, colour) names Sumi’s [GPU driver architecture](superpowers/plans/2026-12-16-sumi-graphics.md#iro).
+The planned C library is `libiro`, the Rust bindings are `iro` and the wire
+protocol is `sumi-proto::iro`. Hardware drivers keep their device names.

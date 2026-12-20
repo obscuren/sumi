@@ -73,9 +73,10 @@ using test accounts and sample applications.
 | **Switching windows** | **Launching a program** |
 | [![Window switcher over the Colour study app](docs/screenshots/switcher.png)](docs/screenshots/switcher.png) | [![Programs launcher with sample applications](docs/screenshots/programs.png)](docs/screenshots/programs.png) |
 
-The [roadmap](docs/superpowers/plans/2026-12-15-sumi-kura-desktop-roadmap.md)
-puts desktop and application work first, followed by GPU support,
-networking, and local intelligence.
+The [full Sumi roadmap](docs/superpowers/specs/2026-12-06-os-design.md#7-roadmap-phases-each-ends-in-something-visible)
+tracks all 16 phases from boot to physical hardware. The
+[KuraFS, desktop and applications checklist](docs/superpowers/plans/2026-12-15-sumi-kura-desktop-roadmap.md)
+covers the current milestones in detail.
 
 ## Design mockups
 
