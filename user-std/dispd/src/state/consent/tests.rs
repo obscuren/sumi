@@ -451,12 +451,53 @@ fn permission_screen_keeps_trusted_row_and_pitch_untouched() {
     let mut fb = vec![0xaaaa_aaaa; 1300 * 800];
     assert!(s.review_view().unwrap().draw(&mut cache, &mut fb, 1300));
     assert!(fb.iter().any(|p| *p != 0xaaaa_aaaa));
+    // V03-4: the pointer is the desktop's arrow, ink with paper edges, not a crosshair.
+    let (x, y) = s.review_view().unwrap().pointer();
+    let at = |dx: u32, dy: u32| fb[(y + dy) as usize * 1300 + (x + dx) as usize];
+    let ink = cache.format().pixel(INK.0, INK.1, INK.2);
+    let paper = cache.format().pixel(PAPER.0, PAPER.1, PAPER.2);
+    assert_eq!(
+        (at(0, 0), at(1, 1), at(1, 3), at(2, 3)),
+        (paper, paper, ink, ink)
+    );
     for (y, r) in fb.chunks(1300).enumerate() {
         assert!(
             r[if y >= 770 { 0 } else { 1280 }..]
                 .iter()
                 .all(|p| *p == 0xaaaa_aaaa)
         )
+    }
+}
+
+/// V03-4: at the pointer's bottom-right limit the arrow stays inside the sheet's frame, so
+/// it leaves no trail on the background and never reaches the trusted row.
+#[test]
+fn consent_arrow_stays_inside_the_frame() {
+    let mut s = start();
+    let mut cache = GlyphCache::new(
+        crate::status::FONT,
+        sumi_style::FONT_MONO_PX,
+        sumi_blit::Format {
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+        },
+    );
+    s.review(review(), cache.cell_size()).unwrap();
+    let c = s.review_view().unwrap();
+    let f = c.frame;
+    (c.x, c.y) = (f.x + f.w - 8, f.y + f.h - 8);
+    let mut fb = vec![0xaaaa_aaaa; 1300 * 800];
+    assert!(c.draw(&mut cache, &mut fb, 1300));
+    for (y, r) in fb.chunks(1300).enumerate() {
+        for (x, p) in r.iter().enumerate() {
+            let inside =
+                (f.x..f.x + f.w).contains(&(x as u32)) && (f.y..f.y + f.h).contains(&(y as u32));
+            assert!(
+                inside || *p == 0xaaaa_aaaa,
+                "drawn outside the frame at ({x}, {y})"
+            );
+        }
     }
 }
 

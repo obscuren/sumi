@@ -6,7 +6,7 @@ use sumi_proto::window::watch::{CAPTURE, ReviewWatch, Watch};
 mod tests;
 use sumi_glyphs::{GlyphCache, fill};
 use sumi_proto::app::consent::{BACKGROUND, Choice, GEOMETRY, OVERLAY, Review, Token};
-use sumi_style::{FACE, FACE_PRESSED, INK, INK_DIM, SEAL};
+use sumi_style::{FACE, FACE_PRESSED, INK, INK_DIM, PAPER, SEAL};
 const LABELS: [(&str, Choice, u16); 4] = [
     ("Cancel (Esc)", Choice::Cancel, 0x29),
     ("Deny (D)", Choice::Deny, 7),
@@ -262,12 +262,39 @@ impl Consent {
                 )
             }
         }
-        for (len, c) in [(13, face), (9, ink)] {
-            let r = i64::from(len / 2);
-            fill(dst, stride, i64::from(self.x) - r, self.y.into(), len, 1, c);
-            fill(dst, stride, self.x.into(), i64::from(self.y) - r, 1, len, c);
+        // The desktop's arrow (V03-4), its hotspot the top left pixel: ink with paper edges.
+        // Clipped to the sheet's frame: only the frame is repainted, and below it lies the
+        // trusted row.
+        let paper = color(PAPER);
+        let (fx, fy) = (u64::from(f.x), u64::from(f.y));
+        let (fr, fb) = (fx + u64::from(f.w), fy + u64::from(f.h));
+        for dy in 0..sumi_style::pointer::HEIGHT {
+            for dx in 0..sumi_style::pointer::WIDTH {
+                let (x, y) = (
+                    u64::from(self.x) + u64::from(dx),
+                    u64::from(self.y) + u64::from(dy),
+                );
+                if x < fx || x >= fr || y < fy || y >= fb {
+                    continue;
+                }
+                if let Some(on) = sumi_style::pointer::sample(false, dx as u8, dy as u8) {
+                    fill(
+                        dst,
+                        stride,
+                        x as i64,
+                        y as i64,
+                        1,
+                        1,
+                        if on { ink } else { paper },
+                    );
+                }
+            }
         }
         true
+    }
+    /// The pointer's hotspot, where the arrow is drawn.
+    pub fn pointer(&self) -> (u32, u32) {
+        (self.x, self.y)
     }
     pub fn needs_arm(&self) -> bool {
         self.armed.is_none()

@@ -292,7 +292,7 @@ pub(crate) fn check_machine(
         // The greeter starts the pointer at output centre. Only the click
         // changes fields here. Without it Enter would just focus Password.
         Type("shelltest"),
-        Monitor("mouse_move 0 76"),
+        Monitor("mouse_move 0 90"),
         Monitor("mouse_button 1"),
         Monitor("mouse_button 0"),
         Secret(qemu::Protected("wrong\n")),

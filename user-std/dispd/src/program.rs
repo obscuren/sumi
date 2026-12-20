@@ -218,6 +218,8 @@ struct Display {
     state: State,
     settings: Settings,
     cache: GlyphCache,
+    /// The greeter's proportional text (phase 9.11 K1): Plex Sans and JetBrains Mono masks.
+    text: sumi_gfx::text::Text,
     access: BTreeMap<u64, Access>,
     countdown: Option<status::Countdown>,
     redraw_at: u64,
@@ -351,11 +353,6 @@ impl Display {
         if self.state.row_hidden() {
             return;
         }
-        let clock = status::clock(self.now_s(), &self.settings.timezone);
-        let mut row = status::row(&self.state, &self.settings.hostname, &clock);
-        if let Some(c) = self.countdown {
-            c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
-        }
         let stride = self.info.stride as usize;
         self.output.damage(screen::Rect {
             x: 0,
@@ -363,6 +360,29 @@ impl Display {
             w: self.width,
             h: BAR,
         });
+        // Phase 9.11 K1 (V03-1): on F6 while the protected form is up, the login screen's
+        // desktop-style bar replaces the status row; it keeps the row's `■ login` (D8).
+        let desk = status::desk_clock(self.now_s(), &self.settings.timezone);
+        if let Some(mut bar) = dispd::login::Bar::of(&self.state, &self.settings.hostname, &desk) {
+            bar.notice = self
+                .countdown
+                .map(|c| c.label(clock_get(), self.now_s(), &self.settings.timezone));
+            dispd::login::draw_bar(
+                &bar,
+                &mut self.text,
+                self.format,
+                self.fb,
+                stride,
+                self.info.width,
+                self.height,
+            );
+            return;
+        }
+        let clock = status::clock(self.now_s(), &self.settings.timezone);
+        let mut row = status::row(&self.state, &self.settings.hostname, &clock);
+        if let Some(c) = self.countdown {
+            c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
+        }
         status::draw(
             &row,
             &mut self.cache,
@@ -1024,6 +1044,7 @@ fn run() -> u8 {
         state: State::new(config),
         settings,
         cache: GlyphCache::new(status::FONT, FONT_MONO_PX, format),
+        text: Default::default(),
         access: BTreeMap::new(),
         countdown: None,
         redraw_at: WAIT_FOREVER,

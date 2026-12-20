@@ -120,7 +120,8 @@ impl Display {
         if dispd::login::draw(
             &form,
             &self.settings.hostname,
-            &mut self.cache,
+            &mut self.text,
+            self.format,
             self.fb,
             self.info.stride as usize,
             self.width,

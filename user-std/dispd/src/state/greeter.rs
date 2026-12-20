@@ -43,9 +43,12 @@ pub struct Form<'a> {
     pub password: bool,
     pub locked: bool,
     pub pointer: Option<(u32, u32)>,
+    /// A pointer button is held: the arrow's ink and paper swap, as on the desktop.
+    pub held: bool,
 }
 pub(super) struct Gate {
     pointer: Option<(u32, u32)>,
+    held: bool,
     layout: &'static Layout,
     pressed: Option<u8>,
     serial: u64,
@@ -67,6 +70,7 @@ impl Gate {
     fn new() -> Self {
         Self {
             pointer: None,
+            held: false,
             layout: Layout::by_name("us").unwrap(),
             pressed: None,
             serial: 0,
@@ -96,6 +100,7 @@ impl Gate {
         self.layout = Layout::by_name("us").unwrap();
         self.phase = phase;
         self.pressed = None;
+        self.held = false;
         self.secret.zeroize();
         self.until = None;
         self.armed = false;
@@ -262,9 +267,16 @@ impl State {
         }
         false
     }
+    /// The protected form while it needs painting (see [`State::greeter`]).
     pub fn form(&self) -> Option<Form<'_>> {
+        self.greeter()
+            .filter(|_| self.gate.as_ref().is_some_and(|g| g.dirty))
+    }
+    /// The protected form while it is up on F6 in front, painted or not: the login screen's
+    /// bar follows it (phase 9.11 K1).
+    pub fn greeter(&self) -> Option<Form<'_>> {
         let g = self.gate.as_ref()?;
-        (self.front == DESKTOP && g.phase != Phase::Open && g.dirty).then(|| Form {
+        (self.front == DESKTOP && g.phase != Phase::Open).then(|| Form {
             layout: g.layout.name(),
             name: g.user.as_deref().unwrap_or(&g.name),
             phase: g.phase,
@@ -272,6 +284,7 @@ impl State {
             password: g.password,
             locked: g.user.is_some(),
             pointer: g.pointer,
+            held: g.held,
         })
     }
     /// Consume only the dirtiness painted into this upload. Input arriving
@@ -339,33 +352,48 @@ impl State {
             return;
         }
         let (x, y) = g.pointer.get_or_insert((w / 2, h / 2));
-        let (left, top) = ((w - 380) / 2, h / 2 - 18);
-        let hit = match (x.saturating_sub(left), y.saturating_sub(top)) {
-            (108..358, 46..72) if g.user.is_none() => Some(0),
-            (108..358, 82..108) => Some(1),
-            (22..242, 128..160) => Some(3),
-            (260..358, 128..160) => Some(2),
-            _ => None,
+        // The form's own geometry (phase 9.11 K1): the fields and the default button. The
+        // layout moved to the bar (F8 only); the slot left of the button stays empty.
+        let (left, top) = crate::login::origin(w, h);
+        let at = (x.saturating_sub(left), y.saturating_sub(top));
+        let inside = |(rx, ry, rw, rh): (u32, u32, u32, u32)| {
+            (rx..rx + rw).contains(&at.0) && (ry..ry + rh).contains(&at.1)
+        };
+        let hit = if inside(crate::login::USER_FIELD) && g.user.is_none() {
+            Some(0)
+        } else if inside(crate::login::PASSWORD_FIELD) {
+            Some(1)
+        } else if inside(crate::login::DEFAULT_BUTTON) {
+            Some(2)
+        } else {
+            None
         };
         g.dirty = true;
         match (e.kind, e.code, e.value) {
+            (input::BUTTON, 1, 1) => {
+                g.held = true;
+                g.pressed = hit
+            }
+            (input::BUTTON, 1, 0) => {
+                g.held = false;
+                if g.pressed.take() == hit {
+                    match hit {
+                        Some(0) => g.password = false,
+                        Some(1) => g.password = true,
+                        Some(2) => {
+                            g.password = true;
+                            g.key(usage::ENTER, 0, e.time_ns);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             (input::REL, 0, v) => *x = x.saturating_add_signed(v).min(w - 16),
             (input::REL, 1, v) => {
                 *y = y
                     .saturating_add_signed(v)
                     .min(self.config.height.saturating_sub(16))
             }
-            (input::BUTTON, 1, 1) => g.pressed = hit,
-            (input::BUTTON, 1, 0) if g.pressed.take() == hit => match hit {
-                Some(0) => g.password = false,
-                Some(1) => g.password = true,
-                Some(3) => g.key(LAYOUT_KEY, 0, e.time_ns),
-                Some(2) => {
-                    g.password = true;
-                    g.key(usage::ENTER, 0, e.time_ns);
-                }
-                _ => {}
-            },
             _ => {}
         }
     }
