@@ -25,7 +25,7 @@ pub use sumi_abi::{
     ProcessStatus, QUOTA_RIGHTS, RANDOM_GET_MAX, RESTART, SESSION_RIGHTS, SIG_EXITED,
     SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE, SPAWN_CMDLINE_MAX, STATUS_EXITED,
     STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY, STREAM_RIGHTS, SUSPEND_TOKEN_RIGHTS,
-    SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS,
+    SYSTEM_IMAGES, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS,
     TIMERS_PER_PROCESS, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, WAIT_FOREVER, cmdline_of, rights,
 };
 use sumi_abi::{
@@ -851,7 +851,20 @@ pub fn vm_unmap(addr: u64, len: u64) -> Result<(), Error> {
 /// the framebuffer's, or an object frozen already; `NoMemory` if this process's handle table
 /// is full; `Busy` while the object is mapped writable anywhere, being written or pinned.
 pub fn vmo_freeze(code: Handle, vmo: Handle) -> Result<Handle, Error> {
-    handle(syscall6(SYS_VMO_FREEZE, [code.0, vmo.0, 0, 0, 0, 0]))
+    freeze_image(code, vmo, 0)
+}
+
+/// Like vmo_freeze with a system image tag supplied by the code authority.
+pub fn freeze_image(code: Handle, vmo: Handle, tag: u64) -> Result<Handle, Error> {
+    handle(syscall6(SYS_VMO_FREEZE, [code.0, vmo.0, tag, 0, 0, 0]))
+}
+
+/// Main executable tag of a live process in this job subtree.
+pub fn process_image(job: Handle, pid: u64) -> Result<u64, Error> {
+    check(syscall6(
+        sumi_abi::SYS_PROCESS_IMAGE,
+        [job.0, pid, 0, 0, 0, 0],
+    ))
 }
 
 /// Takes write away from every page of `addr..addr + len` (both multiples of 4096, `len`

@@ -26,7 +26,9 @@ use sumi_proto::{BAD_MESSAGE, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kin
 use sumi_ramfs::{PAGE, Who, heap_room, needs_heap_room};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
-use sumi_rt::{Error, Handle, MsgInfo, debug_format, handle_close, vmo_create_charged, vmo_freeze};
+use sumi_rt::{
+    Error, Handle, MsgInfo, debug_format, freeze_image, handle_close, vmo_create_charged,
+};
 
 use crate::mount::{PoolDisk, now};
 use crate::open::{At, Conn, OpenArgs, storage_node};
@@ -599,8 +601,10 @@ impl Kurafsd {
             e => from_error(e),
         })?;
         let utc = self.wall.stamp(now());
-        let frozen = fill(&mut self.fs, node, vmo, size, utc)
-            .and_then(|()| vmo_freeze(code, vmo).map_err(from_error));
+        let frozen = fill(&mut self.fs, node, vmo, size, utc).and_then(|()| {
+            freeze_image(code, vmo, crate::versions::image_tag(&mut self.fs, node))
+                .map_err(from_error)
+        });
         close(&[vmo]);
         frozen.map(|frozen| (Some(frozen), size))
     }

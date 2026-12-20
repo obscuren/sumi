@@ -156,8 +156,7 @@ enum Access {
     },
     /// The node `setup` (KuraFS 6M-3b): only opens of `""` on it.
     SetupNode,
-    /// A setup connection (KuraFS 6M-3b): `SETUP_STATE` and `CREATE_FIRST_ADMIN`, nothing
-    /// else.
+    /// A setup connection (KuraFS 6M-3b): `SETUP_STATE` `CREATE_FIRST_ADMIN` and private console history.
     Setup,
 }
 
@@ -622,6 +621,33 @@ impl Accountd {
     /// taken only in [`Mode::Needed`] and answered once the administrator exists, or not.
     fn setup_request(&mut self, conn: u64, header: &Header, msg: &[u8]) -> Option<Reply> {
         let status = match header.ordinal {
+            accounts::LOGIN_HISTORY => match accounts::LoginHistory::decode(msg) {
+                Err(s) => s,
+                Ok(_) if !matches!(self.setup.mode(), Mode::Established) => UNAVAILABLE,
+                Ok(_) => match store::history(Path::new(store::STORAGE)) {
+                    Ok(mut rows) => {
+                        rows.retain(|entry| self.accounts.user_by_uid(entry.uid).is_some());
+                        let reply = accounts::HistoryReply(rows);
+                        return Some(reply_with(
+                            header,
+                            encoded(HEADER_LEN + 1 + 13 * accounts::HISTORY_LIMIT, |b| {
+                                reply.encode(b)
+                            }),
+                        ));
+                    }
+                    Err(_) => IO,
+                },
+            },
+            accounts::RECORD_LOGIN => match accounts::RecordLogin::decode(msg) {
+                Err(s) => s,
+                Ok(_) if !matches!(self.setup.mode(), Mode::Established) => UNAVAILABLE,
+                Ok(entry) => match store::record_login(Path::new(store::STORAGE), entry, |uid| {
+                    self.accounts.user_by_uid(uid).is_some()
+                }) {
+                    Ok(()) => OK,
+                    Err(_) => IO,
+                },
+            },
             SETUP_STATE => match accounts::SetupState::decode(msg) {
                 Ok(_) => {
                     let setup = match self.setup.mode() {

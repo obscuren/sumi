@@ -2,7 +2,7 @@
 //! 77, phase 7.8 Task 3; invariants M15, M6, M14, H2, B3): the kernel's own view
 //! (`MemoryObject::freeze`) and a program's (`freeze_rules` and `freeze_race`, in ring 3).
 
-use crate::arch::vm::{VirtAddr,PageTableFlags};
+use crate::arch::vm::{PageTableFlags, VirtAddr};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -187,7 +187,10 @@ ktest!(freeze_refusals_in_order, {
     let (screen, _) = fb.claim(&job).expect("the screen is free");
     let image = initrd().0;
     let frozen = pages_object(&job, 1);
-    assert_eq!(frozen.freeze(), Ok(()));
+    assert_eq!(frozen.image_tag(), 0);
+    assert_eq!(frozen.freeze_image(2), Ok(()));
+    assert_eq!(frozen.freeze_image(3), Err(Error::Invalid));
+    assert_eq!(frozen.image_tag(), 2, "a second freeze cannot relabel code");
     for (what, object) in [
         ("a slice", &slice),
         ("fill-on-touch", &on_touch),

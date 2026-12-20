@@ -121,8 +121,14 @@ pub struct CodeAuthority {
 impl CodeAuthority {
     /// Freezes `vmo` for good ([`MemoryObject::freeze`]: `Invalid` or `Busy`, and nothing
     /// changed, if it cannot be).
-    pub fn freeze(&self, vmo: &MemoryObject) -> Result<(), Error> {
-        vmo.freeze()
+    pub fn freeze(&self, vmo: &MemoryObject, tag: u64) -> Result<(), Error> {
+        if tag == 0 {
+            return vmo.freeze();
+        }
+        if sumi_abi::system_image(tag).is_none() {
+            return Err(Error::Invalid);
+        }
+        vmo.freeze_image(tag)
     }
 }
 

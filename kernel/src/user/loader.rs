@@ -107,6 +107,10 @@ pub enum LoadError {
 
 /// Where an image is loaded from: `len` bytes, read a range at a time.
 pub trait ElfSource {
+    fn image_tag(&self) -> u64 {
+        0
+    }
+
     /// The image's length in bytes, read once per load: every read the loader makes lies
     /// inside it.
     fn len(&self) -> u64;
@@ -183,6 +187,10 @@ pub struct Image<'a> {
 }
 
 impl ElfSource for Image<'_> {
+    fn image_tag(&self) -> u64 {
+        self.object.image_tag()
+    }
+
     fn len(&self) -> u64 {
         self.object.size()
     }

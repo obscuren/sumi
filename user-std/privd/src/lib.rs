@@ -57,6 +57,8 @@ mod tests;
 /// The requester, from the kernel's stamp on its message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Who {
+    /// From the kernel lookup of the stamped sender PID.
+    pub image_tag: u64,
     pub uid: u32,
     pub gid: u32,
     /// The supplementary groups.
@@ -301,7 +303,7 @@ pub struct Ask {
     pub rule: Rule,
     /// The screen: the session's, or zeros (the screen in front).
     pub ticket: Ticket,
-    /// `<program> wants to <action>`: `session N` or `a system service`.
+    /// `<program> wants to <action>`: immutable executable identity or an explicit fallback.
     pub program: String,
     pub action: String,
 }
@@ -463,10 +465,9 @@ impl Privilege {
         let ask = Ask {
             rule,
             ticket: session.map_or([0; 16], |s| s.ticket),
-            program: session.map_or_else(
-                || "a system service".to_string(),
-                |s| format!("session {}", s.session),
-            ),
+            program: sumi_abi::system_image(who.image_tag)
+                .unwrap_or(LONGEST_PROGRAM)
+                .to_string(),
             action: wanted.words(),
         };
         // An account change is granted for exactly what the box names (ruling 76-C8 I3, K1):
@@ -867,15 +868,14 @@ impl<T> RootViews<T> {
 
 /// The most characters of a command line the admin box shows (pre-flight A8; final fix wave,
 /// review I-B, ruling 76-T2b-cmd): what `dispd`'s three rows of 56 hold
-/// ([`sumi_style::admin_box`], ruling 76-T2b-wrap) besides `session 4294967295 wants to run `
+/// ([`sumi_style::admin_box`], ruling 76-T2b-wrap) besides `Unknown executable wants to run `
 /// (32, the longest program the box names) and ` as root` (8). [`box_command`] cuts shorter
 /// when the rows' breaks leave less room, so `as root` is never cut.
 pub const BOX_COMMAND_MAX: usize =
     sumi_style::admin_box::ACTION_ROWS * sumi_style::admin_box::TEXT_MAX - 32 - 8;
 
-/// The longest `<program>` the admin box names: a session's, with the largest number
-/// ([`Privilege::decide`] names `session N` or `a system service`).
-const LONGEST_PROGRAM: &str = "session 4294967295";
+/// Conservative bound, also used when the stamped sender has already exited.
+const LONGEST_PROGRAM: &str = "Unknown executable";
 
 /// What the box shows for a character it must not draw as it is ([`box_hides`]): U+FFFD, the
 /// replacement character, which the console font always has (its fallback glyph).

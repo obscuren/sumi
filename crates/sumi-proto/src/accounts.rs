@@ -1,4 +1,4 @@
-//! The accounts protocol (consoles spec §16.2; plan 7d Task 2), spoken with `accountd` on three
+//! The accounts protocol (consoles spec §16.2; plan 7d Task 2), spoken with `accountd` on four
 //! kinds of connection, each reached through its own path:
 //!
 //! - **query** (`/svc/accounts`, anyone): [`LookupName`], [`LookupUid`], [`Me`] (the user of
@@ -14,7 +14,8 @@
 //! - **setup** (`/admin/accounts/setup`, `logind` alone; KuraFS 6M-3b): [`SetupState`] →
 //!   [`SetupReply`] (whether this fresh installation still needs its first administrator), and
 //!   [`CreateFirstAdmin`] (a bare status): the first administrator of a fresh installation,
-//!   made only while `accountd` is in setup mode, once.
+//!   made only while `accountd` is in setup mode, once. Once established, [`LoginHistory`]
+//!   → [`HistoryReply`] and [`RecordLogin`] → bare status.
 //!
 //! No message carries a hash (invariant A1). Passwords are any bytes, at most
 //! [`PASSWORD_MAX`]. Refusals are `NOT_FOUND`, `AccessDenied` and `BUSY` (too many checks
@@ -651,4 +652,98 @@ impl core::fmt::Debug for CreateFirstAdmin<'_> {
             .field("full_name", &self.full_name)
             .finish_non_exhaustive()
     }
+}
+
+/// Only on logind's setup connection. Never sent to a verifier or a session.
+pub const LOGIN_HISTORY: u32 = 0xB32;
+pub const RECORD_LOGIN: u32 = 0xB33;
+pub const HISTORY_LIMIT: usize = 128;
+
+empty_message!(
+    /// Read the most recent successful console logins.
+    LoginHistory = LOGIN_HISTORY
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordLogin {
+    pub uid: u32,
+    pub seconds: u64,
+    pub console: u8,
+}
+
+impl RecordLogin {
+    pub fn valid(&self) -> bool {
+        (1..=5).contains(&self.console) && self.seconds <= 253_402_300_799
+    }
+}
+
+impl<'a> Body<'a> for RecordLogin {
+    const ORDINAL: u32 = RECORD_LOGIN;
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if !self.valid() {
+            return Err(BAD_MESSAGE);
+        }
+        w.u32(self.uid)?;
+        w.u64(self.seconds)?;
+        w.u8(self.console)
+    }
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let entry = Self {
+            uid: r.u32()?,
+            seconds: r.u64()?,
+            console: r.u8()?,
+        };
+        entry.valid().then_some(entry).ok_or(BAD_MESSAGE)
+    }
+}
+codec!(RecordLogin);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryReply(pub Vec<RecordLogin>);
+
+impl<'a> Body<'a> for HistoryReply {
+    const ORDINAL: u32 = LOGIN_HISTORY;
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if self.0.len() > HISTORY_LIMIT {
+            return Err(BAD_MESSAGE);
+        }
+        w.u8(self.0.len() as u8)?;
+        for entry in &self.0 {
+            entry.write(w)?;
+        }
+        Ok(())
+    }
+    fn read(header: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let count = usize::from(r.u8()?);
+        if count > HISTORY_LIMIT {
+            return Err(BAD_MESSAGE);
+        }
+        let mut rows = Vec::with_capacity(count);
+        for _ in 0..count {
+            rows.push(RecordLogin::read(header, r)?);
+        }
+        Ok(Self(rows))
+    }
+}
+codec!(HistoryReply);
+
+#[test]
+fn bounded_console_history_round_trip() {
+    let entry = RecordLogin {
+        uid: 42,
+        seconds: 100,
+        console: 5,
+    };
+    let mut buf = [0; 2048];
+    let history = HistoryReply(alloc::vec![entry; HISTORY_LIMIT]);
+    let n = history.encode(&mut buf).unwrap();
+    assert_eq!(HistoryReply::decode(&buf[..n]).unwrap(), history);
+    assert!(HistoryReply::decode(&buf[..n - 1]).is_err());
+    buf[n - 1] = 6;
+    assert!(HistoryReply::decode(&buf[..n]).is_err());
+    assert!(
+        HistoryReply(alloc::vec![entry; HISTORY_LIMIT+1])
+            .encode(&mut buf)
+            .is_err()
+    );
 }

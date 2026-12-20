@@ -23,6 +23,7 @@ fn privilege(text: &str) -> Privilege {
 
 fn who(uid: u32, groups: &[u32], app: u64) -> Who {
     Who {
+        image_tag: 2,
         uid,
         gid: 1000,
         groups: groups.to_vec(),
@@ -205,7 +206,7 @@ fn screen_from_session_not_request() {
     match p.decide(&test, NOW, Some(&session(2, 4)), &wanted, 0) {
         Decision::Ask(ask) => {
             assert_eq!(ask.ticket, [2; 16], "the session's screen, 2");
-            assert_eq!(ask.program, "session 4");
+            assert_eq!(ask.program, "sudo");
             assert_eq!(ask.action, "run devctl as root");
             assert!(ask.rule.password);
         }
@@ -214,7 +215,7 @@ fn screen_from_session_not_request() {
     match p.decide(&test, NOW, None, &wanted, 0) {
         Decision::Ask(ask) => {
             assert_eq!(ask.ticket, [0; 16], "the screen in front");
-            assert_eq!(ask.program, "a system service");
+            assert_eq!(ask.program, "sudo");
         }
         other => panic!("{other:?}"),
     }
@@ -900,8 +901,26 @@ fn root_environment_is_reset() {
     assert!(env.contains(&("HOME".into(), "/".into())), "{env:?}");
 }
 
-/// The longest `<program>` a box can name (`session` and the largest session number).
-const LONGEST_PROGRAM: &str = "session 4294967295";
+#[test]
+fn unknown_image_never_borrows_a_name_from_the_request() {
+    let p = privilege(SHIPPED);
+    let mut sender = who(1000, &[ADMIN], 77);
+    for tag in [0, u64::MAX] {
+        sender.image_tag = tag;
+        let Decision::Ask(ask) = p.decide(&sender, NOW, Some(&session(2, 4)), &devctl(), 0) else {
+            panic!()
+        };
+        assert_eq!(ask.program, "Unknown executable");
+    }
+    // ps -a also prompts through processes.list, even though its call lives in platform.rs.
+    assert!(sumi_abi::SYSTEM_IMAGES.contains(&"ps"));
+    for name in sumi_abi::SYSTEM_IMAGES {
+        assert!(name.len() <= LONGEST_PROGRAM.len());
+    }
+}
+
+/// The longest program label.
+const LONGEST_PROGRAM: &str = "Unknown executable";
 
 /// The box's line for `command` with the longest program: whether `dispd`'s three rows show
 /// it whole (`sumi_style::admin_box::fits`) and it ends with ` as root`.
@@ -922,7 +941,7 @@ fn box_shows_the_command_line() {
         "env /tmp/evil"
     );
     assert_eq!(box_command("ls", &[]), "ls");
-    // What three rows of 56 hold, less `session 4294967295 wants to run ` and ` as root`.
+    // What three rows of 56 hold, less `Unknown executable wants to run ` and ` as root`.
     assert_eq!(BOX_COMMAND_MAX, 3 * 56 - 32 - 8);
     // A real `sudo fude -c …` of 120 characters is shown whole (it was cut at 24).
     let script = "cd /tmp && tar -c -f /tmp/backup-2026-12-12.tar /home/jeff /boot/etc && ls -l \
@@ -1425,13 +1444,16 @@ fn account_changes_are_one_at_a_time() {
 /// Fix round 1, review I1, and ruling 76-T2b-wrap: `dispd` shows `<program> wants to
 /// <action>` over at most three rows of 56 characters ([`sumi_style::admin_box`]); an account
 /// request whose line would still be cut is refused before any box ([`Decision::TooLong`]).
-/// With the longest program `privd` can name (`session 4294967295`), sixteen groups whose
+/// With the longest program `privd` can name (`Unknown executable`), sixteen groups whose
 /// third row is exactly 56 characters are asked; one character more is not.
 #[test]
 fn account_box_line_fits_or_is_refused() {
     use sumi_style::admin_box::{TEXT_MAX, wrap};
     let p = privilege(SHIPPED);
-    let admin = who(1000, &[ADMIN], 7);
+    let admin = Who {
+        image_tag: 0,
+        ..who(1000, &[ADMIN], 7)
+    };
     let longest = session(2, u32::MAX);
     let groups = |target: &str| Wanted::from_request("accounts.groups", target).unwrap();
     let list = |last: &str| {
@@ -1503,8 +1525,8 @@ fn box_line_is_dispds() {
     assert!(adminbox.contains("let wrapped = admin_box::wrap(&line);"));
     assert!(adminbox.contains("const _: () = assert!(TEXT_MAX == admin_box::TEXT_MAX);"));
     assert_eq!(
-        box_line("session 4", "add user bob"),
-        "session 4 wants to add user bob"
+        box_line("useradd", "add user bob"),
+        "useradd wants to add user bob"
     );
 }
 
@@ -1540,13 +1562,16 @@ fn refused_request_leaves_the_account_lock_free() {
 }
 
 /// Fix round 2, ruling 76-T2b-wire: an account change the three rows can show also fits the
-/// prompt's wire. Sixteen groups at the largest session number go through the whole path:
+/// prompt's wire. Sixteen groups with the longest executable label go through the whole path:
 /// `decide` asks, and the `PROMPT` `privd` would send encodes and decodes to the same box.
 #[test]
 fn sixteen_groups_reach_the_box() {
     use sumi_proto::screen::{PROMPT_ACTION_MAX, Prompt};
     let p = privilege(SHIPPED);
-    let admin = who(1000, &[ADMIN], 7);
+    let admin = Who {
+        image_tag: 0,
+        ..who(1000, &[ADMIN], 7)
+    };
     let mut names: Vec<String> = (1..16).map(|i| format!("grp{i:02}")).collect();
     names.push("grp16xx".into());
     let target = format!("bob {}", names.join(","));
@@ -1578,12 +1603,12 @@ fn sixteen_groups_reach_the_box() {
 #[test]
 fn box_shows_needs_rows_and_bytes() {
     use sumi_proto::screen::PROMPT_ACTION_MAX;
-    assert!(box_shows("session 1", "add user bob"));
+    assert!(box_shows("useradd", "add user bob"));
     let spaced = format!("a{}b", " ".repeat(PROMPT_ACTION_MAX));
-    assert!(sumi_style::admin_box::fits(&box_line("session 1", &spaced)));
-    assert!(!box_shows("session 1", &spaced));
+    assert!(sumi_style::admin_box::fits(&box_line("useradd", &spaced)));
+    assert!(!box_shows("useradd", &spaced));
     let long = "x ".repeat(100);
-    assert!(!box_shows("session 1", &long));
+    assert!(!box_shows("useradd", &long));
     assert!(!box_shows(
         &"p".repeat(sumi_proto::screen::PROGRAM_MAX + 1),
         "add user bob"

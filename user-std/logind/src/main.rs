@@ -348,6 +348,7 @@ mod program {
         pub authority: Handle,
         /// The system's time zone, every session's `TZ` (phase 7.6 Task 3).
         pub zone: sumi_tz::Rule,
+        pub history: logind::dialogue::LoginHistory,
         /// How long a password prompt waits for a line (`password_idle`, phase 7.6 Task 7).
         pub password_idle_ns: u64,
         desk: graphical::Desktop,
@@ -356,6 +357,7 @@ mod program {
         accounts: Client,
         /// The setup connection (KuraFS 6M-3b-2), and what it said.
         setup: Client,
+        history_request: Option<u32>,
         pub known: Known,
         /// The `SETUP_STATE`s not answered, by `txid`: the console's id (0: `logind`'s own,
         /// for the graphical login).
@@ -529,6 +531,19 @@ mod program {
             self.verdict(check, known(verdict, is));
         }
 
+        /// Record locally first. No outcome of the optional write affects the session.
+        pub fn record_login(&mut self, uid: u32, seconds: u64, console: u8) {
+            self.history.record(uid, seconds as i64, console);
+            let entry = sumi_proto::accounts::RecordLogin {
+                uid,
+                seconds,
+                console,
+            };
+            if let Ok(mut buf) = encode(|b| entry.encode(b)) {
+                let _ = self.setup.send(self.view, self.port, &mut buf);
+            }
+        }
+
         /// Asks `accountd` the setup state for console `id` (0: `logind`'s own): `false` if
         /// it cannot be sent (the caller treats that as no answer).
         pub fn ask_setup(&mut self, id: u64) -> bool {
@@ -595,7 +610,14 @@ mod program {
         fn setup_answered(&mut self) {
             let (replies, gone) = self.setup.take(self.port, &mut self.buf);
             for (txid, reply) in replies {
-                if let Some(id) = self.setup_asks.remove(&txid) {
+                if self.history_request == Some(txid) {
+                    self.history_request = None;
+                    if status_of(&reply) == OK
+                        && let Ok(snapshot) = sumi_proto::accounts::HistoryReply::decode(&reply)
+                    {
+                        self.history.restore(snapshot);
+                    }
+                } else if let Some(id) = self.setup_asks.remove(&txid) {
                     let state = SetupReply::decode(&reply)
                         .ok()
                         .filter(|_| status_of(&reply) == OK)
@@ -613,6 +635,7 @@ mod program {
                 }
             }
             if let Some(why) = gone {
+                self.history_request = None;
                 let absent = self.setup.refused.take() == Some(NOT_FOUND);
                 for (_, id) in std::mem::take(&mut self.setup_asks) {
                     let state = absent.then_some(SetupMode::Established);
@@ -901,6 +924,8 @@ mod program {
             lookups: BTreeMap::new(),
             rechecks: BTreeMap::new(),
             consoles: BTreeMap::new(),
+            history: Default::default(),
+            history_request: None,
             next_id: 0,
             sessions: 0,
             per_user: BTreeMap::new(),
@@ -913,6 +938,12 @@ mod program {
         // administrator (KuraFS 6M-3b-2); each console asks again at its start.
         if !logind.ask_setup(0) {
             say(format_args!("cannot ask {SETUP_PATH}"));
+        }
+        // Never delay an authentication decision waiting for login history.
+        if logind.setup.conn.is_some()
+            && let Ok(mut buf) = encode(|b| sumi_proto::accounts::LoginHistory.encode(b))
+        {
+            logind.history_request = logind.setup.send(logind.view, port, &mut buf).ok();
         }
         let own = sumi_rt::lifecycle::take();
         if let Some(own) = own

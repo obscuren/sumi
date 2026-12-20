@@ -451,6 +451,9 @@ impl Logind {
             return self.end(id);
         };
         let (job, number) = (s.job, s.number);
+        if let Some(line) = self.history.line(account.uid, &self.zone) {
+            crate::console::write_out(term.stdout, line.as_bytes());
+        }
         let (shell, link) = match self.spawn_shell(&account, job, leaf, conn, term) {
             Ok(shell) => shell,
             Err(why) => {
@@ -478,6 +481,12 @@ impl Logind {
             LOG_INFO,
             format_args!("{} logged in on {n} (session {number})", account.name),
         );
+        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            // Sumi falls back to uptime at the epoch if the RTC is unavailable.
+            if now > std::time::Duration::from_nanos(sumi_rt::clock_get()) {
+                self.record_login(account.uid, now.as_secs(), n);
+            }
+        }
         let name = account.name.as_str();
         self.marks(encode(|b| SetUser { ticket, name }.encode(b)));
         // A removal may have passed while this login did (ruling 76-C8 m7): looked up again.

@@ -1044,6 +1044,23 @@ pub const SYS_PROCESS_INFO: u64 = 78;
 /// authority, `AccessDenied` without `POWER`; `Invalid` for an `op` other than
 /// [`POWER_OFF`] and [`RESTART`].
 pub const SYS_SYSTEM_POWER: u64 = 79;
+
+/// process_image(job, pid) returns the immutable main executable tag, or zero
+/// for an unidentified image. Same READ and subtree checks as process_info.
+pub const SYS_PROCESS_IMAGE: u64 = 80;
+
+/// Tags are one-based indexes, append only. Only a holder of CODE may
+/// supply one when freezing the executable. Never inferred from argv.
+pub const SYSTEM_IMAGES: &[&str] = &[
+    "appd", "sudo", "passwd", "devctl", "kura", "useradd", "userdel", "usermod", "shutdown",
+    "poweroff", "reboot", "ps",
+];
+
+pub fn system_image(tag: u64) -> Option<&'static str> {
+    SYSTEM_IMAGES
+        .get(usize::try_from(tag.checked_sub(1)?).ok()?)
+        .copied()
+}
 /// [`SYS_SYSTEM_POWER`]'s `op`: turn the machine off (ACPI S5).
 pub const POWER_OFF: u64 = 1;
 /// [`SYS_SYSTEM_POWER`]'s `op`: restart the machine.
@@ -3722,6 +3739,7 @@ mod tests {
             SYS_VMO_FREEZE,
             SYS_PROCESS_INFO,
             SYS_SYSTEM_POWER,
+            SYS_PROCESS_IMAGE,
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(!(10..=13).contains(a), "{a} is a retired number");
@@ -3729,7 +3747,7 @@ mod tests {
                 assert_ne!(a, b, "two calls share number {a}");
             }
         }
-        assert_eq!(all.iter().max(), Some(&SYS_SYSTEM_POWER));
+        assert_eq!(all.iter().max(), Some(&SYS_PROCESS_IMAGE));
     }
 
     /// A frozen object's handle never has `WRITE` (invariant M15), and the authority's has

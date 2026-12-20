@@ -1949,6 +1949,11 @@ impl Handler for Privd {
         let s = &info.stamp;
         let ngroups = (s.ngroups as usize).min(s.groups.len());
         let who = Who {
+            image_tag: self
+                .shared
+                .process_list
+                .and_then(|job| sumi_rt::process_image(job, s.pid).ok())
+                .unwrap_or(0),
             uid: s.uid,
             gid: s.gid,
             groups: s.groups[..ngroups].to_vec(),

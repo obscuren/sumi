@@ -95,7 +95,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_VMO_MAP_RANGE => vmo_map_range(args[0], args[1], args[2], args[3], args[4]),
         SYS_VM_UNMAP => vm_unmap(args[0], args[1]),
         SYS_VM_PROTECT => vm_protect(args[0], args[1]),
-        SYS_VMO_FREEZE => vmo_freeze(args[0], args[1]),
+        SYS_VMO_FREEZE => vmo_freeze(args[0], args[1], args[2]),
+        sumi_abi::SYS_PROCESS_IMAGE => job::process_image(args[0], args[1]),
         SYS_SPAWN => spawn(args[0]),
         SYS_PROCESS_STATUS => process_status(args[0], args[1]),
         SYS_PROCESS_KILL => process_kill(args[0]),
@@ -407,6 +408,7 @@ mod tests {
             SYS_STREAM_WRITE,
             SYS_STREAM_READ,
             SYS_SYSTEM_POWER,
+            sumi_abi::SYS_PROCESS_IMAGE,
         ] {
             assert_eq!(
                 dispatch(nr, [1, 0x40_0000, 1, 0, 0, 0]),

@@ -119,7 +119,7 @@ pub(super) fn vmo_slice(h: u64, offset: u64, len: u64) -> Result<u64, Error> {
 /// being written or pinned). All of it in one hold of the caller's handle-table lock, so the
 /// handles it checked are the ones it acts on, and the new handle goes into the slot it
 /// made room for.
-pub(super) fn vmo_freeze(code: u64, h: u64) -> Result<u64, Error> {
+pub(super) fn vmo_freeze(code: u64, h: u64, tag: u64) -> Result<u64, Error> {
     let (code, h) = (handle_arg(code)?, handle_arg(h)?);
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let (frozen, vmo) = {
@@ -133,7 +133,7 @@ pub(super) fn vmo_freeze(code: u64, h: u64) -> Result<u64, Error> {
         let vmo = memory_object(&table, h, rights::READ | rights::WRITE | rights::DUPLICATE)?;
         vmo.can_freeze()?;
         table.make_room()?;
-        authority.freeze(&vmo)?;
+        authority.freeze(&vmo, tag)?;
         let frozen = table
             .insert(Object::Memory(vmo.clone()), VMO_FROZEN_RIGHTS)
             .expect("vmo_freeze: room was made in this hold of the table");

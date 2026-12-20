@@ -5,7 +5,7 @@
 //! ┌──────────────────────────────────────────────┐
 //! │ ■ Administrator permission                    │  title bar with the seal
 //! │                                               │
-//! │ [▣]  session 4 wants to restart the driver    │  program and action in SemiBold,
+//! │ [▣]  devctl wants to restart the driver       │  program and action in SemiBold,
 //! │      i8042                                    │  " wants to " in Plex Sans
 //! │      Only an administrator can allow this.    │  the dim scope line
 //! │                                               │
@@ -17,10 +17,10 @@
 //! ```
 //!
 //! It takes keys only (Enter allows, Esc cancels, invariant A7): no pointer is drawn on it
-//! and the mouse goes nowhere. The icon is a generic program's: the box names the program
-//! only as `privd` does (its trusted stamp: `session N` or `a system service`, A6).
+//! and the mouse goes nowhere. The program and its tile come from privd's trusted
+//! executable label (A6).
 //!
-//! The action line (`session 4 wants to …`) wraps over up to three rows (phase 7.6 Task 2b,
+//! The action line (`devctl wants to …`) wraps over up to three rows (phase 7.6 Task 2b,
 //! ruling 76-T2b-wrap; [`sumi_style::admin_box`]): at spaces and after commas, a word broken
 //! only if it alone is longer than a row (the row ends in `…`), and a line still longer is cut
 //! on its third row (ending in `…`). Rows are counted in characters, as `privd` checks them
@@ -205,10 +205,32 @@ pub fn draw(
     let (x, y) = (f.x, f.y);
     let at = |r: Rect| (x + r.x, y + r.y, r.w, r.h);
     p.window((x, y, f.w, f.h), TITLE);
-    // A generic program's icon: the dark tile with the seal (V13-3 names no installed app).
+    // A fixed system monogram. No caller-supplied pixels or fonts.
+    let mark = match view.program {
+        "appd" => "Ap",
+        "sudo" => "Su",
+        "passwd" => "Pw",
+        "devctl" => "Dv",
+        "kura" => "Ku",
+        "useradd" => "U+",
+        "userdel" => "U−",
+        "usermod" => "Um",
+        "shutdown" => "Sd",
+        "poweroff" => "Po",
+        "reboot" => "Re",
+        "ps" => "Ps",
+        _ => "?",
+    };
     p.rect(x + 20, y + ACTION_Y, 32, 32, OUTLINE);
     p.rect(x + 21, y + ACTION_Y + 1, 30, 30, TITLE_ACTIVE);
-    p.rect(x + 31, y + ACTION_Y + 11, 10, 10, SEAL);
+    p.text(
+        (x + 21, y + ACTION_Y + 1, 30, 30),
+        mark,
+        BOLD,
+        rgb(sumi_style::TITLE_ACTIVE_TEXT),
+        Align::Centre,
+    );
+    p.rect(x + 45, y + ACTION_Y + 25, 6, 6, SEAL);
     let room = f.w.saturating_sub(TEXT_X + MARGIN);
     let rows = action_pieces(view);
     for (i, pieces) in rows.iter().enumerate() {

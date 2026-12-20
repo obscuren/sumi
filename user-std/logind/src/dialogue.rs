@@ -1088,3 +1088,81 @@ mod tests {
         assert!(!d.step(Input::Waited(3)).is_empty());
     }
 }
+
+/// Previous successful console sessions in recency order. UIDs
+/// are retired on deletion. Keep a bound even under account churn.
+#[derive(Default)]
+pub struct LoginHistory(std::collections::VecDeque<(u32, i64, u8)>);
+
+impl LoginHistory {
+    pub fn record(&mut self, uid: u32, seconds: i64, console: u8) {
+        self.0.retain(|entry| entry.0 != uid);
+        self.0.push_front((uid, seconds, console));
+        self.0.truncate(sumi_proto::accounts::HISTORY_LIMIT);
+    }
+
+    /// The startup reply may arrive after local sessions have already begun.
+    pub fn restore(&mut self, snapshot: sumi_proto::accounts::HistoryReply) {
+        for entry in snapshot.0 {
+            if self.0.len() == sumi_proto::accounts::HISTORY_LIMIT {
+                break;
+            }
+            if !self.0.iter().any(|row| row.0 == entry.uid) {
+                self.0
+                    .push_back((entry.uid, entry.seconds as i64, entry.console));
+            }
+        }
+    }
+
+    pub fn line(&self, uid: u32, zone: &sumi_tz::Rule) -> Option<String> {
+        let &(_, seconds, console) = self.0.iter().find(|entry| entry.0 == uid)?;
+        let t = zone.calendar(seconds);
+        let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][usize::from(t.weekday)];
+        let month = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ][usize::from(t.month) - 1];
+        Some(format!(
+            "\x1b[90mlast login {day} {} {month} {:02}:{:02} on console {console}\x1b[0m\n",
+            t.day, t.hour, t.minute
+        ))
+    }
+}
+
+#[test]
+fn previous_console_is_private_local_time_and_replaced_on_success() {
+    let mut history = LoginHistory::default();
+    let zone = sumi_tz::Rule::parse("CET-1").unwrap();
+    assert_eq!(history.line(8, &zone), None);
+    history.record(8, 0, 3);
+    assert_eq!(history.line(9, &zone), None);
+    use sumi_proto::accounts::{HistoryReply, RecordLogin};
+    history.restore(HistoryReply(vec![
+        RecordLogin {
+            uid: 8,
+            seconds: 360,
+            console: 5,
+        },
+        RecordLogin {
+            uid: 9,
+            seconds: 60,
+            console: 2,
+        },
+    ]));
+    assert!(
+        history
+            .line(9, &zone)
+            .unwrap()
+            .contains("01:01 on console 2")
+    );
+    assert_eq!(
+        history.line(8, &zone).unwrap(),
+        "\x1b[90mlast login Thu 1 Jan 01:00 on console 3\x1b[0m\n"
+    );
+    history.record(8, 120, 4);
+    assert!(
+        history
+            .line(8, &zone)
+            .unwrap()
+            .contains("01:02 on console 4")
+    );
+}

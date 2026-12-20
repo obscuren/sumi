@@ -3,10 +3,10 @@
 //! `ink` text in `font_mono` at `FONT_MONO_PX`, the text centred top to bottom:
 //!
 //! ```text
-//! ■ Sumi · sumi    1 [2] 3 4 5 │ 6 —   12 log            jeff · Sun 7 Dec 14:03
+//! ■ Sumi · sumi     1 [2] 3  4  5 │ 6 — │ 12 log             jeff · Sun 7 Dec 14:03
 //! ```
 //!
-//! The console in front is drawn inverted (`term_bg` on `term_fg`, one cell of it either side:
+//! The console in front is drawn inverted (`term_fg` on `term_bg`, one cell of it either side:
 //! `[2]` above); the seal `■` in `seal`; `12 log` in `ANSI[8]`, or `STATUS_WARN` while the log
 //! screen has unseen warnings (spec §7.4), and inverted while it is in front. While the screen
 //! in front has a mark (set through the marks connection, or `admin` while `dispd`'s own admin
@@ -51,8 +51,8 @@ impl Span {
     fn front(text: impl Into<String>) -> Span {
         Span {
             text: text.into(),
-            fg: TERM_BG,
-            bg: TERM_FG,
+            fg: TERM_FG,
+            bg: TERM_BG,
             boxed: true,
         }
     }
@@ -136,31 +136,28 @@ pub fn row(state: &State, hostname: &str, clock: &str) -> Row {
     ));
     left.push(Span::plain("    ", INK));
     for n in 1..=5u8 {
-        if n > 1 {
-            left.push(Span::plain(" ", INK));
-        }
         let label = n.to_string();
         left.push(if n == front {
             Span::front(label)
         } else {
-            Span::plain(label, INK)
+            Span::plain(format!(" {label} "), INK)
         });
     }
-    left.push(Span::plain(" │ ", INK));
+    left.push(Span::plain("│", INK));
     left.push(if front == crate::state::DESKTOP {
         Span::front("6 desktop")
     } else if state.has_desktop() {
-        Span::plain("6 desktop", INK)
+        Span::plain(" 6 desktop ", INK)
     } else {
-        Span::plain("6 —", INK)
+        Span::plain(" 6 — ", INK)
     });
-    left.push(Span::plain("   ", INK));
+    left.push(Span::plain("│", INK));
     left.push(if front == LOG_SCREEN {
         Span::front("12 log")
     } else if state.unseen_count() > 0 {
-        Span::plain("12 log", STATUS_WARN)
+        Span::plain(" 12 log ", STATUS_WARN)
     } else {
-        Span::plain("12 log", ANSI[8])
+        Span::plain(" 12 log ", ANSI[8])
     });
     let user = state.user(front);
     let mut right = Vec::new();
@@ -465,15 +462,18 @@ mod tests {
         let mut s = state();
         let clock = "Sun 7 Dec 14:03";
         let r = row(&s, "sumi", clock);
-        assert_eq!(r.left_text(), "■ Sumi · sumi    1 [2] 3 4 5 │ 6 —   12 log");
+        assert_eq!(
+            r.left_text(),
+            "■ Sumi · sumi     1 [2] 3  4  5 │ 6 — │ 12 log "
+        );
         assert_eq!(r.right_text(), "jeff · Sun 7 Dec 14:03");
         assert_eq!(
             format!("{}            {}", r.left_text(), r.right_text()),
-            "■ Sumi · sumi    1 [2] 3 4 5 │ 6 —   12 log            jeff · Sun 7 Dec 14:03"
+            "■ Sumi · sumi     1 [2] 3  4  5 │ 6 — │ 12 log             jeff · Sun 7 Dec 14:03"
         );
         assert_eq!(span(&r, "■").fg, SEAL);
         let two = r.left.iter().find(|s| s.boxed).unwrap();
-        assert_eq!((two.text.as_str(), two.fg, two.bg), ("2", TERM_BG, TERM_FG));
+        assert_eq!((two.text.as_str(), two.fg, two.bg), ("2", TERM_FG, TERM_BG));
         assert_eq!(span(&r, "Sumi").fg, INK);
         // The decided look: ink text, but for the front box, the seal and `12 log`.
         assert_eq!(span(&r, "│").fg, INK);
@@ -491,7 +491,7 @@ mod tests {
         assert_eq!(span(&r, "12 log").fg, STATUS_WARN);
         assert_eq!(s.set_mark(&[2; 16], MARK_LOGIN), OK);
         let r = row(&s, "sumi", clock);
-        assert_eq!(r.left_text(), "■ login    1 [2] 3 4 5 │ 6 —   12 log");
+        assert_eq!(r.left_text(), "■ login     1 [2] 3  4  5 │ 6 — │ 12 log ");
         assert_eq!(span(&r, "■").fg, SEAL);
         // The mark is the screen in front's: console 3 has none.
         let mut three = state();
@@ -513,7 +513,7 @@ mod tests {
         let r = row(&fresh, "nostromo", clock);
         assert_eq!(
             r.left_text(),
-            "■ Sumi · nostromo    1 2 3 4 5 │ 6 —   [12 log]"
+            "■ Sumi · nostromo     1  2  3  4  5 │ 6 — │[12 log]"
         );
         assert_eq!(r.right_text(), clock);
         let _ = &mut three;
@@ -533,7 +533,10 @@ mod tests {
         }
         s.take();
         let r = row(&s, "sumi", "x");
-        assert_eq!(r.left_text(), "■ Sumi · sumi    1 2 3 4 5 │ 6 —   [12 log]");
+        assert_eq!(
+            r.left_text(),
+            "■ Sumi · sumi     1  2  3  4  5 │ 6 — │[12 log]"
+        );
         assert_eq!(r.right_text(), "x", "the log screen has no user");
     }
 
@@ -559,7 +562,7 @@ mod tests {
             }
         }
         assert_eq!((buf[10 * w], buf[10 * w + w - 1]), (face, face));
-        assert!(buf.contains(&pixel(format, TERM_FG)), "the box of 2");
+        assert!(buf.contains(&pixel(format, TERM_BG)), "the box of 2");
         assert!(buf.contains(&pixel(format, SEAL)), "the seal");
         // Too small: no panic.
         let mut small = vec![0u32; 30 * 5];

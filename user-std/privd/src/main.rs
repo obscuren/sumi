@@ -45,7 +45,7 @@
 //!      again (`END_SESSIONS_OF_UID`), so a login that raced the removal ends. One account
 //!      change at a time ([`privd::AccountChanges`]): once the policy allows one, a second is
 //!      `BUSY` before any box, until the first's grant is spent or closed (a refused request
-//!      holds nothing). An account change whose box line (`session N wants to …`) would not
+//!      holds nothing). An account change whose box line (`<program> wants to …`) would not
 //!      fit `dispd`'s three rows is refused before any box (`NO_SPACE`, `… refused (too long
 //!      to show in the box)`),
 //!      and an `ADD_USER` whose full name holds `:` or a control character is refused on the

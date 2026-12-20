@@ -104,6 +104,8 @@ const BOOTSTRAP_RIGHTS: u32 = rights::READ | rights::WAIT;
 
 /// A user process: an address space, a handle table and a name, in a job.
 pub struct Process {
+    /// Immutable main executable provenance, independent of the starter.
+    pub image_tag: u64,
     /// Unique for the whole boot.
     pub pid: u64,
     /// Everything the process uses is charged to this job (and its ancestors).
@@ -316,7 +318,7 @@ impl Process {
         space: AddressSpace,
         handles: HandleTable,
     ) -> Result<Arc<Process>, Error> {
-        Process::new_with_cmdline(slot, name, "", identity, space, handles)
+        Process::new_with_cmdline(slot, name, "", 0, identity, space, handles)
     }
 
     /// [`Process::new`], with the command line `cmdline` (at most `SPAWN_CMDLINE_MAX` bytes,
@@ -325,6 +327,7 @@ impl Process {
         slot: Charge,
         name: &str,
         cmdline: &str,
+        image_tag: u64,
         identity: Identity,
         space: AddressSpace,
         handles: HandleTable,
@@ -334,7 +337,9 @@ impl Process {
             + heap::array_headroom::<u8>(name.len())
             + heap::array_headroom::<u8>(cmdline.len());
         heap::charging(&job.clone(), headroom, move || {
-            Process::make(job, slot, name, cmdline, identity, space, handles)
+            Process::make(
+                job, slot, name, cmdline, image_tag, identity, space, handles,
+            )
         })?
     }
 
@@ -344,6 +349,7 @@ impl Process {
         slot: Charge,
         name: &str,
         cmdline: &str,
+        image_tag: u64,
         identity: Identity,
         space: AddressSpace,
         handles: HandleTable,
@@ -369,6 +375,7 @@ impl Process {
                 pid,
                 job,
                 name: owned,
+                image_tag,
                 cmdline,
                 identity,
                 root: space.root(),
@@ -908,8 +915,16 @@ pub fn prepare_linked<S: ElfSource + ?Sized>(
     handles
         .insert(Object::Channel(bootstrap.reader()), BOOTSTRAP_RIGHTS)
         .map_err(oom)?;
-    let process =
-        Process::new_with_cmdline(slot, name, cmdline, identity, space, handles).map_err(oom)?;
+    let process = Process::new_with_cmdline(
+        slot,
+        name,
+        cmdline,
+        elf.image_tag(),
+        identity,
+        space,
+        handles,
+    )
+    .map_err(oom)?;
     let thread = first_thread(&process, entry, stack_top, linked).ok_or(SpawnError::OutOfMemory)?;
     Ok(Prepared {
         process,

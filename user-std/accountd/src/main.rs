@@ -66,7 +66,8 @@
 //!   once; `CHANGE_OWN` checks the old password of the stamp's uid's user and sets the new one.
 //! - verify: `VERIFY` checks a name's password and answers the user and its groups, or
 //!   `AccessDenied`.
-//! - setup: `SETUP_STATE`, `CREATE_FIRST_ADMIN` (item 3).
+//! - setup: `SETUP_STATE`, `CREATE_FIRST_ADMIN` (item 3), plus `LOGIN_HISTORY` and
+//!   `RECORD_LOGIN` only once established (K-R7).
 //! - admin: `ADD_USER` (answered by the `UserReply` of the user as stored: uid 0 is picked,
 //!   ruling 76-C8 K1), `REMOVE_USER`, `SET_GROUPS`, `SET_PASSWORD`; an admin connection makes
 //!   at most one change (`privd` hands out one-use connections, plan 7d Task 5), then

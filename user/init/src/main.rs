@@ -226,7 +226,18 @@ impl Handler for Boot<'_> {
                 bytes
             }
             Response::GetVmo { header, data } => {
-                return Some(file::answer_get_vmo(&header, data, handles, self.code));
+                // Only the installed broker, independent of how this connection opened it.
+                let tag = if self.tree.lookup(Tree::root(), "bin/appd") == Ok(node) {
+                    sumi_rt::SYSTEM_IMAGES
+                        .iter()
+                        .position(|name| *name == "appd")
+                        .map_or(0, |i| i as u64 + 1)
+                } else {
+                    0
+                };
+                return Some(file::answer_get_image(
+                    &header, data, handles, self.code, tag,
+                ));
             }
         };
         Some(Reply {

@@ -353,6 +353,32 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn private_history_keeps_other_users_and_ignores_unpublished_writes() {
+        use sumi_proto::accounts::RecordLogin;
+        let dir = temp("history");
+        let a = RecordLogin {
+            uid: 1,
+            seconds: 100,
+            console: 1,
+        };
+        let b = RecordLogin { uid: 2, ..a };
+        assert!(history(&dir).unwrap().is_empty());
+        record_login(&dir, a, |_| true).unwrap();
+        record_login(&dir, b, |_| true).unwrap();
+        let latest = RecordLogin { console: 4, ..a };
+        record_login(&dir, latest, |_| true).unwrap();
+        fs::write(dir.join("last-login.new"), b"partial").unwrap();
+        assert_eq!(history(&dir).unwrap(), [latest, b]);
+        record_login(&dir, a, |uid| uid == 1).unwrap();
+        assert_eq!(history(&dir).unwrap(), [a]);
+        assert!(record_login(&dir, b, |uid| uid == 1).is_err());
+        fs::write(dir.join("last-login"), b"SLH1").unwrap();
+        assert!(record_login(&dir, a, |_| true).is_err());
+        assert_eq!(fs::read(dir.join("last-login")).unwrap(), b"SLH1");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn record(n: u32) -> Record {
         Record {
             passwd: format!(
@@ -610,4 +636,71 @@ mod tests {
         }
         fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// Optional private history, independent of the credential transaction. Newest
+/// first. Refuse partial or unfamiliar records without replacing them.
+pub fn history(dir: &Path) -> io::Result<Vec<sumi_proto::accounts::RecordLogin>> {
+    use sumi_proto::accounts::{HISTORY_LIMIT, RecordLogin};
+    let file = match File::open(dir.join("last-login")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut bytes = Vec::new();
+    file.take((6 + 13 * HISTORY_LIMIT) as u64)
+        .read_to_end(&mut bytes)?;
+    if !bytes.starts_with(b"SLH1")
+        || bytes.len() < 5
+        || bytes.len() != 5 + 13 * usize::from(bytes[4])
+        || usize::from(bytes[4]) > HISTORY_LIMIT
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut rows = Vec::new();
+    for row in bytes[5..].chunks_exact(13) {
+        let entry = RecordLogin {
+            uid: u32::from_le_bytes(row[..4].try_into().unwrap()),
+            seconds: u64::from_le_bytes(row[4..12].try_into().unwrap()),
+            console: row[12],
+        };
+        if !entry.valid() || rows.iter().any(|old: &RecordLogin| old.uid == entry.uid) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        rows.push(entry);
+    }
+    Ok(rows)
+}
+
+pub fn record_login(
+    dir: &Path,
+    entry: sumi_proto::accounts::RecordLogin,
+    active: impl Fn(u32) -> bool,
+) -> io::Result<()> {
+    if !entry.valid() || !active(entry.uid) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut rows = history(dir)?;
+    rows.retain(|row| row.uid != entry.uid && active(row.uid));
+    rows.insert(0, entry);
+    rows.truncate(sumi_proto::accounts::HISTORY_LIMIT);
+    let path = dir.join("last-login.new");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)?;
+    let mut data = b"SLH1".to_vec();
+    data.push(rows.len() as u8);
+    for row in rows {
+        data.extend(row.uid.to_le_bytes());
+        data.extend(row.seconds.to_le_bytes());
+        data.push(row.console);
+    }
+    file.write_all(&data)?;
+    file.sync_all()?;
+    drop(file);
+    let published = dir.join("last-login");
+    fs::rename(path, &published)?;
+    File::open(published)?.sync_all()
 }

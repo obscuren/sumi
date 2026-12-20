@@ -39,7 +39,7 @@ const _: () = assert!(
 const _: () = assert!(SYS_VERSIONS_MAX + SHARED_VERSIONS_MAX <= HANDLE_TABLE_MAX / 2);
 
 #[cfg(target_os = "sumi")]
-pub use store::{VersionStore, fill};
+pub use store::{VersionStore, fill, image_tag};
 
 #[cfg(target_os = "sumi")]
 mod store {
@@ -51,11 +51,31 @@ mod store {
     use sumi_proto::{NO_SPACE, Status, from_error};
     use sumi_ramfs::PAGE;
     use sumi_rt::{
-        Error, Handle, handle_close, handle_duplicate, quota_create, vmo_create_charged,
-        vmo_freeze, vmo_write,
+        Error, Handle, freeze_image, handle_close, handle_duplicate, quota_create,
+        vmo_create_charged, vmo_write,
     };
 
     use super::{SHARED_VERSION_FRAMES, SYS_VERSION_FRAMES};
+
+    /// Only nodes in the sealed, served system match. A path from the
+    /// requester, a saved version or a file in a volume named sys cannot.
+    pub fn image_tag<D: Disk>(fs: &mut Fs<D>, node: Node) -> u64 {
+        let Node::In { vol, .. } = node else { return 0 };
+        if fs.served_system() != Some(vol) || fs.sealed(vol) != Ok(true) {
+            return 0;
+        }
+        let Ok(root) = fs.system_root() else { return 0 };
+        let who = sumi_ramfs::Who::new(0, 0, &[]);
+        let Ok(bin) = fs.lookup(root, "bin", &who) else {
+            return 0;
+        };
+        for (i, name) in sumi_abi::SYSTEM_IMAGES.iter().enumerate() {
+            if *name != "appd" && fs.lookup(bin, name, &who) == Ok(node) {
+                return i as u64 + 1;
+            }
+        }
+        0
+    }
 
     /// The versions `kurafsd` holds, their two quotas and the code authority that freezes
     /// them (module docs).
@@ -151,8 +171,9 @@ mod store {
                 Error::NoMemory => NO_SPACE,
                 e => from_error(e),
             })?;
-            let frozen = fill(fs, node, vmo, v.size, utc)
-                .and_then(|()| vmo_freeze(self.code, vmo).map_err(from_error));
+            let frozen = fill(fs, node, vmo, v.size, utc).and_then(|()| {
+                freeze_image(self.code, vmo, image_tag(fs, node)).map_err(from_error)
+            });
             let _ = handle_close(vmo);
             frozen
         }

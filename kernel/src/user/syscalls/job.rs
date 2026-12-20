@@ -181,6 +181,13 @@ pub(super) fn process_info(h: u64, pid: u64, out: u64) -> Result<u64, Error> {
     Ok(0)
 }
 
+/// Same visibility and lifetime as process_info. Never consult the starter's name.
+pub(super) fn process_image(h: u64, pid: u64) -> Result<u64, Error> {
+    let job = caller_job(h, rights::READ)?;
+    let process = job.find_process(pid).ok_or(Error::Invalid)?;
+    Ok(process.image_tag)
+}
+
 /// What `process_info` tells of `process`: its own counts and what its starter declared.
 /// One hold of its list of threads (constant: the list keeps its length), the rest atomics.
 fn describe(process: &Process) -> ProcessInfo {

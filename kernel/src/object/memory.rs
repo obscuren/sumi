@@ -315,6 +315,7 @@ struct Uses {
     /// Whether it is frozen (see the module docs): it refuses every write, writable mapping
     /// and pin from then on. Never cleared.
     frozen: bool,
+    image_tag: u64,
 }
 
 impl MemoryObject {
@@ -634,6 +635,14 @@ impl MemoryObject {
     /// leaves the counts only once its pages are out of every TLB ([`MappedObject`]), so once
     /// this succeeds no core can write the pages. The frames stay charged to whoever made it.
     pub fn freeze(&self) -> Result<(), Error> {
+        self.freeze_image(0)
+    }
+
+    pub fn image_tag(&self) -> u64 {
+        self.uses.lock().image_tag
+    }
+
+    pub fn freeze_image(&self, tag: u64) -> Result<(), Error> {
         // Its kind never changes: a slice, a fill-on-touch object or device memory is never
         // frozen, nor counted here (a slice's mappings are its parent's).
         if !matches!(self.kind, Kind::Paged(_)) {
@@ -646,6 +655,7 @@ impl MemoryObject {
         if uses.writable > 0 || uses.pinned > 0 {
             return Err(Error::Busy);
         }
+        uses.image_tag = tag;
         uses.frozen = true;
         Ok(())
     }

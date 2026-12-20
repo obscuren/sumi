@@ -224,7 +224,7 @@ impl Console {
     /// Prints the greeting (a new console, or after a hang-up).
     pub fn banner(&mut self) {
         let line = format!(
-            "Sumi {} on {}, console {}\r\n\r\n",
+            "Sumi {} on \x1b[34m{}\x1b[0m, console {}\r\n\r\n",
             env!("CARGO_PKG_VERSION"),
             self.hostname,
             self.n

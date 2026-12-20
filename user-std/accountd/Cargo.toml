@@ -21,12 +21,12 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-accounts = { path = "../../crates/sumi-accounts" }
 
-# The system calls, the protocol and the server: only on Sumi (`store.rs` is host-tested).
+# The system calls and the server: only on Sumi (`store.rs` is host-tested).
 [target.'cfg(target_os = "sumi")'.dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
-sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 
 # `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`

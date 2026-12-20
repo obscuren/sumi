@@ -25,8 +25,8 @@ use sumi_proto::{BAD_MESSAGE, OK, Status, from_error};
 use crate::call::{send, wait_reply_with};
 use crate::serve::Reply;
 use crate::{
-    Error, Handle, SIG_PEER_CLOSED, SIG_READABLE, handle_close, handle_duplicate, random_u64,
-    vmo_create_charged, vmo_freeze, vmo_write, wait_one,
+    Error, Handle, SIG_PEER_CLOSED, SIG_READABLE, freeze_image, handle_close, handle_duplicate,
+    random_u64, vmo_create_charged, vmo_write, wait_one,
 };
 
 /// How a request waits for its reply ([`crate::call`]'s `wait_reply_with`): until the channel
@@ -328,6 +328,17 @@ pub fn answer_get_vmo(
     handles: &[Handle],
     code: Option<Handle>,
 ) -> Reply {
+    answer_get_image(header, data, handles, code, 0)
+}
+
+/// As answer_get_vmo, tagging the executable from its immutable boot node.
+pub fn answer_get_image(
+    header: &Header,
+    data: &[u8],
+    handles: &[Handle],
+    code: Option<Handle>,
+    tag: u64,
+) -> Reply {
     let &[quota] = handles else {
         close(handles);
         return Reply::status(header, BAD_MESSAGE);
@@ -336,7 +347,7 @@ pub fn answer_get_vmo(
     close(&[quota]);
     let copy = vmo.and_then(|vmo| {
         let made = vmo_write(vmo, 0, data).and_then(|()| match code {
-            Some(code) => vmo_freeze(code, vmo),
+            Some(code) => freeze_image(code, vmo, tag),
             None => handle_duplicate(vmo, COPY_RIGHTS),
         });
         close(&[vmo]);

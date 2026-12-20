@@ -1292,3 +1292,20 @@ release pass.
 | M4 | Local edges, two scales and nested scrolling | Compositor and exhausted dialog slots |
 | M5 | Dismissal over a live toolbar button and logout | Lock, parent death and protected prompts with popup |
 | M6 | Launcher inspection, host task, pin and tray tests | Favourites, frame, task and dead tray owner |
+
+## K development baseline at febcc8df
+
+The audit uses mockups 03–10 and 13 and the twelve owner decisions in
+the plan. These are implementation findings before new guest checks.
+
+| IDs | Existing work and remaining checks |
+| --- | --- |
+| V03-1–9 | 7b4d8f81 covers the login bar, fonts, arrow, layout, padding, outline, hint and fixed user. 9150d87d adds protected power. Exercise a successful shutdown on disposable storage. |
+| V13-1–4 | 1853ae20, f657c852 and 58f04840 provide the framed prompts, frozen backdrop, red rim and configurable row. V13-3 still uses session identity. |
+| V04-1–4, V05-1 | The existing mark selection covers decision 5. Cell widths change when selected, the log lacks its second separator, the banner hostname lacks colour and there is no previous login line. |
+| V06-1–2, V07-1–9 | The shell has a tray host and pins. The bar reserves 160 pixels and the menu has a heading, ten-row viewport, workspace and task entries and separate restart. Check real owner removal, pinned actions, power choices and all four selection colours. |
+| V06-3–9 | Check title marks and ordering, replace the painted Grip hit region with edge and corner resizing, compare frame buttons, cascade, work area and window menu. |
+| V08-1–3, V10-1–5 | Switcher and launcher use fixed heights of 172 and 304. Compare row counts, title and workspace columns, placement, search, emphasis, footer and terminal dispatch. |
+| V09-1–8 | Audit Kami controls and fields separately from the greeter. Check mask, focus, font coverage, cross-axis sizing and the windowtest gallery at both scales. |
+
+The B and C items and formal K5 comparisons remain separate.

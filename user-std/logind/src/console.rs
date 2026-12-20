@@ -113,7 +113,7 @@ fn modes(echo: bool) -> Modes {
 
 /// Writes all of `bytes` on the stream `out` that it takes now (a full stream drops the rest:
 /// the dialogue's prompts are a few bytes).
-fn write_out(out: Handle, mut bytes: &[u8]) {
+pub(crate) fn write_out(out: Handle, mut bytes: &[u8]) {
     while !bytes.is_empty() {
         match stream_write(out, bytes) {
             Ok(n) if n > 0 => bytes = &bytes[n.min(bytes.len())..],
