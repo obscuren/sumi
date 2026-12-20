@@ -99,7 +99,11 @@ impl Grab {
                         if system {
                             *self = Self::Frame {
                                 button: e.code,
-                                part: if e.code == 1 { Hit::Title } else { Hit::Grip },
+                                part: if e.code == 1 {
+                                    Hit::Title
+                                } else {
+                                    Hit::SuperResize
+                                },
                                 x,
                                 y,
                                 start: *g,
@@ -198,9 +202,23 @@ impl Grab {
                             c.x = shift(r.x, x, px, mx, layout.width - r.w - mx);
                             c.y = shift(r.y, y, py, my, layout.height - r.h - mx);
                         }
-                        Hit::Grip => {
-                            c.w = shift(r.w, x, px, 160, maxw.min(layout.width - r.x - mx));
-                            c.h = shift(r.h, y, py, 100, maxh.min(layout.height - r.y - mx));
+                        Hit::Border | Hit::SuperResize => {
+                            // Pick axes at press time. Corners extend 12 px along
+                            // the frame, never into client content.
+                            let outer = start.outer();
+                            let free = part == Hit::SuperResize;
+                            if !free && px < outer.x + 12 {
+                                c.w = shift(r.w, px, x, 160, maxw.min(r.x + r.w - mx));
+                                c.x = r.x + r.w - c.w;
+                            } else if free || px + 12 >= outer.x + outer.w {
+                                c.w = shift(r.w, x, px, 160, maxw.min(layout.width - r.x - mx));
+                            }
+                            if !free && py < outer.y + 12 {
+                                c.h = shift(r.h, py, y, 100, maxh.min(r.y + r.h - my));
+                                c.y = r.y + r.h - c.h;
+                            } else if free || py + 12 >= outer.y + outer.h {
+                                c.h = shift(r.h, y, py, 100, maxh.min(layout.height - r.y - mx));
+                            }
                         }
                         _ => return None,
                     }

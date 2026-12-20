@@ -19,8 +19,45 @@ pub struct Launcher {
     fresh_catalogue: bool,
 }
 impl Launcher {
-    pub const WIDTH: u32 = 448;
-    pub const HEIGHT: u32 = 304;
+    pub const WIDTH: u32 = 500;
+    pub const HEIGHT: u32 = 320;
+    pub(crate) const FIRST: i32 = 49;
+    pub(crate) const ROW: i32 = 30;
+    pub fn height(&self) -> u32 {
+        if self.details().is_some() {
+            300
+        } else {
+            80 + Self::ROW as u32 * self.visible().count().max(1) as u32
+        }
+    }
+    #[cfg(any(test, target_os = "sumi"))]
+    pub(crate) fn terminal_selection(
+        &self,
+        serial: u64,
+    ) -> Option<sumi_exchange::program::Message> {
+        use sumi_exchange::program::{Message, valid_draft};
+        if !self.terminal {
+            return None;
+        }
+        if self.drafting || self.eligible()?.is_command() {
+            return self.selection(serial);
+        }
+        // Never feed display names or free-form metadata to a shell. Only
+        // suggest an explicit catalogue route, for review in Suzuri.
+        let item = self.eligible()?;
+        let name = item.directory.strip_suffix(".app")?;
+        if name.is_empty()
+            || name.starts_with('-')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
+        {
+            return None;
+        }
+        let origin = if item.home { "--home" } else { "--system" };
+        let line = format!("app run {origin} '{name}'");
+        valid_draft(&line).then_some(Message::Terminal(serial, Some(line)))
+    }
     /// Never resolve a context target by title, even during a rescan.
     pub fn details(&self) -> Option<&Program> {
         let id = self.details?;
@@ -62,12 +99,12 @@ impl Launcher {
             }
             return;
         }
-        if !(10..Self::WIDTH as i32 - 10).contains(&x) || !(66..274).contains(&y) {
+        if !(10..Self::WIDTH as i32 - 10).contains(&x) || y < Self::FIRST {
             return;
         }
         let row = self
             .visible()
-            .nth(((y - 66) / 26) as usize)
+            .nth(((y - Self::FIRST) / Self::ROW) as usize)
             .map(|(i, p)| (i, p.id, p.is_command()));
         if let Some((index, id, command)) = row {
             self.selected = index;

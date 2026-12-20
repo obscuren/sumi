@@ -484,7 +484,7 @@ confirmation of the other proposals the gaps rely on.
   consent screens (decision 3).
 - [x] **K2 Sumi menu and bar.** Build the §8.4 menu and fill the tray
   inside the real bar (V06-1, V06-2, V07).
-- [ ] **K3 Windows, launcher and switcher.** Fix frames, placement,
+- [x] **K3 Windows, launcher and switcher.** Fix frames, placement,
   window menu, launcher and switcher against mockups 06, 08 and 10
   (V06-3 to V06-9, V08, V10).
 - [ ] **K4 Toolkit and theme.** Complete the widgets, masks, fonts and

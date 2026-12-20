@@ -87,7 +87,7 @@ impl Shell {
             .handle("fd:2", error)
             .job(dup()?);
         let session = if program.is_none() {
-            cmd.handle("tty", session);
+            cmd.env("SUMI_SUZURI_TITLE", "1").handle("tty", session);
             cmd.handle("job", dup()?);
             if let Some(issuer) = startup::take("direct-issuer") {
                 cmd.handle("direct-issuer", issuer);
@@ -296,10 +296,11 @@ pub fn run() -> Result<(), Error> {
     let mut clip = Clipboard::new(start.generation)?;
     let program = std::env::var("SUMI_TERMINAL_PROGRAM").ok();
     let title = match program.as_deref() {
-        None => "Suzuri",
+        None => "Suzuri — ~",
         Some("/bin/doom") => "Doom",
         Some(_) => return Err(Error::Invalid),
     };
+    let mut caption = title.to_owned();
     let mut win =
         Window::connect_ordered(Handle(take("window")?.into_raw_handle()), title, 720, 440)
             .map_err(bad)?;
@@ -472,6 +473,15 @@ pub fn run() -> Result<(), Error> {
             }
         }
         connection.flush_votes(&mut app)?;
+        if let Some(label) = tty.term.take_title()
+            && program.is_none()
+        {
+            let next = suzuri::caption(&label);
+            if next != caption {
+                win.set_title(&next).map_err(bad)?;
+                caption = next;
+            }
+        }
         let replies = tty.term.take_replies();
         if !replies.is_empty() {
             let out = tty.jobs.replies(&replies);

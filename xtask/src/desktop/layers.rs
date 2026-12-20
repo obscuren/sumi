@@ -43,8 +43,15 @@ pub(super) fn steps<'a>(steps: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4])
         Monitor("sendkey d"),
         desk("client frame 1 pid"),
         Monitor("sendkey t"),
-        desk("covered=true"),
         app("wedged reader mapped"),
+        // Drag the cascaded second title onto the first. Leave the pointer
+        // at (340,92) for the next operation.
+        Monitor("mouse_move 0 32"),
+        Monitor("mouse_button 1"),
+        Monitor("mouse_move -32 -32"),
+        Monitor("mouse_button 0"),
+        desk("covered=true"),
+        Monitor("mouse_move 32 0"),
         // Disabling the optional trace must preserve the timeout report.
         Monitor("sendkey u"),
         desk("client frame timings disabled"),
@@ -58,12 +65,19 @@ pub(super) fn steps<'a>(steps: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4])
         Monitor("sendkey a"),
         desk("client frame 3 pid"),
         Monitor("sendkey z"),
-        desk("covered=true"),
         desk("client frame 1 pid"),
+        // Drag the cascaded second title onto the first. Leave the pointer
+        // at (340,92) for the next operation.
+        Monitor("mouse_move 0 32"),
+        Monitor("mouse_button 1"),
+        Monitor("mouse_move -32 -32"),
+        Monitor("mouse_button 0"),
+        desk("covered=true"),
+        Monitor("mouse_move 32 0"),
         Monitor("mouse_move 118 104"),
         Monitor("mouse_move 118 104"),
-        Monitor("mouse_move 0 104"),
-        desk("at 576,404 buttons=0"),
+        Monitor("mouse_move 6 110"),
+        desk("at 582,410 buttons=0"),
         Monitor("mouse_button 1"),
         Monitor("mouse_move 64 48"),
         desk("accepted resize before read"),
@@ -73,6 +87,10 @@ pub(super) fn steps<'a>(steps: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4])
         desk("client frame 4 pid"),
         Monitor("sendkey a"),
         desk("client frame 5 pid"),
+        // From the released resize at (646,458) back to the title.
+        Monitor("mouse_move -102 -122"),
+        Monitor("mouse_move -102 -122"),
+        Monitor("mouse_move -102 -122"),
         Monitor("sendkey f4"),
         app("success=true frames=0 kernel_bytes=0"),
     ]);

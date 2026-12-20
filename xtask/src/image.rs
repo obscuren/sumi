@@ -647,7 +647,11 @@ impl DesktopBudget {
         let expanded = graphical && memory == crate::desktop_memory::Memory::EightGiB;
         Self {
             expanded,
-            display: if virtio { 17_920 } else { 16_384 },
+            // The expanded login keeps five consoles and the log screen
+            // live while dispd freezes a protected dialog backdrop. Allow
+            // 2250 pages for its HD copy and 310 for allocator and font
+            // overhead. The 512 MiB profile keeps its measured floor.
+            display: (if virtio { 17_920 } else { 16_384 }) + if expanded { 2560 } else { 0 },
             window: if compact {
                 11_320
             } else if expanded {
@@ -1990,6 +1994,12 @@ mod tests {
                         small
                     );
                     assert_eq!(frames("dispd"), budget.display);
+                    // The graphical login must still take its own private
+                    // 1920 × 1200 copy while all console slots are live.
+                    if expanded {
+                        let base = if gpu { 17_920 } else { 16_384 };
+                        assert!(frames("dispd") >= base + 2250);
+                    }
                     assert!(frames("dispd") >= 6 * 2194 + 1792 + if gpu { 2400 } else { 0 });
                     assert_eq!(
                         node("dispd").limits.reserve_frames,

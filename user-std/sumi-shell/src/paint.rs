@@ -68,64 +68,121 @@ impl Brush<'_, '_> {
         invert: bool,
     ) -> Result<(), Error> {
         let face = if bold { Face::Title } else { Face::Ui };
-        self.draw_label(r, s, face, center, invert, None)
-    }
-    fn draw_label(
-        &mut self,
-        r: Rect,
-        s: &str,
-        face: Face,
-        center: bool,
-        invert: bool,
-        emphasis: Option<std::ops::Range<usize>>,
-    ) -> Result<(), Error> {
-        let shape = |s| layout_primary(s, face, self.theme.ui_size, 1);
-        let mut line = shape(s)?;
-        let mut visible = s.len();
-        if line.width() > r.w {
-            let available = r.w.saturating_sub(shape("…")?.width());
-            visible = line.prefix(available);
-            line = shape(&format!("{}…", &s[..visible]))?;
-        }
-        let x = r.x
-            + if center {
-                r.w.saturating_sub(line.width()) as i32 / 2
-            } else {
-                0
-            };
-        let y = r.y + (r.h as i32 - line.height() as i32) / 2;
         let color = Color::rgb(if invert {
             self.theme.paper
         } else {
             self.theme.ink
         });
-        self.canvas.with_clip(r, |c| {
-            self.text.draw(c, (x, y), &line, color)?;
-            if let Some(span) = emphasis.filter(|m| m.start < visible) {
-                // Use the painted line's grapheme boundaries, including for
-                // a partial cluster match. Keep the ellipsis unmarked.
-                let edge = |byte| {
-                    (0..=line.width())
-                        .find(|&w| line.prefix(w) >= byte)
-                        .unwrap_or(line.width())
-                };
-                let first_end = edge(span.start + 1);
-                let before = line.prefix(first_end.saturating_sub(1));
-                let left = edge(before);
-                let right = edge(span.end.min(visible));
-                c.fill(
-                    Rect::new(
-                        x + left as i32,
-                        y + line.baseline() as i32 + 2,
-                        right - left,
-                        1,
-                    ),
-                    color,
-                );
-            }
-            Ok(())
-        })
+        self.run(
+            r,
+            s,
+            face,
+            self.theme.ui_size,
+            color,
+            if center { Align::Center } else { Align::Left },
+        )
     }
+    fn run(
+        &mut self,
+        r: Rect,
+        s: &str,
+        face: Face,
+        size: u8,
+        color: Color,
+        align: Align,
+    ) -> Result<(), Error> {
+        let shape = |s| layout_primary(s, face, size, 1);
+        let mut line = shape(s)?;
+        if line.width() > r.w {
+            let end = line.prefix(r.w.saturating_sub(shape("…")?.width()));
+            line = shape(&format!("{}…", &s[..end]))?;
+        }
+        let space = r.w.saturating_sub(line.width()) as i32;
+        let x = r.x
+            + match align {
+                Align::Left => 0,
+                Align::Center => space / 2,
+                Align::Right => space,
+            };
+        let y = r.y + (r.h as i32 - line.height() as i32) / 2;
+        self.canvas
+            .with_clip(r, |c| self.text.draw(c, (x, y), &line, color))
+    }
+    // Split at whole graphemes, even when the match begins on a combining mark.
+    fn matched(
+        &mut self,
+        r: Rect,
+        s: &str,
+        query: &str,
+        size: u8,
+        color: Color,
+        right: bool,
+    ) -> Result<(), Error> {
+        let align = if right { Align::Right } else { Align::Left };
+        let Some(span) = matched_bytes(s, query) else {
+            return self.run(r, s, Face::Ui, size, color, align);
+        };
+        let line = layout_primary(s, Face::Ui, size, 1)?;
+        let edge = |byte| {
+            (0..=line.width())
+                .find(|&w| line.prefix(w) >= byte)
+                .unwrap_or(line.width())
+        };
+        let start = line.prefix(edge(span.start + 1).saturating_sub(1));
+        let end = line.prefix(edge(span.end));
+        let runs = [
+            (&s[..start], Face::Ui),
+            (&s[start..end], Face::Title),
+            (&s[end..], Face::Ui),
+        ];
+        let mut width = 0;
+        for (part, face) in runs {
+            width += layout_primary(part, face, size, 1)?.width();
+        }
+        let mut x = r.x
+            + if right {
+                r.w.saturating_sub(width) as i32
+            } else {
+                0
+            };
+        let mut remaining = width;
+        let ellipsis = layout_primary("…", Face::Ui, size, 1)?;
+        for (part, face) in runs {
+            let avail = (r.x + r.w as i32 - x).max(0) as u32;
+            let mut line = layout_primary(part, face, size, 1)?;
+            let limit = if remaining > avail {
+                avail.saturating_sub(ellipsis.width())
+            } else {
+                avail
+            };
+            let truncated = line.width() > limit;
+            if truncated {
+                line = layout_primary(&part[..line.prefix(limit)], face, size, 1)?;
+            }
+            let y = r.y + (r.h as i32 - line.height() as i32) / 2;
+            self.canvas
+                .with_clip(r, |c| self.text.draw(c, (x, y), &line, color))?;
+            x += line.width() as i32;
+            if truncated {
+                self.canvas
+                    .with_clip(r, |c| self.text.draw(c, (x, y), &ellipsis, color))?;
+                break;
+            }
+            remaining -= line.width();
+        }
+        Ok(())
+    }
+    fn panel(&mut self, w: u32, h: u32) {
+        self.canvas.clear(Color::rgb(self.theme.face));
+        self.canvas
+            .outline(Rect::new(0, 0, w, h), Color::rgb(self.theme.outline));
+        self.field(Rect::new(1, 1, w - 2, h - 2), false, false);
+    }
+}
+enum Align {
+    Left,
+    Center,
+    Right,
 }
 
 impl Tray {
@@ -219,44 +276,36 @@ impl Launcher {
             text,
             theme,
         };
-        b.field(Rect::new(0, 0, w, h), false, false);
+        let h = self.height();
+        b.panel(w, h);
         let rgb = Color::rgb;
-        b.label(
-            Rect::new(14, 6, 260, 22),
-            if self.drafting {
-                "Command draft"
-            } else {
-                "Programs"
-            },
-            true,
-            false,
-            false,
+        let dim = rgb(sumi_style::INK_DIM);
+        b.field(Rect::new(7, 7, w - 14, 34), true, false);
+        b.canvas.fill(Rect::new(8, 8, w - 16, 32), rgb(theme.paper));
+        b.run(
+            Rect::new(14, 8, 14, 32),
+            if self.drafting { "$" } else { "›" },
+            Face::Ui,
+            16,
+            dim,
+            Align::Center,
         )?;
-        b.label(
-            Rect::new(w as i32 - 109, 6, 99, 22),
-            "Esc   Cancel",
-            false,
-            true,
-            false,
-        )?;
-        b.field(Rect::new(10, 32, w - 20, 28), true, false);
-        b.canvas
-            .fill(Rect::new(11, 33, w - 22, 26), rgb(theme.paper));
-        b.label(
-            Rect::new(18, 33, w - 34, 26),
-            if self.query.is_empty() {
-                if self.drafting {
-                    "Type a command for Fude…"
-                } else {
-                    "Search programs…"
-                }
-            } else {
-                &self.query
-            },
-            false,
-            false,
-            false,
-        )?;
+        let field = Rect::new(31, 8, w - 50, 32);
+        let value = layout_primary(&self.query, Face::Mono, 16, 1)?;
+        let caret = field.x + value.width().min(field.w - 1) as i32;
+        b.canvas.with_clip(field, |c| {
+            b.text.draw(
+                c,
+                (
+                    caret - value.width() as i32,
+                    8 + (32 - value.height() as i32) / 2,
+                ),
+                &value,
+                rgb(theme.ink),
+            )?;
+            c.fill(Rect::new(caret, 15, 1, 18), rgb(theme.ink));
+            Ok(())
+        })?;
         if let Some(item) = self.details() {
             let origin = if item.home {
                 "~/applications"
@@ -305,25 +354,29 @@ impl Launcher {
             return Ok(());
         }
         let query = self.query.trim().to_lowercase();
+        let list = Rect::new(7, 47, w - 14, h - 76);
+        b.field(list, true, false);
+        b.canvas
+            .fill(Rect::new(8, 48, w - 16, h - 78), rgb(theme.paper));
         let mut empty = true;
         for (row, (index, item)) in self.visible().enumerate() {
             empty = false;
-            let y = 66 + 26 * row as i32;
+            let y = Self::FIRST + Self::ROW * row as i32;
             let active = index == self.selected;
             if active {
                 b.canvas
-                    .fill(Rect::new(10, y, w - 20, 26), rgb(sumi_style::SELECTION));
+                    .fill(Rect::new(9, y, w - 18, 30), rgb(sumi_style::SELECTION));
             }
-            b.field(Rect::new(18, y + 3, 20, 20), false, false);
+            b.field(Rect::new(18, y + 5, 20, 20), false, false);
             if item.is_command() {
-                b.label(Rect::new(18, y + 3, 20, 20), ">_", true, true, false)?;
+                b.label(Rect::new(18, y + 5, 20, 20), ">_", true, true, false)?;
             } else if item.available {
                 b.canvas
-                    .outline(Rect::new(21, y + 8, 14, 10), rgb(theme.ink));
-                b.canvas.fill(Rect::new(22, y + 10, 12, 1), rgb(theme.ink));
+                    .outline(Rect::new(21, y + 10, 14, 10), rgb(theme.ink));
+                b.canvas.fill(Rect::new(22, y + 12, 12, 1), rgb(theme.ink));
             } else {
-                b.canvas.fill(Rect::new(27, y + 7, 2, 8), rgb(theme.ink));
-                b.canvas.fill(Rect::new(27, y + 17, 2, 2), rgb(theme.ink));
+                b.canvas.fill(Rect::new(27, y + 9, 2, 8), rgb(theme.ink));
+                b.canvas.fill(Rect::new(27, y + 19, 2, 2), rgb(theme.ink));
             }
             let pin = if self.pinned(item.id) { "• " } else { "" };
             let origin = if item.is_command() {
@@ -347,30 +400,42 @@ impl Launcher {
             } else {
                 &item.directory
             };
-            for (rect, prefix, name, face) in [
-                (
-                    Rect::new(44, y, 166, 26),
-                    pin,
-                    item.title.as_str(),
-                    Face::Title,
-                ),
-                (Rect::new(220, y, w - 240, 26), origin, source, Face::Ui),
-            ] {
-                let emphasis = matched_bytes(name, &query)
-                    .map(|m| m.start + prefix.len()..m.end + prefix.len());
-                b.draw_label(
-                    rect,
-                    &format!("{prefix}{name}"),
-                    face,
-                    false,
-                    active,
-                    emphasis,
-                )?;
-            }
+            let hint = if !item.home
+                && item.available
+                && item.bundle == "org.sumi.suzuri"
+                && item.directory == "Suzuri.app"
+                && self.terminal
+            {
+                "Super+Enter".to_string()
+            } else {
+                format!("{origin}{source}")
+            };
+            let fg = rgb(if active { theme.paper } else { theme.ink });
+            let secondary = if active { rgb(theme.pressed) } else { dim };
+            b.matched(
+                Rect::new(46, y, 207, 30),
+                &format!("{pin}{}", item.title),
+                &query,
+                theme.ui_size,
+                fg,
+                false,
+            )?;
+            b.matched(
+                Rect::new(261, y, w - 279, 30),
+                &hint,
+                if matched_bytes(source, &query).is_some() {
+                    &query
+                } else {
+                    ""
+                },
+                12,
+                secondary,
+                true,
+            )?;
         }
         if empty {
             b.label(
-                Rect::new(12, 116, w - 24, 28),
+                Rect::new(12, Self::FIRST, w - 24, 30),
                 if self.drafting {
                     "Review and press Enter in Suzuri to run."
                 } else {
@@ -381,26 +446,28 @@ impl Launcher {
                 false,
             )?;
         }
-        b.canvas
-            .fill(Rect::new(10, 276, w - 20, 1), rgb(theme.shadow));
-        b.label(
-            Rect::new(14, 278, w - 28, 22),
-            if self.drafting {
-                "Tab   Programs         Enter   Edit in Suzuri"
-            } else if self.eligible().is_some_and(|p| p.is_command()) {
-                "↑ ↓   Select         Enter   Review in Suzuri"
-            } else if self.terminal && self.chosen().is_none() {
-                "↑ ↓   Choose a program         Tab   Command"
-            } else if self.terminal {
-                "↑ ↓   Select         Enter   Open         Tab   Command"
-            } else if self.chosen().is_some() {
-                "↑ ↓   Select         Enter   Open"
-            } else {
-                "↑ ↓   Select an available application"
-            },
-            false,
-            false,
-            false,
+        let footer = if self.drafting {
+            "Tab   Programs     Enter   Edit in Suzuri"
+        } else if self.terminal {
+            "↑↓  choose     Enter start     Shift+Enter start in a terminal"
+        } else {
+            "↑↓  choose     Enter start"
+        };
+        b.run(
+            Rect::new(11, h as i32 - 27, w - 96, 24),
+            footer,
+            Face::Ui,
+            12,
+            dim,
+            Align::Left,
+        )?;
+        b.run(
+            Rect::new(w as i32 - 89, h as i32 - 27, 78, 24),
+            "Esc close",
+            Face::Ui,
+            12,
+            dim,
+            Align::Right,
         )?;
         Ok(())
     }
@@ -413,73 +480,68 @@ impl Switcher {
         text: &mut Text,
         theme: &Theme,
     ) -> Result<(), Error> {
-        let (w, h) = (Self::WIDTH, Self::HEIGHT);
-        let canvas =
-            Canvas::new(pixels, w, h, w as usize, 1, Format::Opaque).map_err(|_| Error::Mask)?;
+        let w = Self::WIDTH;
+        let canvas = Canvas::new(pixels, w, Self::HEIGHT, w as usize, 1, Format::Opaque)
+            .map_err(|_| Error::Mask)?;
         let mut b = Brush {
             canvas,
             text,
             theme,
         };
-        b.field(Rect::new(0, 0, w, h), false, false);
-        let rgb = Color::rgb;
-        b.label(
-            Rect::new(12, 5, w - 100, 23),
-            "Switch window",
-            true,
-            false,
-            false,
-        )?;
+        b.panel(w, self.height());
         let n = self.order.len();
         if n == 0 {
-            b.label(
-                Rect::new(7, 59, w - 14, 38),
+            return b.label(
+                Rect::new(4, 4, w - 8, 22),
                 "No open windows",
                 false,
                 true,
                 false,
-            )?;
-            return Ok(());
+            );
         }
-        b.label(
-            Rect::new(w as i32 - 70, 5, 60, 23),
-            &format!("{} / {}", self.index + 1, n),
-            false,
-            true,
-            false,
-        )?;
-        b.canvas
-            .fill(Rect::new(6, 29, w - 12, 1), rgb(theme.shadow));
-        let offset = self.index.saturating_sub(2).min(n.saturating_sub(5));
-        for (i, id) in self.order.iter().enumerate().skip(offset).take(5) {
+        let offset = self
+            .index
+            .saturating_sub(Self::ROWS / 2)
+            .min(n.saturating_sub(Self::ROWS));
+        for (i, id) in self.order.iter().enumerate().skip(offset).take(Self::ROWS) {
             let Some(item) = bar.items.iter().find(|j| j.id == *id) else {
                 continue;
             };
-            let y = 34 + 26 * (i - offset) as i32;
+            let y = 4 + 22 * (i - offset) as i32;
             let active = i == self.index;
             if active {
-                b.canvas
-                    .fill(Rect::new(6, y, w - 12, 26), rgb(sumi_style::SELECTION));
-            }
-            b.label(
-                Rect::new(10, y, 28, 26),
-                &item.desktop.to_string(),
-                true,
-                true,
-                active,
-            )?;
-            let name = &bar.label(item);
-            b.label(Rect::new(43, y, w - 74, 26), name, false, false, active)?;
-            if item.state == MINIMIZED {
                 b.canvas.fill(
-                    Rect::new(w as i32 - 24, y + 17, 10, 2),
-                    rgb(if active { theme.paper } else { theme.ink }),
+                    Rect::new(4, y, w - 8, 22),
+                    Color::rgb(sumi_style::SELECTION),
                 );
+            }
+            let name = item
+                .title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Untitled");
+            b.label(Rect::new(14, y, w - 82, 22), name, false, false, active)?;
+            let dim = Color::rgb(if active {
+                theme.pressed
+            } else {
+                sumi_style::INK_DIM
+            });
+            b.run(
+                Rect::new(w as i32 - 46, y, 28, 22),
+                &item.desktop.to_string(),
+                Face::Ui,
+                theme.ui_size,
+                dim,
+                Align::Right,
+            )?;
+            if item.state == MINIMIZED {
+                b.canvas.fill(Rect::new(w as i32 - 60, y + 15, 10, 2), dim);
             }
         }
         Ok(())
     }
 }
+
 impl Menu {
     pub fn paint(&self, pixels: &mut [u32], text: &mut Text, theme: &Theme) -> Result<(), Error> {
         let w = Self::WIDTH;

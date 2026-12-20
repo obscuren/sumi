@@ -78,6 +78,7 @@ the log. Switch back to F6 to continue.
 | Go to a workspace | Super+1 through Super+4 |
 | Send a window to a workspace | Super+Shift+1 through Super+Shift+4 |
 | Snap, maximise or restore | Super with an arrow key. The square title bar button toggles maximise and restore on resizable windows. |
+| Resize | Drag a frame border or corner. |
 | Toggle fullscreen | Super+Shift+F |
 | Minimise | Super+M or the line button in the title bar |
 | Window menu | Right-click the title bar or press Super+Esc. Use the arrows and Enter or click a row. Escape cancels. |
@@ -269,8 +270,9 @@ For example, in the applications-check fixture, use
 bundle at that location. The admin shell manages files only. Use
 `app refresh` after a manual copy or a change inside a bundle. If two
 installations share a name, specify the origin for info, run and removal.
-The launcher underlines matching text and shows the origin. A window icon
-marks available apps and an exclamation mark identifies a diagnostic.
+The launcher highlights matching letters in SemiBold and shows the origin.
+Shift+Enter opens a supported selection as a draft in Suzuri. Review the
+command in Fude and press Enter there to run it.
 Right-click a result or use Shift+F10
 to inspect it. Enter launches the selected result. F2 in the details
 view toggles a favourite for the current launcher connection. The Sumi

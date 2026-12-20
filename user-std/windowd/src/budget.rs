@@ -99,7 +99,7 @@ pub fn initial(c: Component, output: (u32, u32), size: (u32, u32)) -> Result<Geo
         y: if matches!(c, Component::Panel | Component::Tray) {
             h - ch
         } else {
-            (h - ch) / 2
+            crate::spaces::chooser_y(g.launcher, h, ch, ch)
         },
         w: cw,
         h: ch,

@@ -28,6 +28,7 @@ pub fn switcher(startup: Handle, mut report: impl FnMut(SwitchEvent) -> Result<(
     let mut text = Text::default();
     let theme = session_appearance(generation);
     let mut config = None;
+    let mut extent = None;
     let mut showing = false;
     let mut watching = false;
     let mut dirty = false;
@@ -143,6 +144,10 @@ pub fn switcher(startup: Handle, mut report: impl FnMut(SwitchEvent) -> Result<(
         }
         if !showing {
             w.unregister_idle()?;
+            extent = None;
+        } else if dirty && pending.is_none() && config.is_some() && extent != Some(model.height()) {
+            w.role(OVERLAY, FIT_HEIGHT, model.height())?;
+            extent = Some(model.height());
         }
         if showing
             && dirty

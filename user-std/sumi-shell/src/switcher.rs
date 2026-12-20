@@ -9,8 +9,12 @@ pub struct Switcher {
     pub(crate) index: usize,
 }
 impl Switcher {
-    pub const WIDTH: u32 = 352;
-    pub const HEIGHT: u32 = 172;
+    pub const WIDTH: u32 = 400;
+    pub const HEIGHT: u32 = 162;
+    pub(crate) const ROWS: usize = 7;
+    pub fn height(&self) -> u32 {
+        8 + 22 * self.order.len().clamp(1, Self::ROWS) as u32
+    }
     pub fn observe(&mut self, bar: &Bar) {
         let live = |id: &u64| bar.items.iter().any(|w| w.id == *id);
         self.recent.retain(live);

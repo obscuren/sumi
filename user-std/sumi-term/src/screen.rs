@@ -95,13 +95,24 @@ impl Dimensions for Size {
     }
 }
 
-/// Keeps the events that ask the terminal to answer; everything else (title, bell, clipboard,
-/// wake-ups) is dropped.
+/// Preserve only the latest title separately from the bounded reply queue.
+/// OSC title updates cannot displace terminal queries.
 #[derive(Clone)]
-struct Listener(Rc<RefCell<Vec<Event>>>);
+struct Listener(Rc<RefCell<Vec<Event>>>, Rc<RefCell<Option<String>>>);
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
+        match event {
+            Event::Title(title) => {
+                self.1.replace(Some(title));
+                return;
+            }
+            Event::ResetTitle => {
+                self.1.replace(Some(String::new()));
+                return;
+            }
+            _ => (),
+        }
         if matches!(
             event,
             Event::PtyWrite(_) | Event::ColorRequest(..) | Event::TextAreaSizeRequest(_)
@@ -137,6 +148,7 @@ pub struct Terminal {
     term: Term<Listener>,
     processor: Processor<SyncTimer>,
     pending: Rc<RefCell<Vec<Event>>>,
+    title: Rc<RefCell<Option<String>>>,
     cell_px: (u16, u16),
     /// How the cursor's cell looked at the last [`Terminal::damage`]: see [`CursorLook`].
     last_cursor: Option<CursorLook>,
@@ -161,8 +173,14 @@ fn config(scrollback: usize) -> Config {
 }
 
 impl Terminal {
+    /// OSC titles are untrusted display text. A reset supplies an empty string.
+    pub fn take_title(&self) -> Option<String> {
+        self.title.take()
+    }
+
     /// A `cols` × `rows` screen (at least 2 × 1) keeping `scrollback` lines of history.
     pub fn new(cols: usize, rows: usize, scrollback: usize) -> Terminal {
+        let title = Rc::new(RefCell::new(None));
         let pending = Rc::new(RefCell::new(Vec::new()));
         let config = config(scrollback);
         let size = Size {
@@ -170,9 +188,10 @@ impl Terminal {
             rows: rows.max(MIN_ROWS),
         };
         Terminal {
-            term: Term::new(config, &size, Listener(pending.clone())),
+            term: Term::new(config, &size, Listener(pending.clone(), title.clone())),
             processor: Processor::new(),
             pending,
+            title,
             cell_px: (0, 0),
             last_cursor: None,
         }

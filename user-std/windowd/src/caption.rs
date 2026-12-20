@@ -12,10 +12,16 @@ pub(crate) struct Caption {
 }
 impl Caption {
     pub fn new(s: &str, size: u8) -> Self {
-        Self::raster(s, size).unwrap_or_else(|| Self::fallback(s))
+        Self::raster(s, size, Face::Title).unwrap_or_else(|| Self::fallback(s))
     }
-    fn raster(s: &str, size: u8) -> Option<Self> {
-        let l = text::layout_primary(s, Face::Title, size, 1).ok()?;
+    pub(crate) fn label(s: &str) -> Self {
+        Self::raster(s, 13, Face::Ui).unwrap_or_else(|| Self::fallback(s))
+    }
+    pub(crate) fn width(&self) -> u32 {
+        self.width
+    }
+    fn raster(s: &str, size: u8, face: Face) -> Option<Self> {
+        let l = text::layout_primary(s, face, size, 1).ok()?;
         let width = l.width().saturating_add(2).min(MAX_WIDTH);
         let mut pixels = vec![0; (width * HEIGHT) as usize];
         let mut c =

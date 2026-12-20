@@ -725,24 +725,21 @@ impl Ui {
 fn caption(name: &str, dirty: bool, slot: u64) -> String {
     use sumi_proto::window::MAX_TITLE_BYTES;
     use unicode_segmentation::UnicodeSegmentation;
-    let mut title = if slot == VIEW.0 {
-        String::new()
-    } else {
-        format!("View {slot} · ")
-    };
+    let mut title = String::from("Sumi Edit — ");
+    if slot != VIEW.0 {
+        title.push_str(&format!("View {slot} · "));
+    }
     if dirty {
         title.push_str("* ");
     }
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let suffix = " — Sumi Edit";
     for cluster in name.graphemes(true) {
-        if title.len() + cluster.len() + "…".len() + suffix.len() > MAX_TITLE_BYTES {
+        if title.len() + cluster.len() + "…".len() > MAX_TITLE_BYTES {
             title.push('…');
             break;
         }
         title.push_str(cluster);
     }
-    title.push_str(suffix);
     title
 }
 fn short(s: &str, n: usize) -> String {

@@ -16,6 +16,24 @@ use sumi_term::{
     screen::{CellRange, Flags, Terminal},
 };
 
+/// Keep the application prefix even when a foreground job supplies OSC 2.
+pub fn caption(label: &str) -> String {
+    use sumi_proto::window::{MAX_TITLE_BYTES, title_char};
+    let mut title = String::from("Suzuri");
+    if !label.trim().is_empty() {
+        title.push_str(" — ");
+        for c in label.trim().chars() {
+            let c = if title_char(c) { c } else { '�' };
+            if title.len() + c.len_utf8() + '…'.len_utf8() > MAX_TITLE_BYTES {
+                title.push('…');
+                break;
+            }
+            title.push(c);
+        }
+    }
+    title
+}
+
 mod input;
 pub mod pixels;
 pub use input::Shortcut;

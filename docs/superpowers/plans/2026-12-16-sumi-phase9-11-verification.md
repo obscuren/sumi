@@ -1373,3 +1373,59 @@ cancellation, warm restart and shutdown. Host `cargo test -p xtask --lib`
 also reports `kura::tests::sync_retries_when_full` failing with NoSpace at
 share/big1. A separate build of unmodified febcc8df reproduced that
 failure. See `target/k2/baseline.log`.
+
+### K3 frames, launcher and switcher
+
+V06-3–9, V08-1–3 and V10-1–5 use the same live windows and catalogue as
+the bar. Compare the guest captures with mockups 06, 08 and 10. Decision
+10 takes precedence over the UI face in V10-2 for the 16 px field value.
+The red square marks the active title. Application titles are untrusted
+display strings. They are never used as the requester identity on the
+protected screen.
+
+Local evidence under `target/k3/check/` uses `target/k3/check.py` with
+disposable images and the QEMU monitor. In `edit-small/`, compare
+`desktop.png`, `switch6.png`, `windowmenu.png`, `launcher.png`,
+`search.png` and `draft.png`. Two Suzuri windows show different working
+directories. Sumi Edit is the installed system application. Shift+Enter
+prepares `app run --system 'Edit'` in Fude. On ARM the PATH case prepares
+`/bin/ps`. Neither capture sends the second Enter. The guest shows
+`/home/guest` for the home directory. The reference abbreviates it to
+`~`. Real titles, list lengths and window contents differ from the
+reference. Files and Notes stay in V06-B1.
+
+The standalone walkthrough now drags the second window into exact
+overlap before asserting occlusion. Its framed non-reader stays alive
+for five seconds to permit the drag and the compositor's own timeout.
+The login walkthrough follows the second terminal to its cascaded
+position for selection, clipboard, drag cancellation and drop.
+
+For the three-program comparison see `target/k3/apps/edit-small/` and
+`edit-large/` from `target/k3/apps.py`. Kibi runs in the second Suzuri
+window. The bar stays visible below the snapped window. The corresponding
+chooser captures in `target/k3/check/` cover both sizes on x86_64
+(`edit-small`, `edit-large`) and ARM (`aarch64-small`, `aarch64-large`).
+The formal K5 decision remains open. See K4 for the gallery.
+
+The 8 GiB graphical image previously gave dispd the same 17,920 VirtIO
+frames as the smaller profile. Both HD login runs reported no memory
+for the protected copy. The expanded profile now allows another 2,560
+pages, including 2,250 for a full 1920 × 1200 frame. The 512 MiB
+profile is unchanged. See `target/k3login/hd-*-admin.png` before and
+`expanded-*-admin.png` after. The test still rejects a bare desktop.
+
+Run each command with and without `--large`, once per architecture.
+
+```sh
+cargo xtask desktop --headless --arch x86_64
+cargo xtask desktop --headless --arch aarch64
+cargo xtask desktop --headless --login --arch x86_64
+cargo xtask desktop --headless --login --arch aarch64
+```
+
+The four standalone runs passed (`target/k3verify/*.run`). The small
+login runs used the original budget (`target/k3login/fixed-*-small.log`).
+The HD login runs use the expanded budget (`target/k3login/expanded-*.log`).
+The focused host checks covered xtask desktop and image budgets, the
+window protocol, windowd, windowtest, shell, terminal, Suzuri, Edit and
+Fude. The real editor bundle generator was ignored in the host suite.

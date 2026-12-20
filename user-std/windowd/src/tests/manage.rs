@@ -443,3 +443,60 @@ fn tray_clip_releases_empty_cells_to_the_real_panel() {
     d.apply_shape(22, empty);
     assert_eq!(at(&mut d, x - 30), 21);
 }
+
+#[test]
+fn cascade_uses_first_free_origin_and_keeps_panel_clear() {
+    let (mut d, l, _) = setup();
+    let mut second = Geometry::new((l.width, l.height), 480, 300).unwrap();
+    d.cascade(&l, &mut second);
+    assert_eq!((second.outer().x, second.outer().y), (128, 112));
+    add(&mut d, &l, second, 22);
+    let mut third = Geometry::new((l.width, l.height), 480, 300).unwrap();
+    d.cascade(&l, &mut third);
+    assert_eq!((third.outer().x, third.outer().y), (160, 144));
+    let panel = crate::budget::initial(
+        sumi_proto::window::admission::Component::Panel,
+        (l.width, l.height),
+        (160, 30),
+    )
+    .unwrap();
+    add(&mut d, &l, panel, 23);
+    // With only one vertical step available, a third root must still
+    // cascade horizontally instead of covering the first title again.
+    let mut edit = Geometry::new((l.width, l.height), 480, l.height - 174).unwrap();
+    d.cascade(&l, &mut edit);
+    assert_eq!((edit.outer().x, edit.outer().y), (160, 112));
+    let mut tall = Geometry::new((l.width, l.height), 480, 600).unwrap();
+    d.cascade(&l, &mut tall);
+    assert_eq!(tall.outer().y + tall.outer().h, l.height - 30);
+}
+
+#[test]
+fn clipped_launcher_rows_do_not_occlude_normal_windows() {
+    use sumi_proto::window::admission::Component;
+    let (mut d, l, _) = setup();
+    let mut root = Geometry::new((l.width, l.height), 180, 110).unwrap();
+    root.content.x = 320;
+    root.content.y = 290;
+    add(&mut d, &l, root, 20);
+    let mut overlay =
+        crate::budget::initial(Component::Launcher, (l.width, l.height), (500, 320)).unwrap();
+    add(&mut d, &l, overlay, 21);
+    assert!(!d.visible(20));
+    overlay.mask = crate::state::Mask::overlay(500, 110);
+    add(&mut d, &l, overlay, 21);
+    assert!(d.visible(20));
+}
+
+#[test]
+fn snapped_windows_respect_a_late_panel_on_either_side() {
+    use sumi_proto::window::{SNAP_LEFT, SNAP_RIGHT};
+    for mode in [SNAP_LEFT, SNAP_RIGHT] {
+        let (mut d, l, g) = setup();
+        d.manage(&l, g, 7, &operation(SET_STATE, mode)).unwrap();
+        let panel = role(&d, &l, g, PANEL, 0, 30).unwrap();
+        add(&mut d, &l, panel, 21);
+        assert_eq!(rect(&d).h, l.height - 30);
+        assert!(d.visible(21));
+    }
+}

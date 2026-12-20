@@ -121,7 +121,9 @@ impl Scene {
                     continue;
                 };
                 let title = &back.caption;
-                let (title_bg, title_fg) = if self.focused && self.layers.top() == Some(layer) {
+                let active = self.focused && self.layers.top() == Some(layer);
+                let text_x = if active { 26 } else { 10 };
+                let (title_bg, title_fg) = if active {
                     (theme.title, theme.title_text)
                 } else {
                     (theme.inactive, theme.inactive_text)
@@ -153,41 +155,41 @@ impl Scene {
                         }
                         button @ (Hit::Close | Hit::Minimize | Hit::Maximize | Hit::Restore) => {
                             let (a, b) = ((right - 7) % 20, v - 7);
+                            // Centre a 16×15 bevel in the existing generous hit target.
                             let ink = match button {
-                                Hit::Minimize => b >= 12,
-                                Hit::Maximize => a == 4 || a == 13 || b <= 5 || b == 13,
+                                Hit::Minimize => b == 12 && (6..12).contains(&a),
+                                Hit::Maximize => {
+                                    (5..=12).contains(&a)
+                                        && (5..=12).contains(&b)
+                                        && (a == 5 || a == 12 || b == 5 || b == 12)
+                                }
                                 Hit::Restore if a >= 7 && b >= 7 => {
-                                    a == 7 || a == 13 || b <= 8 || b == 13
+                                    a <= 13 && b <= 13 && (a == 7 || a == 13 || b == 7 || b == 13)
                                 }
                                 Hit::Restore => {
-                                    a <= 10 && b <= 10 && (a == 4 || a == 10 || b <= 5 || b == 10)
+                                    (5..=11).contains(&a)
+                                        && (5..=11).contains(&b)
+                                        && (a == 5 || a == 11 || b == 5 || b == 11)
                                 }
-                                _ => a.abs_diff(b) <= 1 || (a + b).abs_diff(17) <= 1,
+                                _ => (6..=11).contains(&a) && (a == b || a + b == 17),
                             };
-                            if (4..14).contains(&a) && (4..14).contains(&b) && ink {
+                            if !(1..=16).contains(&a) || !(1..=15).contains(&b) {
+                                title_bg
+                            } else if ink {
                                 theme.ink
-                            } else if a == 17 || b == 0 {
+                            } else if a == 16 || b == 1 {
                                 theme.light
-                            } else if a == 0 || b == 17 {
+                            } else if a == 1 || b == 15 {
                                 theme.outline
                             } else {
                                 theme.face
                             }
                         }
-                        Hit::Grip if right > 0 && bottom > 0 => match (right + bottom) % 5 {
-                            0 => theme.outline,
-                            1 => theme.light,
-                            _ => theme.face,
-                        },
-                        Hit::Title if (9..21).contains(&u) && (10..22).contains(&v) => {
-                            if (u < 15) ^ (v < 16) {
-                                theme.light
-                            } else {
-                                theme.pressed
-                            }
+                        Hit::Title if active && (11..20).contains(&u) && (11..20).contains(&v) => {
+                            theme.seal
                         }
-                        Hit::Title if u >= 29 && right >= 12 + 20 * g.frame_buttons() => {
-                            if let Some(alpha) = title.coverage(u - 29, v) {
+                        Hit::Title if u >= text_x && right >= 12 + 20 * g.frame_buttons() => {
+                            if let Some(alpha) = title.coverage(u - text_x, v) {
                                 let blend = |a: u8, b: u8| {
                                     ((u32::from(a) * (255 - alpha) + u32::from(b) * alpha) / 255)
                                         as u8

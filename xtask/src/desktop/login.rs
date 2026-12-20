@@ -402,7 +402,7 @@ pub(crate) fn check_machine(
         Within(6),
         Expect {
             tag: "windowd",
-            text: "size=448x304 serial=1",
+            text: "size=500x320 serial=1",
         },
         Within(6),
         launcher_face(&launcher, large),
@@ -429,15 +429,17 @@ pub(crate) fn check_machine(
         Within(4),
         Screendump {
             capture: &copied,
-            wait_for: Some(word_at((300, 116))),
+            wait_for: Some(word_at((332, 148))),
         },
         Monitor(&second),
         // Select just "sumi" in the second window. The clipboard remains
         // "suminine". Switch back and paste from both independent offers.
-        Monitor("mouse_move -56 21"),
+        // The second window is cascaded by 32 pixels on both axes.
+        Monitor("mouse_move -24 53"),
         Monitor("mouse_button 1"),
         Monitor("mouse_move 24 0"),
         Monitor("mouse_button 0"),
+        Monitor("mouse_move -32 -32"),
         Pause(300),
         Monitor("sendkey meta_l-tab"),
         Pause(440),
@@ -477,16 +479,16 @@ pub(crate) fn check_machine(
         Within(6),
         Screendump {
             capture: &switched,
-            wait_for: Some(active_title((100, 87))),
+            wait_for: Some(active_title((132, 119))),
         },
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
         // The source cells must already contain the word before selection.
         Within(4),
         Screendump {
             capture: &source,
-            wait_for: Some(word_at((108, 116))),
+            wait_for: Some(word_at((140, 148))),
         },
-        Monitor("mouse_move -24 -21"),
+        Monitor("mouse_move 8 11"),
         Monitor("mouse_button 1"),
         Monitor("mouse_move 56 0"),
         Monitor("mouse_button 0"),
@@ -496,12 +498,12 @@ pub(crate) fn check_machine(
         Within(4),
         Screendump {
             capture: &before,
-            wait_for: Some(ink_at((114, 127), true)),
+            wait_for: Some(ink_at((146, 159), true)),
         },
         Monitor("mouse_move -48 0"),
         Monitor("mouse_button 1"),
         Pause(240),
-        Monitor("mouse_move -82 -46"),
+        Monitor("mouse_move -114 -78"),
         Pause(340),
         Monitor(&drag),
         // The target may still be painting when the mouse reaches it.
@@ -516,10 +518,10 @@ pub(crate) fn check_machine(
         Monitor("mouse_button 0"),
         Pause(330),
         snapshot(&cancel),
-        Monitor("mouse_move 82 46"),
+        Monitor("mouse_move 114 78"),
         Monitor("mouse_button 1"),
         Pause(240),
-        Monitor("mouse_move -82 -46"),
+        Monitor("mouse_move -114 -78"),
         Within(4),
         Screendump {
             capture: &preview,
@@ -925,25 +927,25 @@ pub(crate) fn check_machine(
     }
     // The second Fude prompt renders the pasted word after "echo ".
     // Check all eight cells, away from the mouse cursor, and reject blank cells.
-    let cells = |name: &str, x: usize| -> Result<Vec<u8>, String> {
+    let cells = |name: &str, x: usize, y: usize| -> Result<Vec<u8>, String> {
         let bytes = std::fs::read(dir.join(name)).map_err(|e| e.to_string())?;
         let (width, height, pix) = qemu::ppm(&bytes)?;
         if (width, height) != (w, h) {
             return Err("clipboard capture size".into());
         }
         let mut out = Vec::new();
-        for row in 116..135 {
+        for row in y..y + 19 {
             let start = 3 * (w * row + x);
             out.extend_from_slice(&pix[start..start + 64 * 3]);
         }
         Ok(out)
     };
-    let word = cells("original.ppm", 108)?;
-    if !all_cells_drawn(&word) || word != cells("copied.ppm", 300)? {
+    let word = cells("original.ppm", 108, 116)?;
+    if !all_cells_drawn(&word) || word != cells("copied.ppm", 332, 148)? {
         return Err("clipboard text did not reach second shell".into());
     }
-    let both = cells("separate.ppm", 300)?;
-    if word != cells("separate.ppm", 332)?
+    let both = cells("separate.ppm", 300, 116)?;
+    if word != cells("separate.ppm", 332, 116)?
         || (0..19).any(|y| {
             let i = y * 64 * 3;
             word[i..i + 32 * 3] != both[i..i + 32 * 3]

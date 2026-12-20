@@ -31,16 +31,16 @@ fn check_console_return(steps: &mut Vec<qemu::Step<'_>>) {
     ]);
 }
 
-/// A frame log can precede presentation. Wait for the exposed lower right
-/// face of the centred 448×304 launcher before sending it any input.
+/// A frame log can precede presentation. Wait for the exposed
+/// top-left face of the variable-height launcher before sending it any input.
 fn launcher_face(capture: &Path, large: bool) -> qemu::Step<'_> {
-    let center = if large { (960, 600) } else { (640, 400) };
+    let origin = if large { (710, 220) } else { (390, 147) };
     Screendump {
         capture,
         wait_for: Some(qemu::PixelMatch {
             reference: qemu::PixelSource::Solid([0xc9, 0xc8, 0xc3]),
             from: (0, 0),
-            to: (center.0 + 216, center.1 + 144),
+            to: (origin.0 + 4, origin.1 + 4),
             alternate: None,
             size: (1, 1),
         }),
@@ -629,10 +629,10 @@ pub(super) fn check(
                 Monitor(&drags[0]),
                 Monitor("mouse_move 118 104"),
                 Monitor("mouse_move 118 104"),
-                Monitor("mouse_move 0 104"),
+                Monitor("mouse_move 6 110"),
                 Expect {
                     tag: "windowd",
-                    text: "at 656,440 buttons=0",
+                    text: "at 662,446 buttons=0",
                 },
                 Monitor("mouse_button 1"),
                 Monitor("mouse_move 64 48"),
@@ -644,7 +644,7 @@ pub(super) fn check(
                 Monitor("mouse_button 0"),
                 Expect {
                     tag: "windowd",
-                    text: "at 720,488 buttons=0",
+                    text: "at 726,494 buttons=0",
                 },
                 Monitor(&drags[1]),
                 Monitor("mouse_button 1"),
@@ -657,13 +657,13 @@ pub(super) fn check(
                 Monitor("mouse_button 0"),
                 Expect {
                     tag: "windowd",
-                    text: "at 624,416 buttons=0",
+                    text: "at 630,422 buttons=0",
                 },
                 Monitor(&drags[2]),
                 Monitor(&resized_png),
                 Monitor("mouse_move -110 -96"),
                 Monitor("mouse_move -110 -96"),
-                Monitor("mouse_move 0 -96"),
+                Monitor("mouse_move -6 -102"),
                 Expect {
                     tag: "windowd",
                     text: "at 404,128 buttons=0",
@@ -740,10 +740,10 @@ pub(super) fn check(
             },
             Monitor("mouse_move 118 104"),
             Monitor("mouse_move 118 104"),
-            Monitor("mouse_move 0 104"),
+            Monitor("mouse_move 6 110"),
             Expect {
                 tag: "windowd",
-                text: "at 656,440 buttons=0",
+                text: "at 662,446 buttons=0",
             },
             Monitor("mouse_button 1"),
             Monitor("mouse_move 64 48"),
@@ -1741,7 +1741,7 @@ pub(super) fn check(
             &fs::read(slow).map_err(|e| e.to_string())?,
             dimensions,
             false,
-            (176, 116, 448, 276, 624, 416),
+            (176, 116, 448, 276, 630, 422),
         )?;
         for (app_paths, drag_paths) in [
             (&app_paths, &drag_paths),
@@ -1766,8 +1766,8 @@ pub(super) fn check(
             }
             for (path, geometry) in drag_paths.iter().zip([
                 (176, 116, 480, 300, 420, 128),
-                (176, 116, 544, 348, 720, 488),
-                (176, 116, 448, 276, 624, 416),
+                (176, 116, 544, 348, 726, 494),
+                (176, 116, 448, 276, 630, 422),
                 (176, 116, 448, 276, 616, 132),
             ]) {
                 check_application(
@@ -1811,7 +1811,7 @@ pub(super) fn check(
 }
 
 // Compare the real client's entire content and the surrounding desk. The
-// cursor begins over the title and the grip covers the last twelve pixels.
+// cursor begins over the title. All four content corners belong to the client.
 fn check_application(
     bytes: &[u8],
     expected: image::Resolution,
@@ -1848,12 +1848,10 @@ fn check_application(
             [201, 200, 195]
         } else if (a, b) == (34, 4) {
             [74, 74, 71]
-        } else if u >= w || v >= h || u >= w - 12 && v >= h - 12 {
+        } else if u >= w || v >= h {
             continue;
         } else if u == 0 || v == 0 || u == w - 1 || v == h - 1 {
             [36, 37, 33]
-        } else if u >= w - 17 && v >= h - 17 {
-            [38, 38, 36]
         } else if (36..116).contains(&u) && (36..116).contains(&v) {
             if changed {
                 [36, 59, 66]

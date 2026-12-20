@@ -23,7 +23,7 @@ pub enum Hit {
     Maximize,
     Restore,
     Minimize,
-    Grip,
+    SuperResize,
     Content,
 }
 
@@ -78,13 +78,14 @@ impl Geometry {
         let (x, y) = (x.wrapping_sub(r.x), y.wrapping_sub(r.y));
         if x >= r.w
             || y >= r.h
-            || (self.role == sumi_proto::window::desktop::TRAY && !self.mask.accepts(x, y))
+            || (matches!(
+                self.role,
+                sumi_proto::window::desktop::TRAY | sumi_proto::window::desktop::OVERLAY
+            ) && !self.mask.accepts(x, y))
         {
             Hit::Desk
         } else if self.bare || self.mode == FULLSCREEN {
             Hit::Content
-        } else if x >= r.w - 16 && y >= r.h - 16 {
-            Hit::Grip
         } else if x < 4 || x >= r.w - 4 || y < 4 || y >= r.h - 4 {
             Hit::Border
         } else if y < 28 {
@@ -327,6 +328,19 @@ impl<H> Surface<H> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mask(Option<[Option<Rect>; 4]>);
 impl Mask {
+    /// The compositor's single-rectangle tray and overlay masks only.
+    pub(crate) fn clip_bounds(self, mut b: Rect) -> Rect {
+        if let Some([Some(r), None, None, None]) = self.0 {
+            b.x += r.x.min(b.w);
+            b.y += r.y.min(b.h);
+            b.w = r.w.min(b.w.saturating_sub(r.x));
+            b.h = r.h.min(b.h.saturating_sub(r.y));
+        }
+        b
+    }
+    pub(crate) fn overlay(w: u32, h: u32) -> Self {
+        Self::tray(w, h, 0)
+    }
     pub(crate) fn tray(w: u32, h: u32, inset: u32) -> Self {
         Self(Some([
             Some(Rect {

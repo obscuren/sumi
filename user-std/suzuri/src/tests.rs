@@ -200,3 +200,15 @@ fn clipboard_is_deliberate_and_cannot_inject_escape_or_submit() {
         b"\x1b[200~one\ntwo\x1b[201~"
     );
 }
+
+#[test]
+fn shell_titles_are_bounded_and_do_not_become_frame_controls() {
+    let (_, mut term) = Pane::new(720, 440).unwrap();
+    term.feed(b"\x1b]2;~\x07\x1b]2;~/src\x07");
+    assert_eq!(caption(&term.take_title().unwrap()), "Suzuri — ~/src");
+    assert!(term.take_title().is_none());
+    assert_eq!(caption(""), "Suzuri");
+    let title = caption(&format!("\u{202e}{}", "茶".repeat(90)));
+    assert!(title.len() <= sumi_proto::window::MAX_TITLE_BYTES && title.ends_with('…'));
+    assert!(title.chars().all(sumi_proto::window::title_char));
+}

@@ -118,6 +118,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
     let mut config = None;
     let mut armed = false;
     let mut bound = false;
+    let mut extent = None;
     let mut showing = false;
     let mut dirty = false;
     let mut focus = None;
@@ -158,12 +159,16 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                         scan = true;
                         model.reset();
                     }
-                    ACCEPT => {
+                    ACCEPT | ACCEPT_TERMINAL => {
                         if showing
                             && ready
                             && !scan
                             && link.outstanding.is_none()
-                            && let Some(req) = model.selection(link.serial.saturating_add(1))
+                            && let Some(req) = (if q.action == ACCEPT_TERMINAL {
+                                model.terminal_selection(link.serial.saturating_add(1))
+                            } else {
+                                model.selection(link.serial.saturating_add(1))
+                            })
                         {
                             link.request(req)?;
                         }
@@ -294,6 +299,16 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
         }
         if !showing {
             w.unregister_idle()?;
+            extent = None;
+        } else if dirty
+            && pending.is_none()
+            && config.is_some()
+            && extent != Some(model.height())
+            && !scan
+            && link.outstanding.is_none()
+        {
+            w.role(OVERLAY, FIT_HEIGHT, model.height())?;
+            extent = Some(model.height());
         }
         if showing
             && dirty

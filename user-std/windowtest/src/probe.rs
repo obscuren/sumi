@@ -276,15 +276,13 @@ mod extension;
 mod pressure;
 #[cfg(target_os = "sumi")]
 fn paint(pixels: &mut [u32], (w, h): (u32, u32), alternate: bool) {
-    // Packed little-endian XRGB. The edge and the far-corner mark make
+    // Packed little-endian XRGB. The one-pixel client edge makes
     // incorrect stride, origin and clipped final rows visible.
     for (y, row) in pixels.chunks_exact_mut(w as usize).enumerate() {
         for (x, p) in row.iter_mut().enumerate() {
             let (x, y) = (x as u32, y as u32);
             *p = if x == 0 || x == w - 1 || y == 0 || y == h - 1 {
                 0x242521
-            } else if x >= w - 17 && y >= h - 17 {
-                0x262624
             } else if (36..116).contains(&x) && (36..116).contains(&y) {
                 if alternate { 0x243b42 } else { 0xffefbf }
             } else if x < w * 3 / 5 {

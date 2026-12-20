@@ -15,7 +15,12 @@ fn command_entry_is_explicit_and_never_uses_an_application_label() {
     l.insert("echo");
     l.toggle_mode();
     assert_eq!(l.selection(1), Some(Message::Open(1, 43)));
+    assert_eq!(l.terminal_selection(1), None);
     l.terminal = true;
+    assert_eq!(
+        l.terminal_selection(1),
+        Some(Message::Terminal(1, Some("app run --system 'Text'".into())))
+    );
     l.toggle_mode();
     assert!(l.selection(2).is_none());
     l.insert("echo hi");
@@ -251,6 +256,7 @@ fn launcher_scrolls_eight_rows_and_refuses_unavailable_programs() {
     l.step(-1);
     assert_eq!(l.chosen(), None);
     assert_eq!(l.visible().count(), 8);
+    assert_eq!(l.height(), 320);
     let mut pixels = vec![0; (Launcher::WIDTH * Launcher::HEIGHT) as usize];
     l.paint(&mut pixels, &mut Default::default(), &Default::default())
         .unwrap();
@@ -584,25 +590,25 @@ fn launcher_marks_visible_matches_and_repaints_replaced_rows() {
     let mut text = Default::default();
     let theme = Default::default();
     launcher.paint(&mut pixels, &mut text, &theme).unwrap();
-    let row = |pixels: &[u32]| pixels[66 * 448..92 * 448].to_vec();
+    let row = |pixels: &[u32]| pixels[49 * 500..79 * 500].to_vec();
     let plain = row(&pixels);
     let changes = |pixels: &[u32]| {
         row(pixels)
             .iter()
             .zip(&plain)
             .enumerate()
-            .filter_map(|(i, (a, b))| (a != b).then_some(i % 448))
+            .filter_map(|(i, (a, b))| (a != b).then_some(i % 500))
             .collect::<Vec<_>>()
     };
     launcher.insert(" tE ");
     launcher.paint(&mut pixels, &mut text, &theme).unwrap();
     let diff = changes(&pixels);
-    assert!(!diff.is_empty() && diff.iter().all(|x| (44..210).contains(x)));
+    assert!(!diff.is_empty() && diff.iter().all(|x| (46..253).contains(x)));
     launcher.reset();
     launcher.insert("other");
     launcher.paint(&mut pixels, &mut text, &theme).unwrap();
     let diff = changes(&pixels);
-    assert!(!diff.is_empty() && diff.iter().all(|x| (220..428).contains(x)));
+    assert!(!diff.is_empty() && diff.iter().all(|x| (261..482).contains(x)));
     launcher.reset();
     launcher.insert("te");
     program.id = 2;
@@ -610,7 +616,7 @@ fn launcher_marks_visible_matches_and_repaints_replaced_rows() {
     launcher.refresh(vec![program.clone()]);
     launcher.paint(&mut pixels, &mut text, &theme).unwrap();
     assert_eq!(launcher.chosen(), None);
-    assert!(changes(&pixels).iter().any(|x| (220..428).contains(x)));
+    assert!(changes(&pixels).iter().any(|x| (261..482).contains(x)));
     program.id = 3;
     program.available = false;
     program.problem = "Broken".into();
@@ -630,6 +636,7 @@ fn path_rows_only_offer_review_and_cannot_retarget_after_refresh() {
     l.terminal = true;
     l.refresh(vec![command("echo")]);
     l.insert("ec");
+    assert_eq!(l.terminal_selection(4), l.selection(4));
     assert_eq!(l.chosen(), None);
     assert_eq!(
         l.selection(4),
@@ -640,6 +647,7 @@ fn path_rows_only_offer_review_and_cannot_retarget_after_refresh() {
     assert!(l.details().is_none() && !l.pinned(1 << 32));
     l.refresh(vec![command("echo2")]);
     assert_eq!(l.selection(5), None);
+    assert_eq!(l.terminal_selection(5), None);
     l.step(1);
     assert_eq!(
         l.selection(6),
@@ -845,4 +853,62 @@ fn every_installed_row_can_be_pinned_and_reached_in_the_menu() {
         );
         assert!(menu.selected < menu.visible_end());
     }
+}
+
+#[test]
+fn chooser_frames_begin_with_content_and_fit_the_visible_rows() {
+    assert_eq!((Launcher::WIDTH, Launcher::HEIGHT), (500, 320));
+    assert_eq!((Switcher::WIDTH, Switcher::HEIGHT), (400, 162));
+    let mut chooser = Switcher::default();
+    for n in [1, 4, 7, 8] {
+        let bar = model(n);
+        chooser.begin(&bar);
+        assert_eq!(chooser.height(), 8 + 22 * (n.min(7) as u32));
+        let mut pixels = vec![0; 400 * 162];
+        chooser
+            .paint(
+                &bar,
+                &mut pixels,
+                &mut Default::default(),
+                &Default::default(),
+            )
+            .unwrap();
+        let y = 4 + 22 * chooser.index;
+        assert_eq!(pixels[(y + 1) * 400 + 5] & 0x00ffffff, 0x4a4a47);
+    }
+}
+
+#[test]
+fn launcher_filter_shrinks_frame_and_hit_testing_tracks_row_boundaries() {
+    use sumi_exchange::program::Program;
+    let mut launch = Launcher::default();
+    launch.terminal = true;
+    launch.refresh(
+        (1..=4)
+            .map(|id| Program {
+                id,
+                title: format!("Item{id}"),
+                bundle: format!("org.app{id}"),
+                directory: format!("Item{id}.app"),
+                home: false,
+                problem: String::new(),
+                available: true,
+            })
+            .collect(),
+    );
+    assert_eq!(launch.height(), 200);
+    launch.point(40, 78, false);
+    assert_eq!(launch.chosen(), Some(1));
+    launch.point(40, 79, false);
+    assert_eq!(launch.chosen(), Some(2));
+    launch.point(40, 169, false);
+    assert_eq!(launch.chosen(), Some(2));
+    launch.insert("item3");
+    assert_eq!(launch.height(), 110);
+    launch.toggle_details();
+    assert_eq!(launch.height(), 300);
+    launch.toggle_details();
+    launch.insert("absent");
+    assert_eq!(launch.height(), 110);
+    assert_eq!(launch.terminal_selection(5), None);
 }

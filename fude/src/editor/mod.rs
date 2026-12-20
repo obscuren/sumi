@@ -263,8 +263,14 @@ impl ReedlineBackend {
                 let mut bytes = [0; 128];
                 let mut info = sumi_rt::MsgInfo::default();
                 if sumi_rt::channel_read(
-                    sumi_rt::Handle(h.as_raw_handle()), &mut bytes, &mut [], &mut info,
-                ).is_ok() && info.stamp.pid != 0 && info.handles == 0
+                    sumi_rt::Handle(h.as_raw_handle()),
+                    &mut bytes,
+                    &mut [],
+                    &mut info,
+                )
+                .is_ok()
+                    && info.stamp.pid != 0
+                    && info.handles == 0
                     && let Ok(line) = std::str::from_utf8(&bytes[..info.bytes as usize])
                     && !line.trim().is_empty()
                     && line.bytes().all(|b| (0x20..=0x7e).contains(&b))
@@ -362,12 +368,52 @@ impl ReedlineBackend {
     }
 }
 
+/// OSC 2 is a display hint. Never let a directory name end the sequence.
+#[cfg(any(test, target_os = "sumi"))]
+fn directory_title(directory: &std::path::Path, home: &std::path::Path) -> String {
+    let path = if home.is_absolute()
+        && let Ok(rest) = directory.strip_prefix(home)
+    {
+        if rest.as_os_str().is_empty() {
+            PathBuf::from("~")
+        } else {
+            PathBuf::from("~").join(rest)
+        }
+    } else {
+        directory.to_owned()
+    };
+    let text: String = path
+        .to_string_lossy()
+        .chars()
+        .take(200)
+        .map(|c| if c.is_control() { '�' } else { c })
+        .collect();
+    format!("\x1b]2;{text}\x07")
+}
+
+#[test]
+fn title_escapes_control_characters_and_matches_whole_components() {
+    use std::path::Path;
+    let title = |path: &str| directory_title(Path::new(path), Path::new("/home/u"));
+    assert_eq!(title("/home/u"), "\x1b]2;~\x07");
+    assert_eq!(title("/home/u/src"), "\x1b]2;~/src\x07");
+    assert_eq!(title("/home/users"), "\x1b]2;/home/users\x07");
+    assert_eq!(title("/tmp/\x1b\x07"), "\x1b]2;/tmp/��\x07");
+}
+
 impl InputBackend for ReedlineBackend {
     async fn read_line(
         &mut self,
         shell: &ShellRef<impl brush_core::ShellExtensions>,
         prompt: InteractivePrompt,
     ) -> Result<ReadResult, ShellError> {
+        #[cfg(target_os = "sumi")]
+        if std::env::var("SUMI_SUZURI_TITLE").as_deref() == Ok("1") {
+            use std::io::Write;
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let title = directory_title(shell.lock().await.working_dir(), &home);
+            let _ = std::io::stdout().write_all(title.as_bytes());
+        }
         let prompt = FudePrompt::from(prompt);
         self.trace.start_line(trace_file(shell).await);
         loop {

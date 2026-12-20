@@ -114,7 +114,15 @@ impl Stack {
                 .iter()
                 .flatten()
                 .filter(|l| !l.alpha)
-                .map(|l| l.image.geometry.outer())
+                .map(|l| {
+                    use sumi_proto::window::desktop::{OVERLAY, TRAY};
+                    let g = l.image.geometry;
+                    if matches!(g.role, OVERLAY | TRAY) {
+                        g.mask.clip_bounds(g.outer())
+                    } else {
+                        g.outer()
+                    }
+                })
         };
         !covered(r, above)
     }

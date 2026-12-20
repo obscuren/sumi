@@ -351,7 +351,7 @@ fn frame_buttons_require_matching_release_and_share_keyboard_placement() {
     let r = original.outer();
     let pixel = |offset: u32, y: u32| seat[((r.y + y) * l.stride + r.x + r.w - offset) as usize];
     let ink = pixel(16, 15); // centre of the original close cross
-    assert_eq!(pixel(36, 11), ink);
+    assert_eq!(pixel(36, 12), ink);
     assert_eq!(pixel(56, 19), ink);
     assert_ne!(pixel(36, 15), ink);
     assert_ne!(pixel(56, 15), ink);
@@ -417,13 +417,13 @@ fn frame_menu_selects_the_clicked_window_and_consumes_pointer_input() {
             .flat_map(|(_, r)| &r.actions)
             .all(|a| matches!(a, Action::Focus(_)))
     );
-    // Close is the fourth row after the header.
+    // Close is the last row after the header.
     let click = batch(
         1,
-        &[(REL, 0, 20), (REL, 1, 115), (BUTTON, 1, 1), (BUTTON, 1, 0)],
+        &[(REL, 0, 20), (REL, 1, 193), (BUTTON, 1, 1), (BUTTON, 1, 0)],
     );
     let routes = d.input(&l, &click);
-    assert_eq!(d.pointer(), (x + 20, y + 115));
+    assert_eq!(d.pointer(), (x + 20, y + 193));
     assert!(!d.menu_open());
     assert_eq!(
         routes
@@ -506,7 +506,7 @@ fn frame_menu_requires_matching_release_for_close() {
             (BUTTON, 2, 1),
             (BUTTON, 2, 0),
             (REL, 0, 20),
-            (REL, 1, 115),
+            (REL, 1, 193),
             (BUTTON, 1, 1),
         ],
     );

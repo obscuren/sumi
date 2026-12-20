@@ -935,7 +935,7 @@ Only the server creates pixel VMOs, charged to the supplied quota. The client ma
 
 **D7c. The desktop test image separates frame interactions from client input.**
 
-The title, close control and lower-right grip belong to `windowd`. A content grab uses signed content-relative coordinates. A seat reset cancels the grab. A release alone cannot start another one. The compositor clips or pads retained content during resize. It rejects obsolete submissions and keeps an already submitted seat image frozen until its own outcome. A stalled reader cannot block screen switching. A dropped client input requires a fresh epoch before input resumes.
+The title, frame buttons and resize borders and corners belong to `windowd`. A content grab uses signed content-relative coordinates. A seat reset cancels the grab. A release alone cannot start another one. The compositor clips or pads retained content during resize. It rejects obsolete submissions and keeps an already submitted seat image frozen until its own outcome. A stalled reader cannot block screen switching. A dropped client input requires a fresh epoch before input resumes.
 
 The Rust delegate and explicit loop share one main-thread dispatcher. A failed generation invalidates pending decisions without a last-window notification. Only the disposable Desktop build has the supervisor fault controls. A hung compositor can arm a stop for its own current PID. A separate message from the current display service lets `init` consume that request. No job authority is transferred to either child.
 

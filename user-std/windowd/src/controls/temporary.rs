@@ -119,6 +119,9 @@ impl Controls {
                     (ACCEPT, false)
                 }
                 (KEY, TAB, 1) if a.key == TAB && e.mods == mods::SUPER => (ADVANCE, true),
+                (KEY, 0x28, 1) if a.key == SPACE && e.mods == mods::SHIFT => {
+                    (ACCEPT_TERMINAL, true)
+                }
                 (KEY, 0x28, 1) if a.key == SPACE && e.mods == 0 => (ACCEPT, true),
                 (KEY, _, 1) if a.key == TAB || e.mods & mods::SUPER != 0 => (CANCEL, true),
                 (KEY, _, _)

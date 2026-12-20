@@ -179,6 +179,16 @@ impl Desk {
         }
         let c = &mut g.content;
         match q.role {
+            OVERLAY
+                if q.x == chooser::FIT_HEIGHT && g.role == OVERLAY && rights.hotkey.is_some() =>
+            {
+                if q.y == 0 || q.y > c.h {
+                    return Err(BAD_MESSAGE);
+                }
+                c.x = l.width.saturating_sub(c.w) / 2;
+                c.y = chooser_y(g.launcher, l.height, c.h, q.y);
+                g.mask = crate::state::Mask::overlay(c.w, q.y);
+            }
             OVERLAY => {
                 c.x = q.x;
                 c.y = q.y;

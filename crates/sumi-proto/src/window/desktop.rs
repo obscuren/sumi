@@ -22,6 +22,11 @@ pub mod chooser {
     pub const TERMINAL: u64 = 5;
     /// Panel-only invocation of the registered launcher. No binding changes.
     pub const SHOW_LAUNCHER: u64 = 6;
+    /// Shift+Enter in the active launcher. Request a reviewed terminal draft.
+    pub const ACCEPT_TERMINAL: u64 = 7;
+    /// Role.x for a chooser resizing its visible list within its fixed buffer.
+    /// Role.y is the visible height. Other overlay coordinates are unchanged.
+    pub const FIT_HEIGHT: u32 = u32::MAX;
 }
 
 pub const GEOMETRY: u8 = 1;

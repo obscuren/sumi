@@ -176,11 +176,17 @@ pub(super) fn steps<'a>(
         Monitor("sendkey d"),
         done("client frame 1 pid"),
         Monitor("sendkey t"),
-        done("covered=true"),
         Expect {
             tag: "windowtest",
             text: "wedged reader mapped",
         },
+        // Explicitly cover the first root with its cascaded peer.
+        Monitor("mouse_move 0 32"),
+        Monitor("mouse_button 1"),
+        Monitor("mouse_move -32 -32"),
+        Monitor("mouse_button 0"),
+        done("covered=true"),
+        Monitor("mouse_move 32 0"),
         Monitor("sendkey meta_l-esc"),
         Pause(180),
         Monitor("sendkey x"),
@@ -246,6 +252,10 @@ pub(super) fn steps<'a>(
         Pause(250),
         Monitor("sendkey meta_l-1"),
         Pause(180),
+        // Restore the starting point expected by the later consent click.
+        Monitor("mouse_move 100 120"),
+        Monitor("mouse_move 100 120"),
+        Monitor("mouse_move 100 120"),
     ]);
 }
 pub(super) fn check(paths: &[PathBuf; 4], size: image::Resolution) -> Result<(), String> {
@@ -263,14 +273,14 @@ pub(super) fn check(paths: &[PathBuf; 4], size: image::Resolution) -> Result<(),
             0 => at(156, 164) == desk && at(100, 108) == desk,
             1 => {
                 at(60, 80) == mark
-                    && at(w / 2 - 12, h - 15) == [94,94,90] // resize grip
- && at(w / 2 - 12, h - 20) == [38,38,36] // client mark above it
+                    && at(w / 2 - 12, h - 15) == [60, 105, 108]
+                    && at(w / 2 - 5, h - 5) == [36, 37, 33]
                     && at(w / 2 + 1, 60) == desk
             }
             2 => {
                 at(60, 80) == mark
                     && at(0, 0) == [36, 37, 33]
-                    && at(w - 8, h - 8) == [38, 38, 36]
+                    && at(w - 8, h - 8) == [60, 105, 108]
                     && at(w - 1, h - 1) == [36, 37, 33]
             }
             _ => at(156, 164) == mark && at(266, 240) == warm && at(60, 80) == desk,

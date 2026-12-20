@@ -297,8 +297,8 @@ mod application {
             (576, 104, Hit::Close),
             (577, 104, Hit::Title),
             (567, 396, Hit::Content),
-            (568, 396, Hit::Grip),
-            (583, 411, Hit::Grip),
+            (568, 396, Hit::Content),
+            (583, 411, Hit::Border),
             (583, 412, Hit::Desk),
         ] {
             assert_eq!(g.hit(x, y), want, "{x} {y}");

@@ -866,7 +866,12 @@ impl Client {
                     }) {
                         Ok(g) => {
                             s.configure(g)?;
-                            if s.focused {
+                            if s.focused
+                                && !matches!(
+                                    self.component,
+                                    Some(Component::Launcher | Component::Switcher)
+                                )
+                            {
                                 s.focused = false;
                                 s.focus(false)?
                             }
@@ -914,7 +919,8 @@ impl Client {
                             // Session verification can precede the launcher's
                             // initial scan. Mark registration, never keystrokes.
                             if s.timing.is_some() && self.component == Some(Component::Launcher) {
-                                let _ = sumi_rt::debug_write(self.log, "launcher shortcuts registered");
+                                let _ =
+                                    sumi_rt::debug_write(self.log, "launcher shortcuts registered");
                             }
                             Ok(None)
                         })
@@ -1417,6 +1423,9 @@ impl Client {
                     Ok(true) => {
                         let work = s.work.take().unwrap();
                         let p = s.state.pending.unwrap();
+                        if !s.mapped && s.restore.is_none() && self.initial_offset == (0, 0) {
+                            desk.cascade(layout, &mut s.state.geometry);
+                        }
                         let image = Image {
                             surface: s.state.id,
                             commit: p.commit,

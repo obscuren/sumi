@@ -312,8 +312,16 @@ fn launch(
             return Err(Error::Invalid);
         }
         let _ = debug_write(log, ready);
+        // The framed probe must survive the title drag into exact overlap
+        // and the subsequent reader timeout. The runner still requires
+        // windowd to retire the reader before this independent cleanup.
+        let lifetime = if mode == WEDGED {
+            5_000_000_000
+        } else {
+            3_000_000_000
+        };
         if !matches!(
-            port_wait(port, deadline_after(3_000_000_000)),
+            port_wait(port, deadline_after(lifetime)),
             Err(Error::TimedOut)
         ) {
             return Err(Error::Invalid);

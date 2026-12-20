@@ -798,7 +798,7 @@ fn private_tree_preserves_range_targets_clicked_row_and_rejects_stale_choices() 
     finish_io(&ui);
     scene.update(800, 600, 1).unwrap();
     assert_eq!(ui.model.borrow().buffer().text(), "b.txt");
-    assert_eq!(scene.window_title(), Some("b.txt — Sumi Edit"));
+    assert_eq!(scene.window_title(), Some("Sumi Edit — b.txt"));
     scene.invoke(Command::New).unwrap();
     scene.update(800, 600, 1).unwrap();
     scene.invoke(Command::Paste).unwrap();
@@ -892,29 +892,31 @@ fn captions_follow_the_shared_tab_and_edits_but_distinguish_views() {
     let (ui, mut first) = launch();
     let mut second = ui.extra(2);
     second.update(600, 400, 1).unwrap();
-    assert_eq!(first.window_title(), Some("Untitled — Sumi Edit"));
-    assert_eq!(second.window_title(), Some("View 2 · Untitled — Sumi Edit"));
+    assert_eq!(first.window_title(), Some("Sumi Edit — Untitled"));
+    assert_eq!(second.window_title(), Some("Sumi Edit — View 2 · Untitled"));
     second.commit_text("private contents");
     first.update(800, 600, 1).unwrap();
     second.update(600, 400, 1).unwrap();
-    assert_eq!(first.window_title(), Some("* Untitled — Sumi Edit"));
+    assert_eq!(first.window_title(), Some("Sumi Edit — * Untitled"));
     assert_eq!(
         second.window_title(),
-        Some("View 2 · * Untitled — Sumi Edit")
+        Some("Sumi Edit — View 2 · * Untitled")
     );
     first.invoke(Command::New).unwrap();
     second.update(600, 400, 1).unwrap();
-    assert_eq!(second.window_title(), Some("View 2 · Untitled — Sumi Edit"));
+    assert_eq!(second.window_title(), Some("Sumi Edit — View 2 · Untitled"));
 }
 
 #[test]
 fn captions_hide_parent_directories_and_bound_unicode_names() {
     assert_eq!(
         caption("private/folder/notes.txt", true, 1),
-        "* notes.txt — Sumi Edit"
+        "Sumi Edit — * notes.txt"
     );
     let title = caption(&format!("private/{}", "🦊".repeat(80)), true, 3);
-    assert!(title.len() <= 128 && title.ends_with("… — Sumi Edit"));
+    assert!(
+        title.len() <= 128 && title.starts_with("Sumi Edit — View 3 · * ") && title.ends_with('…')
+    );
 }
 
 #[test]

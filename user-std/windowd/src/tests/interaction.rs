@@ -273,7 +273,7 @@ fn desk_click_retires_focus_until_fresh_press() {
 }
 #[test]
 fn reset_cancels_every_grab() {
-    for (x, y) in [(0, 0), (228, 0), (236, 312), (0, 30)] {
+    for (x, y) in [(0, 0), (228, 0), (242, 318), (0, 30)] {
         let (mut d, l) = mapped();
         run(&mut d, &l, &[(REL, 0, x), (REL, 1, y), DOWN]);
         d.state(state(2, false)).unwrap();
@@ -297,8 +297,8 @@ fn unanswered_resize_clips_and_pads_while_seat_is_frozen() {
         &mut d,
         &l,
         &[
-            (REL, 0, 236),
-            (REL, 1, 312),
+            (REL, 0, 242),
+            (REL, 1, 318),
             DOWN,
             (REL, 0, 64),
             (REL, 1, 48),
@@ -374,4 +374,79 @@ fn pressing_exposed_content_raises_it_and_preserves_input_order() {
     assert!(
         matches!(b.1.actions.as_slice(),[Action::Focus(true),Action::Input(inputs)] if inputs.len()==3 && inputs[2].code==5)
     );
+}
+
+#[test]
+fn resize_preserves_the_opposite_edge_and_ignores_tangential_motion() {
+    for (x, y, dx, dy, dw, dh) in [
+        (97, 180, 10, 0, -10, 0),
+        (582, 180, 0, 0, 10, 0),
+        (200, 81, 0, 8, 0, -8),
+        (200, 410, 0, 0, 0, 8),
+        (97, 81, 10, 8, -10, -8),
+        (582, 81, 0, 8, 10, -8),
+        (97, 410, 10, 0, -10, 8),
+        (582, 410, 0, 0, 10, 8),
+    ] {
+        let (mut d, l) = mapped();
+        let (px, py) = d.pointer();
+        run(
+            &mut d,
+            &l,
+            &[
+                (REL, 0, x - px as i32),
+                (REL, 1, y - py as i32),
+                DOWN,
+                (REL, 0, 10),
+                (REL, 1, 8),
+                UP,
+            ],
+        );
+        let r = rect(&d);
+        assert_eq!(
+            (r.x, r.y, r.w as i32, r.h as i32),
+            (96 + dx, 80 + dy, 488 + dw, 332 + dh),
+            "{x} {y}"
+        );
+    }
+}
+
+#[test]
+fn seal_is_nine_pixels_square_on_the_focused_title_only() {
+    let (mut d, l) = mapped();
+    let r = rect(&d);
+    let mut px = vec![0; (l.stride * l.height) as usize];
+    for focused in [true, false] {
+        d.scene.as_mut().unwrap().focused = focused;
+        d.scene.unwrap().draw::<false>(
+            &l,
+            &mut px,
+            r,
+            &d.store,
+            #[cfg(feature = "desktop-tests")]
+            &[],
+        );
+        for y in 4..28 {
+            for x in 4..26 {
+                let pixel = px[((r.y + y) * l.stride + r.x + x) as usize];
+                assert_eq!(
+                    pixel == 0xb8432e,
+                    focused && (11..20).contains(&x) && (11..20).contains(&y)
+                );
+            }
+        }
+        let c = d
+            .scene
+            .unwrap()
+            .layers
+            .top()
+            .unwrap()
+            .image
+            .geometry
+            .content;
+        assert_eq!(
+            px[((c.y + c.h - 1) * l.stride + c.x + c.w - 1) as usize],
+            480 * 300 - 1
+        );
+    }
 }

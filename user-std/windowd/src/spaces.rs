@@ -643,3 +643,46 @@ impl Desk {
         }
     }
 }
+
+// Keep the full backing store in bounds, including rows hidden after filtering.
+pub(crate) fn chooser_y(launcher: bool, height: u32, buffer: u32, visible: u32) -> u32 {
+    let y = if launcher {
+        (height * 11 + 30) / 60
+    } else {
+        height.saturating_sub(visible) / 2
+    };
+    y.min(height.saturating_sub(buffer))
+}
+
+impl Desk {
+    /// Resolve at first publication so concurrently created roots see one another.
+    #[cfg(any(test, target_os = "sumi"))]
+    pub(crate) fn cascade(&self, l: &AttachedDesktop, g: &mut Geometry) {
+        if g.role != 0 || g.relative.is_some() || g.mode != NORMAL || g.bare {
+            return;
+        }
+        let base = g.outer();
+        let bottom = l.height.saturating_sub(self.spaces.bottom);
+        let y = base.y.min(bottom.saturating_sub(base.h));
+        g.content.y = y + 28;
+        let Some(scene) = self.scene.as_ref() else {
+            return;
+        };
+        for step in 0..=layers::CAPACITY as u32 {
+            let nx = base.x + step * 32;
+            let ny = (y + step * 32).min(bottom.saturating_sub(base.h));
+            if nx + base.w > l.width || ny + base.h > bottom {
+                break;
+            }
+            if !scene.layers.iter().any(|w| {
+                let other = w.image.geometry;
+                let b = other.outer();
+                other.role == 0 && other.relative.is_none() && b.x == nx && b.y == ny
+            }) {
+                g.content.x = nx + 4;
+                g.content.y = ny + 28;
+                break;
+            }
+        }
+    }
+}

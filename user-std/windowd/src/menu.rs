@@ -1,16 +1,28 @@
 //! Reserved recovery UI. It is rendered in the seat image and needs no
 //! client reply, window decorations, menu service or shell connection.
+use crate::caption::Caption;
 use sumi_proto::{screen::Rect, window::AttachedDesktop};
-use sumi_style::{FACE, INK, OUTLINE, Rgb, TITLE_ACTIVE, TITLE_ACTIVE_TEXT};
-const ITEMS: [(&str, u16); 7] = [
-    ("Restore      R", 0x15),
-    ("Minimise     N", 0x11),
-    ("Fullscreen   F", 9),
-    ("Close        C", 6),
-    ("Detach       X", 0x1b),
-    ("Maximise     M", 0x10),
-    ("To next workspace W", 0x1a),
+use sumi_style::{FACE, INK, INK_DIM, OUTLINE, Rgb, SELECTION, SELECTION_TEXT};
+const ITEMS: [(&str, u16, &str); 7] = [
+    ("Restore", 0x15, "R"),
+    ("Minimise", 0x11, "N"),
+    ("Fullscreen", 9, "F"),
+    ("Detach", 0x1b, "X"),
+    ("Maximise", 0x10, "M"),
+    ("To next workspace", 0x1a, "W"),
+    ("Close", 6, "C"),
 ];
+struct Labels {
+    heading: Caption,
+    rows: [(Caption, Caption); ITEMS.len()],
+}
+fn labels() -> &'static Labels {
+    static LABELS: std::sync::OnceLock<Labels> = std::sync::OnceLock::new();
+    LABELS.get_or_init(|| Labels {
+        heading: Caption::new("Window", 13),
+        rows: ITEMS.map(|(label, _, key)| (Caption::label(label), Caption::label(key))),
+    })
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Menu {
     pub id: u64,
@@ -85,39 +97,68 @@ impl Menu {
         })
     }
     pub fn color(self, x: u32, y: u32, b: Rect) -> Rgb {
-        use sumi_font::{CELL_H, CELL_W, glyph};
-        let (u, v) = ((x - b.x) as usize, (y - b.y) as usize);
-        if u == 0 || v == 0 || u + 1 == b.w as usize || v + 1 == b.h as usize {
+        let (u, v) = (x - b.x, y - b.y);
+        if u == 0 || v == 0 || u + 1 == b.w || v + 1 == b.h || v == 26 {
             return OUTLINE;
         }
-        let line = v.saturating_sub(1) / 26;
-        let active = line == self.selected + 1;
-        if v == 26 {
-            return OUTLINE;
-        }
-        let (fg, bg) = if line == 0 {
-            (INK, sumi_style::FACE_PRESSED)
-        } else if active {
-            (TITLE_ACTIVE_TEXT, TITLE_ACTIVE)
+        let line = (v - 1) / 26;
+        let active = line as usize == self.selected + 1;
+        let bg = if active {
+            SELECTION
+        } else if line == 0 {
+            sumi_style::FACE_PRESSED
         } else {
-            (INK, FACE)
+            FACE
         };
-        let text = if line == 0 {
-            "Window"
-        } else {
-            ITEMS.get(line - 1).map_or("", |i| i.0)
-        };
-        let py = ((v - 1) % 26).wrapping_sub(26usize.saturating_sub(CELL_H) / 2);
-        if u < 14 || py >= CELL_H {
+        let row = (v - 1) % 26;
+        if row == 0 || row == 25 {
             return bg;
         }
-        let col = u - 14;
-        let Some(c) = text.as_bytes().get(col / CELL_W) else {
+        let (caption, start, ink) = if line == 0 {
+            (&labels().heading, 13, INK)
+        } else {
+            let (label, key) = &labels().rows[line as usize - 1];
+            let right = b.w.saturating_sub(13 + key.width());
+            if u >= right {
+                (key, right, INK_DIM)
+            } else {
+                (label, 13, INK)
+            }
+        };
+        let fg = if active { SELECTION_TEXT } else { ink };
+        let Some(a) = caption.coverage(u.wrapping_sub(start), row + 3) else {
             return bg;
         };
-        let a = glyph(char::from(*c))[py * CELL_W + col % CELL_W] as u32;
         let mix =
             |a0: u8, b0: u8| ((u32::from(a0) * a + u32::from(b0) * (255 - a) + 127) / 255) as u8;
         Rgb(mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selection_retains_the_frame_and_shortcuts_share_a_right_edge() {
+        let b = Rect {
+            x: 0,
+            y: 0,
+            w: 202,
+            h: 210,
+        };
+        let mut menu = Menu {
+            id: 1,
+            selected: 0,
+            bounds: b,
+            pressed: None,
+        };
+        for i in 0..ITEMS.len() {
+            let y = 27 + i as u32 * 26;
+            assert_eq!(menu.point(5, y + 10), Some(i));
+            assert_eq!(menu.color(0, y + 10, b), OUTLINE);
+            assert_eq!(menu.color(5, y + 10, b), SELECTION);
+            assert!((y..y + 26).any(|v| (175..190).any(|u| menu.color(u, v, b) != SELECTION)));
+        }
+        assert_eq!(menu.choose(0x28), Some(6));
     }
 }
