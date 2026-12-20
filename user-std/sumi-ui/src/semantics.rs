@@ -66,7 +66,8 @@ fn collect(t: &Tree, surface: Surface) -> Result<Snapshot> {
         let role = match n.kind {
             Kind::Dialog => Role::Dialog,
             Kind::Label => Role::Text,
-            Kind::Button => Role::Button,
+            Kind::Button | Kind::Checkbox | Kind::Radio | Kind::MenuItem => Role::Button,
+            Kind::Status(_) | Kind::Progress => Role::Text,
             Kind::Field => Role::Field,
             Kind::Secret => Role::Secret,
             Kind::List => Role::List,

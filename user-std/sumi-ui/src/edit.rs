@@ -28,6 +28,34 @@ pub(super) struct Display {
     pub caret: usize,
     pub range: Range<usize>,
     pub composing: bool,
+    masked: bool,
+}
+impl Display {
+    // At most LIMIT graphemes can become three-byte bullets. Split only
+    // masked text, at an even cell count so 2x scaling rounds exactly.
+    pub(super) fn runs(&self) -> impl Iterator<Item = &str> {
+        const SPLIT: usize = LIMIT / 2 * "•".len();
+        const {
+            assert!(SPLIT <= sumi_gfx::text::MAX_LINE);
+        }
+        let split = if self.masked {
+            self.text.len().min(SPLIT)
+        } else {
+            self.text.len()
+        };
+        let (first, last) = self.text.split_at(split);
+        [first, last].into_iter().filter(|s| !s.is_empty())
+    }
+    pub(super) fn width(&self, end: usize, s: &Snapshot, scale: u8) -> Result<i32, Error> {
+        use sumi_gfx::text::{Face, layout};
+        let (text, count) = if self.masked {
+            ("•", end / "•".len())
+        } else {
+            (&self.text[..end], 1)
+        };
+        let line = layout(text, Face::Mono, s.theme.mono_size, scale).map_err(|_| Error::Text)?;
+        Ok((line.width() * count as u32).div_ceil(scale as u32) as i32)
+    }
 }
 fn boundary(text: &str, at: usize) -> usize {
     text.grapheme_indices(true)
@@ -119,13 +147,17 @@ impl Field {
             let offset = |i| text[..i].graphemes(true).count();
             range = offset(range.start)..offset(range.end);
             caret = offset(caret);
-            text = "*".repeat(text.graphemes(true).count().max(range.end).max(caret));
+            text = "•".repeat(text.graphemes(true).count().max(range.end).max(caret));
+            // Display offsets index UTF-8 bytes, while one bullet covers one grapheme.
+            range = range.start * "•".len()..range.end * "•".len();
+            caret *= "•".len();
         }
         Display {
             text,
             caret,
             range,
             composing,
+            masked: secret,
         }
     }
 }
@@ -191,6 +223,15 @@ impl Tree {
             .focus
             .filter(|id| self.active(*id) && self.nodes[id].focusable());
     }
+    /// Reconcile a keyed password control within the same document. No
+    /// value is exposed to the general binding, history or clipboard APIs.
+    pub fn retain_secret(&mut self, old: &Self, id: Id) {
+        if let Some(prev) = old.nodes.get(&id).filter(|n| n.kind == Kind::Secret)
+            && let Some(n) = self.nodes.get_mut(&id).filter(|n| n.kind == Kind::Secret)
+        {
+            n.field = prev.field.clone();
+        }
+    }
     pub fn set_value(&mut self, id: Id, text: &str) -> Result<(), Error> {
         let node = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
         if !matches!(node.kind, Kind::Field | Kind::Secret) {
@@ -218,15 +259,7 @@ impl Tree {
         let d = n.field.display(n.kind == Kind::Secret);
         let gap = s.theme.spacing as i32;
         let scale = self.snapshot?.2;
-        let w = sumi_gfx::text::layout(
-            &d.text[..d.caret],
-            sumi_gfx::text::Face::Ui,
-            s.theme.ui_size,
-            scale,
-        )
-        .ok()?
-        .width()
-        .div_ceil(scale as u32);
+        let w = d.width(d.caret, s, scale).ok()? as u32;
         Some(n.rect.x + gap + w.min(n.rect.w.saturating_sub(2 * gap as u32 + 1)) as i32)
     }
     /// Secondary clicks inside a selection leave the range intact.
@@ -237,7 +270,6 @@ impl Tree {
         keep_selection: bool,
         s: &Snapshot,
     ) -> Result<(), Error> {
-        use sumi_gfx::text::{Face, layout};
         self.focus(id)?;
         let scale = self.snapshot.ok_or(Error::Invalid)?.2;
         let n = self.nodes.get_mut(&id).unwrap();
@@ -248,11 +280,7 @@ impl Tree {
         f.composition.clear();
         let secret = n.kind == Kind::Secret;
         let d = f.display(secret);
-        let width = |end: usize| {
-            layout(&d.text[..end], Face::Ui, s.theme.ui_size, scale)
-                .map(|l| l.width().div_ceil(scale as u32) as i32)
-                .map_err(|_| Error::Text)
-        };
+        let width = |end| d.width(end, s, scale);
         let gap = s.theme.spacing as i32;
         let left = n.rect.x + gap
             - (width(d.caret)? + 1 - n.rect.w.saturating_sub(2 * gap as u32) as i32).max(0);
@@ -262,7 +290,7 @@ impl Tree {
         }
         let mut stops: Vec<_> = f.text.grapheme_indices(true).map(|(i, _)| i).collect();
         stops.push(f.text.len());
-        let at = |i: usize| width(if secret { i } else { stops[i] });
+        let at = |i: usize| width(if secret { i * "•".len() } else { stops[i] });
         let (mut lo, mut hi) = (0, stops.len() - 1);
         while lo < hi {
             let mid = (lo + hi) / 2;

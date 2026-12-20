@@ -1,5 +1,5 @@
 //! One isolated desktop-test trigger. Only the controller has the node.
-//! It can start a review, never supply an answer or impersonate the user.
+//! It can start the gallery panel or a review, never supply an answer or impersonate the user.
 use super::*;
 use sumi_proto::{NOT_FOUND, Status, app::consent::*, dir, kind};
 use sumi_rt::{
@@ -48,10 +48,27 @@ pub(super) fn wait_for_reset(outgoing: Handle) -> Result<(), String> {
     }
     Ok(())
 }
-pub(super) fn exercise(view: Handle, log: Handle, outgoing: Handle) -> Result<(), String> {
+pub(super) fn exercise(
+    view: Handle,
+    log: Handle,
+    outgoing: Handle,
+    parent: Handle,
+) -> Result<(), String> {
     let port = own(port_create().map_err(err)?);
     let mut server = Server::new(raw(&port), outgoing).map_err(err)?;
     let mut trigger = Trigger::default();
+    let mut next = || -> Result<(), String> {
+        while !trigger.start {
+            let p = port_wait(raw(&port), WAIT_FOREVER).map_err(err)?;
+            server.dispatch(&p, &mut trigger);
+        }
+        trigger.start = false;
+        Ok(())
+    };
+    // Only the fixture issuer holds panel admission. Start the regular
+    // panel for the gallery and release it before the first consent sheet.
+    next()?;
+    editor::gallery_panel(log, view, parent, &mut next)?;
     let mut nonce = [0; 8];
     sumi_rt::random_get(&mut nonce).map_err(err)?;
     let session = u64::from_le_bytes(nonce).max(1);
@@ -59,11 +76,9 @@ pub(super) fn exercise(view: Handle, log: Handle, outgoing: Handle) -> Result<()
         .into_iter()
         .enumerate()
     {
-        while !trigger.start {
-            let p = port_wait(raw(&port), WAIT_FOREVER).map_err(err)?;
-            server.dispatch(&p, &mut trigger);
+        if i != 0 {
+            next()?;
         }
-        trigger.start = false;
         let q = Review {
             token: Token {
                 session,
@@ -80,9 +95,5 @@ pub(super) fn exercise(view: Handle, log: Handle, outgoing: Handle) -> Result<()
         require(choice == expected)?;
         let _ = debug_format(log, format_args!("protected review {choice:?}"));
     }
-    while !trigger.start {
-        let p = port_wait(raw(&port), WAIT_FOREVER).map_err(err)?;
-        server.dispatch(&p, &mut trigger);
-    }
-    Ok(())
+    next()
 }

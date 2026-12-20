@@ -79,6 +79,10 @@ pub(crate) struct Action {
 }
 pub struct View {
     pub(crate) window_title: Option<String>,
+    pub(crate) checked: bool,
+    pub(crate) default_button: bool,
+    pub(crate) latched: bool,
+    pub(crate) progress: u8,
     pub(crate) kind: Kind,
     pub(crate) label: String,
     pub(crate) key: Option<Id>,
@@ -122,6 +126,10 @@ impl View {
     fn new(kind: Kind) -> Self {
         Self {
             kind,
+            checked: false,
+            default_button: false,
+            latched: false,
+            progress: 0,
             window_title: None,
             label: String::new(),
             key: None,
@@ -149,6 +157,14 @@ impl View {
             selected: None,
             tab: None,
         }
+    }
+    pub fn default_button(mut self, value: bool) -> Self {
+        self.default_button = value;
+        self
+    }
+    pub fn pressed(mut self, value: bool) -> Self {
+        self.latched = value;
+        self
     }
     pub fn key(mut self, id: Id) -> Self {
         self.key = Some(id);
@@ -344,6 +360,51 @@ macro_rules! container {
         }
     };
 }
+container!(MenuBar, Kind::MenuBar);
+impl MenuBar {
+    pub fn item(label: impl Into<String>, build: impl FnOnce(Menu) -> Menu) -> View {
+        let mut v = Button::menu(label, build);
+        v.kind = Kind::MenuItem;
+        v
+    }
+}
+pub struct Password;
+#[allow(clippy::new_ret_no_self)]
+impl Password {
+    /// Use a stable key so changing the view cannot reassign a password by position.
+    pub fn new(key: Id, label: impl Into<String>) -> View {
+        View::new(Kind::Secret).label(label).key(key)
+    }
+}
+pub struct Checkbox;
+#[allow(clippy::new_ret_no_self)]
+impl Checkbox {
+    pub fn new(label: impl Into<String>, state: Binding<bool>) -> View {
+        let mut v = View::new(Kind::Checkbox).label(label);
+        v.checked = state.get();
+        v.click = Some(Box::new(move || state.set(!state.get())));
+        v
+    }
+}
+pub struct Radio;
+#[allow(clippy::new_ret_no_self)]
+impl Radio {
+    pub fn new(label: impl Into<String>, choice: Id, group: Binding<Id>) -> View {
+        let mut v = View::new(Kind::Radio).label(label);
+        v.checked = group.get() == choice;
+        v.click = Some(Box::new(move || group.set(choice)));
+        v
+    }
+}
+pub struct Progress;
+#[allow(clippy::new_ret_no_self)]
+impl Progress {
+    pub fn new(percent: u8) -> View {
+        let mut v = View::new(Kind::Progress);
+        v.progress = percent;
+        v
+    }
+}
 container!(Column, Kind::Column);
 container!(Row, Kind::Row);
 container!(Scroll, Kind::Scroll);
@@ -357,6 +418,9 @@ pub struct FileTree;
 pub struct Tab;
 #[allow(clippy::new_ret_no_self)]
 impl Text {
+    pub fn status(label: impl Into<String>, status: Status) -> View {
+        View::new(Kind::Status(status)).label(label)
+    }
     pub fn new(text: impl Into<String>) -> View {
         View::new(Kind::Label).label(text)
     }

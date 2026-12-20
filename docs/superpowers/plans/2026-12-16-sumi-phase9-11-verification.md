@@ -1429,3 +1429,61 @@ The HD login runs use the expanded budget (`target/k3login/expanded-*.log`).
 The focused host checks covered xtask desktop and image budgets, the
 window protocol, windowd, windowtest, shell, terminal, Suzuri, Edit and
 Fude. The real editor bundle generator was ignored in the host suite.
+
+### K4 toolkit and gallery
+
+V09-1–4 and V09-6 cover Kami and its underlying control tree. The
+greeter already uses Mono values and a proportional label in
+`dispd/src/paint.rs` and masks with bullets in `login.rs`. The control
+tree masks each grapheme and splits long runs so a 4,096-byte field
+still renders within the existing 8,192-byte line limit. The grey
+focus outline replaces the seal colour. Status words use the existing
+contrast-adjusted colours from sumi-style.
+
+V09-5 adds IBM Plex Sans Arabic and a GNU Unifont subset with the
+licenses in `assets/fonts/`. The simple renderer does not provide
+Arabic contextual shaping. The subset covers U+3000–30FF, U+4E00–9FFF
+and U+AC00–D7A3. Primary-only captions and shell labels retain their
+existing opt-out. Early ARM login measured 3,114 frames at lock with
+the tables linked into four processes that used only the primary
+faces. Only fallback-capable layout now references the tables. The
+2,048-frame limit is unchanged.
+
+V09-7–8 and the gallery portion of V06-8 use windowtest's gallery
+above the real bar. The issuer starts the panel and releases it
+before consent. The client receives no panel authority. Initial sizes
+honour negotiated policy limits. Legacy clients keep the 800 × 600
+cap. A 1,104 × 640 surface fits the complete theme sheet, and 2×
+uses a two-column palette with controls on the W page. Compare
+`gallery.png`, `gallery-nl.png`, `gallery-2x.png`, `controls.png` and
+`controls-2x.png` with mockup 09. The fixture retains the illustration,
+cursor samples, translated controls and list tests. The walkthrough
+checks bar pixels, tabs past a disabled button, toggles the checkbox,
+selects the radio button and exercises the translated secret control.
+
+Host commands included
+
+```sh
+cargo test --manifest-path user-std/Cargo.toml -p kami -p sumi-ui -p windowd -p windowtest -p sumi-shell -p sumi-gfx -p dispd -p appd
+cargo clippy --manifest-path user-std/Cargo.toml -p kami -p sumi-ui -p sumi-gfx -p windowd -p windowtest --lib --tests -- -D warnings
+cargo test --manifest-path apps/Edit/Cargo.toml
+cargo test -p xtask --lib desktop
+cargo test -p xtask --lib image::tests::desktop_editor_bundles -- --ignored
+```
+
+The first command passed 615 tests with two dispd capture generators
+ignored. Edit passed 40 tests. The real bundle check built Edit for
+both guest architectures. Strict Clippy passed. See `target/k4/`.
+
+Use the same eight guest commands as K3. Local screenshot and run logs
+are under `target/k4verify/`, with `-hd` on the large capture folders.
+The graphical login logs are under `target/k4login/` in
+`fixed-aarch64-small`, `fixed-aarch64-large`, `fixed-x86_64-small` and
+`x86_64-large`. The latter build picked up the fix while queued.
+The second session at lock used 1,867 and 1,887 frames on ARM.
+The x86_64 HD reading of 1,959 frames is above the existing 1,920
+warning threshold and below the 2,048 limit. It was 1,951 for K3.
+See `target/k4login/mask/` for the greeter comparison.
+The small x86_64 reading increased from 1,931 to 1,939, also in the
+warning range. All four login runs passed. Keep the memory warning,
+primary-only coverage, typography and 2× reflow on the K5 checklist.

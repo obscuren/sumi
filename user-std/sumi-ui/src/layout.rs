@@ -12,7 +12,7 @@ fn clip(parent: Rect, r: Rect) -> Rect {
 }
 fn axis(kind: Kind, count: usize) -> (usize, usize) {
     let cols = match kind {
-        Kind::Row | Kind::Split(_) => count,
+        Kind::MenuBar | Kind::Row | Kind::Split(_) => count,
         Kind::Grid(c) => c as usize,
         _ => 1,
     }
@@ -81,12 +81,21 @@ impl Tree {
                 size.h = size.h.max(total(&t.rows, gap)).min(MAX_SIZE);
             }
         } else if n.kind != Kind::Canvas {
-            let l = text::layout(&n.label, Face::Ui, s.theme.ui_size, scale)
-                .map_err(|_| Error::Text)?;
+            let (face, px) = if matches!(n.kind, Kind::Field | Kind::Secret) {
+                (Face::Mono, s.theme.mono_size)
+            } else {
+                (Face::Ui, s.theme.ui_size)
+            };
+            let l = text::layout(&n.label, face, px, scale).map_err(|_| Error::Text)?;
             let w = l.width().div_ceil(scale as u32);
             let h = l.height().div_ceil(scale as u32);
             let padding = if n.kind == Kind::Label { 0 } else { gap };
-            size.w = size.w.max(w + 4 * padding).min(MAX_SIZE);
+            let extra = if matches!(n.kind, Kind::Checkbox | Kind::Radio) {
+                18
+            } else {
+                0
+            };
+            size.w = size.w.max(w + extra + 4 * padding).min(MAX_SIZE);
             size.h = size.h.max(h + 2 * padding).min(MAX_SIZE);
         }
         if matches!(n.kind, Kind::Menu | Kind::List) {
@@ -186,7 +195,7 @@ impl Tree {
             }
             distribute(&mut tracks.cols, &tracks.cx, r.w, gap);
         }
-        if tracks.rows.len() == 1 && matches!(kind, Kind::Row | Kind::Split(_)) {
+        if tracks.rows.len() == 1 && matches!(kind, Kind::MenuBar | Kind::Row | Kind::Split(_)) {
             tracks.rows[0] = tracks.rows[0].max(r.h)
         }
         distribute(&mut tracks.rows, &tracks.cy, r.h, gap);
@@ -203,7 +212,23 @@ impl Tree {
                 } else {
                     r.x + dx
                 };
-                self.arrange(child, Rect::new(x, y, w, h), area, gap, rtl);
+                let n = &self.nodes[&child];
+                let ch = if kind == Kind::Row
+                    && matches!(
+                        n.kind,
+                        Kind::Button | Kind::Checkbox | Kind::Radio | Kind::Progress
+                    ) {
+                    h.min(n.preferred.h)
+                } else {
+                    h
+                };
+                self.arrange(
+                    child,
+                    Rect::new(x, y + ((h - ch) / 2) as i32, w, ch),
+                    area,
+                    gap,
+                    rtl,
+                );
                 dx += (w + gap) as i32;
             }
             y += (h + gap) as i32;

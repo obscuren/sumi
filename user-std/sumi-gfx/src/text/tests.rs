@@ -58,10 +58,11 @@ fn same_face_advance_includes_kerning_and_fallback_uses_its_own_mask() {
         .unwrap();
     let line = layout(&ch.to_string(), Face::Ui, 19, 1).unwrap();
     assert_eq!(line.missing(), 0);
-    assert_eq!(line.glyphs[0].key.face, Face::Mono);
+    assert_eq!(line.glyphs[0].key.face, Source::Primary(Face::Mono));
     let primary = layout_primary(&ch.to_string(), Face::Ui, 19, 1).unwrap();
     assert_eq!(primary.missing(), 1);
-    assert_eq!(primary.glyphs[0].key.face, Face::Ui);
+    assert!(primary.resources.is_none());
+    assert_eq!(primary.glyphs[0].key.face, Source::Primary(Face::Ui));
 }
 #[test]
 fn keyboard_accents_have_identical_masks_but_keep_their_source_offsets() {
@@ -80,7 +81,7 @@ fn keyboard_accents_have_identical_masks_but_keep_their_source_offsets() {
 fn truncation_only_at_complete_graphemes() {
     let s = "e\u{301}🌿日本";
     let l = layout(s, Face::Ui, 13, 1).unwrap();
-    assert_eq!(l.missing(), 3);
+    assert_eq!(l.missing(), 1);
     for w in 0..=l.width() {
         let n = l.prefix(w);
         assert!(matches!(n, 0 | 3 | 7 | 10 | 13));
@@ -126,5 +127,46 @@ fn pressure_is_bounded_even_when_font_size_changes() {
             .unwrap();
         let (n, bytes) = cache.usage();
         assert!(n <= MAX_GLYPHS && bytes <= MAX_BYTES);
+    }
+}
+
+#[test]
+fn fallback_masks_work_at_both_scales_and_respect_primary_only() {
+    let mut cache = Text::default();
+    for scale in [1, 2] {
+        for face in [Face::Ui, Face::Title, Face::Mono] {
+            for s in ["中", "日", "あ", "カ", "한", "ع", "ب"] {
+                let line = layout(s, face, 13, scale).unwrap();
+                assert_eq!(line.missing(), 0, "{s}");
+                assert_eq!(layout_primary(s, face, 13, scale).unwrap().missing(), 1);
+                let glyph = &line.glyphs[0];
+                assert!(
+                    cache
+                        .coverage(glyph, line.resources)
+                        .unwrap()
+                        .iter()
+                        .any(|&v| v > 0)
+                );
+                if face == Face::Mono {
+                    assert_eq!(line.width(), layout("M", face, 13, scale).unwrap().width());
+                    assert!(glyph.w as u32 <= line.width());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn arabic_fallback_stays_in_its_mono_cell() {
+    for size in 8..=40 {
+        for c in 'ء'..='ي' {
+            let line = layout(&c.to_string(), Face::Mono, size, 1).unwrap();
+            for glyph in &line.glyphs {
+                assert!(
+                    glyph.x >= 0 && glyph.x as usize + glyph.w <= line.width() as usize,
+                    "{c} {size}"
+                );
+            }
+        }
     }
 }

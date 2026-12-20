@@ -1009,6 +1009,7 @@ version = "0.1.0"
 dependencies = [
  "sumi-exchange",
  "sumi-gfx",
+ "sumi-style",
  "unicode-segmentation",
 ]
 
@@ -1216,10 +1217,12 @@ dependencies = [
  "sumi-abi",
  "sumi-app",
  "sumi-exchange",
+ "sumi-font",
  "sumi-gfx",
  "sumi-proto",
  "sumi-rt",
  "sumi-shell",
+ "sumi-style",
  "sumi-ui",
  "sumi-window",
 ]

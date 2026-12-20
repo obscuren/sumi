@@ -2,6 +2,8 @@
 //! commit have distinct lifetimes. No kernel objects in the transition rules.
 use sumi_proto::{BAD_MESSAGE, BUSY, NO_SPACE, NOT_FOUND, Status, screen::Rect, window::*};
 
+pub(crate) const MAX_PANEL_HEIGHT: u32 = 96;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
     pub content: Rect,
@@ -29,12 +31,29 @@ pub enum Hit {
 
 impl Geometry {
     pub fn new(screen: (u32, u32), width: u32, height: u32) -> Result<Self, Status> {
+        Self::initial(screen, width, height, 0)
+    }
+    pub(crate) fn initial(
+        screen: (u32, u32),
+        width: u32,
+        height: u32,
+        features: u64,
+    ) -> Result<Self, Status> {
         let (w, h) = screen;
         if w < 168 || h < 132 {
             return Err(NO_SPACE);
         }
-        let cw = width.clamp(160, 800.min(w - 8));
-        let ch = height.clamp(100, 600.min(h - 32));
+        let (mw, mh) = image_limit(features);
+        // Initial creation can precede panel admission. Reserve its maximum
+        // height on policy desktops. Cascade applies the actual bottom edge
+        // at publication. Legacy and child geometry keep the original caps.
+        let margin = if features & FEATURE_POLICY != 0 {
+            MAX_PANEL_HEIGHT.min(h - 132)
+        } else {
+            0
+        };
+        let cw = width.clamp(160, mw.min(w - 8));
+        let ch = height.clamp(100, mh.min(h - 32 - margin));
         Ok(Self {
             mode: NORMAL,
             mask: Mask::default(),

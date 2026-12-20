@@ -10,6 +10,8 @@ kami = { path = "../kami" }
 sumi-shell = { path = "../sumi-shell" }
 sumi-exchange = { path = "../sumi-exchange" }
 sumi-ui = { path = "../sumi-ui" }
+sumi-style = { path = "../../crates/sumi-style" }
+sumi-font = { path = "../../crates/sumi-font" }
 sumi-gfx = { path = "../sumi-gfx" }
 sumi-app = { path = "../sumi-app" }
 sumi-window = { path = "../sumi-window", features = ["transfer-tests"] }

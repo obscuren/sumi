@@ -79,7 +79,8 @@ impl TextMode {
         if scene.popup.is_some() {
             Self::Menu
         } else if scene.focused().is_some_and(|id| {
-            scene.tree.value(id).is_some() || scene.controls.views[&id].text_handler.is_some()
+            matches!(scene.controls.views[&id].kind, Kind::Field | Kind::Secret)
+                || scene.controls.views[&id].text_handler.is_some()
         }) {
             Self::Responder
         } else {
@@ -344,7 +345,12 @@ impl Scene {
                 self.tree.traverse(shift);
             }
             0x28 | 0x2c if !repeat => {
-                if let Some(action) = self
+                if self
+                    .focused()
+                    .is_some_and(|id| self.controls.views[&id].kind == Kind::MenuItem)
+                {
+                    self.keyboard_menu();
+                } else if let Some(action) = self
                     .focused()
                     .and_then(|id| self.controls.views.get(&id)?.click.as_ref())
                 {

@@ -365,6 +365,56 @@ fn stop_component((mut t, lease): (Task, Lease)) -> Check<()> {
     lease.release(until()).map_err(err)?;
     Ok(())
 }
+fn expect_panel(log: Handle, t: &mut Task, expected: [u8; 4], msg: &str) -> Check<()> {
+    use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read};
+    let h = raw(&t.h);
+    let deadline = deadline_after(125_000_000_000);
+    loop {
+        wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline).map_err(err)?;
+        let mut info = MsgInfo::default();
+        let mut data = [0; 4];
+        channel_read(h, &mut data, &mut [], &mut info).map_err(|why| {
+            let _ = wait_one(
+                Handle(t.child.process()),
+                SIG_EXITED,
+                deadline_after(50_000_000),
+            );
+            format!(
+                "receive pid={} {why:?} exit={:?}",
+                t.owner.pid,
+                t.child.try_wait()
+            )
+        })?;
+        require(info.bytes == 4 && Owner::from(&info.stamp) == t.owner)?;
+        let usage = sumi_rt::job_usage(raw(&t._guard.0)).map_err(err)?;
+        let _ = debug_format(
+            log,
+            format_args!(
+                "bar pid={} state={data:?} frames={}",
+                t.owner.pid, usage.frames
+            ),
+        );
+        if data == expected {
+            let _ = debug_write(log, msg);
+            return Ok(());
+        }
+        if clock_get() >= deadline {
+            return Err("bar state timeout".into());
+        }
+    }
+}
+pub(super) fn gallery_panel(
+    log: Handle,
+    view: Handle,
+    parent: Handle,
+    wait: impl FnOnce() -> Check<()>,
+) -> Check<()> {
+    let mut panel = start_panel(view, parent)?;
+    expect_panel(log, &mut panel.0, [1, 0, 0, 0], "gallery panel ready")?;
+    wait()?;
+    stop_component(panel)
+}
+
 // The fixture can observe completed frames, never render a client's
 // content. Require each report from the exact process just launched.
 pub(super) fn bar(log: Handle, view: Handle, parent: Handle) -> Check<()> {
@@ -372,43 +422,7 @@ pub(super) fn bar(log: Handle, view: Handle, parent: Handle) -> Check<()> {
     use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read};
     let start = || start_panel(view, parent);
     let stop = stop_component;
-    let expect = |t: &mut Task, expected: [u8; 4], msg: &str| -> Check<()> {
-        let h = raw(&t.h);
-        let deadline = deadline_after(125_000_000_000);
-        loop {
-            wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline).map_err(err)?;
-            let mut info = MsgInfo::default();
-            let mut data = [0; 4];
-            channel_read(h, &mut data, &mut [], &mut info).map_err(|why| {
-                let _ = wait_one(
-                    Handle(t.child.process()),
-                    SIG_EXITED,
-                    deadline_after(50_000_000),
-                );
-                format!(
-                    "receive pid={} {why:?} exit={:?}",
-                    t.owner.pid,
-                    t.child.try_wait()
-                )
-            })?;
-            require(info.bytes == 4 && Owner::from(&info.stamp) == t.owner)?;
-            let usage = sumi_rt::job_usage(raw(&t._guard.0)).map_err(err)?;
-            let _ = debug_format(
-                log,
-                format_args!(
-                    "bar pid={} state={data:?} frames={}",
-                    t.owner.pid, usage.frames
-                ),
-            );
-            if data == expected {
-                let _ = debug_write(log, msg);
-                return Ok(());
-            }
-            if clock_get() >= deadline {
-                return Err("bar state timeout".into());
-            }
-        }
-    };
+    let expect = |t: &mut Task, expected, msg: &str| expect_panel(log, t, expected, msg);
     let mut first = start()?;
     expect(&mut first.0, [1, 0, 0, 0], "bar ready on empty desktop")?;
     expect(&mut first.0, [1, 1, 1, 0], "bar observed first application")?;

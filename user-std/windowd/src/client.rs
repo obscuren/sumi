@@ -671,7 +671,7 @@ impl Client {
                 let mut g = if let Some(profile) = self.component {
                     crate::budget::initial(profile, (l.width, l.height), (req.width, req.height))?
                 } else {
-                    Geometry::new((l.width, l.height), req.width, req.height)?
+                    Geometry::initial((l.width, l.height), req.width, req.height, self.features)?
                 };
                 g.policy = self.features & FEATURE_POLICY != 0;
                 if self.component.is_none() {

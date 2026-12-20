@@ -496,7 +496,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
         return Ok(());
     }
     let _ = debug_write(log, "bundle replacement and both entry points passed");
-    trigger::exercise(view, log, outgoing)?;
+    trigger::exercise(view, log, outgoing, parent)?;
     for _ in 0..2 {
         issuer_test(log, view, raw(&root), parent, "Snow.app", false, None)?;
     }

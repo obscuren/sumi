@@ -38,210 +38,336 @@ pub fn draw(
         })
         .map_err(|_| ())
     };
-    if w < 325 || h < 218 {
+    if w < 540 || h < 317 {
         return label(
             &mut c,
             6,
             6,
             w.saturating_sub(12),
-            "Drawing gallery",
+            "Enlarge the window or press 1 for normal size",
             Face::Title,
             t.ui_size,
             ink,
         );
     }
-    let table = [
-        ("en", "title", "Drawing gallery"),
-        ("nl", "title", "Tekenvoorbeelden"),
-        ("en", "sample", "Type and colour"),
-        ("nl", "sample", "Lettertypes en kleuren"),
-        (
-            "en",
-            "size",
-            "A long label adapts to the available space without splitting characters",
-        ),
-        (
-            "nl",
-            "size",
-            "Een veel langer vertaald label past zich aan de beschikbare ruimte aan",
-        ),
-    ];
-    let compact = w < 570 || h < 360;
+    use sumi_style as style;
+    let compact = scale == 2 || w < 1080 || h < 632;
     let pad = if compact { 12 } else { 24 };
-    let iw = w - 2 * pad;
-    let p = pad as i32;
-    let right = (w - pad) as i32;
-    let top = if compact { 50 } else { 76 };
-    let bottom = h as i32 - if compact { 44 } else { 68 };
-    let frame = Rect::new(p, top, iw, (bottom - top) as u32);
-    c.fill(frame, paper);
-    c.bevel(frame, rgb(t.shadow), rgb(t.light));
-    c.fill(Rect::new(p, p, 24, 24), accent);
-    for (a, b) in [(5, 10), (10, 18), (15, 13)] {
-        c.fill(Rect::new(p + 5, p + a, b, 2), paper);
-    }
+    c.fill(Rect::new(pad, pad, 20, 20), accent);
+    let title = locale.text(
+        "title",
+        &[
+            ("en", "title", "Theme “Sumi” — the default"),
+            ("nl", "title", "Thema “Sumi” — aangepast"),
+        ],
+    );
     label(
         &mut c,
-        p + 34,
-        p - 2,
-        iw - 108,
-        locale.text("title", &table),
+        pad + 30,
+        pad - 4,
+        w - 130,
+        title,
         Face::Title,
-        if compact { 17 } else { 21 },
+        if compact { 18 } else { 22 },
         ink,
     )?;
     label(
         &mut c,
-        right - 56,
-        p + 3,
-        56,
-        &format!(
-            "{scale}×  {}",
-            locale.tag().split('-').next().unwrap_or("en")
-        ),
+        w as i32 - 88,
+        pad,
+        84,
+        &format!("{scale}×  {}", locale.tag()),
         Face::Mono,
         12,
         ink,
     )?;
-    let inset = if compact { 12 } else { 24 };
-    let x = p + inset;
-    let width = if compact { iw - 24 } else { iw / 2 - 36 };
-    let y = top + inset;
-    label(
-        &mut c,
-        x,
-        y,
-        width,
-        locale.text("sample", &table),
-        Face::Title,
-        t.ui_size,
-        accent,
-    )?;
-    label(
-        &mut c,
-        x,
-        y + if compact { 22 } else { 38 },
-        width,
-        "Sumi Aa 0123",
-        Face::Ui,
-        if compact { 24 } else { 36 },
-        ink,
-    )?;
-    label(
-        &mut c,
-        x,
-        y + if compact { 56 } else { 96 },
-        width,
-        locale.text("size", &table),
-        Face::Ui,
-        t.ui_size,
-        ink,
-    )?;
-    if !compact {
+    let roles = [
+        ("desk", t.desk),
+        ("desk_text", style::DESK_TEXT),
+        ("face", t.face),
+        ("face_pressed", t.pressed),
+        ("bevel_light", t.light),
+        ("bevel_shadow", t.shadow),
+        ("outline", t.outline),
+        ("title_active", t.title),
+        ("title_active_text", t.title_text),
+        ("title_inactive", t.inactive),
+        ("title_inactive_text", t.inactive_text),
+        ("paper", t.paper),
+        ("ink", t.ink),
+        ("ink_dim", style::INK_DIM),
+        ("selection", style::SELECTION),
+        ("selection_text", style::SELECTION_TEXT),
+        ("seal", t.seal),
+        ("ok", style::STATUS_OK),
+        ("warn", style::STATUS_WARN),
+        ("error", style::STATUS_ERROR),
+        ("term_bg", style::TERM_BG),
+        ("term_fg", style::TERM_FG),
+        ("term_cursor", style::TERM_CURSOR),
+        ("term_selection", style::TERM_SELECTION),
+    ];
+    let (top, step, rows, swatch, size) = if compact {
+        (44, 18, 12, 17, 10)
+    } else {
+        (72, 21, 24, 34, 13)
+    };
+    for (i, (name, color)) in roles.into_iter().enumerate() {
+        let x = pad + (i as i32 / rows) * 189;
+        let y = top + (i as i32 % rows) * step;
+        let r = Rect::new(x, y, swatch, (step - 3) as u32);
+        c.fill(r, rgb(color));
+        c.outline(r, rgb(t.outline));
         label(
             &mut c,
-            x,
-            y + 132,
-            width,
-            "Café   Élan   fi   e\u{301}   日本語",
-            Face::Ui,
-            18,
-            ink,
-        )?;
-        label(
-            &mut c,
-            x,
-            y + 168,
-            width,
-            &format!(
-                "{}   {}   {}",
-                locale.number(123456),
-                locale.date(2026, 12, 15).ok_or(())?,
-                locale.time(16, 35).ok_or(())?
-            ),
+            x + swatch as i32 + 5,
+            y,
+            if compact { 116 } else { 170 },
+            name,
             Face::Mono,
-            t.mono_size,
+            size,
             ink,
         )?;
-        let ax = (w / 2) as i32 + 12;
-        let aw = right - ax - 22;
-        let ah = 182;
+        label(
+            &mut c,
+            x + if compact { 140 } else { 216 },
+            y,
+            68,
+            &format!("#{:02X}{:02X}{:02X}", color.0, color.1, color.2),
+            Face::Mono,
+            size,
+            rgb(style::INK_DIM),
+        )?;
+    }
+    let (ax, aw) = if compact { (390, 150) } else { (332, 420) };
+    let term = Rect::new(ax, top, aw, 206);
+    c.fill(term, rgb(style::TERM_BG));
+    c.bevel(term, rgb(t.shadow), rgb(t.light));
+    c.fill(Rect::new(ax + 1, top + 1, aw - 2, 23), rgb(t.inactive));
+    label(
+        &mut c,
+        ax + 8,
+        top + 3,
+        aw - 12,
+        if compact {
+            "ANSI 0–15"
+        } else {
+            "Terminal colours (ANSI 0–15) on term_bg"
+        },
+        Face::Title,
+        13,
+        ink,
+    )?;
+    for (i, name) in [
+        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let y = top + 30 + i as i32 * 21;
+        for j in 0..2 {
+            let n = i + j * 8;
+            let col = rgb(style::ANSI[n]);
+            let tx = ax + 8 + j as i32 * if compact { 77 } else { 110 };
+            let sample = if compact {
+                format!("{n:2}")
+            } else {
+                format!("{n:2} {}{name}", if j == 1 { "bright " } else { "" })
+            };
+            label(&mut c, tx, y, 160, &sample, Face::Mono, 14, col)?;
+            c.fill(
+                Rect::new(
+                    if compact {
+                        tx + 24
+                    } else {
+                        ax + 284 + j as i32 * 54
+                    },
+                    y,
+                    if compact { 32 } else { 54 },
+                    18,
+                ),
+                col,
+            );
+        }
+    }
+    if compact {
+        label(
+            &mut c,
+            12,
+            264,
+            245,
+            "JetBrains Mono   0123456789",
+            Face::Mono,
+            13,
+            ink,
+        )?;
+        c.fill(Rect::new(260, 262, 278, 22), paper);
+        label(
+            &mut c,
+            268,
+            264,
+            260,
+            "IBM Plex Sans     日本語    ش",
+            Face::Ui,
+            13,
+            ink,
+        )?;
+    } else {
+        let ax = 786;
+        let aw = 294;
+        let ah = 108;
+        let y = 72;
         let art = Rect::new(ax, y, aw as u32, ah);
         c.with_clip(art, |c| {
             c.fill(art, Color::rgba(237, 230, 212, 255));
             for dy in -22i32..=22 {
                 let dx = ((484 - dy * dy) as f32).sqrt() as i32;
                 c.line(
-                    (ax + aw - 70 - dx, y + 52 + dy),
-                    (ax + aw - 70 + dx, y + 52 + dy),
+                    (ax + aw - 70 - dx, y + 31 + dy),
+                    (ax + aw - 70 + dx, y + 31 + dy),
                     Color::rgba(188, 78, 56, 255),
                 );
             }
             for i in 0..aw {
                 for (offset, peak, colour) in [
-                    (78, aw / 2, Color::rgba(155, 161, 152, 255)),
-                    (96, aw / 5, Color::rgba(100, 112, 107, 255)),
-                    (123, aw * 4 / 5, Color::rgba(58, 72, 72, 255)),
+                    (40, aw / 2, Color::rgba(155, 161, 152, 255)),
+                    (56, aw / 5, Color::rgba(100, 112, 107, 255)),
+                    (76, aw * 4 / 5, Color::rgba(58, 72, 72, 255)),
                 ] {
-                    let edge = offset + (i - peak).abs() / 3 + (i % 17) / 4 + (i % 29) / 5;
-                    c.line((ax + i, y + edge), (ax + i, y + 182), colour);
+                    let edge = offset + (i - peak).abs() / 5 + (i % 17) / 4 + (i % 29) / 5;
+                    c.line((ax + i, y + edge), (ax + i, y + ah as i32), colour);
                 }
             }
         });
-        label(
-            &mut c,
-            ax,
-            y + 191,
-            aw as u32,
-            "Custom pixels",
-            Face::Ui,
-            t.ui_size,
-            ink,
-        )?;
-    }
-    let cy = bottom - if compact { 43 } else { 84 };
-    let step = width.min(300) / 10;
-    for (i, col) in [
-        t.ink, t.title, t.outline, t.shadow, t.desk, t.inactive, t.pressed, t.face, t.light, t.seal,
-    ]
-    .iter()
-    .enumerate()
-    {
-        c.fill(
-            Rect::new(
-                x + (i as u32 * step) as i32,
-                cy,
-                step,
-                if compact { 14 } else { 24 },
-            ),
-            rgb(*col),
-        );
-    }
-    let cy = if compact { h as i32 - 35 } else { bottom - 48 };
-    for (i, cursor) in Cursor::ALL.iter().enumerate() {
-        let dx = x + i as i32 * ((width - 24) / 9) as i32;
-        for j in 0..24 {
-            for k in 0..24 {
-                if let Some(dark) = cursor.sample(k, j) {
-                    c.fill(
-                        Rect::new(dx + k as i32, cy + j as i32, 1, 1),
-                        if dark { ink } else { paper },
-                    );
+        let x = 786;
+        let width = 290;
+        let cy = 566;
+        for (i, cursor) in Cursor::ALL.iter().enumerate() {
+            let dx = x + i as i32 * ((width - 24) / 9);
+            for j in 0..24 {
+                for k in 0..24 {
+                    if let Some(dark) = cursor.sample(k, j) {
+                        c.fill(
+                            Rect::new(dx + k as i32, cy + j as i32, 1, 1),
+                            if dark { ink } else { paper },
+                        );
+                    }
                 }
             }
         }
     }
     if !compact {
+        for (y, caption, face, bg, fg, sample) in [
+            (
+                190,
+                "font_mono · JetBrains Mono",
+                Face::Mono,
+                rgb(style::TERM_BG),
+                rgb(style::TERM_FG),
+                "let theme = Theme::sumi();",
+            ),
+            (
+                270,
+                "font_ui · IBM Plex Sans",
+                Face::Ui,
+                paper,
+                ink,
+                "The quick brown fox. Café   日本語   ش",
+            ),
+        ] {
+            label(&mut c, 786, y, 294, caption, Face::Title, 14, ink)?;
+            c.fill(Rect::new(786, y + 26, 294, 45), bg);
+            label(&mut c, 796, y + 38, 274, sample, face, 14, fg)?;
+        }
         label(
             &mut c,
-            p,
-            h as i32 - 44,
-            iw,
-            "1   Normal      2   Double size      C   Language and accent      W   Controls      F4   Close",
-            Face::Ui,
-            t.ui_size,
+            786,
+            349,
+            294,
+            &format!(
+                "{}  {}  {}",
+                locale.number(123456),
+                locale.date(2026, 12, 15).ok_or(())?,
+                locale.time(16, 35).ok_or(())?
+            ),
+            Face::Mono,
+            13,
             ink,
         )?;
+        label(&mut c, 786, 375, 294, "Metrics (px)", Face::Title, 14, ink)?;
+        for (i, row) in [
+            format!(
+                "bevel {} · outline {} · frame {}",
+                style::BEVEL_PX,
+                style::WINDOW_OUTLINE_PX,
+                style::WINDOW_FRAME_PX
+            ),
+            format!(
+                "title {} · bar {} · bar button {}",
+                style::TITLE_BAR_HEIGHT_PX,
+                style::BAR_HEIGHT_PX,
+                style::BAR_BUTTON_HEIGHT_PX
+            ),
+            format!(
+                "menu item {} · spacing unit {}",
+                style::MENU_ITEM_HEIGHT_PX,
+                style::SPACING_PX
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            label(
+                &mut c,
+                786,
+                395 + i as i32 * 18,
+                294,
+                &row,
+                Face::Mono,
+                13,
+                ink,
+            )?;
+        }
+        c.mask((786, 448), 110, 110, 110, sumi_font::ENSO, ink)
+            .map_err(|_| ())?;
+        c.fill(Rect::new(877, 540, 8, 8), accent);
+        c.mask((916, 487), 128, 32, 128, sumi_font::WORD, ink)
+            .map_err(|_| ())?;
+        c.fill(Rect::new(332, 298, 420, 24), rgb(t.title));
+        c.fill(Rect::new(340, 305, 9, 9), accent);
+        label(
+            &mut c,
+            356,
+            301,
+            360,
+            "Widgets",
+            Face::Title,
+            13,
+            rgb(t.title_text),
+        )?;
+    }
+    label(
+        &mut c,
+        pad,
+        h as i32 - 31,
+        w - 2 * pad as u32,
+        "1   Normal      2   Double size      C   Language and accent      W   Controls      F4   Close",
+        Face::Ui,
+        if compact { 12 } else { 14 },
+        ink,
+    )?;
+    if !compact {
+        let pitch = w as usize;
+        let mut sample = Canvas::new(
+            &mut pixels[322 * pitch + 332..],
+            420,
+            280,
+            pitch,
+            1,
+            Format::Opaque,
+        )
+        .map_err(|_| ())?;
+        super::widgets::Controls::new().paint(&mut sample, (420, 280), snap, text)?;
     }
     Ok(())
 }
@@ -252,17 +378,31 @@ mod tests {
     fn draw_at_both_scales_and_repaint_without_recolouring_art() {
         let mut a = sumi_gfx::appearance::Appearance::new(1);
         let mut cache = Text::default();
-        let mut pixels = vec![0; 736 * 488];
-        draw(&mut pixels, 736, 488, 1, &a.snapshot(), &mut cache).unwrap();
-        let art = pixels[110 * 736 + 420];
+        let mut pixels = vec![0; 1104 * 640];
+        draw(&mut pixels, 1104, 640, 1, &a.snapshot(), &mut cache).unwrap();
+        let art = pixels[110 * 1104 + 820];
         assert_eq!(art, 0xffede6d4);
-        assert_eq!(pixels[26 * 736 + 26], 0xffb8432e);
+        for (i, style) in sumi_style::ANSI.iter().enumerate() {
+            let at = (102 + i % 8 * 21) * 1104 + 616 + (i / 8) * 54;
+            assert_eq!(
+                pixels[at],
+                u32::from_be_bytes([255, style.0, style.1, style.2])
+            );
+        }
+        assert_eq!(pixels[26 * 1104 + 26], 0xffb8432e);
         a.update(1, 2, "locale=nl-NL\nseal=773322\nfont=14")
             .unwrap();
-        draw(&mut pixels, 736, 488, 1, &a.snapshot(), &mut cache).unwrap();
-        assert_eq!(pixels[110 * 736 + 420], art);
-        assert_eq!(pixels[26 * 736 + 26], 0xff773322);
-        draw(&mut pixels, 736, 488, 2, &a.snapshot(), &mut cache).unwrap();
-        assert_eq!(pixels[26 * 736 + 26], 0xff773322);
+        draw(&mut pixels, 1104, 640, 1, &a.snapshot(), &mut cache).unwrap();
+        assert_eq!(pixels[110 * 1104 + 820], art);
+        assert_eq!(pixels[26 * 1104 + 26], 0xff773322);
+        draw(&mut pixels, 1104, 640, 2, &a.snapshot(), &mut cache).unwrap();
+        assert_eq!(pixels[26 * 1104 + 26], 0xff773322);
+        for (i, style) in sumi_style::ANSI.iter().enumerate() {
+            let at = (74 + i % 8 * 21) * 2208 + 844 + (i / 8) * 154;
+            assert_eq!(
+                pixels[at],
+                u32::from_be_bytes([255, style.0, style.1, style.2])
+            );
+        }
     }
 }

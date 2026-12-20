@@ -775,6 +775,11 @@ impl Scene {
                 && let Some(view) = self.controls.views.get(&button)
                 && (view.bar || view.toolbar.is_some())
             {
+                // Keep the existing responder for command routing. An initial
+                // click on a menu bar may precede any responder selection.
+                if view.kind == Kind::MenuItem && self.focused().is_none() {
+                    self.tree.focus(button)?;
+                }
                 if let Some(responder) = self.focused() {
                     let item = self.current_item(responder);
                     let action = view
@@ -803,7 +808,10 @@ impl Scene {
                 self.redraw = true;
             }
             if let Some(id) = self.tree.hit(x, y)
-                && self.tree.value(id).is_some()
+                && matches!(
+                    self.controls.views.get(&id).map(|v| v.kind),
+                    Some(Kind::Field | Kind::Secret)
+                )
             {
                 self.tree.place_caret(id, x, false, &self.env)?
             }

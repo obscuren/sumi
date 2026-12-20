@@ -133,7 +133,7 @@ fn run() -> Result<(), sumi_proto::Status> {
     }
     let report = |s: &str| channel_write(h, s.as_bytes(), &[]).map_err(from_error);
     report("gallery inventory verified")?;
-    let mut win = Window::connect(basic, "Sumi  /  Drawing gallery", 736, 488)?;
+    let mut win = Window::connect(basic, "Sumi — Theme gallery", 1104, 640)?;
     let (generation, window) = win.identity();
     let target = Launch {
         generation,

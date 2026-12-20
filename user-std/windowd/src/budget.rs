@@ -7,6 +7,7 @@ const SEAT: u64 = crate::MAX_PAGES * sumi_proto::window::seat::SLOTS as u64;
 const IMAGE: u64 =
     (sumi_proto::window::MAX_WIDTH as u64 * sumi_proto::window::MAX_HEIGHT as u64 * 4)
         .div_ceil(4096);
+use crate::state::MAX_PANEL_HEIGHT;
 const AUX: u64 = (480u64 * 300 * 4).div_ceil(4096);
 // Service, embedded font data, lazily rasterised title glyphs and at most
 // four clipped title planes. The retained image and copy pool are separate.
@@ -88,9 +89,13 @@ pub fn initial(c: Component, output: (u32, u32), size: (u32, u32)) -> Result<Geo
     g.policy = true;
     g.bare = true;
     g.role = match c {
-        Component::Panel if (16..=96).contains(&ch) && ch <= h.saturating_sub(132) => PANEL,
+        Component::Panel
+            if (16..=MAX_PANEL_HEIGHT).contains(&ch) && ch <= h.saturating_sub(132) =>
+        {
+            PANEL
+        }
         Component::Panel => return Err(NO_SPACE),
-        Component::Tray if cw >= 160 && (16..=96).contains(&ch) => TRAY,
+        Component::Tray if cw >= 160 && (16..=MAX_PANEL_HEIGHT).contains(&ch) => TRAY,
         Component::Tray => return Err(NO_SPACE),
         _ => OVERLAY,
     };

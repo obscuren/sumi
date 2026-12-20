@@ -487,7 +487,7 @@ confirmation of the other proposals the gaps rely on.
 - [x] **K3 Windows, launcher and switcher.** Fix frames, placement,
   window menu, launcher and switcher against mockups 06, 08 and 10
   (V06-3 to V06-9, V08, V10).
-- [ ] **K4 Toolkit and theme.** Complete the widgets, masks, fonts and
+- [x] **K4 Toolkit and theme.** Complete the widgets, masks, fonts and
   layout against mockup 09 (V09).
 - [ ] **K5 Review.** Capture every screen below at 1280×800 and
   1920×1200 on both architectures. Compare each element with its mockup

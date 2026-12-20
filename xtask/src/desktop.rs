@@ -291,6 +291,10 @@ pub(super) fn check(
         "screendump {} -f png",
         dir.join("gallery-rtl.png").display()
     );
+    let controls_2x = format!(
+        "screendump {} -f png",
+        dir.join("controls-2x.png").display()
+    );
     let controls = format!("screendump {} -f png", dir.join("controls.png").display());
     let gallery_paths =
         ["gallery", "gallery-nl", "gallery-2x"].map(|s| dir.join(format!("{s}.ppm")));
@@ -827,11 +831,19 @@ pub(super) fn check(
         layers::steps(&mut steps, &layer_shots);
         policy::steps(&mut steps, &policy_shots, large, &menu);
         extensions::steps(&mut steps, &extension_paths, dimensions);
+        steps.extend([
+            Monitor("sendkey b"),
+            Expect {
+                tag: "appd",
+                text: "gallery panel ready",
+            },
+        ]);
         gallery::steps(
             &mut steps,
             &gallery_shots,
             &gallery_png,
             &controls,
+            &controls_2x,
             &dutch,
             &rtl,
         );
@@ -1732,6 +1744,9 @@ pub(super) fn check(
         policy::check(&policy_paths, dimensions)?;
         extensions::check(&extension_paths, dimensions)?;
         gallery::check(&gallery_paths, dimensions)?;
+        for path in &gallery_paths {
+            check_bar(&fs::read(path).map_err(|e| e.to_string())?, dimensions)?;
+        }
         check_desk(
             &fs::read(unmapped).map_err(|e| e.to_string())?,
             dimensions,

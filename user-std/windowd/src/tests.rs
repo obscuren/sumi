@@ -305,6 +305,19 @@ mod application {
         }
     }
     #[test]
+    fn initial_size_respects_negotiated_limits_and_leaves_panel_room() {
+        let size = |features| {
+            Geometry::initial((1280, 800), 1104, 640, features)
+                .unwrap()
+                .content
+        };
+        assert_eq!((size(0).w, size(0).h), (800, 600));
+        let gallery = size(FEATURE_POLICY);
+        assert_eq!((gallery.w, gallery.h), (1104, 640));
+        let max = Geometry::initial((1280, 800), u32::MAX, u32::MAX, FEATURE_POLICY).unwrap();
+        assert!(max.outer().w <= 1280 && max.outer().h <= 800 - 96);
+    }
+    #[test]
     fn smallest_desk_and_maximum_extent() {
         assert_eq!(Geometry::new((167, 132), 160, 100), Err(NO_SPACE));
         assert_eq!(Geometry::new((168, 131), 160, 100), Err(NO_SPACE));

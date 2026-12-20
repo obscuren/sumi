@@ -172,6 +172,26 @@ must fit appd's 8 MiB launch limit. Rebuilding replaces the previous
 output for the same application only after validation. If you change
 the application ID, move the old output aside first.
 
+### Build a Kami form
+
+Use `MenuBar::item` for the menus in a `MenuBar`. Bind each `Checkbox`
+to a Boolean and give related `Radio` buttons distinct choices with the
+same selection binding. `Progress::new` takes a percentage. Use
+`Text::status` with `Status::Ok`, `Status::Warn` or `Status::Error`.
+A button can show its default ring with `.default_button(true)` or stay
+visibly pressed with `.pressed(true)`.
+
+Use `Password::new(key, label)` with a stable key. The field draws one
+bullet per grapheme. Resolve the key with `Scene::id` and pass the
+resulting control ID to `Scene::take_secret` to take the value and clear
+the field. Keep the returned value out of logs and clipboard data.
+
+Field values use JetBrains Mono. Labels use IBM Plex Sans. The simple
+text renderer falls back to IBM Plex Sans Arabic and a bitmap subset
+of GNU Unifont for kana, basic Han characters and Hangul syllables.
+It does not shape contextual Arabic forms. See the [font sources and
+subset instructions](../assets/fonts/cjk.py).
+
 ### Register commands and actions
 
 In Kami, `App::command` registers a local UI command. For an operation

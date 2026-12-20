@@ -28,7 +28,29 @@ pub enum Error {
     Text,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Status {
+    Ok,
+    Warn,
+    Error,
+}
+impl Status {
+    pub const fn color(self) -> sumi_gfx::appearance::Rgb {
+        use sumi_style::{STATUS_ERROR, STATUS_OK, STATUS_WARN};
+        match self {
+            Self::Ok => STATUS_OK,
+            Self::Warn => STATUS_WARN,
+            Self::Error => STATUS_ERROR,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
+    MenuBar,
+    MenuItem,
+    Checkbox,
+    Radio,
+    Progress,
+    Status(Status),
     Row,
     Column,
     Grid(u8),
@@ -47,13 +69,26 @@ impl Kind {
     fn container(self) -> bool {
         matches!(
             self,
-            Self::Row | Self::Column | Self::Grid(_) | Self::Split(_) | Self::Scroll | Self::Dialog
+            Self::MenuBar
+                | Self::Row
+                | Self::Column
+                | Self::Grid(_)
+                | Self::Split(_)
+                | Self::Scroll
+                | Self::Dialog
         )
     }
     fn focusable(self) -> bool {
         matches!(
             self,
-            Self::Button | Self::Field | Self::Secret | Self::List | Self::Menu
+            Self::MenuItem
+                | Self::Checkbox
+                | Self::Radio
+                | Self::Button
+                | Self::Field
+                | Self::Secret
+                | Self::List
+                | Self::Menu
         )
     }
 }
@@ -68,6 +103,10 @@ pub struct Node {
     label: String,
     min: Size,
     padding: u16,
+    checked: bool,
+    progress: u8,
+    default_button: bool,
+    latched: bool,
     grow: u8,
     enabled: bool,
     interactive_canvas: bool,
@@ -93,6 +132,10 @@ impl Node {
             label: String::new(),
             min: Size::default(),
             padding: 0,
+            checked: false,
+            progress: 0,
+            default_button: false,
+            latched: false,
             grow: 0,
             enabled: true,
             interactive_canvas: false,
@@ -128,6 +171,22 @@ impl Node {
     }
     pub fn padding(mut self, inset: u16) -> Self {
         self.padding = inset;
+        self
+    }
+    pub fn checked(mut self, value: bool) -> Self {
+        self.checked = value;
+        self
+    }
+    pub fn progress(mut self, percent: u8) -> Self {
+        self.progress = percent.min(100);
+        self
+    }
+    pub fn default_button(mut self, value: bool) -> Self {
+        self.default_button = value;
+        self
+    }
+    pub fn pressed(mut self, value: bool) -> Self {
+        self.latched = value;
         self
     }
     pub fn grow(mut self, weight: u8) -> Self {
@@ -393,13 +452,40 @@ impl Tree {
         }
         let n = &self.nodes[&old];
         match n.kind {
-            Kind::Button => Some(old),
+            Kind::Button | Kind::MenuItem | Kind::Checkbox | Kind::Radio => self.activate(old),
             Kind::List | Kind::Menu => {
                 let row = (y - n.rect.y) as usize / n.line_height as usize + n.first_row();
                 (n.chosen.is_some() && n.chosen == n.rows.get(row).map(|p| p.0)).then_some(old)
             }
             _ => None,
         }
+    }
+    pub fn checked(&self, id: Id) -> Option<bool> {
+        let n = self.nodes.get(&id)?;
+        matches!(n.kind, Kind::Checkbox | Kind::Radio).then_some(n.checked)
+    }
+    /// Activate a button or choice from the keyboard or a completed press.
+    /// Radio groups consist of siblings sharing an immediate parent.
+    pub fn activate(&mut self, id: Id) -> Option<Id> {
+        if !self.active(id) {
+            return None;
+        }
+        let n = self.nodes.get(&id)?;
+        match n.kind {
+            Kind::Button | Kind::MenuItem => return Some(id),
+            Kind::Checkbox => self.nodes.get_mut(&id)?.checked = !n.checked,
+            Kind::Radio => {
+                let parent = n.parent;
+                for (&key, node) in &mut self.nodes {
+                    if node.kind == Kind::Radio && node.parent == parent {
+                        node.checked = key == id;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        self.mark(self.viewport);
+        Some(id)
     }
     pub fn reset(&mut self) {
         self.cancel_preedit();

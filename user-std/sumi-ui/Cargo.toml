@@ -8,4 +8,5 @@ publish = false
 [dependencies]
 sumi-exchange = { path = "../sumi-exchange" }
 sumi-gfx = { path = "../sumi-gfx" }
+sumi-style = { path = "../../crates/sumi-style" }
 unicode-segmentation = "1.13"

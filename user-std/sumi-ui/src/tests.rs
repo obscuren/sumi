@@ -32,9 +32,9 @@ fn secrets_have_no_copy_or_value_and_owner_consumes_once() {
     t.edit(Edit::Preedit("test")).unwrap();
     assert_eq!(t.value(8), None);
     assert_eq!(t.selection(8), None);
-    assert_eq!(t.nodes[&8].field.display(true).text, "****");
+    assert_eq!(t.nodes[&8].field.display(true).text, "••••");
     t.reset();
-    assert_eq!(t.nodes[&8].field.display(true).text, "*******");
+    assert_eq!(t.nodes[&8].field.display(true).text, "•••••••");
     assert_eq!(t.take_secret(8).unwrap(), "private");
     assert_eq!(t.take_secret(8).unwrap(), "");
     assert!(t.take_secret(6).is_err());
@@ -266,4 +266,94 @@ fn mirrored_layout_preserves_logical_ids_and_nonoverlap() {
     assert!(y.x + y.w as i32 <= x.x);
     assert!(t.take_damage().is_some());
     assert_eq!(t.take_damage(), None);
+}
+
+#[test]
+fn row_buttons_keep_their_height() {
+    let mut t = Tree::new(1, Kind::Row).unwrap();
+    t.add(1, Node::new(2, Kind::Button).label("OK")).unwrap();
+    let s = sumi_gfx::appearance::Appearance::new(1).snapshot();
+    t.layout(200, 150, 1, &s).unwrap();
+    let r = t.bounds(2).unwrap();
+    assert!(r.h < 50 && r.y > 50);
+}
+
+#[test]
+fn choice_activation_and_cancel_preserve_groups() {
+    let mut t = Tree::new(1, Kind::Row).unwrap();
+    t.add(1, Node::new(2, Kind::Checkbox).label("Keep"))
+        .unwrap();
+    t.add(1, Node::new(3, Kind::Radio).label("A").checked(true))
+        .unwrap();
+    t.add(1, Node::new(4, Kind::Radio).label("B")).unwrap();
+    t.add(1, Node::new(5, Kind::Progress).progress(40).min(60, 12))
+        .unwrap();
+    let s = Appearance::new(1).snapshot();
+    for scale in [1, 2] {
+        t.layout(301, 160, scale, &s).unwrap();
+        let r = t.bounds(2).unwrap();
+        t.press(r.x, r.y);
+        t.release(-1, -1);
+        assert_eq!(t.checked(2), Some(false));
+        t.press(r.x, r.y);
+        assert_eq!(t.release(r.x, r.y), Some(2));
+        assert_eq!(t.checked(2), Some(true));
+        let before = paint(&t, &s, scale, true);
+        assert_eq!(t.activate(4), Some(4));
+        assert_ne!(before, paint(&t, &s, scale, true));
+        assert_eq!(t.checked(3), Some(false));
+        assert_eq!(t.checked(4), Some(true));
+        assert_eq!(t.activate(5), None);
+        t.activate(2);
+        t.activate(3);
+    }
+}
+#[test]
+fn masked_grapheme_hit_testing_and_grey_focus() {
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    t.add(1, Node::new(2, Kind::Secret)).unwrap();
+    let s = Appearance::new(1).snapshot();
+    for scale in [1, 2] {
+        t.layout(301, 160, scale, &s).unwrap();
+        t.focus(2).unwrap();
+        t.edit(Edit::Insert("e\u{301}猫")).unwrap();
+        t.edit(Edit::Move(Direction::Left, false)).unwrap();
+        let x = t.caret_x(2, &s).unwrap();
+        assert_eq!(t.nodes[&2].field.display(true).text, "••");
+        assert_eq!(paint(&t, &s, scale, true)[0] & 0xffffff, 0x5e5e5a);
+        t.edit(Edit::Move(Direction::End, false)).unwrap();
+        t.place_caret(2, x, false, &s).unwrap();
+        t.edit(Edit::Backspace).unwrap();
+        assert_eq!(t.take_secret(2).unwrap(), "猫");
+    }
+}
+
+#[test]
+fn full_secret_can_scroll_compose_and_place_the_caret_across_mask_runs() {
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    t.add(1, Node::new(2, Kind::Secret)).unwrap();
+    let s = Appearance::new(1).snapshot();
+    for scale in [1, 2] {
+        t.layout(301, 160, scale, &s).unwrap();
+        t.focus(2).unwrap();
+        t.edit(Edit::Insert(&"x".repeat(2048))).unwrap();
+        let first = paint(&t, &s, scale, true);
+        t.edit(Edit::Insert(&"x".repeat(2048))).unwrap();
+        assert!(t.edit(Edit::Insert("x")).is_err());
+        let end = t.caret_x(2, &s).unwrap();
+        let painted = paint(&t, &s, scale, true);
+        assert_eq!(painted, first);
+        t.place_caret(2, end, false, &s).unwrap();
+        t.edit(Edit::Backspace).unwrap();
+        t.edit(Edit::Preedit("y")).unwrap();
+        assert_ne!(paint(&t, &s, scale, true), painted);
+        t.edit(Edit::Insert("z")).unwrap();
+        t.edit(Edit::Move(Direction::Home, false)).unwrap();
+        assert!(t.caret_x(2, &s).unwrap() < end);
+        assert_ne!(paint(&t, &s, scale, true), painted);
+        t.edit(Edit::SelectAll).unwrap();
+        paint(&t, &s, scale, true);
+        t.place_caret(2, end - 1, true, &s).unwrap();
+        assert_eq!(t.take_secret(2).unwrap(), "x".repeat(4095) + "z");
+    }
 }

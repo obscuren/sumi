@@ -90,13 +90,6 @@ impl Tree {
         let rgb = Color::rgb;
         let mut order = Vec::new();
         self.order(self.root, &mut order);
-        let line = |str: &str| -> Result<Line, Error> {
-            text::layout(str, Face::Ui, theme.ui_size, scale).map_err(|_| Error::Text)
-        };
-        let width = |str: &str| -> Result<i32, Error> {
-            Ok(line(str)?.width().div_ceil(scale as u32) as i32)
-        };
-        let height = line("M")?.height().div_ceil(scale as u32);
         let gap = i32::from(theme.spacing);
         c.fill(self.viewport, rgb(theme.face));
         for id in order {
@@ -104,6 +97,18 @@ impl Tree {
             if n.clip.w == 0 || n.clip.h == 0 {
                 continue;
             }
+            let (face, px) = if matches!(n.kind, Kind::Field | Kind::Secret) {
+                (Face::Mono, theme.mono_size)
+            } else {
+                (Face::Ui, theme.ui_size)
+            };
+            let line = |str: &str| -> Result<Line, Error> {
+                text::layout(str, face, px, scale).map_err(|_| Error::Text)
+            };
+            let width = |str: &str| -> Result<i32, Error> {
+                Ok(line(str)?.width().div_ceil(scale as u32) as i32)
+            };
+            let height = line("M")?.height().div_ceil(scale as u32);
             let r = n.rect;
             let enabled = self.active(id);
             let focused = active && self.focus == Some(id);
@@ -121,16 +126,91 @@ impl Tree {
                         .map_err(|_| Error::Text)
                 };
                 match n.kind {
-                    Kind::Button | Kind::Label => {
+                    Kind::MenuBar => c.fill(Rect::new(r.x, r.y + r.h as i32 - 1, r.w, 1), dark),
+                    Kind::Progress => {
+                        let y = r.y + r.h as i32 / 2 - 5;
+                        c.bevel(Rect::new(r.x, y, r.w, 10), dark, light);
+                        c.fill(
+                            Rect::new(
+                                r.x + 1,
+                                y + 1,
+                                r.w.saturating_sub(2) * u32::from(n.progress) / 100,
+                                8,
+                            ),
+                            ink,
+                        )
+                    }
+                    Kind::Checkbox | Kind::Radio => {
+                        let x = r.x + s.locale.leading(r.w, 14, 0) as i32;
+                        let top = r.y + r.h as i32 / 2 - 7;
+                        let paper = rgb(if active && self.pressed == Some(id) {
+                            theme.pressed
+                        } else {
+                            theme.paper
+                        });
+                        if n.kind == Kind::Checkbox {
+                            let box_rect = Rect::new(x, top, 14, 14);
+                            c.fill(box_rect, paper);
+                            c.bevel(box_rect, dark, light);
+                            if n.checked {
+                                c.line((x + 3, top + 7), (x + 6, top + 10), ink);
+                                c.line((x + 6, top + 10), (x + 11, top + 3), ink)
+                            }
+                        } else {
+                            for (i, pad) in [4, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 2, 4]
+                                .into_iter()
+                                .enumerate()
+                            {
+                                let yy = top + i as i32;
+                                c.fill(
+                                    Rect::new(x + pad, yy, (14 - 2 * pad) as u32, 1),
+                                    if i < 7 { dark } else { light },
+                                );
+                                if i > 0 && i < 13 {
+                                    c.fill(
+                                        Rect::new(x + pad + 1, yy, (12 - 2 * pad) as u32, 1),
+                                        paper,
+                                    )
+                                }
+                            }
+                            if n.checked {
+                                c.fill(Rect::new(x + 4, top + 5, 6, 4), ink);
+                                c.fill(Rect::new(x + 5, top + 4, 4, 6), ink)
+                            }
+                        }
+                        let w = width(&n.label)? as u32;
+                        draw(
+                            c,
+                            &n.label,
+                            r.x + s.locale.leading(r.w, w, 18) as i32,
+                            y,
+                            ink,
+                        )?
+                    }
+                    Kind::Status(status) => draw(c, &n.label, r.x, y, rgb(status.color()))?,
+                    Kind::Button | Kind::MenuItem | Kind::Label => {
                         let w = width(&n.label)? as u32;
                         let mut x = r.x + s.locale.leading(r.w, w, 0) as i32;
-                        if n.kind == Kind::Button {
-                            let down = self.pressed == Some(id) && active;
-                            c.fill(r, rgb(if down { theme.pressed } else { theme.face }));
-                            if down {
-                                c.bevel(r, dark, light)
+                        if n.kind != Kind::Label {
+                            let down = n.latched || self.pressed == Some(id) && active;
+                            let r = if n.default_button {
+                                c.outline(r, rgb(theme.outline));
+                                Rect::new(
+                                    r.x + 2,
+                                    r.y + 2,
+                                    r.w.saturating_sub(4),
+                                    r.h.saturating_sub(4),
+                                )
                             } else {
-                                c.bevel(r, light, dark)
+                                r
+                            };
+                            if n.kind == Kind::Button || down {
+                                c.fill(r, rgb(if down { theme.pressed } else { theme.face }));
+                                if down {
+                                    c.bevel(r, dark, light)
+                                } else {
+                                    c.bevel(r, light, dark)
+                                }
                             }
                             x = r.x + r.w.saturating_sub(w) as i32 / 2 + i32::from(down);
                         }
@@ -140,7 +220,7 @@ impl Tree {
                         c.fill(r, rgb(if enabled { theme.paper } else { theme.face }));
                         c.bevel(r, dark, light);
                         let d = n.field.display(n.kind == Kind::Secret);
-                        let cursor = width(&d.text[..d.caret])?;
+                        let cursor = d.width(d.caret, s, scale)?;
                         let inner = Rect::new(
                             r.x + gap,
                             r.y + 1,
@@ -149,8 +229,8 @@ impl Tree {
                         );
                         let x = inner.x - (cursor + 1 - inner.w as i32).max(0);
                         c.with_clip(inner, |c| -> Result<(), Error> {
-                            let a = width(&d.text[..d.range.start])?;
-                            let b = width(&d.text[..d.range.end])?;
+                            let a = d.width(d.range.start, s, scale)?;
+                            let b = d.width(d.range.end, s, scale)?;
                             if b > a {
                                 if d.composing {
                                     c.fill(
@@ -168,7 +248,11 @@ impl Tree {
                                     )
                                 }
                             }
-                            draw(c, &d.text, x, y, ink)?;
+                            let mut offset = 0;
+                            for run in d.runs() {
+                                draw(c, run, x + d.width(offset, s, scale)?, y, ink)?;
+                                offset += run.len();
+                            }
                             if focused {
                                 c.fill(Rect::new(x + cursor, y, 1, height), ink)
                             }
@@ -212,7 +296,7 @@ impl Tree {
                     _ => {}
                 }
                 if focused {
-                    c.outline(r, rgb(theme.seal))
+                    c.outline(r, rgb(theme.outline))
                 }
                 Ok(())
             })?;

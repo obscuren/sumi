@@ -310,3 +310,62 @@ fn nested_keyboard_save_rechecks_access_before_dispatch_without_parent_fallback(
     }
     Ok(())
 }
+
+#[test]
+fn password_is_not_a_clipboard_or_history_binding() {
+    let mut scene = Scene::new(|_| Password::new(10, "Password"));
+    scene.update(300, 120, 1).unwrap();
+    let id = scene.id(10).unwrap();
+    scene.focus(id).unwrap();
+    scene.edit(Edit::Insert("hidden")).unwrap();
+    scene.edit(Edit::SelectAll).unwrap();
+    assert_eq!(scene.selection(id), None);
+    assert!(!scene.history.contains_key(&id));
+    scene.environment(scene.env.clone());
+    scene.update(300, 120, 1).unwrap();
+    assert_eq!(scene.take_secret(id).unwrap(), "hidden");
+    assert_eq!(scene.take_secret(id).unwrap(), "");
+    scene.edit(Edit::Insert("discard")).unwrap();
+    scene.change_document();
+    assert_eq!(scene.take_secret(id).unwrap(), "");
+}
+#[test]
+fn keyboard_choices_rebuild_and_open_menu() {
+    let checked = State::new(false);
+    let selected = State::new(1);
+    let (a, b) = (checked.binding(), selected.binding());
+    let mut scene = Scene::new(move |_| {
+        Column::new((
+            MenuBar::new(MenuBar::item("File", |m| m.command(Command::Open)).key(8)).grow(0),
+            Checkbox::new("Backup", a.clone()).key(9),
+            Radio::new("Text", 1, b.clone()),
+            Radio::new("Binary", 2, b.clone()).key(10),
+            Progress::new(40),
+            Text::status("ok", Status::Ok),
+        ))
+    });
+    scene.update(320, 300, 1).unwrap();
+    scene.focus(scene.id(9).unwrap()).unwrap();
+    scene.key(0x2c, 0, false);
+    scene.update(320, 300, 1).unwrap();
+    assert!(checked.get());
+    scene.focus(scene.id(10).unwrap()).unwrap();
+    scene.key(0x28, 0, false);
+    scene.update(320, 300, 1).unwrap();
+    assert_eq!(selected.get(), 2);
+    scene.focus(scene.id(8).unwrap()).unwrap();
+    scene.key(0x28, 0, false);
+    assert!(scene.popup.is_some());
+}
+
+#[test]
+fn menu_item_can_be_first_pointer_target() {
+    let mut scene =
+        Scene::new(|_| MenuBar::new(MenuBar::item("File", |m| m.command(Command::Open)).key(8)));
+    scene.update(300, 120, 1).unwrap();
+    assert_eq!(scene.focused(), None);
+    let r = scene.tree.bounds(scene.id(8).unwrap()).unwrap();
+    scene.pointer(r.x + 1, r.y + 1, false, true).unwrap();
+    scene.pointer(r.x + 1, r.y + 1, false, false).unwrap();
+    assert!(scene.popup.is_some());
+}

@@ -13,7 +13,7 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::Arc};
 pub use sumi_gfx::{Canvas, Color, Rect, appearance::Snapshot as Environment};
 use sumi_gfx::{appearance::Appearance, text::Text as Fonts};
 pub use sumi_ui::{
-    Direction, Edit, Id,
+    Direction, Edit, Id, Status,
     command::{Command, Reject, Schema, Shortcut, Spec},
     semantics,
 };
@@ -21,8 +21,9 @@ use sumi_ui::{Kind, Node, Tree};
 pub use view::*;
 pub mod prelude {
     pub use crate::{
-        App, Binding, Button, Column, Command, Dialog, Direction, DocumentApp, Drawing, Edit,
-        FileTree, Menu, MenuKey, Row, Scene, Scroll, Split, State, Tab, Text, TextEditor, View,
+        App, Binding, Button, Checkbox, Column, Command, Dialog, Direction, DocumentApp, Drawing,
+        Edit, FileTree, Menu, MenuBar, MenuKey, Password, Progress, Radio, Row, Scene, Scroll,
+        Split, State, Status, Tab, Text, TextEditor, View,
     };
 }
 #[derive(Debug)]
@@ -90,6 +91,10 @@ impl Controls {
             parent,
             Node::new(id, v.kind)
                 .interactive_canvas(v.interactive_canvas())
+                .checked(v.checked)
+                .default_button(v.default_button)
+                .pressed(v.latched)
+                .progress(v.progress)
                 .label(&v.label)
                 .grow(v.grow)
                 .padding(v.padding),
@@ -175,13 +180,26 @@ impl Scene {
         apply();
         true
     }
+    /// Consume the password and clear its field. There is no copyable binding.
+    pub fn take_secret(&mut self, id: Id) -> Result<String> {
+        Ok(self.tree.take_secret(id)?)
+    }
+    fn clear_passwords(&mut self) {
+        for (&id, v) in &self.controls.views {
+            if v.kind == Kind::Secret {
+                let _ = self.tree.take_secret(id);
+            }
+        }
+    }
     pub fn change_document(&mut self) {
+        self.clear_passwords();
         self.generation = Arc::new(());
         self.cancel();
         self.history.clear();
         self.dirty.set(true)
     }
     pub fn close(&mut self) {
+        self.clear_passwords();
         self.closed = true;
         self.cancel();
         self.dirty = Rc::new(Cell::new(false))
@@ -213,6 +231,11 @@ impl Scene {
                 )
             })?;
             tree.retain_controls(&self.tree);
+            for (&id, v) in &controls.views {
+                if v.kind == Kind::Secret && v.key.is_some() {
+                    tree.retain_secret(&self.tree, id);
+                }
+            }
             let request = controls.views.iter().find(|(id, v)| {
                 v.autofocus
                     && (tree.focused().is_none()
@@ -294,10 +317,14 @@ impl Scene {
         self.dismiss();
         let id = self.focused().ok_or(sumi_ui::Error::Inactive)?;
         let v = &self.controls.views[&id];
-        let binding = v.field.as_ref().ok_or(sumi_ui::Error::Invalid)?;
+
         if v.readonly && !matches!(e, Edit::Move(..) | Edit::SelectAll) {
             return Err(sumi_ui::Error::Inactive.into());
         }
+        if v.kind == Kind::Secret {
+            return Ok(self.tree.edit(e)?);
+        }
+        let binding = v.field.as_ref().ok_or(sumi_ui::Error::Invalid)?;
         let before = binding.get();
         if self.tree.value(id) != Some(&before) {
             return Err(sumi_ui::Error::Inactive.into());
