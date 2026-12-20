@@ -68,6 +68,8 @@ belongs. Spec: `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design
 - The network stack took the login boot to 108 174 frames on x86 and 108 485 on aarch64:
   `ROOT_FRAMES` and `ROOT_FRAMES_FLOOR` went to 108 000, and the Doom boot's floor estimate
   to 106 400, still unmeasured (the owner's `cargo xtask doom-boot` would measure it).
+  After the rebase onto main (phase 9.11 K1) the login boot read 107 830 on x86 and 108 146 on
+  aarch64, main's own additions to the image: both went to 107 000, the Doom estimate to 106 000.
 - `netcheck` runs in every boot of the login image; only the login boot has the forwards,
   so the others log `netcheck: FAIL … ` and `netcheck crashed (exited with 1)` by design.
 

@@ -3228,8 +3228,10 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// on x86 with the VirtIO GPU, 109 386 on aarch64), and both numbers went up to 109 000, the
 /// login N rounded down to a thousand as for every move before. Phase 11 (the network card
 /// driver, `netd` and smoltcp in the image) took the login boot to 108 174 on x86 and
-/// 108 485 on aarch64, and both numbers went to 108 000.
-const ROOT_FRAMES_FLOOR: u64 = 108_000;
+/// 108 485 on aarch64, and both numbers went to 108 000. Rebased onto main after phase 9.11
+/// K1 (2026-12-21), the same boot read 107 830 on x86 and 108 146 on aarch64, both about 340
+/// fewer than the readings above, from main's own additions to the image, and both numbers went to 107 000.
+const ROOT_FRAMES_FLOOR: u64 = 107_000;
 
 /// The frames the root job has at least in the Doom boot (the login image with Doom and the
 /// owner's WAD added; `doom_boot_script`'s first step after the password check, on the same
@@ -3250,8 +3252,10 @@ const ROOT_FRAMES_FLOOR: u64 = 108_000;
 /// 600 margin is 107 422, rounded down to 107 400. The ktest boots now have about 108 000.
 /// Lowered with [`ROOT_FRAMES_FLOOR`] by phase 11 (the network card driver, `netd` and smoltcp
 /// in the image), by the same arithmetic and still unmeasured: the login boot's 108 174 (x86)
-/// less 1 152 less 600 is 106 422, rounded down to 106 400.
-const DOOM_ROOT_FRAMES_FLOOR: u64 = 106_400;
+/// less 1 152 less 600 is 106 422, rounded down to 106 400. Lowered again with it after the
+/// rebase onto main (phase 9.11 K1): 107 830 (x86) less 1 152 less 600 is 106 078, rounded
+/// down to 106 000.
+const DOOM_ROOT_FRAMES_FLOOR: u64 = 106_000;
 
 /// What `checker` logs once it has read the boot module's installation pin with the strict
 /// reader (KuraFS 6M-1b; user-std/checker): the architecture's name follows.

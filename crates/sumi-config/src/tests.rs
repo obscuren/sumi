@@ -1845,8 +1845,10 @@ fn kurafsd_is_configured() {
 /// phase's Task 2; with the reclaim 109174 on x86 with the VirtIO GPU, 109386 on aarch64, and
 /// the x86 normal boot 109256): raised to 109 000, the login N rounded down. Phase 11's
 /// network card driver, `netd` and smoltcp took the login boot to 108174 on x86 and 108485 on
-/// aarch64 (milestone 2's first guest run): lowered to 108 000.
-const ROOT_FRAMES: u64 = 108_000;
+/// aarch64 (milestone 2's first guest run): lowered to 108 000. Rebased onto main after phase
+/// 9.11 K1, the login boot read 107830 on x86 and 108146 on aarch64 (main's additions to the
+/// image): lowered to 107 000.
+const ROOT_FRAMES: u64 = 107_000;
 const DESKTOP_SYSTEM: &str = include_str!("../../../user/testconf/desktop-system.conf");
 const DESKTOP_TEST_SYSTEM: &str = concat!(
     include_str!("../../../user/testconf/desktop-system.conf"),
