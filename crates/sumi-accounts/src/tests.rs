@@ -1216,3 +1216,66 @@ fn a_removed_uid_is_not_found() {
     a.remove_user("bob").unwrap();
     assert!(a.user_by_uid(bob.uid).is_none());
 }
+
+/// KuraFS 6M-3b: the base holds `root` (no password) and the groups `root` and `admin`, and
+/// nothing else; the first administrator is uid and gid 1000, in `admin`, with its hash, and
+/// the record loads back to the same accounts. A bad or taken name, or a full name the record
+/// cannot hold, is refused.
+#[test]
+fn the_first_administrator_is_the_base_and_one_admin() {
+    let base = Accounts::base();
+    assert_eq!(base.users().len(), 1);
+    let root = base.user_by_name("root").unwrap();
+    assert_eq!(
+        (root.uid, root.gid, root.shell.as_str()),
+        (0, 0, ROOT_SHELL)
+    );
+    assert_eq!(base.hash_of("root"), None);
+    let names: Vec<(&str, u32)> = base
+        .groups()
+        .iter()
+        .map(|g| (g.name.as_str(), g.gid))
+        .collect();
+    assert_eq!(names, [("root", 0), ("admin", ADMIN_GID)]);
+    assert!(base.groups().iter().all(|g| g.members.is_empty()));
+    let phc = hash(b"a secret", &[7; SALT_LEN]).unwrap();
+    let long_full_name = "f".repeat(files::FULL_NAME_MAX + 1);
+    let a = Accounts::first_admin("carol", "Carol Example", phc.clone()).unwrap();
+    let carol = a.user_by_name("carol").unwrap();
+    assert_eq!((carol.uid, carol.gid), (FIRST_PERSON, FIRST_PERSON));
+    assert_eq!(carol.home, "/home/carol");
+    assert_eq!(carol.shell, ROOT_SHELL);
+    assert_eq!(carol.full_name, "Carol Example");
+    assert_eq!(
+        a.groups_of(FIRST_PERSON).unwrap(),
+        [FIRST_PERSON, ADMIN_GID]
+    );
+    assert_eq!(a.hash_of("carol"), Some(phc.as_str()));
+    assert_eq!(a.users().len(), 2);
+    let record = a.record();
+    let back = Accounts::load(&record.passwd, &record.group, &record.hashes).unwrap();
+    let retired = files::parse_retired(&record.retired).unwrap();
+    assert_eq!(back.with_retired(retired).record(), record);
+    for (name, full) in [
+        ("root", ""),
+        ("admin", ""),
+        ("Carol", ""),
+        ("", ""),
+        ("carol", "a:b"),
+        ("carol", "two\nlines"),
+        ("carol", "a\ttab"),
+        ("carol", &long_full_name),
+    ] {
+        assert!(
+            Accounts::first_admin(name, full, phc.clone()).is_err(),
+            "{name:?} {full:?}"
+        );
+        assert!(Accounts::check_first_admin(name, full).is_err());
+    }
+    assert_eq!(
+        Accounts::check_first_admin("carol", "Carol Example"),
+        Ok(())
+    );
+    // A hash that is no PHC string is refused too.
+    assert!(Accounts::first_admin("carol", "", String::new()).is_err());
+}

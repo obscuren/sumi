@@ -75,6 +75,17 @@ pub const POWER_NODE: &str = "/admin/power";
 /// The one node whose view may keep [`POWER_NODE`]: `privd` hands it on to the programs it
 /// starts as root (`session_view::ROOT_EXTRA`).
 pub const POWER_NODE_HOLDER: &str = "privd";
+/// Where `accountd` publishes its setup node (KuraFS 6M-3b): the first administrator of a fresh
+/// installation is made there, at a local console. No view keeps it, or a path above it
+/// (`/admin/accounts`), but [`SETUP_NODE_HOLDER`]'s ([`Config::check`]): the node is the
+/// authority (N10), so no remote login service may ever get it.
+pub const SETUP_NODE: &str = "/admin/accounts/setup";
+/// The one node whose view may keep [`SETUP_NODE`]: `logind`, which asks for the first
+/// administrator on the text consoles.
+pub const SETUP_NODE_HOLDER: &str = "logind";
+/// The one node that may publish [`SETUP_NODE`] (and nothing at, inside or above it):
+/// `accountd`, which makes the first administrator.
+pub const SETUP_NODE_PUBLISHER: &str = "accountd";
 /// Where `dispd` serves the notices `init` sends it (shutdown spec §6.3). Only `init`'s view
 /// reaches it: [`Config::check`] refuses any other node's view that keeps it, a path inside
 /// it, or one above it.
@@ -276,7 +287,11 @@ impl Match {
     pub fn accepts_pci(&self, vid: u16, did: u16, requester: u16) -> bool {
         match *self {
             Self::Pci { vendor, device } => (vendor, device) == (vid, did),
-            Self::PciAt { vendor, device, bdf } => (vendor, device, bdf) == (vid, did, requester),
+            Self::PciAt {
+                vendor,
+                device,
+                bdf,
+            } => (vendor, device, bdf) == (vid, did, requester),
             Self::Isa(_) => false,
         }
     }
@@ -820,21 +835,31 @@ fn match_(value: &str) -> Result<Match, String> {
         }
     };
     if let Some(ids) = value.strip_prefix("pci:") {
-        let (ids, at) = ids.split_once('@').map_or((ids, None), |(ids, at)| (ids, Some(at)));
+        let (ids, at) = ids
+            .split_once('@')
+            .map_or((ids, None), |(ids, at)| (ids, Some(at)));
         let (vendor, device) = ids.split_once(':').ok_or_else(bad)?;
         match (hex4(vendor), hex4(device)) {
             (Some(vendor), Some(device)) => {
-                let Some(at) = at else { return Ok(Match::Pci { vendor, device }); };
+                let Some(at) = at else {
+                    return Ok(Match::Pci { vendor, device });
+                };
                 let (bus, rest) = at.split_once(':').ok_or_else(bad)?;
                 let (slot, function) = rest.split_once('.').ok_or_else(bad)?;
                 let hex = |s: &str, len, max| {
                     (s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .then(|| u16::from_str_radix(s, 16).ok()).flatten().filter(|&n| n <= max)
+                        .then(|| u16::from_str_radix(s, 16).ok())
+                        .flatten()
+                        .filter(|&n| n <= max)
                 };
                 let bdf = (hex(bus, 2, 255).ok_or_else(bad)? << 8)
                     | (hex(slot, 2, 31).ok_or_else(bad)? << 3)
                     | hex(function, 1, 7).ok_or_else(bad)?;
-                Ok(Match::PciAt { vendor, device, bdf })
+                Ok(Match::PciAt {
+                    vendor,
+                    device,
+                    bdf,
+                })
             }
             _ => Err(bad()),
         }
@@ -1622,6 +1647,9 @@ impl Config {
     ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or
     ///   [`STARTUP_KEY_NODE`], or a path inside or above either (only `init`'s view reaches
     ///   them);
+    /// - only [`SETUP_NODE_PUBLISHER`] publishes [`SETUP_NODE`], and no node publishes inside
+    ///   or above it; only [`SETUP_NODE_HOLDER`]'s view keeps it, exactly, and only when a node
+    ///   of the configuration publishes it (KuraFS 6M-3b);
     /// - each `stop_wait` is 1..=[`STOP_WAIT_MAX_S`], and a supervisor's is at least one more
     ///   than the sum of its children's.
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
@@ -1715,7 +1743,10 @@ impl Config {
                             && d.program.as_deref() == Some("/boot/bin/dispd")
                     }))
             {
-                return error(node.line, "desktop requires init's windowd after dispd".to_string());
+                return error(
+                    node.line,
+                    "desktop requires init's windowd after dispd".to_string(),
+                );
             }
             check_program(node, second && second_sys)?;
             check_reserves(node)?;
@@ -1780,6 +1811,7 @@ impl Config {
             }
             check_publish_overlap(node, earlier)?;
             check_power_publish(node)?;
+            check_setup_publish(node)?;
         }
         // Validate parentage across stages before summing child deadlines.
         for node in &self.nodes {
@@ -1984,6 +2016,24 @@ fn check_power_publish(node: &Node) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Only [`SETUP_NODE_PUBLISHER`] publishes [`SETUP_NODE`], and nobody publishes inside or above
+/// it (KuraFS 6M-3b): whoever served it would receive the first administrator's password.
+fn check_setup_publish(node: &Node) -> Result<(), ConfigError> {
+    for (_, path) in &node.publish {
+        let overlaps = inside(path, SETUP_NODE) || inside(SETUP_NODE, path);
+        if overlaps && (node.name != SETUP_NODE_PUBLISHER || path != SETUP_NODE) {
+            return error(
+                node.at(node.key_lines.publish),
+                format!(
+                    "publish path \"{path}\" overlaps {SETUP_NODE}, which only \
+                     {SETUP_NODE_PUBLISHER} publishes"
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A node's `stop_wait` is in range, and a supervisor's covers its children's: at least one
 /// more than the sum of theirs (spec §6.4.1). The children's are already worked out or
 /// checked, as a child comes after its parent.
@@ -2132,6 +2182,30 @@ fn check_keeps(node: &Node, parent: &Parent<'_>, all: &[Node]) -> Result<(), Con
             && (node.name != "privd" || *k != "/admin/kurafs")
         {
             return error(line, "only privd may keep /admin/kurafs".to_string());
+        }
+        // The setup node (KuraFS 6M-3b): `logind`'s view alone keeps it, as itself; no view
+        // keeps a path above it (`/admin/accounts` whole), which would hold it.
+        if (inside(SETUP_NODE, k) || inside(k, SETUP_NODE))
+            && (node.name != SETUP_NODE_HOLDER || *k != SETUP_NODE)
+        {
+            return error(
+                line,
+                format!(
+                    "ns path \"{k}\" holds or lies in {SETUP_NODE}, which only \
+                     {SETUP_NODE_HOLDER}'s view keeps"
+                ),
+            );
+        }
+        // ... and only when a node publishes it: no view keeps a setup node nobody serves.
+        if *k == SETUP_NODE
+            && !all.iter().any(|n| {
+                n.name == SETUP_NODE_PUBLISHER && n.publish.iter().any(|(_, p)| p == SETUP_NODE)
+            })
+        {
+            return error(
+                line,
+                format!("ns path \"{k}\" is kept, but {SETUP_NODE_PUBLISHER} does not publish it"),
+            );
         }
         // Only `init`'s view reaches the notice node (shutdown spec §8) and the startup-key
         // node (KuraFS 6J-3).

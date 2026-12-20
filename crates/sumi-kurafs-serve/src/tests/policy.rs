@@ -309,9 +309,9 @@ fn a_retry_may_be_refused_while_others_hold_the_room() {
 
 /// A disk whose flushes fail with `Io` while `fail` is set (the sim's own fault hooks are the
 /// library's tests' alone).
-pub(super) struct FlushFails {
-    pub(super) disk: SimDisk,
-    pub(super) fail: Rc<Cell<bool>>,
+struct FlushFails {
+    disk: SimDisk,
+    fail: Rc<Cell<bool>>,
 }
 
 impl Disk for FlushFails {

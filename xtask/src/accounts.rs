@@ -42,13 +42,11 @@ use crate::image::Ramdisk;
 pub const LOCAL: &str = "conf/accounts.local";
 /// The test users.
 pub const TEST: &str = "user/testconf/accounts";
-/// The `admin` group's gid.
-const ADMIN_GID: u32 = 10;
 /// The first gid of the groups the accounts file names besides `admin` and the users' own.
 const EXTRA_GID_BASE: u32 = 100;
 /// Every user's shell field says this unless the file says otherwise: Fude, in the system
-/// image (`/sys/bin/fude`, seen as `/bin/fude`; phase 7.7 Task 4).
-const ROOT_SHELL: &str = "/bin/fude";
+/// image (`/sys/bin/fude`, seen as `/bin/fude`; phase 7.7 Task 4), as `sumi_accounts` has it.
+use sumi_accounts::ROOT_SHELL;
 /// Where Fude was before phase 7.7: a file that still names it (the owner's
 /// `conf/accounts.local` is theirs, never rewritten here) gets [`ROOT_SHELL`].
 const OLD_FUDE: &str = "/boot/bin/fude";
@@ -204,26 +202,11 @@ pub fn files(
     accounts: &[Account],
     mut salt: impl FnMut() -> [u8; SALT_LEN],
 ) -> Result<Files, String> {
-    let mut users = vec![User {
-        name: "root".into(),
-        uid: 0,
-        gid: 0,
-        full_name: "root".into(),
-        home: "/home/root".into(),
-        shell: ROOT_SHELL.into(),
-    }];
-    let mut groups = vec![
-        Group {
-            name: "root".into(),
-            gid: 0,
-            members: Vec::new(),
-        },
-        Group {
-            name: "admin".into(),
-            gid: ADMIN_GID,
-            members: Vec::new(),
-        },
-    ];
+    // The base every installation starts from, as `accountd`'s first-administrator setup
+    // starts from it too (KuraFS 6M-3b): root and the groups root and admin.
+    let base = Accounts::base();
+    let mut users = base.users().to_vec();
+    let mut groups = base.groups().to_vec();
     for a in accounts {
         users.push(User {
             name: a.name.clone(),
@@ -360,6 +343,17 @@ mod tests {
     use std::path::PathBuf;
 
     const PASSWORD: &str = "a:colon and spaces";
+
+    /// KuraFS 6M-3b: xtask's accounts start from the same base as `accountd`'s first
+    /// administrator: with no account listed, the files are exactly `Accounts::base`'s record.
+    #[test]
+    fn the_files_start_from_the_shared_base() {
+        let out = files(&[], || [0; SALT_LEN]).unwrap();
+        let base = Accounts::base().record();
+        assert_eq!(out.passwd, base.passwd);
+        assert_eq!(out.group, base.group);
+        assert_eq!(out.hashes, *base.hashes);
+    }
 
     /// A fixture file under the target directory (never `conf/`), removed when dropped.
     struct Fixture(PathBuf);

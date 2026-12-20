@@ -711,6 +711,19 @@ fn media_system_disks_other_pools_and_the_source_stay_refused() {
     p.mark_provisioned().unwrap();
     let mut dev = MemDevice::new(p.into_disk().image().to_vec());
     assert_eq!(inspect(&mut dev), Err(refused));
+    // So is a fresh installation, waiting for its first administrator (KuraFS 6M-3a), even
+    // with the export volume alone: neither the check nor the open writes it.
+    let mut p = Pool::format_fresh_install(SimDisk::new(SIZE), &opts(DEST)).unwrap();
+    p.create_volume("export", [9; 16], VolumeKind::File, root_owner(), NOW)
+        .unwrap();
+    p.commit(NOW).unwrap();
+    let mut dev = MemDevice::new(p.into_disk().image().to_vec());
+    assert_eq!(inspect(&mut dev), Err(refused));
+    assert_eq!(
+        KuraDestination::open(&mut dev, OURS, NOW).err(),
+        Some(OpenRefusal::KuraPool)
+    );
+    assert_eq!((dev.writes, dev.flushes), (0, 0));
     // The source pool, shaped as an export disk: it is the pool's own disk.
     let mut dev = export_disk(POOL);
     assert_eq!(inspect(&mut dev), Err(AdmitRefusal::SourceDisk));

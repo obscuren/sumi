@@ -197,9 +197,12 @@
 //! before any write; slots without the installation bit are `PredatesInstallRecord`. Then the
 //! ledger and the installation record are read (pool/install.rs). `open` selects the highest
 //! commit. `open_at` takes a given kept root (a valid slot that does not count is
-//! `NoSuchRoot`); in `ReadWrite` one older than the record's provisioning boundary is
+//! `NoSuchRoot`); in `ReadWrite` one older than the record's provisioning boundary, or any
+//! but the newest of a fresh installation (KuraFS 6M-3a, the record's fresh flag), is
 //! `Ineligible`, refused before any tree is read or anything is written (the ledger and
-//! the record copies are read to find the boundary). In `ReadWrite` the selected
+//! the record copies are read to find the boundary and the flag); so is one that does not
+//! hold the record's default system (6L-2), refused once its tree is loaded and before
+//! anything is written. In `ReadWrite` the selected
 //! root and all older kept roots are checked for conflicting allocations with disk repairs
 //! disabled.
 //! A stale timed copy that counts again after twin loss (R38) can now block writable open.

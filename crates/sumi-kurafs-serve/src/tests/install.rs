@@ -7,12 +7,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use sumi_kurafs::sim::SimDisk;
-use sumi_kurafs::{FormatOptions, Mode, Pool};
+use sumi_kurafs::{Disk, DiskError, FormatOptions, Mode, Pool};
 use sumi_proto::homes::{InstallState, Installation};
 
-use super::policy::FlushFails;
 use super::{DENIED, NOW, POOL_UUID, put, root, test_uuid};
-use crate::Fs;
+use crate::{Completed, Fs};
+use sumi_proto::IO;
 
 fn options() -> FormatOptions {
     FormatOptions {
@@ -152,10 +152,10 @@ fn a_read_only_pool_already_provisioned_answers_ok() {
 /// commit fails the pool, and the pool's own refusal answers.
 #[test]
 fn a_failed_pool_is_not_writable_and_is_not_provisioned() {
-    let fail = Rc::new(Cell::new(false));
-    let disk = FlushFails {
+    let left = Rc::new(Cell::new(u64::MAX));
+    let disk = FlushesLeft {
         disk: SimDisk::new(64 << 20),
-        fail: fail.clone(),
+        left: left.clone(),
     };
     let pool = Pool::format_fresh_install(disk, &options()).unwrap();
     let mut fs = Fs::new(pool, POOL_UUID, test_uuid);
@@ -168,8 +168,9 @@ fn a_failed_pool_is_not_writable_and_is_not_provisioned() {
         b"root:0:0::/:/bin/fude\n",
     )
     .unwrap();
-    fail.set(true);
-    assert!(fs.provision(NOW).is_err());
+    left.set(0);
+    // The commit fails: `IO`, and the pool is failed.
+    assert_eq!(fs.provision(NOW), Err(IO));
     assert!(fs.pool().is_failed());
     assert_eq!(
         fs.install_state().unwrap(),
@@ -178,9 +179,192 @@ fn a_failed_pool_is_not_writable_and_is_not_provisioned() {
             writable: false
         }
     );
-    // The flushes work again; the pool stays failed and is still refused.
-    fail.set(false);
-    assert!(fs.provision(NOW).is_err());
+    // The flushes work again; the pool stays failed and is still refused, the completion
+    // step too, before it reads the record.
+    left.set(u64::MAX);
+    assert_eq!(fs.provision(NOW), Err(IO));
+    assert_eq!(fs.complete_provisioning(&[], NOW), Err(IO));
     let record = fs.pool().install_record().unwrap();
     assert!(record.fresh && record.provisioned.is_none());
+}
+
+/// A disk whose flushes fail with `Io` once `left` of them have been made (the sim's own fault
+/// hooks are the library's tests' alone).
+struct FlushesLeft {
+    disk: SimDisk,
+    left: Rc<Cell<u64>>,
+}
+
+impl Disk for FlushesLeft {
+    fn size(&self) -> u64 {
+        self.disk.size()
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        self.disk.read(off, buf)
+    }
+    fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+        self.disk.write(off, buf)
+    }
+    fn flush(&mut self) -> Result<(), DiskError> {
+        match self.left.get() {
+            0 => Err(DiskError::Io),
+            n => {
+                self.left.set(n - 1);
+                self.disk.flush()
+            }
+        }
+    }
+}
+
+/// `PROVISION` answering `IO` is no answer (6M-3a review): here the mark's first record copy is
+/// flushed and the second copy's flush fails, so the call answers `IO` and the pool is failed,
+/// yet the mark is durable: a new open, where `accountd`'s restart asks again, finds the
+/// installation provisioned.
+#[test]
+fn an_io_answer_can_hide_a_durable_mark() {
+    let left = Rc::new(Cell::new(u64::MAX));
+    let disk = FlushesLeft {
+        disk: SimDisk::new(64 << 20),
+        left: left.clone(),
+    };
+    let pool = Pool::format_fresh_install(disk, &options()).unwrap();
+    let mut fs = Fs::new(pool, POOL_UUID, test_uuid);
+    fs.open_storage("accountd", NOW).unwrap();
+    fs.commit(NOW).unwrap();
+    // Nothing outstanding: the mark is the record change alone, whose first copy is flushed.
+    left.set(1);
+    assert_eq!(fs.provision(NOW), Err(IO));
+    assert!(fs.pool().is_failed());
+    let disk = fs.into_pool().into_disk();
+    left.set(u64::MAX);
+    let again = Fs::new(
+        Pool::open(disk, Mode::ReadWrite).unwrap(),
+        POOL_UUID,
+        test_uuid,
+    );
+    assert_eq!(
+        again.install_state().unwrap().installation,
+        Installation::Provisioned
+    );
+    assert!(!again.pool().install_record().unwrap().fresh);
+}
+
+/// The account record of root and `carol` (1000), in the storage of `fs`, uncommitted.
+const PASSWD: &[u8] =
+    b"root:0:0:root:/home/root:/bin/fude\ncarol:1000:1000::/home/carol:/bin/fude\n";
+
+fn save_record(fs: &mut Fs<SimDisk>, passwd: &[u8], retired: &[u8]) {
+    let storage = fs.open_storage("accountd", NOW).unwrap();
+    put(fs, storage, "passwd", &root(), passwd).unwrap();
+    put(fs, storage, "retired", &root(), retired).unwrap();
+}
+
+fn marked(boundary: Option<u64>, homes_missing: usize) -> Completed {
+    Completed {
+        marked: boundary,
+        homes_missing,
+    }
+}
+
+/// `PROVISION` (6M-3b, `complete_provisioning`): with no account record saved it is
+/// `NOT_FOUND` and the installation stays fresh; with one, the first administrator's home is
+/// made, and the boundary is a commit that holds the record and the home. Marked before, it
+/// writes nothing; a read-only pool is refused before anything is read.
+#[test]
+fn completion_makes_the_record_s_homes_then_marks() {
+    let mut fs = fresh();
+    assert_eq!(
+        fs.complete_provisioning(&[], NOW),
+        Err(sumi_proto::NOT_FOUND)
+    );
+    assert_eq!(state(&fs).installation, Installation::Fresh);
+    save_record(&mut fs, PASSWD, b"1000\n");
+    assert_eq!(fs.pool_mut().volume("home/carol").unwrap(), None);
+    let done = fs.complete_provisioning(&[], NOW + 1).unwrap();
+    let boundary = done.marked.unwrap();
+    assert_eq!(done.homes_missing, 0);
+    assert_eq!(state(&fs).installation, Installation::Provisioned);
+    assert_eq!(fs.pool().dirty_blocks(), 0);
+    let generation = fs.pool().install_record().unwrap().generation;
+    assert_eq!(fs.complete_provisioning(&[], NOW + 2), Ok(marked(None, 0)));
+    assert_eq!(fs.pool().install_record().unwrap().generation, generation);
+    let disk = fs.into_pool().into_disk();
+    let mut at = Pool::open_at(disk, boundary, Mode::ReadOnly).unwrap();
+    assert!(at.volume("home/carol").unwrap().is_some());
+    // Already marked, opened read-only: `Ok`, marked before, and nothing written.
+    let disk = at.into_disk();
+    let mut ro = Fs::new(
+        Pool::open(disk, Mode::ReadOnly).unwrap(),
+        POOL_UUID,
+        test_uuid,
+    );
+    assert_eq!(ro.complete_provisioning(&[], NOW + 3), Ok(marked(None, 0)));
+    assert_eq!(ro.pool().install_record().unwrap().generation, generation);
+    assert_eq!(ro.pool().dirty_blocks(), 0);
+    // A read-only fresh pool with a record: refused, nothing marked.
+    let fresh_ro = {
+        let mut fs = fresh();
+        save_record(&mut fs, PASSWD, b"1000\n");
+        fs.commit(NOW).unwrap();
+        fs.into_pool().into_disk()
+    };
+    let mut ro = Fs::new(
+        Pool::open(fresh_ro, Mode::ReadOnly).unwrap(),
+        POOL_UUID,
+        test_uuid,
+    );
+    assert_eq!(ro.complete_provisioning(&[], NOW), Err(DENIED));
+    assert!(ro.pool().install_record().unwrap().fresh);
+}
+
+/// A pending home removal is resolved by the record before the mark (as `RECONCILE` does):
+/// `carol` removed in the record, and her home's removal ticket finished.
+#[test]
+fn completion_resolves_pending_home_removals_first() {
+    let mut fs = fresh();
+    save_record(&mut fs, PASSWD, b"1000\n");
+    fs.make_home("carol", 1000, 1000, &[], false, NOW).unwrap();
+    fs.prepare_removal("carol", 1000, true, &[], NOW).unwrap();
+    assert_eq!(fs.pool().pending_homes().unwrap().len(), 1);
+    // The record without her: the removal went through (`put` does not truncate).
+    let storage = fs.open_storage("accountd", NOW).unwrap();
+    fs.unlink(storage, "passwd", &root(), NOW).unwrap();
+    save_record(&mut fs, b"root:0:0:root:/home/root:/bin/fude\n", b"1000\n");
+    let done = fs.complete_provisioning(&[], NOW + 1).unwrap();
+    assert!(done.marked.is_some());
+    assert!(fs.pool().pending_homes().unwrap().is_empty());
+    assert_eq!(fs.pool_mut().volume("home/carol").unwrap(), None);
+}
+
+/// A pending removal the record cannot resolve (its retired numbers do not read) refuses the
+/// step with `RECONCILE`'s `IO`, and nothing is marked.
+#[test]
+fn completion_refuses_a_removal_it_cannot_resolve() {
+    let mut fs = fresh();
+    save_record(&mut fs, PASSWD, b"1000\n");
+    fs.make_home("carol", 1000, 1000, &[], false, NOW).unwrap();
+    fs.prepare_removal("carol", 1000, true, &[], NOW).unwrap();
+    save_record(&mut fs, PASSWD, b"invalid\n");
+    assert_eq!(fs.complete_provisioning(&[], NOW + 1), Err(IO));
+    let record = fs.pool().install_record().unwrap();
+    assert!(record.fresh && record.provisioned.is_none());
+}
+
+/// A home that cannot be made (here: no new volume id) is skipped and counted, and the mark is
+/// still made: as at the start, it is made at the next start.
+#[test]
+fn a_home_that_cannot_be_made_is_counted_and_the_mark_made() {
+    fn no_id() -> Result<[u8; 16], sumi_proto::Status> {
+        Err(IO)
+    }
+    let mut fs = fresh();
+    save_record(&mut fs, PASSWD, b"1000\n");
+    fs.commit(NOW).unwrap();
+    let disk = fs.into_pool().into_disk();
+    let mut fs = Fs::new(Pool::open(disk, Mode::ReadWrite).unwrap(), POOL_UUID, no_id);
+    let done = fs.complete_provisioning(&[], NOW + 1).unwrap();
+    // root's home and carol's.
+    assert_eq!(done.homes_missing, 2);
+    assert!(done.marked.is_some());
+    assert_eq!(state(&fs).installation, Installation::Provisioned);
 }

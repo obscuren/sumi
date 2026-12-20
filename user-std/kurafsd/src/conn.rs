@@ -1094,6 +1094,7 @@ impl Handler for Kurafsd {
                         msg,
                         handles.len(),
                         &mut self.fs,
+                        &self.skel,
                         now(),
                     )
                 });
@@ -1101,11 +1102,18 @@ impl Handler for Kurafsd {
                     Ok(crate::install::Answer::State(state)) => {
                         reply_with(&header, InstallState::LEN, |b| state.encode(b))
                     }
-                    Ok(crate::install::Answer::Provisioned(marked)) => {
+                    Ok(crate::install::Answer::Provisioned(done)) => {
                         // Logged once, by the request that made the mark.
-                        if let Some(boundary) = marked {
+                        if let Some(boundary) = done.marked {
                             self.say(format_args!(
                                 "installation provisioned at commit {boundary}"
+                            ));
+                        }
+                        if done.homes_missing > 0 {
+                            self.say(format_args!(
+                                "provisioning: {} homes could not be made (made at the next \
+                                 start)",
+                                done.homes_missing
                             ));
                         }
                         Reply::status(&header, OK)

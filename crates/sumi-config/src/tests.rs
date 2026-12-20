@@ -1575,7 +1575,8 @@ fn accountd_is_configured() {
             [
                 (String::new(), "/svc/accounts".to_string()),
                 ("verify".to_string(), "/admin/accounts/verify".to_string()),
-                ("admin".to_string(), "/admin/accounts/admin".to_string())
+                ("admin".to_string(), "/admin/accounts/admin".to_string()),
+                ("setup".to_string(), SETUP_NODE.to_string())
             ]
         );
         assert_eq!(a.limits.frames, Some(Amount::Exact(16384)));
@@ -2329,6 +2330,7 @@ fn logind_is_configured() {
                 "/var",
                 "/dev/rtc0",
                 "/admin/accounts/verify",
+                SETUP_NODE,
                 "/admin/display/marks"
             ]
         );
@@ -2383,7 +2385,8 @@ fn privd_is_configured() {
                 "/var",
                 "/dev/rtc0",
                 "/admin/devices",
-                "/admin/accounts",
+                "/admin/accounts/verify",
+                "/admin/accounts/admin",
                 "/admin/homes",
                 "/admin/kurafs",
                 "/admin/sessions",
@@ -3479,6 +3482,60 @@ fn nobody_keeps_the_storage_node() {
     );
     fails(load(&text), 9, "only privd may keep /admin/kurafs");
     assert!(load(&text.replace(" /admin/kurafs", " /admin/other")).is_ok());
+}
+
+/// KuraFS 6M-3b: only `logind`'s view keeps the setup node, and only as itself; no view keeps
+/// `/admin/accounts` whole (which holds it) or a path inside it, `logind`'s neither. Every
+/// shipped system configuration publishes it from `accountd` and lets `logind` alone keep it.
+#[test]
+fn only_logind_keeps_the_setup_node() {
+    let publisher = "[service accountd]\nparent = init\nprogram = /boot/bin/accountd\n\
+                     publish = /svc/accounts setup:/admin/accounts/setup\n";
+    for (name, keep, ok) in [
+        ("logind", "/admin/accounts/setup", true),
+        ("logind", "/admin/accounts", false),
+        ("logind", "/admin/accounts/setup/x", false),
+        ("privd", "/admin/accounts/setup", false),
+        ("privd", "/admin/accounts", false),
+        ("sshd", "/admin/accounts/setup", false),
+        ("privd", "/admin/accounts/admin", true),
+    ] {
+        let text = format!(
+            "{publisher}\n[service {name}]\nparent = init\nprogram = /boot/bin/x\nns = {keep}\n"
+        );
+        if ok {
+            assert!(load(&text).is_ok(), "{name} {keep}");
+        } else {
+            fails(load(&text), 9, "which only logind's view keeps");
+        }
+    }
+    // Only accountd publishes it, exactly; nobody publishes inside or above it.
+    for (name, publish) in [
+        ("impostor", "setup:/admin/accounts/setup"),
+        ("impostor", "/admin/accounts"),
+        ("accountd", "/admin/accounts"),
+        ("accountd", "x:/admin/accounts/setup/x"),
+    ] {
+        let text = format!(
+            "[service {name}]\nparent = init\nprogram = /boot/bin/x\npublish = {publish}\n"
+        );
+        fails(load(&text), 4, "which only accountd publishes");
+    }
+    // A keep of the node with nobody publishing it is refused, logind's too.
+    let text =
+        "[service logind]\nparent = init\nprogram = /boot/bin/x\nns = /admin/accounts/setup\n";
+    fails(load(text), 4, "accountd does not publish it");
+    for config in [shipped_normal(), shipped_login(), whole(TERMINAL_CONFIG)] {
+        let keepers: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.view_keeps().iter().any(|k| inside(SETUP_NODE, k)))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(keepers, [SETUP_NODE_HOLDER]);
+        let a = config.nodes.iter().find(|n| n.name == "accountd").unwrap();
+        assert!(a.publish.iter().any(|(_, p)| p == SETUP_NODE));
+    }
 }
 
 /// C2: a node with `storage` keeps neither `/var` nor a path inside it: the add at

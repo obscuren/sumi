@@ -1718,7 +1718,10 @@ implementer's; each can change without touching the disk format.
    offers "Create the first administrator" (provisioning). The cause and
    access reach it, the installation state does not. 6J-7's menu must ask
    for it. *6J-7:* nothing records it before 6M, so the menu is still for
-   an established installation (6J-7 unseen ruling 6).
+   an established installation (6J-7 unseen ruling 6). *Since 6M-3a* the
+   installation record carries the fresh flag, but the rescue stage does
+   not read it: the first administrator is made at the normal start (6M-3
+   choice 7).
 10. **`/tmp` stays root's, mode `1777`.** Files the console writes there
     are the rescue identity's. Every session has that identity, so with
     more than one console they could read and remove each other's files.
@@ -1783,7 +1786,10 @@ which are themselves unseen.
    ruling 9 said the menu must ask for it; nothing records a validated
    fresh installation before 6M (`provisioned` is unset on every xtask
    pool, so it cannot mean fresh), and guessing fresh would offer
-   provisioning on an existing system.
+   provisioning on an existing system. *Since 6M-3a* the record carries
+   the fresh flag (K-L1, "Fresh"); the rescue stage still does not read
+   it, as the first administrator is made at the normal start (6M-3
+   choice 7).
 7. **`kura` in rescue runs only `status`** (the public state), found by
    the absence of `/home` and the first rescue tree node that opens;
    `status --details` and `check` only with the recovery read (ruling 19);
@@ -5487,17 +5493,21 @@ was marked before and writes nothing, also on a read-only pool; otherwise it
 calls `mark_provisioned`, and when that is `Busy` (work since the last
 commit: the account record `accountd` just saved, its copies, a home) it
 commits that work, so the boundary covers it, and marks. `kurafsd` serves
-one request at a time, so nothing lands between the commit and the mark; a
-read-only or failed pool gets the pool's own refusal (`ACCESS_DENIED`), a
-failed commit `IO`. It answers the boundary when this call made the mark.
+one request at a time, so nothing lands between the commit and the mark. A
+read-only pool gets `ACCESS_DENIED` and a failed pool `IO` (the pool's own
+refusals); a failed commit, or a failed record change, is `IO` too. An `IO`
+is no answer: the change's first copy may have been written before a later
+write or flush failed, so the mark may be durable, and `accountd` learns it
+only by asking `INSTALL_STATE` again after its restart (6M-3b). It answers the boundary when this call made the mark.
 `kurafsd` answers the new `homes` requests `INSTALL_STATE` (0x1003, reply
 `InstallState`: installation byte 1–3 and a writable byte) and `PROVISION`
 (0x1004, bare status) only on `accountd`'s storage connection at its volume
 root, as `REMOVE_HOME` and `RECONCILE` are
 (`user-std/kurafsd/src/install.rs`): on any other tree connection, or below
-that root, they are `ACCESS_DENIED`, and on an admin, control or storage
-handle or a tree-node handle they meet the earlier `UNSUPPORTED` arm, as
-every tree request does; a request with handles, a body, a zero
+that root, they are `ACCESS_DENIED`; on a control handle they get its
+`denied()`, `ACCESS_DENIED`, which spends an approval as any refused control
+request does; on a homes or storage connection, or a node handle, they get
+`UNSUPPORTED`; a request with handles, a body, a zero
 transaction id, flags or a status is `BAD_MESSAGE` before anything is
 written. The `PROVISION` that makes the mark logs `installation
 provisioned at commit <n>`, once; a repeated one logs nothing. Nothing on
@@ -5515,8 +5525,9 @@ never kept as a first-boot disk: without `--fresh` it is refused, untouched.
 `cargo xtask kura-image --first-boot` makes such a disk from the normal
 ramdisk's `console.conf` (`image::normal_console_conf`, which `normal_seed`
 now uses too) and reads no account file; its line, the usage and the docs
-say that until 6M-3b the disk boots to the recovery console for missing
-accounts. Without the flag `kura-image` is unchanged (Q1).
+said that until 6M-3b the disk is expected to boot to the recovery console
+for missing accounts (not booted; 6M-3b-1 replaced that wording). Without
+the flag `kura-image` is unchanged (Q1).
 
 Tests: sumi-kurafs `format::install::tests::the_fresh_flag_is_bit_2_and_never_beside_provisioning`
 (pinned flag byte at both copies, fresh beside provisioned refused by
@@ -5549,9 +5560,9 @@ seeded form's refusal names the file, and a second `--first-boot` needs
 
 Gaps: the `conn.rs` arm runs only on Sumi (the guest `cargo check` builds
 it; its decision is `install::answer`, host-tested). No guest boot: the
-first-boot and cut boots come with 6M-3b. A first-boot disk boots today to
-the recovery console for missing accounts (`accountd` exits 6, K-R6) until
-6M-3b's setup mode reads the flag. The recovery stage writes nothing for any
+first-boot and cut boots come with 6M-3b. A first-boot disk was expected to
+boot to the recovery console for missing accounts (`accountd` exits 6,
+K-R6; not booted) until 6M-3b's setup mode reads the flag. The recovery stage writes nothing for any
 of 6M-3 (it does not depend on the rescue write window).
 
 ### Rulings the owner has not yet seen (6M-3a)
@@ -5637,6 +5648,223 @@ force until answered):**
   disks? Default until answered: no; `--first-boot` is optional.
 - **Q2.** Should the first administrator's password have a minimum length
   (and then `passwd` too)? Default until answered: no new rule (6M-3b).
+
+### 6M-3b-1 · `accountd`'s setup mode and the completion step (2026-12-20)
+
+Recovery spec "First boot" ("Verify durable completion before enabling
+login"; "Reconcile ambiguous completion without rerunning administrator
+creation"; "Never … treat a missing existing database as first boot");
+invariants A1, A2, K-R3, K-R6 (amended), K-L1 (amended) and the new K-R7.
+6M-3b was split in two for size: this half builds `accountd`'s side, the
+completion step in `kurafsd`, the protocol, the shared account base and the
+configuration rule; 6M-3b-2 builds `logind`'s dialogue, the graphical
+pointer, the two boots and the rest of the documents. Until then a first-boot
+disk is expected to sit in the setup mode with nothing to ask for the
+administrator: nobody can log in (no guest has booted one).
+
+**The start** (`user-std/accountd/src/setup.rs`, host-tested; `program.rs`
+`begin`). `accountd` reads its storage's record after the start's recovery
+(`store::start`), asks `INSTALL_STATE` on its storage connection (exit 5 if
+it cannot), and decides by `setup::start`:
+
+| record | installation | start |
+|---|---|---|
+| yes | provisioned | serve |
+| yes | fresh or unprovisioned, writable | `RECONCILE`, the public copies, `PROVISION`, serve (`provisioning completed from the saved record`; a failure exits 5) |
+| yes | fresh, read-only | exit 6, `fresh installation on a read-only pool: its first administrator's provisioning is not complete` (ruling 21) |
+| yes | unprovisioned, read-only | serve, unmarked (ruling 21) |
+| no | fresh, writable | the setup mode |
+| no | fresh, read-only | exit 6, `fresh installation on a read-only pool: cannot create the first administrator` |
+| no | unprovisioned or provisioned | exit 6, `no account record …: not a first boot` (6M-2, unchanged) |
+
+So a lost record on an established pool is still never a first boot, login
+on a fresh installation never comes before its mark, and a record that is
+there is never created again: a start that finds it on a pool not yet
+marked only completes the mark (choice 10; 6M-3a choice 11 for
+pools from before 6M-3a, which every seeded run disk is).
+
+**The setup mode.** No accounts, no public copies, `VERIFY` and every admin
+request `UNAVAILABLE` (`Setup::login`), so nobody logs in and no account
+changes. A new node `setup` (`setup:/admin/accounts/setup`, a `NODE` open
+from its supervisor only, then an open of `""` on it) carries the new
+`sumi_proto::accounts` requests: `SETUP_STATE` (0xB30) answers `SetupReply`
+(`Needed`, `Creating`, `Established`) in every mode, and
+`CREATE_FIRST_ADMIN` (0xB31: name, full name, password; `Debug` hides the
+password) is taken only in `Needed`: `BUSY` while one is being made,
+`EXISTS` once made, `Invalid` for a name `Accounts::check_first_admin`
+refuses (not a valid account name, or `root`'s, `admin`'s or a group's), a
+full name the record cannot hold, or a password `new_password_ok` refuses
+(choice 8). A taken request moves the mode to `Creating` and goes to the
+Argon2 worker unrated, as `SET_PASSWORD` does (one at a time; a request
+dropped before it runs, or one that cannot be handed to the worker, no salt
+or the worker gone, moves the mode back). Then `Setup::create`, in
+`setup.rs` over the program's steps (the trait `setup::Creation`, so the
+order and every failure point are host-tested):
+
+1. the record: `Accounts::first_admin` (the new `Accounts::base()`, root
+   with no password and the groups root and admin, which xtask's
+   `accounts::files` now starts from too; the administrator by `add_user`'s
+   pick, uid and gid 1000, home `/home/<name>`, shell `/bin/fude`, listed in
+   `admin`; choice 13);
+2. saved by C4's sequence with its copies (`changed`; a copy that cannot be
+   written is only logged): a failure before the marker leaves no record
+   and the mode back at `Needed`; at or after it,
+   `accountd` exits 5 and its restart serves whichever record the storage
+   holds;
+3. read back (`store::start`) and compared with the record saved: else exit
+   5;
+4. `PROVISION`, waited for up to 30 s: any error exits 5, and the restart
+   finds the record and completes the mark; `IO` is no answer (6M-3a), so
+   `accountd` never decides from it;
+5. only then `Established`, the request answered `OK`, and
+   `first administrator <name> created` logged (no password, no hash).
+
+**The completion step** (`Fs::complete_provisioning`, which `PROVISION`
+now calls with `kurafsd`'s home skeleton). A pool already provisioned
+answers `OK` and writes nothing. Otherwise a failed pool is `IO` and a
+read-only one `ACCESS_DENIED` before anything is read; a storage with no
+account record is `NOT_FOUND` and nothing is marked (the completion
+evidence is only ever for a saved record); pending home removals are
+resolved as by `RECONCILE`; every missing home of the record's users is made
+as `kurafsd`'s start makes them (`homes_from`: the first administrator gets
+`/home/<name>` now, not at the next boot; the design note had said
+`RECONCILE` makes it, which it does not); then `provision` commits and
+marks. So the boundary covers the saved record and what was written by
+then: the public copies, which `accountd` writes before it asks (a copy it
+cannot write is only logged, and written at its next start), and the homes
+made. A home that cannot be made does not stop the mark, as at `kurafsd`'s
+start: it is counted (`Completed::homes_missing`), `kurafsd` logs
+`provisioning: N homes could not be made (made at the next start)`, and its
+next start makes it. Rejected: failing the step on a copy or a home (a
+first administrator who cannot log in over a missing `/etc/group` copy or
+home, both of which every start redoes).
+
+**Configuration.** The three system configurations publish
+`setup:/admin/accounts/setup` from `accountd`, `logind`'s view keeps it,
+and `privd`'s view keeps `/admin/accounts/verify` and
+`/admin/accounts/admin` instead of `/admin/accounts` whole (which would hold
+the setup node). `sumi-config` refuses any view but `logind`'s that keeps
+the node, a path inside it, or a path above it (`SETUP_NODE`,
+`SETUP_NODE_HOLDER`; choice 14), `logind`'s included for anything but the
+node itself; any node but `accountd` that publishes the node, a path inside
+it or above it, and `accountd` too for anything but the node itself
+(`SETUP_NODE_PUBLISHER`, as `POWER_NODE` is `init`'s alone: whoever served
+it would receive the password); and a view that keeps the node in a
+configuration where `accountd` does not publish it.
+
+**Review minors of 6M-3a folded in:** a failed pool answers `IO` (pinned in
+`tests::install`), and `PROVISION`'s `IO` is documented as no answer, with
+`an_io_answer_can_hide_a_durable_mark`; the control-handle wording; the
+6L-2 default-system refusal named beside the fresh refusal
+(`decide.rs`, `pool.rs`); an export destination whose installation record
+is fresh is refused like a provisioned one (6K-4b's check); K-R5's dated
+"before 6M"; the `--first-boot` lines say what is expected, not booted; the
+`--first-boot` refusals in `make_image_as` name the first-boot command;
+K-L1's Checked-by names the `--no-default-features` run; `write_files`
+takes a `NewFile`.
+
+Tests: accountd `setup::tests::the_start_follows_the_table` (both
+read-only rows with a record), `a_creation_enables_login_only_after_every_step`
+(no hash, a refused field, a save failing before or after its marker, a
+read-back that differs, `PROVISION` not `OK`, a creation outside its turn),
+`an_administrator_is_begun_once_and_only_when_needed`,
+`the_setup_mode_s_empty_record_loads_to_no_accounts`; sumi-accounts
+`tests::the_first_administrator_is_the_base_and_one_admin`; xtask
+`accounts::tests::the_files_start_from_the_shared_base`; sumi-proto
+`tests::setup_round_trips`; sumi-kurafs-serve
+`tests::install::completion_makes_the_record_s_homes_then_marks` (with an
+already marked read-only pool: nothing written),
+`completion_resolves_pending_home_removals_first`,
+`completion_refuses_a_removal_it_cannot_resolve`,
+`a_home_that_cannot_be_made_is_counted_and_the_mark_made`,
+`an_io_answer_can_hide_a_durable_mark`, the failed pool's `IO`; kurafsd
+`install::tests::only_accountd_s_storage_root_is_answered` (no record:
+`NOT_FOUND`; with one, the home made and covered); sumi-config
+`only_logind_keeps_the_setup_node` (the publisher rule too),
+`accountd_is_configured`,
+`logind_is_configured`, `privd_is_configured`; sumi-kurafs-serve
+`export::kura` (`media_system_disks_other_pools_and_the_source_stay_refused`,
+the fresh destination).
+
+Gaps: `accountd`'s `program.rs` runs only on Sumi (the guest `cargo check`
+builds it; its decisions and the order of save, read-back, `PROVISION` and
+login are `setup.rs`'s and `sumi_accounts`', host-tested, but the steps
+themselves, the gating of `VERIFY` and the admin requests, and the mode
+going back when a request cannot reach the worker are reached by no host
+test). `PROVISION` is waited for 30 s (`PROVISION_MS`): the queued boots
+must show that is enough under slow AArch64 QEMU (a timeout exits 5, and
+the restart completes the mark). Nothing asks on the setup node until 6M-3b-2: until then a
+`--first-boot` disk is expected to sit in the setup mode with nothing to ask
+for the administrator, so nobody can log in on it (not booted). A `PROVISION`
+that can never succeed ends, after `init` gives up on `accountd`, in the
+recovery console for missing accounts, whose text says the records cannot be
+read (G2 of the note). Until the first administrator exists, the
+administrator-only alert details have no audience (K-I4). No guest boot.
+
+### Rulings the owner has not yet seen (6M-3b-1)
+
+Made while designing 6M-3 (coordinator: every choice at its default; not the
+owner's approval). The choices 6M-3b-1 builds:
+
+4. **Provisioning runs in the normal second stage, with `accountd` in a
+   setup mode** (and `logind` asking, 6M-3b-2): no rescue write, and no
+   second writer of the record. Rejected: the recovery console (it serves
+   no service volume, K-R4, and its `kurafsd` writes nothing, K-R2), and a
+   separate first-boot stage started by `init` (a third stage configuration
+   and routing for the same writer).
+8. **The password rule is `new_password_ok`, no new minimum,** as for
+   `passwd` and xtask (Q2 open).
+12. **A fresh installation on a read-only pool exits 6** (the recovery
+    console for missing accounts follows): creation would fail at the save.
+    Rejected: the setup mode on a pool that cannot save.
+13. **The first administrator: uid and gid by `add_user`'s pick (1000 on
+    the base), home `/home/<name>`, shell `/bin/fude`, groups its own and
+    `admin`;** the base is `Accounts::base()`, shared with xtask. Rejected:
+    a shell or uid asked for (more to validate for no need).
+14. **Only `logind`'s view keeps `/admin/accounts/setup`,** a `sumi-config`
+    rule in all three system configurations: the node is the authority
+    (N10), and no remote login service may get it. `privd` loses its
+    whole-directory keep of `/admin/accounts` for that. Rejected: gating
+    the requests on a uid or a console (no root gates; N10).
+
+Made while building 6M-3b-1, not in the note:
+
+20. **`PROVISION` makes the record's missing homes before it marks, and
+    refuses a storage with no record (`NOT_FOUND`).** The note's step 5 said
+    `RECONCILE` makes the home; it does not (homes are made at `kurafsd`'s
+    start), so a first administrator would have had no home until the next
+    boot. Making them in the same request puts them under the boundary, and
+    the refusal means no pool is ever marked provisioned without an account
+    record. It widens what `accountd`'s storage connection can do: until
+    the mark, it can now have homes made, though only the saved record's
+    missing ones, as `kurafsd`'s start makes (invariant N10 had named homes
+    made only through `/admin/homes`, `privd`'s). Rejected: a new home
+    request from `accountd` (a new authority and another `kurafsd`
+    request), or no home until the next boot.
+21. **A record on a read-only pool not marked provisioned: served,
+    unmarked, on a pool from before 6M-3a; exit 6 on a fresh
+    installation.** A fresh pool with a record and no mark is a cut between
+    the first administrator's save and its mark; the recovery spec wants
+    durable completion verified before login is enabled, and a read-only
+    boot cannot write it, so `accountd` exits 6 and the recovery console
+    for missing accounts follows (a writable boot completes it). A pool
+    from before 6M-3a (not fresh, no boundary; its accounts xtask wrote) is
+    an established installation whose read-only boot is by choice: it boots
+    normally (6J–6M Q5) and is marked at its next writable start. Rejected:
+    serving both unmarked (login on a fresh installation without its
+    completion evidence, review of 6M-3b-1 round 1).
+22. **`CREATE_FIRST_ADMIN` runs on the worker unrated** (no rate limit,
+    like `SET_PASSWORD`): it checks no password, and only one is taken at a
+    time. Rejected: the per-name limiter (it limits guesses, and there is
+    nothing to guess).
+23. **In the setup mode, `VERIFY` and admin requests answer `UNAVAILABLE`,
+    lookups answer from no accounts, and no copies are written:** no
+    Argon2 run is spent on a login that cannot succeed, and `/etc` keeps no
+    account file until there is a record. Rejected: serving the base's
+    root (it has no password, so nothing gains, and lookups would show an
+    installation that does not exist yet).
+
+**Owner questions still open:** Q1 and Q2 (6M-3a), defaults in force.
 
 ## 6N · Qualification and closeout · R07, C01–C06, all rows
 

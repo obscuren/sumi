@@ -3664,7 +3664,11 @@ fn sessions_messages() {
         uid: 1000,
         session: 1,
     };
-    let unbound = SessionReply { console: 6, ticket: [0; 16], ..good };
+    let unbound = SessionReply {
+        console: 6,
+        ticket: [0; 16],
+        ..good
+    };
     assert_eq!(unbound.encode(&mut buf), Err(BAD_MESSAGE));
     for console in [0u8, 7, 12, 255] {
         let bad = SessionReply { console, ..good };
@@ -3775,6 +3779,82 @@ fn install_state_round_trips() {
     long.push(0);
     assert!(InstallState::decode(&long).is_err());
     assert!(InstallState::decode(&buf[..n - 1]).is_err());
+}
+
+/// KuraFS 6M-3b's setup connection: `SETUP_STATE` and its three answers and
+/// `CREATE_FIRST_ADMIN` round-trip; another state byte, a trailing byte, a long name or
+/// password is refused both ways, and `Debug` never shows the password.
+#[test]
+fn setup_round_trips() {
+    use crate::accounts::{
+        CREATE_FIRST_ADMIN, CreateFirstAdmin, NAME_LEN_MAX, PASSWORD_MAX, SET_PASSWORD,
+        SETUP_STATE, Setup, SetupReply, SetupState,
+    };
+    assert_eq!(
+        (SET_PASSWORD, SETUP_STATE, CREATE_FIRST_ADMIN),
+        (0xB23, 0xB30, 0xB31)
+    );
+    check_message!(940, SetupState, SetupState);
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    for (seed, setup) in [
+        (941, Setup::Needed),
+        (942, Setup::Creating),
+        (943, Setup::Established),
+    ] {
+        check_message!(seed, SetupReply, SetupReply { setup });
+    }
+    let n = SetupReply {
+        setup: Setup::Needed,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!((n, buf[HEADER_LEN]), (HEADER_LEN + 1, 1));
+    for value in [0, 4] {
+        let mut bad = buf[..n].to_vec();
+        bad[HEADER_LEN] = value;
+        assert_eq!(SetupReply::decode(&bad), Err(BAD_MESSAGE), "{value}");
+    }
+    let mut long = buf[..n].to_vec();
+    long.push(0);
+    assert!(SetupReply::decode(&long).is_err());
+    let m = CreateFirstAdmin {
+        name: "carol",
+        full_name: "Carol Example",
+        password: b"a secret",
+    };
+    check_message!(944, CreateFirstAdmin, m);
+    assert!(!format!("{m:?}").contains("secret"));
+    let too_long = [0u8; PASSWORD_MAX + 1];
+    let name = "n".repeat(NAME_LEN_MAX + 1);
+    for bad in [
+        CreateFirstAdmin {
+            password: &too_long,
+            ..m
+        },
+        CreateFirstAdmin { name: &name, ..m },
+    ] {
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE));
+    }
+    // The decoder refuses them too: the longest fields encoded, then one byte more in each
+    // (its length bumped to match).
+    let longest_name = "n".repeat(NAME_LEN_MAX);
+    let longest = [7u8; PASSWORD_MAX];
+    let edge = CreateFirstAdmin {
+        name: &longest_name,
+        full_name: "",
+        password: &longest,
+    };
+    let n = edge.encode(&mut buf).unwrap();
+    assert_eq!(CreateFirstAdmin::decode(&buf[..n]), Ok(edge));
+    let mut long_name = buf[..n].to_vec();
+    long_name[HEADER_LEN] += 1;
+    long_name.insert(HEADER_LEN + 1, b'n');
+    assert_eq!(CreateFirstAdmin::decode(&long_name), Err(BAD_MESSAGE));
+    let at = HEADER_LEN + 1 + NAME_LEN_MAX + 1;
+    let mut long_password = buf[..n].to_vec();
+    long_password[at..at + 4].copy_from_slice(&(PASSWORD_MAX as u32 + 1).to_le_bytes());
+    long_password.push(7);
+    assert_eq!(CreateFirstAdmin::decode(&long_password), Err(BAD_MESSAGE));
 }
 
 /// The homes protocol (phase 7.6 spec §5.2, `/admin/homes`): both messages round-trip with

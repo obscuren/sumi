@@ -319,7 +319,10 @@ fn export_volume<D: Disk>(pool: &mut Pool<D>) -> Result<VolId, OpenRefusal> {
         return Err(OpenRefusal::KuraPool);
     }
     if let Some(r) = pool.install_record()
-        && (r.default_system.is_some() || r.provisioned.is_some() || r.trial != TrialState::None)
+        && (r.default_system.is_some()
+            || r.provisioned.is_some()
+            || r.fresh
+            || r.trial != TrialState::None)
     {
         return Err(OpenRefusal::KuraPool);
     }
