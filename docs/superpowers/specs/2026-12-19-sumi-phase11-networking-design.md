@@ -380,7 +380,10 @@ where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it s
 ## 6. QEMU and the test profiles (D5)
 
 - **x86 QEMU args** (`xtask/src/qemu.rs`): `-netdev user,id=net0,<profile>` and
-  `-device virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7`; today no NIC flag is passed,
+  `-device virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7,romfile=` (no network-boot
+  ROM: Sumi boots from disk, and QEMU refuses to start when a card's ROM file is missing, as
+  `efi-virtio.rom` is from the shared QEMU build under `third_party-fetched/qemu`; found on
+  the first x86 run after that build became the default); today no NIC flag is passed,
   so q35 adds its default e1000e: the default NIC is switched off explicitly [ruling: by
   defining our own `-netdev`/`-device` and checking with a boot that `devd` logs no unmatched
   e1000e function]. Slot 0x7 is free (0x2, 0x3, 0x6 are taken).

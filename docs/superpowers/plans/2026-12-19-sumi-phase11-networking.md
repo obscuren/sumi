@@ -25,7 +25,7 @@
 - Frame limits (spec §5.1): `virtio_net_hdr` is 12 bytes; a frame is 14 to 1514 bytes (no VLAN tag); slot size 2048; one page per queue, at most 128 entries.
 - Features (spec §5.1): accept `VERSION_1` (bit 32, required), `MAC` (bit 5) and `STATUS` (bit 16) when offered; refuse every other bit.
 - Protocol ordinals: `0x1600` to `0x16ff` for the frame protocol (unused on main at 8ec6025a). `0x1700` (sockets) and `0x1800` (DNS) are reserved for milestones 2 and 3.
-- QEMU (spec §6): `virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7`. Checks use `-netdev user,id=net0,restrict=on`; `run` uses `-netdev user,id=net0`.
+- QEMU (spec §6): `virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7,romfile=` (`romfile=` added later: no network-boot ROM). Checks use `-netdev user,id=net0,restrict=on`; `run` uses `-netdev user,id=net0`.
 
 ## Review Focus
 

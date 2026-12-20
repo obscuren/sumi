@@ -58,14 +58,16 @@ fn backend(profile: NetProfile) -> String {
 }
 
 /// The QEMU arguments for the card: one user-mode backend and one virtio-net card at 00:07.0,
-/// without the legacy interface (modern virtio only, as the disk). QEMU gives the one card
+/// without the legacy interface (modern virtio only, as the disk) and without a network-boot
+/// ROM (`romfile=`: Sumi boots from disk, and QEMU refuses to start if the ROM file is missing,
+/// as it is in the shared QEMU build under `third_party-fetched/qemu`). QEMU gives the one card
 /// its default address, 52:54:00:12:34:56.
 pub fn args(profile: NetProfile) -> [String; 4] {
     [
         "-netdev".into(),
         backend(profile),
         "-device".into(),
-        "virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7".into(),
+        "virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7,romfile=".into(),
     ]
 }
 
@@ -227,6 +229,9 @@ mod tests {
             assert!(a[3].contains("addr=0x7"));
             assert!(a[3].contains("disable-legacy=on"));
             assert!(a[3].starts_with("virtio-net-pci,netdev=net0"));
+            // No network-boot ROM: Sumi boots from disk, and the shared QEMU build ships
+            // no efi-virtio.rom (QEMU refuses to start when a card's ROM is missing).
+            assert!(a[3].split(',').any(|p| p == "romfile="), "{}", a[3]);
             assert!(a[1].starts_with("user,id=net0"));
         }
         assert!(!check[1].contains("fwd"));
