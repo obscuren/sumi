@@ -222,7 +222,9 @@ impl Seat {
         } else {
             // Revocation also retires a Post's pointer, at the subsequent
             // barrier reply proving that the old plane is hidden.
-            self.copy.retire_direct(f, shown, at, now)?;
+            // Phase 9.11 K1d: a frame presented after the seat was revoked was still
+            // scanned out, so it is the slot a dialog's frozen backdrop is taken from.
+            self.copy.retire_scanned(f, shown, presented, at, now)?;
         }
         self.submitted = None;
         self.samples += 1;
@@ -529,6 +531,8 @@ impl Display {
 
     fn retire(&mut self) {
         let retiring = self.seat.take().is_some();
+        // Phase 9.11 K1d: never the retired desktop's frame behind a later dialog.
+        self.frozen.release();
         #[cfg(feature = "desktop-tests")]
         let retiring = self.changing.take().is_some() || retiring;
         if retiring {
@@ -644,6 +648,86 @@ impl Display {
         self.box_pending = None;
         self.phase = None;
     }
+    /// Phase 9.11 K1 (decision 3, D7j) and K1d: the backdrop of a dialog on F6, a frozen copy
+    /// of the desktop's frame on screen at the dialog's first paint on F6, then the rim. The copy
+    /// is taken here once ([`dispd::dialog::Frozen::take`]), from the seat slot `dispd` last
+    /// put on screen (by copy or direct scanout), into `dispd`'s own memory; every later call
+    /// while a dialog stays up (the next box, the GPU's blank, a returned head, the sheet's
+    /// redraw) paints that copy and reads no slot, so nothing the compositor draws afterwards
+    /// is shown. It is let go when the last dialog on F6 closes ([`Display::release_backdrop`]).
+    /// With no frame presented yet, or no copy to be had, it is the desk.
+    pub(super) fn backdrop(&mut self) {
+        if !self.frozen.taken() {
+            let source = self.seat.as_ref().and_then(|s| {
+                let slot = s.copy.shown?;
+                Some((slot, s.pixels.get(usize::from(slot))?.0, s.size))
+            });
+            let taken = self
+                .frozen
+                .take(source.map(|(_, _, size)| size), |off, b| match source {
+                    Some((_, pixels, _)) => vmo_read(pixels, off, b).map(|_| ()),
+                    None => Err(Error::Invalid),
+                });
+            let slot = source.map(|(slot, _, _)| slot);
+            match taken {
+                dispd::dialog::Taken::Frame => {
+                    if self.settings.test_log_frames {
+                        self.say(format_args!("dialog backdrop frozen from slot {slot:?}"));
+                    }
+                }
+                dispd::dialog::Taken::NoFrame => {
+                    if self.settings.test_log_frames {
+                        self.say(format_args!("dialog backdrop: no frame"));
+                    }
+                }
+                dispd::dialog::Taken::NoMemory => {
+                    if self.settings.test_log_frames {
+                        self.say(format_args!("dialog backdrop: no memory, desk shown"));
+                    }
+                }
+                dispd::dialog::Taken::Failed(e) => {
+                    if self.settings.test_log_frames {
+                        self.say(format_args!(
+                            "dialog backdrop: read of slot {slot:?} failed {e:?}, desk shown"
+                        ));
+                    }
+                }
+            }
+        }
+        self.frozen.paint(
+            self.fb,
+            self.info.stride as usize,
+            self.format,
+            (self.width, self.info.height),
+        );
+        self.rim(0..self.info.height);
+        // Whatever was drawn over the screen is gone: the sheet is painted again by the
+        // `draw_review` that follows every caller (the admin box by its `Action::Box`).
+        self.state.backdrop_painted();
+    }
+
+    /// Phase 9.11 K1d: lets the frozen backdrop go, freeing its memory, once no dialog is up
+    /// on F6 (no admin box there, shown or waiting for F6 to come in front, and no consent
+    /// sheet), or the desktop is gone. The next dialog takes a new copy.
+    pub(super) fn release_backdrop(&mut self) {
+        if self.frozen.taken() && (self.seat.is_none() || !self.state.desktop_dialog()) {
+            self.frozen.release();
+        }
+    }
+
+    /// The private image was cleared (the GPU's blank, a returned head): a dialog up on F6 is
+    /// painted again whole, over the frozen backdrop ([`Display::backdrop`]), inside the rim,
+    /// with the row.
+    pub(super) fn repaint_dialog(&mut self) {
+        if self.state.front() != dispd::state::DESKTOP || !self.state.rimmed() {
+            return;
+        }
+        self.clear();
+        self.row();
+        self.draw_box(dispd::state::DESKTOP);
+        self.draw_review();
+    }
+
     pub(super) fn live_direct(&self) -> Option<(u64, u64)> {
         let seat = self.seat.as_ref()?;
         let state = self.state.desktop_state()?;
@@ -660,6 +744,7 @@ impl Display {
             // The first private completion is a blank proof, never a
             // credential acknowledgement from the previous head.
             self.discard_receipts();
+            self.repaint_dialog();
         }
         let live = self.live_direct();
         // An opt-in fixture withholds consumption, never the hardware
@@ -798,6 +883,7 @@ impl Display {
                 // Never use an old private console or password as a backdrop.
                 self.fb.fill(0);
                 self.output.full();
+                self.repaint_dialog();
                 #[cfg(feature = "desktop-tests")]
                 if !self.graphical
                     && std::env::args()

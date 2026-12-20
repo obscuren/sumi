@@ -595,8 +595,11 @@ fn layout_switch_fences_typing_and_maps_both_fields() {
     assert_eq!(m.secret, b"b");
 }
 
+/// Phase 9.11 K1 (decision 1): the layout button left the box for the bar, so a click where
+/// it was changes nothing; F8 still changes the layout, clears a partial password and
+/// expires with the form.
 #[test]
-fn pointer_layout_change_clears_password_and_expires() {
+fn layout_change_clears_password_and_expires() {
     let mut s = login();
     s.login_painted();
     type_in(&mut s, &[4, usage::ENTER, 5]);
@@ -611,8 +614,11 @@ fn pointer_layout_change_clears_password_and_expires() {
         ..mouse(126)
     });
     s.input(&mouse(1));
-    assert_eq!(s.form().unwrap().layout, "us");
     s.input(&mouse(0));
+    let f = s.form().unwrap();
+    assert_eq!(f.layout, "us");
+    assert_eq!(f.dots, 1);
+    type_in(&mut s, &[0x41]); // F8
     let f = s.form().unwrap();
     assert_eq!(f.layout, "us-dvorak");
     assert_eq!(f.name, "a");

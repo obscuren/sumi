@@ -414,6 +414,24 @@ file uses [the drawing library's parser](../user-std/sumi-gfx/src/appearance.rs)
 For example, `seal=972921` changes the shell accent on the next login.
 Malformed files use defaults. Protected forms retain their system style.
 
+### The status row behind administrator boxes
+
+An administrator box or an application permissions sheet on the desktop is
+drawn over a still picture of the desktop, with the system's status row at
+the bottom of the screen and a red border. By default that row covers the
+desktop's own panel. To draw the row at the top instead while such a box is
+up, so the panel stays visible, uncomment this line in `user/conf/console.conf`
+and rebuild the image:
+
+```ini
+dialog_row = top
+```
+
+`dispd` reads the image's `/boot/etc/console.conf` once at start. The values
+are `bottom` (the default) and `top`. Consoles, the login screen and the lock
+screen keep the row at the bottom either way. A bad value is logged once and
+the default stands.
+
 ## Frame diagnostics
 
 Ordinary graphical sessions deliver frame callbacks without writing a

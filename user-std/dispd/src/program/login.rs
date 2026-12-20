@@ -120,13 +120,18 @@ impl Display {
         if dispd::login::draw(
             &form,
             &self.settings.hostname,
-            &mut self.cache,
+            &mut self.text,
+            self.format,
             self.fb,
             self.info.stride as usize,
             self.width,
             self.info.height,
         ) {
             self.output.full();
+            // Phase 9.11 K1c: the Shut down… box's rim (the row draws its band's part).
+            if self.greeter_power() {
+                self.rim(0..self.height);
+            }
             self.state.login_drawn();
             self.login_pending = self.state.desktop_state().map(|s| (s.epoch, phase));
             self.row();

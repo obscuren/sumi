@@ -50,10 +50,25 @@ impl Display {
         Ok(())
     }
     pub(super) fn draw_review(&mut self) {
+        // Phase 9.11 K1e: with `dialog_row = top` the sheet is placed below the row, in the
+        // same rows it would take above the row by default.
+        let top = if self.row_on_top() {
+            self.info.height - self.height
+        } else {
+            0
+        };
         let Some(view) = self.state.review_view() else {
             return;
         };
-        if view.draw(&mut self.cache, self.fb, self.info.stride as usize) {
+        let stride = self.info.stride as usize;
+        let size = (self.width, self.info.height - top);
+        if view.draw(
+            &mut self.text,
+            self.format,
+            &mut self.fb[top as usize * stride..],
+            stride,
+            size,
+        ) {
             self.output.full();
             if view.needs_arm() {
                 self.review_pending = self.state.desktop_state().map(|s| s.epoch);

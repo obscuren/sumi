@@ -32,6 +32,9 @@ sumi-style = { path = "../../crates/sumi-style" }
 # The status row's clock follows `console.conf`'s POSIX rule (phase 7.6 Task 3).
 sumi-tz = { path = "../../crates/sumi-tz" }
 sumi-glyphs = { path = "../sumi-glyphs" }
+# The greeter and lock screen's proportional text (phase 9.11 K1, V03-2): Plex Sans and
+# JetBrains Mono through the toolkit's checked layout.
+sumi-gfx = { path = "../sumi-gfx" }
 # The admin box: the `us` layout for its password, cleared when done (plan 7d Task 5).
 sumi-input = { path = "../../crates/sumi-input" }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }

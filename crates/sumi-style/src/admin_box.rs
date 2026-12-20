@@ -8,7 +8,9 @@
 //! `TEXT_MAX - 1` characters and the row ends in [`MARK`]. A line that needs more rows is cut:
 //! its last row ends in [`MARK`] and the rest is not shown.
 
-/// The most characters a row of the box shows (its 60 cells less 2 on each side).
+/// The most characters a row of the box shows (once its 60 cells less 2 on each side; since
+/// phase 9.11 K1 the box is as wide as its widest row needs in proportional text, so a row
+/// this check lets through is never cut).
 pub const TEXT_MAX: usize = 56;
 /// The most rows the action line takes.
 pub const ACTION_ROWS: usize = 3;

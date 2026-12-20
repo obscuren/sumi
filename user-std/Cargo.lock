@@ -246,6 +246,7 @@ dependencies = [
  "sumi-blit",
  "sumi-config",
  "sumi-fbcon",
+ "sumi-gfx",
  "sumi-glyphs",
  "sumi-graphics",
  "sumi-input",

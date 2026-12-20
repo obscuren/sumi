@@ -1,6 +1,20 @@
 //! Seat-local login and lock. No typed byte enters the window input
 //! queue. A successful response is useful only on this connection, for
 //! the current unbroken interaction, and while F6 is still in front.
+//!
+//! Shut down… (phase 9.11 K1c, owner decisions 1, 2 and 11): the form's
+//! button left of Log in or Unlock opens `dispd`'s own Shut down… box
+//! ([`Phase::Power`] and the phases after it), raised by nothing but this
+//! button: Tab moves the focus User → Password → Shut down… (Shift+Tab
+//! back; the User field is skipped while locked), and Enter on the button,
+//! or a click on it, opens the box. The box has an editable User field for
+//! an administrator's name and a Password field (Tab switches them), Cancel,
+//! Restart and the default Shut down (← and → move the ring between Restart
+//! and Shut down); Enter in the Password field answers with the ringed
+//! action, Esc cancels. It takes keys only, shows `■ admin` and goes with
+//! anything that interrupts the form. Its answer goes to `privd` on the
+//! power route ([`State::power_message`]): the fixed action, the typed name
+//! and the password, never the locked user's ticket.
 use super::*;
 use crate::keys::usage;
 use sumi_input::layout::{Layout, Mods};
@@ -9,6 +23,7 @@ use sumi_proto::{
     screen::{
         login::{CAP, Kind, Message},
         mods,
+        power::{ACTION_POWER_OFF, ACTION_REBOOT, Ask},
     },
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -34,6 +49,50 @@ pub enum Phase {
     /// The installation needs its first administrator (KuraFS 6M-3b-2: `logind` said
     /// `Setup`): the form points to console 1 and takes no input until `Ready`.
     Setup,
+    /// The Shut down… box (phase 9.11 K1c, decision 11): an administrator's name and
+    /// password, and Shut down or Restart.
+    Power,
+    /// Its answer is with `privd`.
+    PowerChecking,
+    /// `privd` refused it: one error for an unknown name, a non-administrator and a wrong
+    /// password alike. The box stays up for another try.
+    PowerRefused,
+    /// No answer could be had (no power route, or it went, or the power request failed).
+    PowerUnavailable,
+    /// Granted: the machine is shutting down or restarting. No input.
+    PowerGoing,
+}
+
+impl Phase {
+    /// Whether the Shut down… box is up in this phase (`■ admin`, the rim).
+    pub fn is_power(self) -> bool {
+        matches!(
+            self,
+            Phase::Power
+                | Phase::PowerChecking
+                | Phase::PowerRefused
+                | Phase::PowerUnavailable
+                | Phase::PowerGoing
+        )
+    }
+    /// Whether the Shut down… box takes keys in this phase.
+    fn power_entry(self) -> bool {
+        matches!(
+            self,
+            Phase::Power | Phase::PowerRefused | Phase::PowerUnavailable
+        )
+    }
+}
+
+/// The Shut down… box as it is drawn (phase 9.11 K1c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerForm<'a> {
+    /// The administrator's name as typed (editable).
+    pub admin: &'a str,
+    /// The focus is on the User field (else on the Password field).
+    pub on_admin: bool,
+    /// The ring is on Restart (else on Shut down, the default).
+    pub restart: bool,
 }
 pub struct Form<'a> {
     pub layout: &'static str,
@@ -43,9 +102,16 @@ pub struct Form<'a> {
     pub password: bool,
     pub locked: bool,
     pub pointer: Option<(u32, u32)>,
+    /// A pointer button is held: the arrow's ink and paper swap, as on the desktop.
+    pub held: bool,
+    /// The focus is on the Shut down… button (Tab; phase 9.11 K1c): Enter opens the box.
+    pub shutdown_focus: bool,
+    /// The Shut down… box, while [`Phase::is_power`].
+    pub power: Option<PowerForm<'a>>,
 }
 pub(super) struct Gate {
     pointer: Option<(u32, u32)>,
+    held: bool,
     layout: &'static Layout,
     pressed: Option<u8>,
     serial: u64,
@@ -62,11 +128,22 @@ pub(super) struct Gate {
     dirty: bool,
     until: Option<u64>,
     next: Option<Kind>,
+    /// The Shut down… button has the focus (phase 9.11 K1c).
+    shutdown_focus: bool,
+    /// The Shut down… box: the administrator's name typed, whether the User field has the
+    /// focus, whether Restart is ringed, an answer waiting to go to `privd`, and the `txid`
+    /// of the last one sent.
+    pub(super) admin: Zeroizing<String>,
+    on_admin: bool,
+    restart: bool,
+    power_next: bool,
+    power_serial: u32,
 }
 impl Gate {
     fn new() -> Self {
         Self {
             pointer: None,
+            held: false,
             layout: Layout::by_name("us").unwrap(),
             pressed: None,
             serial: 0,
@@ -83,6 +160,12 @@ impl Gate {
             dirty: true,
             until: None,
             next: None,
+            shutdown_focus: false,
+            admin: Zeroizing::new(String::with_capacity(NAME_LEN_MAX)),
+            on_admin: true,
+            restart: false,
+            power_next: false,
+            power_serial: 0,
         }
     }
     fn enter(&mut self, phase: Phase) {
@@ -96,6 +179,7 @@ impl Gate {
         self.layout = Layout::by_name("us").unwrap();
         self.phase = phase;
         self.pressed = None;
+        self.held = false;
         self.secret.zeroize();
         self.until = None;
         self.armed = false;
@@ -104,6 +188,124 @@ impl Gate {
         self.password = self.user.is_some();
         if self.user.is_none() {
             self.name.zeroize();
+        }
+        self.shutdown_focus = false;
+        self.power_next = false;
+        // The administrator's name lives only as long as the Shut down… box: kept for another
+        // try after a refusal, gone with the box.
+        if phase.is_power() {
+            self.on_admin = self.admin.is_empty();
+        } else {
+            self.admin.zeroize();
+            self.on_admin = true;
+            self.restart = false;
+        }
+    }
+    /// Opens the Shut down… box (decision 11): its User field empty and focused, Shut down
+    /// ringed.
+    fn open_power(&mut self, now: u64) {
+        self.admin.zeroize();
+        self.restart = false;
+        self.enter(Phase::Power);
+        self.until = Some(now.saturating_add(IDLE));
+    }
+    /// The box's answer is to go to `privd` (the password stays until it is encoded). The
+    /// wait for `privd` is bounded by the form's idle time too: past it the box closes (and
+    /// a late answer changes nothing in the form).
+    fn power_request(&mut self, now: u64) {
+        // A `txid` is never 0.
+        self.power_serial = self.power_serial.wrapping_add(1).max(1);
+        self.power_next = true;
+        self.phase = Phase::PowerChecking;
+        self.until = Some(now.saturating_add(IDLE));
+        self.armed = false;
+        self.visible_since = None;
+        self.dirty = true;
+    }
+    /// A key for the Shut down… box (keys only: the mouse does nothing to it, A7).
+    fn power_key(&mut self, code: u16, held: u16, now: u64) {
+        if held & (mods::CTRL | mods::ALT | mods::SUPER) != 0 {
+            return;
+        }
+        // Typing clears the last error, as on the login form.
+        self.phase = Phase::Power;
+        self.dirty = true;
+        self.until = Some(now.saturating_add(IDLE));
+        match code {
+            usage::ESCAPE => self.enter(Phase::Entry),
+            usage::TAB => self.on_admin = !self.on_admin,
+            usage::LEFT => self.restart = true,
+            usage::RIGHT => self.restart = false,
+            usage::ENTER | usage::KP_ENTER => {
+                if self.admin.is_empty() {
+                    self.on_admin = true;
+                } else if self.on_admin {
+                    self.on_admin = false;
+                } else {
+                    self.power_request(now);
+                }
+            }
+            LAYOUT_KEY if held == 0 => {
+                // As on the form: a partial password goes, and input waits for the new
+                // mapping to be shown.
+                self.secret.zeroize();
+                self.layout = Layout::by_name(if self.layout.name() == "us" {
+                    "us-dvorak"
+                } else {
+                    "us"
+                })
+                .unwrap();
+                self.armed = false;
+                self.visible_since = None;
+            }
+            _ => {
+                let (s, max) = if self.on_admin {
+                    (&mut self.admin, NAME_LEN_MAX)
+                } else {
+                    (&mut self.secret, PASSWORD_MAX)
+                };
+                if code == usage::BACKSPACE {
+                    s.pop();
+                    return;
+                }
+                let shift = if held & mods::SHIFT != 0 {
+                    Mods::SHIFT
+                } else {
+                    Mods::NONE
+                };
+                if let Some(c) = self.layout.char_for(code, shift)
+                    && !c.is_control()
+                    && s.len() + c.len_utf8() <= max
+                {
+                    s.push(c);
+                }
+            }
+        }
+    }
+    /// Tab on the login form: User (unless locked) → Password → Shut down… and round, Shift
+    /// backwards.
+    fn tab(&mut self, back: bool) {
+        const NAME: u8 = 0;
+        const PASSWORD: u8 = 1;
+        const BUTTON: u8 = 2;
+        let order: &[u8] = if self.user.is_none() {
+            &[NAME, PASSWORD, BUTTON]
+        } else {
+            &[PASSWORD, BUTTON]
+        };
+        let now = if self.shutdown_focus {
+            BUTTON
+        } else if self.password {
+            PASSWORD
+        } else {
+            NAME
+        };
+        let i = order.iter().position(|&f| f == now).unwrap_or(0);
+        let n = order.len();
+        let next = order[if back { (i + n - 1) % n } else { (i + 1) % n }];
+        self.shutdown_focus = next == BUTTON;
+        if next != BUTTON {
+            self.password = next == PASSWORD;
         }
     }
     fn interrupt(&mut self) {
@@ -118,6 +320,11 @@ impl Gate {
             Phase::Refused | Phase::Entry => self.enter(Phase::Entry),
             Phase::Confirm | Phase::Link | Phase::LinkFailed => self.enter(Phase::Open),
             Phase::ForceConfirm => self.enter(Phase::Waiting),
+            // The Shut down… box goes with anything that interrupts the form; a late answer
+            // to it finds another phase and counts for nothing in the form.
+            Phase::Power | Phase::PowerChecking | Phase::PowerRefused | Phase::PowerUnavailable => {
+                self.enter(Phase::Entry)
+            }
             _ => {}
         }
     }
@@ -164,6 +371,10 @@ impl Gate {
             }
             return;
         }
+        if self.phase.power_entry() {
+            self.power_key(code, held, now);
+            return;
+        }
         if !matches!(self.phase, Phase::Entry | Phase::Refused) {
             return;
         }
@@ -189,7 +400,9 @@ impl Gate {
                 self.armed = false;
                 self.visible_since = None;
             }
-            0x2b if self.user.is_none() => self.password = !self.password,
+            usage::TAB => self.tab(held & mods::SHIFT != 0),
+            usage::ENTER | usage::KP_ENTER if self.shutdown_focus => self.open_power(now),
+            _ if self.shutdown_focus => {}
             usage::ENTER | usage::KP_ENTER => {
                 if self.user.is_none() && self.name.is_empty() {
                     self.password = false;
@@ -262,9 +475,16 @@ impl State {
         }
         false
     }
+    /// The protected form while it needs painting (see [`State::greeter`]).
     pub fn form(&self) -> Option<Form<'_>> {
+        self.greeter()
+            .filter(|_| self.gate.as_ref().is_some_and(|g| g.dirty))
+    }
+    /// The protected form while it is up on F6 in front, painted or not: the login screen's
+    /// bar follows it (phase 9.11 K1).
+    pub fn greeter(&self) -> Option<Form<'_>> {
         let g = self.gate.as_ref()?;
-        (self.front == DESKTOP && g.phase != Phase::Open && g.dirty).then(|| Form {
+        (self.front == DESKTOP && g.phase != Phase::Open).then(|| Form {
             layout: g.layout.name(),
             name: g.user.as_deref().unwrap_or(&g.name),
             phase: g.phase,
@@ -272,7 +492,75 @@ impl State {
             password: g.password,
             locked: g.user.is_some(),
             pointer: g.pointer,
+            held: g.held,
+            shutdown_focus: g.shutdown_focus,
+            power: g.phase.is_power().then(|| PowerForm {
+                admin: &g.admin,
+                on_admin: g.on_admin,
+                restart: g.restart,
+            }),
         })
+    }
+    /// Whether the Shut down… box is up (phase 9.11 K1c): on F6 it shows `■ admin` and the
+    /// red rim, as the admin box does (A7).
+    pub fn power_box(&self) -> bool {
+        self.gate.as_ref().is_some_and(|g| g.phase.is_power())
+    }
+    /// The Shut down… box's answer, once, for the power route: its `txid` and the length of
+    /// the [`Ask`] encoded into `buf` (the fixed action, the typed name, the password). The password is
+    /// cleared from the form once encoded, whatever the outcome.
+    pub fn power_message(&mut self, buf: &mut [u8]) -> Option<(u32, Result<usize, Status>)> {
+        let g = self.gate.as_mut()?;
+        if !std::mem::take(&mut g.power_next) {
+            return None;
+        }
+        let ask = Ask {
+            action: if g.restart {
+                ACTION_REBOOT
+            } else {
+                ACTION_POWER_OFF
+            },
+            name: &g.admin,
+            password: g.secret.as_bytes(),
+        };
+        let txid = g.power_serial;
+        let result = ask
+            .encode(buf)
+            .and_then(|n| sumi_proto::header::set_txid(&mut buf[..n], txid).map(|()| n));
+        g.secret.zeroize();
+        Some((txid, result))
+    }
+    /// `privd`'s answer to the Shut down… box's ask `txid`, at `now`: `OK` (going),
+    /// `ACCESS_DENIED` (the one error), anything else (unavailable). An answer to anything but
+    /// the ask waiting changes nothing. After a refusal or an unavailable answer the box stays
+    /// up for another try, and closes (name and password cleared) after the form's idle time
+    /// with no key. Whether the form changed.
+    pub fn power_reply(&mut self, txid: u32, status: Status, now: u64) -> bool {
+        let Some(g) = self.gate.as_mut() else {
+            return false;
+        };
+        if g.phase != Phase::PowerChecking || txid != g.power_serial {
+            return false;
+        }
+        g.enter(match status {
+            sumi_proto::OK => Phase::PowerGoing,
+            sumi_proto::screen::power::DENIED => Phase::PowerRefused,
+            _ => Phase::PowerUnavailable,
+        });
+        if g.phase != Phase::PowerGoing {
+            g.until = Some(now.saturating_add(IDLE));
+        }
+        true
+    }
+    /// The power route went at `now` (`privd` ended): an ask waiting for its answer is
+    /// unavailable (the box then closes after the form's idle time, as after a refusal).
+    pub fn power_route_lost(&mut self, now: u64) {
+        if let Some(g) = self.gate.as_mut()
+            && g.phase == Phase::PowerChecking
+        {
+            g.enter(Phase::PowerUnavailable);
+            g.until = Some(now.saturating_add(IDLE));
+        }
     }
     /// Consume only the dirtiness painted into this upload. Input arriving
     /// after dispatch can dirty the same phase again before completion.
@@ -315,6 +603,7 @@ impl State {
                 g.phase,
                 Phase::Entry | Phase::Checking | Phase::Refused | Phase::Offline
             )
+            && !g.phase.is_power()
         {
             g.lock_required = true;
             if g.phase == Phase::Open {
@@ -339,33 +628,59 @@ impl State {
             return;
         }
         let (x, y) = g.pointer.get_or_insert((w / 2, h / 2));
-        let (left, top) = ((w - 380) / 2, h / 2 - 18);
-        let hit = match (x.saturating_sub(left), y.saturating_sub(top)) {
-            (108..358, 46..72) if g.user.is_none() => Some(0),
-            (108..358, 82..108) => Some(1),
-            (22..242, 128..160) => Some(3),
-            (260..358, 128..160) => Some(2),
-            _ => None,
+        // The form's own geometry (phase 9.11 K1): the fields, the default button and, in
+        // the slot the layout left (decision 1), Shut down… (K1c). The layout moved to the
+        // bar (F8 only).
+        let (left, top) = crate::login::origin(w, h);
+        let at = (x.saturating_sub(left), y.saturating_sub(top));
+        let inside = |(rx, ry, rw, rh): (u32, u32, u32, u32)| {
+            (rx..rx + rw).contains(&at.0) && (ry..ry + rh).contains(&at.1)
+        };
+        let hit = if inside(crate::login::USER_FIELD) && g.user.is_none() {
+            Some(0)
+        } else if inside(crate::login::PASSWORD_FIELD) {
+            Some(1)
+        } else if inside(crate::login::DEFAULT_BUTTON) {
+            Some(2)
+        } else if inside(crate::login::SHUTDOWN_BUTTON) {
+            Some(3)
+        } else {
+            None
         };
         g.dirty = true;
         match (e.kind, e.code, e.value) {
+            (input::BUTTON, 1, 1) => {
+                g.held = true;
+                g.pressed = hit
+            }
+            (input::BUTTON, 1, 0) => {
+                g.held = false;
+                if g.pressed.take() == hit {
+                    match hit {
+                        Some(0) => {
+                            g.shutdown_focus = false;
+                            g.password = false
+                        }
+                        Some(1) => {
+                            g.shutdown_focus = false;
+                            g.password = true
+                        }
+                        Some(2) => {
+                            g.shutdown_focus = false;
+                            g.password = true;
+                            g.key(usage::ENTER, 0, e.time_ns);
+                        }
+                        Some(3) => g.open_power(e.time_ns),
+                        _ => {}
+                    }
+                }
+            }
             (input::REL, 0, v) => *x = x.saturating_add_signed(v).min(w - 16),
             (input::REL, 1, v) => {
                 *y = y
                     .saturating_add_signed(v)
                     .min(self.config.height.saturating_sub(16))
             }
-            (input::BUTTON, 1, 1) => g.pressed = hit,
-            (input::BUTTON, 1, 0) if g.pressed.take() == hit => match hit {
-                Some(0) => g.password = false,
-                Some(1) => g.password = true,
-                Some(3) => g.key(LAYOUT_KEY, 0, e.time_ns),
-                Some(2) => {
-                    g.password = true;
-                    g.key(usage::ENTER, 0, e.time_ns);
-                }
-                _ => {}
-            },
             _ => {}
         }
     }

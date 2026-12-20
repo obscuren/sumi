@@ -247,6 +247,16 @@ pub fn clock(unix_seconds: i64, zone: &sumi_tz::Rule) -> String {
     )
 }
 
+/// The date and time as the desktop bar shows them (`Sat 6 Dec · 14:02`, mockup 03): the
+/// login screen's bar (phase 9.11 K1).
+pub fn desk_clock(unix_seconds: i64, zone: &sumi_tz::Rule) -> String {
+    let row = clock(unix_seconds, zone);
+    match row.rsplit_once(' ') {
+        Some((date, time)) => format!("{date} · {time}"),
+        None => row,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Countdown {
     pub reboot: bool,
@@ -261,6 +271,12 @@ impl Countdown {
         if row.right.is_empty() {
             return;
         }
+        let (text, fg) = self.label(now, wall, zone);
+        row.right.insert(0, Span::plain(format!("{text}   "), fg));
+    }
+    /// The countdown's text and colour (`⏻ off 14:05 · 1:00`, the warning colour in the
+    /// last minute), on the status row and the login screen's bar.
+    pub fn label(self, now: u64, wall: i64, zone: &sumi_tz::Rule) -> (String, Rgb) {
         let left = self.remaining(now);
         let t = zone.calendar(wall.saturating_add(left as i64));
         let when = if left >= 3600 {
@@ -269,13 +285,10 @@ impl Countdown {
             format!("{}:{:02}", left / 60, left % 60)
         };
         let action = if self.reboot { "↻ reboot" } else { "⏻ off" };
-        row.right.insert(
-            0,
-            Span::plain(
-                format!("{action} {:02}:{:02} · {when}   ", t.hour, t.minute),
-                if left <= 60 { STATUS_WARN } else { INK },
-            ),
-        );
+        (
+            format!("{action} {:02}:{:02} · {when}", t.hour, t.minute),
+            if left <= 60 { STATUS_WARN } else { INK },
+        )
     }
 }
 pub struct Announcement {
@@ -573,6 +586,9 @@ mod tests {
         assert_eq!(clock(-1, &utc), "Wed 31 Dec 23:59");
         // 29 February 2028.
         assert_eq!(clock(1_835_395_200, &utc), "Tue 29 Feb 00:00");
+        // The login screen's bar puts a dot between the date and the time (V03-1).
+        assert_eq!(desk_clock(1_796_652_180, &utc), "Mon 7 Dec · 14:03");
+        assert_eq!(desk_clock(0, &utc), "Thu 1 Jan · 00:00");
         // Anything at all: no panic.
         for t in [i64::MIN, i64::MAX, i64::MIN + 1] {
             let _ = clock(t, &zone("<+14>-14"));

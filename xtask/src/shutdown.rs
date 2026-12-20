@@ -125,6 +125,10 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         .arg(format!("unix:{},server,nowait", monitor.display()));
     let menu = format!("screendump {} -f png", dir.join("session.png").display());
     let confirm = format!("screendump {} -f png", dir.join("confirm.png").display());
+    // Phase 9.11 K1d: the warm restart's admin box, raised with the terminal open, must show
+    // that desktop behind it (`desktop::check_backdrop`).
+    let restart = format!("screendump {} -f png", dir.join("restart.png").display());
+    let restart_ppm = dir.join("restart.ppm");
     let pass = Secret(qemu::Protected("sumi-test-password\n"));
     let mut script = vec![
         Await {
@@ -378,6 +382,11 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
             text: "prompt on 6",
         },
         Pause(300),
+        Monitor(&restart),
+        Screendump {
+            capture: &restart_ppm,
+            wait_for: None,
+        },
         pass,
         Within(10),
         Expect {
@@ -403,6 +412,40 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
             text: "restarting through acpi reset register",
         },
         Within(35),
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Pause(300),
+        // Phase 9.11 K1c (decision 11): Shut down… on the greeter opens dispd's own box
+        // (Tab to the button, Enter). The test administrator with a wrong password gets the
+        // one refusal after the login delay and the machine stays up; Esc returns to the form.
+        Monitor("sendkey tab"),
+        Pause(150),
+        Monitor("sendkey tab"),
+        Pause(150),
+        enter,
+        Within(8),
+        Expect {
+            tag: "dispd",
+            text: "protected form Power",
+        },
+        Pause(300),
+        Type("shelltest\n"),
+        Pause(200),
+        Type("not-the-test-password\n"),
+        Within(10),
+        Expect {
+            tag: "privd",
+            text: "system.power shutdown before login: refused",
+        },
+        Expect {
+            tag: "dispd",
+            text: "protected form PowerRefused",
+        },
+        Pause(300),
+        esc,
+        Within(8),
         Expect {
             tag: "dispd",
             text: "protected form Entry",
@@ -495,6 +538,10 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         Some(&monitor),
         &place.console,
     )?;
+    let captured = fs::read(&restart_ppm).map_err(|e| e.to_string())?;
+    let (w, h, _) = qemu::ppm(&captured)?;
+    desktop::check_backdrop(&captured, (w as u32, h as u32))
+        .map_err(|e| format!("restart box: {e}"))?;
     check_desktop_pool(&place.root.join(&place.files.disk), pressure)
 }
 

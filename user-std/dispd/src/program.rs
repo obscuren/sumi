@@ -14,7 +14,7 @@ use dispd::state::{Action, BorrowIds, Event, Geometry, State};
 use dispd::status;
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_blit::Format;
-use sumi_config::console::Settings;
+use sumi_config::console::{DialogRow, Settings};
 use sumi_glyphs::GlyphCache;
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::input::DeviceMessage;
@@ -77,6 +77,7 @@ mod desktop;
 mod devices;
 mod login;
 mod output;
+mod power;
 mod prompt;
 mod startup_key;
 
@@ -218,6 +219,8 @@ struct Display {
     state: State,
     settings: Settings,
     cache: GlyphCache,
+    /// The greeter's proportional text (phase 9.11 K1): Plex Sans and JetBrains Mono masks.
+    text: sumi_gfx::text::Text,
     access: BTreeMap<u64, Access>,
     countdown: Option<status::Countdown>,
     redraw_at: u64,
@@ -251,11 +254,16 @@ struct Display {
     #[cfg(feature = "desktop-tests")]
     changing: Option<desktop::Changing>,
     login: Option<login::Link>,
+    /// The power route from `privd` (phase 9.11 K1c).
+    power: Option<power::Link>,
     graphical: bool,
     phase: Option<dispd::state::Phase>,
     seat_seq: u64,
     /// Where a presented buffer's rows are read to.
     scratch: Vec<u32>,
+    /// The backdrop of the dialogs up on F6: the desktop's frame at their first paint there,
+    /// copied once (phase 9.11 K1d, [`Display::backdrop`]).
+    frozen: dispd::dialog::Frozen,
     /// The admin boxes asked for and not answered: their prompt connection and request's
     /// `txid`, by the id the state knows them by; the last id given.
     prompts: BTreeMap<u64, (u64, u32)>,
@@ -341,6 +349,18 @@ impl Display {
         }
     }
 
+    /// Phase 9.11 K1e: whether `dispd`'s status row goes at the top of the output now:
+    /// `dialog_row = top` in `console.conf` and one of its dialogs (an admin box, the consent
+    /// sheet) holds F6 in front. Never on a console, the greeter or the lock screen.
+    fn row_on_top(&self) -> bool {
+        dispd::dialog::row_on_top(self.settings.dialog_row == DialogRow::Top, &self.state)
+    }
+
+    /// Where the status row and the area under a dialog are now ([`Display::row_on_top`]).
+    fn bands(&self) -> dispd::dialog::Bands {
+        dispd::dialog::bands(self.row_on_top(), self.height, self.info.height)
+    }
+
     /// Draws the trusted row on consoles and during protected interaction.
     fn row(&mut self) {
         if self.output.private_busy() {
@@ -351,31 +371,86 @@ impl Display {
         if self.state.row_hidden() {
             return;
         }
-        let clock = status::clock(self.now_s(), &self.settings.timezone);
-        let mut row = status::row(&self.state, &self.settings.hostname, &clock);
-        if let Some(c) = self.countdown {
-            c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
-        }
         let stride = self.info.stride as usize;
+        // Phase 9.11 K1e: at the top while an F6 dialog holds the front with
+        // `dialog_row = top`. Closing the last dialog repaints the whole output (its `Clear`),
+        // so no row is left at the top.
+        let bands = self.bands();
         self.output.damage(screen::Rect {
             x: 0,
-            y: self.height,
+            y: bands.row.start,
             w: self.width,
             h: BAR,
         });
-        status::draw(
-            &row,
-            &mut self.cache,
+        // Phase 9.11 K1 (V03-1): on F6 while the protected form is up, the login screen's
+        // desktop-style bar replaces the status row; it keeps the row's `■ login` (D8).
+        let desk = status::desk_clock(self.now_s(), &self.settings.timezone);
+        if let Some(mut bar) = dispd::login::Bar::of(&self.state, &self.settings.hostname, &desk) {
+            bar.notice = self
+                .countdown
+                .map(|c| c.label(clock_get(), self.now_s(), &self.settings.timezone));
+            dispd::login::draw_bar(
+                &bar,
+                &mut self.text,
+                self.format,
+                self.fb,
+                stride,
+                self.info.width,
+                bands.row.start,
+            );
+        } else {
+            let clock = status::clock(self.now_s(), &self.settings.timezone);
+            let mut row = status::row(&self.state, &self.settings.hostname, &clock);
+            if let Some(c) = self.countdown {
+                c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
+            }
+            status::draw(
+                &row,
+                &mut self.cache,
+                self.fb,
+                stride,
+                self.info.width,
+                bands.row.start,
+            );
+        }
+        // Phase 9.11 K1 (decision 3): the rim runs over the row's band too, also around the
+        // greeter's Shut down… box (K1c).
+        if self.state.rimmed() || self.greeter_power() {
+            self.rim(bands.row);
+        }
+    }
+
+    /// The greeter's Shut down… box is up on F6 in front (phase 9.11 K1c): rimmed like the
+    /// admin box, over the desk the greeter paints (never the desktop's last frame).
+    fn greeter_power(&self) -> bool {
+        self.state.front() == dispd::state::DESKTOP && self.state.power_box()
+    }
+
+    /// The red rim around the whole output while one of `dispd`'s dialogs is up
+    /// ([`State::rimmed`]), on the rows in `rows` only.
+    fn rim(&mut self, rows: std::ops::Range<u32>) {
+        let stride = self.info.stride as usize;
+        dispd::dialog::rim(
             self.fb,
             stride,
-            self.info.width,
-            self.height,
+            self.format,
+            self.width,
+            self.info.height,
+            rows,
         );
     }
 
-    /// Fills the screen area with the terminal background.
+    /// Fills the screen area with the terminal background, or, while a dialog is up on F6,
+    /// paints the frozen copy of the desktop's frame from the dialog's first paint there, and
+    /// the rim, there ([`Display::backdrop`]).
     fn clear(&mut self) {
         self.output.full();
+        // Phase 9.11 K1 (decision 3, K1d): on F6 a dialog comes over the desktop's frame as it
+        // was at the dialog's first paint there.
+        if self.state.front() == dispd::state::DESKTOP && self.state.rimmed() {
+            self.backdrop();
+            return;
+        }
         let (stride, w) = (self.info.stride as usize, self.width as usize);
         let bg = pixel(self.format, TERM_BG);
         let height = if self.state.front() == dispd::state::DESKTOP {
@@ -582,6 +657,7 @@ impl Display {
             }
         }
         self.draw_review();
+        self.release_backdrop();
         self.state.replacement_painted();
         if self.outbox.owes() && !self.resend_armed {
             let armed = timer_set(self.resend, deadline_after(RESEND_NS))
@@ -682,6 +758,10 @@ impl Handler for Display {
         if access == Some(Access::Marks) && header.ordinal == sumi_proto::screen::login::LOGIN {
             self.attach_login(info, msg, handles);
             return None;
+        }
+        // Phase 9.11 K1c: `privd` hands over the power route on its prompt connection.
+        if access == Some(Access::Prompt) && header.ordinal == screen::power::ROUTE {
+            return self.attach_power(info, &header, msg, handles);
         }
         if access == Some(Access::Screen) && header.ordinal == BORROW && header.txid != 0 {
             return Some(self.borrow(conn, &header, msg, handles));
@@ -833,6 +913,7 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
             }
         }
         login::KEY => d.login_event(),
+        power::KEY => d.power_event(),
         // A `STOP` was dealt with by the loop; anything else on it is dropped there too.
         KEY_LIFECYCLE => {}
         KEY_MINUTE => {
@@ -1024,6 +1105,7 @@ fn run() -> u8 {
         state: State::new(config),
         settings,
         cache: GlyphCache::new(status::FONT, FONT_MONO_PX, format),
+        text: Default::default(),
         access: BTreeMap::new(),
         countdown: None,
         redraw_at: WAIT_FOREVER,
@@ -1072,10 +1154,12 @@ fn run() -> u8 {
         #[cfg(feature = "desktop-tests")]
         changing: None,
         login: None,
+        power: None,
         graphical: std::env::args().nth(1).as_deref() == Some("graphical"),
         phase: None,
         seat_seq: 0,
         scratch: Vec::new(),
+        frozen: Default::default(),
         prompts: BTreeMap::new(),
         prompt_seq: 0,
         review: None,
@@ -1243,6 +1327,7 @@ fn run() -> u8 {
         }
         d.state.poll_login(clock_get());
         d.send_login();
+        d.send_power();
         match d.state.poll_start(clock_get()) {
             Ok(true) => d.say(format_args!("desktop registration complete")),
             Err(_) => d.say(format_args!("desktop startup timed out")),

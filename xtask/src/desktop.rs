@@ -1734,7 +1734,9 @@ pub(super) fn check(
             dimensions,
         )?;
         check_bar(&fs::read(bar_path).map_err(|e| e.to_string())?, dimensions)?;
-        check_trusted_row(&fs::read(trusted).map_err(|e| e.to_string())?, dimensions)?;
+        let consent = fs::read(trusted).map_err(|e| e.to_string())?;
+        check_trusted_row(&consent, dimensions)?;
+        check_sheet(&consent, dimensions)?;
         layers::check(&layer_paths, dimensions)?;
         policy::check(&policy_paths, dimensions)?;
         extensions::check(&extension_paths, dimensions)?;
@@ -2002,9 +2004,149 @@ fn check_trusted_row(bytes: &[u8], expected: image::Resolution) -> Result<(), St
     Ok(())
 }
 
+/// Phase 9.11 K1 (V13-4): the consent sheet is on the screen, not only its rim and row:
+/// somewhere above the row, a title bar (`TITLE_ACTIVE`, at least 300 px) centred on the
+/// screen, with the seal at its left end (`dispd`'s `Page::window`: the bar starts 4 px into
+/// the frame and the seal 7 px into the bar, 7 rows down).
+fn check_sheet(bytes: &[u8], expected: image::Resolution) -> Result<(), String> {
+    const BAR: [u8; 3] = [0x4a, 0x4a, 0x47];
+    const SEAL: [u8; 3] = [0xb8, 0x43, 0x2e];
+    let (w, h, rgb) = qemu::ppm(bytes)?;
+    if (w, h) != (expected.0 as usize, expected.1 as usize) || h <= 30 {
+        return Err("unexpected protected output".into());
+    }
+    let px = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * w + x) * 3;
+        [rgb[i], rgb[i + 1], rgb[i + 2]]
+    };
+    for y in 0..h - 30 - 8 {
+        let mut x = 0;
+        while x < w {
+            if px(x, y) != BAR {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < w && px(x, y) == BAR {
+                x += 1;
+            }
+            let centre = (start + x) / 2;
+            if x - start >= 300 && centre.abs_diff(w / 2) <= 6 && px(start + 9, y + 8) == SEAL {
+                return Ok(());
+            }
+        }
+    }
+    Err("no consent sheet on the protected screen".into())
+}
+
+/// Phase 9.11 K1d (A7, D7j): `bytes` captures one of `dispd`'s dialogs on F6, raised while
+/// the desktop showed windows. Behind it must be the desktop that raised it (the frozen copy
+/// of its frame), not the bare desk: outside the rim, the trusted row's band at the bottom and
+/// at the top (where `dialog_row = top` puts it, phase 9.11 K1e) and the middle of the screen,
+/// where the dialog is drawn, at least one pixel in a hundred differs from the desk.
+pub(crate) fn check_backdrop(bytes: &[u8], expected: image::Resolution) -> Result<(), String> {
+    const DESK: [u8; 3] = [0x8f, 0x8e, 0x89];
+    const RIM: usize = 4;
+    const ROW: usize = 30;
+    let (w, h, rgb) = qemu::ppm(bytes)?;
+    if (w, h) != (expected.0 as usize, expected.1 as usize) || h <= ROW + 2 * RIM || w <= 2 * RIM {
+        return Err("unexpected dialog capture".into());
+    }
+    let (mut seen, mut other) = (0usize, 0usize);
+    for y in ROW..h - ROW {
+        for x in RIM..w - RIM {
+            if (w / 4..3 * w / 4).contains(&x) && (h / 4..3 * h / 4).contains(&y) {
+                continue;
+            }
+            seen += 1;
+            let i = (y * w + x) * 3;
+            other += usize::from(rgb[i..i + 3] != DESK);
+        }
+    }
+    if other * 100 < seen {
+        return Err(format!(
+            "bare desk behind the dialog: {other} of {seen} pixels differ from the desk, \
+             so the desktop that raised it is not shown"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A desk with the rim and row, and the same with a centred sheet's title bar and seal.
+    #[test]
+    fn the_consent_sheet_must_be_on_screen() {
+        let (w, h) = (640usize, 400usize);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        let start = ppm.len();
+        ppm.extend([0x8f, 0x8e, 0x89].repeat(w * h));
+        let set = |ppm: &mut Vec<u8>, x: usize, y: usize, c: [u8; 3]| {
+            let i = start + (y * w + x) * 3;
+            ppm[i..i + 3].copy_from_slice(&c);
+        };
+        for x in 0..w {
+            set(&mut ppm, x, 0, [0xb8, 0x43, 0x2e]);
+        }
+        assert!(check_sheet(&ppm, (w as u32, h as u32)).is_err());
+        // An off-centre bar (a window of the desktop's frame) is not the sheet.
+        let (x0, y0, len) = (20, 100, 400);
+        for x in x0..x0 + len {
+            for y in y0 + 200..y0 + 222 {
+                set(&mut ppm, x, y, [0x4a, 0x4a, 0x47]);
+            }
+        }
+        assert!(check_sheet(&ppm, (w as u32, h as u32)).is_err());
+        let x0 = (w - len) / 2;
+        for x in x0..x0 + len {
+            for y in y0..y0 + 22 {
+                set(&mut ppm, x, y, [0x4a, 0x4a, 0x47]);
+            }
+        }
+        assert!(check_sheet(&ppm, (w as u32, h as u32)).is_err(), "no seal");
+        for x in x0 + 7..x0 + 16 {
+            for y in y0 + 7..y0 + 16 {
+                set(&mut ppm, x, y, [0xb8, 0x43, 0x2e]);
+            }
+        }
+        assert!(check_sheet(&ppm, (w as u32, h as u32)).is_ok());
+    }
+
+    /// Phase 9.11 K1d: a dialog over the bare desk fails, also with a window hidden under the
+    /// dialog in the middle; a window beside it (the desktop that raised it) passes.
+    #[test]
+    fn the_desktop_must_show_behind_a_dialog() {
+        let (w, h) = (640usize, 400usize);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        let start = ppm.len();
+        ppm.extend([0x8f, 0x8e, 0x89].repeat(w * h));
+        let fill = |ppm: &mut Vec<u8>, xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
+            for y in ys {
+                for x in xs.clone() {
+                    let i = start + (y * w + x) * 3;
+                    ppm[i..i + 3].copy_from_slice(&[0x33, 0x33, 0x33]);
+                }
+            }
+        };
+        // The rim, the row and the dialog only.
+        fill(&mut ppm, 0..w, 0..4);
+        fill(&mut ppm, 0..w, h - 30..h);
+        fill(&mut ppm, 0..4, 0..h);
+        fill(&mut ppm, w - 4..w, 0..h);
+        fill(&mut ppm, 220..420, 140..260);
+        let dims = (w as u32, h as u32);
+        assert!(check_backdrop(&ppm, dims).is_err());
+        // A window under the dialog only: still the bare desk around it.
+        fill(&mut ppm, 170..470, 110..290);
+        assert!(check_backdrop(&ppm, dims).is_err());
+        // A terminal window at the top left, as in the scripted captures.
+        fill(&mut ppm, 4..320, 4..200);
+        assert!(check_backdrop(&ppm, dims).is_ok());
+        assert!(check_backdrop(&ppm, (w as u32, h as u32 + 1)).is_err());
+    }
+
     #[test]
     fn requires_the_last_scanline_and_reclaims_the_trusted_row_for_consent() {
         let mut ppm = b"P6\n4 32\n255\n".to_vec();

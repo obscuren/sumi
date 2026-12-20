@@ -503,6 +503,12 @@ impl Shared {
 
     /// Whether `password` is `user`'s, whose uid must be `uid`.
     fn verify(&self, user: &str, uid: u32, password: &[u8]) -> Result<bool, String> {
+        Ok(self.verify_name(user, password)? == Some(uid))
+    }
+
+    /// The uid of the account `user` if `password` is its password (`accountd`'s `VERIFY`,
+    /// which verifies a dummy hash for a name with no account); `None` if refused.
+    fn verify_name(&self, user: &str, password: &[u8]) -> Result<Option<u32>, String> {
         let verify = Verify {
             name: user,
             password,
@@ -518,14 +524,14 @@ impl Shared {
         )?;
         close(&handles);
         if status == from_error(Error::AccessDenied) {
-            return Ok(false);
+            return Ok(None);
         }
         if status != OK {
             return Err(format!("verify: {}", StatusName(status)));
         }
         let v =
             VerifyReply::decode(&reply[..len]).map_err(|s| format!("verify: {}", StatusName(s)))?;
-        Ok(v.user.uid == uid)
+        Ok(Some(v.user.uid))
     }
 
     /// One restart of `driver`, counted for `who`'s app (ruling K4): `devd`'s grant.
@@ -1119,6 +1125,196 @@ fn list_closed(shared: &Shared, key: u64) {
     if let Some((app, ours)) = entry {
         close(&[ours]);
         shared.list_closed_for(app);
+    }
+}
+
+/// How long after a failed attempt to hand `dispd` the power route, or after the route
+/// closed (`dispd` restarted), `privd` tries again (phase 9.11 K1c).
+const ROUTE_RETRY_NS: u64 = 2 * SECOND;
+
+/// The power route (phase 9.11 K1c, owner decision 11; invariants O2, A6): `privd` hands
+/// `dispd` one end of a channel on a prompt connection ([`Shared::attach_route`]) and serves
+/// the Shut down… and Restart asked by `dispd`'s own box on the greeter and the lock screen on
+/// the other ([`Shared::serve_route`]), one at a time, on this thread. Handed over again after
+/// `dispd` restarts; never in a profile with no greeter (`dispd` answers `UNSUPPORTED`).
+fn power_route(shared: Arc<Shared>) {
+    // A failure to hand the route over is logged once until it is handed over again.
+    let mut told = false;
+    loop {
+        match shared.attach_route() {
+            Ok(Some((ours, owner))) => {
+                told = false;
+                shared.say(LOG_INFO, format_args!("power route to dispd attached"));
+                shared.serve_route(ours, &owner);
+                close(&[ours]);
+            }
+            Ok(None) => return,
+            Err(why) => {
+                if !told {
+                    shared.say(LOG_INFO, format_args!("power route: {why}; retrying"));
+                    told = true;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_nanos(ROUTE_RETRY_NS));
+    }
+}
+
+impl Shared {
+    /// Hands `dispd` the power route's other end with `ROUTE` on a fresh prompt connection:
+    /// `privd`'s end and the stamp of `dispd`'s answer (the only stamp heard on it), `None` if
+    /// `dispd` has no greeter (`UNSUPPORTED`).
+    fn attach_route(&self) -> Result<Option<(Handle, sumi_abi::Stamp)>, String> {
+        use sumi_proto::screen::power::Route;
+        let (ours, theirs) = channel_create().map_err(|e| format!("route: {e:?}"))?;
+        let mut req = [0u8; sumi_proto::HEADER_LEN];
+        let conn = Route
+            .encode(&mut req)
+            .map_err(|s| format!("route: {}", StatusName(s)))
+            .and_then(|_| {
+                ns::open(self.view, PROMPT_PATH, 0, deadline_after(CALL_NS))
+                    .map(|(c, _)| c)
+                    .map_err(|s| format!("{PROMPT_PATH}: {}", StatusName(s)))
+            });
+        let conn = match conn {
+            Ok(c) => c,
+            Err(why) => {
+                close(&[ours, theirs]);
+                return Err(why);
+            }
+        };
+        // Written by hand, not with `call`: once written the end is `dispd`'s, and only a
+        // failed write leaves it ours to close (a handle number closed twice could be another
+        // thread's by then).
+        if let Err(e) = set_txid(&mut req, 1)
+            .map_err(|_| Error::Invalid)
+            .and_then(|()| channel_write(conn, &req, &[theirs]))
+        {
+            close(&[conn, ours, theirs]);
+            return Err(format!("route: {e:?}"));
+        }
+        let deadline = deadline_after(CALL_NS);
+        let mut reply = [0u8; 64];
+        let mut got = [Handle(0); sumi_abi::MSG_MAX_HANDLES];
+        let (len, stamp) = loop {
+            if let Err(e) = sumi_rt::wait_one(conn, SIG_READABLE | SIG_PEER_CLOSED, deadline) {
+                close(&[conn, ours]);
+                return Err(format!("route: {e:?}"));
+            }
+            let mut info = MsgInfo::default();
+            match channel_read(conn, &mut reply, &mut got, &mut info) {
+                Ok(()) => {
+                    close(&got[..(info.handles as usize).min(got.len())]);
+                    let len = (info.bytes as usize).min(reply.len());
+                    if Header::decode(&reply[..len]).is_ok_and(|h| h.txid == 1) {
+                        break (len, info.stamp);
+                    }
+                }
+                Err(Error::ShouldWait) => {}
+                Err(e) => {
+                    close(&[conn, ours]);
+                    return Err(format!("route: {e:?}"));
+                }
+            }
+        };
+        close(&[conn]);
+        match Header::decode(&reply[..len]).map(|h| h.status) {
+            Ok(OK) => Ok(Some((ours, stamp))),
+            Ok(UNSUPPORTED) => {
+                close(&[ours]);
+                Ok(None)
+            }
+            Ok(s) | Err(s) => {
+                close(&[ours]);
+                Err(format!("route: {}", StatusName(s)))
+            }
+        }
+    }
+
+    /// Answers each `ASK` `owner` sends on the route `ours` until `dispd` closes its end.
+    /// Anything not from `owner`, with handles or not an `ASK` is dropped unanswered.
+    fn serve_route(&self, ours: Handle, owner: &sumi_abi::Stamp) {
+        use sumi_proto::screen::power::ASK;
+        // The password is cleared from it after each message.
+        let mut buf = Zeroizing::new(vec![0u8; sumi_abi::MSG_MAX_BYTES]);
+        let mut handles = [Handle(0); sumi_abi::MSG_MAX_HANDLES];
+        loop {
+            if sumi_rt::wait_one(ours, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER).is_err() {
+                return;
+            }
+            let mut info = MsgInfo::default();
+            match channel_read(ours, &mut buf, &mut handles, &mut info) {
+                Ok(()) => {}
+                Err(Error::ShouldWait) => continue,
+                Err(_) => return,
+            }
+            close(&handles[..(info.handles as usize).min(handles.len())]);
+            let len = (info.bytes as usize).min(buf.len());
+            let asked = privd::route_ask(owner, &info.stamp, info.handles, &buf[..len])
+                .map(|(h, ask)| (h.txid, self.power_ask(&ask)));
+            buf[..len].fill(0);
+            let Ok((txid, status)) = asked else { continue };
+            let mut answer = [0u8; sumi_proto::HEADER_LEN];
+            let header = Header {
+                txid,
+                ordinal: ASK,
+                status,
+                flags: 0,
+            };
+            if header.encode(&mut answer).is_err() || channel_write(ours, &answer, &[]).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Decides and carries out one Shut down… or Restart asked before login (decision 11):
+    /// the typed administrator's password and the policy with `accountd`'s groups now
+    /// ([`privd::power_before_login`]), then the fixed action to `init`. Every refusal waits
+    /// [`privd::REFUSAL_DELAY_NS`] and is `ACCESS_DENIED`.
+    fn power_ask(&self, ask: &sumi_proto::screen::power::Ask<'_>) -> Status {
+        let wanted = match privd::power_wanted(ask.action) {
+            Ok(w) => w,
+            Err(s) => return s,
+        };
+        self.refresh_names(CALL_NS);
+        let checked = privd::power_before_login(
+            ask.name,
+            |name| self.verify_name(name, ask.password),
+            |uid| self.groups_of(uid),
+            |uid, groups| {
+                self.privilege
+                    .lock()
+                    .is_ok_and(|p| p.admits(&wanted, uid, groups))
+            },
+        );
+        match checked {
+            Ok(_) => {
+                self.say(
+                    LOG_INFO,
+                    format_args!("{}", privd::before_login_line(&wanted, Ok(ask.name))),
+                );
+                let Wanted::Power { restart } = wanted else {
+                    return UNAVAILABLE;
+                };
+                // Any failure past the check is `init`'s, never the one error: an
+                // administrator who typed correctly is told it is unavailable.
+                match self.power(restart) {
+                    Ok(()) => OK,
+                    Err((_, why)) => {
+                        self.say(LOG_WARN, format_args!("{why}"));
+                        UNAVAILABLE
+                    }
+                }
+            }
+            Err(refusal) => {
+                self.say(
+                    LOG_INFO,
+                    format_args!("{}", privd::before_login_line(&wanted, Err(&refusal))),
+                );
+                std::thread::sleep(std::time::Duration::from_nanos(privd::REFUSAL_DELAY_NS));
+                sumi_proto::screen::power::DENIED
+            }
+        }
     }
 }
 
@@ -1993,6 +2189,16 @@ pub fn main() -> ExitCode {
     // The policy's names, waiting up to `START_NS` for `/svc/accounts`; any not found are
     // looked up again later (final review I2).
     privd.shared.refresh_names(START_NS);
+    // The power route for `dispd`'s Shut down… before login (phase 9.11 K1c): its own thread,
+    // one ask at a time.
+    let route = Arc::clone(&privd.shared);
+    if let Err(e) = std::thread::Builder::new()
+        .name("privd-power-route".into())
+        .stack_size(WORKER_STACK)
+        .spawn(move || power_route(route))
+    {
+        say(format_args!("no power route: {e}"));
+    }
     let own = sumi_rt::lifecycle::take();
     if let Some(own) = own
         && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)

@@ -1,241 +1,461 @@
 //! The trusted form writes directly to the claimed framebuffer. It
 //! receives a character count only for the password field.
-use crate::state::{Form, Phase};
-use sumi_glyphs::{GlyphCache, fill};
+//!
+//! Phase 9.11 K1 (V03): the greeter and the lock screen look like the
+//! desktop of mockup 03. Labels are IBM Plex Sans 13, titles Plex Sans
+//! SemiBold 13 and field values JetBrains Mono 14 (decision 10), drawn by
+//! `sumi_gfx`'s text layout. The pointer is the desktop's arrow
+//! (`sumi_style::pointer`) in the theme's ink and paper, drawn in software:
+//! the cursor plane belongs to the desktop seat and is hidden while the
+//! greeter is up (D7k). The bar of the login screen ([`Bar`]) replaces the
+//! console status row on F6 while the form is up; it keeps `■ login` as the
+//! status row decides it (D8) and shows the keyboard layout that F8 cycles.
+use crate::paint::{Align, Page, TITLE, UI, UI_PX, rgb};
+use crate::state::{DESKTOP, Form, Mark, Phase, State};
+use sumi_blit::Format;
+use sumi_gfx::{
+    Color,
+    text::{Face, Text, layout},
+};
 use sumi_style::*;
 
-struct Page<'a> {
-    cache: &'a mut GlyphCache,
-    fb: &'a mut [u32],
-    stride: usize,
+/// The form's size (mockup 03: 380 × 178 at (770, 600) of 1920 × 1200).
+pub const BOX_W: u32 = 380;
+pub const BOX_H: u32 = 178;
+/// The text column's left edge and width inside the box (16 px padding inside the frame).
+const TEXT_X: u32 = 20;
+const TEXT_W: u32 = BOX_W - 2 * TEXT_X;
+/// Fields, relative to the box: (x, y, w, h).
+pub const USER_FIELD: (u32, u32, u32, u32) = (116, 44, 244, 24);
+pub const PASSWORD_FIELD: (u32, u32, u32, u32) = (116, 78, 244, 24);
+/// The default button (Log in or Unlock), ringed by the theme's outline.
+pub const DEFAULT_BUTTON: (u32, u32, u32, u32) = (272, 120, 88, 26);
+/// Shut down… (V03-3, phase 9.11 K1c): left of the default button, in the slot the layout
+/// button left (decision 1; mockup 03).
+pub const SHUTDOWN_BUTTON: (u32, u32, u32, u32) = (164, 120, 100, 26);
+/// The status line ("Login incorrect", "Checking…"), padded inside the box.
+const STATUS_Y: u32 = 150;
+/// The desk hint's colour: `desk_text` at 75 % over the desk, as mockup 03 shows it.
+const HINT_ALPHA: u8 = 191;
+/// The window shadow: black at 12 %.
+const SHADOW_ALPHA: u8 = 31;
+
+/// The box's top left corner on a `width` × `height` screen (the whole framebuffer).
+pub fn origin(width: u32, height: u32) -> (u32, u32) {
+    (width.saturating_sub(BOX_W) / 2, height / 2)
 }
-impl Page<'_> {
-    fn color(&self, c: Rgb) -> u32 {
-        self.cache.format().pixel(c.0, c.1, c.2)
-    }
-    fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, c: Rgb) {
-        let color = self.color(c);
-        fill(self.fb, self.stride, x.into(), y.into(), w, h, color)
-    }
-    fn text(&mut self, x: u32, y: u32, s: &str, fg: Rgb, bg: Rgb, max: u32) {
-        let dx = self.cache.cell_size().0;
-        for (i, c) in s.chars().take((max / dx) as usize).enumerate() {
-            self.cache.draw(
-                c,
-                self.color(fg),
-                self.color(bg),
-                self.fb,
-                self.stride,
-                x + i as u32 * dx,
-                y,
-                1,
-            );
-        }
-    }
-    fn bevel(&mut self, x: u32, y: u32, w: u32, h: u32, raised: bool) {
-        let (a, b, c) = if raised {
-            (BEVEL_LIGHT, OUTLINE, FACE)
-        } else {
-            (OUTLINE, BEVEL_LIGHT, PAPER)
-        };
-        self.rect(x, y, w, h, b);
-        self.rect(x, y, w - 1, h - 1, a);
-        self.rect(x + 1, y + 1, w - 2, h - 2, c);
-    }
-}
+
 /// What the form shows while the installation needs its first administrator (KuraFS
-/// 6M-3b-2): each line fits the form's 330 pixels at the widest cell the form draws (10).
+/// 6M-3b-2): each line fits the form's text column in Plex Sans 13 ([`fits`]).
 pub const SETUP_LINES: [&str; 3] = [
     "This new installation needs",
     "its first administrator.",
     "Use console 1: Ctrl+Alt+F1",
 ];
+
+/// Whether `s` fits the form's text column in the label face, uncut.
+pub fn fits(s: &str) -> bool {
+    layout(s, Face::Ui, UI_PX, 1).is_ok_and(|l| l.width() <= TEXT_W && l.missing() == 0)
+}
+
+/// The lines of the phases that show text instead of fields, top to bottom.
+pub fn lines(phase: Phase) -> &'static [&'static str] {
+    match phase {
+        Phase::Setup => &SETUP_LINES,
+        Phase::Waiting => &[
+            "Waiting for applications to quit",
+            "",
+            "Esc to cancel · F for force quit",
+        ],
+        Phase::ForceConfirm => &[
+            "Unsaved changes may be lost.",
+            "",
+            "Enter to force quit · Esc to wait",
+        ],
+        Phase::Link => &[
+            "Allow window launches until lock?",
+            "1–5 to choose one of your consoles",
+            "0 to revoke · Esc to cancel",
+        ],
+        Phase::Linking => &["Updating console access…"],
+        Phase::LinkFailed => &["Console unavailable for this user", "Esc to return"],
+        Phase::Confirm => &[
+            "End your desktop session?",
+            "",
+            "Enter to log out · Esc to return",
+        ],
+        _ => &[],
+    }
+}
+
+/// The title of the box for `form`, before the host name.
+fn title(form: &Form<'_>) -> &'static str {
+    match form.phase {
+        Phase::Setup => "New installation:",
+        Phase::Confirm | Phase::Waiting | Phase::ForceConfirm | Phase::Ending => "Log out of",
+        Phase::Link | Phase::Linking | Phase::LinkFailed => "Console access on",
+        _ if form.locked => "Unlock",
+        _ => "Log in to",
+    }
+}
+
+/// The status line under the fields.
+pub fn status(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Offline => "Waiting for login service",
+        Phase::Checking => "Checking…",
+        Phase::Locking => "Locking…",
+        Phase::Ending => "Logging out…",
+        Phase::Refused => "Login incorrect",
+        _ => "",
+    }
+}
+
+/// The Shut down… box's status line (phase 9.11 K1c): one error for every refusal.
+pub fn power_status(phase: Phase, restart: bool) -> &'static str {
+    match phase {
+        Phase::PowerChecking => "Checking…",
+        Phase::PowerRefused => crate::adminbox::POWER_REFUSED,
+        Phase::PowerUnavailable => "Shut down is not available now",
+        Phase::PowerGoing if restart => "Restarting…",
+        Phase::PowerGoing => "Shutting down…",
+        _ => "",
+    }
+}
+
+/// The layout indicator's text in the bar for a layout name (F8 cycles them).
+pub fn layout_label(layout: &str) -> &'static str {
+    match layout {
+        "us-dvorak" => "US Dvorak",
+        _ => "US QWERTY",
+    }
+}
+
+/// Coverage of the 16 px ensō of the desktop design without its seal, as the desktop bar
+/// draws it (a copy of `sumi-shell`'s, `paint.rs`).
+const ENSO: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 85, 85, 85, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 85, 170, 255, 255, 255, 255, 255, 170, 0, 0, 0, 0, 0, 0, 0, 85, 255, 255, 255, 255,
+    170, 170, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 170, 0, 0, 0, 0, 170, 255, 170, 0, 0,
+    0, 0, 170, 255, 255, 85, 0, 0, 0, 0, 0, 0, 170, 255, 85, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0,
+    0, 0, 0, 255, 170, 0, 0, 0, 255, 255, 170, 0, 0, 0, 0, 0, 0, 0, 0, 170, 170, 0, 0, 0, 255, 255,
+    170, 0, 0, 0, 0, 0, 0, 0, 0, 170, 170, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 170, 85,
+    0, 0, 0, 170, 255, 255, 85, 0, 0, 0, 0, 0, 0, 85, 255, 0, 0, 0, 0, 0, 170, 170, 0, 0, 0, 0, 0,
+    0, 0, 170, 85, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 85, 170, 85, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Draws the protected form for `form` over the whole `width` × `height` screen. The desk
+/// colour covers the bar's band at the bottom too; the caller then draws the bar there with
+/// [`draw_bar`]. `false` (nothing drawn) if the screen is too small or `fb` does not hold it.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     form: &Form<'_>,
     host: &str,
-    cache: &mut GlyphCache,
+    text: &mut Text,
+    format: Format,
     fb: &mut [u32],
     stride: usize,
     width: u32,
     height: u32,
 ) -> bool {
-    if width < 420 || height < 500 || stride < width as usize || fb.len() / stride < height as usize
-    {
+    if width < 420 || height < 500 {
         return false;
     }
-    let mut p = Page { cache, fb, stride };
-    let (cw, ch) = p.cache.cell_size();
-    if cw == 0 || cw > 10 || ch > 22 {
+    let Some(mut p) = Page::new(fb, stride, width, height, format, text) else {
         return false;
-    }
+    };
     p.rect(0, 0, width, height, DESK);
-    let f = p.cache.format();
     sumi_fbcon::Surface {
         pixels: p.fb,
         width: width as usize,
         height: height as usize,
         stride,
         format: sumi_fbcon::PixelFormat {
-            red_shift: f.red_shift,
-            green_shift: f.green_shift,
-            blue_shift: f.blue_shift,
+            red_shift: format.red_shift,
+            green_shift: format.green_shift,
+            blue_shift: format.blue_shift,
         },
     }
     .logo();
-    let x = (width - 380) / 2;
-    let y = height / 2 - 18;
-    p.rect(x + 3, y + 3, 380, 190, BEVEL_SHADOW);
-    p.rect(x, y, 380, 190, OUTLINE);
-    p.bevel(x + 1, y + 1, 378, 188, true);
-    p.rect(x + 3, y + 3, 374, 24, TITLE_ACTIVE);
-    p.rect(x + 10, y + 11, 8, 8, SEAL);
-    let title = if form.phase == Phase::Setup {
-        "New installation:"
-    } else if matches!(
-        form.phase,
-        Phase::Confirm | Phase::Waiting | Phase::ForceConfirm | Phase::Ending
-    ) {
-        "Log out of"
-    } else if matches!(form.phase, Phase::Link | Phase::Linking | Phase::LinkFailed) {
-        "Console access on"
-    } else if form.locked {
-        "Unlock"
-    } else {
-        "Log in to"
-    };
-    p.text(
-        x + 26,
-        y + 5,
-        &format!("{title} {host}"),
-        TITLE_ACTIVE_TEXT,
-        TITLE_ACTIVE,
-        344,
-    );
-    if form.phase == Phase::Setup {
-        // KuraFS 6M-3b-2: the first administrator is made on a text console.
-        for (i, s) in SETUP_LINES.iter().enumerate() {
-            p.text(x + 22, y + 48 + 32 * i as u32, s, INK, FACE, 330);
-        }
-    } else if matches!(form.phase, Phase::Waiting | Phase::ForceConfirm) {
-        let (question, hint) = if form.phase == Phase::Waiting {
-            (
-                "Waiting for applications to quit",
-                "Esc to cancel · F for force quit",
-            )
-        } else {
-            (
-                "Unsaved changes may be lost.",
-                "Enter to force quit · Esc to wait",
-            )
-        };
-        p.text(x + 22, y + 56, question, INK, FACE, 330);
-        p.text(x + 22, y + 107, hint, INK, FACE, 330);
-    } else if matches!(form.phase, Phase::Link | Phase::Linking | Phase::LinkFailed) {
-        let lines = match form.phase {
-            Phase::Link => [
-                "Allow window launches until lock?",
-                "1–5 to choose one of your consoles",
-                "0 to revoke · Esc to cancel",
-            ],
-            Phase::Linking => ["Updating console access…", "", ""],
-            _ => ["Console unavailable for this user", "Esc to return", ""],
-        };
-        for (i, s) in lines.iter().enumerate() {
-            p.text(x + 22, y + 48 + 32 * i as u32, s, INK, FACE, 330);
-        }
-    } else if form.phase == Phase::Confirm {
-        p.text(x + 22, y + 56, "End your desktop session?", INK, FACE, 330);
-        p.text(
-            x + 22,
-            y + 107,
-            "Enter to log out · Esc to return",
-            INK,
-            FACE,
-            330,
+    let bar = BAR_HEIGHT_PX as u32;
+    // Phase 9.11 K1c: the Shut down… box takes the form's place over the desk (never over
+    // the locked desktop's picture), keys only; the caller draws the rim around it all.
+    if let Some(power) = &form.power {
+        drop(p);
+        crate::adminbox::draw_power(
+            &crate::adminbox::PowerView {
+                admin: power.admin,
+                dots: form.dots,
+                on_admin: power.on_admin,
+                restart: power.restart,
+                entry: matches!(
+                    form.phase,
+                    Phase::Power | Phase::PowerRefused | Phase::PowerUnavailable
+                ),
+                status: power_status(form.phase, power.restart),
+            },
+            text,
+            format,
+            fb,
+            stride,
+            width,
+            height.saturating_sub(bar),
         );
+        // The arrow may be drawn over it, but it stays where it was: the box takes keys
+        // only (A7).
+        if let Some(at) = form.pointer
+            && let Some(mut p) = Page::new(fb, stride, width, height, format, text)
+        {
+            p.arrow(at, form.held, 0..height.saturating_sub(bar));
+        }
+        return true;
+    }
+    let (x, y) = origin(width, height);
+    // The frame (`.win.active`): shadow, outline, inner bevel, face, title bar.
+    p.tint(
+        x + 3,
+        y + 3,
+        BOX_W,
+        BOX_H,
+        Color::rgba(0, 0, 0, SHADOW_ALPHA),
+    );
+    p.rect(x, y, BOX_W, BOX_H, OUTLINE);
+    p.raised(x + 1, y + 1, BOX_W - 2, BOX_H - 2);
+    p.rect(x + 4, y + 4, BOX_W - 8, 22, TITLE_ACTIVE);
+    p.rect(x + 11, y + 11, 9, 9, SEAL);
+    p.text(
+        (x + 27, y + 4, BOX_W - 35, 22),
+        &format!("{} {host}", title(form)),
+        TITLE,
+        rgb(TITLE_ACTIVE_TEXT),
+        Align::Left,
+    );
+    let body = lines(form.phase);
+    if !body.is_empty() {
+        for (i, s) in body.iter().enumerate() {
+            let top = y + 44 + 24 * i as u32;
+            p.text((x + TEXT_X, top, TEXT_W, 20), s, UI, rgb(INK), Align::Left);
+        }
     } else {
         let entry = matches!(form.phase, Phase::Entry | Phase::Refused);
-        for (i, label) in ["User", "Password"].iter().enumerate() {
-            let top = y + 46 + i as u32 * 36;
-            p.text(x + 22, top + 3, label, INK, FACE, 84);
-            p.bevel(x + 108, top, 250, 26, false);
-            let budget = 230 / cw;
-            let name = if i == 0 {
+        for (i, (label, (fx, fy, fw, fh))) in [("User", USER_FIELD), ("Password", PASSWORD_FIELD)]
+            .into_iter()
+            .enumerate()
+        {
+            let (fx, fy) = (x + fx, y + fy);
+            p.text(
+                (x + TEXT_X, fy, fx - x - TEXT_X, fh),
+                label,
+                UI,
+                rgb(INK),
+                Align::Left,
+            );
+            // V03-9: the locked user's name is fixed: a face-coloured well, dim text, no caret.
+            let fixed = i == 0 && form.locked;
+            let dots;
+            let value = if i == 0 {
                 form.name
-                    .chars()
-                    .skip(form.name.chars().count().saturating_sub(budget as usize))
-                    .collect::<String>()
             } else {
-                "•".repeat(form.dots.min(budget as usize))
+                dots = "•".repeat(form.dots.min(64));
+                &dots
             };
-            p.text(x + 115, top + 3, &name, INK, PAPER, 230);
-            if entry && form.password == (i == 1) {
-                p.rect(
-                    x + 115 + name.chars().count() as u32 * cw,
-                    top + 5,
-                    1,
-                    16,
-                    INK,
-                );
-            }
+            let caret = entry && !form.shutdown_focus && form.password == (i == 1);
+            p.field((fx, fy, fw, fh), value, fixed, caret);
         }
-        let status = match form.phase {
-            Phase::Offline => "Waiting for login service",
-            Phase::Checking => "Checking…",
-            Phase::Locking => "Locking…",
-            Phase::Ending => "Logging out…",
-            Phase::Refused => "Login incorrect",
-            _ => "",
-        };
         p.text(
-            x + 22,
-            y + if entry { 164 } else { 134 },
-            status,
-            INK,
-            FACE,
-            330,
+            (x + TEXT_X, y + STATUS_Y, TEXT_W, 20),
+            status(form.phase),
+            UI,
+            rgb(INK),
+            Align::Left,
         );
         if entry {
-            let layout = match form.layout {
-                "us-dvorak" => "F8 Layout: US Dvorak",
-                _ => "F8 Layout: US QWERTY",
-            };
-            p.bevel(x + 22, y + 128, 220, 32, true);
-            p.text(x + 32, y + 134, layout, INK, FACE, 200);
-            let label = if form.locked { "Unlock" } else { "Log in" };
-            p.rect(x + 260, y + 128, 98, 32, INK);
-            p.bevel(x + 262, y + 130, 94, 28, true);
-            p.text(x + 309 - 3 * cw, y + 134, label, INK, FACE, 84);
+            // V03-7: the button Enter acts on is ringed by the theme's 1 px outline: the
+            // default button, or Shut down… (V03-3) while Tab gave it the focus.
+            let (bx, by, bw, bh) = DEFAULT_BUTTON;
+            p.button(
+                (x + bx, y + by, bw, bh),
+                if form.locked { "Unlock" } else { "Log in" },
+                !form.shutdown_focus,
+                false,
+            );
+            let (sx, sy, sw, sh) = SHUTDOWN_BUTTON;
+            p.button(
+                (x + sx, y + sy, sw, sh),
+                "Shut down…",
+                form.shutdown_focus,
+                false,
+            );
         }
     }
-    let hint = "Ctrl+Alt+F1–F5 or Super+F1–F5 for text consoles";
-    let len = cw * hint.chars().count() as u32;
-    if width >= len {
-        p.text((width - len) / 2, height - 72, hint, DESK_TEXT, DESK, len);
-    }
-    if let Some((px, py)) = form.pointer {
-        for dy in 0..15 {
-            let w = (dy / 2 + 1).min(7);
-            p.rect(px, py + dy, w, 1, INK);
-            if w > 2 && dy < 14 {
-                p.rect(px + 1, py + dy, w - 2, 1, PAPER);
-            }
-        }
+    // V03-8: the desk hint in Plex, in the mockup's dim colour (`.hint`, 52 px from the
+    // bottom of the screen).
+    p.text(
+        (0, height.saturating_sub(bar + 22 + 17), width, 17),
+        "Ctrl+Alt+F1–F5 or Super+F1–F5 for text consoles",
+        UI,
+        Color::rgba(DESK_TEXT.0, DESK_TEXT.1, DESK_TEXT.2, HINT_ALPHA),
+        Align::Centre,
+    );
+    if let Some(at) = form.pointer {
+        p.arrow(at, form.held, 0..height.saturating_sub(bar));
     }
     true
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The bar of the login screen (V03-1, V03-5): the desktop bar's look, drawn by `dispd`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bar<'a> {
+    pub host: &'a str,
+    /// `■ login`, exactly when the status row would show it (D8).
+    pub login: bool,
+    /// `■ admin`, while the Shut down… box is up (phase 9.11 K1c; D8, A7).
+    pub admin: bool,
+    /// The keyboard layout's name (F8 cycles it).
+    pub layout: &'static str,
+    /// The locked session's user, empty before login.
+    pub user: &'a str,
+    pub clock: &'a str,
+    /// A scheduled power action's countdown and its colour.
+    pub notice: Option<(String, Rgb)>,
+    /// The greeter's pointer and whether a button is held, redrawn over the band.
+    pub pointer: Option<((u32, u32), bool)>,
+}
 
-    /// KuraFS 6M-3b-2: the setup lines fit the form's text width at the widest cell `draw`
-    /// accepts (10 pixels), so none is cut.
-    #[test]
-    fn the_setup_lines_fit_the_form() {
-        for line in SETUP_LINES {
-            assert!(line.chars().count() * 10 <= 330, "{line}");
+impl<'a> Bar<'a> {
+    /// The bar for `state` while the protected form is up on F6 in front, else `None`
+    /// (consoles and the open desktop keep their own rows).
+    pub fn of(state: &'a State, host: &'a str, clock: &'a str) -> Option<Bar<'a>> {
+        if state.front() != DESKTOP {
+            return None;
         }
-        assert!(SETUP_LINES[2].contains("console 1"));
+        let g = state.greeter()?;
+        Some(Bar {
+            host,
+            login: state.mark(DESKTOP) == Mark::Login,
+            admin: state.mark(DESKTOP) == Mark::Admin,
+            layout: g.layout,
+            user: state.user(DESKTOP),
+            clock,
+            notice: None,
+            pointer: g.pointer.map(|p| (p, g.held)),
+        })
+    }
+    /// The left part as text.
+    pub fn left_text(&self) -> String {
+        let mut s = format!("Sumi · {}", self.host);
+        if self.login {
+            s.push_str("  ■ login");
+        }
+        if self.admin {
+            s.push_str("  ■ admin");
+        }
+        s
+    }
+    /// The layout indicator's text.
+    pub fn layout_text(&self) -> String {
+        format!("F8 {}", layout_label(self.layout))
+    }
+    /// The date box's text.
+    pub fn clock_text(&self) -> String {
+        if self.user.is_empty() {
+            self.clock.to_string()
+        } else {
+            format!("{} · {}", self.user, self.clock)
+        }
     }
 }
+
+/// Draws `bar` across the `BAR_HEIGHT_PX` rows of `fb` from row `top`, `width` pixels wide,
+/// then the pointer's part on those rows. Nothing outside the band is touched.
+pub fn draw_bar(
+    bar: &Bar<'_>,
+    text: &mut Text,
+    format: Format,
+    fb: &mut [u32],
+    stride: usize,
+    width: u32,
+    top: u32,
+) {
+    let band = BAR_HEIGHT_PX as u32;
+    let stride_px = stride.max(1);
+    let height = (fb.len() / stride_px).min(top as usize + band as usize) as u32;
+    let width = width.min(stride as u32);
+    if top >= height {
+        return;
+    }
+    let Some(mut p) = Page::new(fb, stride, width, height, format, text) else {
+        return;
+    };
+    p.rect(0, top, width, band, FACE);
+    p.rect(0, top + 1, width, 1, BEVEL_LIGHT);
+    // The start button's look (flat, as on the greeter of mockup 03): ensō, seal, name.
+    p.mask(12, top + 7, 16, 16, &ENSO, rgb(INK));
+    p.rect(26, top + 21, 2, 2, SEAL);
+    let half = width / 2;
+    let w = p.text(
+        (34, top + 4, half.saturating_sub(34), 22),
+        &format!("Sumi · {}", bar.host),
+        TITLE,
+        rgb(INK),
+        Align::Left,
+    );
+    for (shown, word) in [(bar.login, "login"), (bar.admin, "admin")] {
+        if shown {
+            let x = 34 + w + 18;
+            p.rect(x, top + 11, 9, 9, SEAL);
+            p.text((x + 15, top + 4, 60, 22), word, UI, rgb(INK), Align::Left);
+        }
+    }
+    // Right to left: the sunken date box, the layout indicator, a countdown.
+    let measure = |s: &str| layout(s, Face::Ui, UI_PX, 1).map_or(0, |l| l.width());
+    let clock = bar.clock_text();
+    let cw = measure(&clock) + 20;
+    let cx = width.saturating_sub(4 + cw);
+    p.sunken(cx, top + 4, cw, 22, None);
+    p.text(
+        (cx + 6, top + 4, cw.saturating_sub(12), 22),
+        &clock,
+        UI,
+        rgb(INK),
+        Align::Centre,
+    );
+    let key = measure("F8");
+    let label = layout_label(bar.layout);
+    let lw = key + 6 + measure(label) + 16;
+    let lx = cx.saturating_sub(4 + lw);
+    p.sunken(lx, top + 4, lw, 22, None);
+    p.text(
+        (lx + 8, top + 4, key, 22),
+        "F8",
+        UI,
+        rgb(INK_DIM),
+        Align::Left,
+    );
+    p.text(
+        (lx + 14 + key, top + 4, lw - key - 22, 22),
+        label,
+        UI,
+        rgb(INK),
+        Align::Left,
+    );
+    let end = lx.saturating_sub(10);
+    if let Some((notice, colour)) = &bar.notice {
+        let nw = measure(notice).min(end.saturating_sub(half));
+        p.text(
+            (end - nw, top + 4, nw, 22),
+            notice,
+            UI,
+            rgb(*colour),
+            Align::Left,
+        );
+    }
+    if let Some((at, held)) = bar.pointer {
+        p.arrow(at, held, top..top + band);
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,4 +1,5 @@
 use super::*;
+use sumi_glyphs::GlyphCache;
 
 #[test]
 fn closing_review_during_upload_drops_only_the_old_callers_answer() {
@@ -438,7 +439,7 @@ fn no_input_or_partial_paint_on_an_unusable_output() {
 #[test]
 fn permission_screen_keeps_trusted_row_and_pitch_untouched() {
     let mut s = start();
-    let mut cache = GlyphCache::new(
+    let cache = GlyphCache::new(
         crate::status::FONT,
         sumi_style::FONT_MONO_PX,
         sumi_blit::Format {
@@ -449,14 +450,67 @@ fn permission_screen_keeps_trusted_row_and_pitch_untouched() {
     );
     s.review(review(), cache.cell_size()).unwrap();
     let mut fb = vec![0xaaaa_aaaa; 1300 * 800];
-    assert!(s.review_view().unwrap().draw(&mut cache, &mut fb, 1300));
+    assert!(s.review_view().unwrap().draw(
+        &mut Text::default(),
+        cache.format(),
+        &mut fb,
+        1300,
+        (1280, 800)
+    ));
     assert!(fb.iter().any(|p| *p != 0xaaaa_aaaa));
+    // V03-4: the pointer is the desktop's arrow, ink with paper edges, not a crosshair.
+    let (x, y) = s.review_view().unwrap().pointer();
+    let at = |dx: u32, dy: u32| fb[(y + dy) as usize * 1300 + (x + dx) as usize];
+    let ink = cache.format().pixel(INK.0, INK.1, INK.2);
+    let paper = cache.format().pixel(PAPER.0, PAPER.1, PAPER.2);
+    assert_eq!(
+        (at(0, 0), at(1, 1), at(1, 3), at(2, 3)),
+        (paper, paper, ink, ink)
+    );
     for (y, r) in fb.chunks(1300).enumerate() {
         assert!(
             r[if y >= 770 { 0 } else { 1280 }..]
                 .iter()
                 .all(|p| *p == 0xaaaa_aaaa)
         )
+    }
+}
+
+/// V03-4: at the pointer's bottom-right limit the arrow stays inside the sheet's frame, so
+/// it leaves no trail on the background and never reaches the trusted row.
+#[test]
+fn consent_arrow_stays_inside_the_frame() {
+    let mut s = start();
+    let cache = GlyphCache::new(
+        crate::status::FONT,
+        sumi_style::FONT_MONO_PX,
+        sumi_blit::Format {
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+        },
+    );
+    s.review(review(), cache.cell_size()).unwrap();
+    let c = s.review_view().unwrap();
+    let f = c.frame;
+    (c.x, c.y) = (f.x + f.w - 8, f.y + f.h - 8);
+    let mut fb = vec![0xaaaa_aaaa; 1300 * 800];
+    assert!(c.draw(
+        &mut Text::default(),
+        cache.format(),
+        &mut fb,
+        1300,
+        (1280, 800)
+    ));
+    for (y, r) in fb.chunks(1300).enumerate() {
+        for (x, p) in r.iter().enumerate() {
+            let inside =
+                (f.x..f.x + f.w).contains(&(x as u32)) && (f.y..f.y + f.h).contains(&(y as u32));
+            assert!(
+                inside || *p == 0xaaaa_aaaa,
+                "drawn outside the frame at ({x}, {y})"
+            );
+        }
     }
 }
 
@@ -554,4 +608,254 @@ fn login_admin_and_lock_exclude_competing_reviews_and_stale_shortcuts() {
     press(&mut s, 14, 5);
     assert_eq!(s.form().unwrap().dots, 1);
     assert!(s.take_input().is_none());
+}
+
+/// V13-4: the sheet is framed like the admin box (outline, title bar with the seal and its
+/// heading), its buttons raised, the one under the pointer ringed and pressed; what the
+/// request names is in Mono, which fits the cells the request was checked in, so an app ID
+/// is never cut.
+#[test]
+fn the_sheet_is_a_framed_dialog() {
+    use sumi_style::{FACE, FACE_PRESSED, OUTLINE, SEAL, TITLE_ACTIVE};
+    let format = sumi_blit::Format {
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+    };
+    let cache = GlyphCache::new(crate::status::FONT, sumi_style::FONT_MONO_PX, format);
+    let (cw, _) = cache.cell_size();
+    for n in [1, 20, 66] {
+        let mono = crate::paint::measure(&"M".repeat(n), MONO);
+        assert!(mono <= n as u32 * cw, "{n}: {mono} > {}", n as u32 * cw);
+    }
+    let mut s = start();
+    s.review(review(), cache.cell_size()).unwrap();
+    let px = |c: sumi_style::Rgb| format.pixel(c.0, c.1, c.2);
+    let c = s.review_view().unwrap();
+    assert!(c.lines.iter().any(|(_, k)| *k == Value));
+    let f = c.frame;
+    let b = c.buttons[2];
+    (c.x, c.y) = (b.x + 30, b.y + 4);
+    let mut fb = vec![0xaaaa_aaaa; 1300 * 800];
+    assert!(c.draw(&mut Text::default(), format, &mut fb, 1300, (1280, 800)));
+    let at = |x: u32, y: u32| fb[y as usize * 1300 + x as usize];
+    assert_eq!(at(f.x, f.y), px(OUTLINE));
+    assert_eq!(at(f.x + 6, f.y + 6), px(TITLE_ACTIVE));
+    assert_eq!(at(f.x + 15, f.y + 15), px(SEAL));
+    assert_eq!(at(b.x - 1, b.y + 5), px(OUTLINE), "hovered: ringed");
+    assert_eq!(at(b.x + 3, b.y + b.h - 4), px(FACE_PRESSED));
+    let other = c.buttons[0];
+    assert_eq!(
+        at(other.x - 1, other.y + 5),
+        px(FACE),
+        "not hovered: no ring"
+    );
+    assert!(!c.draw(&mut Text::default(), format, &mut fb, 1300, (1280, 800)));
+    s.backdrop_painted();
+    let c = s.review_view().unwrap();
+    assert!(c.draw(&mut Text::default(), format, &mut fb, 1300, (1280, 800)));
+    // No page to draw on: nothing drawn, and the sheet still owed.
+    s.backdrop_painted();
+    let c = s.review_view().unwrap();
+    assert!(!c.draw(&mut Text::default(), format, &mut [0; 4], 1300, (1280, 800)));
+    assert!(c.draw(&mut Text::default(), format, &mut fb, 1300, (1280, 800)));
+}
+
+/// The guest's missing sheet (K1b): with direct scanout the GPU's blank comes before the
+/// review's queued `Clear` is carried out, so `dispd` paints the backdrop and the sheet, and
+/// then the backdrop again for the `Clear`. Every backdrop paint owes the sheet a repaint
+/// (`backdrop_painted`), so the sheet's frame is on the screen after the last one: its
+/// outline, title bar and seal, and its buttons, over the frozen backdrop inside the rim.
+#[test]
+fn the_sheet_survives_a_second_backdrop() {
+    use sumi_style::{DESK, FACE, OUTLINE, SEAL, TITLE_ACTIVE};
+    let format = sumi_blit::Format {
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+    };
+    let px = |c: sumi_style::Rgb| format.pixel(c.0, c.1, c.2);
+    let cache = GlyphCache::new(crate::status::FONT, sumi_style::FONT_MONO_PX, format);
+    let (w, h) = (1280u32, 800u32);
+    let mut s = start();
+    s.review(review(), cache.cell_size()).unwrap();
+    assert!(s.take().contains(&Action::Clear));
+    assert!(s.rimmed() && s.desktop_dialog());
+    let mut fb = vec![0u32; (w * h) as usize];
+    let mut text = Text::default();
+    let frozen = crate::dialog::Frozen::default();
+    let paint_backdrop = |s: &mut State, fb: &mut [u32]| {
+        frozen.paint(fb, w as usize, format, (w, h));
+        crate::dialog::rim(fb, w as usize, format, w, h, 0..h);
+        s.backdrop_painted();
+    };
+    // The blank's repaint: backdrop, then the sheet.
+    paint_backdrop(&mut s, &mut fb);
+    let size = (w, h);
+    assert!(
+        s.review_view()
+            .unwrap()
+            .draw(&mut text, format, &mut fb, w as usize, size)
+    );
+    // The queued `Clear`: the backdrop again, then `draw_review` at the end of the pass.
+    paint_backdrop(&mut s, &mut fb);
+    let c = s.review_view().unwrap();
+    assert!(
+        c.draw(&mut text, format, &mut fb, w as usize, size),
+        "the sheet is owed"
+    );
+    let (f, b) = (c.frame, c.buttons[0]);
+    let at = |x: u32, y: u32| fb[(y * w + x) as usize];
+    assert_eq!(at(f.x, f.y), px(OUTLINE));
+    assert_eq!(at(f.x + 6, f.y + 6), px(TITLE_ACTIVE));
+    assert_eq!(at(f.x + 15, f.y + 15), px(SEAL));
+    assert_eq!(at(b.x + 3, b.y + 3), px(FACE), "a button");
+    assert_eq!(at(f.x / 2, f.y / 2), px(DESK), "the backdrop around it");
+    assert_eq!(at(1, 1), px(SEAL), "the rim");
+}
+
+/// Phase 9.11 K1e (D8): by default the status row is the bottom band and a dialog's area the
+/// rows above it, as before. With `dialog_row = top` the row is the top band only while a
+/// dialog holds F6 in front (the sheet, then an admin box), and the bottom band again once
+/// it closes or a console is in front. Drawn as the program draws them (the row, then the
+/// sheet or the box into the area's rows), neither dialog touches the row's band, and each
+/// lies inside the area.
+#[test]
+fn the_row_moves_to_the_top_only_while_an_f6_dialog_is_up() {
+    use crate::dialog::{Bands, bands, row_on_top};
+    let format = sumi_blit::Format {
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+    };
+    let mut cache = GlyphCache::new(crate::status::FONT, sumi_style::FONT_MONO_PX, format);
+    let (w, h, full) = (1280u32, 770u32, 800u32);
+    assert_eq!(
+        bands(false, h, full),
+        Bands {
+            row: 770..800,
+            area: 0..770
+        }
+    );
+    assert_eq!(
+        bands(true, h, full),
+        Bands {
+            row: 0..30,
+            area: 30..800
+        }
+    );
+    let band = |fb: &[u32], rows: &std::ops::Range<u32>| {
+        fb[(rows.start * w) as usize..(rows.end * w) as usize].to_vec()
+    };
+    for setting in [false, true] {
+        let mut s = start();
+        assert!(!row_on_top(setting, &s), "no dialog");
+        s.review(review(), cache.cell_size()).unwrap();
+        s.take();
+        let top = row_on_top(setting, &s);
+        assert_eq!(top, setting, "the sheet is up");
+        let b = bands(top, h, full);
+        let mut fb = vec![0x0102_0304u32; (w * full) as usize];
+        let row = crate::status::row(&s, "sumi", "Sun 20 Dec 12:00");
+        crate::status::draw(&row, &mut cache, &mut fb, w as usize, w, b.row.start);
+        let drawn = band(&fb, &b.row);
+        assert!(drawn.iter().any(|&p| p != 0x0102_0304), "the row is drawn");
+        // The sheet, as `draw_review` places it.
+        let off = if top { full - h } else { 0 };
+        let c = s.review_view().unwrap();
+        assert!(c.draw(
+            &mut Text::default(),
+            format,
+            &mut fb[(off * w) as usize..],
+            w as usize,
+            (w, full - off)
+        ));
+        let f = c.frame;
+        assert!(f.y + off >= b.area.start && f.y + off + f.h <= b.area.end);
+        assert_eq!(band(&fb, &b.row), drawn, "the sheet keeps clear of the row");
+        // An admin box, as `draw_box` places it.
+        s.cancel_review();
+        s.take();
+        assert!(
+            !row_on_top(setting, &s),
+            "closed: the row is at the bottom again"
+        );
+        assert_eq!(
+            s.prompt(
+                5,
+                &[0; 16],
+                crate::state::Asked {
+                    program: "session 1".into(),
+                    user: "test".into(),
+                    action: "restart this computer now".into(),
+                }
+            ),
+            sumi_proto::OK
+        );
+        s.take();
+        assert_eq!(row_on_top(setting, &s), setting, "the box is up");
+        let mut fb = vec![0x0102_0304u32; (w * full) as usize];
+        crate::status::draw(&row, &mut cache, &mut fb, w as usize, w, b.row.start);
+        let view = s.shown_box(DESKTOP).unwrap();
+        crate::adminbox::draw(
+            &view,
+            &mut Text::default(),
+            format,
+            &mut fb[(b.area.start * w) as usize..],
+            w as usize,
+            w,
+            b.area.end - b.area.start,
+        );
+        assert_eq!(band(&fb, &b.row), drawn, "the box keeps clear of the row");
+        assert!(
+            band(&fb, &b.area).iter().any(|&p| p != 0x0102_0304),
+            "the box is in the area"
+        );
+        // A console in front: the row is the bottom band there.
+        s.switch(1, 20);
+        s.take();
+        assert!(!row_on_top(setting, &s));
+    }
+}
+
+/// Phase 9.11 K1e: whatever `dialog_row` says, closing the last F6 box and ending the consent
+/// sheet each repaint the whole output (`Action::Clear`) and leave no row at the top, so the
+/// band a top row took is never left behind.
+#[test]
+fn closing_the_last_f6_dialog_repaints_the_whole_output() {
+    use crate::dialog::row_on_top;
+    for setting in [false, true] {
+        let mut s = start();
+        s.review(review(), (9, 18)).unwrap();
+        s.take();
+        assert_eq!(row_on_top(setting, &s), setting);
+        s.cancel_review();
+        let a = s.take();
+        assert!(a.contains(&Action::Clear), "sheet ended: {a:?}");
+        assert!(!row_on_top(setting, &s) && !s.rimmed());
+        for answer in [false, true] {
+            assert_eq!(
+                s.prompt(
+                    6,
+                    &[0; 16],
+                    crate::state::Asked {
+                        program: "session 1".into(),
+                        user: "test".into(),
+                        action: "list every process".into(),
+                    }
+                ),
+                sumi_proto::OK
+            );
+            s.take();
+            assert_eq!(row_on_top(setting, &s), setting);
+            // Esc cancels; Enter answers (an empty password).
+            let code = if answer { 0x28 } else { 0x29 };
+            s.input(&event(input::KEY, code, 1));
+            let a = s.take();
+            assert!(a.contains(&Action::Clear), "box closed: {a:?}");
+            assert!(!row_on_top(setting, &s) && !s.rimmed());
+            s.input(&event(input::KEY, code, 0));
+            s.take();
+        }
+    }
 }
