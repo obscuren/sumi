@@ -294,12 +294,16 @@ says anything that reaches in over the network must land in a small isolated par
   wrong: programs that bind 0.0.0.0 by default need a flag to bind 127.0.0.1.
 - **A grant** is what `devd`'s restart grant is (D6): a channel `netd` serves, made through
   `/admin/net`'s `Grant { action, app }`, counted for the app that will hold it, good only for
-  the named action and app, and gone when closed. Authority is the connection: a socket made
-  by `Socket` on a listen grant may bind its port; `Bind` carries no handle [ruling, Task 8].
-  Actions: `listen tcp:<port>`,
-  `listen udp:<port>` and `configure <iface>`. A listener opened through a listen grant lives
-  as long as its socket; the grant may be kept to listen again (a server restarting its
-  listener) until it is closed [ruling].
+  the named action and app, and gone when closed. A listen grant is shown in `Bind` (as built,
+  after the owner's 2026-12-20 ruling that added `handle_info`): the holder passes the grant's
+  end with the `Bind` on a socket of the grant's app, `netd` recognises it by its
+  `handle_info` peer (the id of a grant end it serves), lets the socket bind the grant's port,
+  and hands the end back in the reply, `OK` or a refusal; anything else shown counts as no
+  grant. Sockets are made only on plain connections. (Milestone 2's first build, before
+  `handle_info`, made a listen grant a connection that took `Socket` instead.) Actions:
+  `listen tcp:<port>`, `listen udp:<port>` and `configure <iface>`. A listener bound with a
+  listen grant lives as long as its socket; the grant may be kept to listen again (a server
+  restarting its listener) until it is closed [ruling].
 - **People** get grants from `privd`, which gains the actions `net.listen <proto>:<port>` and
   `net.configure <iface>` (box lines "allow listening on tcp port 8080", "change the network
   settings of net0"), decided by policy and the admin box like every other `privd` action (A6).
@@ -307,12 +311,15 @@ says anything that reaches in over the network must land in a small isolated par
 - **Services** get listen grants from config: a `net_listen = tcp:22` key in a `[service]`
   section; the supervisor asks for the grant through a scope-holder connection to `/admin/net`
   and hands it to the service at start as a startup handle [builder: who holds the connection;
-  the rule is that only configured services get one]. As built (milestone 2 Task 9): `init`
-  holds the connection and, once the child is spawned (its app is known only then), writes all
-  its grants as one message on its one startup channel `net_listen`. Phase 11 ships no listening service; a test
-  service exercises the key.
+  the rule is that only configured services get one]. As built (milestone 2 Task 9, after the
+  owner's 2026-12-20 ruling): `init` holds the connection, reads the child's app from its new
+  job with `handle_info` before the spawn, and passes one grant per item as startup handles
+  `net_listen`, `net_listen:1`, ... in config order; a grant it cannot get fails the start
+  before anything runs. Phase 11 ships no listening service; a test service exercises the
+  key.
 - **No uid-0 check** anywhere: `netd` decides by the handle a request arrives on (a plain
-  `/svc/net` connection, a grant, or the admin node), never by the stamp's uid (N10).
+  `/svc/net` connection, a grant, or the admin node) and the grant a `Bind` shows, never by
+  the stamp's uid (N10).
 - **Inbound with no listener** is answered with RST (TCP) or dropped (UDP); nothing listens on
   `net0` by default.
 

@@ -346,10 +346,19 @@ fn error_event(kind: ErrKind) -> Vec<u8> {
     event(|b| net::Error { kind }.encode(b))
 }
 
+/// A bare status reply that hands `req`'s handles back, as `netd` answers every `Bind`.
+fn handing_back(w: &mut World, req: &Written, status: Status) {
+    let mut buf = [0u8; 16];
+    req.header().reply(status).encode(&mut buf).unwrap();
+    w.deliver_to(req.on, buf.to_vec(), req.handles.clone());
+}
+
 /// The usual `netd`: answers `Socket` and `Connect` with `OK`, keeps the handles, and sends
-/// `Connected` after a TCP connect (or `connect_error`'s event instead).
+/// `Connected` after a TCP connect (or `connect_error`'s event instead); answers `Bind` `OK`,
+/// handing its grant back.
 fn netd(connect_error: Option<ErrKind>) -> impl FnMut(&mut World, &Written) + Send {
     move |w, req| match req.header().ordinal {
+        net::BIND => handing_back(w, req, OK),
         net::SOCKET => {
             w.controls.push(req.handles[0]);
             ok_reply(w, req);
@@ -557,7 +566,7 @@ fn datagrams_wait_in_the_inbox_while_a_reply_is_awaited() {
         },
     );
     let net = fake.net();
-    let mut udp = UdpSocket::bind(&net, [0; 4], 0, None, FOREVER).unwrap();
+    let mut udp = UdpSocket::bind(&net, [0; 4], 0, &mut None, FOREVER).unwrap();
     udp.send_to([10, 0, 2, 3], 53, b"ping", FOREVER).unwrap();
     let got = udp.recv_from(FOREVER).unwrap();
     assert_eq!(
@@ -686,7 +695,7 @@ fn listen_backlog_zero_is_one_and_large_is_capped() {
     for (asked, sent) in [(0, 1), (1, 1), (5, 5), (128, net::MAX_BACKLOG)] {
         let fake = Fake::new(netd(None));
         let net = fake.net();
-        let mut l = TcpListener::bind(&net, [127, 0, 0, 1], 8080, None, FOREVER).unwrap();
+        let mut l = TcpListener::bind(&net, [127, 0, 0, 1], 8080, &mut None, FOREVER).unwrap();
         l.listen(asked, FOREVER).unwrap();
         fake.with(|w| {
             let m = w
@@ -699,64 +708,93 @@ fn listen_backlog_zero_is_one_and_large_is_capped() {
     }
 }
 
-/// Task 8: a listen grant is a connection `netd` serves. The `Socket` goes on the grant, not
-/// on the plain connection; the `Bind` carries no handle; the grant stays the caller's, open,
-/// for the next listener (the same for UDP).
+/// The `Bind`s written so far.
+fn binds(w: &World) -> Vec<Written> {
+    w.written
+        .iter()
+        .filter(|m| m.header().ordinal == net::BIND)
+        .cloned()
+        .collect()
+}
+
+/// Task 8, reworked after the owner's 2026-12-20 ruling (`handle_info`): the `Socket` goes on
+/// the plain connection; the `Bind` carries the grant; `netd` hands it back in the reply and
+/// the caller holds it again afterwards, open, for the next socket (the same for UDP).
 #[test]
 fn bind_hands_over_the_grant() {
     let fake = Fake::new(netd(None));
     let net = fake.net();
-    let (grant, _keep) = fake.with(|w| w.new_channel());
-    let _l = TcpListener::bind(&net, [0; 4], 8080, Some(&grant), FOREVER).unwrap();
+    let (g, _keep) = fake.with(|w| w.new_channel());
+    let mut grant = Some(g);
+    let _l = TcpListener::bind(&net, [0; 4], 8080, &mut grant, FOREVER).unwrap();
     fake.with(|w| {
-        let m = w
-            .written
-            .iter()
-            .find(|m| m.header().ordinal == net::BIND)
-            .unwrap();
+        let b = &binds(w)[0];
         assert_eq!(
-            Bind::decode(&m.bytes).unwrap(),
+            Bind::decode(&b.bytes).unwrap(),
             Bind {
                 addr: [0; 4],
                 port: 8080
             }
         );
-        assert!(m.handles.is_empty());
-        assert_eq!(w.written[0].on, grant, "the Socket goes on the grant");
+        assert_eq!(b.handles, vec![g], "the Bind carries the grant");
+        assert_ne!(
+            w.written[0].on, g,
+            "the Socket goes on the plain connection"
+        );
         assert_eq!(
             Socket::decode(&w.written[0].bytes).unwrap().kind,
             Kind::TcpListener
         );
-        assert!(w.end(grant).is_ok(), "the grant stays open");
     });
-    let _u = UdpSocket::bind(&net, [0; 4], 53, Some(&grant), FOREVER).unwrap();
+    assert_eq!(grant, Some(g), "handed back: the caller holds it again");
+    fake.with(|w| assert!(w.end(g).is_ok(), "the grant stays open"));
+    let _u = UdpSocket::bind(&net, [0; 4], 53, &mut grant, FOREVER).unwrap();
     fake.with(|w| {
+        let b = binds(w);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[1].handles, vec![g]);
         let sockets: Vec<&Written> = w
             .written
             .iter()
             .filter(|m| m.header().ordinal == net::SOCKET)
             .collect();
-        assert_eq!(sockets.len(), 2);
-        assert_eq!(sockets[1].on, grant);
         assert_eq!(Socket::decode(&sockets[1].bytes).unwrap().kind, Kind::Udp);
-        assert!(w.end(grant).is_ok());
+        assert!(sockets.iter().all(|m| m.on != g));
     });
-    // Without a grant the `Socket` goes on the plain connection.
-    let _p = TcpListener::bind(&net, [127, 0, 0, 1], 8081, None, FOREVER).unwrap();
-    fake.with(|w| {
-        let last = w
-            .written
-            .iter()
-            .rfind(|m| m.header().ordinal == net::SOCKET)
-            .unwrap();
-        assert_ne!(last.on, grant);
+    assert_eq!(grant, Some(g));
+    // Without a grant the `Bind` carries nothing.
+    let _p = TcpListener::bind(&net, [127, 0, 0, 1], 8081, &mut None, FOREVER).unwrap();
+    fake.with(|w| assert!(binds(w)[2].handles.is_empty()));
+}
+
+/// A `Bind` `netd` refuses hands the grant back too: the error is the refusal's, and the
+/// caller holds its grant, open, to try again.
+#[test]
+fn refused_bind_hands_the_grant_back() {
+    let fake = Fake::new(|w: &mut World, req: &Written| match req.header().ordinal {
+        net::BIND => handing_back(w, req, from_error(Error::AccessDenied)),
+        _ => netd(None)(w, req),
     });
+    let net = fake.net();
+    let (g, _keep) = fake.with(|w| w.new_channel());
+    let mut grant = Some(g);
+    assert_eq!(
+        TcpListener::bind(&net, [0; 4], 8080, &mut grant, FOREVER).err(),
+        Some(NetError::AccessDenied)
+    );
+    assert_eq!(grant, Some(g));
+    fake.with(|w| assert!(w.end(g).is_ok()));
+    assert_eq!(
+        UdpSocket::bind(&net, [0; 4], 53, &mut grant, FOREVER).err(),
+        Some(NetError::AccessDenied)
+    );
+    assert_eq!(grant, Some(g));
 }
 
 #[test]
-fn refused_bind_leaves_the_grant_open() {
-    // The control channel's peer is gone before Bind: the write fails, and the grant (borrowed,
-    // never sent) is still the caller's, open, to try again.
+fn unsent_bind_leaves_the_grant_open() {
+    // The control channel's peer is gone before Bind: the write fails, and the grant, never
+    // sent, is still the caller's, open, to try again.
     let fake = Fake::new(|w: &mut World, req: &Written| {
         if req.header().ordinal == net::SOCKET {
             let ctl = req.handles[0];
@@ -765,12 +803,33 @@ fn refused_bind_leaves_the_grant_open() {
         }
     });
     let net = fake.net();
-    let (grant, _keep) = fake.with(|w| w.new_channel());
+    let (g, _keep) = fake.with(|w| w.new_channel());
+    let mut grant = Some(g);
     assert_eq!(
-        TcpListener::bind(&net, [0; 4], 8080, Some(&grant), FOREVER).err(),
+        TcpListener::bind(&net, [0; 4], 8080, &mut grant, FOREVER).err(),
         Some(NetError::Reset)
     );
-    fake.with(|w| assert!(w.end(grant).is_ok()));
+    assert_eq!(grant, Some(g));
+    fake.with(|w| assert!(w.end(g).is_ok()));
+}
+
+/// A `Bind` `netd` never answers (the deadline) took the grant with it: the caller holds
+/// nothing afterwards rather than a handle that is no longer its own.
+#[test]
+fn unanswered_bind_loses_the_grant() {
+    let fake = Fake::new(|w: &mut World, req: &Written| {
+        if req.header().ordinal != net::BIND {
+            netd(None)(w, req);
+        }
+    });
+    let net = fake.net();
+    let (g, _keep) = fake.with(|w| w.new_channel());
+    let mut grant = Some(g);
+    assert_eq!(
+        TcpListener::bind(&net, [0; 4], 8080, &mut grant, 0).err(),
+        Some(NetError::Deadline)
+    );
+    assert_eq!(grant, None);
 }
 
 #[test]
@@ -794,7 +853,7 @@ fn accept_sends_three_ends_and_gives_a_connected_stream() {
         _ => netd(None)(w, req),
     });
     let net = fake.net();
-    let mut l = TcpListener::bind(&net, [127, 0, 0, 1], 8080, None, FOREVER).unwrap();
+    let mut l = TcpListener::bind(&net, [127, 0, 0, 1], 8080, &mut None, FOREVER).unwrap();
     l.listen(4, FOREVER).unwrap();
     let (mut s, peer) = l.accept(FOREVER).unwrap();
     assert_eq!(peer, (PEER, 5555));
@@ -912,73 +971,4 @@ fn echo_replies_come_back_as_events() {
         (PEER, 7, 1, &b"abc"[..], 250)
     );
     assert_eq!(echo.recv(0).err(), Some(NetError::Deadline));
-}
-
-/// Phase 11 milestone 2 (Task 9): a service reads its listen grants from its `net_listen`
-/// start handle: one message, the count and that many grant channels, in config order; the
-/// start handle is closed after.
-#[test]
-fn listen_grants_reads_the_grants_in_order() {
-    let k = Fake::new(|_, _| {});
-    let (start, init) = k.with(|w| w.new_channel());
-    let grants: Vec<Handle> = (0..3).map(|_| k.with(|w| w.new_channel()).0).collect();
-    k.with(|w| w.deliver_to(start, vec![3], grants.clone()));
-    k.close(init);
-    assert_eq!(crate::listen_grants(&k, start, FOREVER), Ok(grants.clone()));
-    k.with(|w| {
-        assert!(w.end(start).is_err(), "the start handle is closed");
-        assert!(
-            grants.iter().all(|g| w.end(*g).is_ok()),
-            "the grants are ours"
-        );
-    });
-    // The most a `net_listen` lists.
-    let (start, _init) = k.with(|w| w.new_channel());
-    let grants: Vec<Handle> = (0..crate::LISTEN_GRANTS_MAX)
-        .map(|_| k.with(|w| w.new_channel()).0)
-        .collect();
-    let n = u8::try_from(grants.len()).unwrap();
-    k.with(|w| w.deliver_to(start, vec![n], grants.clone()));
-    assert_eq!(crate::listen_grants(&k, start, FOREVER), Ok(grants));
-}
-
-/// No message before `init` closed its end (no grants) is an error; so is a message whose
-/// count and handles disagree (its handles closed), and nothing yet by the deadline.
-#[test]
-fn listen_grants_without_a_message_is_an_error() {
-    let k = Fake::new(|_, _| {});
-    let (start, init) = k.with(|w| w.new_channel());
-    k.close(init);
-    assert_eq!(
-        crate::listen_grants(&k, start, FOREVER),
-        Err(NetError::AccessDenied)
-    );
-    k.with(|w| assert!(w.end(start).is_err()));
-    // A bad message: two handles, a count of one.
-    let (start, _init) = k.with(|w| w.new_channel());
-    let grants: Vec<Handle> = (0..2).map(|_| k.with(|w| w.new_channel()).0).collect();
-    k.with(|w| w.deliver_to(start, vec![1], grants.clone()));
-    assert_eq!(
-        crate::listen_grants(&k, start, FOREVER),
-        Err(NetError::Invalid)
-    );
-    k.with(|w| assert!(grants.iter().all(|g| w.end(*g).is_err()), "closed"));
-    // Nothing yet, `init` still holding its end: the deadline.
-    let (start, _init) = k.with(|w| w.new_channel());
-    assert_eq!(crate::listen_grants(&k, start, 0), Err(NetError::Deadline));
-    // The pure check.
-    assert_eq!(crate::decode_listen_grants(&[2], 2), Ok(2));
-    for (bytes, handles) in [
-        (&[0u8][..], 0),
-        (&[9], 9),
-        (&[], 0),
-        (&[1, 1], 1),
-        (&[2], 1),
-    ] {
-        assert_eq!(
-            crate::decode_listen_grants(bytes, handles),
-            Err(NetError::Invalid),
-            "{bytes:?} {handles}"
-        );
-    }
 }

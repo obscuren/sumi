@@ -1,10 +1,12 @@
 //! Host tests of `netd`'s decisions (milestone 2 plan, Task 5).
 
-use sumi_abi::{Error, STREAM_ONE_WAY, StreamInfo, rights};
+use sumi_abi::{
+    Error, HANDLE_KIND_CHANNEL, HANDLE_KIND_STREAM, HandleInfo, STREAM_ONE_WAY, StreamInfo, rights,
+};
 use sumi_proto::net::Proto;
 use sumi_proto::{BUSY, Status, from_error};
 
-use crate::access::{ListenGrant, Senders, may_bind};
+use crate::access::{ListenGrant, ListenGrants, Senders, may_bind};
 use crate::conf::{IfaceConf, Static, parse};
 use crate::ends::{Held, check_tcp_ends};
 use crate::limits::{BUFFERS_PER_APP, Ledger, SOCKETS_PER_APP, SOCKETS_TOTAL};
@@ -297,6 +299,43 @@ fn udp_peer_set_evicts_the_oldest() {
     // Sending elsewhere does not widen a connected socket.
     set.sent_to(a1, p1);
     assert!(!set.admits(a1, p1));
+}
+
+/// A handle shown in a `Bind` is a listen grant only if `handle_info` says it is a channel end
+/// whose peer is a grant end `netd` serves, made for the socket's app (owner's ruling of
+/// 2026-12-20, invariants H9, NET4); anything else is no grant, and a gone grant is none.
+#[test]
+fn listen_grant_is_recognised_by_its_peer_and_app() {
+    let tcp22 = ListenGrant {
+        proto: Proto::Tcp,
+        port: 22,
+    };
+    let mut grants = ListenGrants::new();
+    grants.served(40, 7, tcp22);
+    let end = |kind, id, peer| {
+        Ok(HandleInfo {
+            kind,
+            rights: 0,
+            id,
+            peer,
+        })
+    };
+    assert_eq!(
+        grants.shown(end(HANDLE_KIND_CHANNEL, 41, 40), 7),
+        Some(tcp22)
+    );
+    // Another app's socket: no grant ("good only for the named app").
+    assert_eq!(grants.shown(end(HANDLE_KIND_CHANNEL, 41, 40), 8), None);
+    // netd's own end (its id, not its peer, is 40), another channel, a stream end with that
+    // peer, no peer, a handle the kernel refused: none.
+    assert_eq!(grants.shown(end(HANDLE_KIND_CHANNEL, 40, 41), 7), None);
+    assert_eq!(grants.shown(end(HANDLE_KIND_CHANNEL, 43, 42), 7), None);
+    assert_eq!(grants.shown(end(HANDLE_KIND_STREAM, 41, 40), 7), None);
+    assert_eq!(grants.shown(end(HANDLE_KIND_CHANNEL, 41, 0), 7), None);
+    assert_eq!(grants.shown(Err(Error::BadHandle), 7), None);
+    grants.gone(40);
+    assert!(grants.is_empty());
+    assert_eq!(grants.shown(end(HANDLE_KIND_CHANNEL, 41, 40), 7), None);
 }
 
 #[test]

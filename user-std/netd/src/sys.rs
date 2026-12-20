@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use sumi_abi::{Error, Handle, StreamInfo};
+use sumi_abi::{Error, Handle, HandleInfo, StreamInfo};
 
 /// The calls `netd`'s library makes on handles, and the clock.
 pub trait Sys {
@@ -37,6 +37,10 @@ pub trait Sys {
     /// What the stream end `h` is (the kernel's `stream_info`, invariant C7): `WrongType` for
     /// anything but a stream end.
     fn stream_info(&mut self, h: Handle) -> Result<StreamInfo, Error>;
+    /// What the handle `h` is (the kernel's `handle_info`, invariant H9): its kind, rights, id
+    /// and, for one end of a pair, the other end's id. `netd` asks it of the handle a `Bind`
+    /// shows (is it a listen grant's client end?) and of a grant's server end as it is served.
+    fn handle_info(&mut self, h: Handle) -> Result<HandleInfo, Error>;
     /// Asks for one packet with `key` on `netd`'s port once `h` asserts any of `signals`
     /// (`wait_async`: one-shot, cancelled when `h` is closed).
     fn watch(&mut self, h: Handle, signals: u32, key: u64) -> Result<(), Error>;
@@ -80,6 +84,8 @@ pub struct Fake {
     pub infos: HashMap<u64, StreamInfo>,
     /// Every watch asked for, in order: the handle, the signals and the key.
     pub watches: Vec<(u64, u32, u64)>,
+    /// What each handle is, for [`Sys::handle_info`] (`BadHandle` for one not here, or closed).
+    pub handle_infos: HashMap<u64, HandleInfo>,
 }
 
 impl Sys for Fake {
@@ -179,6 +185,13 @@ impl Sys for Fake {
 
     fn stream_info(&mut self, h: Handle) -> Result<StreamInfo, Error> {
         self.infos.get(&h.0).copied().ok_or(Error::WrongType)
+    }
+
+    fn handle_info(&mut self, h: Handle) -> Result<HandleInfo, Error> {
+        if self.closed.contains(&h.0) {
+            return Err(Error::BadHandle);
+        }
+        self.handle_infos.get(&h.0).copied().ok_or(Error::BadHandle)
     }
 
     fn watch(&mut self, h: Handle, signals: u32, key: u64) -> Result<(), Error> {

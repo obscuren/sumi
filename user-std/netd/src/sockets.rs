@@ -32,11 +32,14 @@
 //! or dropped (module docs of [`crate::tcp`]).
 //!
 //! **Who may bind where** (NET4, NET5) is [`crate::access::may_bind`]'s, with
-//! [`Stack::frame_addrs`] and the listen grant the socket was made on ([`Table::open`]'s
-//! `grant`: a socket made on a listen grant's connection, [`crate::conns`]), kept for the
-//! socket's life. A `Bind` carries no handle: one that does is refused `INVALID` and its
-//! handles are closed (Sumi cannot tell which channel a handle names, so a handle is never a
-//! grant).
+//! [`Stack::frame_addrs`] and the listen grant the `Bind` showed: its one handle, if it has
+//! one, which the table's [`ListenGrants`] recognise by `handle_info` (its peer is a grant end
+//! `netd` serves, made for the socket's app; [`ListenGrants::shown`]); anything else is no
+//! grant. The handle is **handed back** in the reply, `OK` or a refusal (channel ends cannot
+//! be duplicated, so `netd` cannot keep a copy, and the holder keeps its grant to bind
+//! again); it is closed only if the reply can never be written (the socket ends first). A
+//! socket bound with a grant keeps what it allowed for its life, the grant closed or not. A
+//! `Bind` with more than one handle is `INVALID`, its handles closed.
 //!
 //! **A client that closes a TCP socket's control channel** has closed the socket; what it wrote
 //! into the send stream before is still sent, then FIN (as `close` does), for at most
@@ -56,7 +59,7 @@ use sumi_proto::net::{
 use sumi_proto::{BUSY, Status, UNAVAILABLE, UNSUPPORTED, from_error};
 
 use crate::Ipv4;
-use crate::access::{ListenGrant, may_bind};
+use crate::access::{ListenGrant, ListenGrants, may_bind};
 use crate::echo::{self, ECHO_CHARGE, EchoSock};
 use crate::ends::{Held, check_tcp_ends};
 use crate::iface::{Stack, Which};
@@ -192,18 +195,33 @@ enum State {
     Done,
 }
 
+/// A message waiting in a socket's outbox: its bytes, and the handle it hands back (a `Bind`'s
+/// grant, module docs), closed if the message is dropped unwritten.
+#[derive(Debug)]
+struct Out {
+    bytes: Vec<u8>,
+    back: Option<Handle>,
+}
+
+impl From<Vec<u8>> for Out {
+    fn from(bytes: Vec<u8>) -> Out {
+        Out { bytes, back: None }
+    }
+}
+
 /// One socket (module docs).
 #[derive(Debug)]
 pub struct Socket {
     id: SocketId,
     app: u64,
     kind: Kind,
-    /// The listen grant it was made on, if any: kept for its life (NET4).
+    /// The listen grant it was bound with, if any: what it allowed is kept for the socket's
+    /// life (NET4), whatever becomes of the grant.
     grant: Option<ListenGrant>,
     /// `None` once the client closed it (a TCP connection lingering).
     control: Option<Handle>,
     state: State,
-    outbox: VecDeque<Vec<u8>>,
+    outbox: VecDeque<Out>,
     /// An `Error` to queue at the next pump.
     pending_error: Option<ErrKind>,
     /// The ends close once the outbox is empty.
@@ -233,6 +251,8 @@ pub struct Table {
     dying: Vec<(Which, smoltcp::iface::SocketHandle)>,
     /// The last turn did not settle: the next comes at once.
     again: bool,
+    /// The listen grants `netd` serves, which a `Bind` may show (module docs).
+    listen_grants: ListenGrants,
     /// Datagrams and echo replies dropped because the client could not take them.
     pub dropped: u64,
 }
@@ -250,8 +270,20 @@ impl Table {
             next_ident: (seed >> 16) as u16,
             dying: Vec::new(),
             again: false,
+            listen_grants: ListenGrants::new(),
             dropped: 0,
         }
+    }
+
+    /// The listen grants a `Bind` may show: [`crate::conns::Conns`] adds one as it is served
+    /// and takes it away as its channel closes.
+    pub fn listen_grants_mut(&mut self) -> &mut ListenGrants {
+        &mut self.listen_grants
+    }
+
+    /// The listen grants served now.
+    pub fn listen_grants(&self) -> &ListenGrants {
+        &self.listen_grants
     }
 
     /// Whether the port key `key` is the table's.
@@ -311,16 +343,14 @@ impl Table {
     }
 
     /// Opens a socket of `kind` for `app` on `control`, the server end of its control channel
-    /// (`Socket` on a plain connection, or on a listen grant's: then `grant`, which the socket
-    /// keeps for its life): `NO_MEMORY` or `BUSY` past the limits (`control` is then the
-    /// caller's to close).
+    /// (`Socket` on a plain connection): `NO_MEMORY` or `BUSY` past the limits (`control` is
+    /// then the caller's to close).
     pub fn open(
         &mut self,
         sys: &mut impl Sys,
         app: u64,
         kind: Kind,
         control: Handle,
-        grant: Option<ListenGrant>,
     ) -> Result<(), Status> {
         let id = self.ledger.open(app)?;
         if let Err(e) = sys.watch(control, SIG_READABLE | SIG_PEER_CLOSED, key(id, 0)) {
@@ -337,7 +367,7 @@ impl Table {
                 id,
                 app,
                 kind,
-                grant,
+                grant: None,
                 control: Some(control),
                 state,
                 outbox: VecDeque::new(),
@@ -455,7 +485,7 @@ impl Table {
             sys.close(c);
         }
         s.watching &= !(W_READ | W_WRITE);
-        s.outbox.clear();
+        drop_outbox(s, sys);
         match &mut s.state {
             State::Conn(c) if c.smol.is_some() && !s.ending && s.pending_error.is_none() => {
                 if let Some(id) = c.close_rx(sys) {
@@ -474,6 +504,7 @@ impl Table {
         if let Some(c) = s.control.take() {
             sys.close(c);
         }
+        drop_outbox(&mut s, sys);
         match std::mem::replace(&mut s.state, State::Done) {
             State::Conn(mut c) => {
                 for id in [c.close_rx(sys), c.close_tx(sys)].into_iter().flatten() {
@@ -601,9 +632,15 @@ impl Table {
         if !crate::serve::is_request(&h) {
             return;
         }
+        // A `Bind`'s one handle goes back with its reply, whatever the answer (module docs).
+        let mut back = None;
         let reply = match h.ordinal {
             net::CONNECT => self.connect(s, bytes, handles, stack, sys, now),
-            net::BIND => self.bind(s, bytes, handles, stack),
+            net::BIND if handles.len() > Bind::MAX_HANDLES => Err(invalid()),
+            net::BIND => {
+                back = handles.pop();
+                self.bind(s, bytes, back, stack, sys)
+            }
             net::LISTEN => self.listen(s, bytes, handles, stack),
             net::ACCEPT => self.accept(s, &h, bytes, handles, sys),
             net::SEND_TO => self.send_to(s, bytes, handles, stack),
@@ -613,12 +650,13 @@ impl Table {
             net::SHUTDOWN => self.shutdown(s, bytes, handles, sys),
             _ => Err(UNSUPPORTED),
         };
-        match reply {
-            Ok(Reply::Ok) => s.outbox.push_back(status_reply(&h, sumi_proto::OK)),
-            Ok(Reply::Body(b)) => s.outbox.push_back(b),
-            Ok(Reply::Later) => {}
-            Err(status) => s.outbox.push_back(status_reply(&h, status)),
-        }
+        let bytes = match reply {
+            Ok(Reply::Ok) => status_reply(&h, sumi_proto::OK),
+            Ok(Reply::Body(b)) => b,
+            Ok(Reply::Later) => return,
+            Err(status) => status_reply(&h, status),
+        };
+        s.outbox.push_back(Out { bytes, back });
     }
 
     fn connect(
@@ -734,37 +772,40 @@ impl Table {
         Ok(Reply::Ok)
     }
 
+    /// `Bind`, showing the handle `shown` if it carried one (module docs): a listen grant only
+    /// if [`ListenGrants::shown`] says so for the socket's app. The handle stays the caller's,
+    /// to hand back.
     fn bind(
         &mut self,
         s: &mut Socket,
         bytes: &[u8],
-        handles: &mut [Handle],
+        shown: Option<Handle>,
         stack: &mut Stack,
+        sys: &mut impl Sys,
     ) -> Result<Reply, Status> {
         let b = Bind::decode(bytes)?;
-        // A handle is never a grant (module docs): the caller closes it.
-        if handles.len() > Bind::MAX_HANDLES {
-            return Err(invalid());
-        }
-        let grant = s.grant;
-        let grant = grant.as_ref();
         if !matches!(s.state, State::Fresh) {
             return Err(invalid());
         }
+        let grant = shown.and_then(|h| self.listen_grants.shown(sys.handle_info(h), s.app));
         match s.kind {
             Kind::TcpListener => {
-                may_bind(b.addr, b.port, Proto::Tcp, &stack.frame_addrs(), grant)?;
+                may_bind(
+                    b.addr,
+                    b.port,
+                    Proto::Tcp,
+                    &stack.frame_addrs(),
+                    grant.as_ref(),
+                )?;
                 let port = self.pick_port(TCP, b.addr, b.port)?;
                 self.take_port(TCP, b.addr, port, s.id);
                 s.state = State::Bound { addr: b.addr, port };
-                Ok(Reply::Ok)
             }
-            Kind::Udp => {
-                self.udp_bind(s, b.addr, b.port, grant, stack)?;
-                Ok(Reply::Ok)
-            }
-            _ => Err(UNSUPPORTED),
+            Kind::Udp => self.udp_bind(s, b.addr, b.port, grant.as_ref(), stack)?,
+            _ => return Err(UNSUPPORTED),
         }
+        s.grant = grant;
+        Ok(Reply::Ok)
     }
 
     /// Binds the UDP socket `s` (module docs of [`crate::udp`]): whom it takes is
@@ -1084,7 +1125,7 @@ impl Table {
     /// Writes what waits in `s`'s outbox (module docs).
     fn flush(&mut self, s: &mut Socket, sys: &mut impl Sys, now: u64) -> bool {
         let Some(control) = s.control else {
-            s.outbox.clear();
+            drop_outbox(s, sys);
             return false;
         };
         if s.watching & W_WRITE != 0 || s.backoff_until.is_some_and(|t| t > now) {
@@ -1093,7 +1134,8 @@ impl Table {
         s.backoff_until = None;
         let mut moved = false;
         while let Some(m) = s.outbox.front() {
-            match sys.channel_write(control, m, &[]) {
+            // A failed write leaves the handle handed back ours: it stays with the message.
+            match sys.channel_write(control, &m.bytes, m.back.as_slice()) {
                 Ok(()) => {
                     s.outbox.pop_front();
                     moved = true;
@@ -1156,7 +1198,7 @@ impl Table {
         let mut moved = false;
         if let Some(kind) = s.pending_error.take() {
             if s.control.is_some() {
-                s.outbox.push_back(error_event(kind));
+                s.outbox.push_back(error_event(kind).into());
                 s.ending = true;
             } else {
                 s.gone = true;
@@ -1272,7 +1314,7 @@ impl Table {
                             }
                             if s.control.is_some() {
                                 s.outbox
-                                    .push_back(encode(64, 0, |b| net::Connected.encode(b)));
+                                    .push_back(encode(64, 0, |b| net::Connected.encode(b)).into());
                             }
                         }
                         Outcome::Failed(kind) => {
@@ -1281,7 +1323,7 @@ impl Table {
                             c.buffers = 0;
                             c.smol = None;
                             if s.control.is_some() {
-                                s.outbox.push_back(error_event(kind));
+                                s.outbox.push_back(error_event(kind).into());
                                 s.ending = true;
                             }
                             *moved = true;
@@ -1412,7 +1454,7 @@ impl Table {
             );
             self.sockets.insert(a.id, new);
             s.outbox
-                .push_back(encode(64, a.txid, |b| Accepted { addr, port }.encode(b)));
+                .push_back(encode(64, a.txid, |b| Accepted { addr, port }.encode(b)).into());
         }
         if let Ok(true) = self.spares(s.id, s.opts, l, stack) {
             moved = true;
@@ -1650,6 +1692,16 @@ fn set_option(
     Ok(Reply::Ok)
 }
 
+/// Drops what waits in `s`'s outbox, unwritten: a handle a message would have handed back is
+/// closed (the client is gone, or closed the socket).
+fn drop_outbox(s: &mut Socket, sys: &mut impl Sys) {
+    for m in s.outbox.drain(..) {
+        if let Some(h) = m.back {
+            sys.close(h);
+        }
+    }
+}
+
 /// One turn of the loop (module docs): polls the interfaces and pumps the sockets while
 /// anything moves, at most [`ROUNDS`] times; past that the table asks for the next turn at
 /// once ([`Table::poll_at`]). smoltcp sockets aborted last round are removed after the poll
@@ -1682,7 +1734,10 @@ mod tests {
     use smoltcp::phy::{self, DeviceCapabilities, Medium};
     use smoltcp::time::Instant;
     use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Cidr};
-    use sumi_abi::{STREAM_ONE_WAY, STREAM_READ_END_RIGHTS, STREAM_WRITE_END_RIGHTS, StreamInfo};
+    use sumi_abi::{
+        HANDLE_KIND_CHANNEL, HANDLE_KIND_PORT, HandleInfo, STREAM_ONE_WAY, STREAM_READ_END_RIGHTS,
+        STREAM_WRITE_END_RIGHTS, StreamInfo,
+    };
     use sumi_proto::netdev;
     use sumi_proto::{OK, header::Header};
 
@@ -1854,20 +1909,42 @@ mod tests {
         }
 
         fn socket_for(&mut self, app: u64, kind: Kind) -> Result<Handle, Status> {
-            self.socket_on(app, kind, None)
+            let c = self.handle();
+            self.table.open(&mut self.fake, app, kind, c).map(|()| c)
         }
 
-        /// A socket of `kind` for `app`, made on a listen grant's connection if `grant`.
-        fn socket_on(
-            &mut self,
-            app: u64,
-            kind: Kind,
-            grant: Option<ListenGrant>,
-        ) -> Result<Handle, Status> {
-            let c = self.handle();
-            self.table
-                .open(&mut self.fake, app, kind, c, grant)
-                .map(|()| c)
+        /// A channel end the client holds whose `handle_info` says `id` and `peer`.
+        fn chan_end(&mut self, id: u64, peer: u64) -> Handle {
+            let h = self.handle();
+            self.fake.handle_infos.insert(
+                h.0,
+                HandleInfo {
+                    kind: HANDLE_KIND_CHANNEL,
+                    rights: 0,
+                    id,
+                    peer,
+                },
+            );
+            h
+        }
+
+        /// A listen grant allowing `g` for `app`, served by the table (as `Conns::grant_served`
+        /// records it): its client end, as the holder shows it in a `Bind`.
+        fn listen_grant(&mut self, app: u64, g: ListenGrant) -> Handle {
+            self.next += 2;
+            let end = 1_000_000 + self.next;
+            self.table.listen_grants_mut().served(end, app, g);
+            self.chan_end(end + 1, end)
+        }
+
+        /// The handles netd wrote with the reply to `txid` on `control`.
+        fn reply_handles(&self, control: Handle, txid: u32) -> Vec<u64> {
+            self.fake
+                .sent
+                .iter()
+                .find(|(c, b, _)| *c == control.0 && Header::decode(b).unwrap().txid == txid)
+                .map(|(_, _, hs)| hs.clone())
+                .unwrap_or_else(|| panic!("no reply to {txid} on {control:?}"))
         }
 
         /// Two one-way streams' far ends as a client hands them: the receive stream's write
@@ -2078,16 +2155,25 @@ mod tests {
             self.run();
         }
 
-        /// A TCP listener on `addr:port` with `backlog`, made on a listen grant for `port` if
-        /// `grant` (as a grant's connection makes it, `crate::conns`).
+        /// A TCP listener on `addr:port` with `backlog`, bound showing a listen grant for
+        /// `port` if `grant` (handed back).
         fn listener(&mut self, addr: Ipv4, port: u16, backlog: u16, grant: bool) -> Handle {
-            let g = grant.then_some(ListenGrant {
-                proto: Proto::Tcp,
-                port,
+            let g = grant.then(|| {
+                self.listen_grant(
+                    APP,
+                    ListenGrant {
+                        proto: Proto::Tcp,
+                        port,
+                    },
+                )
             });
-            let l = self.socket_on(APP, Kind::TcpListener, g).unwrap();
-            let t = self.send(l, enc(|b| Bind { addr, port }.encode(b)), &[]);
+            let l = self.socket(Kind::TcpListener);
+            let t = self.send(l, enc(|b| Bind { addr, port }.encode(b)), g.as_slice());
             assert_eq!(self.status(l, t), OK, "bind");
+            assert_eq!(
+                self.reply_handles(l, t),
+                g.iter().map(|h| h.0).collect::<Vec<_>>()
+            );
             let t = self.send(l, enc(|b| net::Listen { backlog }.encode(b)), &[]);
             assert_eq!(self.status(l, t), OK, "listen");
             l
@@ -2892,49 +2978,67 @@ mod tests {
         let _ = t;
     }
 
-    /// A `Bind` carries no handle (Task 8): one that does is refused `INVALID` and the handle
-    /// closed, even on a socket made on a grant for that port, and the socket stays unbound.
-    /// Limits come before anything is kept: the 65th socket of an app is `NO_MEMORY`.
+    /// A `Bind` shows at most one handle (Task 8 as reworked after the owner's 2026-12-20
+    /// ruling): one with two is refused `INVALID`, both closed, and the socket stays unbound.
+    /// A handle that is no listen grant of `netd`'s for the socket's app counts as no grant
+    /// (0.0.0.0 refused `ACCESS_DENIED`), and comes back with the reply: a channel end whose
+    /// peer is no grant, a grant's end shown on a socket of another app, a port, a handle
+    /// `handle_info` refuses. A real grant binds, and comes back too. Limits come before
+    /// anything is kept: the 65th socket of an app is `NO_MEMORY`.
     #[test]
-    fn bind_with_a_handle_is_refused_and_limits_come_first() {
+    fn bind_shows_one_handle_and_hands_it_back() {
         let mut h = H::new();
-        let grant = ListenGrant {
-            proto: Proto::Tcp,
-            port: 8080,
-        };
-        let granted = h.socket_on(APP, Kind::TcpListener, Some(grant)).unwrap();
-        let s = h.socket(Kind::TcpListener);
-        for sock in [granted, s] {
-            let g = h.handle();
-            let t = h.send(
-                sock,
-                enc(|b| {
-                    Bind {
-                        addr: [0, 0, 0, 0],
-                        port: 8080,
-                    }
-                    .encode(b)
-                }),
-                &[g],
-            );
-            assert_eq!(h.status(sock, t), invalid());
-            assert!(h.closed(g));
-        }
-        // Still fresh: the granted socket binds 0.0.0.0:8080 without the handle.
-        let t = h.send(
-            granted,
-            enc(|b| {
+        let any = |port| {
+            enc(move |b| {
                 Bind {
                     addr: [0, 0, 0, 0],
-                    port: 8080,
+                    port,
                 }
                 .encode(b)
-            }),
-            &[],
+            })
+        };
+        let grant = h.listen_grant(APP, TCP_8080);
+        let s = h.socket(Kind::TcpListener);
+        let extra = h.chan_end(5, 6);
+        let t = h.send(s, any(8080), &[grant, extra]);
+        assert_eq!(h.status(s, t), invalid());
+        assert!(h.reply_handles(s, t).is_empty());
+        assert!(h.closed(grant) && h.closed(extra));
+        // What is no grant for this socket.
+        let foreign = h.chan_end(11, 12);
+        let other_app = h.listen_grant(APP + 1, TCP_8080);
+        let port = h.handle();
+        h.fake.handle_infos.insert(
+            port.0,
+            HandleInfo {
+                kind: HANDLE_KIND_PORT,
+                ..HandleInfo::default()
+            },
         );
-        assert_eq!(h.status(granted, t), OK);
-        h.fake.peer_closed.push(granted.0);
+        let unknown = h.handle();
+        for shown in [foreign, other_app, port, unknown] {
+            let t = h.send(s, any(8080), &[shown]);
+            assert_eq!(h.status(s, t), from_error(Error::AccessDenied), "{shown:?}");
+            assert_eq!(h.reply_handles(s, t), [shown.0], "handed back");
+            assert!(!h.closed(shown));
+        }
+        // A grant of the right app but another port: refused, handed back.
+        let grant = h.listen_grant(APP, TCP_8080);
+        let t = h.send(s, any(8081), &[grant]);
+        assert_eq!(h.status(s, t), from_error(Error::AccessDenied));
+        assert_eq!(h.reply_handles(s, t), [grant.0]);
+        // Still fresh: the grant binds 0.0.0.0:8080, and comes back.
+        let t = h.send(s, any(8080), &[grant]);
+        assert_eq!(h.status(s, t), OK);
+        assert_eq!(h.reply_handles(s, t), [grant.0]);
+        assert!(!h.closed(grant));
+        // A second bind of a bound socket is refused; the grant still comes back.
+        let t = h.send(s, any(8080), &[grant]);
+        assert_eq!(h.status(s, t), invalid());
+        assert_eq!(h.reply_handles(s, t), [grant.0]);
+        h.fake.peer_closed.push(s.0);
         h.run();
+        let s = h.socket(Kind::TcpListener);
         let t = h.send(
             s,
             enc(|b| {
@@ -2947,6 +3051,7 @@ mod tests {
             &[],
         );
         assert_eq!(h.status(s, t), OK);
+        assert!(h.reply_handles(s, t).is_empty());
         // A second bind of the same port is `BUSY`.
         let s2 = h.socket(Kind::TcpListener);
         let t = h.send(
@@ -2969,6 +3074,44 @@ mod tests {
             Err(from_error(Error::NoMemory))
         );
         assert!(h.socket_for(APP + 1, Kind::Udp).is_ok());
+    }
+
+    /// The handle a `Bind` showed waits in the outbox with its reply while the control channel
+    /// is full, and is written with it; if the client closes the socket first, it is closed,
+    /// never kept.
+    #[test]
+    fn handed_back_grant_waits_with_its_reply() {
+        let mut h = H::new();
+        let grant = h.listen_grant(APP, TCP_8080);
+        let s = h.socket(Kind::TcpListener);
+        h.fake.channel_refusal.insert(s.0, Error::ShouldWait);
+        let t = h.send(
+            s,
+            enc(|b| {
+                Bind {
+                    addr: [0, 0, 0, 0],
+                    port: 8080,
+                }
+                .encode(b)
+            }),
+            &[grant],
+        );
+        assert!(h.out(s).is_empty());
+        assert!(!h.closed(grant), "held with its reply");
+        h.fake.channel_refusal.remove(&s.0);
+        h.run();
+        assert_eq!(h.status(s, t), OK);
+        assert_eq!(h.reply_handles(s, t), [grant.0]);
+        // The client gone before the reply could be written: closed.
+        let grant = h.listen_grant(APP, TCP_8080);
+        let s = h.socket(Kind::TcpListener);
+        h.fake.channel_refusal.insert(s.0, Error::ShouldWait);
+        h.send(s, enc(|b| Bind { addr: LO, port: 9 }.encode(b)), &[grant]);
+        assert!(!h.closed(grant));
+        h.fake.peer_closed.push(s.0);
+        h.fake.channel_refusal.remove(&s.0);
+        h.run();
+        assert!(h.closed(grant), "never kept");
     }
 
     /// A connection `conn` (of `conns`) whose client end the client handed `netd` as the
@@ -3037,6 +3180,7 @@ mod tests {
             Access::Listen {
                 app: APP,
                 grant: TCP_8080,
+                end: 0,
             },
         );
         conns.opened(
@@ -3075,6 +3219,7 @@ mod tests {
             Access::Listen {
                 app: APP,
                 grant: TCP_8080,
+                end: 0,
             },
         );
         let mut exchange = |h: &mut H, first: Vec<u8>, a: u64, b: u64| {
@@ -3512,7 +3657,8 @@ mod tests {
         );
     }
 
-    // Task 8: grants, through `crate::conns` as the program hands it every request.
+    // Task 8: grants, through `crate::conns` as the program hands it every request (reworked
+    // after the owner's 2026-12-20 ruling: a listen grant is shown in `Bind`).
 
     /// A request `msg` on the connection `conn` from `app`, with `handles`, then a run.
     fn ask(
@@ -3547,9 +3693,16 @@ mod tests {
         }
     }
 
-    /// `Grant { action, app }` on the admin connection, served as `key` (as the program serves
-    /// it, `Server::adopt`).
-    fn grant(h: &mut H, conns: &mut Conns, action: net::Action, app: u64, key: u64) -> Status {
+    /// `Grant { action, app }` on the admin connection, served as `key` on a server end whose
+    /// id is `key + 2^52` (as the program serves it: `handle_info`, `Server::adopt`): the client
+    /// end the holder gets (its peer that id), or the refusal.
+    fn grant(
+        h: &mut H,
+        conns: &mut Conns,
+        action: net::Action,
+        app: u64,
+        key: u64,
+    ) -> Result<Handle, Status> {
         match ask(
             h,
             conns,
@@ -3560,10 +3713,11 @@ mod tests {
         ) {
             Answer::Grant { app: a, access, .. } => {
                 assert_eq!(a, app);
-                conns.grant_served(key, access);
-                OK
+                let end = key + (1 << 52);
+                conns.grant_served(key, access, end, &mut h.table);
+                Ok(h.chan_end(end + 1, end))
             }
-            other => replied(&other),
+            other => Err(replied(&other)),
         }
     }
 
@@ -3597,8 +3751,16 @@ mod tests {
         }
     }
 
-    fn bind(h: &mut H, s: Handle, addr: Ipv4, port: u16) -> Status {
-        let t = h.send(s, enc(|b| Bind { addr, port }.encode(b)), &[]);
+    /// `Bind` on `s`, showing `grant` if any: its status, after checking that the reply hands
+    /// the shown handle back (and that `netd` did not close it).
+    fn bind(h: &mut H, s: Handle, addr: Ipv4, port: u16, grant: Option<Handle>) -> Status {
+        let t = h.send(s, enc(|b| Bind { addr, port }.encode(b)), grant.as_slice());
+        assert_eq!(
+            h.reply_handles(s, t),
+            grant.iter().map(|g| g.0).collect::<Vec<_>>(),
+            "the shown handle comes back"
+        );
+        assert!(grant.is_none_or(|g| !h.closed(g)));
         h.status(s, t)
     }
 
@@ -3609,111 +3771,114 @@ mod tests {
         c
     }
 
-    /// NET4, NET5: a listen grant for tcp:8080 lets a socket made on it bind 0.0.0.0:8080 and
-    /// not 8081; no UDP or echo socket is made on it; a socket made on a plain connection
-    /// still cannot bind 0.0.0.0:8080; a grant's sockets are charged to the grant's app,
-    /// whoever sends on it. A udp:53 grant is the same for UDP.
+    /// NET4, NET5: a listen grant for tcp:8080, shown in `Bind`, lets a socket of its app
+    /// bind 0.0.0.0:8080 or an interface's address on 8080, and not 8081; a socket of another
+    /// app showing it, or one showing none, still cannot bind 0.0.0.0:8080; it is no grant for
+    /// UDP. A udp:53 grant is the same for UDP. The grant comes back every time.
     #[test]
     fn grant_is_for_one_action_and_app() {
         let mut h = H::with_net0();
         let mut c = conns();
-        assert_eq!(
-            grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L),
-            OK
-        );
-        // Sent by another app (the grant was handed on): still the grant's app's socket.
-        let l = socket_via(&mut h, &mut c, GRANT_L, 99, Kind::TcpListener).unwrap();
-        assert_eq!(h.table.rows(Some(APP)).len(), 1);
-        assert!(h.table.rows(Some(99)).is_empty());
-        assert_eq!(
-            bind(&mut h, l, [0; 4], 8081),
-            from_error(Error::AccessDenied)
-        );
-        assert_eq!(
-            bind(&mut h, l, [10, 0, 2, 15], 8081),
-            from_error(Error::AccessDenied)
-        );
-        assert_eq!(bind(&mut h, l, [10, 0, 2, 15], 8080), OK);
-        for kind in [Kind::Udp, Kind::Echo] {
-            assert_eq!(
-                socket_via(&mut h, &mut c, GRANT_L, APP, kind),
-                Err(UNSUPPORTED)
-            );
-        }
-        // A stream may be made on it (a TCP kind); it is an ordinary connection.
-        assert!(socket_via(&mut h, &mut c, GRANT_L, APP, Kind::TcpStream).is_ok());
+        let g = grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L).unwrap();
+        let l = socket_via(&mut h, &mut c, PLAIN, APP, Kind::TcpListener).unwrap();
+        let denied = from_error(Error::AccessDenied);
+        assert_eq!(bind(&mut h, l, [0; 4], 8081, Some(g)), denied);
+        assert_eq!(bind(&mut h, l, [10, 0, 2, 15], 8081, Some(g)), denied);
+        assert_eq!(bind(&mut h, l, [10, 0, 2, 15], 8080, Some(g)), OK);
+        // Handed on to another app: no grant for its socket.
+        let other = socket_via(&mut h, &mut c, PLAIN, 99, Kind::TcpListener).unwrap();
+        assert_eq!(bind(&mut h, other, [0; 4], 8080, Some(g)), denied);
+        // No grant shown.
         let plain = socket_via(&mut h, &mut c, PLAIN, APP, Kind::TcpListener).unwrap();
-        assert_eq!(
-            bind(&mut h, plain, [0; 4], 8080),
-            from_error(Error::AccessDenied)
-        );
+        assert_eq!(bind(&mut h, plain, [0; 4], 8080, None), denied);
+        // No grant for UDP.
+        let u = socket_via(&mut h, &mut c, PLAIN, APP, Kind::Udp).unwrap();
+        assert_eq!(bind(&mut h, u, [0; 4], 8080, Some(g)), denied);
         assert_eq!(h.table.rows(Some(APP)).len(), 3);
         // UDP.
-        assert_eq!(
-            grant(&mut h, &mut c, listen(Proto::Udp, 53), 8, GRANT_C),
-            OK
-        );
-        assert_eq!(
-            socket_via(&mut h, &mut c, GRANT_C, 8, Kind::TcpListener),
-            Err(UNSUPPORTED)
-        );
-        let u = socket_via(&mut h, &mut c, GRANT_C, 8, Kind::Udp).unwrap();
-        assert_eq!(bind(&mut h, u, [0; 4], 54), from_error(Error::AccessDenied));
-        assert_eq!(bind(&mut h, u, [0; 4], 53), OK);
+        let ug = grant(&mut h, &mut c, listen(Proto::Udp, 53), 8, GRANT_C).unwrap();
+        let tl = socket_via(&mut h, &mut c, PLAIN, 8, Kind::TcpListener).unwrap();
+        assert_eq!(bind(&mut h, tl, [0; 4], 53, Some(ug)), denied);
+        let u = socket_via(&mut h, &mut c, PLAIN, 8, Kind::Udp).unwrap();
+        assert_eq!(bind(&mut h, u, [0; 4], 54, Some(ug)), denied);
+        assert_eq!(bind(&mut h, u, [0; 4], 53, Some(ug)), OK);
         let pu = socket_via(&mut h, &mut c, PLAIN, 8, Kind::Udp).unwrap();
-        assert_eq!(
-            bind(&mut h, pu, [0; 4], 53),
-            from_error(Error::AccessDenied)
-        );
+        assert_eq!(bind(&mut h, pu, [0; 4], 53, None), denied);
         // A port-0 grant is no grant: refused, nothing counted.
         assert_eq!(
-            grant(&mut h, &mut c, listen(Proto::Tcp, 0), APP, PLAIN + 9),
-            from_error(Error::Invalid)
+            grant(&mut h, &mut c, listen(Proto::Tcp, 0), APP, PLAIN + 9).err(),
+            Some(from_error(Error::Invalid))
         );
         assert_eq!(c.grants(APP), 1);
-        // Nothing but the admin connection makes sockets elsewhere.
-        assert_eq!(
-            socket_via(&mut h, &mut c, ADMIN, APP, Kind::TcpListener),
-            Err(from_error(Error::AccessDenied))
-        );
+        assert_eq!(h.table.listen_grants().len(), 2);
+        // Sockets are made on plain connections only.
+        for conn in [ADMIN, GRANT_L, GRANT_C] {
+            assert_eq!(
+                socket_via(&mut h, &mut c, conn, APP, Kind::TcpListener),
+                Err(denied),
+                "{conn}"
+            );
+        }
     }
 
-    /// The grant is not used up: once its first socket closes, another made on it binds the
-    /// same port (a server restarting its listener).
+    /// On a listen grant itself only `GetStatus` is taken: `Socket` is `ACCESS_DENIED` (its
+    /// handle closed), and so are `Sockets` and `Configure`.
+    #[test]
+    fn listen_grant_takes_only_get_status() {
+        let mut h = H::new();
+        let mut c = conns();
+        grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L).unwrap();
+        for kind in [Kind::TcpListener, Kind::TcpStream, Kind::Udp, Kind::Echo] {
+            assert_eq!(
+                socket_via(&mut h, &mut c, GRANT_L, APP, kind),
+                Err(from_error(Error::AccessDenied))
+            );
+        }
+        assert!(h.table.is_empty());
+        let a = ask(
+            &mut h,
+            &mut c,
+            GRANT_L,
+            enc(|b| net::GetStatus.encode(b)),
+            APP,
+            &[],
+        );
+        let Answer::Reply(b) = a else { panic!("{a:?}") };
+        assert!(net::StatusReply::decode(&b).is_ok());
+    }
+
+    /// The grant is not used up: once its first socket closes, another socket binds the same
+    /// port with it (a server restarting its listener).
     #[test]
     fn grant_is_reused_after_its_socket_closes() {
         let mut h = H::new();
         let mut c = conns();
-        assert_eq!(
-            grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L),
-            OK
-        );
-        let first = socket_via(&mut h, &mut c, GRANT_L, APP, Kind::TcpListener).unwrap();
-        assert_eq!(bind(&mut h, first, [0; 4], 8080), OK);
+        let g = grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L).unwrap();
+        let first = socket_via(&mut h, &mut c, PLAIN, APP, Kind::TcpListener).unwrap();
+        assert_eq!(bind(&mut h, first, [0; 4], 8080, Some(g)), OK);
         h.fake.peer_closed.push(first.0);
         h.run();
         assert!(h.table.is_empty());
-        let again = socket_via(&mut h, &mut c, GRANT_L, APP, Kind::TcpListener).unwrap();
-        assert_eq!(bind(&mut h, again, [0; 4], 8080), OK);
+        let again = socket_via(&mut h, &mut c, PLAIN, APP, Kind::TcpListener).unwrap();
+        assert_eq!(bind(&mut h, again, [0; 4], 8080, Some(g)), OK);
     }
 
-    /// A listener made on a grant lives as long as its socket: closing the grant changes
-    /// nothing for it (it still accepts), takes the grant's count, and makes no more sockets.
+    /// A listener bound with a grant lives as long as its socket: closing the grant changes
+    /// nothing for it (it still accepts), takes the grant's count, and its end is no grant any
+    /// more (shown again, it is refused and handed back).
     #[test]
     fn listener_outlives_its_grant() {
         let mut h = H::new();
         let mut c = conns();
-        assert_eq!(
-            grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L),
-            OK
-        );
-        let l = socket_via(&mut h, &mut c, GRANT_L, APP, Kind::TcpListener).unwrap();
-        assert_eq!(bind(&mut h, l, [0; 4], 8080), OK);
+        let g = grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L).unwrap();
+        let l = socket_via(&mut h, &mut c, PLAIN, APP, Kind::TcpListener).unwrap();
+        assert_eq!(bind(&mut h, l, [0; 4], 8080, Some(g)), OK);
         let t = h.send(l, enc(|b| net::Listen { backlog: 4 }.encode(b)), &[]);
         assert_eq!(h.status(l, t), OK);
-        c.closed(GRANT_L);
+        c.closed(GRANT_L, &mut h.table);
         assert_eq!(c.grants(APP), 0);
         assert_eq!(c.access(GRANT_L), None);
+        assert!(h.table.listen_grants().is_empty());
         let (_ac, arx, atx, st) = h.connect(LO, 8080, 4096);
         assert_eq!(st, OK);
         let (_bc, brx, _btx, t) = h.accept(l, 4096);
@@ -3721,10 +3886,10 @@ mod tests {
         h.write(atx, b"still here");
         assert_eq!(h.take(brx), b"still here");
         let _ = arx;
-        // Nothing comes on a closed grant's key any more.
+        let again = socket_via(&mut h, &mut c, PLAIN, APP, Kind::TcpListener).unwrap();
         assert_eq!(
-            socket_via(&mut h, &mut c, GRANT_L, APP, Kind::TcpListener),
-            Err(UNSUPPORTED)
+            bind(&mut h, again, [0; 4], 8081, Some(g)),
+            from_error(Error::AccessDenied)
         );
     }
 
@@ -3735,27 +3900,26 @@ mod tests {
         let mut h = H::new();
         let mut c = conns();
         for i in 0..GRANTS_PER_APP as u64 {
-            assert_eq!(
-                grant(&mut h, &mut c, listen(Proto::Tcp, 8000), APP, GRANT_L + i),
-                OK
-            );
+            assert!(grant(&mut h, &mut c, listen(Proto::Tcp, 8000), APP, GRANT_L + i).is_ok());
         }
         assert_eq!(
-            grant(&mut h, &mut c, listen(Proto::Tcp, 8000), APP, PLAIN + 100),
-            BUSY
+            grant(&mut h, &mut c, listen(Proto::Tcp, 8000), APP, PLAIN + 100).err(),
+            Some(BUSY)
         );
         assert_eq!(c.grants(APP), GRANTS_PER_APP);
-        assert_eq!(
+        assert!(
             grant(
                 &mut h,
                 &mut c,
                 listen(Proto::Tcp, 8000),
                 APP + 1,
                 PLAIN + 101
-            ),
-            OK
+            )
+            .is_ok()
         );
-        c.closed(GRANT_L);
+        assert_eq!(h.table.listen_grants().len(), GRANTS_PER_APP + 1);
+        c.closed(GRANT_L, &mut h.table);
+        assert_eq!(h.table.listen_grants().len(), GRANTS_PER_APP);
         let action = net::Action::Configure {
             iface: "net0".into(),
         };
@@ -3780,14 +3944,11 @@ mod tests {
     fn grant_is_refused_on_plain_connections_and_grants() {
         let mut h = H::new();
         let mut c = conns();
-        assert_eq!(
-            grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L),
-            OK
-        );
+        assert!(grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L).is_ok());
         let action = net::Action::Configure {
             iface: "net0".into(),
         };
-        assert_eq!(grant(&mut h, &mut c, action.clone(), APP, GRANT_C), OK);
+        assert!(grant(&mut h, &mut c, action.clone(), APP, GRANT_C).is_ok());
         for conn in [PLAIN, GRANT_L, GRANT_C] {
             let g = h.handle();
             let msg = enc(|b| {
@@ -3808,8 +3969,8 @@ mod tests {
                 iface: iface.into(),
             };
             assert_eq!(
-                grant(&mut h, &mut c, action, APP, PLAIN + 50),
-                from_error(Error::Invalid),
+                grant(&mut h, &mut c, action, APP, PLAIN + 50).err(),
+                Some(from_error(Error::Invalid)),
                 "{iface}"
             );
         }
@@ -3825,7 +3986,7 @@ mod tests {
         let action = net::Action::Configure {
             iface: "net0".into(),
         };
-        assert_eq!(grant(&mut h, &mut c, action, APP, GRANT_C), OK);
+        assert!(grant(&mut h, &mut c, action, APP, GRANT_C).is_ok());
         let configure = |iface: &str| {
             enc(|b| {
                 net::Configure {
@@ -3853,6 +4014,7 @@ mod tests {
             Access::Listen {
                 app: APP,
                 grant: TCP_8080,
+                end: 0,
             },
         );
         let a = ask(&mut h, &mut c, GRANT_L, configure("net0"), APP, &[]);
@@ -3896,9 +4058,9 @@ mod tests {
         let mut h = H::new();
         let mut c = conns();
         let l = socket_via(&mut h, &mut c, PLAIN, APP, Kind::TcpListener).unwrap();
-        assert_eq!(bind(&mut h, l, LO, 8080), OK);
+        assert_eq!(bind(&mut h, l, LO, 8080, None), OK);
         let u = socket_via(&mut h, &mut c, PLAIN, 8, Kind::Udp).unwrap();
-        assert_eq!(bind(&mut h, u, LO, 5353), OK);
+        assert_eq!(bind(&mut h, u, LO, 5353, None), OK);
         let list = |a: Answer| {
             let Answer::Reply(b) = a else { panic!("{a:?}") };
             net::SocketList::decode(&b).unwrap().sockets
@@ -3930,6 +4092,7 @@ mod tests {
             Access::Listen {
                 app: APP,
                 grant: TCP_8080,
+                end: 0,
             },
         );
         let a = ask(&mut h, &mut c, GRANT_L, sockets, APP, &[]);

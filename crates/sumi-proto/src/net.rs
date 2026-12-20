@@ -17,11 +17,14 @@
 //! client that reads end of input finds it there (spec §5.3).
 //!
 //! On `/admin/net` there are [`Grant`], [`Configure`] and [`Sockets`]. A **grant** (spec §5.4)
-//! is a connection `netd` serves, made by [`Grant`]: on a listen grant the holder sends
-//! [`Socket`] as on a plain connection, and the socket made there may bind the grant's
-//! protocol and port outside loopback; on a configure grant, [`Configure`] for its interface.
-//! Who may send what is `netd`'s to decide by the connection a request arrives on, never by
-//! the stamp's uid; the codec checks only the form.
+//! is a channel `netd` serves, made by [`Grant`] for one app. A **listen grant** is shown, not
+//! spoken on: its holder passes its client end in [`Bind`] on a socket of that app, `netd`
+//! recognises it (the kernel's `handle_info`: the end's peer is a grant end `netd` serves),
+//! lets the socket bind the grant's protocol and port outside loopback, and hands the end back
+//! in the reply, so the holder keeps it for the next socket. On a listen grant itself only
+//! [`GetStatus`] is taken. A **configure grant** takes [`Configure`] for its interface. Who may
+//! send what is `netd`'s to decide by the connection a request arrives on and the grant a
+//! `Bind` shows, never by the stamp's uid; the codec checks only the form.
 //!
 //! Addresses are IPv4 ([`Ipv4`], network order); ports are host numbers, little-endian on the
 //! wire like every other field. An `Option` is a bool byte and, when present, the value. Byte
@@ -281,8 +284,8 @@ fn read_opt_addr(r: &mut Reader<'_>) -> Result<Option<Ipv4>, Status> {
 }
 
 /// Opens a socket of `kind`. Carries one handle: the server end of the channel that becomes
-/// the socket's control channel, served for the sender's app on a plain connection, or for the
-/// grant's app on a listen grant (whose protocol the kind must match).
+/// the socket's control channel, served for the sender's app. Taken on a plain connection only
+/// (on a grant it is `ACCESS_DENIED`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Socket {
     pub kind: Kind,
@@ -448,9 +451,12 @@ impl<'a> Body<'a> for Connect {
 
 codec!(Connect);
 
-/// Binds the socket to `addr:port` (port 0: an ephemeral one). Carries no handle
-/// ([`Bind::MAX_HANDLES`]): 0.0.0.0 or an interface's address needs the socket to have been
-/// made on a listen grant for that protocol and port (spec §5.4; 127.0.0.0/8 needs none).
+/// Binds the socket to `addr:port` (port 0: an ephemeral one). Carries no handle, or one
+/// ([`Bind::MAX_HANDLES`]): the client end of a listen grant (spec §5.4), needed for 0.0.0.0 or
+/// an interface's address (127.0.0.0/8 needs none). The grant counts only if it is one `netd`
+/// serves, for this protocol and port and for the socket's app; anything else counts as no
+/// grant. The reply, `OK` or a refusal, hands the handle back ([`Bind::REPLY_HANDLES`]), so the
+/// holder keeps its grant: a socket bound with it keeps what it allowed for its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bind {
     pub addr: Ipv4,
@@ -458,8 +464,11 @@ pub struct Bind {
 }
 
 impl Bind {
-    /// The handles it carries: none (a grant is the connection the socket was made on).
-    pub const MAX_HANDLES: usize = 0;
+    /// The most handles it carries: a listen grant's client end.
+    pub const MAX_HANDLES: usize = 1;
+    /// The most handles its reply carries: the handle the `Bind` carried, handed back (on `OK`
+    /// and on every refusal), exactly when it carried one.
+    pub const REPLY_HANDLES: usize = 1;
 }
 
 impl<'a> Body<'a> for Bind {
@@ -793,10 +802,10 @@ pub enum Action {
 
 /// Asks for a new grant channel that allows `action` for `app` (spec §5.4), counted for that
 /// app and gone when closed. Accepted on `/admin/net` only. Answered by a status header that
-/// carries, on `OK`, the grant channel ([`Grant::REPLY_HANDLES`]) and nothing else: a
-/// connection `netd` serves, on which a listen grant takes [`Socket`] (the socket may then
-/// bind the grant's protocol and port anywhere) and a configure grant takes [`Configure`] for
-/// its interface. Both take [`GetStatus`].
+/// carries, on `OK`, the grant channel's client end ([`Grant::REPLY_HANDLES`]) and nothing
+/// else. A listen grant's end is shown in [`Bind`] on a socket of `app` (the socket may then
+/// bind the grant's protocol and port anywhere) and handed back; a configure grant takes
+/// [`Configure`] for its interface. Both take [`GetStatus`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
     pub action: Action,

@@ -14,8 +14,3 @@ sumi-abi = { path = "../sumi-abi" }
 sumi-config = { path = "../sumi-config" }
 sumi-proto = { path = "../sumi-proto" }
 sumi-rescue = { path = "../sumi-rescue" }
-
-[dev-dependencies]
-# Only so a host test pins that `sumi-net`'s `listen_grants` reads the grants message
-# `net_listen::encode_grants` writes (phase 11 milestone 2, Task 9).
-sumi-net = { path = "../sumi-net" }

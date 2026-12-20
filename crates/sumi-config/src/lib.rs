@@ -546,8 +546,9 @@ pub struct Node {
     /// protocols and ports it may listen on outside loopback, in the order written, at most
     /// [`NET_LISTEN_MAX`], none twice. `init`'s direct children only, with an earlier node
     /// publishing [`NET_ADMIN_NODE`], never in the rescue stage (see [`Config::check`]): `init`
-    /// asks `netd` for one listen grant per item once the child is spawned and hands them all
-    /// over on the one start handle `net_listen` (`sumi_supervise::net_listen`).
+    /// asks `netd` for one listen grant per item for the child's app before it spawns it, and
+    /// passes them as the start handles `net_listen`, `net_listen:1`, ... in that order
+    /// (`sumi_supervise::net_listen`).
     pub net_listen: Vec<(Proto, u16)>,
     /// How long its supervisor waits for it to stop when asked, in seconds (`stop_wait`,
     /// 1..=[`STOP_WAIT_MAX_S`]): [`DEFAULT_STOP_WAIT_S`] for a service or a driver; for a

@@ -2,21 +2,25 @@
 //!
 //! Every call that waits takes an absolute `deadline_ns` (as `wait_one`'s: 0 polls once,
 //! `WAIT_FOREVER` never runs out); a wait that runs out is [`NetError::Deadline`]. Handles a
-//! call hands `netd` are consumed: sent, or closed if they could not be.
+//! call hands `netd` are consumed: sent, or closed if they could not be. The one exception is
+//! a listen grant shown in `Bind`, which `netd` hands back ([`TcpListener::bind`]).
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use sumi_abi::{Error, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE};
-use sumi_proto::HEADER_LEN;
 use sumi_proto::header::Header;
 use sumi_proto::net::{
     self, Accept, Accepted, Bind, Connect, EchoReply, Ipv4, Kind, Listen, LocalAddr,
     LocalAddrReply, MAX_BACKLOG, Opt, PeerAddr, PeerAddrReply, Received, SendTo, SetOption,
 };
+use sumi_proto::{HEADER_LEN, OK};
 
-use crate::{ErrorState, Failure, Handle, Kernel, Message, Net, NetError, SMALL, call, encode};
+use crate::{
+    ErrorState, Failure, Handle, Kernel, Message, Net, NetError, SMALL, await_reply, call, encode,
+    send,
+};
 
 /// The most datagrams or echo replies a socket keeps unread; later ones are dropped (UDP and
 /// ICMP are lossy), so a peer cannot grow the client's heap without bound.
@@ -220,10 +224,48 @@ impl<K: Kernel> Control<K> {
         self.request_ok(msg, &[], deadline_ns)
     }
 
-    /// `Bind` (it carries no handle: a grant is the connection the socket was made on).
-    fn bind(&mut self, addr: Ipv4, port: u16, deadline_ns: u64) -> Result<(), NetError> {
-        let msg = encode(SMALL, |b| Bind { addr, port }.encode(b));
-        self.request_ok(msg, &[], deadline_ns)
+    /// `Bind`, showing the listen grant `grant` if it holds one (spec §5.4). `netd` hands the
+    /// grant back in its reply, `OK` or a refusal, and it is put back in `grant`; a `Bind` that
+    /// could not be sent leaves it there untouched. Only a `Bind` sent and never answered (the
+    /// deadline, or `netd` gone) leaves `grant` empty: the handle went with the request.
+    fn bind(
+        &mut self,
+        addr: Ipv4,
+        port: u16,
+        grant: &mut Option<Handle>,
+        deadline_ns: u64,
+    ) -> Result<(), NetError> {
+        let mut msg =
+            encode(SMALL, |b| Bind { addr, port }.encode(b)).map_err(NetError::from_status)?;
+        let Control {
+            k,
+            ch,
+            state,
+            inbox,
+        } = self;
+        let gone = |f: Failure| {
+            if f == Failure::Kernel(Error::PeerClosed) {
+                state.set_gone();
+            }
+            NetError::from(f)
+        };
+        let shown: Vec<Handle> = grant.iter().copied().collect();
+        let txid = send(k, *ch, &mut msg, &shown).map_err(gone)?;
+        let sent = grant.take().is_some();
+        let (status, reply) = await_reply(k, *ch, txid, deadline_ns, |h, m| {
+            Self::event(k, state, inbox, h, m)
+        })
+        .map_err(gone)?;
+        let mut back = reply.handles.into_iter();
+        if sent {
+            *grant = back.next();
+        }
+        back.for_each(|x| k.close(x));
+        if status == OK {
+            Ok(())
+        } else {
+            Err(NetError::from_status(status))
+        }
     }
 }
 
@@ -233,14 +275,9 @@ impl<K: Kernel> Drop for Control<K> {
     }
 }
 
-/// Opens a socket of `kind` on `net`, or on the listen grant `grant` (borrowed).
-fn open<K: Kernel>(
-    net: &Net<K>,
-    kind: Kind,
-    grant: Option<&Handle>,
-    deadline_ns: u64,
-) -> Result<Control<K>, NetError> {
-    let ch = net.socket(kind, grant, deadline_ns)?;
+/// Opens a socket of `kind` on `net`.
+fn open<K: Kernel>(net: &Net<K>, kind: Kind, deadline_ns: u64) -> Result<Control<K>, NetError> {
+    let ch = net.socket(kind, deadline_ns)?;
     Ok(Control::new(net.k.clone(), ch))
 }
 
@@ -297,7 +334,7 @@ impl<K: Kernel> TcpStream<K> {
         port: u16,
         deadline_ns: u64,
     ) -> Result<TcpStream<K>, NetError> {
-        let control = open(net, Kind::TcpStream, None, deadline_ns)?;
+        let control = open(net, Kind::TcpStream, deadline_ns)?;
         let streams = Streams::create(&control.k)?;
         let mut stream = TcpStream {
             control,
@@ -428,18 +465,22 @@ pub struct TcpListener<K: Kernel> {
 }
 
 impl<K: Kernel> TcpListener<K> {
-    /// Opens a listener bound to `addr:port` (port 0: an ephemeral one). `grant` is a listen
-    /// grant for TCP and `port` (borrowed: the caller keeps it, to listen again later), needed
-    /// for 0.0.0.0 or an interface's address: the socket is made on it.
+    /// Opens a listener bound to `addr:port` (port 0: an ephemeral one). `grant`, if it holds
+    /// one, is a listen grant for TCP and `port` (a service's start handle `net_listen`, or
+    /// one `privd` handed a tool), needed for 0.0.0.0 or an interface's address: it is shown to
+    /// `netd` in `Bind` and handed back, so the caller holds it again afterwards, on success
+    /// and on failure alike, to listen again later. Only a `Bind` `netd` never answered (the
+    /// deadline, `netd` gone) leaves `grant` empty, the handle gone with it. The listener
+    /// keeps what the grant allowed for its life, whatever becomes of the grant.
     pub fn bind(
         net: &Net<K>,
         addr: Ipv4,
         port: u16,
-        grant: Option<&Handle>,
+        grant: &mut Option<Handle>,
         deadline_ns: u64,
     ) -> Result<TcpListener<K>, NetError> {
-        let mut control = open(net, Kind::TcpListener, grant, deadline_ns)?;
-        control.bind(addr, port, deadline_ns)?;
+        let mut control = open(net, Kind::TcpListener, deadline_ns)?;
+        control.bind(addr, port, grant, deadline_ns)?;
         Ok(TcpListener { control })
     }
 
@@ -509,19 +550,19 @@ pub struct UdpSocket<K: Kernel> {
 }
 
 impl<K: Kernel> UdpSocket<K> {
-    /// Opens a UDP socket bound to `addr:port` (port 0: an ephemeral one). `grant` is a listen
-    /// grant for UDP and `port` (borrowed, as for [`TcpListener::bind`]): needed for 0.0.0.0
-    /// or an interface's address with a fixed port, and it lets datagrams in from any sender
-    /// (without one, only from peers sent to).
+    /// Opens a UDP socket bound to `addr:port` (port 0: an ephemeral one). `grant`, if it
+    /// holds one, is a listen grant for UDP and `port`, shown and handed back as for
+    /// [`TcpListener::bind`]: needed for 0.0.0.0 or an interface's address with a fixed port,
+    /// and it lets datagrams in from any sender (without one, only from peers sent to).
     pub fn bind(
         net: &Net<K>,
         addr: Ipv4,
         port: u16,
-        grant: Option<&Handle>,
+        grant: &mut Option<Handle>,
         deadline_ns: u64,
     ) -> Result<UdpSocket<K>, NetError> {
-        let mut control = open(net, Kind::Udp, grant, deadline_ns)?;
-        control.bind(addr, port, deadline_ns)?;
+        let mut control = open(net, Kind::Udp, deadline_ns)?;
+        control.bind(addr, port, grant, deadline_ns)?;
         Ok(UdpSocket { control })
     }
 
@@ -601,7 +642,7 @@ impl<K: Kernel> Echo<K> {
     /// Opens an echo socket.
     pub fn open(net: &Net<K>, deadline_ns: u64) -> Result<Echo<K>, NetError> {
         Ok(Echo {
-            control: open(net, Kind::Echo, None, deadline_ns)?,
+            control: open(net, Kind::Echo, deadline_ns)?,
         })
     }
 

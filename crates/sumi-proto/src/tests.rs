@@ -4693,10 +4693,11 @@ fn net_round_trips() {
             Socket::HANDLES,
             Connect::HANDLES_TCP,
             Bind::MAX_HANDLES,
+            Bind::REPLY_HANDLES,
             Accept::HANDLES,
             Grant::REPLY_HANDLES
         ),
-        (1, 2, 0, 3, 1)
+        (1, 2, 1, 1, 3, 1)
     );
     let addr = [10, 0, 2, 15];
     for (seed, kind) in [

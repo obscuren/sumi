@@ -1,20 +1,24 @@
 //! Who may do what, by the connection a request arrives on (phase 11 spec §5.4; invariants
 //! NET4 and NET5): never by the stamp's uid. The program keeps one [`Access`] per connection
 //! ([`Conns`]) and hands every request to [`Conns::request`]; only what needs the server
-//! (serving a new grant's channel) or the files (saving `/etc/net.conf`) is left to it.
+//! (serving a new grant's channel, and asking `handle_info` its server end's id) or the files
+//! (saving `/etc/net.conf`) is left to it.
 //!
 //! - **A plain connection** (`/svc/net`): `Socket` (for the sender's app), `GetStatus`, and
 //!   `Sockets` listing that app's own sockets.
 //! - **The admin connection** (`/admin/net`, an open of `""` on the node): `Grant`,
 //!   `Configure` for any interface, `Sockets` listing every app's, `GetStatus`.
-//! - **A listen grant** (made by `Grant { Listen { proto, port }, app }`): `Socket` as on a
-//!   plain connection, but charged to the grant's app, and the socket keeps the grant for its
-//!   life, so it may bind that protocol and port on 0.0.0.0 or an interface's address
-//!   ([`crate::access::may_bind`]). Only a kind of the grant's protocol: TCP takes
-//!   `TcpListener` and `TcpStream`, UDP takes `Udp`; any other is `UNSUPPORTED`. The grant is
-//!   not used up: its holder may make another socket on it (a server restarting its listener)
-//!   until it closes it, and a socket made on it lives as long as itself, the grant closed or
-//!   not. `GetStatus` too.
+//! - **A listen grant** (made by `Grant { Listen { proto, port }, app }`): a channel `netd`
+//!   serves and counts, but that is shown, not spoken on. Its holder passes the client end in
+//!   a `Bind` on a socket of the grant's app (made on a plain connection); the table recognises
+//!   it by the end's `handle_info` peer, which is the id of the server end recorded here as the
+//!   grant is served ([`Conns::grant_served`], the table's
+//!   [`crate::access::ListenGrants`]), lets the socket bind that protocol and port on 0.0.0.0
+//!   or an interface's address ([`crate::access::may_bind`]) and hands the end back
+//!   ([`crate::sockets`]). The grant is not used up: its holder may bind again with it (a
+//!   server restarting its listener) until it closes it, and a socket bound with it lives as
+//!   long as itself, the grant closed or not. On the grant channel itself only `GetStatus` is
+//!   taken: `Socket` is `ACCESS_DENIED`.
 //! - **A configure grant** (`Grant { Configure { iface }, app }`): `Configure` for that
 //!   interface (another is `ACCESS_DENIED`), and `GetStatus`.
 //!
@@ -26,6 +30,10 @@
 //! `ACCESS_DENIED`; any other request `UNSUPPORTED`. Only a request is answered
 //! ([`crate::serve::is_request`]), on every connection, grants included, and every handle a
 //! request carries is closed unless a socket keeps it.
+//!
+//! (Until the owner's 2026-12-20 ruling added `handle_info`, a listen grant was a connection
+//! that took `Socket`, since `netd` could not tell which channel a passed handle named; the
+//! grant now travels in `Bind`.)
 //!
 //! **Grants are counted for the app that will hold them** (the one `Grant` names): at most
 //! [`GRANTS_PER_APP`] each, `BUSY` past that; one goes when its connection closes. A listen
@@ -39,8 +47,8 @@ use std::collections::BTreeMap;
 use sumi_abi::{Error, Handle};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::net::{
-    self, Action, CONFIGURE, Configure, GRANT, Grant, Kind, MAX_SOCKETS, Proto, SOCKET, SOCKETS,
-    STATUS, Socket, SocketList,
+    self, Action, CONFIGURE, Configure, GRANT, Grant, MAX_SOCKETS, SOCKET, SOCKETS, STATUS, Socket,
+    SocketList,
 };
 use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, Status, UNSUPPORTED, from_error};
 
@@ -65,8 +73,13 @@ pub enum Access {
     AdminNode,
     /// `/admin/net`.
     Admin,
-    /// A listen grant held by `app`.
-    Listen { app: u64, grant: ListenGrant },
+    /// A listen grant held by `app`, served on the end whose id is `end` (`handle_info`; 0
+    /// until it is served, [`Conns::grant_served`]).
+    Listen {
+        app: u64,
+        grant: ListenGrant,
+        end: u64,
+    },
     /// A configure grant for `iface` held by `app`.
     Configure { app: u64, iface: String },
 }
@@ -88,9 +101,10 @@ pub enum Answer {
     None,
     /// This reply, with no handles.
     Reply(Vec<u8>),
-    /// A grant, already counted for `app`: the program makes a channel, serves its server end
-    /// for `app` with `access` (`Server::adopt`, then [`Conns::grant_served`]) and answers
-    /// `header` `OK` with the client end; if it cannot, [`Conns::grant_failed`] and the error.
+    /// A grant, already counted for `app`: the program makes a channel, learns its server
+    /// end's id (`handle_info`), serves that end for `app` with `access` (`Server::adopt`, then
+    /// [`Conns::grant_served`]) and answers `header` `OK` with the client end; if it cannot,
+    /// [`Conns::grant_failed`] and the error.
     Grant {
         header: Header,
         app: u64,
@@ -160,15 +174,33 @@ impl Conns {
         self.access.get(&conn)
     }
 
-    /// The connection `conn` closed: a grant's count goes.
-    pub fn closed(&mut self, conn: u64) {
-        if let Some(app) = self.access.remove(&conn).and_then(|a| a.grant_app()) {
+    /// The connection `conn` closed: a grant's count goes, and a listen grant is no longer
+    /// one the table recognises in a `Bind`.
+    pub fn closed(&mut self, conn: u64, table: &mut Table) {
+        let Some(access) = self.access.remove(&conn) else {
+            return;
+        };
+        if let Access::Listen { end, .. } = access {
+            table.listen_grants_mut().gone(end);
+        }
+        if let Some(app) = access.grant_app() {
             self.release(app);
         }
     }
 
-    /// The grant [`Answer::Grant`] asked for is served as `conn`.
-    pub fn grant_served(&mut self, conn: u64, access: Access) {
+    /// The grant [`Answer::Grant`] asked for is served as `conn`, on the server end whose id
+    /// is `end` (`handle_info`): a listen grant is recorded with the table, so that a `Bind`
+    /// showing its client end (whose peer is `end`) is recognised.
+    pub fn grant_served(&mut self, conn: u64, mut access: Access, end: u64, table: &mut Table) {
+        if let Access::Listen {
+            app,
+            grant,
+            end: served,
+        } = &mut access
+        {
+            *served = end;
+            table.listen_grants_mut().served(end, *app, *grant);
+        }
         self.access.insert(conn, access);
     }
 
@@ -218,10 +250,7 @@ impl Conns {
         };
         if header.ordinal == SOCKET {
             let status = match &access {
-                Access::Plain => socket(msg, stamp_app, None, handles, table, sys),
-                Access::Listen { app, grant } => {
-                    socket(msg, *app, Some(*grant), handles, table, sys)
-                }
+                Access::Plain => socket(msg, stamp_app, handles, table, sys),
                 _ => {
                     close_all(sys, handles);
                     denied()
@@ -268,6 +297,7 @@ impl Conns {
             Action::Listen { proto, port } => Access::Listen {
                 app: g.app,
                 grant: ListenGrant { proto, port },
+                end: 0,
             },
             Action::Configure { iface } if iface_name(&iface) => {
                 Access::Configure { app: g.app, iface }
@@ -286,20 +316,11 @@ impl Conns {
     }
 }
 
-/// Whether a socket of `kind` may be made on a listen grant of `proto` (module docs).
-fn kind_fits(proto: Proto, kind: Kind) -> bool {
-    match proto {
-        Proto::Tcp => matches!(kind, Kind::TcpListener | Kind::TcpStream),
-        Proto::Udp => kind == Kind::Udp,
-    }
-}
-
-/// `Socket` for `app`, on a listen grant if `grant`: its one handle becomes the socket's
-/// control channel if the table takes it, and is closed otherwise.
+/// `Socket` for `app` on a plain connection: its one handle becomes the socket's control
+/// channel if the table takes it, and is closed otherwise.
 fn socket(
     msg: &[u8],
     app: u64,
-    grant: Option<ListenGrant>,
     handles: &[Handle],
     table: &mut Table,
     sys: &mut impl Sys,
@@ -308,11 +329,7 @@ fn socket(
         close_all(sys, handles);
         return BAD_MESSAGE;
     };
-    if grant.is_some_and(|g| !kind_fits(g.proto, m.kind)) {
-        close_all(sys, handles);
-        return UNSUPPORTED;
-    }
-    match table.open(sys, app, m.kind, *control, grant) {
+    match table.open(sys, app, m.kind, *control) {
         Ok(()) => sumi_proto::OK,
         Err(status) => {
             close_all(sys, handles);

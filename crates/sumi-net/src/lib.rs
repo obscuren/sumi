@@ -15,12 +15,16 @@
 //!   `txid` 0 is an event: an `Error` or `Connected` goes into the socket's [`ErrorState`], a
 //!   datagram or echo reply into its inbox; a reply is matched by its `txid`, and a stale one is
 //!   discarded (its handles closed).
-//! - **A listen grant is a connection.** `netd` serves it (spec §5.4); [`TcpListener::bind`] and
-//!   [`UdpSocket::bind`] borrow it and send their `Socket` on it instead of on `/svc/net`, so
-//!   the socket may bind the grant's protocol and port outside loopback. `Bind` carries no
-//!   handle, and the grant stays the caller's for the next socket.
-//! - **A service's listen grants** come from its configuration (`net_listen`): `init` writes
-//!   them as one message on its start handle `net_listen`, which [`listen_grants`] reads.
+//! - **A listen grant is shown in `Bind`.** `netd` serves it (spec §5.4) and recognises it by
+//!   the kernel's `handle_info`; [`TcpListener::bind`] and [`UdpSocket::bind`] open the socket
+//!   on the plain connection as always and send the grant's end in `Bind`, so the socket may
+//!   bind the grant's protocol and port outside loopback. `netd` hands the end back in the
+//!   reply, `OK` or a refusal, and the caller holds its grant again for the next socket.
+//! - **A service's listen grants** come from its configuration (`net_listen`): `init` asks
+//!   `netd` for them before the service is spawned and passes them as start handles named
+//!   `net_listen`, `net_listen:1`, `net_listen:2`, ... in the order the configuration lists
+//!   them (`sumi_supervise::net_listen::net_listen_name`); the service takes them by name like
+//!   any other start handle.
 //! - **End of input.** A reader that meets end of input (or a writer `PeerClosed`) drains the
 //!   control channel without waiting and looks at the state: an `Error` is
 //!   [`NetError::Reset`], [`Refused`](NetError::Refused), [`TimedOut`](NetError::TimedOut) or
@@ -264,27 +268,51 @@ pub(crate) fn call<K: Kernel>(
     msg: &mut [u8],
     handles: &[Handle],
     deadline_ns: u64,
-    mut other: impl FnMut(Header, Message),
+    other: impl FnMut(Header, Message),
 ) -> Result<Message, Failure> {
+    let txid = match send(k, ch, msg, handles) {
+        Ok(txid) => txid,
+        Err(f) => {
+            close_all(k, handles);
+            return Err(f);
+        }
+    };
+    let (status, m) = await_reply(k, ch, txid, deadline_ns, other)?;
+    if status != OK {
+        close_all(k, &m.handles);
+        return Err(Failure::Status(status));
+    }
+    Ok(m)
+}
+
+/// Writes the encoded request `msg`, with a fresh `txid`, and `handles` on `ch`: the `txid`.
+/// On failure nothing was sent and `handles` are still the caller's (not closed).
+pub(crate) fn send<K: Kernel>(
+    k: &K,
+    ch: Handle,
+    msg: &mut [u8],
+    handles: &[Handle],
+) -> Result<u32, Failure> {
     let txid = fresh_txid();
-    if set_txid(msg, txid).is_err() {
-        close_all(k, handles);
-        return Err(Failure::Status(BAD_MESSAGE));
-    }
-    if let Err(e) = k.channel_write(ch, msg, handles) {
-        close_all(k, handles);
-        return Err(Failure::Kernel(e));
-    }
+    set_txid(msg, txid).map_err(|_| Failure::Status(BAD_MESSAGE))?;
+    k.channel_write(ch, msg, handles).map_err(Failure::Kernel)?;
+    Ok(txid)
+}
+
+/// Waits until `deadline_ns` for the reply to `txid` on `ch`: its status and the message,
+/// whatever the status (its handles the caller's). Every other message read meanwhile goes to
+/// `other` (events, `txid` 0) or is discarded with its handles closed (a stale reply).
+pub(crate) fn await_reply<K: Kernel>(
+    k: &K,
+    ch: Handle,
+    txid: u32,
+    deadline_ns: u64,
+    mut other: impl FnMut(Header, Message),
+) -> Result<(Status, Message), Failure> {
     loop {
         match k.channel_read(ch) {
             Ok(m) => match Header::decode(&m.bytes) {
-                Ok(h) if h.txid == txid => {
-                    if h.status != OK {
-                        close_all(k, &m.handles);
-                        return Err(Failure::Status(h.status));
-                    }
-                    return Ok(m);
-                }
+                Ok(h) if h.txid == txid => return Ok((h.status, m)),
                 Ok(h) if h.txid == 0 => other(h, m),
                 // A stale reply, or something shorter than a header.
                 _ => close_all(k, &m.handles),
@@ -312,64 +340,6 @@ pub(crate) fn encode(
     let n = f(&mut buf)?;
     buf.truncate(n);
     Ok(buf)
-}
-
-/// The start handle on which a service with `net_listen` gets its listen grants from `init`
-/// (phase 11 milestone 2, Task 9; `sumi_supervise::net_listen`).
-pub const LISTEN_GRANTS_HANDLE: &str = "net_listen";
-
-/// The most listen grants a service gets (`sumi_config::NET_LISTEN_MAX`).
-pub const LISTEN_GRANTS_MAX: usize = 8;
-
-/// How many grants a message on the [`LISTEN_GRANTS_HANDLE`] channel carries, from its bytes and
-/// the number of handles that came with it. The message is one byte, the count, from 1 to
-/// [`LISTEN_GRANTS_MAX`], sent with exactly that many handles (`sumi_supervise::net_listen::
-/// encode_grants` writes it); anything else is [`NetError::Invalid`].
-pub fn decode_listen_grants(bytes: &[u8], handles: usize) -> Result<usize, NetError> {
-    match bytes {
-        &[n] if usize::from(n) == handles && (1..=LISTEN_GRANTS_MAX).contains(&handles) => {
-            Ok(handles)
-        }
-        _ => Err(NetError::Invalid),
-    }
-}
-
-/// A service's listen grants (spec §5.4, invariant NET4): reads the one message `init` writes
-/// on its start handle [`LISTEN_GRANTS_HANDLE`] (`start`, which this closes), waiting until
-/// `deadline_ns`, and returns the grant connections in the order its `net_listen` lists them.
-/// Each is a grant to pass to [`TcpListener::bind`] or [`UdpSocket::bind`].
-///
-/// `init` writes the message only after it spawned the service and `netd` answered (it needs
-/// the service's app), then closes its end. Its end closed with no message (no grants) is
-/// [`NetError::AccessDenied`]; a message that is not [`decode_listen_grants`]'s is
-/// [`NetError::Invalid`] (its handles closed); nothing by the deadline is
-/// [`NetError::Deadline`]. `init` kills a service whose grants it could not get, so in
-/// practice the call returns the grants or the deadline.
-pub fn listen_grants<K: Kernel>(
-    k: &K,
-    start: Handle,
-    deadline_ns: u64,
-) -> Result<Vec<Handle>, NetError> {
-    let result = loop {
-        match k.channel_read(start) {
-            Ok(m) => match decode_listen_grants(&m.bytes, m.handles.len()) {
-                Ok(_) => break Ok(m.handles),
-                Err(e) => {
-                    close_all(k, &m.handles);
-                    break Err(e);
-                }
-            },
-            Err(Error::ShouldWait) => {
-                if let Err(e) = k.wait_one(start, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns) {
-                    break Err(NetError::from_error(e));
-                }
-            }
-            Err(Error::PeerClosed) => break Err(NetError::AccessDenied),
-            Err(e) => break Err(NetError::from_error(e)),
-        }
-    };
-    k.close(start);
-    result
 }
 
 /// A connection to `netd`'s `/svc/net`: opens sockets and asks for the status.
@@ -444,22 +414,15 @@ impl<K: Kernel> Net<K> {
         StatusReply::decode(&reply.bytes).map_err(NetError::from_status)
     }
 
-    /// Opens a socket of `kind`: creates its control channel and hands `netd` the server end,
-    /// on the plain connection, or on the listen grant `grant` (a connection `netd` serves,
-    /// borrowed: the caller keeps it) so that the socket may bind the grant's protocol and port
-    /// outside loopback (spec §5.4). Returns the client end.
-    pub(crate) fn socket(
-        &self,
-        kind: Kind,
-        grant: Option<&Handle>,
-        deadline_ns: u64,
-    ) -> Result<Handle, NetError> {
+    /// Opens a socket of `kind`: creates its control channel and hands `netd` the server end
+    /// on the plain connection. Returns the client end.
+    pub(crate) fn socket(&self, kind: Kind, deadline_ns: u64) -> Result<Handle, NetError> {
         let mut msg =
             encode(SMALL, |buf| Socket { kind }.encode(buf)).map_err(NetError::from_status)?;
         let (client, server) = self.k.channel_create().map_err(NetError::from_error)?;
         let reply = call(
             &self.k,
-            grant.copied().unwrap_or(self.conn),
+            self.conn,
             &mut msg,
             &[server],
             deadline_ns,

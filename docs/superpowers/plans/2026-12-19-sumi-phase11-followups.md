@@ -20,7 +20,16 @@ belongs. Spec: `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design
   card exists.
 - **Listen grants reach `Bind`.** Milestone 2's plan must say how a grant from
   `services.conf` or `privd` reaches a socket's `Bind` (spec §5.3, NET5). Settled in milestone
-  2 Task 8: the socket is made by `Socket` on the grant's connection; `Bind` carries no handle.
+  2 Task 8: first as "the socket is made by `Socket` on the grant's connection; `Bind` carries
+  no handle"; after the owner's 2026-12-20 ruling (`handle_info`, H9) the grant's end travels
+  in `Bind`, `netd` recognises it by its peer id and hands it back in the reply (NET4).
+- **`privd`'s wording** still calls a net grant "a connection `netd` serves" (its `main.rs`
+  docs and `grant_net`): true of the channel, but a listen grant is now shown in `Bind`, not
+  spoken on. A doc touch-up for the next `privd` change.
+- **A handed-back grant whose reply waits.** While a socket's outbox is full the shown grant
+  waits with its reply, so the holder is without it until it drains its control channel; a
+  socket that closes first has it closed. Acceptable (only the holder's own socket holds it
+  back); noted for the guest check.
 - **`devd`'s `stop_wait` on ARM** stays 7 (`arm-boot-services.conf`) until ARM has the card.
 - **How a person lists every app's sockets** (`net sockets -a`): only `/admin/net` may list
   them, and no grant does. Whether `privd` mediates it (an action like `processes.list` for

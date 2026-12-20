@@ -1,7 +1,8 @@
 //! Who may bind where (phase 11 spec §5.4; invariants NET4 and NET5). `netd` decides by the
-//! connection a request arrives on, never by uid: a socket's listen grant, if any, is the one
-//! whose connection the socket was made on (`Socket` on a listen grant, [`crate::conns`]);
-//! `Bind` itself carries no handle.
+//! grant a `Bind` shows, never by uid: a `Bind` may carry one handle, and it is a listen grant
+//! only if [`ListenGrants::shown`] recognises it (the kernel's `handle_info`: a channel end
+//! whose peer is the server end of a listen grant `netd` serves, made for the socket's app).
+//! Anything else counts as no grant. `netd` hands the handle back in the reply either way.
 //!
 //! In this order:
 //! - An interface's address, or 0.0.0.0: only with a listen grant for exactly that protocol and
@@ -18,7 +19,9 @@
 //!   sender, since only the machine's own programs reach loopback.
 //! - Any other address is not the machine's: `INVALID`, grant or not.
 
-use sumi_abi::Error;
+use std::collections::BTreeMap;
+
+use sumi_abi::{Error, HANDLE_KIND_CHANNEL, HandleInfo};
 use sumi_proto::net::Proto;
 use sumi_proto::{Status, from_error};
 
@@ -32,6 +35,59 @@ pub struct ListenGrant {
     pub port: u16,
 }
 
+/// The listen grants `netd` serves, by the id of its own (server) end of each grant channel
+/// (`handle_info` at the moment the grant is served, invariant H9): the app the grant was made
+/// for and what it allows. An entry goes when its grant channel closes; a socket bound with it
+/// keeps what it allowed (NET4).
+#[derive(Debug, Default)]
+pub struct ListenGrants {
+    by_end: BTreeMap<u64, (u64, ListenGrant)>,
+}
+
+impl ListenGrants {
+    pub fn new() -> ListenGrants {
+        ListenGrants::default()
+    }
+
+    /// A listen grant for `app` allowing `grant` is served on the end whose id is `end` (never
+    /// 0: a channel end always has an id).
+    pub fn served(&mut self, end: u64, app: u64, grant: ListenGrant) {
+        self.by_end.insert(end, (app, grant));
+    }
+
+    /// The grant served on the end `end` closed.
+    pub fn gone(&mut self, end: u64) {
+        self.by_end.remove(&end);
+    }
+
+    /// How many listen grants are served.
+    pub fn len(&self) -> usize {
+        self.by_end.len()
+    }
+
+    /// Whether none is.
+    pub fn is_empty(&self) -> bool {
+        self.by_end.is_empty()
+    }
+
+    /// The listen grant a handle shown in a `Bind` on a socket of `app` is, from what
+    /// `handle_info` said of it (`info`): only a channel end whose `peer` is the id of a grant
+    /// end served here, made for `app`. Anything else (another kind, a channel that is no grant
+    /// of `netd`'s, a grant of another app, a handle `handle_info` refused) is `None`, no
+    /// grant: a grant is "good only for the named app" (spec §5.4), so one handed on to another
+    /// app opens nothing for it.
+    pub fn shown(&self, info: Result<HandleInfo, Error>, app: u64) -> Option<ListenGrant> {
+        let info = info.ok()?;
+        if info.kind != HANDLE_KIND_CHANNEL || info.peer == 0 {
+            return None;
+        }
+        match self.by_end.get(&info.peer) {
+            Some(&(owner, grant)) if owner == app => Some(grant),
+            _ => None,
+        }
+    }
+}
+
 /// Whom a bound socket takes datagrams (or connections) from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Senders {
@@ -43,7 +99,7 @@ pub enum Senders {
 
 /// Whether a socket of `proto` may bind `addr:port`, given the frame-device interfaces'
 /// addresses now (`net0`'s and the like: never `lo`'s 127.0.0.1, which would then need a grant)
-/// and the listen grant of the connection the socket was made on, if any, and whom it then
+/// and the listen grant the `Bind` showed, if any ([`ListenGrants::shown`]), and whom it then
 /// takes. See the module docs.
 pub fn may_bind(
     addr: Ipv4,

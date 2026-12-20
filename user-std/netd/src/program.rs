@@ -19,8 +19,8 @@ use sumi_proto::net::{Configure, Setting};
 use sumi_proto::{OK, Status, dir, from_error, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
-    Error, Handle, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, StreamInfo,
-    WAIT_FOREVER, bootstrap, channel_create, channel_read, channel_write, clock_get,
+    Error, Handle, HandleInfo, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
+    StreamInfo, WAIT_FOREVER, bootstrap, channel_create, channel_read, channel_write, clock_get,
     deadline_after, debug_format, debug_write, handle_close, handle_duplicate, ns, port_create,
     port_wait, random_get, rights, stream_read, stream_write, timer_create, timer_set, vmo_create,
     vmo_read, vmo_write, wait_async, wait_one,
@@ -107,6 +107,10 @@ impl Sys for Kernel {
 
     fn stream_info(&mut self, h: Handle) -> Result<StreamInfo, Error> {
         sumi_rt::stream_info(h)
+    }
+
+    fn handle_info(&mut self, h: Handle) -> Result<HandleInfo, Error> {
+        sumi_rt::handle_info(h)
     }
 
     fn watch(&mut self, h: Handle, signals: u32, key: u64) -> Result<(), Error> {
@@ -249,18 +253,25 @@ impl Handler for Conn<'_> {
     }
 
     fn closed(&mut self, conn: u64) {
-        self.n.conns.closed(conn);
+        self.n.conns.closed(conn, &mut self.n.table);
     }
 }
 
-/// Serves and answers the grants the last dispatch asked for (see [`PendingGrant`]): a grant
-/// whose server end cannot be served (its app is at the server's cap: `NoMemory`) is answered
-/// with that error, both ends closed, and its count goes.
+/// Serves and answers the grants the last dispatch asked for (see [`PendingGrant`]): the
+/// server end's id is read first (`handle_info`: a `Bind` shows a listen grant by its client
+/// end, whose peer is that id). A grant whose server end cannot be asked or served (its app
+/// is at the server's cap: `NoMemory`) is answered with that error, both ends closed, and its
+/// count goes.
 fn serve_grants(server: &mut Server, handler: &mut Conn<'_>) {
     for grant in std::mem::take(&mut handler.n.pending) {
-        let reply = match server.adopt(grant.server, grant.app) {
-            Ok(key) => {
-                handler.n.conns.grant_served(key, grant.access);
+        let n = &mut *handler.n;
+        let served = n
+            .kernel
+            .handle_info(grant.server)
+            .and_then(|info| Ok((info.id, server.adopt(grant.server, grant.app)?)));
+        let reply = match served {
+            Ok((end, key)) => {
+                n.conns.grant_served(key, grant.access, end, &mut n.table);
                 Reply {
                     handles: vec![grant.client],
                     ..Reply::status(&grant.header, OK)
@@ -268,7 +279,7 @@ fn serve_grants(server: &mut Server, handler: &mut Conn<'_>) {
             }
             Err(e) => {
                 close(&[grant.server, grant.client]);
-                handler.n.conns.grant_failed(grant.app);
+                n.conns.grant_failed(grant.app);
                 Reply::status(&grant.header, from_error(e))
             }
         };

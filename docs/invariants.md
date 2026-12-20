@@ -2230,16 +2230,28 @@ for that protocol and port, and without one the `Bind` is refused
 (`ACCESS_DENIED`); an address that is not the machine's is refused too.
 The one exception is a UDP socket on an ephemeral port (port 0), as a
 client binds; a TCP bind is a listener's, so port 0 there still needs a
-grant. A listen grant is a connection `netd` serves, made by `Grant` on
-`/admin/net`: a socket has a grant only if it was made by `Socket` on that
-connection, and it keeps the grant for its life. A `Bind` carries no
-handle (Sumi cannot tell which channel a handle names); one that does is
-refused `INVALID` and its handles are closed. People get listen grants
-from `privd` (`net.listen tcp:<port>` or `udp:<port>`, decided by the
-policy and the admin box); `privd` asks `netd` for the grant, counted for
-the requester's app, and hands the connection over. The grant is not used
-up: its holder may make another socket on it until it closes it, and a
-listener made on it lives as long as its socket. A 0.0.0.0 listener is a
+grant. A listen grant is a channel `netd` serves, made by `Grant` on
+`/admin/net` for one app, and shown in `Bind` (owner's ruling of
+2026-12-20, which added `handle_info`, invariant H9): a `Bind` carries at
+most one handle (with more it is `INVALID`, all closed), and that handle
+is a listen grant only if `handle_info` says it is a channel end whose
+`peer` is the id of a listen grant's server end `netd` holds (read with
+`handle_info` as the grant is served, and forgotten when the grant
+channel closes), and only on a socket of the grant's app (the socket's
+app, the stamp's app of the plain connection that made it): a grant is
+good only for the named app, so one handed on opens nothing. Anything
+else shown (a foreign channel, another kind of handle, another app's
+grant) counts as no grant. Channel ends cannot be duplicated, so `netd`
+hands the handle back in the `Bind` reply, on `OK` and on every refusal,
+and keeps no handle of it; it closes it only if the reply can never be
+written (the socket ends first). Sockets are made on plain connections
+only; on a listen grant itself `Socket` is `ACCESS_DENIED`. People get
+listen grants from `privd` (`net.listen tcp:<port>` or `udp:<port>`,
+decided by the policy and the admin box); `privd` asks `netd` for the
+grant, counted for the requester's app, and hands the client end over.
+The grant is not used up: its holder may bind again with it until it
+closes it, and a listener bound with it lives as long as its socket,
+the grant closed or not. A 0.0.0.0 listener is a
 listening socket on `lo` and on `net0`, so the one grant covers both and a
 loopback-only listener is never reachable from the wire. A connection to
 a port nobody listens on is answered RST. A UDP socket bound without a
@@ -2257,27 +2269,30 @@ twice) must be a direct child of `init` (a service below a supervisor is
 refused at that line) with an earlier node publishing `/admin/net`, and
 `init` alone asks `netd` for those grants, one per item for the child's
 app. The rescue stage takes no `net_listen`. A grant names the child's
-app, its new job's id, which only `process_info(job, pid)` tells once the
-child is spawned, so the child gets exactly one start handle, `net_listen`,
-a channel: after the spawn and before its exit is watched, `init` reads
-the app, asks `netd` on its kept `/admin/net` connection for one `Grant {
-Listen { proto, port }, app }` per item in config order, writes every
-grant on its end as one message (one byte, the count, 1 to 8, with exactly
-that many handles) and closes it; the child reads them with
-`sumi_net::listen_grants`. All of it waits at most 10 s
-(`GRANT_WAIT_NS`). A refused grant, a malformed reply, a `netd` gone after
-one reopen of the kept connection, or the bound running out kills the
-child's job and fails the start (logged, then the restart policy), so a
-listening service never runs without its ports. A restart is a new job
-and app with fresh grants; the old grant connections die with the old
-job's handles. `/admin/net` mints any grant for any app, so it is
+app, its new job's id (its held job's for a `keep_reserve` node), which
+`init` reads with `handle_info(job).id` after `job_create` and before the
+spawn: it asks `netd` on its kept `/admin/net` connection for one `Grant {
+Listen { proto, port }, app }` per item in config order and passes the
+grant channels as start handles named `net_listen`, `net_listen:1`, …,
+`net_listen:7` in that order, which the child takes by name. All of it
+waits at most 10 s (`GRANT_WAIT_NS`). A refused grant, a malformed reply,
+a `netd` gone after one reopen of the kept connection, or the bound
+running out closes what was received and fails the start before anything
+runs (logged, then the restart policy), so a listening service never runs
+without its ports. A restart is a new job and app with fresh grants; the
+old grant channels die with the old job's handles. (Until that ruling a
+listen grant was a connection that took `Socket`, and `init` read the
+app with `process_info` after the spawn and wrote every grant as one
+message on one start channel, killing the child on failure.) `/admin/net` mints any grant for any app, so it is
 standing authority: no view keeps it, or a path inside it, but `privd`'s, which keeps it exactly, and `/admin` and `/` are kept by
 nobody (`sumi-config` refuses the configuration otherwise); `init`'s view
 holds it only implicitly, as it holds everything.
 
-*Where* — `may_bind` and `Senders` in `user-std/netd/src/access.rs`,
-`Table::open` and `Table::bind` in `user-std/netd/src/sockets.rs`,
-`Conns::request` in `user-std/netd/src/conns.rs`,
+*Where* — `may_bind`, `Senders` and `ListenGrants` (`shown`) in
+`user-std/netd/src/access.rs`, `Table::request`, `Table::bind`, `Table::flush`
+and `drop_outbox` in `user-std/netd/src/sockets.rs`, `Conns::request`,
+`Conns::grant_served` and `Conns::closed` in `user-std/netd/src/conns.rs`,
+`serve_grants` in `user-std/netd/src/program.rs`,
 `Listener::serves` in `user-std/netd/src/tcp.rs`, `Udp::admits` in
 `user-std/netd/src/udp.rs`, `PeerSet` in `user-std/netd/src/peers.rs`,
 `forged_loopback` in `user-std/netd/src/device.rs`; `Wanted::NetListen`
@@ -2285,28 +2300,29 @@ and `net_grant` in `user-std/privd/src/lib.rs`, `grant_net` in
 `user-std/privd/src/program.rs`; `TcpListener::bind` and
 `UdpSocket::bind` in `crates/sumi-net/src/socket.rs`; the `net_listen` key,
 `check_net_listen` and `check_keeps` in `crates/sumi-config/src/lib.rs`;
-`grant_requests`, `after_grant`, `encode_grants` and `decode_grants` in
-`crates/sumi-supervise/src/net_listen.rs`; `give_grants` and `ask_grants`
-in `user/sumi-rt/src/supervise.rs`; `listen_grants` in
-`crates/sumi-net/src/lib.rs`.
+`grant_requests`, `after_grant` and `net_listen_name` in
+`crates/sumi-supervise/src/net_listen.rs`; `start_steps` (step 6b) and
+`ask_grants` in `user/sumi-rt/src/supervise.rs`.
 *Checked by* — `bind_needs_a_grant_outside_loopback`,
+`listen_grant_is_recognised_by_its_peer_and_app`,
 `grant_is_for_one_action_and_app`, `grant_is_reused_after_its_socket_closes`,
-`listener_outlives_its_grant`,
-`bind_with_a_handle_is_refused_and_limits_come_first`,
+`listener_outlives_its_grant`, `listen_grant_takes_only_get_status`,
+`bind_shows_one_handle_and_hands_it_back`,
+`handed_back_grant_waits_with_its_reply`,
 `udp_peer_set_evicts_the_oldest`, `udp_from_unknown_peer_is_dropped`,
 `no_listener_answers_rst`, `wildcard_listener_serves_lo_and_net0`,
 `forged_loopback_source_on_net0_is_dropped` (netd);
 `net_actions_parse_and_word`, `bad_net_targets_are_refused` (privd);
-`bind_hands_over_the_grant`, `refused_bind_leaves_the_grant_open`
+`bind_hands_over_the_grant`, `refused_bind_hands_the_grant_back`,
+`unsent_bind_leaves_the_grant_open`, `unanswered_bind_loses_the_grant`
 (sumi-net); `net_listen_parses`, `net_listen_only_below_init`,
 `admin_net_kept_only_by_privd`, `rescue_stage_refuses_net_listen`
 (sumi-config); `one_grant_request_per_port_in_order`,
 `a_grant_reply_is_ok_with_one_handle_only`,
-`a_refused_or_absent_grant_fails_the_start`, `grants_message_round_trips`,
-`the_child_side_agrees` (sumi-supervise);
-`listen_grants_reads_the_grants_in_order`,
-`listen_grants_without_a_message_is_an_error` (sumi-net). `init`'s calls
-themselves are not host-tested.
+`a_refused_or_absent_grant_fails_the_start`,
+`grant_handles_are_named_in_order` (sumi-supervise). `init`'s calls and
+`netd`'s reading of its server end's id (`serve_grants`) are not
+host-tested.
 *Status* — **tested** on the host; the guest check (milestone 2 Task 10)
 exercises a listen grant.
 
@@ -2316,16 +2332,17 @@ exercises a listen grant.
 node and `/admin/net` (an open of `""` without `NODE` on that node: a
 `NODE` open of it is refused, as `devd` refuses one); a listen grant; and
 a configure grant. Nothing opens on a grant. A plain connection opens
-sockets (`Socket`, charged to the stamp's app), asks the status, and
-lists its own app's sockets (`Sockets`). `/admin/net` mints grants
+sockets (`Socket`, charged to the stamp's app; the only place sockets are
+made), asks the status, and lists its own app's sockets (`Sockets`). `/admin/net` mints grants
 (`Grant { action, app }`, counted for the app named, at most 16 per app,
 `BUSY` past that, one freed when its connection closes; a listen grant
 for port 0 or a configure grant for a name that is no frame device's
 interface is `INVALID`), takes `Configure` for any interface, lists every
-app's sockets and asks the status. A listen grant opens sockets of its
-protocol's kinds only (TCP: listener or stream; UDP: UDP; any other
-`UNSUPPORTED`), charged to the grant's app whoever sends on it, and asks
-the status. A configure grant takes `Configure` for its own interface
+app's sockets and asks the status. A listen grant is not spoken on but
+shown in a socket's `Bind` (NET4: recognised by `handle_info`, for the
+grant's app only, and handed back in the reply); on the grant channel
+itself only the status is asked (`Socket` is `ACCESS_DENIED`). A
+configure grant takes `Configure` for its own interface
 (another is `ACCESS_DENIED`) and asks the status. Anything else among
 `Socket`, `Grant`, `Configure` and `Sockets` on a connection that may not
 send it is `ACCESS_DENIED`. A `Configure` that changes how an interface
@@ -2344,14 +2361,16 @@ nonzero `txid` and status `OK`), closing the handles of anything else, so
 a client that joins two of `netd`'s ends to make it read back its own
 replies gets no endless exchange.
 
-*Where* — `Access`, `Conns::open_access` and `Conns::request` in
-`user-std/netd/src/conns.rs`; `apply` in `user-std/netd/src/configure.rs`;
+*Where* — `Access`, `Conns::open_access`, `Conns::request`,
+`Conns::grant_served` and `Conns::closed` in `user-std/netd/src/conns.rs`;
+`ListenGrants` in `user-std/netd/src/access.rs`; `apply` in `user-std/netd/src/configure.rs`;
 `NetConf::text` and `save` in `user-std/netd/src/conf.rs`; `is_request`
 in `user-std/netd/src/serve.rs`; `Table::open`, `Table::rows`,
 `Table::packet` and `Table::request` in `user-std/netd/src/sockets.rs`;
 the wiring (`Conn`, `serve_grants`, `Netd::configure`) in
 `user-std/netd/src/program.rs`.
 *Checked by* — `grant_is_for_one_action_and_app`,
+`listen_grant_takes_only_get_status`,
 `configure_grant_is_for_its_interface`, `plain_connection_lists_only_its_app`,
 `grants_are_capped_per_app`, `grant_is_refused_on_plain_connections_and_grants`,
 `configure_applies_and_writes_the_file`, `conf_text_round_trips_and_saves`,
