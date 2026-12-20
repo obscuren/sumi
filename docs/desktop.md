@@ -26,9 +26,20 @@ matching older build to access its contents. There is no migration tool.
 **KuraFS 6L-1 requires a new development disk too.** A pool made before the
 installation record (pool feature bit 1) is refused in every mode and left as
 it is (owner ruling Q10); no tool upgrades or recreates it. Copy off anything
-wanted with an older build, move the disk to a safe place, then make a new one
-(`cargo xtask kura-image`, or `--arch aarch64 kura-image`) and copy the image
-to `run/disk.img` or `run/aarch64/disk.img`.
+wanted with an older build, move the disk to a safe place, then make a new run
+disk (`cargo xtask kura-image --run`, or `cargo xtask --arch aarch64 kura-image
+--run`) and copy it to `run/disk.img` or `run/aarch64/disk.img`:
+
+```bash
+cargo xtask --arch aarch64 kura-image --run
+cp target/sumi/aarch64/run-disk.img run/aarch64/disk.img
+```
+
+On x86 the image is `target/sumi/run-disk.img`. A run disk is 256 MiB. The
+plain `kura-image` disk (`target/sumi/kura.img`, 128 MiB, for the Kura boot
+checks) is too small for the current `/sys`: a run on it attaches the disk
+unrefreshed (`NoSpace`), and `init` finds no `/sys/etc/services.conf`, so no
+desktop starts.
 
 On a healthy run disk, `run` first brings the sealed `/sys` up to the new build
 (all or nothing, before QEMU starts, and silently when it is already current).
@@ -38,7 +49,8 @@ installation record, how to recreate the disk), and attaches it as found for the
 run/disk.img` on x86 or `cargo xtask kura-check run/aarch64/disk.img` on ARM for a read-only check. For a fresh development pool, move
 the original disk to a safe location first. `run` never makes a disk: with none
 at that path it attaches nothing and prints how to make one (`cargo xtask
-kura-image`, or `--arch aarch64 kura-image`, then copy the image there).
+kura-image --run`, or `--arch aarch64 kura-image --run`, then copy the image
+there). A refresh that runs out of room on a disk smaller than 256 MiB says so.
 
 For a fresh, disposable disk with your local accounts, use
 `cargo xtask desktop --login`. This rereads the seed on each launch.
@@ -225,7 +237,7 @@ and Suzuri remain copy-only.
 On a fresh disk made by `cargo xtask desktop --login` on x86_64, press
 Super+Space, type `Sumi Edit` and press Enter. No other command makes a
 disk with Edit installed today: `run`, the AArch64 launches and the run
-disk from `kura-image` attach or carry none, so install it as below. You can also run `app run --system Edit` in Suzuri
+disk from `kura-image --run` attach or carry none, so install it as below. You can also run `app run --system Edit` in Suzuri
 (Super+Enter). The system copy lives in `/applications/Edit.app`.
 
 Rebuilding refreshes the install source on `/sys` and leaves installed apps

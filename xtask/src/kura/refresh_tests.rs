@@ -375,7 +375,7 @@ fn a_disk_from_before_the_record_is_kept_and_the_reason_says_how_to_recreate_it(
         "{why}"
     );
     assert!(why.contains("move it to a safe place first"), "{why}");
-    assert!(why.contains("`cargo xtask kura-image`"), "{why}");
+    assert!(why.contains("`cargo xtask kura-image --run`"), "{why}");
     assert!(!why.contains(&path.display().to_string()), "{why}");
     assert!(fs::read(&path).unwrap() == before);
 }
@@ -407,7 +407,7 @@ fn a_disk_without_a_default_is_kept_and_the_reason_says_how_to_recreate_it() {
     );
     assert!(why.contains("must be recreated"), "{why}");
     assert!(why.contains("move it to a safe place first"), "{why}");
-    assert!(why.contains("`cargo xtask kura-image`"), "{why}");
+    assert!(why.contains("`cargo xtask kura-image --run`"), "{why}");
     assert!(!why.contains(&path.display().to_string()), "{why}");
     assert!(fs::read(&path).unwrap() == before);
     // The launcher step attaches it as found.

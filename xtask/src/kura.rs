@@ -31,6 +31,30 @@ fn guest_image(guest: crate::guest::Guest) -> &'static str {
         crate::guest::Guest::X86 => KURA_IMAGE,
     }
 }
+/// What `kura-image --run` writes, relative to the workspace root: a disk of
+/// [`RUN_DISK_BYTES`] to copy to [`RUN_DISK`] (or `run/aarch64/disk.img`), apart from the Kura
+/// disk the boot checks use. `run` never makes a disk itself.
+fn run_image(guest: crate::guest::Guest) -> &'static str {
+    match guest {
+        crate::guest::Guest::Arm => "target/sumi/aarch64/run-disk.img",
+        crate::guest::Guest::X86 => "target/sumi/run-disk.img",
+    }
+}
+/// The file `kura-image` writes and its size: the Kura disk, or with `--run` the run disk.
+fn image_target(guest: crate::guest::Guest, run: bool) -> (&'static str, u64) {
+    if run {
+        (run_image(guest), RUN_DISK_BYTES)
+    } else {
+        (guest_image(guest), KURA_DISK_BYTES)
+    }
+}
+/// `--arch aarch64 ` for an ARM command line, else nothing.
+fn arch_flag(guest: crate::guest::Guest) -> &'static str {
+    match guest {
+        crate::guest::Guest::Arm => "--arch aarch64 ",
+        crate::guest::Guest::X86 => "",
+    }
+}
 /// The disk `cargo xtask run` keeps, relative to the current checkout.
 pub const RUN_DISK: &str = "run/disk.img";
 /// Its size, sparse.
@@ -217,9 +241,9 @@ pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
 /// The end of the way to recreate a disk the guest refuses, after "move it to a safe place
 /// first": a pool from before the installation record (owner ruling Q10) and one whose record
 /// names no default system (owner ruling 2026-12-19, [`no_default`]).
-const RECREATE_AT_THIS_PATH: &str = "put a new pool at this path: `cargo xtask kura-image` \
-     (with `--arch aarch64` for an ARM disk) writes one under target/sumi to copy here, and a \
-     launch that makes its own disk makes a new one";
+const RECREATE_AT_THIS_PATH: &str = "put a new pool at this path: `cargo xtask kura-image --run` \
+     (with `--arch aarch64` for an ARM disk) writes a run disk under target/sumi to copy here, \
+     and a launch that makes its own disk makes a new one";
 
 /// Why the host does not write a pool whose installation record names no default system: the
 /// guest serves no system from it (owner ruling 2026-12-19, [`SystemError::NoDefault`];
@@ -398,17 +422,7 @@ pub fn refresh_run_disk(
 ) {
     let Some(files) = files else { return };
     if selected.is_none() {
-        let (arch, image) = match guest {
-            crate::guest::Guest::X86 => ("", guest_image(guest)),
-            crate::guest::Guest::Arm => ("--arch aarch64 ", guest_image(guest)),
-        };
-        eprintln!(
-            "xtask: no run disk at {}: none attached. Make one with `cargo xtask {arch}kura-image` \
-             and copy {image} there (it is {} MiB; a run disk is meant to be {} MiB)",
-            path.display(),
-            KURA_DISK_BYTES >> 20,
-            RUN_DISK_BYTES >> 20
-        );
+        eprintln!("{}", no_run_disk_message(guest, path));
         return;
     }
     match refresh_sys(path, files, now_ns()) {
@@ -424,12 +438,62 @@ pub fn refresh_run_disk(
              build's kernel with the old /sys",
             path.display()
         ),
-        Refresh::Failed(why) => eprintln!(
-            "xtask: {} attached as found, /sys NOT refreshed and nothing committed ({why}). If \
-             the disk is too full, free space on it or replace it",
-            path.display()
-        ),
+        Refresh::Failed(why) => {
+            eprintln!(
+                "xtask: {} attached as found, /sys NOT refreshed and nothing committed ({why}). \
+                 If the disk is too full, free space on it or replace it",
+                path.display()
+            );
+            if let Some(hint) = fs::metadata(path)
+                .ok()
+                .filter(|_| why.contains("NoSpace"))
+                .and_then(|m| too_small_hint(guest, m.len()))
+            {
+                eprintln!("{hint}");
+            }
+        }
     }
+}
+
+/// `make_image_as`'s refusals name the replacing command as plain `cargo xtask kura-image
+/// --fresh` (or `--first-boot --fresh`); `kura-image` says it for the disk it was asked for:
+/// with `--arch aarch64` on ARM and with `--run` for the run disk, so following it replaces
+/// that file and not another.
+fn own_replace_hint(error: &str, guest: crate::guest::Guest, run: bool) -> String {
+    error.replace(
+        "cargo xtask kura-image --f",
+        &format!(
+            "cargo xtask {}kura-image {}--f",
+            arch_flag(guest),
+            if run { "--run " } else { "" }
+        ),
+    )
+}
+
+/// What `run` prints when there is no run disk at `path`.
+fn no_run_disk_message(guest: crate::guest::Guest, path: &Path) -> String {
+    format!(
+        "xtask: no run disk at {}: none attached. Make one with `cargo xtask {}kura-image --run` \
+         and copy {} there",
+        path.display(),
+        arch_flag(guest),
+        run_image(guest)
+    )
+}
+
+/// After a failed refresh: a disk of `len` bytes, smaller than a run disk (such as the Kura
+/// disk copied into place), may simply be too small for this build's `/sys`.
+fn too_small_hint(guest: crate::guest::Guest, len: u64) -> Option<String> {
+    (len < RUN_DISK_BYTES).then(|| {
+        format!(
+            "xtask: the disk is {} MiB and a run disk is meant to be {} MiB: move it to a safe \
+             place, make one with `cargo xtask {}kura-image --run` and copy {} there",
+            len >> 20,
+            RUN_DISK_BYTES >> 20,
+            arch_flag(guest),
+            run_image(guest)
+        )
+    })
 }
 
 /// Compare the sealed image after an automated boot without issuing any
@@ -1589,7 +1653,33 @@ pub fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// `cargo xtask kura-image [--fresh] [--first-boot]`: a new disk is seeded as the normal image
+/// `kura-image`'s options.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ImageArgs {
+    fresh: bool,
+    first_boot: bool,
+    run: bool,
+}
+
+fn parse_image_args(
+    args: impl Iterator<Item = String>,
+    usage: &str,
+) -> Result<ImageArgs, String> {
+    let mut parsed = ImageArgs::default();
+    for arg in args {
+        match arg.as_str() {
+            "--fresh" => parsed.fresh = true,
+            "--first-boot" => parsed.first_boot = true,
+            "--run" => parsed.run = true,
+            _ => return Err(format!("unknown argument `{arg}`\n{usage}")),
+        }
+    }
+    Ok(parsed)
+}
+
+/// `cargo xtask kura-image [--fresh] [--first-boot] [--run]`: with `--run` the disk is a run
+/// disk, [`RUN_DISK_BYTES`] at [`run_image`], to copy to `run/disk.img` or
+/// `run/aarch64/disk.img`; without it the Kura disk. A new disk is seeded as the normal image
 /// `cargo xtask build` makes would seed it ([`crate::image::normal_seed`]) and marked
 /// provisioned; with `--first-boot` it is a fresh installation instead
 /// ([`Provision::FirstBoot`], reading no account file), where `accountd` is expected to wait
@@ -1602,16 +1692,12 @@ pub fn image_command(
     args: impl Iterator<Item = String>,
     usage: &str,
 ) -> Result<bool, String> {
-    let mut fresh = false;
-    let mut first_boot = false;
-    for arg in args {
-        match arg.as_str() {
-            "--fresh" => fresh = true,
-            "--first-boot" => first_boot = true,
-            _ => return Err(format!("unknown argument `{arg}`\n{usage}")),
-        }
-    }
-    let image = guest_image(guest);
+    let ImageArgs {
+        fresh,
+        first_boot,
+        run,
+    } = parse_image_args(args, usage)?;
+    let (image, bytes) = image_target(guest, run);
     let path = root.join(image);
     let made = if first_boot {
         // KuraFS 6M-3: a fresh installation, with no account. `conf/accounts.local` is not
@@ -1619,25 +1705,27 @@ pub fn image_command(
         let console_conf = crate::image::normal_console_conf(root)?;
         make_image_as(
             &path,
-            KURA_DISK_BYTES,
+            bytes,
             fresh,
             now_ns(),
             Provision::FirstBoot {
                 console_conf: &console_conf,
             },
-        )?
+        )
+        .map_err(|e| own_replace_hint(&e, guest, run))?
     } else {
         let seed = crate::image::normal_seed(root)?;
-        make_image(&path, KURA_DISK_BYTES, fresh, now_ns(), &seed)?
+        make_image(&path, bytes, fresh, now_ns(), &seed)
+            .map_err(|e| own_replace_hint(&e, guest, run))?
     };
     match made {
         Made::Made if first_boot => println!(
             "kura: made {image} ({} MiB), a first-boot disk with no account: its first \
              administrator is to be made at a console (not before logind's setup dialogue, \
              KuraFS 6M-3b-2)",
-            KURA_DISK_BYTES >> 20
+            bytes >> 20
         ),
-        Made::Made => println!("kura: made {image} ({} MiB)", KURA_DISK_BYTES >> 20),
+        Made::Made => println!("kura: made {image} ({} MiB)", bytes >> 20),
         Made::Kept => println!("kura: kept {image}"),
     }
     Ok(true)
@@ -1693,6 +1781,9 @@ mod attach_tests;
 
 #[cfg(test)]
 mod refresh_tests;
+
+#[cfg(test)]
+mod recipe_tests;
 
 #[cfg(test)]
 mod purge_tests;
@@ -1824,7 +1915,7 @@ mod tests {
         assert!(e.contains("predates the installation record"), "{e}");
         // The way out moves the disk away first: `kura-image` writes only under target/sumi.
         assert!(e.contains("move it to a safe place first"), "{e}");
-        assert!(e.contains("`cargo xtask kura-image`"), "{e}");
+        assert!(e.contains("`cargo xtask kura-image --run`"), "{e}");
         assert!(!e.contains("--fresh"), "{e}");
         let e = keep_disk(p.clone(), 2_000_000_000, &seed()).unwrap_err();
         assert!(e.contains("predates the installation record"), "{e}");
