@@ -4627,3 +4627,909 @@ fn netdev_lists_are_bounded() {
         }]
     );
 }
+
+/// Phase 11 milestone 2: the socket protocol on `/svc/net` and `/admin/net`.
+#[test]
+fn net_round_trips() {
+    use crate::net::{
+        self, Accept, Accepted, Action, Bind, Configure, Connect, Connected, Echo, EchoReply,
+        ErrKind, Error, GetStatus, Grant, Iface, Kind, Listen, LocalAddr, LocalAddrReply, Opt,
+        PeerAddr, PeerAddrReply, Proto, Received, SendTo, SetOption, Setting, Shutdown, Socket,
+        SocketList, SocketRow, Sockets, StatusReply,
+    };
+    assert_eq!(net::NODE, "net");
+    assert_eq!(net::ADMIN_NODE, "admin");
+    assert_eq!(
+        [
+            net::SOCKET,
+            net::STATUS,
+            net::CONNECT,
+            net::BIND,
+            net::LISTEN,
+            net::ACCEPT,
+            net::SEND_TO,
+            net::ECHO,
+            net::LOCAL_ADDR,
+            net::PEER_ADDR,
+            net::SET_OPTION,
+            net::SHUTDOWN,
+        ],
+        [
+            0x1700, 0x1701, 0x1710, 0x1711, 0x1712, 0x1713, 0x1714, 0x1715, 0x1716, 0x1717,
+            0x1718, 0x1719
+        ]
+    );
+    assert_eq!(
+        [
+            net::RECEIVED,
+            net::ECHO_REPLY,
+            net::ERROR,
+            net::CONNECTED,
+            net::GRANT,
+            net::CONFIGURE,
+            net::SOCKETS
+        ],
+        [0x1740, 0x1741, 0x1742, 0x1743, 0x1780, 0x1781, 0x1782]
+    );
+    assert_eq!(
+        (
+            net::MAX_IFACES,
+            net::IFACE_NAME_MAX,
+            net::MAX_DNS,
+            net::MAX_PREFIX,
+            net::MAX_BACKLOG,
+            net::MAX_DATAGRAM,
+            net::MAX_ECHO_PAYLOAD,
+            net::MAX_SOCKETS
+        ),
+        (4, 15, 3, 32, 32, 65507, 1472, 512)
+    );
+    assert_eq!(
+        (net::SHUT_READ, net::SHUT_WRITE, net::SHUT_BOTH),
+        (1, 2, 3)
+    );
+    assert_eq!(
+        (
+            Socket::HANDLES,
+            Connect::HANDLES_TCP,
+            Bind::MAX_HANDLES,
+            Accept::HANDLES,
+            Grant::REPLY_HANDLES
+        ),
+        (1, 2, 1, 3, 1)
+    );
+    let addr = [10, 0, 2, 15];
+    for (seed, kind) in [
+        (1700, Kind::TcpStream),
+        (1701, Kind::TcpListener),
+        (1702, Kind::Udp),
+        (1703, Kind::Echo),
+    ] {
+        check_message!(seed, Socket, Socket { kind });
+    }
+    check_message!(1704, GetStatus, GetStatus);
+    let full = Iface {
+        name: "n".repeat(net::IFACE_NAME_MAX),
+        mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+        up: true,
+        addr: Some((addr, 32)),
+        gateway: Some([10, 0, 2, 2]),
+        dns: vec![[10, 0, 2, 3], [1, 1, 1, 1], [8, 8, 8, 8]],
+        dhcp: true,
+        lease_s: 86_400,
+        rx_frames: u64::MAX,
+        tx_frames: 7,
+        rx_dropped: 1,
+    };
+    let bare = Iface {
+        name: "lo".into(),
+        mac: [0; 6],
+        up: false,
+        addr: None,
+        gateway: None,
+        dns: vec![],
+        dhcp: false,
+        lease_s: 0,
+        rx_frames: 0,
+        tx_frames: 0,
+        rx_dropped: 0,
+    };
+    check_message!(1705, StatusReply, StatusReply { interfaces: vec![] });
+    check_message!(
+        1706,
+        StatusReply,
+        StatusReply {
+            interfaces: vec![bare.clone()]
+        }
+    );
+    check_message!(
+        1707,
+        StatusReply,
+        StatusReply {
+            interfaces: vec![bare.clone(), full.clone(), full.clone(), full.clone()]
+        }
+    );
+    check_message!(
+        1708,
+        StatusReply,
+        StatusReply {
+            interfaces: vec![Iface {
+                addr: Some(([127, 0, 0, 1], 8)),
+                gateway: None,
+                dns: vec![[9, 9, 9, 9]],
+                ..bare.clone()
+            }]
+        }
+    );
+    check_message!(1710, Connect, Connect { addr, port: 80 });
+    check_message!(1711, Bind, Bind { addr: [0; 4], port: u16::MAX });
+    check_message!(1712, Listen, Listen { backlog: 1 });
+    check_message!(1713, Listen, Listen { backlog: net::MAX_BACKLOG });
+    check_message!(1714, Accept, Accept);
+    check_message!(1715, Accepted, Accepted { addr, port: 49152 });
+    check_message!(
+        1716,
+        SendTo,
+        SendTo {
+            addr,
+            port: 53,
+            bytes: vec![]
+        }
+    );
+    check_message!(
+        1717,
+        SendTo,
+        SendTo {
+            addr,
+            port: 53,
+            bytes: vec![0x5A; net::MAX_DATAGRAM]
+        }
+    );
+    check_message!(
+        1718,
+        Echo,
+        Echo {
+            addr,
+            id: 1,
+            seq: 2,
+            payload: vec![]
+        }
+    );
+    check_message!(
+        1719,
+        Echo,
+        Echo {
+            addr,
+            id: u16::MAX,
+            seq: 0,
+            payload: vec![7; net::MAX_ECHO_PAYLOAD]
+        }
+    );
+    check_message!(1720, LocalAddr, LocalAddr);
+    check_message!(1721, PeerAddr, PeerAddr);
+    check_message!(1722, LocalAddrReply, LocalAddrReply { addr, port: 1 });
+    check_message!(1723, PeerAddrReply, PeerAddrReply { addr, port: 2 });
+    for (seed, option) in [
+        (1724, Opt::NoDelay),
+        (1725, Opt::KeepAliveS),
+        (1726, Opt::Ttl),
+        (1727, Opt::RecvBuffer),
+        (1728, Opt::SendBuffer),
+    ] {
+        check_message!(
+            seed,
+            SetOption,
+            SetOption {
+                option,
+                value: u32::MAX
+            }
+        );
+    }
+    for how in [net::SHUT_READ, net::SHUT_WRITE, net::SHUT_BOTH] {
+        check_message!(1729 + u64::from(how), Shutdown, Shutdown { how });
+    }
+    check_message!(
+        1740,
+        Received,
+        Received {
+            addr,
+            port: 53,
+            bytes: vec![]
+        }
+    );
+    check_message!(
+        1741,
+        Received,
+        Received {
+            addr,
+            port: 53,
+            bytes: vec![0xA5; net::MAX_DATAGRAM]
+        }
+    );
+    check_message!(
+        1742,
+        EchoReply,
+        EchoReply {
+            addr,
+            id: 1,
+            seq: 2,
+            payload: vec![],
+            rtt_us: 0
+        }
+    );
+    check_message!(
+        1743,
+        EchoReply,
+        EchoReply {
+            addr,
+            id: 1,
+            seq: 2,
+            payload: vec![3; net::MAX_ECHO_PAYLOAD],
+            rtt_us: u32::MAX
+        }
+    );
+    for (seed, kind) in [
+        (1744, ErrKind::Reset),
+        (1745, ErrKind::Refused),
+        (1746, ErrKind::TimedOut),
+        (1747, ErrKind::Unreachable),
+    ] {
+        check_message!(seed, Error, Error { kind });
+    }
+    check_message!(1748, Connected, Connected);
+    for (seed, action) in [
+        (
+            1780,
+            Action::Listen {
+                proto: Proto::Tcp,
+                port: 8080,
+            },
+        ),
+        (
+            1781,
+            Action::Listen {
+                proto: Proto::Udp,
+                port: 53,
+            },
+        ),
+        (
+            1782,
+            Action::Configure {
+                iface: "net0".into(),
+            },
+        ),
+        (
+            1783,
+            Action::Configure {
+                iface: "n".repeat(net::IFACE_NAME_MAX),
+            },
+        ),
+    ] {
+        check_message!(seed, Grant, Grant { action, app: u64::MAX });
+    }
+    for (seed, setting) in [
+        (1784, Setting::Dhcp),
+        (1785, Setting::Up),
+        (1786, Setting::Down),
+        (
+            1787,
+            Setting::Static {
+                addr,
+                prefix: 24,
+                gateway: None,
+                dns: vec![],
+            },
+        ),
+        (
+            1788,
+            Setting::Static {
+                addr,
+                prefix: net::MAX_PREFIX,
+                gateway: Some([10, 0, 2, 2]),
+                dns: vec![[10, 0, 2, 3], [1, 1, 1, 1], [8, 8, 8, 8]],
+            },
+        ),
+    ] {
+        check_message!(
+            seed,
+            Configure,
+            Configure {
+                iface: "net0".into(),
+                setting
+            }
+        );
+    }
+    check_message!(1789, Sockets, Sockets);
+    check_message!(1790, SocketList, SocketList { sockets: vec![] });
+    let rows: Vec<SocketRow> = (0..net::MAX_SOCKETS)
+        .map(|i| SocketRow {
+            app: i as u64,
+            kind: [Kind::TcpStream, Kind::TcpListener, Kind::Udp, Kind::Echo][i % 4],
+            local: ([127, 0, 0, 1], i as u16),
+            peer: if i % 2 == 0 {
+                None
+            } else {
+                Some((addr, 80))
+            },
+            state: i as u8,
+        })
+        .collect();
+    check_message!(
+        1791,
+        SocketList,
+        SocketList {
+            sockets: rows[..3].to_vec()
+        }
+    );
+    check_message!(1792, SocketList, SocketList { sockets: rows });
+}
+
+/// A message of `ordinal` with `body` after its header, made by hand.
+fn net_raw(ordinal: u32, body: &[u8]) -> Vec<u8> {
+    let mut msg = vec![0u8; HEADER_LEN];
+    Header::new(ordinal).encode(&mut msg).unwrap();
+    msg.extend_from_slice(body);
+    msg
+}
+
+/// `enc` with the one-byte-length string at `at` replaced by `new`.
+fn net_set_str8(enc: &[u8], at: usize, new: &[u8]) -> Vec<u8> {
+    let old = usize::from(enc[at]);
+    let mut out = enc[..at].to_vec();
+    out.push(new.len() as u8);
+    out.extend_from_slice(new);
+    out.extend_from_slice(&enc[at + 1 + old..]);
+    out
+}
+
+/// `enc` with the one-byte count at `at` raised by one and `extra` bytes inserted after it.
+fn net_grow_count(enc: &[u8], at: usize, expect: u8, extra: usize) -> Vec<u8> {
+    assert_eq!(enc[at], expect, "the count is where the test expects it");
+    let mut out = enc[..=at].to_vec();
+    out[at] += 1;
+    out.extend(std::iter::repeat_n(1u8, extra));
+    out.extend_from_slice(&enc[at + 1..]);
+    out
+}
+
+/// `enc` with the four-byte length at `at` raised by one and a byte inserted after it.
+fn net_grow_blob(enc: &[u8], at: usize, expect: usize) -> Vec<u8> {
+    let len = u32::from_le_bytes(enc[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!(len, expect, "the length is where the test expects it");
+    let mut out = enc[..at].to_vec();
+    out.extend_from_slice(&(len as u32 + 1).to_le_bytes());
+    out.push(0);
+    out.extend_from_slice(&enc[at + 4..]);
+    out
+}
+
+/// Every bound and every closed set of values is refused by the decoder and, where a value of
+/// the Rust type can break it, by the encoder: what encodes decodes.
+#[test]
+fn net_bounds_are_enforced() {
+    use crate::net::{
+        self, Action, Configure, Echo, EchoReply, Error, Grant, Iface, Kind, Listen, Received, SendTo, SetOption, Setting, Shutdown, Socket, SocketList, SocketRow,
+        StatusReply,
+    };
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let h = HEADER_LEN;
+    let enc = |n: Result<usize, Status>, buf: &[u8]| buf[..n.unwrap()].to_vec();
+    let addr = [10, 0, 2, 15];
+    let iface = Iface {
+        name: "net0".into(),
+        mac: [1, 2, 3, 4, 5, 6],
+        up: true,
+        addr: None,
+        gateway: None,
+        dns: vec![[1, 1, 1, 1]; net::MAX_DNS],
+        dhcp: true,
+        lease_s: 1,
+        rx_frames: 2,
+        tx_frames: 3,
+        rx_dropped: 4,
+    };
+    let reply = |i: Iface| StatusReply {
+        interfaces: vec![i],
+    };
+
+    // Interface names: 1 to 15 bytes.
+    for name in ["n".repeat(16), String::new()] {
+        assert_eq!(
+            reply(Iface {
+                name: name.clone(),
+                ..iface.clone()
+            })
+            .encode(&mut buf),
+            Err(BAD_MESSAGE)
+        );
+        assert_eq!(
+            Grant {
+                action: Action::Configure {
+                    iface: name.clone()
+                },
+                app: 1
+            }
+            .encode(&mut buf),
+            Err(BAD_MESSAGE)
+        );
+        assert_eq!(
+            Configure {
+                iface: name.clone(),
+                setting: Setting::Up
+            }
+            .encode(&mut buf),
+            Err(BAD_MESSAGE)
+        );
+    }
+    let status = enc(reply(iface.clone()).encode(&mut buf), &buf);
+    let grant = enc(
+        Grant {
+            action: Action::Configure {
+                iface: "net0".into(),
+            },
+            app: 1,
+        }
+        .encode(&mut buf),
+        &buf,
+    );
+    let configure = enc(
+        Configure {
+            iface: "net0".into(),
+            setting: Setting::Up,
+        }
+        .encode(&mut buf),
+        &buf,
+    );
+    for (new, ok) in [
+        (&b"n"[..], true),
+        (&[b'n'; 15][..], true),
+        (&[b'n'; 16][..], false),
+        (&b""[..], false),
+    ] {
+        let expect = |r: Result<(), Status>| assert_eq!(r.is_ok(), ok, "{new:?}");
+        expect(StatusReply::decode(&net_set_str8(&status, h + 1, new)).map(|_| ()));
+        expect(Grant::decode(&net_set_str8(&grant, h + 1, new)).map(|_| ()));
+        expect(Configure::decode(&net_set_str8(&configure, h, new)).map(|_| ()));
+    }
+
+    // At most 3 DNS servers, in an interface and in a static setting.
+    let four = vec![[8, 8, 8, 8]; net::MAX_DNS + 1];
+    assert_eq!(
+        reply(Iface {
+            dns: four.clone(),
+            ..iface.clone()
+        })
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let fixed = |prefix: u8, dns: Vec<[u8; 4]>| Configure {
+        iface: "net0".into(),
+        setting: Setting::Static {
+            addr,
+            prefix,
+            gateway: None,
+            dns,
+        },
+    };
+    assert_eq!(fixed(24, four.clone()).encode(&mut buf), Err(BAD_MESSAGE));
+    // count, name (1 + 4), mac, up, addr None, gateway None: then the DNS count.
+    let at = h + 1 + 5 + 6 + 1 + 1 + 1;
+    assert_eq!(
+        StatusReply::decode(&net_grow_count(&status, at, 3, 4)),
+        Err(BAD_MESSAGE)
+    );
+    let fixed3 = enc(fixed(24, vec![[1, 1, 1, 1]; 3]).encode(&mut buf), &buf);
+    // name (1 + 4), tag, addr, prefix, gateway None: then the DNS count.
+    let at = h + 5 + 1 + 4 + 1 + 1;
+    assert_eq!(
+        Configure::decode(&net_grow_count(&fixed3, at, 3, 4)),
+        Err(BAD_MESSAGE)
+    );
+
+    // A prefix of at most 32, in an interface and in a static setting.
+    assert_eq!(fixed(33, vec![]).encode(&mut buf), Err(BAD_MESSAGE));
+    assert_eq!(
+        reply(Iface {
+            addr: Some((addr, 33)),
+            ..iface.clone()
+        })
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let prefix_at = h + 5 + 1 + 4;
+    assert_eq!(fixed3[prefix_at], 24);
+    for (prefix, ok) in [(0u8, true), (32, true), (33, false), (255, false)] {
+        let mut m = fixed3.clone();
+        m[prefix_at] = prefix;
+        assert_eq!(Configure::decode(&m).is_ok(), ok, "{prefix}");
+    }
+    let with_addr = enc(
+        reply(Iface {
+            addr: Some((addr, 24)),
+            ..iface.clone()
+        })
+        .encode(&mut buf),
+        &buf,
+    );
+    let prefix_at = h + 1 + 5 + 6 + 1 + 1 + 4;
+    assert_eq!(with_addr[prefix_at], 24);
+    for (prefix, ok) in [(32u8, true), (33, false)] {
+        let mut m = with_addr.clone();
+        m[prefix_at] = prefix;
+        assert_eq!(StatusReply::decode(&m).is_ok(), ok, "{prefix}");
+    }
+
+    // At most 4 interfaces and 512 socket rows.
+    assert_eq!(
+        StatusReply {
+            interfaces: vec![iface.clone(); net::MAX_IFACES + 1]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let four_ifaces = enc(
+        StatusReply {
+            interfaces: vec![iface.clone(); net::MAX_IFACES],
+        }
+        .encode(&mut buf),
+        &buf,
+    );
+    let one = status.len() - h - 1;
+    let mut five = net_grow_count(&four_ifaces, h, 4, 0);
+    five.extend_from_slice(&status[h + 1..h + 1 + one]);
+    assert_eq!(StatusReply::decode(&five), Err(BAD_MESSAGE));
+    let row = SocketRow {
+        app: 1,
+        kind: Kind::Udp,
+        local: (addr, 53),
+        peer: None,
+        state: 0,
+    };
+    assert_eq!(
+        SocketList {
+            sockets: vec![row; net::MAX_SOCKETS + 1]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let rows = enc(
+        SocketList {
+            sockets: vec![row; net::MAX_SOCKETS],
+        }
+        .encode(&mut buf),
+        &buf,
+    );
+    let row_len = (rows.len() - h - 2) / net::MAX_SOCKETS;
+    let mut over = rows.clone();
+    over[h..h + 2].copy_from_slice(&(net::MAX_SOCKETS as u16 + 1).to_le_bytes());
+    over.extend_from_slice(&rows[h + 2..h + 2 + row_len]);
+    assert_eq!(SocketList::decode(&over), Err(BAD_MESSAGE));
+
+    // Datagrams of at most 65 507 bytes; the largest message fits in one channel message.
+    let big = vec![0u8; net::MAX_DATAGRAM + 1];
+    assert_eq!(
+        SendTo {
+            addr,
+            port: 1,
+            bytes: big.clone()
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        Received {
+            addr,
+            port: 1,
+            bytes: big.clone()
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let send = enc(
+        SendTo {
+            addr,
+            port: 1,
+            bytes: big[1..].to_vec(),
+        }
+        .encode(&mut buf),
+        &buf,
+    );
+    assert!(send.len() <= MSG_MAX_BYTES);
+    let over = net_grow_blob(&send, h + 6, net::MAX_DATAGRAM);
+    assert!(over.len() <= MSG_MAX_BYTES);
+    assert_eq!(SendTo::decode(&over), Err(BAD_MESSAGE));
+    let recv = enc(
+        Received {
+            addr,
+            port: 1,
+            bytes: big[1..].to_vec(),
+        }
+        .encode(&mut buf),
+        &buf,
+    );
+    assert_eq!(
+        Received::decode(&net_grow_blob(&recv, h + 6, net::MAX_DATAGRAM)),
+        Err(BAD_MESSAGE)
+    );
+
+    // Echo payloads of at most 1472 bytes.
+    let payload = vec![0u8; net::MAX_ECHO_PAYLOAD + 1];
+    assert_eq!(
+        Echo {
+            addr,
+            id: 1,
+            seq: 1,
+            payload: payload.clone()
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        EchoReply {
+            addr,
+            id: 1,
+            seq: 1,
+            payload: payload.clone(),
+            rtt_us: 1
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let echo = enc(
+        Echo {
+            addr,
+            id: 1,
+            seq: 1,
+            payload: payload[1..].to_vec(),
+        }
+        .encode(&mut buf),
+        &buf,
+    );
+    assert_eq!(
+        Echo::decode(&net_grow_blob(&echo, h + 8, net::MAX_ECHO_PAYLOAD)),
+        Err(BAD_MESSAGE)
+    );
+    let echo_reply = enc(
+        EchoReply {
+            addr,
+            id: 1,
+            seq: 1,
+            payload: payload[1..].to_vec(),
+            rtt_us: 1,
+        }
+        .encode(&mut buf),
+        &buf,
+    );
+    assert_eq!(
+        EchoReply::decode(&net_grow_blob(&echo_reply, h + 8, net::MAX_ECHO_PAYLOAD)),
+        Err(BAD_MESSAGE)
+    );
+
+    // A backlog of 1 to 32.
+    for (backlog, ok) in [(0u16, false), (1, true), (32, true), (33, false), (u16::MAX, false)] {
+        assert_eq!(Listen { backlog }.encode(&mut buf).is_ok(), ok, "{backlog}");
+        assert_eq!(
+            Listen::decode(&net_raw(net::LISTEN, &backlog.to_le_bytes())).is_ok(),
+            ok,
+            "{backlog}"
+        );
+    }
+
+    // Shutdown's `how`: 1, 2 or 3.
+    for (how, ok) in [(0u8, false), (1, true), (2, true), (3, true), (4, false), (255, false)] {
+        assert_eq!(Shutdown { how }.encode(&mut buf).is_ok(), ok, "{how}");
+        assert_eq!(
+            Shutdown::decode(&net_raw(net::SHUTDOWN, &[how])).is_ok(),
+            ok,
+            "{how}"
+        );
+    }
+
+    // Closed sets: an unknown tag is refused (the known ones decode, so the refusal is the
+    // tag's).
+    for k in 0..=255u8 {
+        let ok = (1..=4).contains(&k);
+        assert_eq!(
+            Socket::decode(&net_raw(net::SOCKET, &[k])).is_ok(),
+            ok,
+            "Kind {k}"
+        );
+        let mut row = 1u16.to_le_bytes().to_vec();
+        row.extend_from_slice(&9u64.to_le_bytes());
+        row.push(k);
+        // local 127.0.0.1:80, no peer, state 0.
+        row.extend_from_slice(&[127, 0, 0, 1, 80, 0, 0, 0]);
+        assert_eq!(
+            SocketList::decode(&net_raw(net::SOCKETS, &row)).is_ok(),
+            ok,
+            "row Kind {k}"
+        );
+    }
+    for o in [0u8, 1, 5, 6, 255] {
+        let mut body = vec![o];
+        body.extend_from_slice(&5u32.to_le_bytes());
+        assert_eq!(
+            SetOption::decode(&net_raw(net::SET_OPTION, &body)).is_ok(),
+            (1..=5).contains(&o),
+            "Opt {o}"
+        );
+    }
+    for e in [0u8, 1, 4, 5, 255] {
+        assert_eq!(
+            Error::decode(&net_raw(net::ERROR, &[e])).is_ok(),
+            (1..=4).contains(&e),
+            "ErrKind {e}"
+        );
+    }
+    let app = 3u64.to_le_bytes();
+    for p in [0u8, 1, 2, 3, 255] {
+        let mut body = vec![1, p, 0x90, 0x1F];
+        body.extend_from_slice(&app);
+        assert_eq!(
+            Grant::decode(&net_raw(net::GRANT, &body)).is_ok(),
+            (1..=2).contains(&p),
+            "Proto {p}"
+        );
+    }
+    let listen = {
+        let mut b = vec![1, 1, 0x90, 0x1F];
+        b.extend_from_slice(&app);
+        b
+    };
+    let configure_net0 = {
+        let mut b = vec![2, 4];
+        b.extend_from_slice(b"net0");
+        b.extend_from_slice(&app);
+        b
+    };
+    assert!(Grant::decode(&net_raw(net::GRANT, &listen)).is_ok());
+    assert!(Grant::decode(&net_raw(net::GRANT, &configure_net0)).is_ok());
+    for tag in [0u8, 3, 255] {
+        for body in [&listen, &configure_net0] {
+            let mut b = body.clone();
+            b[0] = tag;
+            assert_eq!(
+                Grant::decode(&net_raw(net::GRANT, &b)),
+                Err(BAD_MESSAGE),
+                "Action tag {tag}"
+            );
+        }
+    }
+    for tag in 0..=255u8 {
+        let mut body = vec![4];
+        body.extend_from_slice(b"net0");
+        body.push(tag);
+        // Dhcp, Up and Down end here.
+        assert_eq!(
+            Configure::decode(&net_raw(net::CONFIGURE, &body)).is_ok(),
+            matches!(tag, 1 | 3 | 4),
+            "Setting tag {tag}"
+        );
+    }
+    let mut stat = vec![4];
+    stat.extend_from_slice(b"net0");
+    stat.extend_from_slice(&[2, 10, 0, 2, 15, 24, 0, 0]);
+    assert!(Configure::decode(&net_raw(net::CONFIGURE, &stat)).is_ok());
+    // A bool that is neither 0 nor 1 (an option's presence byte) is refused.
+    let mut bad_bool = stat.clone();
+    bad_bool[11] = 2;
+    assert_eq!(
+        Configure::decode(&net_raw(net::CONFIGURE, &bad_bool)),
+        Err(BAD_MESSAGE)
+    );
+}
+
+/// The net ordinals are distinct and all in the 0x17xx block, and no other module's ordinal is
+/// in that block: a representative ordinal of every module, and every hex literal in the
+/// crate's other sources (every literal ordinal is one, whatever the macro that takes it).
+#[test]
+fn net_ordinals_are_unique() {
+    use crate::net;
+    let ours = [
+        net::SOCKET,
+        net::STATUS,
+        net::CONNECT,
+        net::BIND,
+        net::LISTEN,
+        net::ACCEPT,
+        net::SEND_TO,
+        net::ECHO,
+        net::LOCAL_ADDR,
+        net::PEER_ADDR,
+        net::SET_OPTION,
+        net::SHUTDOWN,
+        net::RECEIVED,
+        net::ECHO_REPLY,
+        net::ERROR,
+        net::CONNECTED,
+        net::GRANT,
+        net::CONFIGURE,
+        net::SOCKETS,
+    ];
+    let block = 0x1700..0x1800;
+    for (i, a) in ours.iter().enumerate() {
+        assert!(block.contains(a), "{a:#x}");
+        for b in &ours[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    let others = [
+        crate::accounts::LOOKUP_NAME,
+        crate::accounts::CREATE_FIRST_ADMIN,
+        crate::app::CONTEXT,
+        crate::app::COMPLETE,
+        crate::block::GET_INFO,
+        crate::block::FLUSH,
+        crate::ctl::INTERRUPT,
+        crate::device::DEVICE_INFO,
+        crate::devices::GRANT,
+        crate::dir::OPEN,
+        crate::dir::ON_OPEN,
+        crate::echo::ECHO,
+        crate::file::SET_TIMES,
+        crate::homes::MAKE_HOME,
+        crate::homes::PROVISION,
+        crate::input::EVENTS,
+        crate::keeper::HOW_MUCH,
+        crate::kura::MANAGE,
+        crate::kura::VERSIONS,
+        crate::kura::rescue::STATUS,
+        crate::lifecycle::STOP,
+        crate::log::PANIC_REPORT,
+        crate::netdev::GET_INFO,
+        crate::netdev::LINK,
+        crate::power::SCHEDULE,
+        crate::privilege::PROCESSES,
+        crate::rescue::BOOT,
+        crate::rtc::GET_TIME,
+        crate::scanout::SET_MODE,
+        crate::scanout::DISABLE,
+        crate::screen::ATTACH,
+        crate::screen::NOTICE,
+        crate::sessions::END_SESSIONS_OF_UID,
+        crate::storage::OPEN_STORAGE,
+        crate::storage::OPEN_LIMITED,
+        crate::term::OPEN_JOB,
+        crate::term::RETICKET,
+    ];
+    for o in others {
+        assert!(!block.contains(&o), "{o:#x}");
+    }
+    fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs")
+                || path.ends_with("src/net.rs")
+                || path.ends_with("src/tests.rs")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                let mut rest = line;
+                while let Some(i) = rest.find("0x") {
+                    let hex: String = rest[i + 2..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_hexdigit() || *c == '_')
+                        .filter(|c| *c != '_')
+                        .collect();
+                    if u64::from_str_radix(&hex, 16).is_ok_and(|v| (0x1700..0x1800).contains(&v))
+                    {
+                        found.push(format!("{}: {line}", path.display()));
+                    }
+                    rest = &rest[i + 2..];
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut found,
+    );
+    assert!(found.is_empty(), "{found:?}");
+}

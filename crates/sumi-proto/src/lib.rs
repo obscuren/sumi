@@ -41,6 +41,7 @@ pub mod input;
 pub mod keeper;
 pub mod lifecycle;
 pub mod log;
+pub mod net;
 pub mod netdev;
 pub mod path;
 pub mod power;
