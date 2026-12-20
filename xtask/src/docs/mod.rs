@@ -1,5 +1,9 @@
 //! Documentation inventory. All commands use the same repository-relative identities.
+mod build;
 mod history;
+mod legacy;
+mod markdown;
+mod navigation;
 mod schema;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +45,7 @@ impl Key {
 
 #[derive(Debug)]
 struct Page {
+    title: String,
     key: Key,
     order: u64,
     status: String,
@@ -66,8 +71,6 @@ struct Inventory {
 
 #[cfg(test)]
 mod tests;
-
-mod legacy;
 
 use schema::slug;
 
@@ -258,32 +261,58 @@ impl Inventory {
                     excluded += 1;
                 }
             }
-            out.push_str(&format!("{audience}: {} required, {verified} verified, {pending} pending, {missing} missing, {excluded} inapplicable\n",verified+pending+missing));
+            let total = verified + pending + missing;
+            out.push_str(&format!(
+                "{audience}: {total} required, {verified} verified, {pending} pending, \
+                 {missing} missing, {excluded} inapplicable\n"
+            ));
         }
         Ok(out)
     }
 }
+
+const USAGE: &str = "usage: cargo xtask docs <check|coverage [subsystem]|missing|stale|affected --base REV|generate|build>";
 
 pub(super) fn run(root: &Path, args: &[String]) -> Result<String, String> {
     let inv = Inventory::load(root)?;
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["affected", "--base", base] => history::affected(root, base, &inv.pages),
-        ["missing"] => Ok(inv.required.iter()
+        ["missing"] => Ok(inv
+            .required
+            .iter()
             .filter(|k| !inv.pages.contains_key(k))
             .map(|k| {
-                let kind = if inv.legacy.contains(k) { "legacy" } else { "new" };
+                let kind = if inv.legacy.contains(k) {
+                    "legacy"
+                } else {
+                    "new"
+                };
                 format!("{kind} {k}\n")
-            }).collect()),
-        ["stale"] => Ok(history::stale(root, &inv.pages).into_iter()
-            .map(|(k,why)| format!("{k}: {why}\n")).collect()),
+            })
+            .collect()),
+        ["stale"] => Ok(history::stale(root, &inv.pages)
+            .into_iter()
+            .map(|(k, why)| format!("{k}: {why}\n"))
+            .collect()),
         ["coverage"] | ["coverage", _] => {
-            inv.coverage(args.get(1).copied(), &history::stale(root,&inv.pages))
+            inv.coverage(args.get(1).copied(), &history::stale(root, &inv.pages))
         }
-        ["check"] => {
+        ["generate"] => {
+            navigation::refresh(root, &inv, true)?;
+            Ok("Subsystem navigation refreshed.\n".into())
+        }
+        ["check"] | ["build"] => {
             inv.check(root, &history::stale(root, &inv.pages))?;
-            Ok(format!("documentation checked, {} legacy gaps (see coverage)\n", inv.legacy.len()))
+            build::validate(root, &inv)?;
+            if args[0] == "build" {
+                return build::build(root, &inv);
+            }
+            Ok(format!(
+                "documentation checked, {} legacy gaps (see coverage)\n",
+                inv.legacy.len()
+            ))
         }
-        _ => Err("usage: cargo xtask docs <check|coverage [subsystem]|missing|stale|affected --base REV>".into()),
+        _ => Err(USAGE.into()),
     }
 }

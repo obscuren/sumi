@@ -89,11 +89,89 @@ fn invalid_front_matter_is_path_specific_for_all_reports() {
         "---\ninvalid: [\n---",
     )
     .unwrap();
-    for cmd in ["coverage", "missing", "stale", "check", "affected"] {
+    for cmd in [
+        "coverage", "missing", "stale", "check", "affected", "generate", "build",
+    ] {
         assert!(
             cli(root, &[cmd])
                 .unwrap_err()
                 .contains("docs/users/store/copy.md")
         );
+    }
+}
+
+fn complete() -> TempDir {
+    let dir = fixture();
+    let root = dir.path();
+    history::repository(root, &[("source", "a")]);
+    let rev = history::git(root, &["rev-parse", "HEAD"]).unwrap();
+    let rev = rev.trim();
+    let mut library = String::from("# Library\n\n[Store](subsystems/store/README.md)\n\n");
+    fs::write(
+        root.join("docs/subsystems/store/README.md"),
+        "# Store\n\nAn introduction.\n",
+    )
+    .unwrap();
+    for a in AUDIENCES {
+        library.push_str(&format!("[{a}]({a}/README.md)\n\n"));
+        let publication = root.join("docs").join(a);
+        fs::create_dir(publication.join("store")).unwrap();
+        fs::write(
+            publication.join("README.md"),
+            "# Index\n\n[Copy](store/copy.md)\n",
+        )
+        .unwrap();
+        fs::write(publication.join("store/copy.md"),format!(
+            "---\ntitle: Copy\ndescription: Copy a document\naudience: {a}\nsubsystem: store\ntopic: copy\nstatus: current\norder: 1\nverified_at: '{rev}'\nsources: [source]\n---\n# Copy\n\nRead a file.\n"
+        )).unwrap();
+    }
+    fs::write(root.join("docs/README.md"), library).unwrap();
+    dir
+}
+
+#[test]
+fn complete_library_and_source_change() {
+    let dir = complete();
+    let root = dir.path();
+    cli(root, &["generate"]).unwrap();
+    cli(root, &["check"]).unwrap();
+    assert_eq!(
+        cli(root, &["coverage"])
+            .unwrap()
+            .matches("1 verified")
+            .count(),
+        7
+    );
+    assert!(cli(root, &["missing"]).unwrap().is_empty());
+    assert!(cli(root, &["stale"]).unwrap().is_empty());
+    cli(root, &["build"]).unwrap();
+    fs::write(root.join("source"), "a\n").unwrap();
+    assert_eq!(
+        cli(root, &["affected", "--base", "HEAD"])
+            .unwrap()
+            .matches("affected source")
+            .count(),
+        7
+    );
+    assert_eq!(cli(root, &["stale"]).unwrap().lines().count(), 7);
+    assert!(cli(root, &["check"]).unwrap_err().contains("pending"));
+    assert!(cli(root, &["build"]).is_err());
+}
+
+#[test]
+fn both_routes_required() {
+    let dir = complete();
+    let root = dir.path();
+    cli(root, &["generate"]).unwrap();
+    for path in [
+        "docs/README.md",
+        "docs/users/README.md",
+        "docs/subsystems/store/README.md",
+    ] {
+        let file = root.join(path);
+        let text = read(&file).unwrap();
+        fs::write(&file, "# No route\n").unwrap();
+        assert!(cli(root, &["check"]).is_err(), "{path}");
+        fs::write(&file, text).unwrap();
     }
 }

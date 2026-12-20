@@ -57,5 +57,8 @@ sumi-install = { path = "../crates/sumi-install" }
 yaml_serde = "=0.10.7"
 serde = { version = "1", features = ["derive"] }
 
-[dev-dependencies]
+pulldown-cmark = { version = "=0.13.4", default-features = false }
+percent-encoding = "2"
+quick-xml = "=0.41.0"
+syn = { version = "2", features = ["full"] }
 tempfile = "3"

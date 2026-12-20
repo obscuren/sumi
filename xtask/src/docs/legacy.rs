@@ -61,15 +61,11 @@ pub(super) fn load(root: &Path) -> Result<(BTreeSet<Key>, BTreeSet<Key>), String
     let (revision, keys) = parse(&read(&path)?)?;
     // In a checkout prevent the working copy from widening the reviewed baseline.
     // An exported source tree has no HEAD to compare against.
-    if root.join(".git").exists() {
-        let old = std::process::Command::new("git")
-            .current_dir(root)
-            .args(["show", &format!("HEAD:{FILE}")])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if old.status.success() {
-            let (before, allowed) =
-                parse(std::str::from_utf8(&old.stdout).map_err(|e| e.to_string())?)?;
+    if root.join(".git").try_exists().map_err(|e| e.to_string())? {
+        // Only a successful tree lookup with no entry proves first adoption.
+        if !history::git(root, &["ls-tree", "--name-only", "HEAD", "--", FILE])?.is_empty() {
+            let old = history::git(root, &["show", &format!("HEAD:{FILE}")])?;
+            let (before, allowed) = parse(&old)?;
             if before != revision || !keys.is_subset(&allowed) {
                 return Err(format!(
                     "{FILE}: cannot change adoption revision or add legacy debt"
@@ -80,4 +76,65 @@ pub(super) fn load(root: &Path) -> Result<(BTreeSet<Key>, BTreeSet<Key>), String
         }
     }
     Ok((keys, BTreeSet::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_head_is_not_first_adoption() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("docs/inventory")).unwrap();
+        fs::write(
+            root.join(FILE),
+            format!("revision='{}'\n[owners]", "a".repeat(40)),
+        )
+        .unwrap();
+        history::git(root, &["init", "-q"]).unwrap();
+        assert!(load(root).is_err());
+        history::repository(root, &[("other", "a")]);
+        assert!(load(root).is_ok());
+    }
+
+    #[test]
+    fn reviewed_gaps_can_only_retire_into_manifest_obligations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let header = format!("revision='{}'\n[owners]\n", "a".repeat(40));
+        let baseline = format!(
+            "{header}[owners.store]\nname='Store'\nsources=['src/']\n[owners.store.documentation]\nusers=['copy']"
+        );
+        history::repository(root, &[(FILE, &baseline)]);
+        assert_eq!(load(root).unwrap().0.len(), 1);
+        fs::write(
+            root.join(FILE),
+            baseline.replace("'copy'", "'copy','extra'"),
+        )
+        .unwrap();
+        assert!(load(root).unwrap_err().contains("add legacy debt"));
+        fs::write(root.join(FILE), header).unwrap();
+        for audience in AUDIENCES {
+            fs::create_dir_all(root.join("docs").join(audience)).unwrap();
+        }
+        assert!(Inventory::load(root).err().unwrap().contains("retired gap"));
+        let path = root.join("docs/subsystems/store");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("subsystem.toml"),
+            format!(
+                "[subsystem]\nid='store'\nname='Store'\ndescription='Storage'\n[documentation]\n{}",
+                AUDIENCES.map(|a| format!("{a}=['copy']\n")).concat()
+            ),
+        )
+        .unwrap();
+        let inv = Inventory::load(root).unwrap();
+        assert!(inv.legacy.is_empty());
+        assert!(
+            inv.required
+                .iter()
+                .any(|k| k.to_string() == "store/users/copy")
+        );
+    }
 }

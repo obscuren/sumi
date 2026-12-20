@@ -178,7 +178,7 @@ fn parse_page(input: &str, path: &Path) -> Result<Page, String> {
             .map(str::to_owned)
             .ok_or_else(|| format!("expected nonempty string {key}"))
     };
-    field("title")?;
+    let title = field("title")?;
     field("description")?;
     let audience = field("audience")?;
     let subsystem = field("subsystem")?;
@@ -233,6 +233,7 @@ fn parse_page(input: &str, path: &Path) -> Result<Page, String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Page {
+        title,
         key: Key {
             subsystem,
             audience,

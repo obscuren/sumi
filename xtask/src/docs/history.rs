@@ -18,7 +18,7 @@ fn command(root: &Path) -> Command {
     cmd
 }
 
-fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+pub(super) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let out = command(root)
         .args(args)
         .output()
@@ -123,48 +123,41 @@ pub(super) fn stale(root: &Path, pages: &BTreeMap<Key, Page>) -> BTreeMap<Key, S
 }
 
 #[cfg(test)]
+pub(super) fn repository(root: &Path, files: &[(&str, &str)]) {
+    use std::{io::Write, process::Stdio};
+    git(root, &["init", "-q"]).unwrap();
+    let mut import = command(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = import.stdin.take().unwrap();
+    writeln!(input,"commit refs/heads/base\ncommitter Test <test@example.invalid> 1700000000 +0000\ndata 4\nbase").unwrap();
+    for (name, data) in files {
+        writeln!(input, "M 100644 inline {name}\ndata {}\n{data}", data.len()).unwrap();
+    }
+    writeln!(input, "\ndone").unwrap();
+    drop(input);
+    assert!(import.wait().unwrap().success());
+    git(root, &["checkout", "-q", "base"]).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io::Write, process::Stdio};
+    use std::fs;
 
     fn fixture() -> (tempfile::TempDir, BTreeMap<Key, Page>) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        git(root, &["init", "-q"]).unwrap();
-        let mut import = command(root)
-            .args(["fast-import", "--quiet"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        import
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(
-                b"commit refs/heads/base
-committer Test <test@example.invalid> 1700000000 +0000
-data 4
-base
-M 100644 inline exact
-data 1
-a
-M 100644 inline src/file
-data 1
-b
-M 100644 inline removed
-data 1
-c
-\ndone\n",
-            )
-            .unwrap();
-        assert!(import.wait().unwrap().success());
-        git(root, &["checkout", "-q", "base"]).unwrap();
+        repository(root, &[("exact", "a"), ("src/file", "b"), ("removed", "c")]);
         let key = Key {
             subsystem: "demo".into(),
             audience: "users".into(),
             topic: "start".into(),
         };
         let page = Page {
+            title: "Test".into(),
             key: key.clone(),
             order: 1,
             status: "current".into(),
