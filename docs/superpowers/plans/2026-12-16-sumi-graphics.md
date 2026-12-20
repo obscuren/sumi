@@ -1,6 +1,6 @@
 # Sumi graphics subsystem · implementation and acceptance plan
 
-**18 December 2026 · Stage 1 merged · Stage 1.5 in progress · Stage 2 deferred**
+**20 December 2026 · Stages 1 and 1.5 merged · VirtIO with the cursor plane is the default · Stage 2 deferred**
 
 Baseline `codex/virtio-gpu-2d` at `51316725`, one commit above the ARM64/HVF integration at `ca0aeabc`. Checkmarks record completed work. Partial items stay open. The two stages have separate acceptance criteria.
 
@@ -10,7 +10,7 @@ Baseline `codex/virtio-gpu-2d` at `51316725`, one commit above the ARM64/HVF int
 | **1.5. Integration and presentation performance** | A hardware cursor plane, a leaner presentation pipeline and better damage scheduling on the same drivers, then qualification and a default decision. | [Stage 1.5](#stage-15) gates pass on the integrated desktop. Defaults change only on like-for-like evidence. |
 | **2. Mesa and Vulkan, deferred** | Native rendering on one physical GPU, Sumi window-system integration, accelerated applications and composition, with software recovery. | Real board tests prove device execution, safe sharing, correct presentation, recovery and sustained performance against a reference on the same board. Virtual acceleration has its own results. |
 
-The [display architecture](../../virtio-gpu.md#stage-1-architecture) now includes leased images, asynchronous private uploads, direct transfers, protected transitions and driver recovery. The [evidence ledger](../../graphics-stage1.md) distinguishes implementation checkpoints from final qualification. Keep the existing automatic selection until the cursor-only regression is resolved.
+The [display architecture](../../virtio-gpu.md#stage-1-architecture) now includes leased images, asynchronous private uploads, direct transfers, protected transitions and driver recovery. The [evidence ledger](../../graphics-stage1.md) distinguishes implementation checkpoints from final qualification. The automatic selection stayed on VGA and Bochs until Stage 1.5 removed the cursor-only regression; since 1.5.5 it is VirtIO with the cursor plane.
 
 Stage 2 has its own prerequisites, hardware decision and authorization. Stage 1 can ship independently and remains the recovery and compatibility path after Stage 2.
 
@@ -111,7 +111,7 @@ Current tests found a faster raw VirtIO full-frame fill on ARM TCG and slower sm
 | Register and retire image | Descriptor plus backing handle(s) → opaque slot ID | Import once per generation. Refuse an in-use retirement or defer it until release. Registration never grants scanout control. |
 | Submit | Slot, epoch, submission, damage and optional readiness point → accepted or refused | Reserve completion capacity before accepting. A refusal consumes no credit or ownership. A queued channel write alone does not grant permission to reuse a slot. |
 | Outcome and release | Submission, generation and result, plus separate release of the slot | Exactly one terminal outcome and one safe release per accepted operation while connected. Allow either to arrive first. On disconnect resolve local waiters as lost and independently retire device references. |
-| Cursor and disable | Optional image, hotspot, position and visibility, or output disable | Advertise hardware limits. Hide and retire previous resources on loss or epoch change. Keep the software pointer as the default. |
+| Cursor and disable | Optional image, hotspot, position and visibility, or output disable | Advertise hardware limits. Hide and retire previous resources on loss or epoch change. Keep the software pointer as the fallback; since 1.5.5 the plane is the VirtIO default and `SUMI_CURSOR=software` keeps the software pointer. |
 
 **Image descriptor.** Include logical extent, named pixel format and byte order, alpha convention, color space, usage flags, storage layout or modifier, backing length, and one to four planes with backing index, offset and pitch **in bytes**. Separate logical crop from allocation extent. Carry CPU access and coherency requirements with the allocation. Use checked 64-bit arithmetic for sizes and offsets, then checked narrowing at an ABI boundary. For linear planes validate row size, alignment, last touched byte, full pitched allocation where required, plane overlap and crop. A tiled layout needs a backend-specific validator. Reject unsupported layouts as a unit. Follow the [pixel buffer exchange rules](https://docs.kernel.org/userspace-api/dma-buf-alloc-exchange.html) for negotiating compatible formats and modifiers.
 
@@ -218,7 +218,7 @@ Use a generation-scoped timeline with nonzero, increasing point values. In Stage
 
 **Areas** · `user-std/dispd/src/program/output{.rs,/check.rs}`, `user/virtio-gpu`, existing `devd` restart and shutdown hooks, `xtask/src/{gpu/check,desktop,shutdown}.rs`. Check the existing [DMA teardown](../../../kernel/src/object/dma.rs) and [ARM ITS](../../../kernel/src/arch/aarch64/its.rs) whenever changing device lifetime.
 
-- [x] Keep `auto` on the current defaults. Preserve explicit `virtio`, `bochs` and x86 `vga`, fail unsupported configurations before touching a personal disk, and report initialization errors explicitly. Keep the kernel's independent early and panic display, exclusive claim and separate VirtIO boot head. Add no graphics-server dependency to panic handling.
+- [x] Keep `auto` on the current defaults (Stage 1; switched to VirtIO in 1.5.5). Preserve explicit `virtio`, `bochs` and x86 `vga`, fail unsupported configurations before touching a personal disk, and report initialization errors explicitly. Keep the kernel's independent early and panic display, exclusive claim and separate VirtIO boot head. Add no graphics-server dependency to panic handling.
 - [x] Model a mode change as prepare, validate, freeze admissions, drain or cancel, activate, publish fresh generation, fully repaint, then retire the previous pool. Reject stale configuration acknowledgements. Preserve or restore the old configuration on allocation, pin or commit failure. If memory prevents two pools coexisting, blank privately, safely retire the old pool and rebuild with a tested rollback path.
 - [x] Support end-to-end reconfiguration in the disposable desktop fixture with a new attachment, renegotiated image count and pitch, bounded geometry, corrected pointer bounds and a new full frame. Exercise 1280×800, 640×480 and restoration, plus the 1920×1200 padded case. If the desktop cannot fit a requested mode, refuse it cleanly and test the smaller mode at the driver boundary. Legacy fixed-mode displays advertise their single mode. No new settings UI.
 - [x] Separate virtual host-resize notification from authority to change the desktop mode. Reassert the current mode when required. For hardware adapters reserve output IDs, connection generation, refresh rate, optional plane capabilities and a test-only configuration operation. A fake second output must exercise hot-unplug and stale-event handling without changing desktop layout policy.
@@ -252,7 +252,7 @@ cargo xtask test --all-arch --jobs 1
 
 | Target | Explicit selections | Also verify |
 | --- | --- | --- |
-| x86_64 Q35 TCG | `vga`, `bochs`, `virtio` | `auto` and omitted select the original default |
+| x86_64 Q35 TCG | `vga`, `bochs`, `virtio` | `auto` and omitted select VirtIO with the cursor plane (since 1.5.5; VGA before) |
 | aarch64 virt TCG | `bochs`, `virtio` | Force `SUMI_ARM_ACCEL=tcg`. Reject VGA. |
 | aarch64 virt HVF | `bochs`, `virtio` | Force `SUMI_ARM_ACCEL=hvf` on compatible Apple hardware and verify actual acceleration. No silent TCG pass. |
 
@@ -297,7 +297,7 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 
 - [x] Measure the integrated desktop afresh on the Stage 1 merge. Use the existing F8/F9 bench and the 1,000-completion F11 mixed workload on ARM HVF with VirtIO, VirtIO with the cursor plane and Bochs.
 - [x] Split each completion into IPC, scheduling, composition, submission, device and completion time where the clocks allow it. Report CPU per completion and latency distributions (p50, p95, p99, maximum, samples over 16.67 ms). The traced stage split covers sampled frames only, and on those frames diagnostic logging inflates the return stages. 1.5.3 corrects the tracing before it relies on those stages.
-- [x] Repeat the like-for-like series on the final candidate of each later step, with foreign emulator counts recorded. Each step's series records its counts; the closing series on the final Stage 1.5 tree ran with no other emulator ([1.5.5](../../graphics-stage1.md#qualification-155)).
+- [x] Repeat the like-for-like series on the final candidate of each later step, with foreign emulator counts recorded. Each step's series records its counts; the closing series on the final Stage 1.5 code ran with no other emulator ([1.5.5](../../graphics-stage1.md#qualification-155)).
 
 ### 1.5.2 Hardware cursor
 
@@ -313,7 +313,7 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 - [x] Send sparse damage as two rectangles (`Pair`) on every VirtIO direct frame, with or without the plane, so two distant changes do not transfer their bounding box. This is an early part of 1.5.4.
 - [x] Keep the interface device-neutral (position, hotspot, a 64×64 BGRA image, hide) so a physical display controller's cursor plane can implement it.
 
-**Gate** · Host tests cover negotiation in both directions, credit misuse, stale epochs, refusals and fallback. Guest cursor and fallback fixtures pass on x86 TCG, ARM TCG and ARM HVF, with the recovery, fault, power, login and compact profiles rerun on the final tree. Recorded result: the plane is faster on mixed work, but Bochs still wins pointer-only updates, so the plane stays opt-in (`SUMI_CURSOR=hardware` with `--gpu virtio`).
+**Gate** · Host tests cover negotiation in both directions, credit misuse, stale epochs, refusals and fallback. Guest cursor and fallback fixtures pass on x86 TCG, ARM TCG and ARM HVF, with the recovery, fault, power, login and compact profiles rerun on the final tree. Recorded result: the plane is faster on mixed work, but Bochs still wins pointer-only updates, so the plane stayed opt-in (`SUMI_CURSOR=hardware` with `--gpu virtio`) until the 1.5.5 switch.
 
 ### 1.5.3 Presentation pipeline optimization
 
@@ -330,7 +330,8 @@ Run timing comparisons serially. Other sessions on the same Mac also boot guests
 
 - [x] Run the qualification matrix: ARM64 HVF (VirtIO, Bochs), ARM64 TCG (VirtIO, Bochs) and x86_64 TCG (VirtIO, Bochs, VGA). Cover both resolutions, the 8 GiB double-buffered desktop and the 512 MiB regression profile, device failure, recovery, Doom and ordinary applications. 98 of 99 functional runs passed on `385a3053`; the failure was an x86 time-zone check in `fude-tools`, unrelated to graphics. The 39 timing runs ran with no other emulator ([results](../../graphics-stage1.md#qualification-155)).
 - [x] Decide the defaults from like-for-like results. Record the decision and its evidence. Without a clear win, keep the current automatic selection and the opt-in cursor plane. VirtIO with the cursor plane won clearly on every guest: about two to three and a half times the mixed work of the legacy display, about a third to two thirds of the CPU per completion and no mixed-work completion over 16.67 ms. The owner chose on 19 December 2026 to switch the defaults in a separate change.
-- [ ] Make `--gpu auto` and an omitted option select VirtIO with the cursor plane on ARM and x86, in its own change after Stage 1.5 merges, and make `SUMI_CURSOR=auto` choose the plane with VirtIO. Update the selection table and tests, the Stage 1 contract row that keeps the software pointer as the default and the matrix row for `auto` and an omitted option, check that the QEMU frontends in use draw the cursor sprite, rerun the affected matrix rows and tell the other sessions, whose guest runs move to two QEMU consoles.
+- [x] Make `--gpu auto` and an omitted option select VirtIO with the cursor plane on ARM and x86, in its own change after Stage 1.5 merges, and make `SUMI_CURSOR=auto` choose the plane with VirtIO. Update the selection table and tests, the Stage 1 contract row that keeps the software pointer as the default and the matrix row for `auto` and an omitted option, check that the QEMU frontends in use draw the cursor sprite, and rerun the affected matrix rows. Done after the merge at `a2a56e38`. The first pass failed the x86 login and `desk-hd` boots under VirtIO for lack of memory, so commit `9b84a403` first returns Limine's bootloader-reclaimable memory, and commit `886d453c` keeps the 8 GiB boot's device memory above 4 GiB after that return. On that base with the switch, all 40 guest runs passed on QEMU 11.1.4, each started with no other emulator running: the x86 suite, the ARM suite under TCG, the ARM boot suite and 37 desktop rows, and the four applications and editor rows also passed with the fix alone on the old defaults. The VNC cursor channel carries the sprite, and on 20 December 2026 the owner saw the arrow follow the mouse in the Cocoa window of an interactive ARM HVF `cargo xtask desktop` on the new default ([details](../../graphics-stage1.md#default-switch-155)).
+- [ ] Tell the other sessions, whose guest runs move to two QEMU consoles, once the switch is on `main`: `--gpu bochs`, `--gpu vga` on x86 or `SUMI_CURSOR=software` keep the old behaviour.
 
 ## Stage 2
 

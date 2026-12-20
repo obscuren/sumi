@@ -1,26 +1,32 @@
 # VirtIO GPU 2D
 
-Use `cargo xtask --gpu virtio` for the native guest. Add `--arch x86_64`
+`cargo xtask` starts the native guest with VirtIO. Add `--arch x86_64`
 or `--arch aarch64` to choose another guest. This uses the usual interactive
 [desktop disk and account configuration](desktop.md). For disposable boots
 use the checks below. Changing the display does not select a different disk.
 
 | Option | ARM virt | x86 Q35 |
 | --- | --- | --- |
-| `--gpu auto` or omitted | Bochs | QEMU default VGA |
+| `--gpu auto` or omitted | VirtIO with Bochs for boot | VirtIO with VGA for boot |
+| `--gpu virtio` | VirtIO with Bochs for boot | VirtIO with VGA for boot |
 | `--gpu bochs` | Bochs | Bochs |
 | `--gpu vga` | Rejected | Standard VGA |
-| `--gpu virtio` | VirtIO with Bochs for boot | VirtIO with VGA for boot |
 
-In the Stage 1.5.5 qualification VirtIO with the cursor plane did two to
-three and a half times the mixed work of Bochs and VGA, at lower CPU, on
-every guest ([results](graphics-stage1.md#qualification-155)). The
-automatic selection will switch to it in a later change. Until then add
-`--gpu virtio` and `SUMI_CURSOR=hardware` to use it.
+With VirtIO the [cursor plane](#cursor-plane) is on unless
+`SUMI_CURSOR=software` is set. In the Stage 1.5.5 qualification VirtIO
+with the cursor plane did two to three and a half times the mixed work
+of Bochs and VGA, at lower CPU, on every guest
+([results](graphics-stage1.md#qualification-155)), so it became the
+automatic selection. Select `--gpu bochs`, or `--gpu vga` on x86, for a
+single legacy display.
 
-The QEMU device list is checked before interactive launch with an explicit
-selection. A missing GPU, failed bind or unsupported pixel layout at startup
-is an error. For a runtime driver loss, look for `using boot display` and
+The QEMU device list is checked before `run`, `gpu-check`, `desktop`,
+`applications-check`, `editor-check`, `desktop-power`,
+`desktop-pressure`, `screenshot` and `cargo sumi run`. Other guest
+launches, such as `test`, start QEMU with the same devices unchecked, so
+a missing device fails there when QEMU starts. A missing GPU, failed
+bind or unsupported pixel layout at startup is an error. For a runtime
+driver loss, look for `using boot display` and
 `GPU reopened, restoring scanout` on serial.
 
 ## Two displays with VirtIO
@@ -71,9 +77,10 @@ unchanged. A hung physical head cannot be guaranteed to erase its pixels.
   the current logical mode. A production desktop keeps its boot dimensions.
   There is no live desktop relayout or multi-monitor compositor.
 * The cursor queue accepts a 64×64 BGRA image, hotspot, moves and hide.
-  Hiding releases the image. Upload again to show it. By default the
-  desktop draws its software pointer on all backends. The opt-in
-  [cursor plane](#cursor-plane) moves the pointer to this queue on VirtIO.
+  Hiding releases the image. Upload again to show it. The desktop draws
+  its software pointer on Bochs and VGA, and on VirtIO built with
+  `SUMI_CURSOR=software`; otherwise the [cursor plane](#cursor-plane)
+  moves the pointer to this queue.
   All rendering is on the CPU.
 
 ## Stage 1 architecture
@@ -176,13 +183,18 @@ cover both response orders and blocked channels.
 
 ### Cursor plane
 
-Stage 1.5 adds an optional hardware pointer. It is off unless the
-disposable or interactive image is built with `SUMI_CURSOR=hardware` and
-`--gpu virtio`. The build then starts `dispd` with `cursor-plane`. `SUMI_CURSOR=hardware`
-with any other GPU, or an unknown value, is refused before boot. `auto`
-and `software` keep the software pointer. A working cursor queue does not prove that the local
-QEMU frontend draws the sprite, so a change of default must check the
-frontends people use.
+Stage 1.5 adds a hardware pointer. Every VirtIO image (`--gpu auto`,
+omitted or `virtio`) starts `dispd` with `cursor-plane` unless it is
+built with `SUMI_CURSOR=software`, which keeps the software pointer.
+`SUMI_CURSOR=auto` or unset selects the plane with VirtIO and the
+software pointer with Bochs or VGA. `SUMI_CURSOR=hardware` with Bochs or
+VGA, or an unknown value, is refused before boot. A working cursor queue
+does not prove that the local QEMU frontend draws the sprite. The
+VNC frontend that the guest checks use receives it: the cursor
+fixtures below read the arrow from QEMU's VNC cursor channel. QEMU
+11.1.4's Cocoa window draws it as well: on 20 December 2026 the owner
+moved the mouse over an interactive `cargo xtask desktop --arch aarch64`
+(ARM HVF, new default) and saw the arrow follow it.
 
 * **Negotiation.** `dispd` offers [seat v4](../crates/sumi-proto/src/window/seat.rs)
   with the pointer feature only with the profile flag and a live driver
@@ -312,6 +324,9 @@ predates Stage 1.
 
 The following opt-in workloads use only the empty, headless test seat.
 They leave interactive and standard walkthrough behaviour unchanged.
+Since 1.5.5 `--gpu virtio` also brings the cursor plane; the Stage 1
+figures were taken with the software pointer, which
+`SUMI_CURSOR=software` restores.
 
 ```sh
 export SUMI_ARM_ACCEL=hvf

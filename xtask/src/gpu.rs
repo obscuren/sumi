@@ -78,17 +78,23 @@ pub fn checking() -> bool {
     profile().check
 }
 
-// A functioning cursor queue does not prove that the local display
-// frontend renders sprites. Keep auto conservative until it does.
+// Called with the resolved GPU. With VirtIO, auto (or unset) selects the
+// cursor plane; software keeps the pointer in the frames.
 fn cursor_requested(gpu: Gpu, value: Option<&str>, case: Option<&str>) -> Result<bool, String> {
+    let virtio = gpu == Gpu::Virtio;
     let hardware = match value {
-        None | Some("auto" | "software") => false,
-        Some("hardware") if gpu == Gpu::Virtio => true,
-        Some("hardware") => return Err("SUMI_CURSOR=hardware requires --gpu virtio".into()),
+        None | Some("auto") => virtio,
+        Some("software") => false,
+        Some("hardware") if virtio => true,
+        Some("hardware") => {
+            return Err("SUMI_CURSOR=hardware requires --gpu virtio or auto".into());
+        }
         Some(_) => return Err("SUMI_CURSOR expects auto, software or hardware".into()),
     };
     if matches!(case, Some("cursor" | "cursor-fallback")) && !hardware {
-        return Err("cursor checks require SUMI_CURSOR=hardware and --gpu virtio".into());
+        return Err(
+            "cursor checks require the cursor plane: VirtIO without SUMI_CURSOR=software".into(),
+        );
     }
     Ok(hardware)
 }
@@ -96,39 +102,42 @@ pub fn cursor_plane() -> bool {
     profile().cursor
 }
 
-pub fn select(gpu: Gpu, selected: Option<Guest>, args: &[String]) -> Result<(), String> {
-    if gpu != Gpu::Auto {
-        let guest = match selected {
-            Some(g) => g,
-            None => Guest::native()?,
-        };
-        let needs_arm = match args.first().map(String::as_str) {
-            Some("hvf-check" | "kura-exchange" | "boot-check") => true,
-            Some("test") => args.iter().any(|a| a == "--all-arch"),
-            _ => false,
-        };
-        if gpu == Gpu::Vga && (guest == Guest::Arm || needs_arm) {
-            return Err(
-                "--gpu vga requires --arch x86_64. ARM virt supports bochs and virtio".into(),
-            );
-        }
-        // Fail before interactive startup or creation of a user disk.
-        // Building an image alone must not require a local QEMU install.
-        if args.first().is_some_and(|s| {
-            matches!(
-                s.as_str(),
-                "run"
-                    | "gpu-check"
-                    | "desktop"
-                    | "applications-check"
-                    | "editor-check"
-                    | "desktop-power"
-                    | "desktop-pressure"
-                    | "screenshot"
-            )
-        }) {
-            preflight(guest, gpu)?;
-        }
+// Since 1.5.5, auto and an omitted --gpu select VirtIO on both guests.
+// bochs and x86 vga stay available by name.
+fn resolve(gpu: Gpu) -> Gpu {
+    match gpu {
+        Gpu::Auto => Gpu::Virtio,
+        explicit => explicit,
+    }
+}
+
+pub fn select(requested: Gpu, selected: Option<Guest>, args: &[String]) -> Result<(), String> {
+    let gpu = resolve(requested);
+    let guest = || selected.map_or_else(Guest::native, Ok);
+    let needs_arm = match args.first().map(String::as_str) {
+        Some("hvf-check" | "kura-exchange" | "boot-check") => true,
+        Some("test") => args.iter().any(|a| a == "--all-arch"),
+        _ => false,
+    };
+    if gpu == Gpu::Vga && (needs_arm || guest()? == Guest::Arm) {
+        return Err("--gpu vga requires --arch x86_64. ARM virt supports bochs and virtio".into());
+    }
+    // Fail before interactive startup or creation of a user disk.
+    // Building an image alone must not require a local QEMU install.
+    if args.first().is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "run"
+                | "gpu-check"
+                | "desktop"
+                | "applications-check"
+                | "editor-check"
+                | "desktop-power"
+                | "desktop-pressure"
+                | "screenshot"
+        )
+    }) {
+        preflight(guest()?, gpu)?;
     }
     let stress = stress_for(args, std::env::var("SUMI_GRAPHICS_STRESS").ok());
     let cursor = std::env::var_os("SUMI_CURSOR");
@@ -186,9 +195,14 @@ fn preflight(guest: Guest, gpu: Gpu) -> Result<(), String> {
         let prefix = format!("name \"{name}\"");
         if !devices.lines().any(|line| line.starts_with(&prefix)) {
             return Err(format!(
-                "requested {gpu:?} display for {} requires {name}, missing in {}",
+                "requested {gpu:?} display for {} requires {name}, missing in {}{}",
                 guest.name(),
-                program.display()
+                program.display(),
+                if gpu == Gpu::Virtio {
+                    ". Select --gpu bochs (or vga on x86_64) for the legacy display"
+                } else {
+                    ""
+                }
             ));
         }
     }
@@ -203,9 +217,9 @@ pub fn devices(cmd: &mut Command, guest: Guest) {
     add_devices(cmd, guest, profile().gpu);
 }
 fn add_devices(cmd: &mut Command, guest: Guest, gpu: Gpu) {
+    let gpu = resolve(gpu);
     if guest == Guest::X86 {
         match gpu {
-            Gpu::Auto => return,
             Gpu::Vga => {
                 cmd.args(["-vga", "std"]);
                 return;
@@ -378,9 +392,18 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        assert_eq!(args(Guest::X86, Gpu::Auto), "");
+        // auto and an omitted option launch VirtIO with the legacy boot head.
+        assert_eq!(resolve(Gpu::Auto), Gpu::Virtio);
+        for gpu in [Gpu::Virtio, Gpu::Bochs, Gpu::Vga] {
+            assert_eq!(resolve(gpu), gpu);
+        }
+        assert_eq!(args(Guest::X86, Gpu::Auto), args(Guest::X86, Gpu::Virtio));
+        assert_eq!(args(Guest::Arm, Gpu::Auto), args(Guest::Arm, Gpu::Virtio));
         assert_eq!(args(Guest::X86, Gpu::Vga), "-vga std");
-        assert_eq!(args(Guest::Arm, Gpu::Auto), args(Guest::Arm, Gpu::Bochs));
+        assert_eq!(
+            args(Guest::Arm, Gpu::Bochs),
+            "-device bochs-display,id=bootdisplay,addr=0x1"
+        );
         assert!(args(Guest::X86, Gpu::Bochs).contains("bochs-display"));
         assert!(select(Gpu::Vga, Some(Guest::Arm), &[]).is_err());
         for (guest, boot) in [(Guest::X86, "VGA"), (Guest::Arm, "bochs-display")] {
@@ -391,17 +414,24 @@ mod tests {
         }
     }
     #[test]
-    fn cursor_plane_requires_opt_in_and_explicit_device() {
-        for gpu in [Gpu::Auto, Gpu::Vga, Gpu::Bochs, Gpu::Virtio] {
+    fn cursor_plane_follows_virtio_unless_software() {
+        // select passes the resolved GPU, so auto arrives as VirtIO.
+        let virtio = resolve(Gpu::Auto);
+        for mode in [None, Some("auto"), Some("hardware")] {
+            assert!(cursor_requested(virtio, mode, None).unwrap());
+            assert!(cursor_requested(virtio, mode, Some("cursor")).unwrap());
+        }
+        assert!(!cursor_requested(virtio, Some("software"), None).unwrap());
+        assert!(cursor_requested(virtio, Some("software"), Some("cursor-fallback")).is_err());
+        for gpu in [Gpu::Bochs, Gpu::Vga] {
             for mode in [None, Some("auto"), Some("software")] {
                 assert!(!cursor_requested(gpu, mode, None).unwrap());
                 assert!(cursor_requested(gpu, mode, Some("cursor")).is_err());
             }
+            assert!(cursor_requested(gpu, Some("hardware"), None).is_err());
+        }
+        for gpu in [Gpu::Virtio, Gpu::Bochs, Gpu::Vga] {
             assert!(cursor_requested(gpu, Some("hw"), None).is_err());
-            assert_eq!(
-                cursor_requested(gpu, Some("hardware"), Some("cursor-fallback")).ok(),
-                (gpu == Gpu::Virtio).then_some(true)
-            );
         }
         let conf = "[service dispd]\nargs = graphical\nns = /boot\n[service example]\nargs = foo\nns = /boot\n";
         let selected = configure_display(conf, true, false, None, true).unwrap();

@@ -9,12 +9,11 @@ for the 8 GiB desktop, compact regression and final release checks.
 ## Decision
 
 The [Stage 1.5.5 qualification](#qualification-155) found a clear win
-for VirtIO with the cursor plane on every guest, so the defaults are to
-change: `--gpu auto` or an omitted option is to select VirtIO with the
-cursor plane. That switch lands in a change of its own after Stage 1.5
-merges, with its own matrix run, because it moves every guest run to two QEMU consoles. Until then
-the existing automatic selection stays, and `--gpu virtio` with
-`SUMI_CURSOR=hardware` opts into the direct transfer path and the plane.
+for VirtIO with the cursor plane on every guest, so `--gpu auto` and an
+omitted option now select VirtIO with the cursor plane on ARM and x86.
+The switch landed in a change of its own after Stage 1.5 merged, with
+its own matrix run, because it moves every guest run to two QEMU
+consoles. `SUMI_CURSOR=software` keeps the software pointer with VirtIO.
 On ARM HVF the full desktop and moving surfaces benefited substantially
 from eliminating the intermediate seat copy. Cursor-only throughput and
 CPU cost had kept VirtIO from being the default until the
@@ -22,9 +21,10 @@ CPU cost had kept VirtIO from being the default until the
 Stage 1.5.3. Applications still draw on the CPU and submit retained
 content.
 
-An operator can select `--gpu bochs` on either architecture, `--gpu vga`
-on Q35 or omit the option. These routes use the same seat leases with
-bounded CPU copies. Switching display profiles leaves storage unchanged.
+An operator can select `--gpu bochs` on either architecture or
+`--gpu vga` on Q35 for a single legacy display. These routes use the
+same seat leases with bounded CPU copies. Switching display profiles
+leaves storage unchanged.
 No changes to kernel scheduling, virtual memory, driver privileges or
 the public application protocol were required.
 
@@ -277,10 +277,10 @@ CPU per completion fell by more than half in every series, and by about
 five sixths for VirtIO mixed work. The ordering of
 pointer-only updates changed: the plane now leads Bochs by about 23 %,
 where Bochs led by about 45 % before. Bochs mixed work no longer misses
-16.67 ms. These are ARM HVF results only. The defaults stay as they are
-until the qualification matrix of
+16.67 ms. These are ARM HVF results only. The defaults were left as
+they were until the qualification matrix of
 [Stage 1.5.5](superpowers/plans/2026-12-16-sumi-graphics.md#155-qualification-and-default-selection)
-has run on all backends and architectures.
+had run on all backends and architectures.
 
 **Pipelined frames (1.5.3).** Every series above waits for each update
 to complete before it makes the next, so at most one image is ever with
@@ -375,12 +375,13 @@ the `m-*` directories under `target/graphics-evidence/stage15/`.
 
 **Functional matrix.** 99 headless runs, one after another, with another
 (interactive) emulator running, so they are functional results only.
-Seven configurations, ARM HVF and ARM TCG with VirtIO and with Bochs and
-x86 TCG with VirtIO, Bochs and VGA, each ran the pixel, walkthrough and
-login checks at 1280×800 and 1920×1200 and the control, terminal, fault,
-memory pressure and power checks. On top of that: the cursor plane through login (HVF, TCG, x86) and
-the walkthrough (HVF); the 512 MiB regression profile through login on
-HVF and x86; device loss and recovery on HVF, TCG and x86; overlap, mode changes and
+Seven configurations each ran the pixel, walkthrough and login checks at
+1280×800 and 1920×1200 and the control, terminal, fault, memory pressure
+and power checks: VirtIO and Bochs on ARM HVF, the same two on ARM TCG,
+and VirtIO, Bochs and VGA on x86 TCG. On top of that: the cursor plane
+through login (HVF, TCG, x86) and the walkthrough (HVF); the 512 MiB
+regression profile through login on HVF and x86; device loss and
+recovery on HVF, TCG and x86; overlap, mode changes and
 cursor fallback on HVF; Doom on HVF with VirtIO and Bochs, TCG with
 Bochs and x86 with VirtIO and Bochs; `--gpu auto` and the option
 omitted, which chose Bochs on ARM TCG and VGA on x86 as documented; and
@@ -421,16 +422,86 @@ this bench's run-to-run spread. The paced exercise kept within its 65 frames per
 bound on ARM HVF in all six runs: VirtIO plane 59 frames per second,
 change to backend 18,328 / 19,129 / 19,259 µs (p50 / p95 / p99), worst
 22,927, at 8–18 % host CPU; Bochs 60 frames per second, 21,003 /
-25,740 / 26,301, worst 28,920, at 32–43 %. The plane's median wait of
-about 18.3 ms is above the 16.4 ms of the single 1.5.4 run, in line with
-its 59 frames per second.
+25,740 / 26,301, worst 28,920, at 32–43 %. The plane's median of about
+18.3 ms is about 2 ms above the single 1.5.4 run (16.4 ms) and its rate
+59 rather than 60 frames per second. Both stay within the exercise's
+bounds; the cause of the difference was not investigated.
 
 Under the plan's rule, a clear like-for-like win changes the defaults.
 Mixed work, frame-time misses and CPU decide it; the pointer-only tie
 does not argue against it, since with the plane a pure move transfers
 no desktop pixels. The owner chose on 19 December 2026 to switch
 `--gpu auto` to VirtIO with the cursor plane in a separate change after
-Stage 1.5 merges, so other sessions' guest runs are not moved mid-series.
+Stage 1.5 merged, so other sessions' guest runs were not moved
+mid-series. That change is recorded under
+[default switch](#default-switch-155).
+
+### Default switch (1.5.5)
+
+After the merge at `a2a56e38`, `--gpu auto` and an omitted option
+select VirtIO with the cursor plane on both guests, with Bochs (ARM) or
+VGA (x86) kept for boot and panic output. QEMU therefore shows two
+consoles: the desktop on console 0 and the boot display on the other.
+`SUMI_CURSOR=software` keeps the software pointer, and `--gpu bochs`, or
+`--gpu vga` on x86, selects the single legacy display. The device list is
+checked before the desktop and interactive launches listed in
+[VirtIO GPU 2D](virtio-gpu.md), so there a QEMU without
+`virtio-gpu-pci` is refused with that advice instead of starting a
+different display; other guest launches fail when QEMU starts.
+
+The first guest pass, on `a2a56e38` with the switch applied, failed two
+x86 boots of the full suite under VirtIO. In the login boot `ramfsd`
+reported that the account's ramdisk could grow 0 KiB more, against the
+1024 KiB the check requires (VGA runs had at least 4096), and in
+`desk-hd` the window test stopped at 1920×1200, as Stage 1's x86 VirtIO
+large walk had. The kernel had never returned the memory Limine marks
+bootloader-reclaimable, 41 to 60 MiB of the 512 MiB guest, and with
+OVMF's share of it and the VirtIO scanout resource too little was left.
+Commit `9b84a403` returns that memory once every processor has started
+([invariant M16](invariants.md)). Its own pass failed the applications
+and editor rows on ARM HVF and x86 TCG: their 8 GiB boot never reported
+virtio-blk queues above 4 GiB, because returning the low memory had
+moved the frame allocator's next-fit hint below 4 GiB. Commit
+`886d453c` leaves the hint where it is.
+
+The final pass ran on QEMU 11.1.4, one run at a time, on `9b84a403`
+with that fix and the switch applied. No other emulator was running
+when any run started; the five-second samples saw one or two during the
+ARM boot suite and the ARM HVF walk with the option omitted, so those
+count as functional results.
+All 40 runs passed, with the option omitted unless named:
+
+* the x86 suite (`cargo xtask test --arch x86_64 --jobs 1`), with the
+  login boot's ramdisk able to grow at least 4096 KiB and `desk-hd`
+  passing; the ARM suite under TCG (`SUMI_ARM_ACCEL=tcg cargo xtask test
+  --arch aarch64 --jobs 1`), including `long_debug_write_keeps_ticking`,
+  which had failed in earlier runs before and after the switch; and the
+  ARM boot suite once more on its own (`cargo xtask test --boots --arch
+  aarch64 --jobs 1`), since the full suite skips the boots when the
+  ARM kernel tests fail;
+* the pixel check and pointer walk at both resolutions, on ARM HVF and
+  x86 TCG, and both again at the standard resolution with `--gpu auto`
+  (the ARM HVF walk also with `SUMI_CURSOR=auto`);
+* graphical login (also at the large resolution on ARM HVF), device
+  faults and power on ARM HVF and x86 TCG, the control panel and the
+  terminal on ARM HVF;
+* the cursor fixtures `cursor` (ARM HVF, x86 TCG) and `cursor-fallback`
+  (ARM HVF) without `SUMI_CURSOR`;
+* pixel, walk, login, faults and power on ARM TCG;
+* the walk with `SUMI_CURSOR=software`, `--gpu bochs` on ARM HVF and
+  `--gpu vga` on x86 TCG;
+* applications and the editor on ARM HVF and x86 TCG, each 8 GiB boot
+  reporting both the high frame and the virtio-blk queues above 4 GiB,
+  and the paced exercise on ARM HVF.
+
+The same four applications and editor rows also passed with the fix
+alone, on the old defaults (Bochs on ARM HVF, VGA on x86). The run
+records are in `target/graphics-evidence/`, under `switch`, `switch2`,
+`switch3` and `hintfix-legacy`.
+QEMU's VNC cursor channel carries the sprite. The Cocoa window draws it
+too: on 20 December 2026 the owner moved the mouse over an interactive
+`cargo xtask desktop --arch aarch64` (ARM HVF, new default) and saw the
+arrow follow it.
 
 ## Evidence and reproduction
 

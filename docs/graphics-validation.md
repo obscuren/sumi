@@ -254,7 +254,9 @@ separate archive after development began. The `baseline_matrix` entry records
 and two terminal failures. There was no clean full matrix run before
 development.
 
-Keep automatic selection on VGA for x86 and Bochs for ARM. VirtIO 2D
-remains opt-in while incremental pointer-only throughput and host CPU
-cost regress. Selecting a linear display again on the next boot needs
-no change to application files or storage.
+Stage 1 kept automatic selection on VGA for x86 and Bochs for ARM, and
+VirtIO 2D opt-in, while incremental pointer-only throughput and host CPU
+cost regressed. Stage 1.5 removed both regressions, and the automatic
+selection is now VirtIO with the cursor plane; see the
+[decision](graphics-stage1.md#decision). Selecting a linear display
+again on the next boot needs no change to application files or storage.

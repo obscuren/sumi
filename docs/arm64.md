@@ -46,8 +46,9 @@ TCG and `host` for HVF. The supported core counts are one through four.
   framebuffer uses Bochs display. In the 1920×1200 mode the scanout has a
   2048-pixel stride. The padded length is a multiple of the 16 KiB HVF
   host page size. Consumers must read the reported pitch.
-  [VirtIO GPU 2D](virtio-gpu.md) optionally takes over once userspace
-  starts. Bochs remains available for early boot, recovery and panic.
+  [VirtIO GPU 2D](virtio-gpu.md) takes over once userspace starts,
+  unless `--gpu bochs` is selected. Bochs remains available for early
+  boot, recovery and panic.
 - Kernel mappings stay in TTBR1. The user root in TTBR0 uses broadcast
   invalidation across cores. EL0 faults follow the shared VM, process,
   accounting and signal paths. CPU-local state includes FP and TLS.
