@@ -2,6 +2,13 @@
 //! open sockets and the buffer memory they hold in `netd`'s heap (smoltcp's socket buffers).
 //! Counted by the stamp's app. Over the app's share is `NO_MEMORY`; over the total is `BUSY`;
 //! never a stall.
+//!
+//! Buffer memory has a total cap as well as each app's ([`BUFFERS_TOTAL`]), so many apps
+//! together cannot ask `netd`'s heap for more than it has: 512 sockets of 4 MiB apps would
+//! otherwise be 2 GiB. A socket's charge is lowered ([`Ledger::release_buffers`]) when its
+//! buffers go (a connection handed to an accepted socket, a smoltcp socket removed) and given
+//! back whole when it closes. The sizes charged are `crate::tcp`'s, `crate::udp`'s and
+//! `crate::echo`'s buffer constants.
 
 use std::collections::HashMap;
 
@@ -14,6 +21,10 @@ pub const SOCKETS_PER_APP: usize = 64;
 pub const SOCKETS_TOTAL: usize = 512;
 /// The most buffer memory one app's sockets may hold, in bytes.
 pub const BUFFERS_PER_APP: usize = 4 << 20;
+/// The most buffer memory all sockets together may hold, in bytes: half of the 48 MiB
+/// `netd`'s job may use (`frames:12288` in its configuration), so its own tables, the frame
+/// pool and the heap's slack always have room. 384 default TCP sockets (64 KiB each).
+pub const BUFFERS_TOTAL: usize = 24 << 20;
 
 /// An open socket's id in the [`Ledger`]; never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -37,6 +48,8 @@ pub struct Ledger {
     next: u64,
     sockets: HashMap<SocketId, Entry>,
     apps: HashMap<u64, App>,
+    /// The buffer memory every open socket holds.
+    buffers: usize,
 }
 
 impl Ledger {
@@ -66,6 +79,7 @@ impl Ledger {
         let Some(entry) = self.sockets.remove(&id) else {
             return;
         };
+        self.buffers -= entry.buffers;
         if let Some(app) = self.apps.get_mut(&entry.app) {
             app.sockets -= 1;
             app.buffers -= entry.buffers;
@@ -76,7 +90,8 @@ impl Ledger {
     }
 
     /// Charges `bytes` more of buffer memory to the socket `id` and its app: `NO_MEMORY` (and
-    /// nothing charged) past [`BUFFERS_PER_APP`], `INVALID` if `id` is not open.
+    /// nothing charged) past [`BUFFERS_PER_APP`], `BUSY` (nothing charged) past
+    /// [`BUFFERS_TOTAL`], `INVALID` if `id` is not open.
     pub fn charge_buffers(&mut self, id: SocketId, bytes: usize) -> Result<(), Status> {
         let entry = self
             .sockets
@@ -88,9 +103,39 @@ impl Ledger {
             .checked_add(bytes)
             .filter(|&t| t <= BUFFERS_PER_APP)
             .ok_or(from_error(Error::NoMemory))?;
+        let all = self
+            .buffers
+            .checked_add(bytes)
+            .filter(|&t| t <= BUFFERS_TOTAL)
+            .ok_or(BUSY)?;
         app.buffers = total;
+        self.buffers = all;
         entry.buffers += bytes;
         Ok(())
+    }
+
+    /// Gives back `bytes` of the socket `id`'s charge (at most what it holds): its buffers
+    /// went. An id not open changes nothing.
+    pub fn release_buffers(&mut self, id: SocketId, bytes: usize) {
+        let Some(entry) = self.sockets.get_mut(&id) else {
+            return;
+        };
+        let bytes = bytes.min(entry.buffers);
+        entry.buffers -= bytes;
+        self.buffers -= bytes;
+        if let Some(app) = self.apps.get_mut(&entry.app) {
+            app.buffers -= bytes;
+        }
+    }
+
+    /// The buffer memory every open socket holds.
+    pub fn buffers_total(&self) -> usize {
+        self.buffers
+    }
+
+    /// The buffer memory the socket `id` holds (0 if it is not open).
+    pub fn socket_buffers(&self, id: SocketId) -> usize {
+        self.sockets.get(&id).map_or(0, |e| e.buffers)
     }
 
     /// The buffer memory `app`'s open sockets hold.

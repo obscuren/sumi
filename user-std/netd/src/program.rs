@@ -7,16 +7,20 @@ use std::process::ExitCode;
 use netd::conf::{self, NetConf};
 use netd::device::{FirstOpen, first_open};
 use netd::iface::{NET0, Stack};
+use netd::serve;
+use netd::sockets::{self, Table};
 use netd::sys::Sys;
-use sumi_proto::header::{Header, set_txid};
-use sumi_proto::net::{self, CONFIGURE, Configure, GetStatus, STATUS, Setting};
-use sumi_proto::{NOT_FOUND, OK, Status, UNSUPPORTED, dir, kind};
+use sumi_proto::dir::{OnOpen, Open};
+use sumi_proto::header::Header;
+use sumi_proto::net::{self, CONFIGURE, Configure, SOCKET, Setting, Socket};
+use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNSUPPORTED, dir, from_error, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
-    Error, Handle, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, WAIT_FOREVER,
-    bootstrap, channel_read, channel_write, clock_get, deadline_after, debug_format, debug_write,
-    handle_close, handle_duplicate, ns, port_create, port_wait, random_get, rights, stream_read,
-    stream_write, timer_create, timer_set, vmo_create, vmo_read, vmo_write, wait_async,
+    Error, Handle, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, StreamInfo,
+    WAIT_FOREVER, bootstrap, channel_create, channel_read, channel_write, clock_get,
+    deadline_after, debug_format, debug_write, handle_close, handle_duplicate, ns, port_create,
+    port_wait, random_get, rights, stream_read, stream_write, timer_create, timer_set, vmo_create,
+    vmo_read, vmo_write, wait_async, wait_one,
 };
 
 /// The driver's connection.
@@ -25,13 +29,15 @@ const KEY_DRIVER: u64 = 1;
 const KEY_TIMER: u64 = 2;
 /// The lifecycle channel (shutdown spec §6.5).
 const KEY_LIFECYCLE: u64 = 3;
+/// The answer to a reopen of `/dev/net0` (`Loop::reopen`).
+const KEY_OPEN: u64 = 4;
 
 const NET_PATH: &str = "/dev/net0";
 const CONF_PATH: &str = "/etc/net.conf";
 const MS: u64 = 1_000_000;
 /// How long the first open waits for the node (a driver restarting as `netd` starts).
 const OPEN_FIRST_NS: u64 = 2_000 * MS;
-/// How long one open of the node may take.
+/// How long one reopen of the node may wait for its answer (on the port: nothing waits).
 const OPEN_NS: u64 = 1_000 * MS;
 /// How often the node is opened again while the driver is gone.
 const REOPEN_NS: u64 = 200 * MS;
@@ -41,8 +47,11 @@ const DRIVER_BATCH: usize = 64;
 /// The exit code that asks for a restart (`net0` asked up with no device).
 const EXIT_RESTART: u8 = 7;
 
-/// The kernel behind the library's seam.
-struct Kernel;
+/// The kernel behind the library's seam, with a buffer for the largest message.
+struct Kernel {
+    buf: Vec<u8>,
+    port: Handle,
+}
 
 impl Sys for Kernel {
     fn stream_read(&mut self, h: Handle, buf: &mut [u8]) -> Result<usize, Error> {
@@ -83,6 +92,31 @@ impl Sys for Kernel {
     fn now(&self) -> u64 {
         clock_get()
     }
+
+    fn channel_read(&mut self, h: Handle) -> Result<(Vec<u8>, Vec<Handle>), Error> {
+        let mut handles = [Handle(0); sumi_abi::MSG_MAX_HANDLES];
+        let mut info = MsgInfo::default();
+        channel_read(h, &mut self.buf, &mut handles, &mut info)?;
+        let len = (info.bytes as usize).min(self.buf.len());
+        let nh = (info.handles as usize).min(handles.len());
+        Ok((self.buf[..len].to_vec(), handles[..nh].to_vec()))
+    }
+
+    fn stream_info(&mut self, h: Handle) -> Result<StreamInfo, Error> {
+        sumi_rt::stream_info(h)
+    }
+
+    fn watch(&mut self, h: Handle, signals: u32, key: u64) -> Result<(), Error> {
+        wait_async(h, signals, self.port, key)
+    }
+
+    fn peer_closed(&mut self, h: Handle) -> bool {
+        match wait_one(h, SIG_PEER_CLOSED, 0) {
+            Ok(observed) => observed & SIG_PEER_CLOSED != 0,
+            Err(Error::TimedOut) => false,
+            Err(_) => true,
+        }
+    }
 }
 
 /// What a connection may do: decided by how it was opened (NET5), never by a uid.
@@ -98,6 +132,7 @@ enum Access {
 
 struct Netd {
     stack: Stack,
+    table: Table,
     kernel: Kernel,
     access: BTreeMap<u64, Access>,
     /// Started without `/dev/net0` (none was bound in its view).
@@ -112,25 +147,19 @@ fn close(handles: &[Handle]) {
 }
 
 impl Netd {
-    fn plain(&mut self, header: &Header, msg: &[u8]) -> Reply {
-        match header.ordinal {
-            STATUS if GetStatus::decode(msg).is_ok() => {
-                let mut bytes = vec![0u8; 2048];
-                match self.stack.status(clock_get()).encode(&mut bytes) {
-                    Ok(n) => {
-                        bytes.truncate(n);
-                        let _ = set_txid(&mut bytes, header.txid);
-                        Reply {
-                            bytes,
-                            handles: Vec::new(),
-                        }
-                    }
-                    Err(s) => Reply::status(header, s),
-                }
+    /// `Socket` on a plain connection: the one handle is the socket's control channel, served
+    /// for the sender's app (spec §5.3). Kept only if the table takes it.
+    fn socket(&mut self, header: &Header, msg: &[u8], app: u64, handles: &[Handle]) -> Reply {
+        let (Ok(m), [control]) = (Socket::decode(msg), handles) else {
+            close(handles);
+            return Reply::status(header, BAD_MESSAGE);
+        };
+        match self.table.open(&mut self.kernel, app, m.kind, *control) {
+            Ok(()) => Reply::status(header, OK),
+            Err(status) => {
+                close(handles);
+                Reply::status(header, status)
             }
-            STATUS => Reply::status(header, sumi_proto::BAD_MESSAGE),
-            // `SOCKET` and the rest: milestone 2 Task 7.
-            _ => Reply::status(header, UNSUPPORTED),
         }
     }
 
@@ -155,8 +184,10 @@ impl Handler for Netd {
             // Only its supervisor sends a `NODE` open on `outgoing`, and on its own behalf.
             (None, net::ADMIN_NODE, true) if open.on_behalf_of.is_none() => Access::AdminNode,
             (None, _, _) => return Err(NOT_FOUND),
-            (Some(from), path, _) => match self.access.get(&from) {
-                Some(Access::AdminNode) if path.is_empty() => Access::Admin,
+            // `/admin/net` is an open of `""` without `NODE` on the node: a `NODE` open of it
+            // is refused, as `devd` refuses one.
+            (Some(from), path, node) => match self.access.get(&from) {
+                Some(Access::AdminNode) if path.is_empty() && !node => Access::Admin,
                 Some(Access::AdminNode) => return Err(NOT_FOUND),
                 _ => return Err(UNSUPPORTED),
             },
@@ -169,14 +200,33 @@ impl Handler for Netd {
         &mut self,
         conn: u64,
         msg: &[u8],
-        _info: &MsgInfo,
+        info: &MsgInfo,
         handles: &[Handle],
     ) -> Option<Reply> {
-        // Task 6 keeps no handle a client sends.
+        // Only a request is answered, on every connection (`netd::serve`): a client that
+        // joins two of `netd`'s ends so that it reads back its own replies gets no endless
+        // exchange.
+        let header = match Header::decode(msg) {
+            Ok(h) if serve::is_request(&h) => h,
+            _ => {
+                close(handles);
+                return None;
+            }
+        };
+        let access = self.access.get(&conn).copied();
+        if access == Some(Access::Plain) && header.ordinal == SOCKET {
+            return Some(self.socket(&header, msg, info.stamp.app, handles));
+        }
+        // Nothing else keeps a handle a client sends.
         close(handles);
-        let header = Header::decode(msg).ok()?;
-        Some(match self.access.get(&conn).copied() {
-            Some(Access::Plain) => self.plain(&header, msg),
+        Some(match access {
+            Some(Access::Plain) => match serve::plain(&self.stack, msg, clock_get()) {
+                Some(bytes) => Reply {
+                    bytes,
+                    handles: Vec::new(),
+                },
+                None => return None,
+            },
             Some(Access::Admin) => self.admin(&header, msg),
             Some(Access::AdminNode) | None => Reply::status(&header, UNSUPPORTED),
         })
@@ -223,6 +273,9 @@ struct Loop {
     watched: bool,
     /// When `/dev/net0` is opened again (the driver is gone).
     reopen_at: Option<u64>,
+    /// A reopen sent and waiting for its answer on the port (`KEY_OPEN`): the client end and
+    /// when it is given up.
+    opening: Option<(Handle, u64)>,
 }
 
 impl Loop {
@@ -252,15 +305,81 @@ impl Loop {
         }
     }
 
-    /// Opens `/dev/net0` again if its time has come.
-    fn reopen(&mut self, n: &mut Netd) {
+    /// Opens `/dev/net0` again if its time has come, without waiting: the `Open` is sent and
+    /// its answer comes on the port (`KEY_OPEN`, [`Loop::opened`]), so the sockets, `/svc/net`
+    /// and `STOP` are served meanwhile (Task 6 review: a blocking open stalled the loop up to
+    /// 1 s every 200 ms while the driver restarted). An answer later than `OPEN_NS` is given
+    /// up and the open tried again `REOPEN_NS` after.
+    fn reopen(&mut self) {
         let now = clock_get();
+        if let Some((client, give_up)) = self.opening {
+            if give_up <= now {
+                let _ = handle_close(client);
+                self.opening = None;
+                self.reopen_at = Some(now.saturating_add(REOPEN_NS));
+            }
+            return;
+        }
         if !self.reopen_at.is_some_and(|at| at <= now) {
             return;
         }
-        match ns::open(self.view, NET_PATH, 0, deadline_after(OPEN_NS)) {
-            Ok((conn, _)) => self.attach(n, conn),
-            Err(_) => self.reopen_at = Some(clock_get().saturating_add(REOPEN_NS)),
+        self.reopen_at = Some(now.saturating_add(REOPEN_NS));
+        let Ok((client, server)) = channel_create() else {
+            return;
+        };
+        let open = Open {
+            flags: 0,
+            mode: 0,
+            path: NET_PATH,
+            on_behalf_of: None,
+        };
+        let mut buf = vec![0u8; open.encoded_len()];
+        let sent = open
+            .encode(&mut buf)
+            .map_err(|_| Error::Invalid)
+            .and_then(|len| channel_write(self.view, &buf[..len], &[server]));
+        if sent.is_err() {
+            close(&[client, server]);
+            return;
+        }
+        if wait_async(client, SIG_READABLE | SIG_PEER_CLOSED, self.port, KEY_OPEN).is_err() {
+            close(&[client]);
+            return;
+        }
+        self.opening = Some((client, now.saturating_add(OPEN_NS)));
+        self.reopen_at = None;
+    }
+
+    /// The answer to a reopen: an `OK` attaches the device; anything else tries again
+    /// `REOPEN_NS` later.
+    fn opened(&mut self, n: &mut Netd) {
+        let Some((client, _)) = self.opening else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        let mut handles = [Handle(0); sumi_abi::MSG_MAX_HANDLES];
+        let mut info = MsgInfo::default();
+        let answer = match channel_read(client, &mut buf, &mut handles, &mut info) {
+            Ok(()) => {
+                close(&handles[..(info.handles as usize).min(handles.len())]);
+                let len = (info.bytes as usize).min(buf.len());
+                OnOpen::decode(&buf[..len]).map(|o| o.status)
+            }
+            Err(Error::ShouldWait) => {
+                if wait_async(client, SIG_READABLE | SIG_PEER_CLOSED, self.port, KEY_OPEN).is_ok() {
+                    return;
+                }
+                Err(from_error(Error::ShouldWait))
+            }
+            Err(e) => Err(from_error(e)),
+        };
+        self.opening = None;
+        match answer {
+            Ok(OK) => self.attach(n, client),
+            _ => {
+                let _ = handle_close(client);
+                self.reopen_at = Some(clock_get().saturating_add(REOPEN_NS));
+            }
         }
     }
 
@@ -300,10 +419,15 @@ impl Loop {
     /// Sets the timer to the next deadline.
     fn arm(&mut self, n: &mut Netd) {
         let now = clock_get();
-        let at = match (n.stack.poll_at(now), self.reopen_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let at = [
+            n.stack.poll_at(now),
+            n.table.poll_at(now),
+            self.reopen_at,
+            self.opening.map(|(_, give_up)| give_up),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let Some(at) = at else {
             return;
         };
@@ -344,6 +468,11 @@ fn handle(l: &mut Loop, n: &mut Netd, server: &mut Server, packet: &Packet) {
             l.armed = None;
         }
         KEY_LIFECYCLE => {}
+        KEY_OPEN => l.opened(n),
+        key if Table::owns(key) => {
+            n.table
+                .packet(key, &mut n.stack, &mut n.kernel, clock_get());
+        }
         key if server.owns(key) => server.dispatch(packet, n),
         _ => {}
     }
@@ -380,9 +509,14 @@ pub fn main() -> ExitCode {
         return ExitCode::from(3);
     };
     server.set_log(log);
+    let seed = u64::from_le_bytes(seed);
     let mut n = Netd {
-        stack: Stack::new(&conf, u64::from_le_bytes(seed), clock_get()),
-        kernel: Kernel,
+        stack: Stack::new(&conf, seed, clock_get()),
+        table: Table::new(seed.rotate_left(32)),
+        kernel: Kernel {
+            buf: vec![0u8; sumi_abi::MSG_MAX_BYTES],
+            port,
+        },
         access: BTreeMap::new(),
         no_device: false,
         exit: None,
@@ -395,6 +529,7 @@ pub fn main() -> ExitCode {
         armed: None,
         watched: false,
         reopen_at: None,
+        opening: None,
     };
     match ns::open_wait(view, NET_PATH, 0, deadline_after(OPEN_FIRST_NS)) {
         Ok((conn, _)) => l.attach(&mut n, conn),
@@ -412,7 +547,7 @@ pub fn main() -> ExitCode {
         },
     }
     loop {
-        n.stack.poll(&mut n.kernel, clock_get());
+        sockets::turn(&mut n.stack, &mut n.table, &mut n.kernel, clock_get());
         l.say(n.stack.take_log());
         if let Some(code) = n.exit.take() {
             let _ = debug_write(log, "netd: net0 asked up with no device; starting again");
@@ -437,6 +572,6 @@ pub fn main() -> ExitCode {
                 Err(_) => break,
             }
         }
-        l.reopen(&mut n);
+        l.reopen();
     }
 }

@@ -495,15 +495,15 @@ impl NetDevice {
         }
     }
 
-    /// The next received frame's bytes (dropping frames that cannot be read); its slot is
-    /// posted again at the next flush.
+    /// The next received frame's bytes (dropping frames that cannot be read, and forged
+    /// loopback sources: [`forged_loopback`]); its slot is posted again at the next flush.
     fn next_frame(&mut self, sys: &mut impl Sys) -> Option<Vec<u8>> {
         let pool = self.pool?;
         while let Some(f) = self.rx_ready.pop_front() {
             self.rx_repost.push(f.slot);
             let mut bytes = vec![0u8; usize::from(f.len)];
             let at = u64::from(f.slot * SLOT_SIZE) + HDR_LEN as u64;
-            if sys.pool_read(pool, at, &mut bytes).is_ok() {
+            if sys.pool_read(pool, at, &mut bytes).is_ok() && !forged_loopback(&bytes) {
                 self.counters.rx_frames += 1;
                 return Some(bytes);
             }
@@ -553,6 +553,15 @@ impl NetDevice {
     pub fn phy<'a, S: Sys>(&'a mut self, sys: &'a mut S) -> Phy<'a, S> {
         Phy { dev: self, sys }
     }
+}
+
+/// Whether `frame` is an IPv4 packet from a loopback address (127/8): no such packet comes
+/// from the wire, so one is a peer forging a loopback source (to pass as a loopback peer a UDP
+/// socket has sent to, invariant NET4). Dropped before smoltcp sees it, for every protocol.
+pub fn forged_loopback(frame: &[u8]) -> bool {
+    const ETHERTYPE_IPV4: [u8; 2] = [0x08, 0x00];
+    const SRC_AT: usize = 14 + 12;
+    frame.len() > SRC_AT && frame[12..14] == ETHERTYPE_IPV4 && frame[SRC_AT] == 127
 }
 
 /// [`phy::Device`] over a [`NetDevice`] and the [`Sys`] its pool is reached through.

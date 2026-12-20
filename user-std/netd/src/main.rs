@@ -10,9 +10,10 @@
 //!    receive slots posted. Without the node it logs `netd: no network device` once and serves
 //!    `lo` alone; a `Configure { net0, Up }` on `/admin/net` then exits it (code 7) so that its
 //!    `restart = always` starts it again with the card (the plan's recovery).
-//! 3. Serves `/svc/net` (an open of `""` on `outgoing`: `Status`; sockets come with Task 7) and
-//!    `/admin/net` (the node `admin`, opened by its supervisor alone; grants, configuration
-//!    and the socket list come with Task 8).
+//! 3. Serves `/svc/net` (an open of `""` on `outgoing`: `Status`, and `Socket`, whose control
+//!    channel `netd::sockets` then serves: TCP, UDP and echo) and `/admin/net` (the node
+//!    `admin`, opened by its supervisor alone; grants, configuration and the socket list come
+//!    with Task 8).
 //! 4. One port loop (`program`): the driver's connection, a timer for smoltcp's next deadline
 //!    and the device's and the fallback's waits, the lifecycle channel (`STOP`), and the
 //!    server. Each turn reads the driver's messages into the device, polls the interfaces

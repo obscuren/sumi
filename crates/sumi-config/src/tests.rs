@@ -3326,11 +3326,17 @@ fn session_keeps_sys_and_bin() {
     );
     assert_eq!(
         missing,
-        ["/svc/privilege", "/svc/devices", "/svc/log", "/dev/rtc0"]
+        [
+            "/svc/privilege",
+            "/svc/devices",
+            "/svc/log",
+            "/svc/net",
+            "/dev/rtc0"
+        ]
     );
     let (all, missing) = keeps(|dir| {
         let names: &[&str] = if dir == "/svc" {
-            &["accounts", "privilege", "devices", "log"]
+            &["accounts", "privilege", "devices", "log", "net"]
         } else {
             &["rtc0", "fb0"]
         };

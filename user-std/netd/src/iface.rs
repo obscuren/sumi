@@ -17,10 +17,19 @@
 //! - **Who may bind** ([`crate::access::may_bind`]) is decided over [`Stack::frame_addrs`]:
 //!   the frame devices' addresses, never `lo`'s.
 //!
+//! - **Loopback** ([`LoopDev`]): `lo`'s frames go round a queue `netd` can see, so a turn
+//!   polls `lo` until the queue is empty (at most [`LO_ROUNDS`] times; past that,
+//!   [`Stack::poll_at`] asks for the next turn at once). A frame `lo` sends is never left
+//!   waiting for an unrelated wake, so loopback TCP does not stall (Task 6 review).
+//! - **Sockets** live in each interface's socket set ([`Which`]); `crate::sockets` adds and
+//!   removes them through [`Stack::parts`] and [`Stack::sockets`].
+//!
 //! Log lines are kept for the program ([`Stack::take_log`]).
 
+use std::collections::VecDeque;
+
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Loopback, Medium};
+use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
 use smoltcp::socket::dhcpv4;
 use smoltcp::time::Instant;
 use smoltcp::wire::{DhcpRepr, EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
@@ -38,9 +47,11 @@ pub const FALLBACK_AFTER_NS: u64 = 10_000_000_000;
 pub const NET0: &str = "net0";
 /// The loopback interface.
 pub const LO: &str = "lo";
-/// `lo`'s (made-up, locally administered) Ethernet address: smoltcp's loopback device carries
-/// Ethernet frames, since `netd` builds smoltcp without `medium-ip`.
-const LO_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
+/// `lo`'s (made-up, locally administered) Ethernet address: `lo`'s device carries Ethernet
+/// frames, since `netd` builds smoltcp without `medium-ip`. `Status` shows it.
+pub const LO_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
+/// The most times one turn polls `lo` while its queue holds frames.
+pub const LO_ROUNDS: usize = 16;
 /// The bytes kept of the last DHCP packet, to read its lease time.
 const DHCP_PACKET_MAX: usize = 1500;
 const NS_PER_S: u64 = 1_000_000_000;
@@ -261,9 +272,84 @@ fn apply(iface: &mut Interface, applied: Option<&Applied>) {
     }
 }
 
+/// One of the interfaces, naming its socket set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Which {
+    Lo,
+    Net0,
+}
+
+impl Which {
+    /// The interfaces in order.
+    pub const ALL: [Which; 2] = [Which::Lo, Which::Net0];
+}
+
+/// `lo`'s device: what it sends is queued and received at the next poll, in order (as
+/// smoltcp's `Loopback`, but with the queue in sight; module docs, "Loopback").
+#[derive(Debug, Default)]
+pub struct LoopDev {
+    queue: VecDeque<Vec<u8>>,
+}
+
+impl LoopDev {
+    /// Whether frames wait to be received.
+    pub fn busy(&self) -> bool {
+        !self.queue.is_empty()
+    }
+}
+
+/// A frame `lo` received.
+pub struct LoRx(Vec<u8>);
+
+impl phy::RxToken for LoRx {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(&self.0)
+    }
+}
+
+/// A frame `lo` sends: queued for the next receive.
+pub struct LoTx<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl phy::TxToken for LoTx<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let r = f(&mut buf);
+        self.0.push_back(buf);
+        r
+    }
+}
+
+impl phy::Device for LoopDev {
+    type RxToken<'a> = LoRx;
+    type TxToken<'a> = LoTx<'a>;
+
+    fn receive(&mut self, _: Instant) -> Option<(LoRx, LoTx<'_>)> {
+        let frame = self.queue.pop_front()?;
+        Some((LoRx(frame), LoTx(&mut self.queue)))
+    }
+
+    fn transmit(&mut self, _: Instant) -> Option<LoTx<'_>> {
+        Some(LoTx(&mut self.queue))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = 65535;
+        caps.checksum = ChecksumCapabilities::ignored();
+        caps
+    }
+}
+
 struct Lo {
     iface: Interface,
-    dev: Loopback,
+    dev: LoopDev,
     sockets: SocketSet<'static>,
 }
 
@@ -289,7 +375,7 @@ impl Stack {
     /// `lo` alone (`net0` comes with its device), with `conf`'s settings for `net0` and
     /// smoltcp's random seed.
     pub fn new(conf: &NetConf, seed: u64, now: u64) -> Stack {
-        let mut dev = Loopback::new(Medium::Ethernet);
+        let mut dev = LoopDev::default();
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(LO_MAC)));
         config.random_seed = seed;
         let mut iface = Interface::new(config, &mut dev, instant(now));
@@ -427,12 +513,18 @@ impl Stack {
         }
     }
 
-    /// One turn: the loopback, the device's wait, `net0` and its DHCP client, the fallback's
-    /// wait, then what the device has to send.
+    /// One turn: the loopback (until its queue is empty, at most [`LO_ROUNDS`] times), the
+    /// device's wait, `net0` and its DHCP client, the fallback's wait, then what the device
+    /// has to send.
     pub fn poll(&mut self, sys: &mut impl Sys, now: u64) {
         let t = instant(now);
         let lo = &mut self.lo;
-        lo.iface.poll(t, &mut lo.dev, &mut lo.sockets);
+        for _ in 0..LO_ROUNDS {
+            lo.iface.poll(t, &mut lo.dev, &mut lo.sockets);
+            if !lo.dev.busy() {
+                break;
+            }
+        }
         self.dev.tick(sys, now);
         let mut event = None;
         if let Some(n) = &mut self.net0 {
@@ -485,7 +577,12 @@ impl Stack {
     pub fn poll_at(&mut self, now: u64) -> Option<u64> {
         let t = instant(now);
         let lo = &mut self.lo;
-        let mut at = lo.iface.poll_at(t, &lo.sockets).map(ns);
+        // Frames still queued on `lo` (more than one turn's rounds): the next turn at once.
+        let mut at = if lo.dev.busy() {
+            Some(now)
+        } else {
+            lo.iface.poll_at(t, &lo.sockets).map(ns)
+        };
         let mut earliest = |x: Option<u64>| {
             if let Some(x) = x {
                 at = Some(at.map_or(x, |a| a.min(x)));
@@ -515,11 +612,44 @@ impl Stack {
             .collect()
     }
 
+    /// Whether `which` exists now (`lo` always; `net0` once its device first answered).
+    pub fn has(&self, which: Which) -> bool {
+        match which {
+            Which::Lo => true,
+            Which::Net0 => self.net0.is_some(),
+        }
+    }
+
+    /// The interface and the socket set of `which`, if it exists.
+    pub fn parts(&mut self, which: Which) -> Option<(&mut Interface, &mut SocketSet<'static>)> {
+        match which {
+            Which::Lo => Some((&mut self.lo.iface, &mut self.lo.sockets)),
+            Which::Net0 => self.net0.as_mut().map(|n| (&mut n.iface, &mut n.sockets)),
+        }
+    }
+
+    /// The socket set of `which`, if it exists.
+    pub fn sockets(&mut self, which: Which) -> Option<&mut SocketSet<'static>> {
+        self.parts(which).map(|(_, s)| s)
+    }
+
+    /// The interface a packet to `dst` leaves by: `lo` for 127.0.0.0/8; `net0` for anything
+    /// else while it has an address; `None` (no route) otherwise.
+    pub fn route(&self, dst: Ipv4) -> Option<Which> {
+        if dst[0] == 127 {
+            Some(Which::Lo)
+        } else if !self.frame_addrs().is_empty() {
+            Some(Which::Net0)
+        } else {
+            None
+        }
+    }
+
     /// Every interface, for a `Status` request.
     pub fn status(&self, now: u64) -> StatusReply {
         let mut interfaces = vec![Iface {
             name: LO.to_string(),
-            mac: [0; 6],
+            mac: LO_MAC,
             up: true,
             addr: Some(([127, 0, 0, 1], 8)),
             gateway: None,

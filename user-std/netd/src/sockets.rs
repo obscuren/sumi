@@ -1,0 +1,3325 @@
+//! The sockets (phase 11 spec §5.3–§5.4; invariants NET4, NET5, NET6, NET8): each a control
+//! channel the client made and handed `netd` in `Socket`, served here, and for TCP two
+//! one-way streams.
+//!
+//! **The table** ([`Table`]) holds every socket by its [`SocketId`] (the [`Ledger`]'s, never
+//! reused). The program watches each socket's handles on its port under keys from
+//! [`KEY_BASE`] ([`Table::owns`], [`Table::packet`]): the control channel for requests (and
+//! for room, while an outgoing message waits), the receive stream for room and the send
+//! stream for bytes. Every turn ([`turn`]) polls the interfaces and pumps every socket, again
+//! while anything moves (at most [`ROUNDS`] times; past that the next turn comes at once).
+//!
+//! **What goes to the client** waits in a socket's outbox, in order: replies, and the events
+//! the client must see (`Connected`, `Error`). At most [`OUTBOX_MAX`] wait; past that no
+//! request is read from that socket until the client drains its channel, so a client that
+//! never reads holds only its own socket back. A write that finds the channel full
+//! (`ShouldWait`) waits for `WRITABLE`; one the client's job cannot pay for (`NoMemory`) is
+//! tried again after [`BACKOFF_NS`]; `PeerClosed` or any other failure ends the socket.
+//! Datagrams and echo replies are not kept: one that does not fit now, or would overtake the
+//! outbox, is dropped and counted.
+//!
+//! **An `Error` is queued before the ends close** (spec §5.3): a connection that is reset,
+//! refused or timed out, or has no route, keeps its stream ends open until its `Error` event
+//! has left the outbox, and only then closes them, so a client that reads end of input always
+//! finds the event. `Error` is the end of a socket: it is sent for TCP only, never for UDP or
+//! echo, where nothing that happens ends the socket (the client keeps the first `Error` for
+//! good).
+//!
+//! **Limits** (NET6): every check of the app's share ([`Ledger`]) comes before anything is
+//! created or kept, and every handle a refused request carried is closed. A socket's buffers
+//! are charged when its smoltcp sockets are made and given back when they go, or, for a
+//! connection whose unread bytes moved into its tail in TIME-WAIT, once the tail is delivered
+//! or dropped (module docs of [`crate::tcp`]).
+//!
+//! **Who may bind where** (NET4, NET5) is [`crate::access::may_bind`]'s, with
+//! [`Stack::frame_addrs`]. A listen grant comes with milestone 2 Task 8: until `netd` mints
+//! grants it has no way to tell one from any other handle, so a handle in `Bind` is closed and
+//! counts as no grant. It never counts as one.
+//!
+//! **A client that closes a TCP socket's control channel** has closed the socket; what it wrote
+//! into the send stream before is still sent, then FIN (as `close` does), for at most
+//! [`crate::tcp::LINGER_NS`]; the socket counts toward its app's share until then.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use smoltcp::socket::{icmp, tcp, udp};
+use smoltcp::time::Duration;
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address};
+use sumi_abi::{Error, Handle, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE};
+use sumi_proto::header::{HEADER_LEN, Header, set_txid};
+use sumi_proto::net::{
+    self, Accept, Accepted, Bind, Connect, EchoReply, ErrKind, Kind, LocalAddrReply, MAX_BACKLOG,
+    Opt, PeerAddrReply, Proto, Received, SendTo, SetOption, Shutdown,
+};
+use sumi_proto::{BUSY, Status, UNAVAILABLE, UNSUPPORTED, from_error};
+
+use crate::Ipv4;
+use crate::access::{ListenGrant, may_bind};
+use crate::echo::{self, ECHO_CHARGE, EchoSock};
+use crate::ends::{Held, check_tcp_ends};
+use crate::iface::{Stack, Which};
+use crate::limits::{Ledger, SocketId};
+use crate::ports::Ephemeral;
+use crate::sys::Sys;
+use crate::tcp::{
+    CONNECT_TIMEOUT_NS, Conn, End, LINGER_NS, LISTEN_SPARES, Listener, Opts, Outcome, Queued,
+    TCP_BUFFER_MAX, TCP_BUFFER_MIN, endpoint,
+};
+use crate::udp::{self as udps, UDP_CHARGE, Udp, max_payload};
+
+/// The first port key the table uses (bit 40, below `sumi_rt::serve`'s keys). A socket's keys
+/// are `KEY_BASE + 4 * id + n`: `n` 0 its control channel readable, 1 writable, 2 its receive
+/// stream writable, 3 its send stream readable.
+pub const KEY_BASE: u64 = 1 << 40;
+/// Replies and events waiting per socket before its requests wait too.
+pub const OUTBOX_MAX: usize = 8;
+/// Requests read from one socket per packet.
+pub const READ_BATCH: usize = 16;
+/// How long a write the client's job could not pay for (`NoMemory`) waits to be tried again.
+pub const BACKOFF_NS: u64 = 1_000_000_000;
+/// The most polls and pumps in one turn.
+pub const ROUNDS: usize = 8;
+/// `Accept`s waiting per listener.
+pub const ACCEPTS_MAX: usize = MAX_BACKLOG as usize;
+
+const W_READ: u8 = 1;
+const W_WRITE: u8 = 2;
+const W_RX: u8 = 4;
+const W_TX: u8 = 8;
+const TCP: u8 = 1;
+const UDP: u8 = 2;
+
+fn invalid() -> Status {
+    from_error(Error::Invalid)
+}
+
+fn key(id: SocketId, n: u64) -> u64 {
+    KEY_BASE + id.0 * 4 + n
+}
+
+fn ip(a: Ipv4) -> IpAddress {
+    IpAddress::Ipv4(Ipv4Address::new(a[0], a[1], a[2], a[3]))
+}
+
+/// A message encoded into a buffer of `cap` bytes, trimmed; `txid` set unless 0.
+fn encode(cap: usize, txid: u32, f: impl FnOnce(&mut [u8]) -> Result<usize, Status>) -> Vec<u8> {
+    let mut buf = vec![0u8; cap];
+    match f(&mut buf) {
+        Ok(n) => {
+            buf.truncate(n);
+            if txid != 0 {
+                let _ = set_txid(&mut buf, txid);
+            }
+            buf
+        }
+        // Only a message too large for `cap` fails, and every cap here fits its message.
+        Err(_) => Vec::new(),
+    }
+}
+
+fn status_reply(h: &Header, status: Status) -> Vec<u8> {
+    let mut b = vec![0u8; HEADER_LEN];
+    let _ = h.reply(status).encode(&mut b);
+    b
+}
+
+fn error_event(kind: ErrKind) -> Vec<u8> {
+    encode(64, 0, |b| net::Error { kind }.encode(b))
+}
+
+/// What a request is answered with.
+enum Reply {
+    /// A bare `OK`.
+    Ok,
+    /// A whole reply, `txid` set.
+    Body(Vec<u8>),
+    /// Nothing yet (an `Accept` waits for a connection).
+    Later,
+}
+
+/// An `Accept` waiting for a connection: its `txid` and the new socket's objects, checked and
+/// kept, and the socket's id, already counted.
+#[derive(Debug)]
+struct PendingAccept {
+    txid: u32,
+    control: Handle,
+    rx: End,
+    tx: End,
+    id: SocketId,
+}
+
+/// What a socket is now.
+#[derive(Debug)]
+enum State {
+    /// Opened, nothing asked yet.
+    Fresh,
+    /// A TCP listener bound, not listening yet.
+    Bound {
+        addr: Ipv4,
+        port: u16,
+    },
+    Conn(Conn),
+    Listening {
+        l: Listener,
+        accepts: VecDeque<PendingAccept>,
+    },
+    Udp(Udp),
+    Echo(EchoSock),
+    /// Ended (a TCP connection whose `Error` was delivered, or that finished): only the control
+    /// channel stays, until the client closes it.
+    Done,
+}
+
+/// One socket (module docs).
+#[derive(Debug)]
+pub struct Socket {
+    id: SocketId,
+    app: u64,
+    kind: Kind,
+    /// `None` once the client closed it (a TCP connection lingering).
+    control: Option<Handle>,
+    state: State,
+    outbox: VecDeque<Vec<u8>>,
+    /// An `Error` to queue at the next pump.
+    pending_error: Option<ErrKind>,
+    /// The ends close once the outbox is empty.
+    ending: bool,
+    /// When a write that failed `NoMemory` (or a watch that failed) is tried again.
+    backoff_until: Option<u64>,
+    /// The watches asked for and not yet answered (`W_*`).
+    watching: u8,
+    opts: Opts,
+    /// To be removed at the end of this pass.
+    gone: bool,
+}
+
+/// Every socket and what they share (module docs).
+#[derive(Debug)]
+pub struct Table {
+    ledger: Ledger,
+    held: Held,
+    ephemeral: Ephemeral,
+    sockets: BTreeMap<SocketId, Socket>,
+    /// Bound ports: (protocol, port) → the addresses and sockets holding it.
+    ports: BTreeMap<(u8, u16), Vec<(Ipv4, SocketId)>>,
+    /// Echo identifiers in use, and the next to try.
+    idents: BTreeSet<u16>,
+    next_ident: u16,
+    /// smoltcp sockets aborted, removed after the next poll (so their RST goes out).
+    dying: Vec<(Which, smoltcp::iface::SocketHandle)>,
+    /// The last turn did not settle: the next comes at once.
+    again: bool,
+    /// Datagrams and echo replies dropped because the client could not take them.
+    pub dropped: u64,
+    /// The tests' stand-in for the grants Task 8 mints: handle → grant.
+    #[cfg(test)]
+    test_grants: BTreeMap<u64, ListenGrant>,
+}
+
+impl Table {
+    /// An empty table; `seed` picks where ephemeral ports and echo identifiers start.
+    pub fn new(seed: u64) -> Table {
+        Table {
+            ledger: Ledger::new(),
+            held: Held::new(),
+            ephemeral: Ephemeral::new(seed),
+            sockets: BTreeMap::new(),
+            ports: BTreeMap::new(),
+            idents: BTreeSet::new(),
+            next_ident: (seed >> 16) as u16,
+            dying: Vec::new(),
+            again: false,
+            dropped: 0,
+            #[cfg(test)]
+            test_grants: BTreeMap::new(),
+        }
+    }
+
+    /// Whether the port key `key` is the table's.
+    pub fn owns(key: u64) -> bool {
+        (KEY_BASE..KEY_BASE << 1).contains(&key)
+    }
+
+    /// How many sockets are open (lingering ones too).
+    pub fn len(&self) -> usize {
+        self.sockets.len()
+    }
+
+    /// Whether no socket is open.
+    pub fn is_empty(&self) -> bool {
+        self.sockets.is_empty()
+    }
+
+    /// The app shares.
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// The stream ids held now.
+    pub fn held(&self) -> &Held {
+        &self.held
+    }
+
+    /// Opens a socket of `kind` for `app` on `control`, the server end of its control channel
+    /// (`Socket` on a plain connection): `NO_MEMORY` or `BUSY` past the limits (`control` is
+    /// then the caller's to close).
+    pub fn open(
+        &mut self,
+        sys: &mut impl Sys,
+        app: u64,
+        kind: Kind,
+        control: Handle,
+    ) -> Result<(), Status> {
+        let id = self.ledger.open(app)?;
+        if let Err(e) = sys.watch(control, SIG_READABLE | SIG_PEER_CLOSED, key(id, 0)) {
+            self.ledger.close(id);
+            return Err(from_error(e));
+        }
+        let state = match kind {
+            Kind::Echo => State::Echo(EchoSock::new(self.ident())),
+            _ => State::Fresh,
+        };
+        self.sockets.insert(
+            id,
+            Socket {
+                id,
+                app,
+                kind,
+                control: Some(control),
+                state,
+                outbox: VecDeque::new(),
+                pending_error: None,
+                ending: false,
+                backoff_until: None,
+                watching: W_READ,
+                opts: Opts::default(),
+                gone: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// An echo identifier no open echo socket has (never 0).
+    fn ident(&mut self) -> u16 {
+        loop {
+            let i = self.next_ident;
+            self.next_ident = self.next_ident.wrapping_add(1);
+            if i != 0 && self.idents.insert(i) {
+                return i;
+            }
+        }
+    }
+
+    /// When the next turn must come at the latest (absolute ns), for the table's own waits.
+    pub fn poll_at(&self, now: u64) -> Option<u64> {
+        if self.again || !self.dying.is_empty() {
+            return Some(now);
+        }
+        self.sockets
+            .values()
+            .flat_map(|s| {
+                let linger = match &s.state {
+                    State::Conn(c) => c.linger_until,
+                    _ => None,
+                };
+                [s.backoff_until, linger]
+            })
+            .flatten()
+            .min()
+            .map(|at| at.max(now))
+    }
+
+    /// A packet for the key `key` ([`Table::owns`]): what it says is noted, and a readable
+    /// control channel's requests are read. A packet for a socket gone is ignored.
+    pub fn packet(&mut self, key: u64, stack: &mut Stack, sys: &mut impl Sys, now: u64) {
+        let rel = key.wrapping_sub(KEY_BASE);
+        let id = SocketId(rel / 4);
+        let Some(mut s) = self.sockets.remove(&id) else {
+            return;
+        };
+        match rel % 4 {
+            0 => {
+                s.watching &= !W_READ;
+                self.read_requests(&mut s, stack, sys, now);
+            }
+            1 => s.watching &= !W_WRITE,
+            2 => {
+                s.watching &= !W_RX;
+                if let State::Conn(c) = &mut s.state {
+                    c.rx_wait = false;
+                }
+            }
+            _ => {
+                s.watching &= !W_TX;
+                if let State::Conn(c) = &mut s.state {
+                    c.tx_wait = false;
+                }
+            }
+        }
+        self.put_back(s, stack, sys);
+    }
+
+    /// Puts `s` back in the table, or ends it if it is gone.
+    fn put_back(&mut self, s: Socket, stack: &mut Stack, sys: &mut impl Sys) {
+        if s.gone {
+            self.finish(s, stack, sys);
+        } else {
+            self.sockets.insert(s.id, s);
+        }
+    }
+
+    /// Reads up to [`READ_BATCH`] requests from `s`'s control channel, while its outbox has
+    /// room.
+    fn read_requests(&mut self, s: &mut Socket, stack: &mut Stack, sys: &mut impl Sys, now: u64) {
+        for _ in 0..READ_BATCH {
+            if s.outbox.len() >= OUTBOX_MAX || s.gone {
+                return;
+            }
+            let Some(control) = s.control else {
+                return;
+            };
+            match sys.channel_read(control) {
+                Ok((bytes, mut handles)) => {
+                    self.request(s, &bytes, &mut handles, stack, sys, now);
+                    // What the request did not keep is closed.
+                    for h in handles {
+                        sys.close(h);
+                    }
+                }
+                Err(Error::ShouldWait) => return,
+                Err(_) => {
+                    self.control_gone(s, sys, now);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The client closed `s`'s control channel (or it failed): the socket is closed. A TCP
+    /// connection lingers to send what the client wrote (module docs); anything else ends.
+    fn control_gone(&mut self, s: &mut Socket, sys: &mut impl Sys, now: u64) {
+        if let Some(c) = s.control.take() {
+            sys.close(c);
+        }
+        s.watching &= !(W_READ | W_WRITE);
+        s.outbox.clear();
+        match &mut s.state {
+            State::Conn(c) if c.smol.is_some() && !s.ending && s.pending_error.is_none() => {
+                if let Some(id) = c.close_rx(sys) {
+                    self.held.release(id);
+                }
+                s.watching &= !W_RX;
+                c.linger_until = Some(now.saturating_add(LINGER_NS));
+            }
+            _ => s.gone = true,
+        }
+    }
+
+    /// Ends `s`: its handles closed, its smoltcp sockets aborted or removed, its ports, stream
+    /// ids and share given back.
+    fn finish(&mut self, mut s: Socket, stack: &mut Stack, sys: &mut impl Sys) {
+        if let Some(c) = s.control.take() {
+            sys.close(c);
+        }
+        match std::mem::replace(&mut s.state, State::Done) {
+            State::Conn(mut c) => {
+                for id in [c.close_rx(sys), c.close_tx(sys)].into_iter().flatten() {
+                    self.held.release(id);
+                }
+                if let Some(h) = c.smol {
+                    self.drop_tcp(stack, c.which, h);
+                }
+            }
+            State::Listening { l, accepts } => {
+                for q in l.listening.iter().chain(l.queue.iter()) {
+                    self.drop_tcp(stack, q.which, q.smol);
+                }
+                for a in accepts {
+                    self.drop_accept(a, sys);
+                }
+            }
+            State::Udp(u) => {
+                for (w, h) in u.smol {
+                    if let Some(set) = stack.sockets(w) {
+                        set.remove(h);
+                    }
+                }
+            }
+            State::Echo(e) => {
+                for (w, h) in e.smol {
+                    if let Some(set) = stack.sockets(w) {
+                        set.remove(h);
+                    }
+                }
+                self.idents.remove(&e.ident);
+            }
+            State::Fresh | State::Bound { .. } | State::Done => {}
+        }
+        self.free_ports(s.id);
+        self.ledger.close(s.id);
+    }
+
+    /// Aborts a TCP socket (one RST if it had a peer) and removes it after the next poll.
+    fn drop_tcp(&mut self, stack: &mut Stack, which: Which, h: smoltcp::iface::SocketHandle) {
+        let Some(set) = stack.sockets(which) else {
+            return;
+        };
+        let s = set.get_mut::<tcp::Socket>(h);
+        if s.state() == tcp::State::Closed {
+            set.remove(h);
+        } else {
+            s.abort();
+            self.dying.push((which, h));
+        }
+    }
+
+    /// Drops a pending `Accept`: its objects closed, its stream ids and socket count given
+    /// back.
+    fn drop_accept(&mut self, a: PendingAccept, sys: &mut impl Sys) {
+        for h in [a.control, a.rx.h, a.tx.h] {
+            sys.close(h);
+        }
+        self.held.release(a.rx.id);
+        self.held.release(a.tx.id);
+        self.ledger.close(a.id);
+    }
+
+    /// The listen grant the handle `h` a `Bind` carried is: none until milestone 2 Task 8,
+    /// whatever the handle (module docs). The tests stand in for Task 8's grants.
+    fn grant_for(&self, h: Option<&Handle>) -> Option<ListenGrant> {
+        #[cfg(test)]
+        if let Some(h) = h {
+            return self.test_grants.get(&h.0).copied();
+        }
+        let _ = h;
+        None
+    }
+
+    fn port_taken(&self, proto: u8, addr: Ipv4, port: u16) -> bool {
+        self.ports.get(&(proto, port)).is_some_and(|v| {
+            v.iter()
+                .any(|&(a, _)| a == addr || a == [0, 0, 0, 0] || addr == [0, 0, 0, 0])
+        })
+    }
+
+    /// An ephemeral port of `proto` nobody holds.
+    fn ephemeral(&mut self, proto: u8) -> Result<u16, Status> {
+        let ports = &self.ports;
+        self.ephemeral
+            .next(|p| ports.contains_key(&(proto, p)))
+            .ok_or(BUSY)
+    }
+
+    /// `port` itself, or an ephemeral one for 0: `BUSY` if it is taken.
+    fn pick_port(&mut self, proto: u8, addr: Ipv4, port: u16) -> Result<u16, Status> {
+        if port == 0 {
+            self.ephemeral(proto)
+        } else if self.port_taken(proto, addr, port) {
+            Err(BUSY)
+        } else {
+            Ok(port)
+        }
+    }
+
+    fn take_port(&mut self, proto: u8, addr: Ipv4, port: u16, id: SocketId) {
+        self.ports
+            .entry((proto, port))
+            .or_default()
+            .push((addr, id));
+    }
+
+    fn free_ports(&mut self, id: SocketId) {
+        self.ports.retain(|_, v| {
+            v.retain(|&(_, i)| i != id);
+            !v.is_empty()
+        });
+    }
+
+    /// One request on `s`'s control channel. `handles` are the request's: what it keeps is
+    /// taken out, the rest the caller closes.
+    fn request(
+        &mut self,
+        s: &mut Socket,
+        bytes: &[u8],
+        handles: &mut Vec<Handle>,
+        stack: &mut Stack,
+        sys: &mut impl Sys,
+        now: u64,
+    ) {
+        let Ok(h) = Header::decode(bytes) else {
+            return;
+        };
+        // An event (`txid` 0), or a reply (a status other than `OK`), means nothing here
+        // ([`crate::serve::is_request`]). A client could hand `netd` the client end of another
+        // of its sockets as an `Accept`'s control end, or of a plain connection as a socket's,
+        // so that `netd` reads its own replies as requests: an `OK` reply never decodes as the
+        // request of its ordinal here (every reply body differs from its request's, and
+        // decoding is exact), so it is answered `BAD_MESSAGE` or `UNSUPPORTED` once, and that
+        // answer is dropped on the other side. The loop ends within a hop or two.
+        if !crate::serve::is_request(&h) {
+            return;
+        }
+        let reply = match h.ordinal {
+            net::CONNECT => self.connect(s, bytes, handles, stack, sys, now),
+            net::BIND => self.bind(s, bytes, handles, stack),
+            net::LISTEN => self.listen(s, bytes, handles, stack),
+            net::ACCEPT => self.accept(s, &h, bytes, handles, sys),
+            net::SEND_TO => self.send_to(s, bytes, handles, stack),
+            net::ECHO => self.echo(s, bytes, handles, stack, now),
+            net::LOCAL_ADDR | net::PEER_ADDR => addrs(s, &h, bytes, handles),
+            net::SET_OPTION => set_option(s, bytes, handles, stack),
+            net::SHUTDOWN => self.shutdown(s, bytes, handles, sys),
+            _ => Err(UNSUPPORTED),
+        };
+        match reply {
+            Ok(Reply::Ok) => s.outbox.push_back(status_reply(&h, sumi_proto::OK)),
+            Ok(Reply::Body(b)) => s.outbox.push_back(b),
+            Ok(Reply::Later) => {}
+            Err(status) => s.outbox.push_back(status_reply(&h, status)),
+        }
+    }
+
+    fn connect(
+        &mut self,
+        s: &mut Socket,
+        bytes: &[u8],
+        handles: &mut Vec<Handle>,
+        stack: &mut Stack,
+        sys: &mut impl Sys,
+        now: u64,
+    ) -> Result<Reply, Status> {
+        let c = Connect::decode(bytes)?;
+        match s.kind {
+            Kind::TcpStream => self.tcp_connect(s, c, handles, stack, sys, now),
+            Kind::Udp => {
+                if !handles.is_empty() {
+                    return Err(invalid());
+                }
+                check_peer(c.addr, c.port)?;
+                self.udp_bound(s, stack)?;
+                if let State::Udp(u) = &mut s.state {
+                    u.connected = Some((c.addr, c.port));
+                }
+                Ok(Reply::Ok)
+            }
+            _ => Err(UNSUPPORTED),
+        }
+    }
+
+    /// A TCP `Connect` (module docs of [`crate::tcp`]): the two ends are checked, the app's
+    /// buffers charged and the stream ids kept, in that order, before anything is made.
+    fn tcp_connect(
+        &mut self,
+        s: &mut Socket,
+        c: Connect,
+        handles: &mut Vec<Handle>,
+        stack: &mut Stack,
+        sys: &mut impl Sys,
+        now: u64,
+    ) -> Result<Reply, Status> {
+        if !matches!(s.state, State::Fresh) || handles.len() != Connect::HANDLES_TCP {
+            return Err(invalid());
+        }
+        check_peer(c.addr, c.port)?;
+        let rx_info = sys.stream_info(handles[0]).map_err(|_| invalid())?;
+        let tx_info = sys.stream_info(handles[1]).map_err(|_| invalid())?;
+        check_tcp_ends(&rx_info, &tx_info)?;
+        let rx = End {
+            h: handles[0],
+            id: rx_info.id,
+        };
+        let tx = End {
+            h: handles[1],
+            id: tx_info.id,
+        };
+        let Some(which) = stack.route(c.addr) else {
+            // No route: the ends are kept until the `Error` is queued (module docs).
+            self.held.admit(&[rx_info, tx_info])?;
+            handles.clear();
+            let mut conn = Conn::new(Which::Net0, None, rx, tx, 0);
+            conn.peer = Some((c.addr, c.port));
+            s.state = State::Conn(conn);
+            s.pending_error = Some(ErrKind::Unreachable);
+            return Ok(Reply::Ok);
+        };
+        let buffers = s.opts.buffers();
+        self.ledger.charge_buffers(s.id, buffers)?;
+        let undo = |t: &mut Table| t.ledger.release_buffers(s.id, buffers);
+        if let Err(e) = self.held.admit(&[rx_info, tx_info]) {
+            undo(self);
+            return Err(e);
+        }
+        let release = |t: &mut Table| {
+            t.ledger.release_buffers(s.id, buffers);
+            t.held.release(rx_info.id);
+            t.held.release(tx_info.id);
+        };
+        let local_port = match self.ephemeral(TCP) {
+            Ok(p) => p,
+            Err(e) => {
+                release(self);
+                return Err(e);
+            }
+        };
+        let Some((iface, set)) = stack.parts(which) else {
+            release(self);
+            return Err(UNAVAILABLE);
+        };
+        let mut sock = s.opts.socket();
+        sock.set_timeout(Some(Duration::from_micros(CONNECT_TIMEOUT_NS / 1000)));
+        if sock
+            .connect(
+                iface.context(),
+                IpEndpoint::new(ip(c.addr), c.port),
+                local_port,
+            )
+            .is_err()
+        {
+            release(self);
+            return Err(invalid());
+        }
+        let local = sock.local_endpoint().map(endpoint);
+        let smol = set.add(sock);
+        self.take_port(TCP, [0, 0, 0, 0], local_port, s.id);
+        handles.clear();
+        let mut conn = Conn::new(which, Some(smol), rx, tx, buffers);
+        conn.connecting_since = Some(now);
+        conn.last_state = tcp::State::SynSent;
+        conn.own_port = Some(local_port);
+        conn.peer = Some((c.addr, c.port));
+        conn.local = local;
+        s.state = State::Conn(conn);
+        Ok(Reply::Ok)
+    }
+
+    fn bind(
+        &mut self,
+        s: &mut Socket,
+        bytes: &[u8],
+        handles: &mut [Handle],
+        stack: &mut Stack,
+    ) -> Result<Reply, Status> {
+        let b = Bind::decode(bytes)?;
+        if handles.len() > Bind::MAX_HANDLES {
+            return Err(invalid());
+        }
+        // A grant cannot be told from any other handle until Task 8 mints them (module docs):
+        // it is closed by the caller and counts as no grant.
+        let grant = self.grant_for(handles.first());
+        let grant = grant.as_ref();
+        if !matches!(s.state, State::Fresh) {
+            return Err(invalid());
+        }
+        match s.kind {
+            Kind::TcpListener => {
+                may_bind(b.addr, b.port, Proto::Tcp, &stack.frame_addrs(), grant)?;
+                let port = self.pick_port(TCP, b.addr, b.port)?;
+                self.take_port(TCP, b.addr, port, s.id);
+                s.state = State::Bound { addr: b.addr, port };
+                Ok(Reply::Ok)
+            }
+            Kind::Udp => {
+                self.udp_bind(s, b.addr, b.port, grant, stack)?;
+                Ok(Reply::Ok)
+            }
+            _ => Err(UNSUPPORTED),
+        }
+    }
+
+    /// Binds the UDP socket `s` (module docs of [`crate::udp`]): whom it takes is
+    /// `may_bind`'s answer, its buffers are charged for every interface it serves, and its
+    /// smoltcp sockets are made in those that exist.
+    fn udp_bind(
+        &mut self,
+        s: &mut Socket,
+        addr: Ipv4,
+        port: u16,
+        grant: Option<&ListenGrant>,
+        stack: &mut Stack,
+    ) -> Result<(), Status> {
+        let senders = may_bind(addr, port, Proto::Udp, &stack.frame_addrs(), grant)?;
+        let port = self.pick_port(UDP, addr, port)?;
+        self.ledger
+            .charge_buffers(s.id, UDP_CHARGE * Udp::serves(addr).len())?;
+        self.take_port(UDP, addr, port, s.id);
+        let mut u = Udp {
+            addr,
+            port,
+            senders,
+            smol: Vec::new(),
+            peers: crate::peers::PeerSet::new(),
+            connected: None,
+            ttl: None,
+            dropped: 0,
+        };
+        udp_sockets(&mut u, stack);
+        s.state = State::Udp(u);
+        Ok(())
+    }
+
+    /// A UDP socket never bound binds 0.0.0.0 on an ephemeral port.
+    fn udp_bound(&mut self, s: &mut Socket, stack: &mut Stack) -> Result<(), Status> {
+        match s.state {
+            State::Fresh => self.udp_bind(s, [0, 0, 0, 0], 0, None, stack),
+            State::Udp(_) => Ok(()),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn listen(
+        &mut self,
+        s: &mut Socket,
+        bytes: &[u8],
+        handles: &[Handle],
+        stack: &mut Stack,
+    ) -> Result<Reply, Status> {
+        let m = net::Listen::decode(bytes)?;
+        // A listener with no backlog would never take a connection (the decoder refuses 0
+        // already; a backlog is at least 1 here whatever it does).
+        if !handles.is_empty() || s.kind != Kind::TcpListener || m.backlog == 0 {
+            return Err(invalid());
+        }
+        let State::Bound { addr, port } = s.state else {
+            return Err(invalid());
+        };
+        let mut l = Listener {
+            addr,
+            port,
+            backlog: usize::from(m.backlog),
+            listening: Vec::new(),
+            queue: VecDeque::new(),
+        };
+        // At least one listening socket must be paid for now, or the listen is refused.
+        let made = self.spares(s.id, s.opts, &mut l, stack);
+        if let Err(e) = made
+            && l.listening.is_empty()
+        {
+            return Err(e);
+        }
+        s.state = State::Listening {
+            l,
+            accepts: VecDeque::new(),
+        };
+        Ok(Reply::Ok)
+    }
+
+    /// Tops up a listener's listening sockets in every interface it serves that exists
+    /// (module docs of [`crate::tcp`]). The first charge refused stops it, and is returned.
+    fn spares(
+        &mut self,
+        id: SocketId,
+        opts: Opts,
+        l: &mut Listener,
+        stack: &mut Stack,
+    ) -> Result<bool, Status> {
+        let mut made = false;
+        let target = LISTEN_SPARES.min(l.backlog);
+        for &w in Listener::serves(l.addr) {
+            if !stack.has(w) {
+                continue;
+            }
+            loop {
+                let (mut here, mut half) = (0, 0);
+                for q in &l.listening {
+                    let state = stack
+                        .sockets(q.which)
+                        .map(|set| set.get::<tcp::Socket>(q.smol).state());
+                    match state {
+                        Some(tcp::State::Listen) if q.which == w => here += 1,
+                        Some(tcp::State::SynReceived) => half += 1,
+                        _ => {}
+                    }
+                }
+                if here >= target || l.queue.len() + half >= l.backlog {
+                    break;
+                }
+                self.ledger.charge_buffers(id, opts.buffers())?;
+                let mut sock = opts.socket();
+                if sock.listen(l.endpoint()).is_err() {
+                    self.ledger.release_buffers(id, opts.buffers());
+                    return Err(invalid());
+                }
+                let Some(set) = stack.sockets(w) else {
+                    self.ledger.release_buffers(id, opts.buffers());
+                    break;
+                };
+                let smol = set.add(sock);
+                l.listening.push(Queued {
+                    which: w,
+                    smol,
+                    buffers: opts.buffers(),
+                });
+                made = true;
+            }
+        }
+        Ok(made)
+    }
+
+    fn accept(
+        &mut self,
+        s: &mut Socket,
+        h: &Header,
+        bytes: &[u8],
+        handles: &mut Vec<Handle>,
+        sys: &mut impl Sys,
+    ) -> Result<Reply, Status> {
+        Accept::decode(bytes)?;
+        let app = s.app;
+        let State::Listening { accepts, .. } = &mut s.state else {
+            return Err(invalid());
+        };
+        if handles.len() != Accept::HANDLES {
+            return Err(invalid());
+        }
+        // `Accept`s whose client gave up (its ends are closed) are dropped first.
+        self.sweep_accepts(accepts, sys);
+        if accepts.len() >= ACCEPTS_MAX {
+            return Err(BUSY);
+        }
+        let rx_info = sys.stream_info(handles[1]).map_err(|_| invalid())?;
+        let tx_info = sys.stream_info(handles[2]).map_err(|_| invalid())?;
+        check_tcp_ends(&rx_info, &tx_info)?;
+        let id = self.ledger.open(app)?;
+        if let Err(e) = self.held.admit(&[rx_info, tx_info]) {
+            self.ledger.close(id);
+            return Err(e);
+        }
+        accepts.push_back(PendingAccept {
+            txid: h.txid,
+            control: handles[0],
+            rx: End {
+                h: handles[1],
+                id: rx_info.id,
+            },
+            tx: End {
+                h: handles[2],
+                id: tx_info.id,
+            },
+            id,
+        });
+        handles.clear();
+        Ok(Reply::Later)
+    }
+
+    /// Drops every waiting `Accept` one of whose objects' peers is gone (the client's accept
+    /// timed out and it closed its ends): `true` if any was.
+    fn sweep_accepts(&mut self, accepts: &mut VecDeque<PendingAccept>, sys: &mut impl Sys) -> bool {
+        let mut dropped = false;
+        for a in std::mem::take(accepts) {
+            if sys.peer_closed(a.control) || sys.peer_closed(a.rx.h) || sys.peer_closed(a.tx.h) {
+                self.drop_accept(a, sys);
+                dropped = true;
+            } else {
+                accepts.push_back(a);
+            }
+        }
+        dropped
+    }
+
+    fn send_to(
+        &mut self,
+        s: &mut Socket,
+        bytes: &[u8],
+        handles: &[Handle],
+        stack: &mut Stack,
+    ) -> Result<Reply, Status> {
+        let m = SendTo::decode(bytes)?;
+        if s.kind != Kind::Udp {
+            return Err(UNSUPPORTED);
+        }
+        if !handles.is_empty() {
+            return Err(invalid());
+        }
+        check_peer(m.addr, m.port)?;
+        self.udp_bound(s, stack)?;
+        let State::Udp(u) = &mut s.state else {
+            return Err(invalid());
+        };
+        let which = stack.route(m.addr).ok_or(UNAVAILABLE)?;
+        udp_sockets(u, stack);
+        // Bound to an address of the other interface.
+        let h = u.on(which).ok_or_else(invalid)?;
+        if m.bytes.len() > max_payload(which) {
+            return Err(invalid());
+        }
+        let set = stack.sockets(which).ok_or(UNAVAILABLE)?;
+        match set
+            .get_mut::<udp::Socket>(h)
+            .send_slice(&m.bytes, IpEndpoint::new(ip(m.addr), m.port))
+        {
+            Ok(()) => {
+                u.peers.sent_to(m.addr, m.port);
+                Ok(Reply::Ok)
+            }
+            Err(udp::SendError::BufferFull) => Err(BUSY),
+            Err(_) => Err(invalid()),
+        }
+    }
+
+    fn echo(
+        &mut self,
+        s: &mut Socket,
+        bytes: &[u8],
+        handles: &[Handle],
+        stack: &mut Stack,
+        now: u64,
+    ) -> Result<Reply, Status> {
+        let m = net::Echo::decode(bytes)?;
+        let id = s.id;
+        let State::Echo(e) = &mut s.state else {
+            return Err(UNSUPPORTED);
+        };
+        if !handles.is_empty() || m.addr == [0, 0, 0, 0] || m.addr[0] >= 224 {
+            return Err(invalid());
+        }
+        let which = stack.route(m.addr).ok_or(UNAVAILABLE)?;
+        if e.on(which).is_none() {
+            self.ledger.charge_buffers(id, ECHO_CHARGE)?;
+            let mut sock = echo::socket(e.ident);
+            sock.set_hop_limit(e.ttl);
+            let Some(set) = stack.sockets(which) else {
+                self.ledger.release_buffers(id, ECHO_CHARGE);
+                return Err(UNAVAILABLE);
+            };
+            e.smol.push((which, set.add(sock)));
+        }
+        let h = e.on(which).ok_or(UNAVAILABLE)?;
+        let packet = e.request(m.seq, &m.payload);
+        let set = stack.sockets(which).ok_or(UNAVAILABLE)?;
+        match set
+            .get_mut::<icmp::Socket>(h)
+            .send_slice(&packet, ip(m.addr))
+        {
+            Ok(()) => {
+                e.sent(m.id, m.seq, now);
+                Ok(Reply::Ok)
+            }
+            Err(icmp::SendError::BufferFull) => Err(BUSY),
+            Err(_) => Err(invalid()),
+        }
+    }
+
+    fn shutdown(
+        &mut self,
+        s: &mut Socket,
+        bytes: &[u8],
+        handles: &[Handle],
+        sys: &mut impl Sys,
+    ) -> Result<Reply, Status> {
+        let m = Shutdown::decode(bytes)?;
+        let State::Conn(c) = &mut s.state else {
+            return Err(invalid());
+        };
+        if !handles.is_empty() {
+            return Err(invalid());
+        }
+        if m.how & net::SHUT_READ != 0 {
+            if let Some(id) = c.close_rx(sys) {
+                self.held.release(id);
+            }
+            s.watching &= !W_RX;
+        }
+        // Writing: the client closes its write end next; FIN follows once it is drained.
+        Ok(Reply::Ok)
+    }
+
+    /// Pumps every socket once: whether anything moved.
+    pub fn pump(&mut self, stack: &mut Stack, sys: &mut impl Sys, now: u64) -> bool {
+        let mut moved = false;
+        let ids: Vec<SocketId> = self.sockets.keys().copied().collect();
+        for id in ids {
+            let Some(mut s) = self.sockets.remove(&id) else {
+                continue;
+            };
+            moved |= self.pump_one(&mut s, stack, sys, now);
+            if s.gone {
+                moved = true;
+            }
+            self.put_back(s, stack, sys);
+        }
+        moved
+    }
+
+    /// Writes what waits in `s`'s outbox (module docs).
+    fn flush(&mut self, s: &mut Socket, sys: &mut impl Sys, now: u64) -> bool {
+        let Some(control) = s.control else {
+            s.outbox.clear();
+            return false;
+        };
+        if s.watching & W_WRITE != 0 || s.backoff_until.is_some_and(|t| t > now) {
+            return false;
+        }
+        s.backoff_until = None;
+        let mut moved = false;
+        while let Some(m) = s.outbox.front() {
+            match sys.channel_write(control, m, &[]) {
+                Ok(()) => {
+                    s.outbox.pop_front();
+                    moved = true;
+                }
+                Err(Error::ShouldWait) => {
+                    arm(
+                        s,
+                        sys,
+                        now,
+                        W_WRITE,
+                        control,
+                        SIG_WRITABLE | SIG_PEER_CLOSED,
+                        1,
+                    );
+                    break;
+                }
+                Err(Error::NoMemory) => {
+                    s.backoff_until = Some(now.saturating_add(BACKOFF_NS));
+                    break;
+                }
+                Err(_) => {
+                    self.control_gone(s, sys, now);
+                    return true;
+                }
+            }
+        }
+        moved
+    }
+
+    /// Writes one datagram or echo reply event, if it fits now (module docs): whether it was
+    /// written.
+    fn try_event(&mut self, s: &mut Socket, msg: &[u8], sys: &mut impl Sys, now: u64) -> bool {
+        let Some(control) = s.control else {
+            return false;
+        };
+        if !s.outbox.is_empty() || msg.is_empty() {
+            self.dropped += 1;
+            return false;
+        }
+        match sys.channel_write(control, msg, &[]) {
+            Ok(()) => true,
+            Err(Error::ShouldWait | Error::NoMemory) => {
+                self.dropped += 1;
+                false
+            }
+            Err(_) => {
+                self.control_gone(s, sys, now);
+                false
+            }
+        }
+    }
+
+    fn pump_one(
+        &mut self,
+        s: &mut Socket,
+        stack: &mut Stack,
+        sys: &mut impl Sys,
+        now: u64,
+    ) -> bool {
+        let mut moved = false;
+        if let Some(kind) = s.pending_error.take() {
+            if s.control.is_some() {
+                s.outbox.push_back(error_event(kind));
+                s.ending = true;
+            } else {
+                s.gone = true;
+            }
+            moved = true;
+        }
+        moved |= self.flush(s, sys, now);
+        if s.gone {
+            return moved;
+        }
+        let state = std::mem::replace(&mut s.state, State::Done);
+        s.state = match state {
+            State::Conn(c) => self.pump_conn(s, c, stack, sys, now, &mut moved),
+            State::Listening { mut l, mut accepts } => {
+                moved |= self.pump_listener(s, &mut l, &mut accepts, stack, sys, now);
+                State::Listening { l, accepts }
+            }
+            State::Udp(mut u) => {
+                moved |= self.pump_udp(s, &mut u, stack, sys, now);
+                State::Udp(u)
+            }
+            State::Echo(mut e) => {
+                moved |= self.pump_echo(s, &mut e, stack, sys, now);
+                State::Echo(e)
+            }
+            other => other,
+        };
+        if s.gone {
+            return true;
+        }
+        // The `Error` (or the last reply) is out: the ends close now.
+        if s.ending && s.outbox.is_empty() {
+            s.ending = false;
+            if let State::Conn(mut c) = std::mem::replace(&mut s.state, State::Done) {
+                for id in [c.close_rx(sys), c.close_tx(sys)].into_iter().flatten() {
+                    self.held.release(id);
+                }
+                if let Some(h) = c.smol {
+                    self.drop_tcp(stack, c.which, h);
+                }
+            }
+            s.watching &= !(W_RX | W_TX);
+            moved = true;
+        }
+        moved |= self.flush(s, sys, now);
+        if let Some(control) = s.control
+            && s.watching & W_READ == 0
+            && s.outbox.len() < OUTBOX_MAX
+            && !s.gone
+        {
+            arm(
+                s,
+                sys,
+                now,
+                W_READ,
+                control,
+                SIG_READABLE | SIG_PEER_CLOSED,
+                0,
+            );
+        }
+        moved
+    }
+
+    fn pump_conn(
+        &mut self,
+        s: &mut Socket,
+        mut c: Conn,
+        stack: &mut Stack,
+        sys: &mut impl Sys,
+        now: u64,
+        moved: &mut bool,
+    ) -> State {
+        if c.detached {
+            // Its smoltcp socket went in TIME-WAIT: the tail, then end of input (module docs
+            // of `crate::tcp`).
+            let mut released = Vec::new();
+            let (m, outcome) = c.pump_tail(sys, &mut released);
+            *moved |= m;
+            for id in released {
+                self.held.release(id);
+            }
+            if outcome == Outcome::Finished {
+                self.end_detached(s, &mut c);
+                *moved = true;
+            }
+            if c.rx_wait
+                && let Some(rx) = c.rx
+            {
+                arm(s, sys, now, W_RX, rx.h, SIG_WRITABLE | SIG_PEER_CLOSED, 2);
+            }
+        } else if let Some(h) = c.smol {
+            match stack.sockets(c.which) {
+                None => {
+                    c.smol = None;
+                    if s.control.is_some() {
+                        s.pending_error = Some(ErrKind::Reset);
+                    }
+                }
+                Some(set) => {
+                    let mut released = Vec::new();
+                    let (m, outcome) = c.pump(set, sys, now, &mut released);
+                    *moved |= m;
+                    for id in released {
+                        self.held.release(id);
+                    }
+                    match outcome {
+                        Outcome::Going => {}
+                        Outcome::Connected => {
+                            // The handshake's timeout ends here: an idle connection is not
+                            // aborted (keep-alives are the client's choice).
+                            if let Some(h) = c.smol {
+                                set.get_mut::<tcp::Socket>(h).set_timeout(None);
+                            }
+                            if s.control.is_some() {
+                                s.outbox
+                                    .push_back(encode(64, 0, |b| net::Connected.encode(b)));
+                            }
+                        }
+                        Outcome::Failed(kind) => {
+                            set.remove(h);
+                            self.ledger.release_buffers(s.id, c.buffers);
+                            c.buffers = 0;
+                            c.smol = None;
+                            if s.control.is_some() {
+                                s.outbox.push_back(error_event(kind));
+                                s.ending = true;
+                            }
+                            *moved = true;
+                        }
+                        // Its smoltcp socket may be gone already (TIME-WAIT, module docs of
+                        // `crate::tcp`).
+                        Outcome::Finished if c.detached => {
+                            self.end_detached(s, &mut c);
+                            *moved = true;
+                        }
+                        Outcome::Finished => {
+                            set.remove(h);
+                            self.ledger.release_buffers(s.id, c.buffers);
+                            c.buffers = 0;
+                            c.smol = None;
+                            *moved = true;
+                        }
+                    }
+                    if c.rx_wait
+                        && let Some(rx) = c.rx
+                    {
+                        arm(s, sys, now, W_RX, rx.h, SIG_WRITABLE | SIG_PEER_CLOSED, 2);
+                    }
+                    if c.tx_wait
+                        && let Some(tx) = c.tx
+                    {
+                        arm(s, sys, now, W_TX, tx.h, SIG_READABLE | SIG_PEER_CLOSED, 3);
+                    }
+                }
+            }
+        }
+        // A connection whose client is gone ends once smoltcp is done with it, or at its
+        // linger's end (module docs).
+        if s.control.is_none() {
+            let quiet = c.smol.is_none_or(|h| {
+                stack.sockets(c.which).is_none_or(|set| {
+                    matches!(
+                        set.get::<tcp::Socket>(h).state(),
+                        tcp::State::Closed | tcp::State::TimeWait
+                    )
+                })
+            });
+            if quiet || c.linger_until.is_some_and(|t| t <= now) {
+                s.gone = true;
+            }
+        }
+        State::Conn(c)
+    }
+
+    /// A [`Conn::detached`] connection finished: its charge, kept for the tail, goes back.
+    fn end_detached(&mut self, s: &Socket, c: &mut Conn) {
+        self.ledger.release_buffers(s.id, c.buffers);
+        c.buffers = 0;
+        c.detached = false;
+    }
+
+    fn pump_listener(
+        &mut self,
+        s: &mut Socket,
+        l: &mut Listener,
+        accepts: &mut VecDeque<PendingAccept>,
+        stack: &mut Stack,
+        sys: &mut impl Sys,
+        now: u64,
+    ) -> bool {
+        let (mut moved, gone) = l.sort(stack);
+        for q in gone {
+            self.drop_tcp(stack, q.which, q.smol);
+            self.ledger.release_buffers(s.id, q.buffers);
+        }
+        // Accepts whose client gave up go before a connection is handed to one (req. of the
+        // Task 4 review: never accept into ends nobody reads).
+        moved |= self.sweep_accepts(accepts, sys);
+        // No more connections are handed out than the outbox has room for their `Accepted`
+        // replies: the rest wait in the queue, their `Accept`s too, for the next pump.
+        while !accepts.is_empty() && !l.queue.is_empty() && s.outbox.len() < OUTBOX_MAX {
+            let (Some(a), Some(q)) = (accepts.pop_front(), l.queue.pop_front()) else {
+                break;
+            };
+            moved = true;
+            let state = stack
+                .sockets(q.which)
+                .map(|set| set.get::<tcp::Socket>(q.smol).state());
+            if matches!(state, None | Some(tcp::State::Closed)) {
+                // It ended while it waited: dropped; the accept waits for the next one.
+                self.drop_tcp(stack, q.which, q.smol);
+                self.ledger.release_buffers(s.id, q.buffers);
+                accepts.push_front(a);
+                continue;
+            }
+            self.ledger.release_buffers(s.id, q.buffers);
+            if self.ledger.charge_buffers(a.id, q.buffers).is_err() {
+                self.drop_tcp(stack, q.which, q.smol);
+                self.drop_accept(a, sys);
+                continue;
+            }
+            let mut conn = Conn::new(q.which, Some(q.smol), a.rx, a.tx, q.buffers);
+            conn.last_state = state.unwrap_or(tcp::State::Established);
+            if let Some(set) = stack.sockets(q.which) {
+                let sock = set.get::<tcp::Socket>(q.smol);
+                conn.peer = sock.remote_endpoint().map(endpoint);
+                conn.local = sock.local_endpoint().map(endpoint);
+            }
+            let (addr, port) = conn.peer.unwrap_or(([0, 0, 0, 0], 0));
+            let mut new = Socket {
+                id: a.id,
+                app: s.app,
+                kind: Kind::TcpStream,
+                control: Some(a.control),
+                state: State::Conn(conn),
+                outbox: VecDeque::new(),
+                pending_error: None,
+                ending: false,
+                backoff_until: None,
+                watching: 0,
+                opts: s.opts,
+                gone: false,
+            };
+            arm(
+                &mut new,
+                sys,
+                now,
+                W_READ,
+                a.control,
+                SIG_READABLE | SIG_PEER_CLOSED,
+                0,
+            );
+            self.sockets.insert(a.id, new);
+            s.outbox
+                .push_back(encode(64, a.txid, |b| Accepted { addr, port }.encode(b)));
+        }
+        if let Ok(true) = self.spares(s.id, s.opts, l, stack) {
+            moved = true;
+        }
+        moved
+    }
+
+    fn pump_udp(
+        &mut self,
+        s: &mut Socket,
+        u: &mut Udp,
+        stack: &mut Stack,
+        sys: &mut impl Sys,
+        now: u64,
+    ) -> bool {
+        udp_sockets(u, stack);
+        let mut moved = false;
+        for (w, h) in u.smol.clone() {
+            while let Some(set) = stack.sockets(w) {
+                let Ok((payload, meta)) = set.get_mut::<udp::Socket>(h).recv() else {
+                    break;
+                };
+                moved = true;
+                let from = endpoint(meta.endpoint);
+                if !u.admits(from) {
+                    u.dropped += 1;
+                    continue;
+                }
+                let msg = encode(HEADER_LEN + 16 + payload.len(), 0, |b| {
+                    Received {
+                        addr: from.0,
+                        port: from.1,
+                        bytes: payload.to_vec(),
+                    }
+                    .encode(b)
+                });
+                if !self.try_event(s, &msg, sys, now) {
+                    u.dropped += 1;
+                }
+                if s.gone || s.control.is_none() {
+                    return true;
+                }
+            }
+        }
+        moved
+    }
+
+    fn pump_echo(
+        &mut self,
+        s: &mut Socket,
+        e: &mut EchoSock,
+        stack: &mut Stack,
+        sys: &mut impl Sys,
+        now: u64,
+    ) -> bool {
+        let mut moved = false;
+        for (w, h) in e.smol.clone() {
+            while let Some(set) = stack.sockets(w) {
+                let got = match set.get_mut::<icmp::Socket>(h).recv() {
+                    Ok((bytes, IpAddress::Ipv4(from))) => {
+                        let from = from.octets();
+                        e.received(from, bytes, now)
+                    }
+                    Err(_) => break,
+                };
+                moved = true;
+                let Some(r) = got else {
+                    continue;
+                };
+                let msg = encode(HEADER_LEN + 32 + r.payload.len(), 0, |b| {
+                    EchoReply {
+                        addr: r.from,
+                        id: r.id,
+                        seq: r.seq,
+                        payload: r.payload.clone(),
+                        rtt_us: r.rtt_us,
+                    }
+                    .encode(b)
+                });
+                if !self.try_event(s, &msg, sys, now) {
+                    e.dropped += 1;
+                }
+                if s.gone || s.control.is_none() {
+                    return true;
+                }
+            }
+        }
+        moved
+    }
+}
+
+/// Asks for the watch `bit` on `h` under `s`'s key `n`, unless it is asked already. A watch
+/// that cannot be asked is tried again after [`BACKOFF_NS`].
+fn arm(s: &mut Socket, sys: &mut impl Sys, now: u64, bit: u8, h: Handle, signals: u32, n: u64) {
+    if s.watching & bit != 0 {
+        return;
+    }
+    match sys.watch(h, signals, key(s.id, n)) {
+        Ok(()) => s.watching |= bit,
+        Err(_) => s.backoff_until = Some(now.saturating_add(BACKOFF_NS)),
+    }
+}
+
+/// A peer a socket may send to or connect to: a unicast address and a port.
+fn check_peer(addr: Ipv4, port: u16) -> Result<(), Status> {
+    if port == 0 || addr == [0, 0, 0, 0] || addr[0] >= 224 {
+        Err(invalid())
+    } else {
+        Ok(())
+    }
+}
+
+/// Makes `u`'s smoltcp sockets in the interfaces it serves that exist now (`net0` comes after
+/// `netd` starts).
+fn udp_sockets(u: &mut Udp, stack: &mut Stack) {
+    for &w in Udp::serves(u.addr) {
+        if u.on(w).is_some() {
+            continue;
+        }
+        let Some(set) = stack.sockets(w) else {
+            continue;
+        };
+        let mut sock = udps::socket();
+        sock.set_hop_limit(u.ttl);
+        let ep = IpListenEndpoint {
+            addr: (u.addr != [0, 0, 0, 0]).then(|| ip(u.addr)),
+            port: u.port,
+        };
+        if sock.bind(ep).is_ok() {
+            u.smol.push((w, set.add(sock)));
+        }
+    }
+}
+
+/// `LocalAddr` and `PeerAddr`.
+fn addrs(s: &Socket, h: &Header, bytes: &[u8], handles: &[Handle]) -> Result<Reply, Status> {
+    // Decoded exactly, so that a reply read back as a request is refused (`request`).
+    if h.ordinal == net::LOCAL_ADDR {
+        net::LocalAddr::decode(bytes)?;
+    } else {
+        net::PeerAddr::decode(bytes)?;
+    }
+    if !handles.is_empty() {
+        return Err(invalid());
+    }
+    let unbound = ([0, 0, 0, 0], 0);
+    let (addr, port) = if h.ordinal == net::LOCAL_ADDR {
+        match &s.state {
+            State::Fresh => unbound,
+            State::Bound { addr, port } => (*addr, *port),
+            State::Listening { l, .. } => (l.addr, l.port),
+            State::Conn(c) => c.local.ok_or_else(invalid)?,
+            State::Udp(u) => (u.addr, u.port),
+            State::Echo(_) | State::Done => return Err(invalid()),
+        }
+    } else {
+        match &s.state {
+            State::Conn(c) => c.peer.ok_or_else(invalid)?,
+            State::Udp(u) => u.connected.ok_or_else(invalid)?,
+            _ => return Err(invalid()),
+        }
+    };
+    Ok(Reply::Body(if h.ordinal == net::LOCAL_ADDR {
+        encode(64, h.txid, |b| LocalAddrReply { addr, port }.encode(b))
+    } else {
+        encode(64, h.txid, |b| PeerAddrReply { addr, port }.encode(b))
+    }))
+}
+
+/// `SetOption`: each option's range, and which sockets take it. Buffer sizes are taken only
+/// before the TCP socket's smoltcp sockets exist (smoltcp's buffers are fixed once made);
+/// they are charged when those are made.
+fn set_option(
+    s: &mut Socket,
+    bytes: &[u8],
+    handles: &[Handle],
+    stack: &mut Stack,
+) -> Result<Reply, Status> {
+    let m = SetOption::decode(bytes)?;
+    if !handles.is_empty() {
+        return Err(invalid());
+    }
+    let tcp_kind = matches!(s.kind, Kind::TcpStream | Kind::TcpListener);
+    let v = m.value;
+    match m.option {
+        Opt::NoDelay | Opt::KeepAliveS if !tcp_kind => return Err(UNSUPPORTED),
+        Opt::NoDelay if v > 1 => return Err(invalid()),
+        Opt::NoDelay => s.opts.nodelay = v == 1,
+        Opt::KeepAliveS if v > 7200 => return Err(invalid()),
+        Opt::KeepAliveS => s.opts.keepalive_s = v,
+        Opt::Ttl if !(1..=255).contains(&v) => return Err(invalid()),
+        // At most 255: fits.
+        Opt::Ttl => s.opts.ttl = Some(v as u8),
+        Opt::RecvBuffer | Opt::SendBuffer if !tcp_kind => return Err(UNSUPPORTED),
+        Opt::RecvBuffer | Opt::SendBuffer => {
+            let size = usize::try_from(v).map_err(|_| invalid())?;
+            if !(TCP_BUFFER_MIN..=TCP_BUFFER_MAX).contains(&size)
+                || !matches!(s.state, State::Fresh | State::Bound { .. })
+            {
+                return Err(invalid());
+            }
+            if m.option == Opt::RecvBuffer {
+                s.opts.recv_buffer = size;
+            } else {
+                s.opts.send_buffer = size;
+            }
+        }
+    }
+    // What smoltcp keeps per socket applies at once.
+    let ttl = s.opts.ttl;
+    match &mut s.state {
+        State::Conn(c) => {
+            if let (Some(h), Some(set)) = (c.smol, stack.sockets(c.which)) {
+                s.opts.apply(set.get_mut::<tcp::Socket>(h));
+            }
+        }
+        State::Udp(u) => {
+            u.ttl = ttl;
+            for &(w, h) in &u.smol {
+                if let Some(set) = stack.sockets(w) {
+                    set.get_mut::<udp::Socket>(h).set_hop_limit(ttl);
+                }
+            }
+        }
+        State::Echo(e) => {
+            e.ttl = ttl;
+            for &(w, h) in &e.smol {
+                if let Some(set) = stack.sockets(w) {
+                    set.get_mut::<icmp::Socket>(h).set_hop_limit(ttl);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(Reply::Ok)
+}
+
+/// One turn of the loop (module docs): polls the interfaces and pumps the sockets while
+/// anything moves, at most [`ROUNDS`] times; past that the table asks for the next turn at
+/// once ([`Table::poll_at`]). smoltcp sockets aborted last round are removed after the poll
+/// that sends their RST.
+pub fn turn(stack: &mut Stack, table: &mut Table, sys: &mut impl Sys, now: u64) {
+    table.again = false;
+    for _ in 0..ROUNDS {
+        let dying = std::mem::take(&mut table.dying);
+        stack.poll(sys, now);
+        for (w, h) in dying {
+            if let Some(set) = stack.sockets(w) {
+                set.remove(h);
+            }
+        }
+        if !table.pump(stack, sys, now) && table.dying.is_empty() {
+            return;
+        }
+    }
+    table.again = true;
+}
+
+#[cfg(test)]
+mod tests {
+    //! Task 7's tests: the table over a fake kernel ([`Fake`]), with smoltcp over `lo` and,
+    //! for `net0`, a peer interface joined to the fake driver by a wire.
+
+    use std::collections::VecDeque;
+
+    use smoltcp::iface::{Config, Interface, SocketSet};
+    use smoltcp::phy::{self, DeviceCapabilities, Medium};
+    use smoltcp::time::Instant;
+    use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Cidr};
+    use sumi_abi::{STREAM_ONE_WAY, STREAM_READ_END_RIGHTS, STREAM_WRITE_END_RIGHTS, StreamInfo};
+    use sumi_proto::netdev;
+    use sumi_proto::{OK, header::Header};
+
+    use super::*;
+    use crate::conf::parse;
+    use crate::device::testing::{info_reply, last, received, sent, sent_on, status_reply};
+    use crate::device::{HDR_LEN, SLOT_SIZE};
+    use crate::limits::{BUFFERS_PER_APP, BUFFERS_TOTAL};
+    use crate::sys::Fake;
+    use crate::tcp::TCP_BUFFER;
+
+    const APP: u64 = 7;
+    const MS: u64 = 1_000_000;
+    const CONN: u64 = 9;
+    const LO: Ipv4 = [127, 0, 0, 1];
+
+    fn enc(f: impl FnOnce(&mut [u8]) -> Result<usize, Status>) -> Vec<u8> {
+        let mut b = vec![0u8; 70_000];
+        let n = f(&mut b).unwrap();
+        b.truncate(n);
+        b
+    }
+
+    /// The peer's device on the wire: frames to it, frames from it.
+    #[derive(Default)]
+    struct PeerDev {
+        rx: VecDeque<Vec<u8>>,
+        tx: VecDeque<Vec<u8>>,
+    }
+
+    struct PeerRx(Vec<u8>);
+    impl phy::RxToken for PeerRx {
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
+    }
+    struct PeerTx<'a>(&'a mut VecDeque<Vec<u8>>);
+    impl phy::TxToken for PeerTx<'_> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut b = vec![0u8; len];
+            let r = f(&mut b);
+            self.0.push_back(b);
+            r
+        }
+    }
+    impl phy::Device for PeerDev {
+        type RxToken<'a> = PeerRx;
+        type TxToken<'a> = PeerTx<'a>;
+        fn receive(&mut self, _: Instant) -> Option<(PeerRx, PeerTx<'_>)> {
+            let f = self.rx.pop_front()?;
+            Some((PeerRx(f), PeerTx(&mut self.tx)))
+        }
+        fn transmit(&mut self, _: Instant) -> Option<PeerTx<'_>> {
+            Some(PeerTx(&mut self.tx))
+        }
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut c = DeviceCapabilities::default();
+            c.medium = Medium::Ethernet;
+            c.max_transmission_unit = 1514;
+            c
+        }
+    }
+
+    /// A machine on `net0`'s wire (10.0.2.2), joined to the fake driver.
+    struct Wire {
+        iface: Interface,
+        dev: PeerDev,
+        sockets: SocketSet<'static>,
+        rx_free: VecDeque<u32>,
+        seen: usize,
+    }
+
+    /// The harness: the stack, the table and the fake kernel, with a clock.
+    struct H {
+        stack: Stack,
+        table: Table,
+        fake: Fake,
+        now: u64,
+        next: u64,
+        next_stream: u64,
+        next_txid: u32,
+        seen: usize,
+        pending: Vec<(u64, u32, u64)>,
+        wire: Option<Wire>,
+        /// Whether `run` may move the clock.
+        clock: bool,
+    }
+
+    fn inst(ns: u64) -> Instant {
+        Instant::from_micros((ns / 1000) as i64)
+    }
+
+    impl H {
+        fn new() -> H {
+            let now = 1_000 * MS;
+            H {
+                stack: Stack::new(&parse("").unwrap(), 1, now),
+                table: Table::new(0x5eed_0000_0000),
+                fake: Fake {
+                    now,
+                    next_handle: 900_000,
+                    ..Fake::default()
+                },
+                now,
+                next: 100,
+                next_stream: 1,
+                next_txid: 1,
+                seen: 0,
+                pending: Vec::new(),
+                wire: None,
+                clock: true,
+            }
+        }
+
+        /// With `net0` up at 10.0.2.15/24 and a peer at 10.0.2.2 on its wire.
+        fn with_net0() -> H {
+            let mut h = H::new();
+            h.stack = Stack::new(
+                &parse("net0 = static 10.0.2.15/24 gateway 10.0.2.2\n").unwrap(),
+                1,
+                h.now,
+            );
+            h.stack.attach(&mut h.fake, Handle(CONN)).unwrap();
+            let (info, _, _) = last(&h.fake, CONN, netdev::GET_INFO);
+            let (attach, _, _) = last(&h.fake, CONN, netdev::ATTACH_POOL);
+            h.stack
+                .driver_message(&mut h.fake, &info_reply(&info, true), h.now);
+            h.stack
+                .driver_message(&mut h.fake, &status_reply(&attach, OK), h.now);
+            let mut dev = PeerDev::default();
+            let config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
+                0x52, 0x54, 0, 0, 0, 2,
+            ])));
+            let mut iface = Interface::new(config, &mut dev, inst(h.now));
+            iface.update_ip_addrs(|a| {
+                let _ = a.push(IpCidr::Ipv4(Ipv4Cidr::new(
+                    Ipv4Address::new(10, 0, 2, 2),
+                    24,
+                )));
+            });
+            h.wire = Some(Wire {
+                iface,
+                dev,
+                sockets: SocketSet::new(Vec::new()),
+                rx_free: VecDeque::new(),
+                seen: 0,
+            });
+            h.run();
+            h
+        }
+
+        fn handle(&mut self) -> Handle {
+            self.next += 1;
+            Handle(self.next)
+        }
+
+        fn socket(&mut self, kind: Kind) -> Handle {
+            self.socket_for(APP, kind).unwrap()
+        }
+
+        fn socket_for(&mut self, app: u64, kind: Kind) -> Result<Handle, Status> {
+            let c = self.handle();
+            self.table.open(&mut self.fake, app, kind, c).map(|()| c)
+        }
+
+        /// Two one-way streams' far ends as a client hands them: the receive stream's write
+        /// end (room for `cap` bytes) and the send stream's read end.
+        fn ends(&mut self, cap: usize) -> (Handle, Handle) {
+            let (rx, tx) = (self.handle(), self.handle());
+            let one_way = STREAM_ONE_WAY as u32;
+            let info = |id, end, rights| StreamInfo {
+                id,
+                end,
+                flags: one_way,
+                rights,
+                reserved: 0,
+            };
+            let (r, t) = (self.next_stream, self.next_stream + 1);
+            self.next_stream += 2;
+            self.fake
+                .infos
+                .insert(rx.0, info(r, 0, STREAM_WRITE_END_RIGHTS));
+            self.fake
+                .infos
+                .insert(tx.0, info(t, 1, STREAM_READ_END_RIGHTS));
+            self.fake.streams.insert(rx.0, (VecDeque::new(), cap));
+            self.fake
+                .streams
+                .insert(tx.0, (VecDeque::new(), usize::MAX));
+            (rx, tx)
+        }
+
+        /// Queues a request on `control` (its `txid` set) and runs until things settle.
+        fn send(&mut self, control: Handle, mut msg: Vec<u8>, handles: &[Handle]) -> u32 {
+            let txid = self.next_txid;
+            self.next_txid += 1;
+            set_txid(&mut msg, txid).unwrap();
+            self.fake
+                .inbox
+                .entry(control.0)
+                .or_default()
+                .push_back((msg, handles.to_vec()));
+            self.run();
+            txid
+        }
+
+        /// The messages `netd` wrote on `control`: (header, bytes).
+        fn out(&self, control: Handle) -> Vec<(Header, Vec<u8>)> {
+            self.fake
+                .sent
+                .iter()
+                .filter(|(c, _, _)| *c == control.0)
+                .map(|(_, b, _)| (Header::decode(b).unwrap(), b.clone()))
+                .collect()
+        }
+
+        /// The reply to `txid` on `control`.
+        fn reply(&self, control: Handle, txid: u32) -> (Header, Vec<u8>) {
+            self.out(control)
+                .into_iter()
+                .find(|(h, _)| h.txid == txid)
+                .unwrap_or_else(|| panic!("no reply to {txid} on {control:?}"))
+        }
+
+        fn status(&self, control: Handle, txid: u32) -> Status {
+            self.reply(control, txid).0.status
+        }
+
+        /// The events (`txid` 0) `netd` wrote on `control`, by ordinal.
+        fn events(&self, control: Handle) -> Vec<(u32, Vec<u8>)> {
+            self.out(control)
+                .into_iter()
+                .filter(|(h, _)| h.txid == 0)
+                .map(|(h, b)| (h.ordinal, b))
+                .collect()
+        }
+
+        fn closed(&self, h: Handle) -> bool {
+            self.fake.closed.contains(&h.0)
+        }
+
+        /// Whether the condition a watch waits for holds now.
+        fn ready(&self, h: u64, signals: u32) -> bool {
+            if self.fake.peer_closed.contains(&h) && signals & SIG_PEER_CLOSED != 0 {
+                return true;
+            }
+            match self.fake.streams.get(&h) {
+                Some((bytes, cap)) => {
+                    (signals & SIG_READABLE != 0 && !bytes.is_empty())
+                        || (signals & SIG_WRITABLE != 0 && bytes.len() < *cap)
+                }
+                None => {
+                    (signals & SIG_READABLE != 0
+                        && self.fake.inbox.get(&h).is_some_and(|q| !q.is_empty()))
+                        || (signals & SIG_WRITABLE != 0
+                            && !self.fake.channel_refusal.contains_key(&h))
+                }
+            }
+        }
+
+        /// Delivers the packets of every watch whose condition holds: whether any was.
+        fn deliver(&mut self) -> bool {
+            self.pending
+                .extend(self.fake.watches[self.seen..].iter().copied());
+            self.seen = self.fake.watches.len();
+            let mut any = false;
+            for (h, signals, key) in std::mem::take(&mut self.pending) {
+                if self.fake.closed.contains(&h) {
+                    continue;
+                }
+                if self.ready(h, signals) {
+                    self.table
+                        .packet(key, &mut self.stack, &mut self.fake, self.now);
+                    any = true;
+                } else {
+                    self.pending.push((h, signals, key));
+                }
+            }
+            any
+        }
+
+        /// Moves frames between `net0`'s fake driver and the peer: whether any moved.
+        fn wire(&mut self) -> bool {
+            let Some(w) = &mut self.wire else {
+                return false;
+            };
+            let mut moved = false;
+            let pool = self.fake.pools_made.last().unwrap().0;
+            let msgs = sent_on(&self.fake, CONN, w.seen);
+            w.seen = self.fake.sent.len();
+            for (h, b, _) in msgs {
+                match h.ordinal {
+                    netdev::TRANSMIT => {
+                        let frames = netdev::Transmit::decode(&b).unwrap().frames;
+                        let mut slots = Vec::new();
+                        for f in frames {
+                            let at = (f.slot * SLOT_SIZE) as usize + HDR_LEN;
+                            let bytes =
+                                self.fake.pools[&pool][at..at + usize::from(f.len)].to_vec();
+                            w.dev.rx.push_back(bytes);
+                            slots.push(f.slot);
+                        }
+                        self.stack
+                            .driver_message(&mut self.fake, &status_reply(&h, OK), self.now);
+                        self.stack
+                            .driver_message(&mut self.fake, &sent(&slots), self.now);
+                        moved = true;
+                    }
+                    netdev::POST_RX => {
+                        w.rx_free.extend(netdev::PostRx::decode(&b).unwrap().slots);
+                        self.stack
+                            .driver_message(&mut self.fake, &status_reply(&h, OK), self.now);
+                    }
+                    _ => {}
+                }
+            }
+            w.iface.poll(inst(self.now), &mut w.dev, &mut w.sockets);
+            while let Some(frame) = w.dev.tx.pop_front() {
+                let Some(slot) = w.rx_free.pop_front() else {
+                    w.dev.tx.push_front(frame);
+                    break;
+                };
+                crate::device::testing::deliver(&mut self.fake, pool, slot, &frame);
+                self.stack.driver_message(
+                    &mut self.fake,
+                    &received(&[(slot, frame.len() as u16)]),
+                    self.now,
+                );
+                moved = true;
+            }
+            moved
+        }
+
+        /// One turn, as the program runs it after a packet.
+        fn turn(&mut self) {
+            turn(&mut self.stack, &mut self.table, &mut self.fake, self.now);
+        }
+
+        /// Runs until nothing moves, moving the clock to the next deadline within 2 s.
+        fn run(&mut self) {
+            for _ in 0..400 {
+                self.turn();
+                let delivered = self.deliver();
+                let wired = self.wire();
+                if delivered || wired {
+                    continue;
+                }
+                let mut at = [self.stack.poll_at(self.now), self.table.poll_at(self.now)]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                if let Some(w) = &mut self.wire
+                    && let Some(p) = w.iface.poll_at(inst(self.now), &w.sockets)
+                {
+                    let p = (p.total_micros() as u64) * 1000;
+                    at = Some(at.map_or(p, |a| a.min(p)));
+                }
+                match at {
+                    Some(t) if self.clock && t > self.now && t <= self.now + 2_000 * MS => {
+                        self.now = t;
+                        self.fake.now = t;
+                    }
+                    _ => return,
+                }
+            }
+        }
+
+        fn advance(&mut self, ns: u64) {
+            self.now += ns;
+            self.fake.now = self.now;
+            self.run();
+        }
+
+        /// A TCP listener on `addr:port` with `backlog`; `grant`, if any, a Task 8 stand-in.
+        fn listener(&mut self, addr: Ipv4, port: u16, backlog: u16, grant: bool) -> Handle {
+            let l = self.socket(Kind::TcpListener);
+            let mut handles = Vec::new();
+            if grant {
+                let g = self.handle();
+                self.table.test_grants.insert(
+                    g.0,
+                    ListenGrant {
+                        proto: Proto::Tcp,
+                        port,
+                    },
+                );
+                handles.push(g);
+            }
+            let t = self.send(l, enc(|b| Bind { addr, port }.encode(b)), &handles);
+            assert_eq!(self.status(l, t), OK, "bind");
+            let t = self.send(l, enc(|b| net::Listen { backlog }.encode(b)), &[]);
+            assert_eq!(self.status(l, t), OK, "listen");
+            l
+        }
+
+        /// A TCP connect to `addr:port`: (control, rx, tx), its reply's status.
+        fn connect(
+            &mut self,
+            addr: Ipv4,
+            port: u16,
+            cap: usize,
+        ) -> (Handle, Handle, Handle, Status) {
+            let c = self.socket(Kind::TcpStream);
+            let (rx, tx) = self.ends(cap);
+            let t = self.send(c, enc(|b| Connect { addr, port }.encode(b)), &[rx, tx]);
+            let st = self.status(c, t);
+            (c, rx, tx, st)
+        }
+
+        /// An `Accept` on `l`: the new socket's (control, rx, tx) and the `txid`.
+        fn accept(&mut self, l: Handle, cap: usize) -> (Handle, Handle, Handle, u32) {
+            let c = self.handle();
+            let (rx, tx) = self.ends(cap);
+            let t = self.send(l, enc(|b| Accept.encode(b)), &[c, rx, tx]);
+            (c, rx, tx, t)
+        }
+
+        fn write(&mut self, tx: Handle, bytes: &[u8]) {
+            self.fake.streams.get_mut(&tx.0).unwrap().0.extend(bytes);
+            self.run();
+        }
+
+        fn take(&mut self, rx: Handle) -> Vec<u8> {
+            let b = self
+                .fake
+                .streams
+                .get_mut(&rx.0)
+                .unwrap()
+                .0
+                .drain(..)
+                .collect();
+            self.run();
+            b
+        }
+
+        fn held_in(&self, rx: Handle) -> usize {
+            self.fake.streams[&rx.0].0.len()
+        }
+
+        /// The connection behind `control`.
+        fn conn(&self, control: Handle) -> &Conn {
+            self.table
+                .sockets
+                .values()
+                .find_map(|s| match &s.state {
+                    State::Conn(c) if s.control == Some(control) => Some(c),
+                    _ => None,
+                })
+                .expect("a connection")
+        }
+
+        fn local(&mut self, control: Handle) -> (Ipv4, u16) {
+            let t = self.send(control, enc(|b| net::LocalAddr.encode(b)), &[]);
+            let r = LocalAddrReply::decode(&self.reply(control, t).1).unwrap();
+            (r.addr, r.port)
+        }
+    }
+
+    /// An established loopback pair: listener, the client (control, rx, tx), the accepted
+    /// side (control, rx, tx).
+    fn pair(h: &mut H, port: u16, cap: usize) -> (Handle, [Handle; 3], [Handle; 3]) {
+        let l = h.listener(LO, port, 4, false);
+        let (ac, arx, atx, st) = h.connect(LO, port, cap);
+        assert_eq!(st, OK);
+        let (bc, brx, btx, t) = h.accept(l, cap);
+        let accepted = Accepted::decode(&h.reply(l, t).1).unwrap();
+        assert_eq!(accepted.addr, LO);
+        assert!(h.events(ac).iter().any(|(o, _)| *o == net::CONNECTED));
+        (l, [ac, arx, atx], [bc, brx, btx])
+    }
+
+    #[test]
+    fn loopback_tcp_round_trip() {
+        let mut h = H::new();
+        let (_l, [ac, arx, atx], [bc, brx, btx]) = pair(&mut h, 8080, 1 << 20);
+        h.write(atx, b"hello");
+        assert_eq!(h.take(brx), b"hello");
+        h.write(btx, b"world");
+        assert_eq!(h.take(arx), b"world");
+        // Both ends agree on the addresses; the client's port is ephemeral.
+        let (addr, port) = h.local(ac);
+        assert_eq!(addr, LO);
+        assert!(port >= crate::ports::EPHEMERAL_FIRST);
+        let t = h.send(bc, enc(|b| net::PeerAddr.encode(b)), &[]);
+        let peer = PeerAddrReply::decode(&h.reply(bc, t).1).unwrap();
+        assert_eq!((peer.addr, peer.port), (LO, port));
+        // An accept made before the connection works as well as one made after.
+        let l2 = h.listener(LO, 8081, 4, false);
+        let (cc, _, _, t) = h.accept(l2, 4096);
+        let (_dc, _, _, st) = h.connect(LO, 8081, 4096);
+        assert_eq!(st, OK);
+        assert_eq!(h.status(l2, t), OK);
+        let _ = cc;
+    }
+
+    /// Review Focus 1: a client that never reads its receive stream closes that socket's
+    /// window; other sockets go on, and reading again lets the bytes through.
+    #[test]
+    fn full_rx_stream_closes_the_window() {
+        let mut h = H::new();
+        let (_l, [_ac, _arx, atx], [bc, brx, _btx]) = pair(&mut h, 8080, 4096);
+        let total = 300 << 10;
+        let data: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        h.write(atx, &data);
+        // The client's ring is full and smoltcp's receive buffer is full: the window is shut.
+        assert_eq!(h.held_in(brx), 4096);
+        let c = h.conn(bc);
+        assert!(c.rx_wait);
+        let (which, smol) = (c.which, c.smol.unwrap());
+        let recv_queue = h
+            .stack
+            .sockets(which)
+            .unwrap()
+            .get::<tcp::Socket>(smol)
+            .recv_queue();
+        assert_eq!(recv_queue, TCP_BUFFER);
+        // The sender stopped reading its client's ring: most of it still waits there.
+        let left = h.fake.streams[&atx.0].0.len();
+        assert!(left >= total - 4096 - 2 * TCP_BUFFER - 4096, "{left}");
+        // A watch for room on the full ring is asked for.
+        assert!(
+            h.pending
+                .iter()
+                .any(|&(x, s, _)| x == brx.0 && s & SIG_WRITABLE != 0)
+        );
+        // Another connection still moves.
+        let (_l2, [_cc, _crx, ctx], [_dc, drx, _dtx]) = pair(&mut h, 9090, 4096);
+        h.write(ctx, b"ping");
+        assert_eq!(h.take(drx), b"ping");
+        // Reading again lets everything through, in order.
+        let mut got = Vec::new();
+        for _ in 0..1000 {
+            got.extend(h.take(brx));
+            if got.len() == total {
+                break;
+            }
+        }
+        assert_eq!(got.len(), total);
+        assert!(got == data);
+    }
+
+    /// Review Focus 1: an `Error` the control channel cannot take now is written later (after
+    /// `ShouldWait` when it is writable, after `NoMemory` a second later); the stream ends stay
+    /// open until it is queued.
+    #[test]
+    fn error_event_waits_for_room() {
+        for refusal in [Error::ShouldWait, Error::NoMemory] {
+            let mut h = H::new();
+            let c = h.socket(Kind::TcpStream);
+            let (rx, tx) = h.ends(4096);
+            h.fake.channel_refusal.insert(c.0, refusal);
+            h.clock = false;
+            let t = h.send(
+                c,
+                enc(|b| Connect { addr: LO, port: 9 }.encode(b)),
+                &[rx, tx],
+            );
+            // Refused at once (no listener), but nothing could be written.
+            assert!(h.out(c).is_empty());
+            assert!(!h.closed(rx) && !h.closed(tx), "{refusal:?}");
+            assert!(h.table.held().holds(h.fake.infos[&rx.0].id));
+            if refusal == Error::ShouldWait {
+                assert!(
+                    h.pending
+                        .iter()
+                        .any(|&(x, s, _)| x == c.0 && s & SIG_WRITABLE != 0)
+                );
+            } else {
+                assert_eq!(h.table.poll_at(h.now), Some(h.now + BACKOFF_NS));
+            }
+            h.fake.channel_refusal.remove(&c.0);
+            h.clock = true;
+            h.advance(BACKOFF_NS);
+            // The reply, then the `Error`, and only then the ends close.
+            let out = h.out(c);
+            assert_eq!(out[0].0.txid, t);
+            assert_eq!(out[0].0.status, OK);
+            assert_eq!(out[1].0.ordinal, net::ERROR);
+            assert_eq!(
+                net::Error::decode(&out[1].1).unwrap().kind,
+                ErrKind::Refused
+            );
+            assert!(h.closed(rx) && h.closed(tx));
+            assert!(!h.table.held().holds(h.fake.infos[&rx.0].id));
+        }
+    }
+
+    /// The peer's FIN closes the client's receive stream only once every byte before it is in
+    /// the ring.
+    #[test]
+    fn fin_after_all_bytes() {
+        let mut h = H::new();
+        let (_l, [_ac, _arx, atx], [_bc, brx, _btx]) = pair(&mut h, 8080, 8192);
+        let total = 100 << 10;
+        let data: Vec<u8> = (0..total).map(|i| (i % 253) as u8).collect();
+        h.fake.streams.get_mut(&atx.0).unwrap().0.extend(&data);
+        // The client closes its send stream after writing: FIN once it is drained.
+        h.fake.peer_closed.push(atx.0);
+        h.run();
+        let mut got = Vec::new();
+        for _ in 0..1000 {
+            assert!(!h.closed(brx) || got.len() + h.held_in(brx) == total);
+            got.extend(h.take(brx));
+            if h.closed(brx) && h.held_in(brx) == 0 {
+                break;
+            }
+        }
+        assert!(h.closed(brx), "end of input after the bytes");
+        assert_eq!(got.len(), total);
+        assert!(got == data);
+        // The sender's send stream was let go once drained.
+        assert!(h.closed(atx));
+    }
+
+    /// NET4: with no listener, a connection is answered RST: the client reads `Refused`.
+    #[test]
+    fn no_listener_answers_rst() {
+        let mut h = H::new();
+        let (c, rx, tx, st) = h.connect(LO, 7, 4096);
+        assert_eq!(st, OK);
+        let events = h.events(c);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, net::ERROR);
+        assert_eq!(
+            net::Error::decode(&events[0].1).unwrap().kind,
+            ErrKind::Refused
+        );
+        assert!(h.closed(rx) && h.closed(tx));
+        // Its buffers went with it.
+        assert_eq!(h.table.ledger().buffers(APP), 0);
+    }
+
+    /// NET4: a UDP socket bound without a grant (0.0.0.0, an ephemeral port) takes datagrams
+    /// only from peers it sent to.
+    #[test]
+    fn udp_from_unknown_peer_is_dropped() {
+        let mut h = H::new();
+        let server = h.socket(Kind::Udp);
+        let t = h.send(
+            server,
+            enc(|b| {
+                Bind {
+                    addr: LO,
+                    port: 5353,
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        assert_eq!(h.status(server, t), OK);
+        let client = h.socket(Kind::Udp);
+        let t = h.send(
+            client,
+            enc(|b| {
+                Bind {
+                    addr: [0, 0, 0, 0],
+                    port: 0,
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        assert_eq!(h.status(client, t), OK);
+        let (addr, port) = h.local(client);
+        assert_eq!(addr, [0, 0, 0, 0]);
+        let stranger = h.socket(Kind::Udp);
+        let t = h.send(
+            stranger,
+            enc(|b| {
+                Bind {
+                    addr: LO,
+                    port: 6000,
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        assert_eq!(h.status(stranger, t), OK);
+        let datagram = |addr, port, bytes: &[u8]| {
+            enc(|b| {
+                SendTo {
+                    addr,
+                    port,
+                    bytes: bytes.to_vec(),
+                }
+                .encode(b)
+            })
+        };
+        // A stranger first: dropped.
+        let t = h.send(stranger, datagram(LO, port, b"knock"), &[]);
+        assert_eq!(h.status(stranger, t), OK);
+        assert!(h.events(client).is_empty());
+        // The client asks the server; the server (on loopback, any sender) gets it and
+        // answers; the answer gets in.
+        let t = h.send(client, datagram(LO, 5353, b"query"), &[]);
+        assert_eq!(h.status(client, t), OK);
+        let got = h.events(server);
+        assert_eq!(got.len(), 1);
+        let r = Received::decode(&got[0].1).unwrap();
+        assert_eq!((r.addr, r.port, &r.bytes[..]), (LO, port, &b"query"[..]));
+        let t = h.send(server, datagram(LO, port, b"answer"), &[]);
+        assert_eq!(h.status(server, t), OK);
+        // The stranger again: still dropped; only the server's answer is there.
+        let t = h.send(stranger, datagram(LO, port, b"knock"), &[]);
+        assert_eq!(h.status(stranger, t), OK);
+        let got = h.events(client);
+        assert_eq!(got.len(), 1);
+        let r = Received::decode(&got[0].1).unwrap();
+        assert_eq!((r.addr, r.port, &r.bytes[..]), (LO, 5353, &b"answer"[..]));
+        let State::Udp(u) = &h
+            .table
+            .sockets
+            .values()
+            .find(|s| s.control == Some(client))
+            .unwrap()
+            .state
+        else {
+            panic!("udp")
+        };
+        assert_eq!(u.dropped, 2);
+        // No `Error` event ever: nothing about a datagram ends the socket.
+        assert!(h.events(client).iter().all(|(o, _)| *o != net::ERROR));
+    }
+
+    /// NET8: only echo replies with the socket's own identifier, to a request still waiting,
+    /// reach it, with the client's id put back.
+    #[test]
+    fn echo_reply_only_to_its_id() {
+        let mut h = H::new();
+        let e1 = h.socket(Kind::Echo);
+        let e2 = h.socket(Kind::Echo);
+        let ident = |h: &H, c: Handle| match &h
+            .table
+            .sockets
+            .values()
+            .find(|s| s.control == Some(c))
+            .unwrap()
+            .state
+        {
+            State::Echo(e) => e.ident,
+            _ => panic!("echo"),
+        };
+        let (i1, i2) = (ident(&h, e1), ident(&h, e2));
+        assert_ne!(i1, i2);
+        // A responder on `lo` (netd answers no echo request itself).
+        let mut responder = echo::socket(i1);
+        responder.set_hop_limit(None);
+        let r = h.stack.sockets(Which::Lo).unwrap().add(responder);
+        let echo_msg = |id, seq, payload: &[u8]| {
+            enc(|b| {
+                net::Echo {
+                    addr: LO,
+                    id,
+                    seq,
+                    payload: payload.to_vec(),
+                }
+                .encode(b)
+            })
+        };
+        let t = h.send(e1, echo_msg(7, 1, b"one"), &[]);
+        assert_eq!(h.status(e1, t), OK);
+        let t = h.send(e2, echo_msg(7, 1, b"two"), &[]);
+        assert_eq!(h.status(e2, t), OK);
+        // The responder saw e1's request with e1's wire identifier, not the client's 7.
+        let set = h.stack.sockets(Which::Lo).unwrap();
+        let (req, _) = set
+            .get_mut::<icmp::Socket>(r)
+            .recv()
+            .map(|(b, a)| (b.to_vec(), a))
+            .unwrap();
+        let p = smoltcp::wire::Icmpv4Packet::new_checked(&req[..]).unwrap();
+        let repr = smoltcp::wire::Icmpv4Repr::parse(&p, &Default::default()).unwrap();
+        assert!(
+            matches!(repr, smoltcp::wire::Icmpv4Repr::EchoRequest { ident, seq_no: 1, .. } if ident == i1)
+        );
+        // Replies: e1's (once, then again), one to a seq never sent, one with nobody's
+        // identifier, e2's, and a request carrying e1's identifier.
+        let reply = |ident, seq_no, data: &[u8]| {
+            let repr = smoltcp::wire::Icmpv4Repr::EchoReply {
+                ident,
+                seq_no,
+                data,
+            };
+            let mut b = vec![0u8; repr.buffer_len()];
+            repr.emit(
+                &mut smoltcp::wire::Icmpv4Packet::new_unchecked(&mut b[..]),
+                &Default::default(),
+            );
+            b
+        };
+        let mut nobody = 1u16;
+        while nobody == i1 || nobody == i2 {
+            nobody += 1;
+        }
+        let set = h.stack.sockets(Which::Lo).unwrap();
+        let rs = set.get_mut::<icmp::Socket>(r);
+        for b in [
+            reply(i1, 1, b"one"),
+            reply(i1, 1, b"one"),
+            reply(i1, 99, b"stray"),
+            reply(nobody, 1, b"lost"),
+            reply(i2, 1, b"two"),
+            EchoSock::new(i1).request(1, b"again"),
+        ] {
+            rs.send_slice(&b, ip(LO)).unwrap();
+        }
+        h.run();
+        let replies = |h: &H, c| -> Vec<EchoReply> {
+            h.events(c)
+                .into_iter()
+                .filter(|(o, _)| *o == net::ECHO_REPLY)
+                .map(|(_, b)| EchoReply::decode(&b).unwrap())
+                .collect()
+        };
+        let r1 = replies(&h, e1);
+        assert_eq!(r1.len(), 1, "{r1:?}");
+        assert_eq!(
+            (r1[0].addr, r1[0].id, r1[0].seq, &r1[0].payload[..]),
+            (LO, 7, 1, &b"one"[..])
+        );
+        let r2 = replies(&h, e2);
+        assert_eq!(r2.len(), 1, "{r2:?}");
+        assert_eq!(
+            (r2[0].id, r2[0].seq, &r2[0].payload[..]),
+            (7, 1, &b"two"[..])
+        );
+        assert!(h.events(e1).iter().all(|(o, _)| *o == net::ECHO_REPLY));
+    }
+
+    /// A 0.0.0.0 listener is a listening socket in `lo`'s set and in `net0`'s; a connection on
+    /// either is handed out by the same `Accept`. A port nobody listens on answers RST on
+    /// `net0` too (NET4).
+    #[test]
+    fn wildcard_listener_serves_lo_and_net0() {
+        let mut h = H::with_net0();
+        // Without a grant 0.0.0.0 is refused (NET4).
+        let bare = h.socket(Kind::TcpListener);
+        let t = h.send(
+            bare,
+            enc(|b| {
+                Bind {
+                    addr: [0, 0, 0, 0],
+                    port: 7070,
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        assert_eq!(h.status(bare, t), from_error(Error::AccessDenied));
+        let l = h.listener([0, 0, 0, 0], 7070, 4, true);
+        let State::Listening { l: listener, .. } = &h
+            .table
+            .sockets
+            .values()
+            .find(|s| s.control == Some(l))
+            .unwrap()
+            .state
+        else {
+            panic!("listening")
+        };
+        for w in Which::ALL {
+            assert!(listener.listening.iter().any(|q| q.which == w), "{w:?}");
+        }
+        // From `lo`.
+        let (_ac, arx, atx, st) = h.connect(LO, 7070, 4096);
+        assert_eq!(st, OK);
+        let (_bc, brx, btx, t) = h.accept(l, 4096);
+        assert_eq!(Accepted::decode(&h.reply(l, t).1).unwrap().addr, LO);
+        h.write(atx, b"from lo");
+        assert_eq!(h.take(brx), b"from lo");
+        h.write(btx, b"to lo");
+        assert_eq!(h.take(arx), b"to lo");
+        // From the wire.
+        let w = h.wire.as_mut().unwrap();
+        let mut peer = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 8192]),
+            tcp::SocketBuffer::new(vec![0; 8192]),
+        );
+        peer.connect(
+            w.iface.context(),
+            IpEndpoint::new(ip([10, 0, 2, 15]), 7070),
+            40000,
+        )
+        .unwrap();
+        let ph = w.sockets.add(peer);
+        h.run();
+        let (_cc, crx, ctx, t) = h.accept(l, 4096);
+        let a = Accepted::decode(&h.reply(l, t).1).unwrap();
+        assert_eq!((a.addr, a.port), ([10, 0, 2, 2], 40000));
+        let w = h.wire.as_mut().unwrap();
+        w.sockets
+            .get_mut::<tcp::Socket>(ph)
+            .send_slice(b"from net0")
+            .unwrap();
+        h.run();
+        assert_eq!(h.take(crx), b"from net0");
+        h.write(ctx, b"to net0");
+        let w = h.wire.as_mut().unwrap();
+        let mut buf = [0u8; 64];
+        let n = w
+            .sockets
+            .get_mut::<tcp::Socket>(ph)
+            .recv_slice(&mut buf)
+            .unwrap();
+        assert_eq!(&buf[..n], b"to net0");
+        // Nobody on 7071: the wire's SYN is answered RST.
+        let w = h.wire.as_mut().unwrap();
+        let mut probe = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 1024]),
+            tcp::SocketBuffer::new(vec![0; 1024]),
+        );
+        probe
+            .connect(
+                w.iface.context(),
+                IpEndpoint::new(ip([10, 0, 2, 15]), 7071),
+                40001,
+            )
+            .unwrap();
+        let pr = w.sockets.add(probe);
+        h.run();
+        let w = h.wire.as_mut().unwrap();
+        assert_eq!(w.sockets.get::<tcp::Socket>(pr).state(), tcp::State::Closed);
+    }
+
+    /// Review Focus 2 at the table: a stream already held by a socket is refused (and every
+    /// handle of the request closed, nothing kept), through `Connect` and `Accept`; once
+    /// released it is admitted again.
+    #[test]
+    fn stream_ends_held_twice_are_refused() {
+        let mut h = H::new();
+        let l = h.listener(LO, 8080, 4, false);
+        let (_ac, arx, atx, st) = h.connect(LO, 8080, 4096);
+        assert_eq!(st, OK);
+        let (rid, tid) = (h.fake.infos[&arx.0].id, h.fake.infos[&atx.0].id);
+        // A duplicate of `arx` (same stream) with a fresh send stream.
+        let dup = |h: &mut H, of: Handle| {
+            let d = h.handle();
+            let info = h.fake.infos[&of.0];
+            h.fake.infos.insert(d.0, info);
+            h.fake.streams.insert(d.0, (VecDeque::new(), 4096));
+            d
+        };
+        let b = h.socket(Kind::TcpStream);
+        let rx2 = dup(&mut h, arx);
+        let (_, tx2) = h.ends(4096);
+        let t = h.send(
+            b,
+            enc(|m| {
+                Connect {
+                    addr: LO,
+                    port: 8080,
+                }
+                .encode(m)
+            }),
+            &[rx2, tx2],
+        );
+        assert_eq!(h.status(b, t), invalid());
+        assert!(h.closed(rx2) && h.closed(tx2));
+        assert!(matches!(
+            h.table
+                .sockets
+                .values()
+                .find(|s| s.control == Some(b))
+                .unwrap()
+                .state,
+            State::Fresh
+        ));
+        // Through `Accept`: a send stream held by the client already.
+        let c = h.handle();
+        let (rx3, _) = h.ends(4096);
+        let tx3 = dup(&mut h, atx);
+        let t = h.send(l, enc(|m| Accept.encode(m)), &[c, rx3, tx3]);
+        assert_eq!(h.status(l, t), invalid());
+        assert!(h.closed(c) && h.closed(rx3) && h.closed(tx3));
+        // Two ends of one stream, and a two-way stream, are refused too (the decision's
+        // own test covers the rest).
+        let (rx4, _) = h.ends(4096);
+        let same = dup(&mut h, rx4);
+        let mut info = h.fake.infos[&same.0];
+        info.end = 1;
+        info.rights = STREAM_READ_END_RIGHTS;
+        h.fake.infos.insert(same.0, info);
+        let d = h.socket(Kind::TcpStream);
+        let t = h.send(
+            d,
+            enc(|m| {
+                Connect {
+                    addr: LO,
+                    port: 8080,
+                }
+                .encode(m)
+            }),
+            &[rx4, same],
+        );
+        assert_eq!(h.status(d, t), invalid());
+        // The listener goes: the queued connection is reset, the client's `Error` delivered
+        // and its ends closed; their streams are free again.
+        h.fake.peer_closed.push(l.0);
+        h.run();
+        assert!(h.closed(arx) && h.closed(atx));
+        assert!(!h.table.held().holds(rid) && !h.table.held().holds(tid));
+        let e = h.socket(Kind::TcpStream);
+        let rx5 = dup(&mut h, arx);
+        let tx5 = dup(&mut h, atx);
+        let l2 = h.listener(LO, 8081, 4, false);
+        let t = h.send(
+            e,
+            enc(|m| {
+                Connect {
+                    addr: LO,
+                    port: 8081,
+                }
+                .encode(m)
+            }),
+            &[rx5, tx5],
+        );
+        assert_eq!(h.status(e, t), OK);
+        let _ = l2;
+    }
+
+    /// A waiting `Accept` whose ends the client closed (its accept timed out) is dropped, not
+    /// accepted into, and the next `Accept` gets the connection.
+    #[test]
+    fn closed_pending_accept_is_dropped() {
+        let mut h = H::new();
+        let l = h.listener(LO, 8080, 4, false);
+        let (c1, r1, t1, txid1) = h.accept(l, 4096);
+        let (c2, r2, _t2, txid2) = h.accept(l, 4096);
+        assert!(h.table.ledger().buffers(APP) > 0);
+        // The first client gave up: its ends are gone.
+        h.fake.peer_closed.extend([c1.0, r1.0, t1.0]);
+        let (_ac, _arx, atx, st) = h.connect(LO, 8080, 4096);
+        assert_eq!(st, OK);
+        assert!(h.out(l).iter().all(|(x, _)| x.txid != txid1));
+        assert_eq!(h.status(l, txid2), OK);
+        assert!(h.closed(c1) && h.closed(r1) && h.closed(t1));
+        // The connection is the second accept's: its control channel answers.
+        let t = h.send(c2, enc(|b| net::PeerAddr.encode(b)), &[]);
+        assert_eq!(h.status(c2, t), OK);
+        h.write(atx, b"hi");
+        assert_eq!(h.take(r2), b"hi");
+        // Sockets counted: the listener, the client, the accepted one.
+        assert_eq!(h.table.len(), 3);
+    }
+
+    /// Requirement 1: the total of every app's buffers is capped (`BUSY`), each app's own
+    /// share first (`NO_MEMORY`), and charges are given back when buffers go.
+    #[test]
+    fn buffers_have_a_total_cap() {
+        let mut l = Ledger::new();
+        let apps = BUFFERS_TOTAL / BUFFERS_PER_APP;
+        let mut ids = Vec::new();
+        for app in 0..apps as u64 {
+            let id = l.open(100 + app).unwrap();
+            l.charge_buffers(id, BUFFERS_PER_APP).unwrap();
+            ids.push(id);
+        }
+        assert_eq!(l.buffers_total(), BUFFERS_TOTAL);
+        let late = l.open(999).unwrap();
+        assert_eq!(l.charge_buffers(late, 1), Err(BUSY));
+        assert_eq!(l.buffers(999), 0);
+        // Lowering a charge makes room; closing gives the rest back.
+        l.release_buffers(ids[0], 1 << 20);
+        assert_eq!(l.buffers(100), BUFFERS_PER_APP - (1 << 20));
+        l.charge_buffers(late, 1 << 20).unwrap();
+        assert_eq!(l.charge_buffers(late, 1), Err(BUSY));
+        // Releasing more than a socket holds gives back only what it holds.
+        l.release_buffers(late, 10 << 20);
+        assert_eq!(l.buffers(999), 0);
+        for id in ids {
+            l.close(id);
+        }
+        l.close(late);
+        assert_eq!(l.buffers_total(), 0);
+        // In the table: a listener's and a connection's buffers are charged and all given
+        // back once they close.
+        let mut h = H::new();
+        let (l, [ac, _, _], [bc, _, _]) = pair(&mut h, 8080, 4096);
+        assert!(h.table.ledger().buffers(APP) >= 3 * TCP_BUFFER * 2);
+        for c in [l, ac, bc] {
+            h.fake.peer_closed.push(c.0);
+        }
+        // The clients closed their control channels but not their send streams: the
+        // connections linger, still counted, until the linger ends.
+        h.run();
+        assert_eq!(h.table.len(), 2);
+        assert!(h.table.ledger().buffers(APP) > 0);
+        h.advance(crate::tcp::LINGER_NS);
+        assert_eq!(h.table.ledger().buffers_total(), 0);
+        assert!(h.table.is_empty());
+    }
+
+    /// Requirement 5: loopback frames never wait for an unrelated wake: one turn after a
+    /// `Connect`, with the clock still, the handshake is done.
+    #[test]
+    fn loopback_does_not_stall() {
+        let mut h = H::new();
+        let l = h.listener(LO, 8080, 4, false);
+        let c = h.socket(Kind::TcpStream);
+        let (rx, tx) = h.ends(4096);
+        let mut msg = enc(|b| {
+            Connect {
+                addr: LO,
+                port: 8080,
+            }
+            .encode(b)
+        });
+        set_txid(&mut msg, 77).unwrap();
+        h.fake
+            .inbox
+            .entry(c.0)
+            .or_default()
+            .push_back((msg, vec![rx, tx]));
+        h.table.packet(
+            key(
+                h.table
+                    .sockets
+                    .values()
+                    .find(|s| s.control == Some(c))
+                    .unwrap()
+                    .id,
+                0,
+            ),
+            &mut h.stack,
+            &mut h.fake,
+            h.now,
+        );
+        h.turn();
+        assert_eq!(h.status(c, 77), OK);
+        assert!(h.events(c).iter().any(|(o, _)| *o == net::CONNECTED));
+        let State::Listening { l: listener, .. } = &h
+            .table
+            .sockets
+            .values()
+            .find(|s| s.control == Some(l))
+            .unwrap()
+            .state
+        else {
+            panic!("listening")
+        };
+        assert_eq!(listener.queue.len(), 1);
+        // Nothing is left queued on `lo`, and nothing asks for a turn now.
+        assert!(h.stack.poll_at(h.now).is_none_or(|t| t > h.now));
+        assert!(h.table.poll_at(h.now).is_none_or(|t| t > h.now));
+    }
+
+    /// A reply read back as a request (a client handed `netd` the client end of another of
+    /// its sockets) is answered at most once: an `OK` reply does not decode as its request
+    /// and gets `BAD_MESSAGE`; a reply with any other status gets nothing.
+    #[test]
+    fn replies_read_back_never_loop() {
+        let mut h = H::new();
+        let s = h.socket(Kind::TcpListener);
+        let t = h.send(
+            s,
+            enc(|b| {
+                Bind {
+                    addr: LO,
+                    port: 8080,
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        let ok_reply = enc(|b| {
+            LocalAddrReply {
+                addr: LO,
+                port: 8080,
+            }
+            .encode(b)
+        });
+        let t2 = h.send(s, ok_reply, &[]);
+        assert_eq!(h.status(s, t2), sumi_proto::BAD_MESSAGE);
+        let before = h.out(s).len();
+        let mut bad = status_reply(&h.reply(s, t2).0, sumi_proto::BAD_MESSAGE);
+        set_txid(&mut bad, 999).unwrap();
+        h.fake
+            .inbox
+            .entry(s.0)
+            .or_default()
+            .push_back((bad, vec![]));
+        let id = h
+            .table
+            .sockets
+            .values()
+            .find(|x| x.control == Some(s))
+            .unwrap()
+            .id;
+        h.table.packet(key(id, 0), &mut h.stack, &mut h.fake, h.now);
+        h.run();
+        assert_eq!(h.out(s).len(), before);
+        let _ = t;
+    }
+
+    /// Before Task 8 a handle in `Bind` is no grant: closed, and outside loopback the bind is
+    /// refused as without one. Limits come before anything is kept: the 65th socket of an
+    /// app is `NO_MEMORY`.
+    #[test]
+    fn bind_handle_is_no_grant_and_limits_come_first() {
+        let mut h = H::new();
+        let s = h.socket(Kind::TcpListener);
+        let g = h.handle();
+        let t = h.send(
+            s,
+            enc(|b| {
+                Bind {
+                    addr: [0, 0, 0, 0],
+                    port: 8080,
+                }
+                .encode(b)
+            }),
+            &[g],
+        );
+        assert_eq!(h.status(s, t), from_error(Error::AccessDenied));
+        assert!(h.closed(g));
+        let t = h.send(
+            s,
+            enc(|b| {
+                Bind {
+                    addr: LO,
+                    port: 8080,
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        assert_eq!(h.status(s, t), OK);
+        // A second bind of the same port is `BUSY`.
+        let s2 = h.socket(Kind::TcpListener);
+        let t = h.send(
+            s2,
+            enc(|b| {
+                Bind {
+                    addr: LO,
+                    port: 8080,
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        assert_eq!(h.status(s2, t), BUSY);
+        while h.table.ledger().buffers(APP) == 0 && h.table.len() < crate::limits::SOCKETS_PER_APP {
+            h.socket(Kind::Udp);
+        }
+        assert_eq!(
+            h.socket_for(APP, Kind::Udp),
+            Err(from_error(Error::NoMemory))
+        );
+        assert!(h.socket_for(APP + 1, Kind::Udp).is_ok());
+    }
+
+    /// Blocker 1 of the Task 7 review: a client writes `GetStatus` into a plain connection's
+    /// client end and hands that end to `netd` as a socket's control channel. The plain
+    /// connection answers with a status reply (`OK`), the socket answers that `UNSUPPORTED`,
+    /// and the plain connection must not answer that again: the exchange stops.
+    #[test]
+    fn plain_connection_as_control_channel_never_loops() {
+        let mut h = H::new();
+        // `c` is the socket's control channel as `netd` holds it: what the plain connection
+        // writes arrives on it, and what the table writes on it arrives on the connection.
+        let c = h.socket(Kind::TcpStream);
+        let mut get = enc(|b| net::GetStatus.encode(b));
+        set_txid(&mut get, 5).unwrap();
+        let mut to_plain: VecDeque<Vec<u8>> = VecDeque::from([get]);
+        let mut written = 0;
+        let mut seen = h.fake.sent.len();
+        for _ in 0..50 {
+            while let Some(m) = to_plain.pop_front() {
+                if let Some(answer) = crate::serve::plain(&h.stack, &m, h.now) {
+                    written += 1;
+                    h.fake
+                        .inbox
+                        .entry(c.0)
+                        .or_default()
+                        .push_back((answer, vec![]));
+                }
+            }
+            h.run();
+            let new: Vec<Vec<u8>> = h.fake.sent[seen..]
+                .iter()
+                .filter(|(ch, _, _)| *ch == c.0)
+                .map(|(_, b, _)| b.clone())
+                .collect();
+            seen = h.fake.sent.len();
+            if new.is_empty() {
+                break;
+            }
+            written += new.len();
+            to_plain.extend(new);
+        }
+        // The status reply and the socket's `UNSUPPORTED`; nothing after.
+        assert_eq!(written, 2, "{written} messages");
+    }
+
+    /// Blocker 2 of the Task 7 review: the peer sends more than the client's receive ring
+    /// holds, then FIN; the client half-closes before it reads. smoltcp goes CLOSE-WAIT,
+    /// LAST-ACK, CLOSED without a reset and still holds the bytes: every one reaches the client,
+    /// then end of input, and no `Error`.
+    #[test]
+    fn peer_fin_then_local_close_keeps_data() {
+        let mut h = H::new();
+        let (_l, [_ac, _arx, atx], [bc, brx, btx]) = pair(&mut h, 8080, 4096);
+        let total = 20 << 10;
+        let data: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        h.write(atx, &data);
+        h.fake.peer_closed.push(atx.0);
+        h.run();
+        // The client has not read; now it shuts its write side (closes its send stream).
+        h.fake.peer_closed.push(btx.0);
+        h.run();
+        h.advance(10 * MS);
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            got.extend(h.take(brx));
+            if h.closed(brx) && h.held_in(brx) == 0 {
+                break;
+            }
+        }
+        let events: Vec<u32> = h.events(bc).iter().map(|e| e.0).collect();
+        assert_eq!(got.len(), total, "events {events:x?}");
+        assert!(got == data);
+        assert!(h.closed(brx), "end of input after the bytes");
+        assert!(!events.contains(&net::ERROR), "{events:x?}");
+        // The connection is done: its smoltcp socket is gone.
+        assert!(h.conn(bc).smol.is_none());
+    }
+
+    /// The same with the client half-closing first: its connection reaches TIME-WAIT with
+    /// bytes unread, and stays unread past TIME-WAIT's end (smoltcp's reset empties its
+    /// buffer then): every byte still reaches the client, then end of input, and no `Error`.
+    #[test]
+    fn unread_bytes_outlive_time_wait() {
+        let mut h = H::new();
+        let (_l, [_ac, _arx, atx], [bc, brx, btx]) = pair(&mut h, 8080, 4096);
+        h.fake.peer_closed.push(btx.0);
+        h.run();
+        let total = 20 << 10;
+        let data: Vec<u8> = (0..total).map(|i| (i % 249) as u8).collect();
+        h.write(atx, &data);
+        h.fake.peer_closed.push(atx.0);
+        h.run();
+        // It reached TIME-WAIT: its smoltcp socket is gone, its bytes in the tail.
+        assert!(h.conn(bc).detached);
+        assert!(h.conn(bc).smol.is_none());
+        // Well past TIME-WAIT (smoltcp's is 10 s).
+        for _ in 0..15 {
+            h.advance(1_000 * MS);
+        }
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            got.extend(h.take(brx));
+            if h.closed(brx) && h.held_in(brx) == 0 {
+                break;
+            }
+        }
+        let events: Vec<u32> = h.events(bc).iter().map(|e| e.0).collect();
+        assert_eq!(got.len(), total, "events {events:x?}");
+        assert!(got == data);
+        assert!(h.closed(brx));
+        assert!(!events.contains(&net::ERROR), "{events:x?}");
+        assert!(h.conn(bc).smol.is_none());
+    }
+
+    /// Fills the accepted side's receive buffer (smoltcp's ring wrapped) and takes it to
+    /// TIME-WAIT with every byte unread: the pair, the accepted control and receive stream,
+    /// its old smoltcp handle and the bytes sent.
+    fn time_wait_with_full_buffer(
+        h: &mut H,
+    ) -> (Handle, Handle, Which, smoltcp::iface::SocketHandle, Vec<u8>) {
+        let cap = 4096;
+        let (_l, [_ac, _arx, atx], [bc, brx, btx]) = pair(h, 8080, cap);
+        let (which, smol) = (h.conn(bc).which, h.conn(bc).smol.unwrap());
+        h.fake.peer_closed.push(btx.0);
+        h.run();
+        // The client's ring takes `cap`; smoltcp holds the rest, its ring wrapped past `cap`.
+        let total = cap + TCP_BUFFER - 1000;
+        let data: Vec<u8> = (0..total).map(|i| (i % 247) as u8).collect();
+        h.write(atx, &data);
+        h.fake.peer_closed.push(atx.0);
+        h.run();
+        (bc, brx, which, smol, data)
+    }
+
+    /// The fix of the Task 7 reviews (NET6): in TIME-WAIT the unread bytes move out of smoltcp
+    /// and its socket is removed at once, so the tail replaces its buffers instead of adding
+    /// to them: no bigger than the receive buffer (capacity, not just length), within the
+    /// charge, which is given back once the client has read every byte and end of input.
+    #[test]
+    fn time_wait_tail_replaces_smoltcp_buffers() {
+        let mut h = H::new();
+        let (bc, brx, which, smol, data) = time_wait_with_full_buffer(&mut h);
+        assert!(
+            h.stack
+                .sockets(which)
+                .unwrap()
+                .iter()
+                .all(|(s, _)| s != smol),
+            "smoltcp's socket is removed from its set in TIME-WAIT"
+        );
+        let c = h.conn(bc);
+        assert!(c.smol.is_none(), "smoltcp's socket is removed in TIME-WAIT");
+        assert!(!c.tail.is_empty());
+        assert!(
+            c.tail.capacity() <= TCP_BUFFER,
+            "tail capacity {} over the receive buffer",
+            c.tail.capacity()
+        );
+        let charged = h.table.ledger().buffers(APP);
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            got.extend(h.take(brx));
+            if h.closed(brx) && h.held_in(brx) == 0 {
+                break;
+            }
+        }
+        let events: Vec<u32> = h.events(bc).iter().map(|e| e.0).collect();
+        assert_eq!(got.len(), data.len(), "events {events:x?}");
+        assert!(got == data);
+        assert!(h.closed(brx), "end of input after the bytes");
+        assert!(!events.contains(&net::ERROR), "{events:x?}");
+        assert_eq!(
+            charged - h.table.ledger().buffers(APP),
+            Opts::default().buffers(),
+            "the connection's charge is given back once"
+        );
+        assert!(h.conn(bc).tail.capacity() == 0);
+    }
+
+    /// A client that closes its read end while the tail still waits ends the connection: it
+    /// finishes and its charge is given back (it does not stay held until its control channel
+    /// closes).
+    #[test]
+    fn closed_read_end_after_time_wait_finishes() {
+        let mut h = H::new();
+        let (bc, brx, _which, _smol, _data) = time_wait_with_full_buffer(&mut h);
+        for _ in 0..15 {
+            h.advance(1_000 * MS);
+        }
+        let charged = h.table.ledger().buffers(APP);
+        h.fake.peer_closed.push(brx.0);
+        h.run();
+        h.advance(10 * MS);
+        let events: Vec<u32> = h.events(bc).iter().map(|e| e.0).collect();
+        assert!(!events.contains(&net::ERROR), "{events:x?}");
+        assert!(h.closed(brx));
+        assert!(h.conn(bc).smol.is_none());
+        assert!(h.conn(bc).tail.capacity() == 0);
+        assert_eq!(
+            charged - h.table.ledger().buffers(APP),
+            Opts::default().buffers(),
+            "the connection finished and gave its charge back"
+        );
+    }
+
+    /// A connect with no route keeps its stream ends (and holds their streams) until its
+    /// `Error` is out: while it waits, a second `Connect` or an `Accept` naming the same
+    /// streams is refused `INVALID`, and the first socket's `Error` is still delivered.
+    #[test]
+    fn no_route_connect_holds_its_streams() {
+        let mut h = H::new();
+        let a = h.socket(Kind::TcpStream);
+        let (rx, tx) = h.ends(4096);
+        h.fake.channel_refusal.insert(a.0, Error::ShouldWait);
+        let t = h.send(
+            a,
+            enc(|b| {
+                Connect {
+                    addr: [10, 9, 9, 9],
+                    port: 80,
+                }
+                .encode(b)
+            }),
+            &[rx, tx],
+        );
+        assert!(h.out(a).is_empty());
+        assert!(!h.closed(rx) && !h.closed(tx));
+        let dup = |h: &mut H, of: Handle| {
+            let d = h.handle();
+            let info = h.fake.infos[&of.0];
+            h.fake.infos.insert(d.0, info);
+            h.fake.streams.insert(d.0, (VecDeque::new(), 4096));
+            d
+        };
+        let l = h.listener(LO, 8080, 4, false);
+        let b = h.socket(Kind::TcpStream);
+        let (rx2, tx2) = (dup(&mut h, rx), dup(&mut h, tx));
+        let t2 = h.send(
+            b,
+            enc(|m| {
+                Connect {
+                    addr: LO,
+                    port: 8080,
+                }
+                .encode(m)
+            }),
+            &[rx2, tx2],
+        );
+        assert_eq!(h.status(b, t2), invalid());
+        assert!(h.closed(rx2) && h.closed(tx2));
+        let c = h.handle();
+        let (rx3, tx3) = (dup(&mut h, rx), dup(&mut h, tx));
+        let t3 = h.send(l, enc(|m| Accept.encode(m)), &[c, rx3, tx3]);
+        assert_eq!(h.status(l, t3), invalid());
+        // The first socket's reply and `Error` go out once its channel takes them; then its
+        // ends close and their streams are free.
+        h.fake.channel_refusal.remove(&a.0);
+        h.advance(BACKOFF_NS);
+        assert_eq!(h.status(a, t), OK);
+        let events = h.events(a);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            net::Error::decode(&events[0].1).unwrap().kind,
+            ErrKind::Unreachable
+        );
+        assert!(h.closed(rx) && h.closed(tx));
+        assert!(!h.table.held().holds(h.fake.infos[&rx.0].id));
+    }
+
+    /// A `Listen` with backlog 0 (a raw client: `sumi-net` asks at least 1) is refused (the
+    /// protocol's decoder already refuses it, `BAD_MESSAGE`; `netd` would answer `INVALID`),
+    /// nothing is made, and the socket stays bound: a listen with a backlog then works.
+    #[test]
+    fn listen_backlog_zero_is_refused() {
+        let mut h = H::new();
+        let l = h.socket(Kind::TcpListener);
+        let t = h.send(
+            l,
+            enc(|b| {
+                Bind {
+                    addr: LO,
+                    port: 8080,
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        assert_eq!(h.status(l, t), OK);
+        let mut raw = enc(|b| net::Listen { backlog: 1 }.encode(b));
+        raw[HEADER_LEN..HEADER_LEN + 2].copy_from_slice(&0u16.to_le_bytes());
+        let t = h.send(l, raw, &[]);
+        assert_ne!(h.status(l, t), OK);
+        assert_eq!(h.table.ledger().buffers(APP), 0);
+        let t = h.send(l, enc(|b| net::Listen { backlog: 1 }.encode(b)), &[]);
+        assert_eq!(h.status(l, t), OK);
+    }
+
+    /// `Accepted` replies never take a listener's outbox past [`OUTBOX_MAX`]: with the
+    /// listener's channel full, connections past that wait in its queue (their `Accept`s
+    /// too) and are handed out once the channel takes the replies.
+    #[test]
+    fn accepted_replies_respect_the_outbox() {
+        let mut h = H::new();
+        let l = h.listener(LO, 8080, 16, false);
+        let n = OUTBOX_MAX + 2;
+        let mut txids = Vec::new();
+        for _ in 0..n {
+            txids.push(h.accept(l, 4096).3);
+        }
+        h.fake.channel_refusal.insert(l.0, Error::ShouldWait);
+        h.clock = false;
+        for _ in 0..n {
+            let (_, _, _, st) = h.connect(LO, 8080, 4096);
+            assert_eq!(st, OK);
+        }
+        let s = h
+            .table
+            .sockets
+            .values()
+            .find(|s| s.control == Some(l))
+            .unwrap();
+        assert!(s.outbox.len() <= OUTBOX_MAX, "{}", s.outbox.len());
+        let State::Listening {
+            l: listener,
+            accepts,
+        } = &s.state
+        else {
+            panic!("listening")
+        };
+        assert_eq!(listener.queue.len(), n - OUTBOX_MAX);
+        assert_eq!(accepts.len(), n - OUTBOX_MAX);
+        h.fake.channel_refusal.remove(&l.0);
+        h.clock = true;
+        h.advance(BACKOFF_NS);
+        for t in txids {
+            assert_eq!(h.status(l, t), OK);
+        }
+    }
+
+    /// A frame on `net0`'s wire from `src` to 10.0.2.15:`dst_port`, a UDP datagram carrying
+    /// `payload`, put straight into a receive slot (a peer that forges its source).
+    fn inject_udp(h: &mut H, src: (Ipv4, u16), dst_port: u16, payload: &[u8]) {
+        use smoltcp::wire::{
+            EthernetFrame, EthernetProtocol, EthernetRepr, IpProtocol, Ipv4Packet, Ipv4Repr,
+            UdpPacket, UdpRepr,
+        };
+        let caps = smoltcp::phy::ChecksumCapabilities::default();
+        let (src_ip, dst_ip) = (
+            Ipv4Address::from_octets(src.0),
+            Ipv4Address::new(10, 0, 2, 15),
+        );
+        let udp_len = 8 + payload.len();
+        let mut frame = vec![0u8; 14 + 20 + udp_len];
+        EthernetRepr {
+            src_addr: EthernetAddress([0x52, 0x54, 0, 0, 0, 2]),
+            dst_addr: EthernetAddress::BROADCAST,
+            ethertype: EthernetProtocol::Ipv4,
+        }
+        .emit(&mut EthernetFrame::new_unchecked(&mut frame[..]));
+        Ipv4Repr {
+            src_addr: src_ip,
+            dst_addr: dst_ip,
+            next_header: IpProtocol::Udp,
+            payload_len: udp_len,
+            hop_limit: 64,
+        }
+        .emit(&mut Ipv4Packet::new_unchecked(&mut frame[14..34]), &caps);
+        UdpRepr {
+            src_port: src.1,
+            dst_port,
+        }
+        .emit(
+            &mut UdpPacket::new_unchecked(&mut frame[34..]),
+            &src_ip.into(),
+            &dst_ip.into(),
+            payload.len(),
+            |b| b.copy_from_slice(payload),
+            &caps,
+        );
+        let pool = h.fake.pools_made.last().unwrap().0;
+        let slot = h.wire.as_mut().unwrap().rx_free.pop_front().unwrap();
+        crate::device::testing::deliver(&mut h.fake, pool, slot, &frame);
+        h.stack
+            .driver_message(&mut h.fake, &received(&[(slot, frame.len() as u16)]), h.now);
+        h.run();
+    }
+
+    /// A datagram arriving on `net0` with a 127/8 source is a forged loopback peer: it is
+    /// dropped before smoltcp, so a socket that has sent to 127.0.0.1:53 over `lo` does not
+    /// take it; a datagram from a real peer it sent to on `net0` gets in.
+    #[test]
+    fn forged_loopback_source_on_net0_is_dropped() {
+        let mut h = H::with_net0();
+        let client = h.socket(Kind::Udp);
+        let datagram = |addr, port, bytes: &[u8]| {
+            enc(|b| {
+                SendTo {
+                    addr,
+                    port,
+                    bytes: bytes.to_vec(),
+                }
+                .encode(b)
+            })
+        };
+        let t = h.send(client, datagram(LO, 53, b"query"), &[]);
+        assert_eq!(h.status(client, t), OK);
+        let t = h.send(client, datagram([10, 0, 2, 2], 5353, b"query"), &[]);
+        assert_eq!(h.status(client, t), OK);
+        let (_, port) = h.local(client);
+        let dropped = |h: &H| {
+            h.stack
+                .status(h.now)
+                .interfaces
+                .iter()
+                .find(|i| i.name == "net0")
+                .map(|i| i.rx_dropped)
+                .unwrap()
+        };
+        let before = dropped(&h);
+        inject_udp(&mut h, (LO, 53), port, b"forged");
+        assert!(h.events(client).is_empty(), "{:?}", h.events(client));
+        assert_eq!(dropped(&h), before + 1, "the forged frame is counted");
+        inject_udp(&mut h, ([10, 0, 2, 2], 5353), port, b"real");
+        assert_eq!(dropped(&h), before + 1);
+        let got = h.events(client);
+        assert_eq!(got.len(), 1);
+        let r = Received::decode(&got[0].1).unwrap();
+        assert_eq!(
+            (r.addr, r.port, &r.bytes[..]),
+            ([10, 0, 2, 2], 5353, &b"real"[..])
+        );
+    }
+}

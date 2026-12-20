@@ -158,6 +158,7 @@ impl<H: Hooks> Startup<H> {
                     "/home",
                     sumi_config::ACCOUNTS_NODE,
                     "/svc/privilege",
+                    "/svc/net",
                     "/admin/window/admission",
                     "/admin/display/consent",
                 ];

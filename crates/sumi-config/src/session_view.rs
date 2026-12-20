@@ -21,6 +21,8 @@ pub const COMMAND_PATH: &str = "/bin:/usr/local/bin:/usr/bin";
 /// `/etc` and `/var` are `kurafsd`'s (phase 10 stage 3): the settings and the accounts' public
 /// copies, and the logs and state (`/var/private` shows empty: each service's storage is a
 /// volume of its own, added only to that service's view).
+/// `/svc/net` is `netd`'s (phase 11): every session may open sockets (spec §5.4); kept when
+/// bound, as `/svc/privilege` is.
 pub const KEEP: &[&str] = &[
     "/boot",
     "/sys",
@@ -31,6 +33,7 @@ pub const KEEP: &[&str] = &[
     "/svc/privilege",
     "/svc/devices",
     "/svc/log",
+    "/svc/net",
     "/tmp",
     "/home",
     "/etc",
@@ -48,6 +51,7 @@ pub const OPTIONAL: &[(&str, &str, &str)] = &[
     ("/svc", "privilege", "/svc/privilege"),
     ("/svc", "devices", "/svc/devices"),
     ("/svc", "log", "/svc/log"),
+    ("/svc", "net", "/svc/net"),
     ("/dev", "rtc0", "/dev/rtc0"),
 ];
 

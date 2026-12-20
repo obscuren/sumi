@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use sumi_abi::{Error, Handle};
+use sumi_abi::{Error, Handle, StreamInfo};
 
 /// The calls `netd`'s library makes on handles, and the clock.
 pub trait Sys {
@@ -30,7 +30,23 @@ pub trait Sys {
     fn pool_write(&mut self, pool: Handle, at: u64, bytes: &[u8]) -> Result<(), Error>;
     /// Monotonic nanoseconds.
     fn now(&self) -> u64;
+    /// The oldest message queued on the channel end `h`, whatever its size, and the handles
+    /// it carried (now `netd`'s). Never blocks: `ShouldWait` if none is queued, `PeerClosed`
+    /// once the peer is gone and everything it wrote has been read.
+    fn channel_read(&mut self, h: Handle) -> Result<(Vec<u8>, Vec<Handle>), Error>;
+    /// What the stream end `h` is (the kernel's `stream_info`, invariant C7): `WrongType` for
+    /// anything but a stream end.
+    fn stream_info(&mut self, h: Handle) -> Result<StreamInfo, Error>;
+    /// Asks for one packet with `key` on `netd`'s port once `h` asserts any of `signals`
+    /// (`wait_async`: one-shot, cancelled when `h` is closed).
+    fn watch(&mut self, h: Handle, signals: u32, key: u64) -> Result<(), Error>;
+    /// Whether `h`'s peer is gone, without waiting (a handle that cannot be asked counts as
+    /// gone).
+    fn peer_closed(&mut self, h: Handle) -> bool;
 }
+
+/// A message as a fake channel holds it: bytes and handles.
+pub type Message = (Vec<u8>, Vec<Handle>);
 
 /// A [`Sys`] for host tests: streams are byte queues with a capacity, channel writes are
 /// recorded, and the clock is set by hand.
@@ -57,6 +73,13 @@ pub struct Fake {
     pub next_handle: u64,
     /// The clock.
     pub now: u64,
+    /// The messages waiting on each channel end, for [`Sys::channel_read`]; a channel end in
+    /// `peer_closed` reads `PeerClosed` once its queue is empty.
+    pub inbox: HashMap<u64, VecDeque<Message>>,
+    /// What each stream end is, for [`Sys::stream_info`] (`WrongType` for any other handle).
+    pub infos: HashMap<u64, StreamInfo>,
+    /// Every watch asked for, in order: the handle, the signals and the key.
+    pub watches: Vec<(u64, u32, u64)>,
 }
 
 impl Sys for Fake {
@@ -92,6 +115,9 @@ impl Sys for Fake {
     }
 
     fn channel_write(&mut self, h: Handle, bytes: &[u8], handles: &[Handle]) -> Result<(), Error> {
+        if self.peer_closed.contains(&h.0) {
+            return Err(Error::PeerClosed);
+        }
         if let Some(&e) = self.channel_refusal.get(&h.0) {
             return Err(e);
         }
@@ -138,5 +164,32 @@ impl Sys for Fake {
 
     fn now(&self) -> u64 {
         self.now
+    }
+
+    fn channel_read(&mut self, h: Handle) -> Result<(Vec<u8>, Vec<Handle>), Error> {
+        if self.closed.contains(&h.0) {
+            return Err(Error::BadHandle);
+        }
+        match self.inbox.get_mut(&h.0).and_then(|q| q.pop_front()) {
+            Some(m) => Ok(m),
+            None if self.peer_closed.contains(&h.0) => Err(Error::PeerClosed),
+            None => Err(Error::ShouldWait),
+        }
+    }
+
+    fn stream_info(&mut self, h: Handle) -> Result<StreamInfo, Error> {
+        self.infos.get(&h.0).copied().ok_or(Error::WrongType)
+    }
+
+    fn watch(&mut self, h: Handle, signals: u32, key: u64) -> Result<(), Error> {
+        if self.closed.contains(&h.0) {
+            return Err(Error::BadHandle);
+        }
+        self.watches.push((h.0, signals, key));
+        Ok(())
+    }
+
+    fn peer_closed(&mut self, h: Handle) -> bool {
+        self.peer_closed.contains(&h.0) || self.closed.contains(&h.0)
     }
 }

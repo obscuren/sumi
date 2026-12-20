@@ -2216,6 +2216,127 @@ in `crates/sumi-netdev/src/lib.rs`, `SplitQueue::reset` in
 *Status* — **tested** on the host; the guest check (`netraw`'s reopen and
 restart steps) runs once the owner clears it.
 
+**NET4. Nothing outside the machine reaches a listener without a grant.**
+A TCP listener or UDP socket may bind a fixed port on loopback (127/8)
+freely; on any other address, 0.0.0.0 included, it needs a listen grant
+for that protocol and port, and without one the `Bind` is refused
+(`ACCESS_DENIED`); an address that is not the machine's is refused too.
+The one exception is a UDP socket on an ephemeral port (port 0), as a
+client binds; a TCP bind is a listener's, so port 0 there still needs a
+grant. A 0.0.0.0 listener is a
+listening socket on `lo` and on `net0`, so the one grant covers both and a
+loopback-only listener is never reachable from the wire. A connection to
+a port nobody listens on is answered RST. A UDP socket bound without a
+grant takes datagrams only from the peers it has sent to (at most the 64
+most recent) or the one it is connected to; only a socket bound with a
+grant, or on loopback, takes any sender, and that is decided by
+`may_bind`'s answer, never by whether a handle came with the `Bind`. A
+datagram from anyone else is dropped and counted, and never ends the
+socket. A packet arriving on `net0` from a loopback address (127/8) is a
+forged loopback peer and is dropped before smoltcp sees it, whatever its
+protocol, so a peer on the wire never passes as a loopback peer a socket
+has sent to. Until milestone 2 Task 8 mints grants, a handle in a `Bind`
+is closed and counts as no grant, so nothing binds outside loopback yet.
+
+*Where* — `may_bind` and `Senders` in `user-std/netd/src/access.rs`,
+`Table::bind` and `Table::grant_for` in `user-std/netd/src/sockets.rs`,
+`Listener::serves` in `user-std/netd/src/tcp.rs`, `Udp::admits` in
+`user-std/netd/src/udp.rs`, `PeerSet` in `user-std/netd/src/peers.rs`,
+`forged_loopback` in `user-std/netd/src/device.rs`.
+*Checked by* — `bind_needs_a_grant_outside_loopback`,
+`udp_peer_set_evicts_the_oldest`, `udp_from_unknown_peer_is_dropped`,
+`no_listener_answers_rst`, `wildcard_listener_serves_lo_and_net0`,
+`bind_handle_is_no_grant_and_limits_come_first`,
+`forged_loopback_source_on_net0_is_dropped`.
+*Status* — **tested** on the host (with a test stand-in for the grant);
+the grant itself comes with milestone 2 Task 8.
+
+**NET5. `netd` decides by the handle a request arrives on, never by uid.**
+`netd` tells a plain `/svc/net` connection (an open of `""` on its
+outgoing node), the admin node `/admin/net` (an open of `""` without
+`NODE` on that node: a `NODE` open of it is refused, as `devd` refuses
+one) and an admin connection opened through it apart by the connection a
+message comes on. Only a plain connection opens sockets (`Socket`, its one
+handle the socket's control channel); a socket's requests are served on
+that control channel alone. Configuration and the every-app status need
+the admin node. Socket limits count by the stamp's app, as every other
+service counts; no uid is consulted anywhere. `netd` does not check what
+kind of object a client hands it as a socket's control channel (or an
+open's server end); it only ever writes its own replies and events there,
+and on every connection and socket it answers only requests (a nonzero
+`txid` and status `OK`), closing the handles of anything else, so a client
+that joins two of `netd`'s ends to make it read back its own replies gets
+no endless exchange.
+
+*Where* — `Access`, `Netd::open`, `Netd::request` and `Netd::socket` in
+`user-std/netd/src/program.rs`; `is_request` and `plain` in
+`user-std/netd/src/serve.rs`; `Table::open`, `Table::packet` and
+`Table::request` in `user-std/netd/src/sockets.rs`.
+*Checked by* — reading (the program's connection handling has no host
+test); `bind_handle_is_no_grant_and_limits_come_first` covers counting by
+app; `plain_connection_as_control_channel_never_loops`,
+`plain_connections_joined_never_loop` and `replies_read_back_never_loop`
+cover answering only requests.
+*Status* — by reading; the guest check (milestone 2 Task 10) exercises the
+plain connection.
+
+**NET6. No client can stall `netd` or take more than its app's share.**
+Every per-socket kernel object (the control channel and the two one-way
+streams, an `Accept`'s three) is made, and so paid for, by the client.
+An app holds at most 64 sockets (`NO_MEMORY` past that) and all apps 512
+(`BUSY`); smoltcp buffers are charged per socket, at most 4 MiB per app
+(`NO_MEMORY`) and 24 MiB in all (`BUSY`), and given back when a socket
+closes. A TCP socket's buffers are 32 KiB each way by default, settable
+from 4 KiB to 256 KiB before it connects or listens; a listener keeps two
+spare listening sockets per interface, charged to its app, and a `Listen`
+needs a backlog of at least 1. Each limit is
+checked before anything is made or kept, and a refused request's handles
+are closed. `netd` never waits on a client: a full receive stream leaves
+the bytes in smoltcp, whose buffer fills and closes that socket's window
+(the peer stops sending) while the others go on; a control channel that
+cannot take a reply or event holds it in a bounded queue (8), retried
+when the channel is writable or, after `NO_MEMORY`, a second later. A
+request is read only while that queue has room, and a listener hands out
+a connection only while it has room for the `Accepted` reply (the rest
+wait in its backlog). A connection that ends cleanly while its client has
+not read everything keeps the unread bytes for the client, then end of
+input, and no `Error`: in smoltcp's buffer, or, once in TIME-WAIT (whose
+end empties that buffer), moved into a tail in `netd`'s heap that
+replaces smoltcp's buffers instead of adding to them: the tail is sized
+to exactly the bytes moved (at most the receive buffer), the smoltcp
+socket is removed at once, freeing its buffers, and the socket's charge
+stays unchanged until the client has read the tail and end of input, or
+closes its read end, so the tail never takes memory beyond the app's
+share. Removing the socket gives up TIME-WAIT: a FIN the peer sends
+again then gets an RST. An `Error` event is
+queued before the socket's streams close, so the client always finds it;
+a socket held open because its client does not drain its control channel
+still counts toward its app's share until it closes. Datagrams and echo
+replies the client cannot take now are dropped and counted, never
+queued. A stream already held by a socket is refused (`INVALID`), so one
+stream cannot be shared by two sockets. `lo`'s frames are run through in
+the same turn they are made, so loopback never waits for an unrelated
+wake. Reopening `/dev/net0` after a driver restart sends the open and
+takes its answer on the port, so it never blocks the loop.
+
+*Where* — `Ledger`, `SOCKETS_PER_APP`, `SOCKETS_TOTAL`,
+`BUFFERS_PER_APP` and `BUFFERS_TOTAL` in `user-std/netd/src/limits.rs`,
+`Held` and `check_tcp_ends` in `user-std/netd/src/ends.rs`, `Table` (its
+outbox, `OUTBOX_MAX`, `BACKOFF_NS`) in `user-std/netd/src/sockets.rs`,
+`Conn::pump` and the buffer sizes in `user-std/netd/src/tcp.rs`,
+`LoopDev` and `Stack::poll` in `user-std/netd/src/iface.rs`,
+`Loop::reopen` and `Loop::opened` in `user-std/netd/src/program.rs`.
+*Checked by* — `per_app_limits_hold`, `buffers_have_a_total_cap`,
+`full_rx_stream_closes_the_window`, `error_event_waits_for_room`,
+`fin_after_all_bytes`, `stream_ends_held_twice_are_refused` (both the
+decision's and the table's), `connect_refuses_bad_stream_ends`,
+`closed_pending_accept_is_dropped`, `loopback_does_not_stall`,
+`replies_read_back_never_loop`, `no_route_connect_holds_its_streams`,
+`listen_backlog_zero_is_refused`, `accepted_replies_respect_the_outbox`,
+`peer_fin_then_local_close_keeps_data`, `unread_bytes_outlive_time_wait`.
+*Status* — **tested** on the host; the non-blocking reopen is by reading
+until the guest check's restart step (milestone 2 Task 10).
+
 **NET7. A driver restart keeps TCP connections; a `netd` restart resets
 every socket.** When `/dev/net0`'s connection closes (the driver crashed
 or was restarted), `netd` closes its handle to the frame pool at once
@@ -2246,6 +2367,23 @@ device and serves `lo` alone.
 *Status* — **tested** on the host (the device and the interfaces); the
 guest check's restart step (milestone 2 Task 10) runs once the owner
 clears a guest run. The `netd` restart half has no guest step yet.
+
+**NET8. No socket sends or receives a raw frame or raw IP packet.** A
+client has TCP streams, UDP datagrams and echo, nothing else: no socket
+kind carries a frame or an IP header. Echo is the only ICMP a client can
+send: `netd` builds the echo request itself, with a wire identifier it
+chooses per socket (unique among its echo sockets) and the client's id
+kept aside, and only an echo reply with that socket's identifier and a
+sequence number still waiting reaches it, with the client's id put back;
+any other ICMP, a reply to another socket, a repeat or a stray is
+dropped. An ICMP error never ends a UDP or echo socket. (`netd` answers
+no echo request itself: smoltcp's automatic echo reply is not enabled.)
+
+*Where* — `Kind` in `crates/sumi-proto/src/net.rs`, `EchoSock` in
+`user-std/netd/src/echo.rs`, `Table::echo` in
+`user-std/netd/src/sockets.rs`.
+*Checked by* — `echo_reply_only_to_its_id`.
+*Status* — **tested** on the host.
 
 ## Trust assumptions
 
