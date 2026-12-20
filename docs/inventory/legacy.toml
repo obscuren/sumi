@@ -1,0 +1,167 @@
+revision = "405acad5e2daeaaed53786e24615f9ef90dc931a"
+
+# Kernel and platform. See invariants H, I, C, M, J, S, L, W and X.
+[owners.ipc]
+name = "Handles, identity and messaging"
+sources = ["kernel/src/object/", "crates/sumi-abi/", "crates/sumi-proto/", "user/sumi-sys/"]
+[owners.ipc.documentation]
+internals = ["handle-transfer", "message-ordering"]
+reference = ["channel-limits"]
+
+[owners.memory]
+name = "Physical and virtual memory"
+sources = ["kernel/src/mm/", "crates/sumi-pmm/"]
+[owners.memory.documentation]
+internals = ["page-lifetime"]
+engineering = ["frame-accounting"]
+
+[owners.scheduling]
+name = "Threads, scheduling and synchronization"
+sources = ["kernel/src/sched/", "kernel/src/sync.rs", "kernel/src/time.rs"]
+[owners.scheduling.documentation]
+internals = ["run-queues", "waiting"]
+contributing = ["lock-order"]
+
+[owners.processes]
+name = "Jobs and process lifetime"
+sources = ["kernel/src/user/", "kernel/src/object/", "crates/sumi-elf/"]
+[owners.processes.documentation]
+internals = ["process-exit"]
+reference = ["job-quotas"]
+
+[owners.platform]
+name = "Hardware platforms"
+sources = ["kernel/src/arch/", "docs/arm64.md", "xtask/src/arm_boot.rs"]
+[owners.platform.documentation]
+engineering = ["architecture-checks"]
+internals = ["interrupt-delivery"]
+
+[owners.devices]
+name = "Device discovery and drivers"
+sources = ["user/devd/", "user/conf/drivers.conf", "user/conf/drivers-arm.conf", "crates/sumi-virtio/", "user/virtio-blk/", "user/virtio-input/", "user/i8042/", "user/rtc/"]
+[owners.devices.documentation]
+contributing = ["driver-binding"]
+internals = ["device-ownership"]
+
+# System lifecycle, services and storage. See invariants sections 10–13 and 16–17.
+[owners.boot]
+name = "Boot and initialization"
+sources = ["kernel/src/boot.rs", "user/init/", "crates/sumi-initrd/", "crates/sumi-bootfs/"]
+[owners.boot.documentation]
+internals = ["initial-process"]
+engineering = ["boot-checks"]
+
+[owners.services]
+name = "Service supervision and namespaces"
+sources = ["user/supervisor/", "user/nsd/", "crates/sumi-supervise/", "user/conf/services.conf", "user/conf/services-system.conf"]
+[owners.services.documentation]
+internals = ["namespace-publication"]
+reference = ["service-configuration"]
+
+[owners.accounts]
+name = "Accounts, login and policy"
+sources = ["user-std/accountd/", "user-std/logind/", "user-std/privd/", "user/conf/policy.conf", "crates/sumi-policy/"]
+[owners.accounts.documentation]
+users = ["sign-in"]
+administration = ["account-management"]
+internals = ["session-identity"]
+
+[owners.ramfs]
+name = "In-memory files"
+sources = ["crates/sumi-ramfs/", "user-std/ramfsd/"]
+[owners.ramfs.documentation]
+internals = ["file-lifetime"]
+
+[owners.kurafs]
+name = "KuraFS"
+sources = ["crates/sumi-kurafs/", "crates/sumi-kurafs-serve/", "user-std/kurafsd/", "user-std/sumi-recovery/", "docs/superpowers/specs/2026-12-15-sumi-kura-stage5-m-restore-design.md"]
+[owners.kurafs.documentation]
+users = ["file-recovery"]
+developers = ["file-recovery"]
+administration = ["file-recovery"]
+internals = ["file-recovery"]
+contributing = ["file-recovery"]
+engineering = ["file-recovery"]
+reference = ["file-recovery"]
+
+[owners.rescue]
+name = "Rescue and installation"
+sources = ["user/conf/rescue.conf", "user-std/rescue/", "user-std/rescued/", "crates/sumi-rescue/", "crates/sumi-install/", "xtask/src/install.rs"]
+[owners.rescue.documentation]
+administration = ["rescue-environment"]
+engineering = ["installation-media"]
+
+[owners.power]
+name = "Shutdown and restart"
+sources = ["crates/sumi-power/", "xtask/src/shutdown.rs", "docs/superpowers/specs/2026-12-14-sumi-shutdown-design.md"]
+[owners.power.documentation]
+users = ["shutdown"]
+internals = ["shutdown-order"]
+
+# Interactive software and application development.
+[owners.graphics]
+name = "Display and graphics"
+sources = ["user/virtio-gpu/", "user-std/dispd/", "crates/sumi-graphics/", "docs/graphics-validation.md"]
+[owners.graphics.documentation]
+internals = ["buffer-ownership"]
+engineering = ["display-measurements"]
+
+[owners.desktop]
+name = "Desktop and window management"
+sources = ["user-std/windowd/", "user-std/sumi-shell/", "user-std/sumi-window/", "user-std/sumi-exchange/", "docs/desktop.md"]
+[owners.desktop.documentation]
+users = ["desktop-session"]
+internals = ["window-composition"]
+
+[owners.applications]
+name = "Application lifecycle and bundles"
+sources = ["user-std/appd/", "user-std/sumi-app/", "user-std/sumi-bundle/", "xtask/src/sdk.rs"]
+[owners.applications.documentation]
+developers = ["application-bundles"]
+internals = ["application-launch"]
+
+[owners.kami]
+name = "Rust application toolkit"
+sources = ["user-std/kami/", "user-std/sumi-ui/", "user-std/sumi-gfx/", "user-std/sumi-glyphs/"]
+[owners.kami.documentation]
+developers = ["first-window"]
+
+[owners.frameworks]
+name = "Framework design"
+sources = ["docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md"]
+[owners.frameworks.documentation]
+developers = ["creating-frameworks", "conventions"]
+
+[owners.edit]
+name = "Sumi Edit"
+sources = ["apps/Edit/"]
+[owners.edit.documentation]
+users = ["editing-documents"]
+
+[owners.console]
+name = "Console and terminal"
+sources = ["user-std/consoled/", "user-std/suzuri/", "user-std/sumi-term/", "user/conf/console.conf"]
+[owners.console.documentation]
+internals = ["terminal-input"]
+
+[owners.shell]
+name = "Fude and command-line tools"
+sources = ["fude/", "user-std/tools/", "user-std/sumi-args/"]
+[owners.shell.documentation]
+users = ["running-commands"]
+contributing = ["command-completion"]
+
+# Toolchains and verification. See invariants sections 14–15.
+[owners.runtime]
+name = "Rust and C runtimes"
+sources = ["user/sumi-rt/", "user-std/sumi/", "user-std/sumi-posix/", "xtask/src/std_toolchain.rs", "xtask/src/musl.rs", "xtask/src/tcc.rs"]
+[owners.runtime.documentation]
+contributing = ["standard-library-overlay"]
+engineering = ["c-toolchain-checks"]
+
+[owners.testing]
+name = "Host and guest testing"
+sources = ["xtask/src/runner.rs", "xtask/src/qemu.rs", "kernel/src/ktest.rs", "user/testprogs/"]
+[owners.testing.documentation]
+engineering = ["guest-test-environment"]
+contributing = ["kernel-regression-tests"]

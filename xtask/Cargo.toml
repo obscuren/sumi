@@ -23,7 +23,7 @@ path = "src/bin/cargo-sumi.rs"
 [dependencies]
 sumi-proto = { path = "../crates/sumi-proto", features = ["scanout-tests"] }
 sumi-bundle = { path = "../user-std/sumi-bundle" }
-toml = { version = "=1.2.3", default-features = false, features = ["std", "parse"] }
+toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 libc = "0.2"
 sumi-initrd = { path = "../crates/sumi-initrd", features = ["std"] }
 # The one path of a run-time linker (phase 7.7 Task 6: `INTERP_PATH`), which the build checks
@@ -54,3 +54,8 @@ sumi-kurafs-serve = { path = "../crates/sumi-kurafs-serve" }
 # Trusted installation media (KuraFS 6M-1): the manifest of a build's `sys` and the pin its boot
 # module carries, made on the Mac with the code the rescue system checks media with.
 sumi-install = { path = "../crates/sumi-install" }
+yaml_serde = "=0.10.7"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"
