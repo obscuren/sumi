@@ -22,6 +22,17 @@ belongs. Spec: `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design
   `services.conf` or `privd` reaches a socket's `Bind` (spec §5.3, NET5).
 - **`devd`'s `stop_wait` on ARM** stays 7 (`arm-boot-services.conf`) until ARM has the card.
 
+## For the first guest run (after the rebase onto main, 20 December 2026)
+
+- Every x86 normal-style boot now requires `NET_BOUND` and `NET_UP`; the rescue and
+  export-disk boots start `virtio-net` beside `blk1` without checking for it.
+- `virtio-net`'s `reserve_kernel_bytes` went from 512K to 256K so that `devd`'s 4 MiB still
+  covers x86 with the GPU (a reserve guarantees memory and caps nothing). Measure the
+  driver's kernel memory in the first guest run and raise it, with `devd`'s, if it needs more.
+- `kura::tests::sync_retries_when_full` (xtask) fails with `NoSpace` on this Mac, on main as
+  on this branch; not a networking test.
+- Optional: match the card as `pci:1af4:1041@00:07.0`, as main now does for the disks.
+
 ## Minor review findings
 
 Settled in milestone 1's fix wave:
