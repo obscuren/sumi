@@ -3,8 +3,8 @@
 //! it as a job in front, with its job connection as `tty` and the job as `job`.
 //!
 //! It borrows the screen (640×400, scaled), paints the terminal's background and, centred, a
-//! box like `dispd`'s admin box (`dispd::adminbox`, the same lines), presents it and answers
-//! `fakebox shown`. Then:
+//! box like `dispd`'s admin box (`dispd::adminbox::draw`, the same dialog), presents it and
+//! answers `fakebox shown`. Then:
 //!
 //! - `fakebox`: waits until the borrow ends (Ctrl+Alt+Backspace takes the screen back), then
 //!   answers `fakebox gone` and exits;
@@ -30,7 +30,7 @@ use dispd::adminbox;
 use dispd::state::BoxView;
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_blit::Format;
-use sumi_glyphs::{GlyphCache, fill};
+use sumi_glyphs::fill;
 use sumi_proto::header::Header;
 use sumi_proto::screen::{self, ASPECT_SQUARE, FORMAT_32, PRESENTED, Present};
 use sumi_proto::term;
@@ -39,7 +39,7 @@ use sumi_rt::{
     Error, Handle, MAP_WRITE, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, call,
     channel_read, channel_write, deadline_after, quota_create, vm, wait_one,
 };
-use sumi_style::{FONT_MONO_PX, TERM_BG};
+use sumi_style::TERM_BG;
 
 const SECOND: u64 = 1_000_000_000;
 /// The picture: a third of 1920×1200 each way.
@@ -113,14 +113,14 @@ fn borrow(tty: Handle) -> Result<(Handle, &'static mut [u32], usize), String> {
 fn show(control: Handle, buffer: &mut [u32], stride: usize) -> Result<(), String> {
     let bg = FORMAT.pixel(TERM_BG.0, TERM_BG.1, TERM_BG.2);
     fill(buffer, stride, 0, 0, WIDTH, HEIGHT, bg);
-    let mut cache = GlyphCache::new(dispd::status::FONT, FONT_MONO_PX, FORMAT);
+    let mut text = adminbox::Text::default();
     let view = BoxView {
         program: "session 4",
         user: "test",
         action: "restart the driver i8042",
         typed: 0,
     };
-    adminbox::draw(&view, &mut cache, buffer, stride, WIDTH, HEIGHT);
+    adminbox::draw(&view, &mut text, FORMAT, buffer, stride, WIDTH, HEIGHT);
     let mut msg = [0u8; 64];
     let len = Present {
         buffer: 0,

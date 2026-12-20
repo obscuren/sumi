@@ -156,12 +156,23 @@ fn boxes_queue() {
     assert!(!a.contains(&Action::Box { screen: 2 }), "2 is not in front");
     assert_eq!(s.shown_box(2).unwrap().action, "one");
     chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1 + 1]);
+    assert!(box_last(&s.take(), 2));
     chord(&mut s, &[ESCAPE]);
     let a = s.take();
     assert_eq!(answers(&a), [(1, None)]);
     assert!(log(&a, "prompt on 2"), "the second one: {a:?}");
     assert!(!log(&a, "screen 2 mark none"), "still admin: {a:?}");
     assert!(box_last(&a, 2), "{a:?}");
+    // The next box (another size) comes over the screen's picture again, not over the
+    // remains of the first one.
+    let copy = a
+        .iter()
+        .position(|x| matches!(x, Action::Copy { screen: 2, .. }));
+    let boxed = a.iter().position(|x| *x == Action::Box { screen: 2 });
+    assert!(
+        copy.is_some() && copy < boxed,
+        "picture before the next box: {a:?}"
+    );
     assert_eq!(s.shown_box(2).unwrap().action, "two");
     s.prompt_gone(2);
     let a = s.take();
@@ -489,4 +500,72 @@ fn admin_box_rejects_shortcuts_without_releasing_the_next_key() {
     let actions = s.take();
     assert_eq!(answers(&actions), [(7, Some(b"ab".to_vec()))]);
     assert!(keys_to(&actions, 101).is_empty());
+}
+
+/// Phase 9.11 K1 (decision 3, A7, D7j): on F6 the box is repainted whole over the desktop's
+/// last frame (a `Clear` before the row and the box), inside the rim; compositor input and
+/// presentation stay blocked; keys type into the box, the mouse does nothing to it and
+/// reaches no one; the mark stays `■ admin`. When it closes, the rim goes.
+#[test]
+fn f6_box_over_the_last_frame_takes_keys_only() {
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 1);
+    s.sent_state();
+    s.take();
+    assert!(!s.rimmed());
+    assert_eq!(s.prompt(7, &[0; 16], asked("restart the driver i8042")), OK);
+    let a = s.take();
+    let clear = a
+        .iter()
+        .position(|x| *x == Action::Clear)
+        .expect("repainted whole");
+    assert!(box_last(&a, 6));
+    assert!(
+        clear < a.len() - 2,
+        "the backdrop first, then the row and the box"
+    );
+    assert!(s.rimmed());
+    assert_eq!(s.mark(6), Mark::Admin);
+    let state = s.pending_state().unwrap();
+    assert!(!state.enabled, "presentation blocked");
+    s.sent_state();
+    // The mouse: no input for the compositor, nothing redrawn, nothing typed.
+    for (kind, code, value) in [
+        (sumi_proto::input::REL, 0, 40),
+        (sumi_proto::input::REL, 1, -25),
+        (sumi_proto::input::BUTTON, 1, 1),
+        (sumi_proto::input::BUTTON, 1, 0),
+    ] {
+        s.input(&InputEvent {
+            time_ns: 3,
+            kind,
+            code,
+            value,
+        });
+    }
+    assert!(s.take_input().is_none());
+    let a = s.take();
+    assert!(!a.contains(&Action::Box { screen: 6 }), "{a:?}");
+    assert!(answers(&a).is_empty());
+    assert_eq!(typed(&s, 6), Some(0));
+    // Keys: into the box only.
+    s.input(&key(KEY_A, 1));
+    s.input(&key(KEY_A, 0));
+    assert_eq!(typed(&s, 6), Some(1));
+    assert!(s.take_input().is_none());
+    assert!(s.take().contains(&Action::Box { screen: 6 }));
+    // A second box follows the first one repainted whole too; the last one's close ends the
+    // rim.
+    assert_eq!(s.prompt(8, &[0; 16], asked("list every process")), OK);
+    s.input(&key(ESCAPE, 1));
+    let a = s.take();
+    assert_eq!(answers(&a), [(7, None)]);
+    assert!(a.contains(&Action::Clear) && box_last(&a, 6), "{a:?}");
+    assert!(s.rimmed());
+    s.input(&key(ESCAPE, 0));
+    s.input(&key(ESCAPE, 1));
+    assert_eq!(answers(&s.take()), [(8, None)]);
+    assert!(!s.rimmed());
+    assert!(s.pending_state().unwrap().enabled);
 }

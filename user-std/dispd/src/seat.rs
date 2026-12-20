@@ -14,6 +14,11 @@ struct Loan {
 #[derive(Default)]
 pub struct Presentation {
     pub pointer: Option<crate::pointer::Plane>,
+    /// The slot of the last frame presented, by copy or by direct scanout: the desktop's
+    /// last frame, which `dispd` reads as the backdrop of its F6 dialogs
+    /// ([`crate::dialog::backdrop`]; phase 9.11 K1, decision 3). The slot is the
+    /// compositor's again once presented, so a later read shows whatever it holds then.
+    pub shown: Option<u8>,
     last: u64,
     // At most one active copy and one queued image. A slot stays busy
     // through the successful write of its release, including backpressure.
@@ -117,6 +122,9 @@ impl Presentation {
         });
         self.finished(now);
         self.direct_done = shown;
+        if shown {
+            self.shown = Some(frame.slot);
+        }
         if shown && let Some(plane) = &mut self.pointer {
             plane.displayed(frame.epoch);
         }
@@ -474,6 +482,14 @@ impl Presentation {
             }
         }
         let submission = work.submission;
+        if current {
+            // In copy mode only the damage was copied, so this assumes the compositor keeps
+            // each slot whole (as `windowd` does, repairing a slot from its own history):
+            // the slot then holds the complete frame the backdrop re-reads. A compositor
+            // drawing only damage into a slot would give a backdrop with stale areas
+            // (cosmetic; A7, D7j).
+            self.shown = Some(self.slot() as u8);
+        }
         self.completed = self.work.take().filter(|_| current).map(|w| w.damage);
         self.owed = Some(SeatShown {
             submission,
@@ -530,6 +546,71 @@ mod tests {
                     h: 3,
                 }],
             },
+        }
+    }
+    /// Phase 9.11 K1 (decision 3): the slot of the last frame presented is kept, by copy and
+    /// by direct scanout, and a frame not presented (a covered seat) leaves it.
+    #[test]
+    fn the_last_presented_slot_is_kept() {
+        let state = SeatState {
+            epoch: 1,
+            foreground: true,
+            enabled: true,
+            watch: None,
+        };
+        let submit = |submission, slot| seat::Submit {
+            generation: 7,
+            epoch: 1,
+            slot,
+            submission,
+            damage: frame().damage,
+        };
+        let mut p = Presentation::default();
+        assert_eq!(p.shown, None);
+        p.enqueue(submit(1, 1), 7, 4, 3, 1).unwrap();
+        let mut fb = [0; 12];
+        let mut step = |p: &mut Presentation, state: &SeatState| {
+            p.step(
+                state,
+                Target {
+                    fb: &mut fb,
+                    pitch: 4,
+                    width: 4,
+                    visible_rows: 3,
+                    scratch: &mut vec![],
+                },
+                |_, b| {
+                    b.fill(1);
+                    Ok(())
+                },
+                || 5,
+            )
+            .unwrap()
+        };
+        assert!(step(&mut p, &state));
+        assert_eq!(p.shown, Some(1), "copied");
+        // Covered: not presented, the last slot stays.
+        let mut q = Presentation {
+            shown: Some(1),
+            ..Default::default()
+        };
+        q.enqueue(submit(2, 0), 7, 4, 3, 1).unwrap();
+        let covered = SeatState {
+            enabled: false,
+            ..state
+        };
+        assert!(step(&mut q, &covered));
+        assert_eq!(q.shown, Some(1));
+        // Direct scanout: a shown frame's slot, not one that was not shown.
+        for (shown, expect) in [(true, Some(0)), (false, Some(1))] {
+            let mut d = Presentation {
+                shown: Some(1),
+                ..Default::default()
+            };
+            d.enqueue(submit(3, 0), 7, 4, 3, 1).unwrap();
+            let (f, _) = d.direct(&state).unwrap();
+            d.retire_direct(f, shown, 1, 2).unwrap();
+            assert_eq!(d.shown, expect);
         }
     }
     #[test]

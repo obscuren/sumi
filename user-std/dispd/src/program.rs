@@ -376,26 +376,50 @@ impl Display {
                 self.info.width,
                 self.height,
             );
-            return;
+        } else {
+            let clock = status::clock(self.now_s(), &self.settings.timezone);
+            let mut row = status::row(&self.state, &self.settings.hostname, &clock);
+            if let Some(c) = self.countdown {
+                c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
+            }
+            status::draw(
+                &row,
+                &mut self.cache,
+                self.fb,
+                stride,
+                self.info.width,
+                self.height,
+            );
         }
-        let clock = status::clock(self.now_s(), &self.settings.timezone);
-        let mut row = status::row(&self.state, &self.settings.hostname, &clock);
-        if let Some(c) = self.countdown {
-            c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
+        // Phase 9.11 K1 (decision 3): the rim runs over the row's band too.
+        if self.state.rimmed() {
+            self.rim(self.height..self.info.height);
         }
-        status::draw(
-            &row,
-            &mut self.cache,
+    }
+
+    /// The red rim around the whole output while one of `dispd`'s dialogs is up
+    /// ([`State::rimmed`]), on the rows in `rows` only.
+    fn rim(&mut self, rows: std::ops::Range<u32>) {
+        let stride = self.info.stride as usize;
+        dispd::dialog::rim(
             self.fb,
             stride,
-            self.info.width,
-            self.height,
+            self.format,
+            self.width,
+            self.info.height,
+            rows,
         );
     }
 
-    /// Fills the screen area with the terminal background.
+    /// Fills the screen area with the terminal background, or, while a dialog is up on F6,
+    /// paints the desktop's last frame and the rim there ([`Display::backdrop`]).
     fn clear(&mut self) {
         self.output.full();
+        // Phase 9.11 K1 (decision 3): on F6 a dialog comes over the desktop's last frame.
+        if self.state.front() == dispd::state::DESKTOP && self.state.rimmed() {
+            self.backdrop();
+            return;
+        }
         let (stride, w) = (self.info.stride as usize, self.width as usize);
         let bg = pixel(self.format, TERM_BG);
         let height = if self.state.front() == dispd::state::DESKTOP {

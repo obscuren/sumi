@@ -60,7 +60,7 @@ impl Display {
         }
     }
 
-    /// Draws the admin box shown on `screen` over the screen area.
+    /// Draws the admin box shown on `screen` over the screen area, and the rim.
     pub(super) fn draw_box(&mut self, screen: u8) {
         let Some(view) = self.state.shown_box(screen) else {
             return;
@@ -70,12 +70,16 @@ impl Display {
         self.box_pending = self.state.prompt_id();
         adminbox::draw(
             &view,
-            &mut self.cache,
+            &mut self.text,
+            self.format,
             self.fb,
             stride,
             self.width,
             self.height,
         );
+        // Phase 9.11 K1 (decision 3): the rim around the whole output, over a console's
+        // picture too (the row's band is the row's to draw).
+        self.rim(0..self.height);
     }
 
     /// Writes the answer to box `id`, clearing the bytes that held the password.

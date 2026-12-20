@@ -644,6 +644,56 @@ impl Display {
         self.box_pending = None;
         self.phase = None;
     }
+    /// Phase 9.11 K1 (decision 3, D7j): the backdrop of a dialog on F6, the desktop's last
+    /// presented frame, read again from the seat slot `dispd` last presented (by copy or
+    /// direct scanout) into the private image, then the rim. Nothing the compositor sends
+    /// while the dialog is up is presented; with no frame presented yet it is the desk.
+    pub(super) fn backdrop(&mut self) {
+        let source = self.seat.as_ref().and_then(|s| {
+            let slot = s.copy.shown?;
+            Some((s.pixels.get(usize::from(slot))?.0, s.size))
+        });
+        let mut failed = None;
+        let painted = dispd::dialog::backdrop(
+            self.fb,
+            self.info.stride as usize,
+            self.format,
+            (self.width, self.info.height),
+            source.map(|(_, size)| size),
+            &mut self.scratch,
+            |off, b| match source {
+                Some((pixels, _)) => vmo_read(pixels, off, b).map(|_| ()).inspect_err(|e| {
+                    failed = Some(*e);
+                }),
+                None => Err(Error::Invalid),
+            },
+        );
+        self.rim(0..self.info.height);
+        // Whatever was drawn over the screen is gone: the sheet is painted again by the
+        // `draw_review` that follows every caller (the admin box by its `Action::Box`).
+        self.state.backdrop_painted();
+        if self.settings.test_log_frames {
+            let slot = self.seat.as_ref().and_then(|s| s.copy.shown);
+            match (painted, failed) {
+                (true, _) => self.say(format_args!("dialog backdrop from slot {slot:?}")),
+                (false, Some(e)) => self.say(format_args!("dialog backdrop: read failed {e:?}")),
+                (false, None) => self.say(format_args!("dialog backdrop: no frame")),
+            }
+        }
+    }
+
+    /// The private image was cleared (the GPU's blank, a returned head): a dialog up on F6 is
+    /// painted again whole, over the last frame, inside the rim, with the row.
+    pub(super) fn repaint_dialog(&mut self) {
+        if self.state.front() != dispd::state::DESKTOP || !self.state.rimmed() {
+            return;
+        }
+        self.clear();
+        self.row();
+        self.draw_box(dispd::state::DESKTOP);
+        self.draw_review();
+    }
+
     pub(super) fn live_direct(&self) -> Option<(u64, u64)> {
         let seat = self.seat.as_ref()?;
         let state = self.state.desktop_state()?;
@@ -660,6 +710,7 @@ impl Display {
             // The first private completion is a blank proof, never a
             // credential acknowledgement from the previous head.
             self.discard_receipts();
+            self.repaint_dialog();
         }
         let live = self.live_direct();
         // An opt-in fixture withholds consumption, never the hardware
@@ -798,6 +849,7 @@ impl Display {
                 // Never use an old private console or password as a backdrop.
                 self.fb.fill(0);
                 self.output.full();
+                self.repaint_dialog();
                 #[cfg(feature = "desktop-tests")]
                 if !self.graphical
                     && std::env::args()

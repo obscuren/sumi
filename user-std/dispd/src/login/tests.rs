@@ -1,5 +1,6 @@
 use super::*;
 use crate::keys::usage;
+use crate::paint::*;
 use crate::state::Config;
 use sumi_proto::OK;
 use sumi_proto::input::{self, InputEvent};
@@ -395,6 +396,169 @@ fn captures() {
             std::fs::write(&path, png(&fb, w, h)).unwrap();
             println!("{}", path.display());
         }
+    }
+}
+
+/// A stand-in for the desktop's last frame at `w` × `h` (the whole output): the desk, two
+/// windows and the bar, roughly as mockup 13 lays them out.
+fn sample_desktop(w: u32, h: u32) -> Vec<u32> {
+    let mut fb = vec![px(DESK); (w * h) as usize];
+    let mut rect = |x: u32, y: u32, rw: u32, rh: u32, c: Rgb| {
+        for row in y..(y + rh).min(h) {
+            for col in x..(x + rw).min(w) {
+                fb[(row * w + col) as usize] = px(c);
+            }
+        }
+    };
+    let (tw, th) = (w * 50 / 100, h * 68 / 100);
+    rect(60, 40, tw, th, OUTLINE);
+    rect(61, 41, tw - 2, 22, TITLE_INACTIVE);
+    rect(64, 66, tw - 8, th - 30, TERM_BG);
+    let (dx, dy, dw, dh) = (w * 22 / 100, 90, w * 56 / 100, h * 72 / 100);
+    rect(dx, dy, dw, dh, OUTLINE);
+    rect(dx + 1, dy + 1, dw - 2, dh - 2, FACE);
+    rect(dx + 4, dy + 4, dw - 8, 22, TITLE_ACTIVE);
+    rect(dx + 11, dy + 11, 9, 9, SEAL);
+    rect(dx + 4, dy + 60, dw - 8, dh - 64, PAPER);
+    for i in 0..10 {
+        rect(dx + 12, dy + 72 + 22 * i, dw / 3, 2, INK_DIM);
+    }
+    rect(0, h - 30, w, 30, FACE);
+    rect(0, h - 29, w, 1, BEVEL_LIGHT);
+    fb
+}
+
+/// Renders the admin box (one and three action rows) and the consent sheet over a sample
+/// desktop frame, inside the rim, with the trusted row, as `dispd` paints them on F6 (phase
+/// 9.11 K1, V13-1, V13-2, V13-4), plus the admin box over a console, at 1920 × 1200 and
+/// 1280 × 800, to PNG files under `target/k1-captures/` for comparison with mockup 13:
+/// `cargo test --manifest-path user-std/Cargo.toml -p dispd --lib dialog_captures -- --ignored`.
+#[test]
+#[ignore]
+fn dialog_captures() {
+    use crate::state::Asked;
+    use sumi_proto::app::consent::{GEOMETRY, OVERLAY, Review, Token};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/k1-captures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cache = sumi_glyphs::GlyphCache::new(crate::status::FONT, FONT_MONO_PX, XRGB);
+    for (w, h) in [(1920u32, 1200u32), (1280, 800)] {
+        let desk = sample_desktop(w, h);
+        let read = |off: u64, b: &mut [u8]| -> Result<(), ()> {
+            for (i, c) in b.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                c.copy_from_slice(&desk[off as usize / 4 + i].to_ne_bytes());
+            }
+            Ok(())
+        };
+        let config = Config {
+            width: w,
+            height: h - 30,
+            full_height: h,
+            log_frames: false,
+            crash_key: false,
+        };
+        let cases: [(&str, &str); 3] = [
+            ("admin", "restart the driver for /dev/snd0 (HD Audio)"),
+            (
+                "admin-long",
+                "set the groups of somebody to audio, video, admin, wheel, games, plugdev, \
+                 netdev, scanner, lpadmin, users",
+            ),
+            ("consent", ""),
+        ];
+        for (name, action) in cases {
+            let mut s = State::new(config);
+            for n in [1u8, 2, 3, 4, 5, LOG_SCREEN] {
+                assert_eq!(s.attach(100 + u64::from(n), n, [n; 16]), OK);
+            }
+            s.register_desktop().unwrap();
+            chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+            s.take();
+            s.sent_state();
+            if name == "consent" {
+                let review = Review {
+                    token: Token {
+                        session: 33,
+                        number: 4,
+                    },
+                    rights: GEOMETRY | OVERLAY,
+                    system: false,
+                    code: [0x5a; 32],
+                    name: "Snow",
+                    id: "org.sumi.snow",
+                    explanation: "Follow the active window",
+                };
+                s.review(review, cache.cell_size()).unwrap();
+            } else {
+                let asked = Asked {
+                    program: "session 2".into(),
+                    user: "jeff".into(),
+                    action: action.into(),
+                };
+                assert_eq!(s.prompt(9, &[0; 16], asked), OK);
+                s.input(&InputEvent {
+                    time_ns: 8,
+                    kind: input::KEY,
+                    code: 0x04,
+                    value: 1,
+                });
+            }
+            assert!(s.rimmed());
+            let mut fb = vec![0; (w * h) as usize];
+            let mut scratch = Vec::new();
+            assert!(crate::dialog::backdrop(
+                &mut fb,
+                w as usize,
+                XRGB,
+                (w, h),
+                Some((w, h)),
+                &mut scratch,
+                read
+            ));
+            crate::dialog::rim(&mut fb, w as usize, XRGB, w, h, 0..h);
+            let clock = "jeff · Sat 6 Dec · 14:02";
+            let row = crate::status::row(&s, "sumi", clock);
+            crate::status::draw(&row, &mut cache, &mut fb, w as usize, w, h - 30);
+            crate::dialog::rim(&mut fb, w as usize, XRGB, w, h, h - 30..h);
+            let mut text = Text::default();
+            if let Some(view) = s.shown_box(DESKTOP) {
+                crate::adminbox::draw(&view, &mut text, XRGB, &mut fb, w as usize, w, h - 30);
+            }
+            if let Some(c) = s.review_view() {
+                assert!(c.draw(&mut text, XRGB, &mut fb, w as usize, (w, h)));
+            }
+            let path = dir.join(format!("{name}-{w}x{h}.png"));
+            std::fs::write(&path, png(&fb, w, h)).unwrap();
+            println!("{}", path.display());
+        }
+        // Over a console: the console stays visible behind the box.
+        let mut s = State::new(config);
+        for n in [1u8, 2, 3, 4, 5, LOG_SCREEN] {
+            assert_eq!(s.attach(100 + u64::from(n), n, [n; 16]), OK);
+        }
+        s.take();
+        let asked = Asked {
+            program: "session 1".into(),
+            user: "jeff".into(),
+            action: "run devctl list as root".into(),
+        };
+        assert_eq!(s.prompt(9, &[0; 16], asked), OK);
+        let mut fb = vec![px(TERM_BG); (w * h) as usize];
+        for i in 0..20u32 {
+            for x in 8..(8 + 9 * (20 + (i * 7) % 50)).min(w) {
+                for y in 8 + 18 * i + 4..8 + 18 * i + 12 {
+                    fb[(y * w + x) as usize] = px(TERM_FG);
+                }
+            }
+        }
+        let row = crate::status::row(&s, "sumi", "Sat 6 Dec · 14:02");
+        crate::status::draw(&row, &mut cache, &mut fb, w as usize, w, h - 30);
+        let mut text = Text::default();
+        let view = s.shown_box(1).unwrap();
+        crate::adminbox::draw(&view, &mut text, XRGB, &mut fb, w as usize, w, h - 30);
+        crate::dialog::rim(&mut fb, w as usize, XRGB, w, h, 0..h);
+        let path = dir.join(format!("admin-console-{w}x{h}.png"));
+        std::fs::write(&path, png(&fb, w, h)).unwrap();
+        println!("{}", path.display());
     }
 }
 

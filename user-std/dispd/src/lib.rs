@@ -4,9 +4,11 @@
 pub mod access;
 pub mod adminbox;
 pub mod copy;
+pub mod dialog;
 pub mod keys;
 pub mod login;
 pub mod outbox;
+mod paint;
 pub mod pointer;
 pub mod scanout;
 pub mod seat;

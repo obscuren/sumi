@@ -1,4 +1,5 @@
 use super::*;
+use sumi_glyphs::GlyphCache;
 
 #[test]
 fn closing_review_during_upload_drops_only_the_old_callers_answer() {
@@ -438,7 +439,7 @@ fn no_input_or_partial_paint_on_an_unusable_output() {
 #[test]
 fn permission_screen_keeps_trusted_row_and_pitch_untouched() {
     let mut s = start();
-    let mut cache = GlyphCache::new(
+    let cache = GlyphCache::new(
         crate::status::FONT,
         sumi_style::FONT_MONO_PX,
         sumi_blit::Format {
@@ -449,7 +450,13 @@ fn permission_screen_keeps_trusted_row_and_pitch_untouched() {
     );
     s.review(review(), cache.cell_size()).unwrap();
     let mut fb = vec![0xaaaa_aaaa; 1300 * 800];
-    assert!(s.review_view().unwrap().draw(&mut cache, &mut fb, 1300));
+    assert!(s.review_view().unwrap().draw(
+        &mut Text::default(),
+        cache.format(),
+        &mut fb,
+        1300,
+        (1280, 800)
+    ));
     assert!(fb.iter().any(|p| *p != 0xaaaa_aaaa));
     // V03-4: the pointer is the desktop's arrow, ink with paper edges, not a crosshair.
     let (x, y) = s.review_view().unwrap().pointer();
@@ -474,7 +481,7 @@ fn permission_screen_keeps_trusted_row_and_pitch_untouched() {
 #[test]
 fn consent_arrow_stays_inside_the_frame() {
     let mut s = start();
-    let mut cache = GlyphCache::new(
+    let cache = GlyphCache::new(
         crate::status::FONT,
         sumi_style::FONT_MONO_PX,
         sumi_blit::Format {
@@ -488,7 +495,13 @@ fn consent_arrow_stays_inside_the_frame() {
     let f = c.frame;
     (c.x, c.y) = (f.x + f.w - 8, f.y + f.h - 8);
     let mut fb = vec![0xaaaa_aaaa; 1300 * 800];
-    assert!(c.draw(&mut cache, &mut fb, 1300));
+    assert!(c.draw(
+        &mut Text::default(),
+        cache.format(),
+        &mut fb,
+        1300,
+        (1280, 800)
+    ));
     for (y, r) in fb.chunks(1300).enumerate() {
         for (x, p) in r.iter().enumerate() {
             let inside =
@@ -595,4 +608,109 @@ fn login_admin_and_lock_exclude_competing_reviews_and_stale_shortcuts() {
     press(&mut s, 14, 5);
     assert_eq!(s.form().unwrap().dots, 1);
     assert!(s.take_input().is_none());
+}
+
+/// V13-4: the sheet is framed like the admin box (outline, title bar with the seal and its
+/// heading), its buttons raised, the one under the pointer ringed and pressed; what the
+/// request names is in Mono, which fits the cells the request was checked in, so an app ID
+/// is never cut.
+#[test]
+fn the_sheet_is_a_framed_dialog() {
+    use sumi_style::{FACE, FACE_PRESSED, OUTLINE, SEAL, TITLE_ACTIVE};
+    let format = sumi_blit::Format {
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+    };
+    let cache = GlyphCache::new(crate::status::FONT, sumi_style::FONT_MONO_PX, format);
+    let (cw, _) = cache.cell_size();
+    for n in [1, 20, 66] {
+        let mono = crate::paint::measure(&"M".repeat(n), MONO);
+        assert!(mono <= n as u32 * cw, "{n}: {mono} > {}", n as u32 * cw);
+    }
+    let mut s = start();
+    s.review(review(), cache.cell_size()).unwrap();
+    let px = |c: sumi_style::Rgb| format.pixel(c.0, c.1, c.2);
+    let c = s.review_view().unwrap();
+    assert!(c.lines.iter().any(|(_, k)| *k == Value));
+    let f = c.frame;
+    let b = c.buttons[2];
+    (c.x, c.y) = (b.x + 30, b.y + 4);
+    let mut fb = vec![0xaaaa_aaaa; 1300 * 800];
+    assert!(c.draw(&mut Text::default(), format, &mut fb, 1300, (1280, 800)));
+    let at = |x: u32, y: u32| fb[y as usize * 1300 + x as usize];
+    assert_eq!(at(f.x, f.y), px(OUTLINE));
+    assert_eq!(at(f.x + 6, f.y + 6), px(TITLE_ACTIVE));
+    assert_eq!(at(f.x + 15, f.y + 15), px(SEAL));
+    assert_eq!(at(b.x - 1, b.y + 5), px(OUTLINE), "hovered: ringed");
+    assert_eq!(at(b.x + 3, b.y + b.h - 4), px(FACE_PRESSED));
+    let other = c.buttons[0];
+    assert_eq!(
+        at(other.x - 1, other.y + 5),
+        px(FACE),
+        "not hovered: no ring"
+    );
+    assert!(!c.draw(&mut Text::default(), format, &mut fb, 1300, (1280, 800)));
+    s.backdrop_painted();
+    let c = s.review_view().unwrap();
+    assert!(c.draw(&mut Text::default(), format, &mut fb, 1300, (1280, 800)));
+    // No page to draw on: nothing drawn, and the sheet still owed.
+    s.backdrop_painted();
+    let c = s.review_view().unwrap();
+    assert!(!c.draw(&mut Text::default(), format, &mut [0; 4], 1300, (1280, 800)));
+    assert!(c.draw(&mut Text::default(), format, &mut fb, 1300, (1280, 800)));
+}
+
+/// The guest's missing sheet (K1b): with direct scanout the GPU's blank comes before the
+/// review's queued `Clear` is carried out, so `dispd` paints the backdrop and the sheet, and
+/// then the backdrop again for the `Clear`. Every backdrop paint owes the sheet a repaint
+/// (`backdrop_painted`), so the sheet's frame is on the screen after the last one: its
+/// outline, title bar and seal, and its buttons, over the desktop's last frame inside the rim.
+#[test]
+fn the_sheet_survives_a_second_backdrop() {
+    use sumi_style::{DESK, FACE, OUTLINE, SEAL, TITLE_ACTIVE};
+    let format = sumi_blit::Format {
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+    };
+    let px = |c: sumi_style::Rgb| format.pixel(c.0, c.1, c.2);
+    let cache = GlyphCache::new(crate::status::FONT, sumi_style::FONT_MONO_PX, format);
+    let (w, h) = (1280u32, 800u32);
+    let mut s = start();
+    s.review(review(), cache.cell_size()).unwrap();
+    assert!(s.take().contains(&Action::Clear));
+    assert!(s.rimmed());
+    let mut fb = vec![0u32; (w * h) as usize];
+    let mut text = Text::default();
+    let mut scratch = Vec::new();
+    let mut paint_backdrop = |s: &mut State, fb: &mut [u32]| {
+        let none = |_: u64, _: &mut [u8]| -> Result<(), ()> { Err(()) };
+        crate::dialog::backdrop(fb, w as usize, format, (w, h), None, &mut scratch, none);
+        crate::dialog::rim(fb, w as usize, format, w, h, 0..h);
+        s.backdrop_painted();
+    };
+    // The blank's repaint: backdrop, then the sheet.
+    paint_backdrop(&mut s, &mut fb);
+    let size = (w, h);
+    assert!(
+        s.review_view()
+            .unwrap()
+            .draw(&mut text, format, &mut fb, w as usize, size)
+    );
+    // The queued `Clear`: the backdrop again, then `draw_review` at the end of the pass.
+    paint_backdrop(&mut s, &mut fb);
+    let c = s.review_view().unwrap();
+    assert!(
+        c.draw(&mut text, format, &mut fb, w as usize, size),
+        "the sheet is owed"
+    );
+    let (f, b) = (c.frame, c.buttons[0]);
+    let at = |x: u32, y: u32| fb[(y * w + x) as usize];
+    assert_eq!(at(f.x, f.y), px(OUTLINE));
+    assert_eq!(at(f.x + 6, f.y + 6), px(TITLE_ACTIVE));
+    assert_eq!(at(f.x + 15, f.y + 15), px(SEAL));
+    assert_eq!(at(b.x + 3, b.y + 3), px(FACE), "a button");
+    assert_eq!(at(f.x / 2, f.y / 2), px(DESK), "the backdrop around it");
+    assert_eq!(at(1, 1), px(SEAL), "the rim");
 }

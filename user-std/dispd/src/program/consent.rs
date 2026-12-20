@@ -53,7 +53,14 @@ impl Display {
         let Some(view) = self.state.review_view() else {
             return;
         };
-        if view.draw(&mut self.cache, self.fb, self.info.stride as usize) {
+        let size = (self.width, self.info.height);
+        if view.draw(
+            &mut self.text,
+            self.format,
+            self.fb,
+            self.info.stride as usize,
+            size,
+        ) {
             self.output.full();
             if view.needs_arm() {
                 self.review_pending = self.state.desktop_state().map(|s| s.epoch);

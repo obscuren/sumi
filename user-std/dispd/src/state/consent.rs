@@ -1,12 +1,21 @@
 //! Protected review, drawn from the broker's checked request. Geometry
 //! used for hit testing is exactly the geometry used to paint buttons.
+//!
+//! Phase 9.11 K1 (V13-4, decision 3): the sheet looks like the admin box of mockup 13, a
+//! desktop window's frame with its heading in the title bar, labels in Plex Sans and what the
+//! request names in Mono (decision 10). Lines are counted in the Mono cells they were checked
+//! in, so nothing the request names is cut. It keeps its own "■ app permissions" mark and its
+//! pointer answers inside it; the program draws the rim and the desktop's last frame
+//! behind it (`State::rimmed`).
 use super::*;
+use crate::paint::{Align, MONO, Page, UI, rgb};
 use sumi_proto::window::watch::{CAPTURE, ReviewWatch, Watch};
 #[cfg(test)]
 mod tests;
-use sumi_glyphs::{GlyphCache, fill};
+use sumi_blit::Format;
+use sumi_gfx::text::Text;
 use sumi_proto::app::consent::{BACKGROUND, Choice, GEOMETRY, OVERLAY, Review, Token};
-use sumi_style::{FACE, FACE_PRESSED, INK, INK_DIM, PAPER, SEAL};
+use sumi_style::{INK, INK_DIM, PAPER};
 const LABELS: [(&str, Choice, u16); 4] = [
     ("Cancel (Esc)", Choice::Cancel, 0x29),
     ("Deny (D)", Choice::Deny, 7),
@@ -23,10 +32,23 @@ const OPEN: Buttons = &[
 const NEXT: (&str, Choice, u16) = ("Next (N)", Choice::Deny, 0x11);
 const SAVE: Buttons = &[LABELS[0], ("Save (S)", Choice::Once, 0x16)];
 const REPLACE: Buttons = &[LABELS[0], ("Replace (R)", Choice::Once, 0x15)];
+/// How a line of the sheet is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// The sheet's own words, in Plex Sans.
+    Text,
+    /// What the request names (an ID, a file, an app), in Mono: never cut.
+    Value,
+    /// A dim label.
+    Dim,
+}
+use Kind::{Dim, Text as Plain, Value};
+type Lines = Vec<(String, Kind)>;
 pub struct Consent {
     pub token: Token,
     watch: Option<(u64, Watch)>,
-    lines: Vec<String>,
+    lines: Lines,
+    cell: (u32, u32),
     buttons: Vec<Rect>,
     labels: Buttons,
     frame: Rect,
@@ -54,13 +76,13 @@ impl Consent {
         let content = cols as usize - 6;
         // Never truncate the stable application ID. A request that will not
         // fit the protected area is refused before acquiring input.
-        let mut lines = vec![
-            "Application permissions".into(),
-            String::new(),
-            fit(q.name, content),
+        let mut lines: Lines = vec![
+            ("Application permissions".into(), Plain),
+            (String::new(), Plain),
+            (fit(q.name, content), Plain),
         ];
         for part in q.id.as_bytes().chunks(content) {
-            lines.push(std::str::from_utf8(part).ok()?.into());
+            lines.push((std::str::from_utf8(part).ok()?.into(), Value));
         }
         let digest = q.code[..8]
             .iter()
@@ -71,8 +93,8 @@ impl Consent {
         } else {
             "Personal installation"
         };
-        lines.push(format!("{origin}   ·   Code {digest}"));
-        lines.push(String::new());
+        lines.push((format!("{origin}   ·   Code {digest}"), Plain));
+        lines.push((String::new(), Plain));
         for (bit, label) in [
             (OVERLAY, "Draw above ordinary windows without taking input"),
             (
@@ -82,21 +104,25 @@ impl Consent {
             (BACKGROUND, "Draw on the desktop behind ordinary windows"),
         ] {
             if q.rights & bit != 0 {
-                lines.push(format!("•  {label}"))
+                lines.push((format!("•  {label}"), Plain))
             }
         }
-        lines.push(String::new());
-        lines.push("Explanation supplied by the app".into());
-        lines.push(fit(q.explanation, content));
+        lines.push((String::new(), Plain));
+        lines.push(("Explanation supplied by the app".into(), Dim));
+        lines.push((fit(q.explanation, content), Plain));
         Self::layout(q.token, lines, area, cell, &LABELS)
     }
     fn picker(q: Pick<'_>, area: Rect, cell: (u32, u32)) -> Option<Self> {
-        let mut lines = vec!["Documents".into(), q.app.into(), String::new()];
+        let mut lines: Lines = vec![
+            ("Documents".into(), Plain),
+            (q.app.into(), Value),
+            (String::new(), Plain),
+        ];
         let labels = match q.purpose {
             Purpose::Open { second } => {
-                lines.push("Choose one file to open for reading".into());
-                lines.push(format!("1   {}", q.first));
-                lines.push(format!("2   {second}"));
+                lines.push(("Choose one file to open for reading".into(), Plain));
+                lines.push((format!("1   {}", q.first), Value));
+                lines.push((format!("2   {second}"), Value));
                 OPEN
             }
             Purpose::Page {
@@ -104,10 +130,13 @@ impl Consent {
                 number,
                 count,
             } => {
-                lines.push(format!("Open for reading    Page {number} of {count}"));
-                lines.push(format!("1   {}", q.first));
+                lines.push((
+                    format!("Open for reading    Page {number} of {count}"),
+                    Plain,
+                ));
+                lines.push((format!("1   {}", q.first), Value));
                 if let Some(name) = second {
-                    lines.push(format!("2   {name}"))
+                    lines.push((format!("2   {name}"), Value))
                 }
                 const SINGLE: Buttons = &[OPEN[0], OPEN[1]];
                 const SINGLE_MORE: Buttons = &[OPEN[0], OPEN[1], NEXT];
@@ -120,14 +149,14 @@ impl Consent {
                 }
             }
             Purpose::Create => {
-                lines.push("Save a new file".into());
-                lines.push(q.first.into());
+                lines.push(("Save a new file".into(), Plain));
+                lines.push((q.first.into(), Value));
                 SAVE
             }
             Purpose::Replace => {
-                lines.push("Replace this existing file?".into());
-                lines.push(q.first.into());
-                lines.push("The previous contents will be lost.".into());
+                lines.push(("Replace this existing file?".into(), Plain));
+                lines.push((q.first.into(), Value));
+                lines.push(("The previous contents will be lost.".into(), Plain));
                 REPLACE
             }
         };
@@ -135,7 +164,7 @@ impl Consent {
     }
     fn layout(
         token: Token,
-        lines: Vec<String>,
+        lines: Lines,
         area: Rect,
         cell: (u32, u32),
         labels: Buttons,
@@ -147,7 +176,7 @@ impl Consent {
         let cols = 72.min(area.w / cw - 2);
         if lines
             .iter()
-            .any(|line| line.chars().count() > cols as usize - 6)
+            .any(|(line, _)| line.chars().count() > cols as usize - 6)
         {
             return None;
         }
@@ -176,6 +205,7 @@ impl Consent {
             watch: None,
             labels,
             lines,
+            cell,
             buttons,
             frame,
             x: area.w / 2,
@@ -193,100 +223,62 @@ impl Consent {
             })
             .map(|i| self.labels[i].1)
     }
-    pub fn draw(&mut self, cache: &mut GlyphCache, dst: &mut [u32], stride: usize) -> bool {
-        if !std::mem::take(&mut self.dirty) {
+    /// Paints the sheet into `dst` (the `width` × `height` output, rows of `stride` pixels,
+    /// in `format`) if it changed: only its frame is touched. Whether it painted.
+    pub fn draw(
+        &mut self,
+        text: &mut Text,
+        format: Format,
+        dst: &mut [u32],
+        stride: usize,
+        (width, height): (u32, u32),
+    ) -> bool {
+        if !self.dirty {
             return false;
         }
-        let fmt = cache.format();
-        let color = |rgb: sumi_style::Rgb| fmt.pixel(rgb.0, rgb.1, rgb.2);
-        let (cw, ch) = cache.cell_size();
+        let Some(mut p) = Page::new(dst, stride, width, height, format, text) else {
+            return false;
+        };
+        self.dirty = false;
+        let (cw, ch) = self.cell;
         let f = self.frame;
-        let (x, y) = (i64::from(f.x), i64::from(f.y));
-        let face = color(FACE);
-        let ink = color(INK);
-        let seal = color(SEAL);
-        fill(dst, stride, x, y, f.w, f.h, seal);
-        fill(dst, stride, x + 1, y + 3, f.w - 2, f.h - 4, face);
-        for (row, line) in self.lines.iter().enumerate() {
-            let fg = if row + 2 == self.lines.len() {
-                color(INK_DIM)
-            } else {
-                ink
+        let (heading, body) = self
+            .lines
+            .split_first()
+            .map_or(("", &[][..]), |(h, b)| (&h.0, b));
+        p.window((f.x, f.y, f.w, f.h), heading);
+        let x = f.x + 3 * cw;
+        let room = f.w.saturating_sub(6 * cw);
+        for (row, (line, kind)) in body.iter().enumerate() {
+            let (face, ink) = match kind {
+                Plain => (UI, INK),
+                Value => (MONO, INK),
+                Dim => (UI, INK_DIM),
             };
-            for (i, c) in line.chars().enumerate() {
-                cache.draw(
-                    c,
-                    fg,
-                    face,
-                    dst,
-                    stride,
-                    f.x + (3 + i as u32) * cw,
-                    f.y + (1 + row as u32) * ch,
-                    1,
-                )
-            }
+            p.text(
+                (x, f.y + (2 + row as u32) * ch, room, ch),
+                line,
+                face,
+                rgb(ink),
+                Align::Left,
+            );
         }
-        for (i, b) in self.buttons.iter().enumerate() {
-            let (label, choice, _) = self.labels[i];
-            let hover = self.hit() == Some(choice);
-            let bg = if hover { color(FACE_PRESSED) } else { face };
-            fill(
-                dst,
-                stride,
-                b.x.into(),
-                b.y.into(),
-                b.w,
-                b.h,
-                if hover { seal } else { ink },
-            );
-            fill(
-                dst,
-                stride,
-                (b.x + 1).into(),
-                (b.y + 1).into(),
-                b.w - 2,
-                b.h - 2,
-                bg,
-            );
-            let start = b.x + (b.w - label.len() as u32 * cw) / 2;
-            for (i, c) in label.chars().enumerate() {
-                cache.draw(
-                    c,
-                    ink,
-                    bg,
-                    dst,
-                    stride,
-                    start + i as u32 * cw,
-                    b.y + ch / 2,
-                    1,
-                )
-            }
+        let hit = self.hit();
+        for (b, (label, choice, _)) in self.buttons.iter().zip(self.labels) {
+            p.button((b.x, b.y, b.w, b.h), label, false, hit == Some(*choice));
         }
         // The desktop's arrow (V03-4), its hotspot the top left pixel: ink with paper edges.
         // Clipped to the sheet's frame: only the frame is repainted, and below it lies the
         // trusted row.
-        let paper = color(PAPER);
-        let (fx, fy) = (u64::from(f.x), u64::from(f.y));
-        let (fr, fb) = (fx + u64::from(f.w), fy + u64::from(f.h));
+        let (fr, fb) = (f.x + f.w, f.y + f.h);
         for dy in 0..sumi_style::pointer::HEIGHT {
             for dx in 0..sumi_style::pointer::WIDTH {
-                let (x, y) = (
-                    u64::from(self.x) + u64::from(dx),
-                    u64::from(self.y) + u64::from(dy),
-                );
-                if x < fx || x >= fr || y < fy || y >= fb {
+                let (x, y) = (self.x.saturating_add(dx), self.y.saturating_add(dy));
+                if x < f.x || x >= fr || y < f.y || y >= fb {
                     continue;
                 }
                 if let Some(on) = sumi_style::pointer::sample(false, dx as u8, dy as u8) {
-                    fill(
-                        dst,
-                        stride,
-                        x as i64,
-                        y as i64,
-                        1,
-                        1,
-                        if on { ink } else { paper },
-                    );
+                    p.rect(x, y, 1, 1, if on { INK } else { PAPER });
                 }
             }
         }
@@ -337,15 +329,21 @@ impl State {
         } else {
             "Run commands allowed by one window"
         };
-        let lines = vec![
-            "Sensitive access".into(),
-            String::new(),
-            action.into(),
-            format!("Requester   {}", q.requester),
-            format!("Target      {}", q.destination),
-            format!("Window {} to window {}", q.watch.owner, q.watch.target),
-            String::new(),
-            "Stop with Ctrl+Alt+Esc or by switching consoles".into(),
+        let lines: Lines = vec![
+            ("Sensitive access".into(), Plain),
+            (String::new(), Plain),
+            (action.into(), Plain),
+            (format!("Requester   {}", q.requester), Value),
+            (format!("Target      {}", q.destination), Value),
+            (
+                format!("Window {} to window {}", q.watch.owner, q.watch.target),
+                Plain,
+            ),
+            (String::new(), Plain),
+            (
+                "Stop with Ctrl+Alt+Esc or by switching consoles".into(),
+                Dim,
+            ),
         ];
         let mut form =
             Consent::layout(token, lines, self.whole(), cell, &LABELS[..3]).ok_or(UNSUPPORTED)?;
@@ -369,6 +367,16 @@ impl State {
         self.out.push(Action::Clear);
         self.out.push(Action::Row);
         Ok(())
+    }
+    /// The program painted the backdrop of the protected screen (the desktop's last frame
+    /// and the rim, [`crate::dialog::backdrop`]) over whatever was there: the sheet must be
+    /// painted again, even if nothing in it changed. The backdrop can be painted twice for one
+    /// review (after the GPU's blank and again for the review's queued `Clear`), and without
+    /// this the second one left only the rim on the screen.
+    pub fn backdrop_painted(&mut self) {
+        if let Some(c) = self.consent.as_mut() {
+            c.dirty = true;
+        }
     }
     pub fn review_view(&mut self) -> Option<&mut Consent> {
         self.consent.as_mut()
