@@ -102,6 +102,12 @@ const STORAGE_VIEW_TOP: &str = "/var";
 /// `/dev` whole or of `/`, unless the node has `raw_disk = yes` in a configuration without
 /// [`DISK_HOLDER`].
 pub const RAW_DISK: &str = "/dev/blk0";
+/// The export disk (KuraFS 6K-1; owner ruling Q8: one export disk, blk1, in rescue only;
+/// `sumi_kurafs_serve::export::EXPORT_NODE`): no view keeps it, a path below it, `/dev` whole
+/// or `/`, but the rescue stage's [`DISK_HOLDER`]'s, which keeps it exactly and only as an
+/// `ns_optional` path ([`rescue_stage`]), and a `raw_disk = yes` node's. The normal
+/// [`DISK_HOLDER`] never keeps it.
+pub const EXPORT_DISK: &str = "/dev/blk1";
 /// The one node whose view keeps [`RAW_DISK`]: the Kura file service.
 pub const DISK_HOLDER: &str = "kurafsd";
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
@@ -607,7 +613,8 @@ impl Key {
 
     /// Whether a section of `kind` takes this key. A supervisor runs `supervisor`, so it has no
     /// `program` (its `args` go to `supervisor`: the test argument `stop_after_ms`); only
-    /// drivers `match`; drivers get an empty namespace, no grants and no `args`; only services
+    /// drivers `match`; drivers get an empty namespace and no grants (since KuraFS 6K-1 they
+    /// take `args`: the export disk's `virtio-blk` takes `end-on-change`); only services
     /// take `keep_reserve` and `storage`. A driver takes `parent` in the grammar only so that
     /// `check_drivers` can name the line.
     fn allowed(self, kind: Kind) -> bool {
@@ -618,7 +625,7 @@ impl Key {
                 k,
             ) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
-            (Key::Args | Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
+            (Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
         }
     }
@@ -1236,7 +1243,8 @@ impl Rescue {
 /// - the rescue stage holds [`DISK_HOLDER`] with exactly `args = rescue` ([`RESCUE_ARG`]),
 ///   publishing only [`RESCUE_NODES`] and the storage node at [`STORAGE_NODE`], so the storage
 ///   service of rescue never opens the disk for writing (invariant K-R2), and without the
-///   code authority (nothing on the read-only pool runs);
+///   code authority (nothing on the read-only pool runs); it may keep [`EXPORT_DISK`] (KuraFS
+///   6K-1), only with `ns_optional` naming it, and no other path as `ns_optional`;
 /// - its tree's nodes are published below [`RESCUE_POOL`];
 /// - every rescue-stage node is a service and a direct child of `init` (a supervisor reads its
 ///   children from `services.conf`, which does not name them), and takes no `storage = own`
@@ -1404,6 +1412,28 @@ fn rescue_stage_with(first: &str, rescue: &str, added: &[&str]) -> Result<Rescue
             format!(
                 "{DISK_HOLDER} in the rescue stage takes no code_authority: nothing on the \
                  read-only pool runs"
+            ),
+        );
+    }
+    // KuraFS 6K-1: the export disk is there only when one is attached, so the rescue storage
+    // service keeps it as optional (else it would never start without one), and nothing else:
+    // without the pool's disk or the clock it must not start.
+    let keeps_export = store.ns.iter().any(|k| k == EXPORT_DISK);
+    if keeps_export && !store.ns_optional.iter().any(|k| k == EXPORT_DISK) {
+        return error(
+            store.at(store.key_lines.ns),
+            format!(
+                "{DISK_HOLDER} in the rescue stage keeps {EXPORT_DISK} only as ns_optional: it \
+                 starts without an export disk"
+            ),
+        );
+    }
+    if let Some(k) = store.ns_optional.iter().find(|&k| k != EXPORT_DISK) {
+        return error(
+            store.at(store.key_lines.ns_optional),
+            format!(
+                "{DISK_HOLDER} in the rescue stage takes \"{k}\" as ns_optional: only \
+                 {EXPORT_DISK} may be missing at its start"
             ),
         );
     }
@@ -1584,7 +1614,9 @@ impl Config {
     ///   [`STORAGE_VIEW_PREFIX`]`NAME` would lie inside it);
     /// - no view keeps [`RAW_DISK`], a path below it, `/dev` whole or `/`, but
     ///   [`DISK_HOLDER`]'s, which keeps [`RAW_DISK`] exactly, and a `raw_disk = yes` node's;
-    ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85).
+    ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85);
+    ///   the same for [`EXPORT_DISK`], which only the rescue stage's [`DISK_HOLDER`] keeps
+    ///   (KuraFS 6K-1).
     /// - no node publishes at, inside or above [`POWER_NODE`] (`init` binds it), and no view
     ///   keeps it, a path inside it or one above it (`/admin`, `/`) but [`POWER_NODE_HOLDER`]'s,
     ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or
@@ -1724,7 +1756,7 @@ impl Config {
                 );
             }
             check_keeps(node, &parent, &self.nodes)?;
-            check_raw_disk(node, disk_holder)?;
+            check_raw_disk(node, disk_holder, rescue)?;
             check_storage(node, &parent, earlier)?;
             let (scope_owner, scope) = match parent {
                 Parent::Root => (ROOT, Some(root_scope)),
@@ -1758,7 +1790,10 @@ impl Config {
 
     /// drivers.conf's rules (§13.1): only kind `driver`, names unique, no `parent`, a `match`
     /// and a `program` (below `/boot`), no reserve above its cap (as in [`Config::check`]), and
-    /// every `publish` path below `/dev`, and each `stop_wait` in range.
+    /// every `publish` path below `/dev`, and each `stop_wait` in range. No PCI function is
+    /// named twice by address, and no vendor and device id are matched by ids alone beside a
+    /// driver that names one of their functions by address (KuraFS 6K-1: which disk is which
+    /// never depends on the order functions are found in).
     pub fn check_drivers(&self) -> Result<(), ConfigError> {
         for (at, node) in self.nodes.iter().enumerate() {
             if node.kind != Kind::Driver {
@@ -1779,6 +1814,29 @@ impl Config {
             }
             if node.matches.is_none() {
                 return error(node.line, "missing match".to_string());
+            }
+            // KuraFS 6K-1: a function named by address is never another driver's by order,
+            // so the export disk can never be published as the system disk.
+            if let Some((plain, (vendor, device))) = self.nodes[..=at].iter().find_map(|n| {
+                let ids = |m: &Match| match *m {
+                    Match::Pci { vendor, device } => Some((false, (vendor, device))),
+                    Match::PciAt { vendor, device, .. } => Some((true, (vendor, device))),
+                    Match::Isa(_) => None,
+                };
+                let (addressed, mine) = ids(node.matches.as_ref()?)?;
+                let (other, theirs) = ids(n.matches.as_ref()?)?;
+                (n.name != node.name && mine == theirs && addressed != other)
+                    .then_some((if addressed { n } else { node }, mine))
+            }) {
+                return error(
+                    node.line,
+                    format!(
+                        "\"{}\" matches pci:{vendor:04x}:{device:04x} by ids alone beside a \
+                         driver that names a function of it by address: name every one by \
+                         address",
+                        plain.name
+                    ),
+                );
             }
             if node.program.is_none() {
                 return error(node.line, "missing program".to_string());
@@ -1998,10 +2056,12 @@ fn check_storage(node: &Node, parent: &Parent<'_>, earlier: &[Node]) -> Result<(
     Ok(())
 }
 
-/// The raw disk (R81, R85): `raw_disk` only in a configuration without [`DISK_HOLDER`]
-/// (`disk_holder`) and not on it; then no keep of [`RAW_DISK`], below it, or above it (`/dev`,
-/// `/`), but [`DISK_HOLDER`]'s keep of [`RAW_DISK`] itself and any keep of a `raw_disk` node.
-fn check_raw_disk(node: &Node, disk_holder: bool) -> Result<(), ConfigError> {
+/// The raw disks (R81, R85; KuraFS 6K-1): `raw_disk` only in a configuration without
+/// [`DISK_HOLDER`] (`disk_holder`) and not on it; then no keep of [`RAW_DISK`] or
+/// [`EXPORT_DISK`], below either, or above either (`/dev`, `/`), but [`DISK_HOLDER`]'s keep of
+/// [`RAW_DISK`] itself, the rescue stage's (`rescue`) [`DISK_HOLDER`]'s keep of [`EXPORT_DISK`]
+/// itself, and any keep of a `raw_disk` node.
+fn check_raw_disk(node: &Node, disk_holder: bool, rescue: bool) -> Result<(), ConfigError> {
     if node.raw_disk {
         let line = node.at(node.key_lines.raw_disk);
         if node.name == DISK_HOLDER {
@@ -2026,12 +2086,25 @@ fn check_raw_disk(node: &Node, disk_holder: bool) -> Result<(), ConfigError> {
         .view_keeps()
         .into_iter()
         .find(|&k| (inside(RAW_DISK, k) || inside(k, RAW_DISK)) && !(holder && k == RAW_DISK));
-    match raw {
-        Some(k) => error(
+    if let Some(k) = raw {
+        return error(
             node.at(node.key_lines.ns),
             format!(
                 "ns path \"{k}\" holds the raw disk {RAW_DISK}, which only {DISK_HOLDER}'s view \
                  keeps (as {RAW_DISK} exactly)"
+            ),
+        );
+    }
+    let export = node.view_keeps().into_iter().find(|&k| {
+        (inside(EXPORT_DISK, k) || inside(k, EXPORT_DISK))
+            && !(holder && rescue && k == EXPORT_DISK)
+    });
+    match export {
+        Some(k) => error(
+            node.at(node.key_lines.ns),
+            format!(
+                "ns path \"{k}\" holds the export disk {EXPORT_DISK}, which only the rescue \
+                 stage's {DISK_HOLDER} keeps (as {EXPORT_DISK} exactly)"
             ),
         ),
         None => Ok(()),

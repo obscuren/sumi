@@ -1,5 +1,10 @@
 //! The virtio block device driver (`virtio-blk`, spec §13.5), started by `devd` for
-//! `pci:1af4:1042`.
+//! `pci:1af4:1042`: the system disk (`/dev/blk0`) and the export disk (`/dev/blk1`, KuraFS
+//! 6K-1), one instance each.
+//!
+//! Arguments: none, or `end-on-change` (`sumi_blk::END_ON_CHANGE`; only the export disk's
+//! section in `drivers.conf` gives it): the driver then watches its medium (step 2). Anything
+//! else ends it with code 1.
 //!
 //! Bootstrap: `debug_log`; `outgoing` (its node `blk` is opened through it); `device` (the
 //! `DeviceInfo` message: an MMIO object per memory BAR, the MSI interrupt, the DMA object;
@@ -14,8 +19,22 @@
 //!    offered; FEATURES_OK, read back; queue 0 of `min(64, queue_size)` entries, its rings in
 //!    one DMA-pinned page and the request headers in a second; MSI-X entry 0 written from
 //!    `DeviceInfo.msi` and unmasked, `queue_msix_vector = 0` (read back),
-//!    `config_msix_vector = NO_VECTOR`; the queue enabled; DRIVER_OK. Logs `blk0: N sectors of
-//!    512 bytes`. A device that refuses any step gets FAILED and the driver exits with code 2.
+//!    `config_msix_vector = NO_VECTOR` (0 with `end-on-change`: the configuration's changes
+//!    share the queue's vector, as virtio 1.x allows; if the device does not take it, it stays
+//!    `NO_VECTOR` and the changes are seen at the next request); the queue enabled; DRIVER_OK.
+//!    Logs `N sectors of 512 bytes` (its log tag names the disk's driver). The medium generation
+//!    `GetInfo` reports (invariant D15) is the monotonic clock now. A device that refuses any
+//!    step gets FAILED and the driver exits with code 2.
+//!
+//!    **The medium** (KuraFS 6K-1, invariant D15; `end-on-change` only): virtio-blk's one
+//!    signal about its medium is a configuration change (`capacity`; QEMU's `block_resize`).
+//!    Before every message it serves and before it sends waiting requests to the device, the
+//!    driver reads `config_generation`; once it moved, it reads `capacity` again, moves the
+//!    generation on and ends every client (`sumi_blk::Blk::medium_changed`: their waiting
+//!    requests are dropped, never sent to the new medium), closing their connections, and logs
+//!    `medium changed: N sectors; K clients ended`. A driver without the argument never reads
+//!    the configuration again: the system disk behaves as before 6K-1. Nothing here sees a
+//!    backing file swapped with its size unchanged: virtio-blk does not signal it.
 //! 3. **Serving** `blk` on `outgoing` (`serve::Server`; the rules are `sumi-blk`'s,
 //!    host-tested): raises its thread to its job's ceiling, arms the interrupt, and only then
 //!    reads `outgoing`. The disk is held by one writer alone or by readers (KuraFS 6J-5,
@@ -41,7 +60,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use sumi_blk::{Blk, Disk, MAX_OBJECT_BYTES, QUEUE_SIZE, Release, SECTOR, negotiate};
+use sumi_blk::{
+    Blk, Disk, MAX_OBJECT_BYTES, QUEUE_SIZE, Release, SECTOR, end_on_change, negotiate,
+};
 use sumi_proto::device::{BARS, BarKind, Bus, DeviceInfo};
 use sumi_proto::dir;
 use sumi_proto::{Status, from_error};
@@ -142,6 +163,17 @@ struct Device<'a> {
     /// Reading this register deasserts the level on INTx transports.
     isr: Option<(&'a Mmio, u64)>,
     disk: Disk,
+    /// With `end-on-change` (module docs, step 2): what the medium watch reads.
+    watch: Option<Watch<'a>>,
+}
+
+/// The registers the medium watch reads (module docs, step 2), and `config_generation` as
+/// bring-up left it.
+struct Watch<'a> {
+    common: VirtioCommon<'a>,
+    /// The device configuration (`capacity` at [`CAPACITY`]) and its offset.
+    config: (&'a Mmio, u64),
+    generation: u8,
 }
 
 /// The common configuration's `device_status`.
@@ -196,6 +228,7 @@ fn bring_up<'a>(
     info: &DeviceInfo,
     page: &'static mut [u8; PAGE],
     phys: u64,
+    watch: bool,
 ) -> Result<(Device<'a>, SplitQueue<'static>), Refused> {
     let (mmio, offset) = bars
         .region(&caps.common, common::LEN)
@@ -211,9 +244,27 @@ fn bring_up<'a>(
     } else {
         None
     };
-    let result = set_up(&common, bars, caps, info, page, phys);
+    let result = set_up(&common, bars, caps, info, page, phys, watch);
     match result {
-        Ok((notify, disk, queue)) => Ok((Device { notify, disk, isr }, queue)),
+        Ok((notify, disk, queue, config)) => {
+            // `new` succeeded on the same region above.
+            let watch = config.and_then(|(config, generation)| {
+                Some(Watch {
+                    common: VirtioCommon::new(mmio, offset)?,
+                    config,
+                    generation,
+                })
+            });
+            Ok((
+                Device {
+                    notify,
+                    disk,
+                    isr,
+                    watch,
+                },
+                queue,
+            ))
+        }
         Err(why) => {
             let _ = add_status(&common, status::FAILED);
             Err(why)
@@ -221,7 +272,8 @@ fn bring_up<'a>(
     }
 }
 
-/// The steps of [`bring_up`] after the reset, on `common` (see there).
+/// The steps of [`bring_up`] after the reset, on `common` (see there); with `watch`, also the
+/// device configuration for the medium watch and its `config_generation` now.
 #[allow(clippy::type_complexity)]
 fn set_up<'a>(
     common: &VirtioCommon,
@@ -230,7 +282,16 @@ fn set_up<'a>(
     info: &DeviceInfo,
     page: &'static mut [u8; PAGE],
     phys: u64,
-) -> Result<((&'a Mmio, u64), Disk, SplitQueue<'static>), Refused> {
+    watch: bool,
+) -> Result<
+    (
+        (&'a Mmio, u64),
+        Disk,
+        SplitQueue<'static>,
+        Option<((&'a Mmio, u64), u8)>,
+    ),
+    Refused,
+> {
     add_status(common, status::ACKNOWLEDGE)?;
     add_status(common, status::DRIVER)?;
     let features = negotiate(offered_features(common)?).ok_or(Refused("not modern"))?;
@@ -257,7 +318,15 @@ fn set_up<'a>(
         if common.read16(common::QUEUE_MSIX_VECTOR)? != 0 {
             return Err(Refused("it takes no MSI-X vector for the queue"));
         }
-        common.write16(common::CONFIG_MSIX_VECTOR, NO_VECTOR)?;
+        // The medium watch's changes share the queue's vector; a device that does not take
+        // it has them seen at the next request instead (module docs, step 2).
+        common.write16(
+            common::CONFIG_MSIX_VECTOR,
+            if watch { 0 } else { NO_VECTOR },
+        )?;
+        if watch && common.read16(common::CONFIG_MSIX_VECTOR)? != 0 {
+            common.write16(common::CONFIG_MSIX_VECTOR, NO_VECTOR)?;
+        }
     }
     let notify_off = common.read16(common::QUEUE_NOTIFY_OFF)?;
     let notify = caps
@@ -274,7 +343,12 @@ fn set_up<'a>(
     common.write16(common::QUEUE_ENABLE, 1)?;
     add_status(common, status::DRIVER_OK)?;
     let sectors = capacity(common, device, at)?;
-    Ok((notify, Disk::new(sectors, features), queue))
+    let config = if watch {
+        Some(((device, at), common.read8(common::CONFIG_GENERATION)?))
+    } else {
+        None
+    };
+    Ok((notify, Disk::new(sectors, features), queue, config))
 }
 
 /// Writes MSI-X table entry 0 with `info.msi`'s message and unmasks it.
@@ -308,6 +382,8 @@ struct Driver<'a> {
     unpin_failed: bool,
     /// A notify write failed (logged once).
     notify_failed: bool,
+    /// The `config_generation` the medium watch last acted on (module docs, step 2).
+    config_seen: u8,
 }
 
 impl Driver<'_> {
@@ -366,11 +442,56 @@ impl Handler for Driver<'_> {
     }
 }
 
+/// The medium watch (module docs, step 2; a no-op without `end-on-change`): once
+/// `config_generation` moved, reads `capacity` again (keeping the old size if it never
+/// settles), moves the medium generation on and ends every client, closing its connection.
+fn watch_medium(server: &mut Server, driver: &mut Driver, device: &Device) {
+    let Some(w) = &device.watch else {
+        return;
+    };
+    let Ok(now) = w.common.read8(common::CONFIG_GENERATION) else {
+        return;
+    };
+    if now == driver.config_seen {
+        return;
+    }
+    // A change during the read moves `config_generation` past `now`: seen again next time.
+    driver.config_seen = now;
+    let old = driver.blk.disk();
+    let sectors = capacity(&w.common, w.config.0, w.config.1).ok();
+    let disk = Disk {
+        sectors: sectors.unwrap_or(old.sectors),
+        ..old
+    };
+    let ended = driver
+        .blk
+        .medium_changed(disk, clock_get(), &mut driver.release);
+    driver.release_all();
+    for &conn in &ended {
+        server.close(conn, driver);
+    }
+    let _ = debug_format(
+        driver.log,
+        format_args!(
+            "medium changed: {} sectors{}; {} clients ended",
+            disk.sectors,
+            if sectors.is_none() {
+                " (its size never settled)"
+            } else {
+                ""
+            },
+            ended.len()
+        ),
+    );
+}
+
 /// Sends waiting requests to the device (notifying it), then the replies of finished ones,
 /// and lets go of what they released. Bounded: replies can only come from `complete` (passed
 /// in by the caller first) or, never in practice, from `pump`; a reply that sheds a
-/// connection makes no new ones.
+/// connection makes no new ones. A medium change is acted on first (module docs, step 2), so
+/// no waiting request of an ended client reaches the new medium.
 fn settle(server: &mut Server, driver: &mut Driver, device: &Device) {
+    watch_medium(server, driver, device);
     for _ in 0..4 {
         if driver.blk.pump(&mut driver.replies, &mut driver.release) {
             let (mmio, at) = device.notify;
@@ -401,6 +522,10 @@ fn settle(server: &mut Server, driver: &mut Driver, device: &Device) {
 fn main() -> i64 {
     let mut boot = bootstrap();
     let Some(log) = boot.take("debug_log") else {
+        return 1;
+    };
+    let Some(watch) = end_on_change(boot.startup().args.get(1..).unwrap_or(&[])) else {
+        let _ = debug_write(log, "unknown arguments: only end-on-change is taken");
         return 1;
     };
     if !holds_no_namespace(&mut boot) {
@@ -461,7 +586,7 @@ fn main() -> i64 {
         let _ = debug_write(log, "queue and headers above 4 GiB");
     }
     let (queue_page, header_page) = pages;
-    let (device, queue) = match bring_up(&bars, &caps, &info, queue_page, phys[0]) {
+    let (device, queue) = match bring_up(&bars, &caps, &info, queue_page, phys[0], watch) {
         Ok(d) => d,
         Err(Refused(why)) => {
             let _ = debug_format(log, format_args!("device refused: {why}"));
@@ -471,10 +596,15 @@ fn main() -> i64 {
     let _ = debug_format(
         log,
         format_args!(
-            "blk0: {} sectors of {SECTOR} bytes{}",
+            "{} sectors of {SECTOR} bytes{}{}",
             device.disk.sectors,
             if device.disk.read_only {
                 ", read-only"
+            } else {
+                ""
+            },
+            if device.watch.is_some() {
+                "; clients end on a medium change"
             } else {
                 ""
             }
@@ -565,7 +695,11 @@ fn serve_disk(
         log,
         unpin_failed: false,
         notify_failed: false,
+        config_seen: device.watch.as_ref().map_or(0, |w| w.generation),
     };
+    // The medium generation (invariant D15): the clock at bring-up, so a restarted driver
+    // never repeats an earlier instance's.
+    driver.blk.set_generation(clock_get());
     if let Some(own) = own
         && let Err(e) = lifecycle::watch(own, port, KEY_LIFECYCLE)
     {
@@ -600,6 +734,8 @@ fn serve_disk(
                 return 4;
             }
         } else if server.owns(packet.key) {
+            // A medium change is acted on before the message is served (step 2).
+            watch_medium(&mut server, &mut driver, device);
             server.dispatch(&packet, &mut driver);
             settle(&mut server, &mut driver, device);
         }

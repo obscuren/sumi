@@ -457,7 +457,8 @@ fn every_message_has_its_ordinal() {
         one(&|b| Info {
             sectors: 1,
             sector_size: 512,
-            read_only: false
+            read_only: false,
+            generation: 0,
         }
         .encode(b)),
         block::GET_INFO
@@ -1371,7 +1372,8 @@ fn block_messages() {
         Info {
             sectors: 8192,
             sector_size: 512,
-            read_only: true
+            read_only: true,
+            generation: u64::MAX - 3,
         }
     );
     check_message!(42, AttachVmo, AttachVmo);
@@ -1405,13 +1407,19 @@ fn block_messages() {
         sectors: 1,
         sector_size: 512,
         read_only: true,
+        generation: 9,
     }
     .encode(&mut buf)
     .expect("ok");
     let mut two = buf[..n].to_vec();
-    let last = two.len() - 1;
-    two[last] = 2;
+    // The boolean is the byte before the generation's eight.
+    let flag = two.len() - 9;
+    two[flag] = 2;
     assert_eq!(Info::decode(&two), Err(BAD_MESSAGE));
+    // KuraFS 6K-1: the reply carries the generation; one without it (the old length) does
+    // not decode.
+    assert_eq!(Info::decode(&buf[..n - 8]), Err(BAD_MESSAGE));
+    assert_eq!(Info::decode(&buf[..n]).map(|i| i.generation), Ok(9));
 }
 
 fn device_info_pci() -> DeviceInfo {

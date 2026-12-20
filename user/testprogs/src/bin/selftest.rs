@@ -1549,10 +1549,12 @@ fn disk_info(env: &Env) -> Result<(), String> {
         .map_err(|e| format!("GetInfo: {e:?}"))?;
         let info = Info::decode(&reply[..(info.bytes as usize).min(reply.len())])
             .map_err(|s| format!("GetInfo reply: {}", st(s)))?;
+        // The medium generation is the driver's clock at its start (invariant D15): any value.
         let want = Info {
             sectors: DISK_SECTORS,
             sector_size: SECTOR as u32,
             read_only: false,
+            generation: info.generation,
         };
         ensure(info == want, || format!("GetInfo: {info:?}"))
     })();

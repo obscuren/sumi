@@ -3352,6 +3352,174 @@ none of the other choices below is the owner's.
     choice is the writer's, per open, not the disk's), and a separate pool
     type (the destination needs the whole engine).
 
+### 6K-1 · The export disk (blk1)
+
+6K-1 wires the second disk for export: the "*What 6K-1 must wire*" list in
+the 6K-5 paragraph above. It is split in two increments. **6K-1a** (this
+one) is the driver, the configuration and the boot; **6K-1b** is
+`kurafsd`'s side: an `ExportDisk` (`sumi_fat::Device` over `BlkDisk`, each
+`DiskError` onto its `DeviceError`, a closed channel `Gone`), `inspect`
+without `WRITE` and `admit` through an opener that takes `WRITE` only after
+the consent, `Context` from the mounted pool, the generation bound into
+`Identity` (which closes the replug gap of 6K-5 ruling 20 and updates the
+test `gap_a_same_disk_change_before_admission_is_not_seen`), the owner keys,
+`Sessions::connection_closed` and `Sessions::expire` from the clock, and a
+start-time `GetInfo` probe with its log line. 6K-6 still owns the wire
+requests, the console's confirmation and `Watch`.
+
+6K-1a built:
+
+- **The binding.** `drivers.conf` and `drivers-arm.conf` gain
+  `[driver virtio-blk1]`: `pci:1af4:1042@00:08.0`, the same program and
+  limits as the system disk's, `args = end-on-change`, publishing
+  `/dev/blk1`. The x86 system disk is now named by address too
+  (`@00:03.0`), and `check_drivers` refuses an id-only selector beside an
+  addressed one of the same ids, so the export disk can never be found
+  first and published as `/dev/blk0`. `Key::allowed` lets drivers take
+  `args` (D1). xtask attaches the export disk only in the `rescue-export`
+  boot (`qemu::attach_export_disk`, drive `disk1`, slot 8 on both guests;
+  `qemu::fresh_export_image`: 64 MiB of zeros, written again at each run,
+  the only way to make an `ExportImage`).
+- **K10.** `EXPORT_DISK` (`/dev/blk1`): `check_raw_disk` keeps it, any path
+  below it and any path holding it out of every view but the rescue stage's
+  `kurafsd`'s exact keep; `rescued`'s `touches_raw_disk` refuses it too.
+- **K-R3 amendment.** The rescue `kurafsd` keeps `/dev/blk1` only with
+  `ns_optional` naming it, and its `ns_optional` names nothing else;
+  rescue.conf: `ns = /boot /dev/blk0 /dev/blk1 /dev/rtc0`,
+  `ns_optional = /dev/blk1`.
+- **The medium (D15).** `GetInfo` gains `generation` (`Info::generation`,
+  a `u64` after `read_only`). The driver reports the monotonic clock at
+  bring-up for every disk; with `end-on-change` it watches
+  `config_generation` (the configuration vector shares the queue's MSI-X
+  vector), and on a change reads the size again, moves the generation to
+  `max(previous + 1, now)` and ends every client (`Blk::medium_changed`):
+  requests still waiting when the change is seen dropped, never sent (those
+  already in the device complete on the changed medium: see Gaps); objects unpinned
+  once the device is done; connections closed. The log line no longer
+  names the disk (`N sectors of 512 bytes`, plus `; clients end on a
+  medium change` with the argument): its tag does.
+- **`devd`'s stop wait.** `devd` waits for its drivers' 2 s each and 1 more.
+  That was already short on ARM (four drivers, 9 s, against 7) and with
+  `gpu.conf` on x86; with the export disk the most is ARM's six with the
+  GPU, 13 s. `stop_wait = 13` in services.conf and the test configurations
+  login, kura, desktop and arm-boot-services; `devd_covers_its_drivers` now
+  reads both architectures' files with and without `gpu.conf`. Its reserve
+  still covers the drivers' (ARM's six: 1440 frames and 2.875 MiB beside
+  its own 512 frames and 1 MiB, of 2048 and 4 MiB).
+- **Boots.** The `rescue-export` boot (queued, not run): the no-pool disk
+  with an export disk; both disks bound, the rescue `kurafsd` starting with
+  `/dev/blk1` and no keep wait, then `block_resize disk1 96M` and
+  `virtio-blk1  medium changed: 196608 sectors; 0 clients ended`. The
+  no-pool and no-accounts boots accept the keep wait's line and get 5 s
+  more.
+
+*Rulings and choices the owner has not seen (6K-1a)*. The coordinator took
+the design's choices at their defaults except choice 4, which its direction
+of 2026-12-20 replaced (item 4 below); only Q8 is the owner's.
+
+1. **blk0 named by address, and the selector rule** (above): ordering can
+   never turn the export disk into the system disk. Rejected: leaving blk0
+   matched by ids alone and relying on `devd`'s order (the first function
+   found wins, so a change of slots or of enumeration order would publish
+   the export disk as `/dev/blk0`), and having `devd` refuse a blk0 off
+   slot 3 (a rule in code for what one selector says in the configuration).
+2. **blk1 bound in every start, kept only in rescue**: K10 makes the node
+   unreachable outside the rescue `kurafsd`. Rejected: binding blk1 only in
+   rescue, which needs `devd` to know the stages (it reads one drivers.conf
+   at its start and has none).
+3. **`ns_optional`, at 5 s when no export disk is attached**: the simplest
+   honest option. Owner question: is a rescue start 5 s longer acceptable?
+   A `devd` "done matching" signal would end the wait early; not built.
+4. **End-on-change for the export disk alone**: the coordinator's direction
+   of 2026-12-20 (question 2 of the 6K-1 design), not an owner ruling (and
+   not owner ruling Q2 of 2026-12-19). It overrides the design's default
+   choice 4, which applied the rule to every disk. A per-driver argument
+   that only `virtio-blk1`'s section gives, so the system disk's driver
+   behaves exactly as before (it never reads the configuration after
+   bring-up); an increment does not change the system pool's behaviour on a
+   default. The generation is reported for both. Rejected (the overridden
+   default): one rule for every disk, so a system-disk resize (a VM only)
+   would end the storage service's connections.
+5. **Generation = the clock at bring-up, then `max(previous + 1, now)`**:
+   grows within a boot across driver restarts, no randomness; compared for
+   equality only. Rejected: a random value (no order, and a repeat is
+   possible however unlikely) and a persistent counter (the driver has no
+   storage, and the system disk's pool is the one place it could keep one).
+6. **The generation goes into the digest through a provided
+   `sumi_fat::Device` method** (6K-1b): the consent binds it, admit.rs
+   barely changes, and the opener's own device reports it.
+7. **The adapter lives in `kurafsd`** (6K-1b), away from 6K-4b's files.
+8. **The driver's line drops `blk0:`**: the tag names the disk; earlier
+   runs' lines still match the boots' text. Rejected: keeping the prefix by
+   passing the node name to the driver as an argument (a second argument
+   to check for one word of a log line).
+9. **A start-time `GetInfo` probe and its line in rescue** (6K-1b): the only
+   guest-visible proof until 6K-6.
+
+*The rescue write window.* 6K-1a does not depend on it. It writes nothing:
+`/dev/blk0` stays opened without `WRITE` behind `ReadOnlyDisk` and the pool
+read-only (K-R2), and nothing opens `/dev/blk1`. 6K-1b adds a `WRITE`
+opener for the export disk that nothing calls before 6K-6. Writing to the
+export disk through an export session rests on owner ruling Q8; K-R2's
+wording "never writes the pool" (rather than "never writes blk0") is 6K-5
+ruling 15, which the owner has not seen. The open question is whether
+rescue may write the pool (6J-7 ruling 1), which 6K-1 neither needs nor
+forecloses. Q15's installation media will come on blk1 too; the question
+applies to 6M's reinstall, not here.
+
+*Merge note (phase 11).* Commit cb606ec6 (claude/phase11-net, not on this
+branch) adds `[driver virtio-net]` to drivers.conf (`stop_wait = 1`, x86
+slot 7). Since it lives in drivers.conf, `devd_covers_its_drivers`' x86
+`need == 9` becomes 10, and x86 with the GPU needs 2 × 5 + 1 + 1 = 12,
+still under 13. cb606ec6 also sets `devd` `stop_wait = 8` in services.conf,
+login.conf, kura.conf and desktop.conf, asserts 8 in the test, and writes
+"8 since phase 11" and "the ARM boot keeps 7" into the shutdown spec: on
+merge every one of these resolves to 13 (the shutdown spec's worst case
+with 13 is 58 s of waits, about 81 s). Slot 7 stays clear of the export
+disk's 8.
+
+*Gaps (6K-1a).* No guest run: the `rescue-export` boot is written and
+queued, and the no-pool and no-accounts boots have not run with the extra
+5 s. The driver's register path (`watch_medium`, the configuration vector,
+the clock) runs in no host test; `sumi-blk`'s logic does. Only requests
+waiting when a change is seen are dropped: requests already in the device,
+or sent between the `config_generation` read and the notify, reach the
+changed medium. At bring-up `set_up` reads `config_generation` after
+`capacity`, so a change between the two reads is never seen. Replug cases
+virtio-blk never signals stay unseen: a backing file swapped at the same
+size (`blockdev-reopen`, a mirror pivot), `drive_del` (later requests fail
+with `Io`, no change), a copy written over the image by the host; and
+there is no PCI hotplug (`devd` enumerates once). The generation is not yet
+bound into `Identity`, so the replug gap of 6K-5 ruling 20 stands until
+6K-1b. The 5 s keep wait on every rescue without an export disk (choice 3).
+Every start without an export disk logs `devd  virtio-blk1: pci 1af4:1042
+not found`; boot-log fixtures and screenshots that list `devd`'s lines must
+allow it.
+
+*Left for 6K-1b*, besides the list at the top of this section:
+
+- a boot whose rescue mounts a pool, which an export needs
+  (`rescue-export` uses the no-pool disk);
+- the `rescue: no export disk` line in the no-pool and no-accounts
+  scripts;
+- the bring-up race: read `config_generation` before `capacity` and again
+  after, until they agree;
+- driver arguments validated by `sumi-config` (only `end-on-change`, and
+  only on a `virtio-blk` driver);
+- two id-only selectors of the same ids refused too, or the doc claim
+  narrowed to "beside an addressed one";
+- `fresh_export_image` removing the old file and creating with
+  `create_new` (no symlink followed);
+- a test for the rescue `kurafsd` keeping `/dev/blk1/x` without
+  `ns_optional` (the verifier's mutant M7 at sumi-config lib.rs:2100
+  survived);
+- a test pinning `EXPORT_KEEP_WAIT_S` in the two boots' timeouts (X5
+  survived);
+- a `devd` reserve-sum test over both architectures, with and without
+  gpu.conf;
+- the export-image test: no 64 MiB read, and no temporary directory left
+  behind.
+
 ## 6L · Trial boot and rewind · R02, R03
 
 - [ ] Separate selected restore, one-shot sealed-system selection and pool

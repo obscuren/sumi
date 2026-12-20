@@ -512,7 +512,8 @@ fn get_info_and_requests_on_the_wrong_connection() {
         Ok(Info {
             sectors: 8192,
             sector_size: 512,
-            read_only: true
+            read_only: true,
+            generation: 0,
         })
     );
     assert_eq!(Header::decode(&reply).unwrap().txid, txid);
@@ -1142,6 +1143,20 @@ fn random_traffic_never_panics_and_releases_everything() {
                 rig.dev.fetch(&rig.mem);
             }
             _ => {
+                if rng.below(40) == 0 {
+                    // A medium change (KuraFS 6K-1): every client ends, its waiting requests
+                    // with it; the device still finishes what it fetched,
+                    // and none of their replies is given.
+                    let before = rig.blk.generation();
+                    let disk = rig.blk.disk();
+                    let ended = rig.blk.medium_changed(disk, step, &mut rig.release);
+                    assert!(rig.blk.generation() > before, "step {step}");
+                    let mut open = clients.clone();
+                    open.sort();
+                    assert_eq!(ended, open, "step {step}");
+                    waiting.retain(|_, conn| !ended.contains(conn));
+                    clients.clear();
+                }
                 // The device finishes some, in random order and ways.
                 for _ in 0..rng.below(4) {
                     if rig.dev.pending.is_empty() {
@@ -1198,4 +1213,109 @@ fn random_traffic_never_panics_and_releases_everything() {
     assert_eq!(back, given, "every handle comes back exactly once");
     // The traffic reached the device both ways.
     assert!(done[0] > 100 && done[1] > 100, "{done:?}");
+}
+
+/// KuraFS 6K-1: only `end-on-change` alone turns the medium watch on; anything else is
+/// refused, so a typo never starts a driver with the wrong rule.
+#[test]
+fn the_medium_watch_is_turned_on_by_its_argument_alone() {
+    assert_eq!(end_on_change(&[]), Some(false));
+    assert_eq!(end_on_change(&[b"end-on-change"]), Some(true));
+    assert_eq!(end_on_change(&[b"end-on-change", b"end-on-change"]), None);
+    assert_eq!(end_on_change(&[b"End-on-change"]), None);
+    assert_eq!(end_on_change(&[b""]), None);
+}
+
+/// KuraFS 6K-1: generations only grow: the clock when it moved past the last, else one more.
+#[test]
+fn generations_only_grow() {
+    assert_eq!(next_generation(5, 100), 100);
+    assert_eq!(next_generation(100, 100), 101);
+    assert_eq!(next_generation(100, 7), 101);
+    assert_eq!(next_generation(u64::MAX, 7), u64::MAX);
+    // A restarted driver starts from the clock, past every value the last one took, as long
+    // as its changes came at most one per nanosecond.
+    let mut g = 1_000;
+    for now in [1_000, 1_000, 1_001, 5_000] {
+        g = next_generation(g, now);
+    }
+    assert!(g < 5_001);
+}
+
+/// KuraFS 6K-1, invariant D15: a medium change ends every client as a close would (waiting
+/// requests dropped, never sent; objects unpinned only once the device is done with them; a
+/// writer holding the disk until then), keeps the node connection, and a new client sees the
+/// new size and the new generation.
+#[test]
+fn a_medium_change_ends_every_client() {
+    let mut rig = Rig::disk();
+    rig.blk.set_generation(1_000);
+    let node = rig.node;
+    let w = rig.client();
+    let (h1, id1) = rig.attach(w, 17 * 6);
+    let (h2, _) = rig.attach(w, 1);
+    for i in 0..6u64 {
+        rig.io(w, WRITE, io(id1, i * 17 * 4096, 0, 128));
+    }
+    rig.pump();
+    assert_eq!(rig.blk.pending(), (3, 3));
+    rig.dev.fetch(&rig.mem);
+    let info = encode_msg(|b| GetInfo.encode(b));
+    let generation = |rig: &mut Rig, c: u64| {
+        let mut m = info.clone();
+        set_txid(&mut m, 9).unwrap();
+        let r = rig
+            .blk
+            .request(c, &m, vec![], |_| Err(INVALID), &mut rig.release)
+            .expect("a reply");
+        Info::decode(&r).map(|i| (i.sectors, i.generation)).unwrap()
+    };
+    assert_eq!(generation(&mut rig, w), (8192, 1_000));
+    let ended = rig.blk.medium_changed(
+        Disk::new(4096, F_VERSION_1 | F_FLUSH),
+        900,
+        &mut rig.release,
+    );
+    assert_eq!(ended, [w]);
+    // The idle object goes at once, the busy one waits; the waiting writes never go out.
+    assert_eq!(rig.release, [Release::Unpin(h2)]);
+    rig.release.clear();
+    assert_eq!(rig.blk.pending(), (0, 3));
+    assert!(!rig.pump(), "nothing waiting reaches the device");
+    // The ended writer holds the disk while its writes are in the device.
+    assert!(rig.blk.writer());
+    assert_eq!(rig.open(Some(node), "", 0), Err(BUSY));
+    // Its connection is gone: nothing more is served on it.
+    let mut m = info.clone();
+    set_txid(&mut m, 9).unwrap();
+    let r = rig
+        .blk
+        .request(w, &m, vec![], |_| Err(INVALID), &mut rig.release)
+        .expect("a reply");
+    assert_ne!(Header::decode(&r).unwrap().status, OK);
+    rig.run(false);
+    assert_eq!(rig.release, [Release::Unpin(h1)]);
+    assert!(
+        rig.replies.is_empty(),
+        "nobody waits for an ended client's replies"
+    );
+    assert_eq!(rig.blk.clients(), 0);
+    // The node connection stays; a new client sees the medium as it is now.
+    let r = rig.reader();
+    assert_eq!(generation(&mut rig, r), (4096, 1_001));
+    // A reader and a writer alike end; a change with no client ends nothing.
+    let r2 = rig.reader();
+    let mut ended = rig
+        .blk
+        .medium_changed(rig.blk.disk(), 5_000, &mut rig.release);
+    ended.sort();
+    assert_eq!(ended, [r, r2]);
+    assert_eq!(rig.blk.generation(), 5_000);
+    assert!(
+        rig.blk
+            .medium_changed(rig.blk.disk(), 5_000, &mut rig.release)
+            .is_empty()
+    );
+    assert_eq!(rig.blk.generation(), 5_001);
+    assert!(rig.open(Some(node), "", dir::WRITE).is_ok());
 }

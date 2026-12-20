@@ -233,6 +233,42 @@ pub(crate) fn attach_disk(cmd: &mut Command, guest: Guest, disk: Option<&Path>) 
     ]);
 }
 
+/// The PCI slot of the export disk (KuraFS 6K-1; owner ruling Q8: one export disk, blk1, in
+/// rescue only), on both guests: drivers.conf and drivers-arm.conf name it as `@00:08.0`, past
+/// every other device xtask attaches (x86: the boot display 2, the system disk 3, the GPU 6,
+/// phase 11's network 7; ARM: the boot display 1, the system disk 2, the ESP 3, the keyboard 4,
+/// the mouse 5, the GPU 6).
+pub(crate) const EXPORT_SLOT: u8 = 8;
+
+/// The export disk's size in bytes: 64 MiB of zeros, sparse.
+pub(crate) const EXPORT_DISK_BYTES: u64 = 64 << 20;
+
+/// A disposable export disk: only [`fresh_export_image`] makes one, so no boot ever attaches
+/// an image it did not just write.
+pub(crate) struct ExportImage(PathBuf);
+
+/// Writes (again) the export disk of the boot in `dir`, `dir/export.img`: [`EXPORT_DISK_BYTES`]
+/// of zeros, sparse; whatever an earlier run left there is gone.
+pub(crate) fn fresh_export_image(dir: &Path) -> Result<ExportImage, String> {
+    let path = dir.join("export.img");
+    let file = std::fs::File::create(&path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    file.set_len(EXPORT_DISK_BYTES)
+        .map_err(|e| format!("cannot size {}: {e}", path.display()))?;
+    Ok(ExportImage(path))
+}
+
+/// Attaches `image` as the export disk: drive `disk1` (the monitor's `block_resize disk1 …`),
+/// at [`EXPORT_SLOT`].
+pub(crate) fn attach_export_disk(cmd: &mut Command, image: &ExportImage) {
+    cmd.args([
+        "-drive",
+        &format!("if=none,id=disk1,format=raw,file={}", Files::arg(&image.0)),
+        "-device",
+        &format!("virtio-blk-pci,drive=disk1,disable-legacy=on,addr=0x{EXPORT_SLOT:x}"),
+    ]);
+}
+
 /// [`base_command`], where a reset restarts the machine instead if `allow_reset`.
 fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Command {
     let mut cmd = boot_devices(root, files, cores, allow_reset);
@@ -1879,6 +1915,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// KuraFS 6K-1: the export disk is a fresh file of zeros each time, attached as `disk1`
+    /// at slot 8 beside the system disk, on a slot no other device of either guest takes; the
+    /// slots match drivers.conf and drivers-arm.conf.
+    #[test]
+    fn the_export_disk_is_fresh_and_has_its_own_slot() {
+        let dir = std::env::temp_dir().join(format!("sumi-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("export.img"), b"left over").unwrap();
+        let image = fresh_export_image(&dir).unwrap();
+        let bytes = std::fs::read(dir.join("export.img")).unwrap();
+        assert_eq!(bytes.len() as u64, EXPORT_DISK_BYTES);
+        assert!(bytes.iter().all(|&b| b == 0));
+        for (guest, mut cmd, others) in [
+            (Guest::X86, Command::new("qemu"), &[2u8, 3, 6, 7][..]),
+            (Guest::Arm, Command::new("qemu"), &[1, 2, 3, 4, 5, 6]),
+        ] {
+            attach_disk(&mut cmd, guest, Some(Path::new("/d/disk.img")));
+            attach_export_disk(&mut cmd, &image);
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                args[4..],
+                [
+                    "-drive".to_string(),
+                    format!(
+                        "if=none,id=disk1,format=raw,file={}",
+                        dir.join("export.img").display()
+                    ),
+                    "-device".to_string(),
+                    "virtio-blk-pci,drive=disk1,disable-legacy=on,addr=0x8".to_string(),
+                ]
+            );
+            assert!(!others.contains(&EXPORT_SLOT), "{guest:?}");
+        }
+        for conf in [
+            include_str!("../../user/conf/drivers.conf"),
+            include_str!("../../user/conf/drivers-arm.conf"),
+        ] {
+            assert!(conf.contains("match = pci:1af4:1042@00:08.0\n"));
+        }
+        assert!(include_str!("../../user/conf/drivers.conf").contains("pci:1af4:1042@00:03.0\n"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

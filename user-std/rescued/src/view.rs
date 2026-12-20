@@ -15,7 +15,7 @@
 //!   `check_rescue_node`, 6J-6b), so the programs reach the login node only through the
 //!   console's session, which `rescued`'s publish took.
 
-use sumi_config::{RAW_DISK, RESCUE_NODES, RESCUE_POOL, STORAGE_NODE_NAME};
+use sumi_config::{EXPORT_DISK, RAW_DISK, RESCUE_NODES, RESCUE_POOL, STORAGE_NODE_NAME};
 use sumi_rescue::Access;
 
 /// The boot module: kept always.
@@ -62,12 +62,15 @@ pub fn keeps(access: Option<Access>, names_in: impl Fn(&str) -> Vec<String>) -> 
     kept
 }
 
-/// Whether keeping `path` would reach the raw disk: it is the disk, lies below it, or holds it.
+/// Whether keeping `path` would reach a raw disk, the pool's or the export disk (KuraFS 6K-1,
+/// invariant K10): it is the disk, lies below it, or holds it.
 pub fn touches_raw_disk(path: &str) -> bool {
     let inside = |p: &str, scope: &str| {
         scope == "/" || p == scope || p.strip_prefix(scope).is_some_and(|r| r.starts_with('/'))
     };
-    inside(path, RAW_DISK) || inside(RAW_DISK, path)
+    [RAW_DISK, EXPORT_DISK]
+        .iter()
+        .any(|&disk| inside(path, disk) || inside(disk, path))
 }
 
 #[cfg(test)]
@@ -78,7 +81,7 @@ mod tests {
     fn all(dir: &str) -> Vec<String> {
         let names: &[&str] = match dir {
             "/" => &["boot", "tmp", "dev", "pool", "svc", "admin"],
-            "/dev" => &["rtc0", "blk0", "kbd0"],
+            "/dev" => &["rtc0", "blk0", "blk1", "kbd0"],
             "/pool" => &["sys", "bin", "usr", "applications", "home", "etc", "var"],
             _ => &[],
         };
@@ -140,6 +143,10 @@ mod tests {
         assert!(touches_raw_disk("/"));
         assert!(!touches_raw_disk("/dev/rtc0"));
         assert!(!touches_raw_disk("/dev/blk01"));
+        // The export disk too (KuraFS 6K-1).
+        assert!(touches_raw_disk("/dev/blk1"));
+        assert!(touches_raw_disk("/dev/blk1/p1"));
+        assert!(!touches_raw_disk("/dev/blk10"));
         for access in Access::ALL.map(Some).into_iter().chain([None]) {
             for p in keeps(access, all) {
                 assert!(!touches_raw_disk(&p), "{p}");

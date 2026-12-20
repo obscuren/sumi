@@ -514,11 +514,12 @@ fn args_parse() {
     let config = parse("[service a]\nparent = init\n").expect("it parses");
     assert!(config.nodes[0].args.is_empty());
     // A supervisor takes them too (`supervisor` reads its test argument `stop_after_ms`,
-    // shutdown Task 5); a driver none.
+    // shutdown Task 5), and since KuraFS 6K-1 a driver (the export disk's `end-on-change`).
     let config =
         parse("[supervisor s]\nparent = init\nargs = stop_after_ms 2000\n").expect("it parses");
     assert_eq!(config.nodes[0].args, strings(&["stop_after_ms", "2000"]));
-    fails(parse("[driver d]\nargs = x\n"), 2, "args");
+    let config = parse("[driver d]\nargs = end-on-change\n").expect("it parses");
+    assert_eq!(config.nodes[0].args, strings(&["end-on-change"]));
     fails(
         parse("[service a]\nargs = x\nargs = y\n"),
         3,
@@ -2090,14 +2091,20 @@ fn reserves_fit_catches_what_does_not() {
 fn shipped_drivers_conf_loads() {
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let names: Vec<&str> = drivers.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["i8042", "rtc", "virtio-blk"]);
+    assert_eq!(names, ["i8042", "rtc", "virtio-blk", "virtio-blk1"]);
     let blk = &drivers.nodes[2];
+    // KuraFS 6K-1: at the function xtask attaches the system disk to.
     assert_eq!(
         blk.matches,
-        Some(Match::Pci {
+        Some(Match::PciAt {
             vendor: 0x1af4,
-            device: 0x1042
+            device: 0x1042,
+            bdf: 3 << 3,
         })
+    );
+    assert!(
+        blk.args.is_empty(),
+        "the system disk's clients never end on a change"
     );
     assert_eq!(blk.program.as_deref(), Some("/boot/bin/virtio-blk"));
     assert_eq!(blk.publish, [("blk".to_string(), "/dev/blk0".to_string())]);
@@ -3547,6 +3554,43 @@ fn kurafsd_may_not_keep_dev_whole() {
     fails(load(&keeper("kurafsd", "/boot /dev")), 4, "raw disk");
 }
 
+/// KuraFS 6K-1 (invariant K10): the export disk is kept by no view of a configuration, the
+/// normal `kurafsd`'s included: not exactly, not a path below it, not `/dev` whole; a path
+/// that only starts like it is another device. A `raw_disk = yes` node, in a configuration
+/// without `kurafsd`, may keep it (as `/dev` whole already holds it).
+#[test]
+fn export_disk_kept_by_no_view_of_one_stage() {
+    assert_eq!(EXPORT_DISK, "/dev/blk1");
+    for keep in ["/dev/blk1", "/dev/blk1/p1"] {
+        for name in ["dispd", "kurafsd"] {
+            let e = load(&keeper(name, &format!("/boot {keep}"))).unwrap_err();
+            assert_eq!(e.line, 4, "{name} {keep}");
+            assert!(
+                e.reason.contains("export disk /dev/blk1"),
+                "{name} {keep}: {e:?}"
+            );
+        }
+        let text = format!("[supervisor s]\nparent = init\nns = {keep}\n");
+        fails(load(&text), 3, "export disk");
+    }
+    let e = load(&keeper("kurafsd", "/boot /dev/blk0 /dev/blk1 /dev/rtc0")).unwrap_err();
+    assert!(
+        e.reason.contains("only the rescue stage's kurafsd"),
+        "{e:?}"
+    );
+    load(&keeper("dispd", "/boot /dev/blk10 /dev/rtc0")).unwrap();
+    // Not through a second stage either (R93).
+    let e = two_stage(
+        STAGE_ONE,
+        "[service probe]\nparent = init\nprogram = /sys/services/probe\nns = /dev/blk1\n",
+    )
+    .unwrap_err();
+    assert!(e.reason.contains("export disk"), "{e:?}");
+    let alone = "[service devdemo]\nparent = init\nprogram = /boot/bin/devdemo\nraw_disk = yes\n\
+                 ns = /dev/blk1\n";
+    assert!(load(alone).unwrap().nodes[0].raw_disk);
+}
+
 /// R85: `raw_disk = yes` lifts the rule for a node in a configuration without `kurafsd` (the
 /// services boot's tests, which read `blk0` with no pool on it). It is refused in a
 /// configuration that has a `kurafsd`, wherever that node stands, and on `kurafsd` itself.
@@ -4030,11 +4074,38 @@ fn supervisor_stop_wait_covers_children() {
 fn devd_covers_its_drivers() {
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let need: u32 = drivers.nodes.iter().map(|d| d.stop_wait_s).sum::<u32>() + 1;
-    assert_eq!(need, 7);
+    assert_eq!(need, 9);
+    // KuraFS 6K-1: every architecture's drivers, with the virtio GPU's (`gpu.conf`, appended
+    // when the profile asks for it): the most is ARM's six.
+    let gpu = include_str!("../../../user/conf/gpu.conf");
+    let mut most = 0;
+    for text in [
+        include_str!("../../../user/conf/drivers.conf"),
+        include_str!("../../../user/conf/drivers-arm.conf"),
+    ] {
+        for with_gpu in [false, true] {
+            let text = if with_gpu {
+                format!("{text}\n{gpu}")
+            } else {
+                text.to_string()
+            };
+            let drivers = load_drivers(&text).unwrap();
+            most = most.max(drivers.nodes.iter().map(|d| d.stop_wait_s).sum::<u32>() + 1);
+        }
+    }
+    assert_eq!(most, 13);
     for (name, text) in [
         (
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "desktop.conf",
+            include_str!("../../../user/testconf/desktop.conf"),
+        ),
+        (
+            "arm-boot-services.conf",
+            include_str!("../../../user/testconf/arm-boot-services.conf"),
         ),
         (
             "login.conf",
@@ -4054,8 +4125,8 @@ fn devd_covers_its_drivers() {
                 .unwrap()
                 .stop_wait_s
         };
-        assert!(wait("devd") >= need, "{name}");
-        assert_eq!(wait("devd"), 7, "{name}");
+        assert!(wait("devd") >= most, "{name}");
+        assert_eq!(wait("devd"), 13, "{name}");
         assert_eq!(wait("kurafsd"), 20, "{name}");
     }
     let normal = shipped_normal();
@@ -4360,7 +4431,13 @@ fn the_shipped_rescue_stage_loads() {
             assert_eq!(*path, format!("/pool/{name}"));
         }
     }
-    assert_eq!(rescue.ns, normal.ns);
+    // The normal start's keeps, and the export disk (KuraFS 6K-1), optional; the normal
+    // `kurafsd` never keeps it.
+    let mut ns = normal.ns.clone();
+    ns.insert(2, EXPORT_DISK.to_string());
+    assert_eq!(rescue.ns, ns);
+    assert_eq!(rescue.ns_optional, [EXPORT_DISK]);
+    assert!(!normal.ns.iter().any(|k| k == EXPORT_DISK));
     assert_eq!(rescue.stop_wait_s, normal.stop_wait_s);
     assert!(stage.held(DISK_HOLDER));
     for kept in ["devd", "dispd", "logscreen"] {
@@ -4685,6 +4762,138 @@ fn rescue_stage_keeps_the_raw_disk_from_the_console() {
     );
     let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
     assert!(e.reason.contains("holds the raw disk"), "{e:?}");
+}
+
+/// KuraFS 6K-1 (invariants K10 and K-R3): the rescue stage's `kurafsd` alone keeps the export
+/// disk, exactly, and only as `ns_optional` (without an export disk it must still start);
+/// `ns_optional` names nothing else of its (the pool's disk and the clock stay required). No
+/// other node of the rescue stage keeps it, the console's included.
+#[test]
+fn only_the_rescue_kurafsd_keeps_the_export_disk() {
+    let with = |ns: &str, rest: &str| {
+        rescue_kurafsd("args = rescue", rest).replace("ns = /boot /dev/blk0\n", &format!("{ns}\n"))
+    };
+    let stage = rescue_stage(
+        RESCUE_FIRST,
+        &with(
+            "ns = /boot /dev/blk0 /dev/blk1",
+            "ns_optional = /dev/blk1\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(stage.rescue.nodes[0].ns_optional, [EXPORT_DISK]);
+    rescue_fails(
+        rescue_stage(RESCUE_FIRST, &with("ns = /boot /dev/blk0 /dev/blk1", "")),
+        6,
+        "keeps /dev/blk1 only as ns_optional",
+    );
+    for (ns, optional) in [
+        ("ns = /boot /dev/blk0", "/dev/blk0"),
+        ("ns = /boot /dev/blk0 /dev/blk1", "/dev/blk1 /dev/blk0"),
+    ] {
+        rescue_fails(
+            rescue_stage(
+                RESCUE_FIRST,
+                &with(ns, &format!("ns_optional = {optional}\n")),
+            ),
+            7,
+            "only /dev/blk1 may be missing",
+        );
+    }
+    for keep in ["/dev/blk1/x", "/dev"] {
+        let e = rescue_stage(
+            RESCUE_FIRST,
+            &with(
+                &format!("ns = /boot /dev/blk0 {keep}"),
+                &format!("ns_optional = {keep}\n"),
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            e.reason.contains("only /dev/blk1") || e.reason.contains("disk"),
+            "{keep}: {e:?}"
+        );
+    }
+    // The console: not in `rescued`'s view, nor in `console1`'s.
+    let text = shipped_rescue_with(
+        "ns = /boot /tmp /dev/rtc0 /pool/sys",
+        "ns = /boot /tmp /dev/blk1 /dev/rtc0 /pool/sys",
+    )
+    .replace(
+        "ns_optional = /tmp /dev/rtc0",
+        "ns_optional = /tmp /dev/blk1 /dev/rtc0",
+    );
+    let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+    assert!(e.reason.contains("export disk"), "{e:?}");
+    let text = shipped_rescue_with(
+        "ns = /boot /svc/display /admin/login",
+        "ns = /boot /svc/display /admin/login /dev/blk1",
+    );
+    let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
+    assert!(e.reason.contains("export disk"), "{e:?}");
+}
+
+/// KuraFS 6K-1: drivers.conf names every function of a vendor and device id by address once
+/// one is: an id-only selector beside an addressed one (in either order) is refused, so the
+/// export disk can never be found first and published as the system disk. The shipped files
+/// name both disks by address, on both architectures, and only the export disk's driver takes
+/// `end-on-change`.
+#[test]
+fn every_disk_is_named_by_address() {
+    let sec = |name: &str, m: &str| {
+        format!(
+            "[driver {name}]\nmatch = {m}\nprogram = /boot/bin/virtio-blk\npublish = blk:/dev/{name}\n"
+        )
+    };
+    let plain = sec("blk0", "pci:1af4:1042");
+    let at = sec("blk1", "pci:1af4:1042@00:08.0");
+    for text in [format!("{plain}\n{at}"), format!("{at}\n{plain}")] {
+        let e = load_drivers(&text).unwrap_err();
+        assert_eq!(e.line, 6, "{e:?}");
+        assert!(
+            e.reason
+                .contains("\"blk0\" matches pci:1af4:1042 by ids alone"),
+            "{e:?}"
+        );
+    }
+    // Other ids beside an addressed one, and two addressed ones, are fine.
+    load_drivers(&format!("{}\n{at}", sec("blk0", "pci:1af4:1050"))).unwrap();
+    load_drivers(&format!("{}\n{at}", sec("blk0", "pci:1af4:1042@00:03.0"))).unwrap();
+    for (text, blk0) in [
+        (include_str!("../../../user/conf/drivers.conf"), 3u16),
+        (include_str!("../../../user/conf/drivers-arm.conf"), 2),
+    ] {
+        let drivers = load_drivers(text).unwrap();
+        let disk = |path: &str| {
+            drivers
+                .nodes
+                .iter()
+                .find(|n| n.publish.iter().any(|(_, p)| p == path))
+                .unwrap()
+        };
+        let (system, export) = (disk(RAW_DISK), disk(EXPORT_DISK));
+        assert_eq!(
+            system.matches,
+            Some(Match::PciAt {
+                vendor: 0x1af4,
+                device: 0x1042,
+                bdf: blk0 << 3
+            })
+        );
+        assert_eq!(
+            export.matches,
+            Some(Match::PciAt {
+                vendor: 0x1af4,
+                device: 0x1042,
+                bdf: 8 << 3
+            })
+        );
+        assert_eq!(export.name, "virtio-blk1");
+        assert_eq!(export.program, system.program);
+        assert!(system.args.is_empty());
+        assert_eq!(export.args, ["end-on-change"]);
+        assert_eq!(export.limits, system.limits);
+    }
 }
 
 /// 6J-6 (invariant K-R4): the code authority is refused on a rescue node that replaces a

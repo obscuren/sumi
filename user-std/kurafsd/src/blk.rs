@@ -457,6 +457,7 @@ mod tests {
                     sectors: 64,
                     sector_size: SECTOR as u32,
                     read_only: false,
+                    generation: 7,
                 }
                 .encode(reply)
                 .unwrap(),

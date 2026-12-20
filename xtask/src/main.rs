@@ -959,14 +959,28 @@ const RTC_BOUND: qemu::Step = qemu::Step::Seen {
 };
 
 /// The lines the device manager and the disk driver log once the virtio disk is up and bound.
+/// Since KuraFS 6K-1 the driver's line no longer names the disk (`blk0: …`): its log tag, the
+/// driver's node name, does; the text still matches the lines of runs before.
 const BLK_BOUND: qemu::Step = qemu::Step::Seen {
     tag: "devd",
     text: "virtio-blk → /dev/blk0",
 };
 const BLK_UP: qemu::Step = qemu::Step::Seen {
     tag: "virtio-blk",
-    text: "blk0: 262144 sectors of 512 bytes",
+    text: "262144 sectors of 512 bytes",
 };
+
+/// The rescue stage's `kurafsd` keeps the export disk as `ns_optional` (KuraFS 6K-1): with no
+/// export disk attached, its start goes on after the keep wait, logging
+/// [`EXPORT_DISK_NOT_BOUND`]. The rescue boots without one ([`NORMAL_NOPOOL_BOOT`],
+/// [`NORMAL_NOACCOUNTS_BOOT`]) accept the line and get these seconds more.
+const EXPORT_KEEP_WAIT_S: u64 = 5;
+
+/// `init`'s line when the rescue `kurafsd` started without the export disk.
+const EXPORT_DISK_NOT_BOUND: (&str, &str) = (
+    "init",
+    "kurafsd: /dev/blk1 not bound after 5 s, started without it",
+);
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
 /// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost and consoles boots ask for another),
@@ -1400,6 +1414,97 @@ fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Res
         steps,
         &fail,
         false,
+        Duration::from_secs(NORMAL_BOOT_TIMEOUT + EXPORT_KEEP_WAIT_S),
+        Some(&monitor),
+        &place.console,
+    )
+}
+
+/// The rescue export boot's script (KuraFS 6K-1): the no-pool boot ([`NORMAL_NOPOOL_BOOT`]'s
+/// disk of zeros) with an export disk attached ([`qemu::fresh_export_image`]: 64 MiB of zeros,
+/// written again for each run; never a disk of the owner's). `devd` binds both disks; the
+/// export disk's driver says its clients end on a medium change, the system disk's does not;
+/// `init` goes to rescue and the rescue `kurafsd` starts at once, with `/dev/blk1` in its view
+/// (no keep wait). Then xtask grows the export disk through the monitor (`block_resize`, the
+/// one medium change QEMU shows a virtio disk), and its driver logs the change and the
+/// generation moving on, ending no client: nothing opens the export disk before 6K-1b. The
+/// keep wait running out, the system disk's driver seeing a change, or the export size never
+/// settling fails it, as does every line [`normal_nopool_fail_on`] fails on. Written for 6K-1
+/// and queued: not yet run.
+const RESCUE_EXPORT_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "nsd",
+        text: "namespace up",
+    },
+    BLK_BOUND,
+    BLK_UP,
+    qemu::Step::Seen {
+        tag: "devd",
+        text: "virtio-blk1 → /dev/blk1",
+    },
+    qemu::Step::Seen {
+        tag: "virtio-blk1",
+        text: "131072 sectors of 512 bytes; clients end on a medium change",
+    },
+    qemu::Step::Await {
+        tag: "kurafsd",
+        text: "no Kura pool on blk0 (",
+    },
+    qemu::Step::Expect {
+        tag: "init",
+        text: "boot: rescue in place",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "rescue: nothing to browse",
+    },
+    RESCUED_TOLD,
+    RECOVERY_CONSOLE_ATTACHED,
+    qemu::Step::Monitor("block_resize disk1 96M"),
+    qemu::Step::Expect {
+        tag: "virtio-blk1",
+        text: "medium changed: 196608 sectors; 0 clients ended",
+    },
+];
+
+/// The rescue export boot's failing lines: [`normal_nopool_fail_on`]'s, the keep wait running
+/// out on the export disk, the system disk's driver acting on a change (it never watches), a
+/// size that never settled, and the system disk's line saying its clients end on a change.
+fn rescue_export_fail_on() -> Vec<(&'static str, &'static str)> {
+    let mut fail = normal_nopool_fail_on();
+    fail.extend([
+        EXPORT_DISK_NOT_BOUND,
+        ("virtio-blk", "medium changed"),
+        ("virtio-blk", "clients end on a medium change"),
+        ("virtio-blk1", "its size never settled"),
+        ("virtio-blk1", "unknown arguments"),
+    ]);
+    fail
+}
+
+/// Boots the normal image in `place` on a disk of zeros with a fresh export disk and a
+/// monitor socket, and checks [`RESCUE_EXPORT_BOOT`].
+fn rescue_export_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    zero_disk(&place.root.join(&place.files.disk))?;
+    image::assemble(place.root, image, "", None, &place.files)?;
+    let dir = place.root.join(
+        place
+            .files
+            .esp
+            .parent()
+            .expect("a boot's ESP is in its directory"),
+    );
+    let export = qemu::fresh_export_image(&dir)?;
+    let monitor = dir.join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    qemu::attach_export_disk(&mut cmd, &export);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
+    qemu::run_until(
+        cmd,
+        &guest_steps(image.guest, RESCUE_EXPORT_BOOT),
+        &rescue_export_fail_on(),
+        false,
         Duration::from_secs(NORMAL_BOOT_TIMEOUT),
         Some(&monitor),
         &place.console,
@@ -1487,7 +1592,7 @@ fn no_accounts_boot_check(place: &Place, image: &image::Image) -> Result<(), Str
         &guest_steps(image.guest, NORMAL_NOACCOUNTS_BOOT),
         &normal_noaccounts_fail_on(),
         NOACCOUNTS_TOLERATED,
-        Duration::from_secs(NORMAL_BOOT_TIMEOUT),
+        Duration::from_secs(NORMAL_BOOT_TIMEOUT + EXPORT_KEEP_WAIT_S),
         &place.console,
     )
 }
@@ -8686,6 +8791,20 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
+        // KuraFS 6K-1: the no-pool boot with an export disk, grown through the monitor. Queued.
+        boot(
+            root,
+            live,
+            "rescue-export".into(),
+            normal,
+            move |_, place, o| {
+                match rescue_export_boot_check(place, normal) {
+                    Ok(()) => o.pass("xtask: rescue-export boot check passed".into()),
+                    Err(e) => o.fail(format!("xtask: rescue-export boot check failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
         // KuraFS 6M-2: the normal image on a pool whose account record is gone. Queued.
         boot(
             root,
@@ -9865,8 +9984,8 @@ mod tests {
             SERVICES_BOOT,
             "blk0: 262144 sectors, sector 1 \"EFI PART\""
         ));
-        assert!(seen(NORMAL_BOOT, "blk0: 262144 sectors of 512 bytes"));
-        assert!(seen(SERVICES_BOOT, "blk0: 262144 sectors of 512 bytes"));
+        assert!(seen(NORMAL_BOOT, "262144 sectors of 512 bytes"));
+        assert!(seen(SERVICES_BOOT, "262144 sectors of 512 bytes"));
         // The disk xtask writes for each boot (128 MiB since phase 10 stage 4, Task 6).
         assert_eq!(262_144 * 512, kura::KURA_DISK_BYTES);
     }
@@ -10006,6 +10125,101 @@ mod tests {
                 assert!(e.contains(text), "{guest:?} {bad}: {e}");
             }
         }
+    }
+
+    /// KuraFS 6K-1: the rescue export boot, replayed over the log it is written for: both
+    /// disks bound (the export disk's driver watching its medium, the system disk's not), the
+    /// rescue with `/dev/blk1` in the rescue `kurafsd`'s view at once, and the change
+    /// `block_resize` makes. It waits without the change line, and fails on the keep wait
+    /// running out, on the system disk's driver seeing a change or watching, and on a size that
+    /// never settled. The rescue boots without an export disk accept the keep wait's line, and
+    /// get its 5 s more.
+    #[test]
+    fn the_rescue_export_boot_binds_both_disks_and_sees_the_resize() {
+        let log = [
+            "0.068 nsd namespace up",
+            "0.135 devd virtio-blk → /dev/blk0",
+            "0.140 devd virtio-blk1 → /dev/blk1",
+            "0.142 virtio-blk 262144 sectors of 512 bytes",
+            "0.143 virtio-blk1 131072 sectors of 512 bytes; clients end on a medium change",
+            "1.956 kurafsd no Kura pool on blk0 (no partition table); nothing to log in to until \
+             the rescue console",
+            "1.997 init boot: rescue (Blank)",
+            "2.021 init boot: rescue in place (drained)",
+            "2.138 kurafsd no Kura pool on blk0 (no partition table); rescue: nothing to browse",
+            "2.163 init boot: rescue for Blank, access NoPool",
+            "2.178 rescued rescue for Blank, access NoPool",
+            "2.349 console1 attached 1",
+            "3.000 virtio-blk1 medium changed: 196608 sectors; 0 clients ended",
+        ];
+        assert_eq!(196_608 * 512, 96 << 20);
+        assert_eq!(131_072 * 512, qemu::EXPORT_DISK_BYTES);
+        let fail = rescue_export_fail_on();
+        for line in normal_nopool_fail_on() {
+            assert!(fail.contains(&line), "{line:?}");
+        }
+        assert!(
+            RESCUE_EXPORT_BOOT.contains(&qemu::Step::Monitor("block_resize disk1 96M")),
+            "the monitor's name for the export drive is qemu.rs's disk1"
+        );
+        for guest in [guest::Guest::X86, guest::Guest::Arm] {
+            let steps = guest_steps(guest, RESCUE_EXPORT_BOOT);
+            let replay = |lines: &[&str]| qemu::replay(&steps, &fail, lines);
+            assert_eq!(replay(&log), Ok(true), "{guest:?}");
+            assert_eq!(replay(&log[..log.len() - 1]), Ok(false), "{guest:?}");
+            for bad in [
+                "2.100 init kurafsd: /dev/blk1 not bound after 5 s, started without it",
+                "3.000 virtio-blk medium changed: 262144 sectors; 1 clients ended",
+                "0.142 virtio-blk 262144 sectors of 512 bytes; clients end on a medium change",
+                "3.000 virtio-blk1 medium changed: 131072 sectors (its size never settled); 0 \
+                 clients ended",
+                "0.143 virtio-blk1 unknown arguments: only end-on-change is taken",
+            ] {
+                let mut lines = log.to_vec();
+                lines.insert(5, bad);
+                assert!(replay(&lines).is_err(), "{guest:?} {bad}");
+            }
+        }
+        // Without an export disk: accepted, by the rescue boots and by the normal boot.
+        let line = format!("{} {}", EXPORT_DISK_NOT_BOUND.0, EXPORT_DISK_NOT_BOUND.1);
+        for fail in [
+            normal_nopool_fail_on(),
+            normal_noaccounts_fail_on(),
+            fail_on(NORMAL_BOOT_FAIL_ON),
+        ] {
+            assert!(
+                !fail
+                    .iter()
+                    .any(|(tag, text)| (tag.is_empty() || *tag == "init") && line.contains(text)),
+                "{line}"
+            );
+        }
+        let mut real = NOPOOL_NORMAL_LOG.to_vec();
+        let with = format!("  2.120  {line}");
+        real.insert(18, &with);
+        let untimed: Vec<qemu::Step> = NORMAL_NOPOOL_BOOT
+            .iter()
+            .copied()
+            .filter(|s| !matches!(s, qemu::Step::Within(_) | qemu::Step::Pause(_)))
+            .collect();
+        assert_eq!(
+            qemu::replay(
+                &guest_steps(guest::Guest::Arm, &untimed),
+                &normal_nopool_fail_on(),
+                &real
+            ),
+            Ok(true)
+        );
+        assert_eq!(EXPORT_KEEP_WAIT_S, 5);
+        assert!(
+            EXPORT_DISK_NOT_BOUND
+                .1
+                .contains(&format!("after {EXPORT_KEEP_WAIT_S} s"))
+        );
+        assert!(
+            include_str!("../../user/sumi-rt/src/supervise.rs")
+                .contains("\"{}: {d} not bound after {} s, started without it\"")
+        );
     }
 
     /// The log of a no-accounts boot as `init` and its services would print it: the pool,
