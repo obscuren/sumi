@@ -974,7 +974,18 @@ enum Progress {
 /// the run. For tests of a boot's script against a log it must pass or fail.
 #[cfg(test)]
 pub fn replay(steps: &[Step], fail_on: &[(&str, &str)], lines: &[&str]) -> Result<bool, String> {
-    let mut script = Script::new(steps, fail_on, false);
+    replay_tolerating(steps, fail_on, &[], lines)
+}
+
+/// [`replay`] for a boot checked by [`run_until_tolerating`].
+#[cfg(test)]
+pub fn replay_tolerating(
+    steps: &[Step],
+    fail_on: &[(&str, &str)],
+    tolerated: &[Tolerated],
+    lines: &[&str],
+) -> Result<bool, String> {
+    let mut script = Script::new(steps, fail_on, false).tolerating(tolerated);
     let send = |script: &mut Script| {
         while script.monitor_commands().is_some() {
             script.sent();
@@ -1003,6 +1014,8 @@ struct Script<'a> {
     /// For each `InOrder` step, how many of its lines have come (0 for any other step).
     in_order: Vec<usize>,
     fail_on: &'a [(&'a str, &'a str)],
+    /// The endings `fail_on` does not fail ([`run_until_tolerating`]).
+    tolerated: &'a [Tolerated<'a>],
     /// How many more of the kernel's `PANIC` lines may pass without failing the run: one if
     /// the script allows a panic (ruling F11: only the panic page's boots, which panic on
     /// purpose, once), else none. Any panic past it fails at once.
@@ -1022,12 +1035,19 @@ impl<'a> Script<'a> {
             met: vec![false; steps.len()],
             in_order: vec![0; steps.len()],
             fail_on,
+            tolerated: &[],
             panics_allowed: usize::from(allow_panic),
             forbidden: Vec::new(),
             warnings: Vec::new(),
         };
         script.skip_met();
         script
+    }
+
+    /// The script with the endings `tolerated` ([`run_until_tolerating`]).
+    fn tolerating(mut self, tolerated: &'a [Tolerated<'a>]) -> Self {
+        self.tolerated = tolerated;
+        self
     }
 
     /// Moves `next` past the `Seen` steps (met or not: they do not hold the order up), and
@@ -1063,6 +1083,7 @@ impl<'a> Script<'a> {
             .fail_on
             .iter()
             .find(|(tag, text)| matches(line, tag, text))
+            .filter(|_| !ends_a_tolerated(line, self.tolerated))
         {
             return Progress::Failed(format!("line matched ({tag:?}, {text:?}): {}", line.trim()));
         }
@@ -1327,6 +1348,53 @@ pub fn run_until(
     )
 }
 
+/// One way a service is meant to end in a boot ([`run_until_tolerating`]): `name`, a child of
+/// the supervisor `parent` (the tag of its lines), crashing with `cause` (as the supervisor
+/// words it, `exited with 6`), restarted until `parent` gives up on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tolerated<'a> {
+    pub parent: &'a str,
+    pub name: &'a str,
+    pub cause: &'a str,
+}
+
+/// [`run_until`] for a boot in which a service is meant to fail one way (KuraFS 6M-2, the
+/// `normal-noaccounts` boot: `accountd` with no record exits 6): the supervisor's lines about
+/// that ending, `NAME crashed (CAUSE)…` and `gave up on NAME` under the parent's tag
+/// ([`ends_a_tolerated`]), fail the run on no `fail_on` entry. Every other line, the same
+/// service crashing another way and any other service's crash or give-up included, is checked
+/// as by [`run_until`].
+pub fn run_until_tolerating(
+    cmd: Command,
+    script: &[Step],
+    fail_on: &[(&str, &str)],
+    tolerated: &[Tolerated],
+    timeout: Duration,
+    console: &Console,
+) -> Result<(), String> {
+    run_script(
+        cmd, script, fail_on, tolerated, false, timeout, None, console, QUIET,
+    )
+}
+
+/// Whether `line` is the supervisor's line about one of the endings `tolerated`: a log line
+/// with the parent's tag whose message is `NAME crashed (CAUSE)…` or exactly `gave up on NAME`
+/// (`log_end` and the `GiveUp` action in `user/sumi-rt/src/supervise.rs`).
+fn ends_a_tolerated(line: &str, tolerated: &[Tolerated]) -> bool {
+    let Some((tag, message)) = split_line(line) else {
+        return false;
+    };
+    tolerated.iter().any(|t| {
+        tag == t.parent
+            && (message
+                .strip_prefix(t.name)
+                .and_then(|rest| rest.strip_prefix(" crashed ("))
+                .and_then(|rest| rest.strip_prefix(t.cause))
+                .is_some_and(|rest| rest.starts_with(')'))
+                || message.strip_prefix("gave up on ") == Some(t.name))
+    })
+}
+
 /// How long a boot check waits while QEMU prints nothing (ruling 76-T2c-hang: a red boot once
 /// hung 52 minutes before its first line): for its first serial line, and for the next line
 /// once it has printed, counted from that line or the last monitor command sent, whichever is
@@ -1348,9 +1416,36 @@ pub const QUIET: Quiet = Quiet {
 /// [`run_until`] with its own [`Quiet`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_watched(
+    cmd: Command,
+    script: &[Step],
+    fail_on: &[(&str, &str)],
+    allow_panic: bool,
+    timeout: Duration,
+    monitor: Option<&Path>,
+    console: &Console,
+    quiet: Quiet,
+) -> Result<(), String> {
+    run_script(
+        cmd,
+        script,
+        fail_on,
+        &[],
+        allow_panic,
+        timeout,
+        monitor,
+        console,
+        quiet,
+    )
+}
+
+/// [`run_watched`] with the services whose ending lines pass `fail_on`
+/// ([`run_until_tolerating`]).
+#[allow(clippy::too_many_arguments)]
+fn run_script(
     mut cmd: Command,
     script: &[Step],
     fail_on: &[(&str, &str)],
+    tolerated: &[Tolerated],
     allow_panic: bool,
     timeout: Duration,
     monitor: Option<&Path>,
@@ -1412,7 +1507,7 @@ pub(crate) fn run_watched(
         Some((Step::Ends { within_s }, prefix)) => (prefix, Some(Duration::from_secs(*within_s))),
         _ => (script, None),
     };
-    let mut script = Script::new(steps, fail_on, allow_panic);
+    let mut script = Script::new(steps, fail_on, allow_panic).tolerating(tolerated);
     let mut last: VecDeque<String> = VecDeque::with_capacity(QUOTED_LINES);
     let mut connected: Option<Monitor> = None;
     // When the next monitor command may go (serial lines queue up meanwhile; none is lost).
@@ -1931,6 +2026,42 @@ mod tests {
             assert_eq!(result.is_ok(), ok, "{command}: {result:?}");
         }
     }
+    /// KuraFS 6M-2 (review round 2, T5): a run through [`run_until_tolerating`] passes the
+    /// tolerated ending's lines on the real run path (a `sh` printing them), and fails as
+    /// [`run_until`] does on the same service crashing another way.
+    #[test]
+    fn run_until_tolerating_passes_only_the_tolerated_ending() {
+        let tolerated = [Tolerated {
+            parent: "init",
+            name: "accountd",
+            cause: "exited with 6",
+        }];
+        let fail_on: &[(&str, &str)] = &[("", " crashed ("), ("", "gave up on ")];
+        let run = |middle: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                &format!(
+                    "echo '1.000 initrd 3 files'; echo '{middle}'; \
+                     echo '1.200 init gave up on accountd'; echo '1.300 init hello'"
+                ),
+            ]);
+            run_until_tolerating(
+                cmd,
+                SCRIPT,
+                fail_on,
+                &tolerated,
+                Duration::from_secs(5),
+                &Console::kept(),
+            )
+        };
+        let ok = "1.100 init accountd crashed (exited with 6); restart 1 of 5 in 100 ms";
+        assert_eq!(run(ok), Ok(()));
+        let bad = "1.100 init accountd crashed (killed by 14); restart 1 of 5 in 100 ms";
+        let e = run(bad).unwrap_err();
+        assert!(e.contains("accountd crashed (killed by 14)"), "{e}");
+    }
+
     #[test]
     fn script_walks_in_order() {
         let mut s = Script::new(SCRIPT, &[], false);

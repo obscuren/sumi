@@ -1,20 +1,22 @@
 //! `accountd`, the accounts service (consoles spec §16.2; plan 7d Task 2). `init` starts it with
-//! the grant `private`, which hands it its hash file as the memory object `private:hashes`
-//! (never served under `/boot`: invariant A1), and, since phase 10 stage 3 (`storage = own`), its
-//! own Kura volume, added to its view at `/var/private/accountd` and given as the start handle
-//! `storage`.
+//! its own Kura volume (phase 10 stage 3, `storage = own`), added to its view at
+//! `/var/private/accountd` and given as the start handle `storage`. Since KuraFS 6M-2 it takes
+//! nothing from `/boot`: no boot module holds account files or hashes (invariant K-R6).
 //!
 //! 1. **Its record** (phase 10 stage 3, decision C5; [`store`]): the four files `passwd`,
 //!    `group`, `hashes` and `retired` in its storage are loaded ([`Accounts::load`], and
 //!    `Accounts::with_retired` of the retired numbers) after the start's recovery of a change
-//!    cut short (C4): `{n} users, {m} groups (from storage)`. A storage that holds no record
-//!    (a pool made before xtask seeded it) gets `/boot`'s: `/boot/etc/passwd`,
-//!    `/boot/etc/group` and the hash file, saved there at once (`(from /boot, written to
-//!    storage)`). Without storage (a configuration with no `kurafsd`) it works on `/boot`'s
-//!    alone, and changes last until it stops (`(from /boot, no storage)`). A file it cannot
-//!    load is logged with its line (never the line's text; a user in more than 16 groups by
-//!    its uid) and `accountd` exits; so does a storage it cannot read or write at start. With
-//!    storage it writes the public copies `/etc/passwd` and `/etc/group` (`0o644`) at start.
+//!    cut short (C4; `store::start`): `{n} users, {m} groups (from storage)`. A storage that
+//!    holds none of the four files has no record, and `accountd` makes, restores or imports
+//!    none (KuraFS 6M-2; recovery spec, "First boot": a missing database on an existing
+//!    system is never a first boot): it logs `no account record in /var/private/accountd: not
+//!    a first boot` and exits 6, `restart = always` starts it again until its supervisor gives
+//!    up, and `init` then starts the recovery console for missing accounts (K-R3). The first
+//!    administrator of a fresh install is KuraFS 6M-3's. Without the `storage` handle it
+//!    exits 1. A file it cannot load is logged with its line (never the line's text; a user in
+//!    more than 16 groups by its uid) and `accountd` exits; so does a storage it cannot read
+//!    or write at start, or one holding part of a record. It writes the public copies
+//!    `/etc/passwd` and `/etc/group` (`0o644`) at start.
 //!    After each change it renders its record ([`Record`]), saves it by C4's sequence (one
 //!    commit), writes the copies, and only then answers. A save that fails is answered `IO`
 //!    (ruling R76) and the change undone at once (the accounts are loaded again from the last
@@ -57,10 +59,11 @@
 //! carries a hash, and no line logs a password or a hash. Passwords are cleared from memory
 //! once checked (`Zeroizing`).
 //!
-//! Exit codes: 1 a bootstrap handle is missing; 2 the files would not load; 3 no port, timer,
-//! server, worker or Argon2 memory; 4 the port failed; 5 the storage could not be read or
-//! written at start, its server is gone, a save failed at or after its marker, or the last
-//! record saved would not load back.
+//! Exit codes: 1 a bootstrap handle is missing (`outgoing` or `storage`); 2 the files would not
+//! load; 3 no port, timer, server, worker or Argon2 memory; 4 the port failed; 5 the storage
+//! could not be read or written at start or holds part of a record, its server is gone, a save
+//! failed at or after its marker, or the last record saved would not load back; 6 the storage
+//! holds no record (KuraFS 6M-2).
 //!
 //! [`Accounts::load`]: sumi_accounts::Accounts::load
 //! [`Record`]: sumi_accounts::Record

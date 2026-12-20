@@ -55,7 +55,7 @@
 //!    served as /sys: …`): the `sys` and `bin` publish opens are refused, the rest of the
 //!    tree is served, `init` reads NoSystem, and the serving line drops `/sys /bin`.
 //! 2. **Homes at start.** Every missing home of root and of each person in the `etc`
-//!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
+//!    volume's `passwd` (never `/boot`'s since KuraFS 6M-2: with none, no home) is made, with the
 //!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made
 //!    any, nothing when every home is there.
 //! 3. **Serving.** Its supervisor publishes the nodes `sys`, `bin`, `usr`, `applications`,

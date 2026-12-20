@@ -327,7 +327,7 @@ fn protocol(step: &'static str) -> impl Fn(Status) -> StartError {
 ///
 /// The open and the `GetSlice` wait for their answers as `ctx` says ([`Ctx::wait`]; ruling
 /// B6): `/sys` is bound in `nsd` before `kurafsd` runs, and a `kurafsd` that is starting again
-/// reads `/boot` (its skeleton files, `/boot/etc/passwd`) before it answers anything. `init`,
+/// reads `/boot` (its skeleton files and policy) before it answers anything. `init`,
 /// restarting a second-stage child meanwhile, must go on serving `/boot`, or both would wait
 /// until [`REQUEST_NS`].
 fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {

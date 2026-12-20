@@ -498,7 +498,7 @@ Each process sees only its own view. Who serves what:
 | `name` | Supervisor's node name | Sumi | |
 | `device` | A driver's device description | Sumi | |
 | `root_job`, `initrd` (init); `boot`, `admin` (nsd) | Boot-only handles | Sumi | |
-| `private:hashes` | accountd's hash file | Sumi | |
+| `private:hashes` | accountd's hash file (retired in KuraFS 6M-2: no boot module holds it, and no node takes it) | Sumi | |
 | `sysimage` (handle) / `system_image` (grant) | The same object, two names | Sumi | |
 
 ### 4.3 Configuration files

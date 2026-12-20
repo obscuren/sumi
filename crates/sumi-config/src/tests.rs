@@ -1536,11 +1536,13 @@ fn shipped_configs_load() {
     }
 }
 
-/// The accounts service (plan 7d Task 2) as the plan gives it, the same in the normal and the
-/// login boots: `private` (its hash file), its three paths, and a cap that holds one Argon2id
-/// check (19 MiB) with a reserve for its whole start (ruling K7; final review I1). In the login boot (ruling K8) the order is
-/// the normal one (ruling K16) with the boot's checks after it: `checker` and `verifytest`,
-/// which keeps the verify path, never the admin one, and holds no grant (plan 7d Task 4).
+/// The accounts service (plan 7d Task 2) as the plan gives it, the same in the normal and the login
+/// boots: no grant (since KuraFS 6M-2 no boot module holds its hash file, so it has no `private`:
+/// its record is in its own storage alone, invariant K-R6), its three paths, and a cap that holds
+/// one Argon2id check (19 MiB) with a reserve for its whole start (ruling K7; final review I1). In
+/// the login boot (ruling K8) the order is the normal one (ruling K16) with the boot's checks after
+/// it: `checker` and `verifytest`, which keeps the verify path, never the admin one, and holds no
+/// grant (plan 7d Task 4).
 #[test]
 fn accountd_is_configured() {
     let normal = shipped_normal();
@@ -1550,7 +1552,20 @@ fn accountd_is_configured() {
         assert_eq!(a.parent.as_deref(), Some(ROOT));
         assert_eq!(a.program.as_deref(), Some("/sys/services/accountd"));
         assert_eq!(a.restart, Restart::Always);
-        assert_eq!(a.grants, [Grant::Private]);
+        assert!(a.grants.is_empty(), "{:?}", a.grants);
+        // No shipped node holds `private` (KuraFS 6M-2; invariant A1), the desktop boots'
+        // included, read as the system reads them.
+        let desktop = whole(include_str!("../../../user/testconf/desktop.conf"));
+        let terminal = whole(TERMINAL_CONFIG);
+        for node in config
+            .nodes
+            .iter()
+            .chain(&desktop.nodes)
+            .chain(&terminal.nodes)
+        {
+            assert!(!node.grants.contains(&Grant::Private), "{}", node.name);
+        }
+        assert!(desktop.nodes.iter().any(|n| n.name == "accountd"));
         // Its own volume and `/etc` (phase 10 stage 3, Task 11; used from Task 12 on).
         assert_eq!(a.ns, ["/boot", "/etc"]);
         assert_eq!(a.storage, Some(Storage::Own));

@@ -1,7 +1,10 @@
 //! The Kura disk on the Mac (phase 10 stage 2, Task B1): `cargo xtask kura-image` makes one,
 //! `cargo xtask kura-check` checks one, with the library the system reads it with. Every new
 //! disk is seeded (phase 10 stage 3, decision C6; [`Seed`]) with the accounts of the image it is
-//! booted with, as `accountd`'s record in its storage, and with `/etc`'s files.
+//! booted with, as `accountd`'s record in its storage, and with `/etc`'s files. Since KuraFS 6M-2
+//! those accounts come from xtask's memory (`image::Image::seed`), never from a boot module,
+//! which holds none (invariant K-R6): this direct write is how a development or test pool gets
+//! its accounts.
 
 use password_hash::rand_core::{OsRng, RngCore};
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,9 +73,11 @@ const PUBLIC_FILE: Owner = Owner {
     mode: 0o644,
 };
 
-/// What a new disk is seeded with (phase 10 stage 3, decision C6): the accounts files and the
-/// `console.conf` of the image it is booted with (`image::Image::seed`, read from that image's
-/// ramdisk), so a first boot finds `accountd`'s record in its storage and `/etc` filled.
+/// What a new disk is seeded with (phase 10 stage 3, decision C6): the accounts files of the
+/// image it is booted with and its `console.conf` (`image::Image::seed`), so a first boot finds
+/// `accountd`'s record in its storage and `/etc` filled. The accounts are made on the Mac for
+/// the image's source and written only here (KuraFS 6M-2): no boot module holds them.
+#[derive(Clone)]
 pub struct Seed {
     pub accounts: crate::accounts::Files,
     pub console_conf: Vec<u8>,
@@ -1093,7 +1098,8 @@ fn make_usr_dirs_retrying<D: Disk>(
     Ok(())
 }
 
-/// Writes `seed` into a new pool (decision C6): the volume `service/accountd` (`0/0/0o700`,
+/// Writes `seed` into a new pool (decision C6; KuraFS 6M-2: the one way a development or test
+/// pool gets accounts): the volume `service/accountd` (`0/0/0o700`,
 /// as `kurafsd` makes a storage volume) with `passwd`, `group`, `hashes` and an empty
 /// `retired`, each `0/0/0o600`; and `passwd`, `group` and `console.conf` in the `etc` volume,
 /// each `0/0/0o644`.
@@ -1133,6 +1139,50 @@ fn write_seed<D: Disk>(pool: &mut Pool<D>, seed: &Seed, now_ns: u64) -> Result<(
         pool.write(vol, obj, 0, data, now_ns)
             .map_err(|e| format!("{at}/{name}: {e:?}"))?;
     }
+    Ok(())
+}
+
+/// The four files of `accountd`'s record in its storage ([`write_seed`]).
+const RECORD_FILES: [&str; 4] = ["passwd", "group", "hashes", "retired"];
+
+/// Removes `accountd`'s record from the pool of the disposable boot disk at `path` (KuraFS
+/// 6M-2, the `normal-noaccounts` boot): the four files of `service/accountd` that are there go,
+/// in one commit; the volume, `/etc` and everything else stay. Only for a disk under one of
+/// the test boots' folders of `root` (`crate::boot_parent` of each guest: `target/sumi/boots/`,
+/// `target/arm-boots/`, compared by whole path components, so `target/sumi/boots-x` is no
+/// test boot's), with no `..`: any other path, the run disk included, is refused before it is
+/// opened.
+pub(crate) fn remove_account_record(root: &Path, path: &Path) -> Result<(), String> {
+    let inside = [crate::guest::Guest::X86, crate::guest::Guest::Arm]
+        .into_iter()
+        .any(|guest| path.starts_with(root.join(crate::boot_parent(guest))));
+    if !inside
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "{}: an account record is removed only from a test boot's disk",
+            path.display()
+        ));
+    }
+    let mut pool = open_pool(path, Mode::ReadWrite)?;
+    let fail = |what: &str, e: &dyn std::fmt::Debug| format!("{}: {what}: {e:?}", path.display());
+    let storage = pool
+        .volume(ACCOUNTD_STORAGE)
+        .map_err(|e| fail(ACCOUNTD_STORAGE, &e))?
+        .ok_or_else(|| fail(ACCOUNTD_STORAGE, &"missing"))?;
+    let now = now_ns();
+    for name in RECORD_FILES {
+        let there = pool
+            .lookup(storage, ROOT_OBJ, name.as_bytes())
+            .map_err(|e| fail(name, &e))?;
+        if there.is_some() {
+            pool.unlink(storage, ROOT_OBJ, name.as_bytes(), now)
+                .map_err(|e| fail(name, &e))?;
+        }
+    }
+    pool.commit(now).map_err(|e| fail("commit", &e))?;
     Ok(())
 }
 
@@ -1733,6 +1783,51 @@ mod tests {
             assert_eq!((got.1, got.2, got.3), (0, 0, 0o644), "{name}");
         }
         std::fs::remove_file(&p).unwrap();
+    }
+
+    /// KuraFS 6M-2, the `normal-noaccounts` boot: removing the account record from a test
+    /// boot's disk leaves `service/accountd` empty and everything else (the public copies,
+    /// `console.conf`) as it was, in a clean pool; any disk outside the test boots' folders,
+    /// the run disk included, is refused before it is opened, its bytes unchanged.
+    #[test]
+    fn the_account_record_is_removed_only_from_a_test_boot_s_disk() {
+        let root = temp("record-root");
+        let _ = std::fs::remove_dir_all(&root);
+        let seed = test_seed();
+        for dir in ["target/sumi/boots/one", "target/arm-boots/two"] {
+            let disk = root.join(dir).join("disk.img");
+            make_image(&disk, 40 << 20, true, 1_000_000_000, &seed).unwrap();
+            remove_account_record(&root, &disk).unwrap();
+            assert!(check_image(&disk).unwrap().is_clean(), "{dir}");
+            let mut pool = open_pool(&disk, Mode::ReadOnly).unwrap();
+            let storage = pool.volume("service/accountd").unwrap().unwrap();
+            for name in ["passwd", "group", "hashes", "retired"] {
+                let found = pool.lookup(storage, sumi_kurafs::ROOT_OBJ, name.as_bytes());
+                assert_eq!(found.unwrap(), None, "{dir}: {name}");
+            }
+            assert!(file(&mut pool, "etc", "passwd").0 == seed.accounts.passwd.as_bytes());
+            assert!(file(&mut pool, "etc", "console.conf").0 == seed.console_conf);
+            drop(pool);
+            // Again: nothing left to remove is no error.
+            remove_account_record(&root, &disk).unwrap();
+        }
+        for dir in [
+            "run",
+            "target/sumi/boots/../../../run",
+            "target/sumi",
+            "target/sumi/boots-x/one",
+            "target/arm-boots2/one",
+            "elsewhere",
+        ] {
+            let disk = root.join(dir).join("disk.img");
+            std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+            make_image(&disk, 40 << 20, true, 1_000_000_000, &seed).unwrap();
+            let before = std::fs::read(&disk).unwrap();
+            let e = remove_account_record(&root, &disk).unwrap_err();
+            assert!(e.contains("only from a test boot's disk"), "{dir}: {e}");
+            assert!(std::fs::read(&disk).unwrap() == before, "{dir}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     use crate::image::SysFile;

@@ -1,7 +1,8 @@
 //! The accounts files (consoles spec §16.2): `etc/passwd` (`name:uid:gid:full name:home:shell`)
-//! and `etc/group` (`name:gid:member,member`), readable by anyone under `/boot`, and the hash
-//! file (`name:phc`), `accountd`'s private file, and since phase 10 stage 3 the retired numbers
-//! (`retired`, one per line), which `accountd` keeps in its storage beside the other three. One
+//! and `etc/group` (`name:gid:member,member`), readable by anyone as the pool's `/etc` copies
+//! (never under `/boot` since KuraFS 6M-2), and the hash file (`name:phc`), `accountd`'s
+//! private file, and since phase 10 stage 3 the retired numbers (`retired`, one per line),
+//! which `accountd` keeps in its storage beside the other three. One
 //! record per line; blank lines and lines starting with `#` are skipped. A file that breaks a
 //! rule is refused whole, with the number of the first line that breaks it ([`Line`]).
 //!

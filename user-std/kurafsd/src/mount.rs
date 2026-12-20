@@ -28,8 +28,6 @@ const SECOND: u64 = 1_000_000_000;
 const BLK_WAIT_NS: u64 = 5 * SECOND;
 /// How long the wall clock may take to appear (as `ramfsd`).
 const RTC_WAIT_NS: u64 = 2 * SECOND;
-/// The account files on `/boot`, read when the `etc` volume does not hold one.
-const BOOT_ETC: &str = "/boot/etc";
 /// `privd`'s policy: its `kura.maintenance` rule names who gets Damage alerts.
 const POLICY: &str = "/boot/etc/policy.conf";
 /// Where a new home's start files come from, and the ones it copies.
@@ -259,11 +257,10 @@ pub fn homes(fs: &mut Fs<PoolDisk>, log: Handle) -> Result<(Vec<SkelEntry>, usiz
     Ok((skel, made))
 }
 
-/// The account file `name` of the `etc` volume (`accountd`'s public copy), else `/boot/etc`'s;
-/// empty if neither is there.
+/// The account file `name` of the `etc` volume (`accountd`'s public copy), empty if it is not
+/// there. Never `/boot`'s: no boot module holds account files (KuraFS 6M-2, invariant K-R6).
 fn etc_text(fs: &mut Fs<PoolDisk>, name: &str) -> String {
     pool_file(fs, "etc", &[name])
-        .or_else(|| std::fs::read(format!("{BOOT_ETC}/{name}")).ok())
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default()
 }

@@ -4092,6 +4092,276 @@ Not changed: the `put_manifest` test helper is now one copy per crate
 helpers are not visible to another crate's tests; `kurafsd`'s rescue tests
 use its system tests' copy.
 
+### 6M-2 · Retire the seed path (2026-12-20)
+
+Recovery spec "Retire seed_of…" and "First boot"; invariant K-R6 (new), A1
+and the K-R3 note (amended). The first half of the checklist item "Replace
+`seed_of` credential dependency…": the console creation, interrupted setup
+and fresh-install parts are 6M-3's.
+
+No boot module or ESP holds account files or hashes, on either
+architecture, the rescue set included. `image::made_files` (only the
+accounts) and `boot_module`'s `made` parameter are gone; `ramdisk_for`
+keeps `made` for the installation pin alone. xtask makes each image's
+accounts for its source on the Mac (`accounts::files_for`, formerly
+`ramdisk_files`; `source` and ruling K10 unchanged) and keeps them in its
+memory as the image's seed (`image_of` takes them; `Image::seed`), with the
+boot module's `console.conf` (`console_conf_of`); `make_image`/`write_seed`
+write them straight into each new pool xtask makes, as before. `seed_of` is
+deleted; `normal_seed` (`kura-image`) reads `conf/accounts.local` of its
+root directly. `Image::shutdown_test` keeps its seed; the AArch64 launch
+computes the accounts beside `arm_files`, and its boot check builds a
+root-alone seed directly. A fail-closed guard, `check_no_accounts`, refuses
+an entry `etc/passwd` or `etc/group`, anything under `private/` (the folder
+included), any entry whose bytes hold a whole Argon2 PHC string
+(`holds_a_hash`: `$argon2id$`, `$argon2i$` or `$argon2d$`, a version
+`v=<digits>$` or none (the old form), one or more comma-separated
+`name=value` parameters (`m`, `t`, `p`, `keyid`, `data`), a salt and a hash
+in base 64; review round 1 narrowed it from any `$argon2`, so a hashing
+program in a boot module, once 6M-3 puts one there, passes, and round 2
+widened the parameters and the old form), or an archive that does not
+read; it runs on what `ramdisk_for` packs (either architecture), in
+`Image::shutdown_test`, in `assemble` before anything is written, and in
+`write_initrd`, the one writer of every ESP's ramdisk (`assemble`, the
+AArch64 boot check, launch and kernel-test boots in `arm_boot.rs` and
+`gpu/check.rs`): it writes a new file of its own at mode 0600 in the same
+folder and renames it over the old one, so the ramdisk is never a part
+(review round 2), and touches nothing when refused.
+(Before adding the byte scan, the built `user-std`, `user`, Fude, C and
+kibi binaries of the main checkout were scanned: only `accountd`, which
+lives in `sys`, holds `$argon2`.)
+
+On Sumi `accountd` starts only from its storage's record
+(`store::start`, host-tested; `load` is now a test view of it): none of
+the four files, after the start's recovery, is `StartError::NoRecord`, exit
+6 with `no account record in /var/private/accountd: not a first boot`
+(`store::start_failure`, `NO_RECORD_EXIT`), so `restart = always` restarts
+it until `init` gives up and starts the recovery console for missing
+accounts (6J-5, owner ruling Q5); part of a record is exit 5. No
+`private:hashes`, no `/boot` read (`load_boot` and `read_private` removed);
+without the `storage` handle it exits 1, and the handle is a plain
+`Handle` in the server (review round 1). `grants = private` left the three
+system configurations (`user/conf/services-system.conf`,
+`user/testconf/login-system.conf`, `user/testconf/desktop-system.conf`).
+`kurafsd` reads homes and alert administrators from the pool's `etc` only
+(`etc_text`), and Fude reads `passwd` and `group` from `/etc` only (brush
+patch 22; 6M-2 choice 15).
+
+Guest check, written but **not run, queued for a guest run**: the boot
+`normal-noaccounts` (`NORMAL_NOACCOUNTS_BOOT`, `normal_noaccounts_fail_on`,
+`no_accounts_boot_check`): the shipped image on its `boot_files` disk with
+the record's four files removed (`kura::remove_account_record`, which
+refuses any disk outside each guest's `boot_parent`, `target/sumi/boots/`
+and `target/arm-boots/`, compared by whole components, or a path with `..`);
+it waits for the pool, `accountd`'s no-record line, `boot: rescue
+(AccountsMissing)`, the teardown, the switch in place and `boot: rescue for
+AccountsMissing, access `. It runs through `qemu::run_until_tolerating`
+with one ending tolerated, `qemu::Tolerated { parent: "init", name:
+"accountd", cause: "exited with 6" }`: `init`'s lines `accountd crashed
+(exited with 6)…` and exactly `gave up on accountd`
+(`qemu::ends_a_tolerated`) pass the global `" crashed ("` and `"gave up on
+"` entries, which stay for everything else (review round 1, D1: round 0's
+list kept `" crashed ("` and would have failed at `accountd`'s first exit;
+round 2 narrowed it from any crash of `accountd` under any tag to that
+exit under `init`'s). The rescue line does not fail it either, while
+`accountd` crashing any other way (`killed by 14`, `exited with 5`), the
+same lines under another tag, another service's crash or give-up,
+`accountd … (from storage)`, `from /boot`, the "restart holding Shift"
+line, a rescue for Blank and every other normal-boot failure do.
+Every other boot's lines are unchanged (the same record, written directly:
+`accountd  … (from storage)`); `verifytest`'s "hashes hidden" step is kept.
+
+Tests: xtask `image::tests::no_ramdisk_holds_accounts` (every ramdisk but
+the graphical one, which needs Suzuri and runs the same check at every
+build, on both architectures, local or not),
+`check_no_accounts_refuses_each_kind`,
+`check_no_accounts_refuses_an_unreadable_archive`,
+`the_hash_scan_takes_only_whole_hashes`,
+`write_initrd_writes_owner_only_and_refuses_accounts` (round 2: by rename,
+a stale temporary replaced, the same file when refused),
+`every_ramdisk_is_listed_once`,
+`shutdown_test_refuses_accounts`,
+`assemble_refuses_accounts_before_writing`,
+`the_seed_comes_from_the_source_not_the_ramdisk` (replaces
+`the_seed_is_the_images_files`), `shutdown_test_keeps_the_seed`,
+`normal_seed_reads_the_owner_file_of_its_root` (a fixture root, never the
+checkout's `conf/`), the pressure test's no-account assertions
+(`the_pressure_image_s_client_reaches_sys_under_the_pin`),
+`the_ramdisk_holds_the_accounts_files` removed;
+`kura::tests::the_account_record_is_removed_only_from_a_test_boot_s_disk`;
+`tests::the_no_accounts_boot_goes_to_rescue_for_missing_accounts` (the
+script, its order and fail-on lines, the line tied to `accountd`'s source,
+and replays through `qemu::replay_tolerating` on both guests: a log with
+five `accountd crashed (exited with 6)` lines, `gave up on accountd` and
+`init`'s rescue lines passes; the same log with another service's crash or
+give-up, `gave up on accountd2`, `gave up on xaccountd`, `xaccountd
+crashed (…`, `accountd2 crashed (…`, `accountd` killed or exiting with
+another code, its lines under `logind`'s tag or with no tag, a start from
+storage or a rescue for Blank fails);
+`qemu::tests::run_until_tolerating_passes_only_the_tolerated_ending` (the
+real run path, a `sh` printing the lines: the tolerated crash passes,
+`killed by 14` fails); accounts tests moved to `files_for`;
+brush `users_reads_etc_first`; accountd
+`store::tests::start_without_a_record_is_no_record`,
+`start_with_a_marker_finishes_then_reads`,
+`a_partial_record_is_an_io_error`; sumi-config `accountd_is_configured` (no
+grant; no shipped node holds `private`). Every test account is generated
+(`carol`, root alone, the committed fixture); no test reads
+`conf/accounts.local`. Round 0: 22 mutants, run in a `git checkout-index`
+copy with its own target directory, all fail them: the guard skipping the
+packer, `private/` files, the `private` folder, `etc/group` or the hash
+scan, `assemble` skipping it (6); `image_of` ignoring its accounts,
+`console_conf_of` reading another path, `shutdown_test` re-seeding root
+alone, `normal_seed` seeding root alone, `files_for` ignoring the owner's
+file (5); `store::start` taking no record for an empty one or part of a
+record for none, exit 5 for no record, strays kept (4); the record removal
+leaving `hashes`, taking `..` paths or any disk under `target/sumi` (3); the
+no-accounts boot failing on the give-up or not waiting for the no-record
+line, `accountd`'s line drifting from the script (3); `grants = private`
+back in the shipped second stage (1). (In the copy, which is no Git
+checkout, `image::tests::build_info_has_a_short_commit_and_a_date` fails on
+every run, mutant or not; it passes in the worktree.) Review round 1:
+21 more, in a fresh copy, all fail them: the no-accounts boot ignoring
+the tolerated list, matching `accountd`'s crash line anywhere in a message
+or its give-up line by prefix, not tolerating the give-up, or dropping the
+global crash or give-up entry (6); the hash scan taking any variant, no hash
+field, the `$argon2` mark alone, empty digits, or no `p=` (5);
+`write_initrd` skipping the check, writing mode 0644, or removing the old
+file before checking (3); `shutdown_test` skipping its check, an unreadable
+archive passing (2); the record removal's guard comparing strings or knowing
+only the x86 folder (2); Fude reading `/boot/etc/passwd` again or never
+falling back at all (2); `grants = private` back in the desktop second stage
+(1). Review round 2: 18 more, in a fresh copy, all fail them: the tolerated
+ending not checking the tag, the cause, or the `)` after it, taking an
+untagged line, `run_until_tolerating` handing on no list, the cause widened
+to any exit (6); `write_initrd` writing in place, a temporary not 0600, a
+stale temporary kept, the check after a temporary is made, the temporary
+left behind (5); the hash scan requiring `v=`, taking one parameter only,
+values of digits only, no `+` or `/` in salt and hash, the first mark only,
+an empty parameter value (6); `EVERY_RAMDISK` listing a ramdisk twice (1).
+Not reached by host tests: the build glue that needs the kernel and guest
+toolchains (`compile_with`, `arm_contents`, `ArmImages::compile_adding` and
+the AArch64 launch passing their account source, and the AArch64 calls of
+`write_initrd`), `accountd`'s `program.rs` (Sumi only; its decision is
+`store::start`'s), and `kurafsd`'s `etc_text` (guest only): the guest `cargo
+check` covers them, and a wrong source shows as other accounts, never as
+accounts in a boot module. Commands: `cargo test -p xtask` (one known
+failure, `kura::tests::sync_retries_when_full`, failing at faa94e08 too),
+`cargo test -p sumi-config`, `cargo test --manifest-path user-std/Cargo.toml
+-p accountd` and `-p kurafsd`, clippy on xtask (no new warning), rustfmt on
+the changed lines, the guest `cargo check` of `accountd`, `kurafsd`,
+`checker` and `verifytest`, `cargo +1.98 test -p brush-core --lib sumi_etc`,
+`cargo +1.98 clippy -p brush-core --all-targets -- -A
+clippy::too_long_first_doc_paragraph` (clean) and the guest `cargo check` of
+`brush-core` and `brush-builtins`. **No guest boot of this candidate has
+run:** the whole boot suite is owed on both architectures,
+`normal-noaccounts` included, and with it the first `check_no_accounts` scan
+of real built programs.
+
+### Owner workflow change (6M-2)
+
+- **Today:** the owner makes or recreates the run disk with `cargo xtask
+  kura-image --fresh` (`--arch aarch64` for ARM) and copies
+  `target/sumi/kura.img` to `run/disk.img`; `cargo xtask run`, `build`,
+  `screenshot` and `desktop --login` read `conf/accounts.local` as before.
+- **Instead:** the same commands, unchanged. `kura-image`, `desktop
+  --login`, `screenshot` and the AArch64 build disk write the owner's
+  accounts straight into the new pool; `run` and `build` still read and
+  check the file (6M-2 choice 11, unseen) but put nothing of it in the boot
+  module or on the ESP. One visible difference: a run disk whose account
+  record is lost goes to the recovery console ("account records cannot be
+  read") instead of silently getting the image's accounts back.
+- **Why:** the recovery spec forbids account seeds or hashes in any ESP or
+  boot module, and forbids treating a missing account database as a first
+  boot. No step of the owner's changes. Build files written before 6M-2
+  (the shared ESPs under `target/sumi/`, until the next build replaces
+  them, and old test boot folders) still hold the hashes of their time;
+  xtask deletes none of them (6M-2 choice 13, unseen).
+
+### Rulings the owner has not yet seen (6M-2)
+
+Made while designing 6M-2. The owner was not asked about 6M-2; these
+choices rest on the owner's standing instruction, "use the defaults for
+anything not answered", and the coordinator, who approved the design note
+with every choice at its default, was told the owner's commands stay the
+same. Choices 1–14 were in that design note; 15 and 16 came from review
+round 1 and 17 from review round 2, and were not in the note the
+coordinator approved. Each is in the code and the tests, and each can
+change:
+
+1. **The seed is built in memory at compile time from the image's account
+   source, never from the boot module;** the names `Seed`, `write_seed`,
+   `normal_seed` and `root_seed` stay, `seed_of` goes. Every command reads
+   and refuses exactly as before, and the diff stays small in `kura.rs` and
+   `main.rs`, which 6K-1 also touches; a rename can come in a clean-up wave.
+2. **`console.conf` still travels in the boot module and is read back out of
+   it** (`console_conf_of`): it is configuration, not credential data, and a
+   new disk's `/etc/console.conf` stays byte for byte the image's (its
+   resolved time zone).
+3. **`made_files` and `boot_module`'s `made` parameter are removed:**
+   accounts were their only content, and a parameter left empty invites
+   putting them back.
+4. **`accountd` exits 6 on a storage with no record, 1 without the storage
+   handle; no fallback anywhere:** the spec's "Remove the empty-storage
+   fallback" and "Never … treat a missing existing database as first boot";
+   the rescue after the give-up exists already (6J-5, Q5).
+5. **`grants = private` leaves the configurations, but `Grant::Private`
+   stays** in sumi-config, `init`, `supervise` and `sumi-bootfs`, unused: a
+   small blast radius, and a general mechanism a later service secret may
+   use. A1 says no shipped node holds it.
+6. **`kurafsd`'s `/boot/etc` fallback is removed:** nothing provides `/boot`
+   accounts any more, and a live reader would invite them back; every pool
+   xtask makes has `etc/passwd` and `etc/group`.
+7. **The fail-closed guard runs where boot modules are packed and written**
+   (`ramdisk_for`, `assemble`, `Image::shutdown_test`, the AArch64 launch
+   and boot check): the kernel-dependent build glue has no host test (the
+   6M-1b lesson), so the build itself refuses.
+8. **The ESP's ramdisk stays mode 0600 and the AArch64 folders 0700,** only
+   their comments change: defence in depth costs nothing.
+9. **`normal-noaccounts` is written and queued, not run;** its record is
+   removed by a host helper that refuses any disk outside the test boots'
+   folders. The plan asks to "Test … missing live accounts"; 6M-1b set the
+   precedent for queued guest checks.
+10. **`verifytest`'s "hashes hidden" step stays:** a regression guard for A1.
+11. **`run` and `build` still read and check `conf/accounts.local`** (the
+    graphical `run` still needs a non-empty one), though they make no disk:
+    the owner's commands stay as they are. The alternative is to skip the
+    read for commands that make no disk.
+12. **Part of a record (one of the four files but not all) is exit 5, not
+    "no record":** damage, not absence. (`passwd` missing beside the others
+    was "no record" before 6M-2, when a fallback followed; with none, the
+    stricter reading is the safe one.)
+13. **Old build files that still hold hashes are not deleted
+    automatically:** xtask never deletes the owner's files; the report says
+    so.
+14. **xtask writes no completion evidence in 6M-2:** 6M-3 defines it and
+    must make `write_seed` write it too; the recreation of every pool at the
+    Stage 6 merge (6L-1) means no pool is left without it.
+15. **Fude's `/boot/etc` fallback for `passwd` and `group` is removed (brush
+    patch 22), the one for `console.conf` kept** (review round 1): the same
+    reason as choice 6; `console.conf` is configuration and still in the
+    boot module. In the recovery console, whose view has `/pool/etc` and no
+    `/etc`, Fude knows no account or group by name and shows ids as
+    numbers, as it already did once the boot module held no `passwd`. The
+    alternative, keeping the dead fallback, would read accounts from `/boot`
+    again the day a boot module held them.
+16. **The no-accounts boot tolerates one ending of `accountd`, not a service
+    list** (review rounds 1 and 2): `qemu::run_until_tolerating` passes
+    `init`'s `accountd crashed (exited with 6)…` and exactly `gave up on
+    accountd`, and keeps the global crash and give-up entries for everything
+    else, so `accountd` crashing another way, and a service that falls over
+    because `accountd` is gone, still fail the boot. If the first guest run
+    shows such a dependant (for example a login service that exits without
+    `/svc/accounts`), it is a finding, not a list to widen silently.
+17. **The owner's persistent run disk made by `kura-image` is a development
+    pool that xtask provisions until 6M-3** (review round 2): the recovery
+    spec lets development fixtures inject isolated accounts directly into
+    disposable pools, and the run disk is kept, not disposable; but no
+    console provisioning exists before 6M-3, so without this the owner's
+    disk would have no account at all. 6M-3's fresh-install state and
+    console creation replace it; the owner recreates the disk at the Stage
+    6 merge anyway (6L-1).
+
 ## 6N · Qualification and closeout · R07, C01–C06, all rows
 
 - [ ] Audit the matrix against implemented test names and candidate identity.

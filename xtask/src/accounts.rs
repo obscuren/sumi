@@ -1,16 +1,19 @@
 //! The first accounts (consoles spec §16.3; plan 7d Task 2, ruling K10): xtask hashes the
-//! passwords on the Mac and writes the accounts files into the ramdisk: `etc/passwd` and
-//! `etc/group` under `/boot` for anyone, and the hash file as `accountd`'s private file
-//! (`private/accountd/hashes`, never served under `/boot`).
+//! passwords on the Mac and makes the accounts files, `passwd`, `group` and the hash file
+//! (`name:phc`). Since KuraFS 6M-2 they go into no image: no boot module or ESP holds account
+//! files or hashes (invariant K-R6). The image keeps them in xtask's memory
+//! (`image::Image::seed`), and each new disposable pool it boots with gets them directly
+//! (`kura::make_image`): `accountd`'s record in its storage `service/accountd`, and the public
+//! copies in `etc`.
 //!
 //! The accounts come from a host file, one user per line,
 //! `name:uid:gid:full name:shell:groups:password` (groups comma-separated; the password is the
 //! rest of the line, any characters; home is `/home/<name>`; blank lines and `#` comments
 //! skipped):
 //! - `conf/accounts.local` (the owner's, git-ignored) for the normal image that `cargo xtask
-//!   build`, `run` and `screenshot` make; without it the image has root alone and xtask says
-//!   `no conf/accounts.local; nobody can log in`. Interactive `desktop --login`
-//!   requires this file and at least one configured account.
+//!   build`, `run` and `screenshot` make, and for `cargo xtask kura-image`'s disk; without it
+//!   the image has root alone and xtask says `no conf/accounts.local; nobody can log in`.
+//!   Interactive `desktop --login` requires this file and at least one configured account.
 //! - `user/testconf/accounts` (committed: the test users, never in a normal image) for the
 //!   login boot and automated desktop checks.
 //! - Nothing for every other image `cargo xtask test` makes: root alone. **`cargo xtask test`
@@ -39,8 +42,6 @@ use crate::image::Ramdisk;
 pub const LOCAL: &str = "conf/accounts.local";
 /// The test users.
 pub const TEST: &str = "user/testconf/accounts";
-/// Where the hash file goes in the ramdisk.
-pub const HASHES: &str = "private/accountd/hashes";
 /// The `admin` group's gid.
 const ADMIN_GID: u32 = 10;
 /// The first gid of the groups the accounts file names besides `admin` and the users' own.
@@ -188,6 +189,7 @@ pub fn read(path: &Path) -> Result<Vec<Account>, String> {
 }
 
 /// The three files' text.
+#[derive(Clone)]
 pub struct Files {
     pub passwd: String,
     pub group: String,
@@ -311,8 +313,10 @@ fn os_salt() -> [u8; SALT_LEN] {
     salt
 }
 
-/// The ramdisk files of `source`'s accounts: `(ramdisk path, contents)`.
-pub fn ramdisk_files(root: &Path, source: Source) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+/// The accounts files of `source`'s accounts, each password hashed with a fresh salt
+/// ([`files`]), for xtask to write directly into a new disposable pool (KuraFS 6M-2), never
+/// into an image.
+pub fn files_for(root: &Path, source: Source) -> Result<Files, String> {
     let accounts = match source {
         Source::RootOnly => Vec::new(),
         Source::GraphicalOwner => {
@@ -347,12 +351,7 @@ pub fn ramdisk_files(root: &Path, source: Source) -> Result<Vec<(&'static str, V
             }
         }
     };
-    let files = files(&accounts, os_salt)?;
-    Ok(vec![
-        ("etc/passwd", files.passwd.into_bytes()),
-        ("etc/group", files.group.into_bytes()),
-        (HASHES, files.hashes.into_bytes()),
-    ])
+    files(&accounts, os_salt)
 }
 
 #[cfg(test)]
@@ -462,13 +461,9 @@ mod tests {
             assert!(!public.contains("$argon2"));
         }
         assert!(f.hashes.contains(&hash));
-        let paths: Vec<&str> = ramdisk_files(Path::new("/nonexistent"), Source::RootOnly)
-            .unwrap()
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect();
-        assert_eq!(paths, ["etc/passwd", "etc/group", HASHES]);
-        assert!(HASHES.starts_with("private/accountd/"));
+        // Root alone reads no file at all.
+        let root_only = files_for(Path::new("/nonexistent"), Source::RootOnly).unwrap();
+        assert_eq!(root_only.hashes, "root:\n");
         // Errors name the line and the rule, never the password.
         let err = parse("x", &format!("jeff:1000:1000:J:/s::{PASSWORD}\nbad\n")).unwrap_err();
         assert_eq!(err, "x: line 2: not seven fields");
@@ -487,12 +482,8 @@ mod tests {
         fs::rename(&fixture.0, &owner).unwrap();
         // No test file exists. Verify a local password and group membership.
         let make = |interactive| {
-            let entries = ramdisk_files(root, source(Ramdisk::Graphical, interactive)).unwrap();
-            let text = |path| {
-                let (_, data) = entries.iter().find(|(p, _)| *p == path).unwrap();
-                std::str::from_utf8(data).unwrap()
-            };
-            Accounts::load(text("etc/passwd"), text("etc/group"), text(HASHES)).unwrap()
+            let f = files_for(root, source(Ramdisk::Graphical, interactive)).unwrap();
+            Accounts::load(&f.passwd, &f.group, &f.hashes).unwrap()
         };
         let local = make(true);
         assert!(sumi_accounts::verify(
@@ -523,7 +514,7 @@ mod tests {
         fs::write(&test, include_str!("../../user/testconf/accounts")).unwrap();
         let owner = root.join(LOCAL);
         fs::create_dir_all(owner.parent().unwrap()).unwrap();
-        let seed = || ramdisk_files(root, source(Ramdisk::Graphical, true));
+        let seed = || files_for(root, source(Ramdisk::Graphical, true)).map(|_| ());
         assert!(seed().is_err());
         fs::rename(&fixture.0, &owner).unwrap();
         assert!(seed().is_err());

@@ -8,7 +8,7 @@
 //! commit holds all five files), each `NAME.new` is renamed over `NAME`, and the marker is
 //! removed. A commit may fall between any two steps (`kurafsd`'s timer), so:
 //!
-//! **At start** ([`load`]): with the marker there, every `NAME.new` there is the new record's
+//! **At start** ([`start`]): with the marker there, every `NAME.new` there is the new record's
 //! (they were all written before the marker was made): each is renamed over `NAME` (the ones
 //! renamed already are not there), then the marker is removed. Without it, any `NAME.new` is a
 //! stray of a change cut before its marker, and is removed: the four `NAME` are the last record
@@ -16,7 +16,7 @@
 //!
 //! **A failed save** (ruling R76; [`SaveError`]): one that fails before its marker removes its
 //! `.new` files, and the last record saved stays the one read; one that fails at or after its
-//! marker leaves the disk holding the old record or the new one, and only [`load`] knows which,
+//! marker leaves the disk holding the old record or the new one, and only [`start`] knows which,
 //! so `accountd` exits and starts again. A save that finds a marker an earlier one left finishes
 //! that record first.
 //!
@@ -83,7 +83,7 @@ fn write_file(path: &Path, text: &[u8], mode: u32) -> io::Result<()> {
 }
 
 /// The text of `path`, read into one buffer of its size that is zeroed when it goes (it may be
-/// the hash file: no copy of it is left in freed memory, as `accountd`'s read of `/boot`'s).
+/// the hash file: no copy of it is left in freed memory).
 fn read_file(path: &Path) -> io::Result<Zeroizing<String>> {
     let mut file = File::open(path)?;
     let len = usize::try_from(file.metadata()?.len()).unwrap_or(0);
@@ -121,10 +121,10 @@ fn no_fault(_: Step) -> io::Result<()> {
 #[derive(Debug)]
 pub enum SaveError {
     /// Before the marker was made: no `NAME.new` is left (as far as they could be removed),
-    /// and [`load`] reads the last record saved. `accountd` may go back to it and carry on.
+    /// and [`start`] reads the last record saved. `accountd` may go back to it and carry on.
     BeforeMarker(io::Error),
-    /// At or after making the marker (or finishing a marker an earlier save left): [`load`]
-    /// reads the last record saved or this one. Only a new start ([`load`]) knows which.
+    /// At or after making the marker (or finishing a marker an earlier save left): [`start`]
+    /// reads the last record saved or this one. Only a new start ([`start`]) knows which.
     AfterMarker(io::Error),
 }
 
@@ -240,25 +240,72 @@ pub(crate) fn save_with(
     finish_with(dir, fault).map_err(SaveError::AfterMarker)
 }
 
-/// The record in `dir` after the start's recovery (see the module docs): `None` if there is
-/// none (no `passwd`: a pool made before phase 10 stage 3's seed, or one in RAM).
+/// The record in `dir` after the start's recovery (see the module docs), as [`start`] reads it:
+/// `None` if there is none. The host tests' view of [`start`].
+#[cfg(test)]
 pub fn load(dir: &Path) -> io::Result<Option<Texts>> {
-    if present(&dir.join(MARKER))? {
-        finish_with(dir, &no_fault)?;
+    match start(dir) {
+        Ok(texts) => Ok(Some(texts)),
+        Err(StartError::NoRecord) => Ok(None),
+        Err(StartError::Io(e)) => Err(e),
+    }
+}
+
+/// Why there is no record to start from ([`start`]).
+#[derive(Debug)]
+pub enum StartError {
+    /// None of the four storage files is there, after the start's recovery: the storage holds
+    /// no record. `accountd` makes, restores or imports none (KuraFS 6M-2, invariant K-R6):
+    /// an existing system with no account record is never a first boot (recovery spec, "First
+    /// boot").
+    NoRecord,
+    /// The storage could not be read, or holds part of a record (one of the four files but
+    /// not all): damage, not absence.
+    Io(io::Error),
+}
+
+/// The record `accountd` starts from (KuraFS 6M-2): the start's recovery (module docs), then
+/// the four files.
+/// [`StartError::NoRecord`] only when none of them is there; any one of them missing beside
+/// the others is [`StartError::Io`] (`NotFound`), as is any other failure.
+pub fn start(dir: &Path) -> Result<Texts, StartError> {
+    if present(&dir.join(MARKER)).map_err(StartError::Io)? {
+        finish_with(dir, &no_fault).map_err(StartError::Io)?;
     } else {
-        remove_strays(dir)?;
+        remove_strays(dir).map_err(StartError::Io)?;
     }
-    if !present(&dir.join(FILES[0]))? {
-        return Ok(None);
+    let mut any = false;
+    for name in FILES {
+        any |= present(&dir.join(name)).map_err(StartError::Io)?;
     }
-    let text = |name: &str| read_file(&dir.join(name));
-    Ok(Some(Record {
+    if !any {
+        return Err(StartError::NoRecord);
+    }
+    let text = |name: &str| read_file(&dir.join(name)).map_err(StartError::Io);
+    Ok(Record {
         passwd: text("passwd")?.to_string(),
         group: text("group")?.to_string(),
         hashes: text("hashes")?,
         retired: text("retired")?.to_string(),
-    }))
+    })
 }
+
+/// `accountd`'s exit code for a start without a record, and the line it logs (KuraFS 6M-2): 6
+/// for no record at all (`restart = always` starts it again until its supervisor gives up,
+/// and `init` then starts the recovery console for missing accounts: invariant K-R3), 5 for a
+/// storage it cannot read or a part of a record.
+pub fn start_failure(e: &StartError) -> (u8, String) {
+    match e {
+        StartError::NoRecord => (
+            NO_RECORD_EXIT,
+            format!("no account record in {STORAGE}: not a first boot"),
+        ),
+        StartError::Io(e) => (5, format!("cannot read the record in {STORAGE}: {e}")),
+    }
+}
+
+/// The exit code of a start whose storage holds no record ([`start_failure`]).
+pub const NO_RECORD_EXIT: u8 = 6;
 
 /// Writes the public copies of `record` into `etc` (`passwd`, `group`; C4 step 6), truncated
 /// (made `0o644` if they are not there). No sync: written again at every start.
@@ -310,6 +357,60 @@ mod tests {
     }
 
     const SAVED: [&str; 4] = ["group", "hashes", "passwd", "retired"];
+
+    /// KuraFS 6M-2: an empty storage, or one with only the strays of a change cut before its
+    /// marker, holds no record, and `accountd` makes none: exit 6 with its line.
+    #[test]
+    fn start_without_a_record_is_no_record() {
+        let dir = temp("start-empty");
+        assert!(matches!(start(&dir), Err(StartError::NoRecord)));
+        // The record's names as a list of their own, not `FILES` (review round 1, minor 5).
+        for name in SAVED {
+            fs::write(dir.join(new_name(name)), b"stray").unwrap();
+        }
+        assert!(matches!(start(&dir), Err(StartError::NoRecord)));
+        assert!(names(&dir).is_empty(), "{:?}", names(&dir));
+        let (code, line) = start_failure(&StartError::NoRecord);
+        assert_eq!(code, 6);
+        assert_eq!(
+            line,
+            "no account record in /var/private/accountd: not a first boot"
+        );
+        let (code, line) = start_failure(&StartError::Io(io::Error::from(ErrorKind::NotFound)));
+        assert_eq!(code, 5);
+        assert!(line.starts_with("cannot read the record in /var/private/accountd: "));
+    }
+
+    /// A marker left behind is finished first, so a start reads the new record.
+    #[test]
+    fn start_with_a_marker_finishes_then_reads() {
+        let dir = temp("start-marker");
+        save(&dir, &record(1003)).unwrap();
+        write_new(&dir, &record(1004)).unwrap();
+        mark(&dir).unwrap();
+        assert_eq!(start(&dir).unwrap(), record(1004));
+        assert_eq!(names(&dir), SAVED);
+    }
+
+    /// Any one of the four files missing beside the others is damage, never "no record":
+    /// `accountd` exits 5 and makes nothing.
+    #[test]
+    fn a_partial_record_is_an_io_error() {
+        for gone in SAVED {
+            let dir = temp(&format!("start-partial-{gone}"));
+            save(&dir, &record(1003)).unwrap();
+            fs::remove_file(dir.join(gone)).unwrap();
+            match start(&dir) {
+                Err(StartError::Io(e)) => assert_eq!(e.kind(), ErrorKind::NotFound, "{gone}"),
+                other => panic!("{gone}: {other:?}"),
+            }
+            let mut left = names(&dir);
+            left.sort();
+            let mut want: Vec<&str> = SAVED.iter().copied().filter(|n| *n != gone).collect();
+            want.sort();
+            assert_eq!(left, want, "{gone}: nothing made");
+        }
+    }
 
     #[test]
     fn save_then_load_gives_the_record() {

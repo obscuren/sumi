@@ -24,7 +24,7 @@ use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, MsgInfo, PACKET_USER, Packet, SIG_PEER_CLOSED, SIG_SIGNALED, WAIT_FOREVER,
     bootstrap, clock_get, debug_format, debug_write, handle_close, port_create, port_queue,
-    port_wait, random_get, timer_create, timer_set, vmo_read, wait_async,
+    port_wait, random_get, timer_create, timer_set, wait_async,
 };
 
 use crate::store::{self, SaveError};
@@ -78,10 +78,6 @@ const WORKER_STACK: usize = 256 << 10;
 /// The nodes `init` publishes (`verify:/admin/accounts/verify`, `admin:/admin/accounts/admin`).
 const VERIFY_NODE: &str = "verify";
 const ADMIN_NODE: &str = "admin";
-/// The most bytes of the hash file read (4096 users, each well under 512 bytes).
-const HASHES_MAX: u64 = 2 << 20;
-/// How much of the hash file is read at once.
-const CHUNK: usize = 4096;
 /// The most packets taken without waiting after each one before the queued work is done.
 const DRAIN: usize = 64;
 
@@ -173,11 +169,12 @@ struct Accountd {
     /// Whether a wait on the timer is queued.
     watched: bool,
     accounts: Accounts,
-    /// The accounts' last record ([`Accountd::changed`]): with storage, the one saved there,
-    /// which a change that cannot be saved goes back to (phase 10 stage 3, decision C4).
+    /// The accounts' last record ([`Accountd::changed`]): the one saved in its storage, which
+    /// a change that cannot be saved goes back to (phase 10 stage 3, decision C4).
     record: Record,
-    /// Whether it has its own storage ([`store::STORAGE`]; phase 10 stage 3, decision C5).
-    storage: Option<Handle>,
+    /// Its own storage's handle ([`store::STORAGE`]; phase 10 stage 3, decision C5): always
+    /// there since KuraFS 6M-2, which removed the start without one.
+    storage: Handle,
     /// Why it must exit, as the line to log: the loop sends the replies made, logs it and
     /// exits with 5 (its storage's server gone, ruling R75; a save that failed at or after
     /// its marker, ruling R76; the last record not loading back).
@@ -242,7 +239,7 @@ impl Accountd {
         let _ = debug_format(self.log, args);
     }
 
-    /// The accounts changed: the record is rendered again and, with storage, saved by C4's
+    /// The accounts changed: the record is rendered again and saved in its storage by C4's
     /// sequence and its public copies written, before the change is answered (phase 10 stage
     /// 3). A save that fails is answered `IO` (ruling R76), and the change is undone at once
     /// (the accounts are loaded again from the last record saved), so no request answered
@@ -251,7 +248,7 @@ impl Accountd {
     ///   on;
     /// - at or after its marker, the disk holds the old record or the new one and only a start
     ///   knows which: `accountd` exits once the answer is sent, and `restart = always` loads
-    ///   whichever it is (`store::load`), so memory and disk agree again;
+    ///   whichever it is (`store::start`), so memory and disk agree again;
     /// - its storage's server gone (ruling R75): it is logged and `accountd` exits.
     ///
     /// A copy that cannot be written is logged (the record is saved, and the copies are
@@ -263,30 +260,28 @@ impl Accountd {
             return Err(IO);
         }
         let record = self.accounts.record();
-        if self.storage.is_some() {
-            if let Err(e) = store::save(Path::new(store::STORAGE), &record) {
-                // Every failure first: the change is not kept, not even until the exit.
-                self.undo();
-                match e {
-                    e if e.io().kind() == ErrorKind::BrokenPipe => {
-                        // Its server is gone (ruling R75).
-                        self.say(format_args!("cannot save the record: {e}"));
-                        self.storage_gone();
-                    }
-                    SaveError::AfterMarker(e) => {
-                        self.exit = Some(format!(
-                            "cannot save the record past its marker ({e}): exiting to start \
-                             again from what the storage holds"
-                        ));
-                    }
-                    SaveError::BeforeMarker(e) => {
-                        self.say(format_args!("cannot save the record: {e}"));
-                    }
+        if let Err(e) = store::save(Path::new(store::STORAGE), &record) {
+            // Every failure first: the change is not kept, not even until the exit.
+            self.undo();
+            match e {
+                e if e.io().kind() == ErrorKind::BrokenPipe => {
+                    // Its server is gone (ruling R75).
+                    self.say(format_args!("cannot save the record: {e}"));
+                    self.storage_gone();
                 }
-                return Err(IO);
+                SaveError::AfterMarker(e) => {
+                    self.exit = Some(format!(
+                        "cannot save the record past its marker ({e}): exiting to start again \
+                         from what the storage holds"
+                    ));
+                }
+                SaveError::BeforeMarker(e) => {
+                    self.say(format_args!("cannot save the record: {e}"));
+                }
             }
-            self.copies(&record);
+            return Err(IO);
         }
+        self.copies(&record);
         self.record = record;
         Ok(())
     }
@@ -462,7 +457,7 @@ impl Accountd {
         if user.uid != m.uid || sumi_accounts::system_account(m.uid) {
             return Err(denied());
         }
-        let storage = self.storage.ok_or(UNSUPPORTED)?;
+        let storage = self.storage;
         if self.exit.is_some() {
             return Err(IO);
         }
@@ -804,31 +799,6 @@ fn handle(a: &mut Accountd, server: &mut Server, packet: &Packet) {
     }
 }
 
-/// The hash file's text from its memory object: read in chunks until a read fails (past its
-/// end), trailing zeros (the page's rest) cut. Every buffer that held hash bytes is cleared
-/// when it goes (task 2 review M6): the chunk, and each smaller text the growing one leaves.
-fn read_private(vmo: Handle) -> Result<Zeroizing<String>, String> {
-    let mut text = Zeroizing::new(Vec::new());
-    let mut chunk = Zeroizing::new(vec![0u8; CHUNK]);
-    let mut at = 0u64;
-    while at < HASHES_MAX && vmo_read(vmo, at, &mut chunk).is_ok() {
-        if text.capacity() - text.len() < CHUNK {
-            let mut bigger = Zeroizing::new(Vec::with_capacity((text.len() * 2).max(4 * CHUNK)));
-            bigger.extend_from_slice(&text);
-            text = bigger;
-        }
-        text.extend_from_slice(&chunk);
-        at += CHUNK as u64;
-    }
-    let end = text.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    text.truncate(end);
-    let bytes = std::mem::take(&mut *text);
-    String::from_utf8(bytes).map(Zeroizing::new).map_err(|e| {
-        drop(Zeroizing::new(e.into_bytes()));
-        "the hash file is not UTF-8".to_string()
-    })
-}
-
 /// The line of a file that would not load (never the line's text).
 fn load_error(e: LoadError) -> String {
     let whose = match e.reason {
@@ -836,17 +806,6 @@ fn load_error(e: LoadError) -> String {
         LoadReason::BadLine => String::new(),
     };
     format!("bad {} line {}: {}{whose}", e.file, e.line.line, e.line.why)
-}
-
-/// `/boot`'s accounts: `/boot/etc/passwd`, `/boot/etc/group` and the hash file `hashes`.
-fn load_boot(hashes: Handle) -> Result<Accounts, String> {
-    let read = |path: &str| {
-        std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {:?}", e.kind()))
-    };
-    let passwd = read("/boot/etc/passwd")?;
-    let group = read("/boot/etc/group")?;
-    let hashes = read_private(hashes)?;
-    Accounts::load(&passwd, &group, &hashes).map_err(load_error)
 }
 
 /// The accounts of a stored record, its retired numbers too (phase 10 stage 3, decision C5).
@@ -860,28 +819,12 @@ fn from_record(record: &Record) -> Result<Accounts, String> {
 /// Why the start failed: the exit code and the line to log.
 type StartFailed = (u8, String);
 
-/// The accounts at start and where they came from (decision C5; the start line's words): the
-/// storage's record, or `/boot`'s, then saved there, or `/boot`'s alone without storage.
-fn load(storage: bool, hashes: Handle) -> Result<(Accounts, &'static str), StartFailed> {
-    let bad = |why: String| (2, why);
-    let failed = |what: &str, e: std::io::Error| {
-        let why = format!("cannot {what} the record in {}: {e}", store::STORAGE);
-        (5, why)
-    };
-    if !storage {
-        let accounts = load_boot(hashes).map_err(bad)?;
-        return Ok((accounts, "from /boot, no storage"));
-    }
-    let dir = Path::new(store::STORAGE);
-    if let Some(record) = store::load(dir).map_err(|e| failed("read", e))? {
-        return Ok((from_record(&record).map_err(bad)?, "from storage"));
-    }
-    let accounts = load_boot(hashes).map_err(bad)?;
-    store::save(dir, &accounts.record()).map_err(|e| {
-        let why = format!("cannot save the record in {}: {e}", store::STORAGE);
-        (5, why)
-    })?;
-    Ok((accounts, "from /boot, written to storage"))
+/// The accounts at start (decision C5; KuraFS 6M-2): the storage's record, and nothing else.
+/// A storage with no record is exit 6 (`store::start_failure`): `accountd` makes, restores or
+/// imports none (invariant K-R6).
+fn load() -> Result<Accounts, StartFailed> {
+    let record = store::start(Path::new(store::STORAGE)).map_err(|e| store::start_failure(&e))?;
+    from_record(&record).map_err(|why| (2, why))
 }
 
 pub fn main() -> ExitCode {
@@ -889,31 +832,27 @@ pub fn main() -> ExitCode {
     let Some(log) = boot.take("debug_log") else {
         return ExitCode::from(1);
     };
-    let (Some(outgoing), Some(hashes)) = (boot.take("outgoing"), boot.take("private:hashes"))
-    else {
+    // Its own volume (phase 10 stage 3): kept open, and watched, while it runs. Without it
+    // there is no record to serve (KuraFS 6M-2): a bootstrap handle is missing.
+    let (Some(outgoing), Some(storage)) = (boot.take("outgoing"), boot.take("storage")) else {
         let _ = debug_write(log, "a bootstrap handle is missing");
         return ExitCode::from(1);
     };
-    // Its own volume (phase 10 stage 3): kept open, and watched, while it runs.
-    let storage = boot.take("storage");
-    let (accounts, from) = match load(storage.is_some(), hashes) {
+    let accounts = match load() {
         Ok(loaded) => loaded,
         Err((code, why)) => {
             let _ = debug_format(log, format_args!("{why}"));
             return ExitCode::from(code);
         }
     };
-    close(&[hashes]);
-    if let Some(h) = storage
-        && resolve(h).is_err()
-    {
+    if resolve(storage).is_err() {
         let _ = debug_write(log, "cannot reconcile pending homes");
         return ExitCode::from(5);
     }
     let _ = debug_format(
         log,
         format_args!(
-            "{} users, {} groups ({from})",
+            "{} users, {} groups (from storage)",
             accounts.users().len(),
             accounts.groups().len()
         ),
@@ -931,9 +870,7 @@ pub fn main() -> ExitCode {
         let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
     }
     // Its storage's server gone (ruling R75): the packet ends it.
-    if let Some(storage) = storage
-        && let Err(e) = wait_async(storage, SIG_PEER_CLOSED, port, KEY_STORAGE)
-    {
+    if let Err(e) = wait_async(storage, SIG_PEER_CLOSED, port, KEY_STORAGE) {
         let _ = debug_format(log, format_args!("cannot watch the storage: {e:?}"));
         return ExitCode::from(3);
     }
@@ -962,9 +899,7 @@ pub fn main() -> ExitCode {
     server.set_log(log);
     let record = accounts.record();
     // The public copies (phase 10 stage 3, decision C4): written at every start.
-    if storage.is_some()
-        && let Err(e) = store::write_copies(&record)
-    {
+    if let Err(e) = store::write_copies(&record) {
         let _ = debug_format(
             log,
             format_args!("cannot write the copies in {}: {e}", store::ETC),

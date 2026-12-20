@@ -585,11 +585,12 @@ fn boot_name(prefix: &str, test: &str) -> String {
     format!("{prefix}.{path}")
 }
 
-/// The files of the boot `name` in its own directory under [`BOOTS_DIR`] (made if missing),
-/// with a fresh virtio disk: a new Kura disk ([`kura::make_image`]: a GPT whose Kura partition
-/// holds a pool with the system volumes, seeded with `image`'s accounts and `console.conf`,
-/// decision C6), [`kura::KURA_DISK_BYTES`] long, its volume `sys` holding `image`'s `/sys`
-/// when the image has one ([`kura::sync_sys`]; phase 10 stage 4, R92).
+/// The files of the boot `name` in its own directory under [`BOOTS_DIR`] (made if missing), with a
+/// fresh virtio disk: a new Kura disk ([`kura::make_image`]: a GPT whose Kura partition holds a
+/// pool with the system volumes, seeded with `image`'s accounts and `console.conf`, decision C6,
+/// written directly: no boot module holds accounts, KuraFS 6M-2), [`kura::KURA_DISK_BYTES`] long,
+/// its volume `sys` holding `image`'s `/sys` when the image has one ([`kura::sync_sys`]; phase 10
+/// stage 4, R92).
 fn boot_files(root: &Path, name: &str, image: &image::Image) -> Result<Files, String> {
     let parent = boot_parent(image.guest);
     let dir = Path::new(parent).join(name);
@@ -1299,6 +1300,92 @@ fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Res
         false,
         Duration::from_secs(NORMAL_BOOT_TIMEOUT),
         Some(&monitor),
+        &place.console,
+    )
+}
+
+/// The shipped image on a pool whose account record is gone (KuraFS 6M-2; recovery spec,
+/// "First boot": a missing database on an existing system is never a first boot). xtask makes
+/// the boot's disk as for any boot, with the image's record, then removes the record's four
+/// files from `service/accountd` ([`kura::remove_account_record`]). The pool opens and the
+/// second stage starts; `accountd` finds no record, makes none (no boot module holds accounts:
+/// invariant K-R6), logs so and exits 6 until `init` gives up on it; `init` then goes to
+/// rescue for missing accounts (K-R3), stops the normal start and starts the rescue stage in
+/// place. Written for KuraFS 6M-2 and queued: not yet run (no guest run since).
+const NORMAL_NOACCOUNTS_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "nsd",
+        text: "namespace up",
+    },
+    BLK_BOUND,
+    BLK_UP,
+    qemu::Step::Await {
+        tag: "kurafsd",
+        text: "pool on blk0 at commit",
+    },
+    qemu::Step::Await {
+        tag: "accountd",
+        text: ACCOUNTD_NO_RECORD,
+    },
+    qemu::Step::Await {
+        tag: "init",
+        text: "boot: rescue (AccountsMissing)",
+    },
+    qemu::Step::Expect {
+        tag: "init",
+        text: "boot: stopping the normal start",
+    },
+    qemu::Step::Expect {
+        tag: "init",
+        text: "boot: rescue in place (",
+    },
+    qemu::Step::Expect {
+        tag: "init",
+        text: "boot: rescue for AccountsMissing, access ",
+    },
+];
+
+/// `accountd`'s line for a storage with no record (KuraFS 6M-2; `store::start_failure` in
+/// user-std/accountd).
+const ACCOUNTD_NO_RECORD: &str = "no account record in /var/private/accountd: not a first boot";
+
+/// The one ending the no-accounts boot passes ([`qemu::run_until_tolerating`]): `accountd`,
+/// `init`'s child, exiting 6 (no record: `store::NO_RECORD_EXIT` in user-std/accountd) at each
+/// start until `init` gives up on it. `accountd` ending any other way, and any other service's
+/// crash or give-up, still fail the boot.
+const NOACCOUNTS_TOLERATED: &[qemu::Tolerated] = &[qemu::Tolerated {
+    parent: "init",
+    name: "accountd",
+    cause: "exited with 6",
+}];
+
+/// The no-accounts boot's failing lines: [`SERVICES_FAIL_ON`], [`NORMAL_BOOT_FAIL_ON`] but the
+/// rescue line this boot waits for (its crash and give-up lines kept, `accountd`'s passed by
+/// [`NOACCOUNTS_TOLERATED`]), and any start of `accountd` from a record or from `/boot`, and
+/// the switch not happening in place.
+fn normal_noaccounts_fail_on() -> Vec<(&'static str, &'static str)> {
+    let mut fail = fail_on(NORMAL_BOOT_FAIL_ON);
+    fail.retain(|&line| line != INIT_RESCUE);
+    fail.extend([
+        ("accountd", "(from storage)"),
+        ("accountd", "from /boot"),
+        ("init", "boot: restart holding Shift"),
+        ("init", "boot: rescue (Blank)"),
+    ]);
+    fail
+}
+
+/// Boots the normal kernel and ramdisk (`image`) in `place` on its disk with the account
+/// record removed, and checks [`NORMAL_NOACCOUNTS_BOOT`].
+fn no_accounts_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    kura::remove_account_record(place.root, &place.root.join(&place.files.disk))?;
+    image::assemble(place.root, image, "", None, &place.files)?;
+    qemu::run_until_tolerating(
+        qemu::headless_command(place.root, &place.files, qemu::CORES),
+        &guest_steps(image.guest, NORMAL_NOACCOUNTS_BOOT),
+        &normal_noaccounts_fail_on(),
+        NOACCOUNTS_TOLERATED,
+        Duration::from_secs(NORMAL_BOOT_TIMEOUT),
         &place.console,
     )
 }
@@ -8497,6 +8584,20 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
+        // KuraFS 6M-2: the normal image on a pool whose account record is gone. Queued.
+        boot(
+            root,
+            live,
+            "normal-noaccounts".into(),
+            normal,
+            move |_, place, o| {
+                match no_accounts_boot_check(place, normal) {
+                    Ok(()) => o.pass("xtask: normal-noaccounts boot check passed".into()),
+                    Err(e) => o.fail(format!("xtask: normal-noaccounts boot check failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
         boot(
             root,
             live,
@@ -9699,6 +9800,148 @@ mod tests {
         for name in ["devdemo crashed", "cores crashed"] {
             assert!(SERVICES_BOOT_FAIL_ON.contains(&("tests", name)), "{name}");
         }
+    }
+
+    /// KuraFS 6M-2: the no-accounts boot waits for `accountd`'s no-record line, which is the
+    /// one `accountd` logs, and for `init`'s rescue for missing accounts, stopping the normal
+    /// start and switching in place; `accountd`'s crashes and `init`'s give-up on it, which
+    /// lead there, do not fail it (review round 1, D1: they did), while another service's
+    /// crash or give-up, any start of `accountd` from a record or from `/boot`, a rescue for
+    /// another cause and every other normal-boot failure do. Replayed over a log as the boot
+    /// would print it.
+    #[test]
+    fn the_no_accounts_boot_goes_to_rescue_for_missing_accounts() {
+        let accountd = include_str!("../../user-std/accountd/src/store.rs");
+        assert!(accountd.contains("format!(\"no account record in {STORAGE}: not a first boot\")"));
+        assert!(accountd.contains("pub const STORAGE: &str = \"/var/private/accountd\";"));
+        assert_eq!(
+            ACCOUNTD_NO_RECORD,
+            "no account record in /var/private/accountd: not a first boot"
+        );
+        let texts: Vec<(&str, &str)> = NORMAL_NOACCOUNTS_BOOT
+            .iter()
+            .filter_map(|s| match s {
+                qemu::Step::Expect { tag, text } | qemu::Step::Await { tag, text } => {
+                    Some((*tag, *text))
+                }
+                _ => None,
+            })
+            .collect();
+        let order = [
+            ("kurafsd", "pool on blk0 at commit"),
+            ("accountd", ACCOUNTD_NO_RECORD),
+            ("init", "boot: rescue (AccountsMissing)"),
+            ("init", "boot: stopping the normal start"),
+            ("init", "boot: rescue in place ("),
+            ("init", "boot: rescue for AccountsMissing, access "),
+        ];
+        let at: Vec<usize> = order
+            .iter()
+            .map(|line| texts.iter().position(|t| t == line).expect("in the script"))
+            .collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+        let fail = normal_noaccounts_fail_on();
+        assert!(NORMAL_BOOT_FAIL_ON.contains(&INIT_RESCUE));
+        assert!(!fail.contains(&INIT_RESCUE));
+        for line in [
+            ("accountd", "(from storage)"),
+            ("accountd", "from /boot"),
+            ("init", "boot: restart holding Shift"),
+            ("init", "boot: rescue (Blank)"),
+            KURAFSD_NO_POOL,
+            ("", " crashed ("),
+            ("", "gave up on "),
+            ("", "cannot start "),
+            ("init", "services.conf:"),
+        ] {
+            assert!(fail.contains(&line), "{line:?}");
+        }
+        assert_eq!(
+            NOACCOUNTS_TOLERATED,
+            [qemu::Tolerated {
+                parent: "init",
+                name: "accountd",
+                cause: "exited with 6",
+            }]
+        );
+        assert!(
+            include_str!("../../user-std/accountd/src/store.rs")
+                .contains("pub const NO_RECORD_EXIT: u8 = 6;")
+        );
+        for guest in [guest::Guest::X86, guest::Guest::Arm] {
+            let steps = guest_steps(guest, NORMAL_NOACCOUNTS_BOOT);
+            let replay = |lines: &[&str]| {
+                qemu::replay_tolerating(&steps, &fail, NOACCOUNTS_TOLERATED, lines)
+            };
+            let good = noaccounts_log(&[]);
+            let good: Vec<&str> = good.iter().map(String::as_str).collect();
+            assert_eq!(replay(&good), Ok(true), "{guest:?}");
+            // Without the rescue lines it waits.
+            assert_eq!(replay(&good[..good.len() - 3]), Ok(false), "{guest:?}");
+            // Another service crashing or given up on, `accountd` crashing another way or its
+            // lines under another tag, `accountd` starting from a record, or a rescue for
+            // another cause: failed, wherever it comes.
+            for bad in [
+                "3.100 init logind crashed (exited with 1); restart 1 of 5 in 100 ms",
+                "3.100 init gave up on logind",
+                "3.100 init gave up on accountd2",
+                "3.100 init gave up on xaccountd",
+                "3.100 init xaccountd crashed (exited with 6); restart 1 of 5 in 100 ms",
+                "3.100 init accountd2 crashed (exited with 6); restart 1 of 5 in 100 ms",
+                "3.100 init accountd crashed (killed by 14); restart 1 of 5 in 100 ms",
+                "3.100 init accountd crashed (exited with 61); restart 1 of 5 in 100 ms",
+                "3.100 init accountd crashed (exited with 5); restart 1 of 5 in 100 ms",
+                "3.100 logind accountd crashed (exited with 6); restart 1 of 5 in 100 ms",
+                "3.100 logind gave up on accountd",
+                "accountd crashed (exited with 6); restart 1 of 5 in 100 ms",
+                "3.100 accountd  1 users, 1 groups (from storage)",
+                "3.100 init boot: rescue (Blank)",
+            ] {
+                let log = noaccounts_log(&[bad]);
+                let log: Vec<&str> = log.iter().map(String::as_str).collect();
+                let e = replay(&log).unwrap_err();
+                let text = bad.split_once(' ').map_or(bad, |(_, rest)| rest);
+                assert!(e.contains(text), "{guest:?} {bad}: {e}");
+            }
+        }
+    }
+
+    /// The log of a no-accounts boot as `init` and its services would print it: the pool,
+    /// `accountd`'s no-record line and crash at each of its restarts, `init`'s give-up and the
+    /// rescue for missing accounts, with `extra` lines after the first crash.
+    fn noaccounts_log(extra: &[&str]) -> Vec<String> {
+        let mut log: Vec<String> = [
+            "1.000 nsd namespace up",
+            "1.100 devd virtio-blk → /dev/blk0",
+            "1.110 virtio-blk blk0: 262144 sectors of 512 bytes",
+            "1.500 kurafsd pool on blk0 at commit 7",
+        ]
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+        for restart in 1..=5 {
+            log.push(format!("2.{restart:03} accountd {ACCOUNTD_NO_RECORD}"));
+            log.push(format!(
+                "2.{restart:03} init accountd crashed (exited with 6); restart {restart} of 5 \
+                 in 100 ms"
+            ));
+            if restart == 1 {
+                log.extend(extra.iter().map(|l| l.to_string()));
+            }
+        }
+        log.push(format!("2.900 accountd {ACCOUNTD_NO_RECORD}"));
+        log.extend(
+            [
+                "2.901 init gave up on accountd",
+                "2.902 init boot: rescue (AccountsMissing)",
+                "2.903 init boot: stopping the normal start",
+                "3.000 init boot: rescue in place (4 started)",
+                "3.100 init boot: rescue for AccountsMissing, access read-only",
+            ]
+            .iter()
+            .map(|l| l.to_string()),
+        );
+        log
     }
 
     /// Phase 10 stage 3, Task 10: the normal boot finds the pool on its Kura disk and makes

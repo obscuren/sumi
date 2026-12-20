@@ -11,10 +11,10 @@
 //! from the group keeps getting Damage alerts until their sessions log in again (K-I4 gap).
 //!
 //! The policy's names are resolved at start from the `etc` volume's `passwd` and `group`
-//! (`accountd`'s public copies), else `/boot/etc`'s. **Fail safe:** a policy that cannot be
-//! read or parsed, or a name not found, makes nobody (or that line's nobody) an administrator,
-//! so Damage reaches no one; the reason is logged. The policy is read once per start: a change
-//! waits for a restart (K-I4 gap).
+//! (`accountd`'s public copies; never `/boot`'s since KuraFS 6M-2). **Fail safe:** a policy that
+//! cannot be read or parsed, or a name not found, makes nobody (or that line's nobody) an
+//! administrator, so Damage reaches no one; the reason is logged. The policy is read once per
+//! start: a change waits for a restart (K-I4 gap).
 use sumi_accounts::files::{parse_group, parse_passwd};
 use sumi_kurafs_serve::health::Audience;
 use sumi_policy::Policy;

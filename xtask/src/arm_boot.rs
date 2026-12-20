@@ -115,10 +115,7 @@ grants = job
             .map_err(|e| format!("{e:?}"))?;
     }
     let initrd = archive.finish();
-    let initrd_file = esp.join("boot/sumi.initrd");
-    fs::write(&initrd_file, &initrd).map_err(io)?;
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&initrd_file, fs::Permissions::from_mode(0o600)).map_err(io)?;
+    image::write_initrd(&esp, &initrd)?;
     fs::write(
         esp.join("boot/limine/limine.conf"),
         image::limine_conf("arm-boot-check", None),
@@ -136,21 +133,11 @@ grants = job
             "driver=null-co,node-name=data,size=134217728,read-zeroes=on",
         ]);
     } else {
-        let mut seed_archive = sumi_initrd::Writer::new();
-        for (path, bytes) in
-            crate::accounts::ramdisk_files(root, crate::accounts::Source::RootOnly)?
-        {
-            seed_archive
-                .add_file(path, &bytes)
-                .map_err(|e| format!("{e:?}"))?;
-        }
-        seed_archive
-            .add_file(
-                "etc/console.conf",
-                include_bytes!("../../user/conf/console.conf"),
-            )
-            .map_err(|e| format!("{e:?}"))?;
-        let seed = image::seed_of(&seed_archive.finish())?;
+        // Root alone, written directly into the scratch pool (KuraFS 6M-2).
+        let seed = crate::kura::Seed {
+            accounts: crate::accounts::files_for(root, crate::accounts::Source::RootOnly)?,
+            console_conf: include_bytes!("../../user/conf/console.conf").to_vec(),
+        };
         let archive = sumi_initrd::Archive::new(&initrd);
         system.push(image::SysFile{path:"etc/services.conf".into(),mode:0o644,data:b"[service diskhello]\nparent = init\nprogram = /sys/services/hello-std\nrestart = never\nargs = from-kura\n".to_vec()});
         system.push(image::SysFile {
@@ -554,7 +541,8 @@ fn attach_existing<'a>(
     Ok((lock, selected))
 }
 
-// The ESP contains account hashes. Restrict existing directories as well as fresh ones.
+// Owner-only, existing directories as well as fresh ones. The ESP held account hashes before
+// KuraFS 6M-2; kept as defence in depth.
 fn private_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dir)
@@ -609,11 +597,11 @@ pub fn launch(
     let _c_lock = crate::lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
     let (initrd, sys) = image::arm_files(root, which, !headless)?;
     drop(_c_lock);
+    // The accounts a disk made here gets, in xtask's memory only (KuraFS 6M-2): never in the
+    // boot module, which must hold none before it is written.
+    let accounts = crate::accounts::files_for(root, crate::accounts::source(which, !headless))?;
+    image::write_initrd(&esp, &initrd)?;
     let io = |e: std::io::Error| e.to_string();
-    let initrd_file = esp.join("boot/sumi.initrd");
-    fs::write(&initrd_file, &initrd).map_err(io)?;
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&initrd_file, fs::Permissions::from_mode(0o600)).map_err(io)?;
     let boot_args = if login == Some(true) || fude.is_some() {
         format!("{cmdline} sumi.display=1920x1200")
     } else {
@@ -646,7 +634,10 @@ pub fn launch(
     // `attach_existing`; every other boot attaches the source exactly as found.
     let (_lock, selected) = if matches!(use_of_disk, DiskUse::Build | DiskUse::Scratch) {
         let lock = kura::lock_disk(&disk)?;
-        let seed = image::seed_of(&initrd)?;
+        let seed = kura::Seed {
+            accounts,
+            console_conf: image::console_conf_of(&initrd)?,
+        };
         if fresh {
             kura::make_image(&disk, kura::RUN_DISK_BYTES, true, kura::now_ns(), &seed)?;
         } else {
@@ -744,7 +735,7 @@ pub fn ktest(root: &Path, name: &str, runs: u32, cores: u32) -> Result<ExitCode,
     let _lock = crate::lock_dir(dir.clone())?;
     let (fixtures, initrd) = image::arm_ktest(root)?;
     let esp = build_kernel(root, &dir, false, Some(&fixtures), all)?;
-    fs::write(esp.join("boot/sumi.initrd"), initrd).map_err(|e| e.to_string())?;
+    image::write_initrd(&esp, &initrd)?;
 
     const SMP_ONE: &str = "sumi_kernel::arch::aarch64::smp::tests::smp1_smoke";
     const AP_FAILURE: &str = "sumi_kernel::arch::aarch64::smp::tests::core_indices_stay_dense";

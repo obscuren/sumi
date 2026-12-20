@@ -1,12 +1,13 @@
-//! The embedder's accounts service (Sumi patch 16): accounts made while the system runs are
-//! not in `/boot/etc`, which is the image's, so Sumi's `users` asks the embedder first. brush
-//! itself speaks no Sumi protocol (patch 2: `std` alone); Fude installs a lookup over
-//! `/svc/accounts` with [`set_accounts`], as it installs its launcher and, in patch 18, its own
-//! ids.
+//! The embedder's accounts service (Sumi patch 16): accounts made while the system runs were not in
+//! `/boot/etc`, the image's (which holds no accounts since patch 22), so Sumi's `users` asks the
+//! embedder first. brush itself speaks no Sumi protocol (patch 2: `std` alone); Fude installs a
+//! lookup over `/svc/accounts` with [`set_accounts`], as it installs its launcher and, in patch 18,
+//! its own ids.
 //!
 //! The lookup answers `None` when it cannot say (no service, no answer): `users` then reads
-//! `/boot/etc` as it did before. [`Answer::Missing`] is the service saying there is no such
-//! account: `users` does not look in the files then (a removed account stays removed).
+//! `/etc`'s files ([`super::etc`], patch 22: no `/boot/etc` fallback). [`Answer::Missing`] is the
+//! service saying there is no such account: `users` does not look in the files then (a removed
+//! account stays removed).
 
 use std::sync::{Arc, PoisonError, RwLock};
 
