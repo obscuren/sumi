@@ -296,12 +296,16 @@ When the deadline comes (at once for `now`):
 - **`devd`** is a service whose children live in `drivers.conf`, which `Config::check` cannot
   see. Its `stop_wait` is written (7: three drivers of 2, and 1), and a host test over the
   shipped `services.conf` and `drivers.conf` checks that it covers the drivers'. (builder check)
+  *Since KuraFS 6K-1a:* 13, the most `devd` runs: ARM's six drivers including the export disk's and
+  the virtio GPU's (6 × 2 + 1); the host test reads both architectures' `drivers.conf`, with and
+  without `gpu.conf`.
 - **Shipped:** `kurafsd` 20 (a last commit of up to 8 MiB on QEMU's slow TCG disk); `consoles`
-  11 by default; `devd` 7.
+  11 by default; `devd` 7 (13 since KuraFS 6K-1a).
 - **The worst case** of a whole stop is the sum of the direct children's `stop_wait`s, plus up
   to 2 s per child that had to be killed (`supervise::stop` waits 1 s for the killed child and
   `after_exit` up to 1 s for its job to drain), plus the 1 s of the "going down" notice. Shipped:
-  52 s of waits, about 75 s in all. It is reached only if every service ignores `STOP`; in
+  52 s of waits, about 75 s in all (since KuraFS 6K-1a, with `devd` at 13: 58 s of waits,
+  about 81 s in all, still under the 90 s bound). It is reached only if every service ignores `STOP`; in
   practice each answers in milliseconds and `kurafsd` in the time of one commit. (builder check)
 
 ### 6.5 What each service does on `STOP`
@@ -380,7 +384,7 @@ the values found on q35 (`acpi_s5_found`).
 - `user/conf/services.conf`, and the test configurations that carry the same services
   (`login.conf`, `kura.conf`, `services.conf` of testconf): `privd`'s `ns` gains `/admin/power`;
   `dispd`'s `publish` gains `notice:/admin/display/notice`; `kurafsd` gets `stop_wait = 20`
-  and `devd` `stop_wait = 7` (supervisors' are worked out). **[ruling]**
+  and `devd` `stop_wait = 7` (13 since KuraFS 6K-1a) (supervisors' are worked out). **[ruling]**
 - `sumi-config` (host tested):
   - `stop_wait` parsed and range-checked; a supervisor's worked out, or checked to cover its
     children's; `devd`'s against the shipped `drivers.conf` by a host test;
@@ -505,7 +509,7 @@ the values found on q35 (`acpi_s5_found`).
 | Ruling | Cost if wrong |
 |---|---|
 | Strict reverse start order (`privd` before `logind`) | Swap two lines of config. |
-| `stop_wait` default 2 s, a supervisor's worked out, `kurafsd` 20 s, `devd` 7 s | A slow commit killed at 20 s loses ≤ 5 s of writes, logged loudly; raise the number. |
+| `stop_wait` default 2 s, a supervisor's worked out, `kurafsd` 20 s, `devd` 7 s (13 s since KuraFS 6K-1a) | A slow commit killed at 20 s loses ≤ 5 s of writes, logged loudly; raise the number. |
 | `HH:MM` from `console.conf`, ignoring `TZ` | A user who set `TZ` by hand gets the system's zone; one line to change. |
 | The FADT's power ports reserved by the kernel | A driver that needed one of them would be refused; none does. |
 | `kurafsd`'s test argument `commit_interval_s` | Test-only code in a service, as `exit_after_commit` already is. |

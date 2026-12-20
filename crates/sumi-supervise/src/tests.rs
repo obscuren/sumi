@@ -4,6 +4,7 @@
 use super::*;
 use Action::{Escalate, GiveUp, Start, Stop};
 use ChildState::{Running, Stopped, Waiting};
+use alloc::string::ToString;
 use alloc::vec;
 
 const MS: u64 = 1_000_000;
@@ -375,6 +376,38 @@ fn keep_wait_all_present() {
     assert_eq!(missing_keeps(&[], listing(&[])), None);
 }
 
+/// KuraFS 6J-6, `ns_optional`: past the wait, unbound optional keeps are dropped (all of them,
+/// in keep order, an unreadable parent's too); an unbound required keep is the error even
+/// after optional ones; all bound drops nothing.
+#[test]
+fn keep_wait_settles_without_optional_paths() {
+    let dirs: &[(&str, &[&str])] = &[("/", &["boot", "dev"]), ("/dev", &["rtc0"])];
+    let keeps = ["/boot", "/tmp", "/dev/rtc0", "/pool/sys", "/pool/home"];
+    let optional = ["/tmp", "/dev/rtc0", "/pool/sys", "/pool/home"];
+    assert_eq!(
+        settle_keeps(&keeps, &optional, listing(dirs)),
+        Ok(vec![
+            "/tmp".to_string(),
+            "/pool/sys".to_string(),
+            "/pool/home".to_string()
+        ])
+    );
+    // `/boot` required and missing: the error, whatever comes first.
+    let bare: &[(&str, &[&str])] = &[("/", &["dev"])];
+    assert_eq!(
+        settle_keeps(&["/tmp", "/boot"], &["/tmp"], listing(bare)),
+        Err("/boot".to_string())
+    );
+    assert_eq!(
+        settle_keeps(&["/boot", "/dev/kbd0"], &[], listing(dirs)),
+        Err("/dev/kbd0".to_string())
+    );
+    assert_eq!(
+        settle_keeps(&["/boot", "/dev/rtc0"], &["/dev/rtc0"], listing(dirs)),
+        Ok(vec![])
+    );
+}
+
 /// A parent that cannot be listed yet (`/dev` before `devd` binds anything) counts as missing.
 #[test]
 fn keep_wait_unreadable_parent() {
@@ -455,4 +488,77 @@ fn start_after_stop_all_starts_nothing() {
     assert_eq!(s.state(0), Stopped);
     assert_eq!(s.state(1), Stopped);
     assert_eq!(s.tick(100 * S), []);
+}
+
+/// A storage step answered `UNAVAILABLE` (a `kurafsd` still starting, KuraFS 6J-5b) is asked
+/// again 50 ms later while that is before the deadline; any other answer is final, and so is
+/// `UNAVAILABLE` once the next try would not start before the deadline.
+#[test]
+fn a_storage_step_asks_again_while_kurafsd_starts() {
+    use sumi_abi::Error;
+    use sumi_proto::{BUSY, NOT_FOUND, OK, UNAVAILABLE, from_error};
+    let deadline = 10 * S;
+    assert_eq!(storage_again(UNAVAILABLE, 0, deadline), Some(50 * MS));
+    assert_eq!(
+        storage_again(UNAVAILABLE, 9 * S, deadline),
+        Some(9 * S + 50 * MS)
+    );
+    assert_eq!(
+        storage_again(UNAVAILABLE, deadline - 50 * MS, deadline),
+        None
+    );
+    assert_eq!(storage_again(UNAVAILABLE, deadline, deadline), None);
+    assert_eq!(storage_again(UNAVAILABLE, u64::MAX, deadline), None);
+    for status in [
+        OK,
+        NOT_FOUND,
+        BUSY,
+        from_error(Error::AccessDenied),
+        from_error(Error::PeerClosed),
+        from_error(Error::TimedOut),
+    ] {
+        assert_eq!(storage_again(status, 0, deadline), None, "{status:?}");
+    }
+}
+
+/// KuraFS 6J-6b: a node without `identity` acts as its supervisor (a null identity, whatever
+/// the supervisor holds); `identity = rescue` is spawned as the recovery console's fixed
+/// identity with the supervisor's authority, or not at all without one. In the shipped rescue
+/// start only `rescued` is spawned as someone else, and as nobody but that identity: not root,
+/// a system uid no account has, its own group, no other group.
+#[test]
+fn only_the_rescue_console_is_spawned_as_its_identity() {
+    use sumi_config::NodeIdentity;
+    use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID};
+    assert_eq!(spawn_identity(None, None), Ok(None));
+    assert_eq!(spawn_identity(None, Some(7)), Ok(None));
+    assert_eq!(
+        spawn_identity(Some(NodeIdentity::Rescue), None),
+        Err(NoAuthority)
+    );
+    let id = spawn_identity(Some(NodeIdentity::Rescue), Some(7))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (id.authority, id.uid, id.gid, id.ngroups),
+        (7, RESCUE_UID, RESCUE_GID, 0)
+    );
+    assert_eq!(id.groups, [0; sumi_abi::MAX_GROUPS]);
+    // Not root's: a system uid (below 1000) that no account may have.
+    assert!((1..1000).contains(&id.uid) && id.gid > 0);
+    let stage = sumi_config::rescue_stage(
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/conf/rescue.conf"),
+    )
+    .unwrap();
+    for node in stage.first.nodes.iter().chain(&stage.rescue.nodes) {
+        let spawned = spawn_identity(node.identity, Some(7)).unwrap();
+        match spawned {
+            Some(s) => {
+                assert_eq!(node.name, sumi_config::RESCUE_LOGIN);
+                assert_eq!(s, id);
+            }
+            None => assert_ne!(node.name, sumi_config::RESCUE_LOGIN),
+        }
+    }
 }

@@ -58,6 +58,16 @@ pub(crate) enum Step {
     Acknowledged(u64),
 }
 
+/// Requests at the physical disk boundary, including failed attempts. Separate
+/// from Step so replay never turns a refused operation into a successful one.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    Read(u64, usize),
+    Write(u64, usize),
+    Flush,
+}
+
 /// An in-memory disk with a volatile write cache.
 pub struct SimDisk {
     durable: Vec<u8>,
@@ -68,6 +78,10 @@ pub struct SimDisk {
     trace: Option<Vec<Step>>,
     #[cfg(test)]
     reads: Vec<u64>,
+    #[cfg(test)]
+    attempts: Option<Vec<Attempt>>,
+    #[cfg(test)]
+    pub(crate) lose_next_write_at: Option<u64>,
     /// The number of writes after which the disk is gone, once armed.
     cut_at: Option<u64>,
     gone: bool,
@@ -98,12 +112,36 @@ impl SimDisk {
             trace: None,
             #[cfg(test)]
             reads: Vec::new(),
+            #[cfg(test)]
+            attempts: None,
+            #[cfg(test)]
+            lose_next_write_at: None,
             cut_at: None,
             gone: false,
             bad: BTreeSet::new(),
             deaf: BTreeSet::new(),
             flush_fails_after: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_attempts(&mut self) {
+        assert!(self.attempts.is_none());
+        self.attempts = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_attempts(&mut self) -> Vec<Attempt> {
+        self.attempts.take().unwrap()
+    }
+
+    /// Keep the attachment observed, but carry no cache, faults or successful
+    /// replay across devices. Return the original for independent inspection.
+    #[cfg(test)]
+    pub(crate) fn replace_device(&mut self, image: Vec<u8>) -> Self {
+        let mut next = Self::from_image(image);
+        next.attempts = self.attempts.take();
+        core::mem::replace(self, next)
     }
 
     #[cfg(test)]
@@ -288,6 +326,10 @@ impl Disk for SimDisk {
 
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
         #[cfg(test)]
+        if let Some(attempts) = &mut self.attempts {
+            attempts.push(Attempt::Read(off, buf.len()));
+        }
+        #[cfg(test)]
         if self.trace.is_some() {
             self.reads.push(off);
         }
@@ -323,6 +365,10 @@ impl Disk for SimDisk {
     }
 
     fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+        #[cfg(test)]
+        if let Some(attempts) = &mut self.attempts {
+            attempts.push(Attempt::Write(off, buf.len()));
+        }
         let at = self.range(off, buf.len())?;
         if self.cut_at.is_some_and(|k| self.writes >= k) {
             self.gone = true;
@@ -336,6 +382,14 @@ impl Disk for SimDisk {
                 .is_some()
         {
             return Err(DiskError::Io);
+        }
+        #[cfg(test)]
+        if self.lose_next_write_at == Some(off) {
+            // A lying device acknowledges the write without changing any
+            // bytes. Keep the attempt visible, but never replay the data.
+            self.lose_next_write_at = None;
+            self.writes += 1;
+            return Ok(());
         }
         #[cfg(test)]
         if let Some(trace) = &mut self.trace {
@@ -360,6 +414,10 @@ impl Disk for SimDisk {
     }
 
     fn flush(&mut self) -> Result<(), DiskError> {
+        #[cfg(test)]
+        if let Some(attempts) = &mut self.attempts {
+            attempts.push(Attempt::Flush);
+        }
         if self.gone {
             return Err(DiskError::Gone);
         }
@@ -381,5 +439,71 @@ impl Disk for SimDisk {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod instrumentation {
+    use super::*;
+    const N: u64 = SECTOR as u64;
+
+    #[test]
+    fn refused_requests_are_visible_but_never_replayed() {
+        let mut disk = SimDisk::new(4 * N);
+        disk.start_trace();
+        disk.start_attempts();
+        disk.fail_writes(N, N);
+        disk.fail_reads(0, N);
+        let mut buf = [0; SECTOR];
+        assert_eq!(disk.read(0, &mut buf), Err(DiskError::Io));
+        disk.read(2 * N, &mut buf).unwrap();
+        assert_eq!(disk.write(N, &buf), Err(DiskError::Io));
+        disk.fail_flush_after(0);
+        assert_eq!(disk.flush(), Err(DiskError::Io));
+        assert!(disk.take_trace().is_empty());
+        assert_eq!(
+            disk.take_attempts(),
+            vec![
+                Attempt::Read(0, SECTOR),
+                Attempt::Read(2 * N, SECTOR),
+                Attempt::Write(N, SECTOR),
+                Attempt::Flush,
+            ]
+        );
+    }
+
+    #[test]
+    fn replacement_does_not_inherit_pending_writes_or_faults() {
+        let mut disk = SimDisk::new(N);
+        disk.write(0, &[1; SECTOR]).unwrap();
+        disk.arm_cut_after(0);
+        disk.start_attempts();
+        assert_eq!(disk.write(0, &[2; SECTOR]), Err(DiskError::Gone));
+        let old = disk.replace_device(vec![3; SECTOR]);
+        disk.flush().unwrap();
+        assert_eq!(disk.image(), &[3; SECTOR]);
+        assert_eq!(old.image(), &[0; SECTOR]);
+        assert_eq!(old.cut_single_write(1).image(), &[1; SECTOR]);
+        assert_eq!(
+            disk.take_attempts(),
+            vec![Attempt::Write(0, SECTOR), Attempt::Flush]
+        );
+        disk.write(0, &[4; SECTOR]).unwrap();
+    }
+
+    #[test]
+    fn failed_flush_then_second_cut_preserves_only_selected_sectors() {
+        let mut disk = SimDisk::new(2 * N);
+        for (byte, mask) in [(1, 1), (2, 2)] {
+            disk.write(0, &[byte; 2 * SECTOR]).unwrap();
+            disk.fail_flush_after(0);
+            assert_eq!(disk.flush(), Err(DiskError::Io));
+            disk = disk.cut_single_write(mask);
+            assert_eq!(&disk.image()[..SECTOR], &[1; SECTOR]);
+            assert_eq!(
+                &disk.image()[SECTOR..],
+                &[if byte == 1 { 0 } else { 2 }; SECTOR]
+            );
+        }
     }
 }

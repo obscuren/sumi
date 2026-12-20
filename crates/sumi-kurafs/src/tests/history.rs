@@ -535,6 +535,18 @@ fn retired(case: &str) -> (TestPool, BlockPtr, BlockPtr, BlockPtr) {
     (p, leaf, data, list)
 }
 
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn repair_proof_denies_the_inspection_only_history_feature() {
+    // These synthetic legacy rows intentionally use HISTORY_RO even for
+    // valid trees. They can support diagnosis but cannot authorize repair.
+    for case in ["saved", "draining"] {
+        let (p, _, data, _) = retired(case);
+        let mut view = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
+        assert_eq!(view.verify_ownership(&data), Err(crate::Error::ReadOnly));
+    }
+}
+
 #[test]
 fn saved_and_draining_allocations_survive_bitmap_loss() {
     for case in ["saved", "draining"] {
@@ -576,9 +588,10 @@ fn saved_and_draining_allocations_survive_bitmap_loss() {
         assert!(p.check().unwrap().doubly_used > 0);
         p.rebuild_space().unwrap();
         allocation_matches(&p, &reached, case);
-        clean(&mut p, case);
+        let last = p.last_commit();
+        super::check::check_rebuilt(&mut p, page, last, case);
         let mut q = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
-        clean(&mut q, "read-only, missing data bitmap");
+        super::check::check_rebuilt(&mut q, page, last, "read-only, missing data bitmap");
     }
 }
 
@@ -670,6 +683,22 @@ fn one_good_metadata_twin_suffices_for_sharing() {
     install(&mut p, v, &[snapshot(root, 1)]);
     let at = copies(&p, &root)[0];
     p.disk_mut().corrupt(at * PAGE, &[1]);
+    if STAGE6 {
+        let before = allocated(&p);
+        let writes = p.disk_mut().writes();
+        for _ in 0..2 {
+            let report = p.check().unwrap();
+            assert!(!report.is_clean());
+            assert!(report.repaired.is_empty() && report.damaged.is_empty());
+            assert_eq!(report.replica_faults.len(), 1);
+            assert_eq!(report.replica_faults[0].pointer, root);
+            assert_eq!(report.replica_faults[0].fault.physical, at);
+            assert_eq!(p.disk_mut().writes(), writes);
+        }
+        p.rebuild_space().unwrap();
+        assert_eq!(allocated(&p), before);
+        return;
+    }
     assert!(clean(&mut p, "twin").repaired.contains(&root.addr));
     assert!(clean(&mut p, "healed").repaired.is_empty());
     exact(&mut p);
@@ -698,6 +727,10 @@ fn no_reuse_if_a_bitmap_is_lost_with_a_leaf_or_ring_position() {
             for at in copies(&p, &p.vol(v).unwrap().disk_root.unwrap()) {
                 p.disk_mut().corrupt(at * PAGE, &[1]);
             }
+        }
+        if STAGE6 {
+            super::pool::assert_ownership_refused(p.disk_mut());
+            continue;
         }
         let mut q = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
         assert!(q.take_events().contains(&Event::SpaceHeld { chunk }));

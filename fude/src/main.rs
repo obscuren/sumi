@@ -268,22 +268,8 @@ async fn run_sumi(
 ) -> Result<u8, ShellError> {
     let list = matches!(command, Input::List);
     let interactive = command.is_lines() && session.terminal.is_some();
-    if interactive && let Some(view) = sumi_rt::ns::root() {
-        use std::io::Write;
-        for _ in 0..16 {
-            let until = sumi_rt::deadline_after(1_000_000_000);
-            let Ok(Some(note)) = sumi_rt::kura::notice(view, 0, until) else { break };
-            let Some(title) = note.summary() else { break };
-            let mut out = std::io::stderr().lock();
-            if writeln!(out, "Kura #{}  {title} {} (item {}, time {})", note.id, note.detail, note.number, note.utc).is_err()
-                || out.flush().is_err()
-                || sumi_rt::kura::notice(view, note.id, until).is_err()
-            {
-                break;
-            }
-        }
-        let _ = sumi_rt::handle_close(view);
-    }
+    // The owner's notices and storage alerts are printed before each prompt, the first
+    // prompt's notices included (`fude::alerts`, 6I-11c).
 
     let echo = std::env::var_os("FUDE_LOG_LAUNCHES").is_some_and(|v| v == "1");
     // Without a terminal of its own the launcher opens no console jobs (`own` is `None`).

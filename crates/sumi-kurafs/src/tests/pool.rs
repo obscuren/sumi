@@ -28,6 +28,7 @@ pub(super) fn opts(now_ns: u64) -> FormatOptions {
     FormatOptions {
         pool_uuid: [0x11; 16],
         device_uuid: [0x22; 16],
+        install_uuid: [0x49; 16],
         now_ns,
     }
 }
@@ -708,6 +709,20 @@ struct BlindDisk {
 }
 
 impl BlindDisk {
+    fn assert_refused(mut self, older: u64) {
+        self.inner.start_attempts();
+        assert_eq!(
+            Pool::open(&mut self, Mode::ReadWrite).err(),
+            Some(OpenError::Disk(DiskError::Io)),
+        );
+        assert_eq!(
+            Pool::open_at(&mut self, older, Mode::ReadWrite).err(),
+            Some(OpenError::Disk(DiskError::Io)),
+        );
+        Pool::open_at(&mut self, older, Mode::ReadOnly).unwrap();
+        assert_only_reads(&mut self.inner);
+    }
+
     fn hits(&self, off: u64, len: usize) -> bool {
         let b = BLOCK as u64;
         let span = off / b..(off + len as u64).div_ceil(b);
@@ -783,6 +798,11 @@ fn an_unreadable_slot_holds_every_release() {
     // Unreadable in one copy: judged by the other (it holds 46). One list a commit, as ever.
     assert_eq!(run(&[0]), vec![1; 15], "ring A unreadable");
     assert_eq!(run(&[1]), vec![1; 15], "ring B unreadable");
+    if crate::format::STAGE6 {
+        blind(&[0, 1], false).assert_refused(99);
+        blind(&[0, 1], true).assert_refused(99);
+        return;
+    }
     // Unreadable in both: it may hold any root, so nothing goes until commit 110 has written it
     // in both copies (R12). Then the lists of 37..=47 go at once (37's went after commit 100,
     // but its items go in the next commit, so the open finds it pending again, and the open's
@@ -851,13 +871,18 @@ fn a_shortened_keep_zeroes_an_unreadable_slot() {
     );
     // The round that runs short, with position 2 unreadable in both copies (writes to it failing
     // too if `deaf`).
+    let blind = |deaf| BlindDisk {
+        inner: SimDisk::from_image(image.clone()),
+        blocks: at.iter().map(|&a| (a / BLOCK) as u64).collect(),
+        deaf,
+    };
+    if crate::format::STAGE6 {
+        blind(false).assert_refused(n - 2);
+        blind(true).assert_refused(n - 2);
+        return;
+    }
     let round = |deaf: bool| {
-        let disk = BlindDisk {
-            inner: SimDisk::from_image(image.clone()),
-            blocks: at.iter().map(|&a| (a / BLOCK) as u64).collect(),
-            deaf,
-        };
-        let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
+        let mut q = Pool::open(blind(deaf), Mode::ReadWrite).unwrap();
         assert_eq!(q.last_commit(), n - 1);
         let held = pending_lists(&q);
         let mut model = before.clone();
@@ -1034,6 +1059,10 @@ fn unreadable_slots_alone_shorten_the_keep() {
         blocks,
         deaf: false,
     };
+    if crate::format::STAGE6 {
+        disk.assert_refused(4);
+        return;
+    }
     let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
     assert_eq!(commits(&q), vec![2, 3, 4, 5]);
     rewrite_all(&mut q, &mut model, 6, 2500);
@@ -1141,6 +1170,7 @@ fn a_failed_pool_answers_failed() {
     assert_eq!(p.test_get(&tkey(1)), Err(Error::Failed));
     assert_eq!(p.test_put(tkey(3), b"x"), Err(Error::Failed));
     assert_eq!(p.check(), Err(Error::Failed));
+    assert!(matches!(p.check_steps(), Err(Error::Failed)));
     assert_eq!(p.volumes(), Err(Error::Failed));
     assert_eq!(p.last_commit(), 1);
     assert_eq!(commits(&p), vec![0, 1]);
@@ -1743,7 +1773,7 @@ fn opening_or_rewinding_checks_all_counting_slot_copies() {
             )
             .unwrap();
             disk.flush().unwrap();
-            let writes = disk.writes();
+            disk.start_attempts();
             assert_eq!(
                 Pool::open_at(&mut disk, 0, Mode::ReadWrite).err(),
                 Some(OpenError::Unsupported)
@@ -1756,7 +1786,190 @@ fn opening_or_rewinding_checks_all_counting_slot_copies() {
                 Pool::open(&mut disk, Mode::ReadOnly).err(),
                 incompatible.then_some(OpenError::Unsupported)
             );
-            assert_eq!(disk.writes(), writes);
+            assert_only_reads(&mut disk);
         }
     }
+}
+
+pub(super) fn assert_ownership_refused(disk: &mut SimDisk) {
+    disk.start_attempts();
+    assert!(matches!(
+        Pool::open(&mut *disk, Mode::ReadWrite),
+        Err(OpenError::Damaged(_) | OpenError::Disk(DiskError::Io))
+    ));
+    Pool::open(&mut *disk, Mode::ReadOnly).unwrap();
+    assert_only_reads(disk);
+}
+
+fn assert_only_reads(disk: &mut SimDisk) {
+    let attempts = disk.take_attempts();
+    assert!(!attempts.is_empty());
+    assert!(
+        attempts
+            .iter()
+            .all(|op| matches!(op, crate::sim::Attempt::Read(..)))
+    );
+}
+
+#[test]
+fn previous_revision_labels_prevent_open_and_rewind() {
+    use crate::format::Label;
+    let mut pool = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    pool.commit(S).unwrap();
+    let mut disk = pool.into_disk();
+    let mut label = Label::decode(disk.image()[..BLOCK].try_into().unwrap()).unwrap();
+    let current = label.encode();
+    label.version -= 1;
+    let previous = label.encode();
+    for (primary, twin) in [
+        (&current, &previous),
+        (&previous, &current),
+        (&previous, &previous),
+    ] {
+        disk.write(0, primary).unwrap();
+        disk.write(POOL - BLOCK as u64, twin).unwrap();
+        disk.flush().unwrap();
+        disk.start_attempts();
+        for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+            assert_eq!(
+                Pool::open(&mut disk, mode).err(),
+                Some(OpenError::Unsupported)
+            );
+            assert_eq!(
+                Pool::open_at(&mut disk, 0, mode).err(),
+                Some(OpenError::Unsupported)
+            );
+        }
+        assert_only_reads(&mut disk);
+    }
+}
+
+#[test]
+fn required_feature_must_appear_in_every_counting_copy() {
+    // Simulate the Stage 6 mandatory bit even before the writer starts emitting it.
+    const REQUIRED: u64 = 1;
+    let pool = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut disk = with_slot(pool.into_disk().image(), 0, &|slot| {
+        slot.incompat |= REQUIRED
+    });
+    let all = crate::ring::read_ring(&mut disk, POOL_BLOCKS).unwrap();
+    let supported = |r: &crate::ring::Found| {
+        let known = crate::pool::REQUIRED_INCOMPAT | REQUIRED;
+        crate::pool::features_match(r.incompat, r.common_incompat, known, REQUIRED)
+    };
+    assert!(supported(&all));
+
+    // Remove the declaration only from the second copy. Deduplicating by
+    // commit before taking the intersection would hide this mismatch.
+    let mut slot = read_slot(&mut disk, POOL_BLOCKS, 1, 0).unwrap();
+    slot.incompat &= !REQUIRED;
+    disk.write(
+        slot_block(POOL_BLOCKS, 1, 0) * BLOCK as u64,
+        &slot.encode().unwrap(),
+    )
+    .unwrap();
+    disk.flush().unwrap();
+    disk.start_attempts();
+    let mixed = crate::ring::read_ring(&mut disk, POOL_BLOCKS).unwrap();
+    assert_eq!(mixed.incompat & REQUIRED, REQUIRED);
+    assert!(!supported(&mixed));
+    for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+        assert_eq!(
+            Pool::open(&mut disk, mode).err(),
+            Some(OpenError::Unsupported)
+        );
+    }
+    assert_only_reads(&mut disk);
+}
+
+#[test]
+fn format_revision_and_required_slot_bytes() {
+    // Pin the bytes independently of the reader and of the format constants.
+    let experimental = cfg!(feature = "stage6-fixtures");
+    let version = if experimental {
+        0x0001_0006u32
+    } else {
+        0x0001_0005u32
+    };
+    let mut pool = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    pool.test_put(tkey(1), b"x").unwrap();
+    pool.commit(S).unwrap();
+    let mut disk = pool.into_disk();
+    for at in [0, POOL_BLOCKS - 1] {
+        let start = at as usize * BLOCK;
+        let label = &disk.image()[start..start + BLOCK];
+        assert_eq!(&label[..8], b"KURAFS\0L");
+        assert_eq!(&label[8..12], &version.to_le_bytes());
+        assert_eq!(&label[12..28], &[0x11; 16]);
+        assert_eq!(&label[28..36], &POOL_BLOCKS.to_le_bytes());
+        let reserve = if experimental { 1024u64 } else { 0 };
+        assert_eq!(&label[52..60], &reserve.to_le_bytes());
+        assert!(label[60..4064].iter().all(|&b| b == 0));
+        assert_eq!(&label[4064..], blake3::hash(&label[..4064]).as_bytes());
+    }
+    for copy in 0..COPIES {
+        for pos in 0..=1 {
+            let start = slot_block(POOL_BLOCKS, copy, pos) as usize * BLOCK;
+            let slot = &disk.image()[start..start + BLOCK];
+            assert_eq!(&slot[..8], b"KURAFS\0S");
+            // Revision 6 bit 0 and the installation record's bit 1 (6L-1).
+            let incompat = if experimental { 3u64 } else { 0 };
+            assert_eq!(&slot[40..48], &incompat.to_le_bytes());
+        }
+    }
+    disk.start_attempts();
+    let mut reopened = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+    assert_eq!(items(&mut reopened).get(&tkey(1)).unwrap(), b"x");
+    drop(reopened);
+    assert_only_reads(&mut disk);
+}
+
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn emergency_capacity_survives_reopen_and_malformed_budgets_stop_writes() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let before = p.capacity(0).unwrap();
+    assert_eq!(before.emergency_reserve, 1024 * BLOCK as u64);
+    assert_eq!(
+        before.system_reserve,
+        (POOL_BLOCKS - 512).div_ceil(50) * BLOCK as u64
+    );
+    assert_eq!(before.available + before.overhead, before.total);
+    assert!(before.overhead >= before.emergency_reserve);
+    let mut disk = p.into_disk();
+    let mut reopened = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+    assert_eq!(reopened.capacity(0).unwrap(), before);
+    drop(reopened);
+    let mut good = [0; BLOCK];
+    disk.read(0, &mut good).unwrap();
+    for at in [0, (POOL_BLOCKS - 1) * BLOCK as u64] {
+        for blocks in [0u64, 1023, 1025, u64::MAX] {
+            let mut label = good;
+            label[52..60].copy_from_slice(&blocks.to_le_bytes());
+            let seal = blake3::hash(&label[..4064]);
+            label[4064..].copy_from_slice(seal.as_bytes());
+            disk.write(at, &label).unwrap();
+            disk.flush().unwrap();
+            disk.start_attempts();
+            assert!(matches!(
+                Pool::open(&mut disk, Mode::ReadWrite),
+                Err(OpenError::Damaged(_))
+            ));
+            assert_only_reads(&mut disk);
+        }
+        disk.write(at, &good).unwrap();
+        disk.flush().unwrap();
+    }
+}
+
+/// KuraFS 6M-3a: a legacy unit-fixture pool has no installation record, so nothing can carry
+/// the fresh flag, and `format_fresh_install` refuses before formatting; a fresh pool
+/// with no record would read as "no record means first boot".
+#[cfg(not(feature = "stage6-fixtures"))]
+#[test]
+fn a_fresh_install_needs_the_installation_record() {
+    assert!(matches!(
+        Pool::format_fresh_install(SimDisk::new(POOL), &opts(1_000)),
+        Err(Error::Invalid)
+    ));
 }

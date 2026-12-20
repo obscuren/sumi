@@ -81,7 +81,10 @@ The greeter, physical power button and rescue path remain separate work.
 Write and review each remaining stage's design and implementation plan
 before coding. Verify and commit each milestone separately. Kura Stage 7,
 including the update service, second pools, adopt, send and serial rescue,
-remains a later project.
+remains a later project. Later Kura work also includes configurable
+notification actions like zed's zedlets (for example mailing an
+administrator, likely after networking); Stage 6 must keep the health
+event source hook-ready so they need no wire change.
 
 ### Integration review checklist
 

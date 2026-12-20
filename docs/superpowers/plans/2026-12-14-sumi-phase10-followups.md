@@ -31,8 +31,13 @@ Written at the close of stage 3 (`kurafsd`: homes, settings and accounts on a Ku
   are mounted. `GET_SLICE` and `GET_SNAPSHOT` share frozen versions (K11).
 - An absent pool leaves the log visible and prevents login. Normal startup
   fails its boot check if that message appears (T10-m1). R96 replaces R64.
-- The Codex integration checkout keeps its own `run/disk.img`. Rebuilds
-  refresh `sys`. Accounts, settings and homes persist across runs. Local
+- The Codex integration checkout keeps its own `run/disk.img`. A rebuild
+  refreshes `sys` on it: `cargo xtask run` (x86 and interactive ARM)
+  takes the disk lock and, if the disk is safe, brings its sealed `sys` up
+  to the build before QEMU starts (owner ruling Q1, 2026-12-19; 6J-1). It
+  never makes or replays anything, writes no other volume, and attaches an
+  unsafe disk as found, and attaches no disk if there is none. Not yet run in a guest: no `cargo xtask run` or ARM boot of a refreshed disk has happened. Host tests only: `attach_tests` (1), `refresh_tests` (11, including the full disk, new alias, read-only-only, not-sealed and Degraded cases), `purge_tests` (1, a genuinely resumable purge) and two ARM tests (`disk_use`, `attach_existing`). Later items for this code: move the refresh into `kura/refresh.rs`, give `Scope` methods instead of branches, and handle a missing disk in one place (it is handled in `refresh_sys` and in `refresh_run_disk`). Accounts,
+  settings and homes persist across runs. Local
   account configuration seeds a new disk only. Test pools are 128 MiB.
   The persistent disk is 256 MiB. On a separate test disk, graphical,
   console and graphical boots followed by `kura-check` passed (R61).
@@ -77,9 +82,36 @@ client death during a staged copy.
   The diagnostic ring is bounded and delivery is private. A missing health
   record is insufficient evidence of integrity. Keep the `kura` boot
   command usable without a separate installed application.
+- Q10, ruled by the owner on 2026-12-19: a read-only mount keeps its
+  health findings in memory. Built in 6I-10: the mounting service opts in
+  (`Pool::observe_read_only_mount`), views and forks never do, and nothing
+  is queued or written. Left: the findings are lost at unmount (K-I1 gap,
+  which follows from ruling (b)), and the guest evidence of row I07 with the
+  `mount_read_only` test argument waits for guest runs. See the plan's 6I
+  rulings.
+- Future: configurable notification actions, like zed's zedlets (for
+  example mailing an administrator, which likely needs networking). The
+  6I alert ruling will deliver to the administrator at once; the health
+  event source must stay hook-ready so an action can be added without a
+  wire change.
 - Respect the [maintenance state table](../specs/2026-12-15-sumi-kura-purge-recovery.md#interlock-and-sequence)
   even in an independent rescue boot. A single clear copy cannot reopen a
   pool with an unreadable or active twin. Preserve the stopped source.
+- Share the console-session code of `rescued` and `logind` (the handover,
+  the session job, putting it in front, the hang-up): 6J-6 duplicated it in
+  `user-std/rescued`; one library for both, in 6J-7 or after.
+- **Existing development pools must be recreated (6L-1).** Owner ruling
+  Q10 of the 6J–6M questions (2026-12-19): the installation record is a
+  pool feature bit (incompat bit 1), not a revision bump. Every pool made
+  before 6L-1, including `run/disk.img` and `run/aarch64/disk.img`, is
+  refused in every mode with `OpenError::PredatesInstallRecord`. `kurafsd`
+  treats it as no pool; `cargo xtask` names the way out and leaves the
+  file as it is. The owner recreates each one: move it to a safe place, then
+  `cargo xtask kura-image` (`--arch aarch64 kura-image` for ARM) and copy
+  the image to the disk's path (`kura-image` writes only under
+  `target/sumi`; `run` never makes a disk).
+  No tool upgrades, repairs or recreates such a pool on its own. Copy
+  anything wanted off an old pool with a build from before 6L-1 first.
 
 ## Restart behaviour (R75)
 

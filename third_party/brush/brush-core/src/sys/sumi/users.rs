@@ -4,7 +4,8 @@
 //! `SHELL` from the login service; `UID` and `EUID` only when the embedder said nothing), and
 //! other accounts and groups are the embedder's accounts service's if it installed one (Sumi
 //! patch 16: [`accounts`], so accounts made while the system runs are seen), else
-//! `/etc/passwd`'s and `/etc/group`'s (`/boot/etc`'s when those cannot be read) ([`etc`]).
+//! `/etc/passwd`'s and `/etc/group`'s, with no fallback (patch 22: no boot module holds them)
+//! ([`etc`]).
 //! brush makes `UID` and `EUID` shell variables from these, read-only and not exported, as
 //! bash does. Nothing here compares a uid
 //! with root's: on Sumi no rule is a root check, and the prompt's `#` is not shown.

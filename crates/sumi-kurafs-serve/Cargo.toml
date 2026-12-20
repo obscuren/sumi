@@ -17,3 +17,18 @@ sumi-accounts = { path = "../sumi-accounts" }
 sumi-kurafs = { path = "../sumi-kurafs" }
 sumi-proto = { path = "../sumi-proto" }
 sumi-ramfs = { path = "../sumi-ramfs" }
+# The export engine (KuraFS 6K-4, `export`): our own FAT32 writer for the export disk, and the
+# content and record digests, BLAKE3 as the pool's checksums use (the same pin and portable
+# features as `sumi-kurafs`).
+sumi-fat = { path = "../sumi-fat" }
+blake3 = { version = "=1.8.7", default-features = false, features = [
+    "pure",
+    "no_sse2",
+    "no_sse41",
+    "no_avx2",
+    "no_avx512",
+] }
+
+[dev-dependencies]
+# The admin box's wrap rule privd checks every trusted prompt with (`kura system`'s prompts fit it).
+sumi-style = { path = "../sumi-style" }

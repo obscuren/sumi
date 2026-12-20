@@ -75,17 +75,36 @@ pub const POWER_NODE: &str = "/admin/power";
 /// The one node whose view may keep [`POWER_NODE`]: `privd` hands it on to the programs it
 /// starts as root (`session_view::ROOT_EXTRA`).
 pub const POWER_NODE_HOLDER: &str = "privd";
+/// Where `accountd` publishes its setup node (KuraFS 6M-3b): the first administrator of a fresh
+/// installation is made there, at a local console. No view keeps it, or a path above it
+/// (`/admin/accounts`), but [`SETUP_NODE_HOLDER`]'s ([`Config::check`]): the node is the
+/// authority (N10), so no remote login service may ever get it.
+pub const SETUP_NODE: &str = "/admin/accounts/setup";
+/// The one node whose view may keep [`SETUP_NODE`]: `logind`, which asks for the first
+/// administrator on the text consoles.
+pub const SETUP_NODE_HOLDER: &str = "logind";
+/// The one node that may publish [`SETUP_NODE`] (and nothing at, inside or above it):
+/// `accountd`, which makes the first administrator.
+pub const SETUP_NODE_PUBLISHER: &str = "accountd";
 /// Where `dispd` serves the notices `init` sends it (shutdown spec §6.3). Only `init`'s view
 /// reaches it: [`Config::check`] refuses any other node's view that keeps it, a path inside
 /// it, or one above it.
 pub const NOTICE_NODE: &str = "/admin/display/notice";
+/// Where `dispd` answers `init`'s startup-key question (KuraFS 6J-3: was Shift held at
+/// startup?). Only `init`'s view reaches it, as [`NOTICE_NODE`]: [`Config::check`] refuses
+/// any other node's view that keeps it, a path inside it, or one above it.
+pub const STARTUP_KEY_NODE: &str = "/admin/display/startup-key";
+/// Where the account service publishes (`accountd`, consoles spec §16.2): sessions keep it
+/// ([`session_view::KEEP`]), and `init`'s boot decision watches the service that publishes it
+/// (KuraFS 6J-5, account storage given up).
+pub const ACCOUNTS_NODE: &str = "/svc/accounts";
 /// How long a service gets to stop when `init` asks it to, in seconds, when no `stop_wait`
 /// says otherwise (shutdown spec §6.4.1).
 pub const DEFAULT_STOP_WAIT_S: u32 = 2;
 /// The most a `stop_wait` may be, in seconds.
 pub const STOP_WAIT_MAX_S: u32 = 120;
 /// The node name the storage node is published under (`publish = storage:/admin/kurafs-storage`).
-const STORAGE_NODE_NAME: &str = "storage";
+pub const STORAGE_NODE_NAME: &str = "storage";
 /// A node with `storage` keeps no path at or inside this one: its add would lie inside a kept
 /// path, which Derive refuses (`BAD_PATH`).
 const STORAGE_VIEW_TOP: &str = "/var";
@@ -94,6 +113,18 @@ const STORAGE_VIEW_TOP: &str = "/var";
 /// `/dev` whole or of `/`, unless the node has `raw_disk = yes` in a configuration without
 /// [`DISK_HOLDER`].
 pub const RAW_DISK: &str = "/dev/blk0";
+/// The export disk (KuraFS 6K-1; owner ruling Q8: one export disk, blk1, in rescue only;
+/// `sumi_kurafs_serve::export::EXPORT_NODE`): no view keeps it, a path below it, `/dev` whole
+/// or `/`, but the rescue stage's [`DISK_HOLDER`]'s, which keeps it exactly and only as an
+/// `ns_optional` path ([`rescue_stage`]), and a `raw_disk = yes` node's. The normal
+/// [`DISK_HOLDER`] never keeps it.
+pub const EXPORT_DISK: &str = "/dev/blk1";
+
+/// The one driver argument (KuraFS 6K-1b, invariant D17): the export disk's medium watch,
+/// `sumi_blk::END_ON_CHANGE`, taken only by [`VIRTIO_BLK`] ([`Config::check_drivers`]).
+pub const END_ON_CHANGE: &str = "end-on-change";
+/// The block driver's program, the only one that takes [`END_ON_CHANGE`].
+pub const VIRTIO_BLK: &str = "/boot/bin/virtio-blk";
 /// The one node whose view keeps [`RAW_DISK`]: the Kura file service.
 pub const DISK_HOLDER: &str = "kurafsd";
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
@@ -262,7 +293,11 @@ impl Match {
     pub fn accepts_pci(&self, vid: u16, did: u16, requester: u16) -> bool {
         match *self {
             Self::Pci { vendor, device } => (vendor, device) == (vid, did),
-            Self::PciAt { vendor, device, bdf } => (vendor, device, bdf) == (vid, did, requester),
+            Self::PciAt {
+                vendor,
+                device,
+                bdf,
+            } => (vendor, device, bdf) == (vid, did, requester),
             Self::Isa(_) => false,
         }
     }
@@ -369,6 +404,46 @@ pub struct KeyLines {
     pub storage: u32,
     pub stop_wait: u32,
     pub raw_disk: u32,
+    pub ns_optional: u32,
+    pub identity: u32,
+}
+
+/// Who a node's process acts as, when not as its supervisor (`identity`, KuraFS 6J-6b): one
+/// fixed identity per value, never an account's, so the configuration names no uid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeIdentity {
+    /// `identity = rescue`: the recovery console's own unprivileged identity (owner ruling of
+    /// 2026-12-19), uid `sumi_proto::rescue::RESCUE_UID`, gid `RESCUE_GID`, no supplementary
+    /// groups. [`rescue_stage`] requires it on [`RESCUE_LOGIN`] and allows it nowhere else.
+    Rescue,
+}
+
+impl NodeIdentity {
+    pub fn word(self) -> &'static str {
+        match self {
+            NodeIdentity::Rescue => "rescue",
+        }
+    }
+
+    pub fn uid(self) -> u32 {
+        match self {
+            NodeIdentity::Rescue => sumi_proto::rescue::RESCUE_UID,
+        }
+    }
+
+    /// Its primary group.
+    pub fn gid(self) -> u32 {
+        match self {
+            NodeIdentity::Rescue => sumi_proto::rescue::RESCUE_GID,
+        }
+    }
+
+    /// Its supplementary groups: none.
+    pub fn groups(self) -> &'static [u32] {
+        match self {
+            NodeIdentity::Rescue => &[],
+        }
+    }
 }
 
 /// Start policy for the optional windowd and appd services.
@@ -404,6 +479,21 @@ pub struct Node {
     /// The paths its view keeps from its parent's (§12.2 step 2), as written: a supervisor's
     /// implicit `/boot` is not in it ([`Node::view_keeps`] adds it).
     pub ns: Vec<String>,
+    /// `ns_optional` (KuraFS 6J-6): the paths of its `ns` its start does not need. The keep
+    /// wait still waits for them, but past it (`KEEP_WAIT_NS`) the start goes on without those
+    /// still unbound, which its view then lacks; a required path still unbound fails the start
+    /// as before. Each is one of `ns`, so every rule on `ns` holds for it; none is `/boot`, a
+    /// path in it or one holding it. Services of the rescue stage only ([`rescue_stage`];
+    /// [`Config::check`] and [`two_stage`] refuse it). The recovery console's `rescued` takes
+    /// everything but `/boot` this way, so that it appears when the rescue storage service or
+    /// `ramfsd` never binds.
+    pub ns_optional: Vec<String>,
+    /// `identity = rescue` (KuraFS 6J-6b): the identity its supervisor spawns it as, with the
+    /// identity authority, instead of the supervisor's own; `None` acts as its supervisor
+    /// does. Only `init` holds that authority, and only [`RESCUE_LOGIN`] in the rescue stage
+    /// takes the key ([`rescue_stage`]; every other check refuses it), so the programs the
+    /// recovery console starts inherit an identity that owns nothing on the pool.
+    pub identity: Option<NodeIdentity>,
     /// The bind scope it is given, as `ns_bind`.
     pub bind: Option<String>,
     /// `(node, path)` pairs. A service's `publish = /svc/x` is `("", "/svc/x")`; a driver's
@@ -509,10 +599,12 @@ enum Key {
     Storage,
     StopWait,
     RawDisk,
+    NsOptional,
+    Identity,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 19] = [
+    const ALL: [(&'static str, Key); 21] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -532,6 +624,8 @@ impl Key {
         ("storage", Key::Storage),
         ("raw_disk", Key::RawDisk),
         ("stop_wait", Key::StopWait),
+        ("ns_optional", Key::NsOptional),
+        ("identity", Key::Identity),
     ];
 
     fn from_word(word: &str) -> Option<Key> {
@@ -540,15 +634,19 @@ impl Key {
 
     /// Whether a section of `kind` takes this key. A supervisor runs `supervisor`, so it has no
     /// `program` (its `args` go to `supervisor`: the test argument `stop_after_ms`); only
-    /// drivers `match`; drivers get an empty namespace, no grants and no `args`; only services
+    /// drivers `match`; drivers get an empty namespace and no grants (since KuraFS 6K-1 they
+    /// take `args`: the export disk's `virtio-blk` takes `end-on-change`); only services
     /// take `keep_reserve` and `storage`. A driver takes `parent` in the grammar only so that
     /// `check_drivers` can name the line.
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
-            (Key::Desktop | Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
+            (
+                Key::Desktop | Key::KeepReserve | Key::Storage | Key::NsOptional | Key::Identity,
+                k,
+            ) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
-            (Key::Args | Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
+            (Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
         }
     }
@@ -743,21 +841,31 @@ fn match_(value: &str) -> Result<Match, String> {
         }
     };
     if let Some(ids) = value.strip_prefix("pci:") {
-        let (ids, at) = ids.split_once('@').map_or((ids, None), |(ids, at)| (ids, Some(at)));
+        let (ids, at) = ids
+            .split_once('@')
+            .map_or((ids, None), |(ids, at)| (ids, Some(at)));
         let (vendor, device) = ids.split_once(':').ok_or_else(bad)?;
         match (hex4(vendor), hex4(device)) {
             (Some(vendor), Some(device)) => {
-                let Some(at) = at else { return Ok(Match::Pci { vendor, device }); };
+                let Some(at) = at else {
+                    return Ok(Match::Pci { vendor, device });
+                };
                 let (bus, rest) = at.split_once(':').ok_or_else(bad)?;
                 let (slot, function) = rest.split_once('.').ok_or_else(bad)?;
                 let hex = |s: &str, len, max| {
                     (s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .then(|| u16::from_str_radix(s, 16).ok()).flatten().filter(|&n| n <= max)
+                        .then(|| u16::from_str_radix(s, 16).ok())
+                        .flatten()
+                        .filter(|&n| n <= max)
                 };
                 let bdf = (hex(bus, 2, 255).ok_or_else(bad)? << 8)
                     | (hex(slot, 2, 31).ok_or_else(bad)? << 3)
                     | hex(function, 1, 7).ok_or_else(bad)?;
-                Ok(Match::PciAt { vendor, device, bdf })
+                Ok(Match::PciAt {
+                    vendor,
+                    device,
+                    bdf,
+                })
             }
             _ => Err(bad()),
         }
@@ -842,6 +950,13 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
                 .collect::<Result<_, _>>()?;
             lines.ns = line;
         }
+        Key::NsOptional => {
+            node.ns_optional = value
+                .split_whitespace()
+                .map(path)
+                .collect::<Result<_, _>>()?;
+            lines.ns_optional = line;
+        }
         Key::Bind => {
             node.bind = Some(one_path("bind", value)?);
             lines.bind = line;
@@ -903,6 +1018,13 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             };
             lines.raw_disk = line;
         }
+        Key::Identity => {
+            node.identity = match value {
+                "rescue" => Some(NodeIdentity::Rescue),
+                _ => return Err(format!("bad identity \"{value}\" (rescue)")),
+            };
+            lines.identity = line;
+        }
     }
     Ok(())
 }
@@ -948,6 +1070,22 @@ fn section(inner: &str, line: u32) -> Result<Node, ConfigError> {
 
 /// Checks a finished section on its own.
 fn finish(node: &Node) -> Result<(), ConfigError> {
+    if let Some(p) = node.ns_optional.iter().find(|p| !node.ns.contains(p)) {
+        return error(
+            node.at(node.key_lines.ns_optional),
+            format!("ns_optional path \"{p}\" is not one of ns"),
+        );
+    }
+    if node
+        .ns_optional
+        .iter()
+        .any(|p| inside(p, BOOT) || inside(BOOT, p))
+    {
+        return error(
+            node.at(node.key_lines.ns_optional),
+            format!("ns_optional holds {BOOT}: a start always needs the boot module"),
+        );
+    }
     if node.backoff_min_ms > node.backoff_max_ms {
         return error(
             node.line,
@@ -1053,8 +1191,404 @@ pub fn two_stage(first: &str, second: &str) -> Result<(Config, Config), ConfigEr
     let both = Config {
         nodes: first.nodes.iter().chain(&second.nodes).cloned().collect(),
     };
-    both.check_stages("/", first.nodes.len())?;
+    both.check_stages("/", first.nodes.len(), true, false)?;
     Ok((first, second))
+}
+
+/// The rescue stage of the service configuration (KuraFS 6J-5; recovery contract "Entry and
+/// trust"): what `init` starts from the boot module instead of the first stage's storage
+/// service when the start goes to rescue. Its programs lie below `/boot` alone: rescue runs
+/// with no installed system.
+pub const RESCUE_CONFIG: &str = "/boot/etc/rescue.conf";
+/// The one argument a rescue-stage [`DISK_HOLDER`] takes: `kurafsd rescue` (6J-4b), which
+/// opens the disk without `WRITE` and the pool read-only (invariant K-R2).
+pub const RESCUE_ARG: &str = "rescue";
+/// Where a rescue-stage [`DISK_HOLDER`] publishes its tree's nodes (recovery contract "Entry
+/// and trust": authorized read-only mounts under `/pool`): below it, never at `/sys` and the
+/// other paths of the installed system, which rescue does not run.
+pub const RESCUE_POOL: &str = "/pool";
+/// The nodes a rescue-stage [`DISK_HOLDER`] may publish: the tree's and the storage node
+/// (6J-4b; `kurafsd`'s `rescue::rescue_node`, which answers every other one `NOT_FOUND`). No
+/// homes node (`admin`) and no control node (`control`).
+pub const RESCUE_NODES: [&str; 8] = [
+    "sys",
+    "bin",
+    "usr",
+    "applications",
+    "home",
+    "etc",
+    "var",
+    STORAGE_NODE_NAME,
+];
+
+/// The nodes the rescue stage may add, beyond those that replace a first-stage node (KuraFS
+/// 6J-5b; recovery contract "Entry and trust": rescue starts only what the contract lists).
+/// Since 6J-6 the one local console's pieces: `ramfsd` for the volatile `/tmp` (owner ruling
+/// Q7), the login piece [`RESCUE_LOGIN`] and the console `console1` that hands its session to
+/// it. The menu (6J-7) is a program `rescued` starts, not a node. No `logind`, `accountd`,
+/// network service or graphical session.
+pub const RESCUE_ADDED: &[&str] = &["ramfsd", RESCUE_LOGIN, "console1"];
+
+/// The recovery console's login piece (KuraFS 6J-6; owner ruling Q2, 2026-12-19): the rescue
+/// stage's node that takes a console's session at [`LOGIN_NODE`], as `logind` does on a normal
+/// start, shows why the start went to rescue and starts the menu or the recovery shell on it.
+/// Physical console access is the authority (recovery contract "Entry and trust"): it asks for
+/// no password and holds no identity authority. Since 6J-6b `init` spawns it as the recovery
+/// console's own unprivileged identity (`identity = rescue`, [`NodeIdentity::Rescue`]), which
+/// every program it starts inherits.
+pub const RESCUE_LOGIN: &str = "rescued";
+/// The bootstrap handle `init` gives each start of [`RESCUE_LOGIN`] (KuraFS 6J-6): a channel on
+/// which `init` writes the cause and access of the rescue (`sumi_proto::rescue::RescueBoot`).
+pub const RESCUE_HANDOFF: &str = "rescue";
+/// Where a console hands its session over (consoles spec §12.2): `logind`'s node on a normal
+/// start, [`RESCUE_LOGIN`]'s in rescue.
+pub const LOGIN_NODE: &str = "/admin/login";
+/// The directory of the nodes only system services reach; [`RESCUE_LOGIN`]'s view keeps
+/// nothing at, in or above it (6J-6b).
+const ADMIN: &str = "/admin";
+
+/// The first stage and the rescue stage, checked together ([`rescue_stage`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rescue {
+    /// The first stage, as parsed.
+    pub first: Config,
+    /// The rescue stage, as parsed.
+    pub rescue: Config,
+}
+
+impl Rescue {
+    /// Whether the first stage's node `name` is held back until `init` has decided how the
+    /// system starts: the rescue stage replaces it (a node of the same name), so it starts
+    /// only on a normal start. The held nodes are the first stage's last direct children of
+    /// `init`, so holding them keeps the start order.
+    pub fn held(&self, name: &str) -> bool {
+        self.rescue.nodes.iter().any(|n| n.name == name)
+    }
+}
+
+/// The rescue stage (KuraFS 6J-5): `first`, the text of [`BOOT_CONFIG`], and `rescue`, the
+/// text of [`RESCUE_CONFIG`]. A rescue-stage node whose name a first-stage node has replaces
+/// that node; any other is added. Both are parsed, then:
+/// - the first stage passes [`Config::check`] alone, holds [`DISK_HOLDER`] as a direct child of
+///   `init` and publishes [`STORAGE_NODE`] (the boot decision reads the storage report there);
+/// - the rescue stage holds [`DISK_HOLDER`] with exactly `args = rescue` ([`RESCUE_ARG`]),
+///   publishing only [`RESCUE_NODES`] and the storage node at [`STORAGE_NODE`], so the storage
+///   service of rescue never opens the disk for writing (invariant K-R2), and without the
+///   code authority (nothing on the read-only pool runs); it may keep [`EXPORT_DISK`] (KuraFS
+///   6K-1), only with `ns_optional` naming it, and no other path as `ns_optional`;
+/// - its tree's nodes are published below [`RESCUE_POOL`];
+/// - every rescue-stage node is a service and a direct child of `init` (a supervisor reads its
+///   children from `services.conf`, which does not name them), and takes no `storage = own`
+///   (rescue opens no service's own volume);
+/// - a replaced node is a direct child of `init`, publishes no [`STARTUP_KEY_NODE`] (the
+///   decision waits for that answer), and every direct child of `init` after it in the first
+///   stage is replaced too, so the held nodes are the first stage's last;
+/// - the first stage without the replaced nodes, then the rescue stage, pass [`Config::check`]
+///   as one configuration with programs below `/boot` alone;
+/// - every rescue-stage node replaces a first-stage node, or is named in [`RESCUE_ADDED`];
+/// - no rescue-stage node takes `code_authority` (KuraFS 6J-6, invariant K-R4: in rescue only
+///   the boot module's programs run, nothing written to `/tmp` and nothing on the pool), and a
+///   node that replaces nothing takes no grant but `job`;
+/// - [`LOGIN_NODE`] is published in the rescue stage only by [`RESCUE_LOGIN`], which publishes
+///   it and nothing else (6J-6: a console hands its session to the recovery console alone);
+///   every keep of [`RESCUE_LOGIN`]'s but `/boot` is in its `ns_optional`, so that the console
+///   starts when the rescue storage service or `ramfsd` never binds;
+/// - [`RESCUE_LOGIN`] takes `identity = rescue` ([`NodeIdentity::Rescue`]) and no grant but
+///   `job`, and no other node takes `identity` (6J-6b, owner ruling of 2026-12-19: `init`
+///   spawns the recovery console as its own unprivileged identity, and every program it starts
+///   inherits it; it holds no authority to act as anyone else).
+///
+/// An error's line is the rescue stage's, but for a first-stage node's own rule.
+pub fn rescue_stage(first: &str, rescue: &str) -> Result<Rescue, ConfigError> {
+    rescue_stage_with(first, rescue, RESCUE_ADDED)
+}
+
+/// The rescue stage's rules for one node (KuraFS 6J-6, invariant K-R4), `replaces` whether it
+/// replaces a first-stage node: no code authority; an added node takes no grant but `job`;
+/// [`LOGIN_NODE`] is [`RESCUE_LOGIN`]'s alone, and it publishes nothing else; its start waits
+/// for `/boot` alone; it runs as [`NodeIdentity::Rescue`] with no grant but `job` (6J-6b),
+/// and no other node takes `identity`.
+fn check_rescue_node(node: &Node, replaces: bool) -> Result<(), ConfigError> {
+    let grants = node.at(node.key_lines.grants);
+    if node.grants.contains(&Grant::CodeAuthority) {
+        return error(
+            grants,
+            format!(
+                "\"{}\" in the rescue stage takes no code_authority: only the boot module's \
+                 programs run in rescue",
+                node.name
+            ),
+        );
+    }
+    if !replaces && let Some(g) = node.grants.iter().find(|&&g| g != Grant::Job) {
+        return error(
+            grants,
+            format!(
+                "\"{}\" in the rescue stage takes grant {}: a node the rescue stage adds takes \
+                 job alone",
+                node.name,
+                g.word()
+            ),
+        );
+    }
+    let login = node.publish.iter().any(|(_, p)| p == LOGIN_NODE);
+    let publish = node.at(node.key_lines.publish);
+    if node.name == RESCUE_LOGIN {
+        if !login || node.publish.len() != 1 {
+            return error(
+                publish,
+                format!("{RESCUE_LOGIN} publishes {LOGIN_NODE} and nothing else"),
+            );
+        }
+        // The console must appear when storage fails: its start waits for `/boot` alone.
+        if let Some(k) = node
+            .ns
+            .iter()
+            .find(|k| k.as_str() != BOOT && !node.ns_optional.contains(k))
+        {
+            return error(
+                node.at(node.key_lines.ns),
+                format!(
+                    "{RESCUE_LOGIN} needs \"{k}\" in ns_optional: its start waits for {BOOT} \
+                     alone, so that the console appears when storage fails"
+                ),
+            );
+        }
+        // 6J-6b: nothing below `/admin` in its view, which every program it starts derives
+        // from; it reaches its own node only through its publish.
+        if let Some(k) = node
+            .ns
+            .iter()
+            .find(|k| inside(k, ADMIN) || inside(ADMIN, k))
+        {
+            return error(
+                node.at(node.key_lines.ns),
+                format!(
+                    "{RESCUE_LOGIN} keeps \"{k}\": its view holds nothing of {ADMIN}, and it \
+                     reaches {LOGIN_NODE} only through its own publish"
+                ),
+            );
+        }
+    } else if login {
+        return error(
+            publish,
+            format!("only {RESCUE_LOGIN} publishes {LOGIN_NODE} in the rescue stage"),
+        );
+    }
+    let identity = node.at(node.key_lines.identity);
+    if node.name == RESCUE_LOGIN && node.identity != Some(NodeIdentity::Rescue) {
+        return error(
+            identity,
+            format!(
+                "{RESCUE_LOGIN} takes identity = rescue: the recovery console runs as its own \
+                 unprivileged identity, never as init's"
+            ),
+        );
+    }
+    if node.name != RESCUE_LOGIN && node.identity.is_some() {
+        return error(
+            identity,
+            format!(
+                "\"{}\" takes identity: in the rescue stage only {RESCUE_LOGIN} does",
+                node.name
+            ),
+        );
+    }
+    // A node spawned with an identity holds no authority: with one it could act as another.
+    if node.identity.is_some()
+        && let Some(g) = node.grants.iter().find(|&&g| g != Grant::Job)
+    {
+        return error(
+            grants,
+            format!(
+                "\"{}\" takes identity and grant {}: a node with an identity takes job alone",
+                node.name,
+                g.word()
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// [`rescue_stage`] with `added` as the nodes the rescue stage may add.
+fn rescue_stage_with(first: &str, rescue: &str, added: &[&str]) -> Result<Rescue, ConfigError> {
+    let first = parse(first)?;
+    first.check("/")?;
+    let rescue = parse(rescue)?;
+    let holder = |c: &Config| c.nodes.iter().find(|n| n.name == DISK_HOLDER).cloned();
+    match holder(&first) {
+        Some(n) if n.parent.as_deref() == Some(ROOT) && first.publishes(STORAGE_NODE) => {}
+        _ => {
+            return error(
+                1,
+                format!(
+                    "a rescue stage needs {DISK_HOLDER} in the first stage, a direct child of \
+                     {ROOT} publishing {STORAGE_NODE}"
+                ),
+            );
+        }
+    }
+    let Some(store) = holder(&rescue) else {
+        return error(1, format!("the rescue stage has no {DISK_HOLDER}"));
+    };
+    if store.args != [RESCUE_ARG] {
+        return error(
+            store.line,
+            format!("{DISK_HOLDER} in the rescue stage takes exactly args = {RESCUE_ARG}"),
+        );
+    }
+    if store.grants.contains(&Grant::CodeAuthority) {
+        return error(
+            store.at(store.key_lines.grants),
+            format!(
+                "{DISK_HOLDER} in the rescue stage takes no code_authority: nothing on the \
+                 read-only pool runs"
+            ),
+        );
+    }
+    // KuraFS 6K-1: the export disk is there only when one is attached, so the rescue storage
+    // service keeps it as optional (else it would never start without one), and nothing else:
+    // without the pool's disk or the clock it must not start.
+    let keeps_export = store.ns.iter().any(|k| k == EXPORT_DISK);
+    if keeps_export && !store.ns_optional.iter().any(|k| k == EXPORT_DISK) {
+        return error(
+            store.at(store.key_lines.ns),
+            format!(
+                "{DISK_HOLDER} in the rescue stage keeps {EXPORT_DISK} only as ns_optional: it \
+                 starts without an export disk"
+            ),
+        );
+    }
+    if let Some(k) = store.ns_optional.iter().find(|&k| k != EXPORT_DISK) {
+        return error(
+            store.at(store.key_lines.ns_optional),
+            format!(
+                "{DISK_HOLDER} in the rescue stage takes \"{k}\" as ns_optional: only \
+                 {EXPORT_DISK} may be missing at its start"
+            ),
+        );
+    }
+    if let Some((name, _)) = store
+        .publish
+        .iter()
+        .find(|(name, _)| !RESCUE_NODES.contains(&name.as_str()))
+    {
+        return error(
+            store.at(store.key_lines.publish),
+            format!(
+                "{DISK_HOLDER} in the rescue stage publishes \"{name}\": only its tree's nodes and {STORAGE_NODE_NAME}"
+            ),
+        );
+    }
+    if let Some((name, path)) = store
+        .publish
+        .iter()
+        .find(|(name, path)| name != STORAGE_NODE_NAME && !below(path, RESCUE_POOL))
+    {
+        return error(
+            store.at(store.key_lines.publish),
+            format!(
+                "{DISK_HOLDER} in the rescue stage publishes \"{name}\" at {path}: the \
+                 read-only pool goes below {RESCUE_POOL}, never where the installed system \
+                 stands"
+            ),
+        );
+    }
+    if !rescue.publishes(STORAGE_NODE) {
+        return error(
+            store.at(store.key_lines.publish),
+            format!(
+                "{DISK_HOLDER} in the rescue stage must publish {STORAGE_NODE_NAME}:{STORAGE_NODE}"
+            ),
+        );
+    }
+    let direct: Vec<&Node> = first.children_of(ROOT).collect();
+    for node in &rescue.nodes {
+        check_rescue_node(node, first.nodes.iter().any(|f| f.name == node.name))?;
+        if node.kind == Kind::Supervisor {
+            return error(
+                node.line,
+                "the rescue stage starts services only: a supervisor would read its children \
+                 from a file that does not name them"
+                    .to_string(),
+            );
+        }
+        if node.storage.is_some() {
+            return error(
+                node.at(node.key_lines.storage),
+                "the rescue stage opens no service's own storage".to_string(),
+            );
+        }
+        let Some(at) = first.nodes.iter().position(|n| n.name == node.name) else {
+            continue;
+        };
+        let replaced = &first.nodes[at];
+        if replaced.parent.as_deref() != Some(ROOT) || node.parent.as_deref() != Some(ROOT) {
+            return error(
+                node.line,
+                format!(
+                    "\"{}\" replaces a first-stage node: both must be direct children of {ROOT}",
+                    node.name
+                ),
+            );
+        }
+        if replaced.publish.iter().any(|(_, p)| p == STARTUP_KEY_NODE) {
+            return error(
+                node.line,
+                format!(
+                    "\"{}\" publishes {STARTUP_KEY_NODE}, which the boot decision waits for: \
+                     it cannot be replaced",
+                    node.name
+                ),
+            );
+        }
+        let from = direct.iter().position(|n| n.name == node.name).unwrap_or(0);
+        if let Some(kept) = direct[from..]
+            .iter()
+            .find(|n| !rescue.nodes.iter().any(|r| r.name == n.name))
+        {
+            return error(
+                node.line,
+                format!(
+                    "first-stage node \"{}\" comes after \"{}\", which the rescue stage \
+                     replaces: the replaced nodes must be the first stage's last",
+                    kept.name, node.name
+                ),
+            );
+        }
+    }
+    let kept: Vec<Node> = first
+        .nodes
+        .iter()
+        .filter(|n| !rescue.nodes.iter().any(|r| r.name == n.name))
+        .cloned()
+        .collect();
+    let kept_len = kept.len();
+    let both = Config {
+        nodes: kept
+            .into_iter()
+            .chain(rescue.nodes.iter().cloned())
+            .collect(),
+    };
+    both.check_stages("/", kept_len, false, true)?;
+    if let Some(node) = rescue.nodes.iter().find(|n| {
+        !first.nodes.iter().any(|f| f.name == n.name) && !added.contains(&n.name.as_str())
+    }) {
+        return error(
+            node.line,
+            format!(
+                "\"{}\" replaces no first-stage node: the rescue stage starts only what the \
+                 recovery contract lists (RESCUE_ADDED: {})",
+                node.name,
+                if added.is_empty() {
+                    "none yet".to_string()
+                } else {
+                    added.join(", ")
+                }
+            ),
+        );
+    }
+    Ok(Rescue { first, rescue })
 }
 
 /// Fills in the `stop_wait` of each supervisor that does not write one: one more than the sum
@@ -1111,25 +1645,60 @@ impl Config {
     ///   [`STORAGE_VIEW_PREFIX`]`NAME` would lie inside it);
     /// - no view keeps [`RAW_DISK`], a path below it, `/dev` whole or `/`, but
     ///   [`DISK_HOLDER`]'s, which keeps [`RAW_DISK`] exactly, and a `raw_disk = yes` node's;
-    ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85).
+    ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85);
+    ///   the same for [`EXPORT_DISK`], which only the rescue stage's [`DISK_HOLDER`] keeps
+    ///   (KuraFS 6K-1).
     /// - no node publishes at, inside or above [`POWER_NODE`] (`init` binds it), and no view
     ///   keeps it, a path inside it or one above it (`/admin`, `/`) but [`POWER_NODE_HOLDER`]'s,
-    ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or a path
-    ///   inside or above it (only `init`'s view reaches it);
+    ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or
+    ///   [`STARTUP_KEY_NODE`], or a path inside or above either (only `init`'s view reaches
+    ///   them);
+    /// - no node's bind scope lies at, inside or above [`POWER_NODE`] or [`SETUP_NODE`];
+    /// - only [`SETUP_NODE_PUBLISHER`] publishes [`SETUP_NODE`], and no node publishes inside
+    ///   or above it; only [`SETUP_NODE_HOLDER`]'s view keeps it, exactly, and only when a node
+    ///   of the configuration publishes it (KuraFS 6M-3b);
     /// - each `stop_wait` is 1..=[`STOP_WAIT_MAX_S`], and a supervisor's is at least one more
     ///   than the sum of its children's.
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
-        self.check_stages(root_scope, self.nodes.len())
+        self.check_stages(root_scope, self.nodes.len(), false, false)
     }
 
     /// [`Config::check`] of two stages in one list (R93, [`two_stage`]): the nodes from
     /// `second_from` on are the second stage's, whose programs may also lie below [`SYS`] and
-    /// whose parents are `init` or a supervisor of their own stage.
-    fn check_stages(&self, root_scope: &str, second_from: usize) -> Result<(), ConfigError> {
+    /// whose parents are `init` or a supervisor of their own stage. `second_sys`: whether the
+    /// second stage's programs may lie below [`SYS`] ([`two_stage`]: yes; [`rescue_stage`]: no,
+    /// rescue runs with no installed system). `second_rescue`: whether the second stage is the
+    /// rescue stage ([`rescue_stage`] alone), whose nodes may take `ns_optional` (KuraFS 6J-6:
+    /// no other start goes on without what its view names) and `identity` (6J-6b: no other
+    /// node is spawned as anyone but its supervisor).
+    fn check_stages(
+        &self,
+        root_scope: &str,
+        second_from: usize,
+        second_sys: bool,
+        second_rescue: bool,
+    ) -> Result<(), ConfigError> {
         let disk_holder = self.nodes.iter().any(|n| n.name == DISK_HOLDER);
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
             check_name(node, earlier)?;
+            let rescue = second_rescue && at >= second_from;
+            if !node.ns_optional.is_empty() && !rescue {
+                return error(
+                    node.at(node.key_lines.ns_optional),
+                    "ns_optional is for the rescue stage alone: every other start waits for \
+                     what its view names"
+                        .to_string(),
+                );
+            }
+            if node.identity.is_some() && !rescue {
+                return error(
+                    node.at(node.key_lines.identity),
+                    "identity is for the rescue stage alone: every other node acts as its \
+                     supervisor"
+                        .to_string(),
+                );
+            }
             if node.kind == Kind::Driver {
                 return error(node.line, "a driver belongs in drivers.conf".to_string());
             }
@@ -1181,9 +1750,12 @@ impl Config {
                             && d.program.as_deref() == Some("/boot/bin/dispd")
                     }))
             {
-                return error(node.line, "desktop requires init's windowd after dispd".to_string());
+                return error(
+                    node.line,
+                    "desktop requires init's windowd after dispd".to_string(),
+                );
             }
-            check_program(node, second)?;
+            check_program(node, second && second_sys)?;
             check_reserves(node)?;
             // The process list sees every process on the system: `privd` alone, which shows
             // it only as a snapshot after the admin box (spec §5.4).
@@ -1222,7 +1794,7 @@ impl Config {
                 );
             }
             check_keeps(node, &parent, &self.nodes)?;
-            check_raw_disk(node, disk_holder)?;
+            check_raw_disk(node, disk_holder, rescue)?;
             check_storage(node, &parent, earlier)?;
             let (scope_owner, scope) = match parent {
                 Parent::Root => (ROOT, Some(root_scope)),
@@ -1246,6 +1818,7 @@ impl Config {
             }
             check_publish_overlap(node, earlier)?;
             check_power_publish(node)?;
+            check_setup_publish(node)?;
         }
         // Validate parentage across stages before summing child deadlines.
         for node in &self.nodes {
@@ -1256,7 +1829,13 @@ impl Config {
 
     /// drivers.conf's rules (§13.1): only kind `driver`, names unique, no `parent`, a `match`
     /// and a `program` (below `/boot`), no reserve above its cap (as in [`Config::check`]), and
-    /// every `publish` path below `/dev`, and each `stop_wait` in range.
+    /// every `publish` path below `/dev`, and each `stop_wait` in range. No PCI function is
+    /// named twice by address, and no vendor and device id are matched by ids alone beside a
+    /// driver that names one of their functions by address, nor by ids alone twice (KuraFS
+    /// 6K-1: which disk is which never depends on the order functions are found in). A
+    /// driver's `args` are empty or exactly [`END_ON_CHANGE`], and only [`VIRTIO_BLK`] takes it
+    /// (6K-1b: a word a driver does not know would stop it at its start, after the boot went
+    /// on).
     pub fn check_drivers(&self) -> Result<(), ConfigError> {
         for (at, node) in self.nodes.iter().enumerate() {
             if node.kind != Kind::Driver {
@@ -1278,10 +1857,63 @@ impl Config {
             if node.matches.is_none() {
                 return error(node.line, "missing match".to_string());
             }
+            // KuraFS 6K-1: a function named by address is never another driver's by order,
+            // so the export disk can never be published as the system disk.
+            if let Some((plain, (vendor, device))) = self.nodes[..=at].iter().find_map(|n| {
+                let ids = |m: &Match| match *m {
+                    Match::Pci { vendor, device } => Some((false, (vendor, device))),
+                    Match::PciAt { vendor, device, .. } => Some((true, (vendor, device))),
+                    Match::Isa(_) => None,
+                };
+                let (addressed, mine) = ids(node.matches.as_ref()?)?;
+                let (other, theirs) = ids(n.matches.as_ref()?)?;
+                (n.name != node.name && mine == theirs && addressed != other)
+                    .then_some((if addressed { n } else { node }, mine))
+            }) {
+                return error(
+                    node.line,
+                    format!(
+                        "\"{}\" matches pci:{vendor:04x}:{device:04x} by ids alone beside a \
+                         driver that names a function of it by address: name every one by \
+                         address",
+                        plain.name
+                    ),
+                );
+            }
+            // KuraFS 6K-1b: two drivers by the same ids alone would take its functions in the
+            // order they are found.
+            if let Some(Match::Pci { vendor, device }) = node.matches
+                && let Some(other) = self.nodes[..at]
+                    .iter()
+                    .find(|n| n.matches == Some(Match::Pci { vendor, device }))
+            {
+                return error(
+                    node.line,
+                    format!(
+                        "\"{}\" and \"{}\" both match pci:{vendor:04x}:{device:04x} by ids \
+                         alone: name each function by address",
+                        other.name, node.name
+                    ),
+                );
+            }
             if node.program.is_none() {
                 return error(node.line, "missing program".to_string());
             }
             check_program(node, false)?;
+            if !node.args.is_empty()
+                && (node.args != [END_ON_CHANGE] || node.program.as_deref() != Some(VIRTIO_BLK))
+            {
+                return error(
+                    node.line,
+                    format!(
+                        "\"{}\" has args \"{}\" and program {}: a driver's only args are \
+                         \"{END_ON_CHANGE}\", for {VIRTIO_BLK}",
+                        node.name,
+                        node.args.join(" "),
+                        node.program.as_deref().unwrap_or("(none)")
+                    ),
+                );
+            }
             check_reserves(node)?;
             for (_, path) in &node.publish {
                 if !below(path, DEV) {
@@ -1411,13 +2043,53 @@ fn check_publish_overlap(node: &Node, earlier: &[Node]) -> Result<(), ConfigErro
     Ok(())
 }
 
-/// No node publishes at, inside or above [`POWER_NODE`]: it is `init`'s alone.
+/// No node publishes at, inside or above [`POWER_NODE`], and no node's bind scope lies at,
+/// inside or above it (KuraFS 6M-3b-2): it is `init`'s alone.
 fn check_power_publish(node: &Node) -> Result<(), ConfigError> {
+    if let Some(bind) = &node.bind
+        && (inside(bind, POWER_NODE) || inside(POWER_NODE, bind))
+    {
+        return error(
+            node.at(node.key_lines.bind),
+            format!("bind scope \"{bind}\" overlaps {POWER_NODE}, which {ROOT} binds"),
+        );
+    }
     for (_, path) in &node.publish {
         if inside(path, POWER_NODE) || inside(POWER_NODE, path) {
             return error(
                 node.at(node.key_lines.publish),
                 format!("publish path \"{path}\" overlaps {POWER_NODE}, which {ROOT} binds"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Only [`SETUP_NODE_PUBLISHER`] publishes [`SETUP_NODE`], and nobody publishes inside or above
+/// it (KuraFS 6M-3b): whoever served it would receive the first administrator's password. No
+/// node's bind scope lies at, inside or above it either (6M-3b-2): a supervisor binding there
+/// could serve the path itself.
+fn check_setup_publish(node: &Node) -> Result<(), ConfigError> {
+    if let Some(bind) = &node.bind
+        && (inside(bind, SETUP_NODE) || inside(SETUP_NODE, bind))
+    {
+        return error(
+            node.at(node.key_lines.bind),
+            format!(
+                "bind scope \"{bind}\" overlaps {SETUP_NODE}, which only \
+                 {SETUP_NODE_PUBLISHER} publishes"
+            ),
+        );
+    }
+    for (_, path) in &node.publish {
+        let overlaps = inside(path, SETUP_NODE) || inside(SETUP_NODE, path);
+        if overlaps && (node.name != SETUP_NODE_PUBLISHER || path != SETUP_NODE) {
+            return error(
+                node.at(node.key_lines.publish),
+                format!(
+                    "publish path \"{path}\" overlaps {SETUP_NODE}, which only \
+                     {SETUP_NODE_PUBLISHER} publishes"
+                ),
             );
         }
     }
@@ -1496,10 +2168,12 @@ fn check_storage(node: &Node, parent: &Parent<'_>, earlier: &[Node]) -> Result<(
     Ok(())
 }
 
-/// The raw disk (R81, R85): `raw_disk` only in a configuration without [`DISK_HOLDER`]
-/// (`disk_holder`) and not on it; then no keep of [`RAW_DISK`], below it, or above it (`/dev`,
-/// `/`), but [`DISK_HOLDER`]'s keep of [`RAW_DISK`] itself and any keep of a `raw_disk` node.
-fn check_raw_disk(node: &Node, disk_holder: bool) -> Result<(), ConfigError> {
+/// The raw disks (R81, R85; KuraFS 6K-1): `raw_disk` only in a configuration without
+/// [`DISK_HOLDER`] (`disk_holder`) and not on it; then no keep of [`RAW_DISK`] or
+/// [`EXPORT_DISK`], below either, or above either (`/dev`, `/`), but [`DISK_HOLDER`]'s keep of
+/// [`RAW_DISK`] itself, the rescue stage's (`rescue`) [`DISK_HOLDER`]'s keep of [`EXPORT_DISK`]
+/// itself, and any keep of a `raw_disk` node.
+fn check_raw_disk(node: &Node, disk_holder: bool, rescue: bool) -> Result<(), ConfigError> {
     if node.raw_disk {
         let line = node.at(node.key_lines.raw_disk);
         if node.name == DISK_HOLDER {
@@ -1524,12 +2198,25 @@ fn check_raw_disk(node: &Node, disk_holder: bool) -> Result<(), ConfigError> {
         .view_keeps()
         .into_iter()
         .find(|&k| (inside(RAW_DISK, k) || inside(k, RAW_DISK)) && !(holder && k == RAW_DISK));
-    match raw {
-        Some(k) => error(
+    if let Some(k) = raw {
+        return error(
             node.at(node.key_lines.ns),
             format!(
                 "ns path \"{k}\" holds the raw disk {RAW_DISK}, which only {DISK_HOLDER}'s view \
                  keeps (as {RAW_DISK} exactly)"
+            ),
+        );
+    }
+    let export = node.view_keeps().into_iter().find(|&k| {
+        (inside(EXPORT_DISK, k) || inside(k, EXPORT_DISK))
+            && !(holder && rescue && k == EXPORT_DISK)
+    });
+    match export {
+        Some(k) => error(
+            node.at(node.key_lines.ns),
+            format!(
+                "ns path \"{k}\" holds the export disk {EXPORT_DISK}, which only the rescue \
+                 stage's {DISK_HOLDER} keeps (as {EXPORT_DISK} exactly)"
             ),
         ),
         None => Ok(()),
@@ -1558,12 +2245,39 @@ fn check_keeps(node: &Node, parent: &Parent<'_>, all: &[Node]) -> Result<(), Con
         {
             return error(line, "only privd may keep /admin/kurafs".to_string());
         }
-        // Only `init`'s view reaches the notice node (shutdown spec §8).
-        if inside(NOTICE_NODE, k) || inside(k, NOTICE_NODE) {
+        // The setup node (KuraFS 6M-3b): `logind`'s view alone keeps it, as itself; no view
+        // keeps a path above it (`/admin/accounts` whole), which would hold it.
+        if (inside(SETUP_NODE, k) || inside(k, SETUP_NODE))
+            && (node.name != SETUP_NODE_HOLDER || *k != SETUP_NODE)
+        {
             return error(
                 line,
-                format!("ns path \"{k}\" overlaps {NOTICE_NODE}, which only {ROOT}'s view keeps"),
+                format!(
+                    "ns path \"{k}\" holds or lies in {SETUP_NODE}, which only \
+                     {SETUP_NODE_HOLDER}'s view keeps"
+                ),
             );
+        }
+        // ... and only when a node publishes it: no view keeps a setup node nobody serves.
+        if *k == SETUP_NODE
+            && !all.iter().any(|n| {
+                n.name == SETUP_NODE_PUBLISHER && n.publish.iter().any(|(_, p)| p == SETUP_NODE)
+            })
+        {
+            return error(
+                line,
+                format!("ns path \"{k}\" is kept, but {SETUP_NODE_PUBLISHER} does not publish it"),
+            );
+        }
+        // Only `init`'s view reaches the notice node (shutdown spec §8) and the startup-key
+        // node (KuraFS 6J-3).
+        for only_init in [NOTICE_NODE, STARTUP_KEY_NODE] {
+            if inside(only_init, k) || inside(k, only_init) {
+                return error(
+                    line,
+                    format!("ns path \"{k}\" overlaps {only_init}, which only {ROOT}'s view keeps"),
+                );
+            }
         }
         // The power node: `privd`'s view alone keeps it (or a path inside it); no view keeps
         // `/admin` or `/`, which would hold it.

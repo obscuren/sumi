@@ -4,6 +4,14 @@
 //!   connection `devd` binds at `/dev/blk0`; an empty-path open on it makes a client. At
 //!   most [`BLK_MAX_CLIENTS`] clients, `OnOpen { BUSY }` beyond (a closed client counts until
 //!   its requests in flight are done).
+//! - **Exclusive opens** (KuraFS 6J-5; recovery contract "Entry and trust"): the disk is held
+//!   by one writer alone or by a set of readers, never both. A client opened with `WRITE` is
+//!   admitted only when there is no other client, and while it is there (open, or closed with
+//!   requests still in flight) every other open is `BUSY`. So a reader that is admitted
+//!   proves that no writer is left and nothing it sent is still in the device: `init` probes
+//!   that the stopped storage service drained before it starts the rescue storage service in
+//!   place (owner ruling Q6), and the rescue service's read-only open is an exclusive
+//!   read-only view no writer can join.
 //! - **Requests** ([`Blk::request`]): `GetInfo`, `AttachVmo` (pinned through the driver's
 //!   `pin`; at most [`MAX_ATTACHED`] per client), `DetachVmo`, `Read`, `Write`, `Flush`. Every
 //!   check of the block protocol is here: `offset` a multiple of 512 and the range inside the
@@ -16,6 +24,15 @@
 //! - **Releases** ([`Release`]): what the driver closes, or unpins and closes. An object is
 //!   unpinned when it is detached (or its client's connection closes) and the requests in
 //!   flight that use it have completed, never before: the device may still write into it.
+//!
+//! - **The medium** (KuraFS 6K-1; invariant D17): [`Blk::generation`], which `GetInfo`
+//!   reports, starts at the clock reading the driver gives it at bring-up
+//!   ([`Blk::set_generation`]). A driver started with [`END_ON_CHANGE`] (only the export
+//!   disk's, `drivers.conf`) watches the device's configuration and, on a change (virtio-blk's
+//!   only signal about its medium: `block_resize` in QEMU), calls [`Blk::medium_changed`]:
+//!   the generation moves on ([`next_generation`]) and every client ends as if it had closed
+//!   (its waiting requests dropped, never sent to the new medium), so a connection only ever
+//!   sees one medium generation. A driver without it (the system disk's) never moves it.
 //!
 //! The device is untrusted (carried item 1): the used length it reports is clamped to the
 //! chain's writable length, and a request it reports short is an `IO` error; a used entry
@@ -65,6 +82,28 @@ pub const SECTOR: u64 = 512;
 pub const QUEUE_SIZE: u16 = 64;
 /// The node a block driver publishes.
 pub const NODE: &str = "blk";
+
+/// The argument that makes a block driver end its clients on a medium change (KuraFS 6K-1):
+/// only the export disk's driver takes it (`user/conf/drivers.conf`), so the system disk's
+/// clients behave as before.
+pub const END_ON_CHANGE: &str = "end-on-change";
+
+/// A block driver's arguments after its own name: whether it ends its clients on a medium
+/// change ([`END_ON_CHANGE`] alone), or `None` for anything else (the driver refuses to start).
+pub fn end_on_change(args: &[&[u8]]) -> Option<bool> {
+    match args {
+        [] => Some(false),
+        [a] if *a == END_ON_CHANGE.as_bytes() => Some(true),
+        _ => None,
+    }
+}
+
+/// The generation after a medium change seen at `now_ns` (the driver's monotonic clock): the
+/// clock, or one more than `previous` when the clock has not moved past it. So generations only
+/// grow, and a restarted driver, which starts from the clock, never repeats an earlier one.
+pub fn next_generation(previous: u64, now_ns: u64) -> u64 {
+    previous.saturating_add(1).max(now_ns)
+}
 
 /// virtio-blk feature bits: the disk is read-only; it has a `FLUSH` command.
 pub const F_RO: u64 = 1 << 5;
@@ -269,6 +308,8 @@ pub struct Blk<'a, T> {
     conns: BTreeMap<u64, Conn>,
     /// Per client connection key, open or closing.
     clients: BTreeMap<u64, Client<T>>,
+    /// The medium generation `GetInfo` reports (module docs).
+    generation: u64,
 }
 
 impl<'a, T> Blk<'a, T> {
@@ -295,11 +336,48 @@ impl<'a, T> Blk<'a, T> {
             fifo: VecDeque::with_capacity(BLK_MAX_CLIENTS * MAX_IN_FLIGHT),
             conns: BTreeMap::new(),
             clients: BTreeMap::new(),
+            generation: 0,
         }
     }
 
     pub fn disk(&self) -> Disk {
         self.disk
+    }
+
+    /// The medium generation `GetInfo` reports (module docs).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Sets the generation at bring-up: the driver's monotonic clock then.
+    pub fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    /// The device reported a configuration change at `now_ns` (KuraFS 6K-1; only a driver
+    /// started with [`END_ON_CHANGE`] calls this): `disk` is what it is now. The generation
+    /// moves on ([`next_generation`]), and every client ends as [`Blk::closed`] ends it: its
+    /// waiting requests are dropped (they never reach the new medium), its objects are
+    /// released once the requests already in the device complete, and a writer still holds
+    /// the disk until then. The clients' connection keys, for the driver to close.
+    pub fn medium_changed(
+        &mut self,
+        disk: Disk,
+        now_ns: u64,
+        release: &mut Vec<Release<T>>,
+    ) -> Vec<u64> {
+        self.disk = disk;
+        self.generation = next_generation(self.generation, now_ns);
+        let ended: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|&(_, c)| *c == Conn::Client)
+            .map(|(&k, _)| k)
+            .collect();
+        for &conn in &ended {
+            self.closed(conn, release);
+        }
+        ended
     }
 
     /// The queue's size, as the driver writes it to `queue_size`.
@@ -321,6 +399,12 @@ impl<'a, T> Blk<'a, T> {
         self.clients.len()
     }
 
+    /// Whether a writer holds the disk: a client opened with `dir::WRITE`, open or closed
+    /// with requests still in flight. Then it is the only client ([`Blk::open`]).
+    pub fn writer(&self) -> bool {
+        self.clients.values().any(|c| c.writable)
+    }
+
     /// How many requests are waiting for the queue, and how many are in the device.
     pub fn pending(&self) -> (usize, usize) {
         (
@@ -339,6 +423,9 @@ impl<'a, T> Blk<'a, T> {
     ///   the serving helper's admission refuses it first).
     /// - Otherwise the open makes a client: `BUSY` while there are [`BLK_MAX_CLIENTS`]. The
     ///   client may write only if `flags` has `dir::WRITE`.
+    /// - A writer is exclusive (see the module docs): an open with `dir::WRITE` is `BUSY`
+    ///   while any client is there, and any open is `BUSY` while a writer is there, closing
+    ///   ones with requests in flight included.
     pub fn open(
         &mut self,
         from: Option<u64>,
@@ -366,12 +453,16 @@ impl<'a, T> Blk<'a, T> {
         if self.clients.len() >= BLK_MAX_CLIENTS {
             return Err(BUSY);
         }
+        let writable = flags & dir::WRITE != 0;
+        if (writable && !self.clients.is_empty()) || self.writer() {
+            return Err(BUSY);
+        }
         self.conns.insert(conn, Conn::Client);
         self.clients.insert(
             conn,
             Client {
                 open: true,
-                writable: flags & dir::WRITE != 0,
+                writable,
                 attached: BTreeMap::new(),
                 next_id: 1,
                 in_flight: 0,
@@ -475,6 +566,7 @@ impl<'a, T> Blk<'a, T> {
                         sectors: self.disk.sectors,
                         sector_size: SECTOR as u32,
                         read_only: self.disk.read_only,
+                        generation: self.generation,
                     };
                     Some(encode(&header, |b| info.encode(b)))
                 }

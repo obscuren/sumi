@@ -3,6 +3,7 @@
 //! order, so a refusal answers the same status on both.
 
 mod history;
+mod integrity;
 mod watches;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -24,9 +25,12 @@ use crate::versions::{Ask, Budget, Version, VersionKey};
 
 /// The volumes `/home` lists are named `home/NAME`, `NAME` one component.
 pub const HOME_PREFIX: &str = "home/";
-/// The system volume (`/sys`): the one `GET_SLICE` answers on, and whose versions are charged
-/// to [`Budget::Sys`] (R88, R89).
-pub const SYS_VOLUME: &str = "sys";
+/// The name of the first sealed system volume, the engine's [`sumi_kurafs::NAMED_SYSTEM`]: the
+/// one `make_image` makes. Since KuraFS 6L-2b the name chooses nothing: the system a start
+/// serves (`/sys`, the one `GET_SLICE` answers on and whose versions are charged to
+/// [`Budget::Sys`], R88, R89) is the volume the installation record selects, which `kurafsd`
+/// gives [`Fs::serve_system`] once per process.
+pub const SYS_VOLUME: &str = sumi_kurafs::NAMED_SYSTEM;
 /// `/home` itself to the rule: root's, `rwxr-xr-x`.
 const HOMES_MODE: u16 = 0o755;
 /// The most entries one library `read_dir` call is asked for.
@@ -148,7 +152,7 @@ impl<D: Disk> Fs<D> {
             .advance_clone(&mut copy.session, now, admit)
             .map_err(status)?;
         self.changed = 0;
-        self.first_change = self.pool.has_background_work().then_some(now);
+        self.rearm(now);
         if let Some(obj) = published {
             self.watch_name(copy.dir, w::CREATE, obj, &copy.name, "");
         }
@@ -229,7 +233,7 @@ fn kind_of(k: ObjKind) -> u32 {
 }
 
 /// An object's mode as the protocol carries it (Kura keeps `0o7777`, which fits).
-fn mode_bits(mode: u32) -> u16 {
+pub(crate) fn mode_bits(mode: u32) -> u16 {
     u16::try_from(mode & u32::from(MODE_BITS)).unwrap_or(0)
 }
 
@@ -245,6 +249,9 @@ fn in_volume(node: Node, refused: Status) -> Result<(VolId, ObjId), Status> {
 /// The tree over a pool (crate docs).
 pub struct Fs<D: Disk> {
     watches: watches::Watches,
+    /// This mounted instance. A maintenance approval or check binds to it,
+    /// even when another mount shows the same pool UUID and commit.
+    pub(crate) identity: alloc::sync::Arc<()>,
     pub(crate) pool: Pool<D>,
     pub(crate) pool_uuid: [u8; 16],
     pub(crate) random_id: fn() -> Result<[u8; 16], Status>,
@@ -252,13 +259,26 @@ pub struct Fs<D: Disk> {
     pub(crate) changed: u32,
     /// The commit policy's timer (policy.rs): when the first of those calls was made.
     pub(crate) first_change: Option<u64>,
-    /// Each volume's kind and whether it is [`SYS_VOLUME`], learned on first use (volumes are
-    /// not re-kinded or renamed while the server runs): the cache behind [`Fs::sealed`] and
-    /// [`Fs::version_of`].
-    kinds: BTreeMap<u64, (VolumeKind, bool)>,
+    /// Each volume's kind, learned on first use (volumes are not re-kinded while the server
+    /// runs): the cache behind [`Fs::sealed`] and [`Fs::version_of`].
+    kinds: BTreeMap<u64, VolumeKind>,
+    /// The sealed system this process serves as `/sys` ([`Fs::serve_system`], KuraFS 6L-2b):
+    /// set at most once, after the start chose it from the installation record; `None` until
+    /// then, and for good when no system is served (a pool with no default, a missing or
+    /// unusable pointer). Slices and the `sys` budget follow it, never the name `sys`.
+    served_system: Option<VolId>,
     /// The commit policy's interval (policy.rs): [`COMMIT_INTERVAL_NS`](crate::COMMIT_INTERVAL_NS)
     /// unless [`Fs::set_commit_interval`] set another.
     pub(crate) interval_ns: u64,
+    /// Since when the repair worker has had a runnable request, with the queue filling it
+    /// belongs to: set by [`Fs::commit_due`], stale once the queue fills again, cleared by every commit
+    /// (policy.rs).
+    pub(crate) fault_waiting: core::cell::Cell<Option<(u64, u64)>>,
+    /// Tests only: every commit finds no room for the known-fault mark (policy.rs).
+    #[cfg(test)]
+    pub(crate) mark_without_room: bool,
+    /// The service observed that writes are refused (6I-8, [`Fs::set_read_only_warning`]).
+    pub(crate) read_only_warning: bool,
 }
 
 impl<D: Disk> Fs<D> {
@@ -272,6 +292,7 @@ impl<D: Disk> Fs<D> {
         Fs {
             random_id,
             watches: Default::default(),
+            identity: Default::default(),
             // The first timer after recovery may already be overdue.
             first_change: pool.has_background_work().then_some(0),
             pool,
@@ -279,7 +300,29 @@ impl<D: Disk> Fs<D> {
             changed: 0,
             interval_ns: crate::COMMIT_INTERVAL_NS,
             kinds: BTreeMap::new(),
+            served_system: None,
+            fault_waiting: Default::default(),
+            #[cfg(test)]
+            mark_without_room: false,
+            read_only_warning: false,
         }
+    }
+
+    /// The system-wide read-only warning the service keeps in memory
+    /// ([`health::Health::read_only`](crate::health::Health::read_only); design Q9–Q10). The
+    /// public state then answers read-only even before the pool's own mode says so.
+    pub fn set_read_only_warning(&mut self, on: bool) {
+        self.read_only_warning = on;
+    }
+
+    /// Keep health findings of this read-only mount in memory (6I-10; owner ruling
+    /// 2026-12-19 (b), design Q10): the service that mounted the pool `ReadOnly` calls this
+    /// once, after the open. Reads then record evidence as on a writable mount, queue
+    /// nothing, write nothing, and the findings are lost at unmount; the administrator's
+    /// report says so. The kernel's `Invalid` unless the pool is a read-only mount that has
+    /// not failed.
+    pub fn observe_read_only_mount(&mut self) -> Result<(), Status> {
+        self.pool.observe_read_only_mount().map_err(status)
     }
 
     /// Unpublished read-only service view. Keep the live watch registry on
@@ -289,7 +332,42 @@ impl<D: Disk> Fs<D> {
         D: Clone,
     {
         let pool = self.pool.recovery_read_view().map_err(status)?;
-        Ok(Self::new(pool, self.pool_uuid, self.random_id))
+        let mut view = Self::new(pool, self.pool_uuid, self.random_id);
+        view.served_system = self.served_system;
+        Ok(view)
+    }
+
+    /// Serve the sealed volume `vol` as the system (`/sys`, KuraFS 6L-2b): the volume
+    /// `sumi_kurafs::Pool::system_to_serve` (or `system_to_serve_again`, on a restart)
+    /// answered, given once per process before `/sys` is published. Slices and the `sys`
+    /// budget follow it from then on ([`Fs::version_of`]), and [`Fs::system_root`] names its
+    /// root. A second call is refused with `EXISTS`, whatever it names, and changes nothing:
+    /// one process serves one system. `NOT_FOUND` for a volume the pool does not list. The
+    /// volume's kind is not checked here: a normal start passes only what the record selects,
+    /// which `system_to_serve` and `system_to_serve_again` accept only as a committed sealed
+    /// volume, and rescue (`kurafsd rescue`) passes the volume named `sys` whatever its kind,
+    /// so that `/pool/sys` browses what it always did (nothing runs from rescue's tree).
+    pub fn serve_system(&mut self, vol: VolId) -> Result<(), Status> {
+        if self.served_system.is_some() {
+            return Err(EXISTS);
+        }
+        self.volume_kind(vol)?;
+        self.served_system = Some(vol);
+        Ok(())
+    }
+
+    /// The system this process serves ([`Fs::serve_system`]), if any.
+    pub fn served_system(&self) -> Option<VolId> {
+        self.served_system
+    }
+
+    /// The root of the system this process serves (`/sys`): `NOT_FOUND` when it serves none
+    /// ([`Fs::serve_system`] not called: a pool with no default, or a pointer that names no
+    /// usable volume). Never the volume named `sys` by its name.
+    pub fn system_root(&self) -> Result<Node, Status> {
+        self.served_system
+            .map(|vol| Node::In { vol, obj: ROOT_OBJ })
+            .ok_or(NOT_FOUND)
     }
     /// Whether the volume `vol` is [`VolumeKind::Sealed`] (invariant K5): a sealed volume
     /// refuses every change through the tree, for everyone, and only the library changes it
@@ -298,20 +376,21 @@ impl<D: Disk> Fs<D> {
         Ok(self.volume_kind(vol)?.0 == VolumeKind::Sealed)
     }
 
-    /// The volume `vol`'s kind, and whether it is [`SYS_VOLUME`] (the cache `kinds`).
-    /// `NOT_FOUND` if there is no such volume.
+    /// The volume `vol`'s kind (the cache `kinds`), and whether it is the system this process
+    /// serves ([`Fs::serve_system`]; not its name). `NOT_FOUND` if there is no such volume.
     fn volume_kind(&mut self, vol: VolId) -> Result<(VolumeKind, bool), Status> {
-        if let Some(known) = self.kinds.get(&vol.0) {
-            return Ok(*known);
+        let served = self.served_system == Some(vol);
+        if let Some(&known) = self.kinds.get(&vol.0) {
+            return Ok((known, served));
         }
         let info = self.pool.volumes().map_err(status)?;
         let known = info
             .into_iter()
             .find(|v| v.id == vol)
-            .map(|v| (v.kind, v.name == SYS_VOLUME))
+            .map(|v| v.kind)
             .ok_or(NOT_FOUND)?;
         self.kinds.insert(vol.0, known);
-        Ok(known)
+        Ok((known, served))
     }
 
     /// `ACCESS_DENIED` if the volume `vol` is sealed (K5), else `Ok`.
@@ -799,13 +878,15 @@ impl<D: Disk> Fs<D> {
 
     /// The version of the file `node` that `who` may have for `ask`, and the budget that pays
     /// for it (R88, R89; `versions.rs`):
-    /// - [`Ask::Slice`]: a file of [`SYS_VOLUME`] that `who` may read by the one rule (no x
+    /// - [`Ask::Slice`]: a file of the served system ([`Fs::serve_system`], whatever its name;
+    ///   KuraFS 6L-2b) that `who` may read by the one rule (no x
     ///   bit: N11), else `ACCESS_DENIED`; any other volume, a directory or `/home` itself is
     ///   `UNSUPPORTED`.
     /// - [`Ask::Snapshot`]: [`Fs::snapshot_allowed`]'s rule and answers, unchanged.
     ///
     /// The key is the volume, the object and its `data_gen` (R87); the budget is
-    /// [`Budget::Sys`] on `sys` and [`Budget::Shared`] on every other volume.
+    /// [`Budget::Sys`] on the served system and [`Budget::Shared`] on every other volume (the
+    /// volume named `sys` included, when the record selects another).
     pub fn version_of(&mut self, node: Node, who: &Who, ask: Ask) -> Result<Version, Status> {
         if node.historical() {
             return Err(UNSUPPORTED);
@@ -893,6 +974,20 @@ impl<D: Disk> Fs<D> {
     /// At most `len` bytes of the file `node` from `off` (none past its end). `NO_SPACE` if
     /// the buffer cannot be had.
     pub fn read(&mut self, node: Node, off: u64, len: usize) -> Result<Vec<u8>, Status> {
+        self.read_at_time(node, off, len, 0)
+    }
+
+    /// As [`read`](Self::read), dating a verification of the whole live file that this read
+    /// completes with `utc_ns`: wall time the caller validated against its high-water mark,
+    /// or zero when the clock is unknown or ran backward (the evidence then says so). A
+    /// saved file's read never credits the live file.
+    pub fn read_at_time(
+        &mut self,
+        node: Node,
+        off: u64,
+        len: usize,
+        utc_ns: u64,
+    ) -> Result<Vec<u8>, Status> {
         if matches!(node, Node::Homes | Node::History { .. }) {
             return Err(invalid());
         }
@@ -902,7 +997,7 @@ impl<D: Disk> Fs<D> {
         buf.try_reserve_exact(n).map_err(|_| NO_SPACE)?;
         buf.resize(n, 0);
         let got = match node {
-            Node::In { vol, obj } => self.pool.read(vol, obj, off, &mut buf),
+            Node::In { vol, obj } => self.pool.read_at_time(vol, obj, off, &mut buf, utc_ns),
             Node::Saved { point, obj } => {
                 let r = self.pool.open_snapshot(point).map_err(status)?;
                 self.pool.snapshot_read(&r, obj, off, &mut buf)

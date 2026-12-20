@@ -72,6 +72,10 @@
 //! whose blocks the allocator does not hold as allocated, not pending, in a DATA chunk, is not
 //! released: it leaks (the check finds it), and the pool goes on.
 
+mod replace;
+mod salvage;
+pub use salvage::{DamagedUnit, Salvage};
+
 use crate::Event;
 use crate::allocator::{Need, Purpose};
 use crate::chunks::ChunkKind;
@@ -173,7 +177,7 @@ fn zero_from(pages: &mut BTreeMap<u64, Vec<u8>>, size: u64) {
 
 /// Copies into `out` (file bytes from `at`) the part of `src` (file bytes from `src_at`) that
 /// overlaps it.
-fn copy_overlap(out: &mut [u8], at: u64, src_at: u64, src: &[u8]) {
+pub(crate) fn copy_overlap(out: &mut [u8], at: u64, src_at: u64, src: &[u8]) {
     let lo = at.max(src_at);
     let hi = at
         .saturating_add(out.len() as u64)
@@ -389,8 +393,23 @@ impl<D: Disk> Pool<D> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, Error> {
+        self.read_at_time(vol, obj, offset, buf, 0)
+    }
+
+    /// As [`read`](Self::read), dating a verification of the whole live
+    /// file that this read completes. Pass wall time in nanoseconds that
+    /// the caller validated against its high-water mark, as for scrub
+    /// timing, or zero when the clock is unknown or has regressed.
+    pub fn read_at_time(
+        &mut self,
+        vol: VolId,
+        obj: ObjId,
+        offset: u64,
+        buf: &mut [u8],
+        utc_ns: u64,
+    ) -> Result<usize, Error> {
         self.usable()?;
-        self.read_in(vol.into(), obj, offset, buf)
+        self.read_in(vol.into(), None, obj, offset, buf, utc_ns)
     }
 
     /// Read bytes from a pinned cut, even while the live object is dirty or gone.
@@ -402,17 +421,20 @@ impl<D: Disk> Pool<D> {
         buf: &mut [u8],
     ) -> Result<usize, Error> {
         let view = self.saved_view(reader)?;
-        self.read_in(view, obj, offset, buf)
+        self.read_in(view, Some(reader.id().number), obj, offset, buf, 0)
     }
     fn read_in(
         &mut self,
         view: crate::snapshot::View,
+        snapshot: Option<u64>,
         obj: ObjId,
         offset: u64,
         buf: &mut [u8],
+        utc_ns: u64,
     ) -> Result<usize, Error> {
         let vol = view.vol;
-        let size = self.file_inode_in(view, obj)?.size;
+        let inode = self.file_inode_in(view, obj)?;
+        let size = inode.size;
         let left = size.saturating_sub(offset);
         let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
         let Some(out) = buf.get_mut(..n).filter(|o| !o.is_empty()) else {
@@ -430,6 +452,36 @@ impl<D: Disk> Pool<D> {
             }
             copy_overlap(out, offset, 0, &v);
         }
+        // A read-only store records no evidence, unless it is the mount
+        // that opted in to keep it in memory (`Store::observing`).
+        let records = !self.store.is_read_only() || self.store.observing();
+        let identity = if crate::format::STAGE6 && records {
+            let volume = match snapshot {
+                Some(number) => {
+                    self.history
+                        .catalogue
+                        .rows
+                        .get(&(vol.0, number))
+                        .ok_or(Error::NotFound)?
+                        .volume
+                }
+                None => self.vol(vol)?.uuid,
+            };
+            Some(crate::FileRange {
+                volume,
+                object: obj,
+                owner: inode.uid,
+                data_generation: inode.data_gen,
+                offset: 0,
+                length: size,
+                snapshot,
+            })
+        } else {
+            None
+        };
+        let live = identity.filter(|id| {
+            id.snapshot.is_none() && !self.policy.preview && self.dirt(vol, obj).is_none()
+        });
         // The extents that may hold [offset, end): from the start of offset's window.
         let mut from = extent_key(obj, offset - offset % WINDOW);
         let to = extent_key(obj, end);
@@ -446,7 +498,14 @@ impl<D: Disk> Pool<D> {
                 // `k.off < MAX_FILE`: no overflow.
                 covered = k.off + u64::from(p.blocks) * PAGE;
                 if covered > offset {
-                    let bytes = self.read_extent(vol, obj, &p)?;
+                    let file = identity.map(|id| crate::FileRange {
+                        offset: k.off,
+                        ..id
+                    });
+                    let bytes = self
+                        .store
+                        .read_for(&p, file, live.map(|_| vol))
+                        .map_err(|e| in_vol(e, vol, Some(obj)))?;
                     copy_overlap(out, offset, k.off, &bytes);
                 }
             }
@@ -461,6 +520,13 @@ impl<D: Disk> Pool<D> {
             for (&i, page) in d.pages.range(offset / PAGE..=(end - 1) / PAGE) {
                 copy_overlap(out, offset, i * PAGE, page);
             }
+        }
+        if let Some(id) = live
+            && !self.vol(vol)?.tree.is_dirty()
+        {
+            self.store
+                .integrity
+                .read(vol, crate::FileRange { offset, ..id }, n as u64, utc_ns);
         }
         Ok(n)
     }
@@ -493,7 +559,7 @@ impl<D: Disk> Pool<D> {
         self.stage_write(&mut st, offset, end)?;
         let size = inode.size.max(end);
         let releases = self.staged_releases(&st)?;
-        self.reserve_volume(vol, self.need(&st, None, 0), releases, Purpose::Normal)?;
+        self.reserve_volume(vol, self.need(&st, None, 0)?, releases, Purpose::Normal)?;
         inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;
@@ -532,7 +598,7 @@ impl<D: Disk> Pool<D> {
             let held = self.staged_releases(&st)?;
             releases.total += held.total;
             releases.shared += held.shared;
-            let need = self.need(&st, Some(size), releases.total);
+            let need = self.need(&st, Some(size), releases.total)?;
             self.reserve_volume(vol, need, releases, Purpose::Freeing)?;
             Some(size)
         } else {
@@ -540,7 +606,7 @@ impl<D: Disk> Pool<D> {
                 self.stage_inline(&mut st)?;
             }
             let releases = self.staged_releases(&st)?;
-            self.reserve_volume(vol, self.need(&st, None, 0), releases, Purpose::Normal)?;
+            self.reserve_volume(vol, self.need(&st, None, 0)?, releases, Purpose::Normal)?;
             None
         };
         inode.size = size;
@@ -610,13 +676,23 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
+    /// Only newly materialized bytes follow the current policy. Reads and
+    /// releases of older extents must follow their actual chunk mapping.
+    pub(crate) fn data_kind(&self, vol: VolId) -> Result<ChunkKind, Error> {
+        match self.vol(vol)?.room.copies {
+            1 => Ok(ChunkKind::Data),
+            2 if crate::format::STAGE6 => Ok(ChunkKind::DataDup),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// What a call reserves (pool.rs "Space") that leaves `st` staged, cuts the file at `cut`
     /// if it is a cut, and lets go of `extents` extents: a data block for every staged page that
     /// stays dirty after it. So every dirty page has had its block reserved since the call that
     /// made it dirty (a page leaves the dirt only at the commit that writes it, or with a cut),
     /// and a commit, which writes at most one block per dirty page (none for a file it writes
     /// inline), never writes more than was reserved; what it does not use it gives back.
-    fn need(&self, st: &Stage, cut: Option<u64>, extents: u64) -> Need {
+    fn need(&self, st: &Stage, cut: Option<u64>, extents: u64) -> Result<Need, Error> {
         let staged = st.pages.len() as u64;
         let stay = match cut {
             None => staged,
@@ -632,10 +708,12 @@ impl<D: Disk> Pool<D> {
                     .count() as u64
             }
         };
-        Need {
-            data: stay,
+        let dup = self.data_kind(st.vol)? == ChunkKind::DataDup;
+        Ok(Need {
+            data: if dup { 0 } else { stay },
+            dup: if dup { stay } else { 0 },
             ..Need::call(staged, extents)
-        }
+        })
     }
 
     fn stage(vol: VolId, obj: ObjId, size: u64) -> Stage {
@@ -852,6 +930,7 @@ impl<D: Disk> Pool<D> {
             self.vol_mut(vol)?.data.remove(&obj.0);
             return Ok(());
         }
+        let kind = self.data_kind(vol)?;
         // Window by window, the lowest first.
         while let Some(w) = self
             .dirt(vol, obj)
@@ -869,18 +948,25 @@ impl<D: Disk> Pool<D> {
                 .unwrap_or_default();
             // A whole window is one BIG extent, unless its 32 blocks would take a chunk place the
             // reserved metadata needs (pool.rs "Space"): then one block per page.
-            if pages.len() == WINDOW_EXTENTS && self.store.space().big_fits(BIG) {
+            if pages.len() == WINDOW_EXTENTS && self.store.space().big_fits_for(kind, BIG) {
                 let mut bytes = Vec::with_capacity(WINDOW as usize);
                 for i in &pages {
                     let page = self.dirt(vol, obj).and_then(|d| d.pages.get(i));
                     bytes.extend_from_slice(page.ok_or(Error::Invalid)?);
                 }
-                self.write_extent(vol, obj, w * WINDOW, &bytes, n)?;
+                self.write_extent(vol, obj, w * WINDOW, &bytes, n, kind)?;
             } else {
                 for &i in &pages {
                     if i * PAGE < size {
                         let page = self.dirt(vol, obj).and_then(|d| d.pages.get(&i)).cloned();
-                        self.write_extent(vol, obj, i * PAGE, &page.ok_or(Error::Invalid)?, n)?;
+                        self.write_extent(
+                            vol,
+                            obj,
+                            i * PAGE,
+                            &page.ok_or(Error::Invalid)?,
+                            n,
+                            kind,
+                        )?;
                     }
                     self.drop_pages(vol, obj, i..i + 1)?;
                 }
@@ -904,10 +990,11 @@ impl<D: Disk> Pool<D> {
         off: u64,
         bytes: &[u8],
         n: u64,
+        kind: ChunkKind,
     ) -> Result<(), Error> {
         let p = self
             .store
-            .write_new(ChunkKind::Data, bytes, n, 0, KIND_DATA, Purpose::Freeing)?;
+            .write_new(kind, bytes, n, 0, KIND_DATA, Purpose::Freeing)?;
         self.vput(vol, extent_key(obj, off), &encode_extent(&p))
     }
 

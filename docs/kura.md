@@ -237,6 +237,134 @@ to discard. The cleanup command in the table applies to automatic points
 only. A saved point can still protect the home while its removal finishes.
 A logged-in user must also log out before removal.
 
+## Pool health and maintenance
+
+`kura status` prints the pool's state as one word and a plain line. Any
+user can run it. `kura status PATH` reports on one of your own files:
+whether its copies are good, when every byte was last read back, damaged
+ranges, and a saved version that may hold good data. Only the file's
+owner gets an answer. Group members and administrators are refused. Both
+read recorded evidence and never start a scan.
+
+| State | Meaning |
+|---|---|
+| Healthy | No known problem. It does not say how recently the pool was verified. |
+| Degraded | Some data needs repair. Files with a good copy keep working. |
+| Read-only | Files can be read. Every change is refused. |
+| Stopped | No safe view. The pool is not used until it is opened again. |
+| Unavailable | The storage device cannot be reached. |
+
+A known fault is saved with the pool. It stays Degraded across restarts,
+and after its repair, until a scrub completes clean. A restart never
+improves health. A `kura check` that finds faults turns the pool Degraded
+the same way: a later clean check does not clear it, only a clean scrub.
+On a read-only mount the check's findings are kept only until unmount.
+So is what reads find there: a bad copy or damaged range still shows in
+`kura status PATH`, which then adds "The pool is read-only: this evidence
+is not saved.", and `kura status --details` says the findings are kept in
+memory only. Nothing is repaired or written on a read-only mount. The next
+writable mount does not know those findings, so it can look healthier
+until a read or scrub finds the damage again.
+A finding about allocation only (leaked or doubly used blocks) may have
+no repair path yet, so such a pool stays Degraded until it is recovered.
+
+When Kura repairs one of your files, or finds one with no good copy left,
+you get a notice: "report.txt repaired" or "report.txt damaged". It
+names the file by its current path, as far as you can still reach it. Unusual characters in the name are shown escaped,
+and a very long path is shortened. A file that was removed or moved out
+of your reach shows as "File damaged" or "File repaired" alone. So does a
+file Kura could not find quickly: the search visits at most 512 folders
+and 16,384 entries, so a file buried deeper in a very large home shows
+without its name. On the desktop the notice shows in the panel, in place
+of the clock for about 12 seconds, as soon as it is recorded; a console
+prints it before its next prompt, with the file's full path. Notices from
+before you logged in come at login. Showing the notice dismisses it, and
+dismissing it removes it. If the pool
+is busy, or an administrator's approval is waiting, the dismissal is
+applied a little later; until then the notice is not shown again and your
+next one is. If Kura restarts first, it can appear once more. Other users
+and administrators never see which file it was. The administrator's
+history records only that a file was repaired or damaged. Damage to
+service storage, or to a file that was removed, given to another owner or
+could not be read before the notice could be written, gives the
+administrator a health alert and no notice. A notice for a file on a data
+volume (`data/NAME`) always shows "File damaged" or "File repaired" alone:
+data volumes have no path in the file tree yet. If Kura
+had to give up health events because too many were waiting, `kura status
+--details` counts them under dropped diagnostics. A notice of a kind
+newer than this version of Sumi shows as "Storage notice", so it can
+still be dismissed and the notices behind it still come.
+
+Every logged-in session is also alerted at once, as ZFS's zed alerts an
+administrator, when the pool turns degraded, read-only or stopped: the
+panel shows "Storage degraded", "Storage read-only" or "Storage stopped"
+in place of the clock, and a console prints the same line, after "Kura:",
+before its next prompt. When Kura finds damage it has no good copy to
+repair from, only administrators' sessions (those `kura.maintenance`
+allows) are alerted, with "Storage damage found"; other users never see
+that alert, though a damaged file of their own still reaches them as the
+notice above. An alert never names a file or counts anyone's files. Each
+kind of alert comes at most once an hour. Alerts are not replayed: if the
+pool is not healthy when you log in, you see its state once instead
+("Storage degraded"), once per shell or desktop session. Alerts are kept
+in memory only, so a Kura restart starts the hour again.
+
+The commands below ask for an administrator's password in the trusted
+box every time. The approval is never remembered. Ordinary users are
+refused. VOLUME is `home/NAME`, `data/NAME`, or a system volume (`var`,
+`etc`, `usr`, `applications`), as in `kura snap`. Any other bare NAME
+means `data/NAME`, as in `kura volume limit`.
+
+| Command | Effect |
+|---|---|
+| `kura status --details` | Full pool report: coverage, last scrub, active work and pending repairs. |
+| `kura check` | Read-only check of the whole pool. No repairs. Findings turn the pool Degraded until a clean scrub. It runs only while the command stays attached. Stopping the command stops the check. |
+| `kura scrub [start\|pause\|resume\|cancel]` | Verify every copy and queue repairs from good copies. Kura also scrubs on its own about weekly. `start` is the default. |
+| `kura set copies=1\|2 VOLUME` | Set how many copies new data gets. Existing data keeps its copies until converted. |
+| `kura protect VOLUME [preview]` | Show what a conversion to the volume's policy would replace and cost. |
+| `kura protect VOLUME start\|pause\|resume\|cancel` | Run a conversion of existing data. Snapshots stay unchanged. |
+
+A request that does not fit is named and not retried: a scrub or
+conversion already running, nothing to pause, copies already at that
+number, or nothing to convert. A conversion does not start while some
+data has a quarantined damaged copy. Repair it first with a scrub. If the
+pool changed after you approved, nothing was changed. Run the command
+again.
+
+## Sealed systems and the one-shot trial
+
+A pool can keep more than one sealed system. The first is `sys`; one
+staged next to it is `system/` and the 32 hex digits of its uuid. The
+installation record says which is the default, the one a normal start
+boots. A trial starts another system once, against the current data,
+and the default stays until you keep the trial. Nothing decides on its
+own that a trial went well. Each command asks for an administrator's
+password (`kura.maintenance`) every time and prints the systems
+afterwards.
+
+| Command | Effect |
+|---|---|
+| `kura system list` | Each system: its name, uuid, and whether it is the default, the trial (armed for the next start, or started), retained, or not usable. |
+| `kura system try SYSTEM` | Arm SYSTEM (`sys`, `system/HEX`, or a staged system's uuid as 32 hex digits) to start once, at the next boot (its first writable `kurafsd` start consumes it; a `kurafsd` restart within a boot keeps the system that boot started with; a read-only start leaves it armed). Refused while another trial is armed, for the default, and on a pool without a default (recreate it). |
+| `kura system keep` | Make the trial that a start tried the default. The old default is kept as a retained system. |
+| `kura system discard` | Drop an armed or started trial. The default stays. |
+
+A trial boots once: a later boot, which consumes nothing, boots the
+default again. A discarded or replaced trial, and an old default after a
+keep, are no longer protected, but no command removes them yet.
+The list prints `(name not shown)` for a system whose name has a `.` or
+`..` part, and `(no volume)` for one the record names that is gone. The
+password box names a system by its name, or by its uuid if the name is
+longer than a staged one.
+Compatibility of a system with this machine is not checked yet.
+
+A disk whose installation record names no default system (one made
+before KuraFS 6L-2) is not served at all: Sumi starts the recovery
+console, which says the disk must be recreated, and its files can still
+be looked at there. To recreate it, move it to a safe place first, then
+put a new pool at its path: `cargo xtask kura-image` writes one under
+`target/sumi`.
+
 ## Inspect a stopped image
 
 Use `cargo xtask kura-check /path/to/stopped/disk.img` on the host. Pass
@@ -255,5 +383,4 @@ conflicts when it can load the pool.
 If a recognised partition refuses to open, preserve the original image
 and the exact error. Do not reinitialise it or clear a maintenance record
 by hand. Neither the host checker nor a rewind may bypass an uncertain
-maintenance state. Online scrub, operator repair, `kura status` and
-independent rescue boot remain Stage 6 work.
+maintenance state. Independent rescue boot remains Stage 6 work.

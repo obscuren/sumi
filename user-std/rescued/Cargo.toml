@@ -1,0 +1,37 @@
+[package]
+name = "rescued"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The recovery console's login piece (KuraFS 6J-6; owner ruling Q2): it takes the rescue
+# console's session at /admin/login, shows why the start went to rescue (init's hand-off), and
+# starts the menu (`rescue`) or the recovery shell (Fude) on it, with no password, no `logind` and
+# no `accountd`. Its logic (the hand-off, the banner, the console's steps, the shell's view and
+# environment) has no system calls and is host-tested; the binary runs it on Sumi.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rescued"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+# `RESCUE_POOL`, `RESCUE_NODES`, `RESCUE_HANDOFF`, `RAW_DISK` and `console.conf`'s zone.
+sumi-config = { path = "../../crates/sumi-config" }
+# The hand-off's wire (`sumi_proto::rescue`) and the console's (`term`).
+sumi-proto = { path = "../../crates/sumi-proto" }
+# The cause, the access and their explanations, the console notice and `MENU_EXIT_SHELL`.
+sumi-rescue = { path = "../../crates/sumi-rescue" }
+
+# The system calls and the namespace client: only on Sumi (the library is host-tested).
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

@@ -4,6 +4,8 @@ use crate::{
     BLOCK, DamageKind, Disk, DiskError, Error, ObjKind, Pool, SnapshotKind, VolId, VolumeKind,
     allocator::{Need, Purpose},
     btree::Tree,
+    check::{checkpoint, finish},
+    chunks::{ChunkKind, ChunkMap},
     format::{
         BlockPtr, KIND_DATA, Node, TY_CLONE, TY_EXTENT, TY_INODE,
         history::{DEAD_TREE, POLICY_RO, Retained, Shared},
@@ -18,6 +20,18 @@ use alloc::{
 };
 
 const PAGE: u64 = BLOCK as u64;
+const BATCH: usize = 32;
+
+/// The pointer's own chunk decides its charge even after a policy change.
+pub(crate) fn bytes(map: &ChunkMap, p: BlockPtr) -> u64 {
+    let single = p.kind == KIND_DATA
+        && !(crate::format::STAGE6
+            && map
+                .get(p.addr / map.chunk_blocks())
+                .is_some_and(|c| c.kind == ChunkKind::DataDup));
+    u64::from(p.blocks) * PAGE * if single { 1 } else { 2 }
+}
+
 /// Two copies at half fill of a 405-byte point and a 61-byte binding,
 /// rounded up to the next half block.
 pub const POINT_BYTES: u64 = 2048;
@@ -72,8 +86,19 @@ pub struct Capacity {
     pub draining: u64,
     pub pending: u64,
     pub overhead: u64,
+    /// Usable space after applying device exclusions.
     pub available: u64,
+    /// Available bytes before quarantine, including free positions inside affected chunks.
+    pub raw_available: u64,
+    /// Bytes named by the device ledger. May overlap live allocations or the emergency reserve.
+    pub quarantined: u64,
     pub system_reserve: u64,
+    /// Physical budget withheld from ordinary allocations. This includes
+    /// claimed stripes, whose live and pending charges are reported normally.
+    pub emergency_reserve: u64,
+    /// Full physical stripes committed to recovery mappings, including
+    /// any unused positions. A subset of emergency_reserve.
+    pub emergency_claimed: u64,
     pub guarantees: u64,
     pub freeing_meta: u64,
 }
@@ -144,6 +169,9 @@ impl Cuts {
 #[derive(Default, Clone)]
 pub(crate) struct State {
     pub(crate) preview: bool,
+    /// Only during a one-extent conversion trial. Starts with the data
+    /// delta applied, then write_volumes accounts for the changed paths.
+    pub(crate) conversion_charge: Option<(VolId, u64)>,
     pub(crate) delegated: Option<VolId>,
     pub(crate) denied: bool,
     // These indexes are derived from checked, committed roots. No
@@ -174,6 +202,10 @@ pub(crate) struct Trial<'a> {
     writes: BTreeMap<u64, Vec<u8>>,
 }
 impl<'a> Trial<'a> {
+    pub(crate) fn take_writes(&mut self) -> BTreeMap<u64, Vec<u8>> {
+        core::mem::take(&mut self.writes)
+    }
+
     pub(crate) fn into_writes(self) -> BTreeMap<u64, Vec<u8>> {
         self.writes
     }
@@ -208,11 +240,49 @@ impl Disk for Trial<'_> {
     }
 }
 
-fn bytes(p: BlockPtr) -> u64 {
-    u64::from(p.blocks) * PAGE * if p.kind == KIND_DATA { 1 } else { 2 }
-}
-
 impl<D: Disk> Pool<D> {
+    /// Credit the last live reference only if no charged snapshot keeps
+    /// it. Called before retirement, while any purge spans still exist.
+    /// The trial rejects drains, detached roots and staging up front.
+    pub(crate) fn conversion_credit(&self, v: VolId, p: BlockPtr, n: u64) -> u64 {
+        let catalogue = &self.history.catalogue;
+        if catalogue
+            .rows
+            .range((v.0, 0)..=(v.0, u64::MAX))
+            .any(|(_, s)| s.kind != SnapshotKind::Automatic && catalogue.holds(v.0, p, s.cut, n))
+        {
+            return 0;
+        }
+        bytes(self.store.chunks(), p)
+    }
+
+    /// A successful tree write consumes exactly one dirty node per
+    /// newly allocated DUP metadata page. Splits, merges and discarded
+    /// roots need not release the same number of old pages.
+    pub(crate) fn conversion_metadata(
+        &mut self,
+        v: VolId,
+        before: usize,
+        released: &[BlockPtr],
+        n: u64,
+    ) -> Result<(), Error> {
+        let (expected, mut charge) = self.policy.conversion_charge.ok_or(Error::Invalid)?;
+        if expected != v || !self.policy.preview {
+            return Err(Error::Invalid);
+        }
+        let added = before
+            .checked_sub(self.cache.dirty_len())
+            .ok_or(Error::Invalid)?;
+        for &p in released {
+            charge = charge
+                .checked_sub(self.conversion_credit(v, p, n))
+                .ok_or(Error::Invalid)?;
+        }
+        let added = (added as u64).checked_mul(2 * PAGE).ok_or(Error::TooBig)?;
+        self.policy.conversion_charge = Some((v, charge.checked_add(added).ok_or(Error::TooBig)?));
+        Ok(())
+    }
+
     pub fn limits(&self, v: VolId) -> Result<Limits, Error> {
         let r = &self.vol(v)?.room;
         Ok(Limits {
@@ -242,9 +312,35 @@ impl<D: Disk> Pool<D> {
         let mut out = Capacity {
             revision,
             total: self.label.pool_blocks * PAGE,
-            available: self.store.free_blocks() * PAGE,
+            available: if crate::format::STAGE6 {
+                self.store.space().physical_free()
+            } else {
+                self.store.free_blocks()
+            } * PAGE,
+            raw_available: if crate::format::STAGE6 {
+                self.store.space().raw_physical_free()
+            } else {
+                self.store.free_blocks()
+            } * PAGE,
+            quarantined: self
+                .store
+                .chunks()
+                .ledger()
+                .exclusions
+                .iter()
+                .map(|e| e.blocks)
+                .sum::<u64>()
+                * PAGE,
             pending: self.store.space().pending_physical() * PAGE,
             system_reserve: self.store.space().system_blocks() * PAGE,
+            emergency_reserve: crate::format::emergency_blocks(self.label.chunk_blocks)? * PAGE,
+            emergency_claimed: self
+                .store
+                .chunks()
+                .iter()
+                .filter(|c| self.store.chunks().is_claim(c))
+                .map(|c| c.used_stripes().len() as u64 * self.label.chunk_blocks * PAGE)
+                .sum(),
             guarantees: self.policy.guarantees.values().sum::<u64>() * PAGE,
             freeing_meta: self.store.space().meta_margin() * 2 * PAGE,
             ..Default::default()
@@ -265,7 +361,13 @@ impl<D: Disk> Pool<D> {
         Ok(out)
     }
 
-    fn measure(&mut self, v: VolId) -> Result<VolumeUsage, Error> {
+    pub(crate) fn measure(&mut self, v: VolId) -> Result<VolumeUsage, Error> {
+        finish(self.measure_steps(v))
+    }
+
+    /// Count one tree node at a time. Only the completed result may be
+    /// installed in the usage cache or used for quota admission.
+    pub(crate) async fn measure_steps(&mut self, v: VolId) -> Result<VolumeUsage, Error> {
         let mut u = VolumeUsage {
             revision: self.last,
             limits: self.limits(v)?,
@@ -281,18 +383,19 @@ impl<D: Disk> Pool<D> {
             .ranges
             .range((v.0, 0)..=(v.0, u64::MAX))
         {
+            if u.jobs.is_multiple_of(BATCH) {
+                checkpoint().await;
+            }
             roots.push(w.root);
             u.jobs += 1;
         }
         u.jobs += usize::from(self.stage_on(v));
         let mut duplicates = 0u64;
         for root in roots {
-            Tree::open(tree_id(v.0)?, root).walk(
-                &mut self.cache,
-                &mut self.store,
-                &mut |ptr, node| {
+            Tree::open(tree_id(v.0)?, root)
+                .walk_steps(&self.cache, &mut self.store, &mut |ptr, node, map| {
                     let bad = damaged(ptr.addr, DamageKind::Decode);
-                    u.live += bytes(*ptr);
+                    u.live += bytes(map, *ptr);
                     if let Node::Leaf { items, .. } = node.ok_or(bad)? {
                         for (k, b) in items {
                             match k.ty {
@@ -307,6 +410,7 @@ impl<D: Disk> Pool<D> {
                                     u.live = u
                                         .live
                                         .checked_add(bytes(
+                                            map,
                                             crate::data::decode_extent(k.off, b)
                                                 .map_err(|_| bad)?,
                                         ))
@@ -315,7 +419,7 @@ impl<D: Disk> Pool<D> {
                                 TY_CLONE => {
                                     let s = Shared::decode(*k, b).map_err(|_| bad)?;
                                     duplicates = duplicates
-                                        .checked_add(bytes(s.ptr) * u64::from(s.count - 1))
+                                        .checked_add(bytes(map, s.ptr) * u64::from(s.count - 1))
                                         .ok_or(bad)?;
                                 }
                                 _ => {}
@@ -323,20 +427,24 @@ impl<D: Disk> Pool<D> {
                         }
                     }
                     Ok(())
-                },
-            )?;
+                })
+                .await?;
         }
         u.live = u.live.checked_sub(duplicates).ok_or(Error::Invalid)?;
         let mut cuts = Cuts::default();
         let mut sums = BTreeMap::<(u64, u64), u64>::new();
         let mut exceptional = Vec::new();
         let catalogue = &self.history.catalogue;
-        for (&(_, number), s) in self
+        for (i, (&(_, number), s)) in self
             .history
             .catalogue
             .rows
             .range((v.0, 0)..=(v.0, u64::MAX))
+            .enumerate()
         {
+            if i.is_multiple_of(BATCH) {
+                checkpoint().await;
+            }
             if s.drain.is_none() {
                 cuts.active.insert(s.cut, number);
                 u.unique.insert(number, 0);
@@ -354,10 +462,8 @@ impl<D: Disk> Pool<D> {
             if s.list.is_null() {
                 continue;
             }
-            Tree::open(DEAD_TREE, s.list).walk(
-                &mut self.cache,
-                &mut self.store,
-                &mut |p, node| {
+            Tree::open(DEAD_TREE, s.list)
+                .walk_steps(&self.cache, &mut self.store, &mut |p, node, map| {
                     let bad = damaged(p.addr, DamageKind::Decode);
                     if let Node::Leaf { items, .. } = node.ok_or(bad)? {
                         for (k, b) in items {
@@ -366,18 +472,19 @@ impl<D: Disk> Pool<D> {
                                 return Err(bad);
                             }
                             if let Some(span) = catalogue.spans.get(&e.ptr.addr) {
-                                exceptional.push((&span.cuts, e.retired, bytes(e.ptr)));
+                                exceptional.push((&span.cuts, e.retired, bytes(map, e.ptr)));
                                 continue;
                             }
                             let sum = sums.entry((e.ptr.birth, e.retired - 1)).or_default();
-                            *sum = sum.checked_add(bytes(e.ptr)).ok_or(bad)?;
+                            *sum = sum.checked_add(bytes(map, e.ptr)).ok_or(bad)?;
                         }
                     }
                     Ok(())
-                },
-            )?;
+                })
+                .await?;
         }
         for (span, retired, n) in exceptional {
+            checkpoint().await;
             let intervals: Vec<_> = span
                 .0
                 .iter()
@@ -386,7 +493,10 @@ impl<D: Disk> Pool<D> {
                 .collect();
             cuts.account(&intervals, n, &mut u);
         }
-        for (interval, n) in sums {
+        for (i, (interval, n)) in sums.into_iter().enumerate() {
+            if i.is_multiple_of(BATCH) {
+                checkpoint().await;
+            }
             cuts.account(&[interval], n, &mut u);
         }
         Ok(u)
@@ -414,6 +524,38 @@ impl<D: Disk> Pool<D> {
     }
 
     pub(crate) fn install_policy(&mut self) -> Result<(), Error> {
+        self.install_policy_with(|pool, v, reserve| {
+            Ok(reserve
+                .saturating_sub(pool.measure(v)?.charged())
+                .div_ceil(PAGE))
+        })
+    }
+
+    /// Maintenance starts at a clean cut, advances no background work
+    /// and changes ownership in at most one volume. Keep the checked
+    /// outstanding guarantees of every other volume exactly as installed.
+    pub(crate) fn install_maintenance_policy(
+        &mut self,
+        changed: Option<(VolId, u64)>,
+    ) -> Result<(), Error> {
+        self.install_policy_with(|pool, v, reserve| {
+            if let Some((id, charged)) = changed
+                && id == v
+            {
+                return Ok(reserve.saturating_sub(charged).div_ceil(PAGE));
+            }
+            pool.policy
+                .guarantees
+                .get(&v)
+                .copied()
+                .ok_or(Error::Invalid)
+        })
+    }
+
+    fn install_policy_with(
+        &mut self,
+        mut unspent: impl FnMut(&mut Self, VolId, u64) -> Result<u64, Error>,
+    ) -> Result<(), Error> {
         let mut protected = BTreeMap::new();
         let mut pending = false;
         let mut total = 0u64;
@@ -455,8 +597,7 @@ impl<D: Disk> Pool<D> {
             return Err(Error::NoSpace);
         }
         for (&v, n) in &mut protected {
-            let use_now = self.measure(v)?.charged();
-            *n = n.saturating_sub(use_now).div_ceil(PAGE);
+            *n = unspent(self, v, *n)?;
         }
         self.store.space_mut().protect(protected.values().sum());
         self.policy.guarantees = protected;

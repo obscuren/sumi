@@ -37,6 +37,8 @@ members = [
     "privd",
     "ramfsd",
     "rawcrash",
+    "rescue",
+    "rescued",
     "screentest",
     "sessiontest",
     "stacktest",
@@ -56,6 +58,8 @@ members = [
     "verifytest",
 ]
 default-members = [
+    "rescue",
+    "rescued",
     "sumi",
     "kami",
     "sumi-app",
@@ -104,6 +108,18 @@ codegen-units = 1
 strip = "symbols"
 
 [profile.release.package.privd]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+
+# The recovery console's pieces (KuraFS 6J-6) are in the shipped boot module, whose pages the
+# machine holds for good: built small.
+[profile.release.package.rescued]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.rescue]
 opt-level = "s"
 codegen-units = 1
 strip = "symbols"

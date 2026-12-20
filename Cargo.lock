@@ -541,6 +541,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-fat"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-fbcon"
 version = "0.1.0"
 dependencies = [
@@ -573,6 +577,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-install"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
 name = "sumi-kernel"
 version = "0.1.0"
 dependencies = [
@@ -602,11 +613,14 @@ dependencies = [
 name = "sumi-kurafs-serve"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "sumi-abi",
  "sumi-accounts",
+ "sumi-fat",
  "sumi-kurafs",
  "sumi-proto",
  "sumi-ramfs",
+ "sumi-style",
  "sumi-tz",
 ]
 
@@ -667,6 +681,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-rescue"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-rt"
 version = "0.1.0"
 dependencies = [
@@ -694,7 +712,10 @@ version = "0.1.0"
 name = "sumi-supervise"
 version = "0.1.0"
 dependencies = [
+ "sumi-abi",
  "sumi-config",
+ "sumi-proto",
+ "sumi-rescue",
 ]
 
 [[package]]
@@ -891,6 +912,7 @@ dependencies = [
  "sumi-config",
  "sumi-elf",
  "sumi-initrd",
+ "sumi-install",
  "sumi-kurafs",
  "sumi-kurafs-serve",
  "sumi-proto",

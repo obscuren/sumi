@@ -235,12 +235,25 @@ fn reservations_compete_for_the_same_last_block() {
     use crate::allocator::{Need, Purpose};
     let mut p = fresh();
     let a = p.store.space_mut();
-    let max = a.room().0.unwrap().data - a.margin() - a.system_blocks();
-    let last = Need { meta: 0, data: 1 };
+    // No DATA chunks exist on this fresh pool. A protected DUP writer
+    // needs whole pairs of places after all SINGLE reservations land.
+    let mut floor = a.margin() + a.system_blocks();
+    if crate::format::STAGE6 {
+        let cb = a.chunks().chunk_blocks();
+        let dup = a.margin() + a.system_blocks().div_ceil(2);
+        floor = floor.max(2 * cb * dup.div_ceil(cb));
+    }
+    let max = a.room().0.unwrap().data - floor;
+    let last = Need {
+        meta: 0,
+        data: 1,
+        dup: 0,
+    };
     a.reserve(
         Need {
             meta: 0,
             data: max - 1,
+            dup: 0,
         },
         Purpose::Normal,
     )
@@ -614,4 +627,207 @@ fn detached_and_settling_blocks_count_once_across_restart() {
     }
     assert!(!p.has_background_work());
     oracle(&mut p, v);
+}
+
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn duplicate_service_extents_are_independently_stored_charged_and_wiped() {
+    let mut p = fresh();
+    let (v, f) = add(&mut p, 1, VolumeKind::Service);
+    let (normal, file) = add(&mut p, 2, VolumeKind::File);
+    let bytes = [0x6a; BLOCK];
+    p.write(v, f, 8 * PAGE, &bytes, S).unwrap();
+    p.write(normal, file, 0, &bytes, S).unwrap();
+    p.commit(S).unwrap();
+    let mut p = reopen(p);
+    let ptr = p.file_reference(v, f, 8 * PAGE).unwrap().unwrap().0;
+    let physical = copies(&p, &ptr);
+    assert_eq!(physical.len(), 2);
+    assert_ne!(physical[0], physical[1]);
+    let single = p.file_reference(normal, file, 0).unwrap().unwrap().0;
+    assert_eq!(copies(&p, &single).len(), 1);
+    for &at in &physical {
+        let start = at as usize * BLOCK;
+        assert_eq!(&p.store.disk().image()[start..start + BLOCK], bytes);
+    }
+    oracle(&mut p, v);
+    oracle(&mut p, normal);
+    p.set_size(v, f, 0, 2 * S).unwrap();
+    p.commit(2 * S).unwrap();
+    let mut p = reopen(p);
+    for tick in 1..=90 {
+        if !p
+            .store
+            .space()
+            .pending()
+            .keys()
+            .any(|&(_, addr)| addr == ptr.addr)
+        {
+            break;
+        }
+        p.commit((2 + 10 * tick) * S).unwrap();
+    }
+    assert!(
+        !p.store
+            .space()
+            .pending()
+            .keys()
+            .any(|&(_, addr)| addr == ptr.addr)
+    );
+    for at in physical {
+        let start = at as usize * BLOCK;
+        assert_eq!(&p.store.disk().image()[start..start + BLOCK], [0; BLOCK]);
+    }
+    clean(&mut p, "both service stripes retired");
+}
+
+/// Count physical blocks directly from each stripe and bitmap bit. This also
+/// counts the second free position in a partially occupied DUP chunk.
+#[cfg(feature = "stage6-fixtures")]
+fn physical_capacity<D: Disk>(p: &mut Pool<D>) {
+    let c = p.capacity(p.last_commit()).unwrap();
+    let map = p.store.chunks();
+    let cb = map.chunk_blocks();
+    let (lo, hi) = map.data_region();
+    let mut mapped = BTreeSet::new();
+    let mut occupied = BTreeSet::new();
+    let mut free_twins = 0;
+    for chunk in map.iter() {
+        let bits = p.store.space().bitmap(chunk.index).unwrap();
+        for (copy, start) in chunk.stripes.into_iter().enumerate() {
+            if start == 0 {
+                assert_eq!(copy, 1);
+                continue;
+            }
+            for off in 0..cb {
+                let at = start + off;
+                assert!((lo..hi).contains(&at) && mapped.insert(at));
+                if bits[off as usize / 8] & (1 << (off % 8)) != 0 {
+                    assert!(occupied.insert(at));
+                } else if copy == 1 && chunk.kind == crate::chunks::ChunkKind::DataDup {
+                    free_twins += 1;
+                }
+            }
+        }
+    }
+    assert!(free_twins > 0);
+    let bare = hi - lo - mapped.len() as u64;
+    let holes = mapped.difference(&occupied).count() as u64;
+    assert_eq!(c.available, (bare + holes) * PAGE);
+    let reserved = (map.pool_blocks() - (hi - lo)) * PAGE;
+    let used = occupied.len() as u64 * PAGE;
+    assert_eq!(
+        c.overhead,
+        reserved + used - c.pending - c.live - c.history - c.automatic - c.draining
+    );
+}
+
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn retained_fault_uses_snapshot_generation_and_full_extent() {
+    let mut p = fresh();
+    let (v, f) = add(&mut p, 6, VolumeKind::File);
+    let offset = WINDOW as u64;
+    p.write(v, f, offset, &vec![7; WINDOW], S).unwrap();
+    let point = save(&mut p, v, 10);
+    let stat = p.stat(v, f).unwrap();
+    let ptr = p.file_reference(v, f, offset).unwrap().unwrap().0;
+    assert_eq!(ptr.blocks, BIG);
+    let at = copies(&p, &ptr)[0];
+    p.write(v, f, offset, &vec![9; WINDOW], 2 * S).unwrap();
+    p.commit(2 * S).unwrap();
+    assert_ne!(p.stat(v, f).unwrap().data_gen, stat.data_gen);
+    p.disk_mut().corrupt(at * PAGE + WINDOW as u64 - 1, &[1]);
+    let result = crate::health::diagnose(p.disk_mut());
+    assert_eq!(result.state(), crate::health::State::Degraded);
+    let report = result.report().unwrap();
+    assert_eq!(report.replica_faults.len(), 1);
+    let failed = report.replica_faults[0];
+    assert_eq!(failed.pointer, ptr);
+    assert_eq!(
+        failed.file,
+        Some(crate::FileRange {
+            volume: [6; 16],
+            object: f,
+            owner: stat.uid,
+            data_generation: stat.data_gen,
+            offset,
+            length: stat.size,
+            snapshot: Some(point.number),
+        })
+    );
+    let mut out = vec![0; WINDOW];
+    assert_eq!(p.read(v, f, offset, &mut out).unwrap(), WINDOW);
+    assert!(out.iter().all(|&b| b == 9));
+}
+
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn mixed_protection_charges_actual_copies_across_clone_and_history() {
+    let mut p = fresh();
+    let (v, f) = add(&mut p, 1, VolumeKind::File);
+    p.write(v, f, 0, &[1; BLOCK], S).unwrap();
+    p.commit(S).unwrap();
+    // Simulate a policy increase without converting the old single extent.
+    let vol = p.vol_mut(v).unwrap();
+    vol.room.copies = 2;
+    vol.room.policy_generation += 1;
+    vol.dirty = true;
+    p.commit(S).unwrap();
+    let mut p = reopen(p);
+    oracle(&mut p, v);
+    assert_eq!(
+        p.clone_file(v, f, ROOT_OBJ, b"weak", ROOT, S),
+        Err(Error::Invalid)
+    );
+    assert_eq!(p.lookup(v, ROOT_OBJ, b"weak").unwrap(), None);
+    save(&mut p, v, 10);
+    p.write(v, f, 0, &vec![3; WINDOW], S).unwrap();
+    p.commit(S).unwrap();
+    let ptr = p.file_reference(v, f, 0).unwrap().unwrap().0;
+    assert_eq!(ptr.blocks, BIG);
+    assert_eq!(copies(&p, &ptr).len(), 2);
+    p.clone_file(v, f, ROOT_OBJ, b"clone", ROOT, S).unwrap();
+    oracle(&mut p, v);
+    save(&mut p, v, 11);
+    p.unlink(v, ROOT_OBJ, b"clone", S).unwrap();
+    p.write(v, f, 0, &[2; BLOCK], S).unwrap();
+    p.commit(S).unwrap();
+    let mut p = reopen(p);
+    oracle(&mut p, v);
+    let used = p.volume_usage(v, p.last_commit()).unwrap().charged();
+    p.set_limits(
+        v,
+        Limits {
+            limit: used + PAGE,
+            ..Default::default()
+        },
+        S,
+    )
+    .unwrap();
+    let before = p.last_commit();
+    physical_capacity(&mut p);
+    let prior = p.capacity(before).unwrap();
+    // Exercise admission in the same isolated projection used by quota.
+    // Dropping the projection must discard its data, bitmaps and pending set.
+    {
+        let mut trial = p.trial();
+        trial
+            .write(v, f, 2 * WINDOW as u64, &[4; BLOCK], S)
+            .unwrap();
+        trial.commit(S).unwrap();
+        physical_capacity(&mut trial);
+        assert!(trial.capacity(trial.last_commit()).unwrap().available < prior.available);
+    }
+    physical_capacity(&mut p);
+    assert_eq!(p.capacity(before).unwrap(), prior);
+    assert_eq!(
+        p.write(v, f, 2 * WINDOW as u64, &[4; BLOCK], S),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(before, p.last_commit());
+    oracle(&mut p, v);
+    physical_capacity(&mut p);
+    assert_eq!(p.capacity(before).unwrap(), prior);
+    clean(&mut p, "mixed physical charge");
 }

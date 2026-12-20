@@ -867,7 +867,11 @@ fn forged_work_ownership_stops_a_writer() {
         // Keep this test transaction from advancing the job.
         while p
             .reserve(
-                crate::allocator::Need { meta: 1, data: 0 },
+                crate::allocator::Need {
+                    meta: 1,
+                    data: 0,
+                    dup: 0,
+                },
                 crate::allocator::Purpose::Freeing,
             )
             .is_ok()

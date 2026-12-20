@@ -5,9 +5,10 @@
 //! used, so logical block 0 is never a real block and stays the null address.
 //!
 //! Each chunk has a kind and a profile: SYSTEM (the chunk tree) and META (the other trees) are
-//! DUP, two copies on the one device, far apart; DATA is SINGLE. A chunk's copies are its
-//! stripes: each a run of `chunk_blocks` physical blocks of the pool, inside the data region
-//! (pool blocks `DATA_START .. pool_blocks - DATA_TAIL`), no two overlapping.
+//! DUP, two copies on the one device, far apart. DATA may be SINGLE or, from revision 6,
+//! DUP. Each copy occupies a disjoint stripe of `chunk_blocks` physical blocks.
+//! Ordinary stripes run from `DATA_START` up to the reserve before `DATA_TAIL`.
+//! Only recovery claims may use the reserve. Revision 5 has no reserve.
 //!
 //! Placement rules (pinned by Task 3):
 //! - DUP puts stripe 0 in the first half of the data region and stripe 1 in the second half
@@ -18,16 +19,20 @@
 //!   handing every block to data is never entered.
 //!
 //! Free room is the complement of all stripes in the data region; a new stripe goes at the
-//! start of the first free extent that fits (in its half), so chunks stay packed. A DATA chunk
+//! start of the first free extent that fits (in its half), so chunks stay packed. A SINGLE chunk
 //! goes in the half with more free room, so on a pool filled with data the room kept for META
 //! lies in both halves and its copies stay far apart.
 
+use crate::format::ledger::Ledger;
 use crate::format::{
-    CHUNK_DATA, CHUNK_META, CHUNK_SYSTEM, PROFILE_DUP, PROFILE_SINGLE, PTR_BLOCKS_MAX,
+    CHUNK_DATA, CHUNK_META, CHUNK_SYSTEM, PROFILE_DUP, PROFILE_SINGLE, PTR_BLOCKS_MAX, STAGE6,
 };
 use crate::{BLOCK, DamageKind, Error};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+
+mod emergency_claim;
+mod exclusions;
 
 /// The first pool block of the data region (label A and ring A lie below it).
 pub(crate) const DATA_START: u64 = 256;
@@ -38,7 +43,8 @@ pub(crate) const CHUNK_MIN: u64 = 256;
 /// The largest chunk, in blocks (1 GiB).
 pub(crate) const CHUNK_MAX: u64 = 262_144;
 
-/// What a chunk holds; the values are the on-disk `CHUNK_*` numbers.
+/// Allocation classes. Both DATA classes share an on-disk kind number,
+/// but take space from separate chunks and reservations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ChunkKind {
     /// The chunk tree (DUP).
@@ -47,6 +53,8 @@ pub(crate) enum ChunkKind {
     Meta = 2,
     /// File data (SINGLE).
     Data = 3,
+    /// File data (DUP). Never encode its discriminant as a disk kind.
+    DataDup,
 }
 
 impl ChunkKind {
@@ -60,10 +68,22 @@ impl ChunkKind {
         }
     }
 
-    /// The profile chunks of this kind have: DUP for SYSTEM and META, SINGLE for DATA.
+    pub(crate) fn is_data(self) -> bool {
+        matches!(self, Self::Data | Self::DataDup)
+    }
+
+    pub(crate) fn disk_kind(self) -> u8 {
+        match self {
+            Self::System => CHUNK_SYSTEM,
+            Self::Meta => CHUNK_META,
+            Self::Data | Self::DataDup => CHUNK_DATA,
+        }
+    }
+
+    /// The profile is part of the allocation class.
     pub(crate) fn profile(self) -> u8 {
         match self {
-            ChunkKind::System | ChunkKind::Meta => PROFILE_DUP,
+            ChunkKind::System | ChunkKind::Meta | ChunkKind::DataDup => PROFILE_DUP,
             ChunkKind::Data => PROFILE_SINGLE,
         }
     }
@@ -101,10 +121,26 @@ pub(crate) struct ChunkMap {
     /// Every stripe of every chunk: its first pool block to its chunk's index. No two stripes
     /// overlap, so a new stripe need only be compared with its two neighbours.
     pub(crate) stripes: BTreeMap<u64, u64>,
+    /// Independent of rewindable bitmaps and mappings. Only the allocator
+    /// obeys these holds. Historical readers keep resolving both stripes.
+    ledger: Ledger,
 }
 
 impl ChunkMap {
-    /// An empty map for a pool of `pool_blocks` blocks. `Invalid` unless `chunk_blocks` is a
+    /// The geometry every root of a formatted pool must respect.
+    pub(crate) fn for_pool(pool_blocks: u64, chunk_blocks: u64) -> Result<ChunkMap, Error> {
+        let mut map = Self::new(pool_blocks, chunk_blocks)?;
+        // Exclude the whole reserve from ordinary placement and capacity.
+        // Only canonical recovery mappings can use it in any root.
+        map.data_end = map
+            .data_end
+            .checked_sub(crate::format::emergency_blocks(chunk_blocks)?)
+            .filter(|&end| end > DATA_START)
+            .ok_or(Error::Invalid)?;
+        Ok(map)
+    }
+
+    /// Raw geometry before excluding emergency capacity. `Invalid` unless `chunk_blocks` is a
     /// power of two in `CHUNK_MIN..=CHUNK_MAX`, the data region is not empty and the pool's
     /// size in bytes fits a `u64`.
     pub(crate) fn new(pool_blocks: u64, chunk_blocks: u64) -> Result<ChunkMap, Error> {
@@ -125,7 +161,35 @@ impl ChunkMap {
             data_end,
             chunks: BTreeMap::new(),
             stripes: BTreeMap::new(),
+            ledger: Ledger {
+                generation: 1,
+                exclusions: Vec::new(),
+            },
         })
+    }
+
+    /// Install only a validated pair for the selected device.
+    pub(crate) fn set_ledger(&mut self, ledger: Ledger) {
+        self.ledger = ledger;
+    }
+
+    pub(crate) fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    pub(crate) fn excluded(&self, start: u64, blocks: u64) -> bool {
+        exclusions::overlaps(&self.ledger, start, blocks)
+    }
+
+    /// Keep a whole mapped chunk out of every allocation class if either
+    /// stripe touches a quarantined range, including its unused positions.
+    pub(crate) fn retired(&self, index: u64) -> bool {
+        !self.ledger.exclusions.is_empty()
+            && self.get(index).is_none_or(|c| {
+                c.used_stripes()
+                    .iter()
+                    .any(|&a| self.excluded(a, self.chunk_blocks))
+            })
     }
 
     pub(crate) fn pool_blocks(&self) -> u64 {
@@ -145,6 +209,11 @@ impl ChunkMap {
 
     pub(crate) fn data_region_blocks(&self) -> u64 {
         self.data_end - self.data_start
+    }
+
+    /// Size the freeing and delegated reserves independently of recovery capacity.
+    pub(crate) fn gross_region_blocks(&self) -> u64 {
+        self.pool_blocks - DATA_TAIL - DATA_START
     }
 
     pub(crate) fn get(&self, index: u64) -> Option<&Chunk> {
@@ -177,16 +246,19 @@ impl ChunkMap {
             .checked_add(1)
             .and_then(|n| n.checked_mul(cb))
             .ok_or(bad)?;
-        if chunk.profile != chunk.kind.profile() {
+        if chunk.profile != chunk.kind.profile() || (!STAGE6 && chunk.kind == ChunkKind::DataDup) {
             return Err(bad);
         }
         if chunk.profile == PROFILE_SINGLE && chunk.stripes[1] != 0 {
             return Err(bad);
         }
+        // The entire canonical mapping is the durable recovery claim.
+        // Never allow an ordinary mapping to straddle the reserve.
+        let claim = self.is_claim(&chunk);
         let mut mine: Vec<(u64, u64)> = Vec::with_capacity(2);
         for &s in chunk.used_stripes() {
             let end = s.checked_add(cb).ok_or(bad)?;
-            if s < self.data_start || end > self.data_end {
+            if s < self.data_start || (end > self.data_end && !claim) {
                 return Err(bad);
             }
             mine.push((s, end));
@@ -255,11 +327,12 @@ impl ChunkMap {
 
     /// The free extents of the data region (`start..end` pool blocks), in order: the
     /// complement of every chunk's stripes.
-    pub(crate) fn free_extents(&self) -> Vec<(u64, u64)> {
+    fn raw_free_extents(&self) -> Vec<(u64, u64)> {
         let cb = self.chunk_blocks;
         let mut free = Vec::new();
         let mut at = self.data_start;
-        for &s in self.stripes.keys() {
+        // Claims in the emergency tail never contribute ordinary places.
+        for (&s, _) in self.stripes.range(..self.data_end) {
             if s > at {
                 free.push((at, s));
             }
@@ -271,7 +344,16 @@ impl ChunkMap {
         free
     }
 
-    /// The data region's blocks that no chunk uses.
+    /// Free physical ranges before subtracting quarantine.
+    pub(crate) fn raw_device_free(&self) -> u64 {
+        self.raw_free_extents().iter().map(|&(a, b)| b - a).sum()
+    }
+
+    pub(crate) fn free_extents(&self) -> Vec<(u64, u64)> {
+        exclusions::subtract(&self.ledger, self.raw_free_extents())
+    }
+
+    /// The data region's usable blocks that no chunk uses.
     pub(crate) fn device_free(&self) -> u64 {
         self.free_extents().iter().map(|&(a, b)| b - a).sum()
     }
@@ -280,19 +362,20 @@ impl ChunkMap {
     /// map is not changed. Its index is one above the highest in use. `NoSpace` when the device
     /// has no room for it (or, for DATA, none left for a META chunk after it).
     pub(crate) fn place(&self, kind: ChunkKind) -> Result<Chunk, Error> {
+        if !STAGE6 && kind == ChunkKind::DataDup {
+            return Err(Error::Invalid);
+        }
         let cb = self.chunk_blocks;
-        let index = match self.chunks.last_key_value() {
-            Some((&last, _)) => last.checked_add(1).ok_or(Error::NoSpace)?,
-            None => 1,
-        };
-        index
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(cb))
-            .ok_or(Error::NoSpace)?;
+        let index = self.next_index()?;
         let (start, end) = (self.data_start, self.data_end);
         // The halves meet on a chunk boundary, so stripes stay on a grid of chunks.
         let mid = start + (end - start) / 2 / cb * cb;
         let free = self.free_extents();
+        // Each stripe takes one whole place. A DUP data allocation must
+        // also leave a pair for the next metadata allocation.
+        if kind == ChunkKind::DataDup && room(&free, cb) < 4 {
+            return Err(Error::NoSpace);
+        }
         let stripes = if kind.profile() == PROFILE_DUP {
             match (
                 first_fit(&free, start, mid, cb),
@@ -334,9 +417,19 @@ impl ChunkMap {
 
 /// The start of the first run of `len` free blocks inside `lo..hi`.
 fn first_fit(free: &[(u64, u64)], lo: u64, hi: u64, len: u64) -> Option<u64> {
-    free.iter().find_map(|&(a, b)| {
-        let (a, b) = (a.max(lo), b.min(hi));
-        (b > a && b - a >= len).then_some(a)
+    free.iter().find_map(|&(start, end)| {
+        let (a, b) = (start.max(lo), end.min(hi));
+        if b <= a || b - a < len {
+            return None;
+        }
+        // A pre-existing off-grid run straddling the midpoint can lose
+        // *two* whole places if split there. In the upper half, taking
+        // its far end consumes exactly one, as reservation assumes.
+        if STAGE6 && !(a - start).is_multiple_of(len) {
+            Some(b - len)
+        } else {
+            Some(a)
+        }
     })
 }
 
@@ -370,3 +463,11 @@ fn carve(free: &[(u64, u64)], at: u64, len: u64) -> Vec<(u64, u64)> {
 fn room(free: &[(u64, u64)], len: u64) -> u64 {
     free.iter().map(|&(a, b)| (b - a) / len).sum()
 }
+
+#[cfg(test)]
+#[path = "tests/chunks.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "tests/emergency.rs"]
+mod emergency;

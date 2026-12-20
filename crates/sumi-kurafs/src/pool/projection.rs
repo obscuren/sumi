@@ -13,6 +13,10 @@ impl<D: Disk> Pool<D> {
     ) -> Pool<T> {
         Pool {
             policy: self.policy.for_trial(),
+            // Project the same releases without extending the hold.
+            // Shortening in a trial invalidates only its own weak link.
+            scrub: self.scrub.clone(),
+            saved_slots: Default::default(),
             store: f(&mut self.store),
             cache: self.cache.clone(),
             chunk_tree: self.chunk_tree.clone(),
@@ -41,6 +45,7 @@ impl<D: Disk> Pool<D> {
             shorten_due: self.shorten_due,
             space_rebuilt: self.space_rebuilt,
             freed_pages: self.freed_pages,
+            install: self.install,
             #[cfg(test)]
             fallbacks: 0,
             events: Vec::new(),
@@ -49,12 +54,35 @@ impl<D: Disk> Pool<D> {
 }
 
 impl<D: Disk + Clone> Pool<D> {
+    pub(crate) fn scan_view<T: Disk>(&mut self, wrap: impl FnOnce(D) -> T) -> Pool<T> {
+        let mut view = self.view_with(|s| s.map_reader(wrap));
+        view.mode = Mode::ReadOnly;
+        view.history.discard_reader_pins();
+        view
+    }
+
+    /// A repair must cancel before reading again if the writer changes
+    /// cut or session. The view pins no root. Its read-only disk clone
+    /// must refer to the same serialized device.
+    pub(crate) fn repair_read_view(&mut self) -> Result<Self, Error> {
+        if self.uncommitted() || self.space_rebuilt.is_some() {
+            return Err(Error::Busy);
+        }
+        let mut view = self.checked_read_view()?;
+        view.history.discard_reader_pins();
+        Ok(view)
+    }
+
     /// Capture the accepted state for the duration of a single recovery
     /// request. The caller must drop this view before resuming normal work.
     /// No background work, purge, rewind shortening or unrelated writer is
     /// allowed in that interval. Both new generations retain the base root.
     /// The disk clone must point to the same serialized device.
     pub fn recovery_read_view(&mut self) -> Result<Self, Error> {
+        self.checked_read_view()
+    }
+
+    fn checked_read_view(&mut self) -> Result<Self, Error> {
         self.writable()?;
         if self.has_background_work() || self.ring.blind() || !self.store.space().held().is_empty()
         {

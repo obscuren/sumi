@@ -112,6 +112,11 @@ pub(crate) struct History {
 }
 
 impl History {
+    /// A maintenance reader owns no application snapshot handles.
+    /// Its own cut pin or revalidation protects it across yields.
+    pub(crate) fn discard_reader_pins(&mut self) {
+        self.pins.clear();
+    }
     pub(crate) fn pinned(&self) -> bool {
         self.pins.values().any(|v| Arc::strong_count(v) > 1)
     }
@@ -119,6 +124,13 @@ impl History {
 
 #[derive(Default, Clone)]
 pub(crate) struct Records {
+    pub(crate) integrity: BTreeMap<(u64, u64), crate::integrity::IntegrityRecord>,
+    pub(crate) integrity_loss: Option<crate::integrity::Loss>,
+    pub(crate) integrity_unsaved: Option<crate::integrity::Unsaved>,
+    /// The commit of the known-fault mark at (0, 38, 2), if any.
+    pub(crate) integrity_fault: Option<u64>,
+    pub(crate) scrub: Option<crate::scrub::ScrubRecord>,
+    pub(crate) conversions: BTreeMap<u64, crate::protection::Conversion>,
     pub(crate) recoveries: BTreeMap<Guid, crate::recovery::ResultRow>,
     ledger: timing::Ledger,
     results: BTreeMap<Guid, journal::Receipt>,
@@ -506,6 +518,7 @@ impl<D: Disk> Pool<D> {
         let need = Need {
             meta: (plan.len() as u64 * 2 + 1) * (2 * MAX_HEIGHT as u64 + 1),
             data: 0,
+            dup: 0,
         };
         // Failed admission must not request a shorter keep.
         self.store
@@ -651,6 +664,7 @@ impl<D: Disk> Pool<D> {
                 Need {
                     meta: 0,
                     data: need.data,
+                    dup: need.dup,
                 },
                 Purpose::Normal,
             );

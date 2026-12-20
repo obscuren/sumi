@@ -32,6 +32,13 @@ pub struct Info {
     pub sectors: u64,
     pub sector_size: u32,
     pub read_only: bool,
+    /// The medium generation (KuraFS 6K-1, invariant D17): the driver's monotonic clock when it
+    /// brought the device up, moved on (to the clock, or one more when the clock has not
+    /// moved) at every medium change the driver saw. It only grows within a boot, across
+    /// restarts of the driver too, and a driver that moves it ends every client first, so a
+    /// connection only ever sees one value. Equal values prove only that the driver saw no
+    /// change: virtio-blk signals none but a configuration change.
+    pub generation: u64,
 }
 
 impl<'a> Body<'a> for Info {
@@ -40,7 +47,8 @@ impl<'a> Body<'a> for Info {
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
         w.u64(self.sectors)?;
         w.u32(self.sector_size)?;
-        w.bool(self.read_only)
+        w.bool(self.read_only)?;
+        w.u64(self.generation)
     }
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
@@ -48,6 +56,7 @@ impl<'a> Body<'a> for Info {
             sectors: r.u64()?,
             sector_size: r.u32()?,
             read_only: r.bool()?,
+            generation: r.u64()?,
         })
     }
 }

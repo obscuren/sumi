@@ -349,6 +349,23 @@ fn ensure(ok: bool, why: impl FnOnce() -> String) -> Result<(), String> {
     if ok { Ok(()) } else { Err(why()) }
 }
 
+/// Opens `/dev/blk0` to read, retrying while it is not there yet, unavailable, or `BUSY`:
+/// the driver admits no reader while a writer is open or still draining (KuraFS 6J-5), such as
+/// this program's own write test's connection just closed, for up to [`BLK_BUSY_NS`].
+fn open_blk0_reader(env: &Env) -> Result<Handle, String> {
+    let busy_until = deadline_after(BLK_BUSY_NS);
+    loop {
+        match ns::open_wait(env.view, "/dev/blk0", 0, deadline()) {
+            Ok((conn, _)) => return Ok(conn),
+            Err(BUSY) if clock_get() < busy_until => sleep(10 * MS),
+            Err(s) => return Err(format!("open /dev/blk0: {}", st(s))),
+        }
+    }
+}
+
+/// How long [`open_blk0_reader`] tries a `BUSY` open again.
+const BLK_BUSY_NS: u64 = 5 * SECOND;
+
 /// Opens `path`, retrying while it is not there yet or unavailable.
 fn open(env: &Env, path: &str) -> Result<Handle, String> {
     ns::open_wait(env.view, path, 0, deadline())
@@ -1514,8 +1531,7 @@ fn disk_reference(env: &Env, first: u64) -> Result<Vec<u8>, String> {
 }
 
 fn disk_info(env: &Env) -> Result<(), String> {
-    let (conn, _) = ns::open_wait(env.view, "/dev/blk0", 0, deadline())
-        .map_err(|s| format!("open /dev/blk0: {}", st(s)))?;
+    let conn = open_blk0_reader(env)?;
     let result = (|| {
         let mut request = [0u8; HEADER_LEN];
         let n = GetInfo
@@ -1533,10 +1549,12 @@ fn disk_info(env: &Env) -> Result<(), String> {
         .map_err(|e| format!("GetInfo: {e:?}"))?;
         let info = Info::decode(&reply[..(info.bytes as usize).min(reply.len())])
             .map_err(|s| format!("GetInfo reply: {}", st(s)))?;
+        // The medium generation is the driver's clock at its start (invariant D17): any value.
         let want = Info {
             sectors: DISK_SECTORS,
             sector_size: SECTOR as u32,
             read_only: false,
+            generation: info.generation,
         };
         ensure(info == want, || format!("GetInfo: {info:?}"))
     })();
@@ -1562,7 +1580,11 @@ fn stamp_from(
 ) -> Result<Stamp, String> {
     let mut request = vec![0u8; HEADER_LEN + 64];
     let n = encode(&mut request).map_err(|s| format!("encode for {path}: {}", st(s)))?;
-    let conn = open(env, path)?;
+    let conn = if path == "/dev/blk0" {
+        open_blk0_reader(env)?
+    } else {
+        open(env, path)?
+    };
     let stamp = reply_stamp(conn, &mut request[..n], path);
     close(&[conn]);
     stamp
@@ -1722,8 +1744,15 @@ fn disk_rules(env: &Env) -> Result<(), String> {
     let mut conns = Vec::new();
     let opened = (|| {
         for i in 0..BLK_MAX_CLIENTS {
-            let (conn, _) = ns::open(env.view, "/dev/blk0", 0, deadline())
-                .map_err(|s| format!("connection {i}: {}", st(s)))?;
+            // The first waits out a writer still draining; once one reader is in, no writer
+            // is, and the rest are admitted at once.
+            let conn = if i == 0 {
+                open_blk0_reader(env)?
+            } else {
+                ns::open(env.view, "/dev/blk0", 0, deadline())
+                    .map_err(|s| format!("connection {i}: {}", st(s)))?
+                    .0
+            };
             conns.push(conn);
         }
         match ns::open(env.view, "/dev/blk0", 0, deadline()) {

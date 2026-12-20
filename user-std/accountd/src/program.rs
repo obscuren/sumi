@@ -12,39 +12,51 @@ use sumi_accounts::{
     check_password, files, limit_key, new_password_ok,
 };
 use sumi_proto::accounts::{
-    self, ADD_USER, AddUser, CHANGE_OWN, ChangeOwn, GROUP, GROUPS_OF, GetGroup, GroupKey,
-    GroupReply, GroupsOf, GroupsReply, LOOKUP_NAME, LOOKUP_UID, LookupName, LookupUid, ME,
-    REMOVE_USER, RemoveUser, SET_GROUPS, SET_PASSWORD, SetGroups, SetPassword, VERIFY, Verify,
-    VerifyReply,
+    self, ADD_USER, AddUser, CHANGE_OWN, CREATE_FIRST_ADMIN, ChangeOwn, CreateFirstAdmin, GROUP,
+    GROUPS_OF, GetGroup, GroupKey, GroupReply, GroupsOf, GroupsReply, LOOKUP_NAME, LOOKUP_UID,
+    LookupName, LookupUid, ME, REMOVE_USER, RemoveUser, SET_GROUPS, SET_PASSWORD, SETUP_STATE,
+    SetGroups, SetPassword, SetupReply, VERIFY, Verify, VerifyReply,
 };
 use sumi_proto::dir;
-use sumi_proto::header::{Header, set_txid};
-use sumi_proto::{BUSY, IO, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind};
+use sumi_proto::header::{HEADER_LEN, Header, set_txid};
+use sumi_proto::homes::{INSTALL_STATE, InstallState, PROVISION};
+use sumi_proto::{
+    BUSY, EXISTS, IO, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind,
+};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
+use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, MsgInfo, PACKET_USER, Packet, SIG_PEER_CLOSED, SIG_SIGNALED, WAIT_FOREVER,
     bootstrap, clock_get, debug_format, debug_write, handle_close, port_create, port_queue,
-    port_wait, random_get, timer_create, timer_set, vmo_read, wait_async,
+    port_wait, random_get, timer_create, timer_set, wait_async,
 };
 
+use crate::setup::{self, Created, Installation, Mode, Refusal, SaveFailed, Setup, Start};
 use crate::store::{self, SaveError};
 
-/// Only the supervisor-supplied storage handle has this authority.
-fn home_request(storage: Handle, request: &mut [u8]) -> Result<(), Status> {
+/// Sends `request` on its storage connection (only the supervisor-supplied storage handle has
+/// this authority) and waits up to `timeout_ms` for the reply into `reply`: the reply's length
+/// when it answers `OK` for this request, its status otherwise, `IO` for no answer or one that
+/// is not this request's.
+fn storage_call(
+    storage: Handle,
+    request: &mut [u8],
+    reply: &mut [u8],
+    timeout_ms: u64,
+) -> Result<usize, Status> {
     let ordinal = Header::decode(request)?.ordinal;
-    let mut reply = [0; sumi_proto::HEADER_LEN];
     let info = sumi_rt::call(
         storage,
         request,
         &[],
-        &mut reply,
+        reply,
         &mut [],
-        sumi_rt::deadline_after(10_000 * MS),
+        sumi_rt::deadline_after(timeout_ms * MS),
     )
     .map_err(|_| IO)?;
-    let h = Header::decode(&reply)?;
-    if info.bytes as usize != reply.len()
-        || info.handles != 0
+    let n = info.bytes as usize;
+    let h = Header::decode(reply.get(..n).ok_or(IO)?)?;
+    if info.handles != 0
         || h.flags != 0
         || h.ordinal != ordinal
         || h.txid == 0
@@ -52,19 +64,50 @@ fn home_request(storage: Handle, request: &mut [u8]) -> Result<(), Status> {
     {
         return Err(IO);
     }
-    if h.status == OK {
-        Ok(())
-    } else {
-        Err(h.status)
+    if h.status == OK { Ok(n) } else { Err(h.status) }
+}
+
+/// A homes request answered by a bare status.
+fn home_request(storage: Handle, request: &mut [u8], timeout_ms: u64) -> Result<(), Status> {
+    let mut reply = [0; HEADER_LEN];
+    match storage_call(storage, request, &mut reply, timeout_ms)? {
+        HEADER_LEN => Ok(()),
+        _ => Err(IO),
     }
 }
+
+/// A homes request with no body, answered by a bare status.
+fn bare(storage: Handle, ordinal: u32, timeout_ms: u64) -> Result<(), Status> {
+    let mut msg = [0; HEADER_LEN];
+    Header::new(ordinal).encode(&mut msg)?;
+    home_request(storage, &mut msg, timeout_ms)
+}
+
 fn resolve(storage: Handle) -> Result<(), Status> {
-    let mut msg = [0; sumi_proto::HEADER_LEN];
-    Header::new(sumi_proto::homes::RECONCILE).encode(&mut msg)?;
-    home_request(storage, &mut msg)
+    bare(storage, sumi_proto::homes::RECONCILE, STORAGE_MS)
+}
+
+/// The installation state (KuraFS 6M-3): `kurafsd` answers it on this connection only.
+fn install_state(storage: Handle) -> Result<InstallState, Status> {
+    let mut msg = [0; HEADER_LEN];
+    Header::new(INSTALL_STATE).encode(&mut msg)?;
+    let mut reply = [0; InstallState::LEN];
+    let n = storage_call(storage, &mut msg, &mut reply, STORAGE_MS)?;
+    InstallState::decode(&reply[..n]).map_err(|_| IO)
+}
+
+/// The completion evidence (KuraFS 6M-3b): `kurafsd` makes the saved record's missing homes,
+/// commits, and marks provisioning complete in the installation record. An error is no
+/// answer (the mark may be durable): only a new start, asking [`install_state`], knows.
+fn provision(storage: Handle) -> Result<(), Status> {
+    bare(storage, PROVISION, PROVISION_MS)
 }
 
 const MS: u64 = 1_000_000;
+/// How long a homes request on its storage may take.
+const STORAGE_MS: u64 = 10_000;
+/// How long `PROVISION` may take: a commit, a home or two, and the record's two copies.
+const PROVISION_MS: u64 = 30_000;
 /// The timer's port key (below the server's keys).
 const KEY_TIMER: u64 = 1;
 /// The worker's port key: a check finished.
@@ -75,13 +118,11 @@ const KEY_STORAGE: u64 = 3;
 const KEY_LIFECYCLE: u64 = 4;
 /// The worker's stack: Argon2's memory is on the heap, its own frames are small.
 const WORKER_STACK: usize = 256 << 10;
-/// The nodes `init` publishes (`verify:/admin/accounts/verify`, `admin:/admin/accounts/admin`).
+/// The nodes `init` publishes (`verify:/admin/accounts/verify`, `admin:/admin/accounts/admin`,
+/// `setup:/admin/accounts/setup`).
 const VERIFY_NODE: &str = "verify";
 const ADMIN_NODE: &str = "admin";
-/// The most bytes of the hash file read (4096 users, each well under 512 bytes).
-const HASHES_MAX: u64 = 2 << 20;
-/// How much of the hash file is read at once.
-const CHUNK: usize = 4096;
+const SETUP_NODE: &str = "setup";
 /// The most packets taken without waiting after each one before the queued work is done.
 const DRAIN: usize = 64;
 
@@ -113,6 +154,11 @@ enum Access {
     Admin {
         spent: bool,
     },
+    /// The node `setup` (KuraFS 6M-3b): only opens of `""` on it.
+    SetupNode,
+    /// A setup connection (KuraFS 6M-3b): `SETUP_STATE` and `CREATE_FIRST_ADMIN`, nothing
+    /// else.
+    Setup,
 }
 
 /// What a password check is for.
@@ -124,6 +170,9 @@ enum Work {
     /// `SET_PASSWORD` of `name`, the user of `uid` when it was asked: no check, only a new
     /// hash, stored only if `name` is still `uid`'s ([`Accounts::set_hash_for`]).
     SetPassword { name: String, uid: u32 },
+    /// `CREATE_FIRST_ADMIN` of `name` (KuraFS 6M-3b): no check, only a new hash, then
+    /// [`Accountd::create_first_admin`].
+    FirstAdmin { name: String, full_name: String },
 }
 
 /// A request that needs the worker, until it runs.
@@ -173,11 +222,12 @@ struct Accountd {
     /// Whether a wait on the timer is queued.
     watched: bool,
     accounts: Accounts,
-    /// The accounts' last record ([`Accountd::changed`]): with storage, the one saved there,
-    /// which a change that cannot be saved goes back to (phase 10 stage 3, decision C4).
+    /// The accounts' last record ([`Accountd::changed`]): the one saved in its storage, which
+    /// a change that cannot be saved goes back to (phase 10 stage 3, decision C4).
     record: Record,
-    /// Whether it has its own storage ([`store::STORAGE`]; phase 10 stage 3, decision C5).
-    storage: Option<Handle>,
+    /// Its own storage's handle ([`store::STORAGE`]; phase 10 stage 3, decision C5): always
+    /// there since KuraFS 6M-2, which removed the start without one.
+    storage: Handle,
     /// Why it must exit, as the line to log: the loop sends the replies made, logs it and
     /// exits with 5 (its storage's server gone, ruling R75; a save that failed at or after
     /// its marker, ruling R76; the last record not loading back).
@@ -192,6 +242,9 @@ struct Accountd {
     done: Receiver<Done>,
     /// Replies made outside [`Handler::request`], for the loop to send.
     outbox: Vec<(u64, Reply)>,
+    /// The setup mode (KuraFS 6M-3b): `Established` unless it started on a fresh installation
+    /// with no record.
+    setup: Setup,
 }
 
 /// The encoded reply as the answer to the request with `header` (its `txid` set), or the
@@ -242,7 +295,7 @@ impl Accountd {
         let _ = debug_format(self.log, args);
     }
 
-    /// The accounts changed: the record is rendered again and, with storage, saved by C4's
+    /// The accounts changed: the record is rendered again and saved in its storage by C4's
     /// sequence and its public copies written, before the change is answered (phase 10 stage
     /// 3). A save that fails is answered `IO` (ruling R76), and the change is undone at once
     /// (the accounts are loaded again from the last record saved), so no request answered
@@ -251,7 +304,7 @@ impl Accountd {
     ///   on;
     /// - at or after its marker, the disk holds the old record or the new one and only a start
     ///   knows which: `accountd` exits once the answer is sent, and `restart = always` loads
-    ///   whichever it is (`store::load`), so memory and disk agree again;
+    ///   whichever it is (`store::start`), so memory and disk agree again;
     /// - its storage's server gone (ruling R75): it is logged and `accountd` exits.
     ///
     /// A copy that cannot be written is logged (the record is saved, and the copies are
@@ -263,30 +316,28 @@ impl Accountd {
             return Err(IO);
         }
         let record = self.accounts.record();
-        if self.storage.is_some() {
-            if let Err(e) = store::save(Path::new(store::STORAGE), &record) {
-                // Every failure first: the change is not kept, not even until the exit.
-                self.undo();
-                match e {
-                    e if e.io().kind() == ErrorKind::BrokenPipe => {
-                        // Its server is gone (ruling R75).
-                        self.say(format_args!("cannot save the record: {e}"));
-                        self.storage_gone();
-                    }
-                    SaveError::AfterMarker(e) => {
-                        self.exit = Some(format!(
-                            "cannot save the record past its marker ({e}): exiting to start \
-                             again from what the storage holds"
-                        ));
-                    }
-                    SaveError::BeforeMarker(e) => {
-                        self.say(format_args!("cannot save the record: {e}"));
-                    }
+        if let Err(e) = store::save(Path::new(store::STORAGE), &record) {
+            // Every failure first: the change is not kept, not even until the exit.
+            self.undo();
+            match e {
+                e if e.io().kind() == ErrorKind::BrokenPipe => {
+                    // Its server is gone (ruling R75).
+                    self.say(format_args!("cannot save the record: {e}"));
+                    self.storage_gone();
                 }
-                return Err(IO);
+                SaveError::AfterMarker(e) => {
+                    self.exit = Some(format!(
+                        "cannot save the record past its marker ({e}): exiting to start again \
+                         from what the storage holds"
+                    ));
+                }
+                SaveError::BeforeMarker(e) => {
+                    self.say(format_args!("cannot save the record: {e}"));
+                }
             }
-            self.copies(&record);
+            return Err(IO);
         }
+        self.copies(&record);
         self.record = record;
         Ok(())
     }
@@ -425,6 +476,10 @@ impl Accountd {
         if header.ordinal != VERIFY {
             return Some(Reply::status(header, UNSUPPORTED));
         }
+        // Nobody logs in before the first administrator is made (KuraFS 6M-3b).
+        if !self.setup.login() {
+            return Some(Reply::status(header, UNAVAILABLE));
+        }
         let m = match Verify::decode(msg) {
             Ok(m) => m,
             Err(s) => return Some(Reply::status(header, s)),
@@ -462,14 +517,14 @@ impl Accountd {
         if user.uid != m.uid || sumi_accounts::system_account(m.uid) {
             return Err(denied());
         }
-        let storage = self.storage.ok_or(UNSUPPORTED)?;
+        let storage = self.storage;
         if self.exit.is_some() {
             return Err(IO);
         }
         // Serialize the entire operation on the account actor. If prepare
         // succeeded but its reply was lost, resolve against the old record.
         let mut req = msg.to_vec();
-        let prepared = home_request(storage, &mut req);
+        let prepared = home_request(storage, &mut req, STORAGE_MS);
         let result = prepared
             .and_then(|()| self.accounts.remove_user(m.name).map_err(refused))
             .and_then(|()| self.changed());
@@ -485,6 +540,10 @@ impl Accountd {
     fn admin(&mut self, conn: u64, header: &Header, msg: &[u8]) -> Option<Reply> {
         if self.access.get(&conn) == Some(&Access::Admin { spent: true }) {
             return Some(Reply::status(header, denied()));
+        }
+        // No account changes before the first administrator is made (KuraFS 6M-3b).
+        if !self.setup.login() {
+            return Some(Reply::status(header, UNAVAILABLE));
         }
         if header.ordinal == sumi_proto::homes::REMOVE_HOME {
             let result = self.remove_with_home(msg);
@@ -559,6 +618,77 @@ impl Accountd {
         }
     }
 
+    /// A setup connection's request (KuraFS 6M-3b): `SETUP_STATE`, and `CREATE_FIRST_ADMIN`,
+    /// taken only in [`Mode::Needed`] and answered once the administrator exists, or not.
+    fn setup_request(&mut self, conn: u64, header: &Header, msg: &[u8]) -> Option<Reply> {
+        let status = match header.ordinal {
+            SETUP_STATE => match accounts::SetupState::decode(msg) {
+                Ok(_) => {
+                    let setup = match self.setup.mode() {
+                        Mode::Needed => accounts::Setup::Needed,
+                        Mode::Creating => accounts::Setup::Creating,
+                        Mode::Established => accounts::Setup::Established,
+                    };
+                    let reply = SetupReply { setup };
+                    return Some(reply_with(
+                        header,
+                        encoded(HEADER_LEN + 1, |b| reply.encode(b)),
+                    ));
+                }
+                Err(s) => s,
+            },
+            CREATE_FIRST_ADMIN => match CreateFirstAdmin::decode(msg) {
+                Ok(m) => match self.setup.begin(m.name, m.full_name, m.password) {
+                    Ok(()) => {
+                        let pending = Pending {
+                            conn,
+                            header: *header,
+                            work: Work::FirstAdmin {
+                                name: m.name.to_string(),
+                                full_name: m.full_name.to_string(),
+                            },
+                            password: Zeroizing::new(Vec::new()),
+                            new: Some(Zeroizing::new(m.password.to_vec())),
+                        };
+                        // Not rate-limited: one at a time, and only while one is wanted.
+                        self.ready.push_back((None, pending));
+                        return None;
+                    }
+                    Err(Refusal::Busy) => BUSY,
+                    Err(Refusal::Exists) => EXISTS,
+                    Err(Refusal::Invalid) => from_error(Error::Invalid),
+                },
+                Err(s) => s,
+            },
+            _ => UNSUPPORTED,
+        };
+        Some(Reply::status(header, status))
+    }
+
+    /// Makes the first administrator `name` (`full_name`) with the hash `phc` the worker made
+    /// (KuraFS 6M-3b; invariant K-R7): `Setup::create`'s order (save, read-back, `PROVISION`,
+    /// then login) over this program's steps ([`setup::Creation`]), and the status to answer.
+    fn create_first_admin(&mut self, name: &str, full_name: &str, phc: Option<String>) -> Status {
+        // `create` takes the mode by value: the steps never touch it.
+        let mut setup = self.setup;
+        let created = setup.create(name, full_name, phc, self);
+        self.setup = setup;
+        match created {
+            Created::Done => {
+                self.say(format_args!("first administrator {name} created"));
+                OK
+            }
+            Created::NoHash => from_error(Error::NoMemory),
+            Created::Refused(r) => refused(r),
+            Created::NotSaved => IO,
+            Created::Exit(why) => {
+                // A more precise line `changed` set (its server gone, past its marker) stays.
+                self.exit.get_or_insert(why);
+                IO
+            }
+        }
+    }
+
     /// Hands the worker the next ready check, if it is free.
     fn start_next(&mut self) {
         while self.running.is_none() {
@@ -568,9 +698,10 @@ impl Accountd {
             let name = match &p.work {
                 Work::Verify { name }
                 | Work::ChangeOwn { name, .. }
-                | Work::SetPassword { name, .. } => name.clone(),
+                | Work::SetPassword { name, .. }
+                | Work::FirstAdmin { name, .. } => name.clone(),
             };
-            let checks = !matches!(p.work, Work::SetPassword { .. });
+            let checks = !matches!(p.work, Work::SetPassword { .. } | Work::FirstAdmin { .. });
             let check = checks.then(|| {
                 let stored = self.accounts.hash_of(&name).map(str::to_string);
                 (stored, p.password)
@@ -581,6 +712,9 @@ impl Accountd {
                     if let Err(e) = random_get(&mut salt) {
                         self.say(format_args!("no salt: {e:?}"));
                         self.abandon(key.as_deref());
+                        if matches!(p.work, Work::FirstAdmin { .. }) {
+                            self.setup.abandon();
+                        }
                         self.outbox
                             .push((p.conn, Reply::status(&p.header, from_error(e))));
                         continue;
@@ -592,6 +726,9 @@ impl Accountd {
             if self.jobs.send(Job { check, new }).is_err() {
                 self.say(format_args!("the worker is gone"));
                 self.abandon(key.as_deref());
+                if matches!(p.work, Work::FirstAdmin { .. }) {
+                    self.setup.abandon();
+                }
                 let status = from_error(Error::NoMemory);
                 self.outbox.push((p.conn, Reply::status(&p.header, status)));
                 continue;
@@ -654,6 +791,10 @@ impl Accountd {
                 };
                 Reply::status(&header, status)
             }
+            Work::FirstAdmin { name, full_name } => {
+                let status = self.create_first_admin(&name, &full_name, done.phc);
+                Reply::status(&header, status)
+            }
         };
         self.outbox.push((r.conn, reply));
     }
@@ -685,6 +826,40 @@ impl Accountd {
     }
 }
 
+/// The steps of a first administrator's creation (`setup::Creation`). They must never touch
+/// `self.setup`: [`Accountd::create_first_admin`] hands `Setup::create` a copy of it (`Setup`
+/// is `Copy`) and writes that copy back after, so a change made here would be lost.
+impl setup::Creation for Accountd {
+    /// [`Accountd::changed`]: a failure is undone, and exits unless it came before the marker.
+    fn save(&mut self, accounts: Accounts) -> Result<Record, SaveFailed> {
+        self.accounts = accounts;
+        match self.changed() {
+            Ok(()) => Ok(self.record.clone()),
+            Err(_) if self.exit.is_some() => Err(SaveFailed::Exiting),
+            Err(_) => Err(SaveFailed::NotSaved),
+        }
+    }
+
+    /// [`store::read_back`]: the four files as they are, with no recovery (the save returned
+    /// `Ok`, so C4's sequence has finished).
+    fn read_back(&mut self) -> Option<Record> {
+        store::read_back(Path::new(store::STORAGE)).ok()
+    }
+
+    fn provision(&mut self) -> bool {
+        match provision(self.storage) {
+            Ok(()) => true,
+            Err(s) => {
+                self.say(format_args!(
+                    "PROVISION after the first administrator: {}",
+                    StatusName(s)
+                ));
+                false
+            }
+        }
+    }
+}
+
 impl Handler for Accountd {
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
         let node = open.flags & dir::NODE != 0;
@@ -693,12 +868,16 @@ impl Handler for Accountd {
             // Only its supervisor sends a `NODE` open on `outgoing`, and on its own behalf.
             (None, VERIFY_NODE, true) if open.on_behalf_of.is_none() => Access::VerifyNode,
             (None, ADMIN_NODE, true) if open.on_behalf_of.is_none() => Access::AdminNode,
+            (None, SETUP_NODE, true) if open.on_behalf_of.is_none() => Access::SetupNode,
             (None, _, _) => return Err(NOT_FOUND),
             // `NODE` never gets here (`Admission` refuses it on an accepted connection).
             (Some(from), path, _) => match self.access.get(&from) {
                 Some(Access::VerifyNode) if path.is_empty() => Access::Verify,
                 Some(Access::AdminNode) if path.is_empty() => Access::Admin { spent: false },
-                Some(Access::VerifyNode | Access::AdminNode) => return Err(NOT_FOUND),
+                Some(Access::SetupNode) if path.is_empty() => Access::Setup,
+                Some(Access::VerifyNode | Access::AdminNode | Access::SetupNode) => {
+                    return Err(NOT_FOUND);
+                }
                 _ => return Err(UNSUPPORTED),
             },
         };
@@ -719,7 +898,8 @@ impl Handler for Accountd {
             Some(Access::Query) => self.query(conn, &header, msg, info),
             Some(Access::Verify) => self.verify(conn, &header, msg),
             Some(Access::Admin { .. }) => self.admin(conn, &header, msg),
-            Some(Access::VerifyNode | Access::AdminNode) | None => {
+            Some(Access::Setup) => self.setup_request(conn, &header, msg),
+            Some(Access::VerifyNode | Access::AdminNode | Access::SetupNode) | None => {
                 Some(Reply::status(&header, NOT_FOUND))
             }
         }
@@ -734,8 +914,14 @@ impl Handler for Accountd {
             .into_iter()
             .partition(|(_, p)| p.conn == conn);
         self.ready = kept.into();
-        for (key, _) in gone {
+        for (key, p) in gone {
             self.abandon(key.as_deref());
+            // A first administrator not yet handed to the worker: one is wanted again. One the
+            // worker runs is not in `ready`: it finishes and is saved, its answer dropped, so
+            // the mode stays `Creating` until then (nothing to undo here).
+            if matches!(p.work, Work::FirstAdmin { .. }) {
+                self.setup.abandon();
+            }
         }
     }
 }
@@ -804,31 +990,6 @@ fn handle(a: &mut Accountd, server: &mut Server, packet: &Packet) {
     }
 }
 
-/// The hash file's text from its memory object: read in chunks until a read fails (past its
-/// end), trailing zeros (the page's rest) cut. Every buffer that held hash bytes is cleared
-/// when it goes (task 2 review M6): the chunk, and each smaller text the growing one leaves.
-fn read_private(vmo: Handle) -> Result<Zeroizing<String>, String> {
-    let mut text = Zeroizing::new(Vec::new());
-    let mut chunk = Zeroizing::new(vec![0u8; CHUNK]);
-    let mut at = 0u64;
-    while at < HASHES_MAX && vmo_read(vmo, at, &mut chunk).is_ok() {
-        if text.capacity() - text.len() < CHUNK {
-            let mut bigger = Zeroizing::new(Vec::with_capacity((text.len() * 2).max(4 * CHUNK)));
-            bigger.extend_from_slice(&text);
-            text = bigger;
-        }
-        text.extend_from_slice(&chunk);
-        at += CHUNK as u64;
-    }
-    let end = text.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    text.truncate(end);
-    let bytes = std::mem::take(&mut *text);
-    String::from_utf8(bytes).map(Zeroizing::new).map_err(|e| {
-        drop(Zeroizing::new(e.into_bytes()));
-        "the hash file is not UTF-8".to_string()
-    })
-}
-
 /// The line of a file that would not load (never the line's text).
 fn load_error(e: LoadError) -> String {
     let whose = match e.reason {
@@ -836,17 +997,6 @@ fn load_error(e: LoadError) -> String {
         LoadReason::BadLine => String::new(),
     };
     format!("bad {} line {}: {}{whose}", e.file, e.line.line, e.line.why)
-}
-
-/// `/boot`'s accounts: `/boot/etc/passwd`, `/boot/etc/group` and the hash file `hashes`.
-fn load_boot(hashes: Handle) -> Result<Accounts, String> {
-    let read = |path: &str| {
-        std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {:?}", e.kind()))
-    };
-    let passwd = read("/boot/etc/passwd")?;
-    let group = read("/boot/etc/group")?;
-    let hashes = read_private(hashes)?;
-    Accounts::load(&passwd, &group, &hashes).map_err(load_error)
 }
 
 /// The accounts of a stored record, its retired numbers too (phase 10 stage 3, decision C5).
@@ -860,28 +1010,75 @@ fn from_record(record: &Record) -> Result<Accounts, String> {
 /// Why the start failed: the exit code and the line to log.
 type StartFailed = (u8, String);
 
-/// The accounts at start and where they came from (decision C5; the start line's words): the
-/// storage's record, or `/boot`'s, then saved there, or `/boot`'s alone without storage.
-fn load(storage: bool, hashes: Handle) -> Result<(Accounts, &'static str), StartFailed> {
-    let bad = |why: String| (2, why);
-    let failed = |what: &str, e: std::io::Error| {
-        let why = format!("cannot {what} the record in {}: {e}", store::STORAGE);
-        (5, why)
+/// What it serves from ([`begin`]): the saved record's accounts, or none in the setup mode.
+struct Started {
+    accounts: Accounts,
+    record: Record,
+    setup: Setup,
+}
+
+/// The start (decision C5; KuraFS 6M-2 and 6M-3b; `setup::start`): the storage's record after
+/// the start's recovery, the installation state `kurafsd` answers, and then:
+/// - a record: its accounts, after `RECONCILE`; on a writable pool not marked provisioned,
+///   `PROVISION` too (a failure exits 5, to complete it at the next start);
+/// - none, on a writable fresh installation: the setup mode, with no accounts;
+/// - none otherwise: exit 6 (`accountd` makes, restores or imports none, invariant K-R6).
+fn begin(storage: Handle, log: Handle) -> Result<Started, StartFailed> {
+    let record = match store::start(Path::new(store::STORAGE)) {
+        Ok(record) => Some(record),
+        Err(store::StartError::NoRecord) => None,
+        Err(e) => return Err(store::start_failure(&e)),
     };
-    if !storage {
-        let accounts = load_boot(hashes).map_err(bad)?;
-        return Ok((accounts, "from /boot, no storage"));
-    }
-    let dir = Path::new(store::STORAGE);
-    if let Some(record) = store::load(dir).map_err(|e| failed("read", e))? {
-        return Ok((from_record(&record).map_err(bad)?, "from storage"));
-    }
-    let accounts = load_boot(hashes).map_err(bad)?;
-    store::save(dir, &accounts.record()).map_err(|e| {
-        let why = format!("cannot save the record in {}: {e}", store::STORAGE);
-        (5, why)
+    let state = install_state(storage).map_err(|s| {
+        (
+            5,
+            format!("cannot ask the installation state: {}", StatusName(s)),
+        )
     })?;
-    Ok((accounts, "from /boot, written to storage"))
+    let installation = match state.installation {
+        sumi_proto::homes::Installation::Fresh => Installation::Fresh,
+        sumi_proto::homes::Installation::Unprovisioned => Installation::Unprovisioned,
+        sumi_proto::homes::Installation::Provisioned => Installation::Provisioned,
+    };
+    let complete = match setup::start(installation, state.writable, record.is_some()) {
+        Start::Exit(code, why) => return Err((code, why)),
+        Start::Setup => {
+            let _ = debug_write(
+                log,
+                "fresh installation: the first administrator is to be created at a console",
+            );
+            return Ok(Started {
+                accounts: Accounts::default(),
+                record: Record::default(),
+                setup: Setup::new(true),
+            });
+        }
+        Start::Serve { complete } => complete,
+    };
+    let accounts = from_record(&record.unwrap_or_default()).map_err(|why| (2, why))?;
+    resolve(storage).map_err(|_| (5, "cannot reconcile pending homes".to_string()))?;
+    let record = accounts.record();
+    // The public copies (phase 10 stage 3, decision C4): written at every start with a record,
+    // before `PROVISION`, so its commit holds them when they could be written (a copy that
+    // cannot be written is logged, and written again at the next start).
+    if let Err(e) = store::write_copies(&record) {
+        let _ = debug_format(
+            log,
+            format_args!("cannot write the copies in {}: {e}", store::ETC),
+        );
+    }
+    if complete {
+        provision(storage).map_err(|s| {
+            let why = format!("cannot mark provisioning complete: {}", StatusName(s));
+            (5, why)
+        })?;
+        let _ = debug_write(log, "provisioning completed from the saved record");
+    }
+    Ok(Started {
+        record,
+        accounts,
+        setup: Setup::new(false),
+    })
 }
 
 pub fn main() -> ExitCode {
@@ -889,35 +1086,33 @@ pub fn main() -> ExitCode {
     let Some(log) = boot.take("debug_log") else {
         return ExitCode::from(1);
     };
-    let (Some(outgoing), Some(hashes)) = (boot.take("outgoing"), boot.take("private:hashes"))
-    else {
+    // Its own volume (phase 10 stage 3): kept open, and watched, while it runs. Without it
+    // there is no record to serve (KuraFS 6M-2): a bootstrap handle is missing.
+    let (Some(outgoing), Some(storage)) = (boot.take("outgoing"), boot.take("storage")) else {
         let _ = debug_write(log, "a bootstrap handle is missing");
         return ExitCode::from(1);
     };
-    // Its own volume (phase 10 stage 3): kept open, and watched, while it runs.
-    let storage = boot.take("storage");
-    let (accounts, from) = match load(storage.is_some(), hashes) {
-        Ok(loaded) => loaded,
+    let Started {
+        accounts,
+        record,
+        setup,
+    } = match begin(storage, log) {
+        Ok(started) => started,
         Err((code, why)) => {
             let _ = debug_format(log, format_args!("{why}"));
             return ExitCode::from(code);
         }
     };
-    close(&[hashes]);
-    if let Some(h) = storage
-        && resolve(h).is_err()
-    {
-        let _ = debug_write(log, "cannot reconcile pending homes");
-        return ExitCode::from(5);
+    if setup.login() {
+        let _ = debug_format(
+            log,
+            format_args!(
+                "{} users, {} groups (from storage)",
+                accounts.users().len(),
+                accounts.groups().len()
+            ),
+        );
     }
-    let _ = debug_format(
-        log,
-        format_args!(
-            "{} users, {} groups ({from})",
-            accounts.users().len(),
-            accounts.groups().len()
-        ),
-    );
     let (Ok(port), Ok(timer)) = (port_create(), timer_create()) else {
         let _ = debug_write(log, "no port or timer");
         return ExitCode::from(3);
@@ -931,9 +1126,7 @@ pub fn main() -> ExitCode {
         let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
     }
     // Its storage's server gone (ruling R75): the packet ends it.
-    if let Some(storage) = storage
-        && let Err(e) = wait_async(storage, SIG_PEER_CLOSED, port, KEY_STORAGE)
-    {
+    if let Err(e) = wait_async(storage, SIG_PEER_CLOSED, port, KEY_STORAGE) {
         let _ = debug_format(log, format_args!("cannot watch the storage: {e:?}"));
         return ExitCode::from(3);
     }
@@ -960,16 +1153,6 @@ pub fn main() -> ExitCode {
         return ExitCode::from(3);
     };
     server.set_log(log);
-    let record = accounts.record();
-    // The public copies (phase 10 stage 3, decision C4): written at every start.
-    if storage.is_some()
-        && let Err(e) = store::write_copies(&record)
-    {
-        let _ = debug_format(
-            log,
-            format_args!("cannot write the copies in {}: {e}", store::ETC),
-        );
-    }
     let mut a = Accountd {
         log,
         port,
@@ -987,6 +1170,7 @@ pub fn main() -> ExitCode {
         jobs: jobs_tx,
         done: done_rx,
         outbox: Vec::new(),
+        setup,
     };
     loop {
         let packet = match port_wait(port, WAIT_FOREVER) {

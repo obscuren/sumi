@@ -716,7 +716,7 @@ fn dirty_blocks_counts_what_the_next_commit_writes() {
 
 /// A service volume's file of 300 KiB (two big extents, 11 small ones) written over in commit
 /// `c`: its old extents are pending under `c`, to be wiped. Returns the pool, `c`, the old
-/// extents with their pool blocks (one each: DATA is SINGLE), and the next commit's time.
+/// extents with every mapped stripe, and the next commit's time.
 fn released_service_data() -> (Pool<SimDisk>, u64, Placed, u64) {
     let (mut p, v) = pool(POOL, VolumeKind::Service);
     let o = file(&mut p, v, "f", S);
@@ -729,7 +729,8 @@ fn released_service_data() -> (Pool<SimDisk>, u64, Placed, u64) {
         .map(|e| (e.1, copies(&p, &e.1)))
         .collect();
     assert_eq!(old.len(), 13);
-    assert!(old.iter().all(|(_, at)| at.len() == 1));
+    let count = if crate::format::STAGE6 { 2 } else { 1 };
+    assert!(old.iter().all(|(_, at)| at.len() == count));
     p.write(v, o, 0, &body(2, 300 * KIB), 11 * S).unwrap();
     let c = p.commit(20 * S).unwrap();
     (p, c, old, 30 * S)
@@ -758,7 +759,7 @@ fn commit_until_free(
     panic!("the list of {c} never came due");
 }
 
-/// Whether the extent's one copy still holds its old bytes on the durable image.
+/// Whether this copy still holds the old bytes on the durable image.
 fn unwiped(p: &Pool<SimDisk>, b: &BlockPtr, at: u64) -> bool {
     let off = (at * PAGE) as usize;
     let bytes = &p.store.disk().image()[off..off + usize::from(b.blocks) * BLOCK];
@@ -771,10 +772,17 @@ fn unwiped(p: &Pool<SimDisk>, b: &BlockPtr, at: u64) -> bool {
 /// come free, zeroed. Every commit tries again; once the disk takes writes, one frees it zeroed.
 #[test]
 fn a_wipe_that_fails_at_commit_stays_pending() {
+    failed_service_stripe(0);
+    if crate::format::STAGE6 {
+        failed_service_stripe(1);
+    }
+}
+
+fn failed_service_stripe(copy: usize) {
     let (mut p, c, mut old, mut t) = released_service_data();
     let (stuck, at) = old.pop().unwrap();
     assert_eq!(stuck.blocks, 1);
-    p.disk_mut().fail_writes(at[0] * PAGE, PAGE);
+    p.disk_mut().fail_writes(at[copy] * PAGE, PAGE);
     let events = commit_until_free(&mut p, c, &old, &mut t);
     assert!(!p.is_failed());
     assert!(
@@ -783,7 +791,7 @@ fn a_wipe_that_fails_at_commit_stays_pending() {
     );
     assert_eq!(p.store.space().pending().get(&(c, stuck.addr)), Some(&1));
     assert!(p.store.space().wipes(stuck.addr));
-    assert!(unwiped(&p, &stuck, at[0]));
+    assert!(unwiped(&p, &stuck, at[copy]));
     check_freed(&p, &mut old, VolumeKind::Service);
     assert!(old.is_empty(), "{} not freed", old.len());
     clean(&mut p, "the wipe failed");
@@ -794,7 +802,7 @@ fn a_wipe_that_fails_at_commit_stays_pending() {
     let events = p.take_events();
     assert!(events.contains(&Event::WipeFailed { addr: stuck.addr }));
     assert_eq!(p.store.space().pending().get(&(c, stuck.addr)), Some(&1));
-    assert!(unwiped(&p, &stuck, at[0]));
+    assert!(unwiped(&p, &stuck, at[copy]));
     clean(&mut p, "the wipe failed twice");
     let mut p = reopen(p);
     clean(&mut p, "the wipe failed, reopened");
@@ -1083,4 +1091,26 @@ fn a_live_extent_that_cannot_be_released_is_reported() {
     p.test_put(tkey(1), b"x").unwrap();
     p.commit(5 * S).unwrap();
     clean(&mut p, "after the skip");
+}
+
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn lost_second_service_stripe_wipe_stays_pending_after_zero_flush() {
+    let (mut p, c, mut old, mut t) = released_service_data();
+    let (stuck, at) = old.pop().unwrap();
+    p.disk_mut().lose_next_write_at = Some(at[1] * PAGE);
+    let events = commit_until_free(&mut p, c, &old, &mut t);
+    assert!(events.contains(&Event::WipeFailed { addr: stuck.addr }));
+    assert!(p.store.space().wipes(stuck.addr));
+    assert_eq!(
+        p.store.space().pending().get(&(c, stuck.addr)),
+        Some(&stuck.blocks)
+    );
+    assert!(unwiped(&p, &stuck, at[1]));
+    assert!(!unwiped(&p, &stuck, at[0]));
+    let mut p = reopen(p);
+    p.commit(t).unwrap();
+    let mut left = vec![(stuck, at)];
+    check_freed(&p, &mut left, VolumeKind::Service);
+    assert!(left.is_empty());
 }

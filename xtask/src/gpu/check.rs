@@ -163,7 +163,7 @@ fn check_panic(root: &Path, guest: Guest, stamp: u64) -> Result<(), String> {
         Guest::Arm => {
             let (fixtures, initrd) = image::arm_ktest(root)?;
             let esp = crate::arm_boot::build_kernel(root, &dir, false, Some(&fixtures), false)?;
-            std::fs::write(esp.join("boot/sumi.initrd"), initrd).map_err(|e| e.to_string())?;
+            image::write_initrd(&esp, &initrd)?;
             std::fs::write(
                 esp.join("boot/limine/limine.conf"),
                 image::limine_conf(&args, None),

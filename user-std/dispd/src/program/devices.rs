@@ -9,9 +9,12 @@ impl Display {
         let dev = &mut self.devices[i];
         let Some(conn) = dev.conn else { return };
         if let Err(e) = wait_async(conn, SIG_READABLE | SIG_PEER_CLOSED, self.port, dev.key) {
-            let name = dev.name;
+            let (name, keyboard) = (dev.name, dev.key == KEY_KBD);
             close(&[conn]);
             dev.conn = None;
+            if keyboard {
+                self.latch.lost();
+            }
             self.state.disconnected();
             self.say(format_args!("cannot watch the {name}: {e:?}"));
             self.later(i);
@@ -52,6 +55,11 @@ impl Display {
             dev.retry_at = None;
             match ns::open(self.view, dev.path, 0, deadline_after(REOPEN_NS)) {
                 Ok((conn, _)) => {
+                    if dev.key == KEY_KBD {
+                        // Only a first attach opens the startup window (6J-3).
+                        self.latch.attached(clock_get());
+                    }
+                    let dev = &mut self.devices[i];
                     dev.conn = Some(conn);
                     dev.generation = 0;
                     self.state.device_lost();
@@ -99,9 +107,21 @@ impl Display {
                         break;
                     }
                     match DeviceMessage::decode(msg, &mut self.devices[i].generation) {
-                        Ok(message) => self
-                            .state
-                            .device_message(message, self.devices[i].key == KEY_MOUSE),
+                        Ok(message) => {
+                            let mouse = self.devices[i].key == KEY_MOUSE;
+                            if !mouse {
+                                // The startup Shift latch sees the keyboard first (6J-3).
+                                match &message {
+                                    DeviceMessage::Events(events) => {
+                                        for e in &events.events {
+                                            self.latch.key(e);
+                                        }
+                                    }
+                                    DeviceMessage::Reset(_) => self.latch.lost(),
+                                }
+                            }
+                            self.state.device_message(message, mouse)
+                        }
                         Err(_) => {
                             closed = true;
                             break;
@@ -116,6 +136,9 @@ impl Display {
             }
         }
         if closed {
+            if self.devices[i].key == KEY_KBD {
+                self.latch.lost();
+            }
             self.state.disconnected();
             close(&[conn]);
             self.devices[i].conn = None;

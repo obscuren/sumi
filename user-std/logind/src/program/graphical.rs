@@ -64,6 +64,9 @@ pub(super) struct Desktop {
     until: u64,
     backoff: u64,
     tx: Option<u32>,
+    /// Whether `dispd` was told the installation needs its first administrator (`Setup`
+    /// instead of `Ready`, KuraFS 6M-3b-2), and not yet `Ready`.
+    setup_shown: bool,
 }
 impl Desktop {
     pub(super) fn new(views: Option<Handle>, port: Handle) -> Self {
@@ -91,6 +94,7 @@ impl Desktop {
             until: WAIT_FOREVER,
             backoff: 0,
             tx: None,
+            setup_shown: false,
         }
     }
     fn send(&self, m: Message<'_>) -> Result<(), ()> {
@@ -98,7 +102,10 @@ impl Desktop {
         let n = m.encode(&mut b).map_err(|_| ())?;
         channel_write(self.channel.ok_or(())?, &b[..n], &[]).map_err(|_| ())
     }
-    fn connect(&mut self, marks: Handle, port: Handle) -> Result<(), ()> {
+    /// Hands `dispd` a new login channel, then `Ready`, or `Setup` if `setup` (the
+    /// installation needs its first administrator: the greeter points to console 1 and asks
+    /// for no login until `Ready`, KuraFS 6M-3b-2).
+    fn connect(&mut self, marks: Handle, port: Handle, setup: bool) -> Result<(), ()> {
         let mut b = [0; CAP];
         let n = Message::signal(Kind::Attach, 0)
             .encode(&mut b)
@@ -113,7 +120,11 @@ impl Desktop {
         self.channel = Some(a);
         self.serial = 0;
         self.retry = WAIT_FOREVER;
-        self.send(Message::signal(Kind::Ready, 0))
+        self.setup_shown = setup;
+        self.send(Message::signal(
+            if setup { Kind::Setup } else { Kind::Ready },
+            0,
+        ))
     }
     /// Resolve a live application by kernel membership. Handles for the
     /// privilege service are only in the terminal view. Application ids
@@ -161,6 +172,40 @@ impl Desktop {
     }
 }
 impl Logind {
+    /// Whether the greeter is to point to console 1 (KuraFS 6M-3b-2): `None` while the setup
+    /// state is not known, after asking it if no ask of `logind`'s own is out.
+    fn desktop_setup(&mut self) -> Option<bool> {
+        match self.known {
+            Known::Established => Some(false),
+            Known::Needed => Some(true),
+            Known::Unknown => {
+                if !self.setup_asks.values().any(|&id| id == 0) {
+                    self.ask_setup(0);
+                }
+                None
+            }
+        }
+    }
+    /// The setup state is known now: a greeter not connected yet whose connect was put off
+    /// for it is connected at the next turn of the loop, not a second later.
+    pub(crate) fn desktop_setup_known(&mut self) {
+        if self.desk.channel.is_none()
+            && self.graphical_enabled()
+            && self.desk.retry != WAIT_FOREVER
+        {
+            self.desk.retry = 0;
+        }
+    }
+    /// The installation has its accounts: a greeter told `Setup` is told `Ready` (serial 0,
+    /// as at the start: it made no request meanwhile).
+    pub(crate) fn desktop_setup_done(&mut self) {
+        if self.desk.setup_shown && self.desk.channel.is_some() {
+            self.desk.setup_shown = false;
+            if self.desk.send(Message::signal(Kind::Ready, 0)).is_err() {
+                self.disconnected();
+            }
+        }
+    }
     pub(crate) fn graphical_enabled(&self) -> bool {
         self.desk.profile.is_some()
     }
@@ -243,8 +288,10 @@ impl Logind {
         }
         if self.desk.retry <= now {
             self.desk.retry = deadline_after(SECOND);
-            if let Ok(h) = self.marks.connection(self.view, self.port)
-                && self.desk.connect(h, self.port).is_err()
+            // KuraFS 6M-3b-2: what the greeter shows first waits for the setup state.
+            if let Some(setup) = self.desktop_setup()
+                && let Ok(h) = self.marks.connection(self.view, self.port)
+                && self.desk.connect(h, self.port, setup).is_err()
             {
                 self.disconnected();
             }

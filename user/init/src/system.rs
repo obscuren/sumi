@@ -14,7 +14,15 @@
 //! file) is tried again every [`RETRY_NS`] for at most [`SYSTEM_WAIT_NS`]; any other status
 //! ends the wait at once, as the `IO` of a `kurafsd` with no Kura pool does (R96: no system,
 //! and nothing waits for it). Without a second stage `init` logs
-//! `no system on Kura (<status>); nothing more to start` and goes on with the first.
+//! `no system on Kura (<status>); nothing more to start`. Without a rescue stage (the test
+//! images) it goes on with the first stage; with one (KuraFS 6J-5) the boot decision falls back
+//! to rescue, its cause from the last status (`sumi_supervise::boot::open_failure`, 6J-5b):
+//! `NOT_FOUND` is no system, and so is `UNAVAILABLE` while `kurafsd` still runs (a pool that
+//! serves no system, KuraFS 6L-2b: the one its record selects is missing or unusable, so its
+//! `/sys` publish was refused and the mount is dead; a pool whose record names no default is
+//! stopped at the storage report and never gets here); a storage service
+//! that is gone, or did not serve otherwise (`IO`, a timeout, a closed peer), is a failed
+//! storage service, and anything else (`ACCESS_DENIED`) a bad system configuration.
 //!
 //! Lines: `second stage: <n> services from /sys/etc/services.conf` (`n`: its direct children of
 //! `init`); `no system on Kura (<status>); nothing more to start` (the file cannot be opened);
@@ -30,6 +38,7 @@ use sumi_rt::supervise::{self, Children, Ctx, REQUEST_NS, StatusName};
 use sumi_rt::{
     Handle, clock_get, deadline_after, debug_format, handle_close, timer_create, timer_set,
 };
+use sumi_supervise::boot::{SecondFailure, open_failure, read_failure};
 
 use crate::CHILDREN_KEY;
 
@@ -45,17 +54,21 @@ const SYSTEM_CONFIG_MAX: usize = 64 << 10;
 
 /// Reads and starts the second stage (see the module docs) when `first` (whose text is
 /// `first_text`) publishes `/sys`; its children, started, for the loop to route their packets
-/// to. `None` without a second stage: `first` does not publish `/sys` (nothing logged), the
-/// file cannot be had, or the two stages do not load together.
+/// to. `Ok(None)` when `first` does not publish `/sys` (nothing logged); why it did not start
+/// otherwise (KuraFS 6J-5: the boot decision falls back to rescue on it): the file is not there
+/// (`NoFile`), the storage service did not serve it (`StorageFailed`), it cannot be used
+/// (`Unusable`), or no `Children` (`CannotSupervise`). `storage_alive` says, when the open
+/// failed, whether the storage service still runs (`open_failure`).
 pub fn second_stage(
     ctx: &Ctx,
     first: &Config,
     first_text: &str,
     log: Handle,
     hooks: &mut impl supervise::Hooks,
-) -> Option<Children> {
+    storage_alive: impl Fn() -> bool,
+) -> Result<Option<Children>, SecondFailure> {
     if !first.publishes(SYS) {
-        return None;
+        return Ok(None);
     }
     let text = match read(ctx) {
         Ok(text) => text,
@@ -67,14 +80,14 @@ pub fn second_stage(
                     StatusName(status)
                 ),
             );
-            return None;
+            return Err(open_failure(status, storage_alive()));
         }
         Err(Failed::Read(status)) => {
             let _ = debug_format(
                 log,
                 format_args!("services.conf: {SYSTEM_CONFIG}: {}", StatusName(status)),
             );
-            return None;
+            return Err(read_failure(status));
         }
     };
     let Ok(text) = core::str::from_utf8(&text) else {
@@ -82,13 +95,13 @@ pub fn second_stage(
             log,
             format_args!("services.conf: {SYSTEM_CONFIG} is not UTF-8"),
         );
-        return None;
+        return Err(SecondFailure::Unusable);
     };
     let second = match sumi_config::two_stage(first_text, text) {
         Ok((_, second)) => second,
         Err(e) => {
             let _ = debug_format(log, format_args!("services.conf:{e}"));
-            return None;
+            return Err(SecondFailure::Unusable);
         }
     };
     let nodes: Vec<sumi_config::Node> = second.children_of(ROOT).cloned().collect();
@@ -100,7 +113,7 @@ pub fn second_stage(
                 log,
                 format_args!("cannot supervise the second stage: {e:?}"),
             );
-            return None;
+            return Err(SecondFailure::CannotSupervise);
         }
     };
     let _ = debug_format(
@@ -109,7 +122,7 @@ pub fn second_stage(
     );
     // `init` never escalates.
     let _ = children.start_with(ctx, hooks);
-    Some(children)
+    Ok(Some(children))
 }
 
 /// Why [`SYSTEM_CONFIG`] could not be had.
@@ -145,7 +158,7 @@ fn read(ctx: &Ctx) -> Result<Vec<u8>, Failed> {
 
 /// Waits until `until` as `ctx` says (`init` serves `/boot` meanwhile), on a fresh timer that
 /// is closed after, so that no watch is left on it; without `Ctx::wait` (or a timer), sleeps.
-fn pause(ctx: &Ctx, until: u64) {
+pub fn pause(ctx: &Ctx, until: u64) {
     if let (Some(wait), Ok(timer)) = (ctx.wait, timer_create()) {
         let set = timer_set(timer, until).is_ok();
         if set {

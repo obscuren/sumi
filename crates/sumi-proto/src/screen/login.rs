@@ -31,8 +31,12 @@ pub enum Kind {
     Shutdown,
     RequestLock,
     RequestLogout,
+    /// From `logind`, serial 0, instead of `Ready` (KuraFS 6M-3b-2): the installation needs
+    /// its first administrator, which is made on a text console; the greeter asks for no
+    /// login until a `Ready` follows. Last, so every older kind keeps its byte.
+    Setup,
 }
-const ALL: [Kind; 19] = [
+const ALL: [Kind; 20] = [
     Kind::Attach,
     Kind::Ready,
     Kind::Verify,
@@ -52,6 +56,7 @@ const ALL: [Kind; 19] = [
     Kind::Shutdown,
     Kind::RequestLock,
     Kind::RequestLogout,
+    Kind::Setup,
 ];
 
 /// Borrow caller-owned, zeroising storage. Deliberately omit Debug.
@@ -75,7 +80,7 @@ impl<'a> Message<'a> {
     }
     fn validate(&self) -> Result<(), Status> {
         use Kind::*;
-        if (self.serial == 0) != matches!(self.kind, Attach | Ready)
+        if (self.serial == 0) != matches!(self.kind, Attach | Ready | Setup)
             || (self.kind == Link && !matches!(self.name.as_bytes(), [b'0'..=b'5']))
             || (self.ticket != [0; 16])
                 != (self.kind == Accepted || self.kind == Link && self.name != "0")
@@ -136,13 +141,14 @@ impl<'a> Message<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HEADER_LEN;
     #[test]
     fn exact_shape_and_one_transfer_only() {
         for kind in ALL {
             let count = usize::from(kind == Kind::Attach);
             let mut m = Message::signal(
                 kind,
-                if matches!(kind, Kind::Attach | Kind::Ready) {
+                if matches!(kind, Kind::Attach | Kind::Ready | Kind::Setup) {
                     0
                 } else {
                     7
@@ -177,6 +183,19 @@ mod tests {
             m.serial = if m.serial == 0 { 1 } else { 0 };
             assert!(m.encode(&mut buf).is_err());
         }
+    }
+    /// KuraFS 6M-3b-2: `Setup` is the last kind (byte 20), so every older kind keeps its byte,
+    /// and it is a bare signal at serial 0 like `Ready`.
+    #[test]
+    fn setup_is_a_new_last_signal() {
+        let mut buf = [0; CAP];
+        let n = Message::signal(Kind::Setup, 0).encode(&mut buf).unwrap();
+        assert_eq!(&buf[HEADER_LEN + 2..HEADER_LEN + 4], &20u16.to_le_bytes());
+        assert_eq!(ALL.iter().position(|k| *k == Kind::RequestLogout), Some(18));
+        assert_eq!(Message::decode(&buf[..n], 0).unwrap().kind, Kind::Setup);
+        let mut m = Message::signal(Kind::Setup, 0);
+        m.name = "user";
+        assert!(m.encode(&mut buf).is_err());
     }
     #[test]
     fn link_requires_current_ticket_except_for_revocation() {

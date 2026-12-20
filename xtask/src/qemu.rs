@@ -211,22 +211,88 @@ pub(crate) fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
     machine_command(root, files, cores, false)
 }
 
+/// The x86 run path uses only the locked image selected for this boot.
+/// In particular, never fall back to the shared screenshot disk.
+pub(crate) fn run_command(root: &Path, disk: Option<&Path>) -> Command {
+    let mut cmd = boot_devices(root, &Files::shared(), CORES, true);
+    attach_disk(&mut cmd, Guest::X86, disk);
+    cmd
+}
+
+pub(crate) fn attach_disk(cmd: &mut Command, guest: Guest, disk: Option<&Path>) {
+    let Some(path) = disk else { return };
+    let slot = match guest {
+        Guest::X86 => 3,
+        Guest::Arm => 2,
+    };
+    cmd.args([
+        "-drive",
+        &format!("if=none,id=disk0,format=raw,file={}", Files::arg(path)),
+        "-device",
+        &format!("virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x{slot}"),
+    ]);
+}
+
+/// The PCI slot of the export disk (KuraFS 6K-1; owner ruling Q8: one export disk, blk1, in
+/// rescue only), on both guests: drivers.conf and drivers-arm.conf name it as `@00:08.0`, past
+/// every other device xtask attaches (x86: the boot display 2, the system disk 3, the GPU 6,
+/// phase 11's network 7; ARM: the boot display 1, the system disk 2, the ESP 3, the keyboard 4,
+/// the mouse 5, the GPU 6).
+pub(crate) const EXPORT_SLOT: u8 = 8;
+
+/// The export disk's size in bytes: 64 MiB of zeros, sparse.
+pub(crate) const EXPORT_DISK_BYTES: u64 = 64 << 20;
+
+/// A disposable export disk: only [`fresh_export_image`] makes one, so no boot ever attaches
+/// an image it did not just write.
+pub(crate) struct ExportImage(PathBuf);
+
+/// Writes (again) the export disk of the boot in `dir`, `dir/export.img`: [`EXPORT_DISK_BYTES`]
+/// of zeros, sparse; whatever an earlier run left there is gone. The old file is removed and
+/// a new one made with `create_new` (6K-1b), so a link left at that name is removed, never
+/// followed: nothing outside `dir` is ever written.
+pub(crate) fn fresh_export_image(dir: &Path) -> Result<ExportImage, String> {
+    let path = dir.join("export.img");
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("cannot remove {}: {e}", path.display()));
+        }
+        _ => {}
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    file.set_len(EXPORT_DISK_BYTES)
+        .map_err(|e| format!("cannot size {}: {e}", path.display()))?;
+    Ok(ExportImage(path))
+}
+
+/// Attaches `image` as the export disk: drive `disk1` (the monitor's `block_resize disk1 …`),
+/// at [`EXPORT_SLOT`].
+pub(crate) fn attach_export_disk(cmd: &mut Command, image: &ExportImage) {
+    cmd.args([
+        "-drive",
+        &format!("if=none,id=disk1,format=raw,file={}", Files::arg(&image.0)),
+        "-device",
+        &format!("virtio-blk-pci,drive=disk1,disable-legacy=on,addr=0x{EXPORT_SLOT:x}"),
+    ]);
+}
+
 /// [`base_command`], where a reset restarts the machine instead if `allow_reset`.
 fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Command {
+    let mut cmd = boot_devices(root, files, cores, allow_reset);
+    attach_disk(&mut cmd, files.guest, Some(&files.disk));
+    cmd
+}
+
+fn boot_devices(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Command {
     if files.guest == crate::guest::Guest::Arm {
         let mut cmd = crate::arm_boot::command(root, files.cpu, cores, &files.vars, &files.esp);
         if !allow_reset {
             cmd.arg("-no-reboot");
         }
-        cmd.args([
-            "-drive",
-            &format!(
-                "if=none,id=disk0,format=raw,file={}",
-                Files::arg(&files.disk)
-            ),
-            "-device",
-            "virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x2",
-        ]);
         return cmd;
     }
     let mut cmd = Command::new(emulator(Guest::X86));
@@ -264,8 +330,7 @@ fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) ->
             "-drive",
             &format!("if=pflash,format=raw,file={}", Files::arg(&files.vars)),
         ])
-        // The ESP as an IDE disk that the firmware boots first, and the virtio disk always at
-        // 00:03.0, without the legacy interface (modern virtio only).
+        // The ESP as an IDE disk that the firmware boots first.
         .args([
             "-drive",
             &format!(
@@ -273,18 +338,7 @@ fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) ->
                 Files::arg(&files.esp)
             ),
         ])
-        .args(["-device", "ide-hd,drive=esp,bootindex=0"])
-        .args([
-            "-drive",
-            &format!(
-                "if=none,id=disk0,format=raw,file={}",
-                Files::arg(&files.disk)
-            ),
-        ])
-        .args([
-            "-device",
-            "virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x3",
-        ]);
+        .args(["-device", "ide-hd,drive=esp,bootindex=0"]);
     cmd
 }
 
@@ -967,10 +1021,27 @@ enum Progress {
 /// the run. For tests of a boot's script against a log it must pass or fail.
 #[cfg(test)]
 pub fn replay(steps: &[Step], fail_on: &[(&str, &str)], lines: &[&str]) -> Result<bool, String> {
-    let mut script = Script::new(steps, fail_on, false);
+    replay_tolerating(steps, fail_on, &[], lines)
+}
+
+/// [`replay`] for a boot checked by [`run_until_tolerating`].
+#[cfg(test)]
+pub fn replay_tolerating(
+    steps: &[Step],
+    fail_on: &[(&str, &str)],
+    tolerated: &[Tolerated],
+    lines: &[&str],
+) -> Result<bool, String> {
+    let mut script = Script::new(steps, fail_on, false).tolerating(tolerated);
+    // A `Pause` holds up only the next command, never a line: met as soon as it is reached,
+    // as `run_until` meets it (KuraFS 6M-3b-2: the first-boot scripts pause after a switch).
     let send = |script: &mut Script| {
-        while script.monitor_commands().is_some() {
-            script.sent();
+        loop {
+            if script.monitor_commands().is_some() {
+                script.sent();
+            } else if script.take_pause().is_none() {
+                break;
+            }
         }
     };
     send(&mut script);
@@ -996,6 +1067,8 @@ struct Script<'a> {
     /// For each `InOrder` step, how many of its lines have come (0 for any other step).
     in_order: Vec<usize>,
     fail_on: &'a [(&'a str, &'a str)],
+    /// The endings `fail_on` does not fail ([`run_until_tolerating`]).
+    tolerated: &'a [Tolerated<'a>],
     /// How many more of the kernel's `PANIC` lines may pass without failing the run: one if
     /// the script allows a panic (ruling F11: only the panic page's boots, which panic on
     /// purpose, once), else none. Any panic past it fails at once.
@@ -1015,12 +1088,19 @@ impl<'a> Script<'a> {
             met: vec![false; steps.len()],
             in_order: vec![0; steps.len()],
             fail_on,
+            tolerated: &[],
             panics_allowed: usize::from(allow_panic),
             forbidden: Vec::new(),
             warnings: Vec::new(),
         };
         script.skip_met();
         script
+    }
+
+    /// The script with the endings `tolerated` ([`run_until_tolerating`]).
+    fn tolerating(mut self, tolerated: &'a [Tolerated<'a>]) -> Self {
+        self.tolerated = tolerated;
+        self
     }
 
     /// Moves `next` past the `Seen` steps (met or not: they do not hold the order up), and
@@ -1056,6 +1136,7 @@ impl<'a> Script<'a> {
             .fail_on
             .iter()
             .find(|(tag, text)| matches(line, tag, text))
+            .filter(|_| !ends_a_tolerated(line, self.tolerated))
         {
             return Progress::Failed(format!("line matched ({tag:?}, {text:?}): {}", line.trim()));
         }
@@ -1320,6 +1401,53 @@ pub fn run_until(
     )
 }
 
+/// One way a service is meant to end in a boot ([`run_until_tolerating`]): `name`, a child of
+/// the supervisor `parent` (the tag of its lines), crashing with `cause` (as the supervisor
+/// words it, `exited with 6`), restarted until `parent` gives up on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tolerated<'a> {
+    pub parent: &'a str,
+    pub name: &'a str,
+    pub cause: &'a str,
+}
+
+/// [`run_until`] for a boot in which a service is meant to fail one way (KuraFS 6M-2, the
+/// `normal-noaccounts` boot: `accountd` with no record exits 6): the supervisor's lines about
+/// that ending, `NAME crashed (CAUSE)…` and `gave up on NAME` under the parent's tag
+/// ([`ends_a_tolerated`]), fail the run on no `fail_on` entry. Every other line, the same
+/// service crashing another way and any other service's crash or give-up included, is checked
+/// as by [`run_until`].
+pub fn run_until_tolerating(
+    cmd: Command,
+    script: &[Step],
+    fail_on: &[(&str, &str)],
+    tolerated: &[Tolerated],
+    timeout: Duration,
+    console: &Console,
+) -> Result<(), String> {
+    run_script(
+        cmd, script, fail_on, tolerated, false, timeout, None, console, QUIET,
+    )
+}
+
+/// Whether `line` is the supervisor's line about one of the endings `tolerated`: a log line
+/// with the parent's tag whose message is `NAME crashed (CAUSE)…` or exactly `gave up on NAME`
+/// (`log_end` and the `GiveUp` action in `user/sumi-rt/src/supervise.rs`).
+fn ends_a_tolerated(line: &str, tolerated: &[Tolerated]) -> bool {
+    let Some((tag, message)) = split_line(line) else {
+        return false;
+    };
+    tolerated.iter().any(|t| {
+        tag == t.parent
+            && (message
+                .strip_prefix(t.name)
+                .and_then(|rest| rest.strip_prefix(" crashed ("))
+                .and_then(|rest| rest.strip_prefix(t.cause))
+                .is_some_and(|rest| rest.starts_with(')'))
+                || message.strip_prefix("gave up on ") == Some(t.name))
+    })
+}
+
 /// How long a boot check waits while QEMU prints nothing (ruling 76-T2c-hang: a red boot once
 /// hung 52 minutes before its first line): for its first serial line, and for the next line
 /// once it has printed, counted from that line or the last monitor command sent, whichever is
@@ -1341,9 +1469,36 @@ pub const QUIET: Quiet = Quiet {
 /// [`run_until`] with its own [`Quiet`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_watched(
+    cmd: Command,
+    script: &[Step],
+    fail_on: &[(&str, &str)],
+    allow_panic: bool,
+    timeout: Duration,
+    monitor: Option<&Path>,
+    console: &Console,
+    quiet: Quiet,
+) -> Result<(), String> {
+    run_script(
+        cmd,
+        script,
+        fail_on,
+        &[],
+        allow_panic,
+        timeout,
+        monitor,
+        console,
+        quiet,
+    )
+}
+
+/// [`run_watched`] with the services whose ending lines pass `fail_on`
+/// ([`run_until_tolerating`]).
+#[allow(clippy::too_many_arguments)]
+fn run_script(
     mut cmd: Command,
     script: &[Step],
     fail_on: &[(&str, &str)],
+    tolerated: &[Tolerated],
     allow_panic: bool,
     timeout: Duration,
     monitor: Option<&Path>,
@@ -1409,7 +1564,7 @@ pub(crate) fn run_watched(
         Some((Step::Ends { within_s }, prefix)) => (prefix, Some(Duration::from_secs(*within_s))),
         _ => (script, None),
     };
-    let mut script = Script::new(steps, fail_on, allow_panic);
+    let mut script = Script::new(steps, fail_on, allow_panic).tolerating(tolerated);
     let mut last: VecDeque<String> = VecDeque::with_capacity(QUOTED_LINES);
     let mut connected: Option<Monitor> = None;
     // When the next monitor command may go (serial lines queue up meanwhile; none is lost).
@@ -1737,6 +1892,135 @@ mod tests {
     }
 
     #[test]
+    fn startup_disk_is_optional_and_independent_of_the_esp() {
+        let root = Path::new("/test");
+        let data = root.join("run/disk.img");
+        for disk in [None, Some(data.as_path())] {
+            let mut arm = crate::arm_boot::command(
+                root,
+                "max",
+                CORES,
+                Path::new("vars.fd"),
+                Path::new("esp"),
+            );
+            attach_disk(&mut arm, Guest::Arm, disk);
+            for (cmd, slot) in [(arm, 2), (run_command(root, disk), 3)] {
+                let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+                assert!(args.iter().any(|arg| arg.starts_with("if=none,id=esp,")));
+                assert!(!args.iter().any(|arg| arg.contains(DISK_IMAGE)));
+                let drives: Vec<_> = args
+                    .iter()
+                    .copied()
+                    .filter(|arg| {
+                        arg.starts_with("if=none,") && !arg.starts_with("if=none,id=esp,")
+                    })
+                    .collect();
+                let devices: Vec<_> = args
+                    .iter()
+                    .copied()
+                    .filter(|arg| arg.starts_with("virtio-blk-pci,") && !arg.contains("drive=esp,"))
+                    .collect();
+                if disk.is_some() {
+                    assert_eq!(
+                        drives,
+                        ["if=none,id=disk0,format=raw,file=/test/run/disk.img"]
+                    );
+                    assert_eq!(
+                        devices,
+                        [format!(
+                            "virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x{slot}"
+                        )]
+                    );
+                } else {
+                    assert!(drives.is_empty() && devices.is_empty());
+                }
+            }
+        }
+    }
+
+    /// A test directory, removed however the test ends.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The bytes of `path` at the start and at the end, `n` of each.
+    fn ends(path: &Path, n: usize) -> (Vec<u8>, Vec<u8>) {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(path).unwrap();
+        let mut head = vec![1u8; n];
+        f.read_exact(&mut head).unwrap();
+        f.seek(SeekFrom::End(-(n as i64))).unwrap();
+        let mut tail = vec![1u8; n];
+        f.read_exact(&mut tail).unwrap();
+        (head, tail)
+    }
+
+    /// KuraFS 6K-1: the export disk is a fresh file of zeros each time, attached as `disk1`
+    /// at slot 8 beside the system disk, on a slot no other device of either guest takes; the
+    /// slots match drivers.conf and drivers-arm.conf. 6K-1b: a link left at its name is
+    /// replaced, its target untouched; the check reads the ends only, and the directory goes
+    /// however the test ends.
+    #[test]
+    fn the_export_disk_is_fresh_and_has_its_own_slot() {
+        let dir = std::env::temp_dir().join(format!("sumi-export-{}", std::process::id()));
+        let _gone = TempDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("export.img"), b"left over").unwrap();
+        let image = fresh_export_image(&dir).unwrap();
+        let img = dir.join("export.img");
+        assert_eq!(std::fs::metadata(&img).unwrap().len(), EXPORT_DISK_BYTES);
+        let (head, tail) = ends(&img, 4096);
+        assert!(head.iter().chain(&tail).all(|&b| b == 0));
+        std::fs::write(dir.join("target"), b"keep me").unwrap();
+        std::fs::remove_file(&img).unwrap();
+        std::os::unix::fs::symlink(dir.join("target"), &img).unwrap();
+        fresh_export_image(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("target")).unwrap(), b"keep me");
+        assert!(
+            !std::fs::symlink_metadata(&img)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::metadata(&img).unwrap().len(), EXPORT_DISK_BYTES);
+        for (guest, mut cmd, others) in [
+            (Guest::X86, Command::new("qemu"), &[2u8, 3, 6, 7][..]),
+            (Guest::Arm, Command::new("qemu"), &[1, 2, 3, 4, 5, 6]),
+        ] {
+            attach_disk(&mut cmd, guest, Some(Path::new("/d/disk.img")));
+            attach_export_disk(&mut cmd, &image);
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                args[4..],
+                [
+                    "-drive".to_string(),
+                    format!(
+                        "if=none,id=disk1,format=raw,file={}",
+                        dir.join("export.img").display()
+                    ),
+                    "-device".to_string(),
+                    "virtio-blk-pci,drive=disk1,disable-legacy=on,addr=0x8".to_string(),
+                ]
+            );
+            assert!(!others.contains(&EXPORT_SLOT), "{guest:?}");
+        }
+        for conf in [
+            include_str!("../../user/conf/drivers.conf"),
+            include_str!("../../user/conf/drivers-arm.conf"),
+        ] {
+            assert!(conf.contains("match = pci:1af4:1042@00:08.0\n"));
+        }
+        assert!(include_str!("../../user/conf/drivers.conf").contains("pci:1af4:1042@00:03.0\n"));
+    }
+
+    #[test]
     fn each_boot_directory_has_its_own_files() {
         let shared = Files::shared();
         assert_eq!(shared.esp, Path::new("target/sumi/esp"));
@@ -1881,6 +2165,42 @@ mod tests {
             assert_eq!(result.is_ok(), ok, "{command}: {result:?}");
         }
     }
+    /// KuraFS 6M-2 (review round 2, T5): a run through [`run_until_tolerating`] passes the
+    /// tolerated ending's lines on the real run path (a `sh` printing them), and fails as
+    /// [`run_until`] does on the same service crashing another way.
+    #[test]
+    fn run_until_tolerating_passes_only_the_tolerated_ending() {
+        let tolerated = [Tolerated {
+            parent: "init",
+            name: "accountd",
+            cause: "exited with 6",
+        }];
+        let fail_on: &[(&str, &str)] = &[("", " crashed ("), ("", "gave up on ")];
+        let run = |middle: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                &format!(
+                    "echo '1.000 initrd 3 files'; echo '{middle}'; \
+                     echo '1.200 init gave up on accountd'; echo '1.300 init hello'"
+                ),
+            ]);
+            run_until_tolerating(
+                cmd,
+                SCRIPT,
+                fail_on,
+                &tolerated,
+                Duration::from_secs(5),
+                &Console::kept(),
+            )
+        };
+        let ok = "1.100 init accountd crashed (exited with 6); restart 1 of 5 in 100 ms";
+        assert_eq!(run(ok), Ok(()));
+        let bad = "1.100 init accountd crashed (killed by 14); restart 1 of 5 in 100 ms";
+        let e = run(bad).unwrap_err();
+        assert!(e.contains("accountd crashed (killed by 14)"), "{e}");
+    }
+
     #[test]
     fn script_walks_in_order() {
         let mut s = Script::new(SCRIPT, &[], false);

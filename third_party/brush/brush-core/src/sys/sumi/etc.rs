@@ -2,18 +2,20 @@
 //! (`/etc/passwd`, `name:uid:gid:full name:home:shell`), the groups (`/etc/group`,
 //! `name:gid:member,member`) and the console's settings (`/etc/console.conf`, `key = value`
 //! lines). `/etc` is `kurafsd`'s (accounts rewrites its copies of the first two at every
-//! start); the image's `/boot/etc` is the fallback when `/etc` cannot be read (patch 21). Read
-//! with `std::fs` only; a line that breaks the form is skipped.
+//! start). The image's `/boot/etc/console.conf` is the fallback when `/etc`'s cannot be read
+//! (patch 21); the accounts and groups have none since `KuraFS 6M-2` (patch 22: no boot module
+//! holds them), so without `/etc` (the recovery console's view has none) no name is known.
+//! Read with `std::fs` only; a line that breaks the form is skipped.
 
-/// A file and where it is when `/etc` has none to give: (`/etc`'s, `/boot/etc`'s).
-pub(crate) type File = (&'static str, &'static str);
+/// A file, and where it is when `/etc` has none to give: (`/etc`'s, `/boot/etc`'s if any).
+pub(crate) type File = (&'static str, Option<&'static str>);
 
-/// The accounts file.
-pub(crate) const PASSWD: File = ("/etc/passwd", "/boot/etc/passwd");
-/// The groups file.
-pub(crate) const GROUP: File = ("/etc/group", "/boot/etc/group");
+/// The accounts file: `/etc`'s only (patch 22).
+pub(crate) const PASSWD: File = ("/etc/passwd", None);
+/// The groups file: `/etc`'s only (patch 22).
+pub(crate) const GROUP: File = ("/etc/group", None);
 /// The console's settings.
-pub(crate) const CONSOLE_CONF: File = ("/etc/console.conf", "/boot/etc/console.conf");
+pub(crate) const CONSOLE_CONF: File = ("/etc/console.conf", Some("/boot/etc/console.conf"));
 /// The host name when the settings name none (theirs too).
 const DEFAULT_HOSTNAME: &str = "sumi";
 /// The longest host name the settings accept.
@@ -94,12 +96,16 @@ pub(crate) fn hostname(console_conf: &str) -> &str {
     }
 }
 
-/// The text of `first`, or on any error that of `second`.
-fn read_first(first: &str, second: &str) -> std::io::Result<String> {
-    std::fs::read_to_string(first).or_else(|_| std::fs::read_to_string(second))
+/// The text of `first`, or on any error that of `second` if there is one.
+fn read_first(first: &str, second: Option<&str>) -> std::io::Result<String> {
+    std::fs::read_to_string(first).or_else(|e| match second {
+        Some(second) => std::fs::read_to_string(second),
+        None => Err(e),
+    })
 }
 
-/// Reads one of the files, `/etc`'s and then `/boot/etc`'s; the error of the latter.
+/// Reads one of the files, `/etc`'s and then `/boot/etc`'s if it has one; the error of the
+/// last read.
 pub(crate) fn try_read(file: File) -> std::io::Result<String> {
     read_first(file.0, file.1)
 }
@@ -114,7 +120,9 @@ mod tests {
     use super::*;
 
     /// Patch 21: `/etc`'s copy is read when it can be, the image's `/boot/etc` one when it
-    /// cannot (any error), and nothing is empty when neither can.
+    /// cannot (any error), and nothing is empty when neither can. Patch 22 (`KuraFS 6M-2`): the
+    /// accounts and groups have no `/boot/etc` file to fall back on, so with no `/etc` copy
+    /// there is none, even when the image has one.
     #[test]
     fn users_reads_etc_first() {
         let dir = std::env::temp_dir().join(format!("sumi-etc-first-{}", std::process::id()));
@@ -122,17 +130,22 @@ mod tests {
         let (etc, boot) = (dir.join("etc-passwd"), dir.join("boot-passwd"));
         let (etc, boot) = (etc.to_str().unwrap(), boot.to_str().unwrap());
         std::fs::write(boot, "boot:1:1::/h:/s\n").unwrap();
-        assert_eq!(read_first(etc, boot).unwrap(), "boot:1:1::/h:/s\n");
+        assert_eq!(read_first(etc, Some(boot)).unwrap(), "boot:1:1::/h:/s\n");
+        assert!(read_first(etc, None).is_err());
         std::fs::write(etc, "etc:2:2::/h:/s\n").unwrap();
-        assert_eq!(read_first(etc, boot).unwrap(), "etc:2:2::/h:/s\n");
+        assert_eq!(read_first(etc, Some(boot)).unwrap(), "etc:2:2::/h:/s\n");
+        assert_eq!(read_first(etc, None).unwrap(), "etc:2:2::/h:/s\n");
         std::fs::remove_file(etc).unwrap();
         std::fs::remove_file(boot).unwrap();
-        assert!(read_first(etc, boot).is_err());
+        assert!(read_first(etc, Some(boot)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
-        // The constants name `/etc` first and the image's file second.
-        for (e, b) in [PASSWD, GROUP, CONSOLE_CONF] {
-            assert_eq!(b.strip_prefix("/boot"), Some(e));
-        }
+        // `/etc` first; only the console's settings have the image's file second.
+        assert_eq!(PASSWD, ("/etc/passwd", None));
+        assert_eq!(GROUP, ("/etc/group", None));
+        assert_eq!(
+            CONSOLE_CONF,
+            ("/etc/console.conf", Some("/boot/etc/console.conf"))
+        );
     }
 
     #[test]

@@ -627,3 +627,31 @@ fn pointer_layout_change_clears_password_and_expires() {
     assert_eq!(f.dots, 0);
     assert!(s.take_input().is_none());
 }
+
+/// KuraFS 6M-3b-2: `Setup` (instead of `Ready`) shows the pointer to console 1 and takes no
+/// login: typing makes no name and no request, a pointer click nothing; `Ready` then opens the
+/// usual form. `Setup` after the form is open changes nothing.
+#[test]
+fn setup_points_to_console_one_until_ready() {
+    let mut s = attached(false);
+    s.require_login();
+    s.register_desktop().unwrap();
+    assert!(s.login_reply(Message::signal(Kind::Setup, 0)).unwrap());
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    s.take();
+    assert_eq!(s.form().unwrap().phase, Phase::Setup);
+    assert!(s.protected());
+    s.login_painted();
+    type_in(&mut s, &[4, 5, usage::ENTER, 6, usage::ENTER]);
+    // Nothing changed the form: it needs no new paint (`form` is `None` while nothing is
+    // dirty), and the form on screen is still the setup pointer.
+    assert!(s.form().is_none(), "typing dirtied the setup form");
+    assert!(s.login_displayed(Phase::Setup, 1));
+    assert!(!s.login_displayed(Phase::Entry, 1));
+    assert_eq!(s.login_message(&mut [0; CAP]), Ok(None));
+    assert!(s.take_input().is_none());
+    assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+    assert_eq!(s.form().unwrap().phase, Phase::Entry);
+    assert!(!s.login_reply(Message::signal(Kind::Setup, 0)).unwrap());
+    assert_eq!(s.form().unwrap().phase, Phase::Entry);
+}

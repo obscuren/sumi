@@ -1,7 +1,8 @@
 //! The accounts files (consoles spec §16.2): `etc/passwd` (`name:uid:gid:full name:home:shell`)
-//! and `etc/group` (`name:gid:member,member`), readable by anyone under `/boot`, and the hash
-//! file (`name:phc`), `accountd`'s private file, and since phase 10 stage 3 the retired numbers
-//! (`retired`, one per line), which `accountd` keeps in its storage beside the other three. One
+//! and `etc/group` (`name:gid:member,member`), readable by anyone as the pool's `/etc` copies
+//! (never under `/boot` since KuraFS 6M-2), and the hash file (`name:phc`), `accountd`'s
+//! private file, and since phase 10 stage 3 the retired numbers (`retired`, one per line),
+//! which `accountd` keeps in its storage beside the other three. One
 //! record per line; blank lines and lines starting with `#` are skipped. A file that breaks a
 //! rule is refused whole, with the number of the first line that breaks it ([`Line`]).
 //!
@@ -14,6 +15,8 @@ use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
+
+use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID};
 
 /// The longest user or group name: `[a-z_][a-z0-9_-]{0,31}`.
 pub const NAME_LEN_MAX: usize = 32;
@@ -96,6 +99,19 @@ fn valid_path(path: &str) -> bool {
     path.starts_with('/') && valid_text(path, PATH_LEN_MAX)
 }
 
+/// Why a record with the recovery console's number is refused.
+const RESERVED: &str = "the recovery console's number";
+
+/// Whether `n` is the recovery console's uid or gid (KuraFS 6J-6b,
+/// `sumi_proto::rescue::RESCUE_UID` and `RESCUE_GID`), which no user may have as its uid or
+/// primary gid and no group as its gid: the console reads without a password as that
+/// identity, so an account or group holding the number would open its files to anyone at the
+/// console. Both parsers refuse such a record, so neither xtask's first accounts nor anything
+/// `accountd` loads or writes holds it.
+pub const fn reserved(n: u32) -> bool {
+    n == RESCUE_UID || n == RESCUE_GID
+}
+
 /// A decimal id: digits only, at most ten, within `u32`.
 fn id(field: &str) -> Option<u32> {
     if field.is_empty() || field.len() > 10 || !field.bytes().all(|b| b.is_ascii_digit()) {
@@ -141,7 +157,8 @@ fn fields<const N: usize>(line: &str) -> Option<[&str; N]> {
 }
 
 /// `etc/passwd`'s users, in file order. Refused: a line without six fields, a bad name, id,
-/// full name, home or shell, a name or uid given twice.
+/// full name, home or shell, a name or uid given twice, and the recovery console's uid or gid
+/// ([`reserved`]).
 pub fn parse_passwd(text: &str) -> Result<Vec<User>, Line> {
     let mut users: Vec<User> = Vec::new();
     let (mut names, mut uids) = (BTreeSet::new(), BTreeSet::new());
@@ -157,6 +174,9 @@ pub fn parse_passwd(text: &str) -> Result<Vec<User>, Line> {
         }
         let uid = id(uid).ok_or(at("bad uid"))?;
         let gid = id(gid).ok_or(at("bad gid"))?;
+        if reserved(uid) || reserved(gid) {
+            return Err(at(RESERVED));
+        }
         if !valid_text(full_name, FULL_NAME_MAX) {
             return Err(at("bad full name"));
         }
@@ -194,7 +214,7 @@ pub fn with_homes(users: &[User]) -> impl Iterator<Item = &User> {
 
 /// `etc/group`'s groups, in file order. Refused: a line without three fields, a bad name, gid
 /// or member, a member listed twice, more than [`MEMBERS_MAX`] members, a name or gid given
-/// twice.
+/// twice, and the recovery console's gid ([`reserved`]).
 pub fn parse_group(text: &str) -> Result<Vec<Group>, Line> {
     let mut groups: Vec<Group> = Vec::new();
     let (mut names, mut gids) = (BTreeSet::new(), BTreeSet::new());
@@ -205,6 +225,9 @@ pub fn parse_group(text: &str) -> Result<Vec<Group>, Line> {
             return Err(at("bad group name"));
         }
         let gid = id(gid).ok_or(at("bad gid"))?;
+        if reserved(gid) {
+            return Err(at(RESERVED));
+        }
         let mut list: Vec<String> = Vec::new();
         if !members.is_empty() {
             for member in members.split(',') {

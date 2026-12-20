@@ -326,6 +326,17 @@ fn removed_volume_is_freed_in_steps() {
     assert_eq!(dead(&p), Vec::<VolId>::new());
 }
 
+/// Revision 6 blocks a new writer on unresolved ownership. Continue the
+/// original session to test how the removed volume retires and what leaks.
+fn after_damaged_removal(mut p: Pool<SimDisk>) -> Pool<SimDisk> {
+    if crate::format::STAGE6 {
+        super::pool::assert_ownership_refused(p.disk_mut());
+        p
+    } else {
+        reopen(p)
+    }
+}
+
 #[test]
 fn a_damaged_dead_volume_is_still_freed() {
     // A node of a dead volume's tree that no copy of reads is skipped (`DeadSkipped`), not
@@ -356,7 +367,7 @@ fn a_damaged_dead_volume_is_still_freed() {
         events.contains(&Event::DeadSkipped { addr: leaf.addr }),
         "{events:?}"
     );
-    let mut p = reopen(p);
+    let mut p = after_damaged_removal(p);
     p.commit(40 * S).unwrap();
     assert_eq!(dead(&p), Vec::<VolId>::new());
 }
@@ -443,7 +454,7 @@ fn a_dead_tree_that_reaches_a_node_twice_is_still_freed() {
     assert_eq!(dead(&p), Vec::<VolId>::new());
     // Once the roots that held the volume are gone, the two blocks only they reached leak.
     let t = idle(&mut p, t, 80, 10);
-    let mut p = reopen(p);
+    let mut p = after_damaged_removal(p);
     let r = p.check().unwrap();
     assert!(
         r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 2,
@@ -538,7 +549,7 @@ fn a_damaged_dead_interior_node_leaks_what_is_below() {
         events.contains(&Event::DeadSkipped { addr: node.addr }),
         "{events:?}"
     );
-    let mut p = reopen(p);
+    let mut p = after_damaged_removal(p);
     let t = idle(&mut p, t, 80, 10);
     let r = p.check().unwrap();
     assert!(
@@ -570,13 +581,17 @@ fn a_dead_node_reading_io_is_tried_again() {
     }
     p.remove_volume(v).unwrap();
     // The commit that removes it, then one that frees what comes before the node and stops
-    // before it, then one that stops before it at once.
+    // before it, then one that stops before it at once and records the unreadable node as a
+    // known fault (K-I2), then one that stops before it at once.
     let mut t = 20 * S;
-    for c in 1..=3 {
+    for c in 1..=4 {
         let w0 = p.disk_mut().writes();
         p.commit(t).unwrap();
         t += 10 * S;
         if c == 3 {
+            assert_eq!(p.fault_recorded(), crate::format::STAGE6);
+        }
+        if c == 4 {
             // That stop released nothing and moved nothing, so the commit wrote only its slot:
             // both copies, and both of a timed one when one was due (R32).
             let w = p.disk_mut().writes() - w0;
@@ -778,7 +793,7 @@ fn a_dead_tree_naming_a_live_node_frees_none_of_it() {
         Err(crate::OpenError::Damaged(_))
     ));
     let t = idle(&mut p, t, 80, 10);
-    let mut p = reopen(p);
+    let mut p = after_damaged_removal(p);
     let r = p.check().unwrap();
     assert!(
         r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 2,
@@ -960,6 +975,87 @@ fn a_bad_volume_id_counter_is_named_by_the_check() {
         }]
     );
     let _ = reopen(p);
+}
+
+#[test]
+fn volume_policy_layout_and_reopen() {
+    use crate::format::{Key, STAGE6, TY_VOLUME};
+    use crate::volume::decode_volume_item;
+
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let key = |obj| Key {
+        obj,
+        ty: TY_VOLUME,
+        off: 0,
+    };
+    for (name, kind, expected) in [
+        ("sys", VolumeKind::Sealed, 1),
+        ("home/user", VolumeKind::File, 1),
+        ("service/accountd", VolumeKind::Service, 2),
+        ("service/other", VolumeKind::Service, 2),
+    ] {
+        let v = p
+            .create_volume(name, [name.len() as u8; 16], kind, ROOT, S)
+            .unwrap();
+        p.commit(2 * S).unwrap();
+        p = reopen(p);
+        let item = p.test_read(&key(v.0)).unwrap().unwrap();
+        let base = 306 + name.len();
+        let suffix = [expected, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let room = &p.vol(v).unwrap().room;
+        assert_eq!(room.policy_generation, 1);
+        assert_eq!(room.copies, if STAGE6 { expected } else { 1 });
+        if STAGE6 {
+            assert_eq!(item[base..], suffix);
+            assert!(decode_volume_item(&key(v.0), &item[..base]).is_err());
+        } else {
+            assert_eq!(item.len(), base);
+            let mut extended = item;
+            extended.extend_from_slice(&suffix);
+            assert!(decode_volume_item(&key(v.0), &extended).is_err());
+        }
+    }
+    assert_eq!(p.test_read(&key(0)).unwrap().unwrap(), 5u64.to_le_bytes());
+}
+
+#[test]
+#[cfg(feature = "stage6-fixtures")]
+fn volume_policy_rejects_malformed_and_preserves_nondefault() {
+    use crate::format::{Key, TY_VOLUME};
+    use crate::volume::decode_volume_item;
+
+    let (mut p, v) = two_files();
+    let key = Key {
+        obj: v.0,
+        ty: TY_VOLUME,
+        off: 0,
+    };
+    let mut item = p.test_read(&key).unwrap().unwrap();
+    let base = 306 + "home/test".len();
+    for (at, byte) in [(0, 0), (0, 3), (1, 1), (7, 1), (8, 0)] {
+        let mut bad = item.clone();
+        bad[base + at] = byte;
+        assert!(matches!(
+            decode_volume_item(&key, &bad),
+            Err(DamageKind::Decode)
+        ));
+    }
+    let generation = 0x0102_0304_0506_0708_u64;
+    item[base] = 2;
+    item[base + 8..].copy_from_slice(&generation.to_le_bytes());
+    let vol = p.vol_mut(v).unwrap();
+    vol.room.copies = 2;
+    vol.room.policy_generation = generation;
+    vol.dirty = true;
+    p.commit(5 * S).unwrap();
+    let mut p = reopen(p);
+    let room = &p.vol(v).unwrap().room;
+    assert_eq!((room.copies, room.policy_generation), (2, generation));
+    p.create(v, ROOT_OBJ, b"c", ObjKind::File, ROOT, 6 * S)
+        .unwrap();
+    p.commit(7 * S).unwrap();
+    let mut p = reopen(p);
+    assert_eq!(p.test_read(&key).unwrap().unwrap()[base..], item[base..]);
 }
 
 #[test]

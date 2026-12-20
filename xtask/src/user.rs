@@ -37,7 +37,21 @@ enum In {
     /// The ramdisks whose boots serve a Kura pool (`kurafsd`, phase 10 stage 3): the shipped
     /// one, the login boot's, the Doom boot's and the Kura boot's.
     Pools,
+    /// The ramdisks that carry the rescue stage (`etc/rescue.conf`, KuraFS 6J-5): the shipped
+    /// one alone (`image::config_files`). Its programs ([`RESCUE_SET`], 6J-6) run with no
+    /// installed system, so they lie in the boot module beside the early set.
+    Rescue,
 }
+
+/// The programs the shipped boot module holds for the rescue stage (KuraFS 6J-6; recovery
+/// contract "Entry and trust": "Use the early boot module for … one local console, storage
+/// tools, recovery UI, Fude and the boot-resident `kura` command"; owner ruling Q7): Fude, the
+/// `kura` tool, the menu (`rescue`, 6J-7), the console's login piece
+/// (`rescued`) and `ramfsd` for the volatile `/tmp`. Fude, `kura` and `ramfsd` are in `sys` as
+/// well, for a normal start: these are second copies, in `bin/` of the boot module.
+// Only the tests read it (they check `PROGRAMS` against it); it names the set for the docs.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const RESCUE_SET: [&str; 5] = ["fude", "kura", "ramfsd", "rescue", "rescued"];
 
 impl In {
     /// Whether `ramdisk` holds a program that is `self`.
@@ -63,6 +77,7 @@ impl In {
                     | Ramdisk::DesktopControl
             ),
             In::Kura => ramdisk == Ramdisk::Kura,
+            In::Rescue => ramdisk == Ramdisk::Normal,
             In::Pools => matches!(
                 ramdisk,
                 Ramdisk::Normal
@@ -321,6 +336,37 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         place: Some((Where::Boot, "bin/kurafsd", In::Pools)),
+    },
+    // The rescue stage's programs (KuraFS 6J-6, [`RESCUE_SET`]): the console's login piece, the
+    // menu (6J-7), and second copies of `ramfsd`, the `kura` tool and Fude
+    // (below), in the shipped boot module alone.
+    Program {
+        package: "rescued",
+        bin: "rescued",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/rescued", In::Rescue)),
+    },
+    Program {
+        package: "rescue",
+        bin: "rescue",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/rescue", In::Rescue)),
+    },
+    Program {
+        package: "ramfsd",
+        bin: "ramfsd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/ramfsd", In::Rescue)),
+    },
+    Program {
+        package: "tools",
+        bin: "kura",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/kura", In::Rescue)),
     },
     // The login service (plan 7d Task 4).
     Program {
@@ -1354,6 +1400,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/fude", In::Sessions)),
     },
+    // Fude again, in the shipped boot module: the recovery shell (KuraFS 6J-6, owner ruling Q7;
+    // [`RESCUE_SET`]), which runs with no installed system.
+    Program {
+        package: "fude",
+        bin: "fude",
+        toolchain: Toolchain::Fude,
+        embed: None,
+        place: Some((Where::Boot, "bin/fude", In::Rescue)),
+    },
     // kibi, the default text editor (phase 7.6; `third_party/kibi/SUMI.md`): wherever Fude is.
     Program {
         package: "kibi",
@@ -1464,6 +1519,15 @@ pub fn test_sources(root: &Path, ramdisk: Ramdisk) -> Result<Vec<(String, Vec<u8
 #[cfg(test)]
 fn boot_bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
     names_in_bin(PROGRAMS.iter().filter_map(|p| p.in_ramdisk(ramdisk)))
+}
+
+/// The paths of the programs a `guest` build of `ramdisk` packs into its ramdisk, for the image
+/// build's tests (KuraFS 6M-1b: the boot module with its installation pin).
+#[cfg(test)]
+pub(crate) fn ramdisk_paths(guest: crate::guest::Guest, ramdisk: Ramdisk) -> Vec<&'static str> {
+    programs_for(guest)
+        .filter_map(|p| p.in_ramdisk(ramdisk))
+        .collect()
 }
 
 fn names_in_bin(paths: impl Iterator<Item = &'static str>) -> Vec<&'static str> {
@@ -1691,7 +1755,7 @@ pub fn build_for(
     }
     if !std.is_empty() {
         let toolchain = crate::std_toolchain::ensure_for(root, guest)?;
-        let pairs: Vec<(&str, &str)> = std.iter().map(|p| (p.package, p.bin)).collect();
+        let pairs = std_pairs(&std);
         let manifest = root.join("user-std/Cargo.toml");
         let manifest = std::fs::read_to_string(&manifest)
             .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
@@ -1797,13 +1861,11 @@ pub fn check_bare(root: &Path, guest: crate::guest::Guest) -> Result<(), String>
 /// Inspect the resulting files independently of the host architecture.
 pub fn check_std(root: &Path, guest: crate::guest::Guest) -> Result<(), String> {
     let tc = crate::std_toolchain::ensure_for(root, guest)?;
-    let mut pairs: Vec<_> = PROGRAMS
+    let std: Vec<&Program> = PROGRAMS
         .iter()
         .filter(|p| p.toolchain == Toolchain::Std)
-        .map(|p| (p.package, p.bin))
         .collect();
-    pairs.sort_unstable();
-    pairs.dedup();
+    let pairs = std_pairs(&std);
     let manifest =
         std::fs::read_to_string(root.join("user-std/Cargo.toml")).map_err(|e| e.to_string())?;
     let libs = crate::std_toolchain::library_packages(&manifest);
@@ -1825,6 +1887,16 @@ fn needs(bin: &str) -> &'static [&'static str] {
         .iter()
         .find(|(program, _)| *program == bin)
         .map_or(&[], |(_, libraries)| libraries)
+}
+
+/// The `(package, bin)` pairs the `std` toolchain builds for `programs`, each once: a program
+/// placed twice (the rescue set's second copies in the boot module, KuraFS 6J-6) is built once
+/// and copied to both places.
+fn std_pairs<'a>(programs: &[&'a Program]) -> Vec<(&'a str, &'a str)> {
+    let mut pairs: Vec<(&str, &str)> = programs.iter().map(|p| (p.package, p.bin)).collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
 }
 
 /// Checks each of `programs`, built into `out` with the `std` toolchain (phase 7.5b Task 3:
@@ -2048,6 +2120,12 @@ mod tests {
         }
     }
 
+    /// Whether `p` is one of the rescue stage's second copies in the shipped boot module
+    /// (KuraFS 6J-6, [`RESCUE_SET`]).
+    fn rescue_copy(p: &Program) -> bool {
+        matches!(p.place, Some((Where::Boot, _, In::Rescue))) && RESCUE_SET.contains(&p.bin)
+    }
+
     const RAMDISKS: [Ramdisk; 10] = [
         Ramdisk::Graphical,
         Ramdisk::Terminal,
@@ -2068,7 +2146,12 @@ mod tests {
     #[test]
     fn every_tool_is_a_program_in_every_image() {
         let tools = crate::completions::tools();
-        let programs: Vec<&Program> = PROGRAMS.iter().filter(|p| p.package == "tools").collect();
+        // The boot-resident `kura` of the rescue stage (6J-6) is a second copy, checked by
+        // `the_boot_module_holds_the_rescue_set`.
+        let programs: Vec<&Program> = PROGRAMS
+            .iter()
+            .filter(|p| p.package == "tools" && !rescue_copy(p))
+            .collect();
         assert_eq!(programs.len(), tools.len());
         for tool in tools {
             let p = programs
@@ -2269,6 +2352,11 @@ mod tests {
             let Some((place, path, _)) = p.place else {
                 continue;
             };
+            // The rescue stage's second copies (6J-6) are boot programs by their own rule
+            // (`the_boot_module_holds_the_rescue_set`); their first copies are still checked.
+            if rescue_copy(p) {
+                continue;
+            }
             // `cother` is in `share/test/` (phase 7.7 Task 9), the second stage's services in
             // `services/` (phase 10 stage 4, Task 9).
             let name = path
@@ -2276,7 +2364,8 @@ mod tests {
                 .or_else(|| path.strip_prefix("share/test/"))
                 .or_else(|| path.strip_prefix("services/"))
                 .unwrap();
-            if named.iter().any(|n| n == name) || HELPERS.contains(&name) {
+            let rescue_too = RESCUE_SET.contains(&name) && place == Where::Sys;
+            if (named.iter().any(|n| n == name) || HELPERS.contains(&name)) && !rescue_too {
                 assert_eq!(place, Where::Boot, "{name} is a service or its helper");
                 continue;
             }
@@ -2323,6 +2412,7 @@ mod tests {
     /// 10 retired the system image's file service.
     #[test]
     fn boot_module_is_the_early_set() {
+        // Since KuraFS 6J-6 the rescue set too (`the_boot_module_holds_the_rescue_set`).
         let mut early = vec![
             "init",
             "nsd",
@@ -2335,6 +2425,7 @@ mod tests {
             "consoled",
             "kurafsd",
         ];
+        early.extend(RESCUE_SET);
         early.sort_unstable();
         let mut arm_early = early.clone();
         arm_early.retain(|name| *name != "i8042");
@@ -2348,6 +2439,121 @@ mod tests {
             arm_early
         );
         assert_eq!(boot_bin_names(Ramdisk::Normal), early);
+    }
+
+    /// KuraFS 6J-6: the shipped build's `std` programs (both architectures) are built once each,
+    /// though `ramfsd` and `kura` are placed twice (in `sys` and in the boot module): the pairs
+    /// are unique, hold every `std` program of the build, and nothing else.
+    #[test]
+    fn a_program_placed_twice_is_built_once() {
+        for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
+            let std: Vec<&Program> = programs_for(guest)
+                .filter(|p| p.toolchain == Toolchain::Std)
+                .filter(|p| {
+                    p.in_ramdisk(Ramdisk::Normal).is_some() || p.in_image(Ramdisk::Normal).is_some()
+                })
+                .collect();
+            let pairs = std_pairs(&std);
+            let mut unique = pairs.clone();
+            unique.dedup();
+            assert_eq!(pairs, unique, "{guest:?}");
+            for twice in [("ramfsd", "ramfsd"), ("tools", "kura")] {
+                assert_eq!(
+                    std.iter().filter(|p| (p.package, p.bin) == twice).count(),
+                    2
+                );
+                assert_eq!(
+                    pairs.iter().filter(|&&p| p == twice).count(),
+                    1,
+                    "{twice:?}"
+                );
+            }
+            for p in &std {
+                assert!(pairs.contains(&(p.package, p.bin)), "{}", p.bin);
+            }
+            assert!(
+                pairs.contains(&("rescued", "rescued")) && pairs.contains(&("rescue", "rescue"))
+            );
+        }
+    }
+
+    /// KuraFS 6J-6 (recovery contract "Entry and trust"; owner ruling Q7): the shipped boot
+    /// module holds the early set and the rescue set, Fude, `kura`, the menu (`rescue`),
+    /// `rescued` and `ramfsd`, on both architectures, and nothing more; no other ramdisk holds
+    /// the rescue set's copies (the test images carry no rescue stage). Every program the
+    /// rescue stage names below `/boot/bin/`, and every program `rescued` starts, is there.
+    #[test]
+    fn the_boot_module_holds_the_rescue_set() {
+        assert_eq!(RESCUE_SET, ["fude", "kura", "ramfsd", "rescue", "rescued"]);
+        let early = [
+            "consoled",
+            "devd",
+            "dispd",
+            "init",
+            "kurafsd",
+            "nsd",
+            "rtc",
+            "supervisor",
+            "virtio-blk",
+        ];
+        for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
+            let mut want: Vec<&str> = early.iter().chain(&RESCUE_SET).copied().collect();
+            want.push(if guest == crate::guest::Guest::Arm {
+                "virtio-input"
+            } else {
+                "i8042"
+            });
+            want.sort_unstable();
+            let got =
+                names_in_bin(programs_for(guest).filter_map(|p| p.in_ramdisk(Ramdisk::Normal)));
+            assert_eq!(got, want, "{guest:?}");
+        }
+        let copies: Vec<&Program> = PROGRAMS.iter().filter(|p| rescue_copy(p)).collect();
+        assert_eq!(copies.len(), RESCUE_SET.len());
+        for p in &copies {
+            assert_eq!(
+                p.in_ramdisk(Ramdisk::Normal),
+                Some(format!("bin/{}", p.bin).as_str())
+            );
+            for other in RAMDISKS.into_iter().filter(|&r| r != Ramdisk::Normal) {
+                assert_eq!(p.in_ramdisk(other), None, "{} in {other:?}", p.bin);
+            }
+            for ramdisk in RAMDISKS {
+                assert_eq!(p.in_image(ramdisk), None, "{}", p.bin);
+            }
+        }
+        // The first copies stay where a normal start finds them.
+        for (bin, path) in [
+            ("fude", "bin/fude"),
+            ("kura", "bin/kura"),
+            ("ramfsd", "services/ramfsd"),
+        ] {
+            assert!(
+                PROGRAMS
+                    .iter()
+                    .any(|p| p.bin == bin && p.in_image(Ramdisk::Normal) == Some(path)),
+                "{bin}"
+            );
+        }
+        // What the rescue stage starts, and what `rescued` starts by path.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let rescue = std::fs::read_to_string(root.join("user/conf/rescue.conf")).unwrap();
+        let boot = boot_bin_names(Ramdisk::Normal);
+        let named: Vec<&str> = rescue
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("program = /boot/bin/"))
+            .collect();
+        assert_eq!(named, ["kurafsd", "ramfsd", "rescued", "consoled"]);
+        for name in named.iter().chain(&["fude", "rescue"]) {
+            assert!(boot.contains(name), "{name}: {boot:?}");
+        }
+        // The rescue stage goes into the shipped ramdisk alone.
+        for ramdisk in RAMDISKS {
+            let staged = crate::image::config_files(ramdisk, false)
+                .iter()
+                .any(|(at, _)| *at == "etc/rescue.conf");
+            assert_eq!(staged, ramdisk == Ramdisk::Normal, "{ramdisk:?}");
+        }
     }
 
     /// Phase 10 stage 4, Task 9: the second stage's services are programs of the normal
@@ -2657,7 +2863,12 @@ mod tests {
     /// start it.
     #[test]
     fn fude_is_in_the_images_people_log_in_to() {
-        let fude: Vec<&Program> = PROGRAMS.iter().filter(|p| p.package == "fude").collect();
+        // Its second copy, the recovery shell in the shipped boot module (6J-6), is checked by
+        // `the_boot_module_holds_the_rescue_set`.
+        let fude: Vec<&Program> = PROGRAMS
+            .iter()
+            .filter(|p| p.package == "fude" && !rescue_copy(p))
+            .collect();
         assert_eq!(fude.len(), 1);
         let fude = fude[0];
         assert!(fude.bin == "fude" && fude.toolchain == Toolchain::Fude && fude.embed.is_none());

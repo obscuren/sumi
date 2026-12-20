@@ -1,16 +1,19 @@
 //! The first accounts (consoles spec §16.3; plan 7d Task 2, ruling K10): xtask hashes the
-//! passwords on the Mac and writes the accounts files into the ramdisk: `etc/passwd` and
-//! `etc/group` under `/boot` for anyone, and the hash file as `accountd`'s private file
-//! (`private/accountd/hashes`, never served under `/boot`).
+//! passwords on the Mac and makes the accounts files, `passwd`, `group` and the hash file
+//! (`name:phc`). Since KuraFS 6M-2 they go into no image: no boot module or ESP holds account
+//! files or hashes (invariant K-R6). The image keeps them in xtask's memory
+//! (`image::Image::seed`), and each new disposable pool it boots with gets them directly
+//! (`kura::make_image`): `accountd`'s record in its storage `service/accountd`, and the public
+//! copies in `etc`.
 //!
 //! The accounts come from a host file, one user per line,
 //! `name:uid:gid:full name:shell:groups:password` (groups comma-separated; the password is the
 //! rest of the line, any characters; home is `/home/<name>`; blank lines and `#` comments
 //! skipped):
 //! - `conf/accounts.local` (the owner's, git-ignored) for the normal image that `cargo xtask
-//!   build`, `run` and `screenshot` make; without it the image has root alone and xtask says
-//!   `no conf/accounts.local; nobody can log in`. Interactive `desktop --login`
-//!   requires this file and at least one configured account.
+//!   build`, `run` and `screenshot` make, and for `cargo xtask kura-image`'s disk; without it
+//!   the image has root alone and xtask says `no conf/accounts.local; nobody can log in`.
+//!   Interactive `desktop --login` requires this file and at least one configured account.
 //! - `user/testconf/accounts` (committed: the test users, never in a normal image) for the
 //!   login boot and automated desktop checks.
 //! - Nothing for every other image `cargo xtask test` makes: root alone. **`cargo xtask test`
@@ -39,15 +42,11 @@ use crate::image::Ramdisk;
 pub const LOCAL: &str = "conf/accounts.local";
 /// The test users.
 pub const TEST: &str = "user/testconf/accounts";
-/// Where the hash file goes in the ramdisk.
-pub const HASHES: &str = "private/accountd/hashes";
-/// The `admin` group's gid.
-const ADMIN_GID: u32 = 10;
 /// The first gid of the groups the accounts file names besides `admin` and the users' own.
 const EXTRA_GID_BASE: u32 = 100;
-/// Every user's shell field says this unless the file says otherwise: Fude, in the system
-/// image (`/sys/bin/fude`, seen as `/bin/fude`; phase 7.7 Task 4).
-const ROOT_SHELL: &str = "/bin/fude";
+// Every user's shell field says this unless the file says otherwise: Fude, in the system
+// image (`/sys/bin/fude`, seen as `/bin/fude`; phase 7.7 Task 4), as `sumi_accounts` has it.
+use sumi_accounts::ROOT_SHELL;
 /// Where Fude was before phase 7.7: a file that still names it (the owner's
 /// `conf/accounts.local` is theirs, never rewritten here) gets [`ROOT_SHELL`].
 const OLD_FUDE: &str = "/boot/bin/fude";
@@ -143,6 +142,10 @@ pub fn parse(file: &str, text: &str) -> Result<Vec<Account>, String> {
         if uid < sumi_accounts::FIRST_PERSON {
             return Err(err("uid under 1000 is a system uid"));
         }
+        // The recovery console reads as this group with no password (KuraFS 6J-6b).
+        if files::reserved(gid) {
+            return Err(err("gid is the recovery console's"));
+        }
         let mut list = Vec::new();
         for g in groups.split(',').filter(|g| !g.is_empty()) {
             if !files::valid_name(g) {
@@ -184,6 +187,7 @@ pub fn read(path: &Path) -> Result<Vec<Account>, String> {
 }
 
 /// The three files' text.
+#[derive(Clone)]
 pub struct Files {
     pub passwd: String,
     pub group: String,
@@ -198,26 +202,11 @@ pub fn files(
     accounts: &[Account],
     mut salt: impl FnMut() -> [u8; SALT_LEN],
 ) -> Result<Files, String> {
-    let mut users = vec![User {
-        name: "root".into(),
-        uid: 0,
-        gid: 0,
-        full_name: "root".into(),
-        home: "/home/root".into(),
-        shell: ROOT_SHELL.into(),
-    }];
-    let mut groups = vec![
-        Group {
-            name: "root".into(),
-            gid: 0,
-            members: Vec::new(),
-        },
-        Group {
-            name: "admin".into(),
-            gid: ADMIN_GID,
-            members: Vec::new(),
-        },
-    ];
+    // The base every installation starts from, as `accountd`'s first-administrator setup
+    // starts from it too (KuraFS 6M-3b): root and the groups root and admin.
+    let base = Accounts::base();
+    let mut users = base.users().to_vec();
+    let mut groups = base.groups().to_vec();
     for a in accounts {
         users.push(User {
             name: a.name.clone(),
@@ -300,6 +289,32 @@ pub fn check_groups(users: &[User], groups: &[Group]) -> Result<(), String> {
     Ok(())
 }
 
+/// The record `accountd` saves for the first administrator `name` (no full name) with the
+/// password `password` (KuraFS 6M-3b-2): `Accounts::first_admin`'s, the hash made with `salt`.
+/// For the `normal-firstboot-cut` boot's disk, the state a cut between that save and the
+/// provisioning mark leaves; the password is the boot's own test value, never an owner's.
+pub fn first_admin_files(
+    name: &str,
+    password: &str,
+    salt: [u8; SALT_LEN],
+) -> Result<Files, String> {
+    let phc = sumi_accounts::hash(password.as_bytes(), &salt)
+        .map_err(|e| format!("{name}: cannot hash a password: {e:?}"))?;
+    let record = Accounts::first_admin(name, "", phc)
+        .map_err(|e| format!("{name}: not a first administrator: {e:?}"))?
+        .record();
+    Ok(Files {
+        passwd: record.passwd,
+        group: record.group,
+        hashes: record.hashes.to_string(),
+    })
+}
+
+/// [`first_admin_files`] with a fresh salt.
+pub fn first_admin_files_salted(name: &str, password: &str) -> Result<Files, String> {
+    first_admin_files(name, password, os_salt())
+}
+
 /// 16 bytes from the Mac's random source.
 fn os_salt() -> [u8; SALT_LEN] {
     let mut salt = [0u8; SALT_LEN];
@@ -307,8 +322,10 @@ fn os_salt() -> [u8; SALT_LEN] {
     salt
 }
 
-/// The ramdisk files of `source`'s accounts: `(ramdisk path, contents)`.
-pub fn ramdisk_files(root: &Path, source: Source) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+/// The accounts files of `source`'s accounts, each password hashed with a fresh salt
+/// ([`files`]), for xtask to write directly into a new disposable pool (KuraFS 6M-2), never
+/// into an image.
+pub fn files_for(root: &Path, source: Source) -> Result<Files, String> {
     let accounts = match source {
         Source::RootOnly => Vec::new(),
         Source::GraphicalOwner => {
@@ -343,12 +360,7 @@ pub fn ramdisk_files(root: &Path, source: Source) -> Result<Vec<(&'static str, V
             }
         }
     };
-    let files = files(&accounts, os_salt)?;
-    Ok(vec![
-        ("etc/passwd", files.passwd.into_bytes()),
-        ("etc/group", files.group.into_bytes()),
-        (HASHES, files.hashes.into_bytes()),
-    ])
+    files(&accounts, os_salt)
 }
 
 #[cfg(test)]
@@ -357,6 +369,31 @@ mod tests {
     use std::path::PathBuf;
 
     const PASSWORD: &str = "a:colon and spaces";
+
+    /// KuraFS 6M-3b-2: the `normal-firstboot-cut` boot's record is `accountd`'s first
+    /// administrator's (`Accounts::first_admin`): carol, uid and gid 1000, in `admin`, a hash
+    /// for her and none for root, the password nowhere in it; `root` is refused.
+    #[test]
+    fn the_first_administrator_s_files_are_accountd_s_record() {
+        let f = first_admin_files("carol", "sumi-firstboot-test", [7; SALT_LEN]).unwrap();
+        let a = Accounts::load(&f.passwd, &f.group, &f.hashes).unwrap();
+        assert!(f.passwd.contains("carol:1000:1000::/home/carol:/bin/fude"));
+        assert!(f.group.contains("admin:10:carol"));
+        assert!(a.hash_of("carol").is_some() && a.hash_of("root").is_none());
+        assert!(!f.hashes.contains("sumi-firstboot-test"));
+        assert!(first_admin_files("root", "x", [7; SALT_LEN]).is_err());
+    }
+
+    /// KuraFS 6M-3b: xtask's accounts start from the same base as `accountd`'s first
+    /// administrator: with no account listed, the files are exactly `Accounts::base`'s record.
+    #[test]
+    fn the_files_start_from_the_shared_base() {
+        let out = files(&[], || [0; SALT_LEN]).unwrap();
+        let base = Accounts::base().record();
+        assert_eq!(out.passwd, base.passwd);
+        assert_eq!(out.group, base.group);
+        assert_eq!(out.hashes, *base.hashes);
+    }
 
     /// A fixture file under the target directory (never `conf/`), removed when dropped.
     struct Fixture(PathBuf);
@@ -458,13 +495,9 @@ mod tests {
             assert!(!public.contains("$argon2"));
         }
         assert!(f.hashes.contains(&hash));
-        let paths: Vec<&str> = ramdisk_files(Path::new("/nonexistent"), Source::RootOnly)
-            .unwrap()
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect();
-        assert_eq!(paths, ["etc/passwd", "etc/group", HASHES]);
-        assert!(HASHES.starts_with("private/accountd/"));
+        // Root alone reads no file at all.
+        let root_only = files_for(Path::new("/nonexistent"), Source::RootOnly).unwrap();
+        assert_eq!(root_only.hashes, "root:\n");
         // Errors name the line and the rule, never the password.
         let err = parse("x", &format!("jeff:1000:1000:J:/s::{PASSWORD}\nbad\n")).unwrap_err();
         assert_eq!(err, "x: line 2: not seven fields");
@@ -483,12 +516,8 @@ mod tests {
         fs::rename(&fixture.0, &owner).unwrap();
         // No test file exists. Verify a local password and group membership.
         let make = |interactive| {
-            let entries = ramdisk_files(root, source(Ramdisk::Graphical, interactive)).unwrap();
-            let text = |path| {
-                let (_, data) = entries.iter().find(|(p, _)| *p == path).unwrap();
-                std::str::from_utf8(data).unwrap()
-            };
-            Accounts::load(text("etc/passwd"), text("etc/group"), text(HASHES)).unwrap()
+            let f = files_for(root, source(Ramdisk::Graphical, interactive)).unwrap();
+            Accounts::load(&f.passwd, &f.group, &f.hashes).unwrap()
         };
         let local = make(true);
         assert!(sumi_accounts::verify(
@@ -519,7 +548,7 @@ mod tests {
         fs::write(&test, include_str!("../../user/testconf/accounts")).unwrap();
         let owner = root.join(LOCAL);
         fs::create_dir_all(owner.parent().unwrap()).unwrap();
-        let seed = || ramdisk_files(root, source(Ramdisk::Graphical, true));
+        let seed = || files_for(root, source(Ramdisk::Graphical, true)).map(|_| ());
         assert!(seed().is_err());
         fs::rename(&fixture.0, &owner).unwrap();
         assert!(seed().is_err());
@@ -640,6 +669,7 @@ mod tests {
         // 1–999 are system uids (spec §16.2): a person gets no home there (final review M5).
         refused("a:5:5::/s::pw\n", "uid under 1000 is a system uid");
         refused("a:999:999::/s::pw\n", "uid under 1000 is a system uid");
+        refused("a:1000:90::/s::pw\n", "gid is the recovery console's");
         assert!(parse("f", "a:1000:5::/s::pw\n").is_ok());
         refused("a:x:5::/s::pw\n", "bad uid");
         refused("a:1005:+5::/s::pw\n", "bad gid");

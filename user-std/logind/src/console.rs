@@ -1,5 +1,8 @@
 //! A console handed over to `logind`: its session connection, the dialogue's job and the
 //! dialogue ([`logind::dialogue`]) run on it, until a session starts ([`crate::session`]).
+//! While `accountd` is in its setup mode (or `logind` does not know yet that it is not), the
+//! first administrator's dialogue ([`logind::setup`], KuraFS 6M-3b-2) runs first on the same
+//! job and hands the console to the login dialogue when it is over.
 //!
 //! Everything is a packet on `logind`'s port, under the console's keys (its id times
 //! [`KEYS_PER_CONSOLE`] plus a kind): the session connection (the answers to `OPEN_JOB` and
@@ -9,13 +12,16 @@
 //! until the change is answered), the dialogue's timer, and later the shell's end and the
 //! session's probe. A packet for a console that is gone is dropped.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 
 use logind::dialogue::{
     Account, Action, Dialogue, Input, Level, Mark, Verdict, ends_if_timer_fails,
 };
+use logind::setup::{self, Outcome, Setup};
 use sumi_abi::{LOG_INFO, LOG_WARN};
 use sumi_accounts::Zeroizing;
+use sumi_proto::accounts::{CreateFirstAdmin, Setup as SetupMode};
 use sumi_proto::accounts::{Verify, VerifyReply};
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::screen::{MARK_LOGIN, MARK_NONE, SetMark, SetUser, Ticket};
@@ -29,7 +35,9 @@ use sumi_rt::{
     stream_read, stream_write, timer_create, timer_set, wait_async,
 };
 
-use crate::program::{Check, KEYS_PER_CONSOLE, Logind, Read, close, encode, read, status_of};
+use crate::program::{
+    Check, KEYS_PER_CONSOLE, Known, Logind, Read, close, encode, read, status_of,
+};
 use crate::session::Session;
 
 /// The kinds of a console's port keys.
@@ -76,6 +84,8 @@ pub struct Console {
     /// The `txid` of the last request on the job connection.
     job_txid: u32,
     pub dialogue: Dialogue,
+    /// The first administrator's dialogue, while it holds the console (KuraFS 6M-3b-2).
+    pub setup: Option<Setup>,
     timer: Option<Handle>,
     /// The number of the wait the timer was last set for (its packet carries none).
     wait_id: u64,
@@ -87,7 +97,7 @@ pub struct Console {
     stdin_watched: bool,
     /// A `SET_MODES` not answered yet (its `txid`), and the writes held until it is.
     modes: Option<u32>,
-    held: Vec<&'static str>,
+    held: Vec<Cow<'static, str>>,
     /// The account whose session starts once nothing is pending on the connections.
     pub start: Option<Account>,
     pub session: Option<Session>,
@@ -132,6 +142,9 @@ impl Console {
             term: None,
             job_txid: 0,
             dialogue: Dialogue::new(n).with_password_idle(l.password_idle_ns),
+            // Known to be set up: straight to the login dialogue.
+            setup: (l.known != Known::Established)
+                .then(|| Setup::new(n).with_password_idle(l.password_idle_ns)),
             timer: None,
             wait_id: 0,
             wait_deadline: 0,
@@ -191,8 +204,29 @@ enum Fed {
     Start,
     Line(Zeroizing<Vec<u8>>),
     Interrupt,
-    Verified { check: u64, verdict: Verdict },
+    Verified {
+        check: u64,
+        verdict: Verdict,
+    },
     Waited(u64),
+    /// The setup state (KuraFS 6M-3b-2), or `None` if it could not be asked.
+    State(Option<SetupMode>),
+    /// The answer to the setup dialogue's request `check`.
+    Answered {
+        check: u64,
+        outcome: Outcome,
+    },
+}
+
+impl Console {
+    /// Prints `s` on the dialogue's job, or holds it until a `SET_MODES` is answered.
+    fn write(&mut self, s: Cow<'static, str>) {
+        if self.modes.is_some() {
+            self.held.push(s);
+        } else if let Some(t) = &self.term {
+            write_out(t.stdout, s.as_bytes());
+        }
+    }
 }
 
 impl Logind {
@@ -370,9 +404,13 @@ impl Logind {
             let Some(c) = self.consoles.get_mut(&id) else {
                 return;
             };
+            let wants_line = match &c.setup {
+                Some(s) => s.wants_line(),
+                None => c.dialogue.wants_line(),
+            };
             let fed = match queue.pop_front() {
                 Some(f) => f,
-                None if c.dialogue.wants_line() => match self.read_line(id) {
+                None if wants_line => match self.read_line(id) {
                     Ok(Some(line)) => Fed::Line(line),
                     Ok(None) => break,
                     // The job's input ended (Ctrl+D on an empty line): hang up.
@@ -381,6 +419,29 @@ impl Logind {
                 None => break,
             };
             let c = self.consoles.get_mut(&id).expect("looked up above");
+            if let Some(setup) = c.setup.as_mut() {
+                let actions = match fed {
+                    Fed::Start => setup.step(setup::Input::Start),
+                    Fed::Line(line) => setup.step(setup::Input::Line(&line)),
+                    Fed::Interrupt => {
+                        c.line = Zeroizing::new(Vec::with_capacity(LINE_MAX));
+                        setup.step(setup::Input::Interrupt)
+                    }
+                    Fed::Waited(wait) => setup.step(setup::Input::Waited(wait)),
+                    Fed::State(state) => setup.step(setup::Input::State(state)),
+                    Fed::Answered { check, outcome } => {
+                        setup.step(setup::Input::Answered { check, outcome })
+                    }
+                    // The login dialogue's: none while the setup dialogue runs.
+                    Fed::Verified { .. } => Vec::new(),
+                };
+                for action in actions {
+                    if let Some(more) = self.act_setup(id, action) {
+                        queue.push_back(more);
+                    }
+                }
+                continue;
+            }
             let actions = match fed {
                 Fed::Start => c.dialogue.step(Input::Start),
                 Fed::Line(line) => c.dialogue.step(Input::Line(&line)),
@@ -394,6 +455,8 @@ impl Logind {
                     c.dialogue.step(Input::Verified { check, verdict })
                 }
                 Fed::Waited(id) => c.dialogue.step(Input::Waited(id)),
+                // The setup dialogue's answers after it handed the console on: nothing.
+                Fed::State(_) | Fed::Answered { .. } => Vec::new(),
             };
             for action in actions {
                 if let Some(more) = self.act(id, action) {
@@ -474,13 +537,7 @@ impl Logind {
                     }
                 }
             }
-            Action::Write(s) => {
-                if c.modes.is_some() {
-                    c.held.push(s);
-                } else if let Some(t) = &c.term {
-                    write_out(t.stdout, s.as_bytes());
-                }
-            }
+            Action::Write(s) => c.write(Cow::Borrowed(s)),
             Action::Verify {
                 check,
                 name,
@@ -558,6 +615,92 @@ impl Logind {
             Action::Start(account) => c.start = Some(account),
         }
         None
+    }
+
+    /// Carries out one of console `id`'s setup dialogue's actions (KuraFS 6M-3b-2): what to
+    /// feed it next, if anything. What it shares with the login dialogue is carried out as
+    /// that dialogue's.
+    fn act_setup(&mut self, id: u64, action: setup::Action) -> Option<Fed> {
+        let shared = match action {
+            setup::Action::Mark(m) => Action::Mark(m),
+            setup::Action::NoUser => Action::NoUser,
+            setup::Action::Echo(on) => Action::Echo(on),
+            setup::Action::Wait { id: wait, ns, kind } => Action::Wait { id: wait, ns, kind },
+            setup::Action::Flush => Action::Flush,
+            setup::Action::Log(level, line) => Action::Log(level, line),
+            setup::Action::Write(s) => {
+                self.consoles.get_mut(&id)?.write(Cow::Owned(s));
+                return None;
+            }
+            setup::Action::Ask => {
+                return (!self.ask_setup(id)).then_some(Fed::State(None));
+            }
+            setup::Action::Create {
+                check,
+                name,
+                full_name,
+                password,
+            } => {
+                let request = CreateFirstAdmin {
+                    name: &name,
+                    full_name: &full_name,
+                    password: &password.0,
+                };
+                return match self.create_admin(id, check, request) {
+                    Ok(()) => None,
+                    Err(why) => Some(Fed::Answered {
+                        check,
+                        outcome: Outcome::Failed(why),
+                    }),
+                };
+            }
+            setup::Action::Login => {
+                self.consoles.get_mut(&id)?.setup = None;
+                self.learned(SetupMode::Established);
+                return Some(Fed::Start);
+            }
+        };
+        self.act(id, shared)
+    }
+
+    /// The setup state asked for console `id` (0: `logind`'s own) came, or could not be had.
+    pub fn setup_state(&mut self, id: u64, state: Option<SetupMode>) {
+        if let Some(state) = state {
+            self.learned(state);
+        }
+        if id != 0 {
+            self.run(id, Some(Fed::State(state)));
+        }
+    }
+
+    /// The installation has its administrator: every console still in the setup dialogue is
+    /// told (one asking the state, asking a question or waiting goes to the login dialogue;
+    /// one creating, or not begun, is not changed by it). Called once, when `logind` first
+    /// learns it (`learned`). The console whose own answer taught it is among them: an
+    /// `Established` answer reaches `learned` before [`Logind::setup_state`] routes it, so the
+    /// console is handed on here and the routed answer then finds it in the login dialogue
+    /// (which ignores it); a `Created` or `EXISTS` answer finds its console creating, which
+    /// this leaves alone, and its own answer hands it on. A console handed on by its own
+    /// `Login` action has left the dialogue before `learned` runs. So this never comes back
+    /// here: the second `learned` finds the state already `Established`.
+    pub fn setup_established_everywhere(&mut self) {
+        let ids: Vec<u64> = self
+            .consoles
+            .iter()
+            .filter(|(_, c)| c.setup.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.run(id, Some(Fed::State(Some(SetupMode::Established))));
+        }
+    }
+
+    /// Console `id`'s request `check` came to `outcome`.
+    pub fn created(&mut self, id: u64, check: u64, outcome: Outcome) {
+        if matches!(outcome, Outcome::Created | Outcome::Exists) {
+            self.learned(SetupMode::Established);
+        }
+        self.run(id, Some(Fed::Answered { check, outcome }));
     }
 
     /// `accountd` answered the check `check` (or could not): a refusal waits for the lookup of
@@ -649,7 +792,7 @@ impl Logind {
             return;
         };
         c.ticket = new;
-        let holds = c.dialogue.holds_input();
+        let holds = c.dialogue.holds_input() || c.setup.as_ref().is_some_and(Setup::holds_input);
         let user = c.session.as_ref().map(|s| s.name.clone());
         if holds {
             self.marks(encode(|b| {

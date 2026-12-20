@@ -5,7 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 # The supervisor policy state machine (spec §12.4). `no_std` + `alloc`, no system calls:
-# `init`, `supervisor` and `devd` feed it exits and the time and apply its actions.
+# `init`, `supervisor` and `devd` feed it exits and the time and apply its actions. Its `boot`
+# module is `init`'s boot decision (KuraFS 6J-5): the startup wires (`sumi-proto`) mapped onto
+# the rescue model (`sumi-rescue`), whose `decide` it applies.
 
 [dependencies]
+sumi-abi = { path = "../sumi-abi" }
 sumi-config = { path = "../sumi-config" }
+sumi-proto = { path = "../sumi-proto" }
+sumi-rescue = { path = "../sumi-rescue" }

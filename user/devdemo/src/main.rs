@@ -27,7 +27,7 @@ use alloc::string::{String, ToString};
 use sumi_proto::block::{self, AttachVmo, Attached, GetInfo, Info, Io};
 use sumi_proto::echo::Echo;
 use sumi_proto::header::{HEADER_LEN, Header};
-use sumi_proto::{OK, Status};
+use sumi_proto::{BUSY, OK, Status};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Handle, bootstrap, call, deadline_after, debug_format, debug_write, handle_close,
@@ -38,6 +38,9 @@ const MS: u64 = 1_000_000;
 const SECOND: u64 = 1_000 * MS;
 /// How long the disk (and the echo service) may take to appear.
 const OPEN_NS: u64 = 10 * SECOND;
+/// How long an open answered `BUSY` is tried again, and how often.
+const BUSY_NS: u64 = 5 * SECOND;
+const BUSY_RETRY_NS: u64 = 20 * MS;
 /// How long any one answer may take.
 const ANSWER_NS: u64 = 10 * SECOND;
 const PAGE: u64 = 4096;
@@ -54,12 +57,20 @@ fn st(status: Status) -> String {
 }
 
 /// Opens `path` through `view`, waiting up to [`OPEN_NS`] for it to appear; logs a failure.
+/// `BUSY` is tried again for up to [`BUSY_NS`]: `/dev/blk0` admits no reader while a writer
+/// (`selftest`'s write test, in the same boot) is open or still draining (KuraFS 6J-5).
 fn open(log: Handle, view: Handle, path: &str) -> Option<Handle> {
-    match ns::open_wait(view, path, 0, deadline_after(OPEN_NS)) {
-        Ok((conn, _)) => Some(conn),
-        Err(s) => {
-            let _ = debug_format(log, format_args!("cannot open {path}: {}", st(s)));
-            None
+    let busy_until = deadline_after(BUSY_NS);
+    loop {
+        match ns::open_wait(view, path, 0, deadline_after(OPEN_NS)) {
+            Ok((conn, _)) => return Some(conn),
+            Err(BUSY) if sumi_rt::clock_get() < busy_until => {
+                sumi_rt::supervise::sleep(BUSY_RETRY_NS);
+            }
+            Err(s) => {
+                let _ = debug_format(log, format_args!("cannot open {path}: {}", st(s)));
+                return None;
+            }
         }
     }
 }

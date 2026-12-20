@@ -72,6 +72,10 @@ pub const PASSWORD_MAX: usize = 256;
 pub const FIRST_PERSON: u32 = 1000;
 /// `nobody`'s uid: a system account, though above [`FIRST_PERSON`].
 pub const NOBODY: u32 = 65534;
+/// The group `admin`'s gid: its members may approve system changes (`privd`).
+pub const ADMIN_GID: u32 = 10;
+/// `root`'s shell, and every person's the first-administrator setup makes.
+pub const ROOT_SHELL: &str = "/bin/fude";
 /// The uid or gid of a user to add that asks `accountd` to pick one ([`Accounts::add_user`]):
 /// no account is ever added with it (it is root's, a system account's).
 pub const PICK: u32 = 0;
@@ -446,6 +450,79 @@ impl core::fmt::Debug for Accounts {
 }
 
 impl Accounts {
+    /// The base every installation's accounts start from (KuraFS 6M-3b; xtask's
+    /// `accounts::files` builds on it too): the user `root` (uid and gid 0, home `/home/root`,
+    /// shell [`ROOT_SHELL`]) with no password, so it cannot log in, and the groups `root` (0)
+    /// and `admin` ([`ADMIN_GID`]), listing nobody. Nothing is retired.
+    pub fn base() -> Accounts {
+        Accounts {
+            users: alloc::vec![User {
+                name: "root".into(),
+                uid: 0,
+                gid: 0,
+                full_name: "root".into(),
+                home: "/home/root".into(),
+                shell: ROOT_SHELL.into(),
+            }],
+            groups: alloc::vec![
+                Group {
+                    name: "root".into(),
+                    gid: 0,
+                    members: Vec::new(),
+                },
+                Group {
+                    name: "admin".into(),
+                    gid: ADMIN_GID,
+                    members: Vec::new(),
+                },
+            ],
+            hashes: alloc::vec![("root".into(), Zeroizing::new(String::new()))],
+            retired: BTreeSet::new(),
+        }
+    }
+
+    /// The accounts of a fresh installation once its first administrator is made (KuraFS
+    /// 6M-3b): [`Accounts::base`] and the person `name` (`full_name`; the uid and its own
+    /// group's gid picked as [`Accounts::add_user`] picks them, 1000 on the base; home
+    /// `/home/<name>`, shell [`ROOT_SHELL`]), listed in `admin`, with the password hash `phc`.
+    /// A name that is not a valid account name, or is `root`'s or a group's, and a full name
+    /// the record could not hold, are refused as `add_user` refuses them; so is the recovery
+    /// console's own account name (`sumi_proto::rescue::RESCUE_USER`, KuraFS 6M-3b-2, note
+    /// §3), so a file the rescue identity owns never reads as the administrator's. The result
+    /// loads back from its own [`Record`] to the same accounts.
+    pub fn first_admin(name: &str, full_name: &str, phc: String) -> Result<Accounts, Refused> {
+        let mut accounts = Accounts::first_admin_without_password(name, full_name)?;
+        accounts.set_hash(name, phc)?;
+        Ok(accounts)
+    }
+
+    /// Whether [`Accounts::first_admin`] would take `name` and `full_name` (its refusal if not),
+    /// before a hash is made for them: what `logind` and `accountd` check as soon as they are
+    /// typed and sent (KuraFS 6M-3b).
+    pub fn check_first_admin(name: &str, full_name: &str) -> Result<(), Refused> {
+        Accounts::first_admin_without_password(name, full_name).map(drop)
+    }
+
+    fn first_admin_without_password(name: &str, full_name: &str) -> Result<Accounts, Refused> {
+        if !files::valid_name(name)
+            || !files::valid_full_name(full_name)
+            || name == sumi_proto::rescue::RESCUE_USER
+        {
+            return Err(Refused::Invalid);
+        }
+        let mut accounts = Accounts::base();
+        accounts.add_user(User {
+            name: name.into(),
+            uid: PICK,
+            gid: PICK,
+            full_name: full_name.into(),
+            home: alloc::format!("/home/{name}"),
+            shell: ROOT_SHELL.into(),
+        })?;
+        accounts.set_groups(name, &["admin"])?;
+        Ok(accounts)
+    }
+
     /// The accounts of the three files' text. A hash for a name with no user is refused (on
     /// its line), and so is a user in more than [`MAX_GROUPS`] groups (on the `etc/group` line
     /// that adds the 17th); a user without a hash cannot log in. Nothing is retired yet.

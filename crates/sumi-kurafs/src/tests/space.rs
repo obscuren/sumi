@@ -38,7 +38,7 @@ fn reopen(p: Pool<SimDisk>) -> Pool<SimDisk> {
 }
 
 fn need(meta: u64, data: u64) -> Need {
-    Need { meta, data }
+    Need { meta, data, dup: 0 }
 }
 
 /// Commits at `*t`, then moves `*t` on by [`STEP`]; returns the commit's events. The commit
@@ -60,7 +60,11 @@ pub(super) fn commit(p: &mut Pool<SimDisk>, t: &mut u64) -> Vec<Event> {
 
 /// A 32 MiB pool with one file volume, committed.
 pub(super) fn pool(t: &mut u64) -> (Pool<SimDisk>, VolId) {
-    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    pool_with_size(t, POOL)
+}
+
+fn pool_with_size(t: &mut u64, bytes: u64) -> (Pool<SimDisk>, VolId) {
+    let mut p = Pool::format(SimDisk::new(bytes), &opts(0)).unwrap();
     let v = p
         .create_volume("space", [5; 16], VolumeKind::File, ROOT, *t)
         .unwrap();
@@ -1055,7 +1059,7 @@ fn commits_draw_below_the_margin() {
 #[test]
 fn refused_write_shortens_the_keep() {
     // R18. A full pool; a quarter of its files go (spread out, so no DATA chunk empties) and
-    // their blocks come free. Then empty files, a commit each, while a 3-page write would still
+    // their blocks come free. Then empty files, a commit each, while a probe write would still
     // fit: the metadata the commits replace waits for the keep, until the metadata room is gone.
     // The write is refused, with nothing changed, and raises the metadata pressure; the next
     // commit shortens the keep, so the pending metadata comes free; the same write then goes
@@ -1077,7 +1081,6 @@ fn refused_write_shortens_the_keep() {
         .create(v, ROOT_OBJ, b"probe", ObjKind::File, ROOT, t)
         .unwrap();
     commit(&mut p, &mut t);
-    let data = body(9, 3 * PAGE);
     let call = Need::call(3, 0);
     let room = |p: &Pool<SimDisk>| {
         let (room, margin) = p.store.space().room();
@@ -1097,6 +1100,18 @@ fn refused_write_shortens_the_keep() {
         assert!(!events.contains(&Event::KeepShortened { floor: 4 }));
     }
     assert_eq!(room(&p), (false, true), "after {made} files");
+    // A transient refusal from dirty bitmap pages alone must not trigger R18.
+    let (left, margin) = p.store.space().room();
+    let left = left.unwrap();
+    let fresh = left.meta + p.freed_pages();
+    let floor = margin + p.store.space().system_blocks().div_ceil(2);
+    // Size the actual probe to cross the fresh-commit limit, even if the
+    // bitmap rewrites were the only reason three pages no longer fit.
+    let pages = (3..=128)
+        .find(|&n| fresh < Need::call(n, 0).meta + floor)
+        .expect("sustained metadata pressure");
+    assert!(left.data >= pages + margin + p.store.space().system_blocks());
+    let data = body(9, pages * PAGE);
     let pending = p.store.space().pending_by_kind();
     assert!(pending.meta > 100, "{pending:?}");
     assert_eq!(p.store.space().pressure(), Kinds::default());
@@ -1138,8 +1153,10 @@ fn a_release_reserves_its_bitmap_writes() {
     // blocks with everything else pending. After the release the bitmap pages the next commit
     // rewrites are reserved, quietly, as `Freeing`: one per page of each chunk whose bitmap
     // changed since the last metadata phase (that phase's own blocks, and the release's).
+    // Keep 30 ordinary chunk places for the same single-commit cut.
     let mut t = S;
-    let (mut p, v) = pool(&mut t);
+    let extra = crate::format::emergency_blocks(256).unwrap() * PAGE;
+    let (mut p, v) = pool_with_size(&mut t, POOL + extra);
     let cb = p.store.chunks().chunk_blocks();
     let per = pages(cb);
     let data_chunks = |p: &Pool<SimDisk>| p.store.chunks().count(ChunkKind::Data);
@@ -1258,4 +1275,263 @@ fn releasable_agrees_with_release() {
         }
     }
     assert!(yes > 100 && no > 100, "{yes} {no}");
+}
+
+/// Writes `pages` pages to a new file `name` in chunks of at most 256 pages, committing after
+/// each; a chunk refused for room commits and goes once more (pool.rs "Space").
+fn write_pages(p: &mut Pool<SimDisk>, v: VolId, name: &[u8], pages: u64, t: &mut u64) -> ObjId {
+    let o = p
+        .create(v, ROOT_OBJ, name, ObjKind::File, ROOT, *t)
+        .unwrap();
+    let mut off = 0;
+    while off < pages {
+        let n = (pages - off).min(256);
+        let data = body(off, n * PAGE);
+        let r = match p.write(v, o, off * PAGE, &data, *t) {
+            Err(Error::NoSpace) => {
+                commit(p, t);
+                p.write(v, o, off * PAGE, &data, *t)
+            }
+            r => r,
+        };
+        assert_eq!(r, Ok(data.len()), "at page {off} of {pages}");
+        commit(p, t);
+        off += n;
+    }
+    o
+}
+
+// Exact page counts hold under the stage 6 reservation rule (`STAGE6`) only.
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn room_is_what_normal_writes_can_take() {
+    // alloc.rs "Room": the data room is exactly what file data can still take, and writing
+    // takes it page for page.
+    let mut t = 1_000 * S;
+    let (mut p, v) = pool(&mut t);
+    let r0 = p.room(v, 0).unwrap();
+    assert!(r0.data > 1_000 && r0.meta > 0, "{r0:?}");
+    // What the pool's own free count says is more: free metadata blocks count there.
+    assert!(p.usage().free_blocks > r0.data, "{:?} {r0:?}", p.usage());
+    write_pages(&mut p, v, b"a", 512, &mut t);
+    let r1 = p.room(v, 0).unwrap();
+    assert_eq!(r0.data - r1.data, 512, "{r0:?} {r1:?}");
+    // The rest of the room fits, a page more does not.
+    write_pages(&mut p, v, b"b", r1.data, &mut t);
+    assert_eq!(p.room(v, 0).unwrap().data, 0);
+    let o = p.create(v, ROOT_OBJ, b"c", ObjKind::File, ROOT, t).unwrap();
+    commit(&mut p, &mut t);
+    assert_eq!(p.write(v, o, 0, &body(1, PAGE), t), Err(Error::NoSpace));
+    commit(&mut p, &mut t);
+    assert_eq!(p.write(v, o, 0, &body(1, PAGE), t), Err(Error::NoSpace));
+}
+
+// Exact page counts hold under the stage 6 reservation rule (`STAGE6`) only.
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn room_counts_dirty_data_and_not_dirty_metadata() {
+    // Pages written since the last commit hold their blocks; the calls' metadata reservations
+    // come back at the commit, so they do not shrink the room.
+    let mut t = 1_000 * S;
+    let (mut p, v) = pool(&mut t);
+    let r0 = p.room(v, 0).unwrap();
+    let o = p.create(v, ROOT_OBJ, b"a", ObjKind::File, ROOT, t).unwrap();
+    p.write(v, o, 0, &body(1, 100 * PAGE), t).unwrap();
+    let r1 = p.room(v, 0).unwrap();
+    assert_eq!(r0.data - r1.data, 100, "{r0:?} {r1:?}");
+    for i in 0..20 {
+        let name = format!("d{i}");
+        p.create(v, ROOT_OBJ, name.as_bytes(), ObjKind::Dir, ROOT, t)
+            .unwrap();
+    }
+    assert!(p.store.space().reserved().meta > 20 * RESERVE_PER_OP);
+    assert_eq!(p.room(v, 0).unwrap(), r1);
+}
+
+// Exact page counts hold under the stage 6 reservation rule (`STAGE6`) only.
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn room_counts_what_a_shortened_keep_frees() {
+    // Blocks released stay pending for 64 commits, and the pool's free count leaves them out;
+    // on a pool that gives history for room (an export disk's) a refused call makes the next
+    // commit shorten the keep (pool.rs "Pressure"), so the room counts them once they are
+    // older than the newest four roots, and a write that needs them goes through on its retry.
+    // (An ordinary pool is pressed by R18 alone, which does not always reach that room.)
+    let mut t = 1_000 * S;
+    let (mut p, v) = pool(&mut t);
+    p.give_history_for_room();
+    let r0 = p.room(v, 0).unwrap();
+    write_pages(&mut p, v, b"a", 2_048, &mut t);
+    p.unlink(v, ROOT_OBJ, b"a", t).unwrap();
+    commit(&mut p, &mut t);
+    let r1 = p.room(v, 0).unwrap();
+    assert!(r1.data < r0.data - 1_024, "{r0:?} {r1:?}");
+    for _ in 0..5 {
+        let o = p.create(v, ROOT_OBJ, b"x", ObjKind::File, ROOT, t).unwrap();
+        commit(&mut p, &mut t);
+        p.unlink(v, ROOT_OBJ, b"x", t).unwrap();
+        let _ = o;
+        commit(&mut p, &mut t);
+    }
+    assert!(p.usage().pending_blocks >= 2_048, "{:?}", p.usage());
+    let r2 = p.room(v, 0).unwrap();
+    assert!(r2.data + 32 >= r0.data, "{r0:?} {r2:?}");
+    write_pages(&mut p, v, b"b", r2.data, &mut t);
+}
+
+#[test]
+fn room_keeps_the_metadata_asked_for() {
+    // The data room is asked with `keep_meta` metadata blocks left: more kept, less data room,
+    // and none once the metadata room cannot hold what is kept.
+    let mut t = 1_000 * S;
+    let (p, v) = pool(&mut t);
+    let r0 = p.room(v, 0).unwrap();
+    let some = p.room(v, r0.meta / 2).unwrap();
+    assert!(some.data < r0.data, "{r0:?} {some:?}");
+    assert_eq!(some.meta, r0.meta);
+    assert_eq!(p.room(v, r0.meta + 1).unwrap().data, 0);
+}
+
+#[test]
+fn room_is_exact_for_metadata_right_after_a_commit() {
+    // Right after a commit the pool holds the bitmap pages the next commit rewrites (R32)
+    // besides its reserve: the metadata room leaves them out, so a reservation of exactly the
+    // room fits and one block more does not (asked with no floor: nothing pending counted).
+    let mut t = 1_000 * S;
+    let (mut p, v) = pool(&mut t);
+    write_pages(&mut p, v, b"a", 600, &mut t);
+    p.unlink(v, ROOT_OBJ, b"a", t).unwrap();
+    commit(&mut p, &mut t);
+    commit(&mut p, &mut t);
+    assert!(
+        p.store.space().reserved().meta > COMMIT_RESERVE,
+        "no bitmap pages held"
+    );
+    let (m, _) = p.store.space().room_for(ChunkKind::Data, None, 0);
+    let need = |meta| Need {
+        meta,
+        data: 0,
+        dup: 0,
+    };
+    let space = p.store.space_mut();
+    assert_eq!(
+        space.reserve(need(m + 1), Purpose::Normal),
+        Err(Error::NoSpace)
+    );
+    space.reserve(need(m), Purpose::Normal).unwrap();
+}
+
+#[test]
+fn room_counts_emptied_chunks_for_every_kind() {
+    // The kinds share the unplaced chunk places: a data chunk whose every block is pending comes
+    // back as places once a shortened keep frees it, so the metadata room counts it too.
+    let mut t = 1_000 * S;
+    let (mut p, v) = pool(&mut t);
+    let r0 = p.room(v, 0).unwrap();
+    write_pages(&mut p, v, b"a", r0.data, &mut t);
+    let full = p.room(v, 0).unwrap();
+    assert!(full.meta < r0.meta, "{r0:?} {full:?}");
+    p.unlink(v, ROOT_OBJ, b"a", t).unwrap();
+    commit(&mut p, &mut t);
+    for _ in 0..5 {
+        p.create(v, ROOT_OBJ, b"x", ObjKind::File, ROOT, t).unwrap();
+        commit(&mut p, &mut t);
+        p.unlink(v, ROOT_OBJ, b"x", t).unwrap();
+        commit(&mut p, &mut t);
+    }
+    let back = p.room(v, 0).unwrap();
+    assert!(
+        back.meta > full.meta + (r0.meta - full.meta) / 2,
+        "{r0:?} {full:?} {back:?}"
+    );
+}
+
+#[test]
+fn only_a_pool_giving_history_for_room_shortens_its_keep_on_request() {
+    // An ordinary pool (kurafsd's, every pool but an export disk's) keeps its history: a
+    // request to shorten the keep does nothing, and every root stays kept. A pool that gives
+    // history for room shortens the keep at the next commit, releasing what older roots hold.
+    let mut t = 1_000 * S;
+    let (mut p, v) = pool(&mut t);
+    write_pages(&mut p, v, b"a", 64, &mut t);
+    p.unlink(v, ROOT_OBJ, b"a", t).unwrap();
+    for _ in 0..8 {
+        commit(&mut p, &mut t);
+    }
+    let pending = p.usage().pending_blocks;
+    assert!(pending >= 64, "{:?}", p.usage());
+    let kept = p.ring.kept().len();
+    assert!(kept > 8, "{kept}");
+    p.press_keep();
+    let events = commit(&mut p, &mut t);
+    assert!(
+        !events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+    assert_eq!(p.ring.kept().len(), kept + 1);
+    assert!(p.usage().pending_blocks >= pending, "{:?}", p.usage());
+    p.give_history_for_room();
+    p.press_keep();
+    let events = commit(&mut p, &mut t);
+    assert!(
+        events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+    assert!(p.usage().pending_blocks < 64, "{:?}", p.usage());
+}
+
+#[test]
+fn room_is_exact_for_metadata_right_after_open() {
+    // An open settles what it holds as a commit does (the bitmap pages its release makes the
+    // next commit rewrite, R32): the metadata room leaves them out from the start.
+    let mut t = 1_000 * S;
+    let (mut p, v) = pool(&mut t);
+    write_pages(&mut p, v, b"a", 600, &mut t);
+    p.unlink(v, ROOT_OBJ, b"a", t).unwrap();
+    for _ in 0..70 {
+        commit(&mut p, &mut t);
+    }
+    let mut p = reopen(p);
+    assert!(
+        p.store.space().reserved().meta > COMMIT_RESERVE,
+        "no bitmap pages held"
+    );
+    let (m, _) = p.store.space().room_for(ChunkKind::Data, None, 0);
+    let need = |meta| Need {
+        meta,
+        data: 0,
+        dup: 0,
+    };
+    let space = p.store.space_mut();
+    assert_eq!(
+        space.reserve(need(m + 1), Purpose::Normal),
+        Err(Error::NoSpace)
+    );
+    space.reserve(need(m), Purpose::Normal).unwrap();
+}
+
+// Exact page counts hold under the stage 6 reservation rule (`STAGE6`) only.
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn room_leaves_out_what_the_newest_four_roots_hold() {
+    // A shortened keep still keeps the four newest roots: blocks they released stay pending,
+    // and the room counts them only once older roots hold them alone.
+    let mut t = 1_000 * S;
+    let (mut p, v) = pool(&mut t);
+    for _ in 0..6 {
+        commit(&mut p, &mut t);
+    }
+    write_pages(&mut p, v, b"a", 512, &mut t);
+    let written = p.room(v, 0).unwrap();
+    p.unlink(v, ROOT_OBJ, b"a", t).unwrap();
+    for _ in 0..3 {
+        commit(&mut p, &mut t);
+        let r = p.room(v, 0).unwrap();
+        assert!(r.data < written.data + 256, "{written:?} {r:?}");
+    }
+    for _ in 0..3 {
+        commit(&mut p, &mut t);
+    }
+    let r = p.room(v, 0).unwrap();
+    assert!(r.data >= written.data + 512 - 32, "{written:?} {r:?}");
 }

@@ -1557,6 +1557,9 @@ impl<S: Spawner> crate::backend::LineHooks for Launcher<S> {
         // thread is shallow again (phase 7.5b Task 9); not while a run of the `prompt`
         // function is still live on it (`crate::stack`).
         let _ = crate::stack::settle();
+        // New storage alerts and owner notices, before the prompt (6I-11c).
+        #[cfg(target_os = "sumi")]
+        crate::alerts::at_prompt();
     }
 
     fn after_read(&self) {

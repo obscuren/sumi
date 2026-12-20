@@ -464,15 +464,22 @@ Everything else comes from `/sys`. [builder check: `rtc`, supervisor, rescue log
   boot module and `sys`. Automatic fallback when a new version does not come up (counting boot
   attempts) is **later**: it needs the boot module to change the menu's default on the ESP.
   [proposal; see the handover note]
-- **In development:** `cargo xtask run` writes the new `/sys` version into the disk image on the
-  Mac with `sumi-kurafs` (QEMU stopped), keeping every other volume, so the homes survive a rebuild.
-  Test boots start from a fresh image. Each worktree keeps its own
-  Git-ignored `run/disk.img` outside `target/`, so `cargo clean` preserves it.
+- **In development:** `cargo xtask run` (x86 and interactive ARM) refreshes `/sys` on the run disk
+  automatically, before QEMU starts, under the disk's lock, with `sumi-kurafs` on the Mac (owner
+  ruling Q1, 2026-12-19; 6J-1). It writes only the sealed `sys` volume, in one commit (none if the pool is not dirty, which a current `/sys` leaves it; every commit also runs one drain step; all or nothing, so a full disk keeps the old committed `/sys`; new aliases are plain copies),
+  and keeps every other volume, so the homes survive a rebuild. It never makes, formats or
+  replays a disk: a missing `run/disk.img` stays missing (nothing attached), and a disk that is
+  unsafe to write (no pool, damaged or unsupported, an active purge guard) is attached as found
+  and not refreshed, with a message. The Git-ignored `run/disk.img` is outside `target/`, so
+  `cargo clean` preserves it. Test boots start from a fresh image, which carries the shipped
+  `/sys`. Each worktree keeps its own `run/disk.img`. Not yet run in a guest: no `cargo xtask run` or ARM boot of a refreshed disk has happened. Host tests only: `attach_tests` (1), `refresh_tests` (11, including the full disk, new alias, read-only-only, not-sealed and Degraded cases), `purge_tests` (1, a genuinely resumable purge) and two ARM tests (`disk_use`, `attach_existing`).
   The graphical default and `run --console` share that disk and its lock.
   Independent checkouts cannot overwrite one another's system by rebuilding.
-  While the format is changing, xtask may replace an incompatible disk after
-  renaming the old image `disk.img.old` and saying so; from the phase's close the format is
-  versioned by its feature flags and old pools must keep opening. [builder check] The ESP stays xtask's. The update service's ESP step needs
+  Only explicit ARM `build` output under `target/` may be replaced (`keep_disk`, which renames an
+  old image to `.old`); `run` never replaces a disk, and an incompatible `run/disk.img` is
+  attached as found for its owner to move away (Q10: pools are recreated by the owner, never by
+  tools on their own). From the phase's close the format is versioned by its feature flags and
+  old pools must keep opening. [builder check] The ESP stays xtask's. The update service's ESP step needs
   a FAT writer and the ESP on a disk Sumi drives: [builder: either QEMU moves to one virtio disk
   with GPT p1 (ESP) and p2 (pool), with an MIT FAT crate on both sides, or the ESP step lands
   with real hardware and v1's update service updates `sys` only when the kernel is unchanged].

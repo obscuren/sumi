@@ -115,10 +115,7 @@ grants = job
             .map_err(|e| format!("{e:?}"))?;
     }
     let initrd = archive.finish();
-    let initrd_file = esp.join("boot/sumi.initrd");
-    fs::write(&initrd_file, &initrd).map_err(io)?;
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&initrd_file, fs::Permissions::from_mode(0o600)).map_err(io)?;
+    image::write_initrd(&esp, &initrd)?;
     fs::write(
         esp.join("boot/limine/limine.conf"),
         image::limine_conf("arm-boot-check", None),
@@ -136,21 +133,12 @@ grants = job
             "driver=null-co,node-name=data,size=134217728,read-zeroes=on",
         ]);
     } else {
-        let mut seed_archive = sumi_initrd::Writer::new();
-        for (path, bytes) in
-            crate::accounts::ramdisk_files(root, crate::accounts::Source::RootOnly)?
-        {
-            seed_archive
-                .add_file(path, &bytes)
-                .map_err(|e| format!("{e:?}"))?;
-        }
-        seed_archive
-            .add_file(
-                "etc/console.conf",
-                include_bytes!("../../user/conf/console.conf"),
-            )
-            .map_err(|e| format!("{e:?}"))?;
-        let seed = image::seed_of(&seed_archive.finish())?;
+        // Root alone, written directly into the scratch pool (KuraFS 6M-2).
+        let seed = crate::kura::Seed {
+            accounts: crate::accounts::files_for(root, crate::accounts::Source::RootOnly)?,
+            console_conf: include_bytes!("../../user/conf/console.conf").to_vec(),
+            applications: Vec::new(),
+        };
         let archive = sumi_initrd::Archive::new(&initrd);
         system.push(image::SysFile{path:"etc/services.conf".into(),mode:0o644,data:b"[service diskhello]\nparent = init\nprogram = /sys/services/hello-std\nrestart = never\nargs = from-kura\n".to_vec()});
         system.push(image::SysFile {
@@ -513,7 +501,49 @@ pub fn command(dir: &Path, cpu: &str, cores: u32, vars: &Path, esp: &Path) -> Co
     cmd
 }
 
-// The ESP contains account hashes. Restrict existing directories as well as fresh ones.
+/// What a launch does to the disk it attaches.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum DiskUse {
+    /// Explicit `build` output: made or refreshed on the host.
+    Build,
+    /// A disposable scripted boot: a fresh image every time.
+    Scratch,
+    /// An interactive boot: the disk is attached as found, after its sealed `sys` is brought
+    /// up to this build when it is safe to (never creating or replacing it).
+    Interactive,
+    /// Any other boot: attached byte for byte.
+    AsFound,
+}
+
+fn disk_use(build_only: bool, headless: bool, scripted: bool) -> DiskUse {
+    if build_only {
+        DiskUse::Build
+    } else if headless && scripted {
+        DiskUse::Scratch
+    } else if !headless {
+        DiskUse::Interactive
+    } else {
+        DiskUse::AsFound
+    }
+}
+
+/// The lock and selection for a disk that is attached as found. An interactive launch first
+/// refreshes a safe existing disk's `/sys` under the lock, as x86 `run` does; an unsafe,
+/// full or missing one is attached (or left out) unchanged.
+fn attach_existing<'a>(
+    use_of_disk: DiskUse,
+    disk: &'a Path,
+    sys: &[image::SysFile],
+) -> Result<(fs::File, Option<&'a Path>), String> {
+    let (lock, selected) = crate::kura::lock_run_disk(disk)?;
+    if use_of_disk == DiskUse::Interactive {
+        crate::kura::refresh_run_disk(Guest::Arm, disk, selected, Some(sys));
+    }
+    Ok((lock, selected))
+}
+
+// Owner-only, existing directories as well as fresh ones. The ESP held account hashes before
+// KuraFS 6M-2; kept as defence in depth.
 fn private_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dir)
@@ -566,13 +596,13 @@ pub fn launch(
     private_dir(&dir)?;
     let esp = kernel(root, &dir, false)?;
     let _c_lock = crate::lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
-    let (initrd, mut sys) = image::arm_files(root, which, !headless)?;
+    let (initrd, sys, applications) = image::arm_files(root, which, !headless)?;
     drop(_c_lock);
+    // The accounts a disk made here gets, in xtask's memory only (KuraFS 6M-2): never in the
+    // boot module, which must hold none before it is written.
+    let accounts = crate::accounts::files_for(root, crate::accounts::source(which, !headless))?;
+    image::write_initrd(&esp, &initrd)?;
     let io = |e: std::io::Error| e.to_string();
-    let initrd_file = esp.join("boot/sumi.initrd");
-    fs::write(&initrd_file, &initrd).map_err(io)?;
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&initrd_file, fs::Permissions::from_mode(0o600)).map_err(io)?;
     let boot_args = if login == Some(true) || fude.is_some() {
         format!("{cmdline} sumi.display=1920x1200")
     } else {
@@ -583,13 +613,6 @@ pub fn launch(
         image::limine_conf(&boot_args, None),
     )
     .map_err(io)?;
-    let seed = image::desktop_seed(
-        root,
-        crate::guest::Guest::Arm,
-        which == image::Ramdisk::Graphical && !headless,
-        &initrd,
-        &mut sys,
-    )?;
     // Separate interactive and automated account sets. Never refresh an x86 disk.
     let state = match (build_only, headless, console) {
         (true, _, _) => dir.join("build"),
@@ -598,7 +621,8 @@ pub fn launch(
         (false, false, _) => root.join("run/aarch64"),
     };
     private_dir(&state)?;
-    let fresh = headless && (login.is_some() || fude.is_some());
+    let use_of_disk = disk_use(build_only, headless, login.is_some() || fude.is_some());
+    let fresh = use_of_disk == DiskUse::Scratch;
     let disk = if fresh {
         dir.join("login.img")
     } else if !headless && !build_only {
@@ -606,34 +630,44 @@ pub fn launch(
     } else {
         kura::run_disk_path(&state)
     };
-    let _lock = kura::lock_disk(&disk)?;
-    let (disk, message) = if fresh {
-        kura::make_image(&disk, kura::RUN_DISK_BYTES, true, kura::now_ns(), &seed)?;
-        (disk, None)
+    // Only explicit build output and disposable scripted boots may be made or populated
+    // here. Interactive boots may only refresh `sys` of an existing safe disk, in
+    // `attach_existing`; every other boot attaches the source exactly as found.
+    let (_lock, selected) = if matches!(use_of_disk, DiskUse::Build | DiskUse::Scratch) {
+        let lock = kura::lock_disk(&disk)?;
+        let seed = kura::Seed {
+            accounts,
+            console_conf: image::console_conf_of(&initrd)?,
+            // Sumi Edit, filled only for a Graphical local image ([`image::arm_files`]). No
+            // AArch64 build or scratch disk is one today (the build uses the console profile and
+            // scratch disks are headless), so this is empty until Stage 7 restores the preinstall.
+            applications,
+        };
+        if fresh {
+            kura::make_image(&disk, kura::RUN_DISK_BYTES, true, kura::now_ns(), &seed)?;
+        } else {
+            let (_, message) = kura::keep_disk(disk.clone(), kura::now_ns(), &seed)?;
+            if let Some(message) = message {
+                eprintln!("{message}");
+            }
+        }
+        let synced = kura::sync_sys(&disk, &sys, kura::now_ns())?;
+        println!(
+            "xtask: ARM system at {} ({} written, {} kept)",
+            disk.display(),
+            synced.written,
+            synced.kept
+        );
+        if build_only {
+            return Ok(ExitCode::SUCCESS);
+        }
+        (lock, Some(disk.as_path()))
     } else {
-        kura::keep_disk(disk, kura::now_ns(), &seed)?
+        attach_existing(use_of_disk, &disk, &sys)?
     };
-    if let Some(message) = message {
-        eprintln!("{message}")
-    }
-    let synced = kura::sync_sys(&disk, &sys, kura::now_ns())?;
-    println!(
-        "xtask: ARM system at {} ({} written, {} kept)",
-        disk.display(),
-        synced.written,
-        synced.kept
-    );
-    if build_only {
-        return Ok(ExitCode::SUCCESS);
-    }
     let make = || {
         let mut cmd = machine(&dir, cpu, 4)?;
-        cmd.args([
-            "-drive",
-            &format!("if=none,id=data,format=raw,file={}", disk.display()),
-            "-device",
-            "virtio-blk-pci,drive=data,disable-legacy=on,addr=0x2",
-        ]);
+        qemu::attach_disk(&mut cmd, Guest::Arm, selected);
         Ok::<_, String>(cmd)
     };
     if let Some(lines) = fude {
@@ -706,7 +740,7 @@ pub fn ktest(root: &Path, name: &str, runs: u32, cores: u32) -> Result<ExitCode,
     let _lock = crate::lock_dir(dir.clone())?;
     let (fixtures, initrd) = image::arm_ktest(root)?;
     let esp = build_kernel(root, &dir, false, Some(&fixtures), all)?;
-    fs::write(esp.join("boot/sumi.initrd"), initrd).map_err(|e| e.to_string())?;
+    image::write_initrd(&esp, &initrd)?;
 
     const SMP_ONE: &str = "sumi_kernel::arch::aarch64::smp::tests::smp1_smoke";
     const AP_FAILURE: &str = "sumi_kernel::arch::aarch64::smp::tests::core_indices_stay_dense";
@@ -807,6 +841,53 @@ pub fn ktest(root: &Path, name: &str, runs: u32, cores: u32) -> Result<ExitCode,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_interactive_arm_launch_refreshes_sys_in_place() {
+        let root = std::env::temp_dir().join(format!("xtask-arm-attach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let disk = root.join("disk.img");
+        let files = vec![image::SysFile {
+            path: "etc/image".into(),
+            mode: 0o644,
+            data: b"new\n".to_vec(),
+        }];
+        // Missing: nothing attached, nothing made, in either mode.
+        for mode in [DiskUse::Interactive, DiskUse::AsFound] {
+            let (_lock, selected) = attach_existing(mode, &disk, &files).unwrap();
+            assert_eq!(selected, None);
+            assert!(!disk.exists());
+        }
+        crate::kura::make_image(&disk, 40 << 20, true, 1, &crate::kura::root_seed()).unwrap();
+        let before = fs::read(&disk).unwrap();
+        {
+            let (_lock, selected) = attach_existing(DiskUse::AsFound, &disk, &files).unwrap();
+            assert_eq!(selected, Some(disk.as_path()));
+        }
+        assert!(fs::read(&disk).unwrap() == before);
+        {
+            let (_lock, selected) = attach_existing(DiskUse::Interactive, &disk, &files).unwrap();
+            assert_eq!(selected, Some(disk.as_path()));
+        }
+        assert!(fs::read(&disk).unwrap() != before);
+        assert!(crate::kura::check_sys_files(&disk, &files).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_build_and_scripted_headless_boots_prepare_a_disk_and_interactive_ones_refresh_sys() {
+        for headless in [false, true] {
+            for scripted in [false, true] {
+                let want = match (headless, scripted) {
+                    (true, true) => DiskUse::Scratch,
+                    (false, _) => DiskUse::Interactive,
+                    (true, false) => DiskUse::AsFound,
+                };
+                assert_eq!(disk_use(false, headless, scripted), want);
+                assert_eq!(disk_use(true, headless, scripted), DiskUse::Build);
+            }
+        }
+    }
     const GOOD: &str = "firmware
 Sumi aarch64 EL1 counter=1000000000
 DTB Platform {}

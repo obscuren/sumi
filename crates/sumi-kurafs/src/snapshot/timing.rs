@@ -13,7 +13,18 @@ const PATH: u64 = 2 * MAX_HEIGHT as u64 + 1;
 const BAD: DamageKind = DamageKind::Decode;
 pub const HOUR: u64 = 3_600_000_000_000;
 const AUTO: u64 = u64::MAX;
-const START: u64 = 946_684_800_000_000_000;
+/// The earliest wall time accepted as valid anywhere: 2000-01-01 UTC.
+pub(crate) const START: u64 = 946_684_800_000_000_000;
+
+/// A wall stamp that may date a record or a publication, or none: kurafsd
+/// passes 0 for an unset clock or one behind its mark, and a time before
+/// 2000 (or `u64::MAX`) dates nothing. Taken as `Some(0)` by
+/// `publish_verified` it would become the session clock the next raw commit
+/// counts from, and that commit would jump by its whole raw time
+/// (`record_time`: a jump costs one step).
+pub(crate) fn wall_stamp(now: u64) -> Option<u64> {
+    (START..u64::MAX).contains(&now).then_some(now)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -33,6 +44,13 @@ pub enum Reason {
     Purge,
     NoRoom,
     Warning,
+    ScrubVerified = 16,
+    MetadataRepaired,
+    FileRepaired,
+    FileDamaged,
+    HealthAlert,
+    RepeatedDamage,
+    ReadOnly,
 }
 impl Reason {
     fn decode(n: u8) -> Result<Self, DamageKind> {
@@ -53,13 +71,38 @@ impl Reason {
             13 => Purge,
             14 => NoRoom,
             15 => Warning,
+            16 => ScrubVerified,
+            17 => MetadataRepaired,
+            18 => FileRepaired,
+            19 => FileDamaged,
+            20 => HealthAlert,
+            21 => RepeatedDamage,
+            22 => ReadOnly,
             _ => return Err(BAD),
         })
+    }
+    fn health(self) -> bool {
+        matches!(
+            self,
+            Self::ScrubVerified
+                | Self::MetadataRepaired
+                | Self::FileRepaired
+                | Self::FileDamaged
+                | Self::HealthAlert
+                | Self::RepeatedDamage
+                | Self::ReadOnly
+        )
     }
     fn warns(self) -> bool {
         matches!(
             self,
-            Self::Pressure | Self::CleanFile | Self::CleanPoint | Self::Purge | Self::Warning
+            Self::Pressure
+                | Self::CleanFile
+                | Self::CleanPoint
+                | Self::Purge
+                | Self::Warning
+                | Self::FileRepaired
+                | Self::FileDamaged
         )
     }
 }
@@ -93,7 +136,7 @@ impl Audit {
         if b[25..32] != [0; 7] || rd64(b, 0) == 0 {
             return Err(BAD);
         }
-        Ok(Self {
+        let event = Self {
             seq: rd64(b, 0),
             utc: rd64(b, 8),
             actor: u32::from_le_bytes(b[16..20].try_into().map_err(|_| BAD)?),
@@ -102,7 +145,9 @@ impl Audit {
             volume: rd64(b, 32),
             number: rd64(b, 40),
             target: b[48..].try_into().map_err(|_| BAD)?,
-        })
+        };
+        health::shape(&event)?;
+        Ok(event)
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -136,6 +181,8 @@ pub(super) struct Ledger {
     events: Arc<BTreeMap<u64, Audit>>,
     notices: Arc<BTreeMap<(u32, u64), Audit>>,
     details: Arc<BTreeMap<(u32, u64), Vec<u8>>>,
+    /// The file each pending file-health notice names (never a path).
+    files: Arc<BTreeMap<(u32, u64), NoticeFile>>,
 }
 fn item(ty: u8, obj: u64, off: u64) -> Key {
     Key { ty, obj, off }
@@ -170,6 +217,7 @@ impl Records {
             }
             TY_EVENT if k.obj < KEEP && k.off == 0 => {
                 let event = Audit::decode(bytes)?;
+                health::committed(&event, commit)?;
                 if k.obj != event.seq % KEEP
                     || Arc::make_mut(&mut l.events)
                         .insert(event.seq, event)
@@ -180,8 +228,12 @@ impl Records {
             }
             TY_NOTICE if l.notices.len() < NOTICES => {
                 let a = Audit::decode(bytes.get(..64).ok_or(BAD)?)?;
+                health::committed(&a, commit)?;
                 let detail = bytes.get(64..).ok_or(BAD)?;
-                if !detail.is_empty() {
+                if a.reason.health() {
+                    let file = NoticeFile::decode(detail)?;
+                    Arc::make_mut(&mut l.files).insert((a.owner, a.seq), file);
+                } else if !detail.is_empty() {
                     let path = core::str::from_utf8(detail).map_err(|_| BAD)?;
                     if detail.len() > 160
                         || path.chars().any(|c| c.is_control())
@@ -258,12 +310,17 @@ pub(super) struct Pending {
     mark: Option<(u64, u64)>,
     ack: Option<(u32, u64)>,
     gc: Option<(Guid, Guid)>,
+    /// History only: the owner notice was dropped under queue pressure.
+    silent: bool,
 }
 impl History {
     pub(crate) fn audit_meta(&self) -> u64 {
         self.pending.as_ref().map_or(0, |p| p.meta)
     }
 }
+mod health;
+pub use health::{HealthDisposition, LiveHealth, NoticeFile, ReadOnlyWarning};
+
 impl<D: Disk> Pool<D> {
     pub fn events_since(&self, after: u64) -> impl Iterator<Item = &Audit> {
         self.history
@@ -285,6 +342,17 @@ impl<D: Disk> Pool<D> {
             .ledger
             .notices
             .range((uid, 0)..=(uid, u64::MAX))
+            .next()
+            .map(|(_, a)| *a)
+    }
+    /// The owner's next pending notice after sequence `seq`, oldest first.
+    pub fn notice_after(&self, uid: u32, seq: u64) -> Option<Audit> {
+        let from = seq.checked_add(1)?;
+        self.history
+            .records
+            .ledger
+            .notices
+            .range((uid, from)..=(uid, u64::MAX))
             .next()
             .map(|(_, a)| *a)
     }
@@ -336,11 +404,15 @@ impl<D: Disk> Pool<D> {
         Ok(None)
     }
     pub fn acknowledge(&mut self, uid: u32, seq: u64, now: u64) -> Result<(), Error> {
-        if self.notice(uid).is_none_or(|n| n.seq != seq) {
-            return Err(Error::NotFound);
-        }
+        let notice = self
+            .notice(uid)
+            .filter(|n| n.seq == seq)
+            .ok_or(Error::NotFound)?;
         let mut p = self.begin_event();
         p.ack = Some((uid, seq));
+        if notice.reason.health() {
+            return self.publish_health(p, now);
+        }
         self.queue_event(p)?;
         self.commit(now)?;
         Ok(())
@@ -354,6 +426,7 @@ impl<D: Disk> Pool<D> {
             mark: None,
             ack: None,
             gc: None,
+            silent: false,
         }
     }
     pub fn notice_detail(&self, uid: u32, seq: u64) -> &str {
@@ -370,7 +443,11 @@ impl<D: Disk> Pool<D> {
         p.batch = notices;
         self.queue_event(p)
     }
-    fn queue_event(&mut self, mut p: Pending) -> Result<(), Error> {
+    fn queue_event(&mut self, p: Pending) -> Result<(), Error> {
+        self.reserve_event(p, false).map(|_| ())
+    }
+    /// Reserve for `p` and stage it; returns the allowance it drew on.
+    fn reserve_event(&mut self, mut p: Pending, health: bool) -> Result<Purpose, Error> {
         self.writable()?;
         if self.history.pending.is_some() || self.uncommitted() {
             return Err(Error::Busy);
@@ -382,7 +459,7 @@ impl<D: Disk> Pool<D> {
             p.water.seq = p.water.seq.checked_add(1).ok_or(Error::TooBig)?;
             a.seq = p.water.seq;
             writes += 1;
-            if a.reason.warns() {
+            if a.reason.warns() && !p.silent {
                 count += 1;
                 if count > NOTICES {
                     return Err(Error::NoSpace);
@@ -392,7 +469,7 @@ impl<D: Disk> Pool<D> {
         }
         // Collect only internal single-home sets. Request receipts and the
         // selected bucket survive this. Client-named sets retain their evidence.
-        if r.sets.len() >= MAX_SNAPSHOTS / 2 || r.removals.len() >= MAX_SNAPSHOTS / 2 {
+        if !health && (r.sets.len() >= MAX_SNAPSHOTS / 2 || r.removals.len() >= MAX_SNAPSHOTS / 2) {
             for (&op, t) in &r.removals {
                 if t.state
                     .finished
@@ -409,28 +486,38 @@ impl<D: Disk> Pool<D> {
             }
         }
         p.meta = writes * PATH;
+        // A health event draws on the normal allowance; an acknowledgement
+        // alone only removes a notice, so a full pool can still take it. A
+        // raised `dropped` count draws on it too; once that count saturates
+        // (`u64::MAX`) it no longer rises, so a coalesced health event, which
+        // adds no ring entry, then reserves from the freeing allowance.
+        let purpose = if (health && (p.event.is_some() || !p.batch.is_empty()))
+            || p.mark.is_some()
+            || p.event.is_some_and(|a| a.reason == Reason::Warning)
+            || p.event.is_some_and(|a| {
+                matches!(
+                    a.reason,
+                    Reason::NoRoom | Reason::Damage | Reason::NoVictim | Reason::Shortened
+                )
+            })
+            || p.water.dropped > r.ledger.water.dropped
+        {
+            Purpose::Normal
+        } else {
+            Purpose::Freeing
+        };
+        #[cfg(test)]
+        RESERVED_AS.with(|c| c.set(Some(purpose)));
         self.store.space_mut().reserve_quiet(
             Need {
                 meta: p.meta,
                 data: 0,
+                dup: 0,
             },
-            if p.mark.is_some()
-                || p.event.is_some_and(|a| a.reason == Reason::Warning)
-                || p.event.is_some_and(|a| {
-                    matches!(
-                        a.reason,
-                        Reason::NoRoom | Reason::Damage | Reason::NoVictim | Reason::Shortened
-                    )
-                })
-                || p.water.dropped > r.ledger.water.dropped
-            {
-                Purpose::Normal
-            } else {
-                Purpose::Freeing
-            },
+            purpose,
         )?;
         self.history.pending = Some(p);
-        Ok(())
+        Ok(purpose)
     }
     fn settled_event<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
         if let Some(p) = self.history.pending.take() {
@@ -472,7 +559,9 @@ impl<D: Disk> Pool<D> {
                 .ok_or(Error::Invalid)?;
             Arc::make_mut(&mut l.notices).remove(&(uid, seq));
             Arc::make_mut(&mut l.details).remove(&(uid, seq));
+            Arc::make_mut(&mut l.files).remove(&(uid, seq));
         }
+        let silent = p.silent;
         for (a, detail) in p.event.into_iter().map(|a| (a, Vec::new())).chain(p.batch) {
             let b = a.encode();
             t.insert(c, d, item(TY_EVENT, a.seq % KEEP, 0), &b)?;
@@ -481,9 +570,13 @@ impl<D: Disk> Pool<D> {
                 ring.remove(&(a.seq - KEEP));
             }
             ring.insert(a.seq, a);
-            if a.reason.warns() {
+            if a.reason.warns() && !silent {
                 let mut notice = b.to_vec();
-                if !detail.is_empty() {
+                if a.reason.health() {
+                    let file = NoticeFile::decode(&detail).map_err(|_| Error::Invalid)?;
+                    notice.extend_from_slice(&detail);
+                    Arc::make_mut(&mut l.files).insert((a.owner, a.seq), file);
+                } else if !detail.is_empty() {
                     notice.extend_from_slice(&detail);
                     Arc::make_mut(&mut l.details).insert((a.owner, a.seq), detail);
                 }
@@ -505,6 +598,38 @@ impl<D: Disk> Pool<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_revision_six_accepts_health_reasons() {
+        for code in 16..=22 {
+            let reason = Reason::decode(code).unwrap();
+            let a = Audit {
+                seq: 1,
+                number: 1,
+                owner: if reason.warns() { 7 } else { u32::MAX },
+                ..action(reason, START)
+            };
+            let expect = if crate::format::STAGE6 {
+                Ok(a)
+            } else {
+                Err(BAD)
+            };
+            assert_eq!(Audit::decode(&a.encode()), expect);
+        }
+        let options = crate::FormatOptions {
+            pool_uuid: [1; 16],
+            device_uuid: [2; 16],
+            install_uuid: [0x49; 16],
+            now_ns: START,
+        };
+        let disk = crate::sim::SimDisk::new(crate::MIN_POOL_BYTES);
+        let mut p = Pool::format(disk, &options).unwrap();
+        let expect = if crate::format::STAGE6 {
+            Ok(HealthDisposition::Recorded)
+        } else {
+            Err(Error::Invalid)
+        };
+        assert_eq!(p.record_health(Reason::HealthAlert, None, START), expect);
+    }
     #[test]
     fn tiers_follow_utc_including_calendar_month_clamps() {
         const D: u64 = 24 * HOUR;
@@ -563,6 +688,13 @@ impl<D: Disk> Pool<D> {
             let valid = a.utc >= START;
             let result = match a.reason {
                 Reason::NoRoom | Reason::NoVictim | Reason::Damage => "deferred",
+                Reason::FileDamaged
+                | Reason::HealthAlert
+                | Reason::RepeatedDamage
+                | Reason::ReadOnly => "warning",
+                Reason::FileRepaired | Reason::MetadataRepaired | Reason::ScrubVerified => {
+                    "verified"
+                }
                 Reason::InvalidTime | Reason::Jump | Reason::Regressed => "paused",
                 _ => "applied",
             };
@@ -902,6 +1034,48 @@ impl<D: Disk> Pool<D> {
         self.commit(now)?;
         Ok(true)
     }
+    /// Consume service diagnostics before the next calendar decision.
+    pub fn record_pending_diagnostics(&mut self, now: u64) -> Result<(), Error> {
+        self.writable()?;
+        if self.dirty() {
+            return Err(Error::Busy);
+        }
+        let mut damage = false;
+        let mut shortened = false;
+        let events = self.take_events();
+        for e in &events {
+            if matches!(e, crate::Event::KeepShortened { .. }) {
+                shortened = true;
+            } else {
+                damage = true;
+            }
+        }
+        if damage && let Err(error) = self.diagnostic(Reason::Damage, now) {
+            // A refused reservation cannot consume the only notification
+            // for a blocked wipe. Keep it until the next idle tick.
+            let space = self.store.space();
+            let before = self.events.len();
+            self.events.extend(events.into_iter().filter(
+                |e| matches!(e, crate::Event::WipeFailed { addr } if space.blocked_wipe_warned(*addr)),
+            ));
+            // Normal reservations can remain unavailable while clock
+            // changes and expiry still have room in the freeing margin.
+            // A failed commit always stops the writer.
+            if self.events.len() > before
+                && error == Error::NoSpace
+                && !self.is_failed()
+                && !self.dirty()
+            {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        if shortened {
+            self.diagnostic(Reason::Shortened, now)?;
+        }
+        Ok(())
+    }
+
     pub fn diagnostic(&mut self, reason: Reason, now: u64) -> Result<(), Error> {
         if !matches!(
             reason,
@@ -952,4 +1126,11 @@ impl<D: Disk> Pool<D> {
             random,
         )
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Tests only: the allowance the last ledger publication reserved from.
+    pub(crate) static RESERVED_AS: core::cell::Cell<Option<Purpose>> =
+        const { core::cell::Cell::new(None) };
 }

@@ -177,6 +177,7 @@ impl<D: Disk> Pool<D> {
             Need {
                 meta: 2 * (2 * MAX_HEIGHT as u64 + 1),
                 data: 0,
+                dup: 0,
             },
             Purpose::Normal,
         )?;
@@ -342,6 +343,7 @@ impl<D: Disk> Pool<D> {
                 Need {
                     meta: 128 + 3 * q.actions.len() as u64,
                     data: 0,
+                    dup: 0,
                 },
                 Purpose::Normal,
             )?;

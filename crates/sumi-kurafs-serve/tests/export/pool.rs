@@ -1,0 +1,391 @@
+//! A real Kura pool as the source: selection, salvage reads, damage, and a source disk that
+//! is the same before and after the export.
+
+use super::*;
+use export::{Outcome, PoolSource, SkipReason, View, select};
+use sumi_kurafs::sim::SimDisk;
+use sumi_kurafs::{FormatOptions, Mode, ObjKind, Owner, Pool, ROOT_OBJ, VolumeKind};
+
+const T: u64 = NOW;
+
+fn owner(uid: u32, mode: u32) -> Owner {
+    Owner {
+        uid,
+        gid: uid,
+        mode,
+    }
+}
+
+/// A pool with `home/test` (0700): `notes.txt` (0644), `photos/` (0755) with `a.jpg` (0600)
+/// and `b.jpg` (0644), a symlink-free tree. Answers the committed image and the volume.
+fn pool_image(big: &[u8]) -> (Vec<u8>, VolId) {
+    let opts = FormatOptions {
+        pool_uuid: SOURCE.pool,
+        device_uuid: [2; 16],
+        install_uuid: [3; 16],
+        now_ns: T,
+    };
+    let mut p = Pool::format(SimDisk::new(64 << 20), &opts).unwrap();
+    let v = p
+        .create_volume(
+            "home/test",
+            [4; 16],
+            VolumeKind::File,
+            owner(1000, 0o700),
+            T,
+        )
+        .unwrap();
+    let f = p
+        .create(
+            v,
+            ROOT_OBJ,
+            b"notes.txt",
+            ObjKind::File,
+            owner(1000, 0o644),
+            T,
+        )
+        .unwrap();
+    p.write(v, f, 0, &pattern(1, 5000), T).unwrap();
+    let d = p
+        .create(v, ROOT_OBJ, b"photos", ObjKind::Dir, owner(1000, 0o755), T)
+        .unwrap();
+    let a = p
+        .create(v, d, b"a.jpg", ObjKind::File, owner(1000, 0o600), T)
+        .unwrap();
+    p.write(v, a, 0, big, T).unwrap();
+    let b = p
+        .create(v, d, b"b.jpg", ObjKind::File, owner(1000, 0o644), T)
+        .unwrap();
+    p.write(v, b, 0, &pattern(3, 100), T).unwrap();
+    p.create(v, d, b"link", ObjKind::Symlink, owner(1000, 0o777), T)
+        .ok();
+    p.commit(T).unwrap();
+    (p.into_disk().image().to_vec(), v)
+}
+
+fn job_from(sel: Vec<Selected>, commit: u64) -> Job {
+    let mut j = job(sel);
+    j.source = SourceId {
+        pool: SOURCE.pool,
+        commit,
+    };
+    j
+}
+
+#[test]
+fn a_read_only_pool_exports_byte_for_byte_and_its_disk_is_unchanged() {
+    let big = pattern(2, 300_000);
+    let (img, v) = pool_image(&big);
+    let mut pool = Pool::open(SimDisk::from_image(img.clone()), Mode::ReadOnly).unwrap();
+    let sel = select(&mut pool, View::Live, v, ROOT_OBJ, true).unwrap();
+    let mut paths: Vec<String> = sel
+        .files
+        .iter()
+        .map(|f| {
+            f.path
+                .iter()
+                .map(|c| format!("/{}", String::from_utf8_lossy(c)))
+                .collect()
+        })
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["/notes.txt", "/photos/a.jpg", "/photos/b.jpg"]);
+    assert!(sel.skipped.iter().all(|s| s.why == SkipReason::Symlink));
+    // The volume root is 0700: nothing in it is readable by others.
+    assert!(sel.files.iter().all(|f| f.private));
+    let commit = pool.last_commit();
+    let j = job_from(sel.files, commit);
+    let mut dev = fresh();
+    let mut d = open(&mut dev);
+    let p = export::prepare(&mut d, &j).unwrap();
+    assert_eq!(p.warnings.private_files, 3);
+    assert!(p.warnings.private_data());
+    let r = export::execute(
+        &mut PoolSource {
+            pool: &mut pool,
+            view: View::Live,
+        },
+        d,
+        &j,
+        p,
+    );
+    assert!(r.complete(), "{r:#?}");
+    let o = oracle(&dev);
+    o.assert_clean();
+    assert_eq!(o.file("/Recovered/notes.txt"), Some(pattern(1, 5000)));
+    assert_eq!(o.file("/Recovered/photos/a.jpg"), Some(big));
+    assert_eq!(o.file("/Recovered/photos/b.jpg"), Some(pattern(3, 100)));
+    assert_eq!(
+        pool.into_disk().image(),
+        &img[..],
+        "the source disk changed"
+    );
+}
+
+#[test]
+fn a_damaged_pool_file_becomes_a_partial_with_its_report() {
+    // Distinct 4 KiB blocks, so one can be found on the disk and broken.
+    let big: Vec<u8> = (0..65_536u32)
+        .flat_map(|i| (i.wrapping_mul(2_654_435_761) ^ 0x5a5a_0000 ^ (i >> 10)).to_le_bytes())
+        .collect();
+    let (mut img, v) = pool_image(&big);
+    let needle = &big[8192..8192 + 64];
+    let mut hits = 0;
+    let mut at = 0;
+    while let Some(i) = img[at..].windows(64).position(|w| w == needle) {
+        let o = at + i;
+        img[o + 100] ^= 0xff;
+        hits += 1;
+        at = o + 64;
+    }
+    assert!(hits >= 1, "block not found on the disk");
+    let mut pool = Pool::open(SimDisk::from_image(img.clone()), Mode::ReadOnly).unwrap();
+    let sel = select(&mut pool, View::Live, v, ROOT_OBJ, true).unwrap();
+    let commit = pool.last_commit();
+    let mut j = job_from(sel.files, commit);
+    j.options.best_effort = true;
+    let mut dev = fresh();
+    let mut d = open(&mut dev);
+    let p = export::prepare(&mut d, &j).unwrap();
+    let r = export::execute(
+        &mut PoolSource {
+            pool: &mut pool,
+            view: View::Live,
+        },
+        d,
+        &j,
+        p,
+    );
+    let line = r
+        .files
+        .iter()
+        .find(|f| f.source.last().unwrap() == b"a.jpg")
+        .unwrap();
+    let damage = match &line.outcome {
+        Outcome::Partial { damage, .. } => *damage,
+        o => panic!("{o:?}"),
+    };
+    assert!(damage.unreadable >= 4096, "{damage:?}");
+    let o = oracle(&dev);
+    o.assert_clean();
+    let partial = o.file("/Recovered/photos/a.jpg.partial").unwrap();
+    assert_eq!(partial.len(), big.len(), "offsets kept");
+    assert!(
+        partial[8192..12288].iter().all(|&b| b == 0),
+        "unreadable bytes are zeros"
+    );
+    // Every byte outside the unreadable ranges is the original.
+    let diff = partial.iter().zip(&big).filter(|(a, b)| a != b).count() as u64;
+    assert!(diff <= damage.unreadable);
+    let text = String::from_utf8(o.file("/Recovered/photos/a.jpg.damage.txt").unwrap()).unwrap();
+    assert!(text.contains("Original length:  262144 bytes"), "{text}");
+    assert!(o.file("/Recovered/photos/a.jpg").is_none());
+    assert_eq!(
+        pool.into_disk().image(),
+        &img[..],
+        "the source disk changed"
+    );
+}
+
+#[test]
+fn a_file_is_private_by_its_own_mode_and_every_directory_above_it() {
+    let opts = FormatOptions {
+        pool_uuid: SOURCE.pool,
+        device_uuid: [2; 16],
+        install_uuid: [3; 16],
+        now_ns: T,
+    };
+    let mut p = Pool::format(SimDisk::new(64 << 20), &opts).unwrap();
+    let v = p
+        .create_volume("shared", [5; 16], VolumeKind::File, owner(1000, 0o755), T)
+        .unwrap();
+    let mk = |p: &mut Pool<SimDisk>, dir, name: &[u8], kind, mode| {
+        p.create(v, dir, name, kind, owner(1000, mode), T).unwrap()
+    };
+    let open_f = mk(&mut p, ROOT_OBJ, b"open.txt", ObjKind::File, 0o644);
+    let own_f = mk(&mut p, ROOT_OBJ, b"own.txt", ObjKind::File, 0o600);
+    let pub_d = mk(&mut p, ROOT_OBJ, b"pub", ObjKind::Dir, 0o755);
+    let in_pub = mk(&mut p, pub_d, b"in-pub.txt", ObjKind::File, 0o644);
+    let shut = mk(&mut p, ROOT_OBJ, b"shut", ObjKind::Dir, 0o700);
+    let in_shut = mk(&mut p, shut, b"in-shut.txt", ObjKind::File, 0o644);
+    let nox = mk(&mut p, pub_d, b"nox", ObjKind::Dir, 0o754);
+    let in_nox = mk(&mut p, nox, b"deep.txt", ObjKind::File, 0o644);
+    for f in [open_f, own_f, in_pub, in_shut, in_nox] {
+        p.write(v, f, 0, b"x", T).unwrap();
+    }
+    p.commit(T).unwrap();
+    let sel = select(&mut p, View::Live, v, ROOT_OBJ, true).unwrap();
+    let mut got: Vec<(String, bool)> = sel
+        .files
+        .iter()
+        .map(|f| {
+            let path: Vec<String> = f
+                .path
+                .iter()
+                .map(|c| String::from_utf8_lossy(c).into_owned())
+                .collect();
+            (path.join("/"), f.private)
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("open.txt".to_string(), false),
+            ("own.txt".to_string(), true),
+            ("pub/in-pub.txt".to_string(), false),
+            ("pub/nox/deep.txt".to_string(), true),
+            ("shut/in-shut.txt".to_string(), true),
+        ]
+    );
+}
+
+/// 6K-6a: the recovery console exports only what everyone may read. `home/test` (0700) is
+/// not listed at all; below a public root, a 0644 file is taken, a 0640 one, a 0700
+/// directory and a 0711 directory (searchable, not listable) are skipped as private and
+/// never listed (their files are named nowhere); a 0755 directory is walked. Not reachable,
+/// the start is skipped whole. `select` still takes everything, marking privacy.
+#[test]
+fn the_public_selection_takes_only_what_everyone_may_read() {
+    use export::select_public;
+    let (img, home) = pool_image(&pattern(2, 1000));
+    let mut pool = Pool::open(SimDisk::from_image(img), Mode::ReadOnly).unwrap();
+    let sel = select_public(&mut pool, View::Live, home, ROOT_OBJ, true).unwrap();
+    assert!(sel.files.is_empty());
+    assert_eq!(sel.skipped.len(), 1);
+    assert_eq!(sel.skipped[0].path, Vec::<Vec<u8>>::new());
+    assert_eq!(sel.skipped[0].why, SkipReason::Private);
+
+    let mut p = Pool::format(
+        SimDisk::new(64 << 20),
+        &FormatOptions {
+            pool_uuid: SOURCE.pool,
+            device_uuid: [2; 16],
+            install_uuid: [3; 16],
+            now_ns: T,
+        },
+    )
+    .unwrap();
+    let v = p
+        .create_volume("data/pub", [5; 16], VolumeKind::File, owner(1000, 0o755), T)
+        .unwrap();
+    let mk = |p: &mut Pool<SimDisk>, dir, name: &[u8], kind, mode| {
+        p.create(v, dir, name, kind, owner(1000, mode), T).unwrap()
+    };
+    let open = mk(&mut p, ROOT_OBJ, b"open.txt", ObjKind::File, 0o644);
+    p.write(v, open, 0, b"open", T).unwrap();
+    mk(&mut p, ROOT_OBJ, b"group.txt", ObjKind::File, 0o640);
+    let closed = mk(&mut p, ROOT_OBJ, b"closed", ObjKind::Dir, 0o700);
+    mk(&mut p, closed, b"inside.txt", ObjKind::File, 0o644);
+    let blind = mk(&mut p, ROOT_OBJ, b"blind", ObjKind::Dir, 0o711);
+    mk(&mut p, blind, b"hidden.txt", ObjKind::File, 0o644);
+    // Others may list `peek` but not search it: not open to them.
+    let peek = mk(&mut p, ROOT_OBJ, b"peek", ObjKind::Dir, 0o754);
+    mk(&mut p, peek, b"seen.txt", ObjKind::File, 0o644);
+    let sub = mk(&mut p, ROOT_OBJ, b"sub", ObjKind::Dir, 0o755);
+    mk(&mut p, sub, b"deep.txt", ObjKind::File, 0o604);
+    p.commit(T).unwrap();
+    let img = p.into_disk().image().to_vec();
+    let mut pool = Pool::open(SimDisk::from_image(img), Mode::ReadOnly).unwrap();
+
+    let sel = select_public(&mut pool, View::Live, v, ROOT_OBJ, true).unwrap();
+    let mut taken: Vec<_> = sel.files.iter().map(|f| f.path.concat()).collect();
+    taken.sort();
+    assert_eq!(taken, [b"open.txt".to_vec(), b"subdeep.txt".to_vec()]);
+    assert!(sel.files.iter().all(|f| !f.private));
+    assert!(sel.skipped.iter().all(|s| s.why == SkipReason::Private));
+    let mut private: Vec<_> = sel.skipped.iter().map(|s| s.path.concat()).collect();
+    private.sort();
+    assert_eq!(
+        private,
+        [
+            b"blind".to_vec(),
+            b"closed".to_vec(),
+            b"group.txt".to_vec(),
+            b"peek".to_vec()
+        ]
+    );
+    // Not reachable: nothing listed.
+    let sel = select_public(&mut pool, View::Live, v, ROOT_OBJ, false).unwrap();
+    assert!(sel.files.is_empty());
+    assert_eq!(sel.skipped.len(), 1);
+    // `select` lists everything, marking what others may not read (`group.txt`, `inside.txt`
+    // below a 0700 directory and `seen.txt` below a 0754 one; `hidden.txt` below a 0711 one
+    // others may reach by name is not private to it, though no one but its owner may list
+    // it).
+    let all = select(&mut pool, View::Live, v, ROOT_OBJ, true).unwrap();
+    assert_eq!(all.files.len(), 6);
+    let mut private: Vec<_> = all
+        .files
+        .iter()
+        .filter(|f| f.private)
+        .map(|f| f.path.concat())
+        .collect();
+    private.sort();
+    assert_eq!(
+        private,
+        [
+            b"closedinside.txt".to_vec(),
+            b"group.txt".to_vec(),
+            b"peekseen.txt".to_vec()
+        ]
+    );
+}
+
+/// 6K-6a: the job id is the export's: the same source cut, directory and target give the
+/// same id (so asking again resumes), and each of them changed gives another.
+#[test]
+fn the_job_id_names_the_export() {
+    use export::{FileRef, job_id};
+    let src = SourceId {
+        pool: [7; 16],
+        commit: 9,
+    };
+    let dir = FileRef {
+        vol: VolId(3),
+        obj: ROOT_OBJ,
+    };
+    let t = vec!["Recovered".to_string()];
+    let id = job_id(src, dir, &t);
+    assert_eq!(id, job_id(src, dir, &t));
+    let others = [
+        job_id(SourceId { commit: 10, ..src }, dir, &t),
+        job_id(
+            SourceId {
+                pool: [8; 16],
+                ..src
+            },
+            dir,
+            &t,
+        ),
+        job_id(
+            src,
+            FileRef {
+                vol: VolId(4),
+                ..dir
+            },
+            &t,
+        ),
+        job_id(
+            src,
+            FileRef {
+                obj: ObjId(ROOT_OBJ.0 + 1),
+                ..dir
+            },
+            &t,
+        ),
+        job_id(src, dir, &[]),
+        job_id(src, dir, &["Recovered".into(), "x".into()]),
+        job_id(src, dir, &["Recoveredx".into()]),
+        job_id(src, dir, &["Recov".into(), "ered".into()]),
+    ];
+    for (i, o) in others.iter().enumerate() {
+        assert_ne!(*o, id, "{i}");
+    }
+    // Names are length-prefixed: the same bytes split otherwise are another target.
+    assert_ne!(
+        job_id(src, dir, &["ab".into(), "c".into()]),
+        job_id(src, dir, &["a".into(), "bc".into()])
+    );
+    assert_eq!(export::JOB_ID_CONTEXT, "org.sumi.kurafs.export.job.v1");
+}

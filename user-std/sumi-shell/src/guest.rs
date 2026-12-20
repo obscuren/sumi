@@ -64,13 +64,10 @@ pub struct Presented {
 }
 pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> Result<()> {
     let time = Clock::new()?;
-    // The panel has no filesystem namespace. Its trusted parent supplies
-    // a fixed summary and accepts only the matching acknowledgement.
-    let mut notice = std::env::var("SUMI_KURA_ID")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .zip(std::env::var("SUMI_KURA_TEXT").ok());
-    let mut notice_until = None;
+    // The panel has no filesystem namespace. Its trusted parent sends the
+    // storage line's items (alerts, and owner notices with the file's
+    // name) and accepts only the matching acknowledgement (6I-11c).
+    let mut storage = crate::storage::Line::default();
     let mut w = Window::join_component(startup, "Sumi", 160, HEIGHT)?;
     let (generation, window) = w.identity();
     let mut app = sumi_app::Dispatcher::<()>::new(sumi_app::Launch {
@@ -95,7 +92,6 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
     let mut armed = false;
     let mut minute = None;
     let mut countdown = None;
-    let mut shown: Option<u64> = None;
     const NOTICE_KEY: u64 = u64::MAX;
     let watch = |port| {
         sumi_rt::wait_async(
@@ -201,16 +197,12 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                     layout = Some(drawn);
                     app.opened();
                     report(data)?;
-                    if let Some(id) = shown.take() {
-                        let mut ack = [0; 12];
-                        ack[..4].copy_from_slice(b"KACK");
-                        ack[4..].copy_from_slice(&id.to_le_bytes());
+                    if let Some(ack) = storage.presented(clock_get()) {
                         let _ = sumi_rt::channel_write(startup, &ack, &[]);
-                        notice_until = Some(clock_get().saturating_add(12 * SECOND));
                     }
                 }
                 Event::Discarded(_) => {
-                    shown = None;
+                    storage.discarded();
                     pending = None;
                     dirty = true;
                 }
@@ -261,9 +253,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                 continue;
             }
         }
-        if notice_until.is_some_and(|at| clock_get() >= at) {
-            notice = None;
-            notice_until = None;
+        if storage.tick(clock_get()) {
             dirty = true;
         }
         let now = time.now();
@@ -293,12 +283,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                     Some((restart, deadline)) => {
                         power_clock(restart, deadline, clock_get(), now, &time.zone)
                     }
-                    None if let Some((id, text)) = &notice => {
-                        if notice_until.is_none() {
-                            shown = Some(*id);
-                        }
-                        text.clone()
-                    }
+                    None if let Some(text) = storage.draw() => text.to_string(),
                     None => clock(&time.user, now, &time.zone),
                 },
             )
@@ -321,22 +306,29 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
             w.arm(port, 1)?;
             armed = true;
         }
-        let deadline = deadline_after(if countdown.is_some() || notice_until.is_some() {
+        let deadline = deadline_after(if countdown.is_some() || storage.timed() {
             SECOND
         } else {
             (60 - now.rem_euclid(60)) as u64 * SECOND
         });
         match port_wait(port, deadline) {
             Ok(p) if p.key == NOTICE_KEY => {
-                let mut bytes = [0; 64];
+                let mut bytes = [0; crate::storage::READ_MAX];
                 let mut info = sumi_rt::MsgInfo::default();
                 sumi_rt::channel_read(startup, &mut bytes, &mut [], &mut info)
                     .map_err(from_error)?;
-                let note = sumi_proto::screen::Notice::decode(&bytes[..info.bytes as usize])?;
-                countdown = (note.kind == sumi_proto::screen::NOTICE_SCHEDULED).then_some((
-                    note.action == sumi_proto::power::ACTION_REBOOT,
-                    note.deadline_ns,
-                ));
+                let b = bytes.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?;
+                match crate::storage::from_session(b)? {
+                    crate::storage::FromSession::Power {
+                        kind,
+                        action,
+                        deadline_ns,
+                    } => {
+                        countdown = (kind == sumi_proto::screen::NOTICE_SCHEDULED)
+                            .then_some((action == sumi_proto::power::ACTION_REBOOT, deadline_ns));
+                    }
+                    crate::storage::FromSession::Storage(item) => storage.offer(item),
+                }
                 dirty = true;
                 watch(port)?;
             }

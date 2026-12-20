@@ -24,3 +24,9 @@ blake3 = { version = "=1.8.7", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+
+[features]
+# Run the shipping writer in unit tests by default. Use --no-default-features
+# for legacy unit fixtures. Linked libraries always use revision 6.
+default = ["stage6-fixtures"]
+stage6-fixtures = []

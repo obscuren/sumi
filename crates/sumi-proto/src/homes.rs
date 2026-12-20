@@ -16,6 +16,19 @@
 //!
 //! Both are answered by a bare status header. A name is one path component of at most
 //! [`NAME_MAX`] bytes (an account's name: no `/`), else [`BAD_MESSAGE`].
+//!
+//! Three bare requests are taken only on `accountd`'s own storage connection (the root of its
+//! volume `service/accountd`, which `init` hands it as its start handle `storage`): holding
+//! that connection is the authority (N10), and `kurafsd` answers them on no other connection.
+//! - [`RECONCILE`]: finishes pending home removals (a bare status).
+//! - [`INSTALL_STATE`] (KuraFS 6M-3): the pool's installation state, answered by
+//!   [`InstallState`]: whether the installation is an explicitly initialized fresh one waiting
+//!   for its first administrator, one with provisioning not yet marked complete, or one
+//!   provisioned, and whether the pool is open for writing.
+//! - [`PROVISION`] (KuraFS 6M-3): marks provisioning complete in the installation record,
+//!   committing first what is outstanding (the completion evidence; for a fresh installation
+//!   the same record change ends the fresh state), durable in both copies before the answer
+//!   (a bare status: `OK` also when it was marked already).
 
 use crate::accounts::NAME_LEN_MAX;
 use crate::header::{Body, Header, Reader, Writer, codec};
@@ -27,6 +40,11 @@ pub const MAKE_HOME: u32 = 0x1000;
 pub const REMOVE_HOME: u32 = 0x1001;
 /// Bare request on accountd's private storage root only.
 pub const RECONCILE: u32 = 0x1002;
+/// Bare request on accountd's private storage root only, answered by [`InstallState`]
+/// (KuraFS 6M-3).
+pub const INSTALL_STATE: u32 = 0x1003;
+/// Bare request on accountd's private storage root only (a bare status; KuraFS 6M-3).
+pub const PROVISION: u32 = 0x1004;
 
 /// The longest name: an account's.
 pub const NAME_MAX: usize = NAME_LEN_MAX;
@@ -112,3 +130,67 @@ impl<'a> Body<'a> for RemoveHome<'a> {
 }
 
 codec!(RemoveHome<'a>);
+
+/// The pool's installation state (KuraFS 6M-3), from its installation record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installation {
+    /// An explicitly initialized fresh installation, waiting for its first administrator.
+    Fresh,
+    /// Not fresh, and provisioning is not marked complete: a pool made before 6M-3, or one
+    /// whose making was cut before the mark.
+    Unprovisioned,
+    /// Provisioning is complete (the record holds its boundary).
+    Provisioned,
+}
+
+impl Installation {
+    fn byte(self) -> u8 {
+        match self {
+            Installation::Fresh => 1,
+            Installation::Unprovisioned => 2,
+            Installation::Provisioned => 3,
+        }
+    }
+
+    fn from_byte(b: u8) -> Result<Self, Status> {
+        match b {
+            1 => Ok(Installation::Fresh),
+            2 => Ok(Installation::Unprovisioned),
+            3 => Ok(Installation::Provisioned),
+            _ => Err(BAD_MESSAGE),
+        }
+    }
+}
+
+/// The answer to [`INSTALL_STATE`]: the installation state and whether the pool is open for
+/// writing (a read-only pool cannot be provisioned).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallState {
+    pub installation: Installation,
+    pub writable: bool,
+}
+
+impl InstallState {
+    /// The whole reply's length.
+    pub const LEN: usize = crate::HEADER_LEN + 2;
+}
+
+impl<'a> Body<'a> for InstallState {
+    const ORDINAL: u32 = INSTALL_STATE;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u8(self.installation.byte())?;
+        w.bool(self.writable)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let installation = Installation::from_byte(r.u8()?)?;
+        let writable = r.bool()?;
+        Ok(InstallState {
+            installation,
+            writable,
+        })
+    }
+}
+
+codec!(InstallState);

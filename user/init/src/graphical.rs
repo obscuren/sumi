@@ -21,7 +21,20 @@ pub(super) struct Startup<H> {
     started: bool,
     splash: bool,
     total: u16,
-    complete: alloc::collections::BTreeSet<usize>,
+    /// The first stage's direct services, by name (`total` of them), and those started at
+    /// least once: by name, as one group's indices are not another's (the held `kurafsd` is
+    /// index 0 of its own group, as `devd` is of the first; KuraFS 6J-5b), and the second
+    /// stage's services are not counted.
+    expected: alloc::collections::BTreeSet<String>,
+    complete: alloc::collections::BTreeSet<String>,
+    /// The boot latch (KuraFS 6L-2b, `sumi_proto::storage::latch`): made once at boot and
+    /// kept for the whole boot, never closed; each normal start of the storage service gets
+    /// a duplicate (`sumi_supervise::latch`). `None` if it could not be made: `kurafsd` then
+    /// starts no trial and serves the default.
+    pub latch: Option<Handle>,
+    /// Whether a writable duplicate of the latch was lent this boot: only the first start
+    /// gets one (`sumi_supervise::latch::latch_rights`).
+    latch_lent_writable: bool,
 }
 
 impl<H: Hooks> Startup<H> {
@@ -42,9 +55,12 @@ impl<H: Hooks> Startup<H> {
                 }
             }
         }
+        let expected: alloc::collections::BTreeSet<String> =
+            nodes.iter().map(|n| n.name.clone()).collect();
         Self {
             splash: splash && mode == Some(Desktop::Boot),
-            total: u16::try_from(nodes.len()).unwrap_or(0),
+            total: u16::try_from(expected.len()).unwrap_or(0),
+            expected,
             complete: Default::default(),
             inner,
             mode,
@@ -53,6 +69,36 @@ impl<H: Hooks> Startup<H> {
             login: None,
             group,
             started: false,
+            latch: None,
+            latch_lent_writable: false,
+        }
+    }
+
+    /// The boot latch's duplicate for `node`'s start, if it gets one
+    /// (`sumi_supervise::latch::gets_latch`): writable for the boot's first start while the
+    /// latch holds nothing, read-only for every later start, once it holds anything, or if it
+    /// cannot be read. A failed duplicate is logged and the start goes on without it
+    /// (`kurafsd` then starts no trial).
+    fn latch_for(&mut self, ctx: &Ctx, node: &Node) -> Option<(&'static str, Handle)> {
+        use sumi_proto::storage::latch::{BOOT_LATCH, LATCH_LEN};
+        let latch = self.latch?;
+        if !sumi_supervise::latch::gets_latch(node) {
+            return None;
+        }
+        let mut bytes = [0u8; LATCH_LEN];
+        let read = sumi_rt::vmo_read(latch, 0, &mut bytes)
+            .ok()
+            .map(|()| &bytes);
+        let rights = sumi_supervise::latch::latch_rights(read, self.latch_lent_writable);
+        match sumi_rt::handle_duplicate(latch, rights) {
+            Ok(h) => {
+                self.latch_lent_writable |= rights & sumi_rt::rights::WRITE != 0;
+                Some((BOOT_LATCH, h))
+            }
+            Err(e) => {
+                ctx.log(format_args!("boot latch not lent to {}: {e:?}", node.name));
+                None
+            }
         }
     }
 
@@ -110,7 +156,7 @@ impl<H: Hooks> Startup<H> {
                     "/tmp",
                     "/etc",
                     "/home",
-                    "/svc/accounts",
+                    sumi_config::ACCOUNTS_NODE,
                     "/svc/privilege",
                     "/admin/window/admission",
                     "/admin/display/consent",
@@ -192,6 +238,7 @@ impl<H: Hooks> Hooks for Startup<H> {
         node: &Node,
     ) -> Result<Vec<(&'static str, Handle)>, StartError> {
         let mut extra = self.inner.before_start(ctx, i, node)?;
+        extra.extend(self.latch_for(ctx, node));
         if self.group.is_some()
             && node.name == "logind"
             && node.program.as_deref() == Some("/sys/services/logind")
@@ -232,9 +279,12 @@ impl<H: Hooks> Hooks for Startup<H> {
     }
     fn started(&mut self, ctx: &Ctx, i: usize, node: &Node) {
         if self.splash
-            // The second supervisor reuses indices and has its own service list.
-            && node.program.as_deref().is_some_and(|p| p.starts_with("/boot/"))
-            && self.complete.insert(i)
+            && node
+                .program
+                .as_deref()
+                .is_some_and(|p| p.starts_with("/boot/"))
+            && self.expected.contains(&node.name)
+            && self.complete.insert(node.name.clone())
             && let Some(h) = self.waiting
         {
             // Bounded, best-effort progress. Count each direct service

@@ -95,8 +95,9 @@ mod store {
             fs: &mut Fs<D>,
             v: &Version,
             node: Node,
+            utc: u64,
         ) -> Result<Handle, Status> {
-            self.get_with(fs, v, node, VMO_FROZEN_RIGHTS)
+            self.get_with(fs, v, node, VMO_FROZEN_RIGHTS, utc)
         }
 
         /// [`VersionStore::get`], the duplicate with `rights`.
@@ -106,6 +107,7 @@ mod store {
             v: &Version,
             node: Node,
             rights: u32,
+            utc: u64,
         ) -> Result<Handle, Status> {
             if let Some(&held) = self.held.get(&v.key) {
                 return handle_duplicate(held, rights).map_err(from_error);
@@ -113,12 +115,12 @@ mod store {
             if self.held.full(v.budget) {
                 return Err(NO_SPACE);
             }
-            let made = match self.make(fs, v, node) {
+            let made = match self.make(fs, v, node, utc) {
                 // What it lets go frees frames only if no program maps it: tried once more.
                 Err(NO_SPACE) if v.budget == Budget::Shared => match self.held.evict_shared() {
                     Some(old) => {
                         let _ = handle_close(old);
-                        self.make(fs, v, node)
+                        self.make(fs, v, node, utc)
                     }
                     None => Err(NO_SPACE),
                 },
@@ -138,6 +140,7 @@ mod store {
             fs: &mut Fs<D>,
             v: &Version,
             node: Node,
+            utc: u64,
         ) -> Result<Handle, Status> {
             let quota = match v.budget {
                 Budget::Sys => self.sys,
@@ -148,7 +151,7 @@ mod store {
                 Error::NoMemory => NO_SPACE,
                 e => from_error(e),
             })?;
-            let frozen = fill(fs, node, vmo, v.size)
+            let frozen = fill(fs, node, vmo, v.size, utc)
                 .and_then(|()| vmo_freeze(self.code, vmo).map_err(from_error));
             let _ = handle_close(vmo);
             frozen
@@ -156,11 +159,18 @@ mod store {
     }
 
     /// Writes the `size` bytes of the file `node` into `vmo` from its start, in pieces of at
-    /// most `READ_MAX`; what lies after them stays the zeros the object was born with.
-    pub fn fill<D: Disk>(fs: &mut Fs<D>, node: Node, vmo: Handle, size: u64) -> Result<(), Status> {
+    /// most `READ_MAX`; what lies after them stays the zeros the object was born with. A
+    /// verification the reads complete is dated `utc`, validated wall time (zero: unknown).
+    pub fn fill<D: Disk>(
+        fs: &mut Fs<D>,
+        node: Node,
+        vmo: Handle,
+        size: u64,
+        utc: u64,
+    ) -> Result<(), Status> {
         let mut at = 0;
         while at < size {
-            let piece = fs.read(node, at, READ_MAX)?;
+            let piece = fs.read_at_time(node, at, READ_MAX, utc)?;
             if piece.is_empty() {
                 break;
             }

@@ -344,6 +344,8 @@ impl Driver {
             if self.watches.take() {
                 self.invalidate_programs();
             }
+            // The storage alert worker's events (6I-11c).
+            self.kura_step();
             if packet.kind == sumi_abi::PACKET_USER {
                 continue;
             }

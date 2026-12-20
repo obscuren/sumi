@@ -457,7 +457,8 @@ fn every_message_has_its_ordinal() {
         one(&|b| Info {
             sectors: 1,
             sector_size: 512,
-            read_only: false
+            read_only: false,
+            generation: 0,
         }
         .encode(b)),
         block::GET_INFO
@@ -762,6 +763,8 @@ fn read_dir_cursor_is_u64() {
 fn cross_device_is_its_own_status() {
     assert_eq!(crate::CROSS_DEVICE, -112);
     assert_eq!(crate::HAS_HISTORY, -113);
+    assert_eq!(crate::DAMAGED, -114);
+    assert_eq!(crate::INCOMPATIBLE, -115);
     let others = [
         crate::OK,
         crate::NOT_FOUND,
@@ -777,11 +780,14 @@ fn cross_device_is_its_own_status() {
         crate::NOT_EMPTY,
         crate::CANCELLED,
     ];
-    assert!(
-        others
-            .iter()
-            .all(|&s| s != crate::CROSS_DEVICE && s != crate::HAS_HISTORY)
-    );
+    let own = [
+        crate::CROSS_DEVICE,
+        crate::HAS_HISTORY,
+        crate::DAMAGED,
+        crate::INCOMPATIBLE,
+    ];
+    assert!(others.iter().all(|s| !own.contains(s)));
+    assert!(own.iter().enumerate().all(|(i, s)| !own[..i].contains(s)));
     assert_eq!(dir::CREATE_MODE_BITS, 0o777);
 }
 
@@ -1366,7 +1372,8 @@ fn block_messages() {
         Info {
             sectors: 8192,
             sector_size: 512,
-            read_only: true
+            read_only: true,
+            generation: u64::MAX - 3,
         }
     );
     check_message!(42, AttachVmo, AttachVmo);
@@ -1400,13 +1407,19 @@ fn block_messages() {
         sectors: 1,
         sector_size: 512,
         read_only: true,
+        generation: 9,
     }
     .encode(&mut buf)
     .expect("ok");
     let mut two = buf[..n].to_vec();
-    let last = two.len() - 1;
-    two[last] = 2;
+    // The boolean is the byte before the generation's eight.
+    let flag = two.len() - 9;
+    two[flag] = 2;
     assert_eq!(Info::decode(&two), Err(BAD_MESSAGE));
+    // KuraFS 6K-1: the reply carries the generation; one without it (the old length) does
+    // not decode.
+    assert_eq!(Info::decode(&buf[..n - 8]), Err(BAD_MESSAGE));
+    assert_eq!(Info::decode(&buf[..n]).map(|i| i.generation), Ok(9));
 }
 
 fn device_info_pci() -> DeviceInfo {
@@ -3651,7 +3664,11 @@ fn sessions_messages() {
         uid: 1000,
         session: 1,
     };
-    let unbound = SessionReply { console: 6, ticket: [0; 16], ..good };
+    let unbound = SessionReply {
+        console: 6,
+        ticket: [0; 16],
+        ..good
+    };
     assert_eq!(unbound.encode(&mut buf), Err(BAD_MESSAGE));
     for console in [0u8, 7, 12, 255] {
         let bad = SessionReply { console, ..good };
@@ -3717,6 +3734,127 @@ fn end_sessions_of_uid_round_trips() {
     let n = SessionsOfUid { uid: 1003 }.encode(&mut buf).unwrap();
     assert!(EndSessionsOfUid::decode(&buf[..n]).is_err());
     assert_ne!(END_SESSIONS_OF_UID, SESSIONS_OF_UID);
+}
+
+/// The installation state on `accountd`'s storage connection (KuraFS 6M-3): the ordinals
+/// follow `RECONCILE`, every state round-trips both ways with the reply's fixed length, and
+/// any other state byte, a non-boolean or a trailing byte is refused.
+#[test]
+fn install_state_round_trips() {
+    use crate::homes::{INSTALL_STATE, InstallState, Installation, PROVISION, RECONCILE};
+    assert_eq!(
+        (RECONCILE, INSTALL_STATE, PROVISION),
+        (0x1002, 0x1003, 0x1004)
+    );
+    let mut seed = 930;
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    for installation in [
+        Installation::Fresh,
+        Installation::Unprovisioned,
+        Installation::Provisioned,
+    ] {
+        for writable in [false, true] {
+            let m = InstallState {
+                installation,
+                writable,
+            };
+            check_message!(seed, InstallState, m);
+            seed += 1;
+            assert_eq!(m.encode(&mut buf), Ok(InstallState::LEN));
+        }
+    }
+    let n = InstallState {
+        installation: Installation::Fresh,
+        writable: true,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(&buf[HEADER_LEN..n], &[1, 1]);
+    for (at, value) in [(HEADER_LEN, 0), (HEADER_LEN, 4), (HEADER_LEN + 1, 2)] {
+        let mut bad = buf[..n].to_vec();
+        bad[at] = value;
+        assert_eq!(InstallState::decode(&bad), Err(BAD_MESSAGE), "{at} {value}");
+    }
+    let mut long = buf[..n].to_vec();
+    long.push(0);
+    assert!(InstallState::decode(&long).is_err());
+    assert!(InstallState::decode(&buf[..n - 1]).is_err());
+}
+
+/// KuraFS 6M-3b's setup connection: `SETUP_STATE` and its three answers and
+/// `CREATE_FIRST_ADMIN` round-trip; another state byte, a trailing byte, a long name or
+/// password is refused both ways, and `Debug` never shows the password.
+#[test]
+fn setup_round_trips() {
+    use crate::accounts::{
+        CREATE_FIRST_ADMIN, CreateFirstAdmin, NAME_LEN_MAX, PASSWORD_MAX, SET_PASSWORD,
+        SETUP_STATE, Setup, SetupReply, SetupState,
+    };
+    assert_eq!(
+        (SET_PASSWORD, SETUP_STATE, CREATE_FIRST_ADMIN),
+        (0xB23, 0xB30, 0xB31)
+    );
+    check_message!(940, SetupState, SetupState);
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    for (seed, setup) in [
+        (941, Setup::Needed),
+        (942, Setup::Creating),
+        (943, Setup::Established),
+    ] {
+        check_message!(seed, SetupReply, SetupReply { setup });
+    }
+    let n = SetupReply {
+        setup: Setup::Needed,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!((n, buf[HEADER_LEN]), (HEADER_LEN + 1, 1));
+    for value in [0, 4] {
+        let mut bad = buf[..n].to_vec();
+        bad[HEADER_LEN] = value;
+        assert_eq!(SetupReply::decode(&bad), Err(BAD_MESSAGE), "{value}");
+    }
+    let mut long = buf[..n].to_vec();
+    long.push(0);
+    assert!(SetupReply::decode(&long).is_err());
+    let m = CreateFirstAdmin {
+        name: "carol",
+        full_name: "Carol Example",
+        password: b"a secret",
+    };
+    check_message!(944, CreateFirstAdmin, m);
+    assert!(!format!("{m:?}").contains("secret"));
+    let too_long = [0u8; PASSWORD_MAX + 1];
+    let name = "n".repeat(NAME_LEN_MAX + 1);
+    for bad in [
+        CreateFirstAdmin {
+            password: &too_long,
+            ..m
+        },
+        CreateFirstAdmin { name: &name, ..m },
+    ] {
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE));
+    }
+    // The decoder refuses them too: the longest fields encoded, then one byte more in each
+    // (its length bumped to match).
+    let longest_name = "n".repeat(NAME_LEN_MAX);
+    let longest = [7u8; PASSWORD_MAX];
+    let edge = CreateFirstAdmin {
+        name: &longest_name,
+        full_name: "",
+        password: &longest,
+    };
+    let n = edge.encode(&mut buf).unwrap();
+    assert_eq!(CreateFirstAdmin::decode(&buf[..n]), Ok(edge));
+    let mut long_name = buf[..n].to_vec();
+    long_name[HEADER_LEN] += 1;
+    long_name.insert(HEADER_LEN + 1, b'n');
+    assert_eq!(CreateFirstAdmin::decode(&long_name), Err(BAD_MESSAGE));
+    let at = HEADER_LEN + 1 + NAME_LEN_MAX + 1;
+    let mut long_password = buf[..n].to_vec();
+    long_password[at..at + 4].copy_from_slice(&(PASSWORD_MAX as u32 + 1).to_le_bytes());
+    long_password.push(7);
+    assert_eq!(CreateFirstAdmin::decode(&long_password), Err(BAD_MESSAGE));
 }
 
 /// The homes protocol (phase 7.6 spec §5.2, `/admin/homes`): both messages round-trip with

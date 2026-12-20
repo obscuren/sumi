@@ -452,14 +452,22 @@ fn sys_tree() -> Result<(), String> {
     // Phase 7.7 Task 6: the image holds the C library, so `/sys/etc` also has the file musl's
     // run-time linker reads its search path from, and `/sys/lib` the library under its two
     // names, which are one file. Phase 10 stage 4, Task 8 (R93): and the second stage of the
-    // service configuration, `services.conf`.
+    // service configuration, `services.conf`. KuraFS 6L-3b: and the system manifest, `system`,
+    // which names this architecture (the engine checks the rest).
     let arch = std::env::consts::ARCH;
     let config = format!("ld-musl-{arch}.path");
     let config_path = format!("/sys/etc/{config}");
     let linker_name = format!("ld-musl-{arch}.so.1");
     let linker_path = format!("/sys/lib/{linker_name}");
-    if names("/sys/etc")? != ["image", config.as_str(), "services.conf"] {
+    if names("/sys/etc")? != ["image", config.as_str(), "services.conf", "system"] {
         return Err(format!("/sys/etc lists {:?}", names("/sys/etc")?));
+    }
+    let manifest = ok(
+        fs::read_to_string("/sys/etc/system"),
+        "read /sys/etc/system",
+    )?;
+    if !manifest.starts_with(&format!("sumi system manifest 1\narch {arch}\n")) {
+        return Err(format!("/sys/etc/system holds {manifest:?}"));
     }
     let path = ok(fs::read_to_string(&config_path), &config_path)?;
     if path != "/sys/lib\n/usr/local/lib\n/usr/lib\n" {

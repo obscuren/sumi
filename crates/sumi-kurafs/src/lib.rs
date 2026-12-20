@@ -9,7 +9,7 @@
 //!   a pool's blocks, and are **not a stable API** (R28): they change with the format, and only
 //!   [`Pool`] and the types it takes and gives are the engine's interface.
 //! - `chunks`, `alloc.rs` (`allocator`), `store`: the block store: the chunk map, allocation
-//!   with a freeing margin, metadata written twice, reads that verify and repair.
+//!   with a freeing margin, duplicated metadata, verified reads and deferred repair.
 //! - `btree`: the copy-on-write B-tree every tree of the pool is.
 //! - `pool`, `volume`, `object`, `dir`, `data`: commits and the ring of kept roots, volumes,
 //!   objects, directories and file data.
@@ -43,6 +43,8 @@ pub mod sim;
 // crate.
 #[path = "alloc.rs"]
 mod allocator;
+/// The metadata blocks every changing call reserves until the next commit (pool.rs "Space").
+pub use allocator::RESERVE_PER_OP;
 mod btree;
 mod check;
 mod chunks;
@@ -56,11 +58,18 @@ pub use identity::{history_cookie, version_cursor, version_identity};
 mod owners;
 mod removal;
 pub use removal::PendingHome;
+pub mod health;
+pub mod integrity;
 mod pool;
+pub mod protection;
 pub mod purge;
 pub mod quota;
 pub mod recovery;
+mod repair;
+pub mod scan;
+pub use repair::{RepairProgress, RepairStatus, RepairSubject, RepairWorker};
 mod ring;
+pub mod scrub;
 mod snapshot;
 mod space;
 mod store;
@@ -69,17 +78,31 @@ mod volume;
 #[cfg(test)]
 mod tests;
 
-pub use check::{CheckReport, DamagedItem};
+pub use check::{CheckReport, CheckSteps, DamagedItem, FileRange, ReplicaFinding};
+pub use data::{DamagedUnit, Salvage};
 pub use dir::{DirEntry, DirPage};
 pub use disk::{Disk, DiskError, Partition};
 pub use format::history::{Guid, Kind as SnapshotKind};
+pub use format::install::{InstallRecord, TrialState};
+pub use format::system::{SystemArch, SystemManifest};
 pub use object::Stat;
-pub use pool::{FormatOptions, Pool, RootInfo, Usage};
-pub use snapshot::timing::{Audit, Cadence, Reason};
+pub use pool::{
+    CHANGE_NODES, ChangeCount, Compatibility, FormatOptions, Incompatibility, Maintenance,
+    NAMED_SYSTEM, Pool, REWIND_ACTION, REWIND_WARNING, RewindError, RewindIneligible,
+    RewindPreview, RewindRefusal, RewindTarget, RewindTargets, RewindToken, Room, RootId, RootInfo,
+    STAGED_SYSTEM_PREFIX, ServedSystem, StartedTrial, SystemEntry, SystemError, SystemRole,
+    TrialChoice, TrialEffect, TrialError, TrialMark, TrialRefusal, Usage, VolumeChange,
+    VolumeEffect, confirm_rewind, preview_rewind, read_install_record, rewind_targets,
+    staged_system_name, staged_system_uuid,
+};
+pub use snapshot::timing::{
+    Audit, Cadence, HealthDisposition, LiveHealth, NoticeFile, ReadOnlyWarning, Reason,
+};
 pub use snapshot::{
     CleanEntry, CleanPlan, Edit, HoldToken, Outcome, Removal, Retention, SavedSet, SnapshotId,
     SnapshotInfo, SnapshotReader, SnapshotRequest,
 };
+pub use store::ReplicaFault;
 pub use volume::VolumeInfo;
 
 /// The size of a block, the unit the pool is laid out and checksummed in.
@@ -155,8 +178,8 @@ pub enum DamageKind {
     Decode,
     /// The tree it belongs to is shaped wrongly (too deep, keys out of order, ...).
     Tree,
-    /// Every copy failed with a disk error (the disk could not read it); not corruption (R9).
-    /// The check reports it; a read answers `Error::Disk`.
+    /// A physical read failed. For a whole unit, every copy failed to read
+    /// (R9). The caller receives `Error::Disk` when no copy could be read.
     Unreadable,
 }
 
@@ -195,6 +218,41 @@ pub enum OpenError {
     NoSuchRoot,
     Damaged(Damage),
     Disk(DiskError),
+    /// A revision 6 pool whose slots lack pool feature bit 1: it predates the
+    /// installation record (stage 6L-1, owner ruling Q10) and must be
+    /// recreated. Refused in every mode; nothing reads past the ring and
+    /// nothing is written. No tool upgrades or recreates it on its own.
+    PredatesInstallRecord,
+    /// A writable rewind to a root older than provisioning completion, which
+    /// the installation record forbids (owner ruling Q13), or to a root that
+    /// does not hold the record's default system as a committed sealed
+    /// volume (stage 6L-2), or any writable rewind of a fresh installation
+    /// that has no first administrator yet (6M-3). Nothing written.
+    Ineligible,
+}
+
+impl core::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            OpenError::NotKura => f.write_str("no Kura label"),
+            OpenError::Unsupported => {
+                f.write_str("a KuraFS revision or feature this build does not know")
+            }
+            OpenError::NoSuchRoot => f.write_str("no commit slot names a readable root"),
+            OpenError::Damaged(d) => write!(f, "damaged at block {}: {:?}", d.addr, d.what),
+            OpenError::Disk(e) => write!(f, "disk error: {e:?}"),
+            OpenError::PredatesInstallRecord => f.write_str(
+                "the pool predates the installation record (KuraFS 6L-1, pool feature bit 1) \
+                 and must be recreated; it is left untouched, and no tool upgrades or \
+                 recreates it on its own",
+            ),
+            OpenError::Ineligible => f.write_str(
+                "the root is older than provisioning completion, or lacks the default system \
+                 volume, or the installation has no first administrator yet, and cannot be \
+                 rewound to",
+            ),
+        }
+    }
 }
 
 /// Something the pool did by itself that its owner may want to log.
@@ -215,7 +273,9 @@ pub enum Event {
     SpaceHeld { chunk: u64 },
     /// A released extent of a service volume came due, but its zero write or the flush after it
     /// failed: it stays pending with its wipe flag (never freed unzeroed) and is tried again at
-    /// the next commit or open (R26). `addr` is its first logical block.
+    /// the next commit or open (R26). A permanent quarantine also blocks
+    /// the wipe and raises this event once per extent per mount.
+    /// `addr` is its first logical block.
     WipeFailed { addr: u64 },
     /// Shortening the keep did not go through: after the writes that are durable, a root below
     /// the floor still counts, because a picked copy refused its write (the zeros, or the newest

@@ -1,0 +1,36 @@
+[package]
+name = "rescue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The recovery menu program (KuraFS 6J-7; owner rulings Q2 and Q3; invariant K-R5), started by
+# `rescued` as `rescue <cause> <access>`: `sumi_rescue::Menu` for the cause and access, each
+# action enabled or disabled with its reason, the public pool state on a worker over the rescue
+# pool's tree connections (inspection, check and the read-only rewind preview wait for
+# `sumi_rescue::ADMIN_READS`), and the recovery shell through `rescued`
+# (`sumi_rescue::MENU_EXIT_SHELL`). The screens, keys and jobs are host-tested.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "rescue"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rescue = { path = "../../crates/sumi-rescue" }
+
+# The namespace and the calls: only on Sumi (the menu and its jobs are host-tested).
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-config = { path = "../../crates/sumi-config" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

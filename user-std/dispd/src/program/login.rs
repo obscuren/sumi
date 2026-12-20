@@ -55,7 +55,8 @@ impl Display {
                 if m.kind == Kind::Accepted && self.countdown.is_some() {
                     self.send_countdown();
                 }
-                let ready = m.kind == Kind::Ready;
+                // KuraFS 6M-3b-2: `Setup` is the login service ready too, with no login yet.
+                let ready = matches!(m.kind, Kind::Ready | Kind::Setup);
                 match self.state.login_reply(m) {
                     Ok(true) if ready => self.state.login_service_ready(clock_get()),
                     Ok(_) => (),

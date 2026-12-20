@@ -51,3 +51,6 @@ sumi-kurafs = { path = "../crates/sumi-kurafs" }
 # The budget of `sys`'s versions (phase 10 stage 4, Task 6; R88): a build's `/sys` must fit what
 # `kurafsd` keeps of it.
 sumi-kurafs-serve = { path = "../crates/sumi-kurafs-serve" }
+# Trusted installation media (KuraFS 6M-1): the manifest of a build's `sys` and the pin its boot
+# module carries, made on the Mac with the code the rescue system checks media with.
+sumi-install = { path = "../crates/sumi-install" }

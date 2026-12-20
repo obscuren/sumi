@@ -159,6 +159,7 @@ name = "checker"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-install",
  "sumi-proto",
  "sumi-rt",
 ]
@@ -380,12 +381,18 @@ name = "kurafsd"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-accounts",
+ "sumi-config",
+ "sumi-fat",
  "sumi-kurafs",
  "sumi-kurafs-serve",
  "sumi-ns",
+ "sumi-policy",
  "sumi-proto",
  "sumi-ramfs",
+ "sumi-rescue",
  "sumi-rt",
+ "sumi-tz",
 ]
 
 [[package]]
@@ -577,6 +584,27 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "rescue"
+version = "0.1.0"
+dependencies = [
+ "sumi-config",
+ "sumi-proto",
+ "sumi-rescue",
+ "sumi-rt",
+]
+
+[[package]]
+name = "rescued"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-config",
+ "sumi-proto",
+ "sumi-rescue",
+ "sumi-rt",
+]
 
 [[package]]
 name = "scopeguard"
@@ -776,6 +804,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-fat"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-fbcon"
 version = "0.1.0"
 dependencies = [
@@ -823,6 +855,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-install"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
 name = "sumi-kurafs"
 version = "0.1.0"
 dependencies = [
@@ -833,8 +872,10 @@ dependencies = [
 name = "sumi-kurafs-serve"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "sumi-abi",
  "sumi-accounts",
+ "sumi-fat",
  "sumi-kurafs",
  "sumi-proto",
  "sumi-ramfs",
@@ -890,6 +931,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-rescue"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-rt"
 version = "0.1.0"
 dependencies = [
@@ -926,7 +971,10 @@ version = "0.1.0"
 name = "sumi-supervise"
 version = "0.1.0"
 dependencies = [
+ "sumi-abi",
  "sumi-config",
+ "sumi-proto",
+ "sumi-rescue",
 ]
 
 [[package]]
@@ -1063,6 +1111,7 @@ dependencies = [
  "sumi-config",
  "sumi-proto",
  "sumi-recovery",
+ "sumi-rescue",
  "sumi-rt",
  "sumi-term",
  "sumi-tz",

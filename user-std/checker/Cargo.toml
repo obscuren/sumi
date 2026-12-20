@@ -7,7 +7,8 @@ publish = false
 
 # The login and fude boots' eyes in the sessions (plan 7d Task 4): it logs each new line of the
 # out files in /tmp (`sessiontest`'s as they are, others as `<file>: <line>`, plan 7e), and on
-# `logcheck` reads /svc/log for records of the sessions.
+# `logcheck` reads /svc/log for records of the sessions. At start it reads the boot module's
+# installation pin with `sumi-install`'s strict reader (KuraFS 6M-1b).
 
 [[bin]]
 name = "checker"
@@ -17,5 +18,6 @@ bench = false
 
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-install = { path = "../../crates/sumi-install" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

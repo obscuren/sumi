@@ -18,6 +18,15 @@
 //!   the job's modes for the echo; Ctrl+C arrives as an event (`keys_as_events`, which a job
 //!   starts with). The screen is marked `login` (invariant D8) only while it runs. Ctrl+D on an
 //!   empty line ends the job's input: `logind` hangs up, and the console asks again.
+//! - **The first administrator** (KuraFS 6M-3b-2, invariant K-R7): before the dialogue, each
+//!   console asks `accountd`'s setup node (`/admin/accounts/setup`, `SETUP_STATE`). While a
+//!   fresh installation has no administrator, the console runs [`logind::setup`] instead: the
+//!   name, the full name, the password twice and `yes`, then `CREATE_FIRST_ADMIN`, answered
+//!   only once the account is saved and provisioning marked. Once any console learns the
+//!   installation has its accounts (`Established`, or a refused open of the node: a view
+//!   without it), `logind` keeps that for the boot and every console's dialogue is the login
+//!   one. The graphical greeter is told `Setup` instead of `Ready` meanwhile: it points to
+//!   console 1 and takes no login, until `Ready` follows.
 //! - **A session** ([`session`]): an app of its own, made in a console slot of `logind`'s job
 //!   that holds its start reserved, a fifth of what `logind` does not keep for itself
 //!   ([`logind::budget`]); its probe names its app first,
@@ -42,7 +51,8 @@
 //!   removal, so `NOT_FOUND`. A session counted after that request starts its shell later
 //!   and is looked up after it too. No answer (`accountd` gone) ends nothing.
 //!
-//! Logs: `session 1 is app 24`, `test logged in on 2 (session 1)` and `session 1 ended`
+//! Logs: `first administrator created on console 1` (no name: nothing typed is logged),
+//! `session 1 is app 24`, `test logged in on 2 (session 1)` and `session 1 ended`
 //! (`LOG_INFO`: `LOG_OK` is the kernel's own); `login incorrect for test on 2` and `too many
 //! sessions for test on 2` (`LOG_WARN`; a name with no account is `unknown user`: a password
 //! typed at the name prompt is never logged, ruling T4-I1, so a refusal waits for a
@@ -75,7 +85,10 @@ mod program {
         SessionReply, SessionsCount, SessionsOfUid,
     };
     use sumi_proto::term::{ATTACH_CONSOLE, AttachConsole, RETICKET, Reticket};
-    use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, kind};
+    use sumi_proto::{
+        BAD_MESSAGE, BUSY, EXISTS, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error,
+        kind,
+    };
     use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
     use sumi_rt::supervise::StatusName;
     use sumi_rt::{
@@ -85,8 +98,12 @@ mod program {
     };
 
     use logind::dialogue::Verdict;
+    use logind::setup::Outcome;
     use sumi_accounts::Zeroizing;
-    use sumi_proto::accounts::{LookupName, LookupUid, UserReply};
+    use sumi_proto::accounts::{
+        CreateFirstAdmin, LookupName, LookupUid, Setup as SetupMode, SetupReply, SetupState,
+        UserReply,
+    };
 
     use crate::console::Console;
 
@@ -102,11 +119,15 @@ mod program {
     const KEY_ACCOUNTS: u64 = 3;
     /// Its lifecycle channel (shutdown spec §6.5).
     const KEY_LIFECYCLE: u64 = 9;
+    /// The setup connection's port key (KuraFS 6M-3b-2).
+    const KEY_SETUP: u64 = 10;
     /// A console's keys: its number times this, plus the kind (below 16).
     pub const KEYS_PER_CONSOLE: u64 = 16;
     const VERIFY_PATH: &str = "/admin/accounts/verify";
     const MARKS_PATH: &str = "/admin/display/marks";
     const ACCOUNTS_PATH: &str = "/svc/accounts";
+    /// `accountd`'s setup node (KuraFS 6M-3b-2): only `logind`'s view keeps it.
+    const SETUP_PATH: &str = "/admin/accounts/setup";
     /// The node `/admin/sessions` is published as.
     const SESSIONS_NODE: &str = "sessions";
 
@@ -163,6 +184,9 @@ mod program {
         conn: Option<Handle>,
         /// Whether the server's `OnOpen` came.
         opened: bool,
+        /// The status of the last `OnOpen` that refused the open (KuraFS 6M-3b-2: a setup
+        /// node the view does not keep is `NOT_FOUND`).
+        refused: Option<Status>,
         txid: u32,
     }
 
@@ -173,6 +197,7 @@ mod program {
                 key,
                 conn: None,
                 opened: false,
+                refused: None,
                 txid: 0,
             }
         }
@@ -238,7 +263,10 @@ mod program {
                             self.opened = true;
                             match OnOpen::decode(&bytes) {
                                 Ok(o) if o.status == OK => continue,
-                                Ok(o) => break Some(format!("{}", StatusName(o.status))),
+                                Ok(o) => {
+                                    self.refused = Some(o.status);
+                                    break Some(format!("{}", StatusName(o.status)));
+                                }
                                 Err(s) => break Some(format!("{}", StatusName(s))),
                             }
                         }
@@ -294,6 +322,18 @@ mod program {
         pub name: Zeroizing<String>,
     }
 
+    /// What `logind` knows of `accountd`'s setup mode (KuraFS 6M-3b-2).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Known {
+        /// Not asked yet, or not answered.
+        Unknown,
+        /// The first administrator is wanted (or being made).
+        Needed,
+        /// The installation has its accounts: never set up again in this boot (`accountd`
+        /// never goes back from `Established`).
+        Established,
+    }
+
     /// The service.
     pub struct Logind {
         pub log: Handle,
@@ -314,6 +354,15 @@ mod program {
         verify: Client,
         marks: Client,
         accounts: Client,
+        /// The setup connection (KuraFS 6M-3b-2), and what it said.
+        setup: Client,
+        pub known: Known,
+        /// The `SETUP_STATE`s not answered, by `txid`: the console's id (0: `logind`'s own,
+        /// for the graphical login).
+        setup_asks: BTreeMap<u32, u64>,
+        /// The `CREATE_FIRST_ADMIN`s not answered, by `txid`: the console's id and the
+        /// dialogue's check number.
+        creates: BTreeMap<u32, (u64, u64)>,
         /// The checks `accountd` has not answered, by `txid`.
         pub checks: BTreeMap<u32, Check>,
         /// The refused checks whose name is being looked up (`LOOKUP_NAME`), by `txid`.
@@ -480,6 +529,101 @@ mod program {
             self.verdict(check, known(verdict, is));
         }
 
+        /// Asks `accountd` the setup state for console `id` (0: `logind`'s own): `false` if
+        /// it cannot be sent (the caller treats that as no answer).
+        pub fn ask_setup(&mut self, id: u64) -> bool {
+            let sent = encode(|b| SetupState.encode(b))
+                .map_err(|s| format!("{}", StatusName(s)))
+                .and_then(|mut b| self.setup.send(self.view, self.port, &mut b));
+            match sent {
+                Ok(txid) => {
+                    self.setup_asks.insert(txid, id);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        /// Asks `accountd` to make the first administrator for console `id`'s dialogue check
+        /// `check`: why not, if it cannot be sent. The request is cleared when dropped (it
+        /// holds the password).
+        pub fn create_admin(
+            &mut self,
+            id: u64,
+            check: u64,
+            request: CreateFirstAdmin<'_>,
+        ) -> Result<(), String> {
+            let mut buf = Zeroizing::new(vec![0u8; 4096]);
+            let n = request
+                .encode(&mut buf)
+                .map_err(|s| format!("{}", StatusName(s)))?;
+            let txid = self.setup.send(self.view, self.port, &mut buf[..n])?;
+            self.creates.insert(txid, (id, check));
+            Ok(())
+        }
+
+        /// `accountd`'s setup mode is `state` (KuraFS 6M-3b-2): `Established` is kept for the
+        /// rest of the boot, and the graphical login is told it may ask for a login now.
+        ///
+        /// The first time it is known, a greeter not yet connected is connected at once (its
+        /// retry was put off while the state was unknown: review of 6M-3b-2, I1). The first
+        /// time it is `Established`, every console still in the setup dialogue is told, so one
+        /// asking a question or waiting goes to the login dialogue (`made elsewhere`).
+        pub fn learned(&mut self, state: SetupMode) {
+            let was = self.known;
+            match state {
+                SetupMode::Established => self.known = Known::Established,
+                SetupMode::Needed | SetupMode::Creating => {
+                    if was == Known::Unknown {
+                        self.known = Known::Needed;
+                    }
+                }
+            }
+            if was == Known::Unknown {
+                self.desktop_setup_known();
+            }
+            if was != Known::Established && self.known == Known::Established {
+                self.desktop_setup_done();
+                self.setup_established_everywhere();
+            }
+        }
+
+        /// The setup connection answered (or is gone: every ask is unanswered, every request
+        /// failed). A view that does not keep the node (`NOT_FOUND` at the open: a
+        /// configuration without the setup mode, which `sumi-config` allows only when
+        /// `accountd` publishes no setup node) is taken as `Established`.
+        fn setup_answered(&mut self) {
+            let (replies, gone) = self.setup.take(self.port, &mut self.buf);
+            for (txid, reply) in replies {
+                if let Some(id) = self.setup_asks.remove(&txid) {
+                    let state = SetupReply::decode(&reply)
+                        .ok()
+                        .filter(|_| status_of(&reply) == OK)
+                        .map(|r| r.setup);
+                    self.setup_state(id, state);
+                } else if let Some((id, check)) = self.creates.remove(&txid) {
+                    let outcome = match status_of(&reply) {
+                        OK => Outcome::Created,
+                        BUSY => Outcome::Busy,
+                        EXISTS => Outcome::Exists,
+                        s if s == from_error(Error::Invalid) => Outcome::Refused,
+                        s => Outcome::Failed(format!("{}", StatusName(s))),
+                    };
+                    self.created(id, check, outcome);
+                }
+            }
+            if let Some(why) = gone {
+                let absent = self.setup.refused.take() == Some(NOT_FOUND);
+                for (_, id) in std::mem::take(&mut self.setup_asks) {
+                    let state = absent.then_some(SetupMode::Established);
+                    self.setup_state(id, state);
+                }
+                for (_, (id, check)) in std::mem::take(&mut self.creates) {
+                    self.created(id, check, Outcome::Failed(format!("{SETUP_PATH}: {why}")));
+                }
+            }
+        }
+
         fn packet(&mut self, packet: &Packet) {
             match packet.key {
                 graphical::KEY_VIEW => self.desktop_view(),
@@ -503,6 +647,7 @@ mod program {
                     }
                 }
                 KEY_ACCOUNTS => self.looked_up(),
+                KEY_SETUP => self.setup_answered(),
                 key => {
                     let id = key / KEYS_PER_CONSOLE;
                     let kind = key % KEYS_PER_CONSOLE;
@@ -748,6 +893,10 @@ mod program {
             verify: Client::new(VERIFY_PATH, KEY_VERIFY),
             marks: Client::new(MARKS_PATH, KEY_MARKS),
             accounts: Client::new(ACCOUNTS_PATH, KEY_ACCOUNTS),
+            setup: Client::new(SETUP_PATH, KEY_SETUP),
+            known: Known::Unknown,
+            setup_asks: BTreeMap::new(),
+            creates: BTreeMap::new(),
             checks: BTreeMap::new(),
             lookups: BTreeMap::new(),
             rechecks: BTreeMap::new(),
@@ -760,6 +909,11 @@ mod program {
             buf: vec![0u8; sumi_abi::MSG_MAX_BYTES],
         };
         logind.make_slots();
+        // What the graphical login shows first, and whether a console asks for the first
+        // administrator (KuraFS 6M-3b-2); each console asks again at its start.
+        if !logind.ask_setup(0) {
+            say(format_args!("cannot ask {SETUP_PATH}"));
+        }
         let own = sumi_rt::lifecycle::take();
         if let Some(own) = own
             && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)

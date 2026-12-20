@@ -76,7 +76,7 @@
 
 mod range;
 use crate::allocator::Purpose;
-use crate::chunks::ChunkKind;
+use crate::chunks::{ChunkKind, ChunkMap};
 use crate::format::{
     BlockPtr, CHUNK_TREE, INTERIOR_MAX, ITEM_HEAD, KIND_NODE, Key, MAX_HEIGHT, NODE_HEADER,
     NODE_MAGIC, Node, VALUE_MAX,
@@ -150,9 +150,10 @@ impl NodeCache {
         self.clean.len()
     }
 
-    /// Dirty nodes held, of every tree.
+    /// Dirty nodes held, of every tree. Only take empties a slot, pushing
+    /// its index once. Only add reuses it, popping that index first.
     pub(crate) fn dirty_len(&self) -> usize {
-        self.slab.iter().filter(|d| d.is_some()).count()
+        self.slab.len() - self.vacant.len()
     }
 
     fn add(&mut self, dirty: Dirty) -> usize {
@@ -368,6 +369,18 @@ fn read_node<D: Disk>(
     check_ptr(ptr, expect.level)?;
     let bytes = store.read(ptr)?;
     decode_node(&bytes, ptr, tree, expect.lo, expect.hi).map_err(|what| damaged(ptr, what))
+}
+
+/// The node `ptr` names, read past the cache and checked against its pointer
+/// and `tree` alone (no key bounds): the rewind preview's tree comparison
+/// (pool/rewind.rs), which reads an older root's nodes through the newest
+/// root's store and only counts what it reads.
+pub(crate) fn read_checked<D: Disk>(
+    store: &mut Store<D>,
+    tree: u64,
+    ptr: &BlockPtr,
+) -> Result<Node, Error> {
+    read_node(store, tree, ptr, Expect::ROOT)
 }
 
 /// The clean node `ptr` names: from the cache, or read, checked and cached.
@@ -651,42 +664,41 @@ fn range_in<D: Disk>(
     Ok(())
 }
 
-fn walk_in<D: Disk>(
+/// Give the visitor this node's map without keeping a second index of
+/// physical profiles while the walk has exclusive access to the store.
+type MappedVisit<'a> = dyn FnMut(&BlockPtr, Option<&Node>, &ChunkMap) -> Result<(), Error> + 'a;
+
+fn walk_node<D: Disk>(
     cache: &NodeCache,
     store: &mut Store<D>,
     tree: u64,
     at: Child,
-    f: &mut Visit<'_>,
-    depth: usize,
-) -> Result<(), Error> {
-    if depth > MAX_HEIGHT {
-        return Err(Error::Invalid);
-    }
-    let next = match at.at {
+    f: &mut MappedVisit<'_>,
+) -> Result<Vec<Child>, Error> {
+    match at.at {
         NodeRef::Dirty(i) => match &cache.dirty(i)?.body {
-            Body::Leaf(_) => return Ok(()),
+            Body::Leaf(_) => Ok(Vec::new()),
             Body::Interior { level, items } => {
-                children_in(items, *level, at.expect.hi, None, |r| *r)?
+                children_in(items, *level, at.expect.hi, None, |r| *r)
             }
         },
         NodeRef::Disk(ptr) => match read_node(store, tree, &ptr, at.expect) {
             Ok(node) => {
-                f(&ptr, Some(&node))?;
+                f(&ptr, Some(&node), store.chunks())?;
                 match &node {
-                    Node::Leaf { .. } => return Ok(()),
+                    Node::Leaf { .. } => Ok(Vec::new()),
                     Node::Interior { level, items, .. } => {
-                        children_in(items, *level, at.expect.hi, None, |p| NodeRef::Disk(*p))?
+                        children_in(items, *level, at.expect.hi, None, |p| NodeRef::Disk(*p))
                     }
                 }
             }
-            Err(Error::Damaged(_)) => return f(&ptr, None),
-            Err(e) => return Err(e),
+            Err(Error::Damaged(_)) => {
+                f(&ptr, None, store.chunks())?;
+                Ok(Vec::new())
+            }
+            Err(e) => Err(e),
         },
-    };
-    for child in next {
-        walk_in(cache, store, tree, child, f, depth + 1)?;
     }
-    Ok(())
 }
 
 /// What a [`drain`] does with a node that reads the disk's `Io`.
@@ -1155,11 +1167,31 @@ impl Tree {
         store: &mut Store<D>,
         f: &mut Visit<'_>,
     ) -> Result<(), Error> {
+        crate::check::finish(self.walk_steps(cache, store, &mut |ptr, node, _| f(ptr, node)))
+    }
+
+    /// Same preorder as walk, yielding before each node. Keep only the
+    /// unvisited siblings on the path from the root to the current node.
+    pub(crate) async fn walk_steps<D: Disk>(
+        &self,
+        cache: &NodeCache,
+        store: &mut Store<D>,
+        f: &mut MappedVisit<'_>,
+    ) -> Result<(), Error> {
         let root = Child {
             at: self.root,
             expect: Expect::ROOT,
         };
-        walk_in(cache, store, self.id, root, f, 0)
+        let mut todo = vec![(root, 0)];
+        while let Some((at, depth)) = todo.pop() {
+            if depth > MAX_HEIGHT {
+                return Err(Error::Invalid);
+            }
+            crate::check::checkpoint().await;
+            let children = walk_node(cache, store, self.id, at, f)?;
+            todo.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+        }
+        Ok(())
     }
 
     /// Whether the root is an interior node at the top level with no room for another entry.
@@ -1453,4 +1485,23 @@ impl Tree {
         cache.put_clean(ptr, self.id, node);
         Ok(ptr)
     }
+}
+
+#[test]
+fn dirty_count_tracks_discard_reuse_and_trial_isolation() {
+    let mut cache = NodeCache::new();
+    let first = Tree::new_empty(1, &mut cache);
+    let second = Tree::new_empty(2, &mut cache);
+    assert_eq!(cache.dirty_len(), 2);
+    first.discard(&mut cache);
+    assert!(matches!(cache.take(0), Err(Error::Invalid)));
+    assert_eq!(cache.dirty_len(), 1);
+    let mut trial = cache.clone();
+    let third = Tree::new_empty(3, &mut trial);
+    assert_eq!(trial.slab.len(), 2);
+    assert_eq!(trial.dirty_len(), 2);
+    third.discard(&mut trial);
+    second.discard(&mut cache);
+    assert_eq!(cache.dirty_len(), 0);
+    assert_eq!(trial.dirty_len(), 1);
 }

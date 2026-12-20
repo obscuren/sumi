@@ -28,14 +28,27 @@
 //!    keeps `admin`'s client end as its own system-view connection (scope `/`). `nsd` is never
 //!    restarted (§11.7): when it ends, `init` logs it, kills `system` and waits forever.
 //! 5. Parses `etc/services.conf`; on an error logs `services.conf:N: reason` and starts
-//!    nothing from it. Once it has started that, the second stage from `/sys` ([`system`]).
-//! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating),
-//!    then runs its loop on one port: `/boot` requests, children's exits, `nsd`'s exit and the
-//!    restart timer. A child with `storage = own` (phase 10 stage 3, Task 11) gets its own
+//!    nothing from it. With a rescue stage (`etc/rescue.conf`, KuraFS 6J-5, [`rescue`]) the
+//!    first stage's nodes that it replaces (`kurafsd`) are held back.
+//! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating). With
+//!    a rescue stage, then runs the boot decision ([`boot`], `sumi_supervise::boot`): the Shift
+//!    answer from `dispd`, the held `kurafsd` and its storage report, then the second stage
+//!    from `/sys` ([`system`]), or the rescue stage instead (with a teardown of the normal
+//!    start when it began). Without one (the test images and the graphical image) the held
+//!    nodes and the second stage start as before 6J-5. Then it runs its loop on one port:
+//!    `/boot` requests, children's exits, `nsd`'s exit and the restart timer; the account
+//!    service given up there goes to rescue too, with a rescue stage. A child with `storage = own` (phase 10 stage 3, Task 11) gets its own
 //!    volume from `kurafsd`'s storage node, which `init` opens once in its own view and keeps
-//!    (`Ctx::storage`). While a start waits for `kurafsd` (at most
-//!    `supervise::STORAGE_WAIT_NS` each time) `init` goes on serving `/boot`, which `kurafsd`
-//!    reads as it starts ([`serve_until`]); every other packet waits for the loop.
+//!    (`Ctx::storage`); a `kurafsd` still starting holds the request until its pool is open
+//!    (KuraFS 6J-5b), and the start waits for it, with any retry, at most
+//!    `supervise::STORAGE_WAIT_NS`. While a
+//!    start, the second stage's read or a boot ask waits for a service (the storage ask as
+//!    long as `kurafsd` answers `Pending`: `sumi_supervise::boot`) `init` goes on serving
+//!    `/boot`, which `kurafsd` reads as it starts ([`serve_until`]); every other packet,
+//!    children's exits included, waits for the loop. Each normal start of `kurafsd` gets the
+//!    boot latch (KuraFS 6L-2b, `sumi_supervise::latch`), a memory object made once here and
+//!    kept for the whole boot, writable until a start records the system it serves, so a
+//!    restart serves the same system.
 //! 7. Watches the whole machine's use (phase 7.8 Task 1, pre-flight A7): every
 //!    [`USAGE_LOOK_NS`] it reads the root job's usage and cap, and logs
 //!    `root job uses <u> of its <l> frames, <f> free` the first time and whenever the usage
@@ -50,6 +63,8 @@
 
 extern crate alloc;
 
+mod boot;
+mod rescue;
 mod system;
 
 use alloc::collections::{BTreeMap, VecDeque};
@@ -70,6 +85,7 @@ use sumi_rt::{
     port_wait, process_status, rights, spawn, vm, vmo_create, vmo_freeze, vmo_read, vmo_write,
     wait_async,
 };
+use sumi_supervise::boot::{Next, SecondStage, accounts_gave_up};
 use sumi_supervise::{AfterPacket, after_packet};
 
 #[cfg(feature = "desktop-tests")]
@@ -86,6 +102,11 @@ const INITRD_MAX: usize = 1 << 30;
 const NSD_KEY: u64 = 1;
 const WAIT_KEY: u64 = 2;
 const CHILDREN_KEY: u64 = 0x100;
+/// The first stage's held-back nodes (KuraFS 6J-5: those the rescue stage replaces, started on
+/// a normal start) and the rescue stage's, far above the second stage's
+/// (`system::SYSTEM_CHILDREN_KEY`).
+const HELD_KEY: u64 = CHILDREN_KEY + 0x2_0000;
+const RESCUE_KEY: u64 = CHILDREN_KEY + 0x3_0000;
 /// The namespace service's job (spec §11.5): its caps and its reserve both from `sumi-ns`,
 /// where a host test checks the reserve against the caps (`nsd_reserve_covers_its_budgets`).
 const NSD_LIMITS: JobLimits = JobLimits {
@@ -592,6 +613,10 @@ fn main() -> i64 {
     }
 
     let first = config(&tree, log);
+    // The rescue stage (KuraFS 6J-5), when the ramdisk has one that loads with the first.
+    let rescue_stage = first
+        .as_ref()
+        .and_then(|(_, text)| rescue::load(&tree, text, log));
     let mut nodes = first
         .as_ref()
         .map_or_else(Vec::new, |(c, _)| c.children_of(ROOT).cloned().collect());
@@ -600,6 +625,19 @@ fn main() -> i64 {
     #[cfg(not(feature = "desktop-tests"))]
     let inner = sumi_rt::supervise::NoHooks;
     let mut hooks = graphical::Startup::new(inner, &mut nodes, log, graphical.is_some());
+    // The boot latch (KuraFS 6L-2b): one memory object for the whole boot, kept here and
+    // never closed, in which the storage service's first start records the system it serves
+    // so that a restart serves the same one (`sumi_proto::storage::latch`).
+    hooks.latch = match vmo_create(sumi_proto::storage::latch::LATCH_LEN as u64) {
+        Ok(latch) => Some(latch),
+        Err(e) => {
+            let _ = debug_format(
+                log,
+                format_args!("no boot latch ({e:?}): kurafsd starts no trial"),
+            );
+            None
+        }
+    };
     let elf = |path: &str| program(&tree, path, code_authority);
     let private = |node: &str| private(&archive, node);
     let wait = |h: Handle, signals: u32, deadline_ns: u64| {
@@ -626,23 +664,57 @@ fn main() -> i64 {
         storage: Cell::new(None),
         wait: Some(&wait),
     };
-    let mut children = match Children::new(nodes, false, CHILDREN_KEY) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = debug_format(log, format_args!("cannot supervise: {e:?}"));
-            let _ = job_kill(system);
-            return 3;
-        }
+    // The nodes the rescue stage replaces wait for the boot decision (6J-5).
+    let (held_nodes, nodes): (Vec<_>, Vec<_>) = nodes
+        .into_iter()
+        .partition(|n| rescue_stage.as_ref().is_some_and(|r| r.held(&n.name)));
+    let rescue_nodes: Vec<_> = rescue_stage
+        .as_ref()
+        .map_or_else(Vec::new, |r| r.rescue.children_of(ROOT).cloned().collect());
+    let (Ok(mut children), Ok(mut held_group), Ok(mut rescue_group)) = (
+        Children::new(nodes, false, CHILDREN_KEY),
+        Children::new(held_nodes, false, HELD_KEY),
+        Children::new(rescue_nodes, false, RESCUE_KEY),
+    ) else {
+        let _ = debug_write(log, "cannot supervise");
+        let _ = job_kill(system);
+        return 3;
     };
     // `init` never escalates.
     let _ = children.start_with(&ctx, &mut hooks);
     let needs_system = first
         .as_ref()
         .is_some_and(|(c, _)| c.publishes(sumi_config::SYS));
-    let mut second =
-        first.and_then(|(c, text)| system::second_stage(&ctx, &c, text, log, &mut hooks));
-    if needs_system && second.is_none() {
-        hooks.no_system();
+    let mut second: Option<Children> = None;
+    // The boot decision, with a rescue stage: where it ended (the decision, the account
+    // service's index in the second stage, whose give-up falls back to rescue, and the cause
+    // and access the console is to show).
+    let mut decided: Option<boot::Decided> = None;
+    match (&first, &rescue_stage) {
+        (Some((c, text)), Some(_)) => {
+            let mut stages = boot::Stages {
+                ctx: &ctx,
+                hooks: &mut hooks,
+                first: &children,
+                held: &mut held_group,
+                rescue: &mut rescue_group,
+                second: &mut second,
+            };
+            decided = Some(stages.decide(c, text));
+        }
+        (Some((c, text)), None) => {
+            // No rescue stage (the test images and the graphical image): the start as before
+            // 6J-5.
+            let _ = held_group.start_with(&ctx, &mut hooks);
+            // The cause is not used here (no rescue to fall back to).
+            second = system::second_stage(&ctx, c, text, log, &mut hooks, || true)
+                .ok()
+                .flatten();
+            if needs_system && second.is_none() {
+                hooks.no_system();
+            }
+        }
+        (None, _) => {}
     }
 
     let mut usage = UsageWatch::new(root);
@@ -666,6 +738,10 @@ fn main() -> i64 {
             if let Some(group) = &mut second {
                 group.stop_all(&ctx, reason);
             }
+            // The storage service (normal or rescue, 6J-5) after the second stage and before
+            // the first stage's early nodes, as in the first stage's own order.
+            rescue_group.stop_all(&ctx, reason);
+            held_group.stop_all(&ctx, reason);
             children.stop_all(&ctx, reason);
             power::finish(log, authority, action, port);
         }
@@ -706,8 +782,39 @@ fn main() -> i64 {
             nsd_ended(log, nsd, system, port);
         } else if children.owns(packet.key) {
             let _ = children.packet_with(&ctx, &packet, &mut hooks);
-        } else if let Some(second) = second.as_mut().filter(|s| s.owns(packet.key)) {
-            let _ = second.packet_with(&ctx, &packet, &mut hooks);
+        } else if held_group.owns(packet.key) {
+            let _ = held_group.packet_with(&ctx, &packet, &mut hooks);
+        } else if rescue_group.owns(packet.key) {
+            // A restarted `rescued` is told at its start (6J-6, `boot::Handoff`).
+            let told = decided.as_ref().and_then(|d| d.rescue);
+            let _ =
+                rescue_group.packet_with(&ctx, &packet, &mut boot::Handoff::new(&mut hooks, told));
+        } else if let Some(group) = second.as_mut().filter(|s| s.owns(packet.key)) {
+            let _ = group.packet_with(&ctx, &packet, &mut hooks);
+            // Account storage given up (6J-5, owner ruling Q5): rescue, after a teardown.
+            let gave_up = decided
+                .as_ref()
+                .and_then(|d| d.accounts)
+                .is_some_and(|i| accounts_gave_up(group.state(i)));
+            if gave_up && let Some(d) = decided.as_mut() {
+                d.accounts = None;
+                match d.decision.second(SecondStage::AccountsMissing) {
+                    Next::Rescue { cause, teardown } => {
+                        let mut stages = boot::Stages {
+                            ctx: &ctx,
+                            hooks: &mut hooks,
+                            first: &children,
+                            held: &mut held_group,
+                            rescue: &mut rescue_group,
+                            second: &mut second,
+                        };
+                        d.rescue = stages.go_rescue(&d.decision, cause, teardown);
+                    }
+                    next => ctx.log(format_args!(
+                        "boot: decision input out of turn (account storage given up: {next:?})"
+                    )),
+                }
+            }
         }
     }
 }

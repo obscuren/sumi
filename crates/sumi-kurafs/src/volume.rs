@@ -5,7 +5,7 @@
 //! # Items
 //!
 //! ```text
-//! TY_VOLUME       pool tree, obj = volume id (from 1), off 0 (306 + L bytes):
+//! TY_VOLUME       pool tree, obj = volume id (from 1), off 0 (306 + L bytes, Stage 6: 322 + L):
 //!                 0 L = name length (1..=64)  1..1+L name, then from o = 1 + L:
 //!                 o..o+16 uuid (the caller's, spec §22)  o+16 kind (VolumeKind)
 //!                 o+17..o+113 root BlockPtr of the volume's tree  o+113..o+121 created_commit
@@ -13,6 +13,8 @@
 //!                 o+145..o+153 newest_snapshot (0 if none)  o+153..o+161 pending home (uid << 1 | 1)
 //!                 o+161..o+289 key_slot [u8; 128] (0)
 //!                 o+289..o+297 next_snapshot (from 1), o+297..o+305 warning (0)
+//!                 Stage 6 only: o+305 copies (1 or 2), o+306..o+313 zero,
+//!                 o+313..o+321 policy generation (from 1)
 //! TY_VOLUME       pool tree, obj 0 (no volume has id 0), off 0 (8 bytes): the id the next
 //!                 volume gets. Volume ids are never reused in a pool: this counter only grows.
 //!                 (`decode_volume_item` is the one decoder of these items.)
@@ -73,7 +75,9 @@ use crate::btree::{DrainEnd, OnIo, Tree, drain};
 use crate::chunks::ChunkKind;
 use crate::data::{Dirt, leaf_extents, weigh};
 use crate::dir::{bucket, scan_bucket};
-use crate::format::{BlockPtr, Key, TY_DEAD_VOLUME, TY_VOLUME, TY_VOLUME_NAME, VOLUME_TREE_BASE};
+use crate::format::{
+    BlockPtr, Key, STAGE6, TY_DEAD_VOLUME, TY_VOLUME, TY_VOLUME_NAME, VOLUME_TREE_BASE,
+};
 use crate::object::{Inode, inode_key};
 use crate::pool::Pool;
 use crate::{
@@ -93,7 +97,7 @@ const VOLUME_NAME_MAX: usize = 64;
 /// Bytes of a volume's key slot (the later stages' room).
 const KEY_SLOT: usize = 128;
 /// Bytes of a `TY_VOLUME` value past its name.
-const VOLUME_FIXED: usize = 16 + 1 + 96 + 8 * 8 + KEY_SLOT;
+const VOLUME_FIXED: usize = 16 + 1 + 96 + 8 * 8 + KEY_SLOT + if STAGE6 { 16 } else { 0 };
 /// Bytes of a `TY_DEAD_VOLUME` value.
 const DEAD_VALUE: usize = 128;
 /// The cursor of a walk not started: below every key.
@@ -117,6 +121,8 @@ pub struct VolumeInfo {
 /// Policy fields and monotone snapshot numbering, preserved across rewrites.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Room {
+    pub(crate) copies: u8,
+    pub(crate) policy_generation: u64,
     pub(crate) limit: u64,
     pub(crate) reserve: u64,
     newest_snapshot: u64,
@@ -127,15 +133,59 @@ pub(crate) struct Room {
 }
 
 impl Room {
-    const ZERO: Room = Room {
-        limit: 0,
-        reserve: 0,
-        newest_snapshot: 0,
-        next_snapshot: 1,
-        warning: 0,
-        flags: 0,
-        key_slot: [0; KEY_SLOT],
-    };
+    /// Whether `self` and `other` hold the same settings (copies, policy
+    /// generation, limit, reserve, warning, flags, key slot): everything but
+    /// the snapshot numbering, which moves with every snapshot taken or
+    /// removed and is not a setting (the rewind preview counts snapshots on
+    /// their own, KuraFS 6L-4).
+    pub(crate) fn same_settings(&self, other: &Room) -> bool {
+        let Room {
+            copies,
+            policy_generation,
+            limit,
+            reserve,
+            newest_snapshot: _,
+            next_snapshot: _,
+            warning,
+            flags,
+            key_slot,
+        } = self;
+        (
+            copies,
+            policy_generation,
+            limit,
+            reserve,
+            warning,
+            flags,
+            key_slot,
+        ) == (
+            &other.copies,
+            &other.policy_generation,
+            &other.limit,
+            &other.reserve,
+            &other.warning,
+            &other.flags,
+            &other.key_slot,
+        )
+    }
+
+    fn new(kind: VolumeKind) -> Self {
+        Self {
+            copies: if STAGE6 && kind == VolumeKind::Service {
+                2
+            } else {
+                1
+            },
+            policy_generation: 1,
+            limit: 0,
+            reserve: 0,
+            newest_snapshot: 0,
+            next_snapshot: 1,
+            warning: 0,
+            flags: 0,
+            key_slot: [0; KEY_SLOT],
+        }
+    }
 }
 
 /// A live volume.
@@ -299,7 +349,13 @@ fn rd64(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(a))
 }
 
-fn encode_volume(v: &Vol, root: &BlockPtr) -> Vec<u8> {
+fn encode_volume(v: &Vol, root: &BlockPtr) -> Result<Vec<u8>, Error> {
+    if !matches!(v.room.copies, 1 | 2)
+        || v.room.policy_generation == 0
+        || (!STAGE6 && (v.room.copies, v.room.policy_generation) != (1, 1))
+    {
+        return Err(Error::Invalid);
+    }
     let name = v.name.as_bytes();
     let mut out = Vec::with_capacity(1 + name.len() + VOLUME_FIXED);
     out.push(name.len() as u8);
@@ -322,7 +378,12 @@ fn encode_volume(v: &Vol, root: &BlockPtr) -> Vec<u8> {
     out.extend_from_slice(&v.room.key_slot);
     out.extend_from_slice(&v.room.next_snapshot.to_le_bytes());
     out.extend_from_slice(&v.room.warning.to_le_bytes());
-    out
+    if STAGE6 {
+        out.push(v.room.copies);
+        out.extend_from_slice(&[0; 7]);
+        out.extend_from_slice(&v.room.policy_generation.to_le_bytes());
+    }
+    Ok(out)
 }
 
 /// Volume `id` from its `TY_VOLUME` value. `None` for a wrong length, a bad name or kind, a null
@@ -349,6 +410,16 @@ fn decode_volume(id: u64, v: &[u8]) -> Option<Vol> {
     let next_snapshot = rd64(v, o + 289)?;
     let newest_snapshot = rd64(v, o + 145)?;
     let flags = rd64(v, o + 153)?;
+    let (copies, policy_generation) = if STAGE6 {
+        let copies = *v.get(o + 305)?;
+        let generation = rd64(v, o + 313)?;
+        if !matches!(copies, 1 | 2) || v.get(o + 306..o + 313)? != [0; 7] || generation == 0 {
+            return None;
+        }
+        (copies, generation)
+    } else {
+        (1, 1)
+    };
     if newest_snapshot >= next_snapshot
         || (flags != 0
             && (flags & 1 == 0
@@ -371,6 +442,8 @@ fn decode_volume(id: u64, v: &[u8]) -> Option<Vol> {
         data: BTreeMap::new(),
         let_go: Vec::new(),
         room: Room {
+            copies,
+            policy_generation,
             limit: rd64(v, o + 129)?,
             reserve: rd64(v, o + 137)?,
             newest_snapshot,
@@ -429,6 +502,7 @@ fn name_of(v: &[u8]) -> Option<&[u8]> {
 pub(crate) enum Named {
     Live {
         id: u64,
+        uuid: [u8; 16],
         name: String,
         root: BlockPtr,
     },
@@ -482,6 +556,7 @@ pub(crate) fn named_tree(k: &Key, v: &[u8]) -> Result<Option<Named>, DamageKind>
     Ok(match decode_volume_item(k, v)? {
         Some(VolumeItem::Live(vol)) => Some(Named::Live {
             id: k.obj,
+            uuid: vol.uuid,
             root: vol.disk_root.ok_or(DamageKind::Decode)?,
             name: vol.name,
         }),
@@ -587,6 +662,15 @@ impl<D: Disk> Pool<D> {
         if found.is_some() {
             return Err(Error::Exists);
         }
+        if self
+            .history
+            .records
+            .conversions
+            .values()
+            .any(|job| job.volume == uuid)
+        {
+            return Err(Error::Invalid);
+        }
         if self.ro_compat & crate::format::history::SNAPSHOT_RO != 0
             && (uuid == [0; 16]
                 || self.history.records.reserved_id(uuid)
@@ -663,7 +747,7 @@ impl<D: Disk> Pool<D> {
                 dirty: true,
                 data: BTreeMap::new(),
                 let_go: Vec::new(),
-                room: Room::ZERO,
+                room: Room::new(kind),
             },
         );
         Ok(())
@@ -699,11 +783,16 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Removes volume `vol` (`NotFound` if it is not a live volume): its name is free at once;
-    /// its blocks are released by the commits after the next one (module header).
+    /// its blocks are released by the commits after the next one (module header). `Busy` for a
+    /// system the installation record selects (the default, an armed or consumed trial, and the
+    /// sealed `sys` while no default is set; stage 6L-2, pool/system.rs).
     pub fn remove_volume(&mut self, vol: VolId) -> Result<(), Error> {
         self.writable()?;
         self.check_attached(vol)?;
-        if self.stage_on(vol) {
+        if self.stage_on(vol)
+            || self.history.records.conversions.contains_key(&vol.0)
+            || self.protected_system(self.vol(vol)?)
+        {
             return Err(Error::Busy);
         }
         if self.has_history(vol) {
@@ -718,6 +807,7 @@ impl<D: Disk> Pool<D> {
         let removed_in = self.next_commit()?;
         // Its blocks are released by the walk, a commit's background work (COMMIT_RESERVE).
         let mut need = Need::call(0, 0);
+        need.meta += self.integrity_removal_cost(vol, None);
         if self.has_bucket(vol.0) {
             need.meta += 2 * crate::format::MAX_HEIGHT as u64 + 1;
         }
@@ -732,6 +822,7 @@ impl<D: Disk> Pool<D> {
         cookie: Option<u64>,
         removed_in: u64,
     ) -> Result<(), Error> {
+        self.retire_integrity(VolId(id), None)?;
         self.forget_bucket(id)?;
         self.policy.owners.discard(VolId(id));
         let v = self.vols.live.remove(&id).ok_or(Error::Invalid)?;
@@ -821,17 +912,27 @@ impl<D: Disk> Pool<D> {
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .insert(&mut self.cache, &mut self.store, key, value)
-            .map(|_| ())
-            .map_err(|e| in_vol(e, vol, None))
+            .map_err(|e| in_vol(e, vol, None))?;
+        if key.ty == crate::format::TY_INODE {
+            let uuid = v.uuid;
+            self.note_inode(vol, uuid, key.obj, false);
+        }
+        Ok(())
     }
 
     /// Removes `key` from volume `vol`'s tree; returns its value.
     pub(crate) fn vdel(&mut self, vol: VolId, key: &Key) -> Result<Option<Vec<u8>>, Error> {
         self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
-        v.tree
+        let removed = v
+            .tree
             .remove(&mut self.cache, &mut self.store, key)
-            .map_err(|e| in_vol(e, vol, None))
+            .map_err(|e| in_vol(e, vol, None))?;
+        if removed.is_some() && key.ty == crate::format::TY_INODE {
+            let uuid = v.uuid;
+            self.note_inode(vol, uuid, key.obj, true);
+        }
+        Ok(removed)
     }
 
     /// The items of volume `vol`'s tree from `from` (inclusive) to `to` (exclusive), at most
@@ -865,6 +966,10 @@ impl<D: Disk> Pool<D> {
         for id in ids {
             let mut released = Vec::new();
             let v = self.vols.live.get_mut(&id).ok_or(Error::Invalid)?;
+            let before = self
+                .policy
+                .conversion_charge
+                .map(|_| self.cache.dirty_len());
             let root = v.tree.write_dirty(
                 &mut self.cache,
                 &mut self.store,
@@ -875,7 +980,10 @@ impl<D: Disk> Pool<D> {
             v.disk_root = Some(root);
             v.dirty = false;
             let wipe = v.kind == VolumeKind::Service;
-            let value = encode_volume(v, &root);
+            let value = encode_volume(v, &root)?;
+            if let Some(before) = before {
+                self.conversion_metadata(VolId(id), before, &released, n)?;
+            }
             self.pool_tree
                 .insert(&mut self.cache, &mut self.store, volume_key(id), &value)?;
             for p in released {
@@ -934,6 +1042,7 @@ impl<D: Disk> Pool<D> {
         let need = Need {
             meta: 10 * (u64::from(d.root.level) + 1) + 2 * crate::format::MAX_HEIGHT as u64,
             data: 0,
+            dup: 0,
         };
         if let Err(e) = self.reserve(need, Purpose::Freeing) {
             if e != Error::NoSpace {

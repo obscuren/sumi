@@ -18,10 +18,25 @@ bench = false
 
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
+# The `etc` volume's `passwd` and `group`, which resolve the policy's names (`admins.rs`).
+sumi-accounts = { path = "../../crates/sumi-accounts" }
+# The pool's `/etc/console.conf`, whose `timezone` the recovery export writes FAT times in
+# (KuraFS 6K-6a, `rescue::pool_zone`).
+sumi-config = { path = "../../crates/sumi-config" }
+# The export disk as a FAT device for admission and sessions (KuraFS 6K-1b, `export.rs`).
+sumi-fat = { path = "../../crates/sumi-fat" }
 sumi-kurafs = { path = "../../crates/sumi-kurafs" }
 sumi-kurafs-serve = { path = "../../crates/sumi-kurafs-serve" }
+# `privd`'s policy file: its `kura.maintenance` rule names who gets Damage alerts (`admins.rs`).
+sumi-policy = { path = "../../crates/sumi-policy" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-ramfs = { path = "../../crates/sumi-ramfs" }
+# Rescue mode answers the administrator's reads only when the rescue model's one switch allows
+# them (`sumi_rescue::ADMIN_READS`, 6J-7); its tests check each storage class against the model's
+# access (`sumi_rescue::Access`, 6J-4b).
+sumi-rescue = { path = "../../crates/sumi-rescue" }
+# Rescue mode's rewind view (6J-7, `rewind_view.rs`) dates the pool's retained states in UTC.
+sumi-tz = { path = "../../crates/sumi-tz" }
 
 # The system calls and the namespace client: only on Sumi (the block adapter is host-tested).
 [target.'cfg(target_os = "sumi")'.dependencies]

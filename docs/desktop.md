@@ -23,10 +23,22 @@ saved versions, quotas and cleanup in Fude.
 to `0x0001_0005`. An earlier disk will return `Unsupported`. Use the
 matching older build to access its contents. There is no migration tool.
 
-If the disk has a Kura partition but this build cannot open it, `run` stops
-and leaves it in place. With QEMU stopped, use `cargo xtask kura-check
+**KuraFS 6L-1 requires a new development disk too.** A pool made before the
+installation record (pool feature bit 1) is refused in every mode and left as
+it is (owner ruling Q10); no tool upgrades or recreates it. Copy off anything
+wanted with an older build, move the disk to a safe place, then make a new one
+(`cargo xtask kura-image`, or `--arch aarch64 kura-image`) and copy the image
+to `run/disk.img` or `run/aarch64/disk.img`.
+
+On a healthy run disk, `run` first brings the sealed `/sys` up to the new build
+(all or nothing, before QEMU starts, and silently when it is already current).
+If the disk has a Kura partition but this build cannot open it, `run` leaves it
+in place, prints that `/sys` was not refreshed and why (for a pool from before the
+installation record, how to recreate the disk), and attaches it as found for the guest to handle. With QEMU stopped, use `cargo xtask kura-check
 run/disk.img` on x86 or `cargo xtask kura-check run/aarch64/disk.img` on ARM for a read-only check. For a fresh development pool, move
-the original disk to a safe location first. The next run seeds a new one.
+the original disk to a safe location first. `run` never makes a disk: with none
+at that path it attaches nothing and prints how to make one (`cargo xtask
+kura-image`, or `--arch aarch64 kura-image`, then copy the image there).
 
 For a fresh, disposable disk with your local accounts, use
 `cargo xtask desktop --login`. This rereads the seed on each launch.
@@ -210,8 +222,10 @@ and Suzuri remain copy-only.
 
 ## Install and open an application
 
-On a fresh interactive desktop disk, press Super+Space, type `Sumi Edit`
-and press Enter. You can also run `app run --system Edit` in Suzuri
+On a fresh disk made by `cargo xtask desktop --login` on x86_64, press
+Super+Space, type `Sumi Edit` and press Enter. No other command makes a
+disk with Edit installed today: `run`, the AArch64 launches and the run
+disk from `kura-image` attach or carry none, so install it as below. You can also run `app run --system Edit` in Suzuri
 (Super+Enter). The system copy lives in `/applications/Edit.app`.
 
 Rebuilding refreshes the install source on `/sys` and leaves installed apps

@@ -5,8 +5,9 @@
 //!
 //! **The open allowance** (item 7): `kurafsd` serves [`OPENS_PER_APP`] connections per client
 //! app (`ramfsd` keeps `CONNECTIONS_PER_APP`, 64). One connection costs at most
-//! [`CONN_COST_MAX`] bytes of heap: its [`Conn`], the server's entry for it and its admission
-//! count, measured by the test. So 64 apps at the full allowance stay within a quarter of
+//! [`CONN_COST_MAX`] bytes of heap: its [`Conn`], the server's entry for it, its admission
+//! count and the `ALERT` wait it may park (`alert.rs`: one per connection), measured by the
+//! test. So 64 apps at the full allowance stay within a quarter of
 //! `kurafsd`'s frames cap (`frames:32768` in its configuration; checked below at compile
 //! time). The kernel memory of each connection's channel is its creator's, not `kurafsd`'s.
 
@@ -14,10 +15,12 @@ use std::collections::BTreeMap;
 
 use sumi_abi::Stamp;
 use sumi_kurafs::Disk;
-use sumi_kurafs_serve::{Fs, Node, SYS_VOLUME, status};
+use sumi_kurafs_serve::{Fs, Node, status};
 use sumi_proto::dir::{self, CREATE, NODE, TRUNCATE};
 use sumi_proto::{IO, NOT_DIR, NOT_FOUND, Status, kind};
 use sumi_ramfs::{Who, heap_room};
+
+mod integrity;
 
 // A confirmed operation also has a separately bounded set of sessions.
 // An idle connection never retains a manifest or a caller's conflict list.
@@ -59,13 +62,18 @@ const _: () = assert!(OPENS_PER_APP * CONN_COST_MAX * 64 <= 32768 * 4096 / 4);
 /// The node the homes connection is opened on (`admin:/admin/homes`).
 const ADMIN_NODE: &str = "admin";
 /// The node the storage connections are opened on (`storage:/admin/kurafs-storage`, Task 11).
-const STORAGE_NODE: &str = "storage";
-/// The node `bin`: the directory `bin` of the volume `sys` (`/bin`, a view of `/sys/bin`).
+pub(crate) const STORAGE_NODE: &str = "storage";
+/// The node `sys`: the root of the system this process serves (`/sys`), the sealed volume the
+/// installation record selects (KuraFS 6L-2b, `system.rs`; `Fs::system_root`), never the
+/// volume named `sys` by its name.
+const SYS_NODE: &str = "sys";
+/// The node `bin`: the directory `bin` of the served system (`/bin`, a view of `/sys/bin`).
 const BIN_NODE: &str = "bin";
-/// The nodes of the tree its supervisor publishes: the sealed volume `sys` and its directory
-/// `bin` (phase 10 stage 4, Task 7), `/home` and the volumes `usr`, `applications` (Task 5),
-/// `etc` and `var`; each volume at its root.
-const TREE_NODES: [&str; 7] = ["sys", BIN_NODE, "usr", "applications", "home", "etc", "var"];
+/// The nodes of the tree its supervisor publishes: the served sealed system and its directory
+/// `bin` (phase 10 stage 4, Task 7; 6L-2b), `/home` and the volumes `usr`, `applications`
+/// (Task 5), `etc` and `var`; each volume at its root.
+pub(crate) const TREE_NODES: [&str; 7] =
+    ["sys", BIN_NODE, "usr", "applications", "home", "etc", "var"];
 
 /// Where a connection is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,8 +105,11 @@ pub struct Conn {
     /// Descended from the storage capability provisioned for accountd.
     pub permit: Option<Box<sumi_kurafs_serve::Approval>>,
     pub account: bool,
-    /// Only the namespace opener can start personal recovery.
+    /// Only the namespace opener can start personal recovery or read integrity evidence.
     pub opener: Option<(u64, u64)>,
+    /// The opener's path relative to the volume root (`integrity::hint`): a hint for restore
+    /// candidates, never a source of authority or a way to select the file asked about.
+    hint: Option<Box<str>>,
     #[cfg(any(test, target_os = "sumi"))]
     pub link: Option<([u8; 16], u64)>,
     #[cfg(any(test, target_os = "sumi"))]
@@ -122,6 +133,7 @@ impl Conn {
             at,
             permit: None,
             opener: None,
+            hint: None,
             #[cfg(any(test, target_os = "sumi"))]
             link: None,
             #[cfg(any(test, target_os = "sumi"))]
@@ -134,6 +146,17 @@ impl Conn {
             kind,
             read: false,
             write: false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Conn {
+    /// A connection at `at` as `who` with normal access, for other modules' tests.
+    pub(crate) fn for_test(at: At, kind: u32, who: Who) -> Conn {
+        Conn {
+            who,
+            ..Conn::bare(at, kind)
         }
     }
 }
@@ -159,23 +182,27 @@ pub struct OpenArgs<'a> {
     pub on_behalf_of: Option<&'a Stamp>,
 }
 
-/// The node a tree node connection's name reaches (`NOT_FOUND` for any other name).
+/// The node a tree node connection's name reaches (`NOT_FOUND` for any other name). `sys` and
+/// `bin` follow the served system (6L-2b): `NOT_FOUND` when this process serves none (a pool
+/// with no default, a pointer to nothing usable), so their publish is refused and the mounts
+/// are dead.
 fn tree_node<D: Disk>(fs: &mut Fs<D>, name: &str) -> Result<Node, Status> {
     match name {
         "home" => Ok(Node::Homes),
+        SYS_NODE => fs.system_root(),
         BIN_NODE => sys_bin(fs),
         _ if TREE_NODES.contains(&name) => fs.volume_root(name),
         _ => Err(NOT_FOUND),
     }
 }
 
-/// The directory `bin` of the volume `sys`: one object under both names, so `/bin/x` and
+/// The directory `bin` of the served system: one object under both names, so `/bin/x` and
 /// `/sys/bin/x` are one file (P8). Looked up once, at the publish open, as the supervisor's
 /// own (no rule: the volume is sealed, so the object never changes while `kurafsd` runs).
-/// `NOT_FOUND` without one (a pool whose `sys` is empty): the open is refused and
+/// `NOT_FOUND` without one (no system served, or one that is empty): the open is refused and
 /// `kurafsd` serves on (P3); `NOT_DIR` if `bin` is not a directory.
 fn sys_bin<D: Disk>(fs: &mut Fs<D>) -> Result<Node, Status> {
-    let Node::In { vol, obj } = fs.volume_root(SYS_VOLUME)? else {
+    let Node::In { vol, obj } = fs.system_root()? else {
         return Err(NOT_FOUND);
     };
     let bin = fs
@@ -306,12 +333,14 @@ pub fn open<D: Disk>(
     };
     fs.pool_mut().storage_scope(None).map_err(status)?;
     let opened = opened?;
+    let hint = integrity::hint(open, from, &opened, access, account);
     conns.insert(
         open.conn,
         Conn {
             at: At::Tree(opened.node),
             permit: None,
             opener: open.on_behalf_of.map(|s| (s.pid, s.app)),
+            hint,
             #[cfg(any(test, target_os = "sumi"))]
             link: None,
             #[cfg(any(test, target_os = "sumi"))]
@@ -338,6 +367,7 @@ mod tests {
     use sumi_abi::{Error, Handle, MAX_GROUPS, Stamp};
     use sumi_kurafs::sim::SimDisk;
     use sumi_kurafs::{FormatOptions, ObjKind, Owner, Pool, ROOT_OBJ, VolumeKind};
+    use sumi_kurafs_serve::health::{Alerts, Audience, Instances, Waited};
     use sumi_kurafs_serve::{Fs, Node};
     use sumi_ns::admission::Admission;
     use sumi_proto::dir::{self, CREATE, NODE, WRITE};
@@ -402,13 +432,13 @@ mod tests {
         app: u64,
     }
 
-    const NOW: u64 = 1_700_000_000_000_000_000;
+    pub(super) const NOW: u64 = 1_700_000_000_000_000_000;
     /// The supervisor's app, `nsd`'s and the client's.
     const SUPERVISOR: u64 = 3;
     const NSD: u64 = 4;
-    const CLIENT: u64 = 33;
+    pub(super) const CLIENT: u64 = 33;
 
-    fn stamp(app: u64, uid: u32, ngroups: u32) -> Stamp {
+    pub(super) fn stamp(app: u64, uid: u32, ngroups: u32) -> Stamp {
         Stamp {
             pid: app,
             app,
@@ -433,10 +463,11 @@ mod tests {
     }
 
     /// A fresh pool with root's home, `home/root` (root's, 0700), holding the file `note`.
-    fn fs() -> Fs<SimDisk> {
+    pub(super) fn fs() -> Fs<SimDisk> {
         let opts = FormatOptions {
             pool_uuid: [1; 16],
             device_uuid: [2; 16],
+            install_uuid: [0x49; 16],
             now_ns: NOW,
         };
         let mut pool = Pool::format(SimDisk::new(64 << 20), &opts).unwrap();
@@ -473,6 +504,7 @@ mod tests {
             at: At::Tree(at),
             permit: None,
             opener: None,
+            hint: None,
             #[cfg(any(test, target_os = "sumi"))]
             link: None,
             #[cfg(any(test, target_os = "sumi"))]
@@ -578,7 +610,7 @@ mod tests {
     }
 
     /// An open on `conns`' connection `from` (`None`: `outgoing`).
-    fn open_on(
+    pub(super) fn open_on(
         fs: &mut Fs<SimDisk>,
         conns: &mut BTreeMap<u64, Conn>,
         from: Option<u64>,
@@ -820,11 +852,11 @@ mod tests {
         assert_eq!(got, Ok(kind::DIR));
     }
 
-    /// Task 7 (P3, P8): the nodes `sys` and `bin`. Without a volume `sys` both are refused
-    /// with `NOT_FOUND`; with an empty `sys` `sys` opens and `bin` is
-    /// `NOT_FOUND`, nothing kept; `bin` as a file is `NOT_DIR`. With `sys/bin/ls`, `bin` is
-    /// that directory: `ls` opened on it and `bin/ls` opened on `sys` reach one node, one
-    /// `file_id`.
+    /// Task 7 (P3, P8): the nodes `sys` and `bin`. Without a served system both are refused
+    /// with `NOT_FOUND`, a volume named `sys` or not (6L-2b); with an empty served system
+    /// `sys` opens and `bin` is `NOT_FOUND`, nothing kept; `bin` as a file is `NOT_DIR`. With
+    /// `sys/bin/ls`, `bin` is that directory: `ls` opened on it and `bin/ls` opened on `sys`
+    /// reach one node, one `file_id`.
     #[test]
     fn sys_and_bin_nodes() {
         let sys_owner = Owner {
@@ -844,9 +876,21 @@ mod tests {
         // An empty `sys`, sealed.
         let pool = fs.pool_mut();
         let vol = pool
-            .create_volume(SYS_VOLUME, [4; 16], VolumeKind::Sealed, sys_owner, NOW)
+            .create_volume(
+                sumi_kurafs_serve::SYS_VOLUME,
+                [4; 16],
+                VolumeKind::Sealed,
+                sys_owner,
+                NOW,
+            )
             .unwrap();
         pool.commit(NOW).unwrap();
+        // Named `sys`, but not served: refused (a pool with no default, 6L-2b).
+        for (key, name) in [(1, "sys"), (2, "bin")] {
+            let got = open_on(&mut fs, &mut conns, None, key, name, NODE, None);
+            assert_eq!(got, Err(NOT_FOUND), "{name}");
+        }
+        fs.serve_system(vol).unwrap();
         let got = open_on(&mut fs, &mut conns, None, 1, "sys", NODE, None);
         assert_eq!(got, Ok(kind::DIR));
         let got = open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None);
@@ -882,12 +926,132 @@ mod tests {
         assert_eq!(fs.stat(a).unwrap().file_id, fs.stat(b).unwrap().file_id);
     }
 
+    /// KuraFS 6L-2b: the nodes `sys` and `bin` follow the system the record selects, here a
+    /// staged `system/…` beside a volume named `sys`: `/sys/bin/tool` and `/bin/tool` are the
+    /// staged system's, and the volume named `sys` is reached by neither.
+    #[test]
+    fn sys_and_bin_follow_the_served_system_not_the_name() {
+        let sys_owner = Owner {
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        };
+        let anyone = stamp(CLIENT, 1000, 0);
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        let pool = fs.pool_mut();
+        let mut made = Vec::new();
+        for (name, uuid) in [
+            (String::from("sys"), [4; 16]),
+            (sumi_kurafs::staged_system_name(&[5; 16]), [5; 16]),
+        ] {
+            let vol = pool
+                .create_volume(&name, uuid, VolumeKind::Sealed, sys_owner, NOW)
+                .unwrap();
+            let bin = pool
+                .create(vol, ROOT_OBJ, b"bin", ObjKind::Dir, sys_owner, NOW)
+                .unwrap();
+            pool.create(vol, bin, b"tool", ObjKind::File, sys_owner, NOW)
+                .unwrap();
+            made.push((vol, bin));
+        }
+        pool.commit(NOW).unwrap();
+        let [(_, _), (staged, staged_bin)] = made[..] else {
+            panic!("two systems");
+        };
+        fs.serve_system(staged).unwrap();
+        assert_eq!(
+            open_on(&mut fs, &mut conns, None, 1, "sys", NODE, None),
+            Ok(kind::DIR)
+        );
+        assert_eq!(
+            open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None),
+            Ok(kind::DIR)
+        );
+        assert_eq!(
+            conns[&1].at,
+            At::TreeNode(Node::In {
+                vol: staged,
+                obj: ROOT_OBJ
+            })
+        );
+        assert_eq!(
+            conns[&2].at,
+            At::TreeNode(Node::In {
+                vol: staged,
+                obj: staged_bin
+            })
+        );
+        let via_sys = open_on(
+            &mut fs,
+            &mut conns,
+            Some(1),
+            3,
+            "bin/tool",
+            0,
+            Some(&anyone),
+        );
+        let via_bin = open_on(&mut fs, &mut conns, Some(2), 4, "tool", 0, Some(&anyone));
+        assert_eq!((via_sys, via_bin), (Ok(kind::FILE), Ok(kind::FILE)));
+        for key in [3, 4] {
+            let At::Tree(Node::In { vol, .. }) = conns[&key].at else {
+                panic!("not a file of the tree");
+            };
+            assert_eq!(vol, staged);
+        }
+    }
+
+    /// Owner ruling 2026-12-19 (K-L2 ruling 10) through the start's choice: a pool with no
+    /// default serves no system even with a sealed `sys` holding `bin/tool`, so the `sys` and
+    /// `bin` publish opens are refused. `kurafsd` stops such a pool before its open
+    /// (`decide::before_open`, `Stopped(NoDefaultSystem)`), so this is what the choice and the
+    /// tree answer should one reach them anyway: never the volume named `sys`.
+    #[test]
+    fn a_pool_with_no_default_refuses_sys_and_bin_whatever_sys_holds() {
+        let sys_owner = Owner {
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        };
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        let pool = fs.pool_mut();
+        let vol = pool
+            .create_volume("sys", [4; 16], VolumeKind::Sealed, sys_owner, NOW)
+            .unwrap();
+        let bin = pool
+            .create(vol, ROOT_OBJ, b"bin", ObjKind::Dir, sys_owner, NOW)
+            .unwrap();
+        pool.create(vol, bin, b"tool", ObjKind::File, sys_owner, NOW)
+            .unwrap();
+        pool.commit(NOW).unwrap();
+        assert_eq!(fs.pool().install_record().unwrap().default_system, None);
+        let (record, lines) =
+            crate::system::start_system(&mut fs, Some(sumi_proto::storage::latch::Latch::Empty));
+        assert_eq!(record, None);
+        assert_eq!(fs.served_system(), None);
+        assert!(lines[0].contains("must be recreated"), "{lines:?}");
+        assert_eq!(
+            open_on(&mut fs, &mut conns, None, 1, "sys", NODE, None),
+            Err(NOT_FOUND)
+        );
+        assert_eq!(
+            open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None),
+            Err(NOT_FOUND)
+        );
+        assert_eq!(
+            open_on(&mut fs, &mut conns, None, 3, "home", NODE, None),
+            Ok(kind::DIR)
+        );
+    }
+
     /// Item 7: the heap one open connection costs `kurafsd`, measured with a counting
     /// allocator. [`OPENS_PER_APP`] opens of root's `note` as `kurafstest` makes them (`nsd`
     /// forwards each on the `home` node connection, for a client with every group a stamp
     /// carries), each through the admission and the handler's own [`open`], and the server's
-    /// entry for it. The growth over those opens, per open, is at most [`CONN_COST_MAX`]; the
-    /// next open is refused by the allowance.
+    /// entry for it, and an `ALERT` wait parked on each (one per connection, 6I-11b). The
+    /// growth over those opens, per open, is at most [`CONN_COST_MAX`]; the next open is
+    /// refused by the allowance.
     #[test]
     fn connection_cost_is_measured() {
         let mut fs = fs();
@@ -934,6 +1098,14 @@ mod tests {
             })
         };
 
+        // Each connection's own uid, so the per-uid cap does not refuse the measurement.
+        let mut parked = crate::alert::parked();
+        let alerts = Alerts::new(Instances::new(1, 2));
+        let wait = sumi_proto::kura::Wait {
+            instance: 1,
+            ..Default::default()
+        };
+        let header = sumi_proto::header::Header::new(sumi_proto::kura::ALERT);
         COUNTING.with(|on| on.set(true));
         for i in 0..OPENS_PER_APP as u64 {
             let key = 2 + i;
@@ -946,6 +1118,8 @@ mod tests {
                     app: opened.app,
                 },
             );
+            let waited = parked.wait(&alerts, Audience::Everyone, key, key as u32, wait, header);
+            assert_eq!(waited, Waited::Parked);
         }
         COUNTING.with(|on| on.set(false));
         let held = HELD.with(Cell::get);
@@ -953,19 +1127,24 @@ mod tests {
         let refused = admit(9999, &mut fs, &mut conns).map(|_| ());
         assert_eq!(refused, Err(from_error(Error::NoMemory)));
         assert_eq!(conns.len(), 1 + OPENS_PER_APP);
+        assert_eq!(parked.len(), OPENS_PER_APP);
         let c = &conns[&2];
         assert!(matches!(c.at, At::Tree(_)) && c.read && !c.write);
         // The client's identity, every group of its stamp with it.
         assert_eq!(c.who.groups.len(), 1 + MAX_GROUPS);
         assert_eq!(c.kind, kind::FILE);
+        assert_eq!(c.hint.as_deref(), Some("note"));
         let per_conn = held / OPENS_PER_APP as isize;
         println!(
             "kurafsd: {held} bytes of heap for {OPENS_PER_APP} open connections: {per_conn} each"
         );
         assert!(held > 0, "nothing was counted");
+        // Charge every connection the longest path it could keep for `INTEGRITY`, though
+        // this one keeps four bytes.
+        let charged = per_conn as usize + sumi_kurafs::integrity::HINT_BYTES;
         assert!(
-            per_conn as usize <= CONN_COST_MAX,
-            "{per_conn} bytes per connection, more than {CONN_COST_MAX}"
+            charged <= CONN_COST_MAX,
+            "{per_conn} bytes per connection and a full path: more than {CONN_COST_MAX}"
         );
     }
 

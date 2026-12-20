@@ -21,10 +21,18 @@
 //!
 //! - **Serving waits:** [`after_packet`] ends a wait that serves meanwhile at its deadline,
 //!   whatever keeps arriving (`init`'s storage steps, phase 10 stage 3).
+//! - **Storage steps:** [`storage_again`] asks `kurafsd` again while it answers
+//!   `UNAVAILABLE` (starting or restarting, KuraFS 6J-5b), within the step's bound.
 //! - **The keep wait:** [`missing_keeps`] says which path a node's view keeps is not bound yet,
 //!   from its parent's listing (phase 10 stage 4, R85); `sumi-rt` waits until there is none.
+//! - **The identity:** [`spawn_identity`] says who a node's process is spawned as: its
+//!   supervisor's identity, or the fixed one its `identity` names (KuraFS 6J-6b).
 //! - **`Busy`:** [`BusyRetry`] paces the device manager's retries of a create call whose
 //!   resource the previous driver instance still holds (50 ms, doubling, for up to 2 s).
+//!
+//! - **The boot decision** ([`boot`], KuraFS 6J-5): `init`'s choice between the normal start
+//!   and the rescue stage, from the Shift answer, the storage report and the second stage, and
+//!   the teardown of a normal start that failed late.
 //!
 //! - **Stopping everything:** [`Supervisor::stop_all`] (the system is going down) lists the
 //!   running children, last first, and restarts nothing from then on.
@@ -37,9 +45,14 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod boot;
+pub mod latch;
+
 use alloc::string::String;
 use alloc::vec::Vec;
+use sumi_abi::{MAX_GROUPS, SpawnIdentity};
 pub use sumi_config::Restart;
+use sumi_proto::{Status, UNAVAILABLE};
 
 /// What a wait that serves meanwhile (`init`'s, while a start waits for `kurafsd`: phase 10
 /// stage 3, Task 11) does with a packet it took off its port ([`after_packet`]).
@@ -67,6 +80,42 @@ pub fn after_packet(awaited: bool, now: u64, deadline: u64) -> AfterPacket {
     }
 }
 
+/// A node with an `identity` whose supervisor holds no identity authority: it is not started
+/// ([`spawn_identity`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoAuthority;
+
+/// The identity a node's process is spawned as (KuraFS 6J-6b), `identity` the node's
+/// `identity` and `authority` its supervisor's identity-authority handle, if it holds one
+/// (`init` alone does). `Ok(None)` for no `identity`: the child acts as its supervisor does
+/// (a null `SpawnArgs::identity`), whatever the supervisor holds. Otherwise the identity's
+/// fixed uid, gid and groups, spawned with `authority`, or [`NoAuthority`] without one: the
+/// node is then not started at all, never started as its supervisor instead.
+///
+/// The authority goes only into the spawn's identity, never into the child's handles, so a
+/// child started this way holds no authority to spawn as anyone else: what it starts acts as
+/// it (`rescued` and the recovery console's programs, owner ruling of 2026-12-19).
+pub fn spawn_identity(
+    identity: Option<sumi_config::NodeIdentity>,
+    authority: Option<u64>,
+) -> Result<Option<SpawnIdentity>, NoAuthority> {
+    let Some(identity) = identity else {
+        return Ok(None);
+    };
+    let authority = authority.ok_or(NoAuthority)?;
+    let mut groups = [0u32; MAX_GROUPS];
+    let own = identity.groups();
+    let n = own.len().min(MAX_GROUPS);
+    groups[..n].copy_from_slice(&own[..n]);
+    Ok(Some(SpawnIdentity {
+        authority,
+        uid: identity.uid(),
+        gid: identity.gid(),
+        ngroups: n as u32,
+        groups,
+    }))
+}
+
 /// The keep wait (phase 10 stage 4, R85): of a node's kept paths (`keeps`), the first that is
 /// not bound yet, if any, judged from its parent's listing alone, never by opening the path
 /// (a device node may admit one reader, and an open of the raw disk makes a client).
@@ -89,6 +138,43 @@ pub fn missing_keeps(
             listed(dir, name) != Some(true)
         })
         .map(|path| String::from(*path))
+}
+
+/// The end of a keep wait that ran out (KuraFS 6J-6, `ns_optional`): which of `keeps` the
+/// start goes on without. Each path still unbound is dropped when `optional` names it; the
+/// first one still unbound that `optional` does not name is the error (the start fails as it
+/// did before `ns_optional`). `Ok` with the dropped paths, in keep order (empty when all are
+/// bound). `listed` as for [`missing_keeps`].
+pub fn settle_keeps(
+    keeps: &[&str],
+    optional: &[&str],
+    listed: impl Fn(&str, &str) -> Option<bool>,
+) -> Result<Vec<String>, String> {
+    let mut left: Vec<&str> = keeps.to_vec();
+    let mut dropped = Vec::new();
+    while let Some(path) = missing_keeps(&left, &listed) {
+        if !optional.contains(&path.as_str()) {
+            return Err(path);
+        }
+        left.retain(|k| *k != path);
+        dropped.push(path);
+    }
+    Ok(dropped)
+}
+
+/// How long a storage step of a start waits before it asks again ([`storage_again`]).
+pub const STORAGE_AGAIN_NS: u64 = 50 * NS_PER_MS;
+
+/// Whether a storage step of a start (`sumi-rt`'s `open_storage`: the open of the storage
+/// node, then `OpenStorage`, `OpenLimited` or `OpenDesktop` on it) that was answered `status`
+/// at `now` is tried again, and when (KuraFS 6J-5b). `UNAVAILABLE` says `kurafsd` is starting
+/// and holds more requests than it keeps (it holds a volume request until its pool is open,
+/// at most `HELD_MAX`: invariant K9) or restarting (its mount is dead until it publishes
+/// again): asked again [`STORAGE_AGAIN_NS`] later, while that is before `deadline`. Every
+/// other status is the answer.
+pub fn storage_again(status: Status, now: u64, deadline: u64) -> Option<u64> {
+    let at = now.saturating_add(STORAGE_AGAIN_NS);
+    (status == UNAVAILABLE && at < deadline).then_some(at)
 }
 
 /// The exit code of a supervisor that escalates (§12.4): its own supervisor sees a crash.

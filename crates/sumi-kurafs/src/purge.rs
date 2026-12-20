@@ -8,12 +8,14 @@ use crate::{
     data::decode_extent,
     dir::{check_name, decode_entry},
     format::{
-        BlockPtr, FORMAT_VERSION, Key, Label, Node, Slot, TY_CLONE, TY_DIR_ENTRY, TY_EXTENT,
-        TY_INLINE, TY_INODE,
+        BlockPtr, DeviceEntry, FORMAT_VERSION, Key, Label, Node, STAGE6, Slot, TY_CLONE,
+        TY_DIR_ENTRY, TY_EXTENT, TY_INLINE, TY_INODE,
         history::{Kind, Shared, clear_fence, fence_blocks},
+        ledger::{Device, Ledger},
     },
+    integrity::TY_INTEGRITY,
     object::Inode,
-    pool::{KNOWN_INCOMPAT, KNOWN_RO_COMPAT},
+    pool::{KNOWN_RO_COMPAT, supports_incompat},
     ring::{RECENT_SLOTS, RING_SLOTS, recent_pos, slot_block},
     volume::tree_id,
 };
@@ -36,13 +38,46 @@ const MAX_INSPECT: u64 = 512 << 20;
 type Items = BTreeMap<Key, Vec<u8>>;
 type Blocks = BTreeSet<u64>;
 
-struct Source<'a, D>(&'a mut D);
+/// A mounted purge review reads the pair repeatedly, including through
+/// old-root opens. Remember any loss of the original evidence even if an
+/// intermediate layer translates the error or a later retry succeeds.
+struct Source<'a, D> {
+    disk: &'a mut D,
+    expected: Option<[(u64, blake3::Hash); 2]>,
+    lost: bool,
+}
+impl<'a, D> Source<'a, D> {
+    fn new(disk: &'a mut D) -> Self {
+        Self {
+            disk,
+            expected: None,
+            lost: false,
+        }
+    }
+    fn watch(&mut self, device: Device, ledger: &Ledger) -> Result<(), Error> {
+        let [first, last] = device.pages().map_err(|_| Error::Invalid)?;
+        let evidence = |at| {
+            let bytes = ledger.encode(device, at).map_err(|_| Error::Invalid)?;
+            Ok::<_, Error>((at * BLOCK as u64, blake3::hash(&bytes)))
+        };
+        self.expected = Some([evidence(first)?, evidence(last)?]);
+        Ok(())
+    }
+}
 impl<D: Disk> Disk for Source<'_, D> {
     fn size(&self) -> u64 {
-        self.0.size()
+        self.disk.size()
     }
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        self.0.read(off, buf)
+        let result = self.disk.read(off, buf);
+        if let Some(pair) = &self.expected
+            && let Some((_, expected)) = pair.iter().find(|(at, _)| *at == off)
+            && (result.is_err() || blake3::hash(buf) != *expected)
+        {
+            self.lost = true;
+            return result.and(Err(DiskError::Io));
+        }
+        result
     }
     fn write(&mut self, _: u64, _: &[u8]) -> Result<(), DiskError> {
         Err(DiskError::Io)
@@ -59,8 +94,22 @@ fn read(d: &mut impl Disk, at: u64) -> Result<[u8; BLOCK], Error> {
     Ok(b)
 }
 
+/// Bind the whole matching pair via its canonical first page. The
+/// generation alone cannot distinguish two different sets of holds.
+fn ledger_digest(label: &Label, entry: &DeviceEntry, ledger: &Ledger) -> Result<[u8; 32], Error> {
+    let device = Device {
+        pool: label.pool_uuid,
+        device: entry.uuid,
+        blocks: entry.blocks,
+    };
+    let [first, _] = device.pages().map_err(|_| Error::Invalid)?;
+    let bytes = ledger.encode(device, first).map_err(|_| Error::Invalid)?;
+    Ok(*blake3::hash(&bytes).as_bytes())
+}
+
 #[derive(Eq, PartialEq)]
 struct Census {
+    ledger: [u8; 32],
     pool: Guid,
     roots: BTreeSet<u64>,
     digest: [u8; 32],
@@ -88,6 +137,7 @@ fn census(d: &mut impl Disk) -> Result<Census, Error> {
         }
     }
     let mut commits = BTreeMap::new();
+    let mut common_device = None;
     for pos in 0..RING_SLOTS {
         let a = read(d, slot_block(n, 0, pos))?;
         if read(d, slot_block(n, 1, pos))? != a {
@@ -98,10 +148,21 @@ fn census(d: &mut impl Disk) -> Result<Census, Error> {
             continue;
         }
         let slot = Slot::decode(&a).map_err(|_| Error::Invalid)?;
+        if STAGE6 {
+            let [device] = slot.devices.as_slice() else {
+                return Err(Error::Invalid);
+            };
+            if common_device
+                .replace(*device)
+                .is_some_and(|prior| prior != *device)
+            {
+                return Err(Error::Invalid);
+            }
+        }
         let digest = blake3::hash(&a);
         if slot.encode()? != a
             || slot.ro_compat & !KNOWN_RO_COMPAT != 0
-            || slot.incompat & !KNOWN_INCOMPAT != 0
+            || !supports_incompat(slot.incompat, slot.incompat)
             || slot.compat != 0
             || (pos < RECENT_SLOTS && recent_pos(slot.commit) != pos)
             || commits
@@ -114,7 +175,17 @@ fn census(d: &mut impl Disk) -> Result<Census, Error> {
     if commits.is_empty() {
         return Err(Error::Invalid);
     }
+    let ledger = if STAGE6 {
+        let device = common_device.ok_or(Error::Invalid)?;
+        let ledger = crate::pool::read_ledger(d, &label, device, Mode::ReadWrite)?;
+        let digest = ledger_digest(&label, &device, &ledger)?;
+        hash.update(&digest);
+        digest
+    } else {
+        [0; 32]
+    };
     Ok(Census {
+        ledger,
         pool: label.pool_uuid,
         roots: commits.into_keys().collect(),
         digest: *hash.finalize().as_bytes(),
@@ -151,8 +222,10 @@ pub struct Review {
     pub saved_data: BTreeMap<u64, crate::quota::Membership>,
     pub live_data: Blocks,
     pub selection: [u8; 32],
+    ledger: [u8; 32],
     data: Blocks,
     metadata: Blocks,
+    selected: BTreeSet<u64>,
     retained: Blocks,
     unchanged: Blocks,
     views: usize,
@@ -384,6 +457,7 @@ impl Review {
                 }
                 for obj in ids {
                     self.owners.insert(view.inode(*obj)?.uid);
+                    self.selected.insert(*obj);
                 }
                 for (key, value) in &view.items {
                     if !ids.contains(&key.obj) && entry != key {
@@ -452,10 +526,54 @@ impl Review {
     }
 }
 
+/// Only leaves contain the auxiliary values. Each admitted pool root
+/// contributes at most 256 records, each with at most two physical copies.
+fn integrity_leaves<D: Disk>(
+    p: &mut Pool<D>,
+    id: VolId,
+    leaves: &mut BTreeMap<u64, Blocks>,
+) -> Result<(), Error> {
+    let rows = &p.history.records.integrity;
+    let count = rows.range((id.0, 0)..=(id.0, u64::MAX)).count();
+    if count == 0 {
+        return Ok(());
+    }
+    let mut found = BTreeMap::new();
+    p.pool_tree
+        .walk(&mut p.cache, &mut p.store, &mut |ptr, node| {
+            if let Node::Leaf { items, .. } = node.ok_or(Error::Invalid)? {
+                for (key, value) in items {
+                    if key.obj == id.0 && key.ty == TY_INTEGRITY {
+                        let row = rows.get(&(id.0, key.off)).ok_or(Error::Invalid)?;
+                        if row.encode()? != *value || found.insert(key.off, *ptr).is_some() {
+                            return Err(Error::Invalid);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    if found.len() != count {
+        return Err(Error::Invalid);
+    }
+    for (obj, ptr) in found {
+        addresses(p, ptr, leaves.entry(obj).or_default())?;
+    }
+    Ok(())
+}
+
 /// Inspect one volume-relative path on a stopped partition. Kept roots
 /// are examined even when the name has already disappeared. No data
 /// returned by this function is sufficient to issue a disk write.
 pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review, Error> {
+    inspect_source(&mut Source::new(disk), volume, path)
+}
+
+fn inspect_source(
+    mut disk: &mut Source<'_, impl Disk>,
+    volume: &str,
+    path: &str,
+) -> Result<Review, Error> {
     if path.is_empty() || path.len() > 160 || path.chars().any(char::is_control) {
         return Err(Error::InvalidName);
     }
@@ -463,7 +581,6 @@ pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review,
     for part in &parts {
         check_name(part.as_bytes())?;
     }
-    let mut disk = Source(disk);
     let initial = census(&mut disk)?;
     let mut p = Pool::open(&mut disk, Mode::ReadOnly).map_err(|_| Error::Invalid)?;
     let report = p.check()?;
@@ -490,11 +607,13 @@ pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review,
         owners: BTreeSet::new(),
         points: BTreeMap::new(),
         selection: [0; 32],
+        ledger: initial.ledger,
         shared_blocks: 0,
         saved_data: BTreeMap::new(),
         live_data: Blocks::new(),
         data: Blocks::new(),
         metadata: Blocks::new(),
+        selected: BTreeSet::new(),
         retained: Blocks::new(),
         unchanged: Blocks::new(),
         views: 0,
@@ -506,6 +625,9 @@ pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review,
     h.update(&uuid);
     h.update(&(path.len() as u64).to_le_bytes());
     h.update(path.as_bytes());
+    // A name can refer to an object for just one cut. Gather evidence
+    // independently so that earlier and later checksum copies are covered.
+    let mut leaves = BTreeMap::new();
     for c in kept {
         // The global census and integrity walk still cover the whole ring.
         // Clone work in system seed roots before this volume incarnation
@@ -528,7 +650,10 @@ pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review,
                 return Err(Error::Invalid);
             }
             out.visit(&mut p, v, &parts, &mut h)?;
-        } else if p.vols.live.values().any(|v| v.uuid == uuid) {
+            integrity_leaves(&mut p, v, &mut leaves)?;
+        } else if p.vols.live.values().any(|v| v.uuid == uuid)
+            || p.history.records.integrity.keys().any(|row| row.0 == id.0)
+        {
             return Err(Error::Invalid);
         }
     }
@@ -537,6 +662,24 @@ pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review,
     }
     if out.owners.is_empty() {
         return Err(Error::NotFound);
+    }
+    for (obj, copies) in leaves {
+        if out.selected.contains(&obj) {
+            h.update(&[TY_INTEGRITY]);
+            h.update(&obj.to_le_bytes());
+            h.update(&(copies.len() as u64).to_le_bytes());
+            for at in copies {
+                // A pool leaf cannot also be an untouched volume node.
+                if out.unchanged.contains(&at) {
+                    return Err(Error::Invalid);
+                }
+                h.update(&at.to_le_bytes());
+                out.metadata.insert(at);
+            }
+            if out.metadata.len() > MAX_BLOCKS {
+                return Err(Error::TooBig);
+            }
+        }
     }
     if !out.metadata.is_disjoint(&out.data)
         || !out.metadata.is_disjoint(&out.retained)

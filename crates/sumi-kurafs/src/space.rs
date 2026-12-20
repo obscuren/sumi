@@ -19,7 +19,8 @@
 
 use crate::chunks::{Chunk, ChunkKind};
 use crate::format::{
-    BlockPtr, DeviceEntry, Key, PROFILE_DUP, TY_CHUNK, TY_DEVICE, TY_PENDING, TY_SPACE, VALUE_MAX,
+    BlockPtr, DeviceEntry, Key, PROFILE_DUP, STAGE6, TY_CHUNK, TY_DEVICE, TY_PENDING, TY_SPACE,
+    VALUE_MAX,
 };
 use crate::{BLOCK, DamageKind};
 use alloc::vec::Vec;
@@ -154,7 +155,7 @@ pub(crate) fn decode_pending(v: &[u8]) -> Result<Vec<(u64, u16, u16)>, DamageKin
 /// A chunk as a `TY_CHUNK` value.
 pub(crate) fn encode_chunk(c: &Chunk) -> [u8; CHUNK_VALUE] {
     let mut out = [0u8; CHUNK_VALUE];
-    out[0] = c.kind as u8;
+    out[0] = c.kind.disk_kind();
     out[1] = c.profile;
     out[8..16].copy_from_slice(&c.stripes[0].to_le_bytes());
     out[16..24].copy_from_slice(&c.stripes[1].to_le_bytes());
@@ -174,7 +175,10 @@ pub(crate) fn encode_chunk(c: &Chunk) -> [u8; CHUNK_VALUE] {
 pub(crate) fn decode_chunk(index: u64, v: &[u8]) -> Result<Chunk, DamageKind> {
     let bad = DamageKind::Decode;
     let v: &[u8; CHUNK_VALUE] = v.try_into().map_err(|_| bad)?;
-    let kind = ChunkKind::from_u8(v[0]).ok_or(bad)?;
+    let kind = match ChunkKind::from_u8(v[0]).ok_or(bad)? {
+        ChunkKind::Data if STAGE6 && v[1] == PROFILE_DUP => ChunkKind::DataDup,
+        other => other,
+    };
     if v[1] != kind.profile() || v[2..8].iter().any(|&b| b != 0) {
         return Err(bad);
     }

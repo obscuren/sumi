@@ -151,6 +151,48 @@ fn duplicate_uid_rejected() {
     );
 }
 
+/// KuraFS 6J-6b: the recovery console's uid and gid belong to no user and no group, so the
+/// console, which reads without a password as them, owns no account's files. A record with
+/// either is refused at its line, by both parsers and by `load`; the neighbours load.
+#[test]
+fn the_recovery_console_number_is_no_account() {
+    use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID};
+    const WHY: &str = "the recovery console's number";
+    assert!(files::reserved(RESCUE_UID) && files::reserved(RESCUE_GID));
+    assert!(!files::reserved(0) && !files::reserved(10) && !files::reserved(FIRST_PERSON));
+    // A system uid: `accountd` never picks it for a new user, and no explicit add takes it.
+    assert!(system_account(RESCUE_UID) && RESCUE_UID != 0);
+    for (uid, gid) in [
+        (RESCUE_UID, 1002),
+        (1002, RESCUE_GID),
+        (RESCUE_UID, RESCUE_GID),
+    ] {
+        let text = std::format!("{PASSWD}r:{uid}:{gid}::/h:/s\n");
+        assert_eq!(
+            parse_passwd(&text),
+            Err(Line { line: 4, why: WHY }),
+            "{uid} {gid}"
+        );
+        let err = Accounts::load(&text, GROUP, "root:\n").unwrap_err();
+        assert_eq!((err.file, err.line.why), ("passwd", WHY));
+    }
+    let group = std::format!("{GROUP}r:{RESCUE_GID}:test\n");
+    assert_eq!(parse_group(&group), Err(Line { line: 5, why: WHY }));
+    let err = Accounts::load(PASSWD, &group, "root:\n").unwrap_err();
+    assert_eq!((err.file, err.line.why), ("group", WHY));
+    for n in [RESCUE_UID - 1, RESCUE_UID + 1] {
+        assert!(
+            parse_passwd(&std::format!("r:{n}:{n}::/h:/s\n")).is_ok(),
+            "{n}"
+        );
+        assert!(parse_group(&std::format!("r:{n}:\n")).is_ok(), "{n}");
+    }
+    let mut a = accounts();
+    for (uid, gid) in [(RESCUE_UID, 0), (0, RESCUE_GID)] {
+        assert_eq!(a.add_user(user("bob", uid, gid)), Err(Refused::Invalid));
+    }
+}
+
 /// A hash keeps its costs (spec §16.2): one made with t = 3 still verifies, with t = 3, while
 /// new hashes are made with [`PARAMS`] (t = 6: rulings K12, T2-I2).
 #[test]
@@ -1173,4 +1215,69 @@ fn a_removed_uid_is_not_found() {
     assert!(a.user_by_uid(bob.uid).is_some());
     a.remove_user("bob").unwrap();
     assert!(a.user_by_uid(bob.uid).is_none());
+}
+
+/// KuraFS 6M-3b: the base holds `root` (no password) and the groups `root` and `admin`, and
+/// nothing else; the first administrator is uid and gid 1000, in `admin`, with its hash, and
+/// the record loads back to the same accounts. A bad or taken name, or a full name the record
+/// cannot hold, is refused.
+#[test]
+fn the_first_administrator_is_the_base_and_one_admin() {
+    let base = Accounts::base();
+    assert_eq!(base.users().len(), 1);
+    let root = base.user_by_name("root").unwrap();
+    assert_eq!(
+        (root.uid, root.gid, root.shell.as_str()),
+        (0, 0, ROOT_SHELL)
+    );
+    assert_eq!(base.hash_of("root"), None);
+    let names: Vec<(&str, u32)> = base
+        .groups()
+        .iter()
+        .map(|g| (g.name.as_str(), g.gid))
+        .collect();
+    assert_eq!(names, [("root", 0), ("admin", ADMIN_GID)]);
+    assert!(base.groups().iter().all(|g| g.members.is_empty()));
+    let phc = hash(b"a secret", &[7; SALT_LEN]).unwrap();
+    let long_full_name = "f".repeat(files::FULL_NAME_MAX + 1);
+    let a = Accounts::first_admin("carol", "Carol Example", phc.clone()).unwrap();
+    let carol = a.user_by_name("carol").unwrap();
+    assert_eq!((carol.uid, carol.gid), (FIRST_PERSON, FIRST_PERSON));
+    assert_eq!(carol.home, "/home/carol");
+    assert_eq!(carol.shell, ROOT_SHELL);
+    assert_eq!(carol.full_name, "Carol Example");
+    assert_eq!(
+        a.groups_of(FIRST_PERSON).unwrap(),
+        [FIRST_PERSON, ADMIN_GID]
+    );
+    assert_eq!(a.hash_of("carol"), Some(phc.as_str()));
+    assert_eq!(a.users().len(), 2);
+    let record = a.record();
+    let back = Accounts::load(&record.passwd, &record.group, &record.hashes).unwrap();
+    let retired = files::parse_retired(&record.retired).unwrap();
+    assert_eq!(back.with_retired(retired).record(), record);
+    for (name, full) in [
+        ("root", ""),
+        ("admin", ""),
+        // The recovery console's own account (KuraFS 6M-3b-2, note §3).
+        (sumi_proto::rescue::RESCUE_USER, ""),
+        ("Carol", ""),
+        ("", ""),
+        ("carol", "a:b"),
+        ("carol", "two\nlines"),
+        ("carol", "a\ttab"),
+        ("carol", &long_full_name),
+    ] {
+        assert!(
+            Accounts::first_admin(name, full, phc.clone()).is_err(),
+            "{name:?} {full:?}"
+        );
+        assert!(Accounts::check_first_admin(name, full).is_err());
+    }
+    assert_eq!(
+        Accounts::check_first_admin("carol", "Carol Example"),
+        Ok(())
+    );
+    // A hash that is no PHC string is refused too.
+    assert!(Accounts::first_admin("carol", "", String::new()).is_err());
 }

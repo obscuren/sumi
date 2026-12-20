@@ -339,3 +339,158 @@ fn evicted_results_require_a_new_authorization() {
     assert_eq!(fs.prepare(grant(&first), NOW, 0).unwrap_err(), BUSY);
     assert!(fs.pool_mut().check().unwrap().is_clean());
 }
+
+/// An approval's lifetime (`management::TTL`).
+const APPROVAL_TTL: u64 = 120_000_000_000;
+
+/// KuraFS 6G-R (the `login-persist` boot of the first AArch64 guest run): a background
+/// publication between privd's prepare (before its password box) and the consume (after it)
+/// breaks an approved `kura clean` with `BUSY`, because the approval binds the commit it was
+/// prepared at; the first scrub of a pool with no scrub record (6H) is one such publication.
+/// So a clean approval holds background work until its expiry (`Approval::holds_background`,
+/// which `kurafsd`'s hold asks), and with nothing published meanwhile it applies.
+#[test]
+fn a_scrub_between_prepare_and_consume_breaks_a_clean_so_the_clean_holds_it() {
+    let World { mut fs, .. } = world();
+    let d = fs.volume_root("home/test").unwrap();
+    let dir = fs.mkdir(d, "old", 0o755, &test(), NOW).unwrap();
+    put(&mut fs, dir, "temp", &test(), b"expired").unwrap();
+    fs.commit(NOW).unwrap();
+    let q = change(&fs, Op::Clean, "/home/test/old");
+    assert!(fs.personal(1000, &q, NOW).is_err());
+    let a = fs.prepare(grant(&q), NOW, 0).unwrap();
+    assert_eq!(a.holds_background(1), Some(APPROVAL_TTL));
+    // Unheld, the first scrub starts while the box is up: one maintenance publication.
+    assert!(fs.pool().scrub_status().is_none());
+    let before = fs.pool().last_commit();
+    fs.pool_mut().start_scrub([0x5c; 16], NOW).unwrap();
+    assert!(fs.pool().last_commit() > before);
+    assert_eq!(fs.consume(a, &stamp(), &q, NOW, 1), Err(BUSY));
+    assert!(fs.lookup(d, "old", &test()).is_ok(), "nothing was removed");
+    // Held (nothing published between prepare and consume), the same request applies.
+    let q = change(&fs, Op::Clean, "/home/test/old");
+    let a = fs.prepare(grant(&q), NOW, 2).unwrap();
+    assert_eq!(a.holds_background(3), Some(2 + APPROVAL_TTL));
+    fs.consume(a, &stamp(), &q, NOW, 3).unwrap();
+    assert!(fs.lookup(d, "old", &test()).is_err());
+}
+
+/// A world with a file `/home/test/old` in a saved point (and an automatic cut for a trim), and
+/// a request of `op` that `prepare` approves for uid 1000 (an administrator's request where it is someone else's volume).
+fn approvable(op: Op) -> (Fs<SimDisk>, Request) {
+    let World { mut fs, .. } = world();
+    let d = fs.volume_root("home/test").unwrap();
+    put(&mut fs, d, "old", &test(), b"old").unwrap();
+    fs.commit(NOW).unwrap();
+    fs.personal(1000, &change(&fs, Op::Save, ""), NOW).unwrap();
+    if op == Op::Trim {
+        // An automatic cut to trim.
+        let v = fs.pool_mut().volume("home/test").unwrap().unwrap();
+        fs.pool_mut()
+            .create_snapshot_set(
+                sumi_kurafs::SnapshotRequest {
+                    principal: 500,
+                    members: &[v],
+                    set: [41; 16],
+                    utc_ns: Some(NOW),
+                    kind: sumi_kurafs::SnapshotKind::Automatic,
+                    bucket: 0,
+                    label: b"",
+                },
+                NOW,
+                || Ok([61; 16]),
+            )
+            .unwrap();
+        fs.commit(NOW).unwrap();
+    }
+    if matches!(op, Op::Limit | Op::Reserve | Op::Remove) {
+        let create = change(&fs, Op::Create, "data/docs");
+        let a = fs.prepare(grant(&create), NOW, 0).unwrap();
+        fs.consume(a, &stamp(), &create, NOW, 1).unwrap();
+    }
+    let mut q = change(&fs, op, "");
+    match op {
+        Op::PoolStatus => q = Request::new(op),
+        Op::Clean | Op::Purge => q.volume = "/home/test/old".into(),
+        Op::Trim => q.volume = "home/test".into(),
+        Op::Quota => {
+            q.volume = "home/guest".into();
+            q.value = 4 << 20;
+        }
+        Op::Create | Op::Remove => q.volume = "data/docs".into(),
+        Op::Limit | Op::Reserve => {
+            q.volume = "data/docs".into();
+            q.value = 4 << 20;
+        }
+        Op::Drop | Op::Info => q.value = 1,
+        Op::Usage => q.volume = "home/guest".into(),
+        _ => {}
+    }
+    if !op.changes() {
+        q.nonce = 0;
+    }
+    (fs, q)
+}
+
+/// KuraFS 6G-R, per operation family: every approval `prepare` gives binds the commit it was
+/// prepared at, so a background publication (a scrub's start) before its consume answers
+/// `BUSY`, and so every one holds background work, until its expiry and not from then on:
+/// maintenance (the administrator's report), a clean, a trim of automatic cuts or a purge, a
+/// quota, a volume's creation, limit, reserve or removal, a snapshot's save or drop, and an approved read (usage, a
+/// snapshot's information, the snapshot list, the volume list).
+#[test]
+fn every_approval_binds_its_commit_and_holds_background_work() {
+    let ops = [
+        Op::PoolStatus,
+        Op::Clean,
+        Op::Trim,
+        Op::Purge,
+        Op::Quota,
+        Op::Create,
+        Op::Limit,
+        Op::Reserve,
+        Op::Remove,
+        Op::Save,
+        Op::Drop,
+        Op::Usage,
+        Op::Info,
+        Op::Points,
+        Op::Volumes,
+    ];
+    for op in ops {
+        let (mut fs, q) = approvable(op);
+        let a = fs
+            .prepare(grant(&q), NOW, 10)
+            .unwrap_or_else(|e| panic!("{op:?}: {e}"));
+        assert_eq!(a.holds_background(10), Some(10 + APPROVAL_TTL), "{op:?}");
+        assert_eq!(
+            a.holds_background(9 + APPROVAL_TTL),
+            Some(10 + APPROVAL_TTL),
+            "{op:?}"
+        );
+        assert_eq!(
+            a.holds_background(10 + APPROVAL_TTL),
+            None,
+            "{op:?}: expired"
+        );
+        let before = fs.pool().last_commit();
+        let started = fs.pool_mut().start_scrub([0x5c; 16], NOW);
+        assert!(started.is_ok(), "{op:?}: {started:?}");
+        assert!(fs.pool().last_commit() > before, "{op:?}");
+        let at = crate::Clocks {
+            now: NOW,
+            wall: NOW,
+            clock: 11,
+        };
+        assert_eq!(
+            fs.consume_with(a, &stamp(), &q, at, None),
+            Err(BUSY),
+            "{op:?}: bound to its commit"
+        );
+        // With nothing published meanwhile, the same approval is consumed.
+        let (mut fs, q) = approvable(op);
+        let a = fs.prepare(grant(&q), NOW, 10).unwrap();
+        let done = fs.consume_with(a, &stamp(), &q, at, None);
+        assert!(done.is_ok(), "{op:?}: {done:?}");
+    }
+}

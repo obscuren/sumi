@@ -11,6 +11,10 @@
 //!   [`AddUser`] → [`UserReply`] (the user as stored, with the uid and gid `accountd` picked;
 //!   phase 7.6, ruling 76-C8 K1), [`RemoveUser`], [`SetGroups`], [`SetPassword`], each
 //!   answered by a bare status; `accountd` accepts at most one change per admin connection.
+//! - **setup** (`/admin/accounts/setup`, `logind` alone; KuraFS 6M-3b): [`SetupState`] →
+//!   [`SetupReply`] (whether this fresh installation still needs its first administrator), and
+//!   [`CreateFirstAdmin`] (a bare status): the first administrator of a fresh installation,
+//!   made only while `accountd` is in setup mode, once.
 //!
 //! No message carries a hash (invariant A1). Passwords are any bytes, at most
 //! [`PASSWORD_MAX`]. Refusals are `NOT_FOUND`, `AccessDenied` and `BUSY` (too many checks
@@ -45,6 +49,10 @@ pub const REMOVE_USER: u32 = 0xB21;
 pub const SET_GROUPS: u32 = 0xB22;
 /// [`SetPassword`] (a bare status).
 pub const SET_PASSWORD: u32 = 0xB23;
+/// [`SetupState`], answered by [`SetupReply`] (KuraFS 6M-3b).
+pub const SETUP_STATE: u32 = 0xB30;
+/// [`CreateFirstAdmin`] (a bare status; KuraFS 6M-3b).
+pub const CREATE_FIRST_ADMIN: u32 = 0xB31;
 
 /// The longest user or group name.
 pub const NAME_LEN_MAX: usize = 32;
@@ -540,6 +548,107 @@ impl core::fmt::Debug for SetPassword<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SetPassword")
             .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+empty_message!(
+    /// Whether the installation still needs its first administrator (on the setup connection;
+    /// KuraFS 6M-3b), answered by [`SetupReply`].
+    SetupState = SETUP_STATE
+);
+
+/// Where `accountd`'s setup mode is ([`SetupReply`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setup {
+    /// A fresh installation with no account record: the first administrator is wanted.
+    Needed,
+    /// A [`CreateFirstAdmin`] is being carried out.
+    Creating,
+    /// The installation has its accounts (and login is enabled): nothing to set up.
+    Established,
+}
+
+impl Setup {
+    fn byte(self) -> u8 {
+        match self {
+            Setup::Needed => 1,
+            Setup::Creating => 2,
+            Setup::Established => 3,
+        }
+    }
+
+    fn from_byte(b: u8) -> Result<Self, Status> {
+        match b {
+            1 => Ok(Setup::Needed),
+            2 => Ok(Setup::Creating),
+            3 => Ok(Setup::Established),
+            _ => Err(BAD_MESSAGE),
+        }
+    }
+}
+
+/// The reply to [`SetupState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupReply {
+    pub setup: Setup,
+}
+
+impl<'a> Body<'a> for SetupReply {
+    const ORDINAL: u32 = SETUP_STATE;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u8(self.setup.byte())
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(SetupReply {
+            setup: Setup::from_byte(r.u8()?)?,
+        })
+    }
+}
+
+codec!(SetupReply);
+
+/// Makes the first administrator of a fresh installation (on the setup connection; KuraFS
+/// 6M-3b): the user `name` with `full_name`, in the group `admin`, with `password`. Only while
+/// [`Setup::Needed`]: `BUSY` while another is being made, `EXISTS` once the installation has
+/// its accounts. `Debug` hides the password.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CreateFirstAdmin<'a> {
+    /// At most [`NAME_LEN_MAX`] bytes.
+    pub name: &'a str,
+    /// At most [`FULL_NAME_MAX`] bytes.
+    pub full_name: &'a str,
+    /// Any bytes, at most [`PASSWORD_MAX`].
+    pub password: &'a [u8],
+}
+
+impl<'a> Body<'a> for CreateFirstAdmin<'a> {
+    const ORDINAL: u32 = CREATE_FIRST_ADMIN;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.str8(self.name, NAME_LEN_MAX)?;
+        w.str8(self.full_name, FULL_NAME_MAX)?;
+        w.blob(self.password, PASSWORD_MAX)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(CreateFirstAdmin {
+            name: r.str8(NAME_LEN_MAX)?,
+            full_name: r.str8(FULL_NAME_MAX)?,
+            password: r.blob(PASSWORD_MAX)?,
+        })
+    }
+}
+
+codec!(CreateFirstAdmin<'a>);
+
+impl core::fmt::Debug for CreateFirstAdmin<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CreateFirstAdmin")
+            .field("name", &self.name)
+            .field("full_name", &self.full_name)
             .finish_non_exhaustive()
     }
 }
