@@ -382,6 +382,7 @@ version = "0.1.0"
 dependencies = [
  "sumi-abi",
  "sumi-accounts",
+ "sumi-fat",
  "sumi-kurafs",
  "sumi-kurafs-serve",
  "sumi-ns",

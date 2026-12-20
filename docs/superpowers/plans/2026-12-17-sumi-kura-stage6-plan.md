@@ -2446,8 +2446,8 @@ from the mounted pool (`/dev/blk0`, its UUID); blk0 stays behind
 of blk1 must end the driver's client connections (`Gone`), since `GetInfo`
 is asked once at open and a capacity change alone is not seen; a media
 generation or attach counter that the driver reports for blk1, bound into
-`Identity` and compared with the digest, which closes the replug gap
-above; the owner key of the admitting connection,
+`Identity` and compared with the digest, which narrows the replug gap
+above (6K-1b: to changes the driver does not signal); the owner key of the admitting connection,
 `Sessions::connection_closed` on its close and `Sessions::expire` from the
 clock. 6K-6 adds the wire requests (inspect, consent, run, end; a
 `kura.maintenance`-style op set with strict rows if ever needed outside
@@ -3367,8 +3367,10 @@ one) is the driver, the configuration and the boot; **6K-1b** is
 `DiskError` onto its `DeviceError`, a closed channel `Gone`), `inspect`
 without `WRITE` and `admit` through an opener that takes `WRITE` only after
 the consent, `Context` from the mounted pool, the generation bound into
-`Identity` (which closes the replug gap of 6K-5 ruling 20 and updates the
-test `gap_a_same_disk_change_before_admission_is_not_seen`), the owner keys,
+`Identity` (which narrows the replug gap of 6K-5 ruling 20 and updates the
+test `gap_a_same_disk_change_before_admission_is_not_seen`, split in 6K-1b
+into `a_replug_between_inspection_and_admission_is_changed` and
+`gap_a_swap_the_driver_does_not_see_is_not_seen`), the owner keys,
 `Sessions::connection_closed` and `Sessions::expire` from the clock, and a
 start-time `GetInfo` probe with its log line. 6K-6 still owns the wire
 requests, the console's confirmation and `Watch`.
@@ -3482,7 +3484,12 @@ login.conf, kura.conf and desktop.conf, asserts 8 in the test, and writes
 "8 since phase 11" and "the ARM boot keeps 7" into the shutdown spec: on
 merge every one of these resolves to 13 (the shutdown spec's worst case
 with 13 is 58 s of waits, about 81 s). Slot 7 stays clear of the export
-disk's 8.
+disk's 8. Its driver's reserve also adds to `devd`'s: on x86 with the GPU
+and the network driver, `devd`'s own 512 frames and 1 MiB plus its
+drivers' come to 4.125 MiB, over the 4 MiB it reserves. 6K-1b's
+`devd_reserve_covers_its_drivers` (sumi-config) checks that sum for both
+architectures with and without `gpu.conf`, and fails on that merge until
+`devd`'s `reserve_kernel_bytes` grows (or a driver's shrinks).
 
 *Gaps (6K-1a).* No guest run: the `rescue-export` boot is written and
 queued, and the no-pool and no-accounts boots have not run with the extra
@@ -3525,6 +3532,191 @@ allow it.
   gpu.conf;
 - the export-image test: no 64 MiB read, and no temporary directory left
   behind.
+
+### 6K-1b · The export disk in the rescue `kurafsd`
+
+6K-1b built, over 6K-1a (commit 0b5da6ee):
+
+- **The device.** `kurafsd`'s `export.rs`: `ExportDisk`, a
+  `sumi_fat::Device` over `BlkDisk`, each `DiskError` onto the
+  `DeviceError` of the same name (a request timed out or a connection the
+  driver closed is `Gone`), reporting the generation `GetInfo` gave at the
+  open (`BlkDisk::generation`). `sumi_fat::Device` gains a provided
+  `generation()` (default `None`), forwarded by `&mut D`, `Guarded` and
+  the FAT window; `identity_digest` hashes it, tagged (none, or a value).
+- **Inspection and admission.** `Export` holds the `Sessions` for the pool
+  rescue mounted: `context()` is `/dev/blk0` and the mounted pool's UUID
+  (`Served::with_export`, from the mount). `inspect` opens `/dev/blk1` with
+  no flag and no retry (the one try waits up to `OPEN_REPLY_NS` for its
+  reply) and closes it when `export::inspect` returns; `admit` goes through
+  `Sessions::admit` with an opener that asks for `WRITE`, retrying `BUSY`,
+  `NOT_FOUND` and `UNAVAILABLE` for 2 s (`ADMIT_RETRY_NS`), so the writer
+  is opened only after the busy check and the consent. The opener names
+  `/dev/blk1` itself (`open_export`, over `blk::open_node`, `open_blk0`'s
+  retries for any node, with the export disk's reply floor, choice 11); an open refused `NOT_FOUND` or
+  `UNAVAILABLE` is `Gone`, any other `Io`.
+- **Owners and the clock.** The owner is the server's connection id;
+  `Served::closed` calls `connection_closed`; `serve_plain` waits until
+  `Served::deadline` (the admitted session's consent end,
+  `Sessions::deadline`) and then calls `expire` with `clock_get`, through a
+  `Clocked` trait in serve.rs (conn.rs is untouched).
+- **The probe.** `serve_rescue` runs it after the mount, pool or not: the
+  export disk opened once without `WRITE` and no retry (the one try waits
+  up to `OPEN_REPLY_NS` for its reply), its size asked, closed; `rescue:
+  export disk /dev/blk1, N sectors`, `rescue: no export disk`, `rescue: no
+  export disk (its driver is gone)`, `… not opened: status S` or `… not
+  usable: E`.
+- **The gap test, split.** 6K-5 ruling 20's replug gap is narrowed, not
+  closed: a medium change the driver signals is now seen, one it does not
+  signal is not. `a_replug_between_inspection_and_admission_is_changed`
+  (the generation moved: `Changed`), `gap_a_swap_the_driver_does_not_see_is_not_seen`
+  (equal generations: admitted, the gap that stays) and
+  `the_generation_is_part_of_the_identity`.
+- **6K-1a's code items.** The bring-up keeps the `config_generation` its
+  `capacity` read settled at (`capacity` returns both), so a change just
+  after it is seen; `check_drivers` takes a driver's `args` only as exactly
+  `end-on-change` and only on `/boot/bin/virtio-blk`, and refuses two
+  drivers matching the same ids alone (D1 as written now holds);
+  `fresh_export_image` removes the old file and creates with `create_new`;
+  the M7 test (`/dev/blk1/x` as a plain `ns` path); X5 (`rescue_timeout`:
+  the keep wait's seconds come from the script waiting for `rescue: no
+  export disk`); `devd_reserve_covers_its_drivers`; the export-image test
+  reads 8 KiB, not 64 MiB, and removes its directory however it ends.
+- **Boots (queued, not run).** `rescue-export-pool`: the no-accounts disk
+  with a fresh export disk, so the rescue mounts a pool and its probe finds
+  the export disk. The no-pool and no-accounts scripts wait for `rescue: no
+  export disk`; `rescue-export` waits for the probe's size line before the
+  resize and fails on `no export disk`.
+
+*Choices the owner has not seen (6K-1b)*, taken by the implementer:
+
+1. **The owner is the connection id.** It is never reused within a run and
+   a closed connection ends its session. Rejected: the caller's uid (every
+   rescue program acts as the one rescue identity, so it tells no one
+   apart).
+2. **The monotonic clock (`clock_get`) for consents and expiry.** The
+   deadline is then a `port_wait` deadline as it is. Rejected: the wall
+   clock (it can jump, and rescue may not have read it).
+3. **Inspection does not retry; admission retries for 2 s.** The driver may
+   not yet have seen the inspection's connection close, and `sumi-blk`
+   admits a writer alone. Every open still waits for its reply (round 2,
+   below). Rejected: no retry (a spurious `Busy` after every inspection).
+4. **`NOT_FOUND` and `UNAVAILABLE` are `Gone`, other refusals `Io`.**
+   `UNAVAILABLE` is a dead mount: the driver left. Rejected: all `Io`
+   (the operator would read "error" for "no disk").
+5. **The probe runs in every rescue, pool or not.** The no-pool boots then
+   show blk1 wired too. It reads no sector. Rejected: probing only with a
+   pool.
+6. **Expiry by waking `serve_plain` at the deadline**, a trait in serve.rs.
+   Rejected: a kernel timer and port key, as the normal loop's cadence
+   (more machinery for one deadline), and expiring only at the next
+   admission (`Sessions::admit` does that already, but an admitted
+   session would hold the disk until then).
+7. **The generation tagged in the digest, the context kept `v1`.**
+   Digests are never stored (a consent lives 120 s in memory), so no
+   earlier digest needs to match. Rejected: a `v2` context (it would mark
+   a format change no reader can see).
+8. **Two id-only selectors refused** rather than D1 narrowed: the rule then
+   holds for every selector pair. **Driver arguments** are refused at the
+   section's line (no `KeyLines` field for `args`). Rejected: a new
+   `KeyLines` field (every constructor changes for one error's line).
+9. **`fresh_export_image` removes, then `create_new`s**: a link at the name
+   is removed, never followed. Rejected: `O_NOFOLLOW` (Unix-only flag
+   handling for what removal does portably).
+10. **The `rescue-export-pool` boot uses the no-accounts disk**: the one
+    queued way into rescue on a pool. Rejected: the Shift path (a typed key
+    at the right moment, harder to make reliable).
+11. **The reply floor is the export disk's alone; `/dev/blk0`'s open is
+    unchanged** (round 3). `open_retrying` takes a reply floor:
+    `EXPORT_REPLY_FLOOR_NS` (`OPEN_REPLY_NS`, 5 s) for inspection, the probe
+    and admission, `BLK0_REPLY_FLOOR_NS` (0) for `open_blk0`, whose every
+    try's reply deadline stays the window's end, as at base (pinned by
+    `the_blk0_open_waits_for_replies_until_the_window_ends`). Reason: an
+    increment does not change the system pool's behaviour by default; the
+    normal start (`open_disk_pool`) and rescue (`mount_rescue`) both open
+    blk0, and with `decide::transient` retrying a timed-out open
+    `OPEN_TRIES` (5) times, round 2's floor for every open grew the worst
+    start from about 26.5 s to about 51.5 s. Rejected: the floor for every
+    open (round 2's form, that growth); the floor capped at the window's end
+    (no floor at all for a window of 0, the blocker again). blk0's shape (a
+    late retry gets only what is left of the window to be answered, and
+    times out if `nsd` is slower) is old and known, and has never been seen
+    to fail.
+
+*The rescue write window.* The open question is 6J-7 ruling 1's: may
+rescue write the pool? 6K-1b does not depend on it. It writes nothing:
+`/dev/blk0` stays opened without `WRITE` behind `ReadOnlyDisk`, the pool
+read-only (K-R2), and nothing of the export opens or wraps it. The export
+disk's `WRITE` opener is reached only from the tests until 6K-6 wires the
+requests; writing to the export disk through an export session rests on
+owner ruling Q8. K-R2's wording "never writes the pool" (rather than
+"never writes blk0") is 6K-5 ruling 15, which the owner has not seen.
+
+*Mutants (6K-1b).* 30 by hand (the digest, the forwarding of the
+generation, `Sessions::deadline`, `export.rs`'s flags, waits, context,
+error mapping, owners and probe, `Served`'s wiring, `BlkDisk`'s
+generation, the driver-argument and selector rules, the export image,
+`rescue_timeout` and the boots' lines): all fail a test, the FAT window's
+forwarding only after `a_window_and_a_guard_report_the_disks_generation`
+was added. `serve_plain`'s `Clocked` and the driver's bring-up generation
+run in no host test.
+
+*Round 2 (6K-1b review).* The blocker: inspection and the probe opened
+`/dev/blk1` with a wait of 0, which `open_node` also used as the deadline
+for `nsd`'s reply; `nsd` answers from another process and a wait with a
+past deadline checks once and times out, so every rescue start would have
+logged `not opened: status -9` (the no-pool and no-accounts boots, which
+wait for `rescue: no export disk`, would have timed out). Fixed by
+separating the retry window from the reply deadline: `blk::open_retrying`
+(host-tested over a fake `nsd` whose reply comes after the try starts)
+gives each try until the window's end or `OPEN_REPLY_NS` (5 s,
+`BLK_REQUEST_NS`) from the try, whichever is later; inspection and the
+probe have no retry window (`INSPECT_RETRY_NS`), admission 2 s
+(`ADMIT_RETRY_NS`). In round 2 that floor applied to `open_blk0` too; round
+3 kept blk0's open as at base (choice 11). Also: `BlkDisk::open_typed` (a driver gone at `GetInfo` is
+`Gone`, not `Io`); per-item dead-code allows; the clock named (monotonic,
+`clock_get`) on admission and expiry; the probe line says `no export disk
+(its driver is gone)` for `UNAVAILABLE`, as `open_error` calls it `Gone`;
+the probe test counts reads (none); `check_drivers`' error names the
+driver, its args and program; the reserve test reads
+`user/testconf/services.conf` too; the no-accounts replay cut by content;
+the rescue pool's `ReadOnlyDisk` refuses nothing across inspection and
+admission (checked). Mutants of round 2: 15 by hand (the reply deadline
+as the window's end alone or the try's bound alone, `OPEN_REPLY_NS` 0 or
+1, each retried status dropped, the retry condition looser or stricter,
+no sleep, no window, the `GetInfo` error kinds, the typed open dropped,
+the probe's `UNAVAILABLE` line dropped, inspection with admission's
+window), all 15 failing a test.
+
+*Round 3 (6K-1b review).* Choice 11 (blk0's open as at base, the floor
+the export disk's alone); `open_error`'s doc names a timed-out open as
+`Io`; the stall bounds above; `inspection_tries_once_and_admission_for_two_seconds`
+(one try on `NOT_FOUND`, `UNAVAILABLE` or `BUSY` for inspection, 40 for
+admission); `open_typed` allowed dead in the host binary; the
+services.conf comment rewrapped. Mutants of round 3: round 2's 15 on the new code and 7
+more (blk0's floor `OPEN_REPLY_NS` or 1, the export floor 0, the helper
+ignoring its floor or adding it to the window's end, `INSPECT_RETRY_NS` one
+retry long, `ADMIT_RETRY_NS` 1 s), all 22 failing a test (`sleep(0)` by
+hanging the fake clock's loop). `open_blk0` passing the export floor would
+be seen by no host test: it is Sumi-only.
+
+*Gaps (6K-1b).* No guest run: the queued boots see only the probe;
+`export.rs` runs on the host over a fake driver. The driver's register
+path (the bring-up generation included) runs in no host test. A change the
+driver does not see (a same-size backing swap, a disk changed elsewhere
+and put back without a signal) with its identity sectors unchanged is still
+admitted (pinned). Admission's 2 s retry also waits for a disk that is not
+there before `Gone`, and it runs on the rescue loop's one thread (6K-6
+calls it), so it stalls that loop: a disk that stays `BUSY` for 2 s of
+retries; a hung `nsd` or driver for up to about 7 s (the last try's 5 s
+reply wait past the window), plus the open's `GetInfo` and attach requests
+(5 s each). Inspection alone can wait up to 5 s for its open's reply. The
+export wiring is dead code in the guest until 6K-6 (per-item
+`allow(dead_code)` outside tests). `serve_plain`'s clock wake,
+`probe_export` and `open_export` are Sumi-only and run in no host test
+(nor `open_blk0`'s use of `BLK0_REPLY_FLOOR_NS`; the helper and the
+constant are host-tested). 6K-6 still owns the wire requests, the
+console's confirmation and `Watch`.
 
 ## 6L · Trial boot and rewind · R02, R03
 

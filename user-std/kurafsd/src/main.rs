@@ -18,8 +18,9 @@
 //!    its connections and held requests go to the handler that serves from then on (the pool,
 //!    the no-pool or stopped state, rescue), and the held nodes are watched again.
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
-//!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
-//!    `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
+//!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0` (each try's reply
+//!    waited for until then and no longer: `blk::BLK0_REPLY_FLOOR_NS`, unchanged by 6K-1b),
+//!    opens it with `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
 //!    its last commit (read-only with the test argument `mount_read_only`): `pool on blk0 at
 //!    commit {n}`. A read-write start first runs the purge guard replay (`purge::resume`).
 //!    A start that gives no pool stays up without one, in one of two states served alike
@@ -184,6 +185,8 @@ mod conn;
 mod decide;
 #[cfg(target_os = "sumi")]
 mod device;
+#[cfg(any(test, target_os = "sumi"))]
+mod export;
 #[cfg(any(test, target_os = "sumi"))]
 mod install;
 mod maintenance;

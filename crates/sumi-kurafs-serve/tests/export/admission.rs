@@ -42,6 +42,8 @@ struct BayInner {
     /// Disks swapped out, in order.
     out: Vec<MemDevice>,
     log: Vec<Seen>,
+    /// The medium generation the bay's driver reports (6K-1b); none unless a test sets one.
+    generation: Option<u64>,
 }
 
 /// A drive bay: the device a session holds, whose disk a test can swap, pull and replug.
@@ -59,7 +61,13 @@ impl Bay {
             blip: false,
             out: Vec::new(),
             log: Vec::new(),
+            generation: None,
         })))
+    }
+
+    /// The driver's medium generation from now on (6K-1b).
+    fn set_generation(&self, generation: Option<u64>) {
+        self.0.borrow_mut().generation = generation;
     }
 
     /// Puts `disk` in the bay; answers the disk taken out.
@@ -136,6 +144,9 @@ impl Device for Bay {
         }
         r
     }
+    fn generation(&self) -> Option<u64> {
+        self.0.borrow().generation
+    }
 }
 
 /// A device that must never be written (admission's read-only view).
@@ -144,6 +155,9 @@ struct NoWrite<D>(D);
 impl<D: Device> Device for NoWrite<D> {
     fn size(&self) -> u64 {
         self.0.size()
+    }
+    fn generation(&self) -> Option<u64> {
+        self.0.generation()
     }
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
         self.0.read(off, buf)
@@ -832,7 +846,11 @@ fn one_session_holds_the_export_disk() {
         T0 + 3,
     )
     .unwrap();
+    // 6K-1b: an admitted session has a deadline, its consent's end; an open one has none.
+    let end = T0 + CONSENT_TTL_NS;
+    assert_eq!(all.deadline(), Some(end));
     let d = all.get(OWNER).unwrap().open(Rule::UTC, T0 + 4).unwrap();
+    assert_eq!(all.deadline(), None);
     assert!(all.end(OWNER));
     assert!(all.get(OWNER).is_none());
     assert!(all.busy());
@@ -1126,13 +1144,12 @@ fn a_gpt_found_by_its_backup_header_alone_is_a_gpt() {
     assert_eq!(after, shown);
 }
 
-/// The known gap (K-E3): `sumi-blk` has no media generation, so the same disk pulled,
-/// changed elsewhere and plugged in again between inspection and admission, its identity
-/// sectors unchanged, is admitted. This pins the gap; a media generation (6K-1) closes it
-/// and changes this test.
-#[test]
-fn gap_a_same_disk_change_before_admission_is_not_seen() {
+/// The same disk pulled, changed elsewhere and plugged in again between inspection and
+/// admission, its identity sectors unchanged, with the driver's medium generation (6K-1b):
+/// the generation its driver reports moves on, so it is `Changed`.
+fn replug_between_inspection_and_admission(before: u64, after: u64) -> Result<(), AdmitRefusal> {
     let bay = Bay::new(disk(1));
+    bay.set_generation(Some(before));
     let c = export::inspect(EXPORT_NODE, NoWrite(bay.clone()), &CTX).unwrap();
     let mut d = bay.swap(disk(0));
     {
@@ -1142,9 +1159,57 @@ fn gap_a_same_disk_change_before_admission_is_not_seen() {
         vol.close().unwrap();
     }
     bay.swap(d);
+    bay.set_generation(Some(after));
     let k = write_consent(&c);
-    let s = c.admit(k, now(bay.clone()), &CTX, OWNER, T0 + 1);
-    assert!(s.is_ok());
+    c.admit(k, now(bay.clone()), &CTX, OWNER, T0 + 1)
+        .map(|_| ())
+}
+
+/// 6K-1b closes the gap 6K-5 left (K-E3): a medium change the driver saw between inspection
+/// and admission (a resize, a driver restart) is `Changed`, and nothing is opened for writing
+/// past that refusal.
+#[test]
+fn a_replug_between_inspection_and_admission_is_changed() {
+    assert_eq!(
+        replug_between_inspection_and_admission(1_000, 1_001),
+        Err(AdmitRefusal::Changed)
+    );
+}
+
+/// The gap that stays (K-E3): a swap the driver never sees (QEMU swapping the backing file
+/// at the same size, a byte-identical copy) leaves the generation as it was, so the same disk
+/// changed elsewhere, its identity sectors unchanged, is admitted. This pins it.
+#[test]
+fn gap_a_swap_the_driver_does_not_see_is_not_seen() {
+    assert_eq!(
+        replug_between_inspection_and_admission(1_000, 1_000),
+        Ok(())
+    );
+}
+
+/// 6K-1b: the generation is part of the identity: the same disk under two generations, or
+/// with none and with one, has two digests; under one generation, one. A session's guarded
+/// device reports its disk's generation.
+#[test]
+fn the_generation_is_part_of_the_identity() {
+    let bay = Bay::new(disk(1));
+    let digest = |bay: &Bay| {
+        export::inspect(EXPORT_NODE, NoWrite(bay.clone()), &CTX)
+            .unwrap()
+            .identity()
+            .digest
+    };
+    let none = digest(&bay);
+    bay.set_generation(Some(0));
+    let zero = digest(&bay);
+    bay.set_generation(Some(7));
+    let seven = digest(&bay);
+    assert_ne!(none, zero);
+    assert_ne!(zero, seven);
+    assert_eq!(seven, digest(&bay));
+    let mut s = session(&bay);
+    let d = s.open_device(T0 + 2).unwrap();
+    assert_eq!(d.generation(), Some(7));
 }
 
 #[test]

@@ -167,8 +167,8 @@ struct Device<'a> {
     watch: Option<Watch<'a>>,
 }
 
-/// The registers the medium watch reads (module docs, step 2), and `config_generation` as
-/// bring-up left it.
+/// The registers the medium watch reads (module docs, step 2), and the `config_generation`
+/// the bring-up's capacity read settled at.
 struct Watch<'a> {
     common: VirtioCommon<'a>,
     /// The device configuration (`capacity` at [`CAPACITY`]) and its offset.
@@ -206,14 +206,16 @@ fn accept_features(common: &VirtioCommon, features: u64) -> Result<(), Error> {
 }
 
 /// Reads the 64-bit `capacity` at `offset` of the device configuration in `mmio`, again while
-/// `config_generation` changes under the read (at most [`GENERATION_TRIES`] times).
-fn capacity(common: &VirtioCommon, mmio: &Mmio, offset: u64) -> Result<u64, Refused> {
+/// `config_generation` changes under the read (at most [`GENERATION_TRIES`] times). The
+/// capacity and the `config_generation` it was read under (6K-1b: the bring-up keeps that
+/// one, so a change just after the read is seen by the medium watch, never taken as seen).
+fn capacity(common: &VirtioCommon, mmio: &Mmio, offset: u64) -> Result<(u64, u8), Refused> {
     for _ in 0..GENERATION_TRIES {
         let before = common.read8(common::CONFIG_GENERATION)?;
         let low = mmio.read32(offset + CAPACITY)?;
         let high = mmio.read32(offset + CAPACITY + 4)?;
         if common.read8(common::CONFIG_GENERATION)? == before {
-            return Ok(u64::from(high) << 32 | u64::from(low));
+            return Ok((u64::from(high) << 32 | u64::from(low), before));
         }
     }
     Err(Refused("its configuration never settles"))
@@ -342,12 +344,8 @@ fn set_up<'a>(
         .ok_or(Refused("no device configuration inside its BAR"))?;
     common.write16(common::QUEUE_ENABLE, 1)?;
     add_status(common, status::DRIVER_OK)?;
-    let sectors = capacity(common, device, at)?;
-    let config = if watch {
-        Some(((device, at), common.read8(common::CONFIG_GENERATION)?))
-    } else {
-        None
-    };
+    let (sectors, generation) = capacity(common, device, at)?;
+    let config = watch.then_some(((device, at), generation));
     Ok((notify, Disk::new(sectors, features), queue, config))
 }
 
@@ -458,7 +456,9 @@ fn watch_medium(server: &mut Server, driver: &mut Driver, device: &Device) {
     // A change during the read moves `config_generation` past `now`: seen again next time.
     driver.config_seen = now;
     let old = driver.blk.disk();
-    let sectors = capacity(&w.common, w.config.0, w.config.1).ok();
+    let sectors = capacity(&w.common, w.config.0, w.config.1)
+        .ok()
+        .map(|(sectors, _)| sectors);
     let disk = Disk {
         sectors: sectors.unwrap_or(old.sectors),
         ..old

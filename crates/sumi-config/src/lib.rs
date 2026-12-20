@@ -119,6 +119,12 @@ pub const RAW_DISK: &str = "/dev/blk0";
 /// `ns_optional` path ([`rescue_stage`]), and a `raw_disk = yes` node's. The normal
 /// [`DISK_HOLDER`] never keeps it.
 pub const EXPORT_DISK: &str = "/dev/blk1";
+
+/// The one driver argument (KuraFS 6K-1b, invariant D15): the export disk's medium watch,
+/// `sumi_blk::END_ON_CHANGE`, taken only by [`VIRTIO_BLK`] ([`Config::check_drivers`]).
+pub const END_ON_CHANGE: &str = "end-on-change";
+/// The block driver's program, the only one that takes [`END_ON_CHANGE`].
+pub const VIRTIO_BLK: &str = "/boot/bin/virtio-blk";
 /// The one node whose view keeps [`RAW_DISK`]: the Kura file service.
 pub const DISK_HOLDER: &str = "kurafsd";
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
@@ -1824,8 +1830,11 @@ impl Config {
     /// and a `program` (below `/boot`), no reserve above its cap (as in [`Config::check`]), and
     /// every `publish` path below `/dev`, and each `stop_wait` in range. No PCI function is
     /// named twice by address, and no vendor and device id are matched by ids alone beside a
-    /// driver that names one of their functions by address (KuraFS 6K-1: which disk is which
-    /// never depends on the order functions are found in).
+    /// driver that names one of their functions by address, nor by ids alone twice (KuraFS
+    /// 6K-1: which disk is which never depends on the order functions are found in). A
+    /// driver's `args` are empty or exactly [`END_ON_CHANGE`], and only [`VIRTIO_BLK`] takes it
+    /// (6K-1b: a word a driver does not know would stop it at its start, after the boot went
+    /// on).
     pub fn check_drivers(&self) -> Result<(), ConfigError> {
         for (at, node) in self.nodes.iter().enumerate() {
             if node.kind != Kind::Driver {
@@ -1870,10 +1879,40 @@ impl Config {
                     ),
                 );
             }
+            // KuraFS 6K-1b: two drivers by the same ids alone would take its functions in the
+            // order they are found.
+            if let Some(Match::Pci { vendor, device }) = node.matches
+                && let Some(other) = self.nodes[..at]
+                    .iter()
+                    .find(|n| n.matches == Some(Match::Pci { vendor, device }))
+            {
+                return error(
+                    node.line,
+                    format!(
+                        "\"{}\" and \"{}\" both match pci:{vendor:04x}:{device:04x} by ids \
+                         alone: name each function by address",
+                        other.name, node.name
+                    ),
+                );
+            }
             if node.program.is_none() {
                 return error(node.line, "missing program".to_string());
             }
             check_program(node, false)?;
+            if !node.args.is_empty()
+                && (node.args != [END_ON_CHANGE] || node.program.as_deref() != Some(VIRTIO_BLK))
+            {
+                return error(
+                    node.line,
+                    format!(
+                        "\"{}\" has args \"{}\" and program {}: a driver's only args are \
+                         \"{END_ON_CHANGE}\", for {VIRTIO_BLK}",
+                        node.name,
+                        node.args.join(" "),
+                        node.program.as_deref().unwrap_or("(none)")
+                    ),
+                );
+            }
             check_reserves(node)?;
             for (_, path) in &node.publish {
                 if !below(path, DEV) {

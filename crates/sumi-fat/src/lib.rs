@@ -135,6 +135,12 @@ pub trait Device {
     fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DeviceError>;
     /// Makes every earlier write durable.
     fn flush(&mut self) -> Result<(), DeviceError>;
+    /// The medium generation the device's driver reports, if it reports one (KuraFS 6K-1b,
+    /// invariant D15: a value that changes when the medium does, constant for the life of
+    /// one connection). `None` for a device that has none: memory, images, test devices.
+    fn generation(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl<D: Device + ?Sized> Device for &mut D {
@@ -149,6 +155,9 @@ impl<D: Device + ?Sized> Device for &mut D {
     }
     fn flush(&mut self) -> Result<(), DeviceError> {
         (**self).flush()
+    }
+    fn generation(&self) -> Option<u64> {
+        (**self).generation()
     }
 }
 

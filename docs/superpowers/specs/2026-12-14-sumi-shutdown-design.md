@@ -296,7 +296,7 @@ When the deadline comes (at once for `now`):
 - **`devd`** is a service whose children live in `drivers.conf`, which `Config::check` cannot
   see. Its `stop_wait` is written (7: three drivers of 2, and 1), and a host test over the
   shipped `services.conf` and `drivers.conf` checks that it covers the drivers'. (builder check)
-  *Since KuraFS 6K-1a:* 13, the most `devd` runs: ARM's six drivers with the export disk's and
+  *Since KuraFS 6K-1a:* 13, the most `devd` runs: ARM's six drivers including the export disk's and
   the virtio GPU's (6 × 2 + 1); the host test reads both architectures' `drivers.conf`, with and
   without `gpu.conf`.
 - **Shipped:** `kurafsd` 20 (a last commit of up to 8 MiB on QEMU's slow TCG disk); `consoles`

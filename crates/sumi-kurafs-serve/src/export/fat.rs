@@ -361,6 +361,9 @@ impl<Dv: Device> Device for Window<Dv> {
     fn flush(&mut self) -> Result<(), DeviceError> {
         self.dev.flush()
     }
+    fn generation(&self) -> Option<u64> {
+        self.dev.generation()
+    }
 }
 
 /// A FAT32 export disk (module docs).

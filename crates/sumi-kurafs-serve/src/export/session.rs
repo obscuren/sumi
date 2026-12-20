@@ -3,13 +3,13 @@
 //! views and revalidate device identity, media generation, selected roots and maintenance
 //! guards before writing. A changed target invalidates consent."; invariant K-E3).
 //!
-//! `sumi-blk` reports no media generation, so a session stands in for it with two things:
-//! the disk's identity digest ([`super::admit`] module docs), read again before the session
-//! opens and before every write phase, and the rule 6K-1 is to wire, that a detach ends the
-//! driver's client connections, so a replug inside a session answers `Gone`. A same-disk
-//! replug between [`super::inspect`] and [`super::Candidate::admit`] (two connections), with
-//! the identity sectors unchanged, is not seen (the [`super::admit`] module docs say why and
-//! what would close it).
+//! A session revalidates with two things: the disk's identity digest ([`super::admit`]
+//! module docs; since 6K-1b it binds the driver's medium generation), read again before the
+//! session opens and before every write phase, and the export disk's driver ending every
+//! client connection on a medium change it sees (6K-1, invariant D15), so a replug inside a
+//! session answers `Gone`. A swap the driver never sees between [`super::inspect`] and
+//! [`super::Candidate::admit`] (two connections), with the identity sectors unchanged, is not
+//! seen (the [`super::admit`] module docs say why).
 //!
 //! A [`Session`] is what [`super::Candidate::admit`] gives for a disk the operator consented
 //! to. It holds the export disk's device (opened with write rights) and binds the
@@ -67,6 +67,11 @@
 //!
 //! # What 6K-1 must wire (no `blk1` exists before it)
 //!
+//! (Wired: 6K-1a the driver, the configuration and the boot, 6K-1b `kurafsd`'s side, its
+//! `export.rs`; the list is kept as the contract it was built to. The replug item is met for
+//! changes the driver signals only: a swap it does not see is still not seen, so the gap is
+//! narrowed, not closed.)
+//!
 //! - `devd` binds the second virtio-blk device at [`super::EXPORT_NODE`]. K10's raw-disk rule
 //!   (`sumi_config`'s `check_raw_disk`) must keep `/dev/blk1`, any path below it and any path
 //!   holding it out of every view but the rescue `kurafsd`'s exact keep, as it does for
@@ -85,7 +90,8 @@
 //!   once at open, so a capacity change alone is not seen.
 //! - A media generation or attach counter that the driver reports for `blk1`, bound into
 //!   [`Identity`] and compared wherever the digest is, so a same-disk replug between
-//!   inspection and admission is seen too.
+//!   inspection and admission is seen too, as far as the driver sees it (6K-1b: a medium
+//!   change virtio-blk signals; a same-size backing swap stays unseen).
 //! - The owner key of the connection that admitted, [`Sessions::connection_closed`] on its
 //!   close and [`Sessions::expire`] from the clock.
 //! - 6K-6 then adds the wire requests (inspect, consent, run) and the console's confirmation.
@@ -490,6 +496,10 @@ impl<Dv: Device> Device for Guarded<Dv> {
         let r = self.dev.flush();
         self.seen(r)
     }
+
+    fn generation(&self) -> Option<u64> {
+        self.dev.generation()
+    }
 }
 
 impl<Dv: Device> Drop for Guarded<Dv> {
@@ -566,7 +576,18 @@ impl<Dv: Device> Sessions<Dv> {
         self.end(owner);
     }
 
-    /// Expires an admitted session past its consent and forgets one that let the disk go.
+    /// When the admitted session's consent ends, if one waits to be opened, on the clock the
+    /// consent was given on (in `kurafsd` the monotonic clock, `clock_get`): the caller calls
+    /// [`Sessions::expire`] then (6K-1b: `kurafsd`'s loop waits until it).
+    pub fn deadline(&self) -> Option<u64> {
+        self.slot
+            .as_ref()
+            .filter(|s| s.state() == SessionState::Admitted)
+            .map(|s| s.expires_ns)
+    }
+
+    /// Expires an admitted session past its consent and forgets one that let the disk go;
+    /// `now_ns` is on the consent's clock (in `kurafsd` the monotonic clock).
     pub fn expire(&mut self, now_ns: u64) {
         if let Some(s) = self.slot.as_mut() {
             s.expire(now_ns);
@@ -714,6 +735,37 @@ mod tests {
         m.poke(SECTOR + 3);
         g.write(DATA, &s).unwrap();
         assert_eq!(shared.get(), SessionState::Open);
+    }
+
+    /// 6K-1b: a partition's window over a disk, and a guarded device over that, report the
+    /// disk's medium generation, as the disk does.
+    #[test]
+    fn a_window_and_a_guard_report_the_disks_generation() {
+        struct Gen(Mem, Option<u64>);
+        impl Device for Gen {
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+            fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
+                self.0.read(off, buf)
+            }
+            fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DeviceError> {
+                self.0.write(off, buf)
+            }
+            fn flush(&mut self) -> Result<(), DeviceError> {
+                self.0.flush()
+            }
+            fn generation(&self) -> Option<u64> {
+                self.1
+            }
+        }
+        let m = Mem::new(128 * SECTOR);
+        for g in [None, Some(0), Some(41)] {
+            let w = crate::export::fat::Window::new(Gen(m.clone(), g), 8 * 512, 64 * 512).unwrap();
+            assert_eq!(w.generation(), g);
+        }
+        let (g, _) = guard(&m, 8 * 512, true);
+        assert_eq!(g.generation(), None);
     }
 
     #[test]

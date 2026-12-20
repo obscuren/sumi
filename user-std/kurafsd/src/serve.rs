@@ -302,17 +302,48 @@ pub fn serve_no_pool(log: Handle, early: Early, report: StorageReport) -> ExitCo
 /// (`mount::mount_rescue`) and served read-only with `conn::Rescue`, or, without one, the
 /// rescue no-pool state (`Unmounted::rescue`), until a `STOP` or the port fails. Nothing is
 /// committed: a `STOP` exits 0 at once. The start answers `Pending` meanwhile (`early`).
+///
+/// After the mount, pool or not, the start's probe logs what the export disk's bay holds
+/// (6K-1b, `export.rs`: opened once without `WRITE`, its size asked, closed); a mounted
+/// pool's handler gets the export disk's admission, for that pool.
 pub fn serve_rescue(log: Handle, early: Early) -> ExitCode {
-    match crate::mount::mount_rescue(log) {
-        Ok(served) => serve_plain(log, early, &mut conn::Rescue(served)),
+    let mounted = crate::mount::mount_rescue(log);
+    let _ = debug_write(log, &crate::export::probe_export());
+    match mounted {
+        Ok(served) => {
+            let served = served.with_export(crate::export::open_export());
+            serve_plain(log, early, &mut conn::Rescue(served))
+        }
         Err(report) => serve_plain(log, early, &mut conn::NoPool(Unmounted::rescue(report))),
+    }
+}
+
+/// What the plain loop asks of its handler besides requests (6K-1b): when to wake without a
+/// packet, and the clock reaching it. Only rescue's has one: an admitted export session's
+/// consent ending (`Served::deadline`, `Served::expire`).
+trait Clocked {
+    fn deadline(&self) -> Option<u64> {
+        None
+    }
+    fn tick(&mut self, _now_ns: u64) {}
+}
+
+impl Clocked for conn::NoPool {}
+
+impl Clocked for conn::Rescue {
+    fn deadline(&self) -> Option<u64> {
+        self.0.deadline()
+    }
+    fn tick(&mut self, now_ns: u64) {
+        self.0.expire(now_ns);
     }
 }
 
 /// Serves `handler` with no timer, commit or maintenance until a `STOP` (exit 0) or the
 /// port fails (exit 4): the no-pool, stopped and rescue states. The connections the start
-/// took go to `handler` first ([`hand_over`]).
-fn serve_plain(log: Handle, early: Early, handler: &mut impl Handler) -> ExitCode {
+/// took go to `handler` first ([`hand_over`]). The wait ends at the handler's deadline too,
+/// and after each wake the handler is told the time ([`Clocked`]).
+fn serve_plain(log: Handle, early: Early, handler: &mut (impl Handler + Clocked)) -> ExitCode {
     let Some((port, mut server, starting)) = early.finish() else {
         let _ = debug_write(log, "the early answers ended; cannot answer on the nodes");
         return ExitCode::from(3);
@@ -325,15 +356,16 @@ fn serve_plain(log: Handle, early: Early, handler: &mut impl Handler) -> ExitCod
         return ExitCode::from(3);
     }
     loop {
-        match port_wait(port, WAIT_FOREVER) {
+        match port_wait(port, handler.deadline().unwrap_or(WAIT_FOREVER)) {
             Ok(packet) if stop_asked(own, port, &packet) => return ExitCode::SUCCESS,
             Ok(packet) if server.owns(packet.key) => server.dispatch(&packet, handler),
-            Ok(_) => {}
+            Ok(_) | Err(sumi_rt::Error::TimedOut) => {}
             Err(e) => {
                 let _ = debug_format(log, format_args!("port failed: {e:?}"));
                 return ExitCode::from(4);
             }
         }
+        handler.tick(clock_get());
     }
 }
 

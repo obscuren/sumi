@@ -62,6 +62,7 @@ use sumi_proto::{BAD_MESSAGE, NOT_FOUND, Status, UNSUPPORTED, from_error, kind};
 use sumi_ramfs::{heap_room, needs_heap_room};
 
 use crate::decide::{NoPool, Replay, opened};
+use crate::export::Export;
 use crate::open::{At, Conn, OpenArgs, STORAGE_NODE, TREE_NODES};
 use crate::report::{mounted, startup_state};
 
@@ -354,6 +355,9 @@ pub struct Served<D: Disk> {
     /// Whether the menu's requests may read what administrators read
     /// (`sumi_rescue::ADMIN_READS`; tests turn it on to keep that path tested).
     admin_reads: bool,
+    /// The export disk's admission and session, for this pool (KuraFS 6K-1b, `export.rs`;
+    /// its requests are 6K-6's).
+    export: Option<Export>,
 }
 
 impl<D: Disk + Clone + 'static> Served<D> {
@@ -382,6 +386,33 @@ impl<D: Disk + Clone + 'static> Served<D> {
             view,
             random,
             admin_reads: sumi_rescue::ADMIN_READS,
+            export: None,
+        }
+    }
+
+    /// The export disk's admission for this pool (6K-1b), opening the disk with `open`: its
+    /// context is the mounted pool's (`/dev/blk0`, its UUID).
+    pub fn with_export(mut self, open: crate::export::Opener) -> Self {
+        self.export = Some(Export::new(self.mount.uuid, open));
+        self
+    }
+
+    /// The export disk's admission, if there is one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn export(&mut self) -> Option<&mut Export> {
+        self.export.as_mut()
+    }
+
+    /// When the loop must next call [`Served::expire`]: an admitted export session's end.
+    pub fn deadline(&self) -> Option<u64> {
+        self.export.as_ref().and_then(Export::deadline)
+    }
+
+    /// The clock reached `now_ns`: an admitted export session past its consent lets the disk
+    /// go.
+    pub fn expire(&mut self, now_ns: u64) {
+        if let Some(x) = self.export.as_mut() {
+            x.expire(now_ns);
         }
     }
 
@@ -555,6 +586,10 @@ impl<D: Disk + Clone + 'static> Served<D> {
     pub fn closed(&mut self, conn: u64) {
         self.conns.remove(&conn);
         self.checks.closed(conn);
+        // The export session it owned ends with it (6K-1b).
+        if let Some(x) = self.export.as_mut() {
+            x.connection_closed(conn);
+        }
     }
 
     /// The pool back (tests: what its disk refused).

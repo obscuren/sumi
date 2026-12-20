@@ -43,19 +43,21 @@
 //! # What "the same disk" means
 //!
 //! The recovery contract asks to revalidate "device identity, media generation" before
-//! writing. `sumi-blk` reports no media generation or attach counter: a disk is known by its
-//! identity digest alone (below), and 6K-1 is to make a detach end the driver's client
-//! connections, so a replug inside a session is seen as `Gone`. Between [`inspect`] and
-//! [`Candidate::admit`] there are two connections, so a disk pulled and plugged in again
-//! there, its identity sectors unchanged, is admitted even if its files changed elsewhere in
-//! between: the admission's inspection and [`super::prepare`] read it as it is then, but the
-//! operator confirmed it as it was. A driver-reported media generation bound into
-//! [`Identity`] would close that gap (6K-1's list in [`super::session`]).
+//! writing. Since KuraFS 6K-1 the export disk's driver reports a media generation
+//! ([`Device::generation`]: the clock when the driver came up, moved on at every medium change
+//! it sees) and ends every client connection on such a change (invariant D15), so a replug
+//! inside a session is seen as `Gone`. The digest (below) binds the generation, so between
+//! [`inspect`] and [`Candidate::admit`], two connections, a medium change the driver saw makes
+//! the admission's digest differ: [`AdmitRefusal::Changed`]. A change the driver never sees
+//! (a backing file swapped at the same size, a byte-identical copy) leaves the generation as
+//! it was, and such a disk, its identity sectors unchanged, is still admitted even if its
+//! files changed elsewhere in between (the test `gap_a_swap_the_driver_does_not_see_is_not_seen`).
 //!
 //! # Identity
 //!
 //! [`Identity::digest`] is BLAKE3 in derive-key mode ([`IDENTITY_CONTEXT`]) over the node name, the
-//! device size, the format ([`Format`]), the layout, the volume's byte range, sector 0, sector 1
+//! device size, the format ([`Format`]), the layout, the volume's byte range, the medium
+//! generation the driver reports (none, or its value: 6K-1b), sector 0, sector 1
 //! when the volume does not start at byte 0 (a GPT header, or the gap after an MBR), and the
 //! volume's boot sector. `sumi-fat` never writes any of these (it writes FATs, FSInfo, directories
 //! and clusters), so an export leaves the identity as it found it, and any change to them is a
@@ -247,8 +249,9 @@ pub enum AdmitRefusal {
     /// The consent names another disk than this candidate.
     WrongIdentity,
     /// The device is no longer the disk the operator confirmed: another disk, its volume
-    /// moved, or it became dirty since it was shown. Show it again and ask again. (A replug
-    /// of the same disk with its identity sectors unchanged is not seen: module docs.)
+    /// moved, it became dirty since it was shown, or its driver saw a medium change (6K-1b).
+    /// Show it again and ask again. (A swap the driver never sees, its identity sectors
+    /// unchanged, is not seen: module docs.)
     Changed,
     /// The consent is older than [`CONSENT_TTL_NS`]: ask again.
     Expired,
@@ -524,6 +527,16 @@ pub(crate) fn identity_digest<Dv: Device>(
     }]);
     h.update(&offset.to_le_bytes());
     h.update(&len.to_le_bytes());
+    // The medium generation (6K-1b), tagged so that none and a value never hash alike.
+    match dev.generation() {
+        Some(g) => {
+            h.update(&[1]);
+            h.update(&g.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
     let mut s = vec![0u8; sumi_fat::SECTOR];
     dev.read(0, &mut s)?;
     h.update(&s);

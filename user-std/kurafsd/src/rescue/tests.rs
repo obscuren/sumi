@@ -962,3 +962,40 @@ fn with_the_admin_reads_the_menu_reports_checks_and_previews() {
     s.closed(7);
     assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
 }
+
+/// 6K-1b: the export disk's admission is the mounted pool's (its context names `/dev/blk0`
+/// and the pool's UUID), a closed connection ends the export session it owned, and the
+/// loop's deadline is the admitted session's consent end, after which it lets the disk go.
+/// The pool's disk, behind `ReadOnlyDisk`, refuses nothing meanwhile: nothing wrote to it.
+#[test]
+fn the_export_disk_is_this_pools_and_ends_with_its_connection() {
+    use crate::export::tests::{T0, bay, opener};
+    use sumi_kurafs_serve::export::{Access, Consent};
+    let disk = bay(3);
+    let mut s = served().with_export(opener(&disk));
+    let uuid = s.mount.uuid;
+    assert_eq!(s.deadline(), None);
+    let x = s.export().unwrap();
+    assert_eq!(x.context().source_node, "/dev/blk0");
+    assert_eq!(x.context().source_pool, uuid);
+    let c = x.inspect().unwrap();
+    let k = Consent::confirmed(c.identity(), Access::Write, T0);
+    let end = k.expires_ns();
+    x.admit(c, k, 5, T0 + 1).unwrap();
+    assert_eq!(s.deadline(), Some(end));
+    s.closed(4);
+    assert!(s.export().unwrap().busy());
+    s.closed(5);
+    assert!(!s.export().unwrap().busy());
+    let x = s.export().unwrap();
+    let c = x.inspect().unwrap();
+    let k = Consent::confirmed(c.identity(), Access::Write, T0);
+    x.admit(c, k, 6, T0 + 1).unwrap();
+    s.expire(end - 1);
+    assert!(s.export().unwrap().busy());
+    s.expire(end);
+    assert!(!s.export().unwrap().busy());
+    assert_eq!(s.deadline(), None);
+    // Nothing of the export touched the pool's disk: it refused nothing.
+    assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
+}

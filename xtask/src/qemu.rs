@@ -248,10 +248,21 @@ pub(crate) const EXPORT_DISK_BYTES: u64 = 64 << 20;
 pub(crate) struct ExportImage(PathBuf);
 
 /// Writes (again) the export disk of the boot in `dir`, `dir/export.img`: [`EXPORT_DISK_BYTES`]
-/// of zeros, sparse; whatever an earlier run left there is gone.
+/// of zeros, sparse; whatever an earlier run left there is gone. The old file is removed and
+/// a new one made with `create_new` (6K-1b), so a link left at that name is removed, never
+/// followed: nothing outside `dir` is ever written.
 pub(crate) fn fresh_export_image(dir: &Path) -> Result<ExportImage, String> {
     let path = dir.join("export.img");
-    let file = std::fs::File::create(&path)
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("cannot remove {}: {e}", path.display()));
+        }
+        _ => {}
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
         .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     file.set_len(EXPORT_DISK_BYTES)
         .map_err(|e| format!("cannot size {}: {e}", path.display()))?;
@@ -1917,18 +1928,55 @@ mod tests {
         }
     }
 
+    /// A test directory, removed however the test ends.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The bytes of `path` at the start and at the end, `n` of each.
+    fn ends(path: &Path, n: usize) -> (Vec<u8>, Vec<u8>) {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(path).unwrap();
+        let mut head = vec![1u8; n];
+        f.read_exact(&mut head).unwrap();
+        f.seek(SeekFrom::End(-(n as i64))).unwrap();
+        let mut tail = vec![1u8; n];
+        f.read_exact(&mut tail).unwrap();
+        (head, tail)
+    }
+
     /// KuraFS 6K-1: the export disk is a fresh file of zeros each time, attached as `disk1`
     /// at slot 8 beside the system disk, on a slot no other device of either guest takes; the
-    /// slots match drivers.conf and drivers-arm.conf.
+    /// slots match drivers.conf and drivers-arm.conf. 6K-1b: a link left at its name is
+    /// replaced, its target untouched; the check reads the ends only, and the directory goes
+    /// however the test ends.
     #[test]
     fn the_export_disk_is_fresh_and_has_its_own_slot() {
         let dir = std::env::temp_dir().join(format!("sumi-export-{}", std::process::id()));
+        let _gone = TempDir(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("export.img"), b"left over").unwrap();
         let image = fresh_export_image(&dir).unwrap();
-        let bytes = std::fs::read(dir.join("export.img")).unwrap();
-        assert_eq!(bytes.len() as u64, EXPORT_DISK_BYTES);
-        assert!(bytes.iter().all(|&b| b == 0));
+        let img = dir.join("export.img");
+        assert_eq!(std::fs::metadata(&img).unwrap().len(), EXPORT_DISK_BYTES);
+        let (head, tail) = ends(&img, 4096);
+        assert!(head.iter().chain(&tail).all(|&b| b == 0));
+        std::fs::write(dir.join("target"), b"keep me").unwrap();
+        std::fs::remove_file(&img).unwrap();
+        std::os::unix::fs::symlink(dir.join("target"), &img).unwrap();
+        fresh_export_image(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("target")).unwrap(), b"keep me");
+        assert!(
+            !std::fs::symlink_metadata(&img)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::metadata(&img).unwrap().len(), EXPORT_DISK_BYTES);
         for (guest, mut cmd, others) in [
             (Guest::X86, Command::new("qemu"), &[2u8, 3, 6, 7][..]),
             (Guest::Arm, Command::new("qemu"), &[1, 2, 3, 4, 5, 6]),
@@ -1960,7 +2008,6 @@ mod tests {
             assert!(conf.contains("match = pci:1af4:1042@00:08.0\n"));
         }
         assert!(include_str!("../../user/conf/drivers.conf").contains("pci:1af4:1042@00:03.0\n"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

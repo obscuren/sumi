@@ -982,6 +982,34 @@ const EXPORT_DISK_NOT_BOUND: (&str, &str) = (
     "kurafsd: /dev/blk1 not bound after 5 s, started without it",
 );
 
+/// The rescue `kurafsd`'s start finding no export disk (KuraFS 6K-1b: `export::probe_line` in
+/// user-std/kurafsd): every rescue boot without one waits for it, and gets
+/// [`EXPORT_KEEP_WAIT_S`] more for that ([`rescue_timeout`]).
+const KURAFSD_NO_EXPORT: qemu::Step = qemu::Step::Seen {
+    tag: "kurafsd",
+    text: "rescue: no export disk",
+};
+
+/// The rescue `kurafsd`'s start finding the export disk xtask attaches
+/// ([`qemu::EXPORT_DISK_BYTES`] in sectors; 6K-1b).
+const KURAFSD_EXPORT_DISK: &str = "rescue: export disk /dev/blk1, 131072 sectors";
+
+/// The rescue `kurafsd`'s lines for an export disk it could not use (6K-1b): opened but
+/// refused, or not opened for another reason than its absence.
+const KURAFSD_EXPORT_UNUSABLE: (&str, &str) = ("kurafsd", "rescue: export disk /dev/blk1 not");
+
+/// Seconds a boot running `steps` may take: [`NORMAL_BOOT_TIMEOUT`], and
+/// [`EXPORT_KEEP_WAIT_S`] more when it waits for a rescue without an export disk
+/// ([`KURAFSD_NO_EXPORT`]), whose start waits that long for `/dev/blk1` first.
+fn rescue_timeout(steps: &[qemu::Step]) -> Duration {
+    let wait = if steps.contains(&KURAFSD_NO_EXPORT) {
+        EXPORT_KEEP_WAIT_S
+    } else {
+        0
+    };
+    Duration::from_secs(NORMAL_BOOT_TIMEOUT + wait)
+}
+
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
 /// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost and consoles boots ask for another),
 /// the random source seeded from the CPU's instructions, the ramdisk, the namespace service
@@ -1137,6 +1165,7 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
         tag: "kurafsd",
         text: "rescue: nothing to browse",
     },
+    KURAFSD_NO_EXPORT,
     qemu::Step::Expect {
         tag: "init",
         text: "boot: rescue for Blank, access NoPool",
@@ -1414,7 +1443,7 @@ fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Res
         steps,
         &fail,
         false,
-        Duration::from_secs(NORMAL_BOOT_TIMEOUT + EXPORT_KEEP_WAIT_S),
+        rescue_timeout(steps),
         Some(&monitor),
         &place.console,
     )
@@ -1425,12 +1454,14 @@ fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Res
 /// written again for each run; never a disk of the owner's). `devd` binds both disks; the
 /// export disk's driver says its clients end on a medium change, the system disk's does not;
 /// `init` goes to rescue and the rescue `kurafsd` starts at once, with `/dev/blk1` in its view
-/// (no keep wait). Then xtask grows the export disk through the monitor (`block_resize`, the
-/// one medium change QEMU shows a virtio disk), and its driver logs the change and the
-/// generation moving on, ending no client: nothing opens the export disk before 6K-1b. The
-/// keep wait running out, the system disk's driver seeing a change, or the export size never
-/// settling fails it, as does every line [`normal_nopool_fail_on`] fails on. Written for 6K-1
-/// and queued: not yet run.
+/// (no keep wait), and its start's probe (6K-1b) finds the export disk's size, opening it once
+/// without `WRITE` and closing it. Then xtask grows the export disk through the monitor
+/// (`block_resize`, the one medium change QEMU shows a virtio disk), and its driver logs the
+/// change and the generation moving on, ending no client: the probe's connection is closed
+/// and, with no pool, nothing else opens it. The keep wait running out, the probe finding no
+/// export disk or not using it, the system disk's driver seeing a change, or the export size
+/// never settling fails it, as does every line [`normal_nopool_fail_on`] fails on. Written
+/// for 6K-1 and queued: not yet run.
 const RESCUE_EXPORT_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1458,6 +1489,10 @@ const RESCUE_EXPORT_BOOT: &[qemu::Step] = &[
         tag: "kurafsd",
         text: "rescue: nothing to browse",
     },
+    qemu::Step::Await {
+        tag: "kurafsd",
+        text: KURAFSD_EXPORT_DISK,
+    },
     RESCUED_TOLD,
     RECOVERY_CONSOLE_ATTACHED,
     qemu::Step::Monitor("block_resize disk1 96M"),
@@ -1468,12 +1503,15 @@ const RESCUE_EXPORT_BOOT: &[qemu::Step] = &[
 ];
 
 /// The rescue export boot's failing lines: [`normal_nopool_fail_on`]'s, the keep wait running
-/// out on the export disk, the system disk's driver acting on a change (it never watches), a
-/// size that never settled, and the system disk's line saying its clients end on a change.
+/// out on the export disk, the probe finding none or not using it, the system disk's driver
+/// acting on a change (it never watches), a size that never settled, and the system disk's
+/// line saying its clients end on a change.
 fn rescue_export_fail_on() -> Vec<(&'static str, &'static str)> {
     let mut fail = normal_nopool_fail_on();
     fail.extend([
         EXPORT_DISK_NOT_BOUND,
+        ("kurafsd", "rescue: no export disk"),
+        KURAFSD_EXPORT_UNUSABLE,
         ("virtio-blk", "medium changed"),
         ("virtio-blk", "clients end on a medium change"),
         ("virtio-blk1", "its size never settled"),
@@ -1505,7 +1543,7 @@ fn rescue_export_boot_check(place: &Place, image: &image::Image) -> Result<(), S
         &guest_steps(image.guest, RESCUE_EXPORT_BOOT),
         &rescue_export_fail_on(),
         false,
-        Duration::from_secs(NORMAL_BOOT_TIMEOUT),
+        rescue_timeout(RESCUE_EXPORT_BOOT),
         Some(&monitor),
         &place.console,
     )
@@ -1550,7 +1588,99 @@ const NORMAL_NOACCOUNTS_BOOT: &[qemu::Step] = &[
         tag: "init",
         text: "boot: rescue for AccountsMissing, access ",
     },
+    KURAFSD_NO_EXPORT,
 ];
+
+/// The rescue export boot on a pool (KuraFS 6K-1b), which an export needs: the no-accounts
+/// boot's disk (a pool whose account record is gone, so `init` goes to rescue for missing
+/// accounts and the rescue `kurafsd` mounts the pool read-only) with a fresh export disk
+/// ([`qemu::fresh_export_image`], never a disk of the owner's). `devd` binds both disks, the
+/// rescue `kurafsd` starts with `/dev/blk1` at once (no keep wait), mounts the pool and its
+/// probe finds the export disk's size; nothing is written to either disk (no export is asked:
+/// the requests are 6K-6's). It fails as the no-accounts boot does, and on the keep wait
+/// running out, the probe finding no export disk or not using it, and any medium change.
+/// Written for 6K-1b and queued: not yet run.
+const RESCUE_EXPORT_POOL_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "nsd",
+        text: "namespace up",
+    },
+    BLK_BOUND,
+    BLK_UP,
+    qemu::Step::Seen {
+        tag: "devd",
+        text: "virtio-blk1 → /dev/blk1",
+    },
+    qemu::Step::Seen {
+        tag: "virtio-blk1",
+        text: "131072 sectors of 512 bytes; clients end on a medium change",
+    },
+    qemu::Step::Await {
+        tag: "kurafsd",
+        text: "pool on blk0 at commit",
+    },
+    qemu::Step::Await {
+        tag: "init",
+        text: "boot: rescue (AccountsMissing)",
+    },
+    qemu::Step::Expect {
+        tag: "init",
+        text: "boot: rescue in place (",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "rescue: pool on blk0 at commit",
+    },
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: KURAFSD_EXPORT_DISK,
+    },
+    qemu::Step::Expect {
+        tag: "init",
+        text: "boot: rescue for AccountsMissing, access ",
+    },
+];
+
+/// The rescue export boot on a pool's failing lines: [`normal_noaccounts_fail_on`]'s, the
+/// keep wait running out, the probe finding no export disk or not using it, and a medium
+/// change on either disk.
+fn rescue_export_pool_fail_on() -> Vec<(&'static str, &'static str)> {
+    let mut fail = normal_noaccounts_fail_on();
+    fail.extend([
+        EXPORT_DISK_NOT_BOUND,
+        ("kurafsd", "rescue: no export disk"),
+        KURAFSD_EXPORT_UNUSABLE,
+        ("virtio-blk", "medium changed"),
+        ("virtio-blk1", "medium changed"),
+        ("virtio-blk1", "unknown arguments"),
+    ]);
+    fail
+}
+
+/// Boots the normal image in `place` on its disk with the account record removed and a fresh
+/// export disk, and checks [`RESCUE_EXPORT_POOL_BOOT`].
+fn rescue_export_pool_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    kura::remove_account_record(place.root, &place.root.join(&place.files.disk))?;
+    image::assemble(place.root, image, "", None, &place.files)?;
+    let dir = place.root.join(
+        place
+            .files
+            .esp
+            .parent()
+            .expect("a boot's ESP is in its directory"),
+    );
+    let export = qemu::fresh_export_image(&dir)?;
+    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    qemu::attach_export_disk(&mut cmd, &export);
+    qemu::run_until_tolerating(
+        cmd,
+        &guest_steps(image.guest, RESCUE_EXPORT_POOL_BOOT),
+        &rescue_export_pool_fail_on(),
+        NOACCOUNTS_TOLERATED,
+        rescue_timeout(RESCUE_EXPORT_POOL_BOOT),
+        &place.console,
+    )
+}
 
 /// `accountd`'s line for a storage with no record (KuraFS 6M-2; `store::start_failure` in
 /// user-std/accountd).
@@ -1592,7 +1722,7 @@ fn no_accounts_boot_check(place: &Place, image: &image::Image) -> Result<(), Str
         &guest_steps(image.guest, NORMAL_NOACCOUNTS_BOOT),
         &normal_noaccounts_fail_on(),
         NOACCOUNTS_TOLERATED,
-        Duration::from_secs(NORMAL_BOOT_TIMEOUT + EXPORT_KEEP_WAIT_S),
+        rescue_timeout(NORMAL_NOACCOUNTS_BOOT),
         &place.console,
     )
 }
@@ -8805,6 +8935,20 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
+        // KuraFS 6K-1b: a rescue on a pool with an export disk. Queued.
+        boot(
+            root,
+            live,
+            "rescue-export-pool".into(),
+            normal,
+            move |_, place, o| {
+                match rescue_export_pool_boot_check(place, normal) {
+                    Ok(()) => o.pass("xtask: rescue-export-pool boot check passed".into()),
+                    Err(e) => o.fail(format!("xtask: rescue-export-pool boot check failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
         // KuraFS 6M-2: the normal image on a pool whose account record is gone. Queued.
         boot(
             root,
@@ -10097,8 +10241,19 @@ mod tests {
             let good = noaccounts_log(&[]);
             let good: Vec<&str> = good.iter().map(String::as_str).collect();
             assert_eq!(replay(&good), Ok(true), "{guest:?}");
-            // Without the rescue lines it waits.
-            assert_eq!(replay(&good[..good.len() - 3]), Ok(false), "{guest:?}");
+            // Without the rescue lines (from `init` stopping the normal start on) it waits.
+            let stop = good
+                .iter()
+                .position(|l| l.contains("init boot: stopping the normal start"))
+                .unwrap();
+            assert_eq!(replay(&good[..stop]), Ok(false), "{guest:?}");
+            // 6K-1b: and without the probe finding no export disk.
+            let probe: Vec<&str> = good
+                .iter()
+                .copied()
+                .filter(|l| !l.contains("no export disk"))
+                .collect();
+            assert_eq!(replay(&probe), Ok(false), "{guest:?}");
             // Another service crashing or given up on, `accountd` crashing another way or its
             // lines under another tag, `accountd` starting from a record, or a rescue for
             // another cause: failed, wherever it comes.
@@ -10147,6 +10302,7 @@ mod tests {
             "1.997 init boot: rescue (Blank)",
             "2.021 init boot: rescue in place (drained)",
             "2.138 kurafsd no Kura pool on blk0 (no partition table); rescue: nothing to browse",
+            "2.140 kurafsd rescue: export disk /dev/blk1, 131072 sectors",
             "2.163 init boot: rescue for Blank, access NoPool",
             "2.178 rescued rescue for Blank, access NoPool",
             "2.349 console1 attached 1",
@@ -10167,8 +10323,20 @@ mod tests {
             let replay = |lines: &[&str]| qemu::replay(&steps, &fail, lines);
             assert_eq!(replay(&log), Ok(true), "{guest:?}");
             assert_eq!(replay(&log[..log.len() - 1]), Ok(false), "{guest:?}");
+            // 6K-1b: the resize waits for the probe's line.
+            let probe = log
+                .iter()
+                .position(|l| l.contains("rescue: export disk"))
+                .unwrap();
+            let mut late = log.to_vec();
+            let line = late.remove(probe);
+            late.push(line);
+            assert_eq!(replay(&late), Ok(false), "{guest:?}");
             for bad in [
                 "2.100 init kurafsd: /dev/blk1 not bound after 5 s, started without it",
+                "2.139 kurafsd rescue: no export disk",
+                "2.139 kurafsd rescue: export disk /dev/blk1 not opened: status -107",
+                "2.139 kurafsd rescue: export disk /dev/blk1 not usable: Io",
                 "3.000 virtio-blk medium changed: 262144 sectors; 1 clients ended",
                 "0.142 virtio-blk 262144 sectors of 512 bytes; clients end on a medium change",
                 "3.000 virtio-blk1 medium changed: 131072 sectors (its size never settled); 0 \
@@ -10194,23 +10362,48 @@ mod tests {
                 "{line}"
             );
         }
-        let mut real = NOPOOL_NORMAL_LOG.to_vec();
-        let with = format!("  2.120  {line}");
-        real.insert(18, &with);
+        let real = nopool_normal_log();
+        assert!(real.iter().any(|l| l.ends_with(EXPORT_DISK_NOT_BOUND.1)));
         let untimed: Vec<qemu::Step> = NORMAL_NOPOOL_BOOT
             .iter()
             .copied()
             .filter(|s| !matches!(s, qemu::Step::Within(_) | qemu::Step::Pause(_)))
             .collect();
-        assert_eq!(
+        let replay = |lines: &[&str]| {
             qemu::replay(
                 &guest_steps(guest::Guest::Arm, &untimed),
                 &normal_nopool_fail_on(),
-                &real
-            ),
-            Ok(true)
-        );
+                lines,
+            )
+        };
+        assert_eq!(replay(&real), Ok(true));
+        // 6K-1b: it waits for the probe finding no export disk.
+        let without: Vec<&str> = real
+            .iter()
+            .copied()
+            .filter(|l| !l.contains("rescue: no export disk"))
+            .collect();
+        assert_eq!(replay(&without), Ok(false));
         assert_eq!(EXPORT_KEEP_WAIT_S, 5);
+        // X5 (6K-1b): the boots without an export disk get the keep wait's seconds more, the
+        // ones with one (and the graphical no-pool boot, which has no rescue) do not.
+        for steps in [NORMAL_NOPOOL_BOOT, NORMAL_NOACCOUNTS_BOOT] {
+            assert_eq!(rescue_timeout(steps), Duration::from_secs(125));
+        }
+        for steps in [
+            RESCUE_EXPORT_BOOT,
+            RESCUE_EXPORT_POOL_BOOT,
+            GRAPHICAL_NOPOOL_BOOT,
+        ] {
+            assert_eq!(rescue_timeout(steps), Duration::from_secs(120));
+        }
+        assert_eq!(NORMAL_BOOT_TIMEOUT, 120);
+        assert_eq!(
+            include_str!("../../user-std/kurafsd/src/export.rs")
+                .matches("\"rescue: no export disk\"")
+                .count(),
+            1
+        );
         assert!(
             EXPORT_DISK_NOT_BOUND
                 .1
@@ -10220,6 +10413,70 @@ mod tests {
             include_str!("../../user/sumi-rt/src/supervise.rs")
                 .contains("\"{}: {d} not bound after {} s, started without it\"")
         );
+    }
+
+    /// KuraFS 6K-1b: the rescue export boot on a pool, replayed over the no-accounts log with
+    /// the export disk bound: it waits for the rescue mounting the pool and the probe finding
+    /// the export disk, and fails as the no-accounts boot does, and on the keep wait running
+    /// out, the probe finding none or not using it, and any medium change.
+    #[test]
+    fn the_rescue_export_pool_boot_mounts_the_pool_and_finds_the_export_disk() {
+        let fail = rescue_export_pool_fail_on();
+        for line in normal_noaccounts_fail_on() {
+            assert!(fail.contains(&line), "{line:?}");
+        }
+        let log: Vec<String> = noaccounts_log(&[])
+            .into_iter()
+            .filter(|l| !l.contains("/dev/blk1") && !l.contains("no export disk"))
+            .flat_map(|l| {
+                let mut lines = vec![l.clone()];
+                if l.contains("virtio-blk blk0:") {
+                    lines.push("1.111 devd virtio-blk1 → /dev/blk1".into());
+                    lines.push(
+                        "1.112 virtio-blk1 131072 sectors of 512 bytes; clients end on a \
+                         medium change"
+                            .into(),
+                    );
+                }
+                if l.contains("rescue: pool on blk0") {
+                    lines.push(format!("3.101 kurafsd {KURAFSD_EXPORT_DISK}"));
+                }
+                lines
+            })
+            .collect();
+        let log: Vec<&str> = log.iter().map(String::as_str).collect();
+        assert_eq!(131_072 * 512, qemu::EXPORT_DISK_BYTES);
+        for guest in [guest::Guest::X86, guest::Guest::Arm] {
+            let steps = guest_steps(guest, RESCUE_EXPORT_POOL_BOOT);
+            let replay = |lines: &[&str]| {
+                qemu::replay_tolerating(&steps, &fail, NOACCOUNTS_TOLERATED, lines)
+            };
+            assert_eq!(replay(&log), Ok(true), "{guest:?}");
+            for missing in [
+                "virtio-blk1 →",
+                "rescue: pool on blk0",
+                "rescue: export disk",
+            ] {
+                let cut: Vec<&str> = log
+                    .iter()
+                    .copied()
+                    .filter(|l| !l.contains(missing))
+                    .collect();
+                assert_eq!(replay(&cut), Ok(false), "{guest:?} {missing}");
+            }
+            for bad in [
+                "3.050 init kurafsd: /dev/blk1 not bound after 5 s, started without it",
+                "3.050 kurafsd rescue: no export disk",
+                "3.050 kurafsd rescue: export disk /dev/blk1 not usable: Io",
+                "3.050 virtio-blk1 medium changed: 196608 sectors; 1 clients ended",
+                "3.050 virtio-blk medium changed: 262144 sectors; 1 clients ended",
+                "3.050 init boot: rescue (Blank)",
+            ] {
+                let mut lines = log.clone();
+                lines.insert(lines.len() - 1, bad);
+                assert!(replay(&lines).is_err(), "{guest:?} {bad}");
+            }
+        }
     }
 
     /// The log of a no-accounts boot as `init` and its services would print it: the pool,
@@ -10252,7 +10509,10 @@ mod tests {
                 "2.902 init boot: rescue (AccountsMissing)",
                 "2.903 init boot: stopping the normal start",
                 "3.000 init boot: rescue in place (4 started)",
-                "3.100 init boot: rescue for AccountsMissing, access read-only",
+                "8.000 init kurafsd: /dev/blk1 not bound after 5 s, started without it",
+                "8.100 kurafsd rescue: pool on blk0 at commit 7, read-only",
+                "8.101 kurafsd rescue: no export disk",
+                "8.200 init boot: rescue for AccountsMissing, access read-only",
             ]
             .iter()
             .map(|l| l.to_string()),
@@ -10311,6 +10571,7 @@ mod tests {
                     tag: "kurafsd",
                     text: "rescue: nothing to browse",
                 },
+                KURAFSD_NO_EXPORT,
                 qemu::Step::Expect {
                     tag: "init",
                     text: "boot: rescue for Blank, access NoPool",
@@ -10401,6 +10662,24 @@ mod tests {
         "  4.170  init     root job uses 14933 of its 97510 frames, 82577 free",
     ];
 
+    /// [`NOPOOL_NORMAL_LOG`] with the rescue's lines since KuraFS 6K-1 put in where they come
+    /// (the run predates them; its times left as they were): `init` starting the rescue
+    /// `kurafsd` without the export disk after the keep wait (6K-1a), and its start's probe
+    /// finding none (6K-1b).
+    fn nopool_normal_log() -> Vec<&'static str> {
+        let mut log = NOPOOL_NORMAL_LOG.to_vec();
+        let at = log
+            .iter()
+            .position(|l| l.contains("rescue: nothing to browse"))
+            .unwrap();
+        log.insert(at + 1, "  2.139  kurafsd  rescue: no export disk");
+        log.insert(
+            at,
+            "  2.120  init     kurafsd: /dev/blk1 not bound after 5 s, started without it",
+        );
+        log
+    }
+
     /// The graphical no-pool boot's lines in the same run: no recovery stage, so `init` starts
     /// nothing more and `dispd` leaves the boot log in front; the run then timed out waiting
     /// for the rescue.
@@ -10478,17 +10757,18 @@ mod tests {
         let graphical = untimed(graphical);
         let normal_replay = |lines: &[&str]| qemu::replay(&normal, &normal_fail, lines);
         let graphical_replay = |lines: &[&str]| qemu::replay(&graphical, &graphical_fail, lines);
-        assert_eq!(normal_replay(NOPOOL_NORMAL_LOG), Ok(true));
+        let nopool = nopool_normal_log();
+        assert_eq!(normal_replay(&nopool), Ok(true));
         assert_eq!(graphical_replay(NOPOOL_GRAPHICAL_LOG), Ok(true));
         // The normal boot waits for the recovery console and for `rescued` told: the whole
         // log less either line does not complete. (A log cut short proves nothing: the
         // script reports done only on the line after its monitor command.)
-        let attached = NOPOOL_NORMAL_LOG
+        let attached = nopool
             .iter()
             .position(|l| l.contains("console1 attached 1"))
             .unwrap();
         let without = |text: &str| -> Vec<&'static str> {
-            NOPOOL_NORMAL_LOG
+            nopool
                 .iter()
                 .copied()
                 .filter(|l| !l.contains(text))
@@ -10506,7 +10786,7 @@ mod tests {
         early.insert(report, "  2.150  console1 attached 1");
         assert_eq!(normal_replay(&early), Ok(true));
         // `rescued` told another cause or access is not the boot's: it does not complete.
-        let other: Vec<&str> = NOPOOL_NORMAL_LOG
+        let other: Vec<&str> = nopool
             .iter()
             .map(|l| {
                 if l.contains("rescued  rescue for") {
@@ -10518,7 +10798,7 @@ mod tests {
             .collect();
         assert_eq!(normal_replay(&other), Ok(false));
         // A second recovery console attaching fails it, also when the first came early.
-        let mut again = NOPOOL_NORMAL_LOG.to_vec();
+        let mut again = nopool.to_vec();
         again.push("  3.000  console1 attached 1");
         let e = normal_replay(&again).unwrap_err();
         assert!(e.contains("console1 attached 1"), "{e}");
@@ -10570,7 +10850,7 @@ mod tests {
         assert_eq!(graphical_replay(&log), Ok(false));
         // The mix-ups of the first run.
         assert_eq!(normal_replay(NOPOOL_GRAPHICAL_LOG), Ok(false));
-        let e = graphical_replay(NOPOOL_NORMAL_LOG).unwrap_err();
+        let e = graphical_replay(&nopool).unwrap_err();
         assert!(e.contains("boot: rescue (Blank)"), "{e}");
         // A forbidden line, put in after the last ordered step's line.
         let with = |log: &[&'static str], after: &str, bad: &'static str| -> Vec<&'static str> {
@@ -10594,7 +10874,7 @@ mod tests {
         ];
         for bad in both {
             let text = &bad[18..];
-            let log = with(NOPOOL_NORMAL_LOG, "console1 attached 1", bad);
+            let log = with(&nopool, "console1 attached 1", bad);
             let e = normal_replay(&log).unwrap_err();
             assert!(e.contains(text), "normal {bad}: {e}");
             let log = with(NOPOOL_GRAPHICAL_LOG, "leaving boot log visible", bad);

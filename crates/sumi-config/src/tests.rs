@@ -4191,6 +4191,57 @@ fn devd_covers_its_drivers() {
     assert_eq!(consoles.stop_wait_s, 11);
 }
 
+/// KuraFS 6K-1b: `devd`'s reserve covers its own leaf job's (512 frames, 1 MiB) and every
+/// driver's it starts, on both architectures, with and without the virtio GPU's (`gpu.conf`),
+/// in every configuration that runs it. The most is ARM's six with the GPU: 1440 frames and
+/// 2.875 MiB of drivers, 1952 frames and 3.875 MiB in all, of 2048 and 4 MiB. (Phase 11's
+/// `virtio-net` on x86 with the GPU makes it 4.125 MiB: the plan's merge note.)
+#[test]
+fn devd_reserve_covers_its_drivers() {
+    const OWN_FRAMES: u64 = 512;
+    const OWN_BYTES: u64 = 1 << 20;
+    let exact = |a: Option<Amount>| match a {
+        Some(Amount::Exact(n)) => n,
+        other => panic!("not an exact reserve: {other:?}"),
+    };
+    let gpu = include_str!("../../../user/conf/gpu.conf");
+    let mut most = (0, 0);
+    for text in [
+        include_str!("../../../user/conf/drivers.conf"),
+        include_str!("../../../user/conf/drivers-arm.conf"),
+    ] {
+        for with_gpu in [false, true] {
+            let text = if with_gpu {
+                format!("{text}\n{gpu}")
+            } else {
+                text.to_string()
+            };
+            let drivers = load_drivers(&text).unwrap();
+            let sum = |f: fn(&Limits) -> Option<Amount>| -> u64 {
+                drivers.nodes.iter().map(|d| exact(f(&d.limits))).sum()
+            };
+            let frames = sum(|l| l.reserve_frames) + OWN_FRAMES;
+            let bytes = sum(|l| l.reserve_kernel_bytes) + OWN_BYTES;
+            most = (most.0.max(frames), most.1.max(bytes));
+        }
+    }
+    assert_eq!(most, (1952, 3 * (1 << 20) + (7 << 17)));
+    for text in [
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/testconf/desktop.conf"),
+        include_str!("../../../user/testconf/arm-boot-services.conf"),
+        include_str!("../../../user/testconf/login.conf"),
+        include_str!("../../../user/testconf/kura.conf"),
+        include_str!("../../../user/testconf/consoles.conf"),
+        include_str!("../../../user/testconf/services.conf"),
+    ] {
+        let config = load(text).unwrap();
+        let devd = config.nodes.iter().find(|x| x.name == "devd").unwrap();
+        assert!(exact(devd.limits.reserve_frames) >= most.0);
+        assert!(exact(devd.limits.reserve_kernel_bytes) >= most.1);
+    }
+}
+
 /// A configuration with `privd`-like and other nodes, for the power node's rules.
 fn with_ns(name: &str, ns: &str) -> String {
     format!("[service {name}]\nparent = init\nprogram = /boot/bin/a\nns = {ns}\n")
@@ -4857,6 +4908,9 @@ fn only_the_rescue_kurafsd_keeps_the_export_disk() {
             "only /dev/blk1 may be missing",
         );
     }
+    // M7 (6K-1b): a path below the export disk, kept as a plain `ns` path, is refused too.
+    let e = rescue_stage(RESCUE_FIRST, &with("ns = /boot /dev/blk0 /dev/blk1/x", "")).unwrap_err();
+    assert!(e.reason.contains("disk"), "{e:?}");
     for keep in ["/dev/blk1/x", "/dev"] {
         let e = rescue_stage(
             RESCUE_FIRST,
@@ -4916,6 +4970,15 @@ fn every_disk_is_named_by_address() {
     // Other ids beside an addressed one, and two addressed ones, are fine.
     load_drivers(&format!("{}\n{at}", sec("blk0", "pci:1af4:1050"))).unwrap();
     load_drivers(&format!("{}\n{at}", sec("blk0", "pci:1af4:1042@00:03.0"))).unwrap();
+    // 6K-1b: two by the same ids alone are refused too (other ids are fine).
+    let e = load_drivers(&format!("{plain}\n{}", sec("blk1", "pci:1af4:1042"))).unwrap_err();
+    assert_eq!(e.line, 6, "{e:?}");
+    assert!(
+        e.reason
+            .contains("\"blk0\" and \"blk1\" both match pci:1af4:1042 by ids alone"),
+        "{e:?}"
+    );
+    load_drivers(&format!("{plain}\n{}", sec("blk1", "pci:1af4:1050"))).unwrap();
     for (text, blk0) in [
         (include_str!("../../../user/conf/drivers.conf"), 3u16),
         (include_str!("../../../user/conf/drivers-arm.conf"), 2),
@@ -4951,6 +5014,45 @@ fn every_disk_is_named_by_address() {
         assert_eq!(export.args, ["end-on-change"]);
         assert_eq!(export.limits, system.limits);
     }
+}
+
+/// KuraFS 6K-1b: a driver's `args` are empty or exactly `end-on-change`, and only for
+/// `/boot/bin/virtio-blk`: another word, a second one, or the word on another driver is
+/// refused at the section's line.
+#[test]
+fn only_virtio_blk_takes_end_on_change() {
+    let sec = |program: &str, args: &str| {
+        format!(
+            "[driver blk1]\nmatch = pci:1af4:1042@00:08.0\nprogram = {program}\n{args}\
+             publish = blk:/dev/blk1\n"
+        )
+    };
+    let drivers = load_drivers(&sec(VIRTIO_BLK, "args = end-on-change\n")).unwrap();
+    assert_eq!(drivers.nodes[0].args, [END_ON_CHANGE]);
+    load_drivers(&sec(VIRTIO_BLK, "")).unwrap();
+    for (program, args) in [
+        (VIRTIO_BLK, "args = end-on-chang\n"),
+        (VIRTIO_BLK, "args = end-on-change end-on-change\n"),
+        (VIRTIO_BLK, "args = end-on-change x\n"),
+        ("/boot/bin/virtio-gpu", "args = end-on-change\n"),
+        ("/boot/bin/virtio-gpu", "args = x\n"),
+    ] {
+        let e = load_drivers(&sec(program, args)).unwrap_err();
+        assert_eq!(e.line, 1, "{program} {args}: {e:?}");
+        assert!(
+            e.reason
+                .contains("a driver's only args are \"end-on-change\", for /boot/bin/virtio-blk"),
+            "{program} {args}: {e:?}"
+        );
+        let words = args.trim_end().trim_start_matches("args = ");
+        assert!(
+            e.reason.starts_with(&format!(
+                "\"blk1\" has args \"{words}\" and program {program}: "
+            )),
+            "{program} {args}: {e:?}"
+        );
+    }
+    assert_eq!(VIRTIO_BLK, "/boot/bin/virtio-blk");
 }
 
 /// 6J-6 (invariant K-R4): the code authority is refused on a rescue node that replaces a
