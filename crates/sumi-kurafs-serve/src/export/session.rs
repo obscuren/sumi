@@ -385,13 +385,26 @@ impl<Dv: Device> Session<Dv> {
         ours: ExportOwner,
         now_ns: u64,
     ) -> Result<KuraDestination<Guarded<Dv>>, SessionError> {
+        self.open_kura_at(ours, now_ns, now_ns)
+    }
+
+    /// [`Session::open_kura`] with two clocks (KuraFS 6K-6a): `now_ns` on the consent's clock,
+    /// for its age (in `kurafsd` the monotonic clock), and `wall_ns`, the UTC time the pool
+    /// on the export disk takes for its changes and commits. `open_kura` gives both one
+    /// value, for a caller whose consent is dated on the wall clock.
+    pub fn open_kura_at(
+        &mut self,
+        ours: ExportOwner,
+        now_ns: u64,
+        wall_ns: u64,
+    ) -> Result<KuraDestination<Guarded<Dv>>, SessionError> {
         if self.identity.format != Format::Kura {
             return Err(SessionError::Format);
         }
         let guarded = self.open_device(now_ns)?;
         let r = match self.access {
-            Access::Write => KuraDestination::open(guarded, ours, now_ns),
-            Access::Check => KuraDestination::open_to_check(guarded, ours, now_ns),
+            Access::Write => KuraDestination::open(guarded, ours, wall_ns),
+            Access::Check => KuraDestination::open_to_check(guarded, ours, wall_ns),
         };
         let id = &self.identity;
         let admitted = (id.offset, id.len, id.layout);

@@ -1643,3 +1643,28 @@ fn kura_disks_of_several_sizes_never_stop_for_a_record() {
         overflow(size, n, len, |i| format!("d{}/e{}/f{i}", i % 3, i % 7));
     }
 }
+
+/// 6K-6a: `open_kura_at` keeps the consent's clock apart from the wall clock the export
+/// disk's pool takes: a UTC time far past the consent's end opens (the consent's age is
+/// judged on its own clock), where `open_kura`, given that one value for both, finds the
+/// consent expired; what the export makes is dated with the wall clock.
+#[test]
+fn a_kura_open_takes_the_consents_clock_and_the_wall_clock_apart() {
+    use sumi_kurafs_serve::export::CONSENT_TTL_NS;
+    let wall = T0 + 10 * CONSENT_TTL_NS;
+    let b = bay(export_disk(DEST));
+    let mut s = admitted(&b, Access::Write);
+    assert_eq!(s.open_kura(OURS, wall).err(), Some(SessionError::Expired));
+    let b = bay(export_disk(DEST));
+    let mut s = admitted(&b, Access::Write);
+    let mut d = s.open_kura_at(OURS, T0 + 2, wall).expect("open_kura_at");
+    assert_eq!(b.0.borrow().writes, 0, "nothing written by the open");
+    assert_eq!(s.state(), export::SessionState::Open);
+    // What the export makes is dated on the wall clock.
+    let root = d.root();
+    d.create_dir(root, "made", NOW).unwrap();
+    d.close().unwrap();
+    let (mut p, v) = reopen(&b.0.borrow().data);
+    let (_, st) = at(&mut p, v, "made");
+    assert_eq!((st.btime_ns, st.ctime_ns, st.mtime_ns), (wall, wall, NOW));
+}

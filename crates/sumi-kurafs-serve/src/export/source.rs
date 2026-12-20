@@ -1,5 +1,6 @@
 //! Where the export reads: [`Source`] (salvage reads, 6K-2), [`PoolSource`] over a Kura pool,
-//! and [`select`], which walks a directory into the files of a job.
+//! and [`select`], which walks a directory into the files of a job ([`select_public`]: only
+//! what everyone may read, for the recovery console, 6K-6a).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -106,6 +107,10 @@ pub enum SkipReason {
     TooDeep,
     /// The directory or entry could not be read.
     Unreadable(SourceFault),
+    /// Not open to everyone ([`select_public`]): a file others may not read, or a directory
+    /// others may not both list and search, which is not listed. 6K-6a: the recovery
+    /// console reads only what is open to everyone (owner ruling 20).
+    Private,
 }
 
 /// What [`select`] found.
@@ -127,6 +132,11 @@ fn others_search(mode: u32) -> bool {
     mode & 0o001 != 0
 }
 
+/// Others may list a directory with `mode` and reach its entries.
+fn others_list(mode: u32) -> bool {
+    mode & 0o005 == 0o005
+}
+
 /// Every file below directory `dir` of volume `vol` in `view`, with paths below `dir`.
 /// `reachable` says whether others may reach `dir` itself (every directory above it searchable
 /// by others), for [`Selected::private`]. Symlinks are skipped, and so are directories past
@@ -138,10 +148,46 @@ pub fn select<D: Disk>(
     dir: ObjId,
     reachable: bool,
 ) -> Result<Selection, SourceFault> {
+    walk(pool, view, vol, dir, reachable, false)
+}
+
+/// [`select`] of only what is open to everyone (KuraFS 6K-6a, for the recovery console,
+/// whose passwordless access reads only that: owner ruling 20, invariants K-R5 and K-E3):
+/// a directory is listed only when others may list and search it (`o+rx`), and a file taken
+/// only when others may read it (`o+r`); what is left out is [`SkipReason::Private`], named
+/// by the directory that listed it, never opened. `reachable` says whether others may reach
+/// `dir` (the caller's word: the connection was opened through the tree as the console);
+/// when it is false, or `dir` itself is not `o+rx`, nothing is listed and `dir` is skipped as
+/// private. Every file taken has [`Selected::private`] false.
+pub fn select_public<D: Disk>(
+    pool: &mut Pool<D>,
+    view: View<'_>,
+    vol: VolId,
+    dir: ObjId,
+    reachable: bool,
+) -> Result<Selection, SourceFault> {
+    walk(pool, view, vol, dir, reachable, true)
+}
+
+fn walk<D: Disk>(
+    pool: &mut Pool<D>,
+    view: View<'_>,
+    vol: VolId,
+    dir: ObjId,
+    reachable: bool,
+    public: bool,
+) -> Result<Selection, SourceFault> {
     let mut out = Selection::default();
     // (directory, its path, others may reach its entries)
     let mut stack: Vec<(ObjId, Vec<Vec<u8>>, bool)> = Vec::new();
     let top = stat(pool, view, vol, dir)?;
+    if public && !(reachable && others_list(top.mode)) {
+        out.skipped.push(Skipped {
+            path: Vec::new(),
+            why: SkipReason::Private,
+        });
+        return Ok(out);
+    }
     stack.push((dir, Vec::new(), reachable && others_search(top.mode)));
     while let Some((d, path, open)) = stack.pop() {
         let mut start = 0u64;
@@ -186,6 +232,10 @@ pub fn select<D: Disk>(
                     why: SkipReason::TooDeep,
                 }),
                 ObjKind::Dir => match stat(pool, view, vol, e.obj) {
+                    Ok(s) if public && !others_list(s.mode) => out.skipped.push(Skipped {
+                        path: p,
+                        why: SkipReason::Private,
+                    }),
                     Ok(s) => dirs.push((e.obj, p, open && others_search(s.mode))),
                     Err(f) if f.stops_job() => return Err(f),
                     Err(f) => out.skipped.push(Skipped {
@@ -194,6 +244,10 @@ pub fn select<D: Disk>(
                     }),
                 },
                 ObjKind::File => match stat(pool, view, vol, e.obj) {
+                    Ok(s) if public && !others_read(s.mode) => out.skipped.push(Skipped {
+                        path: p,
+                        why: SkipReason::Private,
+                    }),
                     Ok(s) => out.files.push(Selected {
                         path: p,
                         file: FileRef { vol, obj: e.obj },

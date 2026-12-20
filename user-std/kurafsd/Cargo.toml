@@ -20,6 +20,9 @@ bench = false
 sumi-abi = { path = "../../crates/sumi-abi" }
 # The `etc` volume's `passwd` and `group`, which resolve the policy's names (`admins.rs`).
 sumi-accounts = { path = "../../crates/sumi-accounts" }
+# The pool's `/etc/console.conf`, whose `timezone` the recovery export writes FAT times in
+# (KuraFS 6K-6a, `rescue::pool_zone`).
+sumi-config = { path = "../../crates/sumi-config" }
 # The export disk as a FAT device for admission and sessions (KuraFS 6K-1b, `export.rs`).
 sumi-fat = { path = "../../crates/sumi-fat" }
 sumi-kurafs = { path = "../../crates/sumi-kurafs" }

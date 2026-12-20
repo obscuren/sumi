@@ -450,3 +450,410 @@ fn inspection_tries_once_and_admission_for_two_seconds() {
         assert_eq!(tries(ADMIT_RETRY_NS, status), 40, "{status}");
     }
 }
+
+/// Sectors written to the bay, links let go, and opens made.
+pub(crate) fn counts(bay: &Bay) -> (usize, usize, usize) {
+    let d = bay.borrow();
+    (d.writes, d.closed, d.opens.len())
+}
+
+/// A bay holding a raw Kura export disk (a pool with the export volume, holding the file
+/// `f`), generation 1.
+pub(crate) fn kura_bay() -> Bay {
+    use sumi_kurafs::sim::SimDisk;
+    use sumi_kurafs::{FormatOptions, Owner, Pool, VolumeKind};
+    let opts = FormatOptions {
+        pool_uuid: [0xd5; 16],
+        device_uuid: [2; 16],
+        install_uuid: [3; 16],
+        now_ns: T0,
+    };
+    let mut p = Pool::format(SimDisk::new(SECTORS * SECTOR as u64), &opts).unwrap();
+    let owner = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+    };
+    let v = p
+        .create_volume(
+            sumi_kurafs_serve::export::EXPORT_VOLUME,
+            [0x10; 16],
+            VolumeKind::File,
+            owner,
+            T0,
+        )
+        .unwrap();
+    // A file `f` at the top, which no target may pass through.
+    p.create(
+        v,
+        sumi_kurafs::ROOT_OBJ,
+        b"f",
+        sumi_kurafs::ObjKind::File,
+        owner,
+        T0,
+    )
+    .unwrap();
+    p.commit(T0).unwrap();
+    let image = p.into_disk().image().to_vec();
+    let bay = Rc::new(RefCell::new(Drive {
+        data: BTreeMap::new(),
+        generation: 1,
+        opens: Vec::new(),
+        refuse: None,
+        pulled: false,
+        writes: 0,
+        reads: 0,
+        closed: 0,
+    }));
+    copy_in(&mut bay.borrow_mut(), 0, &image);
+    bay
+}
+
+/// 6K-6a: the export's requests (`wire`) over the fake driver.
+mod wire_steps {
+    use super::*;
+    use crate::export::wire::{Dest, OURS, PlanAsk};
+    use sumi_kurafs::{ObjId, VolId};
+    use sumi_kurafs_serve::export::{
+        Collisions, FileRef, Selected, Selection, SkipReason, Skipped, SourceId, job_id,
+    };
+    use sumi_proto::kura::rescue::{
+        CandidateView, ExportAccess, ExportAnswer, ExportFormat, ExportRefusal, PlanView, TEXT_MAX,
+    };
+
+    const SOURCE: SourceId = SourceId {
+        pool: POOL,
+        commit: 9,
+    };
+    const DIR: FileRef = FileRef {
+        vol: VolId(3),
+        obj: ObjId(1),
+    };
+
+    fn file(path: &str, len: u64, obj: u64) -> Selected {
+        Selected {
+            path: path.split('/').map(|n| n.as_bytes().to_vec()).collect(),
+            file: FileRef {
+                vol: VolId(3),
+                obj: ObjId(obj),
+            },
+            len,
+            uid: 1000,
+            gid: 1000,
+            mode: 0o644,
+            mtime_ns: T0,
+            private: false,
+        }
+    }
+
+    fn selection() -> Selection {
+        Selection {
+            files: vec![file("a.txt", 3000, 10), file("sub/b.bin", 70_000, 11)],
+            skipped: vec![
+                Skipped {
+                    path: vec![b"secret".to_vec()],
+                    why: SkipReason::Private,
+                },
+                Skipped {
+                    path: vec![b"link".to_vec()],
+                    why: SkipReason::Symlink,
+                },
+            ],
+        }
+    }
+
+    fn plan_ask(target: &[&str], clock_ns: u64) -> PlanAsk {
+        PlanAsk {
+            source: SOURCE,
+            dir: DIR,
+            selection: selection(),
+            target: target.iter().map(|s| s.to_string()).collect(),
+            best_effort: false,
+            skip_collisions: false,
+            zone: sumi_tz::Rule::UTC,
+            clock_ns,
+            wall_ns: T0 + 7,
+        }
+    }
+
+    fn shown(a: ExportAnswer) -> CandidateView {
+        match a {
+            ExportAnswer::Candidate(v) => v,
+            other => panic!("not a candidate: {other:?}"),
+        }
+    }
+
+    fn reason(a: &ExportAnswer) -> ExportRefusal {
+        match a {
+            ExportAnswer::Refused { reason, .. } => *reason,
+            other => panic!("not a refusal: {other:?}"),
+        }
+    }
+
+    fn planned(a: ExportAnswer) -> PlanView {
+        match a {
+            ExportAnswer::Planned(v) => v,
+            other => panic!("not a plan: {other:?}"),
+        }
+    }
+
+    /// Inspect, then admit what was shown, for `conn`.
+    fn admitted(x: &mut Export, conn: u64) {
+        let v = shown(x.ask_inspect(conn));
+        assert_eq!(
+            x.ask_admit(conn, v.digest, ExportAccess::Write, T0),
+            ExportAnswer::Admitted
+        );
+    }
+
+    /// Each step needs the one before; a confirmation is good once, only for the disk that
+    /// connection was shown, by its digest, and only to write; another connection can
+    /// neither plan nor end the session; a plan is made once; `End` lets the disk go. No
+    /// sector is written throughout.
+    #[test]
+    fn the_steps_go_in_order() {
+        let b = bay(2);
+        let mut x = export(&b);
+        assert_eq!(
+            reason(&x.ask_admit(1, [0; 32], ExportAccess::Write, T0)),
+            ExportRefusal::Order
+        );
+        assert_eq!(
+            reason(&x.ask_plan(1, plan_ask(&[], T0))),
+            ExportRefusal::Order
+        );
+        let v = shown(x.ask_inspect(1));
+        assert_eq!(
+            (v.format, v.access, v.note.as_str()),
+            (ExportFormat::Fat32, ExportAccess::Write, "")
+        );
+        assert!(!v.alias.is_empty() && !v.line.is_empty());
+        // Another digest: refused, and the candidate is spent.
+        let mut wrong = v.digest;
+        wrong[0] ^= 1;
+        assert_eq!(
+            reason(&x.ask_admit(1, wrong, ExportAccess::Write, T0)),
+            ExportRefusal::Changed
+        );
+        assert_eq!(
+            reason(&x.ask_admit(1, v.digest, ExportAccess::Write, T0)),
+            ExportRefusal::Order
+        );
+        // Check only: Cancel only (owner question Q3).
+        let v = shown(x.ask_inspect(1));
+        assert_eq!(
+            reason(&x.ask_admit(1, v.digest, ExportAccess::Check, T0)),
+            ExportRefusal::Disk
+        );
+        assert!(!x.busy());
+        // Connection 2 was shown nothing.
+        let v = shown(x.ask_inspect(1));
+        assert_eq!(
+            reason(&x.ask_admit(2, v.digest, ExportAccess::Write, T0)),
+            ExportRefusal::Order
+        );
+        assert_eq!(
+            x.ask_admit(1, v.digest, ExportAccess::Write, T0),
+            ExportAnswer::Admitted
+        );
+        assert!(x.busy());
+        // Connection 2 finds the disk busy, cannot plan, and its end ends nothing.
+        let v2 = shown(x.ask_inspect(2));
+        assert_eq!(
+            reason(&x.ask_admit(2, v2.digest, ExportAccess::Write, T0)),
+            ExportRefusal::Busy
+        );
+        assert_eq!(
+            reason(&x.ask_plan(2, plan_ask(&[], T0 + 1))),
+            ExportRefusal::Order
+        );
+        assert_eq!(x.ask_end(2), ExportAnswer::Ended);
+        assert!(x.busy());
+        let p = planned(x.ask_plan(1, plan_ask(&[], T0 + 1)));
+        assert_eq!(p.files, 2);
+        assert_eq!(
+            x.ask_plan(1, plan_ask(&[], T0 + 2)),
+            ExportAnswer::Refused {
+                reason: ExportRefusal::Order,
+                text: "This export is already planned.".into()
+            }
+        );
+        assert!(x.planned(1).is_some());
+        assert_eq!(counts(&b).0, 0, "nothing written");
+        assert_eq!(x.ask_end(1), ExportAnswer::Ended);
+        assert!(!x.busy());
+        assert!(x.planned(1).is_none());
+        let (writes, closed, opens) = counts(&b);
+        assert_eq!((writes, closed), (0, opens), "every link let go");
+        // A new look and confirmation work again.
+        admitted(&mut x, 3);
+        assert!(x.busy());
+    }
+
+    /// An export disk not there (or its driver gone) is `NoDisk`; any other failed open is
+    /// a refusal of the disk.
+    #[test]
+    fn no_disk_is_no_disk() {
+        let b = bay(1);
+        let mut x = export(&b);
+        // A disk shown earlier is forgotten by the look that found none.
+        let shown_before = shown(x.ask_inspect(1));
+        for (s, a) in [
+            (NOT_FOUND, Some(ExportAnswer::NoDisk)),
+            (UNAVAILABLE, Some(ExportAnswer::NoDisk)),
+            (BUSY, None),
+        ] {
+            b.borrow_mut().refuse = Some(s);
+            let got = x.ask_inspect(1);
+            match a {
+                Some(a) => assert_eq!(got, a),
+                None => assert_eq!(reason(&got), ExportRefusal::Disk),
+            }
+        }
+        // Nothing was kept: an admission finds no candidate.
+        b.borrow_mut().refuse = None;
+        assert_eq!(
+            reason(&x.ask_admit(1, shown_before.digest, ExportAccess::Write, T0)),
+            ExportRefusal::Order
+        );
+    }
+
+    /// The plan names what it copies and what it leaves, keeps its job (the derived id, the
+    /// console's account, the collision choice) and its destination for the run, and writes
+    /// nothing.
+    #[test]
+    fn a_plan_reads_only_and_says_what_it_leaves() {
+        let b = bay(2);
+        let mut x = export(&b);
+        admitted(&mut x, 1);
+        let mut ask = plan_ask(&["out", "2026"], T0 + 1);
+        ask.skip_collisions = true;
+        let p = planned(x.ask_plan(1, ask));
+        assert_eq!(
+            (p.files, p.bytes, p.private, p.skipped, p.refused, p.renamed),
+            (2, 73_216, 1, 1, 0, 0)
+        );
+        assert_eq!((p.kept, p.lost, p.left), (0, 0, 0));
+        assert!(p.free > p.bytes && !p.damaged);
+        assert!(p.unprotected && p.coarse_times, "{p:?}");
+        assert!(p.text.len() <= TEXT_MAX);
+        assert!(
+            p.text
+                .starts_with("To copy into \"out/2026\" on the export disk: 2 files, 73216 bytes"),
+            "{}",
+            p.text
+        );
+        assert!(p.text.contains("\n  secret\n"), "{}", p.text);
+        assert!(p.text.contains("unreadable): 1 entries."), "{}", p.text);
+        assert!(
+            p.text
+                .contains("everyone may read): 1 files and folders.\n"),
+            "{}",
+            p.text
+        );
+        let kept = x.planned(1).unwrap();
+        let target = vec!["out".to_string(), "2026".to_string()];
+        assert_eq!(kept.job.id, job_id(SOURCE, DIR, &target));
+        assert_eq!(kept.job.target, target);
+        assert_eq!(kept.job.account, OURS.uid);
+        assert_eq!(kept.job.now_ns, T0 + 7);
+        assert_eq!(kept.job.options.collisions, Collisions::Skip);
+        assert_eq!(kept.job.files.len(), 2);
+        assert!(matches!(kept.dest, Dest::Fat(..)));
+        assert_eq!(counts(&b).0, 0);
+    }
+
+    /// A closed connection drops its plan and destination and lets the disk go; a
+    /// connection that holds nothing changes nothing.
+    #[test]
+    fn closing_the_connection_drops_the_plan() {
+        let b = bay(2);
+        let mut x = export(&b);
+        admitted(&mut x, 1);
+        planned(x.ask_plan(1, plan_ask(&[], T0 + 1)));
+        x.connection_closed(2);
+        assert!(x.busy() && x.planned(1).is_some());
+        x.connection_closed(1);
+        assert!(!x.busy() && x.planned(1).is_none());
+        let (writes, closed, opens) = counts(&b);
+        assert_eq!((writes, closed), (0, opens));
+    }
+
+    /// Past the order check, a plan that cannot open the destination ends the session: a
+    /// disk pulled since the confirmation (the driver ends its connections) is `Stale`, a
+    /// consent past its end `Changed`.
+    #[test]
+    fn a_failed_open_ends_the_session() {
+        let b = bay(2);
+        let mut x = export(&b);
+        admitted(&mut x, 1);
+        b.borrow_mut().pulled = true;
+        assert_eq!(
+            reason(&x.ask_plan(1, plan_ask(&[], T0 + 1))),
+            ExportRefusal::Stale
+        );
+        assert!(!x.busy());
+        assert_eq!(
+            reason(&x.ask_plan(1, plan_ask(&[], T0 + 1))),
+            ExportRefusal::Order
+        );
+        let b = bay(2);
+        let mut x = export(&b);
+        admitted(&mut x, 1);
+        let late = T0 + sumi_kurafs_serve::export::CONSENT_TTL_NS;
+        assert_eq!(
+            reason(&x.ask_plan(1, plan_ask(&[], late))),
+            ExportRefusal::Changed
+        );
+        assert!(!x.busy());
+        assert_eq!(counts(&b).0, 0);
+    }
+
+    /// A Kura export disk is planned through `open_kura_at`: the consent judged on the
+    /// monotonic clock, the pool's time the wall clock's; a fresh disk is opened without a
+    /// write.
+    #[test]
+    fn a_kura_disk_is_planned_too() {
+        let b = kura_bay();
+        let mut x = export(&b);
+        let v = shown(x.ask_inspect(1));
+        assert_eq!(
+            (v.format, v.access),
+            (ExportFormat::Kura, ExportAccess::Write)
+        );
+        assert_eq!(
+            x.ask_admit(1, v.digest, ExportAccess::Write, T0),
+            ExportAnswer::Admitted
+        );
+        let mut ask = plan_ask(&["k"], T0 + 1);
+        ask.wall_ns = T0 + 100 * sumi_kurafs_serve::export::CONSENT_TTL_NS;
+        let p = planned(x.ask_plan(1, ask));
+        assert_eq!((p.files, p.bytes), (2, 77_824));
+        assert!(!p.coarse_times && !p.unprotected, "{p:?}");
+        assert!(matches!(x.planned(1).unwrap().dest, Dest::Kura(..)));
+        assert_eq!(counts(&b).0, 0);
+        assert_eq!(x.ask_end(1), ExportAnswer::Ended);
+        assert!(!x.busy());
+    }
+
+    /// A plan that stops (a target through a file) ends the session: nothing is kept, the
+    /// disk is let go, and the connection must look again.
+    #[test]
+    fn a_stopped_plan_ends_the_session() {
+        let b = kura_bay();
+        let mut x = export(&b);
+        admitted(&mut x, 1);
+        let a = x.ask_plan(1, plan_ask(&["f", "in"], T0 + 1));
+        assert_eq!(reason(&a), ExportRefusal::Stopped);
+        let ExportAnswer::Refused { text, .. } = a else {
+            unreachable!()
+        };
+        assert_eq!(text, sumi_kurafs_serve::export::Stop::BadTarget.message());
+        assert!(x.session(1).is_none() && !x.busy() && x.planned(1).is_none());
+        assert_eq!(counts(&b).0, 0);
+        assert_eq!(
+            reason(&x.ask_plan(1, plan_ask(&[], T0 + 2))),
+            ExportRefusal::Order
+        );
+    }
+}

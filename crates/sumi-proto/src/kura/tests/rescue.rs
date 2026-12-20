@@ -435,3 +435,314 @@ mod rewind {
         assert_eq!(RewindView::decode(&longer), Err(BAD_MESSAGE));
     }
 }
+
+mod export {
+    //! The recovery export's requests (6K-6a): the question at 0x112B (inspect, admit by the
+    //! digest shown, plan into a folder, end) and its answers, strict both ways.
+    use super::*;
+    use crate::kura::rescue::{
+        ALIAS_MAX, CandidateView, EXPORT, EXPORT_MAX, ExportAccess, ExportAnswer, ExportAsk,
+        ExportFormat, ExportRefusal, LINE_MAX, PlanView, REASON_MAX, REWIND, TARGET_MAX, TEXT_MAX,
+        target_parts,
+    };
+    use alloc::string::String;
+
+    fn ask_bytes(a: &ExportAsk) -> Vec<u8> {
+        let mut buf = vec![0u8; HEADER_LEN + 4 + TARGET_MAX];
+        let n = a.encode(&mut buf).unwrap();
+        buf.truncate(n);
+        buf
+    }
+
+    fn answer_bytes(a: &ExportAnswer) -> Vec<u8> {
+        let mut buf = vec![0u8; EXPORT_MAX];
+        let n = a.encode(&mut buf).unwrap();
+        buf.truncate(n);
+        buf
+    }
+
+    fn plan(target: &str) -> ExportAsk {
+        ExportAsk::Plan {
+            target: target.into(),
+            best_effort: false,
+            skip_collisions: false,
+        }
+    }
+
+    fn candidate() -> CandidateView {
+        CandidateView {
+            digest: [9; 32],
+            format: ExportFormat::Fat32,
+            access: ExportAccess::Write,
+            alias: "7C42-A891".into(),
+            line: "BACKUP, 64 MiB, /dev/blk1, MBR".into(),
+            note: String::new(),
+        }
+    }
+
+    /// The ordinal is the next after the rewind's and no other `kura` one; every request
+    /// round-trips in its exact bytes, and a short one, an unknown tag, access or flag bit is
+    /// refused.
+    #[test]
+    fn every_request_round_trips() {
+        assert_eq!(EXPORT, REWIND + 1);
+        for other in [
+            MANAGE,
+            PREPARE,
+            VERSIONS,
+            NOTICE,
+            ALERT,
+            STATUS,
+            integrity::INTEGRITY,
+        ] {
+            assert_ne!(EXPORT, other);
+        }
+        let asks = [
+            ExportAsk::Inspect,
+            ExportAsk::Admit {
+                digest: [7; 32],
+                access: ExportAccess::Write,
+            },
+            ExportAsk::Admit {
+                digest: [0; 32],
+                access: ExportAccess::Check,
+            },
+            plan(""),
+            ExportAsk::Plan {
+                target: "Recovered/2026 12".into(),
+                best_effort: true,
+                skip_collisions: true,
+            },
+            ExportAsk::Plan {
+                target: "é".repeat(TARGET_MAX / 2),
+                best_effort: false,
+                skip_collisions: true,
+            },
+            ExportAsk::End,
+        ];
+        for a in &asks {
+            let b = ask_bytes(a);
+            assert_eq!(ExportAsk::decode(&b).as_ref(), Ok(a));
+            assert_eq!(ExportAsk::decode(&b[..b.len() - 1]), Err(BAD_MESSAGE));
+            let mut longer = b.clone();
+            longer.push(0);
+            assert_eq!(ExportAsk::decode(&longer), Err(BAD_MESSAGE));
+        }
+        assert_eq!(ask_bytes(&ExportAsk::Inspect).len(), HEADER_LEN + 1);
+        assert_eq!(ask_bytes(&asks[1]).len(), HEADER_LEN + 34);
+        let p = ask_bytes(&asks[4]);
+        assert_eq!(p[HEADER_LEN..HEADER_LEN + 2], [3, 3]);
+        for (at, value) in [(0, 0), (0, 5), (0, 255)] {
+            let mut b = ask_bytes(&ExportAsk::End);
+            b[HEADER_LEN + at] = value;
+            assert_eq!(ExportAsk::decode(&b), Err(BAD_MESSAGE), "{value}");
+        }
+        for access in [0, 3] {
+            let mut b = ask_bytes(&asks[1]);
+            b[HEADER_LEN + 33] = access;
+            assert_eq!(ExportAsk::decode(&b), Err(BAD_MESSAGE));
+        }
+        for flags in [4, 0x80] {
+            let mut b = ask_bytes(&plan("a"));
+            b[HEADER_LEN + 1] = flags;
+            assert_eq!(ExportAsk::decode(&b), Err(BAD_MESSAGE));
+        }
+    }
+
+    /// A target is the root (empty) or names joined by `/`, none empty, `.` or `..`, with no
+    /// control character, within [`TARGET_MAX`]; anything else is refused on both sides.
+    #[test]
+    fn a_target_is_a_relative_folder() {
+        assert_eq!(target_parts(""), Some(vec![]));
+        assert_eq!(target_parts("a/b c/.d"), Some(vec!["a", "b c", ".d"]));
+        let long = "x".repeat(TARGET_MAX + 1);
+        for bad in [
+            "/a",
+            "a/",
+            "a//b",
+            ".",
+            "..",
+            "a/../b",
+            "a\tb",
+            "a\nb",
+            long.as_str(),
+        ] {
+            assert_eq!(target_parts(bad), None, "{bad:?}");
+            let mut buf = vec![0u8; HEADER_LEN + 8 + 2 * TARGET_MAX];
+            assert_eq!(plan(bad).encode(&mut buf), Err(BAD_MESSAGE), "{bad:?}");
+        }
+        // A bad target written by hand is refused when read.
+        let mut b = ask_bytes(&plan("ab"));
+        let at = b.len() - 2;
+        b[at] = b'/';
+        assert_eq!(ExportAsk::decode(&b), Err(BAD_MESSAGE));
+    }
+
+    /// Every answer round-trips; a plan with the longest text fills [`EXPORT_MAX`] exactly;
+    /// a refusal status is no answer.
+    #[test]
+    fn every_answer_round_trips() {
+        let full = PlanView {
+            files: 1,
+            bytes: 2,
+            free: 3,
+            kept: 4,
+            lost: 5,
+            refused: 6,
+            renamed: 7,
+            private: 8,
+            skipped: 9,
+            left: 10,
+            other_owners: 11,
+            damaged: true,
+            unprotected: true,
+            coarse_times: false,
+            text: "y".repeat(TEXT_MAX),
+        };
+        let answers = [
+            ExportAnswer::Candidate(candidate()),
+            ExportAnswer::Candidate(CandidateView {
+                format: ExportFormat::Kura,
+                access: ExportAccess::Check,
+                note: "dirty".into(),
+                alias: "a".repeat(ALIAS_MAX),
+                line: "l".repeat(LINE_MAX),
+                ..candidate()
+            }),
+            ExportAnswer::NoDisk,
+            ExportAnswer::Refused {
+                reason: ExportRefusal::Changed,
+                text: "r".repeat(REASON_MAX),
+            },
+            ExportAnswer::Admitted,
+            ExportAnswer::Planned(PlanView {
+                text: "two\nlines".into(),
+                ..PlanView::default()
+            }),
+            ExportAnswer::Planned(full.clone()),
+            ExportAnswer::Ended,
+        ];
+        for a in &answers {
+            let b = answer_bytes(a);
+            assert_eq!(ExportAnswer::decode(&b).as_ref(), Ok(a));
+            assert_eq!(ExportAnswer::decode(&b[..b.len() - 1]), Err(BAD_MESSAGE));
+        }
+        let b = answer_bytes(&ExportAnswer::Planned(full));
+        assert_eq!(b.len(), EXPORT_MAX);
+        assert_eq!(&b[HEADER_LEN + 1..HEADER_LEN + 9], &1u64.to_le_bytes());
+        assert_eq!(b[HEADER_LEN + 89..HEADER_LEN + 93], [1, 1, 0, 0]);
+        for (i, reason) in [
+            ExportRefusal::Disk,
+            ExportRefusal::Changed,
+            ExportRefusal::Busy,
+            ExportRefusal::Order,
+            ExportRefusal::Stale,
+            ExportRefusal::Source,
+            ExportRefusal::Stopped,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let b = answer_bytes(&ExportAnswer::Refused {
+                reason,
+                text: "x".into(),
+            });
+            assert_eq!(b[HEADER_LEN + 1], i as u8 + 1);
+        }
+        // A refusal status is a bare status, never an answer.
+        let mut b = answer_bytes(&ExportAnswer::Ended);
+        b[..HEADER_LEN].copy_from_slice(&{
+            let mut h = [0u8; HEADER_LEN];
+            let n = Header::new(EXPORT)
+                .reply(BAD_MESSAGE)
+                .encode(&mut h)
+                .unwrap();
+            assert_eq!(n, HEADER_LEN);
+            h
+        });
+        assert_eq!(ExportAnswer::decode(&b), Err(BAD_MESSAGE));
+    }
+
+    /// Malformed answers are refused on both sides: a candidate with an empty alias or line,
+    /// a note that does not match the access, a control character, texts past their bounds,
+    /// a refusal with a line end or no text, a plan with no text or a tab, a bad tag, format,
+    /// access, reason, flag or pad byte.
+    #[test]
+    fn malformed_answers_are_refused() {
+        let mut buf = vec![0u8; EXPORT_MAX + 64];
+        let bad = [
+            ExportAnswer::Candidate(CandidateView {
+                alias: String::new(),
+                ..candidate()
+            }),
+            ExportAnswer::Candidate(CandidateView {
+                line: String::new(),
+                ..candidate()
+            }),
+            ExportAnswer::Candidate(CandidateView {
+                note: "x".into(),
+                ..candidate()
+            }),
+            ExportAnswer::Candidate(CandidateView {
+                access: ExportAccess::Check,
+                ..candidate()
+            }),
+            ExportAnswer::Candidate(CandidateView {
+                line: "a\nb".into(),
+                ..candidate()
+            }),
+            ExportAnswer::Candidate(CandidateView {
+                alias: "a".repeat(ALIAS_MAX + 1),
+                ..candidate()
+            }),
+            ExportAnswer::Refused {
+                reason: ExportRefusal::Disk,
+                text: String::new(),
+            },
+            ExportAnswer::Refused {
+                reason: ExportRefusal::Disk,
+                text: "a\nb".into(),
+            },
+            ExportAnswer::Refused {
+                reason: ExportRefusal::Disk,
+                text: "r".repeat(REASON_MAX + 1),
+            },
+            ExportAnswer::Planned(PlanView::default()),
+            ExportAnswer::Planned(PlanView {
+                text: "a\tb".into(),
+                ..PlanView::default()
+            }),
+            ExportAnswer::Planned(PlanView {
+                text: "y".repeat(TEXT_MAX + 1),
+                ..PlanView::default()
+            }),
+        ];
+        for a in &bad {
+            assert_eq!(a.encode(&mut buf), Err(BAD_MESSAGE), "{a:?}");
+        }
+        let cand = answer_bytes(&ExportAnswer::Candidate(candidate()));
+        for (at, value) in [(0, 0), (0, 7), (33, 0), (33, 3), (34, 0), (34, 3)] {
+            let mut b = cand.clone();
+            b[HEADER_LEN + at] = value;
+            assert_eq!(ExportAnswer::decode(&b), Err(BAD_MESSAGE), "{at} {value}");
+        }
+        let refused = answer_bytes(&ExportAnswer::Refused {
+            reason: ExportRefusal::Busy,
+            text: "x".into(),
+        });
+        for value in [0, 8] {
+            let mut b = refused.clone();
+            b[HEADER_LEN + 1] = value;
+            assert_eq!(ExportAnswer::decode(&b), Err(BAD_MESSAGE));
+        }
+        let planned = answer_bytes(&ExportAnswer::Planned(PlanView {
+            text: "t".into(),
+            ..PlanView::default()
+        }));
+        for at in [89, 90, 91, 92] {
+            let mut b = planned.clone();
+            b[HEADER_LEN + at] = 2;
+            assert_eq!(ExportAnswer::decode(&b), Err(BAD_MESSAGE), "{at}");
+        }
+    }
+}

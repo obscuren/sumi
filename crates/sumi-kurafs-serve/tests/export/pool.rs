@@ -239,3 +239,153 @@ fn a_file_is_private_by_its_own_mode_and_every_directory_above_it() {
         ]
     );
 }
+
+/// 6K-6a: the recovery console exports only what everyone may read. `home/test` (0700) is
+/// not listed at all; below a public root, a 0644 file is taken, a 0640 one, a 0700
+/// directory and a 0711 directory (searchable, not listable) are skipped as private and
+/// never listed (their files are named nowhere); a 0755 directory is walked. Not reachable,
+/// the start is skipped whole. `select` still takes everything, marking privacy.
+#[test]
+fn the_public_selection_takes_only_what_everyone_may_read() {
+    use export::select_public;
+    let (img, home) = pool_image(&pattern(2, 1000));
+    let mut pool = Pool::open(SimDisk::from_image(img), Mode::ReadOnly).unwrap();
+    let sel = select_public(&mut pool, View::Live, home, ROOT_OBJ, true).unwrap();
+    assert!(sel.files.is_empty());
+    assert_eq!(sel.skipped.len(), 1);
+    assert_eq!(sel.skipped[0].path, Vec::<Vec<u8>>::new());
+    assert_eq!(sel.skipped[0].why, SkipReason::Private);
+
+    let mut p = Pool::format(
+        SimDisk::new(64 << 20),
+        &FormatOptions {
+            pool_uuid: SOURCE.pool,
+            device_uuid: [2; 16],
+            install_uuid: [3; 16],
+            now_ns: T,
+        },
+    )
+    .unwrap();
+    let v = p
+        .create_volume("data/pub", [5; 16], VolumeKind::File, owner(1000, 0o755), T)
+        .unwrap();
+    let mk = |p: &mut Pool<SimDisk>, dir, name: &[u8], kind, mode| {
+        p.create(v, dir, name, kind, owner(1000, mode), T).unwrap()
+    };
+    let open = mk(&mut p, ROOT_OBJ, b"open.txt", ObjKind::File, 0o644);
+    p.write(v, open, 0, b"open", T).unwrap();
+    mk(&mut p, ROOT_OBJ, b"group.txt", ObjKind::File, 0o640);
+    let closed = mk(&mut p, ROOT_OBJ, b"closed", ObjKind::Dir, 0o700);
+    mk(&mut p, closed, b"inside.txt", ObjKind::File, 0o644);
+    let blind = mk(&mut p, ROOT_OBJ, b"blind", ObjKind::Dir, 0o711);
+    mk(&mut p, blind, b"hidden.txt", ObjKind::File, 0o644);
+    // Others may list `peek` but not search it: not open to them.
+    let peek = mk(&mut p, ROOT_OBJ, b"peek", ObjKind::Dir, 0o754);
+    mk(&mut p, peek, b"seen.txt", ObjKind::File, 0o644);
+    let sub = mk(&mut p, ROOT_OBJ, b"sub", ObjKind::Dir, 0o755);
+    mk(&mut p, sub, b"deep.txt", ObjKind::File, 0o604);
+    p.commit(T).unwrap();
+    let img = p.into_disk().image().to_vec();
+    let mut pool = Pool::open(SimDisk::from_image(img), Mode::ReadOnly).unwrap();
+
+    let sel = select_public(&mut pool, View::Live, v, ROOT_OBJ, true).unwrap();
+    let mut taken: Vec<_> = sel.files.iter().map(|f| f.path.concat()).collect();
+    taken.sort();
+    assert_eq!(taken, [b"open.txt".to_vec(), b"subdeep.txt".to_vec()]);
+    assert!(sel.files.iter().all(|f| !f.private));
+    assert!(sel.skipped.iter().all(|s| s.why == SkipReason::Private));
+    let mut private: Vec<_> = sel.skipped.iter().map(|s| s.path.concat()).collect();
+    private.sort();
+    assert_eq!(
+        private,
+        [
+            b"blind".to_vec(),
+            b"closed".to_vec(),
+            b"group.txt".to_vec(),
+            b"peek".to_vec()
+        ]
+    );
+    // Not reachable: nothing listed.
+    let sel = select_public(&mut pool, View::Live, v, ROOT_OBJ, false).unwrap();
+    assert!(sel.files.is_empty());
+    assert_eq!(sel.skipped.len(), 1);
+    // `select` lists everything, marking what others may not read (`group.txt`, `inside.txt`
+    // below a 0700 directory and `seen.txt` below a 0754 one; `hidden.txt` below a 0711 one
+    // others may reach by name is not private to it, though no one but its owner may list
+    // it).
+    let all = select(&mut pool, View::Live, v, ROOT_OBJ, true).unwrap();
+    assert_eq!(all.files.len(), 6);
+    let mut private: Vec<_> = all
+        .files
+        .iter()
+        .filter(|f| f.private)
+        .map(|f| f.path.concat())
+        .collect();
+    private.sort();
+    assert_eq!(
+        private,
+        [
+            b"closedinside.txt".to_vec(),
+            b"group.txt".to_vec(),
+            b"peekseen.txt".to_vec()
+        ]
+    );
+}
+
+/// 6K-6a: the job id is the export's: the same source cut, directory and target give the
+/// same id (so asking again resumes), and each of them changed gives another.
+#[test]
+fn the_job_id_names_the_export() {
+    use export::{FileRef, job_id};
+    let src = SourceId {
+        pool: [7; 16],
+        commit: 9,
+    };
+    let dir = FileRef {
+        vol: VolId(3),
+        obj: ROOT_OBJ,
+    };
+    let t = vec!["Recovered".to_string()];
+    let id = job_id(src, dir, &t);
+    assert_eq!(id, job_id(src, dir, &t));
+    let others = [
+        job_id(SourceId { commit: 10, ..src }, dir, &t),
+        job_id(
+            SourceId {
+                pool: [8; 16],
+                ..src
+            },
+            dir,
+            &t,
+        ),
+        job_id(
+            src,
+            FileRef {
+                vol: VolId(4),
+                ..dir
+            },
+            &t,
+        ),
+        job_id(
+            src,
+            FileRef {
+                obj: ObjId(ROOT_OBJ.0 + 1),
+                ..dir
+            },
+            &t,
+        ),
+        job_id(src, dir, &[]),
+        job_id(src, dir, &["Recovered".into(), "x".into()]),
+        job_id(src, dir, &["Recoveredx".into()]),
+        job_id(src, dir, &["Recov".into(), "ered".into()]),
+    ];
+    for (i, o) in others.iter().enumerate() {
+        assert_ne!(*o, id, "{i}");
+    }
+    // Names are length-prefixed: the same bytes split otherwise are another target.
+    assert_ne!(
+        job_id(src, dir, &["ab".into(), "c".into()]),
+        job_id(src, dir, &["a".into(), "bc".into()])
+    );
+    assert_eq!(export::JOB_ID_CONTEXT, "org.sumi.kurafs.export.job.v1");
+}

@@ -140,7 +140,7 @@ pub use run::{execute, execute_watched};
 pub use session::{Guarded, Session, SessionError, SessionState, Sessions, Stale};
 pub use source::{
     FileRef, MAX_DEPTH, PoolSource, Selection, SkipReason, Skipped, Source, SourceFault, View,
-    select,
+    select, select_public,
 };
 
 /// The most bytes one salvage read asks for, and one write gives the destination.
@@ -173,6 +173,31 @@ pub struct Job {
 pub struct SourceId {
     pub pool: [u8; 16],
     pub commit: u64,
+}
+
+/// The context of [`job_id`]'s key derivation.
+pub const JOB_ID_CONTEXT: &str = "org.sumi.kurafs.export.job.v1";
+
+/// The id of the export of directory `dir` of `source` into `target` (KuraFS 6K-6a, a ruling
+/// the owner has not seen): the first 16 bytes of a BLAKE3 derive-key digest over them, so
+/// the same export asked again is the same job and resumes from its record on the disk
+/// ([`prepare`]) instead of exporting every file again under numbered names. The job's
+/// options are not part of it: the same export with other options resumes too. Another
+/// commit, directory or target is another job.
+pub fn job_id(source: SourceId, dir: FileRef, target: &[String]) -> [u8; 16] {
+    let mut h = blake3::Hasher::new_derive_key(JOB_ID_CONTEXT);
+    h.update(&source.pool);
+    h.update(&source.commit.to_le_bytes());
+    h.update(&dir.vol.0.to_le_bytes());
+    h.update(&dir.obj.0.to_le_bytes());
+    h.update(&(target.len() as u64).to_le_bytes());
+    for part in target {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    id
 }
 
 /// A file to export.
@@ -345,6 +370,52 @@ pub enum Stop {
     RecordUnverified,
     /// The job used every staging number (`99 999 999`): export again into a new target.
     StagingNumbersUsed,
+}
+
+impl Stop {
+    /// The sentence the recovery console shows (KuraFS 6K-6a).
+    pub fn message(&self) -> &'static str {
+        match self {
+            Stop::SourceLost(_) => "The disk the files are read from failed: the export stopped.",
+            Stop::DestinationLost(_) => {
+                "The export disk failed or was removed: nothing more was written to it."
+            }
+            Stop::DestinationDamaged => {
+                "The export disk has damage, so nothing is written to it. Format it on another \
+                 computer and export again."
+            }
+            Stop::ReadOnly => "The export disk was only checked: nothing was written to it.",
+            Stop::RecordNotWritten(_) => {
+                "The export's record could not be written (its folder is full or its name is \
+                 taken): nothing more was published."
+            }
+            Stop::Cancelled => {
+                "The export was stopped: what was copied so far is kept. Export again to go on."
+            }
+            Stop::NoSpaceForRecord => {
+                "The export disk is full: nothing more can be published on it."
+            }
+            Stop::BadTarget => "The target folder names a file, or a name in it is not valid.",
+            Stop::RecordForOtherSource => {
+                "The export disk holds this export's record from another state of the pool: \
+                 choose another target folder."
+            }
+            Stop::FolderOfAnotherJob => {
+                "The target folder holds another export's folder of the same name: choose \
+                 another target folder."
+            }
+            Stop::CloseFailed(_) => {
+                "The export disk could not be closed cleanly: check it on another computer."
+            }
+            Stop::RecordTooLarge => {
+                "This export has too many files for one record: export smaller folders."
+            }
+            Stop::RecordUnverified => {
+                "The export disk does not keep what is written to it: use another disk."
+            }
+            Stop::StagingNumbersUsed => "This export cannot go on: export into a new folder.",
+        }
+    }
 }
 
 /// A file the job found and left where it is: it cannot prove it made it, so it never removes

@@ -41,6 +41,11 @@
 //!   (each its commit, its slot digest and whether a rewind there is eligible) and the text
 //!   the menu shows. A preview never carries the typed confirmation; the rewind itself is
 //!   not served (KuraFS 6L-5).
+//!
+//! **The recovery export (KuraFS 6K-6a).** On the same tree connections, [`ExportAsk`] at
+//! [`EXPORT`] looks at the export disk, takes the operator's confirmation of it and plans the
+//! export of the connection's directory (module [`export`]); `kurafsd` answers it only in
+//! rescue, with a pool mounted, and takes only what is open to everyone.
 
 use super::{BAD_MESSAGE, Body, Header, Id, OK, Reader, Status, Writer, codec, id};
 use crate::HEADER_LEN;
@@ -148,6 +153,12 @@ impl<'a> Body<'a> for RescueStatus {
 }
 
 codec!(RescueStatus);
+
+pub mod export;
+pub use export::{
+    ALIAS_MAX, CandidateView, EXPORT, EXPORT_MAX, ExportAccess, ExportAnswer, ExportAsk,
+    ExportFormat, ExportRefusal, LINE_MAX, PlanView, REASON_MAX, TARGET_MAX, target_parts,
+};
 
 /// [`RewindAsk`] and its answer, [`RewindView`] (KuraFS 6J-7): the next ordinal after
 /// [`STATUS`].

@@ -3718,6 +3718,230 @@ export wiring is dead code in the guest until 6K-6 (per-item
 constant are host-tested). 6K-6 still owns the wire requests, the
 console's confirmation and `Watch`.
 
+### 6K-6 · The export in the recovery console
+
+6K-6 gives the export (6K-4, 6K-4b) and its admission (6K-5, 6K-1b) to the
+recovery console: the wire requests, the console's confirmation, the run
+with its `Watch`, the menu and `kura copy-out`. Its scope was spread over
+the earlier sections; these are the sources:
+
+- 6K-1's "*What 6K-1 must wire*" (above, ~2452): "6K-6 adds the wire
+  requests (inspect, consent, run, end; …), the console's confirmation and
+  a `Watch` that stops the run when the owner goes".
+- 6K-5 rulings 2 (no wire request before the console exists; the consent
+  in rescue is the console's affirmative confirmation), 14 (one live
+  session, bound to its owner) and 18 (a session holds the disk until its
+  device drops).
+- 6K-4b's gaps (~2650: 6K-6 picks `open` or `open_kura` by
+  `Identity::format` and gives the `ExportOwner`) and ruling 5 (~3157:
+  what the export makes belongs to the account it was opened for).
+- 6L-4 and 6J-7 (~4744): the rewind preview's export offer, disabled
+  until 6K-6.
+- `sumi-kurafs-serve` export.rs's module docs (6K-6 shows the plan and
+  the private-data warning, `Warnings::text`, before it asks to go on) and
+  `Stop`, `Left` and `Refusal`'s sentences; `sumi-rescue` menu.rs (export
+  "Not available in this version.").
+- Owner ruling 20 of 2026-12-19: the passwordless console reads only what
+  is open to everyone.
+
+The design (side-session note `kurafs-6k6-design.md`, approved by the
+coordinator 2026-12-20) splits it in four:
+
+- **6K-6a: the wire and the plan** (this section, below). Nothing is
+  run: `prepare` reads only.
+- **6K-6b: the run**: Run, Poll and Cancel on the same connection, a
+  worker over a second read-only pool, the `Watch` (the owner gone or
+  Cancel stops it), the round-3 minors of 6K-1b.
+- **6K-6c: the menu flow** in `sumi-rescue` and the `rescue` program:
+  the disk's line and its confirmation, the folder, the plan and its
+  warnings, then the run.
+- **6K-6d: `kura copy-out`** in the recovery shell, the queued boots and
+  the FAT image for them; the docs that close K-R5's amendment.
+
+Owner questions sent with the design (open; each is built on its
+default and recorded below as a choice the owner has not seen): **Q1**
+may the recovery export copy files not every account may read, and with
+what extra confirmation (default: no, public files only)? **Q2** accept
+the K-R4/K-R5 amendment, that the passwordless console may write the
+admitted export disk through a confirmed session (the consequence of Q8
+and 6K-5 ruling 2)? **Q3** a dirty FAT export disk with agreeing copies:
+Cancel only (default), or "check an earlier export"? **Q4** a derived
+job id, so the same export resumes on rerun? None of them needs rescue
+to write the pool; the rescue write window (6J-7 ruling 1) does not
+touch 6K-6.
+
+#### 6K-6a · The wire and the plan
+
+6K-6a built, over 6K-1b (commit 5d8811ff):
+
+- **The wire.** `sumi_proto::kura::rescue::export`: one ordinal,
+  `EXPORT` (0x112B), with a tagged request (`ExportAsk`: `Inspect`,
+  `Admit { digest, access }`, `Plan { target, best_effort,
+  skip_collisions }`, `End`) and a tagged answer (`ExportAnswer`:
+  `Candidate(CandidateView)`, `NoDisk`, `Refused { reason, text }`,
+  `Admitted`, `Planned(PlanView)`, `Ended`). Every text is bounded and
+  single-line but the plan's (`TEXT_MAX`, lines allowed); a target is a
+  relative folder (`target_parts`: no empty, `.`, `..` or control
+  character component, at most `TARGET_MAX` bytes; empty is the disk's
+  top). The reply fits `EXPORT_MAX`. Refusal classes: `Disk`, `Changed`,
+  `Busy`, `Order`, `Stale`, `Source`, `Stopped`.
+- **The steps** (`kurafsd` `export::wire`, over 6K-1b's `Export`). On a
+  tree connection of the rescue `kurafsd` (`Served::export_request`,
+  after the menu's requests and before the read-only confinement; with
+  no export wiring or no pool mounted every request is `ACCESS_DENIED`,
+  a request with a handle `BAD_MESSAGE`, on a node connection
+  `UNSUPPORTED`): `Inspect` looks at the disk without `WRITE` and keeps
+  the candidate for that connection; `Admit` takes the digest shown back
+  and builds the consent then (`Consent::confirmed`, on the monotonic
+  clock) only for the candidate that connection was shown, which is
+  spent either way; the connection becomes the session's owner. `Plan`
+  needs that connection's admitted session and nothing planned yet: it
+  selects the connection's folder with `select_public`, opens the one
+  destination by the disk's format (FAT32: `Session::open` in the pool's
+  zone; Kura: `Session::open_kura_at`, owned by the console's identity)
+  and runs `prepare`; the plan, its job and its destination are kept for
+  6K-6b. `End` drops them (the device with them) and ends the session.
+  Any other order is `Order`; another connection can neither plan on the
+  session nor end it; a closed connection drops what it held.
+- **`select_public`** (`export::source`): `select`'s walk keeping only
+  what everyone may read: the folder itself must be listable and
+  searchable by others (`o+rx`) or it is skipped whole; below it a
+  directory not `o+rx` and a file not `o+r` are skipped as
+  `SkipReason::Private`, by path, and never listed.
+- **The job id** (`export::job_id`): BLAKE3 derive-key with the public
+  context `org.sumi.kurafs.export.job.v1` over the source pool, its
+  commit, the folder's volume and object, and the target's names
+  (length-prefixed); the first 16 bytes. The options are left out, so
+  toggling best effort still resumes the same job.
+- **The plan's view** (`wire::plan_view`): counts (files, bytes, free,
+  kept, lost, refused, renamed, private, other skips, left), the warnings'
+  flags, and a text: the summary, up to 20 lines of each list (refused
+  files with their reason, private paths, entries left on the disk), the
+  engine's warning (`Warnings::text`) and the damage line, cut at
+  `TEXT_MAX` with `…`.
+- **Serve additions.** `Stop::message` (the console's sentence for each
+  stop); `Session::open_kura_at(ours, now, wall)`: the consent judged on
+  its clock, the Kura pool's changes dated on the wall clock (in
+  `kurafsd` the consent's clock is the monotonic one, 6K-1b choice 2).
+- **The zone** (`rescue::pool_zone`): the `timezone` of the pool's own
+  `/etc/console.conf` (`sumi_config::console::load`), else UTC.
+
+*Choices the owner has not seen (6K-6a)*, taken by the implementer on
+the design's defaults, as the coordinator directed:
+
+1. **Public files only** (owner question Q1, open). Owner ruling 20 lets
+   the passwordless console read only what is open to everyone, so it
+   exports only that; private files and folders are counted and listed
+   in the plan as left out. With this default most home folders (0700)
+   cannot be exported from the console. Rejected: everything `kurafsd`
+   can read (it would break ruling 20, and the console's notice would
+   say less than it does); private files behind an extra phrase (an
+   owner decision).
+2. **The K-R4/K-R5 amendment** (Q2, open): the console's one write is to
+   the admitted export disk, through `kurafsd`'s session after the
+   console's confirmation; it reaches no raw device. 6K-6a writes
+   nothing to the pool, and to the export disk only what opening a Kura
+   export disk at `Plan` settles of its last session, before the plan is
+   shown ("What 6K-6a writes", below); the amendment is recorded in K-R4
+   and K-R5 as proposed, and takes effect once the owner accepts Q2 and
+   the console sends it (6K-6c).
+3. **Cancel only for a check-only disk** (Q3, open; 6K-5 ruling 9):
+   `Admit` with `Check` is refused (`Disk`, "check it on another
+   computer"). Checking an earlier export needs that job's id; with
+   derived ids it could be offered later.
+4. **A derived job id** (Q4, open), so rerunning the same export resumes
+   it. Rejected: a random id (a rerun would duplicate as `name (1)`).
+5. **One ordinal with tagged requests, on the exported folder's
+   connection.** The folder is the connection's node, opened through the
+   tree as the console (so every directory on the way was searched for
+   it); `Plan` names no path. Rejected: a `kura.maintenance`-style op
+   set (for use outside rescue, which the export never has); a path in
+   `Plan` (a second lookup and a second place to check).
+6. **The consent is built at `Admit` from the echoed digest.** Rejected:
+   a token minted at `Inspect` (state and no authority: the digest
+   binds, and admission reads the disk again).
+7. **The candidate is spent by any `Admit`**, refused or not: another
+   confirmation needs another look.
+8. **A failed open or a stopped plan ends the session** (the disk is let
+   go; one destination per session): look again. A `Source` refusal (a
+   file, `/home` itself, a folder not open to everyone, an unreadable
+   pool) comes before the open and keeps the session, for `End`.
+9. **The zone of the pool's own `/etc/console.conf`**, else UTC (FAT
+   times are local). Rejected: the image's file (the system on this pool
+   kept its times in its own zone); always UTC.
+10. **`ExportOwner` is the console's identity** (`RESCUE_UID`,
+    `RESCUE_GID`; 6K-4b ruling 5), and the job's account too.
+11. **`Session::open_kura_at`** rather than a monotonic `now` for both:
+    `KuraDestination::open` dates the export pool's changes with its
+    `now`, which must be UTC.
+12. **The source is the mounted root only.** The rewind preview's export
+    offer stays disabled: it is behind `ADMIN_READS`, and an older root
+    is that switch's read.
+13. **A target of at most 1 KiB** (`TARGET_MAX` = 1024 bytes), where the
+    design said 4 KiB: a folder path on an export disk needs no more,
+    and the smaller bound keeps the largest request small. Rejected: 4
+    KiB (no case needs it).
+
+*What 6K-6a writes.* Nothing reaches the pool: the selection walks the
+served read-only pool (K-R2 unchanged). To the export disk, `Admit` opens
+it with `WRITE` (6K-1b), and `Plan` opens the destination: FAT32 opens and
+`prepare` read only. A **Kura** export disk's `KuraDestination::open` may
+settle what its last session left (a pending commit or removal) through
+the guarded device, after the consent: that is a write to `/dev/blk1`,
+inside the admitted session, which 6K-5's sessions already allowed. A
+fresh export pool is opened without a write (checked:
+`a_kura_disk_is_planned_too`). It rests on owner ruling Q8 and does not
+depend on the rescue write window.
+
+*Tests (6K-6a).* `sumi-proto` `kura::tests::rescue::export` (4: every
+request and answer round-trips, a target is a relative folder, malformed
+answers are refused); `sumi-kurafs-serve` `export::pool`
+(`the_public_selection_takes_only_what_everyone_may_read`, with a folder
+others may list but not search, `the_job_id_names_the_export`) and
+`export::kura` (`a_kura_open_takes_the_consents_clock_and_the_wall_clock_apart`:
+what the export makes is dated on the wall clock); `kurafsd`
+`export::tests::wire_steps` (7: the order, no disk (a disk shown earlier
+forgotten), a plan that reads only and says what it leaves, a close drops
+the plan, a failed open ends the session, a Kura disk planned, a stopped
+plan ends the session), `export::wire::tests` (3: the text's bound, one
+line, a private folder), `rescue::tests`
+(`the_export_is_asked_inspected_admitted_planned_and_ended`,
+`the_export_asks_who_and_where`, `a_private_folder_is_not_exported`,
+`the_export_zone_is_the_pools`).
+
+*Mutants (6K-6a).* 42 by hand (`select_public`'s three tests and the
+folder's own, each field of the job id, `open_kura_at`'s two clocks, the
+target and text rules and the flags of the wire, the candidate kept and
+spent, the digest check, Cancel only, the order checks, the session ended
+on a failure, the job's account, time and collisions, the private folder,
+the text's bound and counts, `connection_closed`, the handle, wiring and
+folder checks, the source commit): 37 fail a test (5 only after tests were
+added: a 0754 folder, names split otherwise, the Kura open's dates, a
+candidate forgotten by a failed look, the folder and file refusals'
+texts). Four are equivalent: the target's name count in the job id (the
+length-prefixed names already delimit it), the session ended after a
+failed open or a stopped plan (such a session is no longer live, so
+`Sessions::get` no longer gives it and it holds no disk; the end only
+clears the slot), `may_plan` taking any live state (the plan's own check
+and that end leave no other), and the missing-wiring refusal (the
+request then falls to the read-only confinement, which also answers
+`ACCESS_DENIED`). One is not seen: the refusal when the mounted pool has
+failed since (no host test fails a mounted rescue pool).
+
+*Gaps (6K-6a).* No guest run, and nothing in the guest sends the requests
+yet (the menu is 6K-6c, `kura copy-out` 6K-6d): the wire is dead in the
+guest but for its decoding. The plan is kept but not run (6K-6b). The
+`Watch` does not exist yet, so a closed connection drops a plan, not a
+run. `Plan` runs on the rescue loop's one thread: a large folder's
+selection and `prepare` stall the loop as admission does (6K-1b's
+stall bounds). The refusal once the mounted pool has failed is seen by no
+host test. `Plan` on a Kura export disk opens it `ReadWrite`
+(`KuraDestination::open`), which may settle the last session's leftovers
+on `/dev/blk1` before the plan is shown, so a plan the operator then
+declines may already have written there: an open point for 6K-6c's "No:
+End, nothing written" screen. No test drives a Kura export disk that has
+leftovers through the wire.
+
 ## 6L · Trial boot and rewind · R02, R03
 
 - [ ] Separate selected restore, one-shot sealed-system selection and pool
@@ -6349,3 +6573,58 @@ Made while building 6M-3b-2, not in the note:
 Close only after required evidence, including the authorized 24-hour run,
 is complete. The optional 72-hour extension needs separate authorization.
 No format freeze follows from closure.
+
+## Moved to Stage 7
+
+2026-12-20. The owner ruled that Stage 6 stops after 6K-6a: "finish
+what's in flight… nearing credit limits". What follows moves to Stage 7,
+each piece as planned above unless it says otherwise.
+
+- **6K-6b: the run.** Run, Poll and Cancel on the export connection, the
+  worker over a second read-only pool, the `Watch`. Fold in the round-3
+  6K-1b minors held for it (the side-session note `kurafs-6k6-design.md`,
+  "Folded-in minors": an `enum BlkNode` for the node and its reply floor,
+  one of `OPEN_REPLY_NS`/`EXPORT_REPLY_FLOOR_NS`, the long lines, the
+  `blk.rs` wording, the stale test comment, the inspection and probe stall
+  bounds with `GetInfo`, attach and reads, the five probe lines in the
+  module doc).
+- **6K-6c: the menu flow** in `sumi-rescue` and the `rescue` program.
+- **6K-6d: `kura copy-out`**, the boots and the FAT image for them, and
+  the docs that close K-R5's amendment.
+- **6L-5 (the rewind) and the rescue keep/discard action** (Q12): both
+  wait on the write-window question (6J-7 ruling 1).
+- **6M-4:** preserving reinstall. **6M-5:** erase-and-install.
+  **6M-6:** the journey harness.
+- **6N:** the campaigns and harness, written for and run on the owner's
+  separate test machine.
+- **Clean-up wave B:** the review minors of 6M-2, 6G-R, 6K-4b, 6M-3a,
+  6K-1b, 6M-3b-1, 6M-3b-2 and 6K-6a. 6K-6a's: the refusal text at
+  user-std/kurafsd/src/rescue.rs:693 (a lost `\` leaves 18 spaces in it);
+  `target_parts(...).unwrap_or_default()` at rescue.rs:701; an owner
+  admitting again gets `Busy` (user-std/kurafsd/src/export/wire.rs:392);
+  no constant names the largest request. 6M-3b-2's: `Cause::text` for
+  `explain` in docs/invariants.md (~1860); the `dispd` test's doc at
+  login.rs:631; K-R7's Checked-by misses two tests; the paused "asked" log
+  is untested; the `replay` doc at qemu.rs:1020.
+- **Known failing host tests, to investigate:** `sumi-kurafs`
+  `list_splits_shared_subtrees_and_sparse_rewrites`,
+  `service_wipes_do_not_cross_the_saved_volume_boundary`,
+  `commits_draw_below_the_margin`,
+  `a_bad_volume_id_counter_is_named_by_the_check`; `sumi-kurafs-serve`
+  `a_full_pool_answers_no_space_and_recovers` (the cross-kind fix on
+  ordinary pools is an owner decision); `xtask` `sync_retries_when_full`;
+  `sumi-args` `command_help_has_sections_and_fits_the_console`.
+- **Guest evidence owed.** No guest suite ran on the final Stage 6 tree,
+  by the owner's choice ("Merge without"). Written, not run:
+  `normal-firstboot`, `normal-firstboot-cut`, `rescue-export`,
+  `rescue-export-pool`, the 6G-R boots' re-runs, `normal-noaccounts` and
+  the x86 suite; and the Sumi-only mutants listed as owed in 6M-3 and
+  6K-6a.
+- **Owner questions open, each with its default in force:** G1 (the
+  graphical recovery gap) and H1; 6J-7 Q12; the administrator-read
+  password; the write window (6J-7 ruling 1); 6K-4b's cross-kind fix on
+  ordinary pools; 6M-3 Q1 (`kura-image` first-boot by default; default
+  no) and Q2 (a password minimum; default none); 6K-1 Q1 (the 5 s rescue
+  wait with no export disk; default accepted); 6K-6 Q1–Q4. Rulings the
+  owner has not seen: 6K-1b choices 1–11, the 6M-3 choices and rulings
+  20–32, and 6K-6a's 13 choices.

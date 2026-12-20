@@ -49,20 +49,24 @@ use sumi_abi::Stamp;
 use sumi_kurafs::format::history::fence_blocks;
 use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
 use sumi_kurafs::{BLOCK, Disk, DiskError, Mode, Partition, Pool};
-use sumi_kurafs_serve::{Checks, Fs};
+use sumi_kurafs_serve::export::{FileRef, SourceId, View, select_public};
+use sumi_kurafs_serve::{Checks, Fs, Node};
 use sumi_proto::dir::{self, Entry, ReadDir, ReadDirReply};
 use sumi_proto::file::{self, READ_MAX, Read, ReadReply, Stat, StatReply};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
-use sumi_proto::kura::rescue::{self, GetStatus, Mount, RescueStatus, RewindAsk};
+use sumi_proto::kura::rescue::{
+    self, ExportAnswer, ExportAsk, ExportRefusal, GetStatus, Mount, RescueStatus, RewindAsk,
+};
 use sumi_proto::kura::{self as kura_wire, Request as KuraRequest};
 use sumi_proto::storage::{
     OPEN_DESKTOP, OPEN_LIMITED, OPEN_STORAGE, REPORT_LEN, STARTUP_STATE, StorageReport,
 };
 use sumi_proto::{BAD_MESSAGE, NOT_FOUND, Status, UNSUPPORTED, from_error, kind};
-use sumi_ramfs::{heap_room, needs_heap_room};
+use sumi_ramfs::{Who, heap_room, needs_heap_room};
 
 use crate::decide::{NoPool, Replay, opened};
 use crate::export::Export;
+use crate::export::wire::{PlanAsk, private_folder, refused};
 use crate::open::{At, Conn, OpenArgs, STORAGE_NODE, TREE_NODES};
 use crate::report::{mounted, startup_state};
 
@@ -298,6 +302,24 @@ pub fn answer_bytes(header: &Header, answer: Result<Answer, Status>) -> Vec<u8> 
     }
 }
 
+/// The zone the export writes FAT times in (6K-6a): the `timezone` of the pool's own
+/// `/etc/console.conf` (found by `who`'s lookup: the file is the system's, open to all), if
+/// it reads and is a rule; else UTC. The pool's file, not the image's: the zone the system
+/// on this pool kept its times in.
+pub fn pool_zone<D: Disk>(fs: &mut Fs<D>, who: &Who) -> sumi_tz::Rule {
+    let mut read = || -> Result<Vec<u8>, String> {
+        let etc = fs
+            .volume_root("etc")
+            .map_err(|s| format!("etc: status {s}"))?;
+        let file = fs
+            .lookup(etc, "console.conf", who)
+            .map_err(|s| format!("console.conf: status {s}"))?;
+        fs.read(file, 0, sumi_config::console::FILE_MAX + 1)
+            .map_err(|s| format!("console.conf: status {s}"))
+    };
+    sumi_config::console::load(read()).0.timezone
+}
+
 /// A bare status reply to `header`.
 pub fn status_bytes(header: &Header, status: Status) -> Vec<u8> {
     let mut bytes = vec![0u8; HEADER_LEN];
@@ -356,7 +378,7 @@ pub struct Served<D: Disk> {
     /// (`sumi_rescue::ADMIN_READS`; tests turn it on to keep that path tested).
     admin_reads: bool,
     /// The export disk's admission and session, for this pool (KuraFS 6K-1b, `export.rs`;
-    /// its requests are 6K-6's).
+    /// its requests since 6K-6a, [`Served::export_request`]).
     export: Option<Export>,
 }
 
@@ -463,6 +485,10 @@ impl<D: Disk + Clone + 'static> Served<D> {
         // The menu's read-only requests (module docs), before the confinement, which refuses
         // everything but reads of the tree.
         if let Some(reply) = self.menu_request(conn, header, msg, handles, asker) {
+            return Some(reply);
+        }
+        // The recovery export's requests (6K-6a), on the connection to the folder exported.
+        if let Some(reply) = self.export_request(conn, node, header, msg, handles, asker) {
             return Some(reply);
         }
         let c = self.conns.get_mut(&conn)?;
@@ -580,6 +606,120 @@ impl<D: Disk + Clone + 'static> Served<D> {
                 }
             }
         })
+    }
+
+    /// The reply to one of the recovery export's requests (6K-6a, `export::wire`) on the tree
+    /// connection `conn` at `node`, or `None` when `header` names none. A request with handles
+    /// is `BAD_MESSAGE`; with no export disk wiring (`Served::with_export`) or no pool
+    /// mounted, `ACCESS_DENIED`; it may grow the heap, so it finds room first (`NO_SPACE`).
+    fn export_request(
+        &mut self,
+        conn: u64,
+        node: Node,
+        header: &Header,
+        msg: &[u8],
+        handles: usize,
+        asker: Asker<'_>,
+    ) -> Option<Vec<u8>> {
+        if header.ordinal != rescue::EXPORT {
+            return None;
+        }
+        if handles != 0 {
+            return Some(status_bytes(header, BAD_MESSAGE));
+        }
+        if self.export.is_none() || self.status().pool.is_none() {
+            return Some(status_bytes(header, denied()));
+        }
+        if let Err(s) = heap_room() {
+            return Some(status_bytes(header, s));
+        }
+        let ask = match ExportAsk::decode(msg) {
+            Ok(a) => a,
+            Err(s) => return Some(status_bytes(header, s)),
+        };
+        let answer = match ask {
+            ExportAsk::Inspect => self.export.as_mut()?.ask_inspect(conn),
+            ExportAsk::Admit { digest, access } => {
+                self.export
+                    .as_mut()?
+                    .ask_admit(conn, digest, access, asker.clock)
+            }
+            ExportAsk::Plan {
+                target,
+                best_effort,
+                skip_collisions,
+            } => self.export_plan(conn, node, &target, best_effort, skip_collisions, asker),
+            ExportAsk::End => self.export.as_mut()?.ask_end(conn),
+        };
+        Some(encoded(header, rescue::EXPORT_MAX, |b| answer.encode(b)))
+    }
+
+    /// The plan of the export of `node` (the connection's folder) into `target`: only what
+    /// everyone may read (`select_public`, owner ruling 20), the zone from the pool's own
+    /// `/etc/console.conf`, then `export::wire`'s plan.
+    fn export_plan(
+        &mut self,
+        conn: u64,
+        node: Node,
+        target: &str,
+        best_effort: bool,
+        skip_collisions: bool,
+        asker: Asker<'_>,
+    ) -> ExportAnswer {
+        let source_refused = |text| refused(ExportRefusal::Source, text);
+        let Some(export) = self.export.as_mut() else {
+            return refused(ExportRefusal::Order, "There is no export disk.");
+        };
+        if let Err(a) = export.may_plan(conn) {
+            return a;
+        }
+        let Node::In { vol, obj } = node else {
+            return source_refused("Choose a folder inside a home or a volume.");
+        };
+        match self.fs.stat(node) {
+            Ok(st) if st.kind == kind::DIR => {}
+            Ok(_) => return source_refused("Choose a folder, not a file."),
+            Err(_) => return source_refused("The folder could not be read."),
+        }
+        // The connection was opened through the tree as the console, whose every directory
+        // on the way was searched for it (`Fs::lookup`), so the folder is reachable; whether
+        // everyone may list it, and all below it, is `select_public`'s to judge.
+        let selection = match select_public(self.fs.pool_mut(), View::Live, vol, obj, true) {
+            Ok(s) => s,
+            Err(_) => return source_refused("The pool could not be read: nothing is exported."),
+        };
+        if private_folder(&selection) {
+            return source_refused(
+                "Not everyone may read this folder, and the recovery console exports only what                  everyone may read.",
+            );
+        }
+        let zone = match self.conns.get(&conn).map(|c| c.who.clone()) {
+            Some(who) => pool_zone(&mut self.fs, &who),
+            None => sumi_tz::Rule::UTC,
+        };
+        let target = rescue::target_parts(target)
+            .unwrap_or_default()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let ask = PlanAsk {
+            source: SourceId {
+                pool: self.mount.uuid,
+                commit: self.mount.commit,
+            },
+            dir: FileRef { vol, obj },
+            selection,
+            target,
+            best_effort,
+            skip_collisions,
+            zone,
+            clock_ns: asker.clock,
+            wall_ns: asker.wall,
+        };
+        match self.export.as_mut() {
+            Some(x) => x.ask_plan(conn, ask),
+            None => refused(ExportRefusal::Order, "There is no export disk."),
+        }
     }
 
     /// The connection `conn` closed: a check its starter last polled on ends with it.

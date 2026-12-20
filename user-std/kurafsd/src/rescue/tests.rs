@@ -999,3 +999,228 @@ fn the_export_disk_is_this_pools_and_ends_with_its_connection() {
     // Nothing of the export touched the pool's disk: it refused nothing.
     assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
 }
+
+/// 6K-6a: an export request from tree connection `conn`, and its answer (`None`: a bare
+/// status, given as `Err`).
+fn export_ask(
+    s: &mut Served<RescueDisk<NoWrites>>,
+    conn: u64,
+    q: &sumi_proto::kura::rescue::ExportAsk,
+) -> Result<sumi_proto::kura::rescue::ExportAnswer, Status> {
+    use sumi_proto::kura::rescue::{EXPORT_MAX, ExportAnswer};
+    let reply = ask(s, conn, &msg(|b| q.encode(b)));
+    assert!(reply.len() <= EXPORT_MAX);
+    match status_of(&reply) {
+        OK => Ok(ExportAnswer::decode(&reply).unwrap()),
+        st => Err(st),
+    }
+}
+
+/// 6K-6a: the export over the wire, on the tree connection to `etc`: inspect, admit by the
+/// digest shown, plan (only what everyone may read: `motd`), end. The export disk is never
+/// written, nor is the pool's disk asked to be; the plan's job is the derived id of this
+/// pool's mounted commit, this folder and the target.
+#[test]
+fn the_export_is_asked_inspected_admitted_planned_and_ended() {
+    use crate::export::tests::{bay, counts, opener};
+    use sumi_kurafs_serve::export::{FileRef, SourceId, job_id};
+    use sumi_proto::kura::rescue::{ExportAccess, ExportAnswer, ExportAsk};
+    let disk = bay(2);
+    let mut s = served().with_export(opener(&disk));
+    s.open(&args(Some(1), 6, "", dir::DIRECTORY, None)).unwrap();
+    let ExportAnswer::Candidate(v) = export_ask(&mut s, 6, &ExportAsk::Inspect).unwrap() else {
+        panic!("no candidate");
+    };
+    let admit = ExportAsk::Admit {
+        digest: v.digest,
+        access: ExportAccess::Write,
+    };
+    assert_eq!(export_ask(&mut s, 6, &admit), Ok(ExportAnswer::Admitted));
+    let plan = ExportAsk::Plan {
+        target: "saved/etc".into(),
+        best_effort: false,
+        skip_collisions: false,
+    };
+    let Ok(ExportAnswer::Planned(p)) = export_ask(&mut s, 6, &plan) else {
+        panic!("no plan");
+    };
+    assert_eq!((p.files, p.private, p.skipped), (1, 0, 0), "{p:?}");
+    assert!(p.text.contains("\"saved/etc\""), "{}", p.text);
+    let source = SourceId {
+        pool: s.mount.uuid,
+        commit: s.mount.commit,
+    };
+    let Node::In { vol, obj } = s.fs.volume_root("etc").unwrap() else {
+        unreachable!()
+    };
+    let target = vec!["saved".to_string(), "etc".to_string()];
+    let x = s.export().unwrap();
+    let kept = x.planned(6).unwrap();
+    assert_eq!(kept.job.id, job_id(source, FileRef { vol, obj }, &target));
+    assert_eq!(kept.job.files[0].path, vec![b"motd".to_vec()]);
+    assert_eq!(kept.job.now_ns, NOW);
+    assert_eq!(
+        export_ask(&mut s, 6, &ExportAsk::End),
+        Ok(ExportAnswer::Ended)
+    );
+    assert!(!s.export().unwrap().busy());
+    let (writes, closed, opens) = counts(&disk);
+    assert_eq!((writes, closed), (0, opens));
+    assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
+}
+
+/// 6K-6a: who may ask. With no export wiring every request is `ACCESS_DENIED`; a request
+/// with a handle is `BAD_MESSAGE`, a malformed one `BAD_MESSAGE`; a node connection answers
+/// none (`UNSUPPORTED`); a plan on a file connection is refused (`Source`, before the
+/// destination is opened: the session stays, for `End`); another connection cannot plan on
+/// it; a closed connection lets the disk go.
+#[test]
+fn the_export_asks_who_and_where() {
+    use crate::export::tests::{bay, counts, opener};
+    use sumi_proto::header::HEADER_LEN;
+    use sumi_proto::kura::rescue::{ExportAccess, ExportAnswer, ExportAsk, ExportRefusal};
+    let inspect = msg(|b| ExportAsk::Inspect.encode(b));
+    let mut plain = served_tree();
+    assert_eq!(status_of(&ask(&mut plain, 6, &inspect)), denied());
+    let disk = bay(2);
+    let mut s = served_tree().with_export(opener(&disk));
+    let h = Header::decode(&inspect).unwrap();
+    let reply = s.request(6, &h, &inspect, 1, asker(&ASKER)).unwrap();
+    assert_eq!(status_of(&reply), BAD_MESSAGE);
+    let mut bad = inspect.clone();
+    bad[HEADER_LEN] = 9;
+    assert_eq!(status_of(&ask(&mut s, 6, &bad)), BAD_MESSAGE);
+    assert_eq!(status_of(&ask(&mut s, 1, &inspect)), UNSUPPORTED);
+    assert_eq!(counts(&disk).2, 0, "no open for a refused request");
+    // Connection 5 is alice's `etc/motd`: a file, not a folder.
+    let ExportAnswer::Candidate(v) = export_ask(&mut s, 5, &ExportAsk::Inspect).unwrap() else {
+        panic!("no candidate");
+    };
+    let admit = ExportAsk::Admit {
+        digest: v.digest,
+        access: ExportAccess::Write,
+    };
+    assert_eq!(export_ask(&mut s, 5, &admit), Ok(ExportAnswer::Admitted));
+    let plan = ExportAsk::Plan {
+        target: String::new(),
+        best_effort: false,
+        skip_collisions: false,
+    };
+    assert_eq!(
+        export_ask(&mut s, 5, &plan),
+        Ok(ExportAnswer::Refused {
+            reason: ExportRefusal::Source,
+            text: "Choose a folder, not a file.".into()
+        })
+    );
+    assert!(
+        s.export().unwrap().busy(),
+        "a refused source keeps the session"
+    );
+    // The tree connection 6 cannot plan on 5's session.
+    match export_ask(&mut s, 6, &plan) {
+        Ok(ExportAnswer::Refused { reason, .. }) => assert_eq!(reason, ExportRefusal::Order),
+        other => panic!("{other:?}"),
+    }
+    s.closed(5);
+    assert!(!s.export().unwrap().busy());
+    assert_eq!(counts(&disk).0, 0);
+    assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
+}
+
+/// 6K-6a: a pool with only the volume `etc` (mode `etc_mode`), holding `console.conf` with
+/// `conf` if given, served by rescue with the node `etc` (1) published.
+fn etc_pool(etc_mode: u32, conf: Option<&str>) -> Served<RescueDisk<NoWrites>> {
+    let mut disk = SimDisk::new(DISK_BYTES);
+    let (start, len) = gpt::write_one(&mut disk, &KURA_POOL_TYPE, [1; 16], [2; 16]).unwrap();
+    let part = Partition::new(disk, start, len).unwrap();
+    let opts = FormatOptions {
+        pool_uuid: POOL_UUID,
+        device_uuid: [4; 16],
+        install_uuid: [0x49; 16],
+        now_ns: NOW,
+    };
+    let mut pool = Pool::format(part, &opts).unwrap();
+    let etc = pool
+        .create_volume("etc", [5; 16], VolumeKind::File, owner(0, etc_mode), NOW)
+        .unwrap();
+    if let Some(conf) = conf {
+        let f = pool
+            .create(
+                etc,
+                ROOT_OBJ,
+                b"console.conf",
+                ObjKind::File,
+                owner(0, 0o644),
+                NOW,
+            )
+            .unwrap();
+        pool.write(etc, f, 0, conf.as_bytes(), NOW).unwrap();
+    }
+    pool.commit(NOW).unwrap();
+    let image = pool.into_disk().into_inner().image().to_vec();
+    let (pool, view) = open_read_only(device(&image)).unwrap();
+    let mut s = Served::new(pool, view, random);
+    assert_eq!(s.open(&args(None, 1, "etc", NODE, None)), Ok(kind::DIR));
+    s
+}
+
+/// 6K-6a: a folder not open to everyone (here one others may search but not list, so the
+/// console can open it) is refused before the destination opens (the console exports only
+/// what everyone may read), and the session stays for `End`.
+#[test]
+fn a_private_folder_is_not_exported() {
+    use crate::export::tests::{bay, counts, opener};
+    use sumi_proto::kura::rescue::{ExportAccess, ExportAnswer, ExportAsk, ExportRefusal};
+    let disk = bay(2);
+    let mut s = etc_pool(0o711, None).with_export(opener(&disk));
+    assert_eq!(
+        s.open(&args(Some(1), 6, "", dir::DIRECTORY, None)),
+        Ok(kind::DIR)
+    );
+    let ExportAnswer::Candidate(v) = export_ask(&mut s, 6, &ExportAsk::Inspect).unwrap() else {
+        panic!("no candidate");
+    };
+    let admit = ExportAsk::Admit {
+        digest: v.digest,
+        access: ExportAccess::Write,
+    };
+    assert_eq!(export_ask(&mut s, 6, &admit), Ok(ExportAnswer::Admitted));
+    let plan = ExportAsk::Plan {
+        target: String::new(),
+        best_effort: false,
+        skip_collisions: false,
+    };
+    let Ok(ExportAnswer::Refused { reason, text }) = export_ask(&mut s, 6, &plan) else {
+        panic!("not refused");
+    };
+    assert_eq!(reason, ExportRefusal::Source);
+    assert!(
+        text.starts_with("Not everyone may read this folder"),
+        "{text}"
+    );
+    assert!(s.export().unwrap().busy());
+    assert_eq!(
+        export_ask(&mut s, 6, &ExportAsk::End),
+        Ok(ExportAnswer::Ended)
+    );
+    assert!(!s.export().unwrap().busy());
+    assert_eq!(counts(&disk).0, 0);
+}
+
+/// 6K-6a: FAT times are written in the zone of the pool's own `/etc/console.conf`; with no
+/// such file (or no rule in it) UTC.
+#[test]
+fn the_export_zone_is_the_pools() {
+    let who = sumi_ramfs::Who::nobody();
+    let mut s = served();
+    assert_eq!(pool_zone(&mut s.fs, &who), sumi_tz::Rule::UTC);
+    let rule = "AEST-10AEDT,M10.1.0,M4.1.0/3";
+    let mut s = etc_pool(0o755, Some(&format!("timezone = {rule}\n")));
+    assert_eq!(
+        pool_zone(&mut s.fs, &who),
+        sumi_tz::Rule::parse(rule).unwrap()
+    );
+    let mut s = etc_pool(0o755, Some("timezone = junk\n"));
+    assert_eq!(pool_zone(&mut s.fs, &who), sumi_tz::Rule::UTC);
+}

@@ -35,8 +35,9 @@
 //!   sectors` or `rescue: no export disk` (also when its driver is gone, which admission
 //!   calls `Gone` too: [`open_error`]). It reads no sector.
 //!
-//! Nothing here is reached from the wire yet: the requests (inspect, consent, run, end), the
-//! console's confirmation and `Watch` are 6K-6's.
+//! - **The wire** (6K-6a, [`wire`]): the recovery export's requests on a tree connection
+//!   (inspect, admit by the digest shown, plan, end), answered over the steps above; the run,
+//!   the console's screens and `Watch` are 6K-6b and 6K-6c.
 
 use sumi_fat::{Device, DeviceError};
 use sumi_kurafs::{Disk, DiskError};
@@ -52,15 +53,12 @@ use crate::blk::{BLK0, BlkDisk, Link};
 /// How inspection opens the export disk: with no flag, so the driver refuses its every write.
 pub const INSPECT_FLAGS: u32 = 0;
 /// How admission opens it, once the consent passed: to write.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const ADMIT_FLAGS: u32 = dir::WRITE;
 /// How long inspection and the probe try the node again: no retry (rescue started after its
 /// keep wait); the one try still waits for its reply (`blk::OPEN_REPLY_NS`).
 pub const INSPECT_RETRY_NS: u64 = 0;
 /// How long admission tries again a `BUSY`, a node not there or a driver gone before it gives
 /// up; each try waits for its reply as inspection's does.
-// Admission is reached only from the tests until 6K-6 wires its requests.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const ADMIT_RETRY_NS: u64 = 2_000_000_000;
 
 /// A link to the export disk's driver, boxed so that one [`Export`] serves Sumi's channel and
@@ -83,7 +81,6 @@ pub fn device_error(e: DiskError) -> DeviceError {
 /// An open that failed: the node not there, or its driver gone (a dead mount), is `Gone`
 /// (no disk in the bay); anything else (`BUSY` past the wait, a refusal, a timed-out open
 /// included) is `Io`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn open_error(s: Status) -> DeviceError {
     if s == NOT_FOUND || s == UNAVAILABLE {
         DeviceError::Gone
@@ -126,15 +123,14 @@ impl<L: Link> Device for ExportDisk<L> {
 
 /// The export disk's admission and its one session, for the pool rescue mounted (module
 /// docs).
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct Export {
     sessions: Sessions<ExportDisk<ExportLink>>,
     open: Opener,
     source_pool: [u8; 16],
+    /// What each connection was shown, and the planned export (6K-6a, [`wire`]).
+    asks: wire::Asks,
 }
 
-// Admission is reached only from the tests until 6K-6 wires its requests.
-#[cfg_attr(not(test), allow(dead_code))]
 impl Export {
     /// For the pool `source_pool` (its UUID), opening the export disk with `open`.
     pub fn new(source_pool: [u8; 16], open: Opener) -> Self {
@@ -142,6 +138,7 @@ impl Export {
             sessions: Sessions::default(),
             open,
             source_pool,
+            asks: wire::Asks::default(),
         }
     }
 
@@ -191,13 +188,16 @@ impl Export {
         self.sessions.get(owner)
     }
 
-    /// Whether a session holds the export disk.
+    /// Whether a session holds the export disk (the tests ask; 6K-6c's menu will).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn busy(&self) -> bool {
         self.sessions.busy()
     }
 
-    /// The connection `owner` closed: its session ends.
+    /// The connection `owner` closed: what it was shown and planned is dropped (the
+    /// destination first, so the disk frees), and its session ends.
     pub fn connection_closed(&mut self, owner: u64) {
+        self.let_go(owner);
         self.sessions.connection_closed(owner);
     }
 
@@ -214,7 +214,6 @@ impl Export {
 }
 
 /// A device error as an admission refusal.
-#[cfg_attr(not(test), allow(dead_code))]
 fn refusal(e: DeviceError) -> AdmitRefusal {
     AdmitRefusal::Volume(OpenRefusal::Device(e))
 }
@@ -263,6 +262,8 @@ pub fn probe_export() -> String {
     .and_then(|c| probe(c).map_err(Ok));
     probe_line(found)
 }
+
+pub mod wire;
 
 #[cfg(test)]
 pub(crate) mod tests;
