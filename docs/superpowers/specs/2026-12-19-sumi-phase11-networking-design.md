@@ -302,7 +302,9 @@ says anything that reaches in over the network must land in a small isolated par
 - **Services** get listen grants from config: a `net_listen = tcp:22` key in a `[service]`
   section; the supervisor asks for the grant through a scope-holder connection to `/admin/net`
   and hands it to the service at start as a startup handle [builder: who holds the connection;
-  the rule is that only configured services get one]. Phase 11 ships no listening service; a test
+  the rule is that only configured services get one]. As built (milestone 2 Task 9): `init`
+  holds the connection and, once the child is spawned (its app is known only then), writes all
+  its grants as one message on its one startup channel `net_listen`. Phase 11 ships no listening service; a test
   service exercises the key.
 - **No uid-0 check** anywhere: `netd` decides by the handle a request arrives on (a plain
   `/svc/net` connection, a grant, or the admin node), never by the stamp's uid (N10).

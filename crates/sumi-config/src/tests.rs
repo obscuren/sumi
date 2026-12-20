@@ -5685,3 +5685,167 @@ fn rescue_identity_rules() {
         );
     }
 }
+
+/// The `/admin/net` publisher every `net_listen` test starts with (lines 1–4): `netd` below
+/// `init`, publishing its administration node at [`NET_ADMIN_NODE`].
+const NET_ADMIN_PUBLISHER: &str = "[service netd]\nparent = init\nprogram = /boot/bin/netd\n\
+                                   publish = /svc/net admin:/admin/net\n";
+
+/// Phase 11 milestone 2 (Task 9, spec §5.4, NET4): `net_listen` lists `tcp:N` and `udp:N`
+/// items in one key, in order, ports 1 to 65535; a bad protocol or port, a duplicate, too
+/// many items or the key given twice is refused at its line.
+#[test]
+fn net_listen_parses() {
+    let with = |x: &str| {
+        format!(
+            "{NET_ADMIN_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\n\
+             net_listen = {x}\n"
+        )
+    };
+    let config = load(&with("tcp:22 udp:53 tcp:65535 udp:1 tcp:53")).unwrap();
+    assert_eq!(
+        config.nodes[1].net_listen,
+        [
+            (Proto::Tcp, 22),
+            (Proto::Udp, 53),
+            (Proto::Tcp, 65535),
+            (Proto::Udp, 1),
+            (Proto::Tcp, 53)
+        ]
+    );
+    assert_eq!(config.nodes[1].key_lines.net_listen, 9);
+    assert!(config.nodes[0].net_listen.is_empty());
+    for bad in [
+        "tcp:0",
+        "tcp:65536",
+        "tcp:70000",
+        "udp:-1",
+        "udp:+53",
+        "tcp:0x16",
+        "tcp:",
+        "tcp",
+        ":22",
+        "sctp:1",
+        "TCP:22",
+        "tcp:22:1",
+        "tcp: 22",
+    ] {
+        let e = parse(&with(bad)).unwrap_err();
+        assert_eq!(e.line, 9, "{bad}: {e:?}");
+        assert!(e.reason.contains("bad net_listen item"), "{bad}: {e:?}");
+    }
+    fails(
+        parse(&with("tcp:22 udp:22 tcp:22")),
+        9,
+        "net_listen lists tcp:22 twice",
+    );
+    let nine = "tcp:1 tcp:2 tcp:3 tcp:4 tcp:5 tcp:6 tcp:7 tcp:8 tcp:9";
+    fails(parse(&with(nine)), 9, "net_listen lists at most 8 ports");
+    assert_eq!(
+        load(&with(&nine.replace(" tcp:9", ""))).unwrap().nodes[1]
+            .net_listen
+            .len(),
+        NET_LISTEN_MAX
+    );
+    fails(
+        parse("[service a]\nnet_listen = tcp:1\nnet_listen = tcp:2\n"),
+        3,
+        "duplicate key \"net_listen\"",
+    );
+}
+
+/// Decision 5: `net_listen` only for `init`'s direct children (as `storage`), with an earlier
+/// node publishing [`NET_ADMIN_NODE`]; supervisors and drivers do not take the key.
+#[test]
+fn net_listen_only_below_init() {
+    let text = format!(
+        "{NET_ADMIN_PUBLISHER}\n[supervisor s]\nparent = init\n\n\
+         [service a]\nparent = s\nprogram = /boot/bin/a\nnet_listen = tcp:7070\n"
+    );
+    fails(
+        load(&text),
+        12,
+        "net_listen is only for init's direct children",
+    );
+    fails(
+        parse("[supervisor s]\nparent = init\nnet_listen = tcp:1\n"),
+        3,
+        "key \"net_listen\" is not allowed in a supervisor",
+    );
+    fails(
+        parse("[driver d]\nmatch = isa:d\nprogram = /boot/bin/d\nnet_listen = tcp:1\n"),
+        4,
+        "key \"net_listen\" is not allowed in a driver",
+    );
+    let user = "[service a]\nparent = init\nprogram = /boot/bin/a\nnet_listen = tcp:7070\n";
+    let need = "net_listen needs an earlier node that publishes /admin/net";
+    fails(load(user), 4, need);
+    fails(load(&format!("{user}\n{NET_ADMIN_PUBLISHER}")), 4, need);
+    let elsewhere = "[service k]\nparent = init\nprogram = /boot/bin/k\n\
+                     publish = admin:/admin/network\n";
+    fails(load(&format!("{elsewhere}\n{user}")), 9, need);
+    assert!(load(&format!("{NET_ADMIN_PUBLISHER}\n{user}")).is_ok());
+}
+
+/// Decision 5 (NET4): no view but `privd`'s keeps [`NET_ADMIN_NODE`], and `privd`'s only as
+/// itself; none keeps a path inside it. `/admin` and `/`, above it, are refused already (they
+/// hold the storage node). Every shipped and test configuration that publishes it lets
+/// `privd` alone keep it.
+#[test]
+fn admin_net_kept_only_by_privd() {
+    for (name, keep, ok) in [
+        ("privd", "/admin/net", true),
+        ("privd", "/admin/net/x", false),
+        ("a", "/admin/net", false),
+        ("a", "/admin/net/x", false),
+        ("netd", "/admin/net", false),
+    ] {
+        let program = if name == "netd" { "netd2" } else { name };
+        let node = if name == "netd" { "netd2" } else { name };
+        let text = format!(
+            "{NET_ADMIN_PUBLISHER}\n[service {node}]\nparent = init\n\
+             program = /boot/bin/{program}\nns = /boot {keep}\n"
+        );
+        let result = load(&text);
+        if ok {
+            assert!(result.is_ok(), "{name} {keep}: {result:?}");
+        } else {
+            let e = result.unwrap_err();
+            assert_eq!(e.line, 9, "{name} {keep}: {e:?}");
+            assert!(
+                e.reason.contains("which only privd's view keeps"),
+                "{name} {keep}: {e:?}"
+            );
+        }
+    }
+    // A supervisor's view neither.
+    let text = format!("{NET_ADMIN_PUBLISHER}\n[supervisor s]\nparent = init\nns = /admin/net\n");
+    fails(load(&text), 8, "which only privd's view keeps");
+    // The shipped and test configurations.
+    for config in [shipped_normal(), shipped_login(), whole(DESKTOP_CONFIG)] {
+        for n in &config.nodes {
+            let keeps = n
+                .view_keeps()
+                .iter()
+                .any(|k| inside(k, NET_ADMIN_NODE) || inside(NET_ADMIN_NODE, k));
+            assert_eq!(keeps, n.name == NET_ADMIN_HOLDER, "{}", n.name);
+        }
+    }
+}
+
+/// Phase 11 milestone 2 (Task 9): the rescue stage starts no listening service, as it opens no
+/// service's own storage: `init` asks `netd` for no grant there (`netd` is not in the rescue
+/// stage), so a rescue node with `net_listen` is refused at that line.
+#[test]
+fn rescue_stage_refuses_net_listen() {
+    let rescue = rescue_kurafsd("args = rescue", "");
+    let listen = format!(
+        "{rescue}\n[service accountd]\nparent = init\nprogram = /boot/bin/accountd\n\
+         net_listen = tcp:22\n"
+    );
+    rescue_fails(
+        rescue_stage(RESCUE_FIRST, &listen),
+        11,
+        "the rescue stage starts no listening service",
+    );
+}

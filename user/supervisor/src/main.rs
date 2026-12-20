@@ -161,6 +161,7 @@ fn main() -> i64 {
         private: None,
         // `storage = own` is for `init`'s direct children alone (`sumi-config`).
         storage: core::cell::Cell::new(None),
+        net_admin: core::cell::Cell::new(None),
         wait: None,
     };
     let Ok(mut children) = Children::new(nodes, true, CHILDREN_KEY) else {

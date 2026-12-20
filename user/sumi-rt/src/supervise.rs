@@ -30,6 +30,18 @@
 //! [`Ctx::wait`]. A `kurafsd` still starting (KuraFS 6J-5b) holds `OpenStorage` until its pool
 //! is open; an `UNAVAILABLE` (more held than it keeps, or its mount dead while it restarts) is
 //! asked again within the same bound (`sumi_supervise::storage_again`).
+//!
+//! **Listen grants** (phase 11 milestone 2, Task 9; decision 5, invariant NET4): a node with
+//! `net_listen` (`init`'s direct children only) gets the start handle
+//! [`NET_LISTEN_HANDLE`], one end of a channel whose other end [`start_child`] keeps. A grant
+//! names the child's app, which is its new job's id, and only `process_info(job, pid)` tells
+//! it, once the child is spawned. So after the spawn and before its exit is watched,
+//! [`start_child`] reads the app, opens [`NET_ADMIN_NODE`] in the supervisor's view once and
+//! keeps it ([`Ctx::net_admin`]), sends one `Grant` per item in config order, writes every
+//! grant to its end as one message (`sumi_supervise::net_listen::encode_grants`) and closes
+//! it. All of it waits at most `GRANT_WAIT_NS` through [`Ctx::wait`]; a refused grant, a gone
+//! `netd` (after one reopen of a kept connection) or the bound running out kills the child's
+//! job and fails the start, so the restart policy applies.
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -43,13 +55,14 @@ use sumi_abi::{
 };
 use sumi_config::{
     BOOT, DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
-    STORAGE_NODE, STORAGE_VIEW_PREFIX, Storage,
+    NET_ADMIN_NODE, Proto, STORAGE_NODE, STORAGE_VIEW_PREFIX, Storage,
 };
 use sumi_ns::admission::node_publication;
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::lifecycle::Stop as LifecycleStop;
 use sumi_proto::storage::{self, OpenStorage};
 use sumi_proto::{NOT_DIR, OK, Status, from_error, kind};
+use sumi_supervise::net_listen::{self, GRANT_WAIT_NS, GrantNext, NET_LISTEN_HANDLE};
 use sumi_supervise::{
     Action, ChildSpec, ChildState, Ended, Policy, Supervisor, missing_keeps, settle_keeps,
     spawn_identity, storage_again,
@@ -59,8 +72,8 @@ use crate::{
     Error, Handle, KILL_BY_MANAGE, Packet, ProcessStatus, SIG_EXITED, SIG_PEER_CLOSED,
     SIG_READABLE, SIG_SIGNALED, STATUS_EXITED, STATUS_KILLED, channel_create, channel_write,
     clock_get, deadline_after, debug_format, file, handle_close, handle_duplicate, job_create,
-    job_info, job_kill, job_usage, ns, process_status, quota_create, rights, spawn, timer_cancel,
-    timer_create, timer_set, wait_async, wait_one,
+    job_info, job_kill, job_usage, ns, process_info, process_status, quota_create, rights, spawn,
+    timer_cancel, timer_create, timer_set, wait_async, wait_one,
 };
 
 const MS: u64 = 1_000_000;
@@ -159,6 +172,11 @@ pub struct Ctx<'a> {
     /// is published by then: `sumi-config` wants an earlier node to publish it) and kept;
     /// opened again once if its server is gone (`kurafsd` restarted). Starts as `None`.
     pub storage: Cell<Option<Handle>>,
+    /// Its connection to `netd`'s administration node, [`NET_ADMIN_NODE`] (`init` only, phase
+    /// 11 milestone 2, Task 9): opened in its own view at the first start of a `net_listen`
+    /// node (`sumi-config` wants an earlier node to publish it) and kept; opened again once if
+    /// its server is gone (`netd` restarted). Starts as `None`.
+    pub net_admin: Cell<Option<Handle>>,
     /// How it waits for a child it started: for a reply (the storage steps wait for
     /// `kurafsd`) and for an exit ([`Children::stop_all`]); `None` waits with `wait_one`.
     /// `init` serves `/boot` meanwhile, which that child may be reading as it starts or as it
@@ -417,6 +435,7 @@ pub fn start_child(
         job: None,
         leaf: None,
         lifecycle: None,
+        net_listen: None,
     };
     let result = start_steps(ctx, node, held, &mut boot, &mut made);
     let failed = |boot: &Bootstrap, made: Made, e: StartError| {
@@ -425,6 +444,7 @@ pub fn start_child(
         made.discard();
         Err(e)
     };
+    let net_listen = made.net_listen;
     let (job, elf, lifecycle) = match (result, made.job, made.elf, made.lifecycle) {
         (Ok(()), Some(job), Some(elf), Some(lifecycle)) => (job, elf, lifecycle),
         (Err(e), ..) => return failed(&boot, made, e),
@@ -454,6 +474,7 @@ pub fn start_child(
         // On an error every handle stays with us.
         Err(e) => {
             close(&boot.handles);
+            close(&net_listen.into_iter().collect::<Vec<_>>());
             let _ = job_kill(job);
             close(&[job, lifecycle]);
             return Err(kernel("spawn")(e));
@@ -462,6 +483,18 @@ pub fn start_child(
     // From here on the child runs: a failure kills it.
     let kept = handle_duplicate(process, PROCESS_KEPT);
     close(&[process]);
+    // Its listen grants, now that its app can be read, and before its exit is watched: a start
+    // that fails here kills it, and no exit of it reaches the loop.
+    if let Some(ours) = net_listen
+        && let Err(e) = give_grants(ctx, node, job, pid, ours)
+    {
+        if let Ok(p) = kept {
+            close(&[p]);
+        }
+        let _ = job_kill(job);
+        close(&[job, lifecycle]);
+        return Err(e);
+    }
     let watched = kept.and_then(|p| wait_async(p, SIG_EXITED, ctx.port, key).map(|()| p));
     match watched {
         Ok(process) => Ok(Running {
@@ -499,12 +532,14 @@ fn hold_reserve(ctx: &Ctx, node: &Node) -> Result<Handle, StartError> {
 }
 
 /// What [`start_steps`] made for an instance besides its bootstrap handles: its program's
-/// ELF, its job, its leaf job if it has one, and the supervisor's end of its lifecycle channel.
+/// ELF, its job, its leaf job if it has one, the supervisor's end of its lifecycle channel,
+/// and for a `net_listen` node the supervisor's end of its grants channel.
 struct Made {
     elf: Option<Handle>,
     job: Option<Handle>,
     leaf: Option<Handle>,
     lifecycle: Option<Handle>,
+    net_listen: Option<Handle>,
 }
 
 impl Made {
@@ -523,6 +558,9 @@ impl Made {
         }
         if let Some(lifecycle) = self.lifecycle {
             close(&[lifecycle]);
+        }
+        if let Some(net_listen) = self.net_listen {
+            close(&[net_listen]);
         }
     }
 }
@@ -770,7 +808,145 @@ fn start_steps(
     let (ours, theirs) = channel_create().map_err(kernel("lifecycle"))?;
     made.lifecycle = Some(ours);
     boot.push(crate::lifecycle::NAME, theirs);
+    // 6b. Its listen grants' channel (phase 11 milestone 2, Task 9): its end as `net_listen`,
+    // ours kept; the grants follow on it after the spawn ([`give_grants`]). Only for a child
+    // that is an app of its own: the grants name its app (and `sumi-config` gives
+    // `net_listen` to `init`'s children alone).
+    if !node.net_listen.is_empty() {
+        if !ctx.new_apps {
+            return Err(StartError {
+                step: "net_listen",
+                status: from_error(Error::AccessDenied),
+                unbound: None,
+            });
+        }
+        let (ours, theirs) = channel_create().map_err(kernel("net_listen"))?;
+        made.net_listen = Some(ours);
+        boot.push(NET_LISTEN_HANDLE, theirs);
+    }
     Ok(())
+}
+
+/// A `net_listen` node's grants (module docs): asks `netd` for them ([`ask_grants`]) for the
+/// app of the process `pid` in `job`, writes them on `ours` as one message, in config order,
+/// and closes `ours` whatever happens (the grants too, if they were not sent).
+fn give_grants(
+    ctx: &Ctx,
+    node: &Node,
+    job: Handle,
+    pid: u64,
+    ours: Handle,
+) -> Result<(), StartError> {
+    let mut grants = Vec::new();
+    let result = ask_grants(ctx, node, job, pid, &mut grants).and_then(|()| {
+        let msg = net_listen::encode_grants(grants.len()).map_err(protocol("net_listen"))?;
+        channel_write(ours, &msg, &grants).map_err(kernel("net_listen"))
+    });
+    if result.is_err() {
+        close(&grants);
+    }
+    close(&[ours]);
+    result
+}
+
+/// One listen grant per `node.net_listen` item, in order, into `grants`, for the app of the
+/// process `pid` in `job` (`job` has `READ`). Every wait ends at one deadline,
+/// `GRANT_WAIT_NS` from the call, through [`Ctx::wait`]. The kept connection
+/// ([`Ctx::net_admin`]) is opened first if there is none, and opened again once if its server
+/// is gone ([`net_listen::after_grant`]); any other failure is the start's, logged with the
+/// item it was for.
+fn ask_grants(
+    ctx: &Ctx,
+    node: &Node,
+    job: Handle,
+    pid: u64,
+    grants: &mut Vec<Handle>,
+) -> Result<(), StartError> {
+    let deadline = deadline_after(GRANT_WAIT_NS);
+    let app = process_info(job, pid).map_err(kernel("net_listen"))?.app;
+    let requests = net_listen::grant_requests(node, app).map_err(protocol("net_listen"))?;
+    let mut reopened = false;
+    for (mut request, &(proto, port)) in requests.into_iter().zip(&node.net_listen) {
+        let proto = match proto {
+            Proto::Tcp => "tcp",
+            Proto::Udp => "udp",
+        };
+        let refused = |status: Status| {
+            ctx.log(format_args!(
+                "{}: no listen grant for {proto}:{port}: {}",
+                node.name,
+                StatusName(status)
+            ));
+            protocol("net_listen")(status)
+        };
+        loop {
+            let conn = match ctx.net_admin.get() {
+                Some(conn) => conn,
+                None => {
+                    let conn = open_in_view(ctx, NET_ADMIN_NODE, deadline).map_err(refused)?;
+                    ctx.net_admin.set(Some(conn));
+                    reopened = true;
+                    conn
+                }
+            };
+            let (answer, grant) = grant_request(ctx, conn, &mut request, deadline);
+            match net_listen::after_grant(answer, reopened) {
+                GrantNext::Done => {
+                    grants.extend(grant);
+                    break;
+                }
+                GrantNext::Reopen => {
+                    ctx.net_admin.set(None);
+                    close(&[conn]);
+                }
+                GrantNext::Fail(status) => {
+                    if answer == Err(from_error(Error::PeerClosed)) {
+                        ctx.net_admin.set(None);
+                        close(&[conn]);
+                    }
+                    return Err(refused(status));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sends one encoded `Grant` (`request`, its `txid` set here) on the `/admin/net` connection
+/// `conn` and waits for the reply until `deadline_ns` as `ctx` says. The answer for
+/// [`net_listen::after_grant`]: the reply's status and handle count, or a failed send's or
+/// wait's status; and the grant channel when the reply is `OK` with exactly it (any other
+/// handles that came are closed).
+fn grant_request(
+    ctx: &Ctx,
+    conn: Handle,
+    request: &mut [u8],
+    deadline_ns: u64,
+) -> (Result<(Status, usize), Status>, Option<Handle>) {
+    let txid = match crate::call::send(conn, request, &[]) {
+        Ok(txid) => txid,
+        Err(e) => return (Err(from_error(e)), None),
+    };
+    let mut reply = [0u8; HEADER_LEN];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let info =
+        match crate::call::wait_reply_with(conn, txid, &mut reply, &mut handles, deadline_ns, |h, d| {
+            wait_for(ctx, h, REPLY_SIGNALS, d)
+        }) {
+            Ok(info) => info,
+            Err(e) => return (Err(from_error(e)), None),
+        };
+    let came = &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)];
+    let status = Header::decode(&reply[..(info.bytes as usize).min(HEADER_LEN)])
+        .map_or_else(|status| status, |header| header.status);
+    let answer = Ok((status, came.len()));
+    match (net_listen::grant_reply(status, came.len()), came) {
+        (Ok(()), &[grant]) => (answer, Some(grant)),
+        _ => {
+            close(came);
+            (answer, None)
+        }
+    }
 }
 
 /// The keep wait (phase 10 stage 4, R85): until every path of `node.ns` is bound in

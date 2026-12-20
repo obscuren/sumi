@@ -913,3 +913,72 @@ fn echo_replies_come_back_as_events() {
     );
     assert_eq!(echo.recv(0).err(), Some(NetError::Deadline));
 }
+
+/// Phase 11 milestone 2 (Task 9): a service reads its listen grants from its `net_listen`
+/// start handle: one message, the count and that many grant channels, in config order; the
+/// start handle is closed after.
+#[test]
+fn listen_grants_reads_the_grants_in_order() {
+    let k = Fake::new(|_, _| {});
+    let (start, init) = k.with(|w| w.new_channel());
+    let grants: Vec<Handle> = (0..3).map(|_| k.with(|w| w.new_channel()).0).collect();
+    k.with(|w| w.deliver_to(start, vec![3], grants.clone()));
+    k.close(init);
+    assert_eq!(crate::listen_grants(&k, start, FOREVER), Ok(grants.clone()));
+    k.with(|w| {
+        assert!(w.end(start).is_err(), "the start handle is closed");
+        assert!(
+            grants.iter().all(|g| w.end(*g).is_ok()),
+            "the grants are ours"
+        );
+    });
+    // The most a `net_listen` lists.
+    let (start, _init) = k.with(|w| w.new_channel());
+    let grants: Vec<Handle> = (0..crate::LISTEN_GRANTS_MAX)
+        .map(|_| k.with(|w| w.new_channel()).0)
+        .collect();
+    let n = u8::try_from(grants.len()).unwrap();
+    k.with(|w| w.deliver_to(start, vec![n], grants.clone()));
+    assert_eq!(crate::listen_grants(&k, start, FOREVER), Ok(grants));
+}
+
+/// No message before `init` closed its end (no grants) is an error; so is a message whose
+/// count and handles disagree (its handles closed), and nothing yet by the deadline.
+#[test]
+fn listen_grants_without_a_message_is_an_error() {
+    let k = Fake::new(|_, _| {});
+    let (start, init) = k.with(|w| w.new_channel());
+    k.close(init);
+    assert_eq!(
+        crate::listen_grants(&k, start, FOREVER),
+        Err(NetError::AccessDenied)
+    );
+    k.with(|w| assert!(w.end(start).is_err()));
+    // A bad message: two handles, a count of one.
+    let (start, _init) = k.with(|w| w.new_channel());
+    let grants: Vec<Handle> = (0..2).map(|_| k.with(|w| w.new_channel()).0).collect();
+    k.with(|w| w.deliver_to(start, vec![1], grants.clone()));
+    assert_eq!(
+        crate::listen_grants(&k, start, FOREVER),
+        Err(NetError::Invalid)
+    );
+    k.with(|w| assert!(grants.iter().all(|g| w.end(*g).is_err()), "closed"));
+    // Nothing yet, `init` still holding its end: the deadline.
+    let (start, _init) = k.with(|w| w.new_channel());
+    assert_eq!(crate::listen_grants(&k, start, 0), Err(NetError::Deadline));
+    // The pure check.
+    assert_eq!(crate::decode_listen_grants(&[2], 2), Ok(2));
+    for (bytes, handles) in [
+        (&[0u8][..], 0),
+        (&[9], 9),
+        (&[], 0),
+        (&[1, 1], 1),
+        (&[2], 1),
+    ] {
+        assert_eq!(
+            crate::decode_listen_grants(bytes, handles),
+            Err(NetError::Invalid),
+            "{bytes:?} {handles}"
+        );
+    }
+}

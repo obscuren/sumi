@@ -25,6 +25,10 @@
 //!   `UNAVAILABLE` (starting or restarting, KuraFS 6J-5b), within the step's bound.
 //! - **The keep wait:** [`missing_keeps`] says which path a node's view keeps is not bound yet,
 //!   from its parent's listing (phase 10 stage 4, R85); `sumi-rt` waits until there is none.
+//! - **Listen grants:** [`net_listen`] says which `Grant`s `init` asks `netd` for a node with
+//!   `net_listen`, one per item for the child's app once it is spawned, when a start fails
+//!   for want of one, and the one message that hands them over on the start handle
+//!   `net_listen` (phase 11 milestone 2, NET4).
 //! - **The identity:** [`spawn_identity`] says who a node's process is spawned as: its
 //!   supervisor's identity, or the fixed one its `identity` names (KuraFS 6J-6b).
 //! - **`Busy`:** [`BusyRetry`] paces the device manager's retries of a create call whose
@@ -47,6 +51,7 @@ extern crate std;
 
 pub mod boot;
 pub mod latch;
+pub mod net_listen;
 
 use alloc::string::String;
 use alloc::vec::Vec;

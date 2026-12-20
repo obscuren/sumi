@@ -19,6 +19,8 @@
 //!   [`UdpSocket::bind`] borrow it and send their `Socket` on it instead of on `/svc/net`, so
 //!   the socket may bind the grant's protocol and port outside loopback. `Bind` carries no
 //!   handle, and the grant stays the caller's for the next socket.
+//! - **A service's listen grants** come from its configuration (`net_listen`): `init` writes
+//!   them as one message on its start handle `net_listen`, which [`listen_grants`] reads.
 //! - **End of input.** A reader that meets end of input (or a writer `PeerClosed`) drains the
 //!   control channel without waiting and looks at the state: an `Error` is
 //!   [`NetError::Reset`], [`Refused`](NetError::Refused), [`TimedOut`](NetError::TimedOut) or
@@ -310,6 +312,64 @@ pub(crate) fn encode(
     let n = f(&mut buf)?;
     buf.truncate(n);
     Ok(buf)
+}
+
+/// The start handle on which a service with `net_listen` gets its listen grants from `init`
+/// (phase 11 milestone 2, Task 9; `sumi_supervise::net_listen`).
+pub const LISTEN_GRANTS_HANDLE: &str = "net_listen";
+
+/// The most listen grants a service gets (`sumi_config::NET_LISTEN_MAX`).
+pub const LISTEN_GRANTS_MAX: usize = 8;
+
+/// How many grants a message on the [`LISTEN_GRANTS_HANDLE`] channel carries, from its bytes and
+/// the number of handles that came with it. The message is one byte, the count, from 1 to
+/// [`LISTEN_GRANTS_MAX`], sent with exactly that many handles (`sumi_supervise::net_listen::
+/// encode_grants` writes it); anything else is [`NetError::Invalid`].
+pub fn decode_listen_grants(bytes: &[u8], handles: usize) -> Result<usize, NetError> {
+    match bytes {
+        &[n] if usize::from(n) == handles && (1..=LISTEN_GRANTS_MAX).contains(&handles) => {
+            Ok(handles)
+        }
+        _ => Err(NetError::Invalid),
+    }
+}
+
+/// A service's listen grants (spec §5.4, invariant NET4): reads the one message `init` writes
+/// on its start handle [`LISTEN_GRANTS_HANDLE`] (`start`, which this closes), waiting until
+/// `deadline_ns`, and returns the grant connections in the order its `net_listen` lists them.
+/// Each is a grant to pass to [`TcpListener::bind`] or [`UdpSocket::bind`].
+///
+/// `init` writes the message only after it spawned the service and `netd` answered (it needs
+/// the service's app), then closes its end. Its end closed with no message (no grants) is
+/// [`NetError::AccessDenied`]; a message that is not [`decode_listen_grants`]'s is
+/// [`NetError::Invalid`] (its handles closed); nothing by the deadline is
+/// [`NetError::Deadline`]. `init` kills a service whose grants it could not get, so in
+/// practice the call returns the grants or the deadline.
+pub fn listen_grants<K: Kernel>(
+    k: &K,
+    start: Handle,
+    deadline_ns: u64,
+) -> Result<Vec<Handle>, NetError> {
+    let result = loop {
+        match k.channel_read(start) {
+            Ok(m) => match decode_listen_grants(&m.bytes, m.handles.len()) {
+                Ok(_) => break Ok(m.handles),
+                Err(e) => {
+                    close_all(k, &m.handles);
+                    break Err(e);
+                }
+            },
+            Err(Error::ShouldWait) => {
+                if let Err(e) = k.wait_one(start, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns) {
+                    break Err(NetError::from_error(e));
+                }
+            }
+            Err(Error::PeerClosed) => break Err(NetError::AccessDenied),
+            Err(e) => break Err(NetError::from_error(e)),
+        }
+    };
+    k.close(start);
+    result
 }
 
 /// A connection to `netd`'s `/svc/net`: opens sockets and asks for the status.

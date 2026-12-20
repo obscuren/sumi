@@ -22,7 +22,7 @@
    - UDP peer set: the 64 most recent peers.
    - Frame pool: 64 slots of 2048 bytes (32 receive, 32 transmit).
    - Listen backlog: at most 32.
-5. **`net_listen` is for `init`'s direct children only, delivered as a start-up handle named `net_listen`.** `/admin/net` mints any grant for any app, takes `Configure` and lists every socket, so it is standing authority. Only `privd`'s view keeps it, and `init`'s, implicitly: `init`'s view holds everything. `sumi-config` gains a `check_keeps` rule that refuses any other keep, as it does for `/admin/kurafs`. `init` asks for the grant for the child it starts, after `job_create` (the grant needs the child's app id). This follows `storage`'s pattern, which is also `init`-only, so no supervisor gains new authority.
+5. **`net_listen` is for `init`'s direct children only, delivered as a start-up handle named `net_listen`.** `/admin/net` mints any grant for any app, takes `Configure` and lists every socket, so it is standing authority. Only `privd`'s view keeps it, and `init`'s, implicitly: `init`'s view holds everything. `sumi-config` gains a `check_keeps` rule that refuses any other keep, as it does for `/admin/kurafs`. `init` asks for the grants for the child it starts **after the spawn**: the grant needs the child's app id, which is the new job's id, and no system call gives a job's id from its handle, so `init` reads it with `process_info(job, pid)` once the child exists (coordinator's ruling, Task 9; the earlier "after `job_create`" could not be built). The child gets one start handle `net_listen`, a channel, on which `init` writes all its grants as one message before it watches the child's exit; a grant it cannot get within 10 s kills the child's job and fails the start. This follows `storage`'s pattern, which is also `init`-only, so no supervisor gains new authority.
 6. **Status for `net`/`ifconfig`** (milestone 4) is a `Status` request on a plain `/svc/net` connection: interfaces, addresses, lease, routes, DNS servers, counters. The every-app socket list needs `/admin/net` or a grant (§5.4).
 
 ## Global Constraints
@@ -311,11 +311,15 @@
 
 ### Task 9: `net_listen` for services
 
-**Files:** Modify `crates/sumi-config/src/{lib.rs, tests.rs}` (key `net_listen = tcp:N | udp:N`, several allowed, services whose parent is `init` only, as `storage` is; `check_keeps`: no view but `privd`'s keeps `/admin/net`), `user/sumi-rt/src/supervise.rs` (`init` opens `/admin/net` once, as it opens the storage node; for each child with `net_listen` it sends one `Grant` per port **after `job_create`**, since the grant needs the child's app id, and pushes the grant channels as `net_listen`, `net_listen:1`, …), `docs/invariants.md` (NET4's service half).
+**Files:** Modify `crates/sumi-config/src/{lib.rs, tests.rs}` (key `net_listen = tcp:N | udp:N`, several allowed (at most 8), services whose parent is `init` only, as `storage` is, and never in the rescue stage; `check_keeps`: no view but `privd`'s keeps `/admin/net`), `crates/sumi-supervise/src/net_listen.rs` (the requests, `after_grant`, the grants message), `user/sumi-rt/src/supervise.rs`, `crates/sumi-net/src/lib.rs` (`listen_grants`, the child's side), `docs/invariants.md` (NET4's service half).
+
+**The flow (after the spawn, and why).** The grant names the child's app, which is its new job's id; no system call gives a job's id from its handle, so it is readable only through `process_info(job, pid)` once the child is spawned. So `init` creates a channel before the spawn and passes one end as the start handle `net_listen` (exactly one, whatever the number of ports). After the spawn, and before it watches the child's exit, it reads the app, opens `/admin/net` once and keeps it (as the storage node, `Ctx::net_admin`; opened again once if `netd` restarted), sends one `Grant { Listen { proto, port }, app }` per item in config order, writes all the grant handles to its end as **one** message (one byte, the count, 1 to 8, with exactly that many handles: `encode_grants`/`decode_grants`) and closes its end. The child reads them with `sumi_net::listen_grants`. All of it waits at most `GRANT_WAIT_NS` = 10 s (as `STORAGE_WAIT_NS`) through `Ctx::wait`; a refused grant, a malformed reply, a gone `netd` or the bound running out kills the child's job, is logged, and counts as a failed start, so the restart policy applies. A restart is a new job and app with fresh grants.
 
 - [ ] **Step 1:** Failing tests:
   - sumi-config: `net_listen_parses`, `net_listen_only_below_init`, `admin_net_kept_only_by_privd`;
-  - supervise: the grant request is encoded exactly once per configured port.
+  - supervise: the grant request is encoded exactly once per configured port; the grants message round-trips (order, count, none and more than 8 refused); a refused or absent grant fails the start (`after_grant`); `sumi-net`'s side agrees;
+  - sumi-config: `rescue_stage_refuses_net_listen`;
+  - sumi-net: `listen_grants` reads the grants in order and errors on a closed channel with no message.
 - [ ] **Step 2:** Implement. `netcheck` in `user/testconf/login-system.conf` uses it (Task 10). **Full** tier.
 
 ### Task 10: The `netcheck` guest check (only after the owner clears a guest run)

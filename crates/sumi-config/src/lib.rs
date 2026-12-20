@@ -32,6 +32,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use sumi_abi::{JOB_KERNEL_BYTES_MIN, JobLimits, PRIORITY_MAX};
+/// A `net_listen` item's protocol: the one a listen grant carries (`sumi_proto::net::Grant`).
+pub use sumi_proto::net::Proto;
 
 pub mod console;
 pub mod session_view;
@@ -133,6 +135,18 @@ pub const DISK_HOLDER: &str = "kurafsd";
 pub const RAW_NET: &str = "/dev/net0";
 /// The one node whose view keeps [`RAW_NET`]: the network service.
 pub const NET_HOLDER: &str = "netd";
+/// `netd`'s administration node (phase 11 networking spec §5.4, invariant NET4): it mints
+/// listen and configure grants for any app, takes `Configure` and lists every socket, so it is
+/// standing authority. No view keeps it, or a path inside it, but [`NET_ADMIN_HOLDER`]'s, which
+/// keeps it exactly ([`Config::check`]); `/admin` and `/` are kept by nobody. `init`'s view
+/// holds it implicitly: `init` asks it for its `net_listen` children's grants.
+pub const NET_ADMIN_NODE: &str = "/admin/net";
+/// The one node whose view may keep [`NET_ADMIN_NODE`]: `privd`, which asks for people's
+/// grants (`net.listen`, `net.configure`).
+pub const NET_ADMIN_HOLDER: &str = "privd";
+/// The most ports one service's `net_listen` lists: each is a grant `netd` counts for the
+/// service's app (at most 16 per app) and a start handle of its own.
+pub const NET_LISTEN_MAX: usize = 8;
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
 pub const KEEP_MAX: usize = 64;
 /// The most words a service's `args` holds (consoles spec §11.2: its supervisor passes them
@@ -413,6 +427,7 @@ pub struct KeyLines {
     pub ns_optional: u32,
     pub identity: u32,
     pub raw_net: u32,
+    pub net_listen: u32,
 }
 
 /// Who a node's process acts as, when not as its supervisor (`identity`, KuraFS 6J-6b): one
@@ -527,6 +542,13 @@ pub struct Node {
     /// below the device, as `raw_disk` does for the disk. Only in a configuration without
     /// [`NET_HOLDER`] (the services boot's tests), and never on [`NET_HOLDER`] itself.
     pub raw_net: bool,
+    /// A service's `net_listen = tcp:N udp:M …` (phase 11 networking spec §5.4, NET4): the
+    /// protocols and ports it may listen on outside loopback, in the order written, at most
+    /// [`NET_LISTEN_MAX`], none twice. `init`'s direct children only, with an earlier node
+    /// publishing [`NET_ADMIN_NODE`], never in the rescue stage (see [`Config::check`]): `init`
+    /// asks `netd` for one listen grant per item once the child is spawned and hands them all
+    /// over on the one start handle `net_listen` (`sumi_supervise::net_listen`).
+    pub net_listen: Vec<(Proto, u16)>,
     /// How long its supervisor waits for it to stop when asked, in seconds (`stop_wait`,
     /// 1..=[`STOP_WAIT_MAX_S`]): [`DEFAULT_STOP_WAIT_S`] for a service or a driver; for a
     /// supervisor that does not say, one more than the sum of its children's, worked out by
@@ -613,10 +635,11 @@ enum Key {
     NsOptional,
     Identity,
     RawNet,
+    NetListen,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 22] = [
+    const ALL: [(&'static str, Key); 23] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -636,6 +659,7 @@ impl Key {
         ("storage", Key::Storage),
         ("raw_disk", Key::RawDisk),
         ("raw_net", Key::RawNet),
+        ("net_listen", Key::NetListen),
         ("stop_wait", Key::StopWait),
         ("ns_optional", Key::NsOptional),
         ("identity", Key::Identity),
@@ -649,13 +673,18 @@ impl Key {
     /// `program` (its `args` go to `supervisor`: the test argument `stop_after_ms`); only
     /// drivers `match`; drivers get an empty namespace and no grants (since KuraFS 6K-1 they
     /// take `args`: the export disk's `virtio-blk` takes `end-on-change`); only services
-    /// take `keep_reserve` and `storage`. A driver takes `parent` in the grammar only so that
-    /// `check_drivers` can name the line.
+    /// take `keep_reserve`, `storage` and `net_listen`. A driver takes `parent` in the grammar
+    /// only so that `check_drivers` can name the line.
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
             (
-                Key::Desktop | Key::KeepReserve | Key::Storage | Key::NsOptional | Key::Identity,
+                Key::Desktop
+                | Key::KeepReserve
+                | Key::Storage
+                | Key::NsOptional
+                | Key::Identity
+                | Key::NetListen,
                 k,
             ) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
@@ -926,6 +955,37 @@ fn publish(kind: Kind, value: &str) -> Result<Vec<(String, String)>, String> {
     Ok(pairs)
 }
 
+/// A `net_listen` value: `tcp:N` and `udp:N` items, N a decimal port from 1 to 65535, in
+/// order; at most [`NET_LISTEN_MAX`], and no item twice.
+fn net_listen(value: &str) -> Result<Vec<(Proto, u16)>, String> {
+    let mut items: Vec<(Proto, u16)> = Vec::new();
+    for item in value.split_whitespace() {
+        let bad = || format!("bad net_listen item \"{item}\" (tcp:PORT or udp:PORT, 1-65535)");
+        let (proto, port) = item.split_once(':').ok_or_else(bad)?;
+        let proto = match proto {
+            "tcp" => Proto::Tcp,
+            "udp" => Proto::Udp,
+            _ => return Err(bad()),
+        };
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(bad)?;
+        if items.contains(&(proto, port)) {
+            return Err(format!("net_listen lists {item} twice"));
+        }
+        items.push((proto, port));
+    }
+    if items.len() > NET_LISTEN_MAX {
+        return Err(format!("net_listen lists at most {NET_LISTEN_MAX} ports"));
+    }
+    Ok(items)
+}
+
 /// Sets `key` on `node` from `value`; the reason on a bad value.
 fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> {
     let lines = &mut node.key_lines;
@@ -1045,6 +1105,10 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
                 _ => return Err(format!("bad raw_net \"{value}\" (yes or no)")),
             };
             lines.raw_net = line;
+        }
+        Key::NetListen => {
+            node.net_listen = net_listen(value)?;
+            lines.net_listen = line;
         }
     }
     Ok(())
@@ -1670,6 +1734,9 @@ impl Config {
     ///   the same for [`EXPORT_DISK`], which only the rescue stage's [`DISK_HOLDER`] keeps
     ///   (KuraFS 6K-1).
     /// - the same for [`RAW_NET`], [`NET_HOLDER`] and `raw_net` (NET1), checked after the disk;
+    /// - no view keeps [`NET_ADMIN_NODE`] or a path inside it but [`NET_ADMIN_HOLDER`]'s, which
+    ///   keeps it exactly (NET4); `net_listen` only for `init`'s direct children, with an
+    ///   earlier node publishing [`NET_ADMIN_NODE`], and never in the rescue stage;
     /// - no node publishes at, inside or above [`POWER_NODE`] (`init` binds it), and no view
     ///   keeps it, a path inside it or one above it (`/admin`, `/`) but [`POWER_NODE_HOLDER`]'s,
     ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or
@@ -1822,6 +1889,7 @@ impl Config {
             check_raw_disk(node, disk_holder, rescue)?;
             check_raw_net(node, net_holder)?;
             check_storage(node, &parent, earlier)?;
+            check_net_listen(node, &parent, earlier, rescue)?;
             let (scope_owner, scope) = match parent {
                 Parent::Root => (ROOT, Some(root_scope)),
                 Parent::Supervisor(p) => (p.name.as_str(), p.bind.as_deref()),
@@ -2194,6 +2262,44 @@ fn check_storage(node: &Node, parent: &Parent<'_>, earlier: &[Node]) -> Result<(
     Ok(())
 }
 
+/// A node's `net_listen` (phase 11 milestone 2, decision 5): never in the rescue stage
+/// (`rescue`), which starts no listening service as it opens no service's own storage; only
+/// below `init`, which alone reaches [`NET_ADMIN_NODE`] to ask for the grants; and with an
+/// earlier node that publishes that node.
+fn check_net_listen(
+    node: &Node,
+    parent: &Parent<'_>,
+    earlier: &[Node],
+    rescue: bool,
+) -> Result<(), ConfigError> {
+    if node.net_listen.is_empty() {
+        return Ok(());
+    }
+    let line = node.at(node.key_lines.net_listen);
+    if rescue {
+        return error(
+            line,
+            "the rescue stage starts no listening service (net_listen)".to_string(),
+        );
+    }
+    if let Parent::Supervisor(_) = parent {
+        return error(
+            line,
+            format!("net_listen is only for {ROOT}'s direct children"),
+        );
+    }
+    if !earlier
+        .iter()
+        .any(|n| n.publish.iter().any(|(_, path)| path == NET_ADMIN_NODE))
+    {
+        return error(
+            line,
+            format!("net_listen needs an earlier node that publishes {NET_ADMIN_NODE}"),
+        );
+    }
+    Ok(())
+}
+
 /// The raw disks (R81, R85; KuraFS 6K-1): `raw_disk` only in a configuration without
 /// [`DISK_HOLDER`] (`disk_holder`) and not on it; then no keep of [`RAW_DISK`] or
 /// [`EXPORT_DISK`], below either, or above either (`/dev`, `/`), but [`DISK_HOLDER`]'s keep of
@@ -2320,6 +2426,18 @@ fn check_keeps(node: &Node, parent: &Parent<'_>, all: &[Node]) -> Result<(), Con
             && (node.name != "privd" || *k != "/admin/kurafs")
         {
             return error(line, "only privd may keep /admin/kurafs".to_string());
+        }
+        // `netd`'s administration node (NET4): `privd`'s view alone keeps it, as itself.
+        if (inside(NET_ADMIN_NODE, k) || inside(k, NET_ADMIN_NODE))
+            && (node.name != NET_ADMIN_HOLDER || *k != NET_ADMIN_NODE)
+        {
+            return error(
+                line,
+                format!(
+                    "ns path \"{k}\" holds or lies in {NET_ADMIN_NODE}, which only \
+                     {NET_ADMIN_HOLDER}'s view keeps"
+                ),
+            );
         }
         // The setup node (KuraFS 6M-3b): `logind`'s view alone keeps it, as itself; no view
         // keeps a path above it (`/admin/accounts` whole), which would hold it.

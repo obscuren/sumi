@@ -842,6 +842,7 @@ version = "0.1.0"
 dependencies = [
  "sumi-abi",
  "sumi-config",
+ "sumi-net",
  "sumi-proto",
  "sumi-rescue",
 ]

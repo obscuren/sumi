@@ -2243,8 +2243,30 @@ grant, or on loopback, takes any sender, and that is decided by
 and never ends the socket. A packet arriving on `net0` from a loopback
 address (127/8) is a forged loopback peer and is dropped before smoltcp
 sees it, whatever its protocol, so a peer on the wire never passes as a
-loopback peer a socket has sent to. Services' listen grants (from their
-configuration) come with milestone 2 Task 9.
+loopback peer a socket has sent to. Services get listen grants only from
+their configuration, through `init`: a `[service]` with `net_listen =
+tcp:N udp:M …` (in one key, at most 8 items, ports 1 to 65535, none
+twice) must be a direct child of `init` (a service below a supervisor is
+refused at that line) with an earlier node publishing `/admin/net`, and
+`init` alone asks `netd` for those grants, one per item for the child's
+app. The rescue stage takes no `net_listen`. A grant names the child's
+app, its new job's id, which only `process_info(job, pid)` tells once the
+child is spawned, so the child gets exactly one start handle, `net_listen`,
+a channel: after the spawn and before its exit is watched, `init` reads
+the app, asks `netd` on its kept `/admin/net` connection for one `Grant {
+Listen { proto, port }, app }` per item in config order, writes every
+grant on its end as one message (one byte, the count, 1 to 8, with exactly
+that many handles) and closes it; the child reads them with
+`sumi_net::listen_grants`. All of it waits at most 10 s
+(`GRANT_WAIT_NS`). A refused grant, a malformed reply, a `netd` gone after
+one reopen of the kept connection, or the bound running out kills the
+child's job and fails the start (logged, then the restart policy), so a
+listening service never runs without its ports. A restart is a new job
+and app with fresh grants; the old grant connections die with the old
+job's handles. `/admin/net` mints any grant for any app, so it is
+standing authority: no view keeps it, or a path inside it, but `privd`'s, which keeps it exactly, and `/admin` and `/` are kept by
+nobody (`sumi-config` refuses the configuration otherwise); `init`'s view
+holds it only implicitly, as it holds everything.
 
 *Where* — `may_bind` and `Senders` in `user-std/netd/src/access.rs`,
 `Table::open` and `Table::bind` in `user-std/netd/src/sockets.rs`,
@@ -2254,7 +2276,12 @@ configuration) come with milestone 2 Task 9.
 `forged_loopback` in `user-std/netd/src/device.rs`; `Wanted::NetListen`
 and `net_grant` in `user-std/privd/src/lib.rs`, `grant_net` in
 `user-std/privd/src/program.rs`; `TcpListener::bind` and
-`UdpSocket::bind` in `crates/sumi-net/src/socket.rs`.
+`UdpSocket::bind` in `crates/sumi-net/src/socket.rs`; the `net_listen` key,
+`check_net_listen` and `check_keeps` in `crates/sumi-config/src/lib.rs`;
+`grant_requests`, `after_grant`, `encode_grants` and `decode_grants` in
+`crates/sumi-supervise/src/net_listen.rs`; `give_grants` and `ask_grants`
+in `user/sumi-rt/src/supervise.rs`; `listen_grants` in
+`crates/sumi-net/src/lib.rs`.
 *Checked by* — `bind_needs_a_grant_outside_loopback`,
 `grant_is_for_one_action_and_app`, `grant_is_reused_after_its_socket_closes`,
 `listener_outlives_its_grant`,
@@ -2264,7 +2291,15 @@ and `net_grant` in `user-std/privd/src/lib.rs`, `grant_net` in
 `forged_loopback_source_on_net0_is_dropped` (netd);
 `net_actions_parse_and_word`, `bad_net_targets_are_refused` (privd);
 `bind_hands_over_the_grant`, `refused_bind_leaves_the_grant_open`
-(sumi-net).
+(sumi-net); `net_listen_parses`, `net_listen_only_below_init`,
+`admin_net_kept_only_by_privd`, `rescue_stage_refuses_net_listen`
+(sumi-config); `one_grant_request_per_port_in_order`,
+`a_grant_reply_is_ok_with_one_handle_only`,
+`a_refused_or_absent_grant_fails_the_start`, `grants_message_round_trips`,
+`the_child_side_agrees` (sumi-supervise);
+`listen_grants_reads_the_grants_in_order`,
+`listen_grants_without_a_message_is_an_error` (sumi-net). `init`'s calls
+themselves are not host-tested.
 *Status* — **tested** on the host; the guest check (milestone 2 Task 10)
 exercises a listen grant.
 

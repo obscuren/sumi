@@ -673,6 +673,7 @@ fn main() -> i64 {
         elf: Some(&elf),
         private: Some(&private),
         storage: Cell::new(None),
+        net_admin: Cell::new(None),
         wait: Some(&wait),
     };
     // The nodes the rescue stage replaces wait for the boot decision (6J-5).
