@@ -261,6 +261,9 @@ struct Display {
     seat_seq: u64,
     /// Where a presented buffer's rows are read to.
     scratch: Vec<u32>,
+    /// The backdrop of the dialogs up on F6: the desktop's frame when the first went up,
+    /// copied once (phase 9.11 K1d, [`Display::backdrop`]).
+    frozen: dispd::dialog::Frozen,
     /// The admin boxes asked for and not answered: their prompt connection and request's
     /// `txid`, by the id the state knows them by; the last id given.
     prompts: BTreeMap<u64, (u64, u32)>,
@@ -422,10 +425,12 @@ impl Display {
     }
 
     /// Fills the screen area with the terminal background, or, while a dialog is up on F6,
-    /// paints the desktop's last frame and the rim there ([`Display::backdrop`]).
+    /// paints the frozen copy of the desktop's frame from when the first dialog went up, and
+    /// the rim, there ([`Display::backdrop`]).
     fn clear(&mut self) {
         self.output.full();
-        // Phase 9.11 K1 (decision 3): on F6 a dialog comes over the desktop's last frame.
+        // Phase 9.11 K1 (decision 3, K1d): on F6 a dialog comes over the desktop's frame as it
+        // was when the first dialog went up.
         if self.state.front() == dispd::state::DESKTOP && self.state.rimmed() {
             self.backdrop();
             return;
@@ -636,6 +641,7 @@ impl Display {
             }
         }
         self.draw_review();
+        self.release_backdrop();
         self.state.replacement_painted();
         if self.outbox.owes() && !self.resend_armed {
             let armed = timer_set(self.resend, deadline_after(RESEND_NS))
@@ -1137,6 +1143,7 @@ fn run() -> u8 {
         phase: None,
         seat_seq: 0,
         scratch: Vec::new(),
+        frozen: Default::default(),
         prompts: BTreeMap::new(),
         prompt_seq: 0,
         review: None,

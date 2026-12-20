@@ -503,9 +503,11 @@ fn admin_box_rejects_shortcuts_without_releasing_the_next_key() {
 }
 
 /// Phase 9.11 K1 (decision 3, A7, D7j): on F6 the box is repainted whole over the desktop's
-/// last frame (a `Clear` before the row and the box), inside the rim; compositor input and
+/// frame (a `Clear` before the row and the box), inside the rim; compositor input and
 /// presentation stay blocked; keys type into the box, the mouse does nothing to it and
-/// reaches no one; the mark stays `■ admin`. When it closes, the rim goes.
+/// reaches no one; the mark stays `■ admin`. When it closes, the rim goes. K1d: the dialog is
+/// up on F6 (its frozen backdrop kept) from the first box to the last one's close, also
+/// while a console is in front.
 #[test]
 fn f6_box_over_the_last_frame_takes_keys_only() {
     let mut s = attached(false);
@@ -513,7 +515,7 @@ fn f6_box_over_the_last_frame_takes_keys_only() {
     s.switch(6, 1);
     s.sent_state();
     s.take();
-    assert!(!s.rimmed());
+    assert!(!s.rimmed() && !s.desktop_dialog());
     assert_eq!(s.prompt(7, &[0; 16], asked("restart the driver i8042")), OK);
     let a = s.take();
     let clear = a
@@ -525,7 +527,7 @@ fn f6_box_over_the_last_frame_takes_keys_only() {
         clear < a.len() - 2,
         "the backdrop first, then the row and the box"
     );
-    assert!(s.rimmed());
+    assert!(s.rimmed() && s.desktop_dialog());
     assert_eq!(s.mark(6), Mark::Admin);
     let state = s.pending_state().unwrap();
     assert!(!state.enabled, "presentation blocked");
@@ -562,10 +564,18 @@ fn f6_box_over_the_last_frame_takes_keys_only() {
     let a = s.take();
     assert_eq!(answers(&a), [(7, None)]);
     assert!(a.contains(&Action::Clear) && box_last(&a, 6), "{a:?}");
-    assert!(s.rimmed());
+    assert!(s.rimmed() && s.desktop_dialog());
     s.input(&key(ESCAPE, 0));
     s.input(&key(ESCAPE, 1));
     assert_eq!(answers(&s.take()), [(8, None)]);
-    assert!(!s.rimmed());
+    assert!(!s.rimmed() && !s.desktop_dialog());
     assert!(s.pending_state().unwrap().enabled);
+    s.sent_state();
+    // A box on F6 with a console in front: no rim there, but the dialog is still up on F6.
+    assert_eq!(s.prompt(9, &[0; 16], asked("list every process")), OK);
+    s.take();
+    s.switch(1, 5);
+    s.take();
+    assert_eq!(s.front(), 1);
+    assert!(!s.rimmed() && s.desktop_dialog());
 }

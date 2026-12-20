@@ -5,8 +5,9 @@
 //! desktop window's frame with its heading in the title bar, labels in Plex Sans and what the
 //! request names in Mono (decision 10). Lines are counted in the Mono cells they were checked
 //! in, so nothing the request names is cut. It keeps its own "■ app permissions" mark and its
-//! pointer answers inside it; the program draws the rim and the desktop's last frame
-//! behind it (`State::rimmed`).
+//! pointer answers inside it; the program draws the rim and, behind it, the frozen copy of
+//! the desktop's frame from when the first dialog went up (`State::rimmed`,
+//! [`crate::dialog::Frozen`], phase 9.11 K1d).
 use super::*;
 use crate::paint::{Align, MONO, Page, UI, rgb};
 use sumi_proto::window::watch::{CAPTURE, ReviewWatch, Watch};
@@ -368,11 +369,11 @@ impl State {
         self.out.push(Action::Row);
         Ok(())
     }
-    /// The program painted the backdrop of the protected screen (the desktop's last frame
-    /// and the rim, [`crate::dialog::backdrop`]) over whatever was there: the sheet must be
-    /// painted again, even if nothing in it changed. The backdrop can be painted twice for one
-    /// review (after the GPU's blank and again for the review's queued `Clear`), and without
-    /// this the second one left only the rim on the screen.
+    /// The program painted the backdrop of the protected screen (the frozen copy of the
+    /// desktop's frame and the rim, [`crate::dialog::Frozen`]) over whatever was there: the
+    /// sheet must be painted again, even if nothing in it changed. The backdrop can be painted
+    /// twice for one review (after the GPU's blank and again for the review's queued `Clear`),
+    /// and without this the second one left only the rim on the screen.
     pub fn backdrop_painted(&mut self) {
         if let Some(c) = self.consent.as_mut() {
             c.dirty = true;

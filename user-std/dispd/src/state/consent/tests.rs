@@ -665,7 +665,7 @@ fn the_sheet_is_a_framed_dialog() {
 /// review's queued `Clear` is carried out, so `dispd` paints the backdrop and the sheet, and
 /// then the backdrop again for the `Clear`. Every backdrop paint owes the sheet a repaint
 /// (`backdrop_painted`), so the sheet's frame is on the screen after the last one: its
-/// outline, title bar and seal, and its buttons, over the desktop's last frame inside the rim.
+/// outline, title bar and seal, and its buttons, over the frozen backdrop inside the rim.
 #[test]
 fn the_sheet_survives_a_second_backdrop() {
     use sumi_style::{DESK, FACE, OUTLINE, SEAL, TITLE_ACTIVE};
@@ -680,13 +680,12 @@ fn the_sheet_survives_a_second_backdrop() {
     let mut s = start();
     s.review(review(), cache.cell_size()).unwrap();
     assert!(s.take().contains(&Action::Clear));
-    assert!(s.rimmed());
+    assert!(s.rimmed() && s.desktop_dialog());
     let mut fb = vec![0u32; (w * h) as usize];
     let mut text = Text::default();
-    let mut scratch = Vec::new();
-    let mut paint_backdrop = |s: &mut State, fb: &mut [u32]| {
-        let none = |_: u64, _: &mut [u8]| -> Result<(), ()> { Err(()) };
-        crate::dialog::backdrop(fb, w as usize, format, (w, h), None, &mut scratch, none);
+    let frozen = crate::dialog::Frozen::default();
+    let paint_backdrop = |s: &mut State, fb: &mut [u32]| {
+        frozen.paint(fb, w as usize, format, (w, h));
         crate::dialog::rim(fb, w as usize, format, w, h, 0..h);
         s.backdrop_painted();
     };

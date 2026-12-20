@@ -220,6 +220,7 @@ pub(crate) fn check_machine(
     let dropped = dir.join("dropped.ppm");
     let drag = shot("drag");
     let admin = shot("admin");
+    let admin_ppm = dir.join("admin.ppm");
     let listing = shot("shell-apps");
     let resumed = shot("resumed");
     let before_menu = dir.join("before-lock-menu.ppm");
@@ -637,6 +638,8 @@ pub(crate) fn check_machine(
         },
         Pause(280),
         Monitor(&admin),
+        // Phase 9.11 K1d: the desktop's windows must show behind the box (`check_backdrop`).
+        snapshot(&admin_ppm),
     ]);
     steps.extend(challenge_prompt(
         pass,
@@ -862,6 +865,11 @@ pub(crate) fn check_machine(
     if at(26, 21) != [184, 67, 46] || at(81, 7) != [38, 38, 36] {
         return Err("no live desktop panel".into());
     }
+    check_backdrop(
+        &std::fs::read(&admin_ppm).map_err(|e| e.to_string())?,
+        (w as u32, h as u32),
+    )
+    .map_err(|e| format!("admin box: {e}"))?;
     let next = std::fs::read(dir.join("clean.ppm")).map_err(|e| e.to_string())?;
     let (nw, nh, np) = qemu::ppm(&next)?;
     if (nw, nh) != (w, h)

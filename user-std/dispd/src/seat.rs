@@ -14,10 +14,12 @@ struct Loan {
 #[derive(Default)]
 pub struct Presentation {
     pub pointer: Option<crate::pointer::Plane>,
-    /// The slot of the last frame presented, by copy or by direct scanout: the desktop's
-    /// last frame, which `dispd` reads as the backdrop of its F6 dialogs
-    /// ([`crate::dialog::backdrop`]; phase 9.11 K1, decision 3). The slot is the
-    /// compositor's again once presented, so a later read shows whatever it holds then.
+    /// The slot of the last frame put on screen, by copy or by direct scanout (a direct frame
+    /// the driver presented counts even if it was no longer current: it was scanned out):
+    /// the desktop's last frame, from which `dispd` takes its frozen copy, once, when a
+    /// dialog first goes up on F6 ([`crate::dialog::Frozen`]; phase 9.11 K1, decision 3,
+    /// and K1d). The slot is the compositor's again once presented, so it is read only then,
+    /// never again for that dialog.
     pub shown: Option<u8>,
     last: u64,
     // At most one active copy and one queued image. A slot stays busy
@@ -79,8 +81,22 @@ impl Presentation {
         ready: u64,
         now: u64,
     ) -> Result<(), Status> {
+        self.retire_scanned(frame, shown, shown, ready, now)
+    }
+
+    /// As [`Self::retire_direct`], `shown` being presented and current, as the compositor is
+    /// told, and `scanned` whether the driver presented it, current or not: then it is the
+    /// frame on screen ([`Self::shown`]; phase 9.11 K1d).
+    pub fn retire_scanned(
+        &mut self,
+        frame: crate::scanout::Frame,
+        shown: bool,
+        scanned: bool,
+        ready: u64,
+        now: u64,
+    ) -> Result<(), Status> {
         self.check_direct(frame)?;
-        self.finish_direct(frame, shown, ready, now);
+        self.finish_direct(frame, shown, scanned, ready, now);
         Ok(())
     }
 
@@ -98,7 +114,7 @@ impl Presentation {
             .as_mut()
             .ok_or(BAD_MESSAGE)?
             .finish_post(frame, ready, now)?;
-        self.finish_direct(frame, true, ready, now);
+        self.finish_direct(frame, true, true, ready, now);
         Ok(p)
     }
 
@@ -113,7 +129,14 @@ impl Presentation {
         Ok(())
     }
 
-    fn finish_direct(&mut self, frame: crate::scanout::Frame, shown: bool, ready: u64, now: u64) {
+    fn finish_direct(
+        &mut self,
+        frame: crate::scanout::Frame,
+        shown: bool,
+        scanned: bool,
+        ready: u64,
+        now: u64,
+    ) {
         self.work = None;
         self.owed = Some(SeatShown {
             submission: frame.submission,
@@ -122,7 +145,9 @@ impl Presentation {
         });
         self.finished(now);
         self.direct_done = shown;
-        if shown {
+        // Phase 9.11 K1d: a frame the driver presented after a dialog revoked the seat is
+        // still the picture on screen until the private image replaces it.
+        if shown || scanned {
             self.shown = Some(frame.slot);
         }
         if shown && let Some(plane) = &mut self.pointer {
@@ -485,9 +510,9 @@ impl Presentation {
         if current {
             // In copy mode only the damage was copied, so this assumes the compositor keeps
             // each slot whole (as `windowd` does, repairing a slot from its own history):
-            // the slot then holds the complete frame the backdrop re-reads. A compositor
-            // drawing only damage into a slot would give a backdrop with stale areas
-            // (cosmetic; A7, D7j).
+            // the slot then holds the complete frame the dialog backdrop's frozen copy is
+            // taken from. A compositor drawing only damage into a slot would give a backdrop
+            // with stale areas (A7, D7j).
             self.shown = Some(self.slot() as u8);
         }
         self.completed = self.work.take().filter(|_| current).map(|w| w.damage);
@@ -601,16 +626,23 @@ mod tests {
         };
         assert!(step(&mut q, &covered));
         assert_eq!(q.shown, Some(1));
-        // Direct scanout: a shown frame's slot, not one that was not shown.
-        for (shown, expect) in [(true, Some(0)), (false, Some(1))] {
+        // Direct scanout: a shown frame's slot, not one that was not shown. A frame the
+        // driver presented after the seat was revoked (a dialog went up) was scanned out:
+        // it is the frame on screen, though the compositor is told it was not presented.
+        for (shown, scanned, expect) in [
+            (true, true, Some(0)),
+            (false, false, Some(1)),
+            (false, true, Some(0)),
+        ] {
             let mut d = Presentation {
                 shown: Some(1),
                 ..Default::default()
             };
             d.enqueue(submit(3, 0), 7, 4, 3, 1).unwrap();
             let (f, _) = d.direct(&state).unwrap();
-            d.retire_direct(f, shown, 1, 2).unwrap();
+            d.retire_scanned(f, shown, scanned, 1, 2).unwrap();
             assert_eq!(d.shown, expect);
+            assert_eq!(d.owed.as_ref().unwrap().presented, shown);
         }
     }
     #[test]

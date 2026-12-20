@@ -599,16 +599,9 @@ fn dialog_captures() {
             }
             assert!(s.rimmed());
             let mut fb = vec![0; (w * h) as usize];
-            let mut scratch = Vec::new();
-            assert!(crate::dialog::backdrop(
-                &mut fb,
-                w as usize,
-                XRGB,
-                (w, h),
-                Some((w, h)),
-                &mut scratch,
-                read
-            ));
+            let mut frozen = crate::dialog::Frozen::default();
+            assert_eq!(frozen.take(Some((w, h)), read), crate::dialog::Taken::Frame);
+            assert!(frozen.paint(&mut fb, w as usize, XRGB, (w, h)));
             crate::dialog::rim(&mut fb, w as usize, XRGB, w, h, 0..h);
             let clock = "jeff · Sat 6 Dec · 14:02";
             let row = crate::status::row(&s, "sumi", clock);

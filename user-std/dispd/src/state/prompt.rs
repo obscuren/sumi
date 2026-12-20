@@ -259,8 +259,9 @@ impl State {
         // Keys held for the screen are released there: what follows is the box's.
         self.release_held(n, self.last_ns);
         if n == self.front {
-            // Phase 9.11 K1 (decision 3): on F6 the box comes over the desktop's last frame,
-            // repainted whole (the next box may be another size), inside the rim.
+            // Phase 9.11 K1 (decision 3, K1d): on F6 the box comes over the frozen copy of the
+            // desktop's frame from when the first dialog went up, repainted whole (the next box
+            // may be another size), inside the rim.
             if n == super::DESKTOP {
                 self.out.push(Action::Clear);
             } else if !first {
@@ -275,10 +276,18 @@ impl State {
 
     /// Whether one of `dispd`'s dialogs holds the screen in front: an admin box there, or the
     /// consent sheet on F6. While one does, a red rim runs around the whole output (phase 9.11
-    /// K1, decision 3, [`crate::dialog::rim`]); on F6 the dialog's backdrop is the desktop's
-    /// last frame ([`crate::dialog::backdrop`]), not the terminal background.
+    /// K1, decision 3, [`crate::dialog::rim`]); on F6 the dialog's backdrop is a frozen copy
+    /// of the desktop's frame from when the first dialog went up ([`crate::dialog::Frozen`],
+    /// K1d), not the terminal background.
     pub fn rimmed(&self) -> bool {
         self.boxed(self.front) || (self.front == super::DESKTOP && self.reviewing())
+    }
+
+    /// Whether one of `dispd`'s dialogs is up on F6, in front or not: an admin box there
+    /// (shown or waiting) or the consent sheet. While it is, the frozen backdrop is kept
+    /// (phase 9.11 K1d, [`crate::dialog::Frozen`]).
+    pub fn desktop_dialog(&self) -> bool {
+        self.boxed(super::DESKTOP) || self.reviewing()
     }
 
     /// A press (or Backspace's repeat) for the box in front.
