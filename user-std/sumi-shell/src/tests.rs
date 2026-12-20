@@ -27,10 +27,7 @@ fn command_entry_is_explicit_and_never_uses_an_application_label() {
     l.reset();
     assert_eq!(l.selection(4), Some(Message::Open(4, 43)));
     let mut b = model(1);
-    assert_ne!(
-        Menu::open(&b, Target::Start).unwrap().choose(&b),
-        Some(Action::Terminal)
-    );
+    assert!(Menu::open(&b, Target::Start).is_none());
     b.terminal = true;
     let second = |b: &Bar| {
         let mut menu = Menu::open(b, Target::Start).unwrap();
@@ -83,11 +80,12 @@ fn full_title_is_readable_without_changing_the_action_or_popup_bounds() {
     assert!(m.headings.len() > 1);
     assert_eq!(m.headings.concat(), name);
     assert!(m.headings.iter().all(|s| !s.starts_with('\u{301}')));
-    m.click(&bar, 220, 10, true);
-    m.click(&bar, 199, 10, false);
+    assert!(Menu::HEADING.x + Menu::HEADING.w as i32 <= Menu::ARROWS[0].x);
+    m.click(&bar, 249, 10, true);
+    m.click(&bar, 225, 10, false);
     assert_eq!(m.page, 0);
-    m.click(&bar, 220, 10, true);
-    m.click(&bar, 220, 10, false);
+    m.click(&bar, 249, 10, true);
+    m.click(&bar, 249, 10, false);
     assert_eq!(m.page, 1);
     m.turn(-1);
     assert_eq!(m.page, 0);
@@ -127,17 +125,23 @@ fn menus_only_act_on_live_windows_and_matching_clicks() {
     assert!(Menu::open(&bar, Target::Window(3)).is_none());
 }
 #[test]
-fn start_menu_supports_empty_desktops_and_bounded_scrolling() {
+fn start_menu_fits_all_pins_and_rejects_stale_choices() {
     for n in [0, 8] {
-        let bar = model(n);
+        let mut bar = model(n);
+        bar.terminal = true;
+        bar.launcher_relay = true;
+        bar.pins = (1, vec!["Editor".to_string(); 24]);
         let mut m = Menu::open(&bar, Target::Start).unwrap();
-        assert_eq!(m.choose(&bar), Some(bar.manage(0, SWITCH, 1)));
-        assert!(m.height() * Menu::WIDTH <= 64 * 1024);
+        assert_eq!(m.choose(&bar), Some(Action::Terminal));
+        assert!(m.height() * Menu::WIDTH <= 65536);
+        m.step(1);
+        assert_eq!(m.choose(&bar), Some(Action::Favourite(1, 0, false)));
+        bar.pins.0 = 2;
+        assert_eq!(m.choose(&bar), None);
         m.step(-1);
-        assert!(m.selected >= m.offset && m.selected < m.offset + Menu::ROWS);
-        if n > 0 {
-            assert_eq!(m.choose(&bar), Some(bar.manage(8, ACTIVATE, 0)));
-        }
+        m.step(-1);
+        assert!(m.selected >= m.offset && m.selected < m.visible_end());
+        assert_eq!(m.choose(&bar), Some(Action::Power));
         let mut pixels = vec![0; (m.height() * Menu::WIDTH) as usize];
         m.paint(&mut pixels, &mut Default::default(), &Default::default())
             .unwrap();
@@ -470,11 +474,11 @@ fn tray_confirmation_covers_other_icons_until_dismissed() {
     let mut t = Tray::default();
     t.replace(vec![(1, item.clone()), (2, item)]);
     t.presented(t.revision());
-    t.motion(6, 7);
+    t.motion(110, 7);
     t.button(2, true);
     t.button(2, false);
     t.presented(t.revision());
-    t.motion(34, 7);
+    t.motion(138, 7);
     t.button(1, true);
     assert_eq!(t.button(1, false), None);
     assert_eq!(t.confirm, None);
@@ -670,4 +674,175 @@ fn same_named_bundle_and_command_require_an_explicit_choice() {
         l.selection(3),
         Some(Message::Terminal(3, Some("/bin/edit".into())))
     );
+}
+#[test]
+fn start_menu_is_grouped_and_never_uses_workspace_or_window_rows() {
+    let mut bar = model(8);
+    bar.launcher_relay = true;
+    bar.terminal = true;
+    let mut m = Menu::open(&bar, Target::Start).unwrap();
+    assert_eq!(
+        m.rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+        [
+            "Terminal",
+            "",
+            "Launch…",
+            "",
+            "Lock",
+            "Log out",
+            "Shut down…"
+        ]
+    );
+    m.step(1);
+    assert_eq!(m.selected, 2);
+    assert_eq!(m.choose(&bar), Some(Action::Launch));
+    m.step(-1);
+    assert_eq!(m.selected, 0);
+    assert!(m.click(&bar, 40, 30, true).is_none());
+    assert!(m.click(&bar, 40, 30, false).is_none());
+}
+#[test]
+fn editor_default_uses_system_installation_only_and_respects_unpin() {
+    use sumi_exchange::program::Program;
+    let editor = |id, home| Program {
+        id,
+        home,
+        available: true,
+        title: "Sumi Edit".into(),
+        bundle: "org.sumi.edit".into(),
+        directory: "Edit.app".into(),
+        problem: String::new(),
+    };
+    let mut launcher = Launcher::default();
+    launcher.refresh(vec![editor(1, true), editor(2, false)]);
+    assert_eq!(launcher.favourites(), [(2, "Sumi Edit".into())]);
+    launcher.unpin(2);
+    launcher.refresh(vec![editor(1, true), editor(2, false)]);
+    assert!(launcher.favourites().is_empty());
+}
+#[test]
+fn bar_reserves_only_the_presented_tray() {
+    let mut bar = model(3);
+    assert_eq!(bar.layout(1280).tray.w, 0);
+    bar.tray_width = 56;
+    let layout = bar.layout(1280);
+    assert_eq!(layout.tray.w, 56);
+    assert_eq!(layout.tray.x + 56 + 4, layout.clock.x);
+}
+#[test]
+fn power_dialog_keeps_the_child_lease_and_clears_a_pending_press() {
+    use sumi_exchange::program::SessionAction::*;
+    let mut bar = model(3);
+    bar.terminal = true;
+    let mut m = Menu::open(&bar, Target::Start).unwrap();
+    let height = m.height();
+    m.step(-1);
+    assert_eq!(m.choose(&bar), Some(Action::Power));
+    m.click(&bar, 42, 38, true);
+    m.dialog(
+        "Shut down…".into(),
+        vec![
+            ("Shut down".into(), Action::Session(Shutdown)),
+            ("Restart".into(), Action::Session(Restart)),
+            ("Cancel".into(), Action::Redraw),
+        ],
+    );
+    assert_eq!(height, m.height());
+    assert_eq!(m.click(&bar, 42, 38, false), None);
+    assert_eq!(m.choose(&bar), Some(Action::Session(Shutdown)));
+    m.step(1);
+    assert_eq!(m.choose(&bar), Some(Action::Session(Restart)));
+    m.step(1);
+    assert_eq!(m.choose(&bar), Some(Action::Redraw));
+}
+#[test]
+fn confirmation_actions_have_a_title_seal_and_only_the_raised_buttons_are_live() {
+    let mut bar = model(3);
+    bar.terminal = true;
+    bar.launcher_relay = true;
+    bar.pins = (1, vec!["Editor".into()]);
+    let mut m = Menu::open(&bar, Target::Start).unwrap();
+    m.dialog(
+        "Editor".into(),
+        vec![
+            (
+                "Remove from Sumi menu".into(),
+                Action::Favourite(1, 0, true),
+            ),
+            ("Cancel".into(), Action::Redraw),
+        ],
+    );
+    let mut pixels = vec![0; (m.height() * Menu::WIDTH) as usize];
+    m.paint(&mut pixels, &mut Default::default(), &Default::default())
+        .unwrap();
+    assert_eq!(
+        pixels[12 * Menu::WIDTH as usize + 12],
+        sumi_gfx::Color::rgb(sumi_style::SEAL).premultiplied()
+    );
+    assert_eq!(m.click(&bar, 5, 39, true), None);
+    assert_eq!(m.click(&bar, 5, 39, false), None);
+    assert_eq!(m.click(&bar, 90, 120, true), None);
+    assert_eq!(m.click(&bar, 90, 120, false), Some(Action::Redraw));
+}
+
+#[test]
+fn unchanged_empty_pins_are_republished_after_every_scan() {
+    let mut launcher = Launcher::default();
+    for _ in 0..2 {
+        launcher.refresh(vec![]);
+        assert_eq!(launcher.pin_update(true, &[]), None);
+        assert_eq!(launcher.pin_update(false, &[]), Some(vec![]));
+        assert_eq!(launcher.pin_update(false, &[]), None);
+    }
+}
+
+#[test]
+fn every_installed_row_can_be_pinned_and_reached_in_the_menu() {
+    use sumi_exchange::program::{COUNT, Program};
+    let mut launcher = Launcher::default();
+    launcher.refresh(
+        (1..=COUNT)
+            .map(|id| Program {
+                id: id as u64,
+                title: format!("App{id:03}"),
+                directory: format!("App{id}.app"),
+                bundle: format!("org.example.app{id}"),
+                available: true,
+                home: false,
+                problem: String::new(),
+            })
+            .collect(),
+    );
+    for id in 1..=COUNT {
+        launcher.reset();
+        launcher.insert(&format!("App{id:03}"));
+        launcher.toggle_details();
+        launcher.toggle_pin();
+        assert!(launcher.pinned(id as u64), "pin {id}");
+    }
+    let names = launcher
+        .favourites()
+        .into_iter()
+        .map(|(_, label)| label)
+        .collect();
+    let msg = sumi_exchange::program::Menu::Pins(1, names);
+    let bytes = msg.encode().unwrap();
+    let sumi_exchange::program::Menu::Pins(rev, names) =
+        sumi_exchange::program::Menu::decode(&bytes).unwrap()
+    else {
+        panic!()
+    };
+    let mut bar = model(3);
+    bar.terminal = true;
+    bar.launcher_relay = true;
+    bar.pins = (rev, names);
+    let mut menu = Menu::open(&bar, Target::Start).unwrap();
+    for index in 0..COUNT {
+        menu.step(1);
+        assert_eq!(
+            menu.choose(&bar),
+            Some(Action::Favourite(1, index as u16, false))
+        );
+        assert!(menu.selected < menu.visible_end());
+    }
 }

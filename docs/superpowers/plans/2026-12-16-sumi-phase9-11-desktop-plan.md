@@ -477,12 +477,12 @@ count as gaps unless the owner approves them. The
 and its vertical strip (§8.4). Decision 12 records the owner's
 confirmation of the other proposals the gaps rely on.
 
-- [ ] **K1 One system.** Make dispd's screens match the desktop:
+- [x] **K1 One system.** Make dispd's screens match the desktop:
   bar, proportional text, pointer, dialogs and backdrop (V03, V04, V05,
   V13). The restyled bar and dialogs stay drawn by dispd and keep
   `■ login` and `■ admin` (D8, A7), plus the red rim on admin and
   consent screens (decision 3).
-- [ ] **K2 Sumi menu and bar.** Build the §8.4 menu and fill the tray
+- [x] **K2 Sumi menu and bar.** Build the §8.4 menu and fill the tray
   inside the real bar (V06-1, V06-2, V07).
 - [ ] **K3 Windows, launcher and switcher.** Fix frames, placement,
   window menu, launcher and switcher against mockups 06, 08 and 10

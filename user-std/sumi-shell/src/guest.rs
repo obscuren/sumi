@@ -81,6 +81,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
     }
     let mut bar = Bar::new(generation);
     bar.shortcut = std::env::var("SUMI_SHORTCUT").ok();
+    bar.launcher_relay = std::env::var("SUMI_PIN_RELAY").as_deref() == Ok("1");
     bar.terminal = std::env::var("SUMI_TERMINAL").as_deref() == Ok("1");
     let mut launch_serial = 0u64;
     let mut text = Text::default();
@@ -108,9 +109,8 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
     let mut have_workspace = false;
     let port = port_create().map_err(from_error)?;
     w.observe(SUBSCRIBE, GEOMETRY | TITLES, 0, 0)?;
-    if bar.terminal {
-        watch(port)?;
-    }
+    // Tray width updates also reach panels without session actions.
+    watch(port)?;
     loop {
         while let Some(e) = w.poll()? {
             match e {
@@ -234,6 +234,22 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                 popup.take().unwrap().dismiss();
                 match action {
                     Action::Manage(q) => manage(&mut w, &q)?,
+                    Action::Launch => {
+                        use sumi_proto::{
+                            screen::mods,
+                            window::desktop::chooser::{SHOW_LAUNCHER, SPACE},
+                        };
+                        match w.hotkey(SPACE, mods::SUPER, SHOW_LAUNCHER) {
+                            Ok(()) | Err(sumi_proto::BUSY | sumi_proto::UNAVAILABLE) => (),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Action::Favourite(rev, index, remove) if bar.terminal => {
+                        let msg = sumi_exchange::program::Menu::Choose(rev, index, remove)
+                            .encode()
+                            .map_err(|_| BAD_MESSAGE)?;
+                        sumi_rt::channel_write(startup, &msg, &[]).map_err(from_error)?;
+                    }
                     Action::Terminal | Action::Shortcut | Action::Session(_) if bar.terminal => {
                         use sumi_exchange::program::Message;
                         launch_serial = launch_serial.checked_add(1).ok_or(BAD_MESSAGE)?;
@@ -313,11 +329,22 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
         });
         match port_wait(port, deadline) {
             Ok(p) if p.key == NOTICE_KEY => {
-                let mut bytes = [0; crate::storage::READ_MAX];
+                let mut bytes = vec![0; sumi_exchange::program::MAX];
                 let mut info = sumi_rt::MsgInfo::default();
                 sumi_rt::channel_read(startup, &mut bytes, &mut [], &mut info)
                     .map_err(from_error)?;
                 let b = bytes.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?;
+                if b.starts_with(b"SM01") {
+                    use sumi_exchange::program::Menu as Signal;
+                    match Signal::decode(b).map_err(|_| BAD_MESSAGE)? {
+                        Signal::Pins(rev, names) => bar.pins = (rev, names),
+                        Signal::Tray(width) => bar.tray_width = width,
+                        _ => return Err(BAD_MESSAGE),
+                    }
+                    dirty = true;
+                    watch(port)?;
+                    continue;
+                }
                 match crate::storage::from_session(b)? {
                     crate::storage::FromSession::Power {
                         kind,

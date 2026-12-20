@@ -76,7 +76,10 @@ impl Geometry {
     pub fn hit(self, x: u32, y: u32) -> Hit {
         let r = self.outer();
         let (x, y) = (x.wrapping_sub(r.x), y.wrapping_sub(r.y));
-        if x >= r.w || y >= r.h {
+        if x >= r.w
+            || y >= r.h
+            || (self.role == sumi_proto::window::desktop::TRAY && !self.mask.accepts(x, y))
+        {
             Hit::Desk
         } else if self.bare || self.mode == FULLSCREEN {
             Hit::Content
@@ -324,6 +327,19 @@ impl<H> Surface<H> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mask(Option<[Option<Rect>; 4]>);
 impl Mask {
+    pub(crate) fn tray(w: u32, h: u32, inset: u32) -> Self {
+        Self(Some([
+            Some(Rect {
+                x: inset,
+                y: 0,
+                w: w - inset,
+                h,
+            }),
+            None,
+            None,
+            None,
+        ]))
+    }
     pub fn from_request(q: &SetShape) -> Result<Self, Status> {
         let mut bytes = [0; 128];
         q.encode(&mut bytes)?;

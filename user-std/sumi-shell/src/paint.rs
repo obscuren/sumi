@@ -147,7 +147,12 @@ impl Tray {
             text,
             theme,
         };
-        b.field(Rect::new(0, 4, TRAY_WIDTH, 22), true, false);
+        let width = self.width();
+        if width == 0 {
+            return Ok(());
+        }
+        let left = (TRAY_WIDTH - width) as i32;
+        b.field(Rect::new(left, 4, width, 22), true, false);
         if let Some(p) = &self.notice {
             let v = &p.notice;
             let name = format!("{} · {}", p.source, v.title);
@@ -177,11 +182,7 @@ impl Tray {
             if self.hover.is_some() && self.hover != Some(*token) {
                 continue;
             }
-            let x = if self.hover.is_some() {
-                9
-            } else {
-                9 + 26 * i as i32
-            };
+            let x = self.first_icon() + 7 + 26 * i as i32;
             for (dy, mask) in item.icon.iter().enumerate() {
                 for dx in 0..12 {
                     if mask & (1 << (11 - dx)) != 0 {
@@ -191,7 +192,18 @@ impl Tray {
                 }
             }
             if self.hover == Some(*token) {
-                b.label(Rect::new(29, 5, 125, 20), &item.label, false, false, false)?;
+                let (left, width) = if x < 80 {
+                    (x + 20, (134 - x) as u32)
+                } else {
+                    (6, (x - 14) as u32)
+                };
+                b.label(
+                    Rect::new(left, 5, width, 20),
+                    &item.label,
+                    false,
+                    false,
+                    false,
+                )?;
             }
         }
         Ok(())
@@ -299,7 +311,8 @@ impl Launcher {
             let y = 66 + 26 * row as i32;
             let active = index == self.selected;
             if active {
-                b.canvas.fill(Rect::new(10, y, w - 20, 26), rgb(theme.ink));
+                b.canvas
+                    .fill(Rect::new(10, y, w - 20, 26), rgb(sumi_style::SELECTION));
             }
             b.field(Rect::new(18, y + 3, 20, 20), false, false);
             if item.is_command() {
@@ -445,7 +458,8 @@ impl Switcher {
             let y = 34 + 26 * (i - offset) as i32;
             let active = i == self.index;
             if active {
-                b.canvas.fill(Rect::new(6, y, w - 12, 26), rgb(theme.ink));
+                b.canvas
+                    .fill(Rect::new(6, y, w - 12, 26), rgb(sumi_style::SELECTION));
             }
             b.label(
                 Rect::new(10, y, 28, 26),
@@ -477,47 +491,145 @@ impl Menu {
             text,
             theme,
         };
-        b.field(Rect::new(0, 0, w, h), false, false);
+        b.canvas
+            .outline(Rect::new(0, 0, w, h), Color::rgb(theme.outline));
+        b.field(Rect::new(1, 1, w - 2, h - 2), false, false);
         let rgb = Color::rgb;
-        b.canvas
-            .mask((10, 6), 16, 16, 16, &ENSO, rgb(theme.ink))
-            .map_err(|_| Error::Mask)?;
-        b.canvas.fill(Rect::new(24, 20, 2, 2), rgb(theme.seal));
-        b.label(
-            Rect::new(34, 3, w - 88, 22),
-            &self.headings[self.page],
-            true,
-            false,
-            false,
-        )?;
-        if self.headings.len() > 1 {
-            for (x, name) in [(190, "<"), (212, ">")] {
-                let r = Rect::new(x, 3, 21, 21);
-                b.field(r, false, false);
-                b.label(r, name, true, true, false)?;
+        if self.dialog_button(0).is_some() {
+            b.canvas.fill(Rect::new(3, 3, w - 6, 21), rgb(theme.title));
+            b.canvas.fill(Rect::new(9, 9, 9, 9), rgb(theme.seal));
+            b.label(
+                Rect::new(24, 3, w - 32, 21),
+                &self.headings[0],
+                true,
+                false,
+                true,
+            )?;
+            for (i, (title, _)) in self.rows.iter().enumerate() {
+                let Some(r) = self.dialog_button(i) else {
+                    continue;
+                };
+                let pressed = self.button_pressed(i);
+                b.field(r, pressed, pressed);
+                if i == self.selected {
+                    b.canvas.outline(
+                        Rect::new(r.x - 1, r.y - 1, r.w + 2, r.h + 2),
+                        rgb(theme.outline),
+                    );
+                }
+                b.label(r, title, false, true, false)?;
             }
+            return Ok(());
         }
-        b.canvas
-            .fill(Rect::new(5, 25, w - 10, 1), rgb(theme.shadow));
-        b.canvas.fill(Rect::new(5, 26, w - 10, 1), rgb(theme.light));
-        for (i, (s, _)) in self
-            .rows
-            .iter()
-            .enumerate()
-            .skip(self.offset)
-            .take(Self::ROWS)
-        {
-            let y = 28 + 22 * (i - self.offset) as i32;
+        if self.start() {
+            // Rotate the rendered word as a unit so the letters read bottom to top.
+            b.canvas
+                .fill(Rect::new(4, 4, 30, h - 8), rgb(sumi_style::TERM_BG));
+            if h >= 100 {
+                let mut strip = [0u32; 64 * 20];
+                let mut stamp = Canvas::new(&mut strip, 64, 20, 64, 1, Format::Opaque)
+                    .map_err(|_| Error::Mask)?;
+                stamp.clear(rgb(sumi_style::TERM_BG));
+                let line = layout_primary("S U M I", Face::Title, 15, 1)?;
+                b.text
+                    .draw(&mut stamp, (0, 0), &line, rgb(sumi_style::TERM_FG))?;
+                for (i, p) in strip.into_iter().enumerate() {
+                    let [_, r, g, blue] = p.to_be_bytes();
+                    b.canvas.fill(
+                        Rect::new(9 + (i / 64) as i32, h as i32 - 14 - (i % 64) as i32, 1, 1),
+                        Color::rgba(r, g, blue, 255),
+                    );
+                }
+                let logo: [u8; 400] =
+                    std::array::from_fn(|i| ENSO[i / 20 * 16 / 20 * 16 + i % 20 * 16 / 20]);
+                b.canvas
+                    .mask(
+                        (9, h as i32 - 94),
+                        20,
+                        20,
+                        20,
+                        &logo,
+                        rgb(sumi_style::TERM_FG),
+                    )
+                    .map_err(|_| Error::Mask)?;
+                b.canvas
+                    .fill(Rect::new(26, h as i32 - 77, 3, 3), rgb(theme.seal));
+            }
+        } else {
+            b.canvas
+                .mask((10, 6), 16, 16, 16, &ENSO, rgb(theme.ink))
+                .map_err(|_| Error::Mask)?;
+            b.canvas.fill(Rect::new(24, 20, 2, 2), rgb(theme.seal));
+            b.label(Self::HEADING, &self.headings[self.page], true, false, false)?;
+            if self.headings.len() > 1 {
+                for (r, name) in Self::ARROWS.into_iter().zip(["<", ">"]) {
+                    b.field(r, false, false);
+                    b.label(r, name, true, true, false)?;
+                }
+            }
+            b.canvas
+                .fill(Rect::new(5, 25, w - 10, 1), rgb(theme.shadow));
+            b.canvas.fill(Rect::new(5, 26, w - 10, 1), rgb(theme.light));
+        }
+        let left = if self.start() { 38 } else { 4 };
+        for i in self.offset..self.visible_end() {
+            let (s, action) = &self.rows[i];
+            let y = self.row_y(i);
+            let height = self.row_height();
+            let width = w - left - 4;
+            if *action == Action::Separator {
+                b.canvas.fill(
+                    Rect::new(left as i32 + 2, y + 3, width - 4, 1),
+                    rgb(theme.shadow),
+                );
+                b.canvas.fill(
+                    Rect::new(left as i32 + 2, y + 4, width - 4, 1),
+                    rgb(theme.light),
+                );
+                continue;
+            }
             let highlight = i == self.selected;
             if highlight {
-                b.canvas.fill(Rect::new(4, y, w - 8, 22), rgb(theme.ink));
+                b.canvas.fill(
+                    Rect::new(left as i32, y, width, height),
+                    rgb(sumi_style::SELECTION),
+                );
             }
-            b.label(Rect::new(13, y, w - 30, 22), s, false, false, highlight)?;
+            let accelerator = match action {
+                Action::Terminal => "Super+Enter",
+                Action::Launch => "Super+Space",
+                _ => "",
+            };
+            let mut available = width - 24;
+            if !accelerator.is_empty() {
+                let line = layout_primary(accelerator, Face::Ui, theme.ui_size, 1)?;
+                available = available.saturating_sub(line.width() + 10);
+                b.text.draw(
+                    &mut b.canvas,
+                    (
+                        w as i32 - 18 - line.width() as i32,
+                        y + (height as i32 - line.height() as i32) / 2,
+                    ),
+                    &line,
+                    rgb(if highlight {
+                        theme.pressed
+                    } else {
+                        sumi_style::INK_DIM
+                    }),
+                )?;
+            }
+            b.label(
+                Rect::new(left as i32 + 10, y, available, height),
+                s,
+                false,
+                false,
+                highlight,
+            )?;
         }
-        if self.rows.len() > Self::ROWS {
-            let y = 28 + ((h - 54) as usize * self.offset / (self.rows.len() - Self::ROWS)) as i32;
+        if self.offset > 0 || self.visible_end() < self.rows.len() {
+            let y = 4 + ((h - 24) as usize * self.offset / self.rows.len()) as i32;
             b.canvas
-                .fill(Rect::new(w as i32 - 7, y, 3, 22), rgb(theme.seal));
+                .fill(Rect::new(w as i32 - 4, y, 2, 16), rgb(theme.shadow));
         }
         Ok(())
     }
@@ -547,6 +659,21 @@ impl Bar {
             let down = self.pressed.is_some_and(|(t, _)| t == part.target);
             match part.target {
                 Target::Start => {
+                    if !self.terminal {
+                        b.canvas
+                            .fill(Rect::new(r.x + 22, 21, 2, 2), rgb(theme.seal));
+                        b.canvas
+                            .mask((r.x + 8, 7), 16, 16, 16, &ENSO, rgb(theme.shadow))
+                            .map_err(|_| Error::Mask)?;
+                        let label = layout_primary("Sumi", Face::Title, theme.ui_size, 1)?;
+                        b.text.draw(
+                            &mut b.canvas,
+                            (r.x + 30, r.y + (r.h as i32 - label.height() as i32) / 2),
+                            &label,
+                            rgb(theme.shadow),
+                        )?;
+                        continue;
+                    }
                     b.field(r, down, down);
                     b.canvas
                         .mask((r.x + 8, 7), 16, 16, 16, &ENSO, rgb(theme.ink))
@@ -603,9 +730,6 @@ impl Bar {
                     }
                 }
             }
-        }
-        if l.tray.w > 0 {
-            b.field(l.tray, true, false);
         }
         let r = l.clock;
         if r.w > 0 {

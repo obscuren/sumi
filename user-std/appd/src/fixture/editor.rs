@@ -351,24 +351,27 @@ pub(super) fn components(view: Handle, parent: Handle) -> Check<()> {
     }
     Ok(())
 }
+fn start_panel(view: Handle, parent: Handle) -> Check<(Task, Lease)> {
+    use sumi_proto::window::admission::Component;
+    let task = Task::launch(view, parent, None, "bar")?;
+    let lease =
+        Lease::component(view, raw(&task.h), task.owner, Component::Panel, until()).map_err(err)?;
+    Ok((task, lease))
+}
+fn stop_component((mut t, lease): (Task, Lease)) -> Check<()> {
+    job_kill(raw(&t._guard.0)).map_err(err)?;
+    wait_one(Handle(t.child.process()), SIG_EXITED, until()).map_err(err)?;
+    let _ = t.child.wait().map_err(err)?;
+    lease.release(until()).map_err(err)?;
+    Ok(())
+}
 // The fixture can observe completed frames, never render a client's
 // content. Require each report from the exact process just launched.
 pub(super) fn bar(log: Handle, view: Handle, parent: Handle) -> Check<()> {
     use sumi_proto::window::admission::Component;
     use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read};
-    let start = || -> Check<(Task, Lease)> {
-        let task = Task::launch(view, parent, None, "bar")?;
-        let lease = Lease::component(view, raw(&task.h), task.owner, Component::Panel, until())
-            .map_err(err)?;
-        Ok((task, lease))
-    };
-    let stop = |(mut t, lease): (Task, Lease)| -> Check<()> {
-        job_kill(raw(&t._guard.0)).map_err(err)?;
-        wait_one(Handle(t.child.process()), SIG_EXITED, until()).map_err(err)?;
-        let _ = t.child.wait().map_err(err)?;
-        lease.release(until()).map_err(err)?;
-        Ok(())
-    };
+    let start = || start_panel(view, parent);
+    let stop = stop_component;
     let expect = |t: &mut Task, expected: [u8; 4], msg: &str| -> Check<()> {
         let h = raw(&t.h);
         let deadline = deadline_after(125_000_000_000);

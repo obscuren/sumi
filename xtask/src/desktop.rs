@@ -238,7 +238,6 @@ pub(super) fn check(
     let watch_ppm = format!("screendump {}", watch_path.display());
     let watch_png = format!("screendump {} -f png", dir.join("capture.png").display());
     let bar_path = dir.join("bar.ppm");
-    let sumi_png = format!("screendump {} -f png", dir.join("sumi-menu.png").display());
     let context_png = format!(
         "screendump {} -f png",
         dir.join("window-actions.png").display()
@@ -246,6 +245,7 @@ pub(super) fn check(
     let switcher_png = format!("screendump {} -f png", dir.join("switcher.png").display());
     let programs_png = format!("screendump {} -f png", dir.join("programs.png").display());
     let filtered_png = format!("screendump {} -f png", dir.join("filtered.png").display());
+    let icon_png = format!("screendump {} -f png", dir.join("tray-icon.png").display());
     let tray_png = format!("screendump {} -f png", dir.join("tray.png").display());
     let quiet_png = format!("screendump {} -f png", dir.join("quiet.png").display());
     let notice_png = format!("screendump {} -f png", dir.join("notice.png").display());
@@ -1305,24 +1305,9 @@ pub(super) fn check(
                 tag: "appd",
                 text: "bar switched to second desktop",
             },
-            Monitor("mouse_move -90 0"),
-            Pause(110),
-            Monitor("mouse_button 1"),
-            Pause(100),
-            Monitor("mouse_button 0"),
-            Expect {
-                tag: "windowd",
-                text: "size=240x142 serial=1",
-            },
-            Pause(160),
-            Monitor(&sumi_png),
-            Monitor("sendkey esc"),
-            Expect {
-                tag: "windowd",
-                text: "surface dismissed",
-            },
-            Pause(120),
-            Monitor("mouse_move 66 0"),
+            // This stand-alone panel has no launcher. login.rs exercises
+            // the start menu with a live broker and an ordinary user.
+            Monitor("mouse_move -24 0"),
             Pause(110),
             Monitor("mouse_button 1"),
             Pause(100),
@@ -1352,7 +1337,7 @@ pub(super) fn check(
             Monitor("mouse_button 0"),
             Expect {
                 tag: "windowd",
-                text: "size=240x164 serial=1",
+                text: "size=268x164 serial=1",
             },
             Pause(160),
             Monitor("sendkey up"),
@@ -1421,22 +1406,28 @@ pub(super) fn check(
             },
             Expect {
                 tag: "appd",
+                text: "real panel joined tray exercise",
+            },
+            Expect {
+                tag: "appd",
                 text: "tray host presented item",
             },
             Expect {
                 tag: "appd",
                 text: "replacement tray host rediscovered item",
             },
+            Pause(160),
+            Monitor(&icon_png),
         ]);
         for _ in 0..18 {
             steps.push(Monitor("mouse_move 110 110"));
         }
         steps.extend([
             Pause(140),
-            Monitor("mouse_move -110 -14"),
+            // The one-item tray is anchored immediately left of the clock.
+            Monitor("mouse_move -7 -14"),
             Monitor("mouse_move -110 0"),
             Monitor("mouse_move -110 0"),
-            Monitor("mouse_move -27 0"),
             Expect {
                 tag: "appd",
                 text: "tray tooltip shown",

@@ -8,6 +8,7 @@ use sumi_rt::{
 #[derive(Clone, Copy, Debug)]
 pub struct TrayFrame {
     pub count: usize,
+    pub width: u32,
     pub progress: Option<u8>,
     pub hover: bool,
     pub confirm: bool,
@@ -25,7 +26,8 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
     while let Some(e) = app.poll() {
         app.default_action(&e);
     }
-    w.role(TRAY, CLOCK + 8, 0)?;
+    w.role(TRAY, CLOCK + 8, TRAY_WIDTH)?;
+    let mut reserved = None;
     let style = session_appearance(generation);
     let mut text = Text::default();
     let mut config = None;
@@ -76,7 +78,8 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
                                     && let Some(m) = state.notice_button(
                                         k.code,
                                         k.value == 1,
-                                        (0..TRAY_WIDTH as i32).contains(&x)
+                                        (((TRAY_WIDTH - state.width()) as i32)..TRAY_WIDTH as i32)
+                                            .contains(&x)
                                             && (0..HEIGHT as i32).contains(&y),
                                     )
                                 {
@@ -130,31 +133,43 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
             && dirty
             && pending.is_none()
             && let Some(serial) = config
-            && w.prepare_single(serial)?
-            && let Some(mut f) = w.frame()
         {
-            state
-                .paint(f.pixels(), &mut text, &style.theme)
-                .map_err(|_| BAD_MESSAGE)?;
-            match f.commit() {
-                Ok(id) => {
-                    pending = Some((
-                        id,
-                        state.revision(),
-                        TrayFrame {
-                            count: state.rows.len(),
-                            progress: state.notice.as_ref().and_then(|p| p.notice.progress),
-                            hover: state.hover.is_some(),
-                            confirm: state.confirm.is_some(),
-                            token: state.rows.first().map_or(0, |p| p.0),
-                        },
-                    ))
-                }
-                Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
-                Err(e) => return Err(e),
+            let width = state.width();
+            if reserved != Some(width) {
+                w.role(TRAY, CLOCK + 8, TRAY_WIDTH - width)?;
+                let msg = sumi_exchange::program::Menu::Tray(width)
+                    .encode()
+                    .map_err(|_| BAD_MESSAGE)?;
+                channel_write(h, &msg, &[]).map_err(from_error)?;
+                reserved = Some(width);
             }
-            dirty = false;
-            continue;
+            if w.prepare_single(serial)?
+                && let Some(mut f) = w.frame()
+            {
+                state
+                    .paint(f.pixels(), &mut text, &style.theme)
+                    .map_err(|_| BAD_MESSAGE)?;
+                match f.commit() {
+                    Ok(id) => {
+                        pending = Some((
+                            id,
+                            state.revision(),
+                            TrayFrame {
+                                count: state.rows.len(),
+                                width,
+                                progress: state.notice.as_ref().and_then(|p| p.notice.progress),
+                                hover: state.hover.is_some(),
+                                confirm: state.confirm.is_some(),
+                                token: state.rows.first().map_or(0, |p| p.0),
+                            },
+                        ))
+                    }
+                    Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
+                    Err(e) => return Err(e),
+                }
+                dirty = false;
+                continue;
+            }
         }
         if !armed {
             w.arm(port, 1)?;

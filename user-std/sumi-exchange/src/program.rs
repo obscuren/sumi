@@ -518,3 +518,102 @@ fn command_hints_never_displace_catalogue_rows() {
         assert!(Message::List(1, actual).encode().is_ok());
     }
 }
+
+#[test]
+fn menu_roundtrip_and_bounds() {
+    for msg in [
+        Menu::Pins(1, vec!["Sumi Edit".into()]),
+        Menu::Choose(1, 0, false),
+        Menu::Tray(160),
+    ] {
+        let bytes = msg.encode().unwrap();
+        assert_eq!(Menu::decode(&bytes), Ok(msg));
+        assert!(Menu::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+    assert!(
+        Menu::Pins(1, vec!["a".repeat(255); COUNT])
+            .encode()
+            .is_err()
+    );
+    assert!(Menu::decode(&vec![0; MAX + 1]).is_err());
+    assert!(Menu::Tray(161).encode().is_err());
+    assert!(Menu::Pins(0, vec!["Bad".into()]).encode().is_err());
+    assert!(
+        Menu::Pins(1, vec!["Bad".into(); COUNT + 1])
+            .encode()
+            .is_err()
+    );
+}
+
+/// Dedicated unsolicited messages. Labels are presentation only. The
+/// launcher resolves each selection against its own current pin revision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Menu {
+    Pins(u64, Vec<String>),
+    Choose(u64, u16, bool),
+    Tray(u32),
+}
+
+impl Menu {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut b = b"SM01".to_vec();
+        match self {
+            Self::Pins(rev, names) if names.len() <= COUNT && (*rev != 0 || names.is_empty()) => {
+                b.push(1);
+                b.extend(rev.to_le_bytes());
+                for s in names {
+                    if s.trim().is_empty() || s.chars().any(char::is_control) {
+                        return Err(Error::Invalid);
+                    }
+                    b.push(s.len().try_into().map_err(|_| Error::Invalid)?);
+                    b.extend(s.as_bytes());
+                }
+            }
+            Self::Choose(rev, index, remove) if *rev != 0 && usize::from(*index) < COUNT => {
+                b.push(2);
+                b.extend(rev.to_le_bytes());
+                b.extend(index.to_le_bytes());
+                b.push(u8::from(*remove));
+            }
+            Self::Tray(width) if *width <= 160 => {
+                b.push(4);
+                b.extend(width.to_le_bytes());
+            }
+            _ => return Err(Error::Invalid),
+        }
+        if b.len() > MAX {
+            return Err(Error::Invalid);
+        }
+        Ok(b)
+    }
+    pub fn decode(packet: &[u8]) -> Result<Self> {
+        if packet.len() > MAX {
+            return Err(Error::Invalid);
+        }
+        let mut b = packet.strip_prefix(b"SM01").ok_or(Error::Invalid)?;
+        let msg = match read(&mut b)? {
+            [1] => {
+                let rev = number(&mut b)?;
+                let mut names = Vec::new();
+                while !b.is_empty() {
+                    if names.len() == COUNT {
+                        return Err(Error::Invalid);
+                    }
+                    names.push(string(&mut b)?);
+                }
+                Self::Pins(rev, names)
+            }
+            [2] => Self::Choose(
+                number(&mut b)?,
+                u16::from_le_bytes(read(&mut b)?),
+                read(&mut b)? == [1],
+            ),
+            [4] => Self::Tray(u32::from_le_bytes(read(&mut b)?)),
+            _ => return Err(Error::Invalid),
+        };
+        if msg.encode()? != packet {
+            return Err(Error::Invalid);
+        }
+        Ok(msg)
+    }
+}

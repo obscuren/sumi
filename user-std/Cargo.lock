@@ -960,6 +960,7 @@ dependencies = [
  "sumi-gfx",
  "sumi-proto",
  "sumi-rt",
+ "sumi-style",
  "sumi-tz",
  "sumi-window",
 ]

@@ -1013,6 +1013,15 @@ The unprotected F6 seat uses all output rows. Only the admission
 broker can bind a panel, launcher, switcher or tray profile. Each is
 bound to the actual process, surface limits and a revocable channel.
 Losing a role releases its reservation and temporary input routing.
+The live mapped panel on an enabled seat can request the registered
+Super+Space launcher through SHOW_LAUNCHER. This opens the same temporary
+chooser without creating an input event, proof or new key binding.
+The broker relays favourite labels and revision-scoped indices between
+the stamped launcher and panel owners. Only the launcher resolves those
+indices to launch requests. Catalogue invalidation and launcher death
+retire the choices. Only the tray owner supplies its width (0–160 px).
+The tray host clips its own fixed strip from the left. The same clip applies
+to composition and passive input, so an empty tray exposes the panel below.
 The broker retains live tray registrations across host loss. Notice
 replacement invalidates the previous action.
 

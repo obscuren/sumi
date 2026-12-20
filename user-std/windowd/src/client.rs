@@ -895,6 +895,21 @@ impl Client {
                             if q.generation != generation {
                                 return Err(sumi_proto::UNAVAILABLE);
                             }
+                            if q.action == chooser::SHOW_LAUNCHER
+                                && self.component == Some(Component::Panel)
+                            {
+                                if q.key != chooser::SPACE
+                                    || q.mods != sumi_proto::screen::mods::SUPER
+                                    || !self.observer.grants.role(PANEL)
+                                    || s.state.geometry.role != PANEL
+                                    || !s.mapped
+                                    || s.lost
+                                {
+                                    return Err(sumi_proto::UNAVAILABLE);
+                                }
+                                desk.request_launcher(sumi_rt::clock_get())?;
+                                return Ok(None);
+                            }
                             desk.bind_key(self.id, self.observer.grants, &q)?;
                             // Session verification can precede the launcher's
                             // initial scan. Mark registration, never keystrokes.

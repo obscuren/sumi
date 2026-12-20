@@ -660,7 +660,9 @@ impl DesktopBudget {
             } else if graphical {
                 10_056
             } else {
-                6_984
+                // Bound both scripted images by the larger concurrent
+                // client set. The tray exercise adds one panel job.
+                6_984 + 1_024
             },
         }
     }
@@ -2007,7 +2009,12 @@ mod tests {
                                 0
                             }
                     };
-                    assert_eq!(clients, budget.clients);
+                    if which == Ramdisk::Terminal {
+                        assert_eq!(clients, 6_984);
+                        assert_eq!(clients + 1_024, budget.clients);
+                    } else {
+                        assert_eq!(clients, budget.clients);
+                    }
                     let total = clients
                         + frames("devd")
                         + frames("dispd")

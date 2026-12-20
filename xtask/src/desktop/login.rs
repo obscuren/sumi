@@ -165,6 +165,7 @@ pub(crate) fn check_machine(
         shot("active"),
     );
     let pass = Secret(qemu::Protected("sumi-test-password\n"));
+    let sumi_menu = shot("sumi-menu");
     let path_result = shot("path-result");
     let path_draft = shot("path-draft");
     let dvorak = shot("dvorak");
@@ -554,7 +555,7 @@ pub(crate) fn check_machine(
         Within(6),
         Expect {
             tag: "windowd",
-            text: "size=240x252 serial=1",
+            text: "size=268x134 serial=1",
         },
         Pause(380),
         Monitor("sendkey ret"),
@@ -708,6 +709,28 @@ pub(crate) fn check_machine(
     steps.extend([
         Pause(240),
         snapshot(&clean),
+        Await {
+            tag: "windowd",
+            text: "launcher shortcuts registered",
+        },
+        Monitor("mouse_move 25 -14"),
+        Pause(150),
+        Monitor("mouse_button 1"),
+        Pause(100),
+        Monitor("mouse_button 0"),
+        Expect {
+            tag: "windowd",
+            text: "size=268x134 serial=1",
+        },
+        Pause(240),
+        Monitor(&sumi_menu),
+        Monitor("sendkey esc"),
+        Expect {
+            tag: "windowd",
+            text: "surface dismissed",
+        },
+        Monitor("mouse_move -25 14"),
+        Pause(150),
         Monitor("sendkey meta_l-ret"),
         Expect {
             tag: "windowd",

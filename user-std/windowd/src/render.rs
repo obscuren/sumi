@@ -135,6 +135,7 @@ impl Scene {
                     let right = outer.w - u - 1;
                     let bottom = outer.h - v - 1;
                     let rgb = match g.hit(x as u32, y) {
+                        Hit::Desk => continue,
                         Hit::Content => {
                             let (sx, sy) = (x as u32 - c.x, y - c.y);
                             let (w, h) = layer.source;

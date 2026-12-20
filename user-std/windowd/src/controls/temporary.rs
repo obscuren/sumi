@@ -8,6 +8,7 @@ pub(super) struct Active {
     owner: u64,
     key: u16,
     until: u64,
+    pending: bool,
 }
 fn notify(owner: u64, code: u64) -> (u64, Routing) {
     (
@@ -19,6 +20,41 @@ fn notify(owner: u64, code: u64) -> (u64, Routing) {
     )
 }
 impl Desk {
+    /// The issuer's panel may invoke the live Super+Space binding. This
+    /// does not forge a key event, transfer focus or create input proof.
+    pub fn request_launcher(&mut self, now: u64) -> Result<(), Status> {
+        let scene = self.scene.as_ref().ok_or(UNAVAILABLE)?;
+        if self.controls.active.is_some()
+            || !matches!(self.grab, Grab::None)
+            || self.pointer.capture.is_some()
+            || self.pointer.mode != 0
+            || self.controls.picking()
+            || scene.menu.is_some()
+            || scene.layers.top().is_some_and(|l| {
+                l.image
+                    .geometry
+                    .relative
+                    .is_some_and(|r| r.role == sumi_proto::window::POPUP)
+            })
+        {
+            return Err(BUSY);
+        }
+        let Some(&(owner, BEGIN)) = self.controls.chords.get(&(SPACE, mods::SUPER)) else {
+            return Err(UNAVAILABLE);
+        };
+        self.controls.active = Some(Active {
+            owner,
+            key: SPACE,
+            until: now.saturating_add(120_000_000_000),
+            pending: true,
+        });
+        Ok(())
+    }
+    pub fn take_launcher_begin(&mut self) -> Option<(u64, Routing)> {
+        let a = self.controls.active.as_mut()?;
+        core::mem::take(&mut a.pending).then(|| notify(a.owner, BEGIN))
+    }
+
     pub fn chooser_deadline(&self) -> u64 {
         self.controls.active.map_or(u64::MAX, |a| a.until)
     }
@@ -125,6 +161,7 @@ impl Controls {
         self.active = Some(Active {
             owner,
             key,
+            pending: false,
             until: e.time_ns.saturating_add(ttl),
         });
         out.push(notify(owner, BEGIN));

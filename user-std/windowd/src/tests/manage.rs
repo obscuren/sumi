@@ -398,3 +398,48 @@ fn reused_window_id_rejects_management_from_the_previous_generation() {
     .unwrap();
     assert!(!new.visible(id));
 }
+
+#[test]
+fn tray_clip_releases_empty_cells_to_the_real_panel() {
+    use crate::{budget, state::Hit};
+    use sumi_proto::window::admission::Component;
+    let (mut d, l, _) = setup();
+    let tray = budget::initial(Component::Tray, (l.width, l.height), (160, 30)).unwrap();
+    let clip = |y| {
+        d.role(
+            &l,
+            budget::grants(Component::Tray),
+            7,
+            &Role {
+                generation: 7,
+                role: TRAY,
+                x: 212,
+                y,
+            },
+            tray,
+        )
+    };
+    let one = clip(130).unwrap();
+    let x = l.width - 212;
+    assert_eq!(one.hit(x - 31, l.height - 10), Hit::Desk);
+    assert_eq!(one.hit(x - 30, l.height - 10), Hit::Content);
+    assert_eq!(clip(160).unwrap().hit(x - 1, l.height - 10), Hit::Desk);
+    assert!(clip(161).is_err());
+    let empty = clip(160).unwrap();
+    let panel = budget::initial(Component::Panel, (l.width, l.height), (160, 30)).unwrap();
+    add(&mut d, &l, panel, 21);
+    add(&mut d, &l, one, 22);
+    let at = |d: &mut Desk, x| {
+        let scene = d.scene.as_mut().unwrap();
+        scene.x = x;
+        scene.y = l.height - 10;
+        crate::pointer::Pointer::passive_at(scene)
+            .unwrap()
+            .image
+            .surface
+    };
+    assert_eq!(at(&mut d, x - 30), 22);
+    assert_eq!(at(&mut d, x - 31), 21);
+    d.apply_shape(22, empty);
+    assert_eq!(at(&mut d, x - 30), 21);
+}

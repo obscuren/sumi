@@ -164,10 +164,18 @@ impl Desk {
         {
             return Err(UNAVAILABLE);
         }
-        if q.role != OVERLAY {
-            self.check_request(l)?;
-        } else if self.suspended || self.menu_open() || self.controls.picking() {
-            return Err(BUSY);
+        // Updating the visible portion of an already anchored tray does not
+        // move a surface or change focus. It must still work during a grab
+        // or while suspended, so an owner's departure can remove its icon.
+        let clipping = g.role == TRAY
+            && q.role == TRAY
+            && g.content.x + g.content.w == l.width.saturating_sub(q.x);
+        if !clipping {
+            if q.role != OVERLAY {
+                self.check_request(l)?;
+            } else if self.suspended || self.menu_open() || self.controls.picking() {
+                return Err(BUSY);
+            }
         }
         let c = &mut g.content;
         match q.role {
@@ -192,11 +200,14 @@ impl Desk {
             }
             // The host may anchor its own strip to the left of the clock.
             // Tray items cannot claim a floating input region.
-            TRAY if q.y == 0
+            TRAY if q.y <= c.w
                 && (16..=96).contains(&c.h)
                 && c.w <= l.width
                 && q.x <= l.width - c.w =>
             {
+                // x is the clock reservation. y clips unused columns from
+                // the left of the fixed-size backing store (zero for legacy hosts).
+                g.mask = crate::state::Mask::tray(c.w, c.h, q.y);
                 c.x = l.width - c.w - q.x;
                 c.y = l.height - c.h;
             }

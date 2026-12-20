@@ -5,6 +5,7 @@ use super::*;
 use appd::Owner;
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::process::{Child, Command, Stdio};
+use sumi_exchange::program::Menu;
 use sumi_proto::{
     screen::login::{CAP, Kind, Message as Login},
     window::admission::Component,
@@ -195,6 +196,22 @@ impl Driver {
             return Err(Error::AccessDenied);
         }
         let owner = panel.owner;
+        if buf[..n].starts_with(b"SM01") {
+            if Owner::from(&stamp) != owner {
+                return Err(Error::AccessDenied);
+            }
+            panel.arm(raw(&self.port))?;
+            if !d.locked && self.broker.preparing().is_none() {
+                let request = match Menu::decode(&buf[..n]).map_err(|_| Error::Invalid)? {
+                    Menu::Choose(rev, index, remove) => d.pins.choice(rev, index, remove),
+                    _ => return Err(Error::AccessDenied),
+                };
+                if let (Some(l), Some(m)) = (&self.launcher, request) {
+                    l.send_menu(m);
+                }
+            }
+            return Ok(());
+        }
         if Owner::from(&stamp) == owner
             && let Some(id) = sumi_exchange::kura::acked(&buf[..n])
             && self.kura_ack(id)
@@ -341,6 +358,8 @@ pub(super) struct Desktop {
     attempts: Option<reopen::Attempts>,
     pub(super) entry: Entry,
     pub(super) record: Record,
+    pins: appd::terminal::Pins,
+    tray_width: u32,
     panel: Option<Panel>,
     power: Option<OwnedHandle>,
     countdown: Vec<u8>,
@@ -397,6 +416,8 @@ pub(crate) fn serve(
         attempts: None,
         entry,
         record,
+        pins: Default::default(),
+        tray_width: 0,
         panel: None,
         power: None,
         countdown: Vec::new(),
@@ -464,7 +485,7 @@ impl Driver {
             .handle(name, right)
             .job(own(handle_duplicate(j, JOB_RIGHTS)?));
         if matches!(c, Component::Panel | Component::Launcher) {
-            cmd.env("SUMI_TERMINAL", "1");
+            cmd.env("SUMI_TERMINAL", "1").env("SUMI_PIN_RELAY", "1");
         }
         if c == Component::Panel {
             if self.desktop.as_ref().is_some_and(|d| d.doom) {
@@ -506,6 +527,8 @@ impl Driver {
                     let _ = channel_write(raw(&panel.channel), &desktop.countdown, &[]);
                 }
                 desktop.panel = Some(panel);
+                desktop.notify_panel(desktop.pins.snapshot());
+                desktop.notify_panel(Menu::Tray(desktop.tray_width));
                 // The storage line's next item (6I-11c), the login
                 // notices included.
                 self.kura_resend();
@@ -550,6 +573,7 @@ impl Driver {
         let old = desktop.parts.remove(index);
         let _ = old._lease.release(deadline_after(1_000_000_000));
         if c == Component::Launcher {
+            desktop.clear_pins(true);
             self.launcher = None;
             // Keep the ticket for settlement but never send its result to a replacement.
             if let Some((_, serial, _)) = &mut self.program_ticket {
@@ -668,4 +692,32 @@ const fn part_key(c: Component) -> u64 {
 }
 pub(super) fn part_index(key: u64) -> Option<usize> {
     Component::ALL.iter().position(|&c| part_key(c) == key)
+}
+
+impl Desktop {
+    fn notify_panel(&self, m: Menu) {
+        if let Some(p) = &self.panel
+            && let Ok(b) = m.encode()
+        {
+            let _ = channel_write(raw(&p.channel), &b, &[]);
+        }
+    }
+    pub(super) fn clear_pins(&mut self, disconnect: bool) {
+        if self.pins.clear(disconnect) {
+            self.notify_panel(self.pins.snapshot());
+        }
+    }
+    pub(super) fn publish_pins(&mut self, revision: u64, names: Vec<String>) -> Result<(), Error> {
+        self.pins
+            .publish(revision, names)
+            .map_err(|_| Error::Invalid)?;
+        self.notify_panel(self.pins.snapshot());
+        Ok(())
+    }
+    pub(super) fn tray_width(&mut self, width: u32) {
+        if self.tray_width != width {
+            self.tray_width = width;
+            self.notify_panel(Menu::Tray(width));
+        }
+    }
 }

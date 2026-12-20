@@ -307,6 +307,14 @@ impl Driver {
                     || self.access.optional.is_some(),
             );
             self.tray.notices(self.inbox.preview(clock_get()));
+            if let Some(d) = &mut self.desktop {
+                if !self.tray.connected() {
+                    d.tray_width(0);
+                }
+                if self.launcher.is_none() {
+                    d.clear_pins(true);
+                }
+            }
             let packet = match port_wait(
                 raw(&self.port),
                 self.broker

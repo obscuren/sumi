@@ -20,6 +20,8 @@ pub mod chooser {
     pub const ACCEPT: u64 = 3;
     pub const CANCEL: u64 = 4;
     pub const TERMINAL: u64 = 5;
+    /// Panel-only invocation of the registered launcher. No binding changes.
+    pub const SHOW_LAUNCHER: u64 = 6;
 }
 
 pub const GEOMETRY: u8 = 1;
@@ -176,6 +178,8 @@ SET_STATE=>(NORMAL..=MINIMIZED).contains(&v.value),
 MOVE_TO|SWITCH=>(1..=16).contains(&v.value),
 _=>false
 });
+// TRAY anchors x pixels left of the right edge. y clips that many backing
+// columns from the left for both drawing and input (zero keeps the full tray).
 message!(Role,0x121c,false,0,{generation:u64,role:u8,x:u32,y:u32},v=>v.generation!=0&&(BACKGROUND..=TRAY).contains(&v.role));
 message!(Hotkey,0x121d,false,0,{generation:u64,key:u16,mods:u16,action:u64},v=>v.generation!=0&&v.key<256&&v.mods&!mods::ALL==0);
 message!(Shortcut,0x121e,true,0,{generation:u64,action:u64},v=>v.generation!=0&&v.action!=0);

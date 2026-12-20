@@ -57,6 +57,10 @@ impl Layout {
 pub enum Action {
     Session(sumi_exchange::program::SessionAction),
     Terminal,
+    Favourite(u64, u16, bool),
+    Launch,
+    Separator,
+    Power,
     Shortcut,
     Manage(Manage),
     Menu(Target),
@@ -64,6 +68,9 @@ pub enum Action {
 }
 pub struct Bar {
     terminal: bool,
+    launcher_relay: bool,
+    pins: (u64, Vec<String>),
+    tray_width: u32,
     shortcut: Option<String>,
     workspace: Workspace,
     revision: u64,
@@ -75,6 +82,9 @@ impl Bar {
     pub fn new(generation: u64) -> Self {
         Self {
             terminal: false,
+            launcher_relay: false,
+            pins: Default::default(),
+            tray_width: 0,
             shortcut: None,
             workspace: Workspace {
                 generation,
@@ -186,8 +196,8 @@ impl Bar {
         };
         end -= cw;
         let clock = Rect::new(end as i32, 4, cw, 22);
-        let tw = if spare >= CLOCK + TRAY_WIDTH + 176 {
-            TRAY_WIDTH
+        let tw = if spare >= CLOCK + self.tray_width + 176 {
+            self.tray_width
         } else {
             0
         };
@@ -260,7 +270,8 @@ impl Bar {
             return None;
         }
         Some(match pressed {
-            Target::Start => Action::Menu(pressed),
+            Target::Start if self.terminal => Action::Menu(pressed),
+            Target::Start => return None,
             Target::Desktop(n) => self.manage(0, SWITCH, n),
             Target::Window(id) => {
                 self.item(id)?;

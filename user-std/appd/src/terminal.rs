@@ -18,6 +18,9 @@ pub struct Route {
     last: u64,
 }
 impl Route {
+    pub fn launcher_owner(&self, owner: Owner) -> bool {
+        self.owner == owner && self.role == Role::Launcher
+    }
     pub fn new(owner: Owner, role: Role) -> Result<Self> {
         if owner.pid == 0 || owner.app == 0 {
             return Err(Error::Invalid);
@@ -388,4 +391,70 @@ mod tests {
         e.source[1] ^= 1;
         assert!(!verifies(&e, &r));
     }
+}
+
+/// Only labels and opaque choices cross the launcher/panel boundary.
+/// Panel revisions never repeat, even if a replacement launcher starts
+/// again at one. Catalogue invalidation clears visible choices immediately.
+#[derive(Default)]
+pub struct Pins {
+    generation: u64,
+    revision: u64,
+    names: Vec<String>,
+}
+impl Pins {
+    pub fn publish(&mut self, revision: u64, names: Vec<String>) -> Result<()> {
+        if revision <= self.revision {
+            return Err(Error::Invalid);
+        }
+        self.generation = self.generation.checked_add(1).ok_or(Error::Invalid)?;
+        self.revision = revision;
+        self.names = names;
+        Ok(())
+    }
+    pub fn clear(&mut self, disconnected: bool) -> bool {
+        let changed = !self.names.is_empty() || (disconnected && self.revision != 0);
+        if disconnected {
+            self.revision = 0;
+        }
+        self.names.clear();
+        changed
+    }
+    pub fn snapshot(&self) -> sumi_exchange::program::Menu {
+        sumi_exchange::program::Menu::Pins(
+            if self.revision == 0 {
+                0
+            } else {
+                self.generation
+            },
+            self.names.clone(),
+        )
+    }
+    pub fn choice(
+        &self,
+        revision: u64,
+        index: u16,
+        remove: bool,
+    ) -> Option<sumi_exchange::program::Menu> {
+        (revision == self.generation && usize::from(index) < self.names.len()).then_some(
+            sumi_exchange::program::Menu::Choose(self.revision, index, remove),
+        )
+    }
+}
+#[test]
+fn old_panel_choice_cannot_select_a_replacement_launcher_pin() {
+    use sumi_exchange::program::Menu;
+    let mut p = Pins::default();
+    p.publish(5, vec!["Edit".into()]).unwrap();
+    assert_eq!(p.choice(1, 0, true), Some(Menu::Choose(5, 0, true)));
+    assert_eq!(p.choice(1, 1, false), None);
+    p.clear(false);
+    assert_eq!(p.choice(1, 0, false), None);
+    assert!(p.publish(5, vec![]).is_err());
+    assert_eq!(p.snapshot(), Menu::Pins(1, vec![]));
+    assert!(p.clear(true));
+    assert_eq!(p.snapshot(), Menu::Pins(0, vec![]));
+    p.publish(1, vec!["Other".into()]).unwrap();
+    assert_eq!(p.choice(1, 0, false), None);
+    assert_eq!(p.choice(2, 0, false), Some(Menu::Choose(1, 0, false)));
 }

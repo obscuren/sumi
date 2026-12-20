@@ -619,6 +619,9 @@ fn run(
         if let Some(route) = desk.expire_chooser(sumi_rt::clock_get()) {
             hub.route(vec![route]);
         }
+        if let Some(route) = desk.take_launcher_begin() {
+            hub.route(vec![route]);
+        }
         hub.step(&mut desk, layout, &seat);
         #[cfg(feature = "desktop-tests")]
         diagnostics.stream.next(log, &mut desk, layout)?;

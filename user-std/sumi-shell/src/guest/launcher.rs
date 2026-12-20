@@ -24,6 +24,7 @@ impl Drop for Port {
     }
 }
 enum Update {
+    Choose(u64, u16, bool),
     Invalidated,
     Listed,
     Answer(Answer),
@@ -64,6 +65,11 @@ impl Link {
         // or Open, even if it races that request's reply.
         if b == sumi_exchange::program::INVALIDATED {
             return Ok(Update::Invalidated);
+        }
+        if let Ok(sumi_exchange::program::Menu::Choose(rev, index, remove)) =
+            sumi_exchange::program::Menu::decode(b)
+        {
+            return Ok(Update::Choose(rev, index, remove));
         }
         let opening = self.outstanding.take().ok_or(BAD_MESSAGE)?;
         if !opening && b.starts_with(b"SP02") {
@@ -118,6 +124,9 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
     let mut pending = None;
     let mut ready = false;
     let mut scan = false;
+    let relay = std::env::var("SUMI_PIN_RELAY").as_deref() == Ok("1");
+    let mut revision = 0u64;
+    let mut snapshot = Vec::new();
     link.arm(port.0)?;
     link.request(Message::Scan(link.serial.saturating_add(1)))?;
     loop {
@@ -266,7 +275,20 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
             }
             app.default_action(&e);
         }
-        if showing && scan && link.outstanding.is_none() {
+        if relay
+            && let Some(pins) = model.pin_update(scan || link.outstanding == Some(false), &snapshot)
+        {
+            revision = revision.checked_add(1).ok_or(BAD_MESSAGE)?;
+            let packet = sumi_exchange::program::Menu::Pins(
+                revision,
+                pins.iter().map(|(_, title)| title.clone()).collect(),
+            )
+            .encode()
+            .map_err(|_| BAD_MESSAGE)?;
+            channel_write(startup, &packet, &[]).map_err(from_error)?;
+            snapshot = pins;
+        }
+        if (showing || relay) && scan && link.outstanding.is_none() {
             link.request(Message::Scan(link.serial.saturating_add(1)))?;
             scan = false;
         }
@@ -316,6 +338,23 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                 link.arm(port.0)?;
                 dirty = true;
                 match update {
+                    Update::Choose(rev, index, remove) => {
+                        if relay
+                            && !showing
+                            && !scan
+                            && link.outstanding.is_none()
+                            && rev == revision
+                            && let Some((id, _)) = snapshot.get(index as usize)
+                            && model.pinned(*id)
+                        {
+                            if remove {
+                                model.unpin(*id)
+                            } else {
+                                link.request(Message::Open(link.serial.saturating_add(1), *id))?;
+                            }
+                        }
+                        continue;
+                    }
                     Update::Invalidated => {
                         ready = false;
                         scan = true;

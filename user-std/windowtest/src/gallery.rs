@@ -22,7 +22,8 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         };
         sumi_shell::guest::tray_host(h, |e| {
-            let mut b = [0; 12];
+            let mut b = [0; 13];
+            b[12] = e.width as u8;
             b[11] = e.progress.unwrap_or(255);
             b[0] = e.count as u8;
             b[1] = e.hover as u8;

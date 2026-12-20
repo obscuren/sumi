@@ -237,3 +237,21 @@ fn launcher_secondary_press_only_inspects_the_visible_row() {
     ));
     assert!(!d.choosing(12));
 }
+
+#[test]
+fn panel_opens_only_the_registered_launcher_once() {
+    let (mut d, l) = super::interaction::mapped();
+    assert!(d.request_launcher(1).is_err());
+    d.bind_key(10, budget::grants(Component::Launcher), &chord(SPACE))
+        .unwrap();
+    d.request_launcher(2).unwrap();
+    assert!(d.request_launcher(3).is_err());
+    let (id, route) = d.take_launcher_begin().unwrap();
+    assert_eq!(id, 10);
+    assert!(matches!(
+        route.actions.as_slice(),
+        [Action::Shortcut(BEGIN)]
+    ));
+    assert!(d.take_launcher_begin().is_none());
+    assert_eq!(actions(&mut d, &l, &[(0x29, 1, 0)]), [(10, CANCEL)]);
+}

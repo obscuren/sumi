@@ -15,6 +15,8 @@ pub struct Launcher {
     // Broker keys live for one launcher connection. A reinstall gets a
     // fresh key even if all the displayed metadata remains unchanged.
     pins: std::collections::BTreeSet<u64>,
+    defaults_applied: bool,
+    fresh_catalogue: bool,
 }
 impl Launcher {
     pub const WIDTH: u32 = 448;
@@ -135,12 +137,41 @@ impl Launcher {
         }
         Some(Message::Open(serial, row.id))
     }
+    #[cfg(any(test, target_os = "sumi"))]
+    pub(crate) fn favourites(&self) -> Vec<(u64, String)> {
+        self.all
+            .iter()
+            .filter(|p| p.available && self.pinned(p.id))
+            .map(|p| (p.id, p.title.clone()))
+            .collect()
+    }
+    #[cfg(any(test, target_os = "sumi"))]
+    pub(crate) fn unpin(&mut self, id: u64) {
+        if self.pins.remove(&id) {
+            self.filter();
+        }
+    }
     pub fn reset(&mut self) {
         self.drafting = false;
         self.query.clear();
         self.filter();
     }
+    /// The broker drops publications while invalidating the old book.
+    /// Even an unchanged empty list needs publication after a new scan.
+    #[cfg(any(test, target_os = "sumi"))]
+    pub(crate) fn pin_update(
+        &mut self,
+        scanning: bool,
+        previous: &[(u64, String)],
+    ) -> Option<Vec<(u64, String)>> {
+        if scanning {
+            return (!previous.is_empty()).then(Vec::new);
+        }
+        let pins = self.favourites();
+        (std::mem::take(&mut self.fresh_catalogue) || pins != previous).then_some(pins)
+    }
     pub fn refresh(&mut self, mut rows: Vec<Program>) {
+        self.fresh_catalogue = true;
         rows.retain(|p| !p.is_command() || (self.terminal && p.draft().is_some()));
         let old = self.current().map(|p| (p.id, p.draft()));
         let explicit = self.explicit;
@@ -165,6 +196,17 @@ impl Launcher {
                     .map(|p| p.id)
             })
             .collect();
+        // The default is the installed system editor, never a lookalike
+        // in a home catalogue. A later reinstall requires a fresh pin.
+        if !self.defaults_applied && !rows.is_empty() {
+            self.defaults_applied = true;
+            if let Some(editor) = rows
+                .iter()
+                .find(|p| p.available && !p.home && !p.is_command() && p.bundle == "org.sumi.edit")
+            {
+                self.pins.insert(editor.id);
+            }
+        }
         self.all = rows;
         self.filter();
         // A temporary empty list cannot count as a fresh user selection.

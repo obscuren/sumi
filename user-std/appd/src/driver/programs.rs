@@ -6,7 +6,7 @@ use appd::{
     programs::Book,
     terminal::{Role, Route, Selection},
 };
-use sumi_exchange::program::MAX;
+use sumi_exchange::program::{MAX, Menu};
 pub(super) const KEY: u64 = 0;
 pub(super) struct Launcher {
     h: OwnedHandle,
@@ -15,6 +15,11 @@ pub(super) struct Launcher {
     invalidated: bool,
 }
 impl Launcher {
+    pub(super) fn send_menu(&self, m: Menu) {
+        if let Ok(b) = m.encode() {
+            let _ = channel_write(raw(&self.h), &b, &[]);
+        }
+    }
     fn arm(&self, port: Handle) -> Result<(), Error> {
         wait_async(raw(&self.h), SIG_READABLE | SIG_PEER_CLOSED, port, KEY)
     }
@@ -33,6 +38,9 @@ impl Launcher {
 impl Driver {
     pub(super) fn invalidate_programs(&mut self) {
         self.invalidate_shell_books();
+        if let Some(d) = &mut self.desktop {
+            d.clear_pins(false);
+        }
         let Some(l) = &mut self.launcher else { return };
         l.book.invalidate();
         if !l.invalidated {
@@ -90,6 +98,23 @@ impl Driver {
         let (stamp, n, transfer) = read(raw(&l.h), &mut buf)?;
         if transfer.is_some() || self.program_ticket.is_some() {
             return Err(Error::AccessDenied);
+        }
+        if buf[..n].starts_with(b"SM01") {
+            let Menu::Pins(rev, names) = Menu::decode(&buf[..n]).map_err(|_| Error::Invalid)?
+            else {
+                return Err(Error::AccessDenied);
+            };
+            if !l.route.launcher_owner(Owner::from(&stamp)) {
+                return Err(Error::AccessDenied);
+            }
+            if !l.invalidated
+                && let Some(d) = &mut self.desktop
+            {
+                d.publish_pins(rev, names)?;
+            }
+            l.arm(raw(&self.port))?;
+            self.launcher = Some(l);
+            return Ok(());
         }
         // A home-only issuer never advertises an installed system terminal.
         let (serial, selection) = self

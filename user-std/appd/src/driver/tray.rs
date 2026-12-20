@@ -25,6 +25,9 @@ fn send(h: Handle, m: M) -> Result<(), Error> {
     channel_write(h, &m.encode().map_err(|_| Error::Invalid)?, &[])
 }
 impl Registry {
+    pub(super) fn connected(&self) -> bool {
+        self.host.is_some()
+    }
     pub(super) fn notices(&mut self, preview: Option<&sumi_exchange::notice::Preview>) {
         let token = preview.map(|p| p.token);
         if self.displayed == token {
@@ -128,6 +131,16 @@ impl Driver {
         };
         if Owner::from(&stamp) != h.owner || transfer.is_some() {
             return Err(Error::AccessDenied);
+        }
+        if let Ok(sumi_exchange::program::Menu::Tray(width)) =
+            sumi_exchange::program::Menu::decode(&b[..n])
+        {
+            if let Some(d) = &mut self.desktop {
+                d.tray_width(width);
+            }
+            h.arm(raw(&self.port))?;
+            self.tray.host = Some(h);
+            return Ok(());
         }
         if b[..n].starts_with(b"SN01") {
             let m = sumi_exchange::notice::Message::decode(&b[..n]).map_err(|_| Error::Invalid)?;

@@ -1309,3 +1309,67 @@ the plan. These are implementation findings before new guest checks.
 | V09-1–8 | Audit Kami controls and fields separately from the greeter. Check mask, focus, font coverage, cross-axis sizing and the windowtest gallery at both scales. |
 
 The B and C items and formal K5 comparisons remain separate.
+
+### K1 console and trusted prompt checks
+
+The guest matrix uses disposable VirtIO login images, TCG, four CPUs
+and 8 GiB. Each row runs on x86_64 and AArch64 at 1280×800 and
+1920×1200. Evidence paths are local to the development worktree.
+Use the architecture and small or large size as the subdirectory name,
+for example `target/k1cv/aarch64-large`.
+
+| IDs | Interaction and observed result | Captures |
+| --- | --- | --- |
+| V04-1–4, V05-1 | Reject a bad password, log in on 2 and 3, visit F12, shut down cleanly and boot the same disk. The prior successful login on 3 survives reboot and another failed attempt. The active cell is light on dark, the banner hostname blue and the login mark replaces the idle host. | `target/k1cv` with `0password.png`, `0failed.png`, `0second.png`, `0log.png`, `1reboot.png`, `serial0` and `serial1` |
+| V13-3 | Run `ps -a` and request a driver restart with devctl. Both prompts name the actual system executable and display its fixed monogram. Escape cancels each request. | `target/k1final` with `ps.png`, `devctl.png` and their cancellation frames |
+| V03-3 | Switch to F6, select Shut down…, authenticate with the disposable administrator and observe clean pool closure and power-off. AArch64 small also exercises masked input, refusal, cancellation and retry. | `target/k1final` with `greeter.png`, `admin.png` and `serial` |
+
+The kernel regression runs with `cargo xtask --arch ARCH ktest sumi_kernel::user::tests::freeze::freeze_refusals_in_order`.
+The capture helpers are `target/k1cv/rebuild`, `target/k1cv/run.py` and
+`target/k1final/run.py`. The latter two take the per-guest launch JSON
+from `target/k1cv/final` and clone disposable media.
+
+For K5, compare the console's approximately 19 px line advance with
+20 px in the reference and the additional Super shortcut in the login
+hint. Unidentified executables use “Unknown executable”. Login history
+is limited to 128 distinct users and may be absent or stale without
+storage or a clock.
+
+### K2 menu and tray checks
+
+V07-1–9 use the real guest account on both architectures at both sizes.
+Local `target/k2/check/{x86_64,aarch64}-{small,large}` contains the
+empty-tray bar, menu, keyboard selection, Launch… result, power dialog,
+cancellation and terminal. The test image has no installed Edit. The
+disposable x86_64 interactive image uses an isolated copy of the test
+account seed and includes the real system application. See
+`target/k2/check/edit-small/{menu,edit,unpin,unpinned}.png` for opening
+the installed favourite, right-clicking it and confirming removal.
+The panel keeps Terminal first. The list scrolls when the existing
+65,536-pixel child surface limit is reached. The compositor does not
+provide the external popup shadow in mockup 07.
+
+V06-1–2 use the panel and tray host together in the desktop walkthrough.
+The empty tray exposes the bar. A live Meter registration supplies the
+icon. The fixture replaces the tray host, checks hover and reopening,
+toggles quiet mode, invokes the notice action and removes the owner.
+The disposable issuer reserves a second component job for the panel.
+No permanent system indicator is installed.
+
+Reproduction commands use ARCH set to x86_64 or aarch64. Run the first
+two at both sizes by repeating with `--large`.
+
+```sh
+cargo xtask desktop --arch ARCH --headless
+cargo xtask desktop --arch ARCH --login --headless
+cargo xtask desktop-power --arch ARCH
+cargo test --manifest-path user-std/Cargo.toml -p sumi-shell -p appd -p windowd -p sumi-exchange --lib
+cargo test -p sumi-proto --lib
+```
+
+Local monitor captures use `target/k2/check.py` with disposable boot
+arguments. Power checks exercise lock, logout cancellation, restart
+cancellation, warm restart and shutdown. Host `cargo test -p xtask --lib`
+also reports `kura::tests::sync_retries_when_full` failing with NoSpace at
+share/big1. A separate build of unmodified febcc8df reproduced that
+failure. See `target/k2/baseline.log`.

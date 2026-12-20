@@ -21,13 +21,27 @@ enum Choice {
 }
 
 impl Tray {
+    // Keep icon coordinates stable while a tooltip or confirmation expands
+    // leftwards. The compositor clips the unused part of the backing store.
+    pub fn width(&self) -> u32 {
+        if self.notice.is_some() || self.confirm.is_some() || self.hover.is_some() {
+            super::TRAY_WIDTH
+        } else if self.rows.is_empty() {
+            if self.quiet { 16 } else { 0 }
+        } else {
+            4 + 26 * self.rows.len().min(6) as u32
+        }
+    }
+    pub(crate) fn first_icon(&self) -> i32 {
+        super::TRAY_WIDTH as i32 - 2 - 26 * self.rows.len().min(6) as i32
+    }
     // The host keeps both actions inside its own strip. Quit stays
     // under the invoking icon and Open sits at the opposite end.
     pub(crate) fn context(&self) -> Option<(i32, i32, &str)> {
         let owner = self.confirm?;
         let i = self.rows.iter().position(|p| p.0 == owner)?;
-        let quit = 2 + i as i32 * 26;
-        let open = if i < 3 { 106 } else { 2 };
+        let quit = self.first_icon() + i as i32 * 26;
+        let open = if quit < 80 { 106 } else { 2 };
         Some((quit, open, &self.rows[i].1.label))
     }
     pub fn display(&mut self, notice: Option<sumi_exchange::notice::Preview>) {
@@ -101,9 +115,13 @@ impl Tray {
             };
             return;
         }
-        self.hover = if (2..158).contains(&x) && (4..26).contains(&y) && self.shown == self.revision
+        self.hover = if (self.first_icon()..158).contains(&x)
+            && (4..26).contains(&y)
+            && self.shown == self.revision
         {
-            self.rows.get(((x - 2) / 26) as usize).map(|p| p.0)
+            self.rows
+                .get(((x - self.first_icon()) / 26) as usize)
+                .map(|p| p.0)
         } else {
             None
         };
@@ -193,18 +211,27 @@ mod tests {
             label: "Counter".into(),
             icon: [0x920; 12],
         };
+        assert_eq!(t.width(), 0);
         t.replace(vec![(1, item.clone())]);
+        assert_eq!(t.width(), 30);
         t.presented(t.revision());
-        t.motion(6, 7);
+        t.motion(131, 7);
+        assert_eq!(t.hover, None);
+        t.motion(132, 7);
+        assert_eq!(t.width(), 160);
+        t.motion(131, 7);
+        assert_eq!(t.width(), 30);
+        t.presented(t.revision());
+        t.motion(136, 7);
         assert!(t.button(2, true).is_none());
         assert!(t.button(2, false).is_none());
         t.presented(t.revision());
         t.button(1, true);
         t.replace(vec![(2, item)]);
-        t.motion(6, 7);
+        t.motion(136, 7);
         assert_eq!(t.button(1, false), None);
         t.presented(t.revision());
-        t.motion(6, 7);
+        t.motion(136, 7);
         t.button(1, true);
         assert_eq!(t.button(1, false), Some(Message::Activate(2)));
         t.button(2, true);
@@ -213,7 +240,7 @@ mod tests {
         t.motion(-1, 30);
         assert_eq!(t.confirm, None);
         t.presented(t.revision());
-        t.motion(6, 7);
+        t.motion(136, 7);
         t.button(2, true);
         t.button(2, false);
         t.presented(t.revision());

@@ -59,8 +59,8 @@ Add `--large` for 1920×1200 instead of 1280×800. The scripted
 
 The graphical login and the five console logins share the same account
 service. Enter your username, press Enter, type the password and press
-Enter again. The greeter accepts Tab and pointer clicks. F8 or the layout
-button switches between US QWERTY and US Dvorak. Switching preserves
+Enter again. The greeter accepts Tab and pointer clicks. F8 cycles the layout shown in the bar
+and switches between US QWERTY and US Dvorak. Switching preserves
 the username and focus but discards a partial password. A fresh login
 or lock starts in US QWERTY. This selector affects the greeter only.
 
@@ -71,8 +71,8 @@ the log. Switch back to F6 to continue.
 
 | Action | Keys or control |
 |---|---|
-| Open a new Suzuri terminal | Super+Enter, the Sumi menu or Programs |
-| Search installed entries | Super+Space, type a name, Enter |
+| Open a new Suzuri terminal | Super+Enter or Sumi → Terminal |
+| Search installed entries | Super+Space or Sumi → Launch…, type a name, Enter |
 | Review a shell command | Super+Space, Tab, type a draft, Enter. Fude waits for a separate Enter to run it. |
 | Switch windows | Hold Super, press Tab and release Super |
 | Go to a workspace | Super+1 through Super+4 |
@@ -88,8 +88,8 @@ the log. Switch back to F6 to continue.
 | Interrupt a command | Ctrl+C |
 | Reclaim the terminal from a pixel borrower | Super+Backspace |
 | Link a text console to this desktop | Ctrl+Alt+G, then 1 through 5. Choose 0 to revoke or Escape to cancel. |
-| Lock the desktop | Sumi → Lock Screen or Ctrl+Alt+L |
-| End the desktop session | Sumi → Log Out… or Ctrl+Alt+Q, then Enter. Escape cancels. |
+| Lock the desktop | Sumi → Lock or Ctrl+Alt+L |
+| End the desktop session | Sumi → Log out or Ctrl+Alt+Q, then Enter. Escape cancels. |
 
 One linked console can launch windows on this desktop. Both logins
 must be yours. Lock and logout revoke the link. Ordinary commands do
@@ -99,10 +99,11 @@ cannot make that decision for you.
 
 ## Shut down or restart
 
-Choose **Sumi → Shut Down…** or **Sumi → Restart…**. Check the action
+Choose **Sumi → Shut down…**, then **Shut down** or **Restart**. Check the action
 in the protected password box and enter your password to confirm. Escape
 cancels the request. Both actions use the same policy as `sudo`.
-The login screen has no power controls.
+On the login or lock screen, choose **Shut down…** and supply an administrator’s
+name and password in the protected dialog. Choose the desired power action.
 
 From Fude in Suzuri or on a text console, use any of these commands.
 
@@ -272,7 +273,9 @@ The launcher underlines matching text and shows the origin. A window icon
 marks available apps and an exclamation mark identifies a diagnostic.
 Right-click a result or use Shift+F10
 to inspect it. Enter launches the selected result. F2 in the details
-view toggles a favourite for the current launcher connection. An
+view toggles a favourite for the current launcher connection. The Sumi
+menu shows these favourites beneath Terminal. The installed system copy
+of Sumi Edit is a default favourite. Right-click a favourite to remove it. An
 unrelated installation can change the launch key without removing
 the favourite. The refreshed catalogue must still verify the same
 installation and code. A missing, unavailable or replaced application

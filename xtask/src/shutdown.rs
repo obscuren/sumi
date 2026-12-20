@@ -148,7 +148,7 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         },
         Pause(900),
     ];
-    // This fixture has the terminal and four desktops, without the optional Doom shortcut.
+    // Terminal and Launch… precede Lock, Log out and Shut down… in this test image.
     let select = |s: &mut Vec<Step>, index: u8| {
         s.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
         s.extend([
@@ -165,7 +165,7 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
     };
     let enter = Monitor("sendkey ret");
     let esc = Monitor("sendkey esc");
-    select(&mut script, 5);
+    select(&mut script, 2);
     script.extend([
         Monitor(&menu),
         enter,
@@ -182,7 +182,7 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         },
         Pause(500),
     ]);
-    select(&mut script, 6);
+    select(&mut script, 3);
     script.extend([
         enter,
         Within(8),
@@ -194,7 +194,8 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         esc,
         Pause(500),
     ]);
-    select(&mut script, 7);
+    select(&mut script, 4);
+    script.extend([enter, Pause(350), Monitor("sendkey down"), Pause(150)]);
     script.extend([
         enter,
         Within(8),
@@ -373,7 +374,8 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
     ]);
     // Exercise a real warm restart, including the second graphical login.
     // The console reboot test separately requires exit under -no-reboot.
-    select(&mut script, 7);
+    select(&mut script, 4);
+    script.extend([enter, Pause(350), Monitor("sendkey down"), Pause(150)]);
     script.extend([
         enter,
         Within(8),
@@ -474,7 +476,8 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         },
         Pause(450),
     ]);
-    select(&mut script, 8);
+    select(&mut script, 4);
+    script.extend([enter, Pause(350)]);
     script.extend([
         enter,
         Within(8),

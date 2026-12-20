@@ -44,6 +44,8 @@ pub(in crate::fixture) fn exercise(
             return Err(format!("tray owner {answer:?}"));
         }
         let _ = debug_write(log, "tray owner running without a window");
+        let bar = start_panel(view, parent)?;
+        let _ = debug_write(log, "real panel joined tray exercise");
         let mut token = 0;
         for serial in 2u64..=3 {
             let (a, b) = channel_create().map_err(err)?;
@@ -64,7 +66,11 @@ pub(in crate::fixture) fn exercise(
             }
             let next = || -> Check<(u8, bool, bool, u64, u8)> {
                 let (stamp, b) = recv(raw(&report))?;
-                require(Owner::from(&stamp) == t.owner && b.len() == 12)?;
+                require(Owner::from(&stamp) == t.owner && b.len() == 13)?;
+                let width = sumi_exchange::program::Menu::Tray(u32::from(b[12]))
+                    .encode()
+                    .map_err(err)?;
+                channel_write(raw(&bar.0.h), &width, &[]).map_err(err)?;
                 Ok((
                     b[0],
                     b[1] != 0,
@@ -147,6 +153,7 @@ pub(in crate::fixture) fn exercise(
             let _ = child.wait().map_err(err)?;
             lease.release(until()).map_err(err)?;
         }
+        stop_component(bar)?;
         let _ = debug_write(log, "tray item withdrawn after owner exit");
         Ok(())
     });
