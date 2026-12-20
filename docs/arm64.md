@@ -22,9 +22,9 @@ separate. An existing account on one guest does not create one on the other.
 Install the repository toolchain and both Rust targets
 `aarch64-unknown-none-softfloat` and `aarch64-unknown-none`. The kernel
 uses the soft-float target. Use QEMU 11.1.4 with EDK2 and Limine v11.2.1.
-This workspace has an ignored local installation. A clean checkout needs
-its own QEMU. xtask first looks for each `qemu-system-*` executable under
-`third_party-fetched/qemu/bin` and pairs it with the firmware under
+xtask looks for each `qemu-system-*` executable under
+`third_party-fetched/qemu/bin` in the current worktree, then in the
+primary checkout. It pairs the selected executable with that checkout’s
 `third_party-fetched/qemu/share/qemu`. Otherwise it uses PATH and
 `/opt/homebrew/share/qemu`. Set `SUMI_QEMU_SHARE` for firmware in another
 location. The emulator also needs its own matching display ROMs.

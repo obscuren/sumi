@@ -48,17 +48,10 @@ fn image_target(guest: crate::guest::Guest, run: bool) -> (&'static str, u64) {
         (guest_image(guest), KURA_DISK_BYTES)
     }
 }
-/// `--arch aarch64 ` for an ARM command line, else nothing.
-fn arch_flag(guest: crate::guest::Guest) -> &'static str {
-    match guest {
-        crate::guest::Guest::Arm => "--arch aarch64 ",
-        crate::guest::Guest::X86 => "",
-    }
-}
 /// The disk `cargo xtask run` keeps, relative to the current checkout.
 pub const RUN_DISK: &str = "run/disk.img";
-/// Its size, sparse.
-pub const RUN_DISK_BYTES: u64 = 256 << 20;
+/// Sparse. Leave room for the entire desktop /sys in a single copy-on-write commit.
+pub const RUN_DISK_BYTES: u64 = 512 << 20;
 
 /// The system volumes of a new disk, in this order; each is owned by 0/0 with mode 0o755.
 const SYSTEM_VOLUMES: [(&str, VolumeKind); 5] = [
@@ -242,7 +235,7 @@ pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
 /// first": a pool from before the installation record (owner ruling Q10) and one whose record
 /// names no default system (owner ruling 2026-12-19, [`no_default`]).
 const RECREATE_AT_THIS_PATH: &str = "put a new pool at this path: `cargo xtask kura-image --run` \
-     (with `--arch aarch64` for an ARM disk) writes a run disk under target/sumi to copy here, \
+     (add `--arch x86_64` or `--arch aarch64` for the intended disk) writes a run disk under target/sumi to copy here, \
      and a launch that makes its own disk makes a new one";
 
 /// Why the host does not write a pool whose installation record names no default system: the
@@ -444,6 +437,12 @@ pub fn refresh_run_disk(
                  If the disk is too full, free space on it or replace it",
                 path.display()
             );
+            if committed_sys_empty(path) == Some(true) {
+                eprintln!(
+                    "xtask: /sys is empty. Normal startup needs /sys/etc/services.conf. \
+                     Attaching the disk for recovery."
+                );
+            }
             if let Some(hint) = fs::metadata(path)
                 .ok()
                 .filter(|_| why.contains("NoSpace"))
@@ -455,16 +454,25 @@ pub fn refresh_run_disk(
     }
 }
 
+/// Reopen after a failed refresh so the diagnostic reflects only committed data.
+/// A read error is not evidence that the disk is empty.
+fn committed_sys_empty(path: &Path) -> Option<bool> {
+    let mut pool = open_pool(path, Mode::ReadOnly).ok()?;
+    let sys = pool.volume(NAMED_SYSTEM).ok()??;
+    let page = pool.read_dir(sys, ROOT_OBJ, 0, 1).ok()?;
+    Some(page.entries.is_empty() && page.next.is_none())
+}
+
 /// `make_image_as`'s refusals name the replacing command as plain `cargo xtask kura-image
 /// --fresh` (or `--first-boot --fresh`); `kura-image` says it for the disk it was asked for:
-/// with `--arch aarch64` on ARM and with `--run` for the run disk, so following it replaces
+/// with an explicit architecture and with `--run` for the run disk, so following it replaces
 /// that file and not another.
 fn own_replace_hint(error: &str, guest: crate::guest::Guest, run: bool) -> String {
     error.replace(
         "cargo xtask kura-image --f",
         &format!(
-            "cargo xtask {}kura-image {}--f",
-            arch_flag(guest),
+            "cargo xtask --arch {} kura-image {}--f",
+            guest.name(),
             if run { "--run " } else { "" }
         ),
     )
@@ -473,10 +481,10 @@ fn own_replace_hint(error: &str, guest: crate::guest::Guest, run: bool) -> Strin
 /// What `run` prints when there is no run disk at `path`.
 fn no_run_disk_message(guest: crate::guest::Guest, path: &Path) -> String {
     format!(
-        "xtask: no run disk at {}: none attached. Make one with `cargo xtask {}kura-image --run` \
+        "xtask: no run disk at {}: none attached. Make one with `cargo xtask --arch {} kura-image --run` \
          and copy {} there",
         path.display(),
-        arch_flag(guest),
+        guest.name(),
         run_image(guest)
     )
 }
@@ -487,10 +495,10 @@ fn too_small_hint(guest: crate::guest::Guest, len: u64) -> Option<String> {
     (len < RUN_DISK_BYTES).then(|| {
         format!(
             "xtask: the disk is {} MiB and a run disk is meant to be {} MiB: move it to a safe \
-             place, make one with `cargo xtask {}kura-image --run` and copy {} there",
+             place, make one with `cargo xtask --arch {} kura-image --run` and copy {} there",
             len >> 20,
             RUN_DISK_BYTES >> 20,
-            arch_flag(guest),
+            guest.name(),
             run_image(guest)
         )
     })
@@ -1726,7 +1734,24 @@ pub fn image_command(
             bytes >> 20
         ),
         Made::Made => println!("kura: made {image} ({} MiB)", bytes >> 20),
-        Made::Kept => println!("kura: kept {image}"),
+        Made::Kept => {
+            if run {
+                // A previous --run output can outlive a change of the default size.
+                // Do not silently hand it back as the new image, or replace it.
+                let len = fs::metadata(&path).map_err(|e| format!("{image}: {e}"))?.len();
+                if len < bytes {
+                    return Err(format!(
+                        "kept {image} ({} MiB), smaller than the {} MiB run disk. Back it up \
+                         before using `cargo xtask --arch {} kura-image --run --fresh` to replace only \
+                         this staging image",
+                        len >> 20,
+                        bytes >> 20,
+                        guest.name()
+                    ));
+                }
+            }
+            println!("kura: kept {image}");
+        }
     }
     Ok(true)
 }

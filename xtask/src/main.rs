@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask [--gpu auto|virtio|bochs|vga] [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask gpu-check [--gpu auto|virtio|bochs|vga] [--large]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-exchange\n       cargo xtask desktop-report LOG\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <applications-check|editor-check|std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--console] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh] [--first-boot] [--run]   (the Kura disk target/sumi/kura.img: made, or kept if it is one; --run: a 256 MiB run disk target/sumi/run-disk.img, or target/sumi/aarch64/run-disk.img with --arch aarch64, to copy to the run disk path; --first-boot: no accounts, and an existing Kura disk only with --fresh; its first administrator is to be made at a console, not before logind's setup dialogue, KuraFS 6M-3b-2)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
+const USAGE: &str = "usage: cargo xtask [--gpu auto|virtio|bochs|vga] [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask gpu-check [--gpu auto|virtio|bochs|vga] [--large]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-exchange\n       cargo xtask desktop-report LOG\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <applications-check|editor-check|std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--console] [--large] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh] [--first-boot] [--run]   (the Kura disk target/sumi/kura.img: made, or kept if it is one; --run: a 512 MiB run disk target/sumi/run-disk.img, or target/sumi/aarch64/run-disk.img with --arch aarch64, to copy to the run disk path; --first-boot: no accounts, and an existing Kura disk only with --fresh; its first administrator is to be made at a console, not before logind's setup dialogue, KuraFS 6M-3b-2)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -94,6 +94,21 @@ fn run_profile(console: bool, mut cmdline: String) -> (image::Ramdisk, String) {
         cmdline.push_str("sumi.boot=graphical");
     }
     (image::Ramdisk::Graphical, cmdline)
+}
+
+/// ARM selects the scanout in the kernel. x86 requests a mode from Limine.
+fn run_display(guest: guest::Guest, large: bool, cmdline: &mut String) -> Option<image::Resolution> {
+    if !large {
+        return None;
+    }
+    if guest == guest::Guest::X86 {
+        return Some(MEASURE_RESOLUTION);
+    }
+    if !cmdline.is_empty() {
+        cmdline.push(' ');
+    }
+    cmdline.push_str("sumi.display=1920x1200");
+    None
 }
 
 fn run() -> Result<ExitCode, String> {
@@ -308,7 +323,7 @@ fn run() -> Result<ExitCode, String> {
             "--login" if cmd == "desktop" => graphical = true,
             "--terminal" if cmd == "desktop" => terminal = true,
             "--faults" if cmd == "desktop" => faults = true,
-            "--large" if cmd == "desktop" => large = true,
+            "--large" if cmd == "desktop" || cmd == "run" => large = true,
             "--timeout" => {
                 let v = args.next().ok_or("--timeout needs a value")?;
                 timeout = Some(
@@ -320,6 +335,7 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
+    let resolution = run_display(guest, cmd == "run" && large, &mut cmdline);
     if cmd == "run" && !console {
         desktop_memory::select(guest)?;
     }
@@ -432,12 +448,12 @@ fn run() -> Result<ExitCode, String> {
     let _lock = lock_esp(&root)?;
     match cmd.as_str() {
         "build" => {
-            image::build(&root, &cmdline, false, image::Ramdisk::Normal)?;
+            image::build(&root, &cmdline, None, image::Ramdisk::Normal)?;
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
             let (which, cmdline) = run_profile(console, cmdline);
-            let image = image::build(&root, &cmdline, false, which)?;
+            let image = image::build(&root, &cmdline, resolution, which)?;
             let path = kura::run_disk_path(&root);
             let (_disk_lock, disk) = kura::lock_run_disk(&path)?;
             // Under the lock, QEMU not running: bring a safe existing disk's `/sys` up to
@@ -513,7 +529,7 @@ fn screenshot(
         return Ok(ExitCode::SUCCESS);
     }
     let _lock = lock_esp(&root)?;
-    let image = image::build(&root, "", false, image::Ramdisk::Normal)?;
+    let image = image::build(&root, "", None, image::Ramdisk::Normal)?;
     let disk = root.join(qemu::DISK_IMAGE);
     kura::make_image(
         &disk,
@@ -10251,6 +10267,25 @@ mod tests {
                 .contains(&qemu::Step::Type("devctl restart keyboard\n"))
         );
         assert_ne!(boot_parent(Guest::Arm), boot_parent(Guest::X86));
+    }
+
+    #[test]
+    fn run_large_selects_the_guest_display_without_changing_the_boot_profile() {
+        use guest::Guest;
+        for guest in [Guest::Arm, Guest::X86] {
+            let mut line = "x=y".to_string();
+            assert_eq!(run_display(guest, false, &mut line), None);
+            assert_eq!(line, "x=y");
+            let mode = run_display(guest, true, &mut line);
+            if guest == Guest::Arm {
+                assert_eq!(mode, None);
+                assert_eq!(line, "x=y sumi.display=1920x1200");
+            } else {
+                assert_eq!(mode, Some((1920, 1200)));
+                assert_eq!(line, "x=y");
+            }
+            assert_eq!(run_profile(false, line).0, image::Ramdisk::Graphical);
+        }
     }
 
     #[test]

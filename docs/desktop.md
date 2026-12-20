@@ -3,7 +3,9 @@
 ## Start a session
 
 Run `cargo xtask` or `cargo xtask run` with the project toolchain and QEMU
-installed. Both open graphical login on the native architecture. Use
+installed. Both open graphical login on the native architecture.
+Use `cargo xtask run --large` for 1920×1200 instead of 1280×800.
+Interactive ARM runs automatically probe HVF on Apple Silicon. Use
 `cargo xtask run --console` for text login on the same guest disk. Choose
 the other guest with `--arch x86_64` or `--arch aarch64`. Each worktree
 keeps separate persistent disks in `run/disk.img` for x86 and
@@ -27,19 +29,22 @@ matching older build to access its contents. There is no migration tool.
 installation record (pool feature bit 1) is refused in every mode and left as
 it is (owner ruling Q10); no tool upgrades or recreates it. Copy off anything
 wanted with an older build, move the disk to a safe place, then make a new run
-disk (`cargo xtask kura-image --run`, or `cargo xtask --arch aarch64 kura-image
+disk (`cargo xtask --arch x86_64 kura-image --run`, or `cargo xtask --arch aarch64 kura-image
 --run`) and copy it to `run/disk.img` or `run/aarch64/disk.img`:
 
 ```bash
-cargo xtask --arch aarch64 kura-image --run
-cp target/sumi/aarch64/run-disk.img run/aarch64/disk.img
+cargo xtask --arch aarch64 kura-image --run &&
+  mkdir -p run/aarch64 &&
+  cp -n target/sumi/aarch64/run-disk.img run/aarch64/disk.img
 ```
 
-On x86 the image is `target/sumi/run-disk.img`. A run disk is 256 MiB. The
-plain `kura-image` disk (`target/sumi/kura.img`, 128 MiB, for the Kura boot
-checks) is too small for the current `/sys`: a run on it attaches the disk
-unrefreshed (`NoSpace`), and `init` finds no `/sys/etc/services.conf`, so no
-desktop starts.
+On x86 the image is `target/sumi/run-disk.img`. New run disks
+are 512 MiB so the initial desktop system fits in one atomic refresh.
+If `kura-image --run` finds an older, smaller staging image, it leaves it
+alone and reports an error. Back up the staging image before adding
+`--fresh` to replace it. This does not resize or migrate a disk in `run/`.
+Keep the original disk safe and stop QEMU before switching disks.
+The 128 MiB `kura-image` without `--run` is for Kura boot checks.
 
 On a healthy run disk, `run` first brings the sealed `/sys` up to the new build
 (all or nothing, before QEMU starts, and silently when it is already current).
@@ -49,11 +54,14 @@ installation record, how to recreate the disk), and attaches it as found for the
 run/disk.img` on x86 or `cargo xtask kura-check run/aarch64/disk.img` on ARM for a read-only check. For a fresh development pool, move
 the original disk to a safe location first. `run` never makes a disk: with none
 at that path it attaches nothing and prints how to make one (`cargo xtask
-kura-image --run`, or `--arch aarch64 kura-image --run`, then copy the image
-there). A refresh that runs out of room on a disk smaller than 256 MiB says so.
+--arch x86_64 kura-image --run`, or `--arch aarch64 kura-image --run`, then copy the image
+there). If a refresh runs out of space on an undersized disk, xtask reports
+the sizes. An empty `/sys` cannot start normal services. The disk stays
+attached for recovery.
 
-For a fresh, disposable disk with your local accounts, use
-`cargo xtask desktop --login`. This rereads the seed on each launch.
+On x86, `cargo xtask desktop --login` uses a fresh, disposable disk
+with your local accounts. On ARM, interactive `desktop --login` uses
+the same persistent disk as `run`.
 Add `--large` for 1920×1200 instead of 1280×800. The scripted
 `desktop --login --headless` profile uses test accounts.
 

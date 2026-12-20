@@ -1883,17 +1883,22 @@ fn local_doom(root: &Path, which: Ramdisk, local: bool) -> Result<Option<crate::
 /// (`conf/accounts.local`) if that file is there, and Doom with the owner's WAD if Doom is
 /// configured (ruling 75-L11: a local image, so Doom can be played; invariant T6). The image,
 /// for the seed of a new disk ([`Image::seed`]; the accounts go only there, KuraFS 6M-2).
-pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<Image, String> {
+pub fn build(
+    root: &Path,
+    cmdline: &str,
+    resolution: Option<Resolution>,
+    which: Ramdisk,
+) -> Result<Image, String> {
     let doom = local_doom(root, which, true)?;
     let image = compile_with(
         root,
-        ktest,
+        false,
         which,
         crate::accounts::source(which, true),
         doom.as_ref(),
         Vec::new(),
     )?;
-    assemble(root, &image, cmdline, None, &Files::shared())?;
+    assemble(root, &image, cmdline, resolution, &Files::shared())?;
     Ok(image)
 }
 

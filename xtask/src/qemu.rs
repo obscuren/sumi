@@ -9,26 +9,58 @@ use std::time::{Duration, Instant};
 
 use crate::guest::Guest;
 
+/// A linked worktree may share the primary checkout's ignored QEMU installation.
+/// Avoid searching arbitrary ancestors (including for archives and bare repositories).
+fn primary_checkout(root: &Path) -> Option<PathBuf> {
+    if !root.join(".git").is_file() {
+        return None;
+    }
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let common = PathBuf::from(std::str::from_utf8(&output.stdout).ok()?.trim_end());
+    if !common.is_absolute() || !common.ends_with(".git") {
+        return None;
+    }
+    Some(common.parent()?.to_owned())
+}
+
 /// Select the executable and its matching firmware together, per architecture.
-pub fn emulator(guest: Guest) -> PathBuf {
+fn installation(root: &Path, primary: Option<&Path>, guest: Guest) -> (PathBuf, PathBuf) {
     let name = match guest {
         Guest::Arm => "qemu-system-aarch64",
         Guest::X86 => "qemu-system-x86_64",
     };
-    let local = crate::workspace_root()
-        .join("third_party-fetched/qemu/bin")
-        .join(name);
-    if local.is_file() { local } else { name.into() }
+    for checkout in std::iter::once(root).chain(primary) {
+        let prefix = checkout.join("third_party-fetched/qemu");
+        let binary = prefix.join("bin").join(name);
+        if binary.is_file() {
+            return (binary, prefix.join("share/qemu"));
+        }
+    }
+    (name.into(), "/opt/homebrew/share/qemu".into())
+}
+
+fn selected(guest: Guest) -> (PathBuf, PathBuf) {
+    static PRIMARY: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let root = crate::workspace_root();
+    let primary = PRIMARY.get_or_init(|| primary_checkout(&root));
+    installation(&root, primary.as_deref(), guest)
+}
+
+pub fn emulator(guest: Guest) -> PathBuf {
+    selected(guest).0
 }
 
 pub fn firmware(guest: Guest) -> PathBuf {
-    if let Some(path) = std::env::var_os("SUMI_QEMU_SHARE") {
-        return path.into();
-    }
-    if emulator(guest).is_absolute() {
-        return crate::workspace_root().join("third_party-fetched/qemu/share/qemu");
-    }
-    "/opt/homebrew/share/qemu".into()
+    std::env::var_os("SUMI_QEMU_SHARE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| selected(guest).1)
 }
 
 pub fn doctor(guest: Guest) -> Result<String, String> {
@@ -1813,6 +1845,26 @@ pub fn ppm(ppm: &[u8]) -> Result<(usize, usize, &[u8]), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_worktree_prefers_local_then_shared_qemu_with_matching_firmware() {
+        let dir = std::env::temp_dir().join(format!("sumi-qemu-selection-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let local = dir.join("linked");
+        let shared = dir.join("primary");
+        let select = |guest| installation(&local, Some(&shared), guest);
+        let arm = "qemu-system-aarch64";
+        assert_eq!(select(Guest::Arm).0, Path::new(arm));
+        for root in [&shared, &local] {
+            let prefix = root.join("third_party-fetched/qemu");
+            std::fs::create_dir_all(prefix.join("bin")).unwrap();
+            let binary = prefix.join("bin").join(arm);
+            std::fs::write(&binary, []).unwrap();
+            assert_eq!(select(Guest::Arm), (binary, prefix.join("share/qemu")));
+            assert_eq!(select(Guest::X86).0, Path::new("qemu-system-x86_64"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn pixel_wait_compares_every_rgb_byte_at_the_requested_offsets() {

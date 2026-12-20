@@ -231,6 +231,25 @@ fn committed(p: &Path) -> (u64, Vec<(String, u32, Vec<u8>)>) {
 }
 
 #[test]
+fn a_failed_initial_refresh_leaves_no_committed_services() {
+    let root = dir("empty-full");
+    let path = run_disk_path(&root);
+    make_image(&path, 40 << 20, true, 1, &seed()).unwrap();
+    let (_lock, selected) = lock_run_disk(&path).unwrap();
+    let before = committed(&path);
+    let files = [
+        file("etc/services.conf", b"services".to_vec()),
+        file("share/big", vec![7; 40 << 20]),
+    ];
+    refresh_run_disk(crate::guest::Guest::Arm, &path, selected, Some(&files));
+    assert_eq!(committed_sys_empty(&path), Some(true));
+    assert!(committed(&path) == before);
+    assert!(check_image(&path).unwrap().is_clean());
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(committed_sys_empty(&path), None);
+}
+
+#[test]
 fn a_refresh_that_does_not_fit_commits_nothing_and_launches_as_found() {
     let root = dir("full");
     let path = run_disk_path(&root);
@@ -259,6 +278,7 @@ fn a_refresh_that_does_not_fit_commits_nothing_and_launches_as_found() {
         let done = refresh_sys(&path, &list(0x80), 3 + launch);
         assert!(matches!(done, Refresh::Failed(_)), "{done:?}");
         refresh_run_disk(crate::guest::Guest::X86, &path, selected, Some(&list(0x80)));
+        assert_eq!(committed_sys_empty(&path), Some(false));
         assert!(committed(&path) == before, "launch {launch}");
         assert!(others(&path) == others_before);
         assert!(check_image(&path).unwrap().is_clean());

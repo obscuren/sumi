@@ -363,7 +363,7 @@ before KuraFS 6L-2) is not served at all: Sumi starts the recovery
 console, which says the disk must be recreated, and its files can still
 be looked at there. To recreate it, move it to a safe place first, then
 put a new pool at its path: for a run disk, `cargo xtask kura-image --run`
-writes a 256 MiB one under `target/sumi` (`run-disk.img`) to copy there.
+writes a 512 MiB one under `target/sumi` (`run-disk.img`) to copy there.
 
 ## Inspect a stopped image
 
