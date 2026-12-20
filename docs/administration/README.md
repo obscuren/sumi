@@ -11,4 +11,8 @@ usage figures your account can see.
 4. Consult [pool health and maintenance](../kura.md#pool-health-and-maintenance)
    before scheduling maintenance.
 
+## File recovery
+
+[Check authority, space and undo before recovering a file](kurafs/file-recovery.md).
+
 [All Sumi documentation](../README.md)

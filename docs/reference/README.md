@@ -9,4 +9,8 @@ check its scope and status before relying on it.
    Read the status key first. A measured margin alone establishes no bound.
 4. For ARM-specific rules, consult the [platform invariants](../arm64.md#platform-invariants).
 
+## File recovery
+
+[Look up kura restore options, records and exit codes](kurafs/file-recovery.md).
+
 [All Sumi documentation](../README.md)

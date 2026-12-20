@@ -77,12 +77,6 @@ name = "KuraFS"
 sources = ["crates/sumi-kurafs/", "crates/sumi-kurafs-serve/", "user-std/kurafsd/", "user-std/sumi-recovery/", "docs/superpowers/specs/2026-12-15-sumi-kura-stage5-m-restore-design.md"]
 [owners.kurafs.documentation]
 users = ["file-recovery"]
-developers = ["file-recovery"]
-administration = ["file-recovery"]
-internals = ["file-recovery"]
-contributing = ["file-recovery"]
-engineering = ["file-recovery"]
-reference = ["file-recovery"]
 
 [owners.rescue]
 name = "Rescue and installation"

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="516" viewBox="0 0 1000 516" role="img" aria-labelledby="title description">
+  <title id="title">Two views of note after commit 2</title>
+  <desc id="description">Saved offsets zero and 4096 map to logical blocks 768 and 769. Live offsets map to 770 and 769. Both views use block 769. New data is flushed before the slot.</desc>
+  <defs>
+    <pattern id="stripe" width="10" height="10" patternUnits="userSpaceOnUse">
+      <rect width="10" height="10" fill="#daefff"/>
+      <path d="M0 5H10" stroke="#90bad8" stroke-width="2"/>
+    </pattern>
+    <pattern id="dots" width="10" height="10" patternUnits="userSpaceOnUse">
+      <rect width="10" height="10" fill="#ffe5c4"/>
+      <circle cx="5" cy="5" r="1.7" fill="#de9a4f"/>
+    </pattern>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#21344c"/></marker>
+    <style>
+      text {font: 20px sans-serif; fill:#152a42}
+      .label {font:bold 22px sans-serif}
+      .id {font:20px monospace}
+      .box {stroke:#21344c;stroke-width:2}
+      .ref {fill:none;stroke:#21344c;stroke-width:2.5;stroke-dasharray:7 5;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1000" height="516" fill="#fff"/>
+  <text x="34" y="38" class="label">File byte ranges</text>
+  <text x="492" y="38" class="label">Logical data blocks · 4,096 bytes each</text>
+  <g class="box" fill="#f3f5f8">
+    <rect x="34" y="66" width="315" height="130" rx="8"/>
+    <rect x="34" y="256" width="315" height="130" rx="8"/>
+    <rect x="492" y="60" width="470" height="94" rx="8"/>
+    <rect x="492" y="179" width="470" height="94" rx="8" fill="url(#stripe)"/>
+    <rect x="492" y="298" width="470" height="94" rx="8" fill="url(#dots)"/>
+  </g>
+  <text x="55" y="99" class="label">Saved · commit 1</text>
+  <text x="55" y="138" class="id">0–4095</text>
+  <text x="55" y="173" class="id">4096–8191</text>
+  <text x="55" y="289" class="label">Live · commit 2</text>
+  <text x="55" y="328" class="id">4096–8191</text>
+  <text x="55" y="363" class="id">0–4095</text>
+  <path class="ref" d="M349 131L490 107"/>
+  <path class="ref" d="M349 166L490 206"/>
+  <path class="ref" d="M349 356L490 345"/>
+  <path class="ref" d="M349 321L490 248"/>
+  <text x="515" y="98" class="label">768 · original · birth 1</text>
+  <text x="515" y="132" class="id">6f 6c 64 0a + 4092 × 78</text>
+  <text x="515" y="217" class="label">769 · shared · birth 1</text>
+  <text x="515" y="251" class="id">4096 × 78</text>
+  <text x="515" y="336" class="label">770 · changed · birth 2</text>
+  <text x="515" y="370" class="id">6e 65 77 0a + 4092 × 78</text>
+  <path d="M34 420H962" stroke="#8193a6"/>
+  <text x="34" y="454" class="label">Commit 2</text>
+  <text x="177" y="454">Write blocks → flush → write slot → flush → report success</text>
+  <text x="34" y="490">Dashed arrows follow extent pointers. Payload bytes are hexadecimal in file order.</text>
+</svg>

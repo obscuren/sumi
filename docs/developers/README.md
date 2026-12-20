@@ -64,3 +64,7 @@ Only build projects you trust. Build scripts execute on your host.
 If Cargo cannot find `sumi`, check that the checkout's `target/debug` is on
 `PATH` in the same shell. If Sketch already exists, choose another name or a fresh
 parent. The generator creates a new directory and leaves existing projects alone.
+
+## File recovery
+
+[Recover a saved file from a script](kurafs/file-recovery.md).
