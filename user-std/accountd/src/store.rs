@@ -274,6 +274,26 @@ pub fn start(dir: &Path) -> Result<Texts, StartError> {
     } else {
         remove_strays(dir).map_err(StartError::Io)?;
     }
+    read_files(dir)
+}
+
+/// The record as the storage holds it now, with no recovery and nothing written (KuraFS
+/// 6M-3b-2): the read-back of a first administrator's record after its save returned `Ok`,
+/// when C4's sequence has finished (its marker gone, no `NAME.new` left), so it reads what
+/// [`start`] would. A marker still there is [`StartError::Io`] (`InvalidData`): a save is not
+/// finished, so this is not the record saved. Otherwise as [`start`]'s reading.
+pub fn read_back(dir: &Path) -> Result<Texts, StartError> {
+    if present(&dir.join(MARKER)).map_err(StartError::Io)? {
+        return Err(StartError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "a save is not finished",
+        )));
+    }
+    read_files(dir)
+}
+
+/// The four files ([`start`] after its recovery, [`read_back`]).
+fn read_files(dir: &Path) -> Result<Texts, StartError> {
     let mut any = false;
     for name in FILES {
         any |= present(&dir.join(name)).map_err(StartError::Io)?;
@@ -390,6 +410,30 @@ mod tests {
         mark(&dir).unwrap();
         assert_eq!(start(&dir).unwrap(), record(1004));
         assert_eq!(names(&dir), SAVED);
+    }
+
+    /// KuraFS 6M-3b-2: the read-back after a save reads the saved record and writes nothing; a
+    /// marker still there (a save not finished) is never taken as the record; no files is no
+    /// record.
+    #[test]
+    fn the_read_back_reads_and_recovers_nothing() {
+        let dir = temp("read-back");
+        assert!(matches!(read_back(&dir), Err(StartError::NoRecord)));
+        save(&dir, &record(1003)).unwrap();
+        assert_eq!(read_back(&dir).unwrap(), record(1003));
+        // A stray is left where it is (no recovery), and the record still reads.
+        fs::write(dir.join(new_name("passwd")), b"stray").unwrap();
+        assert_eq!(read_back(&dir).unwrap(), record(1003));
+        assert!(names(&dir).contains(&new_name("passwd")));
+        // A marker: refused, and the new record is not finished.
+        write_new(&dir, &record(1004)).unwrap();
+        mark(&dir).unwrap();
+        match read_back(&dir) {
+            Err(StartError::Io(e)) => assert_eq!(e.kind(), ErrorKind::InvalidData),
+            other => panic!("{other:?}"),
+        }
+        assert!(names(&dir).contains(&MARKER.to_string()));
+        assert_eq!(start(&dir).unwrap(), record(1004));
     }
 
     /// Any one of the four files missing beside the others is damage, never "no record":

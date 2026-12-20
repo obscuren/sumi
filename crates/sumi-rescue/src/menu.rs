@@ -26,8 +26,12 @@ pub const ADMIN_READS: bool = false;
 pub const NO_RECOVERY_READ: &str = "Needs a recovery-read permission that is not built yet.";
 
 /// The reason shown on provisioning anywhere but a fresh installation: a missing account
-/// database on an existing system is never a first boot.
-const ONLY_FRESH: &str = "Only a new installation can create its first administrator.";
+/// database on an existing system is never a first boot, and a new installation makes its
+/// first administrator at its normal writable start, never in rescue (KuraFS 6M-3b-2: the
+/// rescue stage reads no fresh flag, so this is what it shows on a new installation booted
+/// read-only too, and it must be true there).
+const ONLY_FRESH: &str =
+    "A new installation makes its first administrator at a normal writable start.";
 
 /// Whether the installation is an explicitly initialized fresh one, read from its separately
 /// validated fresh-install state (contract, "Provisioning and interruption"), not from the

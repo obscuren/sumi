@@ -486,8 +486,10 @@ impl Accounts {
     /// group's gid picked as [`Accounts::add_user`] picks them, 1000 on the base; home
     /// `/home/<name>`, shell [`ROOT_SHELL`]), listed in `admin`, with the password hash `phc`.
     /// A name that is not a valid account name, or is `root`'s or a group's, and a full name
-    /// the record could not hold, are refused as `add_user` refuses them. The result loads
-    /// back from its own [`Record`] to the same accounts.
+    /// the record could not hold, are refused as `add_user` refuses them; so is the recovery
+    /// console's own account name (`sumi_proto::rescue::RESCUE_USER`, KuraFS 6M-3b-2, note
+    /// §3), so a file the rescue identity owns never reads as the administrator's. The result
+    /// loads back from its own [`Record`] to the same accounts.
     pub fn first_admin(name: &str, full_name: &str, phc: String) -> Result<Accounts, Refused> {
         let mut accounts = Accounts::first_admin_without_password(name, full_name)?;
         accounts.set_hash(name, phc)?;
@@ -502,7 +504,10 @@ impl Accounts {
     }
 
     fn first_admin_without_password(name: &str, full_name: &str) -> Result<Accounts, Refused> {
-        if !files::valid_name(name) || !files::valid_full_name(full_name) {
+        if !files::valid_name(name)
+            || !files::valid_full_name(full_name)
+            || name == sumi_proto::rescue::RESCUE_USER
+        {
             return Err(Refused::Invalid);
         }
         let mut accounts = Accounts::base();

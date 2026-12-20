@@ -146,6 +146,7 @@ pub fn idle_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> u64 {
 /// prompt never fires, so a console whose timer fails still lets a user type a password
 /// (phase 7.6 Task 7, review m2).
 /// Told apart by the wait's [`WaitKind`], never its length (final fix wave, T7 re-review).
+/// The setup dialogue's [`WaitKind::Retry`] is not ended either (KuraFS 6M-3b-2).
 pub fn ends_if_timer_fails(wait: &Action) -> bool {
     matches!(
         wait,
@@ -163,6 +164,11 @@ pub enum WaitKind {
     Delay,
     /// The idle wait at the password prompt (`password_idle`).
     Idle,
+    /// The first administrator's dialogue's wait before it asks the setup state again
+    /// ([`crate::setup`], KuraFS 6M-3b-2). A timer that fails does not end it, unlike
+    /// [`WaitKind::Delay`]: it would ask again at once, and an ask that fails at once would
+    /// loop without end. A typed line or Ctrl+C ends it instead.
+    Retry,
 }
 
 /// A password as typed: cleared when dropped, and never shown by `Debug`.

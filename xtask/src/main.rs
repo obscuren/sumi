@@ -1727,6 +1727,251 @@ fn no_accounts_boot_check(place: &Place, image: &image::Image) -> Result<(), Str
     )
 }
 
+/// The `normal-firstboot` boots' test-only password for the first administrator they make or
+/// find (KuraFS 6M-3b-2): typed through the monitor as a secret, and never in any log line.
+const FIRSTBOOT_PASSWORD: &str = "sumi-firstboot-test";
+/// [`FIRSTBOOT_PASSWORD`] with its Return, as the monitor types it.
+const FIRSTBOOT_PASSWORD_LINE: &str = "sumi-firstboot-test\n";
+
+/// `logind`'s line when console 1's setup dialogue asks its first question (KuraFS 6M-3b-2:
+/// logged in every image, unlike `dispd`'s mark and frame lines, which only test images with
+/// `test_log_frames` print).
+const LOGIND_SETUP_ASKED: &str = "first administrator asked for on console 1";
+
+/// Console 1 put in front once its setup dialogue asks (the normal image has no line for the
+/// switch itself: a pause lets it land before the first key).
+const SETUP_CONSOLE_ONE: [qemu::Step; 3] = [
+    qemu::Step::Await {
+        tag: "logind",
+        text: LOGIND_SETUP_ASKED,
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Pause(FRONT_PAUSE_MS),
+];
+
+/// Console 1 put in front once it handed its session to `logind` ([`LOGIN_PROMPT`]'s line, the
+/// normal image's only line of the login prompt): the dialogue starts then, and what is typed
+/// before it reads is kept for it by the console (typeahead goes to the next job).
+const LOGIN_CONSOLE_ONE: [qemu::Step; 3] = [
+    qemu::Step::Await {
+        tag: "console1",
+        text: "session handed to /admin/login",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Pause(FRONT_PAUSE_MS),
+];
+
+/// Milliseconds between switching to console 1 and its first key, in the first-boot boots.
+const FRONT_PAUSE_MS: u64 = 2000;
+
+/// The shipped image on a first-boot disk (KuraFS 6M-3b-2; recovery spec, "First boot";
+/// invariant K-R7), first boot: `accountd` waits in its setup mode, `logind`'s setup dialogue
+/// on console 1 is answered through the monitor (the name `carol`, a full name, the password
+/// twice, `yes`), `accountd` makes and saves the administrator and `kurafsd` marks
+/// provisioning complete, and only then does `carol` log in on console 1. No login is seen
+/// before the created line. Written for 6M-3b-2 and queued: not yet run.
+const NORMAL_FIRSTBOOT_BOOT: &[qemu::Step] = &[
+    qemu::Step::Forbid {
+        tag: "logind",
+        text: "logged in on",
+    },
+    KURAFSD_SERVING,
+    qemu::Step::Seen {
+        tag: "accountd",
+        text: ACCOUNTD_SETUP_MODE,
+    },
+    SETUP_CONSOLE_ONE[0],
+    SETUP_CONSOLE_ONE[1],
+    SETUP_CONSOLE_ONE[2],
+    qemu::Step::Type("carol\n"),
+    qemu::Step::Type("Carol Example\n"),
+    qemu::Step::Secret(qemu::Protected(FIRSTBOOT_PASSWORD_LINE)),
+    qemu::Step::Secret(qemu::Protected(FIRSTBOOT_PASSWORD_LINE)),
+    qemu::Step::Type("yes\n"),
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "installation provisioned at commit",
+    },
+    qemu::Step::Expect {
+        tag: "accountd",
+        text: "first administrator carol created",
+    },
+    // One administrator only: a second created line fails the boot (note §6).
+    qemu::Step::Forbid {
+        tag: "accountd",
+        text: "first administrator",
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "first administrator created on console 1",
+    },
+    qemu::Step::Forbid {
+        tag: "logind",
+        text: "first administrator created",
+    },
+    qemu::Step::Allow {
+        tag: "logind",
+        text: "logged in on",
+    },
+    qemu::Step::Type("carol\n"),
+    qemu::Step::Secret(qemu::Protected(FIRSTBOOT_PASSWORD_LINE)),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "carol logged in on 1 (session 1)",
+    },
+];
+
+/// The second boot of the same disk: the record is served from storage, nothing is set up
+/// again, and `carol` logs in.
+const NORMAL_FIRSTBOOT_AGAIN: &[qemu::Step] = &[
+    KURAFSD_SERVING,
+    qemu::Step::Seen {
+        tag: "accountd",
+        text: "2 users, 3 groups (from storage)",
+    },
+    LOGIN_CONSOLE_ONE[0],
+    LOGIN_CONSOLE_ONE[1],
+    LOGIN_CONSOLE_ONE[2],
+    qemu::Step::Type("carol\n"),
+    qemu::Step::Secret(qemu::Protected(FIRSTBOOT_PASSWORD_LINE)),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "carol logged in on 1 (session 1)",
+    },
+];
+
+/// A first-boot disk that already holds `carol`'s saved record and no provisioning mark (the
+/// state a cut between the save and the mark leaves; [`kura::first_boot_disk`]'s `cut`):
+/// `accountd` completes the mark from the saved record, never creates, and `carol` logs in
+/// with no setup dialogue. Written for 6M-3b-2 and queued: not yet run.
+const NORMAL_FIRSTBOOT_CUT_BOOT: &[qemu::Step] = &[
+    KURAFSD_SERVING,
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "installation provisioned at commit",
+    },
+    qemu::Step::Seen {
+        tag: "accountd",
+        text: "provisioning completed from the saved record",
+    },
+    qemu::Step::Seen {
+        tag: "accountd",
+        text: "2 users, 3 groups (from storage)",
+    },
+    LOGIN_CONSOLE_ONE[0],
+    LOGIN_CONSOLE_ONE[1],
+    LOGIN_CONSOLE_ONE[2],
+    qemu::Step::Type("carol\n"),
+    qemu::Step::Secret(qemu::Protected(FIRSTBOOT_PASSWORD_LINE)),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "carol logged in on 1 (session 1)",
+    },
+];
+
+/// `accountd`'s line for its setup mode (KuraFS 6M-3b-1; `program::begin` in user-std/accountd).
+const ACCOUNTD_SETUP_MODE: &str =
+    "fresh installation: the first administrator is to be created at a console";
+
+/// The first-boot boots' failing lines: [`SERVICES_FAIL_ON`] and [`NORMAL_BOOT_FAIL_ON`] (a
+/// crash, a give-up, rescue), no record found missing, the password in any line, and a
+/// creation that fails; `again` (the second boot, or the cut's) adds any setup at all.
+fn firstboot_fail_on(again: bool) -> Vec<(&'static str, &'static str)> {
+    let mut fail = fail_on(NORMAL_BOOT_FAIL_ON);
+    fail.extend([
+        ("", FIRSTBOOT_PASSWORD),
+        ("accountd", "no account record"),
+        ("accountd", "cannot mark provisioning complete"),
+        ("logind", "cannot create the first administrator"),
+    ]);
+    if again {
+        fail.extend([
+            ("accountd", ACCOUNTD_SETUP_MODE),
+            ("accountd", "first administrator"),
+            ("logind", "first administrator"),
+        ]);
+    } else {
+        fail.push(("accountd", "provisioning completed from the saved record"));
+    }
+    fail
+}
+
+/// Seconds a first-boot boot may take: the normal boot's, and Argon2 and the typing.
+const FIRSTBOOT_TIMEOUT: u64 = NORMAL_BOOT_TIMEOUT + 120;
+
+/// Boots `image` in `place` with a monitor socket and checks `script`, failing on `fail`.
+fn monitored_normal_boot(
+    place: &Place,
+    image: &image::Image,
+    script: &[qemu::Step],
+    fail: &[(&str, &str)],
+) -> Result<(), String> {
+    let dir = place
+        .files
+        .esp
+        .parent()
+        .expect("a boot's ESP is in its directory");
+    let monitor = place.root.join(dir).join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
+    qemu::run_until(
+        cmd,
+        &guest_steps(image.guest, script),
+        fail,
+        false,
+        Duration::from_secs(FIRSTBOOT_TIMEOUT),
+        Some(&monitor),
+        &place.console,
+    )
+}
+
+/// Makes the boot's disk a first-boot disk ([`kura::first_boot_disk`], with `cut`'s record
+/// if any) holding `image`'s `/sys`, and assembles `image`.
+fn first_boot_place(
+    place: &Place,
+    image: &image::Image,
+    cut: Option<&accounts::Files>,
+) -> Result<(), String> {
+    let disk = place.root.join(&place.files.disk);
+    kura::first_boot_disk(place.root, &disk, &image.seed().console_conf, cut)?;
+    if let Some(sys) = image.sys() {
+        kura::sync_sys(&disk, sys, kura::now_ns())?;
+    }
+    image::assemble(place.root, image, "", None, &place.files)
+}
+
+/// The `normal-firstboot` boot: [`NORMAL_FIRSTBOOT_BOOT`], then the same disk again,
+/// [`NORMAL_FIRSTBOOT_AGAIN`].
+fn first_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    first_boot_place(place, image, None)?;
+    monitored_normal_boot(
+        place,
+        image,
+        NORMAL_FIRSTBOOT_BOOT,
+        &firstboot_fail_on(false),
+    )?;
+    monitored_normal_boot(
+        place,
+        image,
+        NORMAL_FIRSTBOOT_AGAIN,
+        &firstboot_fail_on(true),
+    )
+}
+
+/// The `normal-firstboot-cut` boot: [`NORMAL_FIRSTBOOT_CUT_BOOT`] on a first-boot disk holding
+/// `carol`'s saved record ([`accounts::first_admin_files`], [`FIRSTBOOT_PASSWORD`]).
+fn first_boot_cut_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    let record = accounts::first_admin_files_salted("carol", FIRSTBOOT_PASSWORD)?;
+    first_boot_place(place, image, Some(&record))?;
+    monitored_normal_boot(
+        place,
+        image,
+        NORMAL_FIRSTBOOT_CUT_BOOT,
+        &firstboot_fail_on(true),
+    )
+}
+
 /// The services boot's script (spec §15.3): `selftest`'s checks pass, and `init` gives up on
 /// `crashy` (its restart cap) and on `flaky` (the supervisor whose child escalated), in any order.
 /// The escalation is checked end to end (spec §12.4, final review I2): `flaky` gives up on
@@ -8963,6 +9208,37 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
+        // KuraFS 6M-3b-2: the normal image on a first-boot disk, the first administrator made
+        // at console 1, then the same disk again. Queued.
+        boot(
+            root,
+            live,
+            "normal-firstboot".into(),
+            normal,
+            move |_, place, o| {
+                match first_boot_check(place, normal) {
+                    Ok(()) => o.pass("xtask: normal-firstboot boot check passed".into()),
+                    Err(e) => o.fail(format!("xtask: normal-firstboot boot check failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
+        // KuraFS 6M-3b-2: a first-boot disk cut between the save and the mark. Queued.
+        boot(
+            root,
+            live,
+            "normal-firstboot-cut".into(),
+            normal,
+            move |_, place, o| {
+                match first_boot_cut_check(place, normal) {
+                    Ok(()) => o.pass("xtask: normal-firstboot-cut boot check passed".into()),
+                    Err(e) => o.fail(format!(
+                        "xtask: normal-firstboot-cut boot check failed: {e}"
+                    )),
+                }
+                Ok(())
+            },
+        ),
         boot(
             root,
             live,
@@ -10477,6 +10753,161 @@ mod tests {
                 assert!(replay(&lines).is_err(), "{guest:?} {bad}");
             }
         }
+    }
+
+    /// KuraFS 6M-3b-2, the `normal-firstboot` boots (written, not yet run): each script
+    /// passes over the log it expects, waits without its last line, and fails on a login
+    /// before the first administrator exists, the password in any line, a second setup or a
+    /// creation on the second boot or the cut's, and a completion from a saved record on the
+    /// first. The texts are the services' own.
+    #[test]
+    fn the_first_boot_scripts_take_only_their_own_logs() {
+        let accountd = include_str!("../../user-std/accountd/src/program.rs");
+        for text in [
+            ACCOUNTD_SETUP_MODE,
+            "first administrator {name} created",
+            "provisioning completed from the saved record",
+            "{} users, {} groups (from storage)",
+        ] {
+            assert!(accountd.contains(text), "{text}");
+        }
+        let logind = include_str!("../../user-std/logind/src/setup.rs");
+        assert!(logind.contains("first administrator created on console {n}"));
+        assert!(logind.contains("first administrator asked for on console {n}"));
+        assert_eq!(
+            LOGIND_SETUP_ASKED,
+            "first administrator asked for on console 1"
+        );
+        assert!(
+            include_str!("../../user-std/logind/src/session.rs")
+                .contains("\"{} logged in on {n} (session {number})\"")
+        );
+        assert!(
+            include_str!("../../user-std/kurafsd/src/conn.rs")
+                .contains("installation provisioned at commit {boundary}")
+        );
+        assert!(
+            include_str!("../../user-std/kurafsd/src/system.rs")
+                .contains("\"serving /sys /bin /usr /applications\"")
+        );
+        let consoled = include_str!("../../user-std/consoled/src/handover.rs");
+        assert!(consoled.contains("\"session handed to {LOGIN}\""));
+        assert!(consoled.contains("\"/admin/login\""));
+        // Review of 6M-3b-2 round 2 (spec I1): every line these scripts wait for is one the
+        // normal image logs. `dispd`'s mark and frame lines are logged only with
+        // `test_log_frames`, which the shipped console.conf does not set.
+        for script in [
+            NORMAL_FIRSTBOOT_BOOT,
+            NORMAL_FIRSTBOOT_AGAIN,
+            NORMAL_FIRSTBOOT_CUT_BOOT,
+        ] {
+            for step in script {
+                if let qemu::Step::Expect { tag, .. }
+                | qemu::Step::Seen { tag, .. }
+                | qemu::Step::Await { tag, .. } = step
+                {
+                    assert_ne!(*tag, "dispd", "{step:?}");
+                }
+            }
+        }
+        assert!(!include_str!("../../user/conf/console.conf").contains("test_log_frames"));
+        let first = [
+            "1.000 kurafsd serving /sys /bin /usr /applications",
+            &format!("1.100 accountd {ACCOUNTD_SETUP_MODE}"),
+            "1.200 console1 session handed to /admin/login",
+            "1.300 logind first administrator asked for on console 1",
+            "9.000 kurafsd installation provisioned at commit 9",
+            "9.100 accountd first administrator carol created",
+            "9.200 logind first administrator created on console 1",
+            "12.00 logind carol logged in on 1 (session 1)",
+        ];
+        let second_stage = format!("0.900 init {NORMAL_SECOND_STAGE}");
+        let again = [
+            second_stage.as_str(),
+            "1.000 kurafsd serving /sys /bin /usr /applications",
+            "1.100 accountd 2 users, 3 groups (from storage)",
+            "1.200 console1 session handed to /admin/login",
+            "5.000 logind carol logged in on 1 (session 1)",
+        ];
+        let cut = [
+            "1.000 kurafsd serving /sys /bin /usr /applications",
+            "1.050 kurafsd installation provisioned at commit 9",
+            "1.060 accountd provisioning completed from the saved record",
+            "1.100 accountd 2 users, 3 groups (from storage)",
+            second_stage.as_str(),
+            "1.200 console1 session handed to /admin/login",
+            "5.000 logind carol logged in on 1 (session 1)",
+        ];
+        for guest in [guest::Guest::X86, guest::Guest::Arm] {
+            for (script, fail, log, bad) in [
+                (
+                    NORMAL_FIRSTBOOT_BOOT,
+                    firstboot_fail_on(false),
+                    &first[..],
+                    &[
+                        "2.000 accountd provisioning completed from the saved record",
+                        "2.000 accountd no account record in /var/private/accountd",
+                        "2.000 logind cannot create the first administrator on 1: x",
+                        "2.000 init accountd crashed (exited with 5)",
+                        "2.000 init boot: rescue (AccountsMissing)",
+                        "2.000 console1 sumi-firstboot-test",
+                    ][..],
+                ),
+                (
+                    NORMAL_FIRSTBOOT_AGAIN,
+                    firstboot_fail_on(true),
+                    &again[..],
+                    &[
+                        &format!("2.000 accountd {ACCOUNTD_SETUP_MODE}") as &str,
+                        "2.000 accountd first administrator dave created",
+                        "2.000 logind first administrator created on console 2",
+                        "2.000 accountd sumi-firstboot-test",
+                    ][..],
+                ),
+                (
+                    NORMAL_FIRSTBOOT_CUT_BOOT,
+                    firstboot_fail_on(true),
+                    &cut[..],
+                    &[
+                        &format!("2.000 accountd {ACCOUNTD_SETUP_MODE}") as &str,
+                        "2.000 accountd first administrator carol created",
+                        "2.000 accountd cannot mark provisioning complete: x",
+                    ][..],
+                ),
+            ] {
+                let steps = guest_steps(guest, script);
+                assert_eq!(qemu::replay(&steps, &fail, log), Ok(true), "{guest:?}");
+                assert_eq!(
+                    qemu::replay(&steps, &fail, &log[..log.len() - 1]),
+                    Ok(false),
+                    "{guest:?}"
+                );
+                for line in bad {
+                    let mut with = log.to_vec();
+                    with.insert(4, line);
+                    assert!(
+                        qemu::replay(&steps, &fail, &with).is_err(),
+                        "{guest:?}: {line}"
+                    );
+                }
+            }
+            // No login before the first administrator is created.
+            let steps = guest_steps(guest, NORMAL_FIRSTBOOT_BOOT);
+            let mut early = first.to_vec();
+            early.insert(4, "8.000 logind test logged in on 2 (session 1)");
+            let fail = firstboot_fail_on(false);
+            assert!(qemu::replay(&steps, &fail, &early).is_err(), "{guest:?}");
+            // A second administrator created after the first: failed.
+            let mut twice = first.to_vec();
+            twice.insert(7, "10.00 accountd first administrator dave created");
+            assert!(qemu::replay(&steps, &fail, &twice).is_err(), "{guest:?}");
+            let mut twice = first.to_vec();
+            twice.insert(7, "10.00 logind first administrator created on console 2");
+            assert!(qemu::replay(&steps, &fail, &twice).is_err(), "{guest:?}");
+        }
+        assert!(FIRSTBOOT_PASSWORD_LINE.starts_with(FIRSTBOOT_PASSWORD));
+        assert!(qemu::type_keys(FIRSTBOOT_PASSWORD_LINE).is_ok());
+        assert!(qemu::type_keys("Carol Example\n").is_ok());
     }
 
     /// The log of a no-accounts boot as `init` and its services would print it: the pool,

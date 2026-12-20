@@ -1259,6 +1259,8 @@ fn the_first_administrator_is_the_base_and_one_admin() {
     for (name, full) in [
         ("root", ""),
         ("admin", ""),
+        // The recovery console's own account (KuraFS 6M-3b-2, note §3).
+        (sumi_proto::rescue::RESCUE_USER, ""),
         ("Carol", ""),
         ("", ""),
         ("carol", "a:b"),

@@ -6058,6 +6058,280 @@ Made while building 6M-3b-1, not in the note:
 
 **Owner questions still open:** Q1 and Q2 (6M-3a), defaults in force.
 
+### 6M-3b-2 · The console dialogue, the graphical pointer and the boots (2026-12-20)
+
+Recovery spec "First boot" (the console provisioning itself); invariants
+K-R7 (amended), A1, D8, K-R3's note, K-R6, K-L1's gaps. The second half of
+6M-3b: what asks on the setup node.
+
+**The dialogue** (`user-std/logind/src/setup.rs`, a state machine with no
+system calls, host-tested; routed by `console.rs`'s `act_setup`). Every
+text console runs it before the login dialogue, on the same job: it marks
+the screen `login` and its user nobody (D8: it takes a password) and asks
+`SETUP_STATE`. `Established` hands the console to the login dialogue.
+`Needed` prints
+
+    Sumi is newly installed. Create its first administrator.
+    This account can approve system changes (group admin).
+    Account name:
+
+then `Full name (may be empty): `, `Password: ` and `Password again: `
+(echo off), and the confirmation (`Create administrator "<name>" (<full
+name>)? Type yes to create: `). Each field is checked as typed with the
+rules `accountd` applies again (`Accounts::check_first_admin`,
+`new_password_ok`): a refusal says why and asks the same question; two
+passwords that differ ask the password again; anything but `yes` prints
+`Not created.` and starts again at the name. `yes` sends
+`CREATE_FIRST_ADMIN` from a cleared buffer and prints `Creating the
+administrator...`; the answer comes after the save, the read-back and the
+mark. `OK`: `Administrator <name> created. Log in with it now.`, `first administrator
+created on console N` logged, and the login prompt. `EXISTS`: made on
+another console, the login prompt. `BUSY` or `Creating`: another console is
+making it; a wait (`DELAY_NS`) and the state asked again. `Invalid`: why,
+and the name again. No answer or another status: the status logged (never a
+field), a wait, and the state asked again, so a restarted `accountd`
+decides whether the record was saved. Ctrl+C at a question clears the
+screen and starts again; the password idle (`PASSWORD_IDLE_NS`) runs from
+the password prompt to the confirmation and drops everything typed. Waits
+are numbered from `WAIT_BASE`, apart from the login dialogue's.
+
+**`logind`'s program** (`main.rs`). A third client, the setup node
+(`KEY_SETUP`); `Known` (`Unknown`, `Needed`, `Established`) is kept for the
+boot: once any console learns `Established` (or `EXISTS`, or its own
+creation), a console started later goes straight to the login dialogue.
+An open refused `NOT_FOUND` (a view without the node) counts as
+`Established`.
+
+**The graphical pointer.** The login wire gets `Kind::Setup` (the last
+kind, serial 0 like `Ready`; every older kind keeps its byte). `logind`
+connects the greeter only once the state is known (it asks on its own if no
+ask is out) and sends `Setup` instead of `Ready` while the administrator is
+wanted; once `Established` is learned it sends `Ready`. `dispd`'s greeter
+has a new `Phase::Setup` (from `Offline` on `Setup`, to `Entry` on
+`Ready`): the form reads "New installation:" and "This new installation
+needs / its first administrator. / Use console 1: Ctrl+Alt+F1" and takes no
+input. `Setup` counts as the login service ready for `dispd`'s start
+deadline.
+
+**The boots** (written and queued, not run). `kura::first_boot_disk` makes
+a test boot's disk a fresh installation (`Provision::FirstBoot`), and with a
+record also writes it as `accountd`'s record with its copies, committed and
+unmarked (`write_record`, factored out of `write_seed`); it refuses any disk
+outside the test boots' folders before touching it (`test_boot_disk`, now
+shared with `remove_account_record`). Then `sync_sys` and `assemble`.
+`normal-firstboot`: `accountd`'s setup-mode line, console 1 in front,
+`carol`, `Carol Example`, the test password twice (`Step::Secret`), `yes`;
+`kurafsd`'s `installation provisioned at commit`, `first administrator
+carol created`, `logind`'s `first administrator created on console 1`, and
+`carol logged in on 1 (session 1)`, with any login forbidden before the
+created line; then the same disk again (`2 users, 3 groups (from
+storage)`, a login, no setup at all). `normal-firstboot-cut`: a first-boot
+disk holding `carol`'s record (`accounts::first_admin_files`, the same
+record `Accounts::first_admin` makes), unmarked: `provisioning completed
+from the saved record`, the mark, a login, and nothing created. All three
+fail on the password in any line, a crash, a give-up, rescue, `no account
+record` or a failed creation or mark.
+
+**Review minors of 6M-3b-1 round 2 folded in:** the AccountsMissing text
+(K-R3's note); 6M-3 choice 7 listed below; the publisher and bind rule
+(ruling 24); `check_setup_publish` and `check_power_publish` refuse bind
+scopes; `session_keep_lacks_the_setup_node`; the spec's 6M-3b-1 status names
+ruling 21's exception; `store::read_back` (ruling 31); the note on
+`impl setup::Creation` (the steps never touch `self.setup`: `Setup` is
+`Copy`, and the caller's copy is what `create` changes); long lines
+wrapped in `accountd`'s `main.rs` and `services-system.conf`; a plain
+comment in xtask's `accounts.rs`; `completion_refuses_before_it_reads` (a
+read-only fresh pool with no storage record is `ACCESS_DENIED`, not
+`NOT_FOUND`; a failed one is `IO`) and `completion_removes_before_it_makes_homes`;
+ruling 32.
+
+Tests: logind `setup::tests` (`the_start_asks_the_state`,
+`another_console_or_no_answer_waits_and_asks_again`,
+`the_questions_come_in_order`, `refused_answers_ask_again`,
+`only_yes_creates`, `the_answer_decides_what_follows`,
+`ctrl_c_starts_again`, `idle_drops_the_password`,
+`nothing_typed_is_logged`, `a_failed_timer_never_ends_a_pause`,
+`made_elsewhere_hands_the_console_on`); sumi-accounts
+`the_first_administrator_is_the_base_and_one_admin` (`rescue` refused);
+dispd `setup_points_to_console_one_until_ready`,
+`the_setup_lines_fit_the_form`; sumi-proto `setup_is_a_new_last_signal`;
+sumi-config `only_logind_keeps_the_setup_node` (bind scopes),
+the power bind scopes, `session_keep_lacks_the_setup_node`; sumi-rescue
+`the_missing_accounts_text_fits_a_fresh_installation_too`; accountd
+`store::tests::the_read_back_reads_and_recovers_nothing`; sumi-kurafs-serve
+`completion_removes_before_it_makes_homes`, `completion_refuses_before_it_reads`;
+xtask `a_first_boot_disk_is_made_only_on_a_test_boot_s_disk`,
+`the_first_administrator_s_files_are_accountd_s_record`,
+`the_first_boot_scripts_take_only_their_own_logs`.
+
+Gaps: `logind`'s program (`act_setup`, the cached state, the greeter's
+`Setup` and `Ready`) and `dispd`'s drawing run only on Sumi (guest `cargo
+check`). A view without the setup node counts as `Established` (ruling 26):
+were the open ever refused `NOT_FOUND` on a fresh installation (`accountd`
+starts first and keeps the node in every mode, but a restart could open a
+window), the consoles would show a login that cannot succeed until `logind`
+restarts, which on a fresh installation means a reboot. The boots are
+written, not run: the owner's test machine runs them (with the whole suite
+owed on both architectures). They type the password straight after the full
+name, as the login boots type it after the name; they scan only the log, so
+they show the password is never logged, while whether it was ever echoed on
+the screen before echo went off stays unchecked (by eye or a screenshot). Until the first administrator
+exists the administrator-only alert details have no audience (K-I4). The
+recovery menu still shows an established installation (choice 7). The
+greeter's prompt connect once the state is known (`desktop_setup_known`)
+and `dispd` taking `Setup` as the login service ready run only on Sumi.
+The greeter and the console prompts wait for `accountd`'s `SETUP_STATE`
+answer, which comes only after its start, `PROVISION` included (up to
+30 s) on a first writable start of a pool from before 6M-3a or after a
+cut, against `dispd`'s 30 s `LOGIN_WAIT_NS`: slow AArch64 QEMU may miss it.
+The echo race is K-R7's and A1's gap too.
+
+**Review round 1 of 6M-3b-2 (verifier, quality, spec), fixed:**
+- *A hot loop when the timer fails* (quality I1). The login dialogue's delay
+  is taken as over when its timer cannot be armed; the setup dialogue's
+  pause would then ask at once, and an ask that fails at once would loop.
+  The pause now has its own `WaitKind::Retry`, which a failed timer does
+  not end (`ends_if_timer_fails` ends only `Delay`); a pause reads lines,
+  and a typed line or Ctrl+C asks again (with a `Flush`).
+  `a_failed_timer_never_ends_a_pause`.
+- *The greeter one second late on every graphical boot* (verifier I1): the
+  first `desktop_deadline` put the connect off a second while the state
+  was unknown. `learned` now calls `desktop_setup_known`, which sets the
+  retry to now when the state first becomes known and no greeter is
+  connected. Sumi-only (a gap).
+- *Power invariant O2* (spec I1): a dated amendment for the bind-scope
+  rule.
+- Minors: a console asking a question or waiting when another console
+  makes the administrator is told (`setup_established_everywhere`, fed
+  once when `logind` first learns `Established`): it drops what was typed,
+  turns echo back on, prints `OTHER_CREATED` and goes to the login prompt;
+  `BUSY` or `Creating` and then `Established` prints `OTHER_CREATED`, a
+  wait for anything else `EXISTS_NOW` (`made_elsewhere_hands_the_console_on`);
+  what was typed during a pause is flushed before the first question; the
+  name `rescue` (the recovery console's account, `RESCUE_USER`) is refused
+  by `check_first_admin` (note §3); `normal-firstboot` forbids a second
+  created line from `accountd` or `logind` (note §6); the AccountsMissing
+  text ("A new system sets up its administrator only when started
+  writable.") and the rescue menu's provisioning reason ("A new
+  installation makes its first administrator at a normal writable
+  start.", which the rescue stage shows on a fresh installation booted
+  read-only too, since it reads no fresh flag) are true for a saved but
+  unmarked administrator and for a writable start whose `accountd` keeps
+  exiting 5; the `AccountsMissing` and `FreshInstall` docs in sumi-rescue;
+  misplaced doc comments in xtask; K-R7, A1, D7j and the spec's wording.
+
+**Mutants for all of 6M-3** (the note's §10 list, closing 6M-3; a copy
+with its own target directories): 82 run, 80 killed. 6M-3a's engine,
+`kurafsd` and xtask set (the flag set by `format`, not cleared by
+`mark_provisioned`, fresh beside provisioned accepted, an unknown flag bit,
+the writable-rewind refusal, the rewind reason, `INSTALL_STATE`'s labels,
+the account-root check, `PROVISION`'s commit and retry, the repeat mark,
+the first-boot disk and the seeded marks) was run at 6M-3a and its
+survivors re-run then; re-run now: 9 of 9 killed. 6M-3b-1's (start table,
+setup modes, `Setup::create`'s order, completion, homes, configuration):
+35 of 37 killed (two of them now only by a compile error, as the
+completion step's API moved since; both were killed by tests at 6M-3b-1); 6M-3b-2's (dialogue, timer, made elsewhere, greeter,
+read-back, refusal order, bind scopes, wire, `rescue`, boots): 36 of 36.
+The two survivors are equivalent: `first_admin` without its own full-name
+check (`add_user` refuses the same full names), and `complete_provisioning`
+without its failed-pool check (every read of a failed pool answers `IO`
+too, so the answer is the same). One 6M-3b-1 mutant no longer applies
+(the table it changed is now two rows, each mutated). Owed (Sumi-only, no
+host seam): `accountd`'s `program.rs` gating of `VERIFY` and admin requests,
+`logind`'s routing and broadcast, `dispd`'s `Setup` as ready (D4), the
+greeter's connect at once.
+
+**Review round 2 of 6M-3b-2, fixed:** the first-boot scripts waited for
+`dispd`'s `screen 1 mark login` and `front 1 matches its buffer`, which only
+test images print (`test_log_frames`; spec I1). They now wait for lines the
+normal image logs: `logind`'s new `first administrator asked for on console
+1` (logged when a console's setup dialogue asks its first question; no typed
+field) before switching to console 1 on the first boot, and console 1's
+`session handed to /admin/login` on the other two, each followed by a 2 s
+pause before the first key (no line marks the switch). The replay test
+checks every awaited text against its source and that no step waits on a
+`dispd` line; `qemu::replay` now meets a `Pause` as `run_until` does. Also:
+`WAITING` says "Press Enter to try again."; one alias, `SetupMode`, for the
+proto enum in `logind`; tests for the surviving mutants R7, B7 and O3
+(`established_after_a_wait_says_what_was_waited_for`) and
+`the_first_question_is_logged`; the echo gap reworded (the boots check the
+log, not the screen); the zeroize claim narrowed to the password.
+
+Guest checks queued: `normal-firstboot` and `normal-firstboot-cut` on
+x86_64 and AArch64; the graphical image's greeter on a first-boot disk
+(not scripted: by eye, the pointer to console 1, then the form after the
+administrator is made).
+
+### Rulings the owner has not yet seen (6M-3b-2)
+
+The choices of the 6M-3 note that 6M-3b-2 builds (coordinator: every
+choice at its default; not the owner's approval):
+
+6. **Text consoles only; the graphical login screen points to console
+   1.** The spec asks for minimal console provisioning. Rejected: a
+   graphical setup form (a new `dispd` dialogue holding a password, for the
+   same one-time step).
+7. **The recovery menu keeps showing an established installation, and a
+   fresh one gets no rescue route.** The rescue stage cannot write (K-R2,
+   K-R4), so offering creation there would be false; showing "restart
+   normally" needs a new public field on the rescue wire (a follow-up).
+   K-R5 and the plan's 6J-7 and 6L-4 notes cite this choice.
+
+Made while building 6M-3b-2, not in the note:
+
+24. **The setup node's publisher and bind rule:** only `accountd` publishes
+    the setup node (`SETUP_NODE_PUBLISHER`; not a path in it or above it,
+    and `accountd` nothing but the node itself), and no supervisor's bind
+    scope overlaps it (`/admin/accounts/setup`, a path in it, or above it:
+    `/admin/accounts`, `/admin`), as now for `/admin/power` too: whoever
+    published or bound it would receive the first administrator's
+    password. This extends choice 14 (which named only the views).
+25. **Every text console runs the dialogue, not console 1 alone.** The
+    greeter points to console 1 for one clear instruction, but limiting the
+    node to one console would be a console gate where the node is the
+    authority (N10). Two consoles at once: one creates; the other, waiting
+    (`BUSY`) or still at a question, is told once the first is made, says
+    an administrator was created on another console and shows the login
+    prompt.
+26. **`logind` keeps `Established` for the boot; a view without the node
+    is `Established`.** The state never goes back (K-R7), so asking at
+    every login would be a round trip for nothing; a configuration with no
+    setup node (sumi-config allows it only when `accountd` publishes none)
+    falls back to login. Rejected: retrying `NOT_FOUND` forever (a
+    configuration without the node would never show a login).
+27. **Each field is checked as typed; two passwords that differ ask the
+    password again, not the name.** A mistake costs no Argon2 run and
+    keeps the name typed. Rejected: starting again at the name (the
+    note's), which loses the name over a typo.
+28. **`BUSY`, `Creating` and failures wait and ask the state again;**
+    `Invalid` asks the name again. Rejected: retrying the creation (a
+    failure after the save marker restarts `accountd`, whose start decides
+    from the disk; a second `CREATE` could only be refused).
+29. **The greeter learns `Setup` as a new last kind of the login wire,**
+    and `logind` waits for the state before it connects the greeter.
+    Rejected: a status text over `Ready` (the greeter would take a login it
+    must refuse).
+30. **The boots use a fixed test password typed as a secret,** forbidden
+    in every log line, and make their first-boot disk only under a test
+    boot's folder (`test_boot_disk`, the same guard as
+    `remove_account_record`). Rejected: a generated password (the
+    replay test could not pin the script).
+31. **The read-back is `store::read_back`, a pure read** that refuses a
+    record whose save is not finished (a marker present) and recovers
+    nothing. `store::start` would have finished or dropped a save under the
+    running program. Equivalent on success, since the save just finished.
+32. **A pool from before 6M-3a started writable needs `PROVISION` to
+    answer `OK`, or `accountd` exits 5** (6M-3b-1's table, row 2): one too
+    full to commit the mark ends in the recovery console for missing
+    accounts, where the base served it unmarked. Kept: the mark is what
+    makes its rewinds safe, a pool that cannot commit cannot save an
+    account change either, and the recovery console offers export. Pools
+    are recreated at the Stage 6 merge anyway (6L-1). Rejected: serving
+    unmarked on `NO_SPACE` (a writable installation with no completion
+    evidence).
+
+**Owner questions still open:** Q1 and Q2 (6M-3a), defaults in force.
+
 ## 6N · Qualification and closeout · R07, C01–C06, all rows
 
 - [ ] Audit the matrix against implemented test names and candidate identity.

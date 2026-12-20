@@ -3525,6 +3525,25 @@ fn only_logind_keeps_the_setup_node() {
     let text =
         "[service logind]\nparent = init\nprogram = /boot/bin/x\nns = /admin/accounts/setup\n";
     fails(load(text), 4, "accountd does not publish it");
+    // KuraFS 6M-3b-2: no bind scope at, inside or above it, accountd's included.
+    for (name, bind) in [
+        ("s", "/admin/accounts/setup"),
+        ("s", "/admin/accounts/setup/x"),
+        ("s", "/admin/accounts"),
+        ("accountd", "/admin/accounts"),
+    ] {
+        let text = format!("[supervisor {name}]\nparent = init\nbind = {bind}\n");
+        fails(load(&text), 3, "overlaps /admin/accounts/setup");
+    }
+    // A sibling scope is not refused by this rule.
+    let sibling = load("[supervisor s]\nparent = init\nbind = /admin/accountsx\n");
+    assert!(
+        sibling
+            .as_ref()
+            .err()
+            .is_none_or(|e| !e.reason.contains("overlaps")),
+        "{sibling:?}"
+    );
     for config in [shipped_normal(), shipped_login(), whole(TERMINAL_CONFIG)] {
         let keepers: Vec<&str> = config
             .nodes
@@ -4268,6 +4287,11 @@ fn power_node_rules() {
         load("[service a]\nparent = init\nprogram = /boot/bin/a\npublish = p:/admin/powers\n")
             .is_ok()
     );
+    // KuraFS 6M-3b-2: no bind scope at, inside or above it either.
+    for bind in ["/admin/power", "/admin/power/x", "/admin"] {
+        let text = format!("[supervisor s]\nparent = init\nbind = {bind}\n");
+        fails(load(&text), 3, "overlaps /admin/power");
+    }
     // `privd` keeps it, and what lies inside it.
     assert!(load(&with_ns("privd", "/boot /admin/power")).is_ok());
     assert!(load(&with_ns("privd", "/admin/power/x")).is_ok());
@@ -4395,6 +4419,18 @@ fn session_keep_lacks_power() {
         assert!(!inside(k, POWER_NODE) && !inside(POWER_NODE, k), "{k}");
     }
     assert_eq!(session_view::ROOT_EXTRA, [POWER_NODE]);
+}
+
+/// KuraFS 6M-3b-2: no session's view, nor a root program's (`privd` derives both from the
+/// session keep list), ever holds the setup node: only `logind`'s view keeps it.
+#[test]
+fn session_keep_lacks_the_setup_node() {
+    for k in session_view::KEEP
+        .iter()
+        .chain(session_view::ROOT_EXTRA.iter())
+    {
+        assert!(!inside(k, SETUP_NODE) && !inside(SETUP_NODE, k), "{k}");
+    }
 }
 
 /// Shutdown Task 8 (pre-flight PF1, Task 4's m19): in both configurations that start `privd`,

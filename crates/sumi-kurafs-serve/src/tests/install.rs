@@ -332,8 +332,64 @@ fn completion_resolves_pending_home_removals_first() {
     save_record(&mut fs, b"root:0:0:root:/home/root:/bin/fude\n", b"1000\n");
     let done = fs.complete_provisioning(&[], NOW + 1).unwrap();
     assert!(done.marked.is_some());
+    // root's home is made after the ticket is resolved (`make_home` refuses while one is
+    // pending, so homes made first would all be missing).
+    assert_eq!(done.homes_missing, 0);
     assert!(fs.pool().pending_homes().unwrap().is_empty());
     assert_eq!(fs.pool_mut().volume("home/carol").unwrap(), None);
+}
+
+/// KuraFS 6M-3b-2 (review round 2): removals before homes, directly. The old `carol` (1000,
+/// retired) has a removal pending and a new `carol` (1001) is in the record: her home is the
+/// new one, made after the old one is removed, owned by 1001.
+#[test]
+fn completion_removes_before_it_makes_homes() {
+    let mut fs = fresh();
+    save_record(&mut fs, PASSWD, b"1000\n");
+    fs.make_home("carol", 1000, 1000, &[], false, NOW).unwrap();
+    fs.prepare_removal("carol", 1000, true, &[], NOW).unwrap();
+    let storage = fs.open_storage("accountd", NOW).unwrap();
+    fs.unlink(storage, "passwd", &root(), NOW).unwrap();
+    let again = b"root:0:0:root:/home/root:/bin/fude\ncarol:1001:1001::/home/carol:/bin/fude\n";
+    save_record(&mut fs, again, b"1000\n");
+    let done = fs.complete_provisioning(&[], NOW + 1).unwrap();
+    assert!(done.marked.is_some());
+    assert_eq!(done.homes_missing, 0);
+    let home = fs.volume_root("home/carol").unwrap();
+    assert_eq!(fs.stat(home).unwrap().uid, 1001);
+}
+
+/// The refusals come before any read: a read-only fresh pool with no record is
+/// `ACCESS_DENIED`, not the read's `NOT_FOUND`; a failed pool with no record is `IO`, not
+/// `NOT_FOUND` (review round 2, S5/S6).
+#[test]
+fn completion_refuses_before_it_reads() {
+    let empty = {
+        let mut fs = fresh();
+        fs.open_storage("accountd", NOW).unwrap();
+        fs.commit(NOW).unwrap();
+        fs.into_pool().into_disk()
+    };
+    let mut ro = Fs::new(
+        Pool::open(empty, Mode::ReadOnly).unwrap(),
+        POOL_UUID,
+        test_uuid,
+    );
+    assert_eq!(ro.complete_provisioning(&[], NOW), Err(DENIED));
+    let left = Rc::new(Cell::new(u64::MAX));
+    let disk = FlushesLeft {
+        disk: SimDisk::new(64 << 20),
+        left: left.clone(),
+    };
+    let pool = Pool::format_fresh_install(disk, &options()).unwrap();
+    let mut fs = Fs::new(pool, POOL_UUID, test_uuid);
+    let storage = fs.open_storage("accountd", NOW).unwrap();
+    put(&mut fs, storage, "group", &root(), b"root:0:\n").unwrap();
+    left.set(0);
+    assert_eq!(fs.provision(NOW), Err(IO));
+    assert!(fs.pool().is_failed());
+    left.set(u64::MAX);
+    assert_eq!(fs.complete_provisioning(&[], NOW), Err(IO));
 }
 
 /// A pending removal the record cannot resolve (its retired numbers do not read) refuses the

@@ -204,6 +204,15 @@ fn a_pool_without_a_default_system_reaches_rescue_read_only() {
     assert!(Cause::NoDefaultSystem.explain().contains("recreated"));
 }
 
+/// KuraFS 6M-3b-2: AccountsMissing also follows a fresh installation booted read-only, so its
+/// text claims no existing system, and says when a first administrator is made.
+#[test]
+fn the_missing_accounts_text_fits_a_fresh_installation_too() {
+    let text = Cause::AccountsMissing.explain();
+    assert!(!text.contains("existing"), "{text}");
+    assert!(text.contains("only when started writable"), "{text}");
+}
+
 #[test]
 fn a_failed_storage_service_reaches_rescue_with_an_unknown_disk() {
     rows(&[(

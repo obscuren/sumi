@@ -43,6 +43,13 @@ impl Page<'_> {
         self.rect(x + 1, y + 1, w - 2, h - 2, c);
     }
 }
+/// What the form shows while the installation needs its first administrator (KuraFS
+/// 6M-3b-2): each line fits the form's 330 pixels at the widest cell the form draws (10).
+pub const SETUP_LINES: [&str; 3] = [
+    "This new installation needs",
+    "its first administrator.",
+    "Use console 1: Ctrl+Alt+F1",
+];
 pub fn draw(
     form: &Form<'_>,
     host: &str,
@@ -82,7 +89,9 @@ pub fn draw(
     p.bevel(x + 1, y + 1, 378, 188, true);
     p.rect(x + 3, y + 3, 374, 24, TITLE_ACTIVE);
     p.rect(x + 10, y + 11, 8, 8, SEAL);
-    let title = if matches!(
+    let title = if form.phase == Phase::Setup {
+        "New installation:"
+    } else if matches!(
         form.phase,
         Phase::Confirm | Phase::Waiting | Phase::ForceConfirm | Phase::Ending
     ) {
@@ -102,7 +111,12 @@ pub fn draw(
         TITLE_ACTIVE,
         344,
     );
-    if matches!(form.phase, Phase::Waiting | Phase::ForceConfirm) {
+    if form.phase == Phase::Setup {
+        // KuraFS 6M-3b-2: the first administrator is made on a text console.
+        for (i, s) in SETUP_LINES.iter().enumerate() {
+            p.text(x + 22, y + 48 + 32 * i as u32, s, INK, FACE, 330);
+        }
+    } else if matches!(form.phase, Phase::Waiting | Phase::ForceConfirm) {
         let (question, hint) = if form.phase == Phase::Waiting {
             (
                 "Waiting for applications to quit",
@@ -209,4 +223,19 @@ pub fn draw(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// KuraFS 6M-3b-2: the setup lines fit the form's text width at the widest cell `draw`
+    /// accepts (10 pixels), so none is cut.
+    #[test]
+    fn the_setup_lines_fit_the_form() {
+        for line in SETUP_LINES {
+            assert!(line.chars().count() * 10 <= 330, "{line}");
+        }
+        assert!(SETUP_LINES[2].contains("console 1"));
+    }
 }

@@ -31,6 +31,9 @@ pub enum Phase {
     Ending,
     Waiting,
     ForceConfirm,
+    /// The installation needs its first administrator (KuraFS 6M-3b-2: `logind` said
+    /// `Setup`): the form points to console 1 and takes no input until `Ready`.
+    Setup,
 }
 pub struct Form<'a> {
     pub layout: &'static str,
@@ -482,6 +485,9 @@ impl State {
         }
         match (g.phase, m.kind) {
             (Phase::Offline, Kind::Ready) => g.enter(Phase::Entry),
+            // KuraFS 6M-3b-2: no login until the first administrator exists.
+            (Phase::Offline, Kind::Setup) => g.enter(Phase::Setup),
+            (Phase::Setup, Kind::Ready) => g.enter(Phase::Entry),
             (Phase::Checking, Kind::Refused) => g.enter(Phase::Refused),
             (Phase::Checking, Kind::Accepted)
                 if m.ticket != [0; 16]

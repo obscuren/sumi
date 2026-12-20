@@ -1033,9 +1033,15 @@ pub fn replay_tolerating(
     lines: &[&str],
 ) -> Result<bool, String> {
     let mut script = Script::new(steps, fail_on, false).tolerating(tolerated);
+    // A `Pause` holds up only the next command, never a line: met as soon as it is reached,
+    // as `run_until` meets it (KuraFS 6M-3b-2: the first-boot scripts pause after a switch).
     let send = |script: &mut Script| {
-        while script.monitor_commands().is_some() {
-            script.sent();
+        loop {
+            if script.monitor_commands().is_some() {
+                script.sent();
+            } else if script.take_pause().is_none() {
+                break;
+            }
         }
     };
     send(&mut script);

@@ -826,7 +826,9 @@ impl Accountd {
     }
 }
 
-/// The steps of a first administrator's creation (`setup::Creation`).
+/// The steps of a first administrator's creation (`setup::Creation`). They must never touch
+/// `self.setup`: [`Accountd::create_first_admin`] hands `Setup::create` a copy of it (`Setup`
+/// is `Copy`) and writes that copy back after, so a change made here would be lost.
 impl setup::Creation for Accountd {
     /// [`Accountd::changed`]: a failure is undone, and exits unless it came before the marker.
     fn save(&mut self, accounts: Accounts) -> Result<Record, SaveFailed> {
@@ -838,8 +840,10 @@ impl setup::Creation for Accountd {
         }
     }
 
+    /// [`store::read_back`]: the four files as they are, with no recovery (the save returned
+    /// `Ok`, so C4's sequence has finished).
     fn read_back(&mut self) -> Option<Record> {
-        store::start(Path::new(store::STORAGE)).ok()
+        store::read_back(Path::new(store::STORAGE)).ok()
     }
 
     fn provision(&mut self) -> bool {

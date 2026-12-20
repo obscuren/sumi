@@ -1224,7 +1224,17 @@ fn make_usr_dirs_retrying<D: Disk>(
 /// `retired`, each `0/0/0o600`; and `passwd`, `group` and `console.conf` in the `etc` volume,
 /// each `0/0/0o644`.
 fn write_seed<D: Disk>(pool: &mut Pool<D>, seed: &Seed, now_ns: u64) -> Result<(), String> {
-    let a = &seed.accounts;
+    write_record(pool, &seed.accounts, now_ns)?;
+    write_console_conf(pool, &seed.console_conf, now_ns)
+}
+
+/// Writes the accounts `a` as `accountd`'s record in a new `service/accountd` volume, with
+/// their public copies in `/etc` ([`write_seed`], [`first_boot_disk`]'s cut), uncommitted.
+fn write_record<D: Disk>(
+    pool: &mut Pool<D>,
+    a: &crate::accounts::Files,
+    now_ns: u64,
+) -> Result<(), String> {
     let storage = pool
         .create_volume(
             ACCOUNTD_STORAGE,
@@ -1254,8 +1264,7 @@ fn write_seed<D: Disk>(pool: &mut Pool<D>, seed: &Seed, now_ns: u64) -> Result<(
         public("passwd", a.passwd.as_bytes()),
         public("group", a.group.as_bytes()),
     ];
-    write_files(pool, files, now_ns)?;
-    write_console_conf(pool, &seed.console_conf, now_ns)
+    write_files(pool, files, now_ns)
 }
 
 /// The four files of `accountd`'s record in its storage ([`write_seed`]).
@@ -1269,19 +1278,7 @@ const RECORD_FILES: [&str; 4] = ["passwd", "group", "hashes", "retired"];
 /// test boot's), with no `..`: any other path, the run disk included, is refused before it is
 /// opened.
 pub(crate) fn remove_account_record(root: &Path, path: &Path) -> Result<(), String> {
-    let inside = [crate::guest::Guest::X86, crate::guest::Guest::Arm]
-        .into_iter()
-        .any(|guest| path.starts_with(root.join(crate::boot_parent(guest))));
-    if !inside
-        || path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-    {
-        return Err(format!(
-            "{}: an account record is removed only from a test boot's disk",
-            path.display()
-        ));
-    }
+    test_boot_disk(root, path, "an account record is removed")?;
     let mut pool = open_pool(path, Mode::ReadWrite)?;
     let fail = |what: &str, e: &dyn std::fmt::Debug| format!("{}: {what}: {e:?}", path.display());
     let storage = pool
@@ -1299,6 +1296,57 @@ pub(crate) fn remove_account_record(root: &Path, path: &Path) -> Result<(), Stri
         }
     }
     pool.commit(now).map_err(|e| fail("commit", &e))?;
+    Ok(())
+}
+
+/// Refuses `path` unless it is a disk under one of the test boots' folders of `root` (as
+/// [`remove_account_record`] says), with no `..`: `what` is done only to a test boot's disk.
+fn test_boot_disk(root: &Path, path: &Path, what: &str) -> Result<(), String> {
+    let inside = [crate::guest::Guest::X86, crate::guest::Guest::Arm]
+        .into_iter()
+        .any(|guest| path.starts_with(root.join(crate::boot_parent(guest))));
+    if !inside
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(format!(
+            "{}: {what} only on a test boot's disk",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Makes the disposable boot disk at `path` a first-boot disk (KuraFS 6M-3b-2, the
+/// `normal-firstboot` boots): a new fresh installation ([`Provision::FirstBoot`], with
+/// `console_conf`), [`KURA_DISK_BYTES`] long, replacing what was there. With `cut`, those
+/// accounts are then written as `accountd`'s record and committed, and provisioning is left
+/// unmarked: the disk a cut between the first administrator's save and its mark leaves
+/// (`normal-firstboot-cut`). Only for a disk under a test boot's folder of `root`
+/// ([`test_boot_disk`]): any other path, the run disk included, is refused before it is
+/// touched.
+pub(crate) fn first_boot_disk(
+    root: &Path,
+    path: &Path,
+    console_conf: &[u8],
+    cut: Option<&crate::accounts::Files>,
+) -> Result<(), String> {
+    test_boot_disk(root, path, "a first-boot disk is made")?;
+    let now = now_ns();
+    make_image_as(
+        path,
+        KURA_DISK_BYTES,
+        true,
+        now,
+        Provision::FirstBoot { console_conf },
+    )?;
+    if let Some(accounts) = cut {
+        let mut pool = open_pool(path, Mode::ReadWrite)?;
+        write_record(&mut pool, accounts, now).map_err(|e| format!("{}: {e}", path.display()))?;
+        pool.commit(now)
+            .map_err(|e| format!("{}: commit: {e:?}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -2054,7 +2102,67 @@ mod tests {
             make_image(&disk, 40 << 20, true, 1_000_000_000, &seed).unwrap();
             let before = std::fs::read(&disk).unwrap();
             let e = remove_account_record(&root, &disk).unwrap_err();
-            assert!(e.contains("only from a test boot's disk"), "{dir}: {e}");
+            assert!(e.contains("only on a test boot's disk"), "{dir}: {e}");
+            assert!(std::fs::read(&disk).unwrap() == before, "{dir}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// KuraFS 6M-3b-2, the `normal-firstboot` boots: a test boot's disk made a first-boot
+    /// disk is a clean fresh installation with `console.conf` and no record, never marked; the
+    /// cut's holds the accounts as `accountd`'s record and its copies, still fresh and
+    /// unmarked. Any disk outside the test boots' folders is refused before it is touched.
+    #[test]
+    fn a_first_boot_disk_is_made_only_on_a_test_boot_s_disk() {
+        let root = temp("firstboot-root");
+        let _ = std::fs::remove_dir_all(&root);
+        let seed = test_seed();
+        let disk = root.join("target/sumi/boots/fb/disk.img");
+        make_image(&disk, 40 << 20, true, 1_000_000_000, &seed).unwrap();
+        first_boot_disk(&root, &disk, &seed.console_conf, None).unwrap();
+        assert!(check_image(&disk).unwrap().is_clean());
+        let mut pool = open_pool(&disk, Mode::ReadOnly).unwrap();
+        let r = pool.install_record().unwrap();
+        assert!(r.fresh && r.provisioned.is_none() && r.default_system.is_some());
+        assert_eq!(pool.volume("service/accountd").unwrap(), None);
+        assert!(file(&mut pool, "etc", "console.conf").0 == seed.console_conf);
+        let etc = pool.volume("etc").unwrap().unwrap();
+        let passwd = pool.lookup(etc, sumi_kurafs::ROOT_OBJ, b"passwd").unwrap();
+        assert_eq!(passwd, None);
+        drop(pool);
+        let cut = root.join("target/arm-boots/cut/disk.img");
+        std::fs::create_dir_all(cut.parent().unwrap()).unwrap();
+        first_boot_disk(&root, &cut, &seed.console_conf, Some(&seed.accounts)).unwrap();
+        assert!(check_image(&cut).unwrap().is_clean());
+        let mut pool = open_pool(&cut, Mode::ReadOnly).unwrap();
+        let r = pool.install_record().unwrap();
+        assert!(r.fresh && r.provisioned.is_none());
+        let a = &seed.accounts;
+        for (name, want) in [
+            ("passwd", a.passwd.as_bytes()),
+            ("group", a.group.as_bytes()),
+            ("hashes", a.hashes.as_bytes()),
+            ("retired", &b""[..]),
+        ] {
+            assert!(
+                file(&mut pool, "service/accountd", name).0 == want,
+                "{name}"
+            );
+        }
+        assert!(file(&mut pool, "etc", "passwd").0 == a.passwd.as_bytes());
+        assert!(file(&mut pool, "etc", "console.conf").0 == seed.console_conf);
+        drop(pool);
+        for dir in [
+            "run",
+            "target/sumi/boots/../../../run",
+            "target/sumi/boots-x/one",
+        ] {
+            let disk = root.join(dir).join("disk.img");
+            std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+            make_image(&disk, 40 << 20, true, 1_000_000_000, &seed).unwrap();
+            let before = std::fs::read(&disk).unwrap();
+            let e = first_boot_disk(&root, &disk, &seed.console_conf, None).unwrap_err();
+            assert!(e.contains("only on a test boot's disk"), "{dir}: {e}");
             assert!(std::fs::read(&disk).unwrap() == before, "{dir}");
         }
         std::fs::remove_dir_all(&root).unwrap();

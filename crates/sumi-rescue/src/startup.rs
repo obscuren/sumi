@@ -111,9 +111,14 @@ pub enum SecondStage {
     NoSystem,
     /// The second-stage configuration cannot be used.
     BadSystemConfig,
-    /// The account storage was given up: it is missing or broken on an existing installation.
+    /// The account service was given up: its storage is missing or broken on an existing
+    /// installation, a fresh installation was booted read-only (no record yet, or its first
+    /// administrator saved but not yet marked provisioned, which a writable start completes),
+    /// or the provisioning mark cannot be made (KuraFS 6M-3b).
     AccountsMissing,
-    /// An explicitly initialized fresh installation, waiting for its first administrator.
+    /// An explicitly initialized fresh installation, waiting for its first administrator. Not
+    /// reached: the first administrator is made at the normal start, in `accountd`'s setup
+    /// mode, so no rescue starts for it (KuraFS 6M-3 choice 7).
     FreshInstall,
 }
 

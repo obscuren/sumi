@@ -44,8 +44,8 @@ pub const LOCAL: &str = "conf/accounts.local";
 pub const TEST: &str = "user/testconf/accounts";
 /// The first gid of the groups the accounts file names besides `admin` and the users' own.
 const EXTRA_GID_BASE: u32 = 100;
-/// Every user's shell field says this unless the file says otherwise: Fude, in the system
-/// image (`/sys/bin/fude`, seen as `/bin/fude`; phase 7.7 Task 4), as `sumi_accounts` has it.
+// Every user's shell field says this unless the file says otherwise: Fude, in the system
+// image (`/sys/bin/fude`, seen as `/bin/fude`; phase 7.7 Task 4), as `sumi_accounts` has it.
 use sumi_accounts::ROOT_SHELL;
 /// Where Fude was before phase 7.7: a file that still names it (the owner's
 /// `conf/accounts.local` is theirs, never rewritten here) gets [`ROOT_SHELL`].
@@ -289,6 +289,32 @@ pub fn check_groups(users: &[User], groups: &[Group]) -> Result<(), String> {
     Ok(())
 }
 
+/// The record `accountd` saves for the first administrator `name` (no full name) with the
+/// password `password` (KuraFS 6M-3b-2): `Accounts::first_admin`'s, the hash made with `salt`.
+/// For the `normal-firstboot-cut` boot's disk, the state a cut between that save and the
+/// provisioning mark leaves; the password is the boot's own test value, never an owner's.
+pub fn first_admin_files(
+    name: &str,
+    password: &str,
+    salt: [u8; SALT_LEN],
+) -> Result<Files, String> {
+    let phc = sumi_accounts::hash(password.as_bytes(), &salt)
+        .map_err(|e| format!("{name}: cannot hash a password: {e:?}"))?;
+    let record = Accounts::first_admin(name, "", phc)
+        .map_err(|e| format!("{name}: not a first administrator: {e:?}"))?
+        .record();
+    Ok(Files {
+        passwd: record.passwd,
+        group: record.group,
+        hashes: record.hashes.to_string(),
+    })
+}
+
+/// [`first_admin_files`] with a fresh salt.
+pub fn first_admin_files_salted(name: &str, password: &str) -> Result<Files, String> {
+    first_admin_files(name, password, os_salt())
+}
+
 /// 16 bytes from the Mac's random source.
 fn os_salt() -> [u8; SALT_LEN] {
     let mut salt = [0u8; SALT_LEN];
@@ -343,6 +369,20 @@ mod tests {
     use std::path::PathBuf;
 
     const PASSWORD: &str = "a:colon and spaces";
+
+    /// KuraFS 6M-3b-2: the `normal-firstboot-cut` boot's record is `accountd`'s first
+    /// administrator's (`Accounts::first_admin`): carol, uid and gid 1000, in `admin`, a hash
+    /// for her and none for root, the password nowhere in it; `root` is refused.
+    #[test]
+    fn the_first_administrator_s_files_are_accountd_s_record() {
+        let f = first_admin_files("carol", "sumi-firstboot-test", [7; SALT_LEN]).unwrap();
+        let a = Accounts::load(&f.passwd, &f.group, &f.hashes).unwrap();
+        assert!(f.passwd.contains("carol:1000:1000::/home/carol:/bin/fude"));
+        assert!(f.group.contains("admin:10:carol"));
+        assert!(a.hash_of("carol").is_some() && a.hash_of("root").is_none());
+        assert!(!f.hashes.contains("sumi-firstboot-test"));
+        assert!(first_admin_files("root", "x", [7; SALT_LEN]).is_err());
+    }
 
     /// KuraFS 6M-3b: xtask's accounts start from the same base as `accountd`'s first
     /// administrator: with no account listed, the files are exactly `Accounts::base`'s record.

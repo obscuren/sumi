@@ -39,9 +39,15 @@ pub enum Cause {
     NoDefaultSystem,
     /// Unusable second-stage configuration.
     BadSystemConfig,
-    /// Broken or missing account storage on an existing installation.
+    /// The account service cannot start from the account storage: broken or missing storage on
+    /// an existing installation, a fresh installation booted read-only (no record, or its first
+    /// administrator saved but not yet marked provisioned, which a writable start completes:
+    /// KuraFS 6M-3b), or a provisioning mark that cannot be made (a writable fresh
+    /// installation whose `accountd` keeps exiting 5 ends here too).
     AccountsMissing,
-    /// An explicitly initialized fresh installation, waiting for its first administrator.
+    /// An explicitly initialized fresh installation, waiting for its first administrator. Not
+    /// routed: the first administrator is made at the normal start, in `accountd`'s setup mode
+    /// (KuraFS 6M-3 choice 7), so no rescue starts for it.
     FreshInstall,
 }
 
@@ -99,8 +105,12 @@ impl Cause {
                 "The disk names no default Sumi system, so Sumi cannot start from it. It must be recreated."
             }
             Cause::BadSystemConfig => "The system's startup settings cannot be used.",
+            // KuraFS 6M-3b-2: also a fresh installation booted read-only (no record, or its
+            // administrator saved and not yet marked) and a `PROVISION` that never succeeds, so
+            // the text names no single reason, and says when a new system's administrator is
+            // set up at all (made, or its saved one completed).
             Cause::AccountsMissing => {
-                "The account records cannot be read. Sumi does not create new ones on an existing system."
+                "The accounts cannot be used. A new system sets up its administrator only when started writable."
             }
             Cause::FreshInstall => "Sumi is newly installed and needs its first administrator.",
         }

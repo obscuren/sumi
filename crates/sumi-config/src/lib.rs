@@ -1653,6 +1653,7 @@ impl Config {
     ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or
     ///   [`STARTUP_KEY_NODE`], or a path inside or above either (only `init`'s view reaches
     ///   them);
+    /// - no node's bind scope lies at, inside or above [`POWER_NODE`] or [`SETUP_NODE`];
     /// - only [`SETUP_NODE_PUBLISHER`] publishes [`SETUP_NODE`], and no node publishes inside
     ///   or above it; only [`SETUP_NODE_HOLDER`]'s view keeps it, exactly, and only when a node
     ///   of the configuration publishes it (KuraFS 6M-3b);
@@ -2042,8 +2043,17 @@ fn check_publish_overlap(node: &Node, earlier: &[Node]) -> Result<(), ConfigErro
     Ok(())
 }
 
-/// No node publishes at, inside or above [`POWER_NODE`]: it is `init`'s alone.
+/// No node publishes at, inside or above [`POWER_NODE`], and no node's bind scope lies at,
+/// inside or above it (KuraFS 6M-3b-2): it is `init`'s alone.
 fn check_power_publish(node: &Node) -> Result<(), ConfigError> {
+    if let Some(bind) = &node.bind
+        && (inside(bind, POWER_NODE) || inside(POWER_NODE, bind))
+    {
+        return error(
+            node.at(node.key_lines.bind),
+            format!("bind scope \"{bind}\" overlaps {POWER_NODE}, which {ROOT} binds"),
+        );
+    }
     for (_, path) in &node.publish {
         if inside(path, POWER_NODE) || inside(POWER_NODE, path) {
             return error(
@@ -2056,8 +2066,21 @@ fn check_power_publish(node: &Node) -> Result<(), ConfigError> {
 }
 
 /// Only [`SETUP_NODE_PUBLISHER`] publishes [`SETUP_NODE`], and nobody publishes inside or above
-/// it (KuraFS 6M-3b): whoever served it would receive the first administrator's password.
+/// it (KuraFS 6M-3b): whoever served it would receive the first administrator's password. No
+/// node's bind scope lies at, inside or above it either (6M-3b-2): a supervisor binding there
+/// could serve the path itself.
 fn check_setup_publish(node: &Node) -> Result<(), ConfigError> {
+    if let Some(bind) = &node.bind
+        && (inside(bind, SETUP_NODE) || inside(SETUP_NODE, bind))
+    {
+        return error(
+            node.at(node.key_lines.bind),
+            format!(
+                "bind scope \"{bind}\" overlaps {SETUP_NODE}, which only \
+                 {SETUP_NODE_PUBLISHER} publishes"
+            ),
+        );
+    }
     for (_, path) in &node.publish {
         let overlaps = inside(path, SETUP_NODE) || inside(SETUP_NODE, path);
         if overlaps && (node.name != SETUP_NODE_PUBLISHER || path != SETUP_NODE) {
