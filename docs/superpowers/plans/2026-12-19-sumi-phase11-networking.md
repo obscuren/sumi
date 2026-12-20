@@ -298,6 +298,7 @@
 ## Milestones 2–5 (outline; each gets a detailed plan, written and reviewed before it starts)
 
 **Milestone 2: `netd`** (spec §5.2–§5.4, NET4–NET8)
+- *Detailed plan (20 December 2026):* `2026-12-20-sumi-phase11-m2-netd.md`.
 - Vendor smoltcp under `third_party/smoltcp/` byte for byte, then add a `SUMI.md` and a T-entry in invariants.
 - Add the one-way stream flag to `stream_create` (kernel, `sumi-abi`, C6 updated, a ktest).
 - Add the socket protocol in `sumi-proto::net` (`0x1700`): client-created control channel and streams (spec §5.3), datagram and echo messages, `Error` events.
