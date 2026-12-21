@@ -721,9 +721,37 @@ pub const PS: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+/// `net` (phase 11 spec §5.6).
+pub const NET: sumi_args::Spec = sumi_args::Spec {
+    name: "net",
+    about: "Show the network's state, or change its settings. With no COMMAND, a summary. A change asks for your password (privd's admin box) and lasts until reboot unless saved.",
+    flags: &[sumi_args::Flag {
+        short: Some('a'),
+        long: "all",
+        value: None,
+        about: "sockets: every program's, with its app number first (asks privd: the admin box)",
+    }],
+    operands: "[COMMAND [ARG]...]",
+    commands: &[
+        ("if", "List the interfaces."),
+        ("route", "Show the default route."),
+        ("dns", "List the DNS servers."),
+        ("sockets [-a]", "List this app's open sockets."),
+        ("grants", "List this app's listen grants."),
+        ("dhcp IFACE", "Take the settings from DHCP."),
+        ("static IFACE ADDR/N [gateway G] [dns D...]", "Set a fixed address."),
+        ("up IFACE", "Bring an interface up."),
+        ("down IFACE", "Take an interface down."),
+        ("renew IFACE", "Ask DHCP for a new lease."),
+        ("save", "Save settings to /etc/net.conf."),
+    ],
+    number_flag: None,
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
     &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
+    &NET,
 ];

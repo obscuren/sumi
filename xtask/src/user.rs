@@ -677,6 +677,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/ps", In::All)),
     },
+    // The network tools (phase 11 milestone 4).
+    Program {
+        package: "tools",
+        bin: "net",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/net", In::All)),
+    },
     Program {
         package: "testprogs",
         bin: "fault_null",

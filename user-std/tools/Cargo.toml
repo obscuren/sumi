@@ -215,6 +215,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "net"
+path = "src/bin/net.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "kura"
 path = "src/bin/kura.rs"
 bench = false
@@ -248,6 +254,9 @@ sumi-proto = { path = "../../crates/sumi-proto" }
 # rescue model's one switch allows them (`sumi_rescue::ADMIN_READS`).
 sumi-rescue = { path = "../../crates/sumi-rescue" }
 sumi-args = { path = "../sumi-args" }
+# `net` (phase 11 milestone 4): the client of `netd`. Its types and errors on the Mac too, where
+# the host tests read and show them; its system calls only on Sumi.
+sumi-net = { path = "../../crates/sumi-net" }
 # `bootlog`: the log's records (`LogRecord`) and the log screen's own row (plan 7e ruling L18).
 sumi-abi = { path = "../../crates/sumi-abi" }
 # `useradd`, `userdel` and `usermod` check names before they ask `privd` (`files::valid_name`),

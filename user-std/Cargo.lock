@@ -1247,6 +1247,7 @@ dependencies = [
  "sumi-accounts",
  "sumi-args",
  "sumi-config",
+ "sumi-net",
  "sumi-proto",
  "sumi-recovery",
  "sumi-rescue",
