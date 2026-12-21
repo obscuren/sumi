@@ -12,4 +12,8 @@ held constant.
    [limits of the Stage 1 measurements](../graphics-stage1.md#correlation-and-limits)
    before comparing across runs.
 
+## File recovery
+
+[Interrupt a file replacement and check every reopened image](kurafs/file-recovery.md).
+
 [All Sumi documentation](../README.md)

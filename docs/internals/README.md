@@ -10,4 +10,8 @@ the existing VirtIO GPU design and its integration evidence.
 3. Compare the model with the [observations from desktop integration](../graphics-validation.md#ownership-and-measurement).
    Which parts did the checks exercise, and on which build?
 
+## File recovery
+
+[Trace a saved file through an edit and a power cut](kurafs/file-recovery.md).
+
 [All Sumi documentation](../README.md)
