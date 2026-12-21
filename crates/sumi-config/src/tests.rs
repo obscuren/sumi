@@ -1622,7 +1622,9 @@ fn accountd_is_configured() {
             "console5",
             "checker",
             "verifytest",
-            "netcheck"
+            "netcheck",
+            "dnsfake",
+            "dnscheck"
         ]
     );
     // `netd`'s guest check (phase 11 milestone 2, Task 10): `/svc/net` and its one listen
@@ -1631,6 +1633,19 @@ fn accountd_is_configured() {
     assert!(n.grants.is_empty());
     assert_eq!(n.ns, ["/boot", "/svc/net"]);
     assert_eq!(n.net_listen, [(Proto::Tcp, 7070)]);
+    // `dnsd`'s guest check and its fake server (phase 11 milestone 3, Task 9): `/svc/net` (and
+    // for the check `/svc/dns`), no grant, no listen grant (the fake server is on loopback).
+    for (name, ns) in [
+        ("dnsfake", &["/boot", "/svc/net"][..]),
+        ("dnscheck", &["/boot", "/svc/net", "/svc/dns"][..]),
+    ] {
+        let n = login.nodes.iter().find(|n| n.name == name).unwrap();
+        assert!(n.grants.is_empty(), "{name}");
+        assert_eq!(n.ns, ns, "{name}");
+        assert!(n.net_listen.is_empty(), "{name}");
+        assert_eq!(n.restart, Restart::Never, "{name}");
+        assert_eq!(n.parent.as_deref(), Some(ROOT), "{name}");
+    }
     let v = login.nodes.iter().find(|n| n.name == "verifytest").unwrap();
     assert!(v.grants.is_empty());
     assert_eq!(v.ns, ["/boot", "/admin/accounts/verify"]);
@@ -4293,7 +4308,7 @@ fn shipped_two_stages_check() {
         (
             include_str!("../../../user/testconf/login.conf"),
             include_str!("../../../user/testconf/login-system.conf"),
-            &["checker", "verifytest", "netcheck"][..],
+            &["checker", "verifytest", "netcheck", "dnsfake", "dnscheck"][..],
         ),
     ] {
         let (first, second) = two_stage(first, second).unwrap();

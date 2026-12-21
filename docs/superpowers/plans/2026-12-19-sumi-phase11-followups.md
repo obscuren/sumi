@@ -69,8 +69,16 @@ names where it belongs. Spec:
 - The guest step "driver restart mid-transfer" is left out of `netcheck`: a restart needs
   `/admin/devices`, which D6 keeps from every test program in the login configuration.
   Ruled 21 December 2026 (R1): a one-time `privd` restart grant for `virtio-net`, through a
-  policy line in the login test configuration, built in milestone 3; D6 stays. Until then
-  `netd` keeping TCP across a driver restart is host-tested only (NET7).
+  policy line in the login test configuration, built in milestone 3; D6 stays. Milestone 3
+  (plan decision 2) found that `privd` has no box-less policy and `netcheck`, a service, has
+  no session to ask from, so the grant goes through the admin box as `LOGIN_ADMIN_BOOT`'s
+  `i8042` restart does: Task 9 wrote it and ran it in the x86 login boot of 21 December 2026 (passed): `netcheck` keeps a transfer through
+  the host echo going from `netcheck: transfer started` until `net0`'s `driver_restarts`
+  grows (at most 240 s), while the x86 login boot's steps, right after `test logged in on 2
+  (session 1)`, type `devctl restart virtio-net` and the password in the box (`privd`:
+  `devices.restart virtio-net for test: granted (password)`); then `netcheck: driver
+  restart mid-transfer ok` and `netcheck: done` (the run: transfer started at 4.3 s, login at 9.7 s, grant at 12.6 s, `devd virtio-net crashed (killed); restart 1 of 5 in 100 ms`, `checker devctl  restarted virtio-net`, done at 15.0 s; `!grant_gone` held, no `FAIL` line). No ARM step (no card). The owner approved decision 2 on 21 December 2026, and spec §3 and §8 and the master
+  plan now say so. Since that run, `netd` keeping TCP across a driver restart is also guest-tested (NET7).
 - The network stack took the login boot to 108 174 frames on x86 and 108 485 on aarch64:
   `ROOT_FRAMES` and `ROOT_FRAMES_FLOOR` went to 108 000, and the Doom boot's floor estimate
   to 106 400, still unmeasured (the owner's `cargo xtask doom-boot` would measure it).
@@ -79,6 +87,25 @@ names where it belongs. Spec:
 - `netcheck` runs in every boot of the login image (the Doom boot included); only the login
   boot has the forwards, so the others log `netcheck: FAIL … ` and `netcheck crashed (exited
   with 1)` by design. Still so after Task 11 (see below).
+- `dnscheck` (milestone 3 Task 9) also runs in every boot of the login image. In a short boot
+  (a shutdown boot, say) it can still be waiting on a DNS answer when the boot stops, and is
+  then killed at stop: `dnscheck did not stop within 2 s; killed`. `dnsfake` never exits, so
+  every stop of a login-image boot logs `dnsfake did not stop within 2 s; killed` and takes
+  about 2 s longer. Harmless, by design. The
+  Task 9 guest run (21 December 2026) took the login boot's root job to 107 799 frames on x86
+  and 108 114 on aarch64: the floor of 107 000 holds, so no frame floor changed (V5). Boots
+  that failed in that run, and what is known of each:
+  - graphical-hd (x86), terminal and terminal-hd (both): screen-pixel timeouts (graphical-hd
+    at step 150, the terminal boots at step 49), logged as `timed out waiting for screen
+    pixels` rather than as `boot failed`. The x86 re-run after review (the restart's `Await`,
+    21 December 2026) showed the same three, unchanged; aarch64 was not re-run. Task 9
+    touches no graphical or terminal path; the cause is not established.
+  - login-persist (both) and rescue-export, rescue-export-pool (aarch64): the same failures as
+    in milestone 2's runs (`kura.clean … failed (Kura plan rejected)` at step 68;
+    `cannot start virtio-blk1: device: Invalid`). The first x86 run stopped earlier, at step
+    54 (no serial line for 60 s); the re-run failed at step 68 as before.
+  In the x86 re-run every other boot passed, the login boot with the restart typed after
+  `netcheck: transfer started` (4.1 s, restart granted 13.1 s, `done` 15.3 s).
 
 ## Left by the milestone 2 fix wave (Task 11)
 

@@ -496,8 +496,9 @@ fn boot_module(
 /// the accounts files of the build's source ([`crate::accounts::files_for`]), kept in xtask's
 /// memory and never read from or put in the boot module (KuraFS 6M-2, invariant K-R6), and the
 /// boot module's `console.conf` ([`console_conf_of`]), with no applications (an interactive
-/// graphical build adds its own, [`desktop_applications`]). Both architectures' builds end here
-/// (KuraFS 6M-1c).
+/// graphical build adds its own, [`desktop_applications`]), and for the login ramdisk's images
+/// the `/etc` files of `dnsd`'s guest check ([`login_etc_files`]). Both architectures' builds
+/// end here (KuraFS 6M-1c).
 fn image_of(
     guest: crate::guest::Guest,
     kernel: PathBuf,
@@ -514,10 +515,34 @@ fn image_of(
             accounts,
             console_conf: console_conf_of(&initrd)?,
             applications: Vec::new(),
+            etc_files: login_etc_files(which),
         },
         initrd,
         sys: holds_sys(which, ktest).then_some(sys),
     })
+}
+
+/// The login test disk's `/etc/net.conf` (phase 11 milestone 3, Task 9, plan decision 1):
+/// DHCP as before, with the DNS server set by hand to `dnsfake` on 127.0.0.1:53, since QEMU's
+/// `guestfwd` forwards TCP only and a DNS query is UDP.
+pub const LOGIN_NET_CONF: &str = "net0 = dhcp dns 127.0.0.1\n";
+/// The login test disk's `/etc/hosts`: `dnscheck`'s `echo.test`, the host echo's address.
+pub const LOGIN_HOSTS: &str = "10.0.2.100 echo.test\n";
+
+/// The `/etc` files a new disk of a `which` image gets besides the accounts and
+/// `console.conf` ([`crate::kura::Seed::etc_files`]): `net.conf` ([`LOGIN_NET_CONF`]) and
+/// `hosts` ([`LOGIN_HOSTS`]) for the images that hold `dnsd`'s guest check (the login
+/// ramdisk's, and the Doom boot's, which is the login ramdisk with Doom added and runs the same
+/// second stage); none for any other, the shipped image included, so the owner's run disk
+/// (`cargo xtask kura-image`, [`normal_seed`]) keeps slirp's DNS forwarder, 10.0.2.3.
+pub fn login_etc_files(which: Ramdisk) -> Vec<(String, Vec<u8>)> {
+    match which {
+        Ramdisk::Login | Ramdisk::Doom => vec![
+            ("net.conf".to_string(), LOGIN_NET_CONF.as_bytes().to_vec()),
+            ("hosts".to_string(), LOGIN_HOSTS.as_bytes().to_vec()),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 /// Whether the boot module of `image` (a build of `which`) carries the pin of exactly the
@@ -1309,6 +1334,8 @@ pub fn normal_seed(root: &Path) -> Result<crate::kura::Seed, String> {
         accounts,
         console_conf,
         applications: Vec::new(),
+        // The run disk gets no `net.conf` or `hosts`: `netd` takes DHCP's DNS servers.
+        etc_files: Vec::new(),
     })
 }
 
@@ -2318,6 +2345,7 @@ mod tests {
                     accounts: root_accounts(),
                     console_conf: b"c".to_vec(),
                     applications: Vec::new(),
+                    etc_files: Vec::new(),
                 },
             };
             let e = image.shutdown_test().err().expect("refused");
@@ -2385,6 +2413,7 @@ mod tests {
                 seed: crate::kura::Seed {
                     accounts: root_accounts(),
                     console_conf: b"x".to_vec(),
+                    etc_files: Vec::new(),
                     applications: Vec::new(),
                 },
             };
@@ -2872,6 +2901,8 @@ mod tests {
         assert_eq!(image.seed().accounts.group, given.group);
         assert!(image.seed().accounts.hashes == given.hashes);
         assert_eq!(image.seed().console_conf, conf);
+        // Phase 11 milestone 3, Task 9: the login image's disks get `dnsd`'s check files.
+        assert_eq!(image.seed().etc_files, login_etc_files(Ramdisk::Login));
         // Planted files are ignored.
         let planted = root_accounts();
         let bytes = archive_of(&[
@@ -2892,8 +2923,48 @@ mod tests {
         assert_eq!(image.seed().accounts.passwd, given.passwd);
         assert!(image.seed().accounts.hashes == given.hashes);
         assert_eq!(image.seed().console_conf, b"c");
+        assert!(image.seed().etc_files.is_empty());
         let e = console_conf_of(&[0u8; 4096]).unwrap_err();
         assert!(e.contains("no etc/console.conf"), "{e}");
+    }
+
+    /// Phase 11 milestone 3, Task 9 (plan decision 1): only the images that hold `dnsd`'s guest
+    /// check (the login ramdisk's and the Doom boot's: those that hold `In::Login` programs)
+    /// seed `/etc/net.conf` (DHCP with the DNS server set by hand to `dnsfake`, 127.0.0.1) and
+    /// `/etc/hosts` (`echo.test`); every other image, the shipped one included, seeds none, and
+    /// the run disk's seed has none ([`normal_seed_reads_the_owner_file_of_its_root`]). The
+    /// lines are those `dnscheck` and `dnsfake` expect.
+    #[test]
+    fn only_the_login_images_seed_dns_check_files() {
+        let all = [
+            Ramdisk::Normal,
+            Ramdisk::Services,
+            Ramdisk::Consoles,
+            Ramdisk::Login,
+            Ramdisk::Desktop,
+            Ramdisk::DesktopControl,
+            Ramdisk::Terminal,
+            Ramdisk::Graphical,
+            Ramdisk::Doom,
+            Ramdisk::Kura,
+        ];
+        for which in all {
+            let files = login_etc_files(which);
+            if matches!(which, Ramdisk::Login | Ramdisk::Doom) {
+                let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+                assert_eq!(names, ["net.conf", "hosts"], "{which:?}");
+                assert_eq!(files[0].1, b"net0 = dhcp dns 127.0.0.1\n", "{which:?}");
+                assert_eq!(files[1].1, b"10.0.2.100 echo.test\n", "{which:?}");
+            } else {
+                assert!(files.is_empty(), "{which:?}");
+            }
+        }
+        let check = include_str!("../../user/testprogs/src/bin/dnscheck.rs");
+        assert!(check.contains("const ECHO: [u8; 4] = [10, 0, 2, 100];"));
+        assert!(check.contains("\"echo.test\""));
+        let fake = include_str!("../../user/testprogs/src/bin/dnsfake.rs");
+        assert!(fake.contains("const LOOPBACK: [u8; 4] = [127, 0, 0, 1];"));
+        assert!(fake.contains("const DNS_PORT: u16 = 53;"));
     }
 
     /// KuraFS 6M-2: the shutdown test image, its ramdisk rewritten, keeps its seed, the
@@ -2910,6 +2981,7 @@ mod tests {
                 accounts: carol(),
                 console_conf: b"c".to_vec(),
                 applications: Vec::new(),
+                etc_files: Vec::new(),
             },
         };
         let copy = image.shutdown_test().unwrap();
@@ -2933,6 +3005,8 @@ mod tests {
         }
         let alone = normal_seed(&fixture).unwrap();
         assert_eq!(alone.accounts.hashes, "root:\n");
+        // Phase 11 milestone 3, Task 9: the run disk gets no `net.conf` or `hosts`.
+        assert!(alone.etc_files.is_empty());
         assert!(!alone.console_conf.is_empty());
         assert!(!String::from_utf8_lossy(&alone.console_conf).contains("timezone = host"));
         fs::create_dir_all(fixture.join("conf")).unwrap();

@@ -1281,6 +1281,22 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/netcheck", In::Login)),
     },
+    // `dnsd`'s guest check and its fake DNS server on 127.0.0.1:53 (phase 11 milestone 3,
+    // Task 9): the login boot only, whose disks' `/etc/net.conf` names that server.
+    Program {
+        package: "testprogs",
+        bin: "dnsfake",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        place: Some((Where::Boot, "bin/dnsfake", In::Login)),
+    },
+    Program {
+        package: "testprogs",
+        bin: "dnscheck",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        place: Some((Where::Boot, "bin/dnscheck", In::Login)),
+    },
     // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
     // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
     Program {

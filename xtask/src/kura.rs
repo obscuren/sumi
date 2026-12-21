@@ -100,7 +100,18 @@ pub struct Seed {
     pub console_conf: Vec<u8>,
     /// Validated bundle files relative to /applications, for new disks only.
     pub applications: Vec<crate::image::SysFile>,
+    /// More files for the root of a new disk's `/etc`, `(name, bytes)`, each `0/0/0o644`
+    /// (phase 11 milestone 3, Task 9): only the login ramdisk's images have any
+    /// ([`crate::image::login_etc_files`]: `net.conf` and `hosts` for `dnsd`'s guest check);
+    /// the run disk's seed ([`crate::image::normal_seed`]) and every other has none. A name is
+    /// one path component and none of the files the seed writes there itself
+    /// ([`SEED_ETC_NAMES`]).
+    pub etc_files: Vec<(String, Vec<u8>)>,
 }
+
+/// The files of `/etc` a seed writes itself ([`write_record`], [`write_console_conf`]), which
+/// [`Seed::etc_files`] may not name.
+const SEED_ETC_NAMES: [&str; 3] = ["passwd", "group", "console.conf"];
 
 /// A disk in a file on the Mac.
 pub struct FileDisk {
@@ -1048,7 +1059,8 @@ pub enum Provision<'a> {
 }
 
 /// [`make_image_as`] for a development or test pool, seeded with `seed` and marked
-/// provisioned ([`Provision::Seed`]).
+/// provisioned ([`Provision::Seed`]). A seed whose [`Seed::etc_files`] name a file it may not
+/// ([`check_etc_files`]) is refused before the file at `path` is touched.
 pub fn make_image(
     path: &Path,
     bytes: u64,
@@ -1056,6 +1068,7 @@ pub fn make_image(
     now_ns: u64,
     seed: &Seed,
 ) -> Result<Made, String> {
+    check_etc_files(&seed.etc_files)?;
     make_image_as(path, bytes, fresh, now_ns, Provision::Seed(seed))
 }
 
@@ -1296,12 +1309,51 @@ fn make_usr_dirs_retrying<D: Disk>(
 /// pool gets accounts): the volume `service/accountd` (`0/0/0o700`,
 /// as `kurafsd` makes a storage volume) with `passwd`, `group`, `hashes` and an empty
 /// `retired`, each `0/0/0o600`; `passwd`, `group` and `console.conf` in the `etc` volume,
-/// each `0/0/0o644`; and the seed's applications ([`write_applications`]), all in the one
-/// commit [`make_image_as`] makes.
+/// each `0/0/0o644`; the seed's other `/etc` files ([`write_etc_files`]); and the seed's
+/// applications ([`write_applications`]), all in the one commit [`make_image_as`] makes.
 fn write_seed<D: Disk>(pool: &mut Pool<D>, seed: &Seed, now_ns: u64) -> Result<(), String> {
     write_record(pool, &seed.accounts, now_ns)?;
     write_console_conf(pool, &seed.console_conf, now_ns)?;
+    write_etc_files(pool, &seed.etc_files, now_ns)?;
     write_applications(pool, &seed.applications, now_ns)
+}
+
+/// Refuses [`Seed::etc_files`] that name a file that is empty, `.` or `..`, holds a `/` or a
+/// NUL, or is one of [`SEED_ETC_NAMES`].
+fn check_etc_files(files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    for (name, _) in files {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\0'])
+            || SEED_ETC_NAMES.contains(&name.as_str())
+        {
+            return Err(format!("the seed's /etc file {name:?} is refused"));
+        }
+    }
+    Ok(())
+}
+
+/// Writes `files` ([`Seed::etc_files`]) at the root of a new pool's `etc` volume, each
+/// `0/0/0o644`, uncommitted, after [`check_etc_files`].
+fn write_etc_files<D: Disk>(
+    pool: &mut Pool<D>,
+    files: &[(String, Vec<u8>)],
+    now_ns: u64,
+) -> Result<(), String> {
+    check_etc_files(files)?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let etc = etc_volume(pool)?;
+    let new = files.iter().map(|(name, data)| NewFile {
+        vol: etc,
+        at: "etc",
+        name,
+        data,
+        owner: PUBLIC_FILE,
+    });
+    write_files(pool, new, now_ns)
 }
 
 /// Writes `applications` (paths relative to `/applications`, each `0/0` with its own mode;
@@ -2152,6 +2204,7 @@ mod tests {
             accounts: crate::accounts::files(&[], || [5; 16]).unwrap(),
             applications: Vec::new(),
             console_conf: b"timezone = UTC0\n".to_vec(),
+            etc_files: Vec::new(),
         }
     }
 
@@ -2163,6 +2216,7 @@ mod tests {
             accounts: crate::accounts::files(&accounts, || [5; 16]).unwrap(),
             applications: Vec::new(),
             console_conf: b"# the image's\ntimezone = UTC0\n".to_vec(),
+            etc_files: Vec::new(),
         }
     }
 
@@ -2223,6 +2277,65 @@ mod tests {
             assert_eq!((got.1, got.2, got.3), (0, 0, 0o644), "{name}");
         }
         std::fs::remove_file(&p).unwrap();
+    }
+
+    /// Phase 11 milestone 3, Task 9: a seed's other `/etc` files (the login images' `net.conf`
+    /// and `hosts`) are on the new disk, each `0/0/0o644`, beside the record and
+    /// `console.conf`; a seed without any leaves `/etc` with those three alone; a name that is
+    /// no plain file name, or one the seed writes itself, is refused before the disk's file is
+    /// made.
+    #[test]
+    fn seeded_pool_holds_the_seeds_etc_files() {
+        let p = temp("seeded-etc");
+        let mut seed = test_seed();
+        seed.etc_files = crate::image::login_etc_files(crate::image::Ramdisk::Login);
+        assert!(!seed.etc_files.is_empty());
+        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed).unwrap();
+        assert!(check_image(&p).unwrap().is_clean());
+        let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
+        for (name, want) in &seed.etc_files {
+            let got = file(&mut pool, "etc", name);
+            assert!(&got.0 == want, "{name}");
+            assert_eq!((got.1, got.2, got.3), (0, 0, 0o644), "{name}");
+        }
+        let got = file(&mut pool, "etc", "console.conf");
+        assert!(got.0 == seed.console_conf);
+        drop(pool);
+        std::fs::remove_file(&p).unwrap();
+
+        let p = temp("seeded-no-etc");
+        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &test_seed()).unwrap();
+        let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
+        let etc = pool.volume("etc").unwrap().unwrap();
+        for name in ["net.conf", "hosts"] {
+            let there = pool
+                .lookup(etc, sumi_kurafs::ROOT_OBJ, name.as_bytes())
+                .unwrap();
+            assert!(there.is_none(), "{name}");
+        }
+        drop(pool);
+        std::fs::remove_file(&p).unwrap();
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\0b",
+            "passwd",
+            "group",
+            "console.conf",
+        ] {
+            let p = temp("seeded-etc-bad");
+            let _ = std::fs::remove_file(&p);
+            let mut seed = test_seed();
+            seed.etc_files = vec![(bad.to_string(), b"x\n".to_vec())];
+            let e = make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} was written"));
+            assert!(e.contains("is refused"), "{bad:?}: {e}");
+            assert!(!p.exists(), "{bad:?}");
+        }
     }
 
     /// KuraFS 6M-2, the `normal-noaccounts` boot: removing the account record from a test

@@ -138,6 +138,7 @@ grants = job
             accounts: crate::accounts::files_for(root, crate::accounts::Source::RootOnly)?,
             console_conf: include_bytes!("../../user/conf/console.conf").to_vec(),
             applications: Vec::new(),
+            etc_files: Vec::new(),
         };
         let archive = sumi_initrd::Archive::new(&initrd);
         system.push(image::SysFile{path:"etc/services.conf".into(),mode:0o644,data:b"[service diskhello]\nparent = init\nprogram = /sys/services/hello-std\nrestart = never\nargs = from-kura\n".to_vec()});
@@ -642,6 +643,9 @@ pub fn launch(
             // AArch64 build or scratch disk is one today (the build uses the console profile and
             // scratch disks are headless), so this is empty until Stage 7 restores the preinstall.
             applications,
+            // `dnsd`'s guest check files are the scripted login boot's (`image::login_etc_files`);
+            // an interactive ARM disk keeps slirp's DNS forwarder.
+            etc_files: Vec::new(),
         };
         if fresh {
             kura::make_image(&disk, kura::RUN_DISK_BYTES, true, kura::now_ns(), &seed)?;

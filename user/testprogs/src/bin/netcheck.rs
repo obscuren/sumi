@@ -1,4 +1,5 @@
-//! `netcheck`: the guest check of `netd` (phase 11 networking plan, milestone 2, Task 10). The
+//! `netcheck`: the guest check of `netd` (phase 11 networking plan, milestone 2, Task 10, and
+//! milestone 3, Task 9: the driver restart mid-transfer and the grant still standing). The
 //! login boot runs it (`user/testconf/login-system.conf`): that boot has `netd`, so NET1 keeps
 //! the raw device from any other view and the check speaks only the socket protocol through
 //! `sumi-net`. xtask gives that boot's QEMU two forwards (`xtask/src/net.rs`): `guestfwd` makes
@@ -18,20 +19,25 @@
 //!    connection to it, and bytes both ways.
 //! 3. `netcheck: echo through 10.0.2.100:7 ok`: a connection to the host echo server and a
 //!    line back. (QEMU's `guestfwd` to a `tcp:` device joins guest connections to the one
-//!    host connection it made when it started, so the check makes only this one.)
+//!    host connection it made when it started, so the check makes only this one, and keeps
+//!    it for step 6.)
 //! 4. `netcheck: bind 0.0.0.0:7071 refused`: a listener on every address with no grant is
 //!    `ACCESS_DENIED` (NET4).
 //! 5. `netcheck: listen 0.0.0.0:7070 with grant ok`: the same with the start handle
-//!    `net_listen` (from `net_listen = tcp:7070`), then up to [`HOST_NS`] for the host's
+//!    `net_listen` (from `net_listen = tcp:7070`), its grant still standing once it listens
+//!    (`!sumi_net::grant_gone`, ruling R6), then up to [`HOST_NS`] for the host's
 //!    connection through `hostfwd`: what it sends is echoed until it shuts its side
 //!    (`netcheck: echoed <n> bytes for the host`). A connection that ends with no bytes (one
 //!    the host gave up on before the listener was there) is skipped.
-//! 6. `netcheck: done`.
-//!
-//! Not here: the plan's step "driver restart mid-transfer" (NET7's first half). A test program
-//! restarts a driver through `/admin/devices`, and in the login configuration only `privd`'s
-//! view may keep that node (invariant D6, `admin_devices_only_in_privds_view`), so the step
-//! waits for an owner ruling.
+//! 6. `netcheck: transfer started`, then `netcheck: driver restart mid-transfer ok` (ruling R1,
+//!    NET7's first half; milestone 3 plan, decision 2): on step 3's connection, which it kept
+//!    open, it sends [`CHUNK`] bytes at a time and checks every byte that comes back, until
+//!    `netd`'s status shows `net0`'s `driver_restarts` grown past what it was at the start
+//!    (asked every [`POLL_NS`], at most [`RESTART_NS`]), then [`AFTER_NS`] more. The restart
+//!    is not its own: no view here but `privd`'s keeps `/admin/devices` (invariant D6), so the
+//!    login boot's steps, as `test` logged in on console 2, type `devctl restart virtio-net`
+//!    and the password in `dispd`'s admin box, as an administrator would.
+//! 7. `netcheck: done`.
 //!
 //! A machine without a network card (the ARM machine, until its network work): if `net0` is
 //! not among `netd`'s interfaces within [`CARD_NS`], it runs steps 2 and 4, logs
@@ -50,7 +56,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 
-use sumi_net::{Echo, Net, NetError, Sys, TcpListener, TcpStream};
+use sumi_net::{Echo, Net, NetError, Sys, TcpListener, TcpStream, grant_gone};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Handle, SIG_SIGNALED, bootstrap, clock_get, deadline_after, debug_format, handle_close,
@@ -68,7 +74,7 @@ const LEASE_NS: u64 = 90 * SECOND;
 /// How long `net0` may take to be among `netd`'s interfaces before the machine is taken to
 /// have no card.
 const CARD_NS: u64 = 30 * SECOND;
-/// How often the status is asked while waiting for the lease.
+/// How often the status is asked while waiting for the lease, and for the driver restart.
 const POLL_NS: u64 = 500 * MS;
 const PING_TRIES: u16 = 5;
 /// How long one echo reply may take.
@@ -77,6 +83,18 @@ const PING_NS: u64 = 2 * SECOND;
 const TCP_NS: u64 = 15 * SECOND;
 /// How long the host may take to connect through `hostfwd` and finish.
 const HOST_NS: u64 = 120 * SECOND;
+/// How long step 6 waits for `net0`'s driver to restart (the login boot types the restart
+/// after the first login).
+const RESTART_NS: u64 = 240 * SECOND;
+/// How long step 6 goes on once the restart is seen.
+const AFTER_NS: u64 = 2 * SECOND;
+/// How long one round of step 6 (a chunk out and back) may take: long enough for TCP to
+/// send again what was lost while the driver was away.
+const ROUND_NS: u64 = 60 * SECOND;
+/// How long step 6 pauses between rounds.
+const ROUND_GAP_NS: u64 = 20 * MS;
+/// The bytes one round of step 6 sends.
+const CHUNK: usize = 1024;
 
 const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
 const ANY: [u8; 4] = [0, 0, 0, 0];
@@ -257,8 +275,8 @@ fn loopback(n: &Net<Sys>) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Step 3: a line through the host echo.
-fn host_echo(n: &Net<Sys>) -> Result<(), Fail> {
+/// Step 3: a line through the host echo. The connection is kept for step 6.
+fn host_echo(n: &Net<Sys>) -> Result<TcpStream<Sys>, Fail> {
     const STEP: &str = "echo through 10.0.2.100:7";
     let mut s = TcpStream::connect(n, HOST_ECHO, HOST_ECHO_PORT, deadline_after(TCP_NS))
         .map_err(net(STEP, "connect"))?;
@@ -270,7 +288,72 @@ fn host_echo(n: &Net<Sys>) -> Result<(), Fail> {
     if &got != line {
         return Err(fail(STEP, "other bytes came back"));
     }
-    Ok(())
+    Ok(s)
+}
+
+/// `net0`'s `driver_restarts` in `netd`'s status, or why it could not be read.
+fn driver_restarts(n: &Net<Sys>) -> Result<u32, String> {
+    let status = n
+        .status(deadline_after(ANSWER_NS))
+        .map_err(|e| format!("status: {e:?}"))?;
+    status
+        .interfaces
+        .iter()
+        .find(|i| i.name == "net0")
+        .map(|i| i.driver_restarts)
+        .ok_or_else(|| "no net0".to_string())
+}
+
+/// Step 6 (ruling R1): data through the host echo on `s` until `net0`'s driver restarted,
+/// then [`AFTER_NS`] more, every byte checked. Logs `netcheck: transfer started` once the
+/// starting count is read.
+fn restart_mid_transfer(n: &Net<Sys>, s: &mut TcpStream<Sys>, out: Handle) -> Result<(), Fail> {
+    const STEP: &str = "driver restart mid-transfer";
+    let before = driver_restarts(n).map_err(|e| fail(STEP, e))?;
+    log(out, "netcheck: transfer started");
+    let start = clock_get();
+    let mut next_poll = start;
+    let mut restarted_at: Option<u64> = None;
+    let mut last = String::from("not asked");
+    let mut chunk = vec![0u8; CHUNK];
+    let mut got = vec![0u8; CHUNK];
+    let mut round: u32 = 0;
+    loop {
+        let now = clock_get();
+        match restarted_at {
+            Some(at) if now.saturating_sub(at) >= AFTER_NS => return Ok(()),
+            Some(_) => {}
+            None if now >= next_poll => {
+                match driver_restarts(n) {
+                    Ok(c) if c > before => restarted_at = Some(now),
+                    Ok(c) => last = format!("driver_restarts still {c}"),
+                    Err(e) => last = e,
+                }
+                if restarted_at.is_none() && now.saturating_sub(start) >= RESTART_NS {
+                    return Err(fail(
+                        STEP,
+                        format!("no driver restart in time ({last}; {round} rounds)"),
+                    ));
+                }
+                next_poll = now + POLL_NS;
+            }
+            None => {}
+        }
+        for (i, b) in chunk.iter_mut().enumerate() {
+            *b = (round as usize).wrapping_mul(31).wrapping_add(i) as u8;
+        }
+        let end = deadline_after(ROUND_NS);
+        write_all(s, &chunk, end, STEP)?;
+        read_exact(s, &mut got, end, STEP)?;
+        if got != chunk {
+            return Err(fail(
+                STEP,
+                format!("other bytes came back in round {round}"),
+            ));
+        }
+        round = round.wrapping_add(1);
+        sleep(ROUND_GAP_NS);
+    }
 }
 
 fn bind_refused(n: &Net<Sys>) -> Result<(), Fail> {
@@ -303,6 +386,10 @@ fn listen_granted(n: &Net<Sys>, grant: &mut Option<Handle>) -> Result<TcpListene
     listener
         .listen(4, deadline_after(ANSWER_NS))
         .map_err(net(STEP, "listen"))?;
+    // Ruling R6: `netd` serves the grant's other end while it stands.
+    if grant.is_some_and(|g| grant_gone(&Sys, g)) {
+        return Err(fail(STEP, "the grant's other end is closed"));
+    }
     Ok(listener)
 }
 
@@ -356,7 +443,7 @@ fn run(out: Handle, view: Handle, mut grant: Option<Handle>) -> Result<(), Fail>
     log(out, "netcheck: ping 10.0.2.2 ok");
     loopback(&n)?;
     log(out, "netcheck: loopback tcp ok");
-    host_echo(&n)?;
+    let mut echo = host_echo(&n)?;
     log(out, "netcheck: echo through 10.0.2.100:7 ok");
     bind_refused(&n)?;
     log(out, "netcheck: bind 0.0.0.0:7071 refused");
@@ -371,6 +458,8 @@ fn run(out: Handle, view: Handle, mut grant: Option<Handle>) -> Result<(), Fail>
     if let Some(g) = grant.take() {
         close(&[g]);
     }
+    restart_mid_transfer(&n, &mut echo, out)?;
+    log(out, "netcheck: driver restart mid-transfer ok");
     log(out, "netcheck: done");
     Ok(())
 }

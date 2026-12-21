@@ -911,14 +911,30 @@ fn boot_ktest(
 fn guest_steps<'a>(guest: guest::Guest, steps: &[qemu::Step<'a>]) -> Vec<qemu::Step<'a>> {
     use qemu::Step;
     let mut result = Vec::with_capacity(steps.len() + 1);
-    for mut step in steps.iter().copied() {
+    let mut skip = 0;
+    for (at, mut step) in steps.iter().copied().enumerate() {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
         if guest == guest::Guest::Arm {
+            // No network card on the ARM machine yet: no driver to restart under a transfer
+            // (ruling R1), so its steps go, whole.
+            if steps[at..].starts_with(&NETCHECK_RESTART) {
+                skip = NETCHECK_RESTART.len() - 1;
+                continue;
+            }
             // No network card on the ARM machine yet: no driver lines, and `netraw` says so.
             if [NET_BOUND, NET_UP, NETRAW_REOPEN, NETRAW_RESTART, NETD_LEASE].contains(&step) {
                 continue;
             }
             if step == NETCHECK {
                 result.push(NETCHECK_NO_CARD);
+                continue;
+            }
+            // No card, so `dnsd` has no DNS server: `dnscheck` says so.
+            if step == DNSCHECK {
+                result.push(DNSCHECK_NO_CARD);
                 continue;
             }
             if step == NETRAW_ARP {
@@ -1098,7 +1114,9 @@ const NETCHECK: qemu::Step = qemu::Step::InOrder(&[
     ("netcheck", "netcheck: bind 0.0.0.0:7071 refused"),
     ("netcheck", "netcheck: listen 0.0.0.0:7070 with grant ok"),
     ("netcheck", "netcheck: echoed 30 bytes for the host"),
-    ("netcheck", "netcheck: done"),
+    // Phase 11 milestone 3, Task 9 (ruling R1): logged at boot, then the transfer goes on
+    // until the login boot restarts the driver ([`NETCHECK_RESTART`]), which logs `done`.
+    ("netcheck", "netcheck: transfer started"),
 ]);
 
 /// `netcheck` on a machine without a network card: the steps that need none.
@@ -1108,6 +1126,95 @@ const NETCHECK_NO_CARD: qemu::Step = qemu::Step::InOrder(&[
     ("netcheck", "netcheck: no network card"),
     ("netcheck", "netcheck: done"),
 ]);
+
+/// The driver restart under `netcheck`'s transfer (phase 11 milestone 3, Task 9; ruling R1,
+/// plan decision 2): in the login boot, right after `test logged in on 2 (session 1)` with
+/// console 2 in front and `test`'s shell at its prompt, `test` asks `devctl restart virtio-net`;
+/// `privd`'s policy (`user/testconf/policy.conf`: `devices.restart group=admin password=yes`)
+/// puts `dispd`'s admin box on 2, the steps type the password there (never logged: the boot's
+/// `Forbid` on it stands), `privd` grants one restart, and `devctl` restarts the driver. Then
+/// `netcheck`, which kept a transfer going through the host echo since
+/// `netcheck: transfer started` ([`NETCHECK`]), sees `net0`'s `driver_restarts` grow and every
+/// byte back. The guards are `LOGIN_ADMIN_BOOT`'s: the box only on the requester's screen in
+/// front (`prompt on 2`), and the password typed only after it. Console 2 is in front already
+/// (the login typed there), and `dispd` logs no `front 2` line for a switch to the screen in
+/// front, so no switch is sent. The restart waits for `netcheck: transfer started` (an
+/// `Await`: the `InOrder` line in [`NETCHECK`] holds nothing up), so it always lands under the
+/// transfer; `netcheck`'s two lines after it are `InOrder`, as they may come before or after
+/// `checker`'s line. Only on x86: [`guest_steps`] takes the steps out, whole, on ARM.
+const NETCHECK_RESTART: [qemu::Step; 7] = [
+    qemu::Step::Await {
+        tag: "netcheck",
+        text: "netcheck: transfer started",
+    },
+    qemu::Step::Type("devctl restart virtio-net\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Secret(qemu::Protected("sumi-test-password\n")),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "devices.restart virtio-net for test: granted (password)",
+    },
+    // `checker` reads the session's out file on its own time: an `Await`.
+    qemu::Step::Await {
+        tag: "checker",
+        text: "devctl  restarted virtio-net",
+    },
+    qemu::Step::InOrder(&[
+        ("netcheck", "netcheck: driver restart mid-transfer ok"),
+        ("netcheck", "netcheck: done"),
+    ]),
+];
+
+/// `dnsd` serving `/svc/dns` (phase 11 milestone 3, Task 4) and `dnsfake`, its guest check's
+/// fake server, bound on 127.0.0.1:53 (Task 9): in the login boot, on both architectures.
+const DNSD_SERVING: qemu::Step = qemu::Step::Seen {
+    tag: "dnsd",
+    text: "dnsd: serving /svc/dns",
+};
+const DNSFAKE_READY: qemu::Step = qemu::Step::Seen {
+    tag: "dnsfake",
+    text: "dnsfake: ready",
+};
+
+/// `dnscheck`'s lines (phase 11 milestone 3, Task 9; user/testprogs/src/bin/dnscheck.rs), in
+/// the order it logs them: `localhost`, `/etc/hosts`, then through `dnsfake` an address, a name
+/// error, and the right reply after a wrong-id one was dropped (NET9). On ARM (no card, so no
+/// DNS server) they are [`DNSCHECK_NO_CARD`] ([`guest_steps`]).
+const DNSCHECK: qemu::Step = qemu::Step::InOrder(&[
+    ("dnscheck", "dnscheck: localhost 127.0.0.1 ok"),
+    ("dnscheck", "dnscheck: echo.test 10.0.2.100 ok"),
+    ("dnscheck", "dnscheck: fake.test 10.0.2.77 ok"),
+    ("dnscheck", "dnscheck: nx.test not found ok"),
+    ("dnscheck", "dnscheck: spoofed.test 10.0.2.78 ok"),
+    ("dnscheck", "dnscheck: done"),
+]);
+
+/// `dnscheck` on a machine without a network card: `dnsd`'s own answers, then `UNAVAILABLE`
+/// for the rest after its 20 s wait.
+const DNSCHECK_NO_CARD: qemu::Step = qemu::Step::InOrder(&[
+    ("dnscheck", "dnscheck: localhost 127.0.0.1 ok"),
+    ("dnscheck", "dnscheck: echo.test 10.0.2.100 ok"),
+    ("dnscheck", "dnscheck: no DNS server ok"),
+    ("dnscheck", "dnscheck: done"),
+]);
+
+/// Lines that fail the login boot (on both architectures; not the other boots of its image,
+/// where `dnscheck` and `dnsfake` run unchecked, by design): a failed `dnscheck` step,
+/// `dnsfake` failing, either ending any way but as planned, or `dnsd` crashing.
+const DNSCHECK_FAIL_ON: &[(&str, &str)] = &[
+    ("dnscheck", "dnscheck: FAIL "),
+    ("dnsfake", "dnsfake: FAIL "),
+    ("init", "dnscheck crashed"),
+    ("init", "dnsfake crashed"),
+    ("init", "dnsd crashed"),
+];
+
+/// Also failing the x86 login boot, which has a card and so `dnsfake` as its DNS server:
+/// `dnscheck` finding no server, instead of waiting out the timeout. Not on ARM.
+const DNSCHECK_X86_FAIL_ON: &[(&str, &str)] = &[("dnscheck", "dnscheck: no DNS server")];
 
 /// What the host sends through `hostfwd` in `netcheck`'s listen step, and gets back: 30
 /// bytes, the count [`NETCHECK`]'s line names (`netcheck_steps_match_the_program`).
@@ -1225,8 +1332,9 @@ const KURAFSD_SERVING: qemu::Step = qemu::Step::Seen {
 const NORMAL_SECOND_STAGE: &str = "second stage: 7 services from /sys/etc/services.conf";
 
 /// `init`'s line for the login boot's second stage (Task 9): the shipped seven, `checker`,
-/// `verifytest` and (phase 11 milestone 2) `netcheck`.
-const LOGIN_SECOND_STAGE: &str = "second stage: 10 services from /sys/etc/services.conf";
+/// `verifytest`, (phase 11 milestone 2) `netcheck`, and (milestone 3) `dnsfake` and
+/// `dnscheck`.
+const LOGIN_SECOND_STAGE: &str = "second stage: 12 services from /sys/etc/services.conf";
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
 /// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17
@@ -3373,6 +3481,10 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     // login image has the forwards it uses: `login_boot_check`).
     NETD_LEASE,
     NETCHECK,
+    // Phase 11 milestone 3, Task 9: `dnsd`, its fake server and its check.
+    DNSD_SERVING,
+    DNSFAKE_READY,
+    DNSCHECK,
     qemu::Step::Expect {
         tag: "dispd",
         text: "claimed the screen 1920x1200",
@@ -3467,6 +3579,15 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "screen 2 mark login",
     },
+    // Phase 11 milestone 3, Task 9 (ruling R1): the driver restart under `netcheck`'s
+    // transfer, typed in `test`'s new session ([`NETCHECK_RESTART`]); x86 only.
+    NETCHECK_RESTART[0],
+    NETCHECK_RESTART[1],
+    NETCHECK_RESTART[2],
+    NETCHECK_RESTART[3],
+    NETCHECK_RESTART[4],
+    NETCHECK_RESTART[5],
+    NETCHECK_RESTART[6],
     qemu::Step::Type("env\n"),
     qemu::Step::Expect {
         tag: "checker",
@@ -4162,11 +4283,20 @@ const LOGIN_BOOT_TIMEOUT: u64 = 300;
 fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    let fail = fail_on(&[LOGIN_BOOT_FAIL_ON, NETCHECK_FAIL_ON].concat());
+    let fail = fail_on(&[LOGIN_BOOT_FAIL_ON, NETCHECK_FAIL_ON, DNSCHECK_FAIL_ON].concat());
     if image.guest != guest::Guest::X86 {
         return monitored_login_boot(place, image, LOGIN_BOOT, &fail, LOGIN_BOOT_TIMEOUT);
     }
-    let fail = fail_on(&[LOGIN_BOOT_FAIL_ON, NETCHECK_FAIL_ON, NETCHECK_X86_FAIL_ON].concat());
+    let fail = fail_on(
+        &[
+            LOGIN_BOOT_FAIL_ON,
+            NETCHECK_FAIL_ON,
+            NETCHECK_X86_FAIL_ON,
+            DNSCHECK_FAIL_ON,
+            DNSCHECK_X86_FAIL_ON,
+        ]
+        .concat(),
+    );
     let echo = net::EchoServer::start()?;
     // QEMU binds the `hostfwd` port when it starts; another program may take the port in
     // between ([`net::free_port`]). Only a QEMU that exited before the guest said anything
@@ -13917,6 +14047,218 @@ mod tests {
         // the login boot.
         assert!(!LOGIN_ADMIN_BOOT.contains(&NETCHECK));
         for line in NETCHECK_FAIL_ON {
+            assert!(!LOGIN_BOOT_FAIL_ON.contains(line), "{line:?}");
+        }
+    }
+
+    /// The driver restart under `netcheck`'s transfer (phase 11 milestone 3, Task 9; ruling R1):
+    /// its `netcheck` lines are the program's and fail nothing; `transfer started` ends the
+    /// boot-time lines and `done` comes only after the restart; on x86 the steps come whole,
+    /// right after `test`'s first session starts on console 2 and its shell is up, the password
+    /// only after `dispd`'s box is on 2 and under the boot's `Forbid` on it; on ARM none of them
+    /// is left; and no other boot of the login image has them.
+    #[test]
+    fn netcheck_restart_steps_follow_the_first_login() {
+        use qemu::Step;
+        let program = include_str!("../../user/testprogs/src/bin/netcheck.rs");
+        let fail = [
+            LOGIN_BOOT_FAIL_ON,
+            NETCHECK_FAIL_ON,
+            NETCHECK_X86_FAIL_ON,
+            SERVICES_FAIL_ON,
+        ]
+        .concat();
+        let Step::InOrder(boot_lines) = NETCHECK else {
+            panic!("NETCHECK is in order")
+        };
+        assert_eq!(
+            boot_lines.last(),
+            Some(&("netcheck", "netcheck: transfer started"))
+        );
+        assert!(!boot_lines.iter().any(|(_, t)| *t == "netcheck: done"));
+        assert!(program.contains("\"netcheck: transfer started\""));
+        let mut lines = Vec::new();
+        for step in NETCHECK_RESTART {
+            match step {
+                Step::Expect { tag, text } | Step::Await { tag, text } => lines.push((tag, text)),
+                Step::InOrder(l) => lines.extend_from_slice(l),
+                _ => {}
+            }
+        }
+        for (tag, text) in lines {
+            if tag == "netcheck" {
+                assert!(program.contains(&format!("\"{text}\"")), "{text}");
+            }
+            for &(t, x) in &fail {
+                assert!(!((t.is_empty() || t == tag) && text.contains(x)), "{text}");
+            }
+        }
+        // Review I1: the restart waits until the transfer is going.
+        assert_eq!(
+            NETCHECK_RESTART[0],
+            Step::Await {
+                tag: "netcheck",
+                text: "netcheck: transfer started"
+            }
+        );
+        // The restart that `devctl` asks for, the driver `devd` knows.
+        assert_eq!(
+            NETCHECK_RESTART[1],
+            Step::Type("devctl restart virtio-net\n")
+        );
+        // Review M1: `netcheck`'s lines may come before or after `checker`'s: not ordered on it.
+        assert!(matches!(NETCHECK_RESTART[6], Step::InOrder(_)));
+        assert!(
+            include_str!("../../user/conf/drivers.conf").contains("virtio-net"),
+            "devd knows the driver"
+        );
+        // The password only after the box is on the requester's screen.
+        assert_eq!(
+            NETCHECK_RESTART[2],
+            Step::Expect {
+                tag: "dispd",
+                text: "prompt on 2"
+            }
+        );
+        assert!(matches!(NETCHECK_RESTART[3], Step::Secret(_)));
+        let x86 = guest_steps(guest::Guest::X86, LOGIN_BOOT);
+        let arm = guest_steps(guest::Guest::Arm, LOGIN_BOOT);
+        let at = x86
+            .windows(NETCHECK_RESTART.len())
+            .position(|w| w == NETCHECK_RESTART)
+            .expect("the x86 login boot restarts the driver");
+        let first_login = x86
+            .iter()
+            .position(|s| {
+                *s == Step::Expect {
+                    tag: "logind",
+                    text: "test logged in on 2 (session 1)",
+                }
+            })
+            .unwrap();
+        let shell_up = x86
+            .iter()
+            .position(|s| {
+                *s == Step::Expect {
+                    tag: "dispd",
+                    text: "screen 2 user test",
+                }
+            })
+            .unwrap();
+        assert!(first_login < shell_up && shell_up < at);
+        // Nothing switches screens or logs in between: console 2 is in front, `test` at its
+        // prompt.
+        for s in &x86[first_login..at + 1] {
+            assert!(!matches!(s, Step::Monitor(_) | Step::Type(_)), "{s:?}");
+        }
+        // The boot's password `Forbid` is in force from its start.
+        assert_eq!(
+            x86[0],
+            Step::Forbid {
+                tag: "",
+                text: "sumi-test-password"
+            }
+        );
+        assert!(!x86[..at].contains(&Step::Allow {
+            tag: "",
+            text: "sumi-test-password"
+        }));
+        for step in NETCHECK_RESTART {
+            if !matches!(step, Step::Secret(_)) {
+                assert!(!arm.contains(&step), "{step:?} on ARM");
+            }
+        }
+        for steps in [LOGIN_ADMIN_BOOT] {
+            assert!(!steps.contains(&NETCHECK_RESTART[0]));
+            assert!(!steps.contains(&NETCHECK_RESTART[6]));
+        }
+    }
+
+    /// `dnscheck`'s and `dnsfake`'s steps (phase 11 milestone 3, Task 9) are lines the programs
+    /// log (and `dnsd`'s its program's), in the login boot on x86 and as the no-card lines on
+    /// ARM; no step's line fails the boot; the fail lines are the login boot's alone; the
+    /// configuration starts `dnsfake` before `dnscheck`, with the views the plan gives; and
+    /// the addresses agree with the programs and the login disk's `/etc` files.
+    #[test]
+    fn dnscheck_steps_match_the_programs() {
+        use qemu::Step;
+        let check = include_str!("../../user/testprogs/src/bin/dnscheck.rs");
+        let fake = include_str!("../../user/testprogs/src/bin/dnsfake.rs");
+        let dnsd = include_str!("../../user-std/dnsd/src/program.rs");
+        let conf = include_str!("../../user/testconf/login-system.conf");
+        let lines = |step: Step<'static>| match step {
+            Step::InOrder(lines) => lines,
+            other => panic!("not in order: {other:?}"),
+        };
+        let fail = [
+            LOGIN_BOOT_FAIL_ON,
+            NETCHECK_FAIL_ON,
+            DNSCHECK_FAIL_ON,
+            SERVICES_FAIL_ON,
+        ]
+        .concat();
+        for &(tag, text) in lines(DNSCHECK).iter().chain(lines(DNSCHECK_NO_CARD)) {
+            assert_eq!(tag, "dnscheck");
+            assert!(check.contains(&format!("\"{text}\"")), "{text}");
+            for &(t, x) in &fail {
+                assert!(!((t.is_empty() || t == tag) && text.contains(x)), "{text}");
+            }
+        }
+        // The no-card line is what fails the x86 boot, and no other.
+        let x86_fails = |&(t, x): &(&str, &str)| {
+            DNSCHECK_X86_FAIL_ON
+                .iter()
+                .any(|&(ft, fx)| ft == t && x.contains(fx))
+        };
+        assert!(!lines(DNSCHECK).iter().any(x86_fails));
+        assert!(lines(DNSCHECK_NO_CARD).iter().any(x86_fails));
+        for (step, program) in [(DNSD_SERVING, dnsd), (DNSFAKE_READY, fake)] {
+            let Step::Seen { tag, text } = step else {
+                panic!("{step:?}")
+            };
+            assert!(program.contains(&format!("\"{text}\"")), "{text}");
+            for &(t, x) in &fail {
+                assert!(!((t.is_empty() || t == tag) && text.contains(x)), "{text}");
+            }
+        }
+        // The answers `dnsfake` gives are those `dnscheck` wants.
+        assert!(fake.contains("const FAKE: [u8; 4] = [10, 0, 2, 77];"));
+        assert!(check.contains("const FAKE: [u8; 4] = [10, 0, 2, 77];"));
+        assert!(fake.contains("const SPOOFED: [u8; 4] = [10, 0, 2, 78];"));
+        assert!(check.contains("const SPOOFED: [u8; 4] = [10, 0, 2, 78];"));
+        assert_eq!(image::LOGIN_NET_CONF, "net0 = dhcp dns 127.0.0.1\n");
+        assert_eq!(
+            image::LOGIN_HOSTS,
+            format!("{} echo.test\n", net::ECHO_ADDR)
+        );
+        // The services: `dnsfake` first, each started once, with the plan's views.
+        let fake_at = conf.find("[service dnsfake]").expect("dnsfake configured");
+        let check_at = conf
+            .find("[service dnscheck]")
+            .expect("dnscheck configured");
+        assert!(fake_at < check_at);
+        let has = |at: usize, line: &str| {
+            let section = conf[at..].split("\n\n").next().unwrap();
+            section.lines().any(|l| l == line)
+        };
+        assert!(has(fake_at, "ns = /boot /svc/net"));
+        assert!(has(check_at, "ns = /boot /svc/net /svc/dns"));
+        for at in [fake_at, check_at] {
+            assert!(has(at, "restart = never") && has(at, "parent = init"));
+        }
+        // x86 checks every step; ARM, with no card, the no-card lines; both `dnsd` and
+        // `dnsfake`.
+        let x86 = guest_steps(guest::Guest::X86, LOGIN_BOOT);
+        let arm = guest_steps(guest::Guest::Arm, LOGIN_BOOT);
+        for steps in [&x86, &arm] {
+            assert!(steps.contains(&DNSD_SERVING) && steps.contains(&DNSFAKE_READY));
+        }
+        assert!(x86.contains(&DNSCHECK) && !x86.contains(&DNSCHECK_NO_CARD));
+        assert!(arm.contains(&DNSCHECK_NO_CARD) && !arm.contains(&DNSCHECK));
+        // `login-admin` (and the Doom boot) run `dnscheck` unchecked; its fail lines fail only
+        // the login boot.
+        assert!(!LOGIN_ADMIN_BOOT.contains(&DNSCHECK));
+        for line in DNSCHECK_FAIL_ON.iter().chain(DNSCHECK_X86_FAIL_ON) {
             assert!(!LOGIN_BOOT_FAIL_ON.contains(line), "{line:?}");
         }
     }

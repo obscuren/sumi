@@ -313,7 +313,7 @@
 
 **Milestone 3: `dnsd`** (spec §5.5, NET9): `/svc/dns`, `/etc/hosts`, the cache, the resolver against `netd`'s DNS servers, a host-fuzzed parser. (Milestone 2's host tests name the UDP peer set's eviction: the oldest of 64 peers dropped, and a late reply from it refused.) Guest check: a name resolved through a fake DNS server, `dnsfake`, running in the guest on 127.0.0.1:53, with the login test disk's `/etc/net.conf` saying `net0 = dhcp dns 127.0.0.1` (QEMU's `guestfwd` forwards TCP only, so a fake server behind it cannot answer a UDP query; milestone 3 plan, decision 1; spec §6).
   The owner's rulings of 21 December 2026 (spec §3, R1 to R9) put four more items here:
-  - R1: `netcheck`'s driver restart mid-transfer, through a one-time `privd` grant for `virtio-net` (a policy line in the login test configuration, no box); D6 stays.
+  - R1: `netcheck`'s driver restart mid-transfer; D6 stays. As amended by the owner on 21 December 2026 (milestone 3 plan decision 2): the logged-in `test` runs `devctl restart virtio-net` and the test types the password in the admin box, since `privd` has no box-less mode and `netcheck` has no session.
   - R4: a remembered `privd` approval covers only its exact target (protocol and port for `net.listen`, the driver for `devices.restart`).
   - R6: a listening service exits when its grant's other end closes (`netd` restarted), so `init` restarts it with fresh grants; the client crate reports the close.
   - R9: `handle_info` tells a job's id only when the handle has `READ` (kernel, H9 updated, a ktest).

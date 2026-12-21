@@ -89,7 +89,7 @@ milestone named:
 
 | # | Call | Ruling | Where | Built in |
 |---|---|---|---|---|
-| R1 | The guest step "driver restart mid-transfer" | `netcheck` gets a one-time `privd` restart grant for `virtio-net` (A6) through a policy line in the login test configuration; D6 stays | §8 | 3 |
+| R1 | The guest step "driver restart mid-transfer" | `netcheck` gets a one-time `privd` restart grant for `virtio-net` (A6) through a policy line in the login test configuration; D6 stays. Amended by the owner on 21 December 2026 (milestone 3 plan decision 2): `privd` has no box-less mode and `netcheck` has no session, so the logged-in `test` runs `devctl restart virtio-net` and the test types the password in the admin box, as for `i8042` | §8 | 3 |
 | R2 | Settings on a read-only system | `net` changes the running system only; `/etc/net.conf` is read at boot; `net save` writes the running settings (a request of its own); the status shows when they differ | §5.6 | 4 |
 | R3 | Answering pings | answered, unless `answer_ping = no` in `/etc/net.conf` (default yes) | §5.2 | 4 |
 | R4 | Remembered approvals | a remembered `privd` approval covers only its exact target (protocol and port; for `devices.restart`, the driver) | §5.4 | 3 |
@@ -480,7 +480,9 @@ where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it s
   forwards TCP only and a DNS query is UDP, so a fake server behind `guestfwd` cannot answer.
   A test service, `dnsfake`, answers on 127.0.0.1:53 (loopback needs no grant, NET4), and the
   login test disk's `/etc/net.conf` says `net0 = dhcp dns 127.0.0.1` (§5.2): DHCP as before,
-  the DNS server set by hand. The owner's run disk has no `net.conf`, so `cargo xtask run`
+  the DNS server set by hand; its `/etc/hosts` says `10.0.2.100 echo.test`. Both are written
+  only into the new disks of the login images (xtask's `Seed::etc_files`, milestone 3
+  Task 9). The owner's run disk has neither, so `cargo xtask run`
   keeps slirp's forwarder, 10.0.2.3. Cost: no guest check sends a DNS query on the wire
   through `net0`; the owner's `cargo xtask run` is where that is seen.
 
@@ -536,11 +538,11 @@ The plan names the task that builds each; `docs/invariants.md` gets the entries 
    through a `guestfwd` echo, a bind on 0.0.0.0 refused without a grant, and a listener on
    0.0.0.0:7070 with a `net_listen` grant reached through `hostfwd`. Its step "driver restart
    mid-transfer" is left out: a test program cannot restart a driver in the login
-   configuration (D6 keeps `/admin/devices` from it); ruling R1 (21 December 2026) adds it
-   in milestone 3 through a one-time `privd` grant, and until then `netd` keeping TCP across
+   configuration (D6 keeps `/admin/devices` from it); ruling R1 (21 December 2026, amended the same day)
+   adds it in milestone 3 through the admin box (the logged-in `test` restarts the driver), and until then `netd` keeping TCP across
    a driver restart is host-tested only (NET7).*
 3. **`dnsd`**: hosts, cache, resolver. Done when a name resolves through a fake server.
-   Also carries rulings R1 (the restart step, through a `privd` grant), R4 (remembered
+   Also carries rulings R1 (the restart step, through the admin box), R4 (remembered
    approvals per target), R6 (a listening service exits when its grant dies) and R9
    (`handle_info` tells a job's id only with `READ`).
 4. **Tools**: `net`, `ifconfig`, `ping`, `nc`, `host`, `fetch`. Done with the success list of §1

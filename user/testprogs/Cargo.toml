@@ -448,3 +448,17 @@ name = "netcheck"
 path = "src/bin/netcheck.rs"
 test = false
 bench = false
+
+# `dnsd`'s guest check and its fake DNS server (phase 11 milestone 3, Task 9): the login boot
+# only.
+[[bin]]
+name = "dnscheck"
+path = "src/bin/dnscheck.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "dnsfake"
+path = "src/bin/dnsfake.rs"
+test = false
+bench = false

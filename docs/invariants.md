@@ -108,7 +108,7 @@ A value holds 16 bits of slot and 47 of generation (16 + 47 = 63, asserted at co
 It is for two things: a server can tell that a handle it was handed is the other end of a channel it serves (that handle's `id` equals its own end's `peer`: `netd`'s listen grants carried in a `Bind`), and a supervisor can learn a job's id, and so an app's id, from the job handle before anything runs in it (`init` learns a child's app id before it spawns).
 *Why:* without a kernel answer a server would have to trust a client's word about which channel a handle belongs to, and a supervisor could learn an app's id only from the first message its process sent; asking a right for it would gain nothing, since the answer is the handle's own description; an id that could be reused, or a peer that changed when its end closed, would let a new object pass for an old one.
 *Where:* `handle_info` kernel/src/user/syscalls/handle.rs; `Object::describe` and `new_end_ids` kernel/src/object/mod.rs; `End::id`, `End::peer_id` kernel/src/object/channel.rs; `End::end_id`, `End::peer_id` kernel/src/object/stream.rs; `SYS_HANDLE_INFO`, `HandleInfo` and the `HANDLE_KIND_*` codes crates/sumi-abi/src/lib.rs; `handle_info` user/sumi-sys/src/lib.rs.
-*Checked by:* `channel_end_ids_pair_up`, `stream_end_ids_pair_up`, `handle_info_tells_job_and_app_ids` (a `JOB_NEW_APP` job's id is its app id and its process's stamp app; a job inside it has its own id; a process's id is its pid), `handle_info_hides_a_job_id_without_read` (ring 3 `procinfo_rules` checks 500 to 514: duplicates of a job narrowed to `TRANSFER`, to no rights and to every right of `JOB_RIGHTS` but `READ` read id 0 with kind job, their own rights and no peer; one with `READ` alone reads the job's id, which the test compares with the kernel's; a child job made through the handle reads its own id, and 0 through a `TRANSFER` duplicate), `syscall_errors` (`BadHandle` through `dispatch`) (ktests); `stream_rules_hold` (ring 3 `stream_rules` checks 100 to 119: two channels' four ends have distinct non-zero ids, each peer the other's id in both pairs; an end moved through a message keeps its id; the peer stays once the other end closed; a stream end's id differs from its peer's and from every channel end's, and a duplicate with no rights reports the same id and peer with rights 0; a port and the debug log have no id; `Fault` for a bad pointer; `BadHandle` once closed); `process_info_fields` (ring 3 `procinfo_rules` checks 224 to 232: a process handle's id is the pid, two job handles have distinct ids and `APP_JOB_RIGHTS`, a job made through them with `JOB_NEW_APP` has as id, read before anything ran in it, the app its process is given, and jobs that started no app are not their processes' app); host `handle_info_numbers_are_stable`, `syscall_numbers_are_distinct`. **tested** (in the first guest run, milestone 2 Task 10), except R9's `handle_info_hides_a_job_id_without_read`, written in milestone 3 Task 7 and not yet run (it runs in Task 9's guest run)
+*Checked by:* `channel_end_ids_pair_up`, `stream_end_ids_pair_up`, `handle_info_tells_job_and_app_ids` (a `JOB_NEW_APP` job's id is its app id and its process's stamp app; a job inside it has its own id; a process's id is its pid), `handle_info_hides_a_job_id_without_read` (ring 3 `procinfo_rules` checks 500 to 514: duplicates of a job narrowed to `TRANSFER`, to no rights and to every right of `JOB_RIGHTS` but `READ` read id 0 with kind job, their own rights and no peer; one with `READ` alone reads the job's id, which the test compares with the kernel's; a child job made through the handle reads its own id, and 0 through a `TRANSFER` duplicate), `syscall_errors` (`BadHandle` through `dispatch`) (ktests); `stream_rules_hold` (ring 3 `stream_rules` checks 100 to 119: two channels' four ends have distinct non-zero ids, each peer the other's id in both pairs; an end moved through a message keeps its id; the peer stays once the other end closed; a stream end's id differs from its peer's and from every channel end's, and a duplicate with no rights reports the same id and peer with rights 0; a port and the debug log have no id; `Fault` for a bad pointer; `BadHandle` once closed); `process_info_fields` (ring 3 `procinfo_rules` checks 224 to 232: a process handle's id is the pid, two job handles have distinct ids and `APP_JOB_RIGHTS`, a job made through them with `JOB_NEW_APP` has as id, read before anything ran in it, the app its process is given, and jobs that started no app are not their processes' app); host `handle_info_numbers_are_stable`, `syscall_numbers_are_distinct`. **tested** (in the first guest run, milestone 2 Task 10), except R9's `handle_info_hides_a_job_id_without_read` (`sumi_kernel::user::tests::procinfo::handle_info_hides_a_job_id_without_read`, `procinfo_rules` part `jobid`), written in milestone 3 Task 7 and run in milestone 3 Task 9's guest run (21 December 2026, x86 and aarch64: `procinfo_rules: job id 2`, `jobid held`, ring-3 checks 500 to 514, all passed)
 
 ## 2. Identity
 
@@ -2303,7 +2303,8 @@ so `init`'s restart policy (`on-crash` or `always`) starts it again with
 fresh grants; `init` never re-grants a running service. As built in
 milestone 3 this is the client crate's helper and its host tests: no
 shipped service listens yet, and the guest check (`netcheck`, milestone
-3 Task 9, not yet built) is to check `!grant_gone` after it listens.
+3 Task 9) checks `!grant_gone` once it listens with its grant; it ran in
+the guest on 21 December 2026 (x86 login boot: no `FAIL` line) and held.
 (Until the owner's
 ruling of 2026-12-20 a listen grant was a connection that took `Socket`,
 and `init` read the
@@ -2355,7 +2356,10 @@ id (`serve_grants`) are not host-tested; the guest check covers them.
 `netcheck` (milestone 2 Task 10): a bind on 0.0.0.0 without a grant is
 refused, and a service started with `net_listen = tcp:7070` listens on
 0.0.0.0:7070 with the grant `init` asked for and echoes a host connection
-through `hostfwd`.
+through `hostfwd`. Its check that the grant still stands once it listens
+(`!grant_gone`, ruling R6; milestone 3 Task 9, a `netcheck: FAIL listen
+0.0.0.0:7070` otherwise) also passed in the guest (x86 login boot of 21
+December 2026: no `FAIL` line).
 
 **NET5. `netd` decides by the connection a request arrives on, never by uid.**
 `netd` tells apart, by the connection a message comes on: a plain
@@ -2529,15 +2533,28 @@ device and serves `lo` alone.
 `net_device_optional` in `crates/sumi-config/src/lib.rs`.
 *Checked by* — `driver_restart_takes_a_fresh_pool`,
 `driver_restart_keeps_net0`, `driver_restarts_counts_reattach`, `refused_driver_is_let_go_and_reopened`, `refusals_in_a_row_back_off`, `netd_may_keep_net0_optionally`,
-`ns_optional_elsewhere_is_still_refused`.
-*Status* — **tested** on the host (the device and the interfaces). In
-the guest, milestone 1's `netraw` (services boot) shows the driver coming
-back after a restart under a raw client, but no guest step shows `netd`
-keeping a TCP connection across one: milestone 2 Task 10 left its
-restart step out, because a restart needs `/admin/devices`, which D6
-keeps from every test program in the login configuration (ruled 21
-December 2026, R1: a one-time `privd` grant, A6, adds the step in
-milestone 3). The `netd` restart half has no guest step yet.
+`ns_optional_elsewhere_is_still_refused`; in the guest (x86 login boot,
+milestone 3 Task 9, ruling R1), `netcheck`'s step `netcheck: driver
+restart mid-transfer ok`: on the TCP connection to the host echo it made
+at boot, it checks every byte of a transfer until `net0`'s
+`driver_restarts` grows and 2 s after, while the boot's steps, as `test`
+logged in on console 2, type `devctl restart virtio-net` and the password
+in `dispd`'s admin box (`privd` grants one restart, A6; D6 unchanged);
+the steps are pinned on the host by
+`netcheck_restart_steps_follow_the_first_login` (xtask).
+*Status* — **tested** on the host (the device and the interfaces) and in
+the guest. Milestone 1's `netraw` (services boot) shows the driver coming
+back after a restart under a raw client. The step that shows `netd`
+keeping a TCP connection across one (milestone 2 Task 10 left it out,
+because a restart needs `/admin/devices`, which D6 keeps from every test
+program in the login configuration; ruled 21 December 2026, R1) ran in
+milestone 3 Task 9, through the admin box as above, in the x86 login boot
+of 21 December 2026: `netcheck: transfer started` (4.3 s), `test logged in
+on 2 (session 1)` (9.7 s), `privd devices.restart virtio-net for test:
+granted (password)` (12.6 s), `devd virtio-net crashed (killed); restart 1
+of 5 in 100 ms`, `checker devctl  restarted virtio-net`, then `netcheck:
+driver restart mid-transfer ok` and `netcheck: done` (15.0 s). There is no
+ARM step (no card). The `netd` restart half has no guest step yet.
 
 **NET8. No socket sends or receives a raw frame or raw IP packet.** A
 client has TCP streams, UDP datagrams and echo, nothing else: no socket
@@ -2606,11 +2623,27 @@ bound on port 0 and connected to its server).
 `servers_capped_at_three`, `query_limits_hold`,
 `client_gone_frees_its_queries`, `netd_gone_fails_pending_queries`,
 `names_are_normalized_or_refused`, `cache_respects_ttl_and_negative_answers`,
-`hosts_reread_and_bad_lines_skipped` (dnsd).
-*Status* — **tested** on the host (the library, milestone 3 Task 3). The
-program that carries its actions out over `sumi-net` is built (Task 4) and
-compile-checked for the target; the guest checks (Task 9) have not run,
-so nothing yet shows a real socket's random port or a reply on the wire.
+`hosts_reread_and_bad_lines_skipped` (dnsd); in the guest (login boot,
+milestone 3 Task 9), `dnscheck`'s steps through `sumi_net::resolve`:
+`localhost`, `echo.test` from `/etc/hosts`, and from `dnsfake` (the test
+disk's DNS server, on 127.0.0.1:53) `fake.test`'s address, `nx.test`'s
+name error and `spoofed.test`'s right address after a reply with the
+wrong id, which `dnsd` must drop; on ARM, with no card and so no server,
+`localhost`, `echo.test` and `no DNS server`; pinned on the host by
+`dnscheck_steps_match_the_programs` and
+`only_the_login_images_seed_dns_check_files` (xtask).
+*Status* — **tested** on the host (the library, milestone 3 Task 3) and in
+the guest (Task 9, 21 December 2026). The program that carries its actions
+out over `sumi-net` is built (Task 4). The x86 login boot logged `dnsd:
+serving /svc/dns`, `dnsfake: ready`, `dnscheck: localhost 127.0.0.1 ok`,
+`echo.test 10.0.2.100 ok`, `fake.test 10.0.2.77 ok`, `nx.test not found
+ok`, `dnsd: dropped a reply with another id` and then `spoofed.test
+10.0.2.78 ok`, and `dnscheck: done`: a real socket's random port and a
+reply dropped for its id both showed in the guest. The aarch64 login boot
+(no card) logged `localhost`, `echo.test`, `dnscheck: no DNS server ok`
+(about 28 s) and `dnscheck: done`. No guest check sends a query on the wire
+through `net0` (the fake server is on loopback, milestone 3 plan,
+decision 1).
 
 ## Trust assumptions
 
