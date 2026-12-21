@@ -17,4 +17,8 @@ If someone has already set up Sumi for you, begin with step 2.
 
 [Check a disk when Sumi won’t start](kurafs/independent-recovery.md).
 
+## Space and storage alerts
+
+[When storage is full or needs repair](kurafs/space-and-alerts.md).
+
 [All Sumi documentation](../README.md)

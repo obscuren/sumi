@@ -1337,6 +1337,61 @@ fn exported_match(dev: &MemDevice, r: &Report, files: &[(String, Vec<u8>)]) -> u
 }
 
 #[test]
+fn only_the_export_destination_shortens_history_under_cross_kind_pressure() {
+    // Deleting SINGLE data leaves whole chunks pending. Until they
+    // return, another data write would consume protected DUP room.
+    let (dev, _) = nearly_full(0);
+    let mut p = Pool::open(SimDisk::from_image(dev.data), Mode::ReadWrite).unwrap();
+    let v = p.volume("export").unwrap().unwrap();
+    let before = p.last_commit();
+    for i in 0..8 {
+        p.unlink(v, ROOT_OBJ, format!("filler{i}").as_bytes(), NOW)
+            .unwrap();
+    }
+    for _ in 0..4 {
+        p.commit(NOW).unwrap();
+    }
+    let data = pattern(7, 1 << 20);
+    let mut dev = MemDevice::new(p.into_disk().image().to_vec());
+
+    // The volume name alone is no opt-in. The ordinary caller still
+    // cannot reserve this write after a commit and retry.
+    let mut p = Pool::open(SimDisk::from_image(dev.data.clone()), Mode::ReadWrite).unwrap();
+    let f = p
+        .create(v, ROOT_OBJ, b"again", ObjKind::File, root_owner(), NOW)
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            p.write(v, f, 0, &data, NOW),
+            Err(sumi_kurafs::Error::NoSpace)
+        );
+        p.commit(NOW).unwrap();
+        assert!(p.kept_roots().iter().any(|r| r.commit == before));
+    }
+    drop(p);
+
+    // From identical bytes, the destination's retry can release those
+    // older roots. Closing makes the new file durable.
+    let mut d = open_kura(&mut dev);
+    let mut w = d
+        .create(
+            d.root(),
+            "again",
+            export::NewFile {
+                mtime_ns: NOW,
+                owner: None,
+            },
+        )
+        .unwrap();
+    d.write(&mut w, &data).unwrap();
+    d.finish(w).unwrap();
+    d.close().unwrap();
+    let (mut p, v) = reopen(&dev.data);
+    assert!(p.kept_roots().iter().all(|r| r.commit > before));
+    assert_eq!(read(&mut p, v, "again"), data);
+}
+
+#[test]
 fn a_nearly_full_kura_disk_takes_every_file_a_commit_makes_room_for() {
     // Room for about nine fillers: the eight files fit, but only because a call refused for
     // the room the calls since the last commit hold is retried after a commit (pool.rs

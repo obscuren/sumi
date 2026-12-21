@@ -73,6 +73,10 @@ parent. The generator creates a new directory and leaves existing projects alone
 
 [Check a pool from the recovery shell](kurafs/independent-recovery.md).
 
+## Space and storage alerts
+
+[Check storage before retrying a save](kurafs/space-and-alerts.md).
+
 ## Design a framework
 
 Use the proposed Asobi pilot to work through these decisions. Its crate

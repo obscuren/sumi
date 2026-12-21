@@ -819,7 +819,7 @@ fn sys_volume<D: Disk>(pool: &mut Pool<D>, now: u64) -> Result<VolId, String> {
             "the volume {NAMED_SYSTEM} is {:?}, not sealed: left as it is",
             v.kind
         )),
-        None => retried(pool, now, SYNC_RETRIES, |pool| {
+        None => retried(pool, now, SYNC_RETRIES, |pool, _| {
             pool.create_volume(NAMED_SYSTEM, random16(), VolumeKind::Sealed, SYS_DIR, now)
         })
         .map_err(|e| format!("volume {NAMED_SYSTEM}: {e:?}")),
@@ -827,16 +827,16 @@ fn sys_volume<D: Disk>(pool: &mut Pool<D>, now: u64) -> Result<VolId, String> {
 }
 
 /// Runs `step` on `pool`; while it finds no room (`NoSpace`), commits and runs it again, at
-/// most `retries` times.
+/// most `retries` times. The flag marks the final attempt for diagnostics.
 fn retried<D: Disk, T>(
     pool: &mut Pool<D>,
     now: u64,
     retries: u32,
-    mut step: impl FnMut(&mut Pool<D>) -> Result<T, Error>,
+    mut step: impl FnMut(&mut Pool<D>, bool) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let mut tries = 0;
     loop {
-        match step(pool) {
+        match step(pool, tries == retries) {
             Err(Error::NoSpace) if tries < retries => {
                 pool.commit(now)?;
                 tries += 1;
@@ -862,9 +862,10 @@ impl<D: Disk> Sync<'_, D> {
     fn step<T>(
         &mut self,
         what: &str,
-        step: impl FnMut(&mut Pool<D>) -> Result<T, Error>,
+        mut step: impl FnMut(&mut Pool<D>) -> Result<T, Error>,
     ) -> Result<T, String> {
-        retried(self.pool, self.now, self.retries, step).map_err(|e| format!("{what}: {e:?}"))
+        retried(self.pool, self.now, self.retries, |p, _| step(p))
+            .map_err(|e| format!("{what}: {e:?}"))
     }
 
     /// Every entry of directory `dir`.
@@ -1024,7 +1025,27 @@ impl<D: Disk> Sync<'_, D> {
         if !same {
             let len = file.data.len() as u64;
             self.step(path, |pool| pool.set_size(sys, obj, len, now))?;
-            self.step(path, |pool| pool.write(sys, obj, 0, &file.data, now))?;
+            let mut blocked = false;
+            retried(self.pool, now, self.retries, |pool, last| {
+                pool.write_with_rewind_check(
+                    sys,
+                    obj,
+                    0,
+                    &file.data,
+                    now,
+                    last.then_some(&mut blocked),
+                )
+            })
+            .map_err(|e| {
+                if e == Error::NoSpace && blocked {
+                    format!(
+                        "{path}: NoSpace. Retained pool rewind points hold space this write needs. \
+                         Named snapshots are separate."
+                    )
+                } else {
+                    format!("{path}: {e:?}")
+                }
+            })?;
         }
         self.report.written += 1;
         Ok(())
@@ -1380,7 +1401,7 @@ fn make_usr_dirs_retrying<D: Disk>(
         for name in path.split('/') {
             at = match pool.lookup(usr, at, name.as_bytes()) {
                 Ok(Some(obj)) => obj,
-                Ok(None) => retried(pool, now_ns, retries, |pool| {
+                Ok(None) => retried(pool, now_ns, retries, |pool, _| {
                     pool.create(usr, at, name.as_bytes(), ObjKind::Dir, owner, now_ns)
                 })
                 .map_err(|e| format!("usr/{path}: {e:?}"))?,
@@ -3118,13 +3139,30 @@ mod tests {
                 let start = open_pool(&p, Mode::ReadOnly).unwrap().last_commit();
                 let error = sync_sys(&p, &second, now).unwrap_err();
                 assert!(
-                    error.ends_with(&format!("share/big{i}: NoSpace")),
+                    error.ends_with(&format!(
+                        "share/big{i}: NoSpace. Retained pool rewind points hold space this write needs. \
+                         Named snapshots are separate."
+                    )),
                     "{error}"
                 );
                 expected[i - 1].data.clone_from(&second[i - 1].data);
                 assert_sys_is(&p, &expected);
                 let mut pool = open_pool(&p, Mode::ReadWrite).unwrap();
                 assert!(pool.kept_roots().iter().any(|h| h.commit == start));
+                if i == 1 {
+                    // Same retained roots, but even their release cannot
+                    // accommodate this request. A failed refresh never commits.
+                    let mut larger = list(0x80);
+                    larger[1].data.resize(each * 4, 0x80);
+                    let before = pool.last_commit();
+                    assert_eq!(
+                        sync_pool(&mut pool, &larger, now, Scope::SysOnly).unwrap_err(),
+                        "share/big1: NoSpace"
+                    );
+                    assert_eq!(pool.last_commit(), before);
+                    drop(pool);
+                    pool = open_pool(&p, Mode::ReadWrite).unwrap();
+                }
                 for _ in 0..64 {
                     now += 30_000_000_000;
                     pool.commit(now).unwrap();

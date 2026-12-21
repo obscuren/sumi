@@ -17,11 +17,11 @@ use sumi_rt::{
     debug_format, debug_write, handle_close, port_create, port_wait, wait_async,
 };
 
-use crate::cadence::{Cadence, foreground_changes, health_step, hold};
+use crate::cadence::{Cadence, health_step, hold};
 use crate::conn::HeldRequest;
 use crate::conn::{self, Kurafsd};
 use crate::decide::sync_status;
-use crate::maintenance::dispatch::Maintenance;
+use crate::maintenance::dispatch::{Maintenance, foreground_changes};
 use crate::mount::{now, random_id};
 use crate::open::OPENS_PER_APP;
 use crate::report::Unmounted;
@@ -461,22 +461,15 @@ pub fn run(mut k: Kurafsd, serving: Serving) -> ExitCode {
     let log = k.log;
     let mut history = sumi_kurafs::Cadence::default();
     loop {
-        hold(&mut k, &mut maintenance);
-        // The in-memory read-only warning, shown by the public state (6I-8).
+        hold(&k, &mut maintenance);
+        // Known alerts and owner bumps never wait for the next unheld
+        // maintenance turn. Wake parked sessions before sleeping (K-I4).
         let wall = k.wall.stamp(now());
-        k.health.observe(k.fs.pool(), wall);
-        k.fs.set_read_only_warning(k.health.read_only().is_some());
-        // The shown state feeds the pool alerts; the parked waits it answers are answered
-        // (K-I4), dated by the validated clock. This runs at the top of every pass, so also
-        // after the last pass's health turn, whose owner notice bumps raise no alert:
-        // `alert::tick` asks the parked waits whenever `Alerts::changes` moved, never only when
-        // an alert was raised.
-        let state = k.fs.state();
-        let woken = crate::alert::tick(
-            k.health.alerts_mut(),
+        let woken = crate::alert::dispatch(
+            &mut k.fs,
+            &mut k.health,
             &mut k.alert_waiting,
             &mut k.alert_seen,
-            state,
             clock_get(),
             wall,
         );
@@ -534,18 +527,15 @@ pub fn run(mut k: Kurafsd, serving: Serving) -> ExitCode {
         // The drain's commit: due by the policy, or asked for by a `SYNC` (which needs one
         // only if anything changed), shared by every `SYNC` drained.
         let syncs = std::mem::take(&mut k.syncs);
-        let changed = foreground_changes(&k);
+        let client_sync = !syncs.is_empty() && foreground_changes(&k.fs);
         // The drain may have prepared or consumed an approval.
-        hold(&mut k, &mut maintenance);
-        let held = maintenance.held(now_mono).is_some();
+        hold(&k, &mut maintenance);
         let mut stop = None;
         let mut result: Result<(), Status> = Ok(());
         if !k.fs.pool().is_failed()
-            && ((k.fs.commit_due(now()) && (changed || !held)) || (!syncs.is_empty() && changed))
+            && (maintenance.commit_due(&k.fs, clock_get(), now()) || client_sync)
         {
-            result = cadence
-                .commit(&mut k, !syncs.is_empty() && changed)
-                .map(|s| stop = s);
+            result = cadence.commit(&mut k, client_sync).map(|s| stop = s);
             // The commit's rebind emptied the repair queue: owed health work goes next,
             // so pending repairs hold an event back only until a commit; a refusal's
             // backoff (Busy, NoSpace) may add up to a minute (K-I3).

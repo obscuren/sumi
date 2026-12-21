@@ -655,6 +655,42 @@ mod wire_steps {
         );
     }
 
+    /// A second confirmation from the holder is a sequencing mistake.
+    /// It must spend the new candidate without replacing the live session,
+    /// extending its deadline or opening a second writer (6K-6a, 7G).
+    #[test]
+    fn repeated_admission_by_the_holder_preserves_the_original_session() {
+        let b = bay(2);
+        let mut x = export(&b);
+        admitted(&mut x, 1);
+        let deadline = x.deadline().unwrap();
+        let v = shown(x.ask_inspect(1));
+        let before = counts(&b);
+        assert_eq!(
+            x.ask_admit(1, v.digest, ExportAccess::Write, T0 + 1),
+            ExportAnswer::Refused {
+                reason: ExportRefusal::Order,
+                text: "End the current export first.".into(),
+            }
+        );
+        assert_eq!(counts(&b), before);
+        assert_eq!(x.deadline(), Some(deadline));
+        assert!(x.may_plan(1).is_ok());
+        x.expire(deadline);
+        assert_eq!(
+            reason(&x.ask_admit(1, v.digest, ExportAccess::Write, deadline)),
+            ExportRefusal::Order
+        );
+        let next = shown(x.ask_inspect(1));
+        assert_eq!(
+            x.ask_admit(1, next.digest, ExportAccess::Write, deadline),
+            ExportAnswer::Admitted
+        );
+        assert_eq!(x.ask_end(1), ExportAnswer::Ended);
+        let (writes, closed, opens) = counts(&b);
+        assert_eq!((writes, closed), (0, opens));
+    }
+
     /// Each step needs the one before; a confirmation is good once, only for the disk that
     /// connection was shown, by its digest, and only to write; another connection can
     /// neither plan nor end the session; a plan is made once; `End` lets the disk go. No

@@ -1590,6 +1590,47 @@ impl<D: Disk> Pool<D> {
             .filter(|_| !self.ring.blind())
     }
 
+    /// Replay only the refused reservation in a private projection. Keep every
+    /// existing reservation and volume guarantee. Releasing pending blocks here
+    /// neither runs a commit nor touches slots, named snapshots or the disk.
+    pub(crate) fn rewind_blocks_write(
+        &mut self,
+        vol: crate::VolId,
+        need: Need,
+        releases: crate::data::Releases,
+    ) -> bool {
+        let (Some(oldest), Some(floor)) = (self.ring.oldest(), self.shortened_floor()) else {
+            return false;
+        };
+        // Avoid attributing temporary competition with other callers'
+        // reservations, or space also pinned by an ongoing scrub.
+        if oldest >= floor || self.uncommitted() || self.scrub.strong_count() != 0 {
+            return false;
+        }
+        let blocks = self.store.space().rewind_blocks(oldest, floor);
+        if blocks.is_empty() {
+            return false;
+        }
+        // Use the real chunk returns so a partly empty chunk cannot
+        // contribute both its old holes and a whole new placement.
+        let mut trial = self.trial();
+        // An unrelated empty chunk could also supply room. Only credit
+        // chunks made empty by the releases below.
+        if !trial.store.return_empty_chunks().is_empty() {
+            return false;
+        }
+        for (addr, count) in blocks {
+            if trial.store.make_free(addr, count).is_err() {
+                return false;
+            }
+        }
+        trial.store.return_empty_chunks();
+        trial.reserve_freed_pages();
+        trial
+            .reserve_volume(vol, need, releases, Purpose::Normal)
+            .is_ok()
+    }
+
     /// Opts this pool in to giving saved history for room, until it is closed: a call refused
     /// for room that blocks of another kind pending release hold presses too, and
     /// [`Pool::press_keep`] works ("Pressure"). For a disk whose history nobody reads: the Kura

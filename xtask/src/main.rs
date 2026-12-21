@@ -1167,8 +1167,8 @@ const NETCHECK_X86_FAIL_ON: &[(&str, &str)] = &[("netcheck", "netcheck: no netwo
 /// the random source seeded from the CPU's instructions, the ramdisk, the namespace service
 /// (`nsd`) that `init` starts, and (in any order) the device manager's PS/2, clock and virtio
 /// disk drivers, `dispd` claiming the screen and opening the keyboard, the shipped services
-/// and the login prompt. The shipped image carries no demo programs: the `cores` and
-/// `devdemo` lines it checked are the services boot's ([`SERVICES_BOOT`]) since.
+/// and console 1's handover to login. The shipped image carries no demo programs.
+/// [`SERVICES_BOOT`] checks the `cores` and `devdemo` lines.
 const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "fb",
@@ -1245,7 +1245,7 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "ramfsd",
         text: "/tmp: 64 MiB and at most 43662 files per user",
     },
-    LOGIN_PROMPT,
+    LOGIN_HANDOVER,
 ];
 
 /// `kurafsd`'s line once its tree is up (phase 10 stage 4, Task 7): `/sys` and `/bin` from the
@@ -1272,10 +1272,9 @@ const FIRMWARE_FB: &str = "1280x800";
 /// `dispd`'s line for claiming the screen in [`FIRMWARE_FB`] (a host test checks they agree).
 const FIRMWARE_CLAIM: &str = "claimed the screen 1280x800";
 
-/// The normal image's login prompt: console 1 hands its session to `logind`, whose dialogue
-/// shows the prompt there once the console is in front. (`dispd` logs the `login` mark only in
-/// test images, `test_log_frames`, so the normal image has no line of the prompt itself.)
-const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
+/// Console 1 hands its session to `logind`. A script that types a login name
+/// must also wait for [`LOGIND_LOGIN_READY`] after the setup decision.
+const LOGIN_HANDOVER: qemu::Step = qemu::Step::Seen {
     tag: "console1",
     text: "session handed to /admin/login",
 };
@@ -1290,13 +1289,10 @@ const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
 /// `init` then logs the cause and access the console is to show and hands them to `rescued`,
 /// which logs them, and the recovery console attaches console 1, once (6J-6, 6J-7: `rescued`
 /// and its console, by design; these two may come in either order with `init`'s report line).
-/// The log screen, in front since `dispd` started, shows the lines. Then a quiet window of
-/// [`NORMAL_NOPOOL_QUIET_MS`], held open by a harmless monitor command, in which nothing more
-/// may start or stop ([`normal_nopool_fail_on`]: a pool found, a second stage, the Shift lines,
-/// the desktop asked for or its password box, `kurafsd` stopping, `rescued` not told why, a
-/// crash; console 1 attaching again). With no pool there is no second stage, so `accountd`
-/// never starts here. The first AArch64 run of the boot suite (at faa94e08) failed this boot only on
-/// console 1 attaching, which the list then still forbade (6G-R); the script has not run since.
+/// Require the log screen to attach as well. A harmless monitor command
+/// holds the boot open for [`NORMAL_NOPOOL_QUIET_MS`] to catch a crash,
+/// a repeated console attachment or an unexpected normal startup
+/// ([`normal_nopool_fail_on`]). With no second stage, `accountd` never starts.
 const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1509,7 +1505,7 @@ fn alias_reboot_check(place: &Place, image: &image::Image) -> Result<(), String>
                 tag: "init",
                 text: NORMAL_SECOND_STAGE,
             },
-            LOGIN_PROMPT,
+            LOGIN_HANDOVER,
         ],
         &fail_on(NORMAL_BOOT_FAIL_ON),
         false,
@@ -1566,8 +1562,7 @@ fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Res
 /// change and the generation moving on, ending no client: the probe's connection is closed
 /// and, with no pool, nothing else opens it. The keep wait running out, the probe finding no
 /// export disk or not using it, the system disk's driver seeing a change, or the export size
-/// never settling fails it, as does every line [`normal_nopool_fail_on`] fails on. Written
-/// for 6K-1 and queued: not yet run.
+/// never settling fails it, as does every line [`normal_nopool_fail_on`] fails on.
 const RESCUE_EXPORT_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1702,10 +1697,9 @@ const NORMAL_NOACCOUNTS_BOOT: &[qemu::Step] = &[
 /// accounts and the rescue `kurafsd` mounts the pool read-only) with a fresh export disk
 /// ([`qemu::fresh_export_image`], never a disk of the owner's). `devd` binds both disks, the
 /// rescue `kurafsd` starts with `/dev/blk1` at once (no keep wait), mounts the pool and its
-/// probe finds the export disk's size; nothing is written to either disk (no export is asked:
-/// the requests are 6K-6's). It fails as the no-accounts boot does, and on the keep wait
-/// running out, the probe finding no export disk or not using it, and any medium change.
-/// Written for 6K-1b and queued: not yet run.
+/// probe finds the export disk's size. This checks discovery only. It
+/// requests no copy. The no-accounts failures still apply. A keep timeout,
+/// a missing or unusable export disk or a medium change also fails the boot.
 const RESCUE_EXPORT_POOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1844,31 +1838,27 @@ const FIRSTBOOT_PASSWORD_LINE: &str = "sumi-firstboot-test\n";
 /// `test_log_frames` print).
 const LOGIND_SETUP_ASKED: &str = "first administrator asked for on console 1";
 
-/// Console 1 put in front once its setup dialogue asks (the normal image has no line for the
-/// switch itself: a pause lets it land before the first key).
-const SETUP_CONSOLE_ONE: [qemu::Step; 3] = [
-    qemu::Step::Await {
-        tag: "logind",
-        text: LOGIND_SETUP_ASKED,
-    },
-    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
-    qemu::Step::Pause(FRONT_PAUSE_MS),
-];
+/// Setup may be waiting for `SETUP_STATE` after handover. A name entered
+/// during that pause would trigger a retry and be flushed (K-R7).
+const LOGIND_LOGIN_READY: &str = "login ready on console 1";
 
-/// Console 1 put in front once it handed its session to `logind` ([`LOGIN_PROMPT`]'s line, the
-/// normal image's only line of the login prompt): the dialogue starts then, and what is typed
-/// before it reads is kept for it by the console (typeahead goes to the next job).
+/// Switch only after the dialogue can accept a name. The display routes the
+/// switch before later keys (`State::switch`). The normal monitor gap keeps
+/// the Ctrl+Alt+F1 releases separate from the first letter.
+const SWITCH_TO_ONE: qemu::Step = qemu::Step::Monitor("sendkey ctrl-alt-f1");
+
+/// Either service's log can arrive first. Require both before typing.
 const LOGIN_CONSOLE_ONE: [qemu::Step; 3] = [
     qemu::Step::Await {
         tag: "console1",
         text: "session handed to /admin/login",
     },
-    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
-    qemu::Step::Pause(FRONT_PAUSE_MS),
+    qemu::Step::Await {
+        tag: "logind",
+        text: LOGIND_LOGIN_READY,
+    },
+    SWITCH_TO_ONE,
 ];
-
-/// Milliseconds between switching to console 1 and its first key, in the first-boot boots.
-const FRONT_PAUSE_MS: u64 = 2000;
 
 /// The shipped image on a first-boot disk (KuraFS 6M-3b-2; recovery spec, "First boot";
 /// invariant K-R7), first boot: `accountd` waits in its setup mode, `logind`'s setup dialogue
@@ -1886,9 +1876,11 @@ const NORMAL_FIRSTBOOT_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: ACCOUNTD_SETUP_MODE,
     },
-    SETUP_CONSOLE_ONE[0],
-    SETUP_CONSOLE_ONE[1],
-    SETUP_CONSOLE_ONE[2],
+    qemu::Step::Await {
+        tag: "logind",
+        text: LOGIND_SETUP_ASKED,
+    },
+    SWITCH_TO_ONE,
     qemu::Step::Type("carol\n"),
     qemu::Step::Type("Carol Example\n"),
     qemu::Step::Secret(qemu::Protected(FIRSTBOOT_PASSWORD_LINE)),
@@ -1914,6 +1906,10 @@ const NORMAL_FIRSTBOOT_BOOT: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "logind",
         text: "first administrator created",
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: LOGIND_LOGIN_READY,
     },
     qemu::Step::Allow {
         tag: "logind",
@@ -9394,7 +9390,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
-        // KuraFS 6K-1: the no-pool boot with an export disk, grown through the monitor. Queued.
+        // Grow the disposable export disk through the monitor after discovery.
         boot(
             root,
             live,
@@ -9408,7 +9404,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
-        // KuraFS 6K-1b: a rescue on a pool with an export disk. Queued.
+        // Discover the export disk with a populated read-only source.
         boot(
             root,
             live,
@@ -9422,7 +9418,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
-        // KuraFS 6M-2: the normal image on a pool whose account record is gone. Queued.
+        // The normal image must enter recovery if an established pool loses its accounts.
         boot(
             root,
             live,
@@ -9437,7 +9433,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             },
         ),
         // KuraFS 6M-3b-2: the normal image on a first-boot disk, the first administrator made
-        // at console 1, then the same disk again. Queued.
+        // at console 1, then the same disk again.
         boot(
             root,
             live,
@@ -9451,7 +9447,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
-        // KuraFS 6M-3b-2: a first-boot disk cut between the save and the mark. Queued.
+        // KuraFS 6M-3b-2: a first-boot disk cut between the save and the mark.
         boot(
             root,
             live,
@@ -11058,6 +11054,74 @@ mod tests {
         }
     }
 
+    /// Normal images omit the display diagnostics guarded by `test_log_frames`.
+    /// Check every tagged step, including nested lines and failure windows.
+    /// An empty tag could also match a test-only display line.
+    fn check_first_boot_tags(steps: &[qemu::Step]) {
+        use qemu::Step;
+        for step in steps {
+            let check = |tag: &str| assert!(!matches!(tag, "" | "dispd"), "{step:?}");
+            match step {
+                Step::Expect { tag, .. }
+                | Step::ExpectFailure { tag, .. }
+                | Step::Seen { tag, .. }
+                | Step::Await { tag, .. }
+                | Step::SeenAfter { tag, .. }
+                | Step::ExpectAtMost { tag, .. }
+                | Step::ExpectAtLeast { tag, .. }
+                | Step::Forbid { tag, .. }
+                | Step::Allow { tag, .. } => check(tag),
+                Step::InOrder(lines) => {
+                    for (tag, _) in *lines {
+                        check(tag);
+                    }
+                }
+                Step::Ends { .. }
+                | Step::Monitor(_)
+                | Step::Screendump { .. }
+                | Step::Type(_)
+                | Step::Secret(_)
+                | Step::Pause(_)
+                | Step::Within(_)
+                | Step::NotWithin(_) => {}
+            }
+        }
+    }
+
+    /// Delay each setup or login prompt in turn. Only console 1's own
+    /// readiness may let the runner type the name. A final success line
+    /// would hide a script that checked readiness too late, after typing.
+    fn check_first_boot_prompts(steps: &[qemu::Step], fail: &[(&str, &str)], log: &[&str]) {
+        let mut names = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| **s == qemu::Step::Type("carol\n"));
+        for (i, line) in log.iter().enumerate() {
+            let Some(("logind", LOGIND_SETUP_ASKED | LOGIND_LOGIN_READY)) = qemu::split_line(line)
+            else {
+                continue;
+            };
+            let (name, _) = names.next().expect("a name for each prompt");
+            let mut through_name = steps[..=name].to_vec();
+            through_name.push(qemu::Step::Expect {
+                tag: "probe",
+                text: "name sent",
+            });
+            let other = line.replace("console 1", "console 2");
+            let probe = format!("{} probe name sent", line.split_once(' ').unwrap().0);
+            let mut delayed = log[..i].to_vec();
+            delayed.extend([other.as_str(), probe.as_str(), line]);
+            assert_eq!(
+                qemu::replay(&through_name, fail, &delayed),
+                Ok(false),
+                "typed before {line}"
+            );
+            delayed.push(&probe);
+            assert_eq!(qemu::replay(&through_name, fail, &delayed), Ok(true));
+        }
+        assert!(names.next().is_none(), "a name without a prompt");
+    }
+
     /// KuraFS 6M-3b-2, the `normal-firstboot` boots. Each script
     /// passes over the log it expects, waits without its last line, and fails on a login
     /// before the first administrator exists, the password in any line, a second setup or a
@@ -11082,6 +11146,11 @@ mod tests {
             "first administrator asked for on console 1"
         );
         assert!(
+            include_str!("../../user-std/logind/src/dialogue.rs")
+                .contains("\"login ready on console {n}\"")
+        );
+        assert_eq!(LOGIND_LOGIN_READY, "login ready on console 1");
+        assert!(
             include_str!("../../user-std/logind/src/session.rs")
                 .contains("\"{} logged in on {n} (session {number})\"")
         );
@@ -11096,23 +11165,6 @@ mod tests {
         let consoled = include_str!("../../user-std/consoled/src/handover.rs");
         assert!(consoled.contains("\"session handed to {LOGIN}\""));
         assert!(consoled.contains("\"/admin/login\""));
-        // Review of 6M-3b-2 round 2 (spec I1): every line these scripts wait for is one the
-        // normal image logs. `dispd`'s mark and frame lines are logged only with
-        // `test_log_frames`, which the shipped console.conf does not set.
-        for script in [
-            NORMAL_FIRSTBOOT_BOOT,
-            NORMAL_FIRSTBOOT_AGAIN,
-            NORMAL_FIRSTBOOT_CUT_BOOT,
-        ] {
-            for step in script {
-                if let qemu::Step::Expect { tag, .. }
-                | qemu::Step::Seen { tag, .. }
-                | qemu::Step::Await { tag, .. } = step
-                {
-                    assert_ne!(*tag, "dispd", "{step:?}");
-                }
-            }
-        }
         assert!(!include_str!("../../user/conf/console.conf").contains("test_log_frames"));
         let first = [
             "1.000 kurafsd serving /sys /bin /usr /applications",
@@ -11122,6 +11174,7 @@ mod tests {
             "9.000 kurafsd installation provisioned at commit 9",
             "9.100 accountd first administrator carol created",
             "9.200 logind first administrator created on console 1",
+            "9.300 logind login ready on console 1",
             "12.00 logind carol logged in on 1 (session 1)",
         ];
         let second_stage = format!("0.900 init {NORMAL_SECOND_STAGE}");
@@ -11130,7 +11183,8 @@ mod tests {
             "1.000 kurafsd serving /sys /bin /usr /applications",
             "1.100 accountd 2 users, 3 groups (from storage)",
             "1.200 console1 session handed to /admin/login",
-            "5.000 logind carol logged in on 1 (session 1)",
+            "6.000 logind login ready on console 1",
+            "8.000 logind carol logged in on 1 (session 1)",
         ];
         let cut = [
             "1.000 kurafsd serving /sys /bin /usr /applications",
@@ -11139,7 +11193,8 @@ mod tests {
             "1.100 accountd 2 users, 3 groups (from storage)",
             second_stage.as_str(),
             "1.200 console1 session handed to /admin/login",
-            "5.000 logind carol logged in on 1 (session 1)",
+            "6.000 logind login ready on console 1",
+            "8.000 logind carol logged in on 1 (session 1)",
         ];
         for guest in [guest::Guest::X86, guest::Guest::Arm] {
             for (script, fail, log, bad) in [
@@ -11179,6 +11234,8 @@ mod tests {
                 ),
             ] {
                 let steps = guest_steps(guest, script);
+                check_first_boot_tags(&steps);
+                check_first_boot_prompts(&steps, &fail, log);
                 assert_eq!(qemu::replay(&steps, &fail, log), Ok(true), "{guest:?}");
                 assert_eq!(
                     qemu::replay(&steps, &fail, &log[..log.len() - 1]),

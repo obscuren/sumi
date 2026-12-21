@@ -475,8 +475,11 @@ impl Export {
         let digest = candidate.identity().digest;
         let generation = candidate.identity().generation.unwrap_or(0);
         let consent = Consent::confirmed(candidate.identity(), access, clock_ns);
-        match self.admit(candidate, consent, conn, clock_ns) {
-            Ok(_) => {
+        // Admission expires the previous session before testing the slot.
+        // Classify a repeated step only after that check. A live holder
+        // keeps its original consent and deadline, even after another look.
+        match self.admit(candidate, consent, conn, clock_ns).map(|_| ()) {
+            Ok(()) => {
                 self.asks.serial = serial;
                 self.asks.admitted = Some(Admission {
                     conn,
@@ -486,6 +489,9 @@ impl Export {
                     access,
                 });
                 ExportAnswer::Admitted
+            }
+            Err(AdmitRefusal::Busy) if self.session(conn).is_some() => {
+                order("End the current export first.")
             }
             Err(r) => admit_refusal(&r),
         }

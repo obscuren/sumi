@@ -1493,6 +1493,21 @@ fn the_export_is_asked_inspected_admitted_planned_and_ended() {
         access: ExportAccess::Write,
     };
     assert_eq!(export_ask(&mut s, 6, &admit), Ok(ExportAnswer::Admitted));
+    // A caller bypassing the wire decoder must not turn a malformed
+    // target into the disk root. The live admission remains unused.
+    let node = s.fs.volume_root("etc").unwrap();
+    let before = counts(&disk);
+    for bad in ["..", "/absolute", "a//b"] {
+        assert_eq!(
+            s.export_plan(6, node, bad, false, false, asker(&ASKER)),
+            ExportAnswer::Refused {
+                reason: rescue::ExportRefusal::Source,
+                text: "Choose a valid folder on the export disk.".into(),
+            }
+        );
+        assert_eq!(counts(&disk), before);
+        assert!(s.export().unwrap().planned(6).is_none());
+    }
     let plan = ExportAsk::Plan {
         target: "saved/etc".into(),
         best_effort: false,
@@ -2036,9 +2051,9 @@ fn a_private_folder_is_not_exported() {
         panic!("not refused");
     };
     assert_eq!(reason, ExportRefusal::Source);
-    assert!(
-        text.starts_with("Not everyone may read this folder"),
-        "{text}"
+    assert_eq!(
+        text,
+        "Not everyone may read this folder. Choose a public folder for this preview."
     );
     assert!(s.export().unwrap().busy());
     assert_eq!(

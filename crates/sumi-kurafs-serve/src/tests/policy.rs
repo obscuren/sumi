@@ -253,6 +253,13 @@ fn full_pool(duplicate: bool) {
     let r = loop {
         tries += 1;
         let r = put_mib(&mut fs, tmp, "again", &data, NOW);
+        assert_eq!(fs.pool().last_commit(), cut + tries);
+        let roots = fs.pool().kept_roots();
+        assert_eq!(
+            roots.iter().any(|h| h.commit == cut - 1),
+            !duplicate || tries < 3,
+            "pre-unlink root after retry {tries}: {roots:?}"
+        );
         assert!(!fs.pool().is_failed());
         if r != Err(NO_SPACE) || tries == 3 {
             break r;
@@ -261,9 +268,10 @@ fn full_pool(duplicate: bool) {
     let mut now = NOW;
     if duplicate {
         assert_eq!((r, tries), (Ok(MIB), 3));
+        assert_eq!(fs.pool().kept_roots().len(), 4);
     } else {
         assert_eq!((r, tries), (Err(NO_SPACE), 3));
-        assert!(fs.pool().kept_roots().iter().any(|h| h.commit == cut - 1));
+        assert!(fs.pool().kept_roots().len() > 4);
         // Age out the 64 recent roots and the ten 30-second timed roots.
         for _ in 0..64 {
             now += 30_000_000_000;

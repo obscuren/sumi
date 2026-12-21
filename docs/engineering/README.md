@@ -20,4 +20,8 @@ held constant.
 
 [Verify the independent recovery console](kurafs/independent-recovery.md).
 
+## Space and storage alerts
+
+[Measure retention and approval holds](kurafs/space-and-alerts.md).
+
 [All Sumi documentation](../README.md)

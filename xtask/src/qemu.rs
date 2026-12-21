@@ -1152,10 +1152,11 @@ enum Progress {
     Failed(String),
 }
 
-/// Walks `steps` over `lines` as a boot check does over its log, sending each `Monitor` and
-/// `Type` step as soon as the script reaches it (a script without `Within` and `NotWithin`
-/// steps): whether every step is met at the end, or the reason the first failing line fails
-/// the run. For tests of a boot's script against a log it must pass or fail.
+/// Replay a serial log, reporting the first failure or whether the script
+/// was complete at the last line. Include a line after the last command
+/// to observe its completion. Replay consumes `Monitor`, `Type`, `Secret`,
+/// `Screendump` and `Pause` immediately, without I/O, pixel checks or
+/// elapsed time. Use scripts without `Within`, `NotWithin` or `Ends`.
 #[cfg(test)]
 pub fn replay(steps: &[Step], fail_on: &[(&str, &str)], lines: &[&str]) -> Result<bool, String> {
     replay_tolerating(steps, fail_on, &[], lines)
@@ -1171,7 +1172,7 @@ pub fn replay_tolerating(
 ) -> Result<bool, String> {
     let mut script = Script::new(steps, fail_on, false).tolerating(tolerated);
     // A `Pause` holds up only the next command, never a line: met as soon as it is reached,
-    // as `run_until` meets it (KuraFS 6M-3b-2: the first-boot scripts pause after a switch).
+    // as `run_until` meets it.
     let send = |script: &mut Script| {
         loop {
             if script.monitor_commands().is_some() {

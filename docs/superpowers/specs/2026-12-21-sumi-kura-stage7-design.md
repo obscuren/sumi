@@ -397,3 +397,11 @@ commits. A changed revision still invalidates approval. Under D11 dispatch
 known in-memory alerts on the next service turn without advancing a scan,
 publishing or persisting acknowledgements. Preserve K-I3/K-I4 audience,
 redaction, rate and loss rules. A finding awaiting discovery can still wait.
+
+**7G implementation.** Only a final host sync write can request the
+retention explanation. A private replay must satisfy the same reservation
+while preserving the newest four roots and named snapshots. The handler
+and maintenance loop charge the same budget even during a batch of
+requests. A held notice acknowledgement no longer forces an unrelated
+commit. See the [worked example](../../internals/kurafs/space-and-alerts.md)
+and [development checks](../plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7g-pressure-alerts-and-cleanup).

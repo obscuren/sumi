@@ -659,9 +659,9 @@ fn layout_change_clears_password_and_expires() {
     assert!(s.take_input().is_none());
 }
 
-/// KuraFS 6M-3b-2: `Setup` (instead of `Ready`) shows the pointer to console 1 and takes no
-/// login: typing makes no name and no request, a pointer click nothing; `Ready` then opens the
-/// usual form. `Setup` after the form is open changes nothing.
+/// While setup points to console 1, typing and a click must leave the notice in
+/// place and send no login request. Only `Ready` opens the form. A late `Setup`
+/// leaves it open.
 #[test]
 fn setup_points_to_console_one_until_ready() {
     let mut s = attached(false);
@@ -677,6 +677,9 @@ fn setup_points_to_console_one_until_ready() {
     // Nothing changed the form: it needs no new paint (`form` is `None` while nothing is
     // dirty), and the form on screen is still the setup pointer.
     assert!(s.form().is_none(), "typing dirtied the setup form");
+    s.input(&mouse(1));
+    s.input(&mouse(0));
+    assert!(s.form().is_none(), "a click dirtied the setup form");
     assert!(s.login_displayed(Phase::Setup, 1));
     assert!(!s.login_displayed(Phase::Entry, 1));
     assert_eq!(s.login_message(&mut [0; CAP]), Ok(None));

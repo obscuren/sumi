@@ -8,6 +8,11 @@ status: current
 order: 50
 verified_at: "9bcb2866f94b4731a3f0972d62fbd8a8b2500608"
 sources:
+  - user-std/logind/src/main.rs
+  - user-std/logind/src/dialogue.rs
+  - xtask/src/main.rs
+  - user-std/kurafsd/src/export/wire.rs
+  - crates/sumi-kurafs-serve/tests/export/pool.rs
   - crates/sumi-kurafs/src/pool/recovery/blank.rs
   - crates/sumi-kurafs/src/pool/recovery/blank/tests.rs
   - crates/sumi-blk/src/lib.rs
@@ -368,6 +373,22 @@ Repeat the [disposable guest checks](../../engineering/kurafs/independent-recove
 for both architectures. Test the read-only device flag at the driver,
 in addition to a service forced into read-only mode. An exclusive
 open can still be write protected. Account setup must stay closed.
+
+For console input changes, exercise `the_first_boot_scripts_take_only_their_own_logs`
+in `xtask`. Delay the setup reply and give a different console the first
+ready event. An early name must fail the replay. Use
+`the_first_question_after_a_pause_is_logged_after_the_flush` and
+`prompts_and_echo` in `logind` to check the event order.
+
+For export requests, test the status and full encoded size before the
+message reaches `kurafsd`. In `export_requests_enforce_both_byte_limits_and_a_clean_status`
+the standalone legacy plan fits 1,044 bytes. Selection must fit 1,024
+bytes including its header. Also exercise an invalid destination folder
+directly at the planner. A live holder confirming again must receive
+`Order` and keep the original deadline. Before copy review,
+a competing connection with valid confirmation receives `Busy`. While
+copy state is active, every `Admit` receives `Order`.
+See K-E3 in the [invariants](../../invariants.md#16-kura-phase-10).
 
 ## Prepare the review
 

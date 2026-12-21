@@ -774,7 +774,7 @@ impl<D: Disk + Clone + 'static> Served<D> {
         };
         if private_folder(&selection) {
             return source_refused(
-                "Not everyone may read this folder. The recovery console can only export public files.",
+                "Not everyone may read this folder. Choose a public folder for this preview.",
             );
         }
         let zone = pool_zone(&mut self.fs, &c.who);

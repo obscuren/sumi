@@ -19,4 +19,8 @@ usage figures your account can see.
 
 [Inspect a KuraFS pool from recovery](kurafs/independent-recovery.md).
 
+## Space and storage alerts
+
+[Diagnose space pressure and storage warnings](kurafs/space-and-alerts.md).
+
 [All Sumi documentation](../README.md)

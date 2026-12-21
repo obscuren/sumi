@@ -106,7 +106,7 @@
 //!    session the state alerts only. On each loop tick the shown public state (`Fs::state`,
 //!    with the read-only warning) and the validated wall time feed the run's `Alerts` (one
 //!    random instance per audience at start, `alert::instances`), and when the source changed
-//!    every parked wait it can answer is answered.
+//!    every parked wait it can answer is answered, including during an approval hold.
 //! 4. **Commits** (plan "Commit cadence"). The loop waits on its port, then drains it (at most
 //!    `DRAIN` more packets without waiting), then commits if a commit is due
 //!    (`Fs::commit_due`: changes `COMMIT_INTERVAL_NS` old, `BATCH_OPS` calls, or
@@ -374,7 +374,7 @@ fn main() -> std::process::ExitCode {
         wall: maintenance.wall(),
         checks: Default::default(),
         health,
-        hold_budget: Default::default(),
+        hold_budget: maintenance.budget().clone(),
     };
     // What the start took (6J-5b): the storage node, `init`'s storage connections and their
     // held requests (each `OpenStorage` adopted as after a packet) and the held published

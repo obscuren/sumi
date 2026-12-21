@@ -57,8 +57,12 @@ fn pool_image(big: &[u8]) -> (Vec<u8>, VolId) {
         .create(v, d, b"b.jpg", ObjKind::File, owner(1000, 0o644), T)
         .unwrap();
     p.write(v, b, 0, &pattern(3, 100), T).unwrap();
-    p.create(v, d, b"link", ObjKind::Symlink, owner(1000, 0o777), T)
-        .ok();
+    // The engine cannot create links. Exercise an actual symlink Stat
+    // in public_selection_uses_the_inode_kind_and_rejects_service_storage.
+    assert_eq!(
+        p.create(v, d, b"link", ObjKind::Symlink, owner(1000, 0o777), T),
+        Err(sumi_kurafs::Error::Invalid)
+    );
     p.commit(T).unwrap();
     (p.into_disk().image().to_vec(), v)
 }
@@ -240,7 +244,7 @@ fn a_read_only_pool_exports_byte_for_byte_and_its_disk_is_unchanged() {
         .collect();
     paths.sort();
     assert_eq!(paths, ["/notes.txt", "/photos/a.jpg", "/photos/b.jpg"]);
-    assert!(sel.skipped.iter().all(|s| s.why == SkipReason::Symlink));
+    assert!(sel.skipped.is_empty());
     // The volume root is 0700: nothing in it is readable by others.
     assert!(sel.files.iter().all(|f| f.private));
     let commit = pool.last_commit();
@@ -539,8 +543,8 @@ fn public_selection_uses_the_inode_kind_and_rejects_service_storage() {
     }
 }
 
-/// 6K-6a: the job id is the export's: the same source cut, directory and target give the
-/// same id (so asking again resumes), and each of them changed gives another.
+/// The legacy preview ID (6K-6a) binds the pool, commit, directory and
+/// target. Only the v2 resume ID can identify a copy across a rewind.
 #[test]
 fn the_job_id_names_the_export() {
     use export::{FileRef, job_id};
@@ -554,6 +558,14 @@ fn the_job_id_names_the_export() {
     };
     let t = vec!["Recovered".to_string()];
     let id = job_id(src, dir, &t);
+    // Independent v1 vector. After the pool UUID come five little-endian
+    // u64s (9, 3, 1, 1, 9) and the nine bytes of "Recovered".
+    assert_eq!(
+        id,
+        [
+            196, 116, 147, 195, 224, 148, 166, 255, 111, 6, 186, 108, 167, 227, 20, 123
+        ]
+    );
     assert_eq!(id, job_id(src, dir, &t));
     let others = [
         job_id(SourceId { commit: 10, ..src }, dir, &t),

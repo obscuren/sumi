@@ -96,6 +96,12 @@ a published SDK belong to Phase 10. The isolated editor, reader, tray
 fixture, gallery and diagnostic issuer are test inputs. None is a
 supported installed product.
 
+The [Stage 7G console checks](engineering/kurafs/space-and-alerts.md)
+on x86_64 and AArch64 exercised a known storage warning during a pending
+approval and a separate foreground save that invalidated an approved
+read. Desktop panel presentation and cross-account isolation need
+separate evidence. Repeat both console cases on the release revision.
+
 ## Shutdown integration on the Kura branch
 
 The [shutdown phase](superpowers/specs/2026-12-14-sumi-shutdown-design.md#14-changes-during-integration)

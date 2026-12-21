@@ -437,18 +437,18 @@ mod rewind {
 }
 
 mod export {
-    //! The recovery export's requests (6K-6a): the question at 0x112B (inspect, admit by the
-    //! digest shown, plan into a folder, end) and its answers, strict both ways.
+    //! Export at 0x112B. Keep legacy planning (6K-6a) distinct from
+    //! selection, confirmation and execution (7C), strict both ways.
     use super::*;
     use crate::kura::rescue::{
-        ALIAS_MAX, CandidateView, EXPORT, EXPORT_MAX, ExportAccess, ExportAnswer, ExportAsk,
-        ExportFormat, ExportRefusal, LINE_MAX, PlanView, REASON_MAX, REWIND, TARGET_MAX, TEXT_MAX,
-        target_parts,
+        ALIAS_MAX, CandidateView, EXPORT, EXPORT_ASK_MAX, EXPORT_MAX, EXPORT_REQUEST_MAX,
+        ExportAccess, ExportAnswer, ExportAsk, ExportFormat, ExportRefusal, LINE_MAX, PlanView,
+        REASON_MAX, REWIND, TARGET_MAX, TEXT_MAX, target_parts,
     };
     use alloc::string::String;
 
     fn ask_bytes(a: &ExportAsk) -> Vec<u8> {
-        let mut buf = vec![0u8; HEADER_LEN + 4 + TARGET_MAX];
+        let mut buf = vec![0u8; EXPORT_REQUEST_MAX];
         let n = a.encode(&mut buf).unwrap();
         buf.truncate(n);
         buf
@@ -459,6 +459,44 @@ mod export {
         let n = a.encode(&mut buf).unwrap();
         buf.truncate(n);
         buf
+    }
+
+    /// Only Plan gets the larger standalone envelope. Select must fit
+    /// inside BeginRead with its complete header, even on a public call.
+    #[test]
+    fn export_requests_enforce_both_byte_limits_and_a_clean_status() {
+        assert_eq!((EXPORT_REQUEST_MAX, EXPORT_ASK_MAX), (1044, 1024));
+        let select = |target| ExportAsk::Select {
+            owner: String::new(),
+            path: String::new(),
+            target,
+            best_effort: false,
+            skip_collisions: false,
+            fresh: false,
+        };
+        let mut buf = [0; EXPORT_REQUEST_MAX + 1];
+        for (request, limit, target_len) in [
+            (plan(&"a".repeat(1024)), EXPORT_REQUEST_MAX, 1024u16),
+            (select("é".repeat(500)), EXPORT_ASK_MAX, 1000u16),
+        ] {
+            let mut bytes = ask_bytes(&request);
+            assert_eq!(bytes.len(), limit);
+            assert_eq!(ExportAsk::decode(&bytes), Ok(request));
+            let mut status = bytes.clone();
+            Header::new(EXPORT)
+                .reply(crate::NOT_FOUND)
+                .encode(&mut status)
+                .unwrap();
+            assert_eq!(ExportAsk::decode(&status), Err(BAD_MESSAGE));
+
+            // Increase the last string's declared length as well. A
+            // trailing byte alone would test only the framing check.
+            let at = limit - usize::from(target_len);
+            bytes[at - 2..at].copy_from_slice(&(target_len + 1).to_le_bytes());
+            bytes.push(b'x');
+            assert_eq!(ExportAsk::decode(&bytes), Err(BAD_MESSAGE));
+        }
+        assert_eq!(select("x".repeat(1001)).encode(&mut buf), Err(BAD_MESSAGE));
     }
 
     #[test]

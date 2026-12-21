@@ -17,4 +17,8 @@ check its scope and status before relying on it.
 
 [Recovery commands and permissions](kurafs/independent-recovery.md).
 
+## Space and storage alerts
+
+[Space diagnostics and alert timing](kurafs/space-and-alerts.md).
+
 [All Sumi documentation](../README.md)

@@ -20,6 +20,14 @@ Private details require additional authority. Reported sizes are bytes.
   writes can fail before every block is occupied. Removing a large file
   can take multiple commits to release its storage.
 
+If a host refresh reports that retained pool rewind points hold
+space needed by a particular write, older commits still protect blocks
+the write could otherwise use. Deleting a named snapshot need not help.
+The launcher can still boot the previous system. Stop the guest
+before copying or inspecting the disk. A separate build sync can
+already have published earlier steps. Other refusals can still say only `NoSpace`.
+Follow the [space checklist](administration/kurafs/space-and-alerts.md).
+
 ## Save and recover a file
 
 Use `kura restore PATH` to browse saved versions and recover a file or
@@ -239,6 +247,13 @@ A logged-in user must also log out before removal.
 
 ## Pool health and maintenance
 
+A [storage warning](users/kurafs/space-and-alerts.md) can arrive while
+an approval is open. The service can deliver a known warning without
+scanning the disk. Waiting for approval can pause background work for
+at most 120 seconds in any 240 seconds across all requests. A save
+can still invalidate a pending `kura status --details`. On `BUSY`,
+review the current state before asking again.
+
 `kura status` prints the pool's state as one word and a plain line. Any
 user can run it. `kura status PATH` reports on one of your own files:
 whether its copies are good, when every byte was last read back, damaged
@@ -279,10 +294,10 @@ without its name. On the desktop the notice shows in the panel, in place
 of the clock for about 12 seconds, as soon as it is recorded; a console
 prints it before its next prompt, with the file's full path. Notices from
 before you logged in come at login. Showing the notice dismisses it, and
-dismissing it removes it. If the pool
-is busy, or an administrator's approval is waiting, the dismissal is
-applied a little later; until then the notice is not shown again and your
-next one is. If Kura restarts first, it can appear once more. Other users
+a dismissal can wait in memory if the pool is busy or an approval
+holds background work. It does not force an early save of other edits
+during the hold. Your next notice can appear while the first dismissal
+waits. If Kura restarts first, it can appear once more. Other users
 and administrators never see which file it was. The administrator's
 history records only that a file was repaired or damaged. Damage to
 service storage, or to a file that was removed, given to another owner or

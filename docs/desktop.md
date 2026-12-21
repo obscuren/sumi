@@ -12,6 +12,12 @@ keeps separate persistent disks in `run/disk.img` for x86 and
 `run/aarch64/disk.img` for ARM. See [running ARM](arm64.md) for firmware,
 acceleration and isolated tests.
 
+If a save fails, keep the document open and
+[check storage](users/kurafs/space-and-alerts.md). A warning can appear
+while another session waits for approval. For a host refresh that reports
+`NoSpace`, [check the refusal](administration/kurafs/space-and-alerts.md).
+The guest can still start with the previous system.
+
 Stop other users of the image before inspecting an existing disk.
 To skip the ordinary host refresh, use
 [`cargo xtask run --recovery`](kura.md#start-the-independent-recovery-console).

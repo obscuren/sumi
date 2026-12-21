@@ -21,4 +21,8 @@ evidence that would demonstrate it.
 
 [Test the recovery permission boundary](kurafs/independent-recovery.md).
 
+## Space and storage alerts
+
+[Test space attribution and alert delivery](kurafs/space-and-alerts.md).
+
 [All Sumi documentation](../README.md)

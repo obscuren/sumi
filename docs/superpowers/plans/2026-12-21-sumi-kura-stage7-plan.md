@@ -211,7 +211,7 @@ normal setup. Revisit recovery codes only with disk encryption.
 The [focused S02 results](2026-12-21-sumi-kura-stage7-qualification.md#s02-development-checks)
 cover both architectures. See the [KuraFS documentation](../../subsystems/kurafs/README.md)
 for the seven recovery guides. They cover the implemented development
-scope through 7F. Full qualification remains open until 7H.
+scope through 7G. Full qualification remains open until 7H.
 
 - [x] **Launch (D04, D12, D21).** In `xtask/src/{main,arm_boot,image,user,kura}.rs`,
   separate recovery attachment from ordinary refresh. Test a disk with a
@@ -298,7 +298,9 @@ qualification lanes under D22–D23. The menu is the only copy client.
 The 6K-1b cleanup pairs each block node with its own reply deadline,
 uses one export reply floor and documents the probe outcomes, per-call
 waits and scan costs. The 7C checks include legacy plan handling,
-malformed status, path limits, repeated admission, owner binding,
+malformed reply status, path limits and owner binding. Stage 7G adds
+non-OK request status and repeated confirmation by the holder. Other
+7C cases include
 device loss before a no-work resume and after a flush, and a cancellation
 that races the last progress report.
 
@@ -405,17 +407,17 @@ on the held runner under 7H. Existing-disk erase stays deferred.
 
 ## 7G · Pressure, alerts and cleanup
 
-- [ ] **D09, D34.** Pin the ordinary and export policies in the allocation,
+- [x] **D09, D34.** Pin the ordinary and export policies in the allocation,
   service and sync fixtures. Add a precise diagnostic only when the
   allocator can attribute the refusal to retained history. Preserve the
   generic error for other causes.
-- [ ] **D10, D11.** Exercise `Approval::holds_background`, maintenance
+- [x] **D10, D11.** Exercise `Approval::holds_background`, maintenance
   dispatch and `user-std/kurafsd/src/alert.rs` with a controlled clock.
   Trace known alerts separately from discovery and durable notice work.
   Check owner and administrator audiences, repeated requests, stale
   approvals and recovery of the shared budget. Start with regression tests.
   Fix demonstrated gaps using the existing loop and allocator.
-- [ ] Reconcile every [cleanup wave B item](2026-12-17-sumi-kura-stage6-plan.md#moved-to-stage-7)
+- [x] Reconcile every [cleanup wave B item](2026-12-17-sumi-kura-stage6-plan.md#moved-to-stage-7)
   with its original review. Assign the 6K-1b probe deadlines, device
   names, reply bounds and comments to 7C. Cover malformed export status,
   target parsing, repeated admission, message bounds, refusal text and job
@@ -426,6 +428,13 @@ on the held runner under 7H. Existing-disk erase stays deferred.
 
 Hand off after focused S06 and relevant integrity checks. Keep missing
 guest and mutation coverage visible through 7H.
+
+**Development handoff.** The [7G checks and cleanup record](2026-12-21-sumi-kura-stage7-qualification.md#stage-7g-pressure-alerts-and-cleanup)
+cover the ordinary and export policies, a conservative host diagnostic,
+one shared approval budget and known warning delivery. The counterexamples
+and the two-console procedure are [reproducible](../../engineering/kurafs/space-and-alerts.md).
+Repeat them on the qualification revision. Keep long runs and full
+suites held.
 
 ## 7H · Qualification and closeout
 

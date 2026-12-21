@@ -677,6 +677,115 @@ boot accepted the second user's login without a trial notice.
 This exercise covers a single matching build and deliberate fault.
 It does not qualify every cut, real hardware or an upgrade.
 
+## Stage 7G pressure, alerts and cleanup
+
+These are development checks for S06 and the [Stage 6 handoff](2026-12-17-sumi-kura-stage6-plan.md#moved-to-stage-7),
+on changes over `81020637`. Host aarch64-apple-darwin, Rust and Cargo
+1.98.1. Use [the repeat procedure](../../engineering/kurafs/space-and-alerts.md)
+for test filters, clocks, disposable images and expected results.
+These observations do not qualify another revision.
+
+### Space, D09 and D34
+
+Repeated the nine distinct [S3 checks](2026-12-21-sumi-s2-baseline.md#s3-follow-up),
+also running the four engine cases without default features. All passed.
+
+- In `a_full_pool_answers_no_space_and_recovers_after_normal_retention`,
+  the ordinary 32 MiB single-copy pool retained the pre-unlink root
+  through three refusals and recovered after normal expiry. In
+  `a_full_pool_answers_no_space_and_recovers`, the doubled profile
+  recovered on attempt three with four roots. In
+  `only_the_export_destination_shortens_history_under_cross_kind_pressure`
+  the two 40 MiB copies began identical. Only the Kura destination
+  shortened the keep on this pressure, retried and read back the copy.
+- In `sync_retries_when_full_preserves_history_under_cross_kind_pressure`
+  a 40 MiB build with six files each taking one tenth of usable space
+  needed six passes. The first refusal originally
+  said only `share/big1: NoSpace`. Each of five refusals now identifies
+  the refused path and retained rewind points. The one-eleventh case
+  `sync_retries_when_full` still finished with internal retries. An
+  oversized interactive refresh on the same roots got plain `NoSpace`
+  and committed nothing.
+- `only_usable_rewind_blocks_count_toward_a_diagnosis`,
+  `rewind_diagnosis_is_specific_to_one_refused_write` and
+  `a_named_snapshot_is_not_rewind_room` check attribution and isolation.
+  The explanation concerns one reservation. No timing promise, policy
+  change, guest error change or durable release follows.
+
+### Holds and alerts, D10 and D11
+
+Before the fix, overlapping requests in a drain could defer publication
+for 150 seconds. At refill a NOTICE could start deferring at second
+240 while accounting started 30 seconds later, moving the end from
+360 to 390. A held acknowledgement could also publish an unrelated
+edit, advancing revision 2 to 3. All three regressions now pass.
+
+| Observation | Result on the host |
+| --- | --- |
+| `overlapping_approvals_including_reads_obey_every_rolling_window` | Chained a clean, volume list and status reads over 1,200 simulated seconds. Peak 120 seconds per rolling 240, seven hold resumptions and a completed scrub. |
+| `a_foreground_commit_under_a_hold_invalidates_an_approved_read` | Timer published a client change. Stale consumption returned `BUSY`. |
+| `held_dispatch_wakes_admin_and_owner_before_any_scan_or_publication` | Known Damage reached the administrator, an owner bump reached its owner and public Degraded reached the ordinary feed. No leaked filename, file count or hidden sequence gap. Held dispatch and worker attempts measured zero reads, writes and flushes. After release the acknowledgement measured 20/8/2 and scrub 36/0/0. |
+| `a_held_damage_alert_obeys_the_hour_and_only_overruns_the_admin_ring` | Replay, one-hour limit and overrun left the ordinary feed unaffected. |
+| `a_held_acknowledgement_does_not_force_an_unrelated_foreground_commit` | Revision stayed put until explicit sync. The queued dismissal applied on an unheld turn. Explicit login quota discovery can still access disk. |
+
+On **x86_64 and AArch64**, QEMU 11.1.4 TCG with 512 MiB and four CPUs,
+`normal-firstboot` and `normal-firstboot-cut` both passed. On separate
+copies of each stopped normal image, two consoles logged in as the same
+synthetic administrator. Console 1 requested `kura status --details`.
+The action and revision in the approval were unchanged before and after
+the second console's operation.
+
+1. With the `prepare alert` fixture, a healthy public report preceded a
+   read of the damaged sample. Console 2 received a device error and
+   `Kura: Storage degraded` at the prompt while approval was pending.
+   Console 1 cancelled and found the pool degraded.
+2. On the clean copy a foreground save on console 2 invalidated the
+   pending read. After approval, console 1 got `BUSY` without a second
+   prompt, read `saved` from the changed file and found the pool healthy.
+
+No panic or test password appeared on the guest serial output of these
+four manual cases. The original stopped disk digests were unchanged.
+Cross-account filtering, disk counts and exact timing come from host
+tests. These guests did not exercise desktop panel presentation.
+
+### Cleanup wave B
+
+Reconciled the original reviews in the [Stage 6 plan](2026-12-17-sumi-kura-stage6-plan.md).
+Historical counts and experiments remain observations of their own builds.
+
+| Review | Disposition and evidence |
+| --- | --- |
+| 6G-R | One budget from PREPARE through drain, NOTICE, consumption and disconnect. See the trace above. Keep `busy_volume` at consumption so a saved version or membership conflict gets the specific explanation instead of 40 generic preparation retries. `saved_versions_refuse_an_approved_volume_removal_without_publishing` and the CLI refusal tests passed. Replayed both no-pool profiles and login persistence. Earlier guest results stay dated. |
+| 6K-1b | Assigned to 7C. `BlkNode` pairs device and reply floor. Inspection tries once, admission retries opens for two seconds and an export reply has a five-second floor. Per-call waits, attach, information requests, reads and scan costs are distinct. See `blk.rs`, the export module comments, `the_probe_says_what_is_in_the_bay` and `inspection_tries_once_and_admission_for_two_seconds`. |
+| 6K-4b | Round four items 1–9. K-E4 retains ruling 17 and distinguishes damage from loss. K-E2 and K-E4 counts 112 and 32 are historical (7G discovery 138 and 39). Keep the recorded rebase, destination step and attribution of rulings 21–23. K7 covers normal and freeing refusals and excludes quiet reservations. K-E2's two-record estimate remains conservative. Repeated the six retained size cases, room, readback, cancellation, partial mode and rename failure tests. No repeat of the historical 220-case sweep or claim about simultaneous rename and cleanup failure. Verified staging can already have set-id bits before rename. D09 settles the extra release policy. |
+| 6K-6a | See the export checks below. Keep Sumi-only mutation coverage open. |
+| 6M-2 | Rechecked boot-media and whole-hash guards, synthetic seed selection, replacement refusals, account store errors, paths, exact tolerated exits and crash and give-up controls. No passwd or group fallback found in Brush's Sumi lookup. Its upstream test was inspected only. D13 and D16 supersede the earlier defaults. No cleanup of existing ESPs. |
+| 6M-3a | Prior fixes in 6M-3b-1 stand. Checked fresh flags including minimal features, ambiguous durable marks, failed and read-only pools, control handles, default-system and export refusals, first-boot guards and messages. The `NewFile` descriptor and historical K-L1 and K-R5 qualifications remain. |
+| 6M-3b-1 | Prior fixes in 6M-3b-2 stand. Rechecked setup publisher and bind restrictions, session views, read-back, pending home removal before reading, account base and setup messages. The creation comment describes the caller's copy. Retain the recorded wrapping and historical ruling attributions. Guest-only worker submission and authentication gates still need mutation checks. |
+| 6M-3b-2 | K-R3 now names `Cause::explain` and K-R7 cites the wait and first-question tests. `the_first_question_after_a_pause_is_logged_after_the_flush` covers both pause reasons. `prompts_and_echo` pins the login-ready action. The pointer test clicks. Replay comments and `the_first_boot_scripts_take_only_their_own_logs` cover step tags including nested sequences and wrong-console input. Replaced the two-second pause with observed readiness. Password typeahead echo remains unmeasured. |
+
+### Export cleanup checks
+
+- `export_requests_enforce_both_byte_limits_and_a_clean_status`
+  rejects a non-OK header and pins the 1,044-byte legacy plan and
+  1,024-byte selection envelopes, including a multibyte boundary.
+  Existing constants and encodings stand.
+- `the_export_is_asked_inspected_admitted_planned_and_ended` rejects
+  malformed folders even past the decoder. `a_private_folder_is_not_exported`
+  pins the public preview wording without ruling out authorized export.
+  `repeated_admission_by_the_holder_preserves_the_original_session`
+  checks `Order`, original deadline, expiry, fresh inspection and no
+  writes. `the_steps_go_in_order` covers a competing connection's `Busy`
+  before copy review.
+- `rescue_only_search_does_not_authorize_public_export` and
+  `browsing_and_selection_intersect_public_and_held_rights` cover
+  ancestor search and held rights. `public_selection_uses_the_inode_kind_and_rejects_service_storage`
+  checks special mode bits and a synthetic symlink stat. The engine
+  refuses link creation, so the fixture no longer silently drops one.
+- `the_job_id_names_the_export` pins a v1 answer from independently
+  packed fields. `recovery_resume_identity_binds_the_selection_and_disk_across_reboots`
+  checks the v2 selection and disk binding. No change to job identity.
+
 ## Evidence still owed
 
 Repeat the nine [S3 host cases](2026-12-21-sumi-s2-baseline.md#s3-follow-up)

@@ -321,6 +321,23 @@ fn management_only_removes_empty_managed_volumes() {
     assert_eq!(fs.pool_mut().volume(name), Ok(None));
 }
 
+/// Keep the specific removal refusal after approval (6G-R). Before
+/// approval the same BUSY is retryable and carries no such explanation.
+#[test]
+fn saved_versions_refuse_an_approved_volume_removal_without_publishing() {
+    let (mut fs, _) = approvable(Op::Remove);
+    let name = "data/docs";
+    let save = change(&fs, Op::Save, name);
+    let a = fs.prepare(grant(&save), NOW, 0).unwrap();
+    fs.consume(a, &stamp(), &save, NOW, 1).unwrap();
+    let before = fs.pool().last_commit();
+    let remove = change(&fs, Op::Remove, name);
+    let a = fs.prepare(grant(&remove), NOW, 2).unwrap();
+    assert_eq!(fs.consume(a, &stamp(), &remove, NOW, 3), Err(BUSY));
+    assert_eq!(fs.pool().last_commit(), before);
+    assert!(fs.volume_root(name).is_ok());
+}
+
 #[test]
 fn evicted_results_require_a_new_authorization() {
     let mut fs = world().fs;

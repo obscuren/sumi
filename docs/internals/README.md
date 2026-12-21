@@ -18,4 +18,8 @@ the existing VirtIO GPU design and its integration evidence.
 
 [How recovery authorizes one read](kurafs/independent-recovery.md).
 
+## Space and storage alerts
+
+[How KuraFS explains a refusal and schedules alerts](kurafs/space-and-alerts.md).
+
 [All Sumi documentation](../README.md)

@@ -1,4 +1,4 @@
-//! Stage 7D–7F guest fixtures. Run only in a fresh directory with a copy of
+//! Stage 7D–7G guest fixtures. Run only in a fresh private directory with a copy of
 //! a stopped synthetic guest's disk.img. All output uses create_new.
 //! No host filesystem mount, personal seed or disk path argument.
 //!
@@ -14,6 +14,8 @@
 //! For reinstall, run `prepare reinstall` or `prepare broken`. See
 //! [`reinstall`] for the independent stopped-disk checks. For the complete
 //! installation exercise use `prepare journey` and [`reinstall::journey`].
+//! For the two-console alert check use `prepare alert` on a stopped
+//! `normal-firstboot` copy. Only `source.img` contains the damaged file.
 
 #[path = "../../sumi-fat/tests/support/mod.rs"]
 mod fat;
@@ -151,7 +153,49 @@ fn trial_disk() -> Image {
     p
 }
 
+/// Give a normal guest one unreadable file without first recording a
+/// finding in its pool. A foreground read can then reveal the fault while
+/// the other console is waiting for approval (S06). Never edit the input.
+fn prepare_alert() {
+    let mut p = open("disk.img", Mode::ReadWrite);
+    let vol = p.volume("home/carol").unwrap().unwrap();
+    let home = p.stat(vol, ROOT_OBJ).unwrap();
+    let owner = Owner {
+        uid: home.uid,
+        gid: home.gid,
+        mode: 0o600,
+    };
+    let obj = p
+        .create(vol, ROOT_OBJ, b"sample", ObjKind::File, owner, NOW)
+        .unwrap();
+    let mut data = [0x93; BLOCK];
+    data[..16].copy_from_slice(b"S06 fixture v001");
+    write_file(&mut p, vol, obj, &data);
+    p.commit(NOW).unwrap();
+    let mut bytes = p.into_disk().into_inner().image().to_vec();
+    // Locate the freshly written block by its entire payload. This
+    // fixture requires one physical copy. Reject ambiguous layouts.
+    let (blocks, tail) = bytes.as_chunks_mut::<BLOCK>();
+    assert!(tail.is_empty(), "expected a block-aligned disk");
+    let mut hits = blocks.iter_mut().filter(|b| **b == data);
+    hits.next().expect("missing sample block")[111] ^= 1;
+    assert!(hits.next().is_none(), "expected a single copy");
+    save("source.img", &bytes);
+
+    // A cold reader must attribute the checksum failure to this object.
+    // Drop its in-memory diagnosis before the guest sees the disk.
+    let mut reader = open("source.img", Mode::ReadOnly);
+    let Err(Error::Damaged(damage)) = reader.read(vol, obj, 0, &mut data) else {
+        panic!("expected a damaged sample");
+    };
+    assert_eq!(damage.what, DamageKind::Checksum);
+    assert_eq!((damage.vol, damage.obj), (Some(vol), Some(obj)));
+}
+
 fn prepare(state: &str) {
+    if state == "alert" {
+        return prepare_alert();
+    }
     if state == "journey" {
         // Keep the installed pool and the homes created in Sumi. The
         // earlier fixtures below build a larger pool or fill missing homes.

@@ -22,6 +22,11 @@ desktop uses a fresh disposable disk.
 | `cargo xtask ktest all --arch aarch64` | Run the ARM kernel suite including separate panic boots |
 | `cargo xtask test --all-arch --jobs 1` | Check prerequisites, run both suites and desktop pressure, test the ARM CPU matrix and blank disk, exchange a Kura disk and require HVF on ARM Macs |
 
+If the host reports `NoSpace` refreshing an ARM image, the previous
+system can still boot. Stop the guest, preserve the ARM disk and [check the refusal](administration/kurafs/space-and-alerts.md).
+For a running system, [check the pool](users/kurafs/space-and-alerts.md)
+on the ARM console.
+
 The interactive recovery command uses `run/aarch64/disk.img` in the
 current worktree. Stop any guest using it before launch. The
 [recovery console](administration/kurafs/independent-recovery.md) can

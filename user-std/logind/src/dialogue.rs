@@ -5,7 +5,8 @@
 //! - **Start** (the dialogue's job is in front): the screen's mark goes to `login`
 //!   ([`Mark::Login`]) and its user to nobody ([`Action::NoUser`]: a session a crashed
 //!   `logind` left on the status row is not shown over the prompt) before the first prompt,
-//!   `sumi login: `.
+//!   `sumi login: `. The initial prompt logs `login ready on console N` once the
+//!   dialogue can accept a name, including after a setup retry (K-R7).
 //! - **A name** (a line; an empty one asks again), then `password: ` with echo off; the
 //!   password's line ends with a line break of the dialogue's own (nothing echoed it) and echo
 //!   on again, and goes to `accountd` ([`Action::Verify`], answered later as
@@ -356,6 +357,9 @@ impl Dialogue {
                     Action::Mark(Mark::Login),
                     Action::NoUser,
                     Action::Write(self.prompt),
+                    // Handover can precede setup's last input flush. Announce readiness
+                    // here for both cached and newly established consoles, before reading.
+                    Action::Log(Level::Info, format!("login ready on console {n}")),
                 ],
             ),
             (State::Name, Input::Line(line)) => match chomp(line) {
@@ -671,7 +675,8 @@ mod tests {
             vec![
                 Action::Mark(Mark::Login),
                 Action::NoUser,
-                Action::Write(LOGIN_PROMPT)
+                Action::Write(LOGIN_PROMPT),
+                Action::Log(Level::Info, "login ready on console 2".into()),
             ]
         );
         assert!(d.wants_line());

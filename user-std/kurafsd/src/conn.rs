@@ -82,8 +82,8 @@ pub struct Kurafsd {
     /// read-only warning (6I-8): driven by the loop, read by `NOTICE`. It owns the run's pool
     /// alerts (K-I4), read by `ALERT`.
     pub health: sumi_kurafs_serve::health::Health,
-    /// The hold budget as the loop's last `cadence::hold` left it (K-I2): `NOTICE` asks it
-    /// whether the waiting approvals really hold, so an acknowledgement is owed only then.
+    /// Shared with maintenance. Hold time starts inside the drain, as soon
+    /// as an approval can defer a NOTICE acknowledgement (K-I2, K-I3).
     pub hold_budget: crate::maintenance::waiting::Waiting,
 }
 
@@ -127,6 +127,13 @@ fn denied() -> Status {
 }
 
 impl Kurafsd {
+    fn approvals_changed(&mut self) {
+        let mono = sumi_rt::clock_get();
+        let permits = self.conns.values().filter_map(|c| c.permit.as_deref());
+        self.hold_budget
+            .set(crate::maintenance::hold(permits, mono), mono);
+    }
+
     /// One waiter per stream. send_reply closes stalled connections.
     pub fn wake_watches(&mut self, server: &mut Server) {
         let ready = self
@@ -650,6 +657,7 @@ impl Handler for Kurafsd {
         if header.ordinal != dir::publish::STAGE {
             self.stages.remove(&conn);
         }
+        let had_permit = c.permit.is_some();
         let tree = matches!(c.at, At::Tree(_));
         if tree {
             if let Some(code) = c.access.intercept(header, msg, handles.len()) {
@@ -1020,16 +1028,13 @@ impl Handler for Kurafsd {
                         // A file notice names the file under the owner's rights; a
                         // health acknowledgement that must wait, as under a hold (any
                         // waiting approval, within the hold budget: K-I2, K-I3), is owed
-                        // (6I-8). The budget is the loop's last one, asked as the loop
-                        // would set it now, so an approval prepared in this drain counts.
-                        // The loop sets it for real only after the drain (its second
-                        // `hold`), a moment later: at a hold's very end, or as the budget
-                        // runs out, the two can differ by that moment.
+                        // (6I-8). Query the shared budget at this packet's time,
+                        // including expiry or refill since the preceding packet.
                         let t = now();
                         let mono = sumi_rt::clock_get();
                         let clocks = (t, self.wall.stamp(t), mono);
                         let permits = self.conns.values().chain([&c]);
-                        let held = self.hold_budget.would_hold(
+                        let held = self.hold_budget.notice_hold(
                             crate::maintenance::hold(
                                 permits.filter_map(|c| c.permit.as_deref()),
                                 mono,
@@ -1168,7 +1173,11 @@ impl Handler for Kurafsd {
             (Ok(()), At::Tree(_)) => self.file_request(conn, &c, &header, msg),
         };
         let _ = self.fs.pool_mut().storage_scope(None);
+        let permit_changed = had_permit != c.permit.is_some();
         self.conns.insert(conn, c);
+        if permit_changed {
+            self.approvals_changed();
+        }
         if self.recovery_task.is_some() {
             None
         } else {
@@ -1178,7 +1187,9 @@ impl Handler for Kurafsd {
 
     fn closed(&mut self, conn: u64) {
         // Its permit goes with it, and so does any hold it made.
-        self.conns.remove(&conn);
+        if self.conns.remove(&conn).is_some_and(|c| c.permit.is_some()) {
+            self.approvals_changed();
+        }
         self.checks.closed(conn);
         self.copies.closed(conn);
         self.waiting.remove(&conn);

@@ -8,6 +8,12 @@ status: current
 order: 50
 verified_at: "9bcb2866f94b4731a3f0972d62fbd8a8b2500608"
 sources:
+  - user-std/logind/src/main.rs
+  - user-std/logind/src/dialogue.rs
+  - user-std/kurafsd/src/export/tests.rs
+  - user-std/kurafsd/src/export/wire.rs
+  - crates/sumi-proto/src/kura/tests/rescue.rs
+  - crates/sumi-kurafs-serve/tests/export/pool.rs
   - user-std/dispd/src/adminbox.rs
   - crates/sumi-rescue/src/confirm/tests.rs
   - user-std/kurafsd/src/report/tests.rs
@@ -451,6 +457,14 @@ Reject any target change in all three cases. On a new copy complete
 using this fixture. Check the full serial and size, require Verified
 and shut down. Start normally. Create a synthetic administrator on
 console 1. Never record the prompt input.
+
+In both setup cases record the console number and order of readiness
+events. Wait for `first administrator asked for on console 1` before
+entering the new name. After creation, and on the next and interrupted
+boots, require `login ready on console 1` before entering the login name.
+A handover can precede a delayed reply and a flush that discards early
+input. Reject any new setup question on an already provisioned boot.
+These checks do not measure display latency or password echo.
 
 ### Follow the installed disk through a repair
 

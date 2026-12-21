@@ -680,3 +680,29 @@ fn the_first_question_is_logged() {
     s.step(Input::Start);
     assert!(logs(&s.step(Input::State(Some(SetupMode::Established)))).is_empty());
 }
+
+/// A retry must discard stale input before the boot can observe the name prompt.
+#[test]
+fn the_first_question_after_a_pause_is_logged_after_the_flush() {
+    for reason in [None, Some(SetupMode::Creating)] {
+        let mut s = Setup::new(1);
+        s.step(Input::Start);
+        let paused = s.step(Input::State(reason));
+        assert!(logs(&paused).is_empty());
+        let (wait, _) = wait_of(&paused).unwrap();
+        assert_eq!(s.step(Input::Waited(wait)), [Action::Ask]);
+        assert_eq!(
+            s.step(Input::State(Some(SetupMode::Needed))),
+            [
+                Action::Flush,
+                Action::Log(
+                    Level::Info,
+                    "first administrator asked for on console 1".into()
+                ),
+                write(INTRO),
+                write(NAME_PROMPT),
+            ]
+        );
+        assert!(s.wants_line());
+    }
+}
