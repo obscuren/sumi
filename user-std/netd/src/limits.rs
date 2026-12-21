@@ -8,7 +8,8 @@
 //! otherwise be 2 GiB. A socket's charge is lowered ([`Ledger::release_buffers`]) when its
 //! buffers go (a connection handed to an accepted socket, a smoltcp socket removed) and given
 //! back whole when it closes. The sizes charged are `crate::tcp`'s, `crate::udp`'s and
-//! `crate::echo`'s buffer constants.
+//! `crate::echo`'s buffer constants. A socket that sits in more than one interface's socket
+//! set (bound to 0.0.0.0 or, by R7, to `net0`'s address) is charged for each set.
 
 use std::collections::HashMap;
 

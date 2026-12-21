@@ -2272,7 +2272,8 @@ grant, or on loopback, takes any sender, and that is decided by
 and never ends the socket. A packet arriving on `net0` from a loopback
 address (127/8) is a forged loopback peer and is dropped before smoltcp
 sees it, whatever its protocol, so a peer on the wire never passes as a
-loopback peer a socket has sent to. Services get listen grants only from
+loopback peer a socket has sent to (nor, by NET10, as the machine's own
+address). Services get listen grants only from
 their configuration, through `init`: a `[service]` with `net_listen =
 tcp:N udp:M …` (in one key, at most 8 items, decimal ports 1 to 65535
 with no leading zero, none twice) must be a direct child of `init` (a
@@ -2324,7 +2325,7 @@ and `drop_outbox` in `user-std/netd/src/sockets.rs`, `Conns::request`,
 `serve_grants` in `user-std/netd/src/program.rs`,
 `Listener::serves` in `user-std/netd/src/tcp.rs`, `Udp::admits` in
 `user-std/netd/src/udp.rs`, `PeerSet` in `user-std/netd/src/peers.rs`,
-`forged_loopback` in `user-std/netd/src/device.rs`; `Wanted::NetListen`
+`forged_source` in `user-std/netd/src/device.rs`; `Wanted::NetListen`
 and `net_grant` in `user-std/privd/src/lib.rs`, `grant_net` in
 `user-std/privd/src/program.rs`; `TcpListener::bind`,
 `TcpListener::accept` and `UdpSocket::bind` in
@@ -2724,6 +2725,53 @@ reply dropped for its id both showed in the guest. The aarch64 login boot
 (about 28 s) and `dnscheck: done`. No guest check sends a query on the wire
 through `net0` (the fake server is on loopback, milestone 3 plan,
 decision 1).
+
+**NET10. Traffic to the machine's own address never leaves the machine.**
+A packet `netd` sends to one of `net0`'s addresses is delivered through
+`lo`, as other systems do (ruling R7), and the frame device never sends
+it. `Stack::route` picks `lo` for 127.0.0.0/8 and for every address
+`net0` holds now; anything else on `net0`'s subnet or beyond still leaves
+by `net0`. `lo` holds `net0`'s applied addresses as `/32` entries beside
+127.0.0.1/8 while they apply and drops them when they go: a lost lease,
+`Down`, a reconfiguration, a new lease or the fallback. One function,
+`Stack::sync_lo_addrs`, keeps them in step, called wherever `net0`'s
+addresses are applied. Once `net0` loses an address, `lo` no longer
+takes it: with no address left on `net0` a connection to it finds no
+route (`Unreachable`), and otherwise it leaves by `net0`. A socket
+bound to `net0`'s address sits in `lo`'s socket set as well as `net0`'s,
+as a 0.0.0.0 socket does, so a TCP listener, a UDP socket and an echo to
+the machine's own address work from the machine itself. Such a socket's
+buffers are charged for each set it sits in (NET6). Who may bind is
+unchanged (NET4): `may_bind` still decides over `Stack::frame_addrs`,
+`net0`'s addresses and never `lo`'s, so binding `net0`'s address still
+needs a grant though `lo` holds it, and 127.0.0.1 needs none. A ping to
+`net0`'s address is answered on `lo` under the same `answer_ping` setting
+as any other (NET8). smoltcp's default of two addresses per interface
+fits 127.0.0.1/8 and `net0`'s one address. Since the machine reaches its
+own address only through `lo`, a packet arriving on `net0` whose source
+is `net0`'s applied address is forged, as a 127/8 source is (NET4): it is
+dropped before smoltcp sees it, whatever its protocol, and counted in
+`net0`'s `rx_dropped`, so a peer on the wire never passes as the machine's
+own address that a grant-less UDP socket has sent to (Linux drops such
+packets too, `accept_local=0`). The device learns the address from
+`NetDevice::set_applied`, refreshed before each `net0` poll, the same
+place as its broadcast addresses.
+
+*Where* — `Stack::route` and `Stack::sync_lo_addrs` in
+`user-std/netd/src/iface.rs`; `forged_source` and
+`NetDevice::set_applied` in `user-std/netd/src/device.rs`; `Listener::serves` in
+`user-std/netd/src/tcp.rs` (and `Udp::serves` in
+`user-std/netd/src/udp.rs`, which uses it); `Table::udp_bind` and
+`Table::spares` in `user-std/netd/src/sockets.rs`, which charge and place
+a socket for each set it serves.
+*Checked by* — `own_address_routes_through_lo` (iface);
+`tcp_to_own_address_stays_local`, `udp_to_own_address_stays_local`,
+`ping_own_address_answered`, `lo_drops_addresses_when_net0_loses_them`,
+`own_address_bind_rule_unchanged` and
+`socket_in_both_sets_charged_per_set`,
+`forged_own_source_on_net0_is_dropped` (sockets).
+*Status* — **tested** on the host (phase 11 milestone 4 Task 4). No guest
+check sends traffic to `net0`'s own address yet.
 
 ## Trust assumptions
 

@@ -40,7 +40,8 @@
 //! read are lost and the connection ends `Reset` (or `TimedOut`).
 //!
 //! **A listener** ([`Listener`]) keeps [`LISTEN_SPARES`] smoltcp sockets listening in each
-//! interface it serves (`lo`, `net0`, or both for 0.0.0.0): smoltcp has no accept queue, so a
+//! interface it serves (`lo` for 127.0.0.0/8; both for 0.0.0.0 and for `net0`'s address, R7):
+//! smoltcp has no accept queue, so a
 //! listening socket that takes a SYN becomes that connection, and a spare takes the next SYN
 //! meanwhile. Connections that reach `ESTABLISHED` wait in the listener's queue, at most its
 //! backlog, for an `Accept`; with the queue full no spare is made and a further SYN finds no
@@ -497,15 +498,14 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// The interfaces a listener bound to `addr` serves: both for 0.0.0.0, `lo` for
-    /// 127.0.0.0/8, `net0` for its address.
+    /// The interfaces a listener bound to `addr` serves: `lo` for 127.0.0.0/8, and both for
+    /// 0.0.0.0 and for `net0`'s address, which is reached through `lo` from this machine
+    /// (R7, `crate::iface` module docs "Own addresses"). Its buffers are charged for each.
     pub fn serves(addr: Ipv4) -> &'static [Which] {
-        if addr == [0, 0, 0, 0] {
-            &Which::ALL
-        } else if addr[0] == 127 {
+        if addr[0] == 127 {
             &[Which::Lo]
         } else {
-            &[Which::Net0]
+            &Which::ALL
         }
     }
 

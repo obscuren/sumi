@@ -2836,6 +2836,298 @@ mod tests {
         assert_eq!(w.sockets.get::<tcp::Socket>(pr).state(), tcp::State::Closed);
     }
 
+    /// `net0`'s address in `with_net0`.
+    const OWN: Ipv4 = [10, 0, 2, 15];
+
+    /// The `TRANSMIT`s `netd` sent to `net0`'s fake driver so far.
+    fn net0_transmits(h: &H) -> usize {
+        h.fake
+            .sent
+            .iter()
+            .filter(|(c, b, _)| {
+                *c == CONN && Header::decode(b).unwrap().ordinal == netdev::TRANSMIT
+            })
+            .count()
+    }
+
+    fn udp_bind(h: &mut H, addr: Ipv4, port: u16, grant: bool) -> (Handle, Status) {
+        let g = grant.then(|| {
+            h.listen_grant(
+                APP,
+                ListenGrant {
+                    proto: Proto::Udp,
+                    port,
+                },
+            )
+        });
+        let u = h.socket(Kind::Udp);
+        let t = h.send(u, enc(|b| Bind { addr, port }.encode(b)), g.as_slice());
+        (u, h.status(u, t))
+    }
+
+    fn datagram(addr: Ipv4, port: u16, bytes: &[u8]) -> Vec<u8> {
+        enc(|b| {
+            SendTo {
+                addr,
+                port,
+                bytes: bytes.to_vec(),
+            }
+            .encode(b)
+        })
+    }
+
+    fn received_by(h: &H, c: Handle) -> Vec<Received> {
+        h.events(c)
+            .into_iter()
+            .filter(|(o, _)| *o == net::RECEIVED)
+            .map(|(_, b)| Received::decode(&b).unwrap())
+            .collect()
+    }
+
+    /// The bound or listening state of the socket behind `c`.
+    fn state_of(h: &H, c: Handle) -> &State {
+        &h.table
+            .sockets
+            .values()
+            .find(|s| s.control == Some(c))
+            .unwrap()
+            .state
+    }
+
+    /// R7: a connection to `net0`'s own address goes through `lo`, as other systems do: a
+    /// 0.0.0.0 listener (with a grant) and one bound to `net0`'s address each take it, the
+    /// bytes go both ways, and the frame device sends nothing.
+    #[test]
+    fn tcp_to_own_address_stays_local() {
+        let mut h = H::with_net0();
+        let before = net0_transmits(&h);
+        for (addr, port) in [([0, 0, 0, 0], 7070), (OWN, 7071)] {
+            let l = h.listener(addr, port, 4, true);
+            let (ac, arx, atx, st) = h.connect(OWN, port, 4096);
+            assert_eq!(st, OK);
+            assert_eq!(h.conn(ac).which, Which::Lo);
+            let (bc, brx, btx, t) = h.accept(l, 4096);
+            assert_eq!(h.status(l, t), OK, "{addr:?}");
+            let a = Accepted::decode(&h.reply(l, t).1).unwrap();
+            assert_eq!(a.addr, OWN, "the client's address is net0's");
+            assert_eq!(h.local(ac).0, OWN);
+            assert_eq!(h.local(bc), (OWN, port));
+            h.write(atx, b"to me");
+            assert_eq!(h.take(brx), b"to me");
+            h.write(btx, b"from me");
+            assert_eq!(h.take(arx), b"from me");
+        }
+        assert_eq!(net0_transmits(&h), before, "nothing went on the wire");
+    }
+
+    /// R7 for UDP: a socket bound to `net0`'s address (with a grant) and a 0.0.0.0 one take a
+    /// datagram sent to `net0`'s address and answer it; the frame device sends nothing.
+    #[test]
+    fn udp_to_own_address_stays_local() {
+        let mut h = H::with_net0();
+        let before = net0_transmits(&h);
+        let (own, st) = udp_bind(&mut h, OWN, 5353, true);
+        assert_eq!(st, OK);
+        let (any, st) = udp_bind(&mut h, [0, 0, 0, 0], 5354, true);
+        assert_eq!(st, OK);
+        let (client, st) = udp_bind(&mut h, [0, 0, 0, 0], 0, false);
+        assert_eq!(st, OK);
+        let (_, cport) = h.local(client);
+        for (server, port) in [(own, 5353), (any, 5354)] {
+            let t = h.send(client, datagram(OWN, port, b"query"), &[]);
+            assert_eq!(h.status(client, t), OK);
+            let got = received_by(&h, server);
+            assert_eq!(got.len(), 1, "{port}");
+            assert_eq!(
+                (got[0].addr, got[0].port, &got[0].bytes[..]),
+                (OWN, cport, &b"query"[..])
+            );
+            let t = h.send(server, datagram(OWN, cport, b"answer"), &[]);
+            assert_eq!(h.status(server, t), OK);
+        }
+        let got = received_by(&h, client);
+        assert_eq!(got.len(), 2);
+        assert!(
+            got.iter()
+                .all(|r| r.addr == OWN && &r.bytes[..] == b"answer")
+        );
+        assert_eq!(net0_transmits(&h), before, "nothing went on the wire");
+    }
+
+    /// R7 with R3: a ping to `net0`'s own address is answered through `lo` (the frame device
+    /// sends nothing); with `answer_ping = no` it is not.
+    #[test]
+    fn ping_own_address_answered() {
+        let ping = |h: &mut H| -> Vec<EchoReply> {
+            let e = h.socket(Kind::Echo);
+            let t = h.send(
+                e,
+                enc(|b| {
+                    net::Echo {
+                        addr: OWN,
+                        id: 3,
+                        seq: 1,
+                        payload: b"me".to_vec(),
+                    }
+                    .encode(b)
+                }),
+                &[],
+            );
+            assert_eq!(h.status(e, t), OK);
+            h.events(e)
+                .into_iter()
+                .filter(|(o, _)| *o == net::ECHO_REPLY)
+                .map(|(_, b)| EchoReply::decode(&b).unwrap())
+                .collect()
+        };
+        let mut h = H::with_net0();
+        let before = net0_transmits(&h);
+        let replies = ping(&mut h);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(
+            (
+                replies[0].addr,
+                replies[0].id,
+                replies[0].seq,
+                &replies[0].payload[..]
+            ),
+            (OWN, 3, 1, &b"me"[..])
+        );
+        assert_eq!(net0_transmits(&h), before, "nothing went on the wire");
+
+        let mut h = H::with_net0_file(&format!("{NET0_STATIC}answer_ping = no\n"));
+        let before = net0_transmits(&h);
+        assert!(ping(&mut h).is_empty());
+        assert_eq!(net0_transmits(&h), before);
+    }
+
+    /// R7: `lo` keeps `net0`'s address only while `net0` holds it. After `Down`, or a lost
+    /// lease, a connection to the old address finds no route (`Unreachable`).
+    #[test]
+    fn lo_drops_addresses_when_net0_loses_them() {
+        let unreachable = |h: &mut H| {
+            let (c, _, _, st) = h.connect(OWN, 7070, 4096);
+            assert_eq!(st, OK);
+            let events = h.events(c);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0].0, net::ERROR);
+            assert_eq!(
+                net::Error::decode(&events[0].1).unwrap().kind,
+                ErrKind::Unreachable
+            );
+        };
+        let lo_holds = |h: &mut H, a: Ipv4| {
+            let (iface, _) = h.stack.parts(Which::Lo).unwrap();
+            iface
+                .ip_addrs()
+                .iter()
+                .any(|c| c.address() == ip(a) && c.prefix_len() == 32)
+        };
+        let mut h = H::with_net0();
+        let _l = h.listener([0, 0, 0, 0], 7070, 4, true);
+        assert!(lo_holds(&mut h, OWN));
+        let (_c, _, _, st) = h.connect(OWN, 7070, 4096);
+        assert_eq!(st, OK);
+        assert!(h.events(_c).iter().any(|(o, _)| *o == net::CONNECTED));
+        assert!(
+            crate::configure::apply(
+                &mut h.stack,
+                &mut h.settings,
+                &set(net::Setting::Down),
+                h.now
+            )
+            .unwrap()
+        );
+        assert!(!lo_holds(&mut h, OWN));
+        unreachable(&mut h);
+
+        let mut h = H::with_net0_file("net0 = dhcp\n");
+        let _l = h.listener([0, 0, 0, 0], 7070, 4, true);
+        h.stack.take_lease(
+            crate::iface::Lease {
+                addr: OWN,
+                prefix: 24,
+                gateway: None,
+                dns: vec![],
+                lease_s: 3600,
+            },
+            h.now,
+        );
+        assert!(lo_holds(&mut h, OWN));
+        let (c, _, _, st) = h.connect(OWN, 7070, 4096);
+        assert_eq!(st, OK);
+        assert!(h.events(c).iter().any(|(o, _)| *o == net::CONNECTED));
+        h.stack.lease_lost(h.now);
+        assert!(!lo_holds(&mut h, OWN));
+        unreachable(&mut h);
+    }
+
+    /// NET4 is unchanged by R7: `lo` holding `net0`'s address does not make it a loopback
+    /// address. Binding it (TCP, or UDP on a fixed port) still needs a grant; UDP on an
+    /// ephemeral port takes only its peers; 127.0.0.1 needs none.
+    #[test]
+    fn own_address_bind_rule_unchanged() {
+        let mut h = H::with_net0();
+        let l = h.socket(Kind::TcpListener);
+        let t = h.send(
+            l,
+            enc(|b| {
+                Bind {
+                    addr: OWN,
+                    port: 7070,
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        assert_eq!(h.status(l, t), from_error(Error::AccessDenied));
+        assert_eq!(
+            udp_bind(&mut h, OWN, 5353, false).1,
+            from_error(Error::AccessDenied)
+        );
+        let (u, st) = udp_bind(&mut h, OWN, 0, false);
+        assert_eq!(st, OK);
+        let State::Udp(u) = state_of(&h, u) else {
+            panic!("udp")
+        };
+        assert_eq!(u.senders, crate::access::Senders::PeersOnly);
+        let (_, st) = udp_bind(&mut h, LO, 5353, false);
+        assert_eq!(st, OK);
+        assert_eq!(h.stack.frame_addrs(), [OWN]);
+    }
+
+    /// R7, NET6: a socket bound to `net0`'s address sits in `lo`'s set and `net0`'s and is
+    /// charged for each, as a 0.0.0.0 socket is; a 127.0.0.1 socket sits in `lo`'s alone.
+    #[test]
+    fn socket_in_both_sets_charged_per_set() {
+        let mut h = H::with_net0();
+        for (addr, sets) in [(OWN, 2), ([0, 0, 0, 0], 2), (LO, 1)] {
+            let base = h.table.ledger().buffers(APP);
+            let (u, st) = udp_bind(&mut h, addr, 6000 + sets as u16 + addr[0] as u16, true);
+            assert_eq!(st, OK, "{addr:?}");
+            let State::Udp(s) = state_of(&h, u) else {
+                panic!("udp")
+            };
+            let mut on: Vec<Which> = s.smol.iter().map(|&(w, _)| w).collect();
+            on.sort();
+            let want: &[Which] = if sets == 2 { &Which::ALL } else { &[Which::Lo] };
+            assert_eq!(on, want, "{addr:?}");
+            assert_eq!(h.table.ledger().buffers(APP) - base, sets * UDP_CHARGE);
+        }
+        let base = h.table.ledger().buffers(APP);
+        let l = h.listener(OWN, 7070, 4, true);
+        let State::Listening { l: listener, .. } = state_of(&h, l) else {
+            panic!("listening")
+        };
+        for w in Which::ALL {
+            let n = listener.listening.iter().filter(|q| q.which == w).count();
+            assert_eq!(n, LISTEN_SPARES, "{w:?}");
+        }
+        let charged: usize = listener.listening.iter().map(|q| q.buffers).sum();
+        assert_eq!(h.table.ledger().buffers(APP) - base, charged);
+        assert_eq!(charged, 2 * LISTEN_SPARES * Opts::default().buffers());
+    }
+
     /// Review Focus 2 at the table: a stream already held by a socket is refused (and every
     /// handle of the request closed, nothing kept), through `Connect` and `Accept`; once
     /// released it is admitted again.
@@ -3820,6 +4112,44 @@ mod tests {
             (r.addr, r.port, &r.bytes[..]),
             ([10, 0, 2, 2], 5353, &b"real"[..])
         );
+    }
+
+    /// R7 with NET4: `net0`'s own address is reached only through `lo`, so a datagram arriving
+    /// on `net0` with that source is forged. A grant-less socket that sent to OWN:5353 (so has
+    /// it in its peer set) does not take it; the frame is dropped before smoltcp and counted.
+    /// The real OWN:5353, a local socket answering through `lo`, still gets in.
+    #[test]
+    fn forged_own_source_on_net0_is_dropped() {
+        let mut h = H::with_net0();
+        let (server, st) = udp_bind(&mut h, OWN, 5353, true);
+        assert_eq!(st, OK);
+        let (client, st) = udp_bind(&mut h, [0, 0, 0, 0], 0, false);
+        assert_eq!(st, OK);
+        let (_, port) = h.local(client);
+        let t = h.send(client, datagram(OWN, 5353, b"query"), &[]);
+        assert_eq!(h.status(client, t), OK);
+        assert_eq!(received_by(&h, server).len(), 1);
+        let dropped = |h: &H| {
+            h.stack
+                .interfaces(h.now)
+                .iter()
+                .find(|i| i.name == "net0")
+                .map(|i| i.rx_dropped)
+                .unwrap()
+        };
+        let before = dropped(&h);
+        inject_udp(&mut h, (OWN, 5353), port, b"forged");
+        assert!(received_by(&h, client).is_empty(), "{:?}", h.events(client));
+        assert_eq!(dropped(&h), before + 1, "the forged frame is counted");
+        let t = h.send(server, datagram(OWN, port, b"real"), &[]);
+        assert_eq!(h.status(server, t), OK);
+        let got = received_by(&h, client);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].addr, got[0].port, &got[0].bytes[..]),
+            (OWN, 5353, &b"real"[..])
+        );
+        assert_eq!(dropped(&h), before + 1);
     }
 
     // Task 8: grants, through `crate::conns` as the program hands it every request (reworked

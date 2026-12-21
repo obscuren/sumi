@@ -192,6 +192,8 @@ pub struct NetDevice {
     /// [`drops_echo_request`] drops on the receive path (R3).
     answer_ping: bool,
     broadcasts: Vec<Ipv4>,
+    /// The interface's own address now: a frame from it is forged ([`forged_source`], R7).
+    own: Vec<Ipv4>,
 }
 
 impl Default for NetDevice {
@@ -223,6 +225,7 @@ impl NetDevice {
             counters: Counters::default(),
             answer_ping: true,
             broadcasts: vec![LIMITED_BROADCAST],
+            own: Vec::new(),
         }
     }
 
@@ -232,9 +235,13 @@ impl NetDevice {
         self
     }
 
-    /// The broadcast addresses a ping to which is dropped: 255.255.255.255 and the subnet
-    /// broadcast of `applied` (a /31 or /32 has none).
-    pub fn set_broadcasts(&mut self, applied: Option<&Applied>) {
+    /// What the receive path needs of the interface's address `applied`: the broadcast
+    /// addresses a ping to which is dropped (255.255.255.255 and the subnet broadcast of
+    /// `applied`; a /31 or /32 has none), and its own address, a source no frame from the wire
+    /// may carry ([`forged_source`]).
+    pub fn set_applied(&mut self, applied: Option<&Applied>) {
+        self.own.clear();
+        self.own.extend(applied.map(|a| a.addr));
         self.broadcasts.clear();
         self.broadcasts.push(LIMITED_BROADCAST);
         if let Some(a) = applied.filter(|a| a.prefix <= 30) {
@@ -605,7 +612,8 @@ impl NetDevice {
     }
 
     /// The next received frame's bytes (dropping frames that cannot be read, forged
-    /// loopback sources: [`forged_loopback`], and echo requests: [`drops_echo_request`]); its slot is posted again at the next flush.
+    /// sources: [`forged_source`], and echo requests: [`drops_echo_request`]); its slot is
+    /// posted again at the next flush.
     fn next_frame(&mut self, sys: &mut impl Sys) -> Option<Vec<u8>> {
         let pool = self.pool?;
         while let Some(f) = self.rx_ready.pop_front() {
@@ -613,7 +621,7 @@ impl NetDevice {
             let mut bytes = vec![0u8; usize::from(f.len)];
             let at = u64::from(f.slot * SLOT_SIZE) + HDR_LEN as u64;
             if sys.pool_read(pool, at, &mut bytes).is_ok()
-                && !forged_loopback(&bytes)
+                && !forged_source(&bytes, &self.own)
                 && !drops_echo_request(&bytes, self.answer_ping, &self.broadcasts)
             {
                 self.counters.rx_frames += 1;
@@ -667,13 +675,25 @@ impl NetDevice {
     }
 }
 
-/// Whether `frame` is an IPv4 packet from a loopback address (127/8): no such packet comes
-/// from the wire, so one is a peer forging a loopback source (to pass as a loopback peer a UDP
-/// socket has sent to, invariant NET4). Dropped before smoltcp sees it, for every protocol.
-pub fn forged_loopback(frame: &[u8]) -> bool {
+/// Whether `frame` is an IPv4 packet from a loopback address (127/8) or from one of `own`,
+/// the interface's own addresses: no such packet comes from the wire, since the machine
+/// reaches 127/8 and its own addresses only through `lo` (R7). So one is a peer forging a
+/// local source, to pass as a local peer a UDP socket has sent to (invariants NET4, NET10);
+/// Linux drops these as martians too (`accept_local=0`). Dropped before smoltcp sees it, for
+/// every protocol, and counted.
+pub fn forged_source(frame: &[u8], own: &[Ipv4]) -> bool {
     const ETHERTYPE_IPV4: [u8; 2] = [0x08, 0x00];
     const SRC_AT: usize = 14 + 12;
-    frame.len() > SRC_AT && frame[12..14] == ETHERTYPE_IPV4 && frame[SRC_AT] == 127
+    if frame.len() < SRC_AT + 4 || frame[12..14] != ETHERTYPE_IPV4 {
+        return false;
+    }
+    let src: Ipv4 = [
+        frame[SRC_AT],
+        frame[SRC_AT + 1],
+        frame[SRC_AT + 2],
+        frame[SRC_AT + 3],
+    ];
+    src[0] == 127 || own.contains(&src)
 }
 
 /// [`phy::Device`] over a [`NetDevice`] and the [`Sys`] its pool is reached through.

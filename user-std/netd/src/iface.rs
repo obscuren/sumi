@@ -31,6 +31,13 @@
 //!   polls `lo` until the queue is empty (at most [`LO_ROUNDS`] times; past that,
 //!   [`Stack::poll_at`] asks for the next turn at once). A frame `lo` sends is never left
 //!   waiting for an unrelated wake, so loopback TCP does not stall (Task 6 review).
+//! - **Own addresses** (ruling R7, invariant NET10): traffic to one of `net0`'s addresses is
+//!   delivered through `lo`, as other systems do, never sent on the wire. [`Stack::route`]
+//!   picks `lo` for it, and `lo` holds `net0`'s applied addresses as `/32`s beside
+//!   127.0.0.1/8 while they apply (`Stack::sync_lo_addrs`, the one place they are kept in
+//!   step). A socket bound to `net0`'s address sits in both socket sets
+//!   ([`crate::tcp::Listener::serves`]). Who may bind is unchanged: still decided over
+//!   [`Stack::frame_addrs`], so `lo` holding the address makes it no loopback address.
 //! - **Sockets** live in each interface's socket set ([`Which`]); `crate::sockets` adds and
 //!   removes them through [`Stack::parts`] and [`Stack::sockets`].
 //!
@@ -569,6 +576,24 @@ impl Stack {
             &mut n.iface,
             if down { None } else { n.addressing.applied() },
         );
+        self.sync_lo_addrs();
+    }
+
+    /// Gives `lo` `net0`'s addresses now as `/32`s beside 127.0.0.1/8 (R7, module docs
+    /// "Own addresses"), dropping any `net0` no longer holds. The one place `lo`'s addresses
+    /// follow `net0`'s: called wherever `net0`'s are applied ([`apply`]). smoltcp's default
+    /// of two addresses per interface fits 127.0.0.1/8 and `net0`'s one address.
+    fn sync_lo_addrs(&mut self) {
+        let own = self.frame_addrs();
+        self.lo.iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8)));
+            for [b0, b1, b2, b3] in own {
+                let cidr = Ipv4Cidr::new(Ipv4Address::new(b0, b1, b2, b3), 32);
+                // `net0` holds one address: it fits beside 127.0.0.1/8.
+                let _ = addrs.push(IpCidr::Ipv4(cidr));
+            }
+        });
     }
 
     /// The log lines since the last call.
@@ -692,6 +717,7 @@ impl Stack {
             addressing,
             mac,
         });
+        self.sync_lo_addrs();
     }
 
     /// A lease from the DHCP client: checked, then applied or ignored (module docs).
@@ -721,6 +747,7 @@ impl Stack {
                 }
             }
         }
+        self.sync_lo_addrs();
     }
 
     /// The DHCP client lost its lease.
@@ -730,6 +757,7 @@ impl Stack {
         {
             apply(&mut n.iface, None);
             self.log.push(format!("netd: {NET0} lease lost"));
+            self.sync_lo_addrs();
         }
     }
 
@@ -748,7 +776,7 @@ impl Stack {
         self.dev.tick(sys, now);
         let mut event = None;
         if let Some(n) = &mut self.net0 {
-            self.dev.set_broadcasts(n.addressing.applied());
+            self.dev.set_applied(n.addressing.applied());
             n.iface.poll(t, &mut self.dev.phy(sys), &mut n.sockets);
             if let Some(h) = n.dhcp {
                 event = match n.sockets.get_mut::<dhcpv4::Socket>(h).poll() {
@@ -787,10 +815,11 @@ impl Stack {
                     FALLBACK_AFTER_NS / NS_PER_S
                 ));
             }
+            self.sync_lo_addrs();
         }
         // What this turn queued on `net0` goes out now.
         if let Some(n) = &mut self.net0 {
-            self.dev.set_broadcasts(n.addressing.applied());
+            self.dev.set_applied(n.addressing.applied());
             n.iface.poll(t, &mut self.dev.phy(sys), &mut n.sockets);
         }
         self.dev.flush(sys);
@@ -858,12 +887,14 @@ impl Stack {
         self.parts(which).map(|(_, s)| s)
     }
 
-    /// The interface a packet to `dst` leaves by: `lo` for 127.0.0.0/8; `net0` for anything
-    /// else while it has an address; `None` (no route) otherwise.
+    /// The interface a packet to `dst` leaves by: `lo` for 127.0.0.0/8 and for `net0`'s own
+    /// addresses (R7, module docs "Own addresses"); `net0` for anything else while it has an
+    /// address; `None` (no route) otherwise.
     pub fn route(&self, dst: Ipv4) -> Option<Which> {
-        if dst[0] == 127 {
+        let own = self.frame_addrs();
+        if dst[0] == 127 || own.contains(&dst) {
             Some(Which::Lo)
-        } else if !self.frame_addrs().is_empty() {
+        } else if !own.is_empty() {
             Some(Which::Net0)
         } else {
             None
@@ -1432,6 +1463,72 @@ mod tests {
         assert!(net0(&stack, S).up);
         assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
         assert_eq!(stack.driver(), Some(Handle(CONN + 1)));
+    }
+
+    /// `lo`'s addresses: 127.0.0.1/8 and any `/32`s beside it.
+    fn lo_addrs(stack: &Stack) -> Vec<(Ipv4, u8)> {
+        stack
+            .lo
+            .iface
+            .ip_addrs()
+            .iter()
+            .map(|c| match c.address() {
+                smoltcp::wire::IpAddress::Ipv4(a) => (a.octets(), c.prefix_len()),
+            })
+            .collect()
+    }
+
+    /// R7: a packet to one of `net0`'s addresses leaves by `lo`, which holds that address as a
+    /// `/32` beside 127.0.0.1/8 while `net0` holds it: through a static setting, a
+    /// reconfiguration, a lease, its loss, the fallback and `Down`. Anything else on `net0`'s
+    /// subnet still leaves by `net0`.
+    #[test]
+    fn own_address_routes_through_lo() {
+        const LOOP: (Ipv4, u8) = ([127, 0, 0, 1], 8);
+        let fresh = Stack::new(&parse("").unwrap(), 1, 0);
+        assert_eq!(lo_addrs(&fresh), [LOOP]);
+        let (mut stack, mut fake) = up(
+            "net0 = dhcp fallback static 192.168.1.9/16 gateway 192.168.1.1\n",
+            0,
+        );
+        assert_eq!(lo_addrs(&stack), [LOOP]);
+        assert_eq!(stack.route([10, 0, 2, 15]), None);
+        stack.take_lease(
+            Lease {
+                addr: [10, 0, 2, 15],
+                prefix: 24,
+                gateway: Some([10, 0, 2, 2]),
+                dns: vec![],
+                lease_s: 60,
+            },
+            S,
+        );
+        assert_eq!(lo_addrs(&stack), [LOOP, ([10, 0, 2, 15], 32)]);
+        assert_eq!(stack.route([10, 0, 2, 15]), Some(Which::Lo));
+        assert_eq!(stack.route([127, 0, 0, 1]), Some(Which::Lo));
+        assert_eq!(stack.route([127, 9, 9, 9]), Some(Which::Lo));
+        assert_eq!(stack.route([10, 0, 2, 2]), Some(Which::Net0));
+        assert_eq!(stack.route([8, 8, 8, 8]), Some(Which::Net0));
+        // `may_bind` still sees `net0`'s address alone.
+        assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
+        stack.lease_lost(2 * S);
+        assert_eq!(lo_addrs(&stack), [LOOP]);
+        assert_eq!(stack.route([10, 0, 2, 15]), None);
+        stack.poll(&mut fake, 2 * S + FALLBACK_AFTER_NS);
+        assert_eq!(lo_addrs(&stack), [LOOP, ([192, 168, 1, 9], 32)]);
+        assert_eq!(stack.route([192, 168, 1, 9]), Some(Which::Lo));
+        assert_eq!(stack.route([10, 0, 2, 15]), Some(Which::Net0));
+        let static_ = parse("net0 = static 10.0.2.20/24\n").unwrap();
+        stack.reconfigure(static_.get(NET0).unwrap().clone(), 20 * S);
+        assert_eq!(lo_addrs(&stack), [LOOP, ([10, 0, 2, 20], 32)]);
+        stack.set_down(true, 21 * S);
+        assert_eq!(lo_addrs(&stack), [LOOP]);
+        assert_eq!(stack.route([10, 0, 2, 20]), None);
+        stack.set_down(false, 22 * S);
+        assert_eq!(lo_addrs(&stack), [LOOP, ([10, 0, 2, 20], 32)]);
+        // A `net0` that starts with a static address gives `lo` its `/32` at once.
+        let (stack, _fake) = up("net0 = static 10.0.2.15/24\n", 0);
+        assert_eq!(lo_addrs(&stack), [LOOP, ([10, 0, 2, 15], 32)]);
     }
 
     /// `Iface.driver_restarts` (milestone 3 Task 5) counts the times a driver brought `net0`

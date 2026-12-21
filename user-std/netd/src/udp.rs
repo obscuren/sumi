@@ -71,8 +71,8 @@ pub struct Udp {
 }
 
 impl Udp {
-    /// The interfaces a socket bound to `addr` serves: both for 0.0.0.0, `lo` for
-    /// 127.0.0.0/8, `net0` for its address.
+    /// The interfaces a socket bound to `addr` serves: `lo` for 127.0.0.0/8, both for
+    /// 0.0.0.0 and for `net0`'s address (R7: [`crate::tcp::Listener::serves`]).
     pub fn serves(addr: Ipv4) -> &'static [Which] {
         crate::tcp::Listener::serves(addr)
     }
