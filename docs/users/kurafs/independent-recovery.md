@@ -6,8 +6,18 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
+verified_at: "a654380031f653580d98020665b056c9693c3044"
 sources:
+  - docs/users/kurafs/assets/recovery-install.png
+  - docs/users/kurafs/assets/first-administrator.png
+  - crates/sumi-rescue/src/cause.rs
+  - user-std/rescue/src/blank.rs
+  - user-std/kurafsd/src/rescue/blank.rs
+  - user-std/logind/src/setup.rs
+  - user-std/tools/src/bin/passwd.rs
+  - crates/sumi-accounts/src/lib.rs
+  - user-std/dispd/src/state/tests/login.rs
+  - xtask/src/kura/recipe_tests.rs
   - docs/users/kurafs/assets/recovery-reinstall.png
   - docs/users/kurafs/assets/recovery-trial.png
   - user-std/dispd/src/login.rs
@@ -62,7 +72,7 @@ the check. You can also [copy files to another disk](#copy-files-to-another-disk
 If Sumi starts normally and you just need a missing file,
 [get an earlier copy](file-recovery.md) in your own account.
 
-These steps cover Sumi 0.1.0 development builds of KuraFS Stage 7E.
+These steps cover Sumi 0.1.0 development builds of KuraFS Stage 7F.
 The screenshots use test disks.
 
 ## Open the menu
@@ -83,10 +93,9 @@ An ordinary launch may update system files before you can enter recovery.
 
 ![Recovery menu with Browse files selected, Check for damage two rows above and Recover files to another disk immediately below.](assets/recovery-menu.png)
 
-**Figure 1. Choose an action on x86_64, Stage 7E.** From **Browse files**,
-press **Up** twice to reach **Check for damage**. The second disk
-here holds installation files. To save files, start with a separate
-disk prepared for copies instead.
+**Figure 1. Choose an action on x86_64, Stage 7F.** From **Browse files**,
+press **Up** twice to reach **Check for damage**. The blank installation option is unavailable
+because the primary disk already contains Sumi.
 
 ## Run a check
 
@@ -273,6 +282,67 @@ enter the same administrator’s credentials again. Wait for **Verified**.
 If the result is unknown, stop. Ask the administrator to
 [check the disk again](../../administration/kurafs/independent-recovery.md#verify-a-system-change)
 before trying anything else.
+
+## Install on an empty disk
+
+**If you expected to find files, stop.** A missing partition table
+can mean the disk was damaged. Use these steps only for a new disk
+that the person starting Sumi has
+[prepared for installation](../../administration/kurafs/independent-recovery.md#install-on-a-new-blank-disk).
+
+1. On console 1 choose **Install Sumi on a blank disk**, then
+   **Check both disks**. Leave both disks connected. The check can
+   take several minutes. If Sumi cannot verify the disks, stop.
+2. Compare the full **ID** and size on the review with the disk you
+   intended to use. The ID appears on the computer that started
+   Sumi. Press **Space** to read the next page. If you have any doubt,
+   press **Esc**. Checking and cancelling leave both disks unchanged.
+
+![Installation review showing the primary disk ID and size, a separate installation disk, the proposed partition and Cancel selected.](assets/recovery-install.png)
+
+**Figure 7. Check the target on x86_64, Stage 7F.** This example
+uses a 320 MiB test disk. Your ID will differ. Check the entire line
+before continuing.
+
+3. **Creating the partition cannot be undone.** Choose **Continue to
+   confirmation** and type the exact line Sumi displays, including
+   `INSTALL`, the space and the hyphen. An empty line cancels.
+   Once you press **Enter** with the correct line, leave the computer on.
+4. Wait for **Verified**. Shut down and start Sumi normally without
+   the installation disk. If the result is uncertain or the computer
+   stopped, ask for help before doing anything else. Do not repeat
+   the installation.
+
+## Create the first administrator
+
+A new Sumi installation needs one person who can approve system
+changes. If the desktop asks you to use console 1, press
+**Ctrl+Alt+F1**. On a shared computer, agree who will do this before
+entering any details. Setup can finish on only one console.
+
+![Console 1 asks for the first administrator’s account name and explains that this account can approve system changes.](assets/first-administrator.png)
+
+**Figure 8. Start setup on ARM64, Stage 7F.** The **Account name**
+question appears before the usual login prompt.
+
+1. Choose a short account name, for example `carol`. You may leave the
+   full name empty. Press **Enter** after each answer.
+2. **Wait for each password prompt** before typing. Typing ahead can
+   show your password on screen. At the prompt, typing is hidden. Sumi
+   accepts 1–256 bytes here and when changing it later with `passwd`.
+   Some characters take several bytes.
+3. Check the name. Type `yes` and press **Enter** to create the account.
+   Any other answer cancels creation. Wait for Sumi to say the
+   administrator was created.
+4. Sign in at the console or press **Ctrl+Alt+F6** for desktop login.
+   On a new desktop installation, use **Super+Space** and search for
+   **Sumi Edit**.
+
+After an interruption, start normally. If you see the login prompt,
+use the account you just made. If setup asks again, check that this
+is the new disk before answering. A read-only disk cannot complete
+setup. Missing accounts on a previously used disk need help from an
+administrator.
 
 ## Get help or leave
 

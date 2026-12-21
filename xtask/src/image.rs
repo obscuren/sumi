@@ -1422,7 +1422,8 @@ pub fn compile(root: &Path, ktest: bool, which: Ramdisk) -> Result<Image, String
         root,
         ktest,
         which,
-        Some(crate::accounts::source(which, false)),
+        crate::accounts::source(which, false),
+        false,
         None,
         Vec::new(),
     )
@@ -1436,7 +1437,8 @@ pub fn compile_graphical(root: &Path, headless: bool) -> Result<Image, String> {
         root,
         false,
         which,
-        Some(crate::accounts::source(which, !headless)),
+        crate::accounts::source(which, !headless),
+        !headless,
         local_doom(root, which, !headless)?.as_ref(),
         Vec::new(),
     )
@@ -1445,14 +1447,17 @@ pub fn compile_graphical(root: &Path, headless: bool) -> Result<Image, String> {
 /// The Doom boot's image (plan 7.5 Task 3): the normal kernel and [`Ramdisk::Doom`], with
 /// Doom built ([`crate::doom::build`]) and `doom`'s WAD. A local build only (invariant T6).
 pub fn compile_doom(root: &Path, doom: &crate::doom::Doom) -> Result<(Image, Image), String> {
-    let build = |which| compile_with(
-        root,
-        false,
-        which,
-        Some(crate::accounts::source(which, false)),
-        Some(doom),
-        Vec::new(),
-    );
+    let build = |which| {
+        compile_with(
+            root,
+            false,
+            which,
+            crate::accounts::source(which, false),
+            false,
+            Some(doom),
+            Vec::new(),
+        )
+    };
     Ok((build(Ramdisk::Doom)?, build(Ramdisk::Graphical)?))
 }
 
@@ -1479,7 +1484,8 @@ fn test_image_adding(
             root,
             false,
             which,
-            Some(crate::accounts::source(which, false)),
+            crate::accounts::source(which, false),
+            false,
             None,
             extra,
         ),
@@ -1488,6 +1494,50 @@ fn test_image_adding(
             ArmImages::new(root)?.compile_adding(root, which, None, extra)
         }
     }
+}
+
+/// Build exactly the graphical installation system for an isolated
+/// `kura-boot graphical-install` check. This fixture needs the local desktop
+/// policy and Edit install source, never the owner's accounts or games.
+/// Save the matching ordinary boot module outside the ESP for a subsequent
+/// first start. The check itself always requests recovery.
+pub(super) fn installation_fixture(
+    root: &Path,
+    guest: crate::guest::Guest,
+    dir: &Path,
+) -> Result<Image, String> {
+    use crate::guest::Guest;
+    let which = Ramdisk::Graphical;
+    let mut image = match guest {
+        Guest::X86 => compile_with(
+            root,
+            false,
+            which,
+            crate::accounts::Source::RootOnly,
+            true,
+            None,
+            Vec::new(),
+        )?,
+        Guest::Arm => {
+            let _lock = crate::lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
+            let images = ArmImages::new(root)?;
+            let (initrd, sys, _) =
+                arm_contents(root, which, true, Some(&images.library), None, Vec::new())?;
+            let accounts = crate::accounts::files_for(root, crate::accounts::Source::RootOnly)?;
+            image_of(guest, images.kernel, which, false, initrd, sys, accounts)?
+        }
+    };
+    if !image.sys().is_some_and(|files| {
+        files
+            .iter()
+            .any(|f| f.path == "share/applications/Edit.app/bin/Edit" && f.mode == 0o755)
+    }) {
+        return Err("graphical installation image lacks the Edit executable".into());
+    }
+    fs::create_dir(dir.join("boot")).map_err(|e| e.to_string())?;
+    write_initrd(dir, &image.initrd)?;
+    image.request_recovery()?;
+    Ok(image)
 }
 
 /// The desktop pressure image: the graphical test image with the Kura test client in its `sys`
@@ -1537,13 +1587,16 @@ fn with_client(
     Ok(image)
 }
 
-/// [`compile`] with the accounts of `accounts`, with Doom and its WAD in the ramdisk if
-/// `doom` is given, and with the files `extra` added to `sys` ([`boot_module`]).
+/// Build an x86 image. `local` selects the interactive desktop policy and
+/// Edit independently of `accounts`. A machine using a persistent disk
+/// needs the desktop but never the owner's host credentials. Add any
+/// optional game and `extra` files to `sys` before pinning ([`boot_module`]).
 fn compile_with(
     root: &Path,
     ktest: bool,
     which: Ramdisk,
-    accounts: Option<crate::accounts::Source>,
+    accounts: crate::accounts::Source,
+    local: bool,
     doom: Option<&crate::doom::Doom>,
     extra: Vec<SysFile>,
 ) -> Result<Image, String> {
@@ -1594,16 +1647,9 @@ fn compile_with(
         fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     }
     // Into the image's seed only, never into the boot module (KuraFS 6M-2).
-    // Explicit recovery never seeds a disk. Keep the local graphical profile
-    // and its installation pin without reading any local account file.
-    let account_files =
-        crate::accounts::files_for(root, accounts.unwrap_or(crate::accounts::Source::RootOnly))?;
+    let account_files = crate::accounts::files_for(root, accounts)?;
     let made_sys = system_data(root, which)?;
-    let interactive = which == Ramdisk::Graphical
-        && matches!(
-            accounts,
-            None | Some(crate::accounts::Source::GraphicalOwner)
-        );
+    let interactive = which == Ramdisk::Graphical && local;
     // `sys` first, final, then the boot module with its pin (KuraFS 6M-1b).
     let mut sys = sys_files(
         &sys_programs,
@@ -1637,7 +1683,7 @@ fn compile_with(
 /// for an interactive graphical build (`interactive_graphical`), Sumi Edit's bundle files under
 /// `Edit.app/` ([`crate::sdk::editor_files`]), which go into the seed's
 /// [`crate::kura::Seed::applications`] and so reach `/applications` only on a new disk, in the
-/// commit of its accounts; the same bytes are added to `sys` under `share/applications/`, so
+/// initial commit. The same bytes are added to `sys` under `share/applications/`, so
 /// `/sys` refreshes keep the install source current without ever overwriting or restoring an
 /// installed app. Called on the `sys` before its boot module is packed ([`boot_module`]), so
 /// the installation pin covers the install source (KuraFS 6M-1b). Reads no account file and
@@ -1771,7 +1817,7 @@ fn arm_library(root: &Path) -> Result<CLibrary, String> {
 }
 
 /// The boot module, final `sys` and preinstalled applications ([`desktop_applications`]) of
-/// an ARM build of `which` for `cargo xtask arm` (`local`: an interactive boot).
+/// an ARM build of `which` (`local` selects an interactive boot or installation media).
 pub fn arm_files(
     root: &Path,
     which: Ramdisk,
@@ -1986,23 +2032,29 @@ fn local_doom(root: &Path, which: Ramdisk, local: bool) -> Result<Option<crate::
     Ok(doom)
 }
 
-/// Build the shared x86 ESP. Explicit recovery uses the local configuration
-/// without importing the owner's accounts or optional game. Only the boot
-/// module changes, so the pin still describes the same generated system.
+/// Build the shared x86 ESP. A run uses the installed accounts or console
+/// setup. Never make a persistent launch (including recovery) depend on a
+/// host credential file. Only a separate build or screenshot requests a
+/// development seed. Explicit recovery also omits optional local games.
 pub fn build(
     root: &Path,
     cmdline: &str,
     resolution: Option<Resolution>,
     which: Ramdisk,
-    mode: crate::kura::RunMode,
+    run: Option<crate::kura::RunMode>,
 ) -> Result<Image, String> {
-    let ordinary = mode == crate::kura::RunMode::Ordinary;
+    let ordinary = run.is_none_or(|mode| mode == crate::kura::RunMode::Ordinary);
     let doom = local_doom(root, which, ordinary)?;
     let mut image = compile_with(
         root,
         false,
         which,
-        ordinary.then(|| crate::accounts::source(which, true)),
+        if run.is_none() {
+            crate::accounts::source(which, true)
+        } else {
+            crate::accounts::Source::RootOnly
+        },
+        true,
         doom.as_ref(),
         Vec::new(),
     )?;

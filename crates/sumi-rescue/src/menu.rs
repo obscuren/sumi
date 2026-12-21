@@ -128,7 +128,7 @@ impl Menu {
                 Action::Rescan | Action::Restart | Action::ShutDown => item.reason = None,
                 // Lift only the control-channel restriction. A safety
                 // reason from gate(), including setup, still applies.
-                Action::Trial | Action::Rewind | Action::Reinstall
+                Action::Trial | Action::Rewind | Action::Reinstall | Action::InstallBlank
                     if item.reason == Some(LOCAL_ONLY) =>
                 {
                     item.reason = None;
@@ -265,6 +265,17 @@ pub fn gate(
             Some(ONLY_FRESH)
         }
         Action::Provision => access.no_write().or(later),
+        // This permits requesting a review only. NoPool also covers
+        // non-Kura layouts. The service additionally requires NoGpt,
+        // a launch identifier and a full zero read on both connections.
+        Action::InstallBlank
+            if access == Access::NoPool && matches!(cause, Cause::Asked | Cause::Blank) =>
+        {
+            Some(LOCAL_ONLY)
+        }
+        Action::InstallBlank => {
+            Some("Requires an empty primary disk and matching installation media.")
+        }
         Action::Format | Action::EraseInstall => access.no_format().or(later),
     }
 }

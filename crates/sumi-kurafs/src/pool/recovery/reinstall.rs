@@ -97,34 +97,50 @@ impl From<Error> for ReinstallError {
     }
 }
 
-const DIR: Owner = Owner {
+pub(super) const DIR: Owner = Owner {
     uid: 0,
     gid: 0,
     mode: 0o755,
 };
-const WINDOW: usize = BLOCK * BIG as usize;
+pub(super) const WINDOW: usize = BLOCK * BIG as usize;
 /// At most half the rescue storage service's 128 MiB frame allowance
 /// goes to the physical overlay. Leave room for both pools, metadata,
 /// account verification and the runtime.
-const STAGING_LIMIT: u64 = 64 << 20;
+pub(super) const STAGING_LIMIT: u64 = 64 << 20;
 
-/// Count each directory once. Sorted paths sharing a directory prefix
-/// (including its trailing slash) are contiguous in a canonical manifest.
-fn reservation(m: &Manifest) -> Result<Need, ReinstallError> {
+/// Count each directory once per destination volume. Even if the
+/// very last system file and the very first application file share a
+/// prefix on the source, they require independent destination inodes.
+fn footprint<'a>(
+    files: impl Iterator<Item = (&'a Entry, &'a str)>,
+) -> Result<(u64, u64), ReinstallError> {
     let mut previous = "";
-    let mut objects = 1u64;
+    let mut objects = 0u64;
     let mut pages = 0u64;
-    for entry in m.entries() {
-        for (i, _) in entry.path.match_indices('/') {
-            let prefix = entry.path.get(..=i).ok_or(Media)?;
+    for (entry, path) in files {
+        for (i, _) in path.match_indices('/') {
+            let prefix = path.get(..=i).ok_or(Media)?;
             if !previous.starts_with(prefix) {
                 objects += 1;
             }
         }
-        previous = &entry.path;
+        previous = path;
         objects += 1;
         pages += entry.size.div_ceil(BLOCK as u64);
     }
+    Ok((objects, pages))
+}
+
+/// Reinstall writes only a new sealed tree. On a blank disk an optional
+/// second copy of the bundled application also needs allocation space.
+pub(super) fn reservation<'a>(
+    manifest: &Manifest,
+    applications: impl Iterator<Item = (&'a Entry, &'a str)>,
+) -> Result<Need, ReinstallError> {
+    let (system_objects, system_pages) = footprint(system_files(manifest))?;
+    let (app_objects, app_pages) = footprint(applications)?;
+    let objects = 1 + system_objects + app_objects;
+    let pages = system_pages + app_pages;
     // Reserve directory and inode growth as one bounded batch, like
     // item restore. One data block per page even for inline candidates.
     // The full trial below must fit this ceiling, including fragmentation.
@@ -186,7 +202,7 @@ impl<D: Disk> Pool<D> {
             uuid,
             system,
             pin: manifest.pin(),
-            need: reservation(manifest)?,
+            need: reservation(manifest, core::iter::empty())?,
         };
         drop(plan.admit(disk)?);
         Ok(plan)
@@ -302,7 +318,7 @@ impl ReinstallPlan {
             )?;
             stage.history.restoring = true;
             stage.store.space_mut().start_batch();
-            copy_files(&mut stage, vol, manifest, now, read)?;
+            copy_files(&mut stage, vol, system_files(manifest), now, read)?;
             stage.write_trees(n)?;
             stage.slot(n, time)?.encode()?;
             if !stage.store.space().publication_room() {
@@ -379,20 +395,25 @@ impl ReinstallPlan {
     }
 }
 
+/// The manifest names all paths relative to the sealed system volume.
+pub(super) fn system_files(m: &Manifest) -> impl Iterator<Item = (&Entry, &str)> {
+    m.entries().iter().map(|e| (e, e.path.as_str()))
+}
+
 /// One file window at a time. Drain the dirty pages into the isolated
 /// overlay at aligned extent boundaries, never into the live pool. This
 /// avoids retaining a second in-memory copy of the entire payload.
-fn copy_files(
+pub(super) fn copy_files<'a>(
     p: &mut Pool<impl Disk>,
     vol: VolId,
-    m: &Manifest,
+    files: impl Iterator<Item = (&'a Entry, &'a str)>,
     now: u64,
     read: &mut impl FnMut(&Entry, u64, &mut [u8]) -> bool,
 ) -> Result<(), ReinstallError> {
     let mut buffer = alloc::vec![0; WINDOW];
-    for entry in m.entries() {
+    for (entry, path) in files {
         let mut dir = ROOT_OBJ;
-        let mut parts = entry.path.rsplitn(2, '/');
+        let mut parts = path.rsplitn(2, '/');
         let name = parts.next().ok_or(Media)?;
         if let Some(path) = parts.next() {
             for part in path.split('/') {
@@ -450,37 +471,48 @@ impl ReinstallReceipt {
         }
         drop(p.data_identity().map_err(|_| Refused)?);
         p.compatibility(vol).map_err(|_| Refused)?;
-        let mut buffer = alloc::vec![0; WINDOW];
-        for entry in manifest.entries() {
-            let mut obj = ROOT_OBJ;
-            for part in entry.path.split('/') {
-                let stat = p.stat(vol, obj)?;
-                if (stat.kind, stat.uid, stat.gid, stat.mode) != (ObjKind::Dir, 0, 0, DIR.mode) {
-                    return Err(Refused);
-                }
-                obj = p.lookup(vol, obj, part.as_bytes())?.ok_or(Refused)?;
-            }
-            let stat = p.stat(vol, obj)?;
-            if (stat.kind, stat.uid, stat.gid, stat.mode, stat.size)
-                != (ObjKind::File, 0, 0, u32::from(entry.mode), entry.size)
-            {
-                return Err(Refused);
-            }
-            let mut hash = ContentHasher::new();
-            let mut at = 0;
-            while at < entry.size {
-                let count = (entry.size - at).min(WINDOW as u64) as usize;
-                let bytes = buffer.get_mut(..count).ok_or(Refused)?;
-                if p.read(vol, obj, at, bytes)? != count {
-                    return Err(Refused);
-                }
-                hash.update(bytes);
-                at += count as u64;
-            }
-            hash.verify(entry).map_err(|_| Refused)?;
-        }
+        verify_files(&mut p, vol, system_files(manifest))?;
         Ok(p)
     }
+}
+
+/// Read a complete pinned file set on a cold pool. A fresh installation
+/// also uses this for the separate, user-editable copy of Sumi Edit.
+pub(super) fn verify_files<'a>(
+    p: &mut Pool<impl Disk>,
+    vol: VolId,
+    files: impl Iterator<Item = (&'a Entry, &'a str)>,
+) -> Result<(), ReinstallError> {
+    let mut buffer = alloc::vec![0; WINDOW];
+    for (entry, path) in files {
+        let mut obj = ROOT_OBJ;
+        for part in path.split('/') {
+            let stat = p.stat(vol, obj)?;
+            if (stat.kind, stat.uid, stat.gid, stat.mode) != (ObjKind::Dir, 0, 0, DIR.mode) {
+                return Err(Refused);
+            }
+            obj = p.lookup(vol, obj, part.as_bytes())?.ok_or(Refused)?;
+        }
+        let stat = p.stat(vol, obj)?;
+        if (stat.kind, stat.uid, stat.gid, stat.mode, stat.size)
+            != (ObjKind::File, 0, 0, u32::from(entry.mode), entry.size)
+        {
+            return Err(Refused);
+        }
+        let mut hash = ContentHasher::new();
+        let mut at = 0;
+        while at < entry.size {
+            let count = (entry.size - at).min(WINDOW as u64) as usize;
+            let bytes = buffer.get_mut(..count).ok_or(Refused)?;
+            if p.read(vol, obj, at, bytes)? != count {
+                return Err(Refused);
+            }
+            hash.update(bytes);
+            at += count as u64;
+        }
+        hash.verify(entry).map_err(|_| Refused)?;
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "stage6-fixtures"))]

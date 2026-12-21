@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask docs <check|coverage [subsystem]|missing|stale|affected --base REV|generate|build>\n       cargo xtask [--gpu auto|virtio|bochs|vga] [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask gpu-check [--gpu auto|virtio|bochs|vga] [--large]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-boot CASE [--arch x86_64|aarch64]   (one disposable guest check)\n       cargo xtask kura-exchange\n       cargo xtask desktop-report LOG\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <applications-check|editor-check|std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--recovery [--install-media]] [--console] [--large] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh] [--first-boot] [--run]   (the Kura disk target/sumi/kura.img: made, or kept if it is one; --run: a 512 MiB run disk target/sumi/run-disk.img, or target/sumi/aarch64/run-disk.img with --arch aarch64, to copy to the run disk path; --first-boot: no accounts, and an existing Kura disk only with --fresh; its first administrator is to be made at a console, not before logind's setup dialogue, KuraFS 6M-3b-2)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
+const USAGE: &str = "usage: cargo xtask docs <check|coverage [subsystem]|missing|stale|affected --base REV|generate|build>\n       cargo xtask [--gpu auto|virtio|bochs|vga] [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask gpu-check [--gpu auto|virtio|bochs|vga] [--large]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-boot CASE [--arch x86_64|aarch64]   (one disposable guest check)\n       cargo xtask kura-exchange\n       cargo xtask desktop-report LOG\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <applications-check|editor-check|std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--recovery [--install-media]] [--console] [--large] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh] [--first-boot] [--run [--console] [--seed-accounts]]   (128 MiB development image, or --run for a 512 MiB staging image with console setup and Edit. --console omits Edit. --seed-accounts imports local development users instead of setup. --first-boot requires a new disk with setup. Only --fresh replaces an existing Kura image.)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -484,25 +484,21 @@ fn run() -> Result<ExitCode, String> {
     let _lock = lock_esp(&root)?;
     match cmd.as_str() {
         "build" => {
-            image::build(
-                &root,
-                &cmdline,
-                None,
-                image::Ramdisk::Normal,
-                kura::RunMode::Ordinary,
-            )?;
+            image::build(&root, &cmdline, None, image::Ramdisk::Normal, None)?;
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
             let (which, cmdline) = run_profile(console, cmdline);
-            let image = image::build(&root, &cmdline, resolution, which, mode)?;
+            let image = image::build(&root, &cmdline, resolution, which, Some(mode))?;
             let path = kura::run_disk_path(&root);
             let (_disk_lock, disk) = mode.attach(guest, &path, image.sys())?;
-            let mut cmd = qemu::run_command(&root, disk);
-            if mode == kura::RunMode::InstallMedia {
+            let media = if mode == kura::RunMode::InstallMedia {
                 let dir = kura_boot::media_dir(&root, guest)?;
-                qemu::attach_install_disk(&mut cmd, &image.install_media(&dir, which)?);
-            }
+                Some(image.install_media(&dir, which)?)
+            } else {
+                None
+            };
+            let cmd = qemu::run_command(&root, disk, media.as_ref())?;
             let success = qemu::run_machine(cmd, headless, timeout)?;
             Ok(if success {
                 ExitCode::SUCCESS
@@ -572,13 +568,7 @@ fn screenshot(
         return Ok(ExitCode::SUCCESS);
     }
     let _lock = lock_esp(&root)?;
-    let image = image::build(
-        &root,
-        "",
-        None,
-        image::Ramdisk::Normal,
-        kura::RunMode::Ordinary,
-    )?;
+    let image = image::build(&root, "", None, image::Ramdisk::Normal, None)?;
     let disk = root.join(qemu::DISK_IMAGE);
     kura::make_image(
         &disk,
@@ -657,15 +647,7 @@ fn boot_name(prefix: &str, test: &str) -> String {
 /// its volume `sys` holding `image`'s `/sys` when the image has one ([`kura::sync_sys`]; phase 10
 /// stage 4, R92).
 fn boot_files(root: &Path, name: &str, image: &image::Image) -> Result<Files, String> {
-    let parent = boot_parent(image.guest);
-    let dir = Path::new(parent).join(name);
-    fs::create_dir_all(root.join(&dir))
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let mut files = Files::in_dir(&dir);
-    files.guest = image.guest;
-    if image.guest == guest::Guest::Arm {
-        files.cpu = arm_boot::launch_cpu(true)?;
-    }
+    let files = boot_paths(root, name, image.guest)?;
     let disk = root.join(&files.disk);
     kura::make_image(
         &disk,
@@ -676,6 +658,20 @@ fn boot_files(root: &Path, name: &str, image: &image::Image) -> Result<Files, St
     )?;
     if let Some(sys) = image.sys() {
         kura::sync_sys(&disk, sys, kura::now_ns())?;
+    }
+    Ok(files)
+}
+
+/// Choose guest paths without initializing a disk. The installation
+/// check needs a genuinely blank image, with no incidental seed writes.
+fn boot_paths(root: &Path, name: &str, guest: guest::Guest) -> Result<Files, String> {
+    let dir = Path::new(boot_parent(guest)).join(name);
+    fs::create_dir_all(root.join(&dir))
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let mut files = Files::in_dir(&dir);
+    files.guest = guest;
+    if guest == guest::Guest::Arm {
+        files.cpu = arm_boot::launch_cpu(true)?;
     }
     Ok(files)
 }
@@ -1666,7 +1662,7 @@ fn rescue_export_boot_check(place: &Place, image: &image::Image) -> Result<(), S
 /// second stage starts; `accountd` finds no record, makes none (no boot module holds accounts:
 /// invariant K-R6), logs so and exits 6 until `init` gives up on it; `init` then goes to
 /// rescue for missing accounts (K-R3), stops the normal start and starts the rescue stage in
-/// place. Written for KuraFS 6M-2 and queued: not yet run (no guest run since).
+/// place. See the Stage 7F results in the qualification addendum.
 const NORMAL_NOACCOUNTS_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1879,7 +1875,7 @@ const FRONT_PAUSE_MS: u64 = 2000;
 /// on console 1 is answered through the monitor (the name `carol`, a full name, the password
 /// twice, `yes`), `accountd` makes and saves the administrator and `kurafsd` marks
 /// provisioning complete, and only then does `carol` log in on console 1. No login is seen
-/// before the created line. Written for 6M-3b-2 and queued: not yet run.
+/// before the created line.
 const NORMAL_FIRSTBOOT_BOOT: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "logind",
@@ -1953,7 +1949,7 @@ const NORMAL_FIRSTBOOT_AGAIN: &[qemu::Step] = &[
 /// A first-boot disk that already holds `carol`'s saved record and no provisioning mark (the
 /// state a cut between the save and the mark leaves; [`kura::first_boot_disk`]'s `cut`):
 /// `accountd` completes the mark from the saved record, never creates, and `carol` logs in
-/// with no setup dialogue. Written for 6M-3b-2 and queued: not yet run.
+/// with no setup dialogue.
 const NORMAL_FIRSTBOOT_CUT_BOOT: &[qemu::Step] = &[
     KURAFSD_SERVING,
     qemu::Step::Seen {
@@ -11062,7 +11058,7 @@ mod tests {
         }
     }
 
-    /// KuraFS 6M-3b-2, the `normal-firstboot` boots (written, not yet run): each script
+    /// KuraFS 6M-3b-2, the `normal-firstboot` boots. Each script
     /// passes over the log it expects, waits without its last line, and fails on a login
     /// before the first administrator exists, the password in any line, a second setup or a
     /// creation on the second boot or the cut's, and a completion from a saved record on the

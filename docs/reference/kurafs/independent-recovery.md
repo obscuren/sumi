@@ -1,13 +1,40 @@
 ---
 title: Recovery commands and permissions
-description: Shell commands, export options, preserving reinstall, trial decisions, rewind and authorization on the independent recovery console.
+description: Shell commands, export options, blank installation, preserving reinstall, trial decisions, rewind and authorization on the independent recovery console.
 audience: reference
 subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
+verified_at: "a654380031f653580d98020665b056c9693c3044"
 sources:
+  - user-std/logind/src/setup/tests.rs
+  - user-std/dispd/src/state/tests/login.rs
+  - crates/sumi-rescue/src/cause.rs
+  - crates/sumi-rescue/src/confirm.rs
+  - user-std/kurafsd/src/mount.rs
+  - crates/sumi-proto/src/kura/rescue/blank.rs
+  - crates/sumi-proto/src/block.rs
+  - crates/sumi-blk/src/lib.rs
+  - crates/sumi-blk/src/tests.rs
+  - crates/sumi-config/src/lib.rs
+  - crates/sumi-kurafs/src/lib.rs
+  - crates/sumi-kurafs/src/gpt.rs
+  - crates/sumi-kurafs/src/pool/recovery/blank.rs
+  - crates/sumi-kurafs/src/pool/recovery/blank/tests.rs
+  - user-std/kurafsd/src/blk.rs
+  - user-std/kurafsd/src/report.rs
+  - user-std/kurafsd/src/rescue/blank.rs
+  - user-std/kurafsd/src/rescue/blank/tests.rs
+  - user-std/rescued/src/session.rs
+  - user-std/rescued/src/main.rs
+  - user-std/rescue/src/blank.rs
+  - user-std/accountd/src/setup.rs
+  - user-std/tools/src/bin/passwd.rs
+  - user-std/tools/src/secret.rs
+  - xtask/src/accounts.rs
+  - xtask/src/image.rs
+  - xtask/src/kura/recipe_tests.rs
   - crates/sumi-install/src/lib.rs
   - crates/sumi-proto/src/screen/login.rs
   - crates/sumi-proto/src/storage/latch.rs
@@ -99,12 +126,12 @@ sources:
 
 # Recovery commands and permissions
 
-This reference covers the Sumi 0.1.0 development build, KuraFS Stage 7E,
+This reference covers the Sumi 0.1.0 development build, KuraFS Stage 7F,
 on x86_64 and AArch64. The independent recovery console mounts a
 supported revision 6 source pool read-only. Only the separate export
 disk can receive copies. A confirmed [source action](#source-actions)
 retires the mount before the storage service requests exclusive access.
-[Decisions D01–D03, D05–D08, D15, D17, D19, D26 and D29–D32](../../superpowers/specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
+[Decisions D01–D03, D05–D08, D13–D19, D26 and D29–D33](../../superpowers/specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
 govern these operations. Normal online [maintenance](../../kura.md)
 keeps its existing approval rules.
 
@@ -159,7 +186,7 @@ alternate credential here.
 
 ## Source actions
 
-The local menu requires an admitted installation. The public tree and
+These actions require an admitted installation. The public tree and
 shell have no operation for these changes. Require the current
 administrator's credentials to list retained roots, to review one
 decision and again to apply the reviewed decision.
@@ -201,7 +228,7 @@ An unknown service layout fails the check. No migration runs.
 `cargo xtask run --recovery --install-media [--console] [--arch x86_64|aarch64]`
 creates an owner-only `install.img` in a fresh boot directory and
 attaches it read-only as `/dev/blk1`. It prints the path. Pass both
-switches directly to `run`. The existing system stays on `/dev/blk0`.
+switches directly to `run`. The primary disk stays on `/dev/blk0`.
 The host skips system refresh for this launch. For prerequisites see
 [the administrator procedure](../../administration/kurafs/independent-recovery.md#reinstall-from-the-running-build).
 
@@ -265,6 +292,133 @@ commit, replacement and trial record. The last of these is still the
 writer’s observation. There is no persisted progress field. A lost reply
 provides no such evidence. After retirement use **Look for disks again**
 or restart.
+
+## Blank installation
+
+**Install Sumi on a blank disk** uses the [same installation media](#installation-media-and-selection).
+The only target is the entire writable primary disk `/dev/blk0`.
+The launcher requires an existing regular image with one link, no
+symlink and a size divisible by 512 bytes. It prints the image path and
+a new 16-digit hexadecimal ID for this launch. The operator must compare
+the ID and byte size with the review. No command here erases an existing
+installation, replaces a partition or resumes an interrupted operation.
+See [Install on a new blank disk](../../administration/kurafs/independent-recovery.md#install-on-a-new-blank-disk).
+
+The service must read **every byte as zero** at review and again with
+exclusive access before writing. A missing partition table, missing
+accounts or a failed read cannot establish this. Require the exact
+pinned system and architecture, 1–65,536 bytes of boot console
+configuration and space for the projected image with ordinary reserves.
+Cumulative writes to the in-memory image are capped at 64 MiB. The
+review reports distinct final bytes including metadata.
+
+### GET_ID
+
+The internal [block request](../../../crates/sumi-proto/src/block.rs)
+`GET_ID` (version 1, `0x0307`) takes a nonzero transaction ID, no handles
+and one little-endian `u32` attachment ID. A reader can issue it. Require
+a matching header-only OK reply and exactly 20 bytes in the attachment
+at offset zero. The [driver](../../../crates/sumi-blk/src/lib.rs) requires
+a complete device transfer, including its status byte. For installation,
+`kurafsd` requires 16 uppercase hexadecimal ASCII digits encoding a
+nonzero `u64` followed by four zero bytes. An unsupported request,
+malformed ID, read-only medium or change in the reported serial,
+capacity or driver generation prevents admission. A launch serial
+identifies one attachment. The primary driver caches capacity without
+watching for live changes (D17). Never resize or replace the disk
+during a launch.
+
+### BLANK
+
+[Version 1, ordinal 0x112D](../../../crates/sumi-proto/src/kura/rescue/blank.rs)
+uses the 16-byte header with a nonzero transaction ID. Integers are
+little endian. No handles accompany messages. Only the foreground
+recovery menu on console 1 gets the `blank-install` startup handle from
+`rescued`. The service at `/pool/sys/blank-install` requires an unmounted
+`Blank` report. The menu must have a control channel, cause `Asked`
+or `Blank` and access `NoPool`. The opener and sender must have nonzero
+process and application IDs, UID and GID 90 and no supplementary
+groups. No password or `BEGIN_READ` is accepted here.
+
+| Request tag (`u8`) | Body after tag | Total bytes |
+| --- | --- | --- |
+| 1 Review | Empty | 17 |
+| 2 Apply | Nonzero 16-byte ticket and 17 literal ASCII bytes `INSTALL XXXX-XXXX`. Use the high 32 bits of the serial in uppercase hexadecimal. | 50 |
+| 3 Cancel | Empty | 17 |
+
+Reply tag 1 (Review) adds a nonzero 16-byte ticket and nonzero `u64`
+serial. Tags 2 (Refused, including Cancel), 3 (Verified) and 4 (Uncertain)
+add no fields before the common text. All four end with a `u16` byte
+count and 1–16,384 UTF-8 bytes with no controls except line feed. The
+largest reply is 16,427 bytes. A malformed body fails with `BAD_MESSAGE`.
+A busy or retired installer returns `UNAVAILABLE`.
+
+A single review binds the original connection, kernel sender stamp,
+full target identity, source identity and projected bytes for 120
+seconds on the monotonic clock. The client must still be connected
+and the review unexpired at the first write. Closing, cancelling or
+replacing the review drops its ticket. Apply retires the session even
+on refusal. Refused means no write attempted. Verified requires a
+fresh read-only connection after closing the writer. On Uncertain or
+any missing or invalid Apply reply, stop and inspect on a new start.
+Never resend Apply.
+
+### Sumi Kura v1 partition
+
+[The blank installer](../../../crates/sumi-kurafs/src/pool/recovery/blank.rs)
+writes a primary and backup GPT with 128 entries of 128 bytes each.
+One Kura partition starts at 1 MiB. Its exclusive end is the backup
+array offset rounded down to 4,096 bytes. It must hold at least 32 MiB.
+Recognition requires **all three** fields in the partition entry.
+
+| Byte offset | Guard field |
+| --- | --- |
+| 0 | Type GUID `8f3c2a71-5b9e-4d0c-a6e1-4b5552414653` |
+| 48 | Bit 48 set in the little-endian `u64` attributes |
+| 56 | NUL-terminated UTF-16LE name `Sumi Kura v1` |
+
+For guarded tables the [GPT reader](../../../crates/sumi-kurafs/src/gpt.rs)
+requires the entire canonical protective master boot record in sector
+zero. Bytes 446–453 are `00 00 02 00 ee ff ff ff`. At offsets 454 and
+458 the little-endian `u32` fields are 1 and the disk sector count
+minus one capped at `0xffffffff`. Bytes 510–511 are `55 aa`. All others
+must be zero. During installation bytes 0–445 contain `a5` until the
+last write. A pending or torn record fails discovery even with a
+valid backup GPT. Older releases do not enforce this guard. The pool
+remains revision 6. See [the publication order](../../internals/kurafs/independent-recovery.md#when-is-a-blank-installation-visible).
+
+### kura-image and first administrator
+
+**Warning.** `--fresh` authorizes replacement of the host output file.
+It cannot recover its previous contents.
+
+`cargo xtask [--arch x86_64|aarch64] kura-image [--fresh] [--first-boot] [--run [--console] [--seed-accounts]]`
+writes under `target/sumi/` for x86_64 or `target/sumi/aarch64/` for
+AArch64. It refuses linked outputs and never copies into `run/`.
+
+| New output | Accounts | Edit |
+| --- | --- | --- |
+| `kura.img`, 128 MiB | Development seed by default. `--first-boot` selects local setup. | Omitted |
+| `--run`, `run-disk.img`, 512 MiB | Local setup by default. `--seed-accounts` requires nonempty `conf/accounts.local`. | Included unless `--console` |
+
+`--seed-accounts` conflicts with `--first-boot`. Both `--seed-accounts`
+and `--console` require `--run`. With no `--fresh` a usable existing
+image is kept, or refused if `--first-boot` requires a new one. An
+entirely zero file can be initialized. A refresh or preserving reinstall
+leaves the writable `/applications/Edit.app` under the owner's control.
+
+A blank installation selects the sealed `sys` directly with no trial,
+account seed or provisioning boundary. A normal writable start with
+the fresh flag and no saved record permits one first administrator.
+Device write protection forces a read-only mount even under exclusive
+access. A fresh read-only installation permits neither setup nor login.
+The graphical login channel uses `Setup` (kind 20, serial zero, no
+handles or credentials) to direct the operator to console 1. Login
+requires a saved, verified record and durable provisioning. A cut
+after saving the record requires finishing that save on a writable
+start. An established installation never returns to setup on account loss.
+New passwords for setup and `passwd` take **1–256 bytes** inclusive.
+Existing passwords continue to verify under their recorded parameters.
 
 ## Recover files to another disk
 

@@ -605,7 +605,77 @@ Normal guests stopped at login or after shell exit via the monitor.
 Recovery actions used menu shutdown. These checks use the same build,
 synthetic file contents and one kind of startup failure. They do not
 qualify hardware removal, peak memory, every power cut or a release
-upgrade. Blank installation remains in 7F.
+upgrade. The separate 7F runs follow.
+
+## Stage 7F blank installation and setup
+
+Focused S07–S09, R05, R06 and C02 development checks on the changes
+over `a654380031f653580d98020665b056c9693c3044`. See the
+[host commands and guest procedure](../../engineering/kurafs/independent-recovery.md#interrupt-the-writer-on-the-host).
+These runs use synthetic accounts and separate disposable disks under
+QEMU 11.1.4 with TCG, four CPUs, 512 MiB and VirtIO graphics. Repeat
+them for qualification on the final revision.
+
+**H · Interruption and refusal.** On the 48 MiB simulation, sampling
+one cut at each of 196 write and flush prefixes gave one still-blank
+disk, 193 blocked installations and two fully published images.
+Independent checks covered malformed and mismatched tables, a torn
+last sector, a read failure or nonzero final byte, a different device
+with the same short ID, source changes, lost confirmation and missing
+readback. Host launch, creation without explicit replacement and
+refresh refused to complete pending images. The two ignored
+`desktop_editor_bundles` tests built real x86_64 and AArch64 bundles
+and verified their installation on new 512 MiB desktop images.
+Profile tests retained user changes and removals.
+
+**G · Both architectures.** On the 320 MiB graphical fixture, a
+wrong line, cancellation, a write-protected disk and a nonzero final
+byte each left the full target digest unchanged. Correct confirmation
+gave one verified result. An ordinary boot with a pending first
+sector alone, the guard still present with both GPTs, or a single
+remaining marker byte returned to recovery without a setup prompt
+or disk change. Booting an installed fresh disk with the VirtIO
+read-only flag initially exposed a writable mount and a failed commit.
+After the fix the mount reported `ReadOnly`, opening account storage
+was denied, no setup prompt appeared and the disk digest matched.
+The ordinary and recovery boot modules each had 36 paths. Checks
+of both archives, the four ESP files and installation media found
+no account payload or complete password hash in the boot images.
+
+**G · Accounts.** Stop at setup and boot the same state again.
+On both targets, console 1 created one administrator after confirmation.
+Provisioning preceded login. Returning to console 6 showed the
+graphical login form. `normal-firstboot` logged in both immediately
+and on the next boot. `normal-firstboot-cut` finished from the saved
+record without a new administrator. `normal-noaccounts` refused setup
+on an established installation. Focused host tests exercised competing
+setup attempts, interrupted file publication, missing files beside
+the save marker and 0, 1, 256 and 257 byte passwords at both entry
+points. Only lengths 1 through 256 are allowed.
+
+**X · Focused 6M-6.** The administrator created the ordinary
+`shelltest` user on console 1 and set its password. The
+[fixture](../../../crates/sumi-kurafs-serve/examples/recovery_actions/journey.rs)
+saved two editions of a private document, retained the earlier one
+in a snapshot and damaged the default system configuration on a copy.
+After administrator inspection, owner-approved export produced one
+verified FAT32 file and left the primary digest unchanged. Preserving
+reinstall armed the replacement. The trial login read `later edition`
+and wrote `kept`. The following stopped-image checks passed.
+
+| Architecture | Exported | Armed | Consumed after login | Kept |
+| --- | --- | --- | --- | --- |
+| x86_64 | 21 | 22 | 26 | 26 |
+| AArch64 | 19 | 20 | 24 | 24 |
+
+Numbers are pool commits for this run. Keep changed the selected
+system in the installation record without another pool commit.
+Each comparison checked the account files, expected login history,
+home ownership, volume identities, provisioning boundary, snapshot,
+application marker, Edit files and exported content. The next ordinary
+boot accepted the second user's login without a trial notice.
+This exercise covers a single matching build and deliberate fault.
+It does not qualify every cut, real hardware or an upgrade.
 
 ## Evidence still owed
 

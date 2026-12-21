@@ -22,8 +22,10 @@
 //!   handles `tty`, `fd:0`–`fd:2` and `tty:job` (the console's, moved: `rescued` keeps no copy),
 //!   `job` (a duplicate with `JOB_RIGHTS`) and `ns` (a view derived from `rescued`'s,
 //!   [`rescued::view`]), acting as `rescued` (the rescue identity: it holds no authority to
-//!   start anything as another), with no log handle. When the program ends, however
-//!   it ends, the session's job is killed and the console hangs up.
+//!   start anything as another), with no log handle. The menu on console 1 can also
+//!   receive `blank-install` when there is no pool. It is a single service connection.
+//!   A shell never inherits it. When the program ends, however it ends, the
+//!   session's job is killed and the console hangs up.
 //! - **The hand-off**: what comes on `rescue` is folded into what is known
 //!   ([`rescued::handoff::Told`]); every banner on screen is shown again.
 //!
@@ -620,7 +622,23 @@ mod program {
             if matches!(program, Program::Menu(..)) && c.n == 1 && self.control.is_some() {
                 env.push(("SUMI_RESCUE_CONTROL", "1".into()));
             }
-            let spawned = Command::new(path)
+            let mut command = Command::new(path);
+            // A blank disk has no tree to inherit. Open just the
+            // installer service directly in our view. Never pass a
+            // directory, a raw device, or a connection to a shell.
+            if session::offer_install(program, c.n, self.control.is_some()) {
+                use sumi_proto::kura::rescue::blank;
+                let route = format!("{}/sys/{}", sumi_config::RESCUE_POOL, blank::NODE);
+                if let Ok((h, kind)) = ns::open_mode(self.view, &route, 0, 0, deadline_after(NS_NS))
+                {
+                    if kind == kind::SERVICE {
+                        command.handle(blank::HANDLE, owned(h));
+                    } else {
+                        close(&[h]);
+                    }
+                }
+            }
+            let spawned = command
                 .args(args)
                 .env_clear()
                 .envs(env)

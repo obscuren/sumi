@@ -80,7 +80,7 @@ impl Cause {
             Cause::Asked => "You requested recovery when Sumi started.",
             Cause::NoDevice => "No storage disk was found.",
             Cause::Unreadable => "A storage disk was found, but it cannot be read.",
-            Cause::Blank => "The storage disk is empty: it has no partitions.",
+            Cause::Blank => "Sumi found no partition table. The disk may still contain data.",
             Cause::BadPartitionTable => "The disk's partition table is damaged.",
             Cause::NoPartition => "The disk has no Sumi storage partition.",
             Cause::NoLabel => {

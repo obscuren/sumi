@@ -211,7 +211,7 @@ normal setup. Revisit recovery codes only with disk encryption.
 The [focused S02 results](2026-12-21-sumi-kura-stage7-qualification.md#s02-development-checks)
 cover both architectures. See the [KuraFS documentation](../../subsystems/kurafs/README.md)
 for the seven recovery guides. They cover the implemented development
-scope through 7E. Full qualification remains open until 7H.
+scope through 7F. Full qualification remains open until 7H.
 
 - [x] **Launch (D04, D12, D21).** In `xtask/src/{main,arm_boot,image,user,kura}.rs`,
   separate recovery attachment from ordinary refresh. Test a disk with a
@@ -368,32 +368,40 @@ interruption checks. Full qualification remains open.
 
 ## 7F · Blank installation and setup
 
-- [ ] **6M-5 (D18, D33).** Prove the whole disk blank before writing.
+- [x] **6M-5 (D18, D33).** Prove the whole disk blank before writing.
   Reject used, partitioned, protected, uncertain and unreadable targets.
   Test wrong typed identifiers, cancellation and a change of target.
   Show that interruptions block startup, setup and host refresh until
   publication. Never restart automatically or infer blankness from a
   missing account or partition. Defer existing-disk erase, mixed-use
   layouts and standalone formatting to the dedicated installer.
-- [ ] **New images (D13, D16).** Separate account provisioning from
+- [x] **New images (D13, D16).** Separate account provisioning from
   application installation in `xtask/src/{kura,image,arm_boot}.rs`.
   Cover new persistent, explicit development, scripted, disposable,
   console-only and existing images. Verify Edit on both desktop targets,
   including a first-boot disk, and preserve previous edits and removals.
   Run the targeted ignored `desktop_editor_bundles` check when authorized
   within its actual build cost.
-- [ ] **First administrator (D14).** Test the current byte limits in
+- [x] **First administrator (D14).** Test the current byte limits in
   `sumi-accounts`, `accountd`, `logind` and `passwd`. Reboot before and
   after durable account creation and provisioning completion.
   Check a concurrent setup attempt, missing established accounts and a
   read-only fresh pool. Inspect the final ESP and boot module for secrets.
-- [ ] **6M-6.** Drive install, provision, create another user, damage,
+- [x] **6M-6.** Drive install, provision, create another user, damage,
   inspect, export, reinstall, log in and compare. Test refusal of used
   media independently. Compose the long journey for the held runner.
 
 Hand off after focused S07–S09, R05 and R06 cases. A cut never implies
 consent or creates an extra administrator. Leave full journey evidence
 pending for 7H.
+
+**Development handoff.** The [7F results](2026-12-21-sumi-kura-stage7-qualification.md#stage-7f-blank-installation-and-setup)
+cover both desktop architectures, physical write protection reported
+by the guest device, and a focused journey through Keep and the next
+login. A launch serial and a second whole-disk read bind the chosen
+disk. The publication guard and withheld GPT headers protect an
+interrupted installation. Repeat the [journey](../../engineering/kurafs/independent-recovery.md)
+on the held runner under 7H. Existing-disk erase stays deferred.
 
 ## 7G · Pressure, alerts and cleanup
 

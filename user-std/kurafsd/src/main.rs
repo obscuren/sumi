@@ -20,8 +20,8 @@
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0` (each try's reply
 //!    waited for until then and no longer: `blk::BLK0_REPLY_FLOOR_NS`, unchanged by 6K-1b),
-//!    opens it with `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
-//!    its last commit (read-only with the test argument `mount_read_only`): `pool on blk0 at
+//!    opens it exclusively, finds the Kura partition and opens the last commit. Hardware
+//!    write protection or `mount_read_only` forces a read-only open. It logs `pool on blk0 at
 //!    commit {n}`. A read-write start first runs the purge guard replay (`purge::resume`).
 //!    A sound pool that refuses writable admission (`OpenError::ReadOnly`: its quarantine
 //!    ledger is full or its generation exhausted, or the excluded ranges leave no room for the
@@ -157,11 +157,14 @@
 //! purge guard replay, no purge resume, no repair, no maintenance and no commit; a guard that
 //! is not clear keeps the pool closed (`Stopped(ActiveGuard)`). It makes no home, reads no
 //! policy, keeps no versions and raises no alert. Its supervisor may publish only the tree's
-//! nodes and `storage` (no `admin`, no `control`); every connection is confined read-only, so
-//! every change answers `ACCESS_DENIED`, and a storage connection opens no volume. On a storage
+//! nodes and `storage` (no `admin`, no `control`). Every tree connection refuses file
+//! changes with `ACCESS_DENIED`. A storage connection opens no volume. On a storage
 //! connection `StartupState` answers the class and `kura::rescue::GetStatus` the rescue status
-//! (class, pool UUID and commit, mounted read-only). Without a pool it serves as the stopped
-//! state does, with the status. `STOP` exits 0 at once. `init` starts it from the rescue stage
+//! (class, pool UUID and commit, mounted read-only). A confirmed change to an installed
+//! system retires the mount before exclusive access. Without a pool, only the `Blank`
+//! report can expose the separate installer service to the local menu. That report
+//! grants no write permission. See `rescue/blank.rs` for target proof and publication.
+//! `init` starts the service from the rescue stage
 //! (6J-5, `/boot/etc/rescue.conf`: a service entry of its own with `args = rescue`). Its start
 //! answers `Pending` too (item 0).
 //!

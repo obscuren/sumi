@@ -18,6 +18,7 @@ mod system;
 enum Case {
     NormalNoPool,
     GraphicalNoPool,
+    GraphicalInstall,
     NoAccounts,
     BadSystem(Ramdisk),
     LateDrain(Ramdisk),
@@ -35,6 +36,7 @@ enum Case {
 const CASES: &[(&str, Case)] = &[
     ("normal-nopool", Case::NormalNoPool),
     ("graphical-nopool", Case::GraphicalNoPool),
+    ("graphical-install", Case::GraphicalInstall),
     ("normal-noaccounts", Case::NoAccounts),
     ("normal-badsystem", Case::BadSystem(Ramdisk::Normal)),
     ("graphical-badsystem", Case::BadSystem(Ramdisk::Graphical)),
@@ -71,7 +73,7 @@ fn select(args: &[String]) -> Result<(&'static str, Case), String> {
 impl Case {
     fn ramdisk(self) -> Ramdisk {
         match self {
-            Self::GraphicalNoPool => Ramdisk::Graphical,
+            Self::GraphicalNoPool | Self::GraphicalInstall => Ramdisk::Graphical,
             Self::LoginPersist => Ramdisk::Login,
             Self::Recovery(profile)
             | Self::Shift(profile)
@@ -91,6 +93,7 @@ impl Case {
         match self {
             Self::NormalNoPool => crate::no_pool_boot_check(place, image, ""),
             Self::GraphicalNoPool => crate::no_pool_boot_check(place, image, GRAPHICAL_CMDLINE),
+            Self::GraphicalInstall => graphical_install(place, image),
             Self::NoAccounts => crate::no_accounts_boot_check(place, image),
             Self::BadSystem(profile) => system::check(place, image, profile, system::Drain::Clean),
             Self::LateDrain(profile) => system::check(place, image, profile, system::Drain::Late),
@@ -105,6 +108,81 @@ impl Case {
             }
         }
     }
+}
+
+/// S07/S09. Retain the credential-free ordinary and recovery boot modules,
+/// their exact read-only payload and an empty disposable target. This boot
+/// proves discovery only. It never submits confirmation or continues an
+/// interrupted installation. A stopped guest must have left the entire
+/// target zero, including the partition table and any installer guard.
+fn graphical_install(place: &Place, image: &image::Image) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const SIZE: u64 = 320 << 20;
+    let path = place.root.join(&place.files.disk);
+    let kit = path
+        .parent()
+        .ok_or("missing installation fixture directory")?;
+    let media = image.install_media(kit, Ramdisk::Graphical)?;
+    image::assemble(place.root, image, GRAPHICAL_CMDLINE, None, &place.files)?;
+    // No disk was ever prepared at this path, even briefly. In particular
+    // do not truncate a local pool to simulate an unused installation disk.
+    fs::File::options()
+        .create_new(true)
+        .mode(0o600)
+        .write(true)
+        .open(&path)
+        .and_then(|f| f.set_len(SIZE))
+        .map_err(|e| format!("cannot prepare {}: {e}", path.display()))?;
+    let (_lock, selected) = RunMode::InstallMedia.attach(image.guest, &path, image.sys())?;
+    let mut cmd = qemu::recovery_check(place.root, &place.files, None);
+    qemu::attach_run_disks(&mut cmd, image.guest, selected, Some(&media))?;
+
+    let steps = [
+        Step::Expect {
+            tag: "init",
+            text: "boot: explicit recovery",
+        },
+        Step::Expect {
+            tag: "init",
+            text: "boot: rescue (Asked)",
+        },
+        Step::Seen {
+            tag: "devd",
+            text: "virtio-blk1 → /dev/blk1",
+        },
+        Step::Seen {
+            tag: "kurafsd",
+            text: "rescue admission: no source writes or flushes attempted",
+        },
+        Step::Seen {
+            tag: "init",
+            text: "boot: rescue storage Blank",
+        },
+        crate::RECOVERY_CONSOLE_ATTACHED,
+        crate::RESCUED_TOLD,
+    ];
+    let mut fail = crate::normal_nopool_fail_on();
+    fail.extend([
+        ("init", "boot: normal storage"),
+        ("init", "boot: Shift"),
+        ("kurafsd", "serving /sys"),
+        ("kurafsd", "rescue: no export disk"),
+    ]);
+    let result = qemu::run_until(
+        cmd,
+        &steps,
+        &fail,
+        false,
+        crate::rescue_timeout(&steps),
+        None,
+        &place.console,
+    );
+    if fs::metadata(&path).map_err(|e| e.to_string())?.len() != SIZE
+        || !crate::kura::all_zero(&path)?
+    {
+        return Err("installation discovery changed the target".into());
+    }
+    result
 }
 
 /// Leave the fixture disk in place as a decoy. The ordinary first stage
@@ -352,15 +430,24 @@ pub(super) fn run(root: &Path, guest: Guest, args: &[String]) -> Result<(), Stri
         boot_parent(guest)
     );
     let _lock = guest_test_lock(root, guest)?;
-    // The test builder selects root-only or fixture accounts on both guests.
-    // K-R6 keeps the seed on the disposable disk and out of the boot module.
-    let mut image = image::test_image(root, guest, case.ramdisk())?;
+    // The install fixture uses a real desktop, with no prepared system
+    // disk and no host credentials. Keep all other test builds minimal.
+    let install = case == Case::GraphicalInstall;
+    let mut image = if install {
+        image::installation_fixture(root, guest, &root.join(boot_parent(guest)).join(&dir))?
+    } else {
+        image::test_image(root, guest, case.ramdisk())?
+    };
     if matches!(case, Case::Recovery(_) | Case::Missing) {
         image.request_recovery()?;
     }
     let place = Place {
         root,
-        files: boot_files(root, &dir, &image)?,
+        files: if install {
+            crate::boot_paths(root, &dir, guest)?
+        } else {
+            boot_files(root, &dir, &image)?
+        },
         console: Console::live(),
     };
     // Keep an exact second-disk fixture alongside this build for S08.
@@ -408,6 +495,11 @@ mod tests {
     fn selects_one_script_and_its_test_image_on_each_guest() {
         let expected = [
             ("normal-nopool", Case::NormalNoPool, Ramdisk::Normal),
+            (
+                "graphical-install",
+                Case::GraphicalInstall,
+                Ramdisk::Graphical,
+            ),
             (
                 "graphical-nopool",
                 Case::GraphicalNoPool,

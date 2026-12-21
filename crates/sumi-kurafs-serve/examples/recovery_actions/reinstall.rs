@@ -3,6 +3,9 @@
 //! disk.img for the independent original account and system records.
 //! An injected failure produces a different image, failed.img.
 
+#[path = "journey.rs"]
+mod journey;
+
 use super::*;
 
 const HOME: &str = "home/shelltest";
@@ -30,7 +33,7 @@ fn damage(p: &mut Image, vol: VolId) {
     p.commit(NOW).unwrap();
 }
 
-pub(super) fn seed(mut p: Image, broken: bool) {
+pub(super) fn seed(mut p: Image, state: &str) {
     let home = volume(&mut p, HOME);
     let st = p.stat(home, ROOT_OBJ).unwrap();
     let note = p
@@ -54,9 +57,10 @@ pub(super) fn seed(mut p: Image, broken: bool) {
         .unwrap();
     write_file(&mut p, apps, marker, b"installed separately");
     let accounts = volume(&mut p, "service/accountd");
-    if p.lookup(accounts, ROOT_OBJ, b"last-login")
-        .unwrap()
-        .is_none()
+    if state != "journey"
+        && p.lookup(accounts, ROOT_OBJ, b"last-login")
+            .unwrap()
+            .is_none()
     {
         let log = p
             .create(
@@ -90,7 +94,7 @@ pub(super) fn seed(mut p: Image, broken: bool) {
     .unwrap();
     write_file(&mut p, home, note, LIVE);
     p.commit(NOW + 1).unwrap();
-    if broken {
+    if matches!(state, "broken" | "journey") {
         let v = volume(&mut p, "sys");
         damage(&mut p, v);
     }
@@ -98,12 +102,36 @@ pub(super) fn seed(mut p: Image, broken: bool) {
     assert_eq!(record.trial, TrialState::None);
     save("boundary", &record.provisioned.unwrap().to_le_bytes());
     save("source.img", p.into_disk().into_inner().image());
-    check("original", None);
+    verify("original", None, state == "journey");
+    if state == "journey" {
+        save("fat.img", &fat::mkfs::image(fat::SMALL, 1));
+    }
 }
 
 /// Verify original identities and contents without trusting the menu's
 /// success message. Only the trial UUID can become the new default.
 pub(super) fn check(state: &str, trial_write: Option<&str>) {
+    verify(state, trial_write, false);
+}
+
+/// Check the stopped primary and FAT export after each guest transition.
+/// See [`journey`] for the two synthetic users and the expected login.
+pub(super) fn check_journey(state: &str) {
+    let state = match state {
+        "exported" => "original",
+        "armed" | "consumed" | "keep" => state,
+        _ => panic!("expected exported, armed, consumed or keep"),
+    };
+    let r = fat::check(&fat::MemDevice::new(read("fat.img").unwrap()));
+    r.assert_clean();
+    assert_eq!(r.file("/before-reinstall").unwrap(), LIVE);
+    verify(state, None, true);
+    println!(
+        "Verified the private FAT copy, home bindings, installed Edit and system configuration."
+    );
+}
+
+fn verify(state: &str, trial_write: Option<&str>, journey: bool) {
     let mut p = open("source.img", Mode::ReadOnly);
     let mut original = open("disk.img", Mode::ReadOnly);
     let before = original.install_record().unwrap();
@@ -131,6 +159,11 @@ pub(super) fn check(state: &str, trial_write: Option<&str>) {
                         == contents(&mut original, volume.id, field.as_bytes()),
                     "changed {field}"
                 );
+            }
+            // The installed guest has a real administrator login before
+            // the trial. Its history and home checks run together below.
+            if journey {
+                continue;
             }
             // A real console login intentionally changes this service file.
             // Accept exactly the session exercised by the live-write case.
@@ -191,6 +224,9 @@ pub(super) fn check(state: &str, trial_write: Option<&str>) {
     }
     if state != "keep" {
         assert_eq!(record.default_system, before.default_system);
+    }
+    if journey {
+        journey::check(&mut original, &mut p, state, staged.first().map(|v| v.id));
     }
     let commit = p.last_commit();
 

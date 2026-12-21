@@ -346,3 +346,104 @@ fn stop_on_an_uncertain_result_and_never_repeat_apply() {
     );
     assert!(matches!(denied, Update::Done(lines) if lines[0].contains("locked")));
 }
+
+/// The unmounted installer shares the foreground review and input
+/// controls with mounted changes. It never uses an administrator proof.
+mod blank {
+    use super::{Ui, YES, set_txid};
+    use crate::{
+        Update,
+        blank::{self, Connection},
+    };
+    use sumi_proto::{
+        Status, UNAVAILABLE,
+        kura::rescue::blank::{Ask, Reply},
+    };
+
+    struct Service {
+        requests: Vec<Ask>,
+        final_answer: Option<Reply>,
+        stale: bool,
+    }
+
+    impl Connection for Service {
+        fn exchange(&mut self, request: &mut [u8], reply: &mut [u8]) -> Result<usize, Status> {
+            self.requests.push(Ask::decode(request)?);
+            let tx = self.requests.len() as u32;
+            set_txid(request, tx)?;
+            let n = match self.requests.last().unwrap() {
+                Ask::Review => Reply::Review {
+                    ticket: [7; 16],
+                    serial: 0xABCD123456789012,
+                    text: "Check the entire disk.".into(),
+                },
+                Ask::Cancel => Reply::Refused("Cancelled".into()),
+                Ask::Apply { .. } => self.final_answer.take().ok_or(UNAVAILABLE)?,
+            }
+            .encode(reply)?;
+            set_txid(reply, if self.stale && tx == 2 { 1 } else { tx })?;
+            Ok(n)
+        }
+    }
+
+    fn play(keys: &str, final_answer: Option<Reply>, stale: bool) -> (Update, Vec<Ask>) {
+        let mut service = Service {
+            requests: Vec::new(),
+            final_answer,
+            stale,
+        };
+        let mut ui = Ui {
+            size: (80, 30),
+            input: keys.bytes().collect(),
+            shown: Vec::new(),
+        };
+        let result = blank::run(&mut ui, Some(&mut service));
+        (result, service.requests)
+    }
+
+    #[test]
+    fn both_defaults_cancel_and_an_inexact_line_cannot_apply() {
+        let (result, sent) = play("\r", None, false);
+        assert!(matches!(result, Update::Done(_)));
+        assert!(sent.is_empty());
+        for line in [
+            "",
+            "\r",
+            "INSTALL ABCD-1235\r",
+            "install ABCD-1234\r",
+            "INSTALL ABCD-1234x\r",
+        ] {
+            let keys = if line.is_empty() {
+                format!("{YES}\r")
+            } else {
+                format!("{YES}{YES}{line}")
+            };
+            let (result, sent) = play(&keys, None, false);
+            assert!(matches!(result, Update::Done(_)));
+            assert_eq!(sent, [Ask::Review, Ask::Cancel]);
+        }
+    }
+
+    #[test]
+    fn apply_is_sent_once_and_only_its_own_receipt_counts() {
+        let verified = Some(Reply::Verified("Installed".into()));
+        for (answer, stale) in [(None, false), (verified.clone(), true), (verified, false)] {
+            let success = answer.is_some() && !stale;
+            let (result, sent) = play(&format!("{YES}{YES}INSTALL ABCD-1234\r"), answer, stale);
+            let Update::Retired(lines) = result else {
+                panic!("the old view must be retired")
+            };
+            assert_eq!(lines.join(" ").contains("Installed"), success);
+            assert_eq!(
+                sent,
+                [
+                    Ask::Review,
+                    Ask::Apply {
+                        ticket: [7; 16],
+                        typed: "INSTALL ABCD-1234".into()
+                    }
+                ]
+            );
+        }
+    }
+}

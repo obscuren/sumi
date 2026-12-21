@@ -247,10 +247,10 @@ fn the_ticket_is_not_permission_and_does_not_follow_the_user_or_handle() {
 
 // No reader can survive into the write phase. An outstanding borrow
 // stops the next open, even if the request has already authenticated.
-struct Media {
-    disk: Rc<RefCell<SimDisk>>,
-    active: Rc<Cell<bool>>,
-    writer: bool,
+pub(in crate::rescue) struct Media {
+    pub(in crate::rescue) disk: Rc<RefCell<SimDisk>>,
+    pub(in crate::rescue) active: Rc<Cell<bool>>,
+    pub(in crate::rescue) writer: bool,
 }
 impl Drop for Media {
     fn drop(&mut self) {
@@ -398,14 +398,14 @@ fn loss_before_the_first_write_refuses_and_loss_after_publication_stays_uncertai
     }
 }
 
-mod reinstall {
+pub(in crate::rescue) mod reinstall {
     use super::*;
     use crate::export::{INSPECT_FLAGS, tests as bay};
     use sumi_install::{Arch, Entry, Identity, Manifest, Pin};
 
     /// A valid pool can contain an impostor. Even freshly checksummed
     /// media must match the boot pin and every pinned file digest.
-    fn medium(bad_file: bool) -> (bay::Bay, Pin) {
+    pub(in crate::rescue) fn medium(bad_file: bool) -> (bay::Bay, Pin) {
         let options = FormatOptions {
             pool_uuid: [120; 16],
             device_uuid: [121; 16],

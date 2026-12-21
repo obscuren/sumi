@@ -295,7 +295,11 @@ fn handle(
 /// storage connection, every other request `IO`; its supervisor's publish opens accepted, so
 /// nothing hangs), from the server the start answered on (`early`).
 pub fn serve_no_pool(log: Handle, early: Early, report: StorageReport) -> ExitCode {
-    serve_plain(log, early, &mut conn::NoPool(Unmounted::new(report)))
+    serve_plain(
+        log,
+        early,
+        &mut conn::NoPool(Unmounted::new(report), Default::default()),
+    )
 }
 
 /// Rescue mode (6J-4b; `rescue.rs`): the pool opened read-only with nothing replayed
@@ -340,7 +344,11 @@ pub fn serve_rescue(log: Handle, early: Early, verifier: Option<Handle>) -> Exit
             if let Some(peer) = verifier {
                 let _ = sumi_rt::handle_close(peer);
             }
-            serve_plain(log, early, &mut conn::NoPool(Unmounted::rescue(report)))
+            serve_plain(
+                log,
+                early,
+                &mut conn::NoPool(Unmounted::rescue(report), Default::default()),
+            )
         }
     }
 }
@@ -355,7 +363,23 @@ trait Clocked {
     fn tick(&mut self, _now_ns: u64, _server: &mut Server, _log: Handle) {}
 }
 
-impl Clocked for conn::NoPool {}
+impl Clocked for conn::NoPool {
+    fn deadline(&self) -> Option<u64> {
+        self.1.deadline()
+    }
+    fn tick(&mut self, now_ns: u64, server: &mut Server, log: Handle) {
+        if let Some((conn, bytes)) = self.1.dispatch(now_ns, |id| server.peer_open(id), log) {
+            server.send_reply(
+                conn,
+                Reply {
+                    bytes,
+                    handles: Vec::new(),
+                },
+                self,
+            );
+        }
+    }
+}
 
 impl Clocked for conn::Rescue {
     fn deadline(&self) -> Option<u64> {

@@ -14,9 +14,9 @@
 //! Its command line is `sumi-args`' (plan 7e Task 6: moved into the tools, with `--help` and a
 //! completion file).
 //!
-//! Exit codes: 0 changed; 1 the two new passwords differ, or the input ended; 2 a bad command
-//! line, or refused or cancelled; 3 something failed (on the Mac, which has no accounts to
-//! change, always).
+//! Exit status 0 means changed. Status 1 reports an input failure, a
+//! replacement outside 1–256 bytes or a mismatch. Status 2 reports a bad
+//! command line, refusal or cancellation. Other failures return 3.
 
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 
@@ -43,11 +43,11 @@ mod sumi {
 /// The accounts, through `/svc/accounts` and `privd`.
 #[cfg(target_os = "sumi")]
 mod sumi {
-    use std::io::{Stdin, Write};
+    use std::io::Stdin;
     use std::os::sumi::terminal::{self, Terminal};
     use std::process::ExitCode;
 
-    use sumi_accounts::{PASSWORD_MAX, PasswordLine, Zeroizing, read_password_line};
+    use sumi_accounts::Zeroizing;
     use sumi_proto::accounts::{ChangeOwn, SetPassword};
     use sumi_proto::header::Header;
     use sumi_proto::privilege::ACCOUNTS_CHANGE;
@@ -129,38 +129,6 @@ mod sumi {
         }
     }
 
-    /// Prints `prompt` and reads a line (without its end), cleared when dropped: `None` if the
-    /// input ended, failed, or the line is longer than a password may be.
-    fn read_secret(input: &mut Input, prompt: &str) -> Option<Zeroizing<Vec<u8>>> {
-        print!("{prompt}");
-        let _ = std::io::stdout().flush();
-        // One buffer of the longest password and its line end, never grown: a growing one would
-        // free earlier copies unzeroed (task 5 review M11, final re-review N5). Read past
-        // `std`'s stdin buffer, which would keep a copy (final review M2).
-        let read = read_password_line(input);
-        // The newline was not echoed.
-        println!();
-        match read {
-            Ok(PasswordLine::Line(line)) => Some(line),
-            Ok(PasswordLine::TooLong) => {
-                eprintln!("passwd: a password is at most {PASSWORD_MAX} bytes");
-                None
-            }
-            Ok(PasswordLine::End) | Err(_) => None,
-        }
-    }
-
-    /// The new password, typed twice the same (with echo off: the caller holds a [`NoEcho`]).
-    fn new_password(input: &mut Input) -> Result<Zeroizing<Vec<u8>>, ExitCode> {
-        let first = read_secret(input, "New password: ").ok_or(ExitCode::from(1))?;
-        let again = read_secret(input, "New password again: ").ok_or(ExitCode::from(1))?;
-        if *first != *again {
-            eprintln!("passwd: the two differ; nothing changed");
-            return Err(ExitCode::from(1));
-        }
-        Ok(first)
-    }
-
     fn failed(what: &str, status: Status) -> ExitCode {
         if status == CANCELLED {
             eprintln!("passwd: {what}: cancelled");
@@ -179,10 +147,10 @@ mod sumi {
             Ok(q) => q,
             Err(code) => return code,
         };
-        let Some(old) = read_secret(input, "Current password: ") else {
+        let Some(old) = input.read_secret("Current password: ") else {
             return ExitCode::from(1);
         };
-        let new = match new_password(input) {
+        let new = match input.new_password() {
             Ok(n) => n,
             Err(code) => return code,
         };
@@ -225,7 +193,7 @@ mod sumi {
                 return failed(user, s);
             }
         };
-        let new = match new_password(input) {
+        let new = match input.new_password() {
             Ok(n) => n,
             Err(code) => {
                 let _ = handle_close(admin);

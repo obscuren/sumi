@@ -6,8 +6,33 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
+verified_at: "a654380031f653580d98020665b056c9693c3044"
 sources:
+  - user-std/dispd/src/adminbox.rs
+  - crates/sumi-rescue/src/confirm/tests.rs
+  - user-std/kurafsd/src/report/tests.rs
+  - user-std/kurafsd/src/mount.rs
+  - user-std/kurafsd/src/blk.rs
+  - crates/sumi-kurafs-serve/examples/recovery_actions/journey.rs
+  - crates/sumi-kurafs/src/gpt.rs
+  - crates/sumi-kurafs/src/pool/recovery/blank.rs
+  - crates/sumi-kurafs/src/pool/recovery/blank/tests.rs
+  - crates/sumi-accounts/src/tests.rs
+  - crates/sumi-proto/src/kura/rescue/blank.rs
+  - user-std/kurafsd/src/rescue/blank.rs
+  - user-std/kurafsd/src/rescue/blank/tests.rs
+  - user-std/rescue/src/blank.rs
+  - user-std/rescue/src/tests.rs
+  - user-std/rescued/src/session.rs
+  - user-std/accountd/src/setup.rs
+  - user-std/accountd/src/store.rs
+  - user-std/dispd/src/state/tests/login.rs
+  - user-std/logind/src/setup/tests.rs
+  - user-std/tools/src/secret.rs
+  - xtask/src/main.rs
+  - xtask/src/kura/attach_tests.rs
+  - xtask/src/kura/recipe_tests.rs
+  - xtask/src/kura/refresh_tests.rs
   - crates/sumi-kurafs-serve/examples/recovery_actions/reinstall.rs
   - xtask/src/install.rs
   - xtask/src/qemu.rs
@@ -66,8 +91,8 @@ access to a previous administrator or changing the source disk?
 Use the [7B development record](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#s02-development-checks)
 for the scope of each run. These instructions cover focused S01 and
 S02 checks on the development Mac, the host portion of the Stage 7C
-export checks, Stage 7D source actions and Stage 7E preserving reinstall.
-Full campaigns remain held.
+export checks, Stage 7D source actions, Stage 7E preserving reinstall
+and Stage 7F installation and setup. Full campaigns remain held.
 
 ## Controls and verdict
 
@@ -78,8 +103,8 @@ used the working changes over
 rustc 1.98.1 and QEMU 11.1.4. Use TCG, four virtual CPUs, 512 MiB of
 RAM, the supplied firmware and VirtIO storage. For interactive checks
 use the graphical test profile, a VirtIO display and no network.
-Start each case with a fresh 128 MiB disposable boot image. Never
-attach a run disk or supply owner credentials.
+Unless specified otherwise start each case with a fresh 128 MiB
+disposable boot image. Never attach a run disk or supply owner credentials.
 
 Record the revision, local changes including untracked sources, guest
 architecture and SHA-256 digests of the kernel, boot module and prepared
@@ -341,6 +366,126 @@ boots. Check [the observed results](../../superpowers/plans/2026-12-21-sumi-kura
 before retiring fixtures. These tests cover selection and startup
 failures within one build. They do not measure media removal or a
 cross-version upgrade.
+
+## Verify blank installation and first boot
+
+**Never use a run disk.** Use the Stage 7F changes over
+`a654380031f653580d98020665b056c9693c3044`. Record the exact tree,
+host and tool versions as [above](#controls-and-verdict). Keep the
+kernel, firmware, boot modules and `install.img` from the same build.
+Measure disk sizes in bytes and compare SHA-256 digests with QEMU
+stopped. Require no writes through review, an unchanged installation
+disk and no usable partial installation. Require exactly one initial
+administrator after setup. Fail on setup after account loss or on a
+second creation after a durable save.
+
+### Interrupt the writer on the host
+
+Run the following from the worktree root with isolated Cargo output.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs --lib -- gpt pool::recovery:: --nocapture
+cargo test --locked --offline -p xtask -- a_prepared_unpublished_installation run_desktop_installs_edit_once
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p kurafsd --bin kurafsd -- protected_device_cannot_admit_setup_or_a_blank_install
+```
+
+The [cut test](../../../crates/sumi-kurafs/src/pool/recovery/blank/tests.rs)
+uses a 48 MiB simulated disk and seed `0x7f`. For each write or flush
+prefix it samples one power loss. Require a wholly blank image,
+a blocked image that fails a second review, or byte equality with the
+complete image. The [launcher check](../../../xtask/src/kura/refresh_tests.rs)
+also tests a single remaining marker byte with valid partition tables.
+Both launcher configurations must leave these images unchanged.
+The `kurafsd` test supplies a protected block device. Expect a
+read-only mount mode and refusal of blank installation.
+
+**Observed on the development Mac.** With rustc 1.98.1 targeting
+`aarch64-apple-darwin`, the engine test sampled 196 cuts. One left
+the disk blank, 193 blocked discovery and two matched the published
+disk. Publication can reach disk before the final flush returns.
+These samples do not cover every write order or physical device.
+
+Check the [image recipes](../../../xtask/src/kura/recipe_tests.rs)
+with synthetic accounts. Require setup without reading local users,
+explicit seeding only on request for a persistent image, and no
+restoration of a modified or missing Edit file on refresh. The
+separate `cargo test --locked --offline -p xtask desktop_editor_bundles -- --ignored`
+check builds the real bundles with both guest toolchains. Record it
+separately. Check 0, 1, 256 and 257 **bytes** with the
+[setup](../../../user-std/logind/src/setup/tests.rs) and
+[password change](../../../user-std/tools/src/secret.rs) tests. Only
+the 1-byte and 256-byte cases pass. The [account store tests](../../../user-std/accountd/src/store.rs)
+interrupt each rename and restart twice. Check that a damaged marked
+save still blocks setup after the second restart.
+
+### Start a disposable guest
+
+```sh
+cargo build --locked --offline -p sumi-kurafs-serve --example recovery_actions
+cargo xtask kura-boot graphical-install --arch x86_64
+cargo xtask kura-boot normal-firstboot --arch x86_64
+cargo xtask kura-boot normal-firstboot-cut --arch x86_64
+```
+
+Repeat with `--arch aarch64`. The two console cases cover new setup
+and completion from an already saved record. `graphical-install`
+checks discovery only. Require a byte-zero 320 MiB `disk.img` at exit.
+In that kit inspect both `esp/boot/sumi.initrd` (recovery) and
+`boot/sumi.initrd` (ordinary) and the remaining ESP files. Apply
+[the builder's checks](../../../xtask/src/image.rs) for account files,
+private paths and complete password hashes. Record only the verdict.
+
+For each interactive case, copy the graphical kit to a fresh private
+directory. Follow [the manual boot controls](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#public-browsing-in-the-guest).
+Use the recovery ESP, attach `install.img` read-only at slot 8 and
+attach `disk.img` as disk 0 at slot 3 on x86_64 or slot 2 on AArch64.
+Give disk 0 a new `serial=` value of 16 uppercase hex digits encoding
+a nonzero number. Record that value with the image digest. For a
+normal boot use a separate copy of the ESP with the ordinary module
+at `boot/sumi.initrd` and disconnect the second disk.
+
+First cancel at review on an empty target. In separate copies try
+a wrong phrase and a nonzero byte at the very end of the disk.
+Reject any target change in all three cases. On a new copy complete
+[the console steps](../../administration/kurafs/independent-recovery.md#install-on-a-new-blank-disk)
+using this fixture. Check the full serial and size, require Verified
+and shut down. Start normally. Create a synthetic administrator on
+console 1. Never record the prompt input.
+
+### Follow the installed disk through a repair
+
+The following procedure composes the [journey fixture](../../../crates/sumi-kurafs-serve/examples/recovery_actions/journey.rs).
+It is a focused development check. Full qualification remains pending.
+
+1. Log in once as the administrator on console 1. Run `useradd shelltest`
+   and `passwd shelltest`. In the graphical profile watch for
+   **Administrator permission** and check the prefilled administrator
+   name. Use the private prompt on screen. Stop before the new user
+   logs in. Copy the stopped primary as `disk.img` into
+   a fresh private directory with the `recovery_actions` executable.
+2. Run `./recovery_actions prepare journey` there. Keep `disk.img`
+   and `boundary` as controls. The helper adds a private document,
+   a snapshot and a changed edition, then damages the old service
+   configuration on `source.img`. Use `source.img` as disk 0 from here
+   on. Keep `fat.img` through the last check.
+3. At each row below stop the VM before running the indicated command
+   in that directory. A failed assertion invalidates the run. Preserve
+   both images and logs before [resetting](#interpret-and-reset).
+
+| Guest operation | Independent host check |
+| --- | --- |
+| Start recovery with `fat.img` writable at slot 8. Inspect as the administrator and export the contents of the new user's home as `shelltest` to the FAT root. | `./recovery_actions journey exported` checks a clean destination and `/before-reinstall` containing `later edition`. The primary digest must still match the prepared image. |
+| Replace the second disk with read-only `install.img`. Confirm preserving reinstall as the administrator. | `./recovery_actions journey armed` requires the original default and repaired service configuration on the replacement only. |
+| Start normally. At the trial prompt log in as `shelltest` on console 1. Run `cat /home/shelltest/before-reinstall` and expect `later edition`. Run `echo kept > /home/shelltest/live` and exit. | `./recovery_actions journey consumed` checks the new file and both console logins. |
+| Start recovery and explicitly Keep as the administrator. | `./recovery_actions journey keep` checks that only this decision selects the replacement. |
+
+Every row also checks the FAT copy, account and home bindings, installed
+Edit, retained snapshot and provisioning boundary. Do not retry on a
+lost reply. Retain the stopped images for comparison.
+
+Finally, start a copy of the kept disk normally. Check that the trial
+notice is absent and that `shelltest` can sign in on console 1. Stop
+the guest and save the result with the four stopped-image checks.
 
 ## Interpret and reset
 

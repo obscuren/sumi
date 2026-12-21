@@ -6,8 +6,15 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
+verified_at: "a654380031f653580d98020665b056c9693c3044"
 sources:
+  - xtask/src/accounts.rs
+  - xtask/src/kura/recipe_tests.rs
+  - user-std/kurafsd/src/rescue/blank.rs
+  - user-std/rescue/src/blank.rs
+  - crates/sumi-kurafs/src/pool/recovery/blank.rs
+  - user-std/accountd/src/setup.rs
+  - user-std/accountd/src/store.rs
   - xtask/src/install.rs
   - xtask/src/image.rs
   - user-std/kurafsd/src/export.rs
@@ -75,7 +82,7 @@ Use the independent console when Sumi cannot start or you need to
 inspect a disk without refreshing its installed system. Recovery runs
 from the boot image and opens the KuraFS pool, the storage for the
 system and its users, read-only. This guide covers revision 6 pools
-on the Stage 7E development build of Sumi 0.1.0. To recover a single
+on the Stage 7F development build of Sumi 0.1.0. To recover a single
 file while the owner can sign in, use [item recovery](file-recovery.md).
 
 ## Establish which disk you will inspect
@@ -249,6 +256,60 @@ This one-off copy has no stored selector for later resume. The next
 normal attempt checks its own matching record. Earlier copies and
 interrupted staging files can take up space. Conflicts receive numbered names by
 default. Press **S** to skip them. Every attempt requires new approvals.
+
+## Install on a new blank disk
+
+**Stop if this guest has ever held files you want to keep.** Check
+both the path and the architecture before starting. This procedure
+writes one new Kura partition on the entire primary guest disk.
+For an existing installation, use
+[preserving reinstall](#reinstall-from-the-running-build) instead.
+For a development image ready for setup without running the installer,
+see [the desktop guide](../../desktop.md#start-a-session).
+
+1. Use a new worktree with no run image. The following example makes
+   an empty 512 MiB x86_64 guest disk and fails if the name exists. For
+   AArch64 substitute `run/aarch64` in both paths and `aarch64` in the
+   launch. The unencrypted disk will hold password hashes and private
+   files. Keep the worktree private. The example grants access only to
+   the host owner and stops before launch if creation fails.
+
+   ```sh
+   (
+     umask 077 &&
+     mkdir -p run &&
+     python3 -c 'with open("run/disk.img", "xb") as disk: disk.truncate(512 * 1024 * 1024)' &&
+     cargo xtask run --arch x86_64 --recovery --install-media
+   )
+   ```
+
+2. Record the path and full **ID** printed by xtask. It identifies
+   this attachment for this launch only. Keep both disks attached.
+   Stop other programs from using either image. The second disk
+   contains the matching installation files and is read-only.
+3. On console 1 choose **Install Sumi on a blank disk**, then
+   **Check both disks**. Review checks every byte of the target and
+   the installation files. A missing partition table alone proves
+   nothing. A single nonzero byte, an unreadable sector, a protected
+   target or missing identification prevents installation.
+4. Compare the **whole** ID with the host line, then check the size,
+   system build and proposed layout. Read to the end with **Space**.
+   Leave **Cancel** selected on any discrepancy. To proceed, select
+   **Continue to confirmation** and type the exact line displayed.
+   The short code uses the first eight digits of the disk ID and can
+   repeat. The review ticket expires after two minutes.
+5. Wait for **Verified**. Shut down and launch with `cargo xtask run
+   --arch x86_64` for this example. Follow
+   [first administrator setup](../../users/kurafs/independent-recovery.md#create-the-first-administrator).
+   A desktop installation includes Edit. Using `--console` for the
+   installation selects the smaller text profile.
+
+If the guest stops or the reply is lost, **do not type the confirmation
+again**. Keep the image, start recovery without media or host refresh,
+and inspect the result. A completed installation may already be ready
+for setup. A partial installation stays blocked. Use a separate new
+image if you need to start over. Never edit the partition table, clear
+the first sector or use an older launcher to force startup.
 
 ## Reinstall from the running build
 

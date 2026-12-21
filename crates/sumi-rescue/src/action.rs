@@ -45,6 +45,8 @@ pub enum Action {
     Shell,
     /// Look for disks again and report device state.
     Rescan,
+    /// Ask storage to verify a new whole disk and the matching medium.
+    InstallBlank,
     /// Format a disk (6M).
     Format,
     /// Erase the disk and install Sumi (6M).
@@ -76,7 +78,7 @@ pub const CONSOLE_ACCESS: &str = "Anyone at this console can read, without a pas
 
 impl Action {
     /// Every action, in menu order: by group, then as the contract lists them.
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 17] = [
         Action::Inspect,
         Action::Check,
         Action::Repair,
@@ -88,6 +90,7 @@ impl Action {
         Action::Provision,
         Action::Shell,
         Action::Rescan,
+        Action::InstallBlank,
         Action::Format,
         Action::EraseInstall,
         Action::History,
@@ -103,6 +106,7 @@ impl Action {
             Action::Trial | Action::Rewind | Action::Reinstall | Action::Provision => Group::System,
             Action::Shell
             | Action::Rescan
+            | Action::InstallBlank
             | Action::Format
             | Action::EraseInstall
             | Action::History => Group::Advanced,
@@ -123,6 +127,7 @@ impl Action {
             Action::Provision => "Create the first administrator",
             Action::Shell => "Recovery shell",
             Action::Rescan => "Look for disks again",
+            Action::InstallBlank => "Install Sumi on a blank disk",
             Action::Format => "Format a disk",
             Action::EraseInstall => "Erase and install",
             Action::History => "Diagnostic history",
@@ -154,6 +159,7 @@ impl Action {
                 | Action::Rewind
                 | Action::Reinstall
                 | Action::Provision
+                | Action::InstallBlank
                 | Action::Format
                 | Action::EraseInstall
         )
@@ -172,6 +178,7 @@ impl Action {
     pub(crate) fn verb(self) -> Option<&'static str> {
         match self {
             Action::Rewind => Some("REWIND"),
+            Action::InstallBlank => Some("INSTALL"),
             Action::Format => Some("FORMAT"),
             Action::EraseInstall => Some("ERASE"),
             _ => None,

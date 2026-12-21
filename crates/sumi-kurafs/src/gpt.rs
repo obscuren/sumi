@@ -4,6 +4,11 @@
 //! bytes from LBA 2, the backup entries and then the backup header at the disk's end. Both
 //! header CRCs and both entry-table CRCs are checked; [`find`] tries the primary pair and then
 //! the backup pair. Nothing read from a disk is trusted before it is checked.
+//!
+//! A KuraFS partition with GPT attribute bit 48 set and the NUL-terminated
+//! UTF-16LE name `Sumi Kura v1` requires the exact protective MBR produced by
+//! this writer. Stage 7F publishes that sector last. This guard applies to
+//! both copies and to every lookup, including host refresh and recovery.
 
 use crate::crc32::crc32;
 use crate::disk::{Disk, DiskError};
@@ -16,7 +21,9 @@ use alloc::vec::Vec;
 pub enum GptError {
     /// Nothing on the disk looks like a GPT.
     NoGpt,
-    /// There is a GPT, but neither copy is intact.
+    /// GPT validation or the installation publication check failed.
+    /// Both GPT copies can be intact while the protective MBR is still
+    /// marked pending or torn.
     Damaged,
     Disk(DiskError),
 }
@@ -182,6 +189,11 @@ pub fn recovery_partition(disk: &mut impl Disk) -> Result<RecoveryPartition, Gpt
     {
         return Err(GptError::Damaged);
     }
+    if guarded(&a) {
+        let mut mbr = [0; SECTOR];
+        disk.read(0, &mut mbr)?;
+        check_publication(&mbr, sectors)?;
+    }
     unique_kura(&a)
 }
 
@@ -247,11 +259,57 @@ fn load(disk: &mut impl Disk) -> Result<Table, GptError> {
     if !any {
         return Err(GptError::NoGpt);
     }
-    match read_table_at(disk, 1, sectors) {
+    let table = match read_table_at(disk, 1, sectors) {
         Ok(t) => Ok(t),
         Err(GptError::Damaged) => read_table_at(disk, backup_lba, sectors),
         Err(e) => Err(e),
+    }?;
+    if guarded(&table) {
+        check_publication(&mbr, sectors)?;
     }
+    Ok(table)
+}
+
+// A fresh install uses one type-specific attribute (bit 48) and a
+// UTF-16LE name in *each* CRC-protected GPT array. The installer writes
+// neither GPT header until the pool and both arrays are durable. Then the
+// last write replaces the pending first sector with a canonical protective
+// MBR. Never infer completion from an intact GPT or the MBR signature:
+// a prefix of either is possible after a cut. Existing tables, even one
+// with just the name or just the attribute, keep their old admission.
+const FRESH_NAME: &[u8] = b"S\0u\0m\0i\0 \0K\0u\0r\0a\0 \0v\0\x31\0\0\0";
+const PUBLICATION_GUARD: u64 = 1 << 48;
+
+fn guarded(table: &Table) -> bool {
+    table.entries.chunks_exact(table.entry_size).any(|entry| {
+        entry.starts_with(&KURA_POOL_TYPE)
+            && rd64(entry, 48).is_ok_and(|flags| flags & PUBLICATION_GUARD != 0)
+            && entry
+                .get(56..)
+                .is_some_and(|name| name.starts_with(FRESH_NAME))
+    })
+}
+
+/// Check the entire sector, including the otherwise unused boot code.
+fn check_publication(mbr: &[u8; SECTOR], sectors: u64) -> Result<(), GptError> {
+    if *mbr != protective_mbr(sectors) {
+        return Err(GptError::Damaged);
+    }
+    Ok(())
+}
+
+fn protective_mbr(sectors: u64) -> [u8; SECTOR] {
+    // The protective MBR: one partition of type 0xEE covering the disk.
+    let mut mbr = [0u8; SECTOR];
+    mbr[446..450].copy_from_slice(&[0x00, 0x00, 0x02, 0x00]);
+    mbr[450] = 0xEE;
+    mbr[451..454].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+    mbr[454..458].copy_from_slice(&1u32.to_le_bytes());
+    let covered = u32::try_from(sectors - 1).unwrap_or(u32::MAX);
+    mbr[458..462].copy_from_slice(&covered.to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    mbr
 }
 
 /// An entry's byte start and length, checked against the usable range.
@@ -294,6 +352,26 @@ pub fn write_one(
     part_guid: [u8; 16],
     disk_guid: [u8; 16],
 ) -> Result<(u64, u64), GptError> {
+    write_table(disk, ty, part_guid, disk_guid, false)
+}
+
+/// Construct only on the installer's private projection. The normal GPT
+/// writer below does not implement the guarded publication order itself.
+pub(crate) fn write_fresh(
+    disk: &mut impl Disk,
+    part_guid: [u8; 16],
+    disk_guid: [u8; 16],
+) -> Result<(u64, u64), GptError> {
+    write_table(disk, &KURA_POOL_TYPE, part_guid, disk_guid, true)
+}
+
+fn write_table(
+    disk: &mut impl Disk,
+    ty: &[u8; 16],
+    part_guid: [u8; 16],
+    disk_guid: [u8; 16],
+    fresh: bool,
+) -> Result<(u64, u64), GptError> {
     let size = disk.size();
     if !size.is_multiple_of(SECTOR64) {
         return Err(DiskError::Unaligned.into());
@@ -317,6 +395,13 @@ pub fn write_one(
     entries[16..32].copy_from_slice(&part_guid);
     entries[32..40].copy_from_slice(&(start / SECTOR64).to_le_bytes());
     entries[40..48].copy_from_slice(&((end / SECTOR64) - 1).to_le_bytes());
+    if fresh {
+        entries[48..56].copy_from_slice(&PUBLICATION_GUARD.to_le_bytes());
+        entries
+            .get_mut(56..56 + FRESH_NAME.len())
+            .ok_or(GptError::Damaged)?
+            .copy_from_slice(FRESH_NAME);
+    }
     let entries_crc = crc32(&entries);
 
     let header = |my_lba: u64, other_lba: u64, entries_lba: u64| {
@@ -339,16 +424,7 @@ pub fn write_one(
     };
     let backup_lba = sectors - 1;
 
-    // The protective MBR: one partition of type 0xEE covering the disk.
-    let mut mbr = [0u8; SECTOR];
-    mbr[446..450].copy_from_slice(&[0x00, 0x00, 0x02, 0x00]);
-    mbr[450] = 0xEE;
-    mbr[451..454].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
-    mbr[454..458].copy_from_slice(&1u32.to_le_bytes());
-    let covered = u32::try_from(sectors - 1).unwrap_or(u32::MAX);
-    mbr[458..462].copy_from_slice(&covered.to_le_bytes());
-    mbr[510] = 0x55;
-    mbr[511] = 0xAA;
+    let mbr = protective_mbr(sectors);
 
     // Backup first, flushed, then the primary: a cut in between leaves one intact copy.
     disk.write(backup_entries_lba * SECTOR64, &entries)?;
@@ -368,6 +444,44 @@ pub fn write_one(
 mod recovery_tests {
     use super::*;
     use crate::sim::SimDisk;
+
+    // A boot or host refresh can see either copy after a cut. A valid
+    // table alone must never expose an uncommitted fresh installation.
+    #[test]
+    fn guarded_install_needs_the_entire_publication_sector() {
+        let mut disk = SimDisk::new(4 << 20);
+        let partition = write_fresh(&mut disk, [2; 16], [1; 16]).unwrap();
+        let image = disk.image();
+        let mut ready = SimDisk::from_image(image.to_vec());
+        assert_eq!(find(&mut ready, &KURA_POOL_TYPE), Ok(Some(partition)));
+        assert!(recovery_partition(&mut ready).is_ok());
+        // Corrupt every field in turn, including the reserved bytes. The
+        // main and backup tables themselves stay individually valid.
+        for byte in [0, 445, 446, 450, 455, 460, 509, 511] {
+            let mut torn = image.to_vec();
+            torn[byte] ^= 1;
+            let mut d = SimDisk::from_image(torn);
+            assert_eq!(find(&mut d, &KURA_POOL_TYPE), Err(GptError::Damaged));
+            assert_eq!(partitions(&mut d), Err(GptError::Damaged));
+            assert_eq!(recovery_partition(&mut d), Err(GptError::Damaged));
+        }
+    }
+
+    #[test]
+    fn legacy_partitions_do_not_acquire_a_guard_from_just_a_name_or_an_attribute() {
+        let mut disk = SimDisk::new(4 << 20);
+        let partition = write_one(&mut disk, &KURA_POOL_TYPE, [2; 16], [1; 16]).unwrap();
+        disk.corrupt(0, &[1]);
+        assert_eq!(find(&mut disk, &KURA_POOL_TYPE), Ok(Some(partition)));
+        assert!(recovery_partition(&mut disk).is_ok());
+        let mut table = read_table_at(&mut disk, 1, (4 << 20) / SECTOR64).unwrap();
+        table.entries[48..56].copy_from_slice(&PUBLICATION_GUARD.to_le_bytes());
+        assert!(!guarded(&table));
+        table.entries[56..56 + FRESH_NAME.len()].copy_from_slice(FRESH_NAME);
+        assert!(guarded(&table));
+        table.entries[48..56].fill(0);
+        assert!(!guarded(&table));
+    }
 
     #[test]
     fn both_copies_must_name_one_unambiguous_target() {

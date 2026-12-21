@@ -3,7 +3,7 @@
 ## Start a session
 
 Run `cargo xtask` or `cargo xtask run` with the project toolchain and QEMU
-installed. Both open graphical login on the native architecture.
+installed. Both use the graphical profile on the native architecture.
 Use `cargo xtask run --large` for 1920×1200 instead of 1280×800.
 Interactive ARM runs automatically probe HVF on Apple Silicon. Use
 `cargo xtask run --console` for text login on the same guest disk. Choose
@@ -27,10 +27,9 @@ off while the decision is pending. Only Keep changes the default.
 
 For development account seeding, provide at least one account in the
 [normal account format](../xtask/src/accounts.rs) in this worktree's
-Git-ignored `conf/accounts.local`. The ordinary interactive x86 graphical
-build requires that file. ARM headless checks use disposable accounts.
-A new seeded disk takes its initial
-accounts from the seed. Editing the host file does not reset accounts or
+Git-ignored `conf/accounts.local`. The disposable x86 desktop with
+`--login` uses that file. A persistent `run` needs no host credentials.
+Scripted login checks use disposable accounts. Editing the host file does not reset accounts or
 passwords already stored on Kura. Use the guest's account tools for changes.
 
 See the [KuraFS operator guide](kura.md) for `kura --help`, space usage,
@@ -55,6 +54,14 @@ cargo xtask --arch aarch64 kura-image --run &&
 
 On x86 the image is `target/sumi/run-disk.img`. New run disks
 are 512 MiB so the initial desktop system fits in one atomic refresh.
+A new `kura-image --run` waits for you to
+[create the first administrator](users/kurafs/independent-recovery.md#create-the-first-administrator)
+in Sumi. Press **Ctrl+Alt+F1** for setup, then **Ctrl+Alt+F6** to return
+to graphical login. Use `--run --seed-accounts` only for development
+when you want the local accounts instead. Use `--run --console` for a
+disk without Edit. `--first-boot` explicitly requires a fresh setup
+image and cannot be combined with `--seed-accounts`. These options
+apply when making a disk. They do not reconfigure a retained disk.
 If `kura-image --run` finds an older, smaller staging image, it leaves it
 alone and reports an error. Back up the staging image before adding
 `--fresh` to replace it. This does not resize or migrate a disk in `run/`.
@@ -279,11 +286,12 @@ and Suzuri remain copy-only.
 
 ## Install and open an application
 
-On a fresh disk made by `cargo xtask desktop --login` on x86_64, press
-Super+Space, type `Sumi Edit` and press Enter. No other command makes a
-disk with Edit installed today: `run`, the AArch64 launches and the run
-disk from `kura-image --run` attach or carry none, so install it as below. You can also run `app run --system Edit` in Suzuri
-(Super+Enter). The system copy lives in `/applications/Edit.app`.
+On a new interactive desktop disk, press Super+Space, type `Sumi Edit`
+and press Enter. Both x86_64 and AArch64 desktop images made with
+`kura-image --run` or [blank installation](administration/kurafs/independent-recovery.md#install-on-a-new-blank-disk)
+include Edit. So does the disposable interactive x86_64 login desktop.
+You can also run `app run --system Edit` in Suzuri (Super+Enter).
+The system copy lives in `/applications/Edit.app`.
 
 Rebuilding refreshes the install source on `/sys` and leaves installed apps
 alone. On an existing disk without Edit, run the following in Suzuri after

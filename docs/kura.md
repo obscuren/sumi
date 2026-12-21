@@ -366,8 +366,14 @@ A disk whose installation record names no default system (one made
 before KuraFS 6L-2) is not served at all: Sumi starts the recovery
 console, which says the disk must be recreated, and its files can still
 be looked at there. To recreate it, move it to a safe place first, then
-put a new pool at its path: for a run disk, `cargo xtask kura-image --run`
-writes a 512 MiB one under `target/sumi` (`run-disk.img`) to copy there.
+follow the [desktop guide](desktop.md#start-a-session) to create and
+copy a new staging image for your architecture. A new `kura-image --run`
+defaults to console setup. It can also keep an existing staging image.
+Confirm which file you have before copying it.
+
+To [install in recovery](administration/kurafs/independent-recovery.md#install-on-a-new-blank-disk)
+use only a new, empty disk. An absent partition table, a missing account
+or an interrupted installation never establishes that a disk is empty.
 
 ## Start the independent recovery console
 

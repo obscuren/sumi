@@ -597,7 +597,7 @@ fn each_rewind_read_needs_an_explicit_choice_and_fresh_proof() {
 fn screens_fit_the_console() {
     for (cols, rows) in [(80, 25), (40, 12), (20, 5)] {
         let mut app = App::new(Cause::NoSystem, Access::Admitted);
-        for _ in 0..16 {
+        for _ in 0..Action::ALL.len() {
             let lines = app.render(cols, rows);
             assert!(lines.len() <= rows, "{cols}x{rows}");
             assert!(lines.iter().all(|l| l.chars().count() <= cols), "{lines:?}");
@@ -1110,4 +1110,18 @@ fn a_submitted_action_retires_the_mount_and_keeps_only_local_controls() {
         app.key(Key::Enter),
         Job::Exit(sumi_rescue::MENU_EXIT_RESCAN)
     );
+}
+
+#[test]
+fn the_old_blank_report_is_not_shown_after_installation() {
+    let mut app = App::console(Cause::Blank, Access::NoPool, true, false);
+    focus(&mut app, Action::InstallBlank);
+    let Job::InstallBlank(id) = app.key(Key::Enter) else {
+        panic!()
+    };
+    app.update(id, Update::Retired(vec!["Verified.".into()]));
+    let text = app.render(80, 25).join(" ");
+    assert!(text.contains("Verified."));
+    assert!(!text.contains(Cause::Blank.explain()));
+    assert!(!app.menu().item(Action::InstallBlank).enabled());
 }

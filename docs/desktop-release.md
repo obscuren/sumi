@@ -13,7 +13,8 @@ graphics and the post-Stage 5 Kura review. Use the
 for results on this integration. The measurements and case tables under
 the original review below describe older builds.
 
-`cargo xtask run` uses persistent Kura storage and local accounts.
+`cargo xtask run` uses persistent Kura storage. New Stage 7F run images
+default to creating the first administrator on console 1.
 `--console` selects the text profile. Use the [desktop guide](desktop.md)
 for disposable images. Keep test accounts and grants isolated.
 

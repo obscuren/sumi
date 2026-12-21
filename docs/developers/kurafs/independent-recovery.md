@@ -6,8 +6,16 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
+verified_at: "a654380031f653580d98020665b056c9693c3044"
 sources:
+  - crates/sumi-proto/src/kura/rescue/blank.rs
+  - user-std/rescue/src/blank.rs
+  - user-std/rescued/src/session.rs
+  - user-std/accountd/src/setup.rs
+  - user-std/kurafsd/src/rescue/blank.rs
+  - crates/sumi-kurafs/src/pool/recovery/blank.rs
+  - xtask/src/kura.rs
+  - xtask/src/kura/recipe_tests.rs
   - crates/sumi-proto/src/kura/rescue/action.rs
   - crates/sumi-proto/src/storage/latch.rs
   - crates/sumi-proto/src/screen/login.rs
@@ -46,7 +54,7 @@ starts. What can someone at the machine check before deciding how to
 proceed?
 
 These examples use Fude and `kura` from the **Sumi 0.1.0 development
-build with KuraFS Stage 7E**. Use the [independent recovery console](../../users/kurafs/independent-recovery.md)
+build with KuraFS Stage 7F**. Use the [independent recovery console](../../users/kurafs/independent-recovery.md)
 on x86_64 or AArch64. Start the shell through **Browse files** with a
 readable pool. Both tools run from the boot module. This procedure needs
 no installed application, SDK, administrator login or direct device access.
@@ -146,6 +154,24 @@ For example, a test may write a new document at commit 13 after a
 rewind from 13 to 12. A cache indexed by 13 alone can now return the
 old document. Reopen the file and verify its current contents before
 reporting a successful recovery. See the [operator checks](../../administration/kurafs/independent-recovery.md#verify-a-system-change).
+
+## Recognize a new installation
+
+If recovery reports no partition table, stop the document check.
+Files may still exist on the disk. The shell has no installation
+command. The [blank installer](../../reference/kurafs/independent-recovery.md#blank-installation)
+belongs to the foreground menu on console 1. Its handle never reaches
+the shell or your application. A missing account file gives an
+application no authority to create an administrator.
+
+To test a desktop application's first launch, use an isolated new
+desktop image on either architecture. The operator must finish setup
+and log in before starting the application. Edit should already be
+available in `/applications/Edit.app`. A console-only image may lack
+it. If the owner removes Edit, refreshing the system or reinstalling
+while keeping data leaves it removed. Check for an available handler
+each time you open a document. The installation source under `/sys`
+does not establish that the owner still has the application installed.
 
 ## Keep the application boundary clear
 

@@ -15,6 +15,8 @@
 //! - On the control console the service can review a trial decision, a
 //!   preserving reinstall or a rewind. Apply needs a fresh password.
 //!   The menu retires the old view even on loss of the final answer.
+//! - An unmounted local menu may ask for a blank installation. Its
+//!   dedicated connection never grants access to the primary disk.
 //! - Browse and the shell show the console's read limits before asking
 //!   `rescued` to start the shell. Local rescan, restart and shutdown
 //!   require a separate control route and explicit confirmation.
@@ -26,6 +28,7 @@ use sumi_rescue::{
     Access, Action, Cause, Effect, Install, Key, MENU_EXIT_SHELL, Menu, NOT_IN_THIS_VERSION,
 };
 
+pub mod blank;
 pub mod change;
 mod dialogue;
 pub mod export;
@@ -151,6 +154,8 @@ pub enum Job {
     /// Request the foreground export dialogue. Entering it authorizes
     /// neither disk admission nor a copy.
     Export(u64),
+    /// Run the install review in the foreground on the inherited endpoint.
+    InstallBlank(u64),
     /// Authenticated review on its own connection. Keep that connection
     /// through a second proof only if the operator chooses to proceed.
     Review(u64, change::Selection),
@@ -429,6 +434,9 @@ impl App {
                 Job::Start(self.page("Check for damage (read-only)"), Work::Check)
             }
             Effect::Confirm(Action::Export) => Job::Export(self.page(Action::Export.label())),
+            Effect::Confirm(Action::InstallBlank) => {
+                Job::InstallBlank(self.page(Action::InstallBlank.label()))
+            }
             Effect::Confirm(Action::Trial) => {
                 Job::Review(self.page(Action::Trial.label()), change::Selection::Trial)
             }
@@ -519,7 +527,11 @@ impl App {
             return out;
         }
         let mut head = vec!["Sumi recovery".to_string()];
-        head.extend(wrap(self.menu.cause().explain(), cols));
+        // The preflight report describes the old disk. In particular
+        // a verified install has just published a partition table.
+        if self.menu.item(Action::Shell).enabled() {
+            head.extend(wrap(self.menu.cause().explain(), cols));
+        }
         if !self.menu.item(Action::Shell).enabled() {
             head.extend(wrap(
                 "Session closed. Look for disks again or restart.",
@@ -617,6 +629,11 @@ impl App {
                         foot.push(
                             "No password needed. The scan reports damage without repairing it."
                                 .into(),
+                        );
+                    }
+                    Action::InstallBlank if self.menu.focused().enabled() => {
+                        foot.push(
+                            "Check the whole disk before deciding whether to install.".into(),
                         );
                     }
                     Action::Reinstall if self.menu.focused().enabled() => {

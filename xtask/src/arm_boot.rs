@@ -602,7 +602,11 @@ pub fn launch(
     private_dir(&dir)?;
     let esp = kernel(root, &dir, false)?;
     let _c_lock = crate::lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
-    let (mut initrd, sys, applications) = image::arm_files(root, which, !headless, mode)?;
+    // The operator may drive an installer over a monitor. Even without
+    // a local window, graphical installation media needs the real desktop
+    // and Edit in the payload covered by the boot module's pin.
+    let local = !headless || mode == kura::RunMode::InstallMedia;
+    let (mut initrd, sys, applications) = image::arm_files(root, which, local, mode)?;
     drop(_c_lock);
     if recovery {
         initrd = image::recovery_module(&initrd)?;
@@ -647,9 +651,9 @@ pub fn launch(
         let seed = kura::Seed {
             accounts,
             console_conf: image::console_conf_of(&initrd)?,
-            // Sumi Edit, filled only for a Graphical local image ([`image::arm_files`]). No
-            // AArch64 build or scratch disk is one today (the build uses the console profile and
-            // scratch disks are headless), so this is empty until Stage 7 restores the preinstall.
+            // These are console builds and scripted disks only. The local
+            // desktop attaches an existing run disk. Never repopulate its
+            // applications volume, even when the pinned sys carries Edit.
             applications,
         };
         if fresh {
@@ -688,10 +692,7 @@ pub fn launch(
     };
     let make = || {
         let mut cmd = machine(&dir, cpu, 4)?;
-        qemu::attach_disk(&mut cmd, Guest::Arm, selected);
-        if let Some(media) = &media {
-            qemu::attach_install_disk(&mut cmd, media);
-        }
+        qemu::attach_run_disks(&mut cmd, Guest::Arm, selected, media.as_ref())?;
         Ok::<_, String>(cmd)
     };
     if let Some(lines) = fude {

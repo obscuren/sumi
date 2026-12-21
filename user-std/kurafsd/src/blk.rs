@@ -167,6 +167,10 @@ pub struct BlkDisk<L: Link> {
     /// The disk's size in sectors of [`SECTOR`] bytes (its size in bytes does not overflow,
     /// checked by [`BlkDisk::open`]).
     sectors: u64,
+    read_only: bool,
+    /// Only a new installation binds the host-provided launch serial.
+    /// Normal and preserving opens still identify the existing pool.
+    target: Option<u64>,
     /// The medium generation `GetInfo` reported at the open (invariant D17: it holds for the
     /// life of this connection, since the driver ends its clients when it changes).
     generation: u64,
@@ -220,6 +224,8 @@ impl<L: Link> BlkDisk<L> {
             stale: true,
             gone: false,
             sectors: info.sectors,
+            read_only: info.read_only,
+            target: None,
             generation: info.generation,
         };
         disk.attach_fresh()
@@ -227,10 +233,60 @@ impl<L: Link> BlkDisk<L> {
         Ok(disk)
     }
 
+    /// A normal connection has exclusive access even to a device
+    /// that advertises write protection. Downgrade before recovery or
+    /// account setup can mistake exclusivity for a writable pool.
+    #[cfg(any(test, target_os = "sumi"))]
+    pub(crate) fn mount_mode(&self, requested: sumi_kurafs::Mode) -> sumi_kurafs::Mode {
+        if self.read_only {
+            sumi_kurafs::Mode::ReadOnly
+        } else {
+            requested
+        }
+    }
+
     /// The medium generation the driver reported at the open (6K-1b, invariant D17).
     #[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Only an explicit installation launch gives the fixed primary
+    /// device a fresh 16-digit serial. Reject a protected disk, missing
+    /// ID, malformed padding, old driver or an ambiguous completion.
+    /// This performs no sector I/O. GET_ID uses the normal transfer
+    /// buffer, so it must run between requests, never mid-transfer.
+    #[cfg(any(test, target_os = "sumi"))]
+    pub(crate) fn bind_install_target(&mut self) -> Result<u64, DiskError> {
+        if self.read_only || self.stale || self.gone || self.generation == 0 {
+            return Err(DiskError::Gone);
+        }
+        // Virtio can stop after the serial's terminating NUL. Clear
+        // the whole slot so a short reply cannot reuse an old suffix.
+        let mut bytes = [0; block::ID_BYTES];
+        self.link
+            .write(self.vmo, 0, &bytes)
+            .map_err(|_| DiskError::Io)?;
+        let mut msg = [0; HEADER_LEN + 4];
+        block::GetId { id: self.id }
+            .encode(&mut msg)
+            .map_err(|_| DiskError::Io)?;
+        let mut reply = [0; HEADER_LEN];
+        let len = self.request(&mut msg, None, &mut reply)?;
+        let h = Header::decode(&msg).map_err(|_| DiskError::Io)?;
+        if h.txid == 0 || len != HEADER_LEN || Header::decode(&reply) != Ok(h.reply(OK)) {
+            return Err(DiskError::Io);
+        }
+        self.link
+            .read(self.vmo, 0, &mut bytes)
+            .map_err(|_| DiskError::Io)?;
+        let id = install_serial(&bytes).ok_or(DiskError::Gone)?;
+        if self.target.is_some_and(|previous| previous != id) {
+            self.gone = true;
+            return Err(DiskError::Gone);
+        }
+        self.target = Some(id);
+        Ok(id)
     }
 
     /// One request and its reply's length: a timeout makes the object stale and is `Gone`,
@@ -352,6 +408,16 @@ impl<L: Link> BlkDisk<L> {
     }
 }
 
+#[cfg(any(test, target_os = "sumi"))]
+fn install_serial(bytes: &[u8; block::ID_BYTES]) -> Option<u64> {
+    let (hex, padding) = bytes.split_at(16);
+    if padding != [0; 4] || !hex.iter().all(|b| matches!(b, b'0'..=b'9'|b'A'..=b'F')) {
+        return None;
+    }
+    let id = u64::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+    (id != 0).then_some(id)
+}
+
 impl<L: Link> Disk for BlkDisk<L> {
     /// D17 closes this connection on a reported media change. Recovery
     /// also probes it at the engine's publication boundaries. Never
@@ -365,10 +431,15 @@ impl<L: Link> Disk for BlkDisk<L> {
             Info::decode(reply.get(..len).ok_or(DiskError::Io)?).map_err(|_| DiskError::Io)?;
         if info.generation != self.generation
             || info.sectors != self.sectors
+            || info.read_only != self.read_only
             || info.sector_size != SECTOR as u32
         {
             self.gone = true;
             return Err(DiskError::Gone);
+        }
+        #[cfg(any(test, target_os = "sumi"))]
+        if self.target.is_some() {
+            self.bind_install_target()?;
         }
         Ok(())
     }
@@ -552,6 +623,7 @@ mod tests {
     /// A fake block driver of 64 sectors: what it was asked, and the objects made and let go.
     struct Fake {
         answer: Answer,
+        read_only: bool,
         /// Each call: its ordinal, its timeout, and the object id of a `READ` or `WRITE`.
         calls: Vec<(u32, u64, Option<u32>)>,
         /// The objects made, in order (handle values 1, 2, ...), and those closed.
@@ -565,6 +637,7 @@ mod tests {
         fn new() -> Fake {
             Fake {
                 answer: Answer::Yes,
+                read_only: false,
                 calls: Vec::new(),
                 made: 0,
                 closed: Vec::new(),
@@ -598,7 +671,7 @@ mod tests {
                 block::GET_INFO => Info {
                     sectors: 64,
                     sector_size: SECTOR as u32,
-                    read_only: false,
+                    read_only: self.read_only,
                     generation: 7,
                 }
                 .encode(reply)
@@ -838,6 +911,28 @@ mod tests {
     }
 
     #[test]
+    fn protected_device_cannot_admit_setup_or_a_blank_install() {
+        use sumi_kurafs::Mode::{ReadOnly, ReadWrite};
+        for read_only in [true, false] {
+            let mut disk = BlkDisk::open(Fake {
+                read_only,
+                ..Fake::new()
+            })
+            .unwrap();
+            assert_eq!(disk.mount_mode(ReadOnly), ReadOnly);
+            assert_eq!(
+                disk.mount_mode(ReadWrite),
+                if read_only { ReadOnly } else { ReadWrite }
+            );
+            if read_only {
+                let sent = disk.link.calls.len();
+                assert!(disk.bind_install_target().is_err());
+                assert_eq!(disk.link.calls.len(), sent);
+            }
+        }
+    }
+
+    #[test]
     fn revalidation_ends_the_connection_on_media_change() {
         let mut disk = BlkDisk::open(Fake::new()).unwrap();
         assert_eq!(disk.revalidate(), Ok(()));
@@ -872,5 +967,23 @@ mod tests {
         assert_eq!(disk.write(0, &buf), Err(DiskError::Gone));
         assert_eq!(disk.read(0, &mut buf), Err(DiskError::Gone));
         assert_eq!(fake(&mut disk).calls.len(), asked);
+    }
+}
+
+#[test]
+fn blank_target_requires_one_complete_nonzero_launch_identifier() {
+    assert_eq!(
+        install_serial(b"CAFE000001234567\0\0\0\0"),
+        Some(0xCAFE000001234567)
+    );
+    for id in [
+        b"0000000000000000\0\0\0\0",
+        b"0123456789ABCDEF\0\0\0A",
+        b"0123456789ABCDeF\0\0\0\0",
+        b"0123456789ABCDE\0\0\0\0\0",
+        &[0xff; 20],
+        &[0; 20],
+    ] {
+        assert_eq!(install_serial(id), None);
     }
 }

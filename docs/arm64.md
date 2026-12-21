@@ -3,8 +3,11 @@
 `cargo xtask` and `cargo xtask run` choose the native guest. On Apple
 Silicon this includes running an Intel build of xtask under Rosetta.
 `--arch` works before or after a subcommand. Cross-architecture runs
-use TCG. Keep the two [desktop disks and account seeds](desktop.md)
-separate. An existing account on one guest does not create one on the other.
+use TCG. Keep the two [desktop disks](desktop.md) separate. A new
+`cargo xtask --arch aarch64 kura-image --run` image comes with Sumi
+Edit and asks for its own administrator on console 1. Interactive
+`desktop --login` uses the persistent ARM disk. The x86_64 login
+desktop uses a fresh disposable disk.
 
 | Command | Purpose |
 | --- | --- |

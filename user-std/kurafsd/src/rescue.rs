@@ -3,6 +3,9 @@
 //! serves an immutable source. Stage 7D [`actions`] can retire that entire
 //! mount for one separately authorized change. The only writable storage for a recovery
 //! copy is a separately admitted export destination (Stage 7C, K-E3).
+//! Without a mounted tree, [`blank`] can inspect a primary disk for
+//! installation. It needs a launch serial, pinned media, two whole-disk
+//! reads and typed confirmation before its first write (Stage 7F).
 //!
 //! - **The device.** `/dev/blk0` is opened without `WRITE` (`mount::mount_rescue`, with
 //!   `blk::RESCUE_BLK_FLAGS`), so the driver refuses every write itself (`sumi-blk`:
@@ -42,6 +45,8 @@
 pub(crate) mod actions;
 #[cfg_attr(not(test), allow(dead_code))]
 mod authority;
+#[cfg_attr(not(target_os = "sumi"), allow(dead_code))]
+pub(crate) mod blank;
 mod copying;
 #[cfg_attr(not(test), allow(dead_code))]
 mod inputs;

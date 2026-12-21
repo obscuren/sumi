@@ -150,6 +150,41 @@ mod tests {
         archive.finish()
     }
 
+    /// The comparison ID is ephemeral, exclusive to the existing primary,
+    /// and never added to an ordinary or media-only boot.
+    #[test]
+    fn only_a_selected_installation_target_gets_a_launch_id() {
+        let media = Media(PathBuf::from("install.img"));
+        let target = Path::new("disk.img");
+        for guest in [Guest::X86, Guest::Arm] {
+            let launch = |target, media| {
+                let mut cmd = std::process::Command::new("qemu");
+                crate::qemu::attach_run_disks(&mut cmd, guest, target, media).unwrap();
+                cmd.get_args()
+                    .map(|s| s.to_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            for args in [launch(Some(target), None), launch(None, Some(&media))] {
+                assert!(args.iter().all(|arg| !arg.contains("serial=")));
+            }
+            let id = || {
+                let args = launch(Some(target), Some(&media));
+                assert_eq!(args.iter().filter(|a| a.contains("serial=")).count(), 1);
+                let device = args.iter().find(|a| a.contains("drive=disk0,")).unwrap();
+                let (_, serial) = device.split_once(",serial=").unwrap();
+                let n = u64::from_str_radix(serial, 16).unwrap();
+                assert_ne!(n, 0);
+                assert_eq!(serial, format!("{n:016X}"));
+                assert!(
+                    args.iter()
+                        .any(|a| a.contains("id=disk1,format=raw,readonly=on,"))
+                );
+                n
+            };
+            assert_ne!(id(), id());
+        }
+    }
+
     /// Check the medium from a new read-only open. In particular, writing a
     /// bootable GPT disk or copying the seed would be different from K-R1.
     #[test]

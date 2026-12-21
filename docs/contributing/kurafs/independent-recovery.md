@@ -6,8 +6,25 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
+verified_at: "a654380031f653580d98020665b056c9693c3044"
 sources:
+  - crates/sumi-kurafs/src/pool/recovery/blank.rs
+  - crates/sumi-kurafs/src/pool/recovery/blank/tests.rs
+  - crates/sumi-blk/src/lib.rs
+  - crates/sumi-proto/src/block.rs
+  - crates/sumi-proto/src/kura/rescue/blank.rs
+  - user-std/rescue/src/blank.rs
+  - user-std/rescued/src/session.rs
+  - user-std/kurafsd/src/rescue/blank.rs
+  - user-std/kurafsd/src/rescue/blank/tests.rs
+  - user-std/kurafsd/src/report/tests.rs
+  - user-std/accountd/src/store.rs
+  - user-std/accountd/src/setup.rs
+  - user-std/logind/src/setup/tests.rs
+  - user-std/tools/src/secret.rs
+  - user-std/tools/src/bin/passwd.rs
+  - crates/sumi-kurafs-serve/examples/recovery_actions/journey.rs
+  - xtask/src/kura/recipe_tests.rs
   - xtask/src/install.rs
   - xtask/src/kura/refresh_tests.rs
   - xtask/src/kura/system_tests.rs
@@ -102,7 +119,7 @@ record. Before changing the opener, demonstrate that the public scan
 can continue and that a protected report stays locked.
 
 This guide targets the **Sumi 0.1.0 development build with KuraFS Stage
-7E**. Read [D01, D03, D17, D26 and D29–D32](../../superpowers/specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
+7F**. Read [D01, D03, D13–D18, D26 and D29–D33](../../superpowers/specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
 and [K-R2 through K-R7](../../invariants.md#16-kura-phase-10).
 Use the pinned toolchain and cached dependencies at the repository root.
 Keep all checks on disposable images with synthetic accounts.
@@ -305,6 +322,52 @@ trial from [the latch](../../../crates/sumi-proto/src/storage/latch.rs)
 through init, logind and the greeter. A consumed attempt alone must
 not select the notice. Repeat the [guest procedure](../../engineering/kurafs/independent-recovery.md#verify-a-preserving-reinstall)
 on both architectures before the Full review.
+
+## Change blank installation or setup
+
+A disk with no readable partition table can still contain files.
+Before changing the [installer](../../../crates/sumi-kurafs/src/pool/recovery/blank.rs),
+put a nonzero byte at the end of a synthetic disk. Run the same case
+with a read fault there. Count attempted writes and flushes on both
+sides of confirmation. A refusal with even one attempt is a failure.
+
+Follow the attachment from [xtask](../../../xtask/src/qemu.rs)
+through [the driver](../../../crates/sumi-blk/src/lib.rs) and
+[the service](../../../user-std/kurafsd/src/rescue/blank.rs). The
+menu receives a service connection from `rescued` only on console 1.
+Keep the shell out of this path. Change the
+[wire definitions](../../../crates/sumi-proto/src/kura/rescue/blank.rs)
+and both endpoints together. Preserve refusal by earlier peers and
+review [the publication guard](../../internals/kurafs/independent-recovery.md)
+before changing GPT recognition. A single valid GPT header must never
+allow a pending disk to boot.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs --lib -- gpt pool::recovery::
+cargo test --locked --offline -p xtask --lib a_prepared_unpublished_installation_is_never_refreshed_or_replaced
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p kurafsd --bin kurafsd -- rescue::blank blk:: report::
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p rescue -p rescued --lib
+```
+
+To reproduce the first-save failure, interrupt the synthetic
+[account store](../../../user-std/accountd/src/store.rs) after the
+marker, then remove both the staged and final versions of a required
+file. The marker must survive a failed start. A restart must neither
+prompt for another administrator nor accept login before provisioning.
+Check password sizes in bytes at the input boundary as well as in
+the service. A trailing carriage return at end of file counts toward
+the limit unless a line feed follows.
+
+```sh
+cargo test --locked --offline -p sumi-accounts --lib
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p accountd --bin accountd
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p logind -p tools --lib
+```
+
+Repeat the [disposable guest checks](../../engineering/kurafs/independent-recovery.md)
+for both architectures. Test the read-only device flag at the driver,
+in addition to a service forced into read-only mode. An exclusive
+open can still be write protected. Account setup must stay closed.
 
 ## Prepare the review
 

@@ -2,7 +2,7 @@
 //! What a connection reaches and as whom ([`Conn`]), and the opens that make one, are
 //! `open.rs`'s (host-compiled, item 7). See the crate docs for the rules. Without a served pool
 //! the handler is [`NoPool`] (R96; 6J-4a): the storage report on a storage connection, and
-//! `IO` for every other request on every node. In rescue mode with a pool it is [`Rescue`]
+//! `IO` elsewhere except for the blank installer in rescue. In rescue mode with a pool it is [`Rescue`]
 //! (6J-4b): the read-only view of `rescue.rs`.
 
 use std::collections::BTreeMap;
@@ -1193,10 +1193,11 @@ impl Handler for Kurafsd {
 /// The handler of the no-pool state (R96) and the stopped state (6J-4a): the supervisor's
 /// publish opens are accepted (`open::no_pool_open`), so the mounts stay bound; a storage
 /// connection on the storage node answers `StartupState` with the report (`report.rs`); every
-/// other open and every other request answers `IO` at once (handles closed unread), so nothing
+/// other open and request except the dedicated blank installer answers
+/// `IO` at once (handles closed unread), so nothing
 /// waits on the pool that is not served: `init`'s wait for `/sys/etc/services.conf` ends on
 /// the first answer.
-pub struct NoPool(pub Unmounted);
+pub struct NoPool(pub Unmounted, pub crate::rescue::blank::Session);
 
 impl Handler for NoPool {
     /// Every flag, as with a pool: a write open is answered `IO`, not refused for its flags.
@@ -1215,11 +1216,26 @@ impl Handler for NoPool {
         })
     }
 
-    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
         close(handles);
         let Ok(header) = Header::decode(msg) else {
             return Some(Reply::status(&Header::new(0), BAD_MESSAGE));
         };
+        if self.0.installer(conn) {
+            // Never execute in the channel callback. The serving loop
+            // checks that the sender is still connected at first write.
+            return self
+                .1
+                .enqueue(conn, info.stamp, header, msg, handles.len())
+                .err()
+                .map(|status| Reply::status(&header, status));
+        }
         Some(match self.0.request(conn, &header, msg, handles.len()) {
             Answer::Report(report) => report_reply(&header, report),
             Answer::Status(status) => Reply::status(&header, status),
@@ -1228,6 +1244,7 @@ impl Handler for NoPool {
     }
 
     fn closed(&mut self, conn: u64) {
+        self.1.close(conn);
         self.0.closed(conn);
     }
 }
@@ -1327,14 +1344,17 @@ impl Handler for Rescue {
     }
 
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        self.active.as_mut().ok_or(sumi_proto::UNAVAILABLE)?.open(&OpenArgs {
-            from: open.from,
-            conn: open.conn,
-            path: open.path,
-            flags: open.flags,
-            mode: open.mode,
-            on_behalf_of: open.on_behalf_of,
-        })
+        self.active
+            .as_mut()
+            .ok_or(sumi_proto::UNAVAILABLE)?
+            .open(&OpenArgs {
+                from: open.from,
+                conn: open.conn,
+                path: open.path,
+                flags: open.flags,
+                mode: open.mode,
+                on_behalf_of: open.on_behalf_of,
+            })
     }
 
     fn request(

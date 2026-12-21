@@ -6,8 +6,25 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
+verified_at: "a654380031f653580d98020665b056c9693c3044"
 sources:
+  - user-std/kurafsd/src/mount.rs
+  - crates/sumi-proto/src/kura/rescue/blank.rs
+  - crates/sumi-proto/src/block.rs
+  - crates/sumi-blk/src/lib.rs
+  - crates/sumi-kurafs/src/pool/recovery/blank.rs
+  - crates/sumi-kurafs/src/pool/recovery/blank/tests.rs
+  - user-std/kurafsd/src/blk.rs
+  - user-std/kurafsd/src/report.rs
+  - user-std/kurafsd/src/rescue/blank.rs
+  - user-std/kurafsd/src/rescue/blank/tests.rs
+  - user-std/rescued/src/session.rs
+  - user-std/rescued/src/main.rs
+  - user-std/rescue/src/blank.rs
+  - user-std/accountd/src/setup.rs
+  - user-std/accountd/src/store.rs
+  - xtask/src/qemu.rs
+  - xtask/src/kura/refresh_tests.rs
   - crates/sumi-install/src/lib.rs
   - crates/sumi-kurafs/src/pool/install.rs
   - crates/sumi-kurafs/src/pool/recovery/reinstall.rs
@@ -96,11 +113,13 @@ stored there? To answer, we need to distinguish the data a filesystem
 can still show from the account information it can trust.
 
 Assume familiarity with files, processes and message passing. This
-chapter traces the **Sumi 0.1.0 development build with KuraFS Stages 7B through 7E**.
+chapter traces the **Sumi 0.1.0 development build with KuraFS Stages 7B through 7F**.
 By the end you should be able to identify the evidence for a current
 account, follow a single authorized read and predict the result of a
 power cut at each step. The export example applies those decisions
-to a second disk that may hold copies from an earlier boot.
+to a second disk that may hold copies from an earlier boot. The
+installation example asks how to recognize a complete system when
+there was no previous root to fall back to.
 
 ## Which root is current?
 
@@ -342,6 +361,136 @@ the attempt. With a broken previous default, the next start can land in
 recovery again. Neither case permits automatic promotion. Files changed
 during a trial belong to the same homes and service stores on both
 systems.
+
+## When is a blank installation visible?
+
+Suppose power fails after writing a system but before creating the first
+administrator. If the partition table already points at the pool,
+a launcher might refresh a partial system or mistake unfinished data
+for an invitation to run setup. The installer needs two distinct
+decisions. First it publishes a complete disk. On a later normal start
+the account service publishes the first administrator.
+
+### Proving the target
+
+In the [service test](../../../user-std/kurafsd/src/rescue/blank/tests.rs)
+the target is 48 MiB, driver generation 7, serial `1234ABCD11112222`.
+Its partition table is absent. A disk full of documents with the first
+sector erased could give the same report. K-R5 permits a review through
+a separate service connection. Only `rescued` passes that connection to
+the foreground menu on console 1. The shell gets neither an installation
+handle nor a device.
+
+1. With read-only connections, [storage](../../../user-std/kurafsd/src/rescue/blank.rs)
+   verifies the pinned installation medium (K-R1) and reads the entire
+   target. This example takes 384 windows of 128 KiB per zero check.
+   At the block protocol's 64 KiB limit that requires at least 768
+   transfers. Any unreadable or nonzero byte ends the review.
+2. [`BlankPlan::prepare`](../../../crates/sumi-kurafs/src/pool/recovery/blank.rs)
+   runs the actual formatter, allocator, commit and selector updates
+   against writes held in memory. It fixes the time, console settings
+   and ten distinct identifiers. The 64 MiB staging limit counts
+   repeated writes too. The review counts the final distinct bytes.
+   BLAKE3 covers each ordered range's offset, length and contents.
+   The service retains the plan and digest and drops the readers.
+3. The operator checks the full ID and types `INSTALL 1234-ABCD`.
+   The service binds the ticket to the original connection and sender.
+   Changing the serial to `1234ABCD11112223` would leave the typed
+   line unchanged. [`GET_ID`](../../../crates/sumi-proto/src/block.rs)
+   checks all 16 digits on the new exclusive connection. A driver
+   restart or a size change also invalidates the plan. A launch serial
+   cannot reveal every host-side change to the backing file (D17).
+4. With the source checked again, `BlankPlan::execute` rebuilds the
+   image, compares the digest and repeats the whole zero check under
+   exclusion. The connection must still be live and the 120-second
+   review valid immediately before the first write. Expiry before
+   that point costs time but leaves the target unchanged.
+
+### Publishing the disk
+
+The GUID partition table (GPT) keeps a backup in case the primary
+becomes unreadable. Either copy can expose a partition. For 98,304
+sectors of 512 bytes, the backup header sits at sector 98,303 and
+its 32-sector array starts at 98,271. Rounding down to a whole 4 KiB
+block puts the exclusive partition end at 98,264. Sector 2,048 is
+the first pool sector. Both arrays carry a [guard](../../reference/kurafs/independent-recovery.md#sumi-kura-v1-partition)
+requiring one exact protective master boot record (MBR) at sector zero.
+
+```mermaid
+flowchart TD
+    Start[Exclusive access and confirmed plan] --> Guard[Pending MBR]
+    Guard --> Body[Pool and both GPT arrays]
+    Body --> Tables[Both GPT headers]
+    Tables --> Published[Final MBR]
+    Published --> Verify[Independent reader]
+    Guard -->|Cut| Blocked[No usable partition]
+    Body -->|Cut| Blocked
+    Tables -->|Pending or torn MBR| Blocked
+    Published -->|Lost reply| Inspect[Inspect on a new start]
+```
+
+**Figure 3. Publication on the primary disk.** Each forward write step
+requires a flush and readback. The last sector write can survive even
+if the success reply never arrives.
+
+If none of the first write survives, the disk is still empty. A new
+review is required. The full pending MBR has `a5` in bytes 0–445. It
+keeps the same partition entry and signature as the final sector.
+The [engine](../../../crates/sumi-kurafs/src/pool/recovery/blank.rs)
+then writes the pool and both entry arrays. It compares all those
+bytes and opens the pool read-only by its known bounds to check
+the selected sealed system and first-boot contents. Only then does
+it write the headers. It compares every projected range again,
+including the pending sector in its pending form. Both devices are
+revalidated between phases.
+
+At this point both GPTs can pass their checksums. The current
+[partition reader](../../../crates/sumi-kurafs/src/gpt.rs) still refuses
+the pool, including for host refresh. Checking only the signature
+would wrongly admit the pending sector. The final write clears all
+446 marker bytes. Only the exact canonical MBR permits discovery.
+The guard assumes a launcher that understands it. Withholding headers
+until the body verifies also keeps partial contents undiscoverable by
+older GPT readers.
+
+The writer checks the published sector and both GPTs, then closes.
+A separate reader checks the target identity. `BlankReceipt::verify`
+rereads the physical ranges, checks the digest and verifies the open
+pool again. Failure after any write attempt means the outcome is
+uncertain. The [cut test](../../../crates/sumi-kurafs/src/pool/recovery/blank/tests.rs)
+distinguishes an unchanged disk, an unusable partial installation
+and a byte-identical complete image. None of these carries permission
+to resume (K-R2).
+
+### Publishing the first administrator
+
+The new pool selects `sys` immediately. It has no previous default,
+trial, account files or provisioning boundary. The fresh flag lives
+outside the rewindable trees (K-L1). The pinned desktop bundle supplies
+a separate writable copy in `applications`. Account creation never
+repopulates it (K-R6).
+
+Exclusive access prevents competing clients. A write-protected device
+can still grant it. On a normal start [`open_disk_pool`](../../../user-std/kurafsd/src/mount.rs)
+therefore applies `BlkDisk::mount_mode` before replaying maintenance
+or opening the pool. Device write protection forces a read-only open.
+A fresh installation then cannot enter setup or complete provisioning.
+
+On a normal writable start, [`Setup::begin`](../../../user-std/accountd/src/setup.rs)
+reserves one creation slot. A second console cannot race another user
+into it. The [account store](../../../user-std/accountd/src/store.rs)
+stages four files and marks the save with `new.ready`. Before the
+marker, a cut can leave only disposable staged files. With the marker,
+startup must find each staged or renamed file before finishing the
+renames. If either spelling is available for every file, startup can
+recover the saved record. If both are missing for even one file, it
+preserves the marker and refuses setup.
+
+A saved administrator with no provisioning boundary needs completion
+from that record. Only after the record and provisioning are durable
+can login start (K-R7). Thus the original power cut can leave a
+published system still awaiting setup. Once the administrator is
+saved, restarting cannot create another one.
 
 ## What survives a restart during export?
 

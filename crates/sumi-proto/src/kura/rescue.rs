@@ -150,6 +150,7 @@ impl<'a> Body<'a> for RescueStatus {
 codec!(RescueStatus);
 
 pub mod action;
+pub mod blank;
 pub mod export;
 pub use action::{ACTION, ACTION_MAX, ActionAsk, ActionReply, Change};
 pub use export::{

@@ -686,3 +686,24 @@ fn setup_points_to_console_one_until_ready() {
     assert!(!s.login_reply(Message::signal(Kind::Setup, 0)).unwrap());
     assert_eq!(s.form().unwrap().phase, Phase::Entry);
 }
+
+/// First boot sends a desktop user to console 1. Completing setup enables
+/// login without taking the foreground away from the console.
+#[test]
+fn setup_switches_to_console_one_and_back_after_creation() {
+    let mut s = attached(false);
+    s.require_login();
+    s.register_desktop().unwrap();
+    assert!(s.login_reply(Message::signal(Kind::Setup, 0)).unwrap());
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    assert_eq!(s.form().unwrap().phase, Phase::Setup);
+    s.login_painted();
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1]);
+    assert_eq!(s.front(), 1);
+    assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+    assert_eq!(s.front(), 1);
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    assert_eq!(s.front(), DESKTOP);
+    assert_eq!(s.form().unwrap().phase, Phase::Entry);
+    assert!(s.protected());
+}

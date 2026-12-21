@@ -14,6 +14,36 @@ use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID, RESCUE_USER};
 
 use crate::gate::Program;
 
+/// Only the foreground menu can receive the unmounted install endpoint.
+/// The shell, a lost handoff, a second console or an unavailable control
+/// channel cannot inherit it, even if an old banner mentioned a disk.
+pub fn offer_install(program: Program, console: u8, control: bool) -> bool {
+    use sumi_rescue::{Access, Cause};
+    control
+        && console == 1
+        && matches!(
+            program,
+            Program::Menu(Cause::Asked | Cause::Blank, Access::NoPool)
+        )
+}
+
+#[test]
+fn installer_is_local_and_never_part_of_a_shell_view() {
+    use sumi_rescue::{Access, Cause};
+    let m = Program::Menu(Cause::Asked, Access::NoPool);
+    assert!(offer_install(m, 1, true));
+    assert!(!offer_install(m, 1, false));
+    assert!(!offer_install(m, 2, true));
+    for a in Access::ALL {
+        assert!(!offer_install(Program::Shell(Some(a)), 1, true));
+        assert_eq!(
+            offer_install(Program::Menu(Cause::Blank, a), 1, true),
+            a == Access::NoPool
+        );
+        assert!(!offer_install(Program::Menu(Cause::Damaged, a), 1, true));
+    }
+}
+
 /// The menu program (6J-7).
 pub const MENU: &str = "/boot/bin/rescue";
 /// The recovery shell: Fude from the boot module (owner ruling Q7).

@@ -37,6 +37,8 @@ pub enum RecoveryError {
 
 use RecoveryError::{Refused, Uncertain};
 
+mod blank;
+pub use blank::{BlankError, BlankPlan, BlankReceipt, BlankStep};
 mod reinstall;
 pub use reinstall::{ReinstallError, ReinstallPlan, ReinstallReceipt, ReinstallStep};
 

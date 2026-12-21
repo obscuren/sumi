@@ -28,7 +28,7 @@ use crate::report::{Answer as Unanswer, Unmounted};
 
 mod copying;
 mod owner_tests;
-mod source;
+pub(super) mod source;
 
 const NOW: u64 = 1_700_000_000_000_000_000;
 const DISK_BYTES: u64 = 40 << 20;

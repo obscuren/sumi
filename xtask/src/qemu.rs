@@ -249,14 +249,57 @@ pub(crate) fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
 /// The x86 run path uses only the locked image selected for this boot.
 /// In particular, never fall back to the shared screenshot disk. Its network is `run`'s
 /// ([`NetProfile::Run`]: full outgoing access).
-pub(crate) fn run_command(root: &Path, disk: Option<&Path>) -> Command {
+pub(crate) fn run_command(
+    root: &Path,
+    disk: Option<&Path>,
+    media: Option<&crate::install::Media>,
+) -> Result<Command, String> {
     let mut cmd = boot_devices(root, &Files::shared(), CORES, true, NetProfile::Run);
-    attach_disk(&mut cmd, Guest::X86, disk);
-    cmd
+    attach_run_disks(&mut cmd, Guest::X86, disk, media)?;
+    Ok(cmd)
+}
+
+/// Only a launch with fresh, read-only installation media identifies a blank
+/// target. The operator can compare this launch's ID with the console, even
+/// when two candidate images have identical sizes and all-zero contents.
+/// The ID belongs to one QEMU attachment, never to the persistent image.
+/// It cannot replace the guest's complete blank check under exclusive access.
+pub(crate) fn attach_run_disks(
+    cmd: &mut Command,
+    guest: Guest,
+    disk: Option<&Path>,
+    media: Option<&crate::install::Media>,
+) -> Result<(), String> {
+    use password_hash::rand_core::{OsRng, RngCore};
+
+    let Some(media) = media else {
+        attach_disk(cmd, guest, disk);
+        return Ok(());
+    };
+    if let Some(path) = disk {
+        let mut bytes = [0; 8];
+        OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|_| "cannot identify the installation target")?;
+        let serial = std::num::NonZeroU64::new(u64::from_be_bytes(bytes))
+            .ok_or("invalid installation target ID")?;
+        println!(
+            "xtask: installation target {} ID {serial:016X}",
+            path.display()
+        );
+        primary_device(cmd, guest, path, &format!(",serial={serial:016X}"));
+    }
+    attach_install_disk(cmd, media);
+    Ok(())
 }
 
 pub(crate) fn attach_disk(cmd: &mut Command, guest: Guest, disk: Option<&Path>) {
-    let Some(path) = disk else { return };
+    if let Some(path) = disk {
+        primary_device(cmd, guest, path, "");
+    }
+}
+
+fn primary_device(cmd: &mut Command, guest: Guest, path: &Path, serial: &str) {
     let slot = match guest {
         Guest::X86 => 3,
         Guest::Arm => 2,
@@ -265,7 +308,7 @@ pub(crate) fn attach_disk(cmd: &mut Command, guest: Guest, disk: Option<&Path>) 
         "-drive",
         &format!("if=none,id=disk0,format=raw,file={}", Files::arg(path)),
         "-device",
-        &format!("virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x{slot}"),
+        &format!("virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x{slot}{serial}"),
     ]);
 }
 
@@ -2030,7 +2073,10 @@ mod tests {
                 machine_command(Path::new("/"), &files, 4, true, NetProfile::Run),
                 false,
             ),
-            (run_command(Path::new("/"), Some(Path::new("disk.img"))), false),
+            (
+                run_command(Path::new("/"), Some(Path::new("disk.img")), None).unwrap(),
+                false,
+            ),
         ] {
             let a = args(cmd);
             let count = |needle: &str| a.iter().filter(|x| x.contains(needle)).count();
@@ -2069,7 +2115,7 @@ mod tests {
                 Path::new("esp"),
             );
             attach_disk(&mut arm, Guest::Arm, disk);
-            for (cmd, slot) in [(arm, 2), (run_command(root, disk), 3)] {
+            for (cmd, slot) in [(arm, 2), (run_command(root, disk, None).unwrap(), 3)] {
                 let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
                 assert!(args.iter().any(|arg| arg.starts_with("if=none,id=esp,")));
                 assert!(!args.iter().any(|arg| arg.contains(DISK_IMAGE)));

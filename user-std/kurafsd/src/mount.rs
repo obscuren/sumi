@@ -229,6 +229,7 @@ fn open_disk_pool(mode: Mode) -> Result<Pool<PoolDisk>, (NoPool, String)> {
     let channel = open_blk0(BLK_WAIT_NS, NORMAL_BLK_FLAGS)
         .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
     let mut disk = BlkDisk::open(channel).map_err(|why| (NoPool::Disk, why))?;
+    let mode = disk.mount_mode(mode);
     let (start, len) = match gpt::find(&mut disk, &KURA_POOL_TYPE) {
         Ok(Some(found)) => found,
         Ok(None) => return Err((NoPool::NoPartition, "no Kura partition".into())),

@@ -11,7 +11,8 @@
 //! Rescue mode without a pool (6J-4b, [`Unmounted::rescue`]) is the same, but its supervisor
 //! may publish only the rescue nodes (`rescue::rescue_node`; any other publish open is
 //! `NOT_FOUND`), and on a storage connection `kura::rescue::GetStatus` answers the rescue
-//! status: the report's class and no pool.
+//! status: the report's class and no pool. Only the Blank report can
+//! also expose the menu's installation service. This never opens a file.
 
 use std::collections::BTreeMap;
 
@@ -66,14 +67,19 @@ pub enum Answer {
 /// What a connection kept here is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
+    /// The published sys node with no mounted pool. Holds no tree.
+    EmptySystem,
+    /// Only the dedicated blank installation protocol is accepted here.
+    Installer,
     /// The storage node (the supervisor's publish open).
     Node,
     /// A storage connection, opened on the node.
     Storage,
 }
 
-/// The handler state without a pool: the report and the storage node's connections (no other
-/// connection is kept: each answers `IO`).
+/// The handler state without a pool. Track storage connections and,
+/// only for a recovery start with no GPT, the installation endpoint.
+/// No connection can open a directory or file on the primary disk.
 pub struct Unmounted {
     report: StorageReport,
     at: BTreeMap<u64, Place>,
@@ -99,6 +105,10 @@ impl Unmounted {
         }
     }
 
+    pub(crate) fn installer(&self, conn: u64) -> bool {
+        self.at.get(&conn) == Some(&Place::Installer)
+    }
+
     /// An open (the module docs): `no_pool_open`'s answer, but a storage connection for an
     /// open of `""` on the storage node, refused for the write flags as with a pool.
     pub fn open(&mut self, open: &OpenArgs<'_>) -> Result<u32, Status> {
@@ -106,6 +116,26 @@ impl Unmounted {
             return Err(NOT_FOUND);
         }
         let place = match open.from {
+            // NoGpt is only a reason to offer inspection. It never
+            // establishes a blank disk. Only rescued can reach this
+            // node without a tree. It passes one service handle to the
+            // foreground menu and withholds it from the shell.
+            None if self.rescue
+                && open.path == "sys"
+                && self.report
+                    == StorageReport::NoPool(sumi_proto::storage::NoPoolClass::Blank) =>
+            {
+                Place::EmptySystem
+            }
+            Some(from)
+                if self.at.get(&from) == Some(&Place::EmptySystem)
+                    && open.path == sumi_proto::kura::rescue::blank::NODE
+                    && open.flags == 0
+                    && open.mode == 0
+                    && open.on_behalf_of.is_some_and(crate::rescue::blank::console) =>
+            {
+                Place::Installer
+            }
             None if open.path == STORAGE_NODE => Place::Node,
             Some(from) if self.at.get(&from) == Some(&Place::Node) && open.path.is_empty() => {
                 if let Some(status) = dir::open_refused(open.flags, 0) {
@@ -116,8 +146,8 @@ impl Unmounted {
             _ => return no_pool_open(open),
         };
         let got = match place {
-            Place::Node => no_pool_open(open)?,
-            Place::Storage => kind::SERVICE,
+            Place::Node | Place::EmptySystem => no_pool_open(open)?,
+            Place::Storage | Place::Installer => kind::SERVICE,
         };
         heap_room()?;
         self.at.insert(open.conn, place);

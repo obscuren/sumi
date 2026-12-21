@@ -1,5 +1,5 @@
-//! Stage 7D and 7E guest fixtures. Run only in a fresh directory with a copy of
-//! a synthetic graphical-recovery disk.img. All output uses create_new.
+//! Stage 7D–7F guest fixtures. Run only in a fresh directory with a copy of
+//! a stopped synthetic guest's disk.img. All output uses create_new.
 //! No host filesystem mount, personal seed or disk path argument.
 //!
 //! prepare rewind builds two commits with the same account and home
@@ -12,7 +12,8 @@
 //! system. Use check keep or check discard on the stopped guest image.
 
 //! For reinstall, run `prepare reinstall` or `prepare broken`. See
-//! [`reinstall`] for the independent stopped-disk checks.
+//! [`reinstall`] for the independent stopped-disk checks. For the complete
+//! installation exercise use `prepare journey` and [`reinstall::journey`].
 
 #[path = "../../sumi-fat/tests/support/mod.rs"]
 mod fat;
@@ -151,6 +152,11 @@ fn trial_disk() -> Image {
 }
 
 fn prepare(state: &str) {
+    if state == "journey" {
+        // Keep the installed pool and the homes created in Sumi. The
+        // earlier fixtures below build a larger pool or fill missing homes.
+        return reinstall::seed(open("disk.img", Mode::ReadWrite), state);
+    }
     let mut p = if state == "rewind" {
         open("disk.img", Mode::ReadWrite)
     } else {
@@ -180,7 +186,7 @@ fn prepare(state: &str) {
         assert_eq!((st.uid, st.gid), (u.uid, u.gid));
     }
     if matches!(state, "reinstall" | "broken") {
-        reinstall::seed(p, state == "broken");
+        reinstall::seed(p, state);
         return;
     }
     if state != "rewind" {
@@ -327,6 +333,7 @@ fn main() {
         Some("prepare") => prepare(&args.next().unwrap()),
         Some("check") => check(&args.next().unwrap()),
         Some("installed") => reinstall::check(&args.next().unwrap(), args.next().as_deref()),
+        Some("journey") => reinstall::check_journey(&args.next().unwrap()),
         Some("break-trial") => reinstall::break_trial(),
         Some("recommit") => {
             check("rewind");
@@ -366,7 +373,7 @@ fn main() {
             assert!(p.lookup(v, ROOT_OBJ, b"note (3).txt").unwrap().is_none());
         }
         _ => panic!(
-            "expected prepare, installed, break-trial, check, recommit, check-fat or check-kura"
+            "expected prepare, installed, journey, break-trial, check, recommit, check-fat or check-kura"
         ),
     }
 }

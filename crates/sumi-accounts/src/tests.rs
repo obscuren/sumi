@@ -652,6 +652,12 @@ fn limit_keys_are_per_account() {
 /// `PASSWORD_MAX`.
 #[test]
 fn new_passwords_are_not_empty() {
+    // Pin D14 independently of the transport's maximum. A UTF-8 scalar
+    // can occupy more than one of those bytes.
+    assert_eq!(PASSWORD_MAX, 256);
+    let at_limit = "é".repeat(128);
+    assert!(new_password_ok(at_limit.as_bytes()));
+    assert!(!new_password_ok(std::format!("{at_limit}x").as_bytes()));
     assert!(!new_password_ok(b""));
     assert!(new_password_ok(b"x"));
     assert!(new_password_ok(&[b'a'; PASSWORD_MAX]));
@@ -729,6 +735,12 @@ fn password_line_is_bounded() {
     );
     // Too long at the end of the input, with no line break.
     assert_eq!(password_lines(&[b'c'; PASSWORD_MAX + 2]), [Err("too long")]);
+    // Without a following LF a trailing CR at EOF is data. Losing it
+    // would silently accept a 257-byte input as a different password.
+    let mut eof = vec![b'c'; 256];
+    eof.push(b'\r');
+    assert_eq!(password_lines(&eof), [Err("too long")]);
+    assert_eq!(password_lines(b"x\r"), [Ok(b"x\r".to_vec())]);
     // A read error is passed on.
     let mut failing = [Ok(b'x'), Err(7)].into_iter();
     assert!(matches!(read_password_line(&mut failing), Err(7)));

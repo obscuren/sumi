@@ -101,8 +101,10 @@ pub const ACCOUNTD_START_FRAMES: u64 = PARAMS.m_kib as u64 / 4 + 2048;
 pub const ACCOUNTD_RESERVE_FRAMES: u64 = 6912;
 const _: () = assert!(ACCOUNTD_RESERVE_FRAMES >= ACCOUNTD_START_FRAMES);
 
-/// Whether `password` may be an account's new password: 1 to [`PASSWORD_MAX`] bytes, the same
-/// rule in xtask (the first accounts) and in `accountd` (`CHANGE_OWN`, `SET_PASSWORD`).
+/// New passwords must contain 1 to [`PASSWORD_MAX`] bytes (D14). Setup,
+/// `passwd` and development seeding share this rule. The account service
+/// checks the bytes independently before creating or replacing a hash.
+/// This rule does not change how an existing password is verified.
 pub fn new_password_ok(password: &[u8]) -> bool {
     (1..=PASSWORD_MAX).contains(&password.len())
 }
@@ -131,6 +133,11 @@ pub fn read_password_line<E>(
         let byte = byte?;
         any = true;
         if byte == b'\n' {
+            // Only CRLF consumes a CR. At EOF a final CR belongs to the
+            // input, including a 257th byte that must cause refusal.
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
             break;
         }
         // Room for the longest password and a `\r`; past that, nothing more is kept.
@@ -142,9 +149,6 @@ pub fn read_password_line<E>(
     }
     if !any {
         return Ok(PasswordLine::End);
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
     }
     if too_long || line.len() > PASSWORD_MAX {
         return Ok(PasswordLine::TooLong);

@@ -11,9 +11,10 @@
 //! rest of the line, any characters; home is `/home/<name>`; blank lines and `#` comments
 //! skipped):
 //! - `conf/accounts.local` (the owner's, git-ignored) for the normal image that `cargo xtask
-//!   build`, `run` and `screenshot` make, and for `cargo xtask kura-image`'s disk; without it
-//!   the image has root alone and xtask says `no conf/accounts.local; nobody can log in`.
-//!   Interactive `desktop --login` requires this file and at least one configured account.
+//!   build` and `screenshot` make, and for the 128 MiB `kura-image` development disk.
+//!   The x86 disposable interactive login disk and `kura-image --run --seed-accounts`
+//!   require a nonempty file. A normal persistent `run` never imports local users.
+//!   The default `kura-image --run` leaves administrator setup to Sumi.
 //! - `user/testconf/accounts` (committed: the test users, never in a normal image) for the
 //!   login boot and automated desktop checks.
 //! - Nothing for every other image `cargo xtask test` makes: root alone. **`cargo xtask test`
@@ -58,8 +59,8 @@ pub enum Source {
     Desktop,
     /// The two Fude users for the automated login and turnover checks.
     GraphicalTest,
-    /// Interactive graphical login requires a nonempty local account set.
-    GraphicalOwner,
+    /// Explicit local seeding that must support login requires a nonempty file.
+    RequiredOwner,
     /// `conf/accounts.local` if it is there, else root alone.
     Owner,
     /// `user/testconf/accounts`.
@@ -72,7 +73,7 @@ pub enum Source {
 /// may read the owner's file. All automated boots pass `owner = false` (K10).
 pub fn source(which: Ramdisk, owner: bool) -> Source {
     match which {
-        Ramdisk::Graphical if owner => Source::GraphicalOwner,
+        Ramdisk::Graphical if owner => Source::RequiredOwner,
         Ramdisk::Graphical => Source::GraphicalTest,
         Ramdisk::Desktop | Ramdisk::Terminal | Ramdisk::DesktopControl => Source::Desktop,
         Ramdisk::Login | Ramdisk::Doom => Source::Test,
@@ -328,11 +329,11 @@ fn os_salt() -> [u8; SALT_LEN] {
 pub fn files_for(root: &Path, source: Source) -> Result<Files, String> {
     let accounts = match source {
         Source::RootOnly => Vec::new(),
-        Source::GraphicalOwner => {
+        Source::RequiredOwner => {
             let accounts = read(&root.join(LOCAL))?;
             if accounts.is_empty() {
                 return Err(format!(
-                    "desktop --login needs at least one account in {LOCAL}"
+                    "local account seeding needs at least one account in {LOCAL}"
                 ));
             }
             accounts
@@ -572,7 +573,7 @@ mod tests {
             Ramdisk::Kura,
         ] {
             assert!(
-                !matches!(source(which, false), Source::Owner | Source::GraphicalOwner),
+                !matches!(source(which, false), Source::Owner | Source::RequiredOwner),
                 "{which:?}"
             );
         }

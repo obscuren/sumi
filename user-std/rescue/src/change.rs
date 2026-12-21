@@ -183,15 +183,26 @@ fn ask(tree: &mut impl Connection, q: Ask) -> Flow<Reply> {
 /// only the review to scroll. A page advance exposes the next rows
 /// without skipping any, and moving through the review clears consent.
 fn choose(ui: &mut impl Console, body: &str, choices: &[&str], review: bool) -> Flow<usize> {
+    let note = review.then_some("Enter the same administrator's password again to make a change.");
+    choose_with_notice(ui, body, choices, note)
+}
+
+/// A notice marks a complete, scrollable review. Blank installation
+/// requires typing the target instead of an administrator password.
+pub(crate) fn choose_with_notice(
+    ui: &mut impl Console,
+    body: &str,
+    choices: &[&str],
+    notice: Option<&str>,
+) -> Flow<usize> {
+    let review = notice.is_some();
     let mut focus = 0;
     let mut top = 0;
     loop {
         let mut footer = String::new();
-        if review {
-            footer.push_str(
-                "\nRead to the end before confirming. J and K scroll.\n\
-                 Enter the same administrator's password again to make a change.",
-            );
+        if let Some(note) = notice {
+            footer.push_str("\nRead to the end before confirming. J and K scroll.\n");
+            footer.push_str(note);
         }
         for (i, label) in std::iter::once("Cancel")
             .chain(choices.iter().copied())
@@ -230,14 +241,25 @@ fn choose(ui: &mut impl Console, body: &str, choices: &[&str], review: bool) -> 
 /// Never trim, case-fold, truncate or reconstruct the operator's line.
 /// Storage compares the actual typed bytes again against its own preview.
 fn confirm_rewind(ui: &mut impl Console, root: RootRef, phrase: &str) -> Flow<String> {
+    let question = format!(
+        "Rewind the entire pool to commit {}?\nAll later changes for every user will be lost. This cannot be undone.",
+        root.commit
+    );
+    type_confirmation(ui, &question, phrase)
+}
+
+/// Only a complete, exact line can be submitted. A resize that hides
+/// the question, cancellation or an extra byte aborts the operation.
+pub(crate) fn type_confirmation(
+    ui: &mut impl Console,
+    question: &str,
+    phrase: &str,
+) -> Flow<String> {
     let mut typed = String::new();
     loop {
         screen(
             ui,
-            &format!(
-                "Rewind the entire pool to commit {}?\nAll later changes for every user will be lost. This cannot be undone.\n\nType exactly\n{phrase}\n\n> {typed}_",
-                root.commit
-            ),
+            &format!("{question}\n\nType exactly\n{phrase}\n\n> {typed}_"),
             "\nEnter continues. An empty line or Escape cancels.",
             None,
         )?;

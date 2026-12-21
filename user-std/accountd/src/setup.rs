@@ -350,6 +350,41 @@ mod tests {
         assert_eq!(n.mode(), Mode::Needed);
     }
 
+    /// D14 applies even if the caller bypasses the console. The winner
+    /// keeps the only creation slot until publication. Reject a second
+    /// request before comparing fields or allowing login on any console.
+    #[test]
+    fn only_a_valid_password_can_reserve_the_first_administrator() {
+        let mut s = Setup::new(true);
+        for size in [0, 257] {
+            assert_eq!(
+                s.begin("carol", "", &vec![b'x'; size]),
+                Err(Refusal::Invalid)
+            );
+            assert_eq!(s.mode(), Mode::Needed);
+        }
+        for size in [1, 256] {
+            let mut s = Setup::new(true);
+            let input = vec![b'x'; size];
+            s.begin("carol", "", &input).unwrap();
+            assert_eq!(s.begin("dave", "", b"x"), Err(Refusal::Busy));
+            assert!(!s.login());
+            let hash = sumi_accounts::hash(&input, &[3; sumi_accounts::SALT_LEN]).unwrap();
+            let mut steps = Steps::ok();
+            assert_eq!(s.create("carol", "", Some(hash), &mut steps), Created::Done);
+            assert!(s.login());
+            assert_eq!(s.begin("dave", "", b"x"), Err(Refusal::Exists));
+            let record = steps.saved.unwrap();
+            let users = Accounts::load(&record.passwd, &record.group, &record.hashes).unwrap();
+            assert_eq!(users.group_by_name("admin").unwrap().members, ["carol"]);
+            assert!(users.user_by_name("dave").is_none());
+            assert!(sumi_accounts::verify(
+                users.hash_of("carol").unwrap(),
+                &input
+            ));
+        }
+    }
+
     /// A [`Creation`] whose steps answer as told, recording which ran.
     struct Steps {
         save: Result<(), SaveFailed>,

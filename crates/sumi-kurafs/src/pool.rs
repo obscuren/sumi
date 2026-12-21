@@ -240,8 +240,8 @@ mod trial;
 pub use compat::{Compatibility, Incompatibility};
 pub use install::read_install_record;
 pub use recovery::{
-    RecoveryError, RecoveryPlan, RecoveryReceipt, ReinstallError, ReinstallPlan, ReinstallReceipt,
-    ReinstallStep,
+    BlankError, BlankPlan, BlankReceipt, BlankStep, RecoveryError, RecoveryPlan, RecoveryReceipt,
+    ReinstallError, ReinstallPlan, ReinstallReceipt, ReinstallStep,
 };
 pub(crate) use replacement::Charge;
 pub use rewind::{

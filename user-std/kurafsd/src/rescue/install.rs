@@ -24,7 +24,7 @@ const NO_MEDIA: &str =
     "Connect the matching Sumi installation disk as the second disk. It will only be read.";
 const UNTRUSTED: &str =
     "The installation disk is damaged or does not match this build. No system was staged.";
-const CHANGED: &str = "The installation disk changed. Review reinstall again.";
+const CHANGED: &str = "The installation disk changed. Start a new review.";
 
 #[cfg(target_os = "sumi")]
 pub(super) fn boot_pin() -> Option<Pin> {
@@ -76,10 +76,22 @@ impl Medium {
         target: Source,
         expected: Option<Identity>,
     ) -> Result<Box<Self>, &'static str> {
+        let disk = bay.and_then(Export::installation_reader).ok_or(NO_MEDIA)?;
+        Self::read(disk, pin, Some(target), expected)
+    }
+
+    /// An all-zero target has no pool identifiers to compare. For that
+    /// operation the two distinct device nodes, a verified nonempty
+    /// source and a second whole-disk zero check establish separation.
+    pub(super) fn read(
+        disk: BlkDisk<ExportLink>,
+        pin: Option<Pin>,
+        target: Option<Source>,
+        expected: Option<Identity>,
+    ) -> Result<Box<Self>, &'static str> {
         let pin = pin
             .filter(|p| SystemArch::this().is_some_and(|a| a.name() == p.arch.name()))
             .ok_or(NO_PIN)?;
-        let disk = bay.and_then(Export::installation_reader).ok_or(NO_MEDIA)?;
         let generation = disk.generation();
         let size = disk.size();
         let mut pool = Pool::open(ReadOnlyDisk::new(disk), Mode::ReadOnly).map_err(|_| NO_MEDIA)?;
@@ -96,10 +108,11 @@ impl Medium {
             return Err(CHANGED);
         }
         let record = pool.install_record().ok_or(UNTRUSTED)?;
-        if id.pool == target.pool
-            || device == target.device
-            || record.install == target.installation
-            || record.default_system.is_some()
+        if target.is_some_and(|target| {
+            id.pool == target.pool
+                || device == target.device
+                || record.install == target.installation
+        }) || record.default_system.is_some()
             || record.trial != TrialState::None
             || record.provisioned.is_some()
             || record.fresh

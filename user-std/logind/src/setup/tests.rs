@@ -324,6 +324,52 @@ fn refused_answers_ask_again() {
     assert!(writes(&a)[1].starts_with("Create administrator \"carol\" (Carol)?"));
 }
 
+/// The password and its confirmation must reach the setup request
+/// byte-for-byte, including a full-width UTF-8 input. Never accept a
+/// confirmation by truncating it to the length of the first answer.
+#[test]
+fn setup_keeps_both_password_boundaries_intact() {
+    use sumi_proto::accounts::CreateFirstAdmin;
+
+    let longest = "é".repeat(128);
+    for value in ["x", longest.as_str()] {
+        let (mut s, _) = at_password();
+        let line = format!("{value}\r\n");
+        assert_eq!(
+            writes(&s.step(Input::Line(line.as_bytes()))),
+            ["\n", AGAIN_PROMPT]
+        );
+        s.step(Input::Line(value.as_bytes()));
+        let actions = s.step(Input::Line(b"yes\n"));
+        let Some(Action::Create {
+            name,
+            full_name,
+            password,
+            ..
+        }) = actions.last()
+        else {
+            panic!("missing creation request");
+        };
+        let request = CreateFirstAdmin {
+            name,
+            full_name,
+            password: &password.0,
+        };
+        let mut bytes = Zeroizing::new([0; 1024]);
+        let n = request.encode(&mut bytes[..]).unwrap();
+        let decoded = CreateFirstAdmin::decode(&bytes[..n]).unwrap();
+        assert!(decoded.password == value.as_bytes());
+        assert!(!actions.contains(&Action::Login));
+    }
+
+    let (mut s, _) = at_password();
+    s.step(Input::Line(longest.as_bytes()));
+    let over = format!("{longest}x\n");
+    let retry = s.step(Input::Line(over.as_bytes()));
+    assert_eq!(writes(&retry), ["\n", MISMATCH, PASSWORD_PROMPT]);
+    assert!(!retry.contains(&Action::Echo(true)));
+}
+
 /// Only `yes` creates; anything else starts again at the name.
 #[test]
 fn only_yes_creates() {

@@ -40,6 +40,7 @@ fn run(cause: sumi_rescue::Cause, access: sumi_rescue::Access) -> u8 {
 #[cfg(target_os = "sumi")]
 mod guest {
     use std::io::{self, IsTerminal, Write};
+    use std::os::sumi::handle::IntoRawHandle;
     use std::os::sumi::terminal::{self, Modes, Ready, Terminal};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
@@ -144,6 +145,26 @@ mod guest {
         }
     }
 
+    impl rescue::blank::Connection for Tree {
+        fn exchange(&mut self, request: &mut [u8], reply: &mut [u8]) -> Result<usize, Status> {
+            // A full-disk read can take longer than a directory lookup.
+            // The service sets a separate deadline after the review and
+            // checks it immediately before the first target write.
+            let info = call(
+                self.0,
+                request,
+                &[],
+                reply,
+                &mut [],
+                deadline_after(300_000_000_000),
+            )
+            .map_err(|_| UNAVAILABLE)?;
+            if info.handles != 0 {
+                return Err(BAD_MESSAGE);
+            }
+            Ok(info.bytes as usize)
+        }
+    }
     struct Local(&'static Terminal);
 
     impl Console for Local {
@@ -277,6 +298,8 @@ mod guest {
         let _guard = Guard(tty, original);
         let _ = io::stdout().write_all(b"\x1b[?1049h\x1b[?25l");
         let enabled = |name| std::env::var(name).as_deref() == Ok("1");
+        let mut installer = std::os::sumi::startup::take(sumi_proto::kura::rescue::blank::HANDLE)
+            .map(|h| Tree(Handle(h.into_raw_handle())));
         let mut app = App::console(
             cause,
             access,
@@ -300,6 +323,14 @@ mod guest {
                         cancel.store(true, Ordering::Relaxed);
                         cancel = Arc::new(AtomicBool::new(false));
                         spawn(id, work, cancel.clone(), tx.clone());
+                    }
+                    Job::InstallBlank(id) => {
+                        let result = rescue::blank::run(&mut Local(tty), installer.as_mut());
+                        if matches!(result, Update::Retired(_)) {
+                            installer = None;
+                        }
+                        app.update(id, result);
+                        shown.clear();
                     }
                     Job::Export(id) => {
                         let outcome = export::run(&mut Local(tty), export_tree);

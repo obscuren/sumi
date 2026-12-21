@@ -123,13 +123,16 @@ pub struct Confirm {
 
 impl Confirm {
     /// The confirmation of `action` on `target`, or `None` when `action` needs no confirmation
-    /// ([`Confirmation::None`]) or is a rewind, whose code is its preview's
-    /// ([`Confirm::rewind`]), not the target's.
+    /// ([`Confirmation::None`]) or requires a separate preview. Rewind
+    /// gets its code from [`Confirm::rewind`]. Blank installation binds
+    /// a launch serial instead of a GPT device or pool identifier.
     pub fn new(action: Action, target: &Target) -> Option<Confirm> {
         let phrase = match action.confirmation() {
             Confirmation::None => return None,
             Confirmation::Affirm => None,
-            Confirmation::Typed if action == Action::Rewind => return None,
+            Confirmation::Typed if matches!(action, Action::Rewind | Action::InstallBlank) => {
+                return None;
+            }
             Confirmation::Typed => Some(format!("{} {}", action.verb()?, target.short_id())),
         };
         Some(Confirm {

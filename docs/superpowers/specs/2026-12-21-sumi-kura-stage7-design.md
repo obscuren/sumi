@@ -34,7 +34,10 @@ stopped at inspecting, admitting, planning and ending a job. The
 and confirm a target. The menu gained export in 7C and rewind in 7D.
 Stage 7E uses the trusted media manifest and boot pin for a preserving
 reinstall. [Development checks](../plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7e-preserving-reinstall)
-cover that path separately from a new installation.
+cover that path separately from a new installation. Stage 7F adds
+[blank installation and console setup](../plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7f-blank-installation-and-setup).
+The same trusted media can supply a new system. The unmounted path
+never accepts an existing pool as a target.
 
 The merge had no final guest suite. [S3](../plans/2026-12-21-sumi-s2-baseline.md#s3-follow-up)
 subsequently covered the seven reported host failures in nine focused cases
@@ -364,6 +367,16 @@ automatically continue or treat a partly written disk as blank. If the
 disk no longer qualifies, use a different verified blank disk. Existing
 installation erase, mixed-use installation and standalone format are
 deferred to the dedicated installer.
+
+**7F implementation.** On a fixed QEMU attachment a new serial
+identifies the primary disk for this launch. It supplies no proof of
+blankness. Check [the full identity and bytes](../../reference/kurafs/independent-recovery.md#get_id)
+again before the first write. Keep both GPT headers absent until
+the system and setup files verify. A type-specific GPT guard requires
+a complete final protective sector before any current launcher can
+admit the installation. [Publication order](../../internals/kurafs/independent-recovery.md#publishing-the-disk)
+defines the recovery outcomes. This preserves revision 6 pool data
+and the existing unguarded partition layout on older installations.
 
 ### First boot and everyday use
 

@@ -197,6 +197,15 @@ impl Device {
                     at += b.len as usize;
                 }
             }
+            T_GET_ID => {
+                let [b] = data else {
+                    panic!("one ID descriptor")
+                };
+                assert!(b.write);
+                assert_eq!(b.len, 20);
+                mem.copy_in(b.addr, b"0123456789ABCDEF\0\0\0\0");
+                written += b.len;
+            }
             T_FLUSH => {
                 assert!(data.is_empty());
                 self.flushes += 1;
@@ -1353,4 +1362,37 @@ fn a_medium_change_ends_every_client() {
     );
     assert_eq!(rig.blk.generation(), 5_001);
     assert!(rig.open(Some(node), "", dir::WRITE).is_ok());
+}
+
+/// A blank target has no pool ID. The installer asks the device for
+/// its serial on both the read-only and the exclusive connection.
+#[test]
+fn device_id_is_exact_bounded_and_holds_its_attachment_until_completion() {
+    for (finish, status) in [
+        (Finish::Ok, OK),
+        (Finish::Short, IO),
+        (Finish::Long, IO),
+        (Finish::Unsupp, UNSUPPORTED),
+    ] {
+        let mut r = Rig::disk();
+        let conn = r.reader();
+        let (obj, id) = r.attach(conn, 1);
+        let msg = encode_msg(|b| block::GetId { id }.encode(b));
+        let addr = r.objects[&obj][0];
+        r.mem.copy_in(addr, &[0x55; 32]);
+        assert_eq!(r.send(conn, msg, vec![]), None);
+        assert!(r.pump());
+        r.dev.fetch(&r.mem);
+        assert_eq!(r.dev.pending[0].bufs[1].len, 20);
+        assert!(r.dev.pending[0].bufs[1].write);
+        let detach = encode_msg(|b| DetachVmo { id }.encode(b));
+        assert_eq!(r.send(conn, detach, vec![]).unwrap().status, OK);
+        assert!(r.release.is_empty());
+        r.dev.finish(&r.mem, 0, finish);
+        r.blk.complete(&mut r.replies, &mut r.release);
+        assert_eq!(Header::decode(&r.replies[0].bytes).unwrap().status, status);
+        assert_eq!(r.mem.copy_out(addr + 20, 12), [0x55; 12]);
+        assert_eq!(r.release, [Release::Unpin(obj)]);
+        assert_eq!(r.dev.flushes, 0);
+    }
 }
