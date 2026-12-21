@@ -4,8 +4,9 @@ description: Reproduce a stale account read, trace both clients and check that a
 audience: contributing
 subsystem: kurafs
 topic: independent-recovery
-status: draft
+status: current
 order: 50
+verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
 sources:
   - xtask/src/install.rs
   - xtask/src/kura/refresh_tests.rs
@@ -134,7 +135,7 @@ Cover a change during the survey as well as a persistent fault.
 | Public scan, K-R5 | [Menu](../../../user-std/rescue/src/link.rs) and [shell](../../../user-std/tools/src/bin/kura/online.rs) share `check_page`. The [service](../../../crates/sumi-kurafs-serve/src/management/maintenance/check.rs) decides what leaves the process. | A different connection, sender or token advances a scan. A public reply discloses a revision, count or path, or reports success after interruption. |
 | Protected question, K-R4 and K-R5 | [Foreground prompt](../../../user-std/rescue/src/proof.rs), [question decoder](../../../user-std/kurafsd/src/rescue/password.rs) and [authority slot](../../../user-std/kurafsd/src/rescue/authority.rs) | A list approval also authorizes a preview. An expired reply or a second use succeeds. |
 | Private inputs, A1–A3 and K9 | [Storage inputs](../../../user-std/kurafsd/src/rescue/inputs.rs), [verifier](../../../user-std/accountd/src/check.rs) and [policy check](../../../user-std/accountd/src/recovery.rs) | A link, unfinished save, old account file or unprivileged user produces a report. A rescan resets the per-name delay. |
-| Live disk, D17 and K-R6 | [Guest dispatch](../../../user-std/kurafsd/src/rescue/password/guest.rs) and `verified_read` | The approved request runs against a different installation, slot digest or preview target. The fixed source device's generation alone cannot establish identity. |
+| Live disk, driver invariant D17, K-R2 and K-R5 | [Guest dispatch](../../../user-std/kurafsd/src/rescue/password/guest.rs) and `verified_read` | The approved request runs against a different installation, slot digest or preview target. The fixed source device's generation alone cannot establish identity. |
 
 The [version 1 messages](../../../crates/sumi-proto/src/rescue/password.rs)
 are private to these services and clients. For an incompatible encoding
@@ -207,7 +208,9 @@ Use the [fixture builder](../../../crates/sumi-kurafs-serve/examples/export_disk
 only with a disposable `graphical-recovery` boot. Set `boot` to the
 directory printed by that case. The following example makes a new
 directory under the repository's build directory. It assumes the
-default Cargo target directory unless you set `CARGO_TARGET_DIR`.
+default Cargo target directory. If you set `CARGO_TARGET_DIR`, supply
+an absolute path so the example can find the tool after changing
+directories.
 
 ```sh
 tool="${CARGO_TARGET_DIR:-$PWD/target}/debug/examples/export_disks"
@@ -262,7 +265,10 @@ Trace the following boundaries when changing an action.
    final reply must retire the view without another submission.
 2. [Service](../../../user-std/kurafsd/src/rescue/actions.rs).
    Change a principal, deadline, ticket or source between proofs.
-   No writer should open. The [dispatcher](../../../user-std/kurafsd/src/conn.rs)
+   A refusal before the transition must leave the target read-only.
+   Also change the physical disk after approval. The exclusive open
+   may succeed, but a failed identity check must prevent every write.
+   The [dispatcher](../../../user-std/kurafsd/src/conn.rs)
    defers a confirmed transition until the [serving loop](../../../user-std/kurafsd/src/serve.rs)
    can retire the mount. A reader still draining must prevent the
    write open even after the operator has confirmed.

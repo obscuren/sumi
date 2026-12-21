@@ -23,19 +23,19 @@ A rewind can discard later work across every account.
 <!-- sumi:topics:start -->
 
 - users · [Get an earlier copy of a file](../../users/kurafs/file-recovery.md) (current)
-- users · [Check a disk when Sumi won’t start](../../users/kurafs/independent-recovery.md) (draft)
+- users · [Check a disk when Sumi won’t start](../../users/kurafs/independent-recovery.md) (current)
 - developers · [Recover a saved file from a script](../../developers/kurafs/file-recovery.md) (current)
-- developers · [Check a pool from the recovery shell](../../developers/kurafs/independent-recovery.md) (draft)
+- developers · [Check a pool from the recovery shell](../../developers/kurafs/independent-recovery.md) (current)
 - administration · [Decide whether a home can support recovery](../../administration/kurafs/file-recovery.md) (current)
-- administration · [Inspect a KuraFS pool from recovery](../../administration/kurafs/independent-recovery.md) (draft)
+- administration · [Inspect a KuraFS pool from recovery](../../administration/kurafs/independent-recovery.md) (current)
 - internals · [How a saved file survives an edit](../../internals/kurafs/file-recovery.md) (current)
-- internals · [How recovery authorizes one read](../../internals/kurafs/independent-recovery.md) (draft)
+- internals · [How recovery authorizes one read](../../internals/kurafs/independent-recovery.md) (current)
 - contributing · [Change file recovery without losing a concurrent edit](../../contributing/kurafs/file-recovery.md) (current)
-- contributing · [Test the recovery permission boundary](../../contributing/kurafs/independent-recovery.md) (draft)
+- contributing · [Test the recovery permission boundary](../../contributing/kurafs/independent-recovery.md) (current)
 - engineering · [Interrupt a file replacement at every recorded disk step](../../engineering/kurafs/file-recovery.md) (current)
-- engineering · [Verify the independent recovery console](../../engineering/kurafs/independent-recovery.md) (draft)
+- engineering · [Verify the independent recovery console](../../engineering/kurafs/independent-recovery.md) (current)
 - reference · [kura restore](../../reference/kurafs/file-recovery.md) (current)
-- reference · [Recovery commands and permissions](../../reference/kurafs/independent-recovery.md) (draft)
+- reference · [Recovery commands and permissions](../../reference/kurafs/independent-recovery.md) (current)
 
 <!-- sumi:topics:end -->
 

@@ -4,8 +4,9 @@ description: Reproduce admission and password checks on disposable boot images a
 audience: engineering
 subsystem: kurafs
 topic: independent-recovery
-status: draft
+status: current
 order: 50
+verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
 sources:
   - crates/sumi-kurafs-serve/examples/recovery_actions/reinstall.rs
   - xtask/src/install.rs
@@ -70,22 +71,28 @@ Full campaigns remain held.
 
 ## Controls and verdict
 
-The recorded Sumi 0.1.0 development runs used the working changes over
+Use Sumi 0.1.0 at `34957891612a70ab9ec14331ab8e5995664ee88a`
+to reproduce the procedures through Stage 7E. The earlier 7B–7D runs
+used the working changes over
 `a5fe897292fd1ae61cf84ea7833d66c99f0ef615` on macOS 27.0.1 arm64,
 rustc 1.98.1 and QEMU 11.1.4. Use TCG, four virtual CPUs, 512 MiB of
 RAM, the supplied firmware and VirtIO storage. For interactive checks
 use the graphical test profile, a VirtIO display and no network.
-Use a fresh 128 MiB disposable image per case. Never attach a run disk
-or supply owner credentials.
+Start each case with a fresh 128 MiB disposable boot image. Never
+attach a run disk or supply owner credentials.
 
 Record the revision, local changes including untracked sources, guest
 architecture and SHA-256 digests of the kernel, boot module and prepared
 disk. Define the disk baseline **after** preparing a fault fixture.
-Fail on any source write or flush attempt, any change to the disk digest,
-a private result without proof, a clean verdict after interruption, a
-panic or an unaccounted service failure. An unchanged digest alone
-cannot detect a refused write. Compare both admission and close counters
-for every mount that reaches teardown.
+For inspection and export, fail on any source write or flush attempt
+or any change to the source digest. For a confirmed source change,
+apply that rule through review. After approval, check the
+[permitted writes](#exercise-a-source-action) and verify the stopped
+disk. A digest alone cannot detect a refused write. Compare admission
+and close counters for every recovery mount that reaches teardown.
+
+In every case fail on a private result without proof, a clean verdict
+after an interrupted check, a panic or an unaccounted service failure.
 
 ## Repeat a case
 
@@ -138,7 +145,9 @@ From the worktree root, use a separate build directory and retain the
 test transcripts with the revision and local changes.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/7c/engine"
+mkdir -p target
+CARGO_TARGET_DIR=$(mktemp -d "$PWD/target/recovery.XXXXXXXX")
+export CARGO_TARGET_DIR
 cargo test --locked --offline -p sumi-kurafs-serve --lib -- export::
 cargo test --locked --offline -p sumi-kurafs-serve --test export -- \
   bounded_ guarded_fat_ guarded_kura_ \
@@ -335,8 +344,10 @@ cross-version upgrade.
 
 ## Interpret and reset
 
-The recorded runs showed a public verdict, independently authorized
-details, denied reads on missing accounts and unchanged source bytes.
+The inspection runs showed a public verdict, independently authorized
+details, denied protected reads on missing accounts and unchanged
+source bytes. For a confirmed change, compare the selected system,
+account records and content with the expected result for that case.
 The [control results](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#console-controls-and-service-budgets)
 are samples at session boundaries, in frames and bytes. They do not
 measure peak consumption. Keep the serial transcript, selected

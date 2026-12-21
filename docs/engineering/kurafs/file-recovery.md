@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: file-recovery
 status: current
 order: 40
-verified_at: "327e27e426b16df1eff61e5fe04498760c29497b"
+verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
 sources:
   - crates/sumi-kurafs/src/lib.rs
   - crates/sumi-kurafs/src/sim.rs
@@ -99,12 +99,15 @@ afterwards. No pool reset is required.
 ## What the cuts leave untested
 
 The cut test starts with enough free space. It cannot establish that a
-nearly full pool will admit a restore. In the separate
-[full-pool test](../../../crates/sumi-kurafs/src/tests/snapshot/quota.rs)
-on this revision, the 128 MiB run completed. The 256 MiB run stopped at the
+nearly full pool will admit a restore.
+
+**Earlier observation at `3dbc3d68`.** In the separate, opt-in
+[full-pool test](../../../crates/sumi-kurafs/src/tests/snapshot/quota.rs),
+the 128 MiB run completed. The 256 MiB run failed because it reached the
 [fixture limit](../../../crates/sumi-kurafs/src/tests/space.rs) of 5,000
-files before reaching the intended full condition. Record that run as
-failed. Do not infer a storage limit or a recovery guarantee from it.
+files before reaching the intended full condition. The 24 cuts above do
+not repeat that test. Do not infer a storage limit or a recovery guarantee
+from the earlier result.
 
 ## Adjacent failure cases
 

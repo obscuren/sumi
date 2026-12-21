@@ -6,13 +6,17 @@ subsystem: kurafs
 topic: file-recovery
 status: current
 order: 40
-verified_at: "327e27e426b16df1eff61e5fe04498760c29497b"
+verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
 sources:
   - crates/sumi-proto/src/kura/recovery.rs
   - user-std/kurafsd/src/conn/recover.rs
   - docs/invariants.md
   - docs/kura.md
+  - user-std/tools/src/bin/kura.rs
+  - user-std/tools/src/bin/kura/restore.rs
   - user-std/tools/src/bin/kura/client.rs
+  - crates/sumi-kurafs/src/pool/rewind.rs
+  - crates/sumi-kurafs/src/pool/rewind/tests.rs
   - crates/sumi-kurafs-serve/src/tree/history/recovery/
   - crates/sumi-kurafs-serve/src/tests/history.rs
   - crates/sumi-kurafs/src/recovery.rs
@@ -53,7 +57,7 @@ accessible, writable directory. It needs space for new data and metadata.
 New files use mode `0600` and directories `0700` under the caller's identity.
 Review sharing and executable requirements separately.
 
-**Warning**. Exact folder replacement removes every live-only entry below
+**Warning.** Exact folder replacement removes every live-only entry below
 the destination. Use it only after checking those losses with the owner.
 Default merge keeps conflicting files and live-only entries while adding
 missing saved entries.
@@ -94,7 +98,12 @@ Find the matching `before-restore-…` point in the current listing and
 confirm it is accessible at the original path. Recover a copy first when
 possible. Replacing from that point requires fresh review and can itself
 need a new undo point. This restores the chosen path within the home.
-A pool rewind affects a much wider scope.
+
+**Protect every user's work.** Before a
+[whole-pool rewind](independent-recovery.md#decide-whether-to-change-the-source),
+have each owner verify an external copy of their files. Rewinding to a
+commit before the undo point was created can discard that point along
+with later edits across the pool.
 
 Manual points survive reboot and automatic cleanup. Explicit removal or
 an approved purge can destroy the retained data. A receipt can outlive

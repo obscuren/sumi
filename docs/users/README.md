@@ -15,6 +15,6 @@ If someone has already set up Sumi for you, begin with step 2.
 
 ## Independent recovery
 
-[Check a disk when Sumi won’t start](kurafs/independent-recovery.md) (draft).
+[Check a disk when Sumi won’t start](kurafs/independent-recovery.md).
 
 [All Sumi documentation](../README.md)

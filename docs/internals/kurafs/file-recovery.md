@@ -6,13 +6,15 @@ subsystem: kurafs
 topic: file-recovery
 status: current
 order: 40
-verified_at: "327e27e426b16df1eff61e5fe04498760c29497b"
+verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
 sources:
   - user-std/tools/src/bin/kura/client.rs
   - crates/sumi-proto/src/kura/recovery.rs
   - user-std/kurafsd/src/conn/recover.rs
   - docs/invariants.md
+  - docs/internals/kurafs/assets/note.svg
   - crates/sumi-kurafs/src/data.rs
+  - crates/sumi-kurafs/src/volume.rs
   - crates/sumi-kurafs/src/identity.rs
   - crates/sumi-kurafs/src/format.rs
   - crates/sumi-kurafs/src/lib.rs
@@ -203,10 +205,11 @@ additive merge needs undo. A copy to an unused sibling skips this step.
 **Preserve.** `run_job` computes a digest of the preimage, records a
 prepared receipt and makes a manual snapshot of the destination home,
 including changes accepted by the service but still in memory. An
-application buffer that has never been written is outside that snapshot. It opens the disk through a fresh read-only pool
-and verifies the commit, receipt, snapshot and preimage digest. A warm
-cache might otherwise make a missing inline leaf look readable. If this
-check fails, the writer cannot proceed to removal.
+application buffer that has never been written is outside that snapshot.
+The writer reopens the disk through a fresh read-only pool and verifies
+the commit, receipt, snapshot and preimage digest. A warm cache might
+otherwise make a missing inline leaf look readable. If this check fails,
+the writer cannot proceed to removal.
 
 **Apply.** The writer verifies expected objects when removing names,
 makes the planned entries and restores data. It commits the final receipt

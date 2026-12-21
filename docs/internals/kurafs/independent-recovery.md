@@ -4,12 +4,16 @@ description: Follow a password check to a read-only KuraFS root and learn when a
 audience: internals
 subsystem: kurafs
 topic: independent-recovery
-status: draft
+status: current
 order: 50
+verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
 sources:
   - crates/sumi-install/src/lib.rs
   - crates/sumi-kurafs/src/pool/install.rs
   - crates/sumi-kurafs/src/pool/recovery/reinstall.rs
+  - crates/sumi-kurafs/src/pool/recovery/reinstall/tests.rs
+  - crates/sumi-kurafs-serve/examples/recovery_actions/reinstall.rs
+  - docs/superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md
   - crates/sumi-kurafs/src/pool/replacement.rs
   - user-std/kurafsd/src/main.rs
   - user-std/kurafsd/src/rescue/install.rs
@@ -27,6 +31,7 @@ sources:
   - user-std/dispd/src/program/login.rs
   - user-std/dispd/src/state/greeter.rs
   - crates/sumi-accounts/src/files.rs
+  - crates/sumi-accounts/src/lib.rs
   - user-std/accountd/src/recovery/tests.rs
   - crates/sumi-kurafs/src/pool/recovery.rs
   - crates/sumi-kurafs/src/pool/recovery/tests.rs
@@ -258,9 +263,9 @@ K-L2 and K-R2 keep these writes separate from an online boot.
 ### Why the newest root goes last
 
 Suppose 62 and 64 give Alice administrator access. Only 63 also grants
-Carol that access. Comparing the four private account files and home
-bindings at 62 and 64 permits the rewind. Clearing 64 first could
-expose 63 after a power cut, restoring a revoked membership.
+Carol that access. If the four private account files and home bindings
+match at 62 and 64, the endpoints pass the account check. Clearing
+64 first could expose 63 after a power cut, restoring a revoked membership.
 
 The [wrapped-ring test](../../../crates/sumi-kurafs/src/pool/recovery/tests.rs)
 puts 64 at position zero and 63 at the previous end of the ring.
@@ -292,18 +297,21 @@ by the boot module. This comparison happens before trusting paths on
 the medium. A manifest and files can agree with each other on a disk
 from a different build. That disk still fails. On the second password
 proof storage compares the media identity, including driver generation
-and root digest, and checks all the bytes again. The operator can change
-neither disk without invalidating the evidence.
+and root digest, and checks all the bytes again. A mismatch stops the
+operation. The driver cannot detect every backing image change. A
+byte-for-byte clone can supply the same evidence (driver invariant D17).
 
-Consider the disposable guest with a healthy default at commit 16.
+Consider the [disposable guest](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7e-preserving-reinstall)
+with a healthy default at commit 16. The same example applies to the
+focused x86_64 and AArch64 runs. These are development checks.
 The [engine](../../../crates/sumi-kurafs/src/pool/recovery/reinstall.rs)
 constructs the new volume in a private copy-on-write transaction.
 It resolves paths from the pinned list and hashes each file again
 while copying in windows. K-R2 excludes writable-open cleanup. Space
 for metadata and data comes from ordinary allocation with service
 reserves intact. The transaction holds the projected writes in memory.
-The 64 MiB reservation limit bounds the projection budget, not the
-whole process. Peak guest memory has to be measured separately.
+The 64 MiB reservation limit applies to projected writes. Measuring
+peak guest memory requires a separate check.
 
 | Last durable boundary | What another boot can find |
 | --- | --- |
@@ -355,8 +363,9 @@ An export needs answers to three separate questions.
    [menu](../../../user-std/rescue/src/export.rs) asks for the owner's
    password separately for selection and copying. Administrative
    access to a list of roots grants neither permission (D19).
-2. **May the service use this disk?** The operator confirms the destination
-   before the storage service opens it. Opening a Kura export pool can
+2. **May the service use this disk?** Storage inspects the destination
+   read-only. The operator confirms the disk and access mode before
+   storage admits it. Opening a Kura export pool for writing can
    finish earlier cleanup on that disk. Cancelling later cannot undo
    that work. A dirty FAT32 disk with agreeing allocation tables permits
    only a read-only check. Disagreement blocks even that check (K-E1).
@@ -487,7 +496,9 @@ combined private input is capped at 16 MiB. A short name can take
 more memory as an owned string than it occupies in the group file.
 Recovery therefore counts memberships before allocating member strings.
 With 4,096 accounts and 16 groups per account, at most 65,536 listed
-memberships can describe real users within the group limit.
+memberships can describe real users within the group limit. The count
+includes explicitly listed primary groups and names without an account.
+Passing this size check alone cannot establish that the record is valid.
 
 The hard approval lifetime
 is 120 seconds on the monotonic clock, including verification and

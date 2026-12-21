@@ -57,3 +57,22 @@ Report missing topics to contributors without creating reader links.
   navigation routes offline and check links and assets. Run applicable builds,
   examples and failure cases. Record revision, target, commands, observations,
   skips and remaining risks under the root workflow.
+
+## Close each milestone
+
+Run both commands from the worktree root on the final revision of every
+milestone, including code-only milestones. Both must pass before moving
+to the next milestone. Record the revision and the two results.
+
+```sh
+cargo xtask docs check
+cargo xtask docs build
+```
+
+Run the checks during review too. If a changed source leaves a topic
+pending, use `cargo xtask docs stale` and compare its declared sources
+with `verified_at`. Check the affected behavior, examples and figures.
+Correct the guidance and record the full commit actually checked. If
+that commit only becomes available when the code lands, finish the
+milestone with a reviewed documentation update and rerun both commands.
+Keep required topics and source mappings intact when resolving findings.

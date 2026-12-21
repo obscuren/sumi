@@ -210,8 +210,8 @@ normal setup. Revisit recovery codes only with disk encryption.
 
 The [focused S02 results](2026-12-21-sumi-kura-stage7-qualification.md#s02-development-checks)
 cover both architectures. See the [KuraFS documentation](../../subsystems/kurafs/README.md)
-for the seven draft recovery topics. Final qualification and publication
-remain open.
+for the seven recovery guides. They cover the implemented development
+scope through 7E. Full qualification remains open until 7H.
 
 - [x] **Launch (D04, D12, D21).** In `xtask/src/{main,arm_boot,image,user,kura}.rs`,
   separate recovery attachment from ordinary refresh. Test a disk with a
@@ -477,5 +477,7 @@ change with its owning increment. Never put secrets in examples.
 Recheck the [KuraFS inventory](../../subsystems/kurafs/subsystem.toml),
 both navigation routes, examples and figures against the actual changes.
 Register new topics as behavior lands. Run `cargo xtask docs affected --base HEAD`
-on the working changes, then `cargo xtask docs check`, `cargo xtask docs build`
-and applicable documentation tests. Track unrelated legacy gaps separately.
+on the working changes and run the applicable documentation tests.
+[Close each milestone](../../AGENTS.md#close-each-milestone) only after
+both `cargo xtask docs check` and `cargo xtask docs build` pass on its
+final revision. Track unrelated legacy gaps separately.

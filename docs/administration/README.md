@@ -17,6 +17,6 @@ usage figures your account can see.
 
 ## Independent recovery
 
-[Inspect a KuraFS pool from recovery](kurafs/independent-recovery.md) (draft).
+[Inspect a KuraFS pool from recovery](kurafs/independent-recovery.md).
 
 [All Sumi documentation](../README.md)

@@ -4,8 +4,9 @@ description: Check the disk, save files and decide when to ask an administrator 
 audience: users
 subsystem: kurafs
 topic: independent-recovery
-status: draft
+status: current
 order: 50
+verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
 sources:
   - docs/users/kurafs/assets/recovery-reinstall.png
   - docs/users/kurafs/assets/recovery-trial.png
@@ -164,15 +165,19 @@ disk. Use **Up** and **Down** to read the report and **Enter** to leave.
 
 Count only **Verified** files as complete. A `.partial` file has a
 `.damage.txt` report that identifies missing data. Keep the two together.
-Check **Skipped**, **Refused** and **Unfinished** totals even when the
-copy finishes. If the result is unknown, keep the original safe. Try
+Check **Skipped**, **Refused** and **Unfinished** even if the screen says
+**Copy finished.** With the default options, files that Sumi couldn’t
+read in full count as **Unfinished**.
+
+If the result is unknown, keep the original safe. Try
 the same choices again with the same disk and leave **F** on the
 default resume setting. If the selection was too large, choose a
 smaller folder.
 
 ## Ask for a detailed report
 
-**Inspect health** asks for a current administrator’s name and password.
+**Inspect health** opens **Recovery inspection**. Ask a current
+administrator to enter their name and password.
 Both fields stay blank as you type. Press **Enter** after each one.
 If you opened it by mistake, press **Esc** to cancel. You can still run
 the public check on a readable disk if access to details stays locked.
@@ -197,13 +202,15 @@ and check the copies. Shut down. Ask the administrator to
 [start recovery with the installation disk](../../administration/kurafs/independent-recovery.md#reinstall-from-the-running-build).
 
 1. Choose **Reinstall Sumi**. Press **Down** to select **Review reinstall**
-   and **Enter** to continue. The administrator signs in to see the review.
+   and **Enter** to continue. At **Review a proposed change**, the
+   administrator enters their name and password to see the review.
 2. Check the disk, the system to install and the space it needs. Press
    **J** and **K** to scroll. **Esc** cancels. If anything is unfamiliar
    or the review fails, stop and ask for help.
 3. At the end, leave **Cancel** selected unless you’re ready. To go
-   ahead, choose **Reinstall Sumi** and have the same administrator
-   sign in again. Wait for **Verified**. If the result is uncertain,
+   ahead, choose **Reinstall Sumi**. At **Authorize the confirmed change**,
+   the same administrator enters their name and password again.
+   Wait for **Verified**. If the result is uncertain,
    [check the disk again](../../administration/kurafs/independent-recovery.md#verify-a-system-change)
    before making another change.
 
@@ -229,10 +236,13 @@ to keep the new system.
 ## Change which system starts
 
 If a new version of Sumi was set to start once, ask an administrator
-to choose **Keep or discard a trial**. Keep makes the version already
-tried the usual choice. Discard cancels the trial and leaves the previous
-choice in place. Neither option removes files. A used attempt can mean
-startup failed. Keep the trial only if you know it worked.
+to choose **Keep or discard a trial**. Choose **Review Keep** or
+**Review Discard**. The administrator enters their name and password
+to read the review and again to confirm the choice. Keep makes the
+version already tried the usual choice. Discard cancels the trial and
+leaves the previous choice in place. Neither option removes files.
+A used attempt can mean startup failed. Keep the trial only if you
+know it worked.
 
 ## Return the whole disk to an earlier state
 

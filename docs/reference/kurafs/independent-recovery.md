@@ -4,16 +4,22 @@ description: Shell commands, export options, preserving reinstall, trial decisio
 audience: reference
 subsystem: kurafs
 topic: independent-recovery
-status: draft
+status: current
 order: 50
+verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
 sources:
   - crates/sumi-install/src/lib.rs
   - crates/sumi-proto/src/screen/login.rs
   - crates/sumi-proto/src/storage/latch.rs
   - xtask/src/main.rs
   - xtask/src/install.rs
+  - xtask/src/qemu.rs
+  - xtask/src/kura.rs
+  - xtask/src/kura/refresh_tests.rs
+  - xtask/src/kura/system_tests.rs
   - user-std/kurafsd/src/rescue/install.rs
   - crates/sumi-kurafs/src/pool/recovery/reinstall.rs
+  - crates/sumi-kurafs/src/pool/recovery/reinstall/tests.rs
   - crates/sumi-proto/src/kura/tests/system.rs
   - user-std/tools/src/bin/kura/system.rs
   - user-std/tools/src/bin/kura/system/tests.rs
@@ -44,6 +50,8 @@ sources:
   - user-std/kurafsd/src/export/wire/damage.rs
   - user-std/tools/src/bin/kura.rs
   - user-std/tools/src/bin/kura/online.rs
+  - user-std/tools/src/bin/kura/maintenance.rs
+  - user-std/rescue/src/lib.rs
   - user-std/rescue/src/main.rs
   - user-std/rescue/src/export.rs
   - user-std/rescue/src/export/screens.rs
@@ -56,6 +64,7 @@ sources:
   - user-std/accountd/src/recovery/tests.rs
   - user-std/kurafsd/src/rescue.rs
   - user-std/kurafsd/src/rescue/authority.rs
+  - user-std/kurafsd/src/rescue/authority/tests.rs
   - user-std/kurafsd/src/rescue/inputs.rs
   - user-std/kurafsd/src/rescue/password/
   - user-std/kurafsd/src/rescue/password.rs
@@ -65,6 +74,7 @@ sources:
   - user-std/kurafsd/src/rescue/tests/copying.rs
   - user-std/kurafsd/src/export/wire.rs
   - crates/sumi-accounts/src/files.rs
+  - crates/sumi-accounts/src/lib.rs
   - crates/sumi-rescue/src/action.rs
   - crates/sumi-proto/src/rescue/password.rs
   - crates/sumi-proto/src/kura/rescue.rs
@@ -81,6 +91,7 @@ sources:
   - crates/sumi-kurafs-serve/src/export/run.rs
   - crates/sumi-kurafs-serve/tests/export/pool.rs
   - crates/sumi-kurafs-serve/tests/export/files.rs
+  - crates/sumi-kurafs-serve/src/management/maintenance/check.rs
   - crates/sumi-kurafs-serve/src/management/maintenance/tests/rescue.rs
   - user/conf/policy.conf
   - docs/superpowers/specs/2026-12-21-sumi-kura-stage7-design.md
@@ -88,12 +99,12 @@ sources:
 
 # Recovery commands and permissions
 
-This draft covers the Sumi 0.1.0 development build, KuraFS Stage 7E,
+This reference covers the Sumi 0.1.0 development build, KuraFS Stage 7E,
 on x86_64 and AArch64. The independent recovery console mounts a
 supported revision 6 source pool read-only. Only the separate export
 disk can receive copies. A confirmed [source action](#source-actions)
 retires the mount before the storage service requests exclusive access.
-[Decisions D01–D03, D05–D08, D15, D19, D26 and D29–D31](../../superpowers/specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
+[Decisions D01–D03, D05–D08, D15, D17, D19, D26 and D29–D32](../../superpowers/specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
 govern these operations. Normal online [maintenance](../../kura.md)
 keeps its existing approval rules.
 
@@ -116,10 +127,10 @@ ends its scan. Scans may record findings in memory until the mount ends.
 
 ## Protected reads
 
-**Inspect health**, **Rewind the pool** and the selection of one
-eligible earlier state request, respectively, a report, a list and a
-preview. Applying a change is a separate operation. Each request
-requires both a current password and the boot policy's
+**Inspect health** requests a report. **Rewind the pool** lists earlier
+states. Selecting an eligible state requests a review, or just a preview
+if rewind is disabled. Applying a change is a separate operation.
+Each request requires both a current password and the boot policy's
 `kura.maintenance` permission, assigned to the `admin` group in
 the shipped policy. Neither the group name alone nor a previous success
 suffices. Administrator access cannot open another person's private files.
@@ -128,6 +139,10 @@ suffices. Administrator access cannot open another person's private files.
 for the selection and again to start a copy. Both requests use the same account name.
 Each approval authorizes just one operation. It grants no shell access
 to the home. A check of earlier private copies needs only the first proof.
+
+For either proof, the account must have a primary group and a user
+ID of at least 1,000, excluding `nobody` (65,534). System accounts,
+including `root`, cannot authorize recovery.
 
 The foreground terminal hides the account name and password. Names
 match `[a-z_][a-z0-9_-]{0,31}` and take 1–32 bytes. Passwords take
@@ -226,7 +241,7 @@ two-byte byte lengths are little endian. Requests fit in 57 bytes.
 | Request tag | Body after tag |
 | --- | --- |
 | 1 Keep, 2 Discard | Empty |
-| 3 Rewind | Nonzero 64-bit commit and 32-byte root digest |
+| 3 Rewind | Nonzero 64-bit commit and nonzero 32-byte root digest |
 | 4 Apply | Nonzero 16-byte ticket and length-prefixed phrase. Empty for trial control or reinstall. Rewind uses 16 ASCII bytes with uppercase hexadecimal digits. |
 | 5 Reinstall | Empty. The service resolves the target and checks the second disk. |
 
@@ -282,7 +297,8 @@ private selection the account must own the objects too. It excludes
 service storage, symbolic links and saved versions. It counts skipped
 entries without displaying inaccessible names.
 
-The home-relative path has at most 64 components. The walk skips
+The home-relative path has at most 64 components. A component named
+`.versions` is invalid here. The walk skips
 directories over 64 levels below its start. It refuses the whole
 selection above 8,192 visited entries or 1 MiB of cumulative path cost.
 Each visited path counts all its component bytes plus 48 bytes per
@@ -308,7 +324,7 @@ many sparse ranges can exceed the limit. Other files can still be saved.
 | Key | Default | When enabled |
 |---|---|---|
 | **F** | Resume only an exact match and verify earlier copies. | Start fresh and leave earlier files in place. |
-| **B** | Skip files containing unreadable bytes. | Write `NAME.partial` with unreadable ranges filled with zeros and a separate `NAME.damage.txt` report. The pair counts only after both verify. |
+| **B** | Leave files with unreadable bytes unfinished. | Write `NAME.partial` with unreadable ranges filled with zeros and a separate `NAME.damage.txt` report. The pair counts only after both verify. |
 | **S** | Number conflicting names. | Skip conflicts. Neither choice overwrites unrelated files. |
 
 Resume matches the source pool, installation, commit and root digest,
@@ -349,8 +365,12 @@ including the second owner proof. The running menu polls about every
 These limits do not set a maximum copy duration.
 
 Escape during copying requests a safe stop. Wait for the final report.
-Verified, partial, skipped, refused and unfinished entries have distinct
-counts. The report can omit individual names to fit. A lost reply leaves
+**Verified** and **Partial** include rechecked earlier copies. **Skipped**
+counts entries excluded during selection. **Refused** counts rejected
+files such as name collisions with **S** enabled. **Unfinished** includes
+files left out due to unreadable bytes and copies that failed verification.
+`Copy finished.` can appear with a nonzero **Unfinished** count.
+The report can omit individual names to fit. A lost reply leaves
 the result unknown. Inspect the disk again before another attempt.
 See the [operator procedure](../../administration/kurafs/independent-recovery.md#oversee-a-copy).
 
@@ -365,10 +385,13 @@ the revision. A token alone cannot resume a check from another connection.
 ### BEGIN_READ and password verification
 
 The [password protocol](../../../crates/sumi-proto/src/rescue/password.rs)
-uses `BEGIN_READ` (`0x1922`) for one exact protected question of at most
-1,024 bytes with transaction ID zero. A matching header-only success
-reply permits a prompt. Repeat that question with a nonzero
-transaction ID and one password receiver. Only the private channel
+uses `BEGIN_READ` (`0x1922`) with a nonzero transaction ID and no handles.
+Its body contains a little-endian 32-bit byte length and the exact
+protected question. The embedded question has transaction ID zero and
+occupies at most 1,024 bytes including its header. The complete request
+fits in 1,044 bytes. Only a matching header-only success reply permits
+a prompt. Repeat the embedded question with a nonzero transaction ID
+and one password receiver. Only the private channel
 carries the password. Storage checks the same caller and connection
 and rechecks the installation and root before acting.
 
@@ -377,12 +400,21 @@ and rechecks the installation and root before acting.
 | `VERIFY_READ` (`0x1923`) and `VERDICT` (`0x1924`) | 72 bytes | One administrator UID |
 | `VERIFY_OWNER` (`0x1925`) and `OWNER_VERDICT` (`0x1926`) | 74–105 bytes including the login | One owner UID |
 
+These private requests and replies use transaction ID zero. Each request
+starts with seven little-endian 64-bit fields in order. The first three
+are the sender's process ID, application ID and exclusive deadline in
+monotonic nanoseconds. The last four are byte lengths for `passwd`,
+`group`, `hashes` and `retired`, respectively. `VERIFY_OWNER` appends a
+one-byte length and the 1–32 login bytes.
+
 Both requests transfer the read-only account data, password receiver and
 dedicated reply endpoint. The four account files together may occupy
 at most 16 MiB. The recovery verifier and trial compatibility check
 allow at most 65,536 listed memberships across the group file. An
-explicit listing in the primary group counts toward that limit. The
-ordinary limits on each group and user still apply.
+explicit listing in the primary group counts toward that limit, as
+does a listed name with no account. The ordinary limits are 4,096 users,
+4,096 groups, 1,024 members per group and 16 groups per user including
+the primary group.
 Replies are 20 bytes including a 32-bit UID
 and carry no handles. The verdicts are not interchangeable. Refusal
 closes the private reply channel. The caller receives a generic denial.
@@ -398,20 +430,23 @@ tag. Replies carry no handles.
 |---|---|---|
 | 1 `Inspect` | 17 | Read a candidate. The short alias is for display only. |
 | 2 `Admit` | 50 | Echo the 32-byte digest and one-byte access mode, 1 for Write or 2 for Check. |
-| 3 `Plan` | Up to 1,044 | Legacy public preview. Its `Planned` answer cannot start a copy. |
+| 3 `Plan` | Up to 1,044 | Legacy public preview. One flags byte, then a 16-bit byte length and up to 1,024 target bytes. Its `Planned` answer cannot start a copy. |
 | 4 `End` | 17 | Release the session. |
 | 5 `Select` | Up to 1,024 | One flags byte, then login, home-relative source and target. Each string starts with a 16-bit byte length. Public selection uses an empty login and source. |
 | 6 `Run` | 34 | The nonzero 16-byte review token and a boolean. Set it only for an acknowledged private FAT32 copy. |
 | 7 `Poll` | 33 | The same token. Read progress or the final report. |
 | 8 `Cancel` | 33 | The same token. Request a safe stop and continue polling. |
 
-`Select` bits 0, 1 and 2 enable best effort, skipping collisions and
-a fresh copy respectively. Other bits must be zero. Private `Select`
-and `Run` each require the password exchange above. A review of a
+`Plan` and `Select` use bits 0 and 1 for best effort and skipping
+collisions. Only `Select` allows bit 2 for a fresh copy. Other bits
+must be zero. Private `Select` and `Run` each require the password
+exchange above. All other requests carry no handles. A review of a
 check-only or damaged disk cannot start a worker. For a writable plan,
 `Run` consumes the review before starting a worker. A token grants no
 rights on another connection or after a restart.
 
+Reply tags are `Candidate` (1), `NoDisk` (2), `Refused` (3), `Admitted` (4),
+`Planned` (5), `Ended` (6), `Review` (7) and `Progress` (8).
 `Review` includes the token and a plan. The `private` count records
 entries excluded by access checks. The `skipped` count covers other
 omissions. `Progress` carries a completion boolean and text. A true

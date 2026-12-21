@@ -4,8 +4,9 @@ description: Inspect a guest disk, oversee exports and authorize reinstall, tria
 audience: administration
 subsystem: kurafs
 topic: independent-recovery
-status: draft
+status: current
 order: 50
+verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
 sources:
   - xtask/src/install.rs
   - xtask/src/image.rs
@@ -161,10 +162,10 @@ See the [example screens](../../users/kurafs/independent-recovery.md).
 
 ## Request one protected read
 
-Keep the display private. Use the local foreground terminal and enter
-administrator credentials for these reports only in **Recovery
-inspection**. The shipped maintenance policy requires a current
-member of `admin`. Both fields are hidden.
+Keep the display private. Use the local foreground terminal.
+**Recovery inspection** asks for a current administrator’s name and
+password. The shipped maintenance policy requires membership in
+`admin`. Both fields are hidden.
 The request expires within two minutes. **Esc** cancels. Repeated failed
 attempts can delay further verification, including after a rescan.
 
@@ -172,7 +173,7 @@ attempts can delay further verification, including after a rescan.
 | --- | --- |
 | Detailed pool status | Run `kura status --details` in the shell or choose **Inspect health**. |
 | Earlier states | Choose **Rewind the pool**. A successful request lists the retained states. |
-| Effect of returning to a state | Select an eligible state, press **Enter** and authenticate again. **Esc** leaves the preview. |
+| Effect of returning to a state | Select an eligible state and press **Enter**. In preview-only mode authenticate at **Recovery inspection**. If recovery allows a change the prompt is **Review a proposed change**. **Esc** leaves either review without applying a change. |
 
 Each request requires a new password check. A preview can describe
 losses across the whole pool. On an admitted installation a separate
@@ -202,8 +203,9 @@ an earlier report grants that access.
 1. **Check the destination disk.** Compare the format, label, identifier,
    capacity, device and partition layout with the intended destination.
    The short identifier alone can repeat. Stop on any discrepancy.
-   **Cancel** is selected first. Confirming permits the disk to open,
-   including any irreversible KuraFS cleanup, before the plan appears.
+   Recovery inspects the disk read-only first. **Cancel** is selected
+   by default. Confirming write access permits KuraFS cleanup before
+   the plan appears. Cancelling later cannot reverse that cleanup.
 2. **Review the copy.** Check the target folder, counts, name conflicts,
    omissions and space before approving any copies. The estimate can
    change as the disk fills. For **My files** on FAT32, the owner must
@@ -233,9 +235,11 @@ See the [selection and listing limits](../../reference/kurafs/independent-recove
 
 Check all five totals. **Verified** includes earlier copies that passed
 verification again. **Partial** counts best-effort copies with gaps.
-Keep each `.partial` file with its `.damage.txt` map. **Skipped**,
-**Refused** and **Unfinished** identify gaps. Long reports may omit
-individual entries. Repeat with a smaller folder if necessary.
+Keep each `.partial` file with its `.damage.txt` map. **Skipped** counts
+entries excluded during selection. **Refused** includes name conflicts
+when the operator chooses to skip them. **Unfinished** includes files
+with unreadable bytes under the default options. Long reports may
+omit individual entries. Repeat with a smaller folder if necessary.
 
 To resume, choose the same source, destination, folder and options.
 The default rechecks previous copies against the authorized source.
@@ -317,6 +321,10 @@ A rewind cannot cross provisioning or a purge, lose the default,
 or change an account file, home identity or owner. A changed password
 alone can make a recent target ineligible. A rewind cancels an armed
 trial. It retains a used attempt only when its system survives.
+
+**Review a proposed change** asks for the administrator’s credentials
+before showing the effects. Only **Authorize the confirmed change**
+can submit the final approval. Cancel if the prompt is unexpected.
 
 Read to the end of the review with **Space** or **J**. **K** scrolls
 back. **Cancel** is selected first. A copy ends this review. Select

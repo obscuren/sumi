@@ -4,8 +4,9 @@ description: Run a read-only check, recognize incomplete coverage and help an ow
 audience: developers
 subsystem: kurafs
 topic: independent-recovery
-status: draft
+status: current
 order: 50
+verified_at: "34957891612a70ab9ec14331ab8e5995664ee88a"
 sources:
   - crates/sumi-proto/src/kura/rescue/action.rs
   - crates/sumi-proto/src/storage/latch.rs
@@ -31,6 +32,7 @@ sources:
   - crates/sumi-proto/src/rescue/password.rs
   - crates/sumi-proto/src/kura/rescue/export.rs
   - crates/sumi-kurafs-serve/src/export/source.rs
+  - user-std/kurafsd/src/rescue/copying/worker.rs
   - user-std/kurafsd/src/rescue/tests/owner_tests.rs
   - crates/sumi-kurafs-serve/src/management/maintenance/check.rs
   - crates/sumi-kurafs-serve/src/management/maintenance/tests/rescue.rs
@@ -99,8 +101,8 @@ reply also leaves the caller without a report. Never automate a retry.
 
 Suppose the owner wants a copy of `Documents/note` before anyone attempts
 a repair. A successful check or a detailed report gives your client no
-additional file access. Leave the shell and hand the console to the
-owner. The recovery build of `kura` has no export command.
+additional file access. Type `exit` to leave the shell, then hand the
+console to the owner. The recovery build of `kura` has no export command.
 
 **Warning.** Paths and results appear on screen. Anyone with a FAT32
 disk can read its files. Opening a Kura destination can finish earlier
@@ -117,8 +119,10 @@ an explicit privacy acknowledgement on the plan screen.
 
 On an empty, writable destination, a successful copy of this readable
 file appears as `Saved/note`. Check the final report for the actual
-name and a verified copy. A collision can change the name. A damaged
-file is skipped by default. A lost reply leaves the result unknown.
+name and a verified copy. A collision can change the name. With the
+default options, unreadable bytes leave the file out of the copy and
+increase the **Unfinished** count. Even `Copy finished.` can appear
+with unfinished files. A lost reply leaves the result unknown.
 Ask the owner to [check what was saved](../../users/kurafs/independent-recovery.md#check-what-was-saved)
 before trying again. A plan alone gives no evidence that the file arrived.
 
