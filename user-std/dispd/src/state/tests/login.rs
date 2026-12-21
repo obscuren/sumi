@@ -13,6 +13,31 @@ fn login() -> State {
     assert!(s.form().is_some());
     s
 }
+/// A one-shot trial changes the explanation, never the authentication
+/// state. A late signal cannot turn an ordinary or setup login into one.
+#[test]
+fn trial_ready_is_only_an_initial_login_notice() {
+    let mut s = attached(false);
+    s.require_login();
+    s.register_desktop().unwrap();
+    let trial = || Message::signal(Kind::TrialReady, 0);
+    assert!(s.login_reply(trial()).unwrap());
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    assert_eq!(s.form().unwrap().phase, Phase::Entry);
+    assert!(s.form().unwrap().trial_boot);
+    assert!(s.protected());
+    assert_eq!(s.mark(6), Mark::Login);
+    assert_eq!(s.login_message(&mut [0; CAP]), Ok(None));
+    assert!(!s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+    s.require_login();
+    assert!(s.login_reply(Message::signal(Kind::Setup, 0)).unwrap());
+    assert!(!s.login_reply(trial()).unwrap());
+    assert_eq!(s.form().unwrap().phase, Phase::Setup);
+    assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+    assert!(!s.login_reply(trial()).unwrap());
+    assert!(!s.form().unwrap().trial_boot);
+}
+
 fn type_in(s: &mut State, codes: &[u16]) {
     for c in codes {
         chord(s, &[*c]);

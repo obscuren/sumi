@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask docs <check|coverage [subsystem]|missing|stale|affected --base REV|generate|build>\n       cargo xtask [--gpu auto|virtio|bochs|vga] [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask gpu-check [--gpu auto|virtio|bochs|vga] [--large]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-boot CASE [--arch x86_64|aarch64]   (one disposable guest check)\n       cargo xtask kura-exchange\n       cargo xtask desktop-report LOG\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <applications-check|editor-check|std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--recovery] [--console] [--large] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh] [--first-boot] [--run]   (the Kura disk target/sumi/kura.img: made, or kept if it is one; --run: a 512 MiB run disk target/sumi/run-disk.img, or target/sumi/aarch64/run-disk.img with --arch aarch64, to copy to the run disk path; --first-boot: no accounts, and an existing Kura disk only with --fresh; its first administrator is to be made at a console, not before logind's setup dialogue, KuraFS 6M-3b-2)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
+const USAGE: &str = "usage: cargo xtask docs <check|coverage [subsystem]|missing|stale|affected --base REV|generate|build>\n       cargo xtask [--gpu auto|virtio|bochs|vga] [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask gpu-check [--gpu auto|virtio|bochs|vga] [--large]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-boot CASE [--arch x86_64|aarch64]   (one disposable guest check)\n       cargo xtask kura-exchange\n       cargo xtask desktop-report LOG\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <applications-check|editor-check|std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--recovery [--install-media]] [--console] [--large] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh] [--first-boot] [--run]   (the Kura disk target/sumi/kura.img: made, or kept if it is one; --run: a 512 MiB run disk target/sumi/run-disk.img, or target/sumi/aarch64/run-disk.img with --arch aarch64, to copy to the run disk path; --first-boot: no accounts, and an existing Kura disk only with --fresh; its first administrator is to be made at a console, not before logind's setup dialogue, KuraFS 6M-3b-2)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -93,9 +93,9 @@ fn boot_cmdline(command: &str, value: Option<String>) -> Result<String, &'static
     if command == "run"
         && value
             .split_ascii_whitespace()
-            .any(|arg| arg == "--recovery")
+            .any(|arg| matches!(arg, "--recovery" | "--install-media"))
     {
-        return Err("pass --recovery to run, outside the --cmdline value");
+        return Err("pass recovery options to run, outside the --cmdline value");
     }
     Ok(value)
 }
@@ -336,7 +336,8 @@ fn run() -> Result<ExitCode, String> {
     let mut terminal = false;
     let mut graphical = false;
     let mut console = false;
-    let mut mode = kura::RunMode::Ordinary;
+    let mut recovery = false;
+    let mut install_media = false;
     let mut headless = false;
     let mut timeout = None;
     let mut boots_only = false;
@@ -351,9 +352,8 @@ fn run() -> Result<ExitCode, String> {
             "--headless" => headless = true,
             "--control" if cmd == "desktop" => control = true,
             "--console" if cmd == "run" => console = true,
-            "--recovery" if cmd == "run" && mode == kura::RunMode::Ordinary => {
-                mode = kura::RunMode::Recovery;
-            }
+            "--recovery" if cmd == "run" && !recovery => recovery = true,
+            "--install-media" if cmd == "run" && !install_media => install_media = true,
             "--login" if cmd == "desktop" => graphical = true,
             "--terminal" if cmd == "desktop" => terminal = true,
             "--faults" if cmd == "desktop" => faults = true,
@@ -369,6 +369,7 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
+    let mode = kura::RunMode::from_flags(recovery, install_media)?;
     let resolution = run_display(guest, cmd == "run" && large, &mut cmdline);
     if cmd == "run" && !console {
         desktop_memory::select(guest)?;
@@ -497,7 +498,11 @@ fn run() -> Result<ExitCode, String> {
             let image = image::build(&root, &cmdline, resolution, which, mode)?;
             let path = kura::run_disk_path(&root);
             let (_disk_lock, disk) = mode.attach(guest, &path, image.sys())?;
-            let cmd = qemu::run_command(&root, disk);
+            let mut cmd = qemu::run_command(&root, disk);
+            if mode == kura::RunMode::InstallMedia {
+                let dir = kura_boot::media_dir(&root, guest)?;
+                qemu::attach_install_disk(&mut cmd, &image.install_media(&dir, which)?);
+            }
             let success = qemu::run_machine(cmd, headless, timeout)?;
             Ok(if success {
                 ExitCode::SUCCESS
@@ -10475,7 +10480,11 @@ mod tests {
     #[test]
     fn a_recovery_request_cannot_be_swallowed_by_the_kernel_command_line() {
         assert!(boot_cmdline("run", None).is_err());
-        for value in ["--recovery", "sumi.boot=graphical --recovery"] {
+        for value in [
+            "--recovery",
+            "sumi.boot=graphical --recovery",
+            "--install-media",
+        ] {
             assert!(boot_cmdline("run", Some(value.into())).is_err());
         }
         for value in ["--arch=x", "label=--recovery", "sumi.boot=graphical"] {

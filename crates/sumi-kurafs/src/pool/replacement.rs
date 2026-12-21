@@ -431,7 +431,7 @@ impl<D: Disk> Pool<D> {
 
     /// Verify the physical write set against the original allocation.
     /// A bit set in that image includes pending and historical holds.
-    fn validate_placement(
+    pub(super) fn validate_placement(
         &self,
         writes: &BTreeMap<u64, Vec<u8>>,
         planned: &crate::chunks::ChunkMap,
@@ -489,7 +489,10 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
-    fn write_replacement(&mut self, writes: &BTreeMap<u64, Vec<u8>>) -> Result<(), Error> {
+    pub(super) fn write_replacement(
+        &mut self,
+        writes: &BTreeMap<u64, Vec<u8>>,
+    ) -> Result<(), Error> {
         self.check_publication_guard()?;
         for (&off, data) in writes {
             self.store

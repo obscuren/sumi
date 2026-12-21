@@ -229,7 +229,6 @@ fn every_action_shows_with_its_reason() {
     let app = App::new(Cause::Asked, Access::Admitted);
     for action in [
         Action::Repair,
-        Action::Reinstall,
         Action::Format,
         Action::EraseInstall,
         Action::Rescan,
@@ -243,7 +242,7 @@ fn every_action_shows_with_its_reason() {
             "{action:?}"
         );
     }
-    for action in [Action::Trial, Action::Rewind] {
+    for action in [Action::Trial, Action::Rewind, Action::Reinstall] {
         assert_eq!(
             app.menu().item(action).reason,
             Some(sumi_rescue::LOCAL_ONLY)
@@ -1024,6 +1023,17 @@ fn public_checks_reject_detailed_pages_and_incomplete_verdicts() {
 fn the_control_console_sends_only_an_eligible_target_for_review() {
     for access in ACCESSES {
         let mut app = App::console(Cause::Asked, access, true, false);
+        focus(&mut app, Action::Reinstall);
+        let reinstall = app.key(Key::Enter);
+        if access == Access::Admitted {
+            let Job::Review(id, change::Selection::Reinstall) = reinstall else {
+                panic!("{reinstall:?}")
+            };
+            app.update(id, Update::Done(vec!["Cancelled.".into()]));
+            assert_eq!(app.key(Key::Enter), Job::None);
+        } else {
+            assert_eq!(reinstall, Job::None);
+        }
         focus(&mut app, Action::Trial);
         let trial = app.key(Key::Enter);
         if access == Access::Admitted {

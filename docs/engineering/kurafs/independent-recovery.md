@@ -7,6 +7,14 @@ topic: independent-recovery
 status: draft
 order: 50
 sources:
+  - crates/sumi-kurafs-serve/examples/recovery_actions/reinstall.rs
+  - xtask/src/install.rs
+  - xtask/src/qemu.rs
+  - xtask/src/arm_boot.rs
+  - user-std/kurafsd/src/rescue/install.rs
+  - crates/sumi-kurafs/src/pool/recovery/reinstall/tests.rs
+  - user-std/logind/src/console.rs
+  - user-std/dispd/src/login.rs
   - user-std/stdfs/src/main.rs
   - xtask/src/kura/system_tests.rs
   - crates/sumi-kurafs-serve/examples/recovery_actions.rs
@@ -57,7 +65,8 @@ access to a previous administrator or changing the source disk?
 Use the [7B development record](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#s02-development-checks)
 for the scope of each run. These instructions cover focused S01 and
 S02 checks on the development Mac, the host portion of the Stage 7C
-export checks and the Stage 7D source actions. Full campaigns remain held.
+export checks, Stage 7D source actions and Stage 7E preserving reinstall.
+Full campaigns remain held.
 
 ## Controls and verdict
 
@@ -268,6 +277,61 @@ differences with the revision. Follow the [observed outcomes](../../superpowers/
 Stop all VMs and release the test images after comparison. The fixture
 refuses to overwrite outputs. A clean run starts in another empty
 directory with a new copy of the original test disk.
+
+## Verify a preserving reinstall
+
+**Use disposable disks only.** Repeat the [source action setup](#exercise-a-source-action)
+on both architectures. Add a normal boot kit from the same revision,
+profile and architecture. For example, on x86_64 run the following
+commands at the worktree root.
+
+```sh
+cargo build --locked --offline -p sumi-kurafs-serve --example recovery_actions
+cargo xtask kura-boot graphical-recovery --arch x86_64
+cargo xtask kura-boot graphical-shift --arch x86_64
+```
+
+Repeat both boots with `--arch aarch64`. In a new directory copy
+the example executable and the recovery kit's `disk.img` and `install.img`.
+Run `./recovery_actions prepare reinstall`. This creates a 320 MiB primary
+disk with a document, an earlier snapshot, a marker in applications and
+a saved provisioning boundary. Keep `disk.img` and `boundary` for the
+[offline checks](../../../crates/sumi-kurafs-serve/examples/recovery_actions/reinstall.rs).
+Use `source.img` as disk 0. For this recovery boot only, attach
+`install.img` in place of the export disk with these QEMU arguments.
+
+```text
+-drive if=none,id=disk1,format=raw,readonly=on,file=install.img
+-device virtio-blk-pci,drive=disk1,disable-legacy=on,addr=0x8
+```
+
+Follow the [review and authorization steps](../../administration/kurafs/independent-recovery.md#reinstall-from-the-running-build).
+Compare both disk hashes before the second proof and check the medium
+again after shutdown. Require the same exclusive transition as above.
+Run `./recovery_actions installed armed`. Require one new sealed system
+and the original default. Keep a stopped copy at each branch point.
+
+For each branch start in a fresh directory with copies of `disk.img`,
+`boundary`, the example and the indicated input named `source.img`.
+Use the normal kit without pressing Shift unless the step calls for
+recovery. Stop the VM before each disk check. The commands in the table
+are arguments to `./recovery_actions`.
+
+| Starting point | Exercise | Expected result and check |
+| --- | --- | --- |
+| Armed image | Start once and stop at login. | The trial notice appears. `installed consumed write` checks the disk and adds a committed marker on a new copy named `written.img`. |
+| Armed image, separate copy | Switch to console 1, sign in as the synthetic `shelltest` user and run `echo kept > /home/shelltest/live`. Read it back and exit. | `installed consumed live` checks that file and the single login record. Start normally again and repeat the check. Expect the previous system without a trial notice. |
+| `written.img`, three separate copies | Start normally, choose Keep in recovery or choose Discard in recovery. | Run `installed consumed written`, `installed keep written` or `installed discard written` respectively. Repeat after a normal boot for Keep and Discard. Only Keep selects the replacement. |
+| Armed image | Run `break-trial` and boot its `failed.img` copy twice. | The invalid service configuration triggers recovery. Next the previous system starts. Require `installed consumed` after each stop. |
+
+Repeat with `prepare broken` instead of `prepare reinstall` to start
+with an invalid configuration in the previous system. Keep must still
+require an explicit decision. With no Keep, the next boot returns to
+recovery. Damage both configurations and require recovery on both
+boots. Check [the observed results](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7e-preserving-reinstall)
+before retiring fixtures. These tests cover selection and startup
+failures within one build. They do not measure media removal or a
+cross-version upgrade.
 
 ## Interpret and reset
 

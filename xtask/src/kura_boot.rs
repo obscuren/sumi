@@ -334,6 +334,12 @@ fn fresh_name(root: &Path, guest: Guest) -> Result<String, String> {
         .ok_or_else(|| format!("invalid boot directory {}", dir.display()))
 }
 
+/// Reserve the same private, symlink-free output layout for an interactive
+/// install disk. No existing image or caller-supplied path can be selected.
+pub(super) fn media_dir(root: &Path, guest: Guest) -> Result<std::path::PathBuf, String> {
+    Ok(root.join(boot_parent(guest)).join(fresh_name(root, guest)?))
+}
+
 /// Run one headless check after parsing the global guest options. Refuse bad
 /// arguments before creating any files. Hold the suite's guest lock across
 /// build and execution because the compiled kernel path is shared.
@@ -357,6 +363,11 @@ pub(super) fn run(root: &Path, guest: Guest, args: &[String]) -> Result<(), Stri
         files: boot_files(root, &dir, &image)?,
         console: Console::live(),
     };
+    // Keep an exact second-disk fixture alongside this build for S08.
+    // The entry check itself must still exercise the missing blk1 path.
+    if case == Case::Recovery(Ramdisk::Graphical) {
+        image.install_media(&root.join(boot_parent(guest)).join(&dir), case.ramdisk())?;
+    }
     case.check(&place, &image)
         .map_err(|e| format!("{name} failed for {}: {e}", guest.name()))?;
     println!("xtask: {name} passed for {}", guest.name());

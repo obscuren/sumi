@@ -177,6 +177,44 @@ fn trial_both_choices_start_at_cancel_and_use_two_proofs() {
     }
 }
 
+/// Reinstall uses a fresh review and an affirmative second proof.
+/// Even a lost result must never trigger a retry or an erase option.
+#[test]
+fn reinstall_has_two_cancel_defaults_and_requires_a_new_proof() {
+    let run =
+        |keys: &str, replies: Vec<Answer>| play(Selection::Reinstall, (80, 25), keys, replies);
+    for cancel in ["", "\r", "\x1b"] {
+        let (log, shown, _) = run(cancel, vec![]);
+        assert!(!log.opened);
+        assert!(shown[0].contains("> Cancel"));
+        assert!(shown[0].contains("same build"));
+        assert!(shown[0].contains("accounts"));
+        assert!(shown[0].contains("once"));
+        let (log, shown, result) = run(&format!("{YES}{cancel}"), vec![review("")]);
+        assert_eq!(log.proofs, [Ask::Review(Change::Reinstall)]);
+        assert!(shown.last().unwrap().contains("> Cancel"));
+        assert!(matches!(result, Update::Done(_)));
+    }
+    let confirm = format!("{YES}{YES}");
+    for first in [review(PHRASE), Answer::WrongPassword, Answer::Lost] {
+        let (log, _, result) = run(&confirm, vec![first]);
+        assert_eq!(log.proofs, [Ask::Review(Change::Reinstall)]);
+        assert!(matches!(result, Update::Done(_)));
+    }
+    for last in [verified(), Answer::Lost] {
+        let lost = matches!(last, Answer::Lost);
+        let (log, shown, result) = run(&confirm, vec![review(""), last]);
+        assert_eq!(log.proofs, [Ask::Review(Change::Reinstall), apply("")]);
+        assert!(!log.copied);
+        assert!(shown.last().unwrap().contains("System B"));
+        let Update::Retired(lines) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(lines[0].contains("unknown"), lost);
+        assert_eq!(lines[0].contains("Verified"), !lost);
+    }
+}
+
 #[test]
 fn rewind_requires_the_exact_phrase_from_this_review() {
     for typed in [

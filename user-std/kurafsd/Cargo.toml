@@ -17,6 +17,8 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
+# Read the installation pin only from the independent boot module.
+sumi-install = { path = "../../crates/sumi-install" }
 # Bind the checked recovery selection and destination to one operation.
 blake3 = { version = "=1.8.7", default-features = false, features = ["pure", "no_sse2", "no_sse41", "no_avx2", "no_avx512"] }
 sumi-abi = { path = "../../crates/sumi-abi" }

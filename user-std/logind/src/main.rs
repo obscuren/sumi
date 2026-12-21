@@ -351,6 +351,9 @@ mod program {
         pub history: logind::dialogue::LoginHistory,
         /// How long a password prompt waits for a line (`password_idle`, phase 7.6 Task 7).
         pub password_idle_ns: u64,
+        /// Init saw a trial in the boot latch. This only changes the
+        /// console prompt and the greeter's initial ready signal.
+        pub trial_boot: bool,
         desk: graphical::Desktop,
         verify: Client,
         marks: Client,
@@ -905,6 +908,9 @@ mod program {
             zone: logind::dialogue::session_zone(sumi_config::console::read_conf(|path| {
                 std::fs::read(path).map_err(|e| e.to_string())
             })),
+            trial_boot: std::env::args()
+                .skip(1)
+                .any(|arg| arg == sumi_proto::storage::latch::TRIAL_BOOT_ARG),
             password_idle_ns: logind::dialogue::idle_from_args(
                 std::env::args()
                     .skip(1)

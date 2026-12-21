@@ -14,7 +14,8 @@ If the installed system cannot start, use the [independent recovery
 console](../../users/kurafs/independent-recovery.md). It can check the
 pool without changing it. Use the menu to save public files or your own
 documents to a second disk. Private copies require your current password.
-Administrators can [review a trial or rewind](../../administration/kurafs/independent-recovery.md#decide-whether-to-change-the-source).
+Administrators can [reinstall Sumi and keep existing data](../../administration/kurafs/independent-recovery.md#reinstall-from-the-running-build)
+or [review a trial or rewind](../../administration/kurafs/independent-recovery.md#decide-whether-to-change-the-source).
 A rewind can discard later work across every account.
 
 ## Recovery guides by audience

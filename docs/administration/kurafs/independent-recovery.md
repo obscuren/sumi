@@ -1,12 +1,19 @@
 ---
 title: Inspect a KuraFS pool from recovery
-description: Inspect a guest disk, oversee exports and authorize a trial decision or a whole-pool rewind.
+description: Inspect a guest disk, oversee exports and authorize reinstall, trial decisions and whole-pool rewind.
 audience: administration
 subsystem: kurafs
 topic: independent-recovery
 status: draft
 order: 50
 sources:
+  - xtask/src/install.rs
+  - xtask/src/image.rs
+  - user-std/kurafsd/src/export.rs
+  - user-std/kurafsd/src/rescue/install.rs
+  - crates/sumi-kurafs/src/pool/recovery/reinstall.rs
+  - user-std/logind/src/dialogue.rs
+  - user-std/dispd/src/login.rs
   - crates/sumi-rescue/src/menu.rs
   - user-std/rescue/src/change.rs
   - user-std/rescue/src/change/tests.rs
@@ -67,7 +74,7 @@ Use the independent console when Sumi cannot start or you need to
 inspect a disk without refreshing its installed system. Recovery runs
 from the boot image and opens the KuraFS pool, the storage for the
 system and its users, read-only. This guide covers revision 6 pools
-on the Stage 7D development build of Sumi 0.1.0. To recover a single
+on the Stage 7E development build of Sumi 0.1.0. To recover a single
 file while the owner can sign in, use [item recovery](file-recovery.md).
 
 ## Establish which disk you will inspect
@@ -239,6 +246,51 @@ normal attempt checks its own matching record. Earlier copies and
 interrupted staging files can take up space. Conflicts receive numbered names by
 default. Press **S** to skip them. Every attempt requires new approvals.
 
+## Reinstall from the running build
+
+**Make and verify external copies first.** A reinstall writes the
+system disk and needs space for another system. A failed
+attempt may leave space occupied. It cannot fix an unreadable account
+record or repair a damaged pool. Stop if the default system cannot be
+identified, a trial is unresolved or a copy is still running.
+
+1. Shut down the guest and release the export disk. From the worktree
+   that owns the existing installation use the appropriate command.
+
+   ```sh
+   cargo xtask run --recovery --install-media --arch x86_64
+   cargo xtask run --recovery --install-media --arch aarch64
+   ```
+
+   Choose one command. Add `--console` for the text boot profile.
+   This launch skips host refresh and prepares a fresh read-only second
+   disk with this build's system files. The attached installation stays
+   on its original disk. Do not select a different profile by accident.
+2. Choose **Reinstall Sumi**, then **Review reinstall**. Authenticate
+   with a current administrator's password. Check the target disk,
+   Kura partition, pool, default, installation medium, build and space
+   against the intended operation. Cancel on any mismatch. An unreadable
+   source, a missing pin or a refusal of compatibility or space requires
+   investigation. No erase operation follows.
+3. Read the full review, choose **Reinstall Sumi** and authenticate
+   again as the same administrator. Do not switch disks. Wait for
+   **Verified** and shut down. If the result is uncertain, use the
+   [verification procedure](#verify-a-system-change) before any new action.
+4. Start normally with the same architecture and profile, without
+   `--recovery` or `--install-media`. Check the trial notice, log in
+   and verify documents, applications and access to saved versions.
+   Use [Keep or Discard](#decide-whether-to-change-the-source) after
+   checking the result. Online, an authorized administrator can run
+   `kura system list` and `kura system keep` or `kura system discard`.
+
+Only Keep changes the default. If you skip it, the following normal
+boot tries the previous system. If its files are broken, expect recovery.
+Trial writes to shared data persist even after Discard. Neither Discard
+nor another boot removes the sealed replacement. The firmware partition
+and the host boot files are outside this operation. When Discard leaves
+`sys` as the default, an ordinary host launch can refresh it again.
+Use explicit recovery to inspect the disk before such a launch.
+
 ## Decide whether to change the source
 
 **Protect every user's work first.** A trial decision changes the boot
@@ -270,7 +322,7 @@ Read to the end of the review with **Space** or **J**. **K** scrolls
 back. **Cancel** is selected first. A copy ends this review. Select
 **Continue without copying** only after accounting for later work.
 For rewind type the displayed `REWIND XXXX-XXXX` with the exact letters,
-space and hyphen. For either kind of change use the same administrator
+space and hyphen. For each change use the same administrator
 again within the two-minute review window. If access remains locked,
 check the installation and credentials before requesting a fresh review.
 
@@ -281,6 +333,13 @@ the disk through a new reader before reporting **Verified**. Record
 the chosen boot system or selected commit. Choose **Look for disks again**
 and confirm to obtain a new view. Inspect health and compare the files
 or boot selection with your record before resuming normal work.
+
+An uncertain reinstall reply names the last completed check. If only
+the inputs or staged blocks were checked, the service did not request
+a trial. Even a checked commit needs the replacement files read back.
+If the replacement was checked, verify the trial selection separately.
+If the writer checked the trial record, the final independent check
+still did not finish. A lost reply gives no such progress information.
 
 A refusal reports no publication. If the reply is missing or the
 result is unknown, preserve both disks. A change may have reached disk.

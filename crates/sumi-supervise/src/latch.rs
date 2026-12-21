@@ -14,7 +14,7 @@
 
 use sumi_abi::rights;
 use sumi_config::{DISK_HOLDER, Node, RESCUE_ARG};
-use sumi_proto::storage::latch::{LATCH_LEN, set};
+use sumi_proto::storage::latch::{LATCH_LEN, Latch, TRIAL_BOOT_ARG, decode, set};
 
 /// The rights of the latch a start gets while it holds nothing: read it, write the choice,
 /// and `TRANSFER` (a spawn moves each bootstrap handle and needs it); no map or duplicate.
@@ -38,12 +38,50 @@ pub fn latch_rights(bytes: Option<&[u8; LATCH_LEN]>, lent_writable: bool) -> u32
     }
 }
 
+/// Attach the boot notice to the checked second-stage login service.
+/// Store the argument in its launch description so a restart gets the
+/// same answer, even after Keep or Discard. No UUID or latch handle goes
+/// to the greeter. Reject a marker supplied by the configuration itself
+/// and never drop a configured argument to make room.
+pub fn mark_trial_login(
+    nodes: &mut [Node],
+    bytes: Option<&[u8; LATCH_LEN]>,
+) -> Result<(), crate::boot::SecondFailure> {
+    let Some(login) = nodes.iter_mut().find(|n| is_login(n)) else {
+        return Ok(());
+    };
+    if login.args.iter().any(|a| a == TRIAL_BOOT_ARG) {
+        return Err(crate::boot::SecondFailure::Unusable);
+    }
+    if matches!(bytes.map(decode), Some(Latch::Trial(_))) {
+        if login.args.len() >= sumi_config::ARGS_MAX {
+            return Err(crate::boot::SecondFailure::Unusable);
+        }
+        login.args.push(TRIAL_BOOT_ARG.into());
+    }
+    Ok(())
+}
+
+fn is_login(node: &Node) -> bool {
+    node.name == "logind" && node.program.as_deref() == Some("/sys/services/logind")
+}
+
+/// The private desktop view still requires precisely a graphical login
+/// configuration. Only the trailing runtime notice is outside that test.
+pub fn graphical_login(node: &Node) -> bool {
+    let args = match node.args.split_last() {
+        Some((last, rest)) if last == TRIAL_BOOT_ARG => rest,
+        _ => &node.args[..],
+    };
+    is_login(node) && (args == ["graphical"] || args == ["graphical", "--desktop-capacity"])
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::String;
     use alloc::vec;
 
-    use sumi_proto::storage::latch::encode;
+    use sumi_proto::storage::latch::{encode, encode_trial};
 
     use super::*;
 
@@ -88,6 +126,58 @@ mod tests {
     }
 
     #[test]
+    fn only_a_served_trial_marks_the_login_without_changing_desktop_access() {
+        let login = node(
+            "[service logind]\nparent = init\nprogram = /sys/services/logind\n",
+            "logind",
+        );
+        let mut trial = encode_trial([1; 16]);
+        let good = trial;
+        trial[1] = 0;
+        for args in [
+            vec![],
+            vec!["graphical"],
+            vec!["graphical", "--desktop-capacity"],
+            vec!["graphical", "other"],
+        ] {
+            let mut template = login.clone();
+            template.args = args.iter().map(|&s| String::from(s)).collect();
+            let desktop = args == ["graphical"] || args == ["graphical", "--desktop-capacity"];
+            for bytes in [
+                None,
+                Some([0; LATCH_LEN]),
+                Some(encode([1; 16])),
+                Some(trial),
+                Some(good),
+            ] {
+                let mut nodes = [template.clone()];
+                mark_trial_login(&mut nodes, bytes.as_ref()).unwrap();
+                let mut expected = template.args.clone();
+                if bytes == Some(good) {
+                    expected.push(TRIAL_BOOT_ARG.into());
+                }
+                assert_eq!(nodes[0].args, expected);
+                assert_eq!(graphical_login(&nodes[0]), desktop);
+                assert!(!gets_latch(&nodes[0]));
+            }
+        }
+        for args in [
+            vec![TRIAL_BOOT_ARG.into()],
+            vec!["arg".into(); sumi_config::ARGS_MAX],
+        ] {
+            let mut nodes = [login.clone()];
+            nodes[0].args = args.clone();
+            assert!(mark_trial_login(&mut nodes, Some(&good)).is_err());
+            assert_eq!(nodes[0].args, args);
+        }
+        let mut nodes = [login.clone(), login];
+        nodes[0].program = Some("/sys/services/other".into());
+        nodes[1].name = "other".into();
+        mark_trial_login(&mut nodes, Some(&good)).unwrap();
+        assert!(nodes.iter().all(|node| node.args.is_empty()));
+    }
+
+    #[test]
     fn the_latch_is_writable_only_while_it_holds_nothing() {
         assert_eq!(
             latch_rights(Some(&[0; LATCH_LEN]), false),
@@ -101,6 +191,10 @@ mod tests {
                 SET_LATCH_RIGHTS
             );
             assert_eq!(latch_rights(Some(&encode([0; 16])), lent), SET_LATCH_RIGHTS);
+            assert_eq!(
+                latch_rights(Some(&encode_trial([1; 16])), lent),
+                SET_LATCH_RIGHTS
+            );
             assert_eq!(latch_rights(Some(&damaged), lent), SET_LATCH_RIGHTS);
             assert_eq!(latch_rights(None, lent), SET_LATCH_RIGHTS);
         }

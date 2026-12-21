@@ -3,15 +3,16 @@
 //! Use BeginRead and one fresh password receiver for *each* question.
 //! A review never writes and never delegates write access. Repeat the
 //! proof on the same connection with the reply's opaque ticket and the
-//! exact typed phrase, or an empty phrase for affirmative trial consent.
+//! exact typed phrase, or an empty phrase for trial control or reinstall.
 //! The service stores the complete operation, source and preview.
 //! Closing the connection abandons an unused proposal. After Apply, a
 //! missing or invalid answer means stop and rescan. Never retry a write.
 //!
 //! Tags are u8, lengths u16 in bytes, integers little endian. Requests
-//! are Keep (1), Discard (2), Rewind (3, commit u64 and 32-byte digest)
-//! or Apply (4, 16-byte ticket and length-prefixed phrase). Answers
-//! are Review (1, ticket and length-prefixed phrase followed by text),
+//! are Keep (1), Discard (2), Rewind (3, commit u64 and 32-byte digest),
+//! Apply (4, 16-byte ticket and length-prefixed phrase) or preserving
+//! reinstall (5). Answers are Review (1, ticket and length-prefixed
+//! phrase followed by text),
 //! Refused (2), Verified (3) or Uncertain (4). All end in length-prefixed
 //! text with line feeds allowed and other control characters forbidden.
 //! The largest request is 57 bytes including its header. No reply handles.
@@ -36,6 +37,8 @@ pub enum Change {
     Discard,
     /// Review the selected retained root. A commit number alone can recur.
     Rewind(RootRef),
+    /// Stage a new system from pinned media and arm a single trial.
+    Reinstall,
 }
 
 /// One step of the two-prompt protocol. Each step needs its own
@@ -96,6 +99,7 @@ impl<'a> Body<'a> for ActionAsk {
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
         match self {
             Self::Review(Change::Keep) => w.u8(1),
+            Self::Review(Change::Reinstall) => w.u8(5),
             Self::Review(Change::Discard) => w.u8(2),
             Self::Review(Change::Rewind(root)) if root.commit != 0 && root.digest != [0; 32] => {
                 w.u8(3)?;
@@ -118,6 +122,7 @@ impl<'a> Body<'a> for ActionAsk {
         Ok(match r.u8()? {
             1 => Self::Review(Change::Keep),
             2 => Self::Review(Change::Discard),
+            5 => Self::Review(Change::Reinstall),
             3 => {
                 let root = RootRef {
                     commit: r.u64()?,

@@ -340,17 +340,17 @@ The targeted results do not close the qualification matrix.
 
 ## 7E · Preserving reinstall
 
-- [ ] Complete 6M-4. Require the current administrator's password before
+- [x] Complete 6M-4. Require the current administrator's password before
   changes to an existing installation. Apply 7D's shared compatibility
   checks to the trusted media contract in `sumi-install` and `xtask/src/install.rs`.
   Implement image generation and read-only rescue
   access to the second disk's `install` volume. Verify the pinned manifest
   and payload before mutation. Reject unsupported and unknown versions.
-- [ ] Preflight room and reserve, stage a distinct sealed system, verify
+- [x] Preflight room and reserve, stage a distinct sealed system, verify
   after reopening and select it through the installation record. Test
   medium change, wrong architecture, damaged payload and cuts on either
   side of activation. Never fall through to destructive installation.
-- [ ] Under D17, explain the one-shot trial at login. Test explicit Keep,
+- [x] Under D17, explain the one-shot trial at login. Test explicit Keep,
   discard, failed startup, ordinary writes during trial and host refresh
   while a decision is pending. D32 also uses a trial for a valid default
   whose files are broken. Verify return to recovery when neither boots.
@@ -359,6 +359,12 @@ The targeted results do not close the qualification matrix.
 Hand off after focused S08, R02 and preserving R06 cases on provisioned
 fixtures. Compare original and recovered accounts,
 home data, applications, service records and compatible snapshots.
+
+**Development handoff.** The [7E checks](2026-12-21-sumi-kura-stage7-qualification.md#stage-7e-preserving-reinstall)
+cover selected S08, R02 and preserving R06 cases on both architectures.
+Only Keep promotes the replacement. The 7F blank installer can reuse
+the pinned media format. It needs separate target admission and
+interruption checks. Full qualification remains open.
 
 ## 7F · Blank installation and setup
 

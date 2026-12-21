@@ -539,6 +539,74 @@ These are short disposable QEMU runs. The tests do not establish
 physical hot-swap behavior, exhaustion limits or complete R02/R03
 and S02/S03/S05 coverage. Keep the full campaigns held under D22–D23.
 
+## Stage 7E preserving reinstall
+
+Focused S08, R02 and the preserving part of R06 on the development Mac
+with the 7E changes over `7c65adab`. D17, D29 and D32 apply. These are
+short development checks. Use the [guest procedure](../../engineering/kurafs/independent-recovery.md#verify-a-preserving-reinstall)
+and [host commands](../../contributing/kurafs/independent-recovery.md#change-the-preserving-reinstall-path)
+to repeat them.
+
+**H · Host.** The first full desktop media builds ran out of transaction
+space on both targets despite a passing small fixture. The builder now
+commits bounded batches and publishes the manifest last. The desktop
+readback, boot pin, image contents and pending-trial refresh checks
+passed. Service and engine tests rejected missing pins, swapped media,
+altered payloads, wrong architecture, unsupported schemas, absent or
+ambiguous defaults, unresolved trials and inadequate room. The
+[publication tests](../../../crates/sumi-kurafs/src/pool/recovery/reinstall/tests.rs)
+covered cuts, lost writes, each failed flush and media changes.
+A cold payload read failure left the commit as the last confirmed step.
+The service distinguished a failed first write from a lost independent
+reader after both selector readbacks, with no retry. A complete
+unselected system can survive an interruption.
+No cut selected the replacement as default. The menu exercised both
+Cancel choices and required a fresh proof for Apply.
+
+**G · Guests.** Both x86_64 and AArch64 ran `graphical-recovery` and
+`graphical-shift`. For the follow-up keyboard runs use QEMU TCG, four
+virtual CPUs, 512 MiB RAM, the 320 MiB disposable primary and the matching
+128 MiB read-only second disk for reinstall. Boot the normal kit without
+Shift for the trial. The two profiles used the same kernel per target.
+
+| Target | Kernel SHA-256 prefix | Recovery initrd prefix | Normal initrd prefix |
+| --- | --- | --- | --- |
+| x86_64 | `29ff8925367c3635` | `76bd865e4e770340` | `f58997a938c1713d` |
+| AArch64 | `a748d6a1267f5ec5` | `4124eb6bb10a902d` | `49b3d93aad240ff2` |
+
+On each target the synthetic administrator reviewed and confirmed
+separately. The trace showed retirement of the read views, exclusive
+acquisition, release and read-only verification once each. The new
+system ran once with a notice at graphical and console login. Without
+Keep, the next boot used the previous system. On separate copies, Keep
+and Discard in recovery selected the intended system on the next boot.
+An invalid UTF-8 service configuration in the trial sent init back to
+recovery. The next boot reached login on the old default.
+
+With the previous configuration broken, reinstall still armed a trial.
+Keeping the working replacement allowed another normal login. Without
+Keep, the next boot returned to recovery. With both configurations
+broken, two consecutive starts entered recovery, first from the trial
+and then from the previous system.
+
+**X · Stopped disks.** Both hashes matched the starting images before
+the second proof. The installation medium remained byte-identical after
+shutdown. An independent host reopen found one new sealed volume, the
+original default and an armed trial at commit 17 (18 with the broken
+default). Checks against the saved original covered installation and
+volume identities, provisioning boundary, four account files, service
+login history, an application marker, a home document and its distinct
+snapshot version. A separate committed home write survived both
+decisions. A real login on console 1 wrote and read back `kept`.
+The stopped disk and the next boot without Keep retained those bytes
+and the expected single login record at commits 27 and 28.
+
+Normal guests stopped at login or after shell exit via the monitor.
+Recovery actions used menu shutdown. These checks use the same build,
+synthetic file contents and one kind of startup failure. They do not
+qualify hardware removal, peak memory, every power cut or a release
+upgrade. Blank installation remains in 7F.
+
 ## Evidence still owed
 
 Repeat the nine [S3 host cases](2026-12-21-sumi-s2-baseline.md#s3-follow-up)

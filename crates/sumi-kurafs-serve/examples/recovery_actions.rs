@@ -1,4 +1,4 @@
-//! Stage 7D guest fixtures. Run only in a fresh directory with a copy of
+//! Stage 7D and 7E guest fixtures. Run only in a fresh directory with a copy of
 //! a synthetic graphical-recovery disk.img. All output uses create_new.
 //! No host filesystem mount, personal seed or disk path argument.
 //!
@@ -11,8 +11,13 @@
 //! prepare armed or prepare consumed also stages a copy of the sealed
 //! system. Use check keep or check discard on the stopped guest image.
 
+//! For reinstall, run `prepare reinstall` or `prepare broken`. See
+//! [`reinstall`] for the independent stopped-disk checks.
+
 #[path = "../../sumi-fat/tests/support/mod.rs"]
 mod fat;
+#[path = "recovery_actions/reinstall.rs"]
+mod reinstall;
 use std::fs::{File, read};
 use std::io::Write;
 use sumi_accounts::files::{parse_passwd, with_homes};
@@ -174,6 +179,10 @@ fn prepare(state: &str) {
         let st = p.stat(id, ROOT_OBJ).unwrap();
         assert_eq!((st.uid, st.gid), (u.uid, u.gid));
     }
+    if matches!(state, "reinstall" | "broken") {
+        reinstall::seed(p, state == "broken");
+        return;
+    }
     if state != "rewind" {
         assert!(matches!(state, "armed" | "consumed"));
         let mut origin = open("disk.img", Mode::ReadOnly);
@@ -317,6 +326,8 @@ fn main() {
     match args.next().as_deref() {
         Some("prepare") => prepare(&args.next().unwrap()),
         Some("check") => check(&args.next().unwrap()),
+        Some("installed") => reinstall::check(&args.next().unwrap(), args.next().as_deref()),
+        Some("break-trial") => reinstall::break_trial(),
         Some("recommit") => {
             check("rewind");
             let mut p = open("source.img", Mode::ReadWrite);
@@ -354,6 +365,8 @@ fn main() {
             }
             assert!(p.lookup(v, ROOT_OBJ, b"note (3).txt").unwrap().is_none());
         }
-        _ => panic!("expected prepare, check, recommit, check-fat or check-kura"),
+        _ => panic!(
+            "expected prepare, installed, break-trial, check, recommit, check-fat or check-kura"
+        ),
     }
 }

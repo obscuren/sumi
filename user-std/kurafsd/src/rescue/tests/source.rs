@@ -19,6 +19,10 @@ const ADMIN: Principal = Principal::Administrator { uid: 1000 };
 const TRIAL: [u8; 16] = [11; 16];
 
 fn setup() -> Server {
+    source(true)
+}
+
+fn source(pending_trial: bool) -> Server {
     let mut s = etc_with(0o755, |p, etc| {
         let rec =
             sumi_accounts::Accounts::first_admin("alice", "Alice", sumi_accounts::dummy_hash())
@@ -118,8 +122,10 @@ fn setup() -> Server {
         p.create(etc, ROOT_OBJ, b"later", ObjKind::File, owner(0, 0o644), NOW)
             .unwrap();
         p.commit(NOW).unwrap();
-        p.arm_trial(TRIAL).unwrap();
-        p.consume_trial().unwrap();
+        if pending_trial {
+            p.arm_trial(TRIAL).unwrap();
+            p.consume_trial().unwrap();
+        }
     });
     for id in [2, 3] {
         s.open(&args(Some(1), id, "", dir::DIRECTORY, Some(&CONSOLE)))
@@ -155,6 +161,10 @@ fn review(s: &mut Server, c: Change) -> ActionAsk {
             text,
         }) => {
             assert!(text.contains("Kura partition"));
+            if c == Change::Reinstall {
+                assert!(text.contains("occupy space after interruption or Discard"));
+                assert!(text.contains("Files saved during the trial stay saved"));
+            }
             if matches!(c, Change::Rewind(_)) {
                 assert!(text.contains("Account service data changes."));
                 assert!(!text.contains("Passwords and other account records change."));
@@ -385,5 +395,190 @@ fn loss_before_the_first_write_refuses_and_loss_after_publication_stays_uncertai
             assert_eq!(count, 1);
             assert_eq!(disk.borrow().writes(), 0);
         }
+    }
+}
+
+mod reinstall {
+    use super::*;
+    use crate::export::{INSPECT_FLAGS, tests as bay};
+    use sumi_install::{Arch, Entry, Identity, Manifest, Pin};
+
+    /// A valid pool can contain an impostor. Even freshly checksummed
+    /// media must match the boot pin and every pinned file digest.
+    fn medium(bad_file: bool) -> (bay::Bay, Pin) {
+        let options = FormatOptions {
+            pool_uuid: [120; 16],
+            device_uuid: [121; 16],
+            install_uuid: [122; 16],
+            now_ns: NOW,
+        };
+        let mut p = Pool::format(SimDisk::new(36 << 20), &options).unwrap();
+        let vol = p
+            .create_volume("install", [123; 16], VolumeKind::File, owner(0, 0o755), NOW)
+            .unwrap();
+        let arch = SystemArch::this().unwrap();
+        let sys = SystemManifest::for_arch(arch).encode();
+        let app = vec![42; 135000];
+        let m = Manifest::new(
+            Identity {
+                arch: Arch::from_name(arch.name()).unwrap(),
+                label: "test".into(),
+            },
+            vec![
+                Entry::of("etc/system", 0o644, sys.as_bytes()),
+                Entry::of("tool", 0o755, &app),
+            ],
+        )
+        .unwrap();
+        let mut put = |parent, name: &[u8], data: Option<&[u8]>| {
+            let item = p
+                .create(
+                    vol,
+                    parent,
+                    name,
+                    if data.is_some() {
+                        ObjKind::File
+                    } else {
+                        ObjKind::Dir
+                    },
+                    owner(0, 0o755),
+                    NOW,
+                )
+                .unwrap();
+            if let Some(data) = data {
+                p.write(vol, item, 0, data, NOW).unwrap();
+            }
+            item
+        };
+        put(ROOT_OBJ, b"manifest", Some(&m.encode()));
+        let folder = put(ROOT_OBJ, b"sys", None);
+        let etc = put(folder, b"etc", None);
+        put(etc, b"system", Some(sys.as_bytes()));
+        let mut payload = app;
+        if bad_file {
+            *payload.last_mut().unwrap() ^= 1;
+        }
+        put(folder, b"tool", Some(&payload));
+        p.commit(NOW).unwrap();
+        (bay::raw_bay(p.into_disk().image()), m.pin())
+    }
+
+    fn wired(pending: bool, drive: &bay::Bay, pin: Option<Pin>) -> Server {
+        let mut s = source(pending).with_export(bay::opener(drive));
+        s.install_pin = pin;
+        s
+    }
+
+    #[test]
+    fn refuses_unpinned_altered_wrong_architecture_and_unresolved_trials_before_retirement() {
+        let (drive, pin) = medium(false);
+        let mut wrong = pin;
+        wrong.digest[0] ^= 1;
+        let mut other = pin;
+        other.arch = if pin.arch == Arch::X86_64 {
+            Arch::Aarch64
+        } else {
+            Arch::X86_64
+        };
+        let (bad, _) = medium(true);
+        for (disk, pin, pending) in [
+            (&drive, None, false),
+            (&drive, Some(wrong), false),
+            (&drive, Some(other), false),
+            (&bad, Some(pin), false),
+            (&drive, Some(pin), true),
+        ] {
+            let mut s = wired(pending, disk, pin);
+            assert!(matches!(
+                step(&mut s, 2, &ActionAsk::Review(Change::Reinstall), ADMIN),
+                Some(Step::Answer(ActionReply::Refused(_)))
+            ));
+            assert!(s.proposal.is_none());
+            assert_eq!(s.source_refusals()(), 0);
+            assert_eq!(bay::counts(disk).0, 0);
+        }
+    }
+
+    #[test]
+    fn swapping_identical_media_invalidates_the_review() {
+        let (drive, pin) = medium(false);
+        let mut s = wired(false, &drive, Some(pin));
+        let apply = review(&mut s, Change::Reinstall);
+        bay::replace_medium(&drive);
+        assert!(matches!(
+            step(&mut s, 2, &apply, ADMIN),
+            Some(Step::Answer(ActionReply::Refused(_)))
+        ));
+        assert_eq!(s.source_refusals()(), 0);
+        assert_eq!(bay::counts(&drive).0, 0);
+    }
+
+    #[test]
+    fn reinstall_reports_the_last_proved_step_without_retrying() {
+        // The engine exercises every intervening flush. Verify that
+        // the service distinguishes a failed first write from a lost
+        // independent reader after both selector copies were checked.
+        for (cut, evidence) in [(true, "Inputs checked"), (false, "Trial record checked")] {
+            let (drive, pin) = medium(false);
+            let (action, mut disk) = approved(wired(false, &drive, Some(pin)), Change::Reinstall);
+            if cut {
+                disk.arm_cut_after(0);
+            }
+            let mut writer = Some(disk);
+            let mut opens = Vec::new();
+            let reply = action.execute(
+                |write| {
+                    opens.push(write);
+                    write.then(|| (writer.take().unwrap(), 7))
+                },
+                |_| true,
+            );
+            let ActionReply::Uncertain(text) = reply else {
+                panic!("unexpected answer {reply:?}");
+            };
+            assert!(text.contains(evidence), "{cut}: {text}");
+            assert!(text.contains("Stop and inspect"), "{text}");
+            assert_eq!(opens, if cut { vec![true] } else { vec![true, false] });
+        }
+    }
+
+    #[test]
+    fn a_verified_reinstall_arms_once_and_leaves_the_default_alone() {
+        let (drive, pin) = medium(false);
+        let (action, disk) = approved(wired(false, &drive, Some(pin)), Change::Reinstall);
+        let disk = Rc::new(RefCell::new(disk));
+        let active = Rc::new(Cell::new(false));
+        let reply = action.execute(
+            |writer| {
+                assert!(!active.replace(true));
+                Some((
+                    Media {
+                        disk: disk.clone(),
+                        active: active.clone(),
+                        writer,
+                    },
+                    7,
+                ))
+            },
+            |_| true,
+        );
+        assert!(matches!(reply, ActionReply::Verified(_)), "{reply:?}");
+        assert_eq!(bay::counts(&drive).0, 0);
+        assert_eq!(bay::opens(&drive).len(), 2);
+        assert!(
+            bay::opens(&drive)
+                .iter()
+                .all(|(flags, _)| *flags == INSPECT_FLAGS)
+        );
+        let mut disk = disk.borrow_mut();
+        let part = gpt::recovery_partition(&mut *disk).unwrap();
+        let p = Pool::open(
+            Partition::new(&mut *disk, part.start, part.len).unwrap(),
+            Mode::ReadOnly,
+        )
+        .unwrap();
+        let rec = p.install_record().unwrap();
+        assert_eq!(rec.default_system, Some([10; 16]));
+        assert_eq!(rec.trial, sumi_kurafs::TrialState::Armed([0x5c; 16]));
     }
 }

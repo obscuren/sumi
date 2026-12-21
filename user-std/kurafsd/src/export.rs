@@ -150,6 +150,17 @@ impl Export {
         }
     }
 
+    /// Borrow the second bay for a preserving reinstall. Never use an
+    /// export admission (which might carry WRITE) as an installation
+    /// source. The caller must also exclude a running copy worker.
+    pub(crate) fn installation_reader(&mut self) -> Option<BlkDisk<ExportLink>> {
+        if self.busy() {
+            return None;
+        }
+        let link = (self.open)(INSPECT_FLAGS, INSPECT_RETRY_NS).ok()?;
+        BlkDisk::open(link).ok()
+    }
+
     /// Step 1 (module docs): the export disk on a connection without `WRITE`, closed when
     /// this returns; what it is, or why it cannot be exported to. An open that failed is
     /// `Volume(Device(_))` ([`open_error`]).

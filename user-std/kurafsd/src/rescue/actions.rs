@@ -2,16 +2,21 @@
 //!
 //! A proposal is data, never a writer. One password buys the review,
 //! another buys just its application. Only [`Confirmed`] can cross the
-//! teardown boundary. The guest drops *every* reader before it asks the
-//! driver for WRITE, then closes that connection before verification.
+//! teardown boundary. The guest drops every target reader before it asks
+//! the driver for WRITE. Only reinstall keeps a separate read-only
+//! source on the second disk. Final verification uses a new reader.
 //! No ordinary writable open, maintenance, retry or remount can run here.
 
 use super::authority::{Action, Client, Principal, Request, Source};
+use super::install::{Identity, Medium};
 use super::*;
 use crate::rewind_view;
 use rescue::{ActionAsk, ActionReply, Change};
 use sumi_kurafs::gpt::RecoveryPartition;
 use sumi_kurafs::{RecoveryError, RecoveryPlan, RootId, TrialChoice, TrialState};
+use sumi_kurafs::{
+    RecoveryReceipt, ReinstallError, ReinstallPlan, ReinstallReceipt, ReinstallStep,
+};
 use sumi_rescue::Access;
 
 const REVIEW_NS: u64 = 120_000_000_000;
@@ -46,13 +51,25 @@ impl Device {
     }
 }
 
+/// Only immutable evidence survives the review. The second bay may be
+/// removed while the operator reads it, so never hold its connection.
+enum Plan {
+    Control(RecoveryPlan),
+    Reinstall(Box<ReinstallPlan>, Identity),
+}
+
+enum Receipt {
+    Control(RecoveryReceipt),
+    Reinstall(ReinstallReceipt),
+}
+
 pub(super) struct Proposal {
     client: Client,
     principal: Principal,
     source: Source,
     device: Device,
     change: Change,
-    plan: RecoveryPlan,
+    plan: Plan,
     ticket: [u8; 16],
     phrase: String,
     pub(super) deadline: u64,
@@ -66,7 +83,12 @@ impl Proposal {
 
 /// A non-cloneable transition to be spent by the service loop. A failed
 /// open consumes it too. The request's deadline bounds the first write.
-pub(crate) struct Confirmed(Proposal);
+pub(crate) struct Confirmed {
+    proposal: Proposal,
+    // Apply acquires this read-only connection after the second proof.
+    // It is independent of every target connection being retired.
+    medium: Option<Box<Medium>>,
+}
 
 /// Only an answer may be sent immediately. A transition is handed to
 /// the serving loop, where all readers can be retired before execution.
@@ -102,7 +124,8 @@ impl<D: Disk + 'static> Served<RescueDisk<D>> {
         &mut self,
         device: Device,
         change: Change,
-    ) -> Result<(RecoveryPlan, String, String), String> {
+        source: Source,
+    ) -> Result<(Plan, String, String), String> {
         let pool = self.fs.pool();
         let rec = pool.install_record().ok_or(STALE)?;
         let mut text = format!(
@@ -129,7 +152,7 @@ impl<D: Disk + 'static> Served<RescueDisk<D>> {
                     .map_err(reason)?;
                 text.push_str(&rewind_view::preview(&preview));
                 text.push_str("\nPasswords, groups, account identities and home ownership stay unchanged. Lost states cannot be restored.");
-                (plan, preview.token.confirmation())
+                (Plan::Control(plan), preview.token.confirmation())
             }
             Change::Keep | Change::Discard => {
                 let keep = change == Change::Keep;
@@ -159,7 +182,31 @@ impl<D: Disk + 'static> Served<RescueDisk<D>> {
                 text.push_str(
                     " This changes only the boot selection. No volumes or files are deleted.",
                 );
-                (plan, String::new())
+                (Plan::Control(plan), String::new())
+            }
+            Change::Reinstall => {
+                if rec.trial != TrialState::None {
+                    return Err(
+                        "A trial is pending. Keep or discard it before reinstalling.".into(),
+                    );
+                }
+                let media = Medium::verify(self.export.as_mut(), self.install_pin, source, None)?;
+                let uuid = (self.random)().map_err(|_| STALE)?;
+                let plan = pool
+                    .prepare_reinstall(&mut self.view, &media.manifest, &media.system, uuid)
+                    .map_err(|err| err.to_string())?;
+                text.push_str(&format!(
+                    "Verified installation disk {}. Build {}. {} files, {} bytes.\n\
+                     Space required {} bytes. New system {}.\n\
+                     Accounts, home folders, applications, service data and compatible snapshots stay in place. The boot partition stays unchanged.\n\
+                     The new system can occupy space after interruption or Discard. Files saved during the trial stay saved.\n\
+                     Sumi will try the new system once. Keep it to make it the default. Otherwise the next start uses the old default {}. If that system cannot start, expect recovery. Export important files first.",
+                    rewind_view::uuid(&media.id.pool), media.manifest.identity().label,
+                    media.manifest.entries().len(), media.manifest.total_size(),
+                    plan.required_bytes(), rewind_view::uuid(&uuid),
+                    rewind_view::uuid(&rec.default_system.ok_or(STALE)?),
+                ));
+                (Plan::Reinstall(Box::new(plan), media.id), String::new())
             }
         };
         if text.len() > rescue::TEXT_MAX || text.chars().any(|c| c.is_control() && c != '\n') {
@@ -207,7 +254,7 @@ impl<D: Disk + 'static> Served<RescueDisk<D>> {
         };
         match ask {
             ActionAsk::Review(change) => {
-                let (plan, text, phrase) = match self.review_change(device, change) {
+                let (plan, text, phrase) = match self.review_change(device, change, source) {
                     Ok(p) => p,
                     Err(why) => return Some(refused(why)),
                 };
@@ -246,8 +293,25 @@ impl<D: Disk + 'static> Served<RescueDisk<D>> {
                 // execute revalidates the *stored* plan on the exclusive
                 // disk, including the complete token and D31 evidence.
                 p.deadline = p.deadline.min(auth_end);
+                let medium = match &p.plan {
+                    Plan::Control(_) => None,
+                    Plan::Reinstall(_, identity) => {
+                        match Medium::verify(
+                            self.export.as_mut(),
+                            self.install_pin,
+                            source,
+                            Some(*identity),
+                        ) {
+                            Ok(media) => Some(media),
+                            Err(why) => return Some(refused(why)),
+                        }
+                    }
+                };
                 self.authority.revoke();
-                Some(Step::Transition(Box::new(Confirmed(p))))
+                Some(Step::Transition(Box::new(Confirmed {
+                    proposal: p,
+                    medium,
+                })))
             }
         }
     }
@@ -297,9 +361,11 @@ impl Confirmed {
         mut open: impl FnMut(bool) -> Option<(D, u64)>,
         live: impl Fn(u64) -> bool,
     ) -> ActionReply {
-        let p = self.0;
+        let Self {
+            proposal: p,
+            mut medium,
+        } = self;
         let stale = || ActionReply::Refused(STALE.into());
-        let uncertain = || ActionReply::Uncertain(UNKNOWN.into());
         if !live(p.deadline) {
             return stale();
         }
@@ -319,12 +385,47 @@ impl Confirmed {
                 started: &mut started,
             };
             let typed = (!p.phrase.is_empty()).then_some(p.phrase.as_str());
-            p.plan.execute(&mut writer, typed)
+            match (p.plan, medium.as_mut()) {
+                (Plan::Control(plan), None) => plan
+                    .execute(&mut writer, typed)
+                    .map(Receipt::Control)
+                    .map_err(|_| UNKNOWN.to_owned()),
+                (Plan::Reinstall(plan, _), Some(media)) if typed.is_none() => {
+                    // Only the confirmed image supplies bytes. The engine
+                    // hashes them again and reopens the staged system
+                    // before publishing the one-shot selector.
+                    #[cfg(target_os = "sumi")]
+                    let now = crate::mount::now();
+                    #[cfg(not(target_os = "sumi"))]
+                    let now = 0;
+                    let payload = &mut media.payload;
+                    plan.execute(&mut writer, &media.manifest, now, |entry, off, out| {
+                        payload.read(entry, off, out)
+                    })
+                    .map(Receipt::Reinstall)
+                    .map_err(|failure| failure.to_string())
+                }
+                _ => return stale(),
+            }
         }; // Drop the exclusive connection before even requesting a reader.
+        // A console expiry at the first write can trip the engine's
+        // attempt flag without reaching the device. Only this outer
+        // writer knows whether the driver received a write request.
+        if !started {
+            return stale();
+        }
         let receipt = match result {
-            Ok(r) if started => r,
-            _ if started => return uncertain(),
-            _ => return stale(),
+            Ok(r) => r,
+            Err(evidence) => return ActionReply::Uncertain(evidence),
+        };
+        // A reinstall receipt proves both selector readbacks, but
+        // losing this independent reader still precludes success.
+        let uncertain = || {
+            ActionReply::Uncertain(if p.change == Change::Reinstall {
+                ReinstallError::Uncertain(ReinstallStep::Trial).to_string()
+            } else {
+                UNKNOWN.into()
+            })
         };
         let Some((disk, generation)) = open(false) else {
             return uncertain();
@@ -332,10 +433,18 @@ impl Confirmed {
         let Some(mut part) = p.device.reopen(ReadOnlyDisk::new(disk), generation) else {
             return uncertain();
         };
-        if receipt.verify(&mut part).is_err() || part.into_inner().denied() != 0 {
+        let verified = match (receipt, medium) {
+            (Receipt::Control(receipt), None) => receipt.verify(&mut part).is_ok(),
+            (Receipt::Reinstall(receipt), Some(media)) => {
+                receipt.verify(&mut part, &media.manifest).is_ok()
+            }
+            _ => false,
+        };
+        if !verified || part.into_inner().denied() != 0 {
             return uncertain();
         }
         ActionReply::Verified(match p.change {
+            Change::Reinstall => "Verified. Restart normally to try the new system once. Only Keep changes the default.".into(),
             Change::Keep => "Verified. The trial is now the default system.".into(),
             Change::Discard => "Verified. The trial is cleared. The default is unchanged.".into(),
             Change::Rewind(root) => format!("Verified. The pool is now at commit {}.", root.commit),

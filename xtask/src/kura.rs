@@ -744,6 +744,69 @@ fn stage_pool<D: Disk>(
     Ok(Staged { uuid, name, report })
 }
 
+/// Format a new raw installation disk on the handle created exclusively
+/// for this build. Unlike a boot disk it has no GPT, account seed, default
+/// system or service volumes. The only volume holds `manifest` and `sys/`.
+pub(super) fn write_install(
+    file: File,
+    manifest: Vec<u8>,
+    files: &[crate::image::SysFile],
+) -> Result<(), String> {
+    use crate::image::SysFile;
+    use sumi_install::{MEDIA_CONTENT, MEDIA_MANIFEST, MEDIA_VOLUME};
+
+    file.set_len(KURA_DISK_BYTES).map_err(|e| e.to_string())?;
+    let disk = FileDisk {
+        file,
+        size: KURA_DISK_BYTES,
+        writable: true,
+    };
+    let now = now_ns();
+    let options = FormatOptions {
+        pool_uuid: random16(),
+        device_uuid: random16(),
+        install_uuid: random16(),
+        now_ns: now,
+    };
+    let mut pool = Pool::format(disk, &options).map_err(|e| format!("format: {e:?}"))?;
+    let vol = pool
+        .create_volume(MEDIA_VOLUME, random16(), VolumeKind::File, SYS_DIR, now)
+        .map_err(|e| format!("install volume: {e:?}"))?;
+    // A desktop build can exhaust the per-transaction reservation even
+    // when the disk has plenty of free blocks. Use the same bounded commit
+    // and retry policy as a build of sys. No intermediate root may carry
+    // the manifest, so an interrupted copy cannot be offered as media.
+    let mut sync = Sync {
+        pool: &mut pool,
+        sys: vol,
+        now,
+        report: SyncReport::default(),
+        retries: SYNC_RETRIES,
+    };
+    let mut made = BTreeMap::new();
+    for src in files {
+        let payload = SysFile {
+            path: format!("{MEDIA_CONTENT}/{}", src.path),
+            ..src.clone()
+        };
+        sync.put(&payload, None, &mut made)?;
+    }
+    sync.pool
+        .commit(now)
+        .map_err(|e| format!("commit payload: {e:?}"))?;
+    // Publish the manifest as a single final commit. Never make even
+    // its name visible in a root with missing or partial contents.
+    sync.retries = 0;
+    let header = SysFile {
+        path: MEDIA_MANIFEST.into(),
+        mode: 0o644,
+        data: manifest,
+    };
+    sync.put(&header, None, &mut made)?;
+    pool.commit(now).map_err(|e| format!("commit: {e:?}"))?;
+    Ok(())
+}
+
 /// The volume `sys`, made (sealed, root `0/0/0o755`) if the pool has none; an error if the
 /// pool's `sys` is not sealed.
 fn sys_volume<D: Disk>(pool: &mut Pool<D>, now: u64) -> Result<VolId, String> {
@@ -1508,9 +1571,22 @@ pub fn run_disk_path(root: &Path) -> PathBuf {
 pub(crate) enum RunMode {
     Ordinary,
     Recovery,
+    /// Explicit recovery with the boot module's own payload on read-only blk1.
+    InstallMedia,
 }
 
 impl RunMode {
+    /// Refuse a misplaced media switch before a normal launch could refresh
+    /// the very installation that the operator wants recovery to inspect.
+    pub(crate) fn from_flags(recovery: bool, media: bool) -> Result<Self, &'static str> {
+        match (recovery, media) {
+            (false, false) => Ok(Self::Ordinary),
+            (true, false) => Ok(Self::Recovery),
+            (true, true) => Ok(Self::InstallMedia),
+            (false, true) => Err("--install-media requires run --recovery"),
+        }
+    }
+
     /// Keep the lock until QEMU exits, even for an absent disk. Recovery
     /// only inspects the path. Do not even open the pool to check whether
     /// refresh would be safe, since writable open can resume maintenance.

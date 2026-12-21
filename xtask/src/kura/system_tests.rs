@@ -269,6 +269,41 @@ fn the_host_never_rewrites_sys_while_it_is_not_the_served_system() {
     std::fs::remove_file(&p).unwrap();
 }
 
+/// The next interactive launch must hand the guest both sealed systems
+/// untouched. Losing either one before the operator decides would make a
+/// failed trial or a return to the previous default unsafe.
+#[test]
+fn an_ordinary_launch_preserves_both_systems_until_the_trial_is_decided() {
+    use crate::guest::Guest;
+    let root = tempfile::tempdir().unwrap();
+    let disk = run_disk_path(root.path());
+    make_image(&disk, 64 << 20, true, 1, &seed()).unwrap();
+    sync_sys(&disk, &sys_list(), 2).unwrap();
+    let staged = stage_system(&disk, &next_list(), 3).unwrap();
+    let mut refresh = sys_list();
+    refresh[0].data = b"another build".to_vec();
+    for consumed in [false, true] {
+        let mut pool = open_pool(&disk, Mode::ReadWrite).unwrap();
+        if consumed {
+            assert_eq!(pool.consume_trial().unwrap().unwrap().uuid(), staged.uuid);
+        } else {
+            pool.arm_trial(staged.uuid).unwrap();
+        }
+        drop(pool);
+        let before = std::fs::read(&disk).unwrap();
+        for guest in [Guest::X86, Guest::Arm] {
+            let (_lock, selected) = RunMode::Ordinary
+                .attach(guest, &disk, Some(&refresh))
+                .unwrap();
+            assert_eq!(selected, Some(disk.as_path()));
+            assert!(
+                std::fs::read(&disk).unwrap() == before,
+                "{guest:?} trial consumed={consumed}"
+            );
+        }
+    }
+}
+
 /// The normal fixture has real synthetic password records before the
 /// first start has made the homes. Exercise the same writer and decoder
 /// as the two guest images without booting or reading local credentials.

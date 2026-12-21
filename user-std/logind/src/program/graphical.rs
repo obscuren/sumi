@@ -102,10 +102,16 @@ impl Desktop {
         let n = m.encode(&mut b).map_err(|_| ())?;
         channel_write(self.channel.ok_or(())?, &b[..n], &[]).map_err(|_| ())
     }
-    /// Hands `dispd` a new login channel, then `Ready`, or `Setup` if `setup` (the
-    /// installation needs its first administrator: the greeter points to console 1 and asks
-    /// for no login until `Ready`, KuraFS 6M-3b-2).
-    fn connect(&mut self, marks: Handle, port: Handle, setup: bool) -> Result<(), ()> {
+    /// Start a fresh protected login channel. The trial notice is
+    /// informational and can only accompany a ready login. A fresh
+    /// installation always needs setup on console 1 first.
+    fn connect(
+        &mut self,
+        marks: Handle,
+        port: Handle,
+        setup: bool,
+        trial_boot: bool,
+    ) -> Result<(), ()> {
         let mut b = [0; CAP];
         let n = Message::signal(Kind::Attach, 0)
             .encode(&mut b)
@@ -121,10 +127,14 @@ impl Desktop {
         self.serial = 0;
         self.retry = WAIT_FOREVER;
         self.setup_shown = setup;
-        self.send(Message::signal(
-            if setup { Kind::Setup } else { Kind::Ready },
-            0,
-        ))
+        let ready = if setup {
+            Kind::Setup
+        } else if trial_boot {
+            Kind::TrialReady
+        } else {
+            Kind::Ready
+        };
+        self.send(Message::signal(ready, 0))
     }
     /// Resolve a live application by kernel membership. Handles for the
     /// privilege service are only in the terminal view. Application ids
@@ -291,7 +301,10 @@ impl Logind {
             // KuraFS 6M-3b-2: what the greeter shows first waits for the setup state.
             if let Some(setup) = self.desktop_setup()
                 && let Ok(h) = self.marks.connection(self.view, self.port)
-                && self.desk.connect(h, self.port, setup).is_err()
+                && self
+                    .desk
+                    .connect(h, self.port, setup, self.trial_boot)
+                    .is_err()
             {
                 self.disconnected();
             }

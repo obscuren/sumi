@@ -74,6 +74,11 @@ authentication and rescan using the [repeat procedure](engineering/kurafs/indepe
 These observations do not qualify desktop startup or its memory budget.
 The release decision above is unchanged.
 
+The [7E development checks](superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7e-preserving-reinstall)
+exercise preserving reinstall on disposable graphical images for both
+architectures. Repeat the [trial login and disk comparisons](engineering/kurafs/independent-recovery.md#verify-a-preserving-reinstall)
+separately from desktop release testing.
+
 ### Phase 10 starting points
 
 Use the [desktop guide](desktop.md) to start the real session.

@@ -7,8 +7,8 @@ use crate::access::Access;
 use crate::action::{Action, Confirmation};
 use crate::cause::Cause;
 
-/// The reason shown on an action a later increment builds (reinstall,
-/// provisioning, format, erase, repair). Owner ruling (Q3 default, 2026-12-19).
+/// The reason shown on an action this version lacks (provisioning,
+/// format, erase, repair). Owner ruling (Q3 default, 2026-12-19).
 pub const NOT_IN_THIS_VERSION: &str = "Not available in this version.";
 
 /// Only the local control console can retire a mount and ask for fresh
@@ -22,6 +22,10 @@ pub const LOCAL_ONLY: &str = "Use the recovery console with the disk rescan opti
 /// read-only too, and it must be true there).
 const ONLY_FRESH: &str =
     "A new installation makes its first administrator at a normal writable start.";
+
+/// Reinstall preserves an existing installation. A separately proven
+/// fresh installation has its own setup flow.
+const ONLY_ESTABLISHED: &str = "Reinstall requires an existing installation with an administrator.";
 
 /// Whether the installation is an explicitly initialized fresh one, read from its separately
 /// validated fresh-install state (contract, "Provisioning and interruption"), not from the
@@ -55,7 +59,7 @@ pub enum Effect {
     Run(Action),
     /// Ask for this action's confirmation first ([`Action::confirmation`], built with
     /// [`Confirm`](crate::Confirm)). Export asks separately for the disk
-    /// and the plan. Trial and rewind require an authenticated proposal
+    /// and the plan. Source changes require an authenticated proposal
     /// and a separate proof for execution. Only `kurafsd` can consume the
     /// saved proposal and revalidate the complete target.
     Confirm(Action),
@@ -122,7 +126,13 @@ impl Menu {
         for item in &mut self.items {
             match item.action {
                 Action::Rescan | Action::Restart | Action::ShutDown => item.reason = None,
-                Action::Trial | Action::Rewind => item.reason = self.access.no_write(),
+                // Lift only the control-channel restriction. A safety
+                // reason from gate(), including setup, still applies.
+                Action::Trial | Action::Rewind | Action::Reinstall
+                    if item.reason == Some(LOCAL_ONLY) =>
+                {
+                    item.reason = None;
+                }
                 _ => {}
             }
         }
@@ -242,8 +252,13 @@ pub fn gate(
         // Admission and plan confirmation protect writes to the
         // destination. The source stays read-only even on success.
         Action::Export => access.no_read(),
-        Action::Trial | Action::Rewind => access.no_write().or(Some(LOCAL_ONLY)),
-        Action::Repair | Action::Reinstall => access.no_write().or(later),
+        Action::Reinstall if install == Install::Fresh || cause == Cause::FreshInstall => {
+            access.no_write().or(Some(ONLY_ESTABLISHED))
+        }
+        Action::Trial | Action::Rewind | Action::Reinstall => {
+            access.no_write().or(Some(LOCAL_ONLY))
+        }
+        Action::Repair => access.no_write().or(later),
         // Missing accounts on an established system are never a first boot (contract,
         // "Provisioning"), whatever `install` says.
         Action::Provision if install != Install::Fresh || cause == Cause::AccountsMissing => {

@@ -1,4 +1,4 @@
-# KuraFS Stages 7B through 7D · A recovery permission for one request
+# KuraFS Stages 7B through 7E · A recovery permission for one request
 
 [Recovery authority](2026-12-21-sumi-kura-stage7-authority.md) ·
 [Owner decisions](2026-12-21-sumi-kura-stage7-design.md#owner-decisions) ·
@@ -166,11 +166,20 @@ rewind. A denial is a bare status and carries no account information.
 
 The [handler](../../../user-std/kurafsd/src/conn.rs) defers the final
 reply so the [serving loop](../../../user-std/kurafsd/src/serve.rs)
-can retire every reader. The earlier deadline of the proposal and
+can retire every reader of the target disk. The earlier deadline of the proposal and
 the final proof bounds the first write. Verify the terminal peer is
 still live. There is no transferable permission or automatic retry.
 The old mount stays retired even if the answer is lost. For the wire
 layout see [source actions](../../reference/kurafs/independent-recovery.md#source-actions).
+
+## Preserving reinstall in 7E
+
+The same two proofs cover the [reinstall action](../../../user-std/kurafsd/src/rescue/actions.rs).
+The review also binds the separate installation disk. After the second
+proof the [reader](../../../user-std/kurafsd/src/rescue/install.rs)
+opens that disk again and verifies the build and every file. Only its
+read-only connection stays open during the exclusive target write.
+Even a successful reinstall leaves Keep to a separate decision.
 
 ## Reproduce the host checks
 

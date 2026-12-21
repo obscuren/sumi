@@ -137,8 +137,13 @@ credentials, memberships and home bindings will survive. D31 requires
 identical settled account files and unchanged home ownership. Recheck
 under exclusive admission before mutation and discard old sessions. An
 administrator's password and the typed target confirmation cannot waive
-this check. On an admitted pool the 7D menu can also propose Keep, Discard or
-rewind. Use a separate administrator check for the review and for
+this check.
+
+### Authorizing a source change
+
+On an admitted pool the menu can propose Keep, Discard, rewind and
+[preserving reinstall](2026-12-21-sumi-kura-stage7-grants.md#preserving-reinstall-in-7e).
+Use a separate administrator check for the review and for
 Apply. Restrict both to the same principal on the same connection.
 Only the [storage service](../../../user-std/kurafsd/src/rescue/actions.rs)
 can acquire the exclusive writer after retirement. Neither the shell

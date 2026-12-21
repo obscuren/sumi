@@ -316,6 +316,20 @@ pub(crate) fn attach_export_disk(cmd: &mut Command, image: &ExportImage) {
     ]);
 }
 
+/// Reuse the recovery-only second slot for installation. QEMU reports
+/// VIRTIO_BLK_F_RO so even a guest writer cannot modify this payload.
+pub(crate) fn attach_install_disk(cmd: &mut Command, media: &crate::install::Media) {
+    cmd.args([
+        "-drive",
+        &format!(
+            "if=none,id=disk1,format=raw,readonly=on,file={}",
+            Files::arg(media.path())
+        ),
+        "-device",
+        &format!("virtio-blk-pci,drive=disk1,disable-legacy=on,addr=0x{EXPORT_SLOT:x}"),
+    ]);
+}
+
 /// [`base_command`], where a reset restarts the machine instead if `allow_reset`, with the
 /// network `net`.
 fn machine_command(

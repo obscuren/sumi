@@ -397,7 +397,11 @@ can copy public folders and an authenticated owner's selected documents
 to a separately attached FAT32 or Kura export disk. Private access lasts
 for one selection or one copy. Browsing remains public. Administrators can
 [keep or discard a trial or rewind the pool](administration/kurafs/independent-recovery.md#decide-whether-to-change-the-source).
-Reinstall remains unavailable.
+To [reinstall the system while keeping existing data](administration/kurafs/independent-recovery.md#reinstall-from-the-running-build),
+start `cargo xtask run --recovery --install-media` with the architecture
+of the installed system. The second disk supplies a pinned copy of this
+build. Only a current administrator can stage the new system and try it
+once. Keep it explicitly after a successful login.
 For a single lost file on a working system, use
 [item recovery](#recover-an-item-or-a-tree).
 

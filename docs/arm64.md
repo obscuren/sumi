@@ -24,6 +24,10 @@ current worktree. Stop any guest using it before launch. The
 [recovery console](administration/kurafs/independent-recovery.md) can
 check a readable pool even if the installed accounts are unavailable.
 Each detailed report requires a current administrator’s password.
+For a [preserving reinstall](administration/kurafs/independent-recovery.md#reinstall-from-the-running-build),
+save files first and use `cargo xtask run --arch aarch64 --recovery --install-media`.
+This supplies the ARM build on a read-only second disk. The trial leaves
+the previous default in place until Keep.
 
 ## Tools and acceleration
 

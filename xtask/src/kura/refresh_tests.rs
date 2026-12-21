@@ -30,10 +30,8 @@ fn explicit_recovery_skips_a_real_pending_refresh() {
         drop(lock);
         make_image(&disk, 40 << 20, true, 1, &seed()).unwrap();
         let before = fs::read(&disk).unwrap();
-        {
-            let (_lock, selected) = RunMode::Recovery
-                .attach(guest, &disk, Some(&files))
-                .unwrap();
+        for mode in [RunMode::Recovery, RunMode::InstallMedia] {
+            let (_lock, selected) = mode.attach(guest, &disk, Some(&files)).unwrap();
             assert_eq!(selected, Some(disk.as_path()));
             assert!(
                 fs::read(&disk).unwrap() == before,
@@ -47,6 +45,15 @@ fn explicit_recovery_skips_a_real_pending_refresh() {
         assert_sys_is(&disk, &files);
         fs::remove_file(&disk).unwrap();
     }
+}
+
+/// Installation media can only be requested on the explicit recovery path.
+#[test]
+fn the_media_switch_cannot_enable_host_refresh() {
+    assert!(RunMode::from_flags(false, true).is_err());
+    assert_eq!(RunMode::from_flags(false, false), Ok(RunMode::Ordinary));
+    assert_eq!(RunMode::from_flags(true, false), Ok(RunMode::Recovery));
+    assert_eq!(RunMode::from_flags(true, true), Ok(RunMode::InstallMedia));
 }
 
 /// Every volume but `sys`: its name, kind and each object with its bytes and metadata.

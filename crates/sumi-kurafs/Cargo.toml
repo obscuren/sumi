@@ -9,6 +9,8 @@ license.workspace = true
 # `kurafsd` runs it on Sumi, xtask and the host tests run it on a `SimDisk`.
 
 [dependencies]
+# Same-build pin and manifest checks for the read-only installation source.
+sumi-install = { path = "../sumi-install" }
 # Use the account service's file parser for the trial and rewind data checks.
 sumi-accounts = { path = "../sumi-accounts" }
 # Reuse the desktop placement validator for its versioned service file.

@@ -45,6 +45,7 @@ mod authority;
 mod copying;
 #[cfg_attr(not(test), allow(dead_code))]
 mod inputs;
+mod install;
 #[cfg_attr(not(target_os = "sumi"), allow(dead_code))]
 mod password;
 mod public;
@@ -389,6 +390,9 @@ pub struct Served<D: Disk> {
     authority: authority::Authority,
     /// Never holds an extra disk or tree handle.
     proposal: Option<actions::Proposal>,
+    /// From the immutable boot module alone. Missing or malformed pins
+    /// disable reinstall without disabling public recovery.
+    install_pin: Option<sumi_install::Pin>,
     #[cfg(target_os = "sumi")]
     verifier: Option<password::Endpoint>,
     /// The export disk's admission and session, for this pool (KuraFS 6K-1b, `export.rs`;
@@ -434,6 +438,7 @@ impl<D: Disk + Clone + 'static> Served<D> {
             random,
             authority: authority::Authority::default(),
             proposal: None,
+            install_pin: None,
             #[cfg(target_os = "sumi")]
             verifier: None,
             export: None,
@@ -444,6 +449,10 @@ impl<D: Disk + Clone + 'static> Served<D> {
     /// The export disk's admission for this pool (6K-1b), opening the disk with `open`: its
     /// context is the mounted pool's (`/dev/blk0`, its UUID).
     pub fn with_export(mut self, open: crate::export::Opener) -> Self {
+        #[cfg(target_os = "sumi")]
+        {
+            self.install_pin = install::boot_pin();
+        }
         self.export = Some(Export::new(self.mount.uuid, open));
         self
     }

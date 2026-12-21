@@ -13,9 +13,14 @@
 //! after the first record no later start can change it. Nothing on disk changes (Q10).
 //!
 //! The latch is [`LATCH_LEN`] bytes at offset 0: all zero is [`Latch::Empty`] (a fresh
-//! object, nothing chosen yet); `[1, 0 × 15, uuid × 16]` is [`Latch::System`]; anything else
+//! object, nothing chosen yet); `[1, 0 × 15, uuid × 16]` is [`Latch::System`]. A trial has tag 3 and a second marker at byte 1,
+//! followed by fourteen zeroes and the same UUID field. Anything else
 //! is [`Latch::Damaged`], which serves nothing (no guess). [`set`] is what `init` tests to
 //! decide the rights: any byte not zero.
+
+/// Private argument init adds to the login service on a trial boot.
+/// This only requests a notice and never conveys selection authority.
+pub const TRIAL_BOOT_ARG: &str = "--trial-boot";
 
 /// The bootstrap handle name of the boot latch.
 pub const BOOT_LATCH: &str = "boot_latch";
@@ -23,6 +28,9 @@ pub const BOOT_LATCH: &str = "boot_latch";
 pub const LATCH_LEN: usize = 32;
 /// The tag of a recorded system (byte 0).
 const SYSTEM: u8 = 1;
+// One damaged tag byte must never turn a default into a trial or vice versa.
+const TRIAL: u8 = 3;
+const TRIAL_MARK: u8 = 0xa5;
 
 /// What a latch holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +39,9 @@ pub enum Latch {
     Empty,
     /// A start of this boot serves the sealed system with this volume uuid.
     System([u8; 16]),
+    /// The initial start served a trial. Its UUID still selects the same
+    /// system on restarts, even if an administrator has since kept it.
+    Trial([u8; 16]),
     /// Bytes no start writes: refused, never read as a choice.
     Damaged,
 }
@@ -43,6 +54,15 @@ pub fn encode(uuid: [u8; 16]) -> [u8; LATCH_LEN] {
     out
 }
 
+/// Record a trial that was actually selected. A consumed attempt that
+/// fell back to the default must use [`encode`] instead.
+pub fn encode_trial(uuid: [u8; 16]) -> [u8; LATCH_LEN] {
+    let mut out = encode(uuid);
+    out[0] = TRIAL;
+    out[1] = TRIAL_MARK;
+    out
+}
+
 /// What the latch bytes `bytes` hold.
 pub fn decode(bytes: &[u8; LATCH_LEN]) -> Latch {
     let (head, uuid) = bytes.split_at(16);
@@ -51,6 +71,11 @@ pub fn decode(bytes: &[u8; LATCH_LEN]) -> Latch {
             let mut out = [0; 16];
             out.copy_from_slice(uuid);
             Latch::System(out)
+        }
+        Some((&TRIAL, [TRIAL_MARK, pad @ ..])) if pad.iter().all(|&b| b == 0) => {
+            let mut out = [0; 16];
+            out.copy_from_slice(uuid);
+            Latch::Trial(out)
         }
         _ if bytes.iter().all(|&b| b == 0) => Latch::Empty,
         _ => Latch::Damaged,
@@ -65,6 +90,22 @@ pub fn set(bytes: &[u8; LATCH_LEN]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_complete_trial_tag_reports_a_trial() {
+        let id = [77; 16];
+        let good = encode_trial(id);
+        assert!(set(&good));
+        assert_eq!(decode(&good), Latch::Trial(id));
+        for offset in 0..16 {
+            let mut torn = good;
+            torn[offset] ^= 1;
+            assert_eq!(decode(&torn), Latch::Damaged);
+        }
+        let mut ordinary = encode(id);
+        ordinary[0] = good[0];
+        assert_eq!(decode(&ordinary), Latch::Damaged);
+    }
 
     #[test]
     fn a_recorded_system_round_trips_and_nothing_else_reads_as_one() {

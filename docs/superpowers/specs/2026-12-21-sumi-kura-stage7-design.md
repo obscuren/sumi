@@ -32,7 +32,9 @@ could copy and verify files. The [rescue protocol](../../../crates/sumi-proto/sr
 stopped at inspecting, admitting, planning and ending a job. The
 [rewind engine](../../../crates/sumi-kurafs/src/pool/rewind.rs) could preview
 and confirm a target. The menu gained export in 7C and rewind in 7D.
-A trusted media manifest and pin exist. Reinstall remains in 7E.
+Stage 7E uses the trusted media manifest and boot pin for a preserving
+reinstall. [Development checks](../plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7e-preserving-reinstall)
+cover that path separately from a new installation.
 
 The merge had no final guest suite. [S3](../plans/2026-12-21-sumi-s2-baseline.md#s3-follow-up)
 subsequently covered the seven reported host failures in nine focused cases

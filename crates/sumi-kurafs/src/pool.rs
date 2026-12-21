@@ -239,7 +239,10 @@ mod system;
 mod trial;
 pub use compat::{Compatibility, Incompatibility};
 pub use install::read_install_record;
-pub use recovery::{RecoveryError, RecoveryPlan, RecoveryReceipt};
+pub use recovery::{
+    RecoveryError, RecoveryPlan, RecoveryReceipt, ReinstallError, ReinstallPlan, ReinstallReceipt,
+    ReinstallStep,
+};
 pub(crate) use replacement::Charge;
 pub use rewind::{
     CHANGE_NODES, ChangeCount, Maintenance, REWIND_ACTION, REWIND_WARNING, RewindError,

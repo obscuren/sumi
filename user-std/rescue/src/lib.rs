@@ -12,8 +12,8 @@
 //! - Export keeps the foreground for its two decisions, any owner
 //!   prompts and cancellation. The storage service owns the worker.
 //!   The only permitted writes are on the confirmed second disk.
-//! - On the control console the service can review one trial change or
-//!   one eligible rewind. A confirmed proposal needs a fresh password.
+//! - On the control console the service can review a trial decision, a
+//!   preserving reinstall or a rewind. Apply needs a fresh password.
 //!   The menu retires the old view even on loss of the final answer.
 //! - Browse and the shell show the console's read limits before asking
 //!   `rescued` to start the shell. Local rescan, restart and shutdown
@@ -432,6 +432,10 @@ impl App {
             Effect::Confirm(Action::Trial) => {
                 Job::Review(self.page(Action::Trial.label()), change::Selection::Trial)
             }
+            Effect::Confirm(Action::Reinstall) => Job::Review(
+                self.page(Action::Reinstall.label()),
+                change::Selection::Reinstall,
+            ),
             Effect::Confirm(Action::Rewind) => self.roots(None),
             Effect::Preview(why) => self.roots(Some(why)),
             // Nothing else is built: an action the model enables without a route here, or one
@@ -614,6 +618,9 @@ impl App {
                             "No password needed. The scan reports damage without repairing it."
                                 .into(),
                         );
+                    }
+                    Action::Reinstall if self.menu.focused().enabled() => {
+                        foot.push("Review a reinstall that keeps accounts and files.".into());
                     }
                     Action::Trial if self.menu.focused().enabled() => {
                         foot.push("Review a trial decision with an administrator password.".into());

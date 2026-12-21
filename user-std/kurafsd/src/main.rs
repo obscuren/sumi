@@ -296,7 +296,9 @@ fn main() -> std::process::ExitCode {
     }
     // The system `/sys` serves (6L-2b): chosen once, after the open and before anything is
     // published (the publish opens wait in the early window until `hand_over`).
-    let system = serve_system(log, &mut fs, latch);
+    let Some(system) = serve_system(log, &mut fs, latch) else {
+        return ExitCode::from(3);
+    };
     let (skel, made) = match homes(&mut fs, log) {
         Ok(got) => got,
         Err(code) => return code,
@@ -400,14 +402,15 @@ fn main() -> std::process::ExitCode {
 /// read (none, unreadable, or empty and not writable: no trial, the default,
 /// `system::latch_to_use`), the choice made and given to `fs`, the choice recorded in the
 /// latch when this is the boot's first, and the lines logged. The latch is closed after:
-/// nothing else reads it. True when a system is served.
+/// init retains its own handle. Return `None` if the trial cannot be recorded,
+/// otherwise whether the sealed system is served.
 #[cfg(target_os = "sumi")]
 fn serve_system(
     log: sumi_rt::Handle,
     fs: &mut sumi_kurafs_serve::Fs<crate::mount::PoolDisk>,
     latch: Option<sumi_rt::Handle>,
-) -> bool {
-    use sumi_proto::storage::latch::{LATCH_LEN, encode};
+) -> Option<bool> {
+    use sumi_proto::storage::latch::LATCH_LEN;
     use sumi_rt::{debug_write, handle_close, vmo_read, vmo_write};
 
     let read = latch.map(|h| {
@@ -425,15 +428,22 @@ fn serve_system(
     for line in &lines {
         let _ = debug_write(log, line);
     }
-    if let (Some(uuid), Some(h)) = (record, latch)
-        && let Err(e) = vmo_write(h, 0, &encode(uuid))
-    {
-        let _ = debug_write(log, &system::unrecorded_line(e));
-    }
     if let Some(h) = latch {
+        let safe = record.is_none_or(|bytes| {
+            system::record_choice(
+                &bytes,
+                |b| vmo_write(h, 0, b),
+                |s| {
+                    let _ = debug_write(log, s);
+                },
+            )
+        });
         let _ = handle_close(h);
+        if !safe {
+            return None;
+        }
     }
-    fs.served_system().is_some()
+    Some(fs.served_system().is_some())
 }
 
 /// `kurafsd` runs only on Sumi; on the host its block adapter is what is tested.

@@ -7,6 +7,25 @@ topic: independent-recovery
 status: draft
 order: 50
 sources:
+  - crates/sumi-install/src/lib.rs
+  - crates/sumi-kurafs/src/pool/install.rs
+  - crates/sumi-kurafs/src/pool/recovery/reinstall.rs
+  - crates/sumi-kurafs/src/pool/replacement.rs
+  - user-std/kurafsd/src/main.rs
+  - user-std/kurafsd/src/rescue/install.rs
+  - user-std/kurafsd/src/system.rs
+  - crates/sumi-supervise/src/latch.rs
+  - crates/sumi-proto/src/storage/latch.rs
+  - crates/sumi-proto/src/screen/login.rs
+  - user/init/src/graphical.rs
+  - user/init/src/system.rs
+  - user-std/logind/src/main.rs
+  - user-std/logind/src/console.rs
+  - user-std/logind/src/dialogue.rs
+  - user-std/logind/src/program/graphical.rs
+  - user-std/dispd/src/login.rs
+  - user-std/dispd/src/program/login.rs
+  - user-std/dispd/src/state/greeter.rs
   - crates/sumi-accounts/src/files.rs
   - user-std/accountd/src/recovery/tests.rs
   - crates/sumi-kurafs/src/pool/recovery.rs
@@ -72,7 +91,7 @@ stored there? To answer, we need to distinguish the data a filesystem
 can still show from the account information it can trust.
 
 Assume familiarity with files, processes and message passing. This
-chapter traces the **Sumi 0.1.0 development build with KuraFS Stages 7B through 7D**.
+chapter traces the **Sumi 0.1.0 development build with KuraFS Stages 7B through 7E**.
 By the end you should be able to identify the evidence for a current
 account, follow a single authorized read and predict the result of a
 power cut at each step. The export example applies those decisions
@@ -215,7 +234,7 @@ sequenceDiagram
     M->>S: Review and first proof
     S-->>M: Effects and ticket
     M->>S: Apply and fresh proof
-    S->>S: Retire readers and revoke approvals
+    S->>S: Retire target readers and revoke approvals
     S->>D: Acquire sole writer
     S->>S: Recheck identity and eligibility
     S->>D: Publish, flush and close
@@ -257,6 +276,64 @@ A new reader verifies the selected root, surviving history, account
 state, installation record and quarantine. A failed verification ends
 the session. Restarting from the old plan could apply a decision to a
 different disk state. See the [action contract](../../reference/kurafs/independent-recovery.md#source-actions).
+
+## Why publish the replacement before selecting it?
+
+Suppose the default still names a sealed volume, but its service
+configuration is unreadable. The recovery programs run from the boot
+module. They can still authenticate a current administrator and
+inspect the account and service versions. The failed boot says nothing
+about whether those records can safely be used by a replacement.
+
+Under K-R1, [the reader](../../../user-std/kurafsd/src/rescue/install.rs)
+opens the second bay without write permission. It reads a canonical
+manifest from the `install` volume and compares it with a pin supplied
+by the boot module. This comparison happens before trusting paths on
+the medium. A manifest and files can agree with each other on a disk
+from a different build. That disk still fails. On the second password
+proof storage compares the media identity, including driver generation
+and root digest, and checks all the bytes again. The operator can change
+neither disk without invalidating the evidence.
+
+Consider the disposable guest with a healthy default at commit 16.
+The [engine](../../../crates/sumi-kurafs/src/pool/recovery/reinstall.rs)
+constructs the new volume in a private copy-on-write transaction.
+It resolves paths from the pinned list and hashes each file again
+while copying in windows. K-R2 excludes writable-open cleanup. Space
+for metadata and data comes from ordinary allocation with service
+reserves intact. The transaction holds the projected writes in memory.
+The 64 MiB reservation limit bounds the projection budget, not the
+whole process. Peak guest memory has to be measured separately.
+
+| Last durable boundary | What another boot can find |
+| --- | --- |
+| New blocks flushed, original root still selected | Commit 16 still describes the installation. Unreferenced blocks do not form a selectable system. |
+| New root at 17, selector unchanged | A whole additional sealed volume occupies space. The old default remains selected. |
+| Replacement checked by a fresh open and trial armed | The next writable normal start can spend one attempt. A later start uses the previous default unless Keep succeeded. |
+
+A commit per copied file would expose an incomplete system as a
+candidate. Publishing just one root prevents this. A different risk
+remains if the selector changes before the data has been read back.
+The engine first checks the committed files from a new mount and
+revalidates the medium before arming. After the writer closes the
+service checks the result through another connection. An uncertain
+write cannot be resolved from the reply channel alone.
+
+[ReinstallStep](../../../crates/sumi-kurafs/src/pool/recovery/reinstall.rs)
+records the last completed check in memory. An error after the first
+write attempt reports that step. For example, a failed selector flush
+leaves the replacement checked but the trial uncertain. A lost final
+reader leaves the writer’s trial readback as the last evidence. Neither
+is a success or a restart instruction.
+
+K-L2 distinguishes a consumed attempt from the system actually served.
+The volatile boot latch records a served trial. Only then does init
+mark the login prompt. This also keeps the same system across storage
+service restarts. A failure before a working login can still spend
+the attempt. With a broken previous default, the next start can land in
+recovery again. Neither case permits automatic promotion. Files changed
+during a trial belong to the same homes and service stores on both
+systems.
 
 ## What survives a restart during export?
 

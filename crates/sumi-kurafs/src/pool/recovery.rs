@@ -7,10 +7,11 @@
 //!
 //! Use the writable admission checks but stop with the store still
 //! read-only. Ordinary open-time repair, pending releases and service
-//! wipes are outside the operator's consent. The only possible writes are
-//! to the two installation pages and, on rewind, the existing R14 slot
-//! protocol. No tree transaction and no automatic retry are possible.
-//! Drop this view even on success. A separate reader checks the actual
+//! wipes are outside the operator's consent. [`RecoveryPlan`] can write
+//! the two installation pages and, on rewind, retire slots under R14.
+//! Only [`ReinstallPlan`] can add one new sealed system in a separate
+//! tree transaction. Never retry a write automatically. Drop this view
+//! even on success. A separate reader checks the actual
 //! publication against the predicted installation and retained history.
 
 use super::{
@@ -35,6 +36,9 @@ pub enum RecoveryError {
 }
 
 use RecoveryError::{Refused, Uncertain};
+
+mod reinstall;
+pub use reinstall::{ReinstallError, ReinstallPlan, ReinstallReceipt, ReinstallStep};
 
 /// Includes evidence *outside* the target's slot checksum. In particular
 /// a quarantine or a newer selector can change without a tree commit.

@@ -449,6 +449,7 @@ dependencies = [
  "sumi-accounts",
  "sumi-config",
  "sumi-fat",
+ "sumi-install",
  "sumi-kurafs",
  "sumi-kurafs-serve",
  "sumi-ns",
@@ -967,6 +968,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "sumi-accounts",
+ "sumi-install",
  "sumi-proto",
 ]
 

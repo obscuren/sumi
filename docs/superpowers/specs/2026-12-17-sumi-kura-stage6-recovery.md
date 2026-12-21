@@ -296,10 +296,10 @@ boot) is written and queued for a guest run, not run.
   is not the pin's. Before writing a file, check its length against its
   entry, then its digest; content may be hashed as it streams. Refuse
   missing, corrupt and wrong-architecture media before any write.
-* **Still to build.** Writing media, reading it in the rescue
-  system, staging and selection (6M-4 for a preserving reinstall, 6M-5 for
-  erase-and-install). Payload compatibility is not built either, and the
-  manifest carries no field for it beyond its format version: before a
+* **At the Stage 6 handoff.** The [Stage 7E contract](2026-12-21-sumi-kura-stage7-design.md#preserving-reinstall-and-blank-installation)
+  supersedes the following list for preserving reinstall. Erase is deferred.
+  Stage 6 left media creation, rescue reads, staging and selection to
+  6M-4 and 6M-5. Its manifest supplied only a format version. Before a
   preserving reinstall writes, 6M-4 must check the pool's format and its
   account and service schemas against the payload, refuse an incompatible
   preservation, and test both with fixtures. The same-build pin makes the

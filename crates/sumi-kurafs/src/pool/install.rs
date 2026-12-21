@@ -235,6 +235,18 @@ impl<D: Disk> Pool<D> {
     /// fall back on; a second arm while one is armed is `Busy`; a consumed
     /// trial is replaced.
     pub fn arm_trial(&mut self, system: Guid) -> Result<(), Error> {
+        self.arm_trial_if(system, || true)
+    }
+
+    /// Preserving reinstall must check its source again *after* reading
+    /// the potentially large account and service records. Once the first
+    /// selector page is written, finish the paired publication even if
+    /// the medium disappears. The durable system is self-contained.
+    pub(super) fn arm_trial_if(
+        &mut self,
+        system: Guid,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), Error> {
         self.writable()?;
         if self.uncommitted() {
             return Err(Error::Busy);
@@ -245,10 +257,16 @@ impl<D: Disk> Pool<D> {
             (None, _) => Err(Error::NotFound),
             (Some(d), _) if d == system => Err(Error::Invalid),
             (_, TrialState::Armed(_)) => Err(Error::Busy),
-            _ => compatible.map(|()| InstallRecord {
-                trial: TrialState::Armed(system),
-                ..*r
-            }),
+            _ => {
+                compatible?;
+                if !current() {
+                    return Err(Error::ReadOnly);
+                }
+                Ok(InstallRecord {
+                    trial: TrialState::Armed(system),
+                    ..*r
+                })
+            }
         })
         .map(|_| ())
     }

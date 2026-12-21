@@ -101,19 +101,14 @@ fn export_opens_a_confirmation_only_on_a_readable_source() {
 #[test]
 fn later_increments_say_not_in_this_version() {
     let menu = Menu::new(Cause::Asked, Access::Admitted, Install::Established);
-    for action in [
-        Action::Repair,
-        Action::Reinstall,
-        Action::Format,
-        Action::EraseInstall,
-    ] {
+    for action in [Action::Repair, Action::Format, Action::EraseInstall] {
         assert_eq!(
             reason(&menu, action),
             Some(NOT_IN_THIS_VERSION),
             "{action:?}"
         );
     }
-    for action in [Action::Trial, Action::Rewind] {
+    for action in [Action::Trial, Action::Rewind, Action::Reinstall] {
         assert_eq!(reason(&menu, action), Some(LOCAL_ONLY));
     }
     let fresh = Menu::new(Cause::FreshInstall, Access::Admitted, Install::Fresh);
@@ -473,17 +468,33 @@ fn the_default_never_starts_a_scan_or_prompts_for_a_password() {
     }
 }
 
+/// An explicitly fresh installation still needs setup, even on the
+/// local console. Never route a missing administrator to reinstall.
+#[test]
+fn no_reinstall_of_a_fresh_installation() {
+    for cause in [Cause::Asked, Cause::FreshInstall] {
+        let menu = Menu::new(cause, Access::Admitted, Install::Fresh).with_control();
+        assert_eq!(reason(&menu, Action::Reinstall), Some(ONLY_ESTABLISHED));
+        for other in [Action::Format, Action::EraseInstall] {
+            assert!(!menu.item(other).enabled());
+        }
+    }
+}
+
 /// A rescue session can propose a source change only after admission.
 /// Every keyboard route starts a new review, never the action itself.
 #[test]
 fn only_admission_on_the_control_console_can_offer_a_change() {
     for cause in Cause::ALL {
         for access in ACCESSES {
-            for action in [Action::Trial, Action::Rewind] {
+            for action in [Action::Trial, Action::Rewind, Action::Reinstall] {
                 let mut menu = Menu::new(cause, access, Install::Established).with_control();
                 menu.focus = menu.items.iter().position(|i| i.action == action).unwrap();
                 let held = menu.access();
                 let want = match held.no_write() {
+                    None if action == Action::Reinstall && cause == Cause::FreshInstall => {
+                        Effect::Disabled(ONLY_ESTABLISHED)
+                    }
                     None => Effect::Confirm(action),
                     Some(why) if action == Action::Rewind && held.no_read().is_none() => {
                         Effect::Preview(why)

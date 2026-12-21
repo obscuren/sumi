@@ -1,4 +1,4 @@
-//! One local trial decision or whole-pool rewind (7D, D03, D26 and D31).
+//! One local trial decision, preserving reinstall or whole-pool rewind.
 //!
 //! Storage owns the target, complete preview and one-use authority. This
 //! menu receives only a review ticket and the text the operator must see.
@@ -20,6 +20,9 @@ use crate::{Update, link};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Selection {
     Trial,
+    /// Storage must verify the media, pool and room before offering
+    /// the operation. This choice never permits formatting a disk.
+    Reinstall,
     Rewind(RootRef),
 }
 
@@ -79,6 +82,21 @@ fn session<C: Connection>(
             1 => Change::Keep,
             _ => Change::Discard,
         },
+        Selection::Reinstall => {
+            choose(
+                ui,
+                "Reinstall Sumi and keep your files\n\n\
+                 Use a second disk with installation media from this same build.\n\
+                 Sumi will check the media before changing anything.\n\n\
+                 Install a separate system and try it once on the next normal boot.\n\
+                 Keep accounts, files, applications and snapshots.\n\
+                 The previous default stays selected until you choose Keep.\n\n\
+                 Review requires an administrator password. No change is made yet.",
+                &["Review reinstall"],
+                false,
+            )?;
+            Change::Reinstall
+        }
         Selection::Rewind(root) => Change::Rewind(root),
     };
     let mut tree = open()?;
@@ -109,18 +127,19 @@ fn session<C: Connection>(
             }
             confirm_rewind(ui, root, &phrase)?
         }
-        Change::Keep | Change::Discard if phrase.is_empty() => {
-            let verb = if change == Change::Keep {
-                "Keep"
-            } else {
-                "Discard"
+        Change::Keep | Change::Discard | Change::Reinstall if phrase.is_empty() => {
+            let verb = match change {
+                Change::Keep => "Keep",
+                Change::Discard => "Discard",
+                Change::Reinstall => "Reinstall Sumi",
+                Change::Rewind(_) => unreachable!(),
             };
             let body = format!("Review {verb}\n\n{text}");
             choose(ui, &body, &[verb], true)?;
             String::new()
         }
-        // Never accept a trial-style affirmative answer for a rewind
-        // or interpret a rewind code as a trial confirmation.
+        // Never substitute an affirmative answer for a rewind phrase
+        // or accept a phrase for a different operation.
         _ => return Err(BAD_MESSAGE.into()),
     };
 

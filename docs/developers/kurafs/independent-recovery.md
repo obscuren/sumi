@@ -7,6 +7,11 @@ topic: independent-recovery
 status: draft
 order: 50
 sources:
+  - crates/sumi-proto/src/kura/rescue/action.rs
+  - crates/sumi-proto/src/storage/latch.rs
+  - crates/sumi-proto/src/screen/login.rs
+  - user-std/kurafsd/src/rescue/install.rs
+  - crates/sumi-kurafs/src/pool/recovery/reinstall.rs
   - crates/sumi-rescue/src/menu.rs
   - user-std/rescue/src/change.rs
   - user-std/rescue/src/change/tests.rs
@@ -39,7 +44,7 @@ starts. What can someone at the machine check before deciding how to
 proceed?
 
 These examples use Fude and `kura` from the **Sumi 0.1.0 development
-build with KuraFS Stage 7D**. Use the [independent recovery console](../../users/kurafs/independent-recovery.md)
+build with KuraFS Stage 7E**. Use the [independent recovery console](../../users/kurafs/independent-recovery.md)
 on x86_64 or AArch64. Start the shell through **Browse files** with a
 readable pool. Both tools run from the boot module. This procedure needs
 no installed application, SDK, administrator login or direct device access.
@@ -119,11 +124,19 @@ before trying again. A plan alone gives no evidence that the file arrived.
 
 ## After a system change
 
-Only a local administrator can confirm a trial decision or rewind in
-the menu. An application cannot reuse a password check, drive the
+Only a local administrator can confirm reinstall, a trial decision or
+rewind in the menu. An application cannot reuse a password check, drive the
 menu through `kura` or retain a working recovery handle across a
 change. There is no new SDK entry point. End the diagnostic session
 and wait for a fresh view.
+
+After a preserving reinstall, the old and new systems share the same
+application files, service data and home documents. A document saved
+during a trial remains changed after Discard. Reopen the file using a
+fresh grant. Do not assume the previous system will undo a format
+migration. The [trial checks](../../reference/kurafs/independent-recovery.md#source-actions)
+cover Sumi service records. Application-specific formats remain the
+application's responsibility.
 
 For example, a test may write a new document at commit 13 after a
 rewind from 13 to 12. A cache indexed by 13 alone can now return the

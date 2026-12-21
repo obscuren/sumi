@@ -496,6 +496,11 @@ pub(crate) fn counts(bay: &Bay) -> (usize, usize, usize) {
     (d.writes, d.closed, d.opens.len())
 }
 
+/// Signal replacement without changing any bytes on disk.
+pub(crate) fn replace_medium(bay: &Bay) {
+    bay.lock().unwrap().generation += 1;
+}
+
 /// A bay holding a raw Kura export disk (a pool with the export volume, holding the file
 /// `f`), generation 1.
 pub(crate) fn kura_bay() -> Bay {
@@ -533,7 +538,12 @@ pub(crate) fn kura_bay() -> Bay {
     )
     .unwrap();
     p.commit(T0).unwrap();
-    let image = p.into_disk().image().to_vec();
+    raw_bay(p.into_disk().image())
+}
+
+/// Present the exact sectors of a disposable raw medium to the block service.
+pub(crate) fn raw_bay(image: &[u8]) -> Bay {
+    assert_eq!(image.len() as u64, SECTORS * SECTOR as u64);
     let bay = Arc::new(Mutex::new(Drive {
         data: BTreeMap::new(),
         generation: 1,
@@ -544,7 +554,7 @@ pub(crate) fn kura_bay() -> Bay {
         reads: 0,
         closed: 0,
     }));
-    copy_in(&mut bay.lock().unwrap(), 0, &image);
+    copy_in(&mut bay.lock().unwrap(), 0, image);
     bay
 }
 

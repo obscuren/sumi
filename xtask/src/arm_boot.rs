@@ -565,7 +565,7 @@ pub fn launch(
     mode: crate::kura::RunMode,
 ) -> Result<ExitCode, String> {
     use crate::kura;
-    let recovery = mode == kura::RunMode::Recovery;
+    let recovery = mode != kura::RunMode::Ordinary;
     if recovery && (build_only || login.is_some() || fude.is_some()) {
         return Err("explicit recovery is available only with run".into());
     }
@@ -674,9 +674,24 @@ pub fn launch(
     } else {
         attach_existing(use_of_disk, mode, &disk, &sys)?
     };
+    let media = if mode == kura::RunMode::InstallMedia {
+        let out = crate::kura_boot::media_dir(root, Guest::Arm)?;
+        Some(crate::install::write_media(
+            &out,
+            Guest::Arm,
+            which,
+            &initrd,
+            &sys,
+        )?)
+    } else {
+        None
+    };
     let make = || {
         let mut cmd = machine(&dir, cpu, 4)?;
         qemu::attach_disk(&mut cmd, Guest::Arm, selected);
+        if let Some(media) = &media {
+            qemu::attach_install_disk(&mut cmd, media);
+        }
         Ok::<_, String>(cmd)
     };
     if let Some(lines) = fude {
@@ -853,7 +868,7 @@ mod tests {
 
     #[test]
     fn only_an_interactive_arm_launch_refreshes_sys_in_place() {
-        use crate::kura::RunMode::{Ordinary, Recovery};
+        use crate::kura::RunMode::{InstallMedia, Ordinary, Recovery};
         let root = std::env::temp_dir().join(format!("xtask-arm-attach-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let disk = root.join("disk.img");
@@ -874,6 +889,7 @@ mod tests {
             (DiskUse::AsFound, Ordinary),
             (DiskUse::AsFound, Recovery),
             (DiskUse::Interactive, Recovery),
+            (DiskUse::Interactive, InstallMedia),
         ] {
             let (_lock, selected) = attach_existing(use_of_disk, mode, &disk, &files).unwrap();
             assert_eq!(selected, Some(disk.as_path()));

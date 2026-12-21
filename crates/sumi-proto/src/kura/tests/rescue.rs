@@ -834,6 +834,7 @@ mod actions {
         for ask in [
             ActionAsk::Review(Change::Keep),
             ActionAsk::Review(Change::Discard),
+            ActionAsk::Review(Change::Reinstall),
             ActionAsk::Review(Change::Rewind(root)),
             ActionAsk::Apply {
                 ticket,
@@ -846,6 +847,9 @@ mod actions {
         ] {
             let n = ask.encode(&mut b).unwrap();
             assert!(n <= crate::kura::MAX);
+            if ask == ActionAsk::Review(Change::Reinstall) {
+                assert_eq!(&b[crate::HEADER_LEN..n], &[5]);
+            }
             assert_eq!(ActionAsk::decode(&b[..n]), Ok(ask));
             for end in [n - 1, n + 1] {
                 assert_eq!(ActionAsk::decode(&b[..end]), Err(BAD_MESSAGE));

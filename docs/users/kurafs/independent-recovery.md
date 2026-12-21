@@ -7,6 +7,11 @@ topic: independent-recovery
 status: draft
 order: 50
 sources:
+  - docs/users/kurafs/assets/recovery-reinstall.png
+  - docs/users/kurafs/assets/recovery-trial.png
+  - user-std/dispd/src/login.rs
+  - user-std/logind/src/console.rs
+  - user-std/kurafsd/src/rescue/install.rs
   - crates/sumi-rescue/src/confirm.rs
   - crates/sumi-rescue/src/menu/tests.rs
   - user-std/rescue/src/dialogue.rs
@@ -56,7 +61,7 @@ the check. You can also [copy files to another disk](#copy-files-to-another-disk
 If Sumi starts normally and you just need a missing file,
 [get an earlier copy](file-recovery.md) in your own account.
 
-These steps cover Sumi 0.1.0 development builds of KuraFS Stage 7D.
+These steps cover Sumi 0.1.0 development builds of KuraFS Stage 7E.
 The screenshots use test disks.
 
 ## Open the menu
@@ -77,9 +82,10 @@ An ordinary launch may update system files before you can enter recovery.
 
 ![Recovery menu with Browse files selected, Check for damage two rows above and Recover files to another disk immediately below.](assets/recovery-menu.png)
 
-**Figure 1. Choose an action on x86_64, Stage 7D.** This guest has a
-second disk attached. From **Browse files**, press **Up** twice to
-reach **Check for damage** or **Down** once to copy files.
+**Figure 1. Choose an action on x86_64, Stage 7E.** From **Browse files**,
+press **Up** twice to reach **Check for damage**. The second disk
+here holds installation files. To save files, start with a separate
+disk prepared for copies instead.
 
 ## Run a check
 
@@ -177,6 +183,49 @@ the public check on a readable disk if access to details stays locked.
 detailed report requires a new request. For personal copies use the
 separate **My files** option.
 
+## Reinstall Sumi and keep your files
+
+If Sumi itself won’t start, an administrator can put a separate copy of
+the system on the same disk. This keeps accounts, homes, applications,
+service data and compatible saved versions. It needs extra space and
+cannot repair a failing disk or restore a lost password. A replacement
+can still take up space after an interruption or if you discard it.
+Discard also leaves files you saved during the trial in place.
+
+**Save important files first.** [Copy them to another disk](#copy-files-to-another-disk)
+and check the copies. Shut down. Ask the administrator to
+[start recovery with the installation disk](../../administration/kurafs/independent-recovery.md#reinstall-from-the-running-build).
+
+1. Choose **Reinstall Sumi**. Press **Down** to select **Review reinstall**
+   and **Enter** to continue. The administrator signs in to see the review.
+2. Check the disk, the system to install and the space it needs. Press
+   **J** and **K** to scroll. **Esc** cancels. If anything is unfamiliar
+   or the review fails, stop and ask for help.
+3. At the end, leave **Cancel** selected unless you’re ready. To go
+   ahead, choose **Reinstall Sumi** and have the same administrator
+   sign in again. Wait for **Verified**. If the result is uncertain,
+   [check the disk again](../../administration/kurafs/independent-recovery.md#verify-a-system-change)
+   before making another change.
+
+![Reinstall review showing the target disk, the new system and the space needed. Cancel is selected.](assets/recovery-reinstall.png)
+
+**Figure 4. Check the proposed change on x86_64, Stage 7E.** The top
+line under the heading identifies the disk that will change. The
+installation disk supplies the new system.
+
+Shut down and start normally. **You get one try.** Check that you can
+sign in, open files and use your applications. Ask the administrator
+to [keep the new system](#change-which-system-starts) if it works.
+Otherwise the next start tries the previous system. If that still
+fails, expect recovery. Files saved during the trial stay saved even
+if you discard the trial.
+
+![Login screen with a one-time trial notice above the name and password fields.](assets/recovery-trial.png)
+
+**Figure 5. Recognize a trial on ARM64, Stage 7E.** The notice explains
+what happens on the next start and gives the administrator a command
+to keep the new system.
+
 ## Change which system starts
 
 If a new version of Sumi was set to start once, ask an administrator
@@ -205,7 +254,7 @@ interrupted rewind can remove earlier states. For one lost file, use
 
 ![Rewind review for a test disk. Commit 12 would replace 13. One entry changes in etc and Cancel is selected.](assets/recovery-rewind.png)
 
-**Figure 4. Review the losses on x86_64, Stage 7D.** In this example
+**Figure 6. Review the losses on x86_64, Stage 7D.** In this example
 one file changed after the chosen state. Returning to 12 loses that edit.
 
 Only when everyone is ready, the administrator can choose **Continue

@@ -1,12 +1,19 @@
 ---
 title: Recovery commands and permissions
-description: Shell commands, export options, trial decisions, rewind and authorization on the independent recovery console.
+description: Shell commands, export options, preserving reinstall, trial decisions, rewind and authorization on the independent recovery console.
 audience: reference
 subsystem: kurafs
 topic: independent-recovery
 status: draft
 order: 50
 sources:
+  - crates/sumi-install/src/lib.rs
+  - crates/sumi-proto/src/screen/login.rs
+  - crates/sumi-proto/src/storage/latch.rs
+  - xtask/src/main.rs
+  - xtask/src/install.rs
+  - user-std/kurafsd/src/rescue/install.rs
+  - crates/sumi-kurafs/src/pool/recovery/reinstall.rs
   - crates/sumi-proto/src/kura/tests/system.rs
   - user-std/tools/src/bin/kura/system.rs
   - user-std/tools/src/bin/kura/system/tests.rs
@@ -81,7 +88,7 @@ sources:
 
 # Recovery commands and permissions
 
-This draft covers the Sumi 0.1.0 development build, KuraFS Stage 7D,
+This draft covers the Sumi 0.1.0 development build, KuraFS Stage 7E,
 on x86_64 and AArch64. The independent recovery console mounts a
 supported revision 6 source pool read-only. Only the separate export
 disk can receive copies. A confirmed [source action](#source-actions)
@@ -144,6 +151,7 @@ decision and again to apply the reviewed decision.
 
 | Decision | Required state | Verified effect |
 | --- | --- | --- |
+| Reinstall Sumi | Provisioned pool with a distinct sealed default, no unresolved trial, matching installation disk, compatible records and staging room. | Add a sealed volume and arm it for one boot. Leave the default unchanged. |
 | Keep | Consumed, present, compatible trial | Trial becomes the default. Old default retained. |
 | Discard | Armed or consumed selector, usable default | Clear the trial. A missing trial volume is allowed. |
 | Rewind | Eligible retained root identified by commit and full digest. Type the exact `REWIND XXXX-XXXX` shown in the review. | Select the target and discard newer history. Disarm a pending trial. Clear a consumed trial if its system is absent at the target. |
@@ -159,7 +167,7 @@ history must still agree under exclusive access.
 
 The [sealed system manifest](../../../crates/sumi-kurafs/src/format/system.rs)
 at `/sys/etc/system` uses `sumi system manifest 2` and adds a sixth line
-`data 00000001` including its final newline. Try, trial startup and Keep
+`data 00000001` including its final newline. Reinstall, Try, trial startup and Keep
 check architecture, format, features and this data version. Unknown or
 missing declarations disqualify a candidate. Existing defaults retain
 their boot path. Pool format revision 6 is unchanged. The system check
@@ -173,6 +181,40 @@ handler keys and window placements. The traversal limit is 65,536
 entries per service store. Application file contents stay opaque.
 An unknown service layout fails the check. No migration runs.
 
+### Installation media and selection
+
+`cargo xtask run --recovery --install-media [--console] [--arch x86_64|aarch64]`
+creates an owner-only `install.img` in a fresh boot directory and
+attaches it read-only as `/dev/blk1`. It prints the path. Pass both
+switches directly to `run`. The existing system stays on `/dev/blk0`.
+The host skips system refresh for this launch. For prerequisites see
+[the administrator procedure](../../administration/kurafs/independent-recovery.md#reinstall-from-the-running-build).
+
+K-R1 uses the [version 1 media format](../../../crates/sumi-install/src/lib.rs).
+The raw Kura pool holds a single file volume `install`. The boot module's
+`/boot/etc/install.pin` fixes the architecture and digest of `manifest`.
+The canonical manifest allows up to 4 MiB and 16,384 entries. Each
+relative path names a regular file below `sys/`. Paths, sizes, modes and
+digests come from the pinned manifest. The entry for `etc/system`
+supplies the version check above. The manifest is committed last.
+A valid pool checksum or a digest on the medium cannot substitute for
+the pin. The service rechecks the medium at Apply and during staging.
+
+A complete transaction must fit the normal allocation policy, including
+reserves. The [staging bound](../../../crates/sumi-kurafs/src/pool/recovery/reinstall.rs)
+is 64 MiB **including** data pages, duplicated metadata and commit room.
+This limit is not a promise that a 64 MiB payload fits. The service
+uses 128 KiB copy windows. A successful operation publishes one new
+root, rereads the sealed volume and arms one trial. A lost reply or
+interruption can leave unselected data occupying space. No automated
+cleanup, fallback installation, format or deletion is authorized.
+
+The internal 32-byte [boot latch](../../../crates/sumi-proto/src/storage/latch.rs)
+stores a served trial as `03 a5`, fourteen zero bytes and the 16-byte
+UUID. Only a served trial requests a login notice. The private graphical
+login channel uses `TrialReady` (kind 21, serial zero, no handles or
+credentials). Neither signal establishes a successful login.
+
 ### ACTION
 
 [Ordinal 0x112C](../../../crates/sumi-proto/src/kura/rescue/action.rs)
@@ -185,14 +227,15 @@ two-byte byte lengths are little endian. Requests fit in 57 bytes.
 | --- | --- |
 | 1 Keep, 2 Discard | Empty |
 | 3 Rewind | Nonzero 64-bit commit and 32-byte root digest |
-| 4 Apply | Nonzero 16-byte ticket and length-prefixed phrase. Empty for a trial decision. Rewind uses 16 ASCII bytes with uppercase hexadecimal digits. |
+| 4 Apply | Nonzero 16-byte ticket and length-prefixed phrase. Empty for trial control or reinstall. Rewind uses 16 ASCII bytes with uppercase hexadecimal digits. |
+| 5 Reinstall | Empty. The service resolves the target and checks the second disk. |
 
 Review returns tag 1, ticket and length-prefixed phrase. Tags 2, 3 and
 4 mean Refused, Verified and Uncertain. Every reply body ends in a
 length-prefixed, nonempty UTF-8 message of at most 16,384 bytes.
 Only line feed is allowed among control characters. The largest encoded
 reply (`ACTION_MAX`) is a 16,437-byte rewind Review, including the header
-and the 16-byte phrase. A trial Review with an empty phrase fits in
+and the 16-byte phrase. Trial control and reinstall Reviews have no phrase and fit in
 16,421 bytes. A matched bare `AccessDenied` indicates a locked request
 before execution.
 
@@ -201,7 +244,12 @@ connection, principal and source. Both the review and the second proof
 must remain valid through admission to the first write. `Verified`
 requires a new read-only open after the writer closes. An uncertain
 or missing Apply reply requires a new inspection. Do not retry.
-After retirement use **Look for disks again** or restart.
+For a reinstall, an Uncertain reply names the last completed check
+in its human-readable text. In order, these are inputs, staged blocks,
+commit, replacement and trial record. The last of these is still the
+writer’s observation. There is no persisted progress field. A lost reply
+provides no such evidence. After retirement use **Look for disks again**
+or restart.
 
 ## Recover files to another disk
 

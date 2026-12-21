@@ -43,6 +43,13 @@ use sumi_accounts::Zeroizing;
 
 /// The first prompt.
 pub const LOGIN_PROMPT: &str = "sumi login: ";
+/// Only the boot choice is known here. An administrator may have
+/// already chosen Keep or Discard on another console. Never imply that
+/// the previous system is bootable or that login changes the default.
+const TRIAL_PROMPT: &str = "This boot started a one-time trial.\n\
+    Unless kept, the next boot tries the old default.\n\
+    An administrator can run 'kura system keep' after login.\n\
+    sumi login: ";
 /// The second prompt (echo off).
 pub const PASSWORD_PROMPT: &str = "password: ";
 /// What a refused login prints (after [`DELAY_NS`]).
@@ -271,6 +278,7 @@ pub struct Dialogue {
     waits: u64,
     /// The idle wait at the password prompt, in nanoseconds.
     idle_ns: u64,
+    prompt: &'static str,
 }
 
 /// `line` without a final line break (`\n`, `\r\n` or `\r`).
@@ -297,7 +305,15 @@ impl Dialogue {
             checks: 0,
             waits: 0,
             idle_ns: PASSWORD_IDLE_NS,
+            prompt: LOGIN_PROMPT,
         }
+    }
+
+    /// Choose the login prompt for this boot, including after a failed
+    /// password or screen reset. The prompt carries no account identity.
+    pub fn with_trial_boot(mut self, trial: bool) -> Dialogue {
+        self.prompt = if trial { TRIAL_PROMPT } else { LOGIN_PROMPT };
+        self
     }
 
     /// The same dialogue with another idle wait at the password prompt (`password_idle`).
@@ -339,11 +355,11 @@ impl Dialogue {
                 vec![
                     Action::Mark(Mark::Login),
                     Action::NoUser,
-                    Action::Write(LOGIN_PROMPT),
+                    Action::Write(self.prompt),
                 ],
             ),
             (State::Name, Input::Line(line)) => match chomp(line) {
-                [] => (State::Name, vec![Action::Write(LOGIN_PROMPT)]),
+                [] => (State::Name, vec![Action::Write(self.prompt)]),
                 name => {
                     let id = self.next_wait();
                     (
@@ -388,7 +404,7 @@ impl Dialogue {
             // screen, as after a refusal (final re-review N3).
             (State::Name, Input::Interrupt) => (
                 State::Name,
-                vec![Action::Write(CLEAR), Action::Write(LOGIN_PROMPT)],
+                vec![Action::Write(CLEAR), Action::Write(self.prompt)],
             ),
             // Nobody typed a line in time: what was typed is dropped, and the screen is cleared.
             // No name in the line: what was typed here may be anything.
@@ -399,7 +415,7 @@ impl Dialogue {
                     Action::Log(Level::Warn, format!("password idle on {n}")),
                     Action::Echo(true),
                     Action::Write(CLEAR),
-                    Action::Write(LOGIN_PROMPT),
+                    Action::Write(self.prompt),
                 ],
             ),
             (State::Password { .. }, Input::Interrupt) => (
@@ -407,7 +423,7 @@ impl Dialogue {
                 vec![
                     Action::Echo(true),
                     Action::Write(CLEAR),
-                    Action::Write(LOGIN_PROMPT),
+                    Action::Write(self.prompt),
                 ],
             ),
             (State::Checking { name, check }, Input::Verified { check: c, verdict })
@@ -422,7 +438,7 @@ impl Dialogue {
                                 format!("too many sessions for {} on {n}", name.as_str()),
                             ),
                             Action::Write(TOO_MANY),
-                            Action::Write(LOGIN_PROMPT),
+                            Action::Write(self.prompt),
                         ],
                     ),
                     Verdict::Accepted { account, .. } => (
@@ -468,7 +484,7 @@ impl Dialogue {
                     Action::Log(Level::Warn, format!("login incorrect for {who} on {n}")),
                     Action::Write(CLEAR),
                     Action::Write(INCORRECT),
-                    Action::Write(LOGIN_PROMPT),
+                    Action::Write(self.prompt),
                 ],
             ),
             // Anything else changes nothing: a line or an interrupt while a check or the delay
@@ -622,6 +638,26 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_trial_explains_the_choice_before_login_and_after_clearing() {
+        let mut d = Dialogue::new(1).with_trial_boot(true);
+        let start = d.step(Input::Start);
+        assert!(d.holds_input());
+        let shown = writes(&start).concat();
+        assert!(shown.contains("one-time trial"));
+        assert!(shown.contains("next boot"));
+        assert!(shown.contains("old default"));
+        assert!(shown.contains("kura system keep"));
+        assert!(shown.ends_with(LOGIN_PROMPT));
+        let password = d.step(Input::Line(b"test\n"));
+        assert_eq!(writes(&password), [PASSWORD_PROMPT]);
+        assert_eq!(writes(&d.step(Input::Interrupt)), [CLEAR, &shown]);
+        assert_eq!(
+            writes(&Dialogue::new(1).with_trial_boot(false).step(Input::Start)),
+            [LOGIN_PROMPT]
+        );
     }
 
     #[test]

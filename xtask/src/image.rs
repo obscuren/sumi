@@ -520,6 +520,24 @@ fn image_of(
     })
 }
 
+/// The canonical manifest bytes of a build whose final payload still
+/// matches the pin in its boot module. Both image checks and media creation
+/// derive the manifest from the file list rather than trusting a cached one.
+pub(super) fn verified_manifest(
+    sys: &[SysFile],
+    guest: crate::guest::Guest,
+    which: Ramdisk,
+    pin: &[u8],
+) -> Result<Vec<u8>, String> {
+    let pin = sumi_install::Pin::decode(pin)
+        .map_err(|e| format!("the {which:?} image's installation pin: {e:?}"))?;
+    let bytes = install_manifest(sys, guest, which)?.encode();
+    sumi_install::verify_manifest(&bytes, &pin).map_err(|e| {
+        format!("the {which:?} image's installation pin does not name its sys: {e:?}")
+    })?;
+    Ok(bytes)
+}
+
 /// Whether the boot module of `image` (a build of `which`) carries the pin of exactly the
 /// image's `sys` (KuraFS 6M-1c): an image that holds `sys` must carry a pin that verifies the
 /// manifest of that `sys` ([`install_manifest`], [`sumi_install::verify_manifest`]), and one that
@@ -528,16 +546,7 @@ fn check_pinned(image: &Image, which: Ramdisk) -> Result<(), String> {
     let found = sumi_initrd::Archive::new(&image.initrd).find(sumi_install::PIN_PATH);
     match (&image.sys, found) {
         (None, None) => Ok(()),
-        (Some(sys), Some(bytes)) => {
-            let pin = sumi_install::Pin::decode(bytes)
-                .map_err(|e| format!("the {which:?} image's installation pin: {e:?}"))?;
-            let manifest = install_manifest(sys, image.guest, which)?;
-            sumi_install::verify_manifest(&manifest.encode(), &pin)
-                .map(|_| ())
-                .map_err(|e| {
-                    format!("the {which:?} image's installation pin does not name its sys: {e:?}")
-                })
-        }
+        (Some(sys), Some(bytes)) => verified_manifest(sys, image.guest, which, bytes).map(|_| ()),
         (Some(_), None) => Err(format!(
             "the {which:?} image holds sys and its boot module carries no installation pin"
         )),
@@ -1124,16 +1133,23 @@ fn holds_a_hash(data: &[u8]) -> bool {
 pub(crate) fn check_no_accounts(initrd: &[u8]) -> Result<(), String> {
     for entry in sumi_initrd::Archive::new(initrd).entries() {
         let entry = entry.map_err(|e| format!("the boot module does not read: {e:?}"))?;
-        let path = entry.path();
-        if ACCOUNT_PATHS.contains(&path)
-            || path == PRIVATE_DIR
-            || path.starts_with(&format!("{PRIVATE_DIR}/"))
-        {
-            return Err(format!("the boot module holds the account file {path}"));
-        }
-        if holds_a_hash(entry.data) {
-            return Err(format!("the boot module's {path} holds a password hash"));
-        }
+        check_shared_file("the boot module", entry.path(), entry.data)?;
+    }
+    Ok(())
+}
+
+/// Apply the same account exclusion to boot files and to the payload
+/// copied onto removable installation media. Never print file contents.
+pub(super) fn check_shared_file(source: &str, path: &str, data: &[u8]) -> Result<(), String> {
+    if ACCOUNT_PATHS.contains(&path)
+        || path == PRIVATE_DIR
+        || path.starts_with(&format!("{PRIVATE_DIR}/"))
+        || path.starts_with("service/accountd/")
+    {
+        return Err(format!("{source} holds the account file {path}"));
+    }
+    if holds_a_hash(data) {
+        return Err(format!("{source}'s {path} holds a password hash"));
     }
     Ok(())
 }
@@ -1257,6 +1273,17 @@ impl Image {
     pub(crate) fn request_recovery(&mut self) -> Result<(), String> {
         self.initrd = recovery_module(&self.initrd)?;
         Ok(())
+    }
+
+    /// Pair the final system file list with this exact boot module, including
+    /// the pin preserved across the change to explicit recovery.
+    pub(super) fn install_media(
+        &self,
+        dir: &Path,
+        which: Ramdisk,
+    ) -> Result<crate::install::Media, String> {
+        let files = self.sys().ok_or("installation requires a system image")?;
+        crate::install::write_media(dir, self.guest, which, &self.initrd, files)
     }
 
     /// Extend only the disposable terminal image. The application is never

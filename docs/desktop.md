@@ -20,6 +20,11 @@ has had the opportunity to refresh the system. The
 [recovery menu](users/kurafs/independent-recovery.md) offers a read-only
 damage check. Detailed reports require a current administrator’s password.
 
+For a [preserving reinstall](administration/kurafs/independent-recovery.md#reinstall-from-the-running-build)
+add `--install-media` to the recovery launch. Save important files first.
+The next normal login identifies the one-time trial. Host refresh stays
+off while the decision is pending. Only Keep changes the default.
+
 For development account seeding, provide at least one account in the
 [normal account format](../xtask/src/accounts.rs) in this worktree's
 Git-ignored `conf/accounts.local`. The ordinary interactive x86 graphical

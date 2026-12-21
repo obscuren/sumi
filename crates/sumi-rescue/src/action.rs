@@ -37,7 +37,7 @@ pub enum Action {
     Trial,
     /// Review a retained root. Rewinding also requires typed confirmation.
     Rewind,
-    /// Reinstall Sumi from trusted media (6M).
+    /// Stage a separate one-shot trial from trusted media, preserving user data.
     Reinstall,
     /// Create the first administrator of a fresh installation (6M).
     Provision,

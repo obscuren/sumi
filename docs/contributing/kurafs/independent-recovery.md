@@ -7,6 +7,19 @@ topic: independent-recovery
 status: draft
 order: 50
 sources:
+  - xtask/src/install.rs
+  - xtask/src/kura/refresh_tests.rs
+  - xtask/src/kura/system_tests.rs
+  - xtask/src/image.rs
+  - crates/sumi-kurafs/src/pool/recovery/reinstall/tests.rs
+  - crates/sumi-kurafs/src/pool/recovery/reinstall.rs
+  - crates/sumi-proto/src/storage/latch.rs
+  - user-std/kurafsd/src/rescue/install.rs
+  - user-std/kurafsd/src/system/tests.rs
+  - user-std/kurafsd/src/export/tests.rs
+  - user-std/dispd/src/login/tests.rs
+  - user-std/dispd/src/state/tests/login.rs
+  - crates/sumi-kurafs-serve/examples/recovery_actions/reinstall.rs
   - crates/sumi-accounts/src/files.rs
   - crates/sumi-rescue/src/lib.rs
   - user-std/kurafsd/src/mount.rs
@@ -88,7 +101,7 @@ record. Before changing the opener, demonstrate that the public scan
 can continue and that a protected report stays locked.
 
 This guide targets the **Sumi 0.1.0 development build with KuraFS Stage
-7D**. Read [D01, D03, D26 and D29–D31](../../superpowers/specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
+7E**. Read [D01, D03, D17, D26 and D29–D32](../../superpowers/specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
 and [K-R2 through K-R7](../../invariants.md#16-kura-phase-10).
 Use the pinned toolchain and cached dependencies at the repository root.
 Keep all checks on disposable images with synthetic accounts.
@@ -261,6 +274,31 @@ Trace the following boundaries when changing an action.
 
 See the [guest exercise](../../engineering/kurafs/independent-recovery.md#exercise-a-source-action)
 for the driver and independent disk checks.
+
+## Change the preserving reinstall path
+
+Begin at [the image writer](../../../xtask/src/install.rs). The real
+desktop build exceeded the one-transaction allocation limit even when
+a small synthetic image succeeded. Keep the final manifest out of every
+intermediate root. Run the desktop-sized readback before changing the
+payload writer or pin. The [reader](../../../user-std/kurafsd/src/rescue/install.rs)
+must reject a different build, even on a valid Kura pool.
+
+```sh
+cargo test --locked --offline -p xtask --lib -- install:: kura::refresh_tests:: kura::system_tests::
+cargo test --locked --offline -p sumi-kurafs --lib -- pool::recovery::reinstall::
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p kurafsd --bin kurafsd -- rescue::tests::source:: system::
+```
+
+Change the fake drive's generation between Review and Apply with the
+bytes held constant. Require refusal before retiring the target.
+Exercise loss during each publication phase too. Check that the old
+default never changes, no partial candidate appears and the write set
+leaves protected reserves intact. For login changes trace the served
+trial from [the latch](../../../crates/sumi-proto/src/storage/latch.rs)
+through init, logind and the greeter. A consumed attempt alone must
+not select the notice. Repeat the [guest procedure](../../engineering/kurafs/independent-recovery.md#verify-a-preserving-reinstall)
+on both architectures before the Full review.
 
 ## Prepare the review
 
