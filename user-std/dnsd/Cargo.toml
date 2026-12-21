@@ -1,0 +1,25 @@
+[package]
+name = "dnsd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The name service (phase 11 networking spec §5.5): answers `Resolve` on `/svc/dns` from a
+# built-in `localhost`, `/etc/hosts`, a bounded cache and the DNS servers `netd` reports, and
+# accepts only replies that match its query (invariant NET9). Its decisions (the DNS wire
+# format, the name rules, `/etc/hosts`, the cache, the per-app limits and the resolver, a state
+# machine that returns actions) are a library with no system calls, host-tested; the program
+# (milestone 3 Task 4) carries the actions out on Sumi.
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

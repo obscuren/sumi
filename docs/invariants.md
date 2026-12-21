@@ -2556,6 +2556,61 @@ no echo request itself: smoltcp's automatic echo reply is not enabled.)
 *Checked by* — `echo_reply_only_to_its_id`.
 *Status* — **tested** on the host.
 
+**NET9. `dnsd` accepts only replies that match its query, and a malformed
+reply never panics it.** `dnsd`, the name service on `/svc/dns`, sends
+each try of a query from its own UDP socket, bound on port 0 (a random
+ephemeral port, `netd`'s ports being drawn at random) and connected to
+its server, with a fresh random 16-bit id from `dnsd`'s own xorshift64*,
+seeded once from `random_get` (never the previous try's id). A reply is
+used only if it arrives on the current try's socket from that try's
+server and port 53, carries the try's id with `QR` set and a standard
+opcode, and has exactly one question: the asked name (ASCII case
+ignored), type A, class IN. Every record of every section must fit the
+message: a count that overruns it, a label kind other than a length or a
+pointer, a compression pointer that does not point to an earlier offset,
+more than 32 pointer jumps in one name or a name over 255 bytes on the
+wire makes the reply malformed; the parser checks every bound before it
+reads, so no input panics. A reply that fails any check is dropped and
+counted, and the query waits on for the right reply or its next try; a
+reply to a try that has ended is dropped as late. Only the answer
+section's A records owned by the asked name, or by a name its CNAME chain
+reaches within 8 steps, give addresses (at most 16), and only the asked
+name is cached: the authority and additional sections, and answer records
+for other names, are never used or cached, so extra records cannot
+poison the cache. A truncated reply or a server error moves on to the
+next server (no TCP fallback); a name error, or `NOERROR` with no address,
+is `NOT_FOUND`, kept 30 s. A name is checked before anything else (at most
+253 bytes, labels of 1–63 letters, digits, `-` and `_`, `INVALID`
+otherwise). The first three servers `netd` reports are tried in order,
+twice, 2 s a try, so a query ends within 12 s or the request's
+`timeout_ms`, whichever is first, as `TIMED_OUT`; with no server it is
+`UNAVAILABLE` at once. One app has at most 8 queries outstanding and all
+apps 32 (`BUSY`, counted by the stamp's app), below `dnsd`'s 64 sockets
+in `netd`; a client that goes frees its queries' sockets and slots, and
+when `netd` goes every pending query is answered `UNAVAILABLE`. The cache
+holds 512 names, a TTL clamped to 5 s – 86 400 s.
+
+*Where* — `wire::answer` and `read_name` in `user-std/dnsd/src/wire.rs`,
+`normalize` in `user-std/dnsd/src/name.rs`, `Resolver::reply`,
+`Resolver::start_try` and `Resolver::tick` in
+`user-std/dnsd/src/resolver.rs`, `Queries` in
+`user-std/dnsd/src/limits.rs`, `Cache` in `user-std/dnsd/src/cache.rs`,
+`Hosts` in `user-std/dnsd/src/hosts.rs`.
+*Checked by* — `reply_must_match_query`, `random_replies_never_panic`
+(10 000 seeded inputs of three kinds), `pointer_loops_and_forward_pointers_drop`,
+`cname_chain_is_followed_and_bounded`, `unrelated_records_never_cached`,
+`each_try_has_a_fresh_id`, `late_reply_is_dropped`,
+`silent_server_times_out_in_bounds`, `no_server_is_unavailable`,
+`servers_capped_at_three`, `query_limits_hold`,
+`client_gone_frees_its_queries`, `netd_gone_fails_pending_queries`,
+`names_are_normalized_or_refused`, `cache_respects_ttl_and_negative_answers`,
+`hosts_reread_and_bad_lines_skipped` (dnsd).
+*Status* — **tested** on the host (host-tested: the library, milestone 3
+Task 3); the program
+that carries its actions out over `sumi-net` (Task 4) and the guest checks
+(Task 9) are not yet built, so nothing yet shows a real socket's random
+port or a reply on the wire.
+
 ## Trust assumptions
 
 What the design deliberately does not protect against. Each is a known hole, not a bug.

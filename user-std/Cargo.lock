@@ -301,6 +301,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dnsd"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+]
+
+[[package]]
 name = "doom-sumi"
 version = "0.1.0"
 dependencies = [
