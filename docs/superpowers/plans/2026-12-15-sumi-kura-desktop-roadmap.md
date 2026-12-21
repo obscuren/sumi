@@ -2,9 +2,9 @@
 
 [Full Sumi roadmap · Phases 1–16](../specs/2026-12-06-os-design.md#7-roadmap-phases-each-ends-in-something-visible)
 
-**20 December 2026 · main at `febcc8df`**
+**21 December 2026 · main at `4dc2f228`**
 
-**Next desktop work is 9.11 K2**, the Sumi menu and tray. Recovery and
+**Next visual review is 9.11 K5** after the K2–K4 implementation. Recovery and
 release qualification remain open. On the storage side, start with the
 [Stage 7 carryover](#order-after-stage-4) and the
 [owner questions](2026-12-20-kurafs-open-questions.md).
@@ -22,7 +22,7 @@ in the [desktop review](../../desktop-release.md) and
   cursor plane became the default in `2ad68a9b`.
 - [x] **Kura Stage 6 merge** (`4c4dfb3d`). The agreed stopping point was
   6K-6a, covering export selection and planning. Guest qualification is open.
-- [x] **Desktop 9.11 through H and the K1 implementation.** See the
+- [x] **Desktop 9.11 through H and the K1–K4 implementations.** See the
   [desktop milestones](#desktop-milestones) for the remaining work.
 
 ### Longer-term order
@@ -175,9 +175,9 @@ supersede the original proposal.
 - [x] **K1 implementation** (`34048552`). Restyled login and lock,
   framed admin and consent dialogs, frozen backdrop, shutdown controls
   and status row placement.
-- [ ] **K2.** Match the Sumi menu and bar to the design and populate the tray.
-- [ ] **K3.** Correct frames, placement, window menu, launcher and switcher.
-- [ ] **K4.** Complete widgets, masks, fonts and layout.
+- [x] **K2 implementation** (`e7ad3cce`). Match the Sumi menu and bar to the design and populate the tray.
+- [x] **K3 implementation** (`06a11d5f`). Correct frames, placement, window menu, launcher and switcher.
+- [x] **K4 implementation** (`7497939a`). Complete widgets, masks, fonts and layout.
 - [ ] **K5.** Compare captures at 1280×800 and 1920×1200 on both
   architectures. Record owner decisions on differences, including K1.
 - [ ] **I · Recovery.** Exercise GPU fallback, service failures, startup

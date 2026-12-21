@@ -164,6 +164,10 @@ fn sync_commits_only_changes() {
 
 /// A pool of 32 MiB, the smallest, with the scratch volume `tmp-test` (root's, 1777).
 fn small_world() -> (Fs<SimDisk>, Node) {
+    scratch_world(false)
+}
+
+fn scratch_world(duplicate: bool) -> (Fs<SimDisk>, Node) {
     let opts = FormatOptions {
         pool_uuid: POOL_UUID,
         device_uuid: [7; 16],
@@ -176,19 +180,30 @@ fn small_world() -> (Fs<SimDisk>, Node) {
         gid: 0,
         mode: 0o1777,
     };
-    pool.create_volume("tmp-test", [1; 16], VolumeKind::File, scratch, NOW)
+    let v = pool
+        .create_volume("tmp-test", [1; 16], VolumeKind::File, scratch, NOW)
         .unwrap();
     pool.commit(NOW).unwrap();
+    if duplicate {
+        pool.set_copy_policy(v, pool.copy_policy(v).unwrap(), 2, false, NOW)
+            .unwrap();
+    }
     let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
     let tmp = fs.volume_root("tmp-test").unwrap();
     (fs, tmp)
 }
 
 /// Writes `data` to the new file `name` in `tmp` as `kurafsd` would: through `with_room`.
-fn put_mib(fs: &mut Fs<SimDisk>, tmp: Node, name: &str, data: &[u8]) -> Result<usize, Status> {
-    fs.with_room(NOW, |fs| {
-        let o = fs.open(tmp, name, WRITE | CREATE, CREATE_MODE, &test(), NOW)?;
-        fs.write(o.node, 0, data, NOW)
+fn put_mib(
+    fs: &mut Fs<SimDisk>,
+    tmp: Node,
+    name: &str,
+    data: &[u8],
+    now: u64,
+) -> Result<usize, Status> {
+    fs.with_room(now, |fs| {
+        let o = fs.open(tmp, name, WRITE | CREATE, CREATE_MODE, &test(), now)?;
+        fs.write(o.node, 0, data, now)
     })
 }
 
@@ -197,11 +212,20 @@ fn put_mib(fs: &mut Fs<SimDisk>, tmp: Node, name: &str, data: &[u8]) -> Result<u
 /// go.
 #[test]
 fn a_full_pool_answers_no_space_and_recovers() {
-    let (mut fs, tmp) = small_world();
+    full_pool(true);
+}
+
+#[test]
+fn a_full_pool_answers_no_space_and_recovers_after_normal_retention() {
+    full_pool(false);
+}
+
+fn full_pool(duplicate: bool) {
+    let (mut fs, tmp) = scratch_world(duplicate);
     let data = vec![9u8; MIB];
     let mut files = 0;
     loop {
-        match put_mib(&mut fs, tmp, &format!("f{files}"), &data) {
+        match put_mib(&mut fs, tmp, &format!("f{files}"), &data, NOW) {
             Ok(n) => assert_eq!(n, MIB),
             Err(s) => {
                 assert_eq!(s, NO_SPACE);
@@ -221,20 +245,34 @@ fn a_full_pool_answers_no_space_and_recovers() {
             .unwrap();
     }
     fs.commit(NOW).unwrap();
-    // The unlinks' commit C releases the files' blocks once no kept root is below C. Each
-    // commit after a refusal on a nearly full pool shortens the keep to the 4 newest roots
-    // (the library's `KEEP_FLOOR`, spec K4), so that is commit C + 3: the third write's.
+    let cut = fs.pool().last_commit();
+    // With DUP, the short kind has pending blocks. R18 shortens the keep to
+    // four roots, releasing the unlinks at commit cut + 3. SINGLE faces
+    // cross-kind pressure here. Ordinary pools keep their history (A10).
     let mut tries = 0;
     let r = loop {
         tries += 1;
-        let r = put_mib(&mut fs, tmp, "again", &data);
+        let r = put_mib(&mut fs, tmp, "again", &data, NOW);
         assert!(!fs.pool().is_failed());
         if r != Err(NO_SPACE) || tries == 3 {
             break r;
         }
     };
-    assert_eq!((r, tries), (Ok(MIB), 3));
-    fs.commit(NOW).unwrap();
+    let mut now = NOW;
+    if duplicate {
+        assert_eq!((r, tries), (Ok(MIB), 3));
+    } else {
+        assert_eq!((r, tries), (Err(NO_SPACE), 3));
+        assert!(fs.pool().kept_roots().iter().any(|h| h.commit == cut - 1));
+        // Age out the 64 recent roots and the ten 30-second timed roots.
+        for _ in 0..64 {
+            now += 30_000_000_000;
+            fs.commit(now).unwrap();
+        }
+        assert!(fs.pool().kept_roots().iter().all(|h| h.commit >= cut));
+        assert_eq!(put_mib(&mut fs, tmp, "again", &data, now), Ok(MIB));
+    }
+    fs.commit(now).unwrap();
     assert!(!fs.pool().is_failed());
     let again = fs.lookup(tmp, "again", &test()).unwrap();
     assert_eq!(read_all(&mut fs, again), data);

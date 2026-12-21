@@ -13,4 +13,8 @@ evidence that would demonstrate it.
 4. Run the affected checks. For a worked example of reporting the build,
    target and limits, see [graphics validation](../graphics-validation.md).
 
+## File recovery
+
+[Change file recovery without losing a concurrent edit](kurafs/file-recovery.md).
+
 [All Sumi documentation](../README.md)

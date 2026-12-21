@@ -1,0 +1,21 @@
+[subsystem]
+id = "frameworks"
+name = "Frameworks"
+description = "Designing Sumi frameworks using the proposed Asobi pilot"
+
+[documentation]
+users = []
+developers = ["asobi", "architecture", "creating-frameworks", "conventions", "compatibility", "testing"]
+administration = []
+internals = []
+contributing = []
+engineering = []
+reference = []
+
+[exclusions]
+users = "The proposal supplies no application or user task. Revisit when a game ships."
+administration = "There is no framework package to deploy or manage. Revisit at SDK distribution."
+internals = "The proposed workspace has no runtime implementation to trace. Revisit with the first working scene."
+contributing = "There is no framework source tree to patch. Document contribution paths when the workspace lands."
+engineering = "There is no runnable pilot workload. Record reproducible procedures with the first guest trials."
+reference = "Proposed imports carry no released API contract. Reassess shared contracts when the public crate lands."

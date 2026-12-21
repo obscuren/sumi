@@ -945,7 +945,7 @@ fn a_bad_volume_id_counter_is_named_by_the_check() {
     use crate::format::{Key, TY_VOLUME};
     // The counter (`TY_VOLUME` obj 0) is 8 bytes. A 7-byte one in an older root is named by the
     // check, which decodes it as `Volumes::load` does (items 44, 87); the newest root is right
-    // again, so a read-write open succeeds.
+    // again, but revision 6 requires proof for every retained root before a writable open.
     let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
     p.create_volume("v", [1; 16], VolumeKind::File, ROOT, S)
         .unwrap();
@@ -974,7 +974,15 @@ fn a_bad_volume_id_counter_is_named_by_the_check() {
             what: DamageKind::Decode,
         }]
     );
-    let _ = reopen(p);
+    let mut view = if crate::format::STAGE6 {
+        let mut disk = p.into_disk();
+        super::pool::assert_ownership_refused(&mut disk);
+        Pool::open(disk, Mode::ReadOnly).unwrap()
+    } else {
+        reopen(p)
+    };
+    assert_eq!(view.test_get(&key).unwrap().unwrap(), good);
+    assert_eq!(view.check().unwrap().damaged, r.damaged);
 }
 
 #[test]

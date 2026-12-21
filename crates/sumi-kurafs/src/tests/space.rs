@@ -1020,26 +1020,41 @@ fn big_windows_fall_back_to_blocks() {
 
 #[test]
 fn commits_draw_below_the_margin() {
-    // Decision 3: a commit allocates as `Freeing`, on what was reserved, so it goes through
-    // even when the pool's free blocks are under the margin. Every place, the DATA chunks, most
-    // of the SYSTEM chunk and of two META chunks are taken by hand (blocks no tree holds; the
-    // commit that records them in the bitmaps reserved nothing for that, and is not checked),
-    // and the pool is reopened.
+    // Decision 3: a commit draws on the freeing reserve even below the margin.
+    // Model pressure with pending extents. Bare allocations would leak blocks,
+    // which revision 6 correctly refuses to reopen for writing.
     let mut t = S;
     let (mut p, v) = pool(&mut t);
     let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, t).unwrap();
     p.write(v, f, 0, &body(1, WINDOW), t).unwrap();
     commit(&mut p, &mut t);
     let a = p.store.space_mut();
-    while a.alloc(ChunkKind::Data, 1, Purpose::Freeing).is_ok() {}
+    let mut held = Vec::new();
+    while let Ok(addr) = a.alloc(ChunkKind::Data, 1, Purpose::Freeing) {
+        held.push(addr);
+    }
     while free_in(a, ChunkKind::System) > COMMIT_RESERVE + 2 {
-        a.alloc(ChunkKind::System, 1, Purpose::Freeing).unwrap();
+        held.push(a.alloc(ChunkKind::System, 1, Purpose::Freeing).unwrap());
     }
     while a.chunks().count(ChunkKind::Meta) < 2 || free_in(a, ChunkKind::Meta) > 180 {
-        a.alloc(ChunkKind::Meta, 1, Purpose::Freeing).unwrap();
+        held.push(a.alloc(ChunkKind::Meta, 1, Purpose::Freeing).unwrap());
     }
-    // A commit that writes a tree records them (one with nothing else to write writes only its
-    // slot, R32).
+    // Treat the fixture blocks as pre-existing so retirement queues them
+    // instead of immediately undoing the allocations.
+    a.clear_log();
+    let n = p.last_commit() + 1;
+    for addr in held {
+        p.retire(
+            BlockPtr {
+                addr,
+                blocks: 1,
+                ..BlockPtr::NULL
+            },
+            n,
+            false,
+        )
+        .unwrap();
+    }
     p.test_put(tkey(1), b"record").unwrap();
     p.commit(t).unwrap();
     t += STEP;

@@ -23,11 +23,11 @@ For a quick lookup from any of these paths, use the shared
 | Subject | Guides and evidence |
 | --- | --- |
 | Desktop | [Run a session](desktop.md) · [Review the release checks](desktop-release.md) |
-| KuraFS | [Operator guide](kura.md) · [Recover an item or a tree](kura.md#recover-an-item-or-a-tree) · [Storage invariants](invariants.md#16-kura-phase-10) |
+| [KuraFS](subsystems/kurafs/README.md) | [Operator guide](kura.md) · [Recover an item or a tree](kura.md#recover-an-item-or-a-tree) · [Storage invariants](invariants.md#16-kura-phase-10) |
 | Graphics | [VirtIO GPU 2D](virtio-gpu.md) · [Measurements](graphics-stage1.md) · [Integration checks](graphics-validation.md) |
 | ARM | [Run Sumi on ARM](arm64.md) · [Platform invariants](arm64.md#platform-invariants) |
-| Frameworks | [Overview and Kami example](developers/frameworks/README.md) · [Creating a framework](developers/frameworks/creating-frameworks.md) · [Conventions](developers/frameworks/conventions.md) |
-| Networking | [Overview](subsystems/networking/README.md) · [How names are resolved](administration/networking/name-resolution.md) · [Network invariants](invariants.md#18-network-phase-11) |
+| [Frameworks](subsystems/frameworks/README.md) | [Overview and Kami example](developers/frameworks/README.md) · [Creating a framework](developers/frameworks/creating-frameworks.md) · [Conventions](developers/frameworks/conventions.md) |
+| [Networking](subsystems/networking/README.md) | [How names are resolved](administration/networking/name-resolution.md) · [Network invariants](invariants.md#18-network-phase-11) |
 
 The framework guides distinguish today's Kami examples from the proposed Asobi pilot.
 
