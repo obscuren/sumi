@@ -412,13 +412,15 @@ disjoint `commands` field. It offers `spawn`, `instantiate`, `despawn`, `insert`
 The other queued calls return nothing, so use the direct form when the new ID is
 needed. Flush in submission order after each system, event
 handler and lifecycle hook once borrows end. Revalidate each target before
-applying a command.
+applying a command. If the target or a named parent no longer exists, skip the
+command with a development diagnostic, as the fluent receiver does. This is not
+a failure and never reaches the error policy.
 
 A queued event joins the event queue at the flush, behind events already emitted
 directly. All commands from that flush apply before any handler runs, so a
-handler never finds the dead enemy still alive. A queued command that fails, or
-an event that finds the queue full, reports its typed failure through the error
-policy in §9.
+handler never finds the dead enemy still alive. A queued command that fails for
+any other reason, or an event that finds the queue full, reports its typed
+failure through the error policy in §9.
 
 ```rust
 let sword = ctx.spawn((Parent(hero), Transform2D::at(12.0, 4.0), Sprite::new(blade)));
