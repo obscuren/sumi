@@ -9,10 +9,16 @@
 //!   ([`NetConf::set_down`]), so a restart starts it as it was left. Taking it down when it
 //!   is down (or up when up) is nothing and writes no file.
 //!
-//! Each change to the settings `netd` read from `/etc/net.conf` returns the file's new text
-//! ([`NetConf::text`]) for the program to save ([`crate::conf::save`]), so the change lasts
-//! across restarts (spec §5.6). `lo` is fixed (`INVALID`); any other name is no interface
-//! (`NOT_FOUND`).
+//! Each change to the settings `netd` read from `/etc/net.conf` is saved first: the file's new
+//! text ([`NetConf::text`]) goes to the caller's `save` ([`crate::conf::save`] in the
+//! program), so the change lasts across restarts (spec §5.6). **A change that cannot be saved
+//! is not made**: `save`'s status is the answer, and the interface and the settings stay as
+//! they were, so an `OK` always means the change is in the file. `lo` is fixed (`INVALID`);
+//! any other name is no interface (`NOT_FOUND`).
+//!
+//! A `netd` that started without a device answers `Configure { net0, Up }` by starting again
+//! (exit code 7, `main.rs`), with `net0`'s `down` mark taken off first
+//! ([`up_without_device`]) so that the next start brings it up as asked.
 
 use sumi_abi::Error;
 use sumi_proto::net::{Configure, Setting};
@@ -21,13 +27,15 @@ use sumi_proto::{NOT_FOUND, Status, from_error};
 use crate::conf::{IfaceConf, NetConf, Static, dns_address, host_address};
 use crate::iface::{LO, NET0, Stack};
 
-/// Carries out `c` on `stack` at `now`, and records it in `conf`. Returns the file's new
-/// text when the setting to write changed (module docs).
+/// Carries out `c` on `stack` at `now`, and records it in `conf`, once `save` took the file's
+/// new text (module docs). Returns that text when the setting to write changed; a failed
+/// `save` is its status, and nothing changed.
 pub fn apply(
     stack: &mut Stack,
     conf: &mut NetConf,
     c: &Configure,
     now: u64,
+    save: impl FnOnce(&str) -> Result<(), Status>,
 ) -> Result<Option<String>, Status> {
     if c.iface == LO {
         return Err(from_error(Error::Invalid));
@@ -41,9 +49,13 @@ pub fn apply(
             if stack.is_down() == down && conf.is_down(NET0) == down {
                 return Ok(None);
             }
+            let mut next = conf.clone();
+            next.set_down(NET0, down);
+            let text = next.text();
+            save(&text)?;
+            *conf = next;
             stack.set_down(down, now);
-            conf.set_down(NET0, down);
-            return Ok(Some(conf.text()));
+            return Ok(Some(text));
         }
         Setting::Dhcp => match stack.net0_conf() {
             IfaceConf::Dhcp { .. } => return Ok(None),
@@ -71,7 +83,30 @@ pub fn apply(
             })
         }
     };
-    conf.set(NET0, new.clone());
+    let mut next = conf.clone();
+    next.set(NET0, new.clone());
+    let text = next.text();
+    save(&text)?;
+    *conf = next;
     stack.reconfigure(new, now);
-    Ok(Some(conf.text()))
+    Ok(Some(text))
+}
+
+/// `Configure { net0, Up }` on a `netd` that started without a device (module docs): `net0`'s
+/// `down` mark is taken off and the file saved, if it was marked. `Ok` (with the text written,
+/// if any) means `netd` starts again now; a failed `save` is its status, the mark kept, and
+/// `netd` goes on.
+pub fn up_without_device(
+    conf: &mut NetConf,
+    save: impl FnOnce(&str) -> Result<(), Status>,
+) -> Result<Option<String>, Status> {
+    if !conf.is_down(NET0) {
+        return Ok(None);
+    }
+    let mut next = conf.clone();
+    next.set_down(NET0, false);
+    let text = next.text();
+    save(&text)?;
+    *conf = next;
+    Ok(Some(text))
 }

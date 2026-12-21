@@ -22,9 +22,11 @@ use crate::{
     send,
 };
 
-/// The most datagrams or echo replies a socket keeps unread; later ones are dropped (UDP and
-/// ICMP are lossy), so a peer cannot grow the client's heap without bound.
+/// The most datagrams or echo replies a socket keeps unread, and the most bytes of payload
+/// they may hold together; later ones are dropped (UDP and ICMP are lossy), so a peer cannot
+/// grow the client's heap without bound (at most 256 KiB, not 256 of the largest datagrams).
 pub const INBOX_MAX: usize = 256;
+pub const INBOX_BYTES: usize = 256 << 10;
 
 /// The backlog [`TcpListener::listen`] sends for `asked`: at least 1 (0 means "the smallest"),
 /// at most [`MAX_BACKLOG`] (`std` asks for 128).
@@ -47,12 +49,46 @@ enum Inbound {
     Echo(EchoReply),
 }
 
+impl Inbound {
+    /// The payload bytes it holds, as [`INBOX_BYTES`] counts them.
+    fn bytes(&self) -> usize {
+        match self {
+            Inbound::Datagram(d) => d.bytes.len(),
+            Inbound::Echo(r) => r.payload.len(),
+        }
+    }
+}
+
+/// The events kept for a later `recv`, within [`INBOX_MAX`] and [`INBOX_BYTES`].
+#[derive(Default)]
+struct Inbox {
+    queue: VecDeque<Inbound>,
+    bytes: usize,
+}
+
+impl Inbox {
+    /// Keeps `inbound` if it fits; else it is dropped.
+    fn push(&mut self, inbound: Inbound) {
+        let bytes = inbound.bytes();
+        if self.queue.len() < INBOX_MAX && self.bytes + bytes <= INBOX_BYTES {
+            self.bytes += bytes;
+            self.queue.push_back(inbound);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Inbound> {
+        let inbound = self.queue.pop_front()?;
+        self.bytes -= inbound.bytes();
+        Some(inbound)
+    }
+}
+
 /// A socket's control channel (the client end), its error state and its inbox.
 pub(crate) struct Control<K: Kernel> {
     pub(crate) k: K,
     pub(crate) ch: Handle,
     state: Arc<ErrorState>,
-    inbox: VecDeque<Inbound>,
+    inbox: Inbox,
 }
 
 impl<K: Kernel> Control<K> {
@@ -61,13 +97,13 @@ impl<K: Kernel> Control<K> {
             k,
             ch,
             state: Arc::new(ErrorState::default()),
-            inbox: VecDeque::new(),
+            inbox: Inbox::default(),
         }
     }
 
     /// Takes an event (`txid` 0) into the state or the inbox. An event of any other ordinal,
     /// or one that does not decode, is dropped; handles an event carries are closed.
-    fn event(k: &K, state: &ErrorState, inbox: &mut VecDeque<Inbound>, h: Header, m: Message) {
+    fn event(k: &K, state: &ErrorState, inbox: &mut Inbox, h: Header, m: Message) {
         for &x in &m.handles {
             k.close(x);
         }
@@ -98,13 +134,12 @@ impl<K: Kernel> Control<K> {
             },
             _ => return,
         };
-        if inbox.len() < INBOX_MAX {
-            inbox.push_back(inbound);
-        }
+        inbox.push(inbound);
     }
 
     /// Takes one message, a stale reply or an event, waiting until `deadline_ns` for one.
-    /// `Reset` once `netd` has closed the control channel.
+    /// `Reset` once `netd` has closed the control channel (`PeerClosed`, which alone marks
+    /// `netd` gone); any other failure is its own error.
     fn pump(&mut self, deadline_ns: u64) -> Result<(), NetError> {
         match self.k.channel_read(self.ch) {
             Ok(m) => {
@@ -117,7 +152,9 @@ impl<K: Kernel> Control<K> {
                 .map(drop)
                 .map_err(NetError::from_error),
             Err(e) => {
-                self.state.set_gone();
+                if e == Error::PeerClosed {
+                    self.state.set_gone();
+                }
                 Err(NetError::from_error(e))
             }
         }
@@ -132,14 +169,16 @@ impl<K: Kernel> Control<K> {
     }
 
     /// Reads every queued message without waiting. Returns whether the control channel still
-    /// stands (`false` once `netd` closed it).
+    /// stands (`false` once `netd` closed it, which marks it gone, or it cannot be read).
     fn drain(&mut self) -> bool {
         loop {
             match self.k.channel_read(self.ch) {
                 Ok(m) => self.take(m),
                 Err(Error::ShouldWait) => return true,
-                Err(_) => {
-                    self.state.set_gone();
+                Err(e) => {
+                    if e == Error::PeerClosed {
+                        self.state.set_gone();
+                    }
                     return false;
                 }
             }
@@ -147,7 +186,9 @@ impl<K: Kernel> Control<K> {
     }
 
     /// What ended a stream with no error of its own: the `Error` event drained from the
-    /// control channel, else `Reset` if `netd` is gone, else `None` (a clean end).
+    /// control channel, else `Reset` if the control channel could not be read (`netd` gone,
+    /// or a passing error such as `NoMemory`, which ends this socket's answer as a reset
+    /// though only `PeerClosed` marks `netd` gone for the others), else `None` (a clean end).
     fn end_verdict(&mut self) -> Option<NetError> {
         let stands = self.drain();
         if let Some(kind) = self.state.error() {
@@ -589,7 +630,7 @@ impl<K: Kernel> UdpSocket<K> {
     /// is returned once no datagram is waiting.
     pub fn recv_from(&mut self, deadline_ns: u64) -> Result<Datagram, NetError> {
         loop {
-            while let Some(inbound) = self.control.inbox.pop_front() {
+            while let Some(inbound) = self.control.inbox.pop() {
                 if let Inbound::Datagram(d) = inbound {
                     return Ok(d);
                 }
@@ -671,7 +712,7 @@ impl<K: Kernel> Echo<K> {
     /// reply is waiting.
     pub fn recv(&mut self, deadline_ns: u64) -> Result<EchoReply, NetError> {
         loop {
-            while let Some(inbound) = self.control.inbox.pop_front() {
+            while let Some(inbound) = self.control.inbox.pop() {
                 if let Inbound::Echo(r) = inbound {
                     return Ok(r);
                 }

@@ -312,10 +312,14 @@ says anything that reaches in over the network must land in a small isolated par
   section; the supervisor asks for the grant through a scope-holder connection to `/admin/net`
   and hands it to the service at start as a startup handle [builder: who holds the connection;
   the rule is that only configured services get one]. As built (milestone 2 Task 9, after the
-  owner's 2026-12-20 ruling): `init` holds the connection, reads the child's app from its new
-  job with `handle_info` before the spawn, and passes one grant per item as startup handles
-  `net_listen`, `net_listen:1`, ... in config order; a grant it cannot get fails the start
-  before anything runs. Phase 11 ships no listening service; a test service exercises the
+  owner's 2026-12-20 ruling): `init` holds the connection, with `netd`, an earlier direct
+  child of `init`, publishing `/admin/net` (any other publisher would be the one `init`
+  asked). It reads the child's app from its new job with `handle_info` before the spawn, and
+  passes one grant per item as startup handles `net_listen`, `net_listen:1`, ... in config
+  order; a grant it cannot get fails the start before anything runs. Every start asks again,
+  so a restart gets fresh grants. If `netd` restarts, a running service's grants die with it
+  and nothing grants them again until the service restarts (owner's call). Phase 11 ships
+  no listening service; a test service exercises the
   key.
 - **No uid-0 check** anywhere: `netd` decides by the handle a request arrives on (a plain
   `/svc/net` connection, a grant, or the admin node) and the grant a `Bind` shows, never by
@@ -348,7 +352,10 @@ where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it s
   `-a` every app's, which needs `/admin/net`; how a person gets it is open for milestone 3), `net grants`. Changes: `net dhcp net0`, `net static net0
   10.0.2.15/24 gateway 10.0.2.2 [dns …]`, `net up|down net0`, written to `/etc/net.conf` by
   `netd` so they last [ruling] (`down` before an interface's setting marks it down:
-  `net0 = down dhcp`; an interface is up unless marked).
+  `net0 = down dhcp`; an interface is up unless marked, and a new setting keeps the mark).
+  A `Configure` whose `/etc/net.conf` cannot be saved changes nothing and is answered
+  `UNAVAILABLE`: an `OK` means the change is in the file (and so lasts across restarts). A
+  failed save leaves no `net.conf.new`.
 - **`ifconfig`**: the BSD/macOS subset: `ifconfig`, `ifconfig -a`, `ifconfig net0`,
   `ifconfig net0 inet 10.0.0.5/24`, `ifconfig net0 inet 10.0.0.5 netmask 255.255.255.0`,
   `ifconfig net0 up|down`, `ifconfig net0 dhcp`.
@@ -380,11 +387,12 @@ where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it s
 ## 6. QEMU and the test profiles (D5)
 
 - **x86 QEMU args** (`xtask/src/qemu.rs`): `-netdev user,id=net0,<profile>` and
-  `-device virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7,romfile=` (no network-boot
-  ROM: Sumi boots from disk, and QEMU refuses to start when a card's ROM file is missing, as
-  `efi-virtio.rom` is from the shared QEMU build under `third_party-fetched/qemu`; found on
-  the first x86 run after that build became the default); today no NIC flag is passed,
-  so q35 adds its default e1000e: the default NIC is switched off explicitly [ruling: by
+  `-device virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7,romfile=`. The empty
+  `romfile=` gives the card no network-boot ROM: Sumi boots from disk, and QEMU refuses to
+  start when a card's ROM file is missing, as `efi-virtio.rom` is from the shared QEMU build
+  under `third_party-fetched/qemu` (found on the first x86 run after that build became the
+  default). Today no NIC flag is passed, so q35 adds its default e1000e: the default NIC
+  is switched off explicitly [ruling: by
   defining our own `-netdev`/`-device` and checking with a boot that `devd` logs no unmatched
   e1000e function]. Slot 0x7 is free (0x2, 0x3, 0x6 are taken).
 - **Check profile:** `restrict=on` (the guest reaches only slirp's own router, DHCP and DNS
@@ -442,6 +450,14 @@ The plan names the task that builds each; `docs/invariants.md` gets the entries 
 2. **`netd`**: smoltcp vendored, interfaces, DHCP, the socket protocol (TCP, UDP, echo),
    listen and configure grants, per-app limits, `privd`'s two actions. Done when a guest test
    gets a lease, pings the gateway, and talks TCP over loopback and through a forward.
+   *Status (21 December 2026): built on `claude/phase11-net` with its host tests and reviews,
+   and merged into main; Task 11's fix wave closes the review minors. The guest check
+   (`netcheck` in the login boot) passed: a lease, a ping to 10.0.2.2, TCP over loopback and
+   through a `guestfwd` echo, a bind on 0.0.0.0 refused without a grant, and a listener on
+   0.0.0.0:7070 with a `net_listen` grant reached through `hostfwd`. Its step "driver restart
+   mid-transfer" is left out: a test program cannot restart a driver in the login
+   configuration (D6 keeps `/admin/devices` from it), so it waits for the owner's ruling, and
+   `netd` keeping TCP across a driver restart is host-tested only (NET7).*
 3. **`dnsd`**: hosts, cache, resolver. Done when a name resolves through a fake server.
 4. **Tools**: `net`, `ifconfig`, `ping`, `nc`, `host`, `fetch`. Done with the success list of §1
    (in the check profile against forwards; the owner tries `run` against the internet).

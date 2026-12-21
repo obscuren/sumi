@@ -65,8 +65,9 @@ pub const TCP_BUFFER: usize = 32 << 10;
 /// The smallest and largest a `SetOption` may ask for, each way.
 pub const TCP_BUFFER_MIN: usize = 4 << 10;
 pub const TCP_BUFFER_MAX: usize = 256 << 10;
-/// How long a connect waits for its handshake (smoltcp's timeout, kept for the connection's
-/// life: it applies only while sent data or a SYN is unacknowledged).
+/// How long a connect waits for its handshake (smoltcp's timeout, taken off once the
+/// connection is established: an idle or unacknowledged connection is then never aborted by
+/// `netd`, and keep-alives are the client's choice).
 pub const CONNECT_TIMEOUT_NS: u64 = 75_000_000_000;
 /// Listening sockets kept per interface (fewer if the backlog is smaller).
 pub const LISTEN_SPARES: usize = 2;
@@ -166,8 +167,10 @@ pub struct Conn {
     pub fin_seen: bool,
     /// Bytes moved out of smoltcp in TIME-WAIT, before its reset empties its buffer, still to
     /// be written into `rx` (module docs). Allocated to exactly the bytes moved (at most the
-    /// receive buffer), in place of smoltcp's buffers, whose charge it keeps.
+    /// receive buffer), in place of smoltcp's buffers, whose charge it keeps. The bytes from
+    /// `tail_at` on are still to be written (an offset, so a slow reader costs no copying).
     pub tail: Vec<u8>,
+    pub tail_at: usize,
     /// Its smoltcp socket was removed in TIME-WAIT (module docs): `smol` is `None`, and
     /// [`Conn::pump_tail`] delivers `tail` and ends the connection; `buffers` stays charged
     /// until it does.
@@ -211,6 +214,7 @@ impl Conn {
             peer_fin: false,
             fin_seen: false,
             tail: Vec::new(),
+            tail_at: 0,
             detached: false,
             buffers,
             own_port: None,
@@ -224,6 +228,7 @@ impl Conn {
     /// with it.
     pub fn close_rx(&mut self, sys: &mut impl Sys) -> Option<u64> {
         self.tail = Vec::new();
+        self.tail_at = 0;
         let e = self.rx.take()?;
         sys.close(e.h);
         self.rx_wait = false;
@@ -240,16 +245,17 @@ impl Conn {
             if self.rx_wait {
                 return (moved, Outcome::Going);
             }
-            if self.tail.is_empty() {
+            let rest = self.tail.get(self.tail_at..).unwrap_or_default();
+            if rest.is_empty() {
                 // Every byte before the FIN is in the ring: end of input.
                 released.extend(self.close_rx(sys));
                 moved = true;
                 break;
             }
-            match sys.stream_write(rx.h, &self.tail) {
+            match sys.stream_write(rx.h, rest) {
                 Ok(0) => return (moved, Outcome::Going),
                 Ok(n) => {
-                    self.tail.drain(..n.min(self.tail.len()));
+                    self.tail_at = self.tail_at.saturating_add(n).min(self.tail.len());
                     moved = true;
                 }
                 Err(Error::ShouldWait) => {
@@ -322,25 +328,8 @@ impl Conn {
                 }
                 continue;
             };
-            // What was moved out of smoltcp in TIME-WAIT goes first.
-            if !self.tail.is_empty() {
-                match sys.stream_write(rx.h, &self.tail) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        self.tail.drain(..n.min(self.tail.len()));
-                        moved = true;
-                    }
-                    Err(Error::ShouldWait) => {
-                        self.rx_wait = true;
-                        break;
-                    }
-                    Err(_) => {
-                        released.extend(self.close_rx(sys));
-                        moved = true;
-                    }
-                }
-                continue;
-            }
+            // A tail exists only once the smoltcp socket is gone (`pump_tail`'s alone).
+            debug_assert!(self.tail.is_empty());
             if self.fin_seen {
                 // Every byte before the FIN is in the ring: end of input.
                 released.extend(self.close_rx(sys));

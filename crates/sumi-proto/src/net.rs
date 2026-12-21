@@ -323,7 +323,8 @@ empty_message!(
 pub struct Iface {
     /// `lo` or `net0`: 1 to [`IFACE_NAME_MAX`] bytes.
     pub name: String,
-    /// All zero for `lo`.
+    /// The interface's Ethernet address: for `lo` a made-up, locally administered one
+    /// (`02:00:00:00:00:01`, `netd`'s `LO_MAC`), since `lo` carries Ethernet frames too.
     pub mac: [u8; 6],
     /// Configured up (and, for a frame device, its link up).
     pub up: bool,

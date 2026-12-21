@@ -266,7 +266,9 @@ pub fn stream_create_one_way() -> Result<(Handle, Handle), Error> {
 }
 
 /// What the stream end `h` is: its stream's id, which end, the creation flags and this
-/// handle's rights. Needs no right. `WrongType` if `h` is not a stream end.
+/// handle's rights. Needs no right. `WrongType` if `h` is not a stream end; `NoMemory` if the
+/// answer's buffer (on this thread's stack, filled when touched) needs a new page and the job
+/// has no room for it.
 pub fn stream_info(h: Handle) -> Result<StreamInfo, Error> {
     let mut out = [0u8; size_of::<StreamInfo>()];
     check(stream_info_raw(h, out.as_mut_ptr() as u64))?;
@@ -329,7 +331,7 @@ pub fn handle_duplicate(h: Handle, rights: u32) -> Result<Handle, Error> {
 /// What the handle `h` is: the kind of object it names (a `HANDLE_KIND_*` code), this
 /// handle's rights, the object's id (a channel or stream end's own, a job's, a process's pid;
 /// 0 for other kinds) and, for one end of a pair, the other end's id. Any kind of handle;
-/// needs no right. `BadHandle` if `h` names nothing.
+/// needs no right. `BadHandle` if `h` names nothing; `NoMemory` as for [`stream_info`].
 pub fn handle_info(h: Handle) -> Result<HandleInfo, Error> {
     let mut out = [0u8; size_of::<HandleInfo>()];
     check(handle_info_raw(h, out.as_mut_ptr() as u64))?;

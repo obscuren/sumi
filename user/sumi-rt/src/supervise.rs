@@ -825,10 +825,12 @@ fn start_steps(
 }
 
 /// One listen grant per `node.net_listen` item, in order, into `grants`, for the app `app`.
-/// Every wait ends at one deadline, `GRANT_WAIT_NS` from the call, through [`Ctx::wait`]. The kept connection
-/// ([`Ctx::net_admin`]) is opened first if there is none, and opened again once if its server
-/// is gone ([`net_listen::after_grant`]); any other failure is the start's, logged with the
-/// item it was for.
+/// Every wait ends at one deadline, `GRANT_WAIT_NS` from the call, through [`Ctx::wait`]. The
+/// kept connection ([`Ctx::net_admin`]) is opened first if there is none, and opened again
+/// once if its server is gone ([`net_listen::after_grant`]); any other failure is the start's,
+/// logged: an open that failed as such, a refused or missing grant with the item it was for.
+/// After a send or wait that failed the kept connection is closed
+/// ([`net_listen::keep_connection`]), so a late reply never waits on it.
 fn ask_grants(
     ctx: &Ctx,
     node: &Node,
@@ -855,7 +857,14 @@ fn ask_grants(
             let conn = match ctx.net_admin.get() {
                 Some(conn) => conn,
                 None => {
-                    let conn = open_in_view(ctx, NET_ADMIN_NODE, deadline).map_err(refused)?;
+                    let conn = open_in_view(ctx, NET_ADMIN_NODE, deadline).map_err(|status| {
+                        ctx.log(format_args!(
+                            "{}: cannot open {NET_ADMIN_NODE} for its listen grants: {}",
+                            node.name,
+                            StatusName(status)
+                        ));
+                        protocol("net_listen")(status)
+                    })?;
                     ctx.net_admin.set(Some(conn));
                     reopened = true;
                     conn
@@ -872,7 +881,7 @@ fn ask_grants(
                     close(&[conn]);
                 }
                 GrantNext::Fail(status) => {
-                    if answer == Err(from_error(Error::PeerClosed)) {
+                    if !net_listen::keep_connection(answer) {
                         ctx.net_admin.set(None);
                         close(&[conn]);
                     }

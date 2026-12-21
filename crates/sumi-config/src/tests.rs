@@ -3895,7 +3895,8 @@ fn ns_optional_elsewhere_is_still_refused() {
     ] {
         fails(load(&text), 5, alone);
     }
-    let second = svc("other", "/boot /dev/net0", "/dev/net0").replace("/boot/bin/", "/sys/services/");
+    let second =
+        svc("other", "/boot /dev/net0", "/dev/net0").replace("/boot/bin/", "/sys/services/");
     let e = two_stage(SHIPPED_FIRST, &second).unwrap_err();
     assert!(e.reason.contains(alone), "{e:?}");
     let e = parse(&svc("netd", "/boot", "/dev/net0")).unwrap_err();
@@ -5740,10 +5741,18 @@ fn net_listen_parses() {
         "TCP:22",
         "tcp:22:1",
         "tcp: 22",
+        "tcp:022",
+        "udp:053",
+        "tcp:00",
+        "tcp:065535",
     ] {
         let e = parse(&with(bad)).unwrap_err();
         assert_eq!(e.line, 9, "{bad}: {e:?}");
         assert!(e.reason.contains("bad net_listen item"), "{bad}: {e:?}");
+    }
+    // No item at all is a missing value, however much space stands after the `=`.
+    for empty in ["", "   ", "\t"] {
+        fails(parse(&with(empty)), 9, "missing value for \"net_listen\"");
     }
     fails(
         parse(&with("tcp:22 udp:22 tcp:22")),
@@ -5789,12 +5798,15 @@ fn net_listen_only_below_init() {
         "key \"net_listen\" is not allowed in a driver",
     );
     let user = "[service a]\nparent = init\nprogram = /boot/bin/a\nnet_listen = tcp:7070\n";
-    let need = "net_listen needs an earlier node that publishes /admin/net";
+    let need = "net_listen needs netd, an earlier child of init, publishing /admin/net";
     fails(load(user), 4, need);
     fails(load(&format!("{user}\n{NET_ADMIN_PUBLISHER}")), 4, need);
     let elsewhere = "[service k]\nparent = init\nprogram = /boot/bin/k\n\
                      publish = admin:/admin/network\n";
     fails(load(&format!("{elsewhere}\n{user}")), 9, need);
+    // Another node publishing /admin/net is not netd: init would ask it for the grants.
+    let impostor = NET_ADMIN_PUBLISHER.replace("[service netd]", "[service other]");
+    fails(load(&format!("{impostor}\n{user}")), 9, need);
     assert!(load(&format!("{NET_ADMIN_PUBLISHER}\n{user}")).is_ok());
 }
 

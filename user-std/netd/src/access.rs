@@ -13,8 +13,8 @@
 //!   bind is always a listener's, so port 0 there is still refused without a grant: an
 //!   ephemeral listener is as reachable as a fixed one. A grant for port 0 is no grant.
 //!   Interface addresses come first so that an interface holding an address in 127.0.0.0/8
-//!   (which [`crate::conf`] refuses and the DHCP client must drop, but which must never open a
-//!   way in) still needs a grant.
+//!   (which [`crate::conf`] refuses and the DHCP client drops, but which must never open a way
+//!   in) still needs a grant.
 //! - Any other address in 127.0.0.0/8: free, any port, either protocol; the socket takes any
 //!   sender, since only the machine's own programs reach loopback.
 //! - Any other address is not the machine's: `INVALID`, grant or not.

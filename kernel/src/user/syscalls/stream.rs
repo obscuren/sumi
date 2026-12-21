@@ -37,13 +37,13 @@ fn stream_end(h: Handle, required: u32) -> Result<Arc<End>, Error> {
 /// handles to `out` (two `u64`s). Returns 0. All or nothing: on error no handle is left in the
 /// table and nothing stays charged.
 ///
-/// Order of checks: `flags` (`Invalid` unless 0 or `STREAM_ONE_WAY`); `out` (`Fault`; or `NoMemory` if it lies in
-/// pages that are filled when touched and the job has no room for them:
-/// `usercopy::fill_user`), so a bad pointer costs no
-/// stream; the room in the job (`NoMemory`); the room in the table (`NoMemory`). The handle
-/// values are written under the table lock that put them in (the commit-point rule, see
-/// `usercopy`): if another thread unmapped `out` meanwhile, they come out again under the
-/// same lock before any other thread of the process can use them.
+/// Order of checks: `flags` (`Invalid` unless 0 or `STREAM_ONE_WAY`); `out` (`Fault`; or
+/// `NoMemory` if it lies in pages that are filled when touched and the job has no room for
+/// them: `usercopy::fill_user`), so a bad pointer costs no stream; the room in the job
+/// (`NoMemory`); the room in the table (`NoMemory`). The handle values are written under the
+/// table lock that put them in (the commit-point rule, see `usercopy`): if another thread
+/// unmapped `out` meanwhile, they come out again under the same lock before any other thread
+/// of the process can use them.
 pub(super) fn stream_create(flags: u64, out: u64) -> Result<u64, Error> {
     let one_way = match flags {
         0 => false,
@@ -153,7 +153,9 @@ pub(super) fn stream_read(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
 /// the end, the creation flags and this handle's rights) to `out`. Returns 0. Needs no right:
 /// it reveals only what the handle itself is (invariant C7).
 ///
-/// Order of checks: `h` (`BadHandle`, `WrongType`); `out` (`Fault`). The table's lock is held
+/// Order of checks: `h` (`BadHandle`, `WrongType`); `out` (`Fault` if it is not writable user
+/// memory; `NoMemory` if it lies in a page that is filled when touched and the job has no room
+/// for it: `copy_to_user` fills it, having changed nothing else). The table's lock is held
 /// only for the look-up; the copy runs with no lock held.
 pub(super) fn stream_info(h: u64, out: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::BadHandle)?;

@@ -16,9 +16,21 @@
 //!
 //! Step 2 waits at most [`GRANT_WAIT_NS`]. A step that fails, or a wait that runs out, fails
 //! the start before the spawn: what was received is closed, nothing runs, and the restart
-//! policy applies (a listening service never runs without its port). A restart is a new job
-//! and a new app, so it gets fresh grants; the old grant channels die with the old job's
-//! handles.
+//! policy applies (a listening service never runs without its port). After a send or wait
+//! that failed, the kept connection is closed too ([`keep_connection`]), so a reply that comes
+//! late never waits on it (a reply to an earlier `txid` is dropped and its handles closed by
+//! `sumi-rt`'s `wait_reply_with` in any case).
+//!
+//! Every start asks again, so a restart gets fresh grants: for a node without `keep_reserve`
+//! for a new job and so a new app; for a `keep_reserve` node for the same app (the held job's),
+//! as a new instance job below it. The old grant channels close with the old instance's
+//! handles when it ends.
+//!
+//! The grants live only as long as `netd`'s ends of them: if `netd` restarts, a running
+//! service's grants die with it (its listening sockets with them) and nothing grants them
+//! again until the service itself restarts. A service that must keep listening should exit
+//! when its grant's peer closes, so its restart policy asks again (owner's call whether
+//! `init` should re-grant instead).
 //!
 //! (Replaced on 2026-12-20, by the owner's ruling that added `handle_info`: the first build
 //! read the app with `process_info` after the spawn and wrote every grant on one start
@@ -123,6 +135,14 @@ pub fn after_grant(answer: Result<(Status, usize), Status>, reopened: bool) -> G
     }
 }
 
+/// Whether `init` keeps its `/admin/net` connection after one `Grant`'s `answer` (as for
+/// [`after_grant`]): only when a reply came, refusal or not. After a send or wait that failed
+/// (`PEER_CLOSED`, `TIMED_OUT` at the deadline, ...) it is closed, and the next start opens it
+/// again: a reply still on its way never waits there.
+pub fn keep_connection(answer: Result<(Status, usize), Status>) -> bool {
+    answer.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -205,6 +225,18 @@ mod tests {
         assert_eq!(after_grant(Err(gone), true), GrantNext::Fail(gone));
         assert_eq!(after_grant(Err(late), false), GrantNext::Fail(late));
         assert_eq!(after_grant(Err(late), true), GrantNext::Fail(late));
+    }
+
+    /// Only a reply keeps the connection: after a send or wait that failed (a wait that ran
+    /// out included) it is closed, so a late reply never waits on it for the next start.
+    #[test]
+    fn only_a_reply_keeps_the_connection() {
+        assert!(keep_connection(Ok((OK, 1))));
+        assert!(keep_connection(Ok((BUSY, 0))));
+        assert!(keep_connection(Ok((OK, 2))));
+        assert!(!keep_connection(Err(from_error(Error::TimedOut))));
+        assert!(!keep_connection(Err(from_error(Error::PeerClosed))));
+        assert!(!keep_connection(Err(from_error(Error::NoMemory))));
     }
 
     /// The start handles' names, in config order: the plain name first, then `:1` to `:7`,

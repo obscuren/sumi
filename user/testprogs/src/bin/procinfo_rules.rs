@@ -10,9 +10,9 @@
 //!   handle with `MANAGE` and no `READ` lists and describes nothing ([`rights`], from 1).
 //! - `subtree`, with `job` and `elf`: a pid outside the handle's subtree, or of a process
 //!   that has ended, is not found ([`subtree`], from 100).
-//! - `fields`, with `job` and `elf`: a child's pid, name, command line, ids, app, threads and
-//!   state, and this program's own; and what `handle_info` tells of the child and the jobs
-//!   ([`fields`], from 200). It logs
+//! - `fields`, with `job` (with `APP_JOB_RIGHTS`, so it can start an app) and `elf`: a
+//!   child's pid, name, command line, ids, app, threads and state, and this program's own;
+//!   and what `handle_info` tells of the child and the jobs ([`fields`], from 200). It logs
 //!   `procinfo_rules: me pid P app A uid U gid G` for the test to check.
 //! - `cpu`, with `job`: a thread that spins for 200 ms raises the process's CPU time by at
 //!   least 100 ms, and the time stays once the thread has ended ([`cpu`], from 300).
@@ -27,6 +27,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use sumi_abi::{SPAWN_CMDLINE_MAX, SpawnArgs};
+use sumi_rt::{APP_JOB_RIGHTS, HANDLE_KIND_JOB, HANDLE_KIND_PROCESS, JOB_NEW_APP, handle_info};
 use sumi_rt::{
     Error, Handle, JOB_RIGHTS, JobLimits, PROCESS_RUNNING, PROCESS_SUSPENDED, ProcessInfo,
     SIG_EXITED, WAIT_FOREVER, bootstrap, clock_get, debug_format, futex_wait, futex_wake,
@@ -34,7 +35,6 @@ use sumi_rt::{
     job_suspend, job_usage, own_pid, process_info, process_info_raw, process_kill, rights, spawn,
     spawn_raw, spawn_thread, spawn_with_cmdline, thread_exit, wait_one,
 };
-use sumi_rt::{HANDLE_KIND_JOB, HANDLE_KIND_PROCESS, handle_info};
 
 macro_rules! check {
     ($n:expr, $cond:expr) => {
@@ -286,10 +286,8 @@ fn fields(log: Handle, job: Handle, elf: Handle) -> Result<(), i64> {
         process_info(job, pid).is_ok_and(|i| i.state == PROCESS_RUNNING)
     );
     // `handle_info` (phase 11 M2, invariant H9): a process handle's id is its pid; a job
-    // handle's is its job id, never another job's. These jobs started no app (the test's job is
-    // in the root's app, and `c` was made without `APP`), so their processes' app is not their
-    // own id: only a job made with `JOB_NEW_APP` has its id as its app (the kernel's
-    // `handle_info_tells_job_and_app_ids`).
+    // handle's is its job id, never another job's. `job` and `c` hold `APP` (the test hands
+    // `job` over with `APP_JOB_RIGHTS`, and a job made through it gets them too).
     let (Ok(ji), Ok(ci), Ok(pi)) = (handle_info(job), handle_info(c), handle_info(child)) else {
         return Err(224);
     };
@@ -304,9 +302,26 @@ fn fields(log: Handle, job: Handle, elf: Handle) -> Result<(), i64> {
             && ci.id != 0
             && ji.id != ci.id
             && (ji.peer, ci.peer) == (0, 0)
-            && (ji.rights, ci.rights) == (JOB_RIGHTS, JOB_RIGHTS)
+            && (ji.rights, ci.rights) == (APP_JOB_RIGHTS, APP_JOB_RIGHTS)
     );
-    check!(227, own.app != ji.id && info.app != ci.id);
+    // A job made with `JOB_NEW_APP` starts an app whose id is the job's own: its process is
+    // stamped with the id `handle_info` gave before anything ran in it (what a supervisor
+    // relies on). The jobs above started none (the test's job is in the root's app, `c` was
+    // made without `JOB_NEW_APP`), so their ids are not their processes' app.
+    let app = job_create(job, &JobLimits::UNLIMITED, JOB_NEW_APP).map_err(|_| 227)?;
+    let ai = handle_info(app).map_err(|_| 228)?;
+    let (in_app, app_child) = idle(app, elf, b"", 229)?;
+    let app_info = process_info(job, in_app).map_err(|_| 230)?;
+    check!(
+        231,
+        (ai.kind, ai.rights) == (HANDLE_KIND_JOB, APP_JOB_RIGHTS)
+            && app_info.app == ai.id
+            && ai.id != own.app
+            && own.app != ji.id
+            && info.app != ci.id
+    );
+    check!(232, end(app_child));
+    close(&[app]);
     check!(223, end(child));
     close(&[c]);
     Ok(())

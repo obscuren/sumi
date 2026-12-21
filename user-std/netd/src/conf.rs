@@ -129,21 +129,26 @@ impl NetConf {
 
 /// Writes `text` as the file `path` (mode 0644): into `path` with `.new` added first, synced,
 /// then renamed over `path`, so that a restart in between finds the old file or the new one,
-/// never half of one (spec §5.6).
+/// never half of one (spec §5.6). On a failure the `.new` file is removed, `path` untouched.
 pub fn save(path: &Path, text: &str) -> io::Result<()> {
     let mut new = path.as_os_str().to_owned();
     new.push(".new");
     let new = Path::new(&new);
-    let mut file = OpenOptions::new()
+    let written = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o644)
-        .open(new)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(new, path)
+        .open(new)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(new, path));
+    if written.is_err() {
+        let _ = fs::remove_file(new);
+    }
+    written
 }
 
 /// `A.B.C.D/N [gateway G] [dns D …]`, as [`parse_static`] reads it.

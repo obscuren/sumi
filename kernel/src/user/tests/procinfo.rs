@@ -13,7 +13,7 @@ use crate::ktest::ktest;
 use crate::mm::vmm::{Access, AddressSpace};
 use crate::object::job::{Job, LiveJob};
 use crate::object::memory::MemoryObject;
-use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
+use crate::object::{APP_JOB_RIGHTS, DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
 use crate::sched::ExitStatus;
 use crate::user::TEST_PROCINFO_RULES_ELF;
 use crate::user::identity::Identity;
@@ -23,9 +23,15 @@ use crate::user::test_hooks;
 const PAGE: u64 = 4096;
 
 /// Starts the part `part` of `procinfo_rules` in `job`, with the debug log, `job` itself (with
-/// `JOB_RIGHTS`), the program's own file handed over as code (`elf`, to start its `idle`
-/// children from) and one more handle named `part`.
+/// `JOB_RIGHTS`; `APP_JOB_RIGHTS` for `fields`, which starts an app to check `handle_info`'s
+/// job ids against the app the kernel gives its process), the program's own file handed over
+/// as code (`elf`, to start its `idle` children from) and one more handle named `part`.
 fn start_part(job: &LiveJob, part: &str) -> Arc<Process> {
+    let job_rights = if part == "fields" {
+        APP_JOB_RIGHTS
+    } else {
+        JOB_RIGHTS
+    };
     let elf = test_hooks::code_file(job, TEST_PROCINFO_RULES_ELF);
     let mut names = b"debug_log\0job\0elf\0".to_vec();
     names.extend_from_slice(part.as_bytes());
@@ -36,7 +42,7 @@ fn start_part(job: &LiveJob, part: &str) -> Arc<Process> {
         "procinfo_rules",
         alloc::vec![
             (Object::DebugLog, DEBUG_LOG_RIGHTS),
-            (Object::Job(job.clone()), JOB_RIGHTS),
+            (Object::Job(job.clone()), job_rights),
             (Object::Memory(elf), test_hooks::COPIED_CODE_RIGHTS),
             (Object::DebugLog, DEBUG_LOG_RIGHTS),
         ],
@@ -94,7 +100,9 @@ ktest!(process_info_fields, {
     // was started; one thread, two while a second lives, one again once it has ended; and
     // `PROCESS_SUSPENDED` while a token holds the child's job, `PROCESS_RUNNING` after
     // (checks from 200). The program's own pid, app, uid and gid, as it read them, are the
-    // kernel's.
+    // kernel's. `handle_info` (invariant H9): a process handle's id is its pid, a job's its
+    // job id; a job made with `JOB_NEW_APP` has its id as its process's app, jobs made
+    // without it do not (checks 224 to 232).
     let (log, pid) = assert_part_holds("fields");
     let root = Identity::ROOT;
     let said = alloc::format!(

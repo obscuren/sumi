@@ -16,7 +16,7 @@ use netd::sys::Sys;
 use sumi_proto::dir::{OnOpen, Open};
 use sumi_proto::header::Header;
 use sumi_proto::net::{Configure, Setting};
-use sumi_proto::{OK, Status, dir, from_error, kind};
+use sumi_proto::{OK, Status, UNAVAILABLE, dir, from_error, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, HandleInfo, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
@@ -158,26 +158,24 @@ fn close(handles: &[Handle]) {
 }
 
 impl Netd {
-    /// A `Configure` the connection may send (`netd::conns`): carried out, and the file saved
-    /// if what it writes changed (a setting, or `net0` marked down or up). A failed save is
-    /// logged; the change holds until `netd` starts again.
+    /// A `Configure` the connection may send (`netd::conns`): carried out once the file is
+    /// saved, if what it writes changed (a setting, or `net0` marked down or up). A change
+    /// that cannot be saved is not made, and the answer is `UNAVAILABLE` (`netd::configure`).
     fn configure(&mut self, header: &Header, c: &Configure, log: Handle) -> Reply {
+        let save = |text: &str| save_conf(text, log);
         // The recovery of a start without a device: exit to be started again, with a `down`
         // mark taken off first so that the next start brings `net0` up as asked.
         if c.iface == NET0 && c.setting == Setting::Up && self.no_device {
-            if self.conf.is_down(NET0) {
-                self.conf.set_down(NET0, false);
-                save_conf(&self.conf.text(), log);
-            }
-            self.exit = Some(EXIT_RESTART);
-            return Reply::status(header, OK);
+            return match configure::up_without_device(&mut self.conf, save) {
+                Ok(_) => {
+                    self.exit = Some(EXIT_RESTART);
+                    Reply::status(header, OK)
+                }
+                Err(status) => Reply::status(header, status),
+            };
         }
-        match configure::apply(&mut self.stack, &mut self.conf, c, clock_get()) {
-            Ok(Some(text)) => {
-                save_conf(&text, log);
-                Reply::status(header, OK)
-            }
-            Ok(None) => Reply::status(header, OK),
+        match configure::apply(&mut self.stack, &mut self.conf, c, clock_get(), save) {
+            Ok(_) => Reply::status(header, OK),
             Err(status) => Reply::status(header, status),
         }
     }
@@ -289,15 +287,16 @@ fn serve_grants(server: &mut Server, handler: &mut Conn<'_>) {
     }
 }
 
-/// Saves `text` as `/etc/net.conf`; a failure is logged only (the change holds until a
-/// restart).
-fn save_conf(text: &str, log: Handle) {
-    if let Err(e) = conf::save(Path::new(CONF_PATH), text) {
+/// Saves `text` as `/etc/net.conf`; a failure is logged and answered `UNAVAILABLE`, and the
+/// change is then not made (`netd::configure`).
+fn save_conf(text: &str, log: Handle) -> Result<(), Status> {
+    conf::save(Path::new(CONF_PATH), text).map_err(|e| {
         let _ = debug_format(
             log,
-            format_args!("netd: cannot write {CONF_PATH}: {e}; the change holds until a restart"),
+            format_args!("netd: cannot write {CONF_PATH}: {e}; nothing changed"),
         );
-    }
+        UNAVAILABLE
+    })
 }
 
 /// `/etc/net.conf`, or DHCP on `net0` without one or with one that is refused.
@@ -617,6 +616,10 @@ pub fn main() -> ExitCode {
     }
     loop {
         sockets::turn(&mut n.stack, &mut n.table, &mut n.kernel, clock_get());
+        // A driver stuck on a refusal is let go and opened again, as after a restart.
+        if let Some(wait) = n.stack.take_refused(&mut n.kernel, clock_get()) {
+            l.reopen_at = Some(clock_get().saturating_add(wait));
+        }
         l.say(n.stack.take_log());
         if let Some(code) = n.exit.take() {
             let _ = debug_write(log, "netd: net0 asked up with no device; starting again");

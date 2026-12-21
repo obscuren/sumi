@@ -59,6 +59,16 @@ pub const LO_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
 pub const LO_ROUNDS: usize = 16;
 /// The bytes kept of the last DHCP packet, to read its lease time.
 const DHCP_PACKET_MAX: usize = 1500;
+/// The most lines about the driver's trouble logged per [`TROUBLE_WINDOW_NS`]; the rest are
+/// counted and summed up in one line when the next window starts, so a driver that misbehaves
+/// in a loop cannot flood the log.
+pub const TROUBLE_LOG_MAX: u32 = 8;
+/// How long after a first refusal (`Stack::take_refused`) `/dev/net0` is opened again; it
+/// doubles with each refusal in a row, up to [`REFUSED_REOPEN_MAX_NS`].
+pub const REFUSED_REOPEN_NS: u64 = 1_000_000_000;
+/// The longest pause between opens of a driver that keeps refusing.
+pub const REFUSED_REOPEN_MAX_NS: u64 = 32 * REFUSED_REOPEN_NS;
+pub const TROUBLE_WINDOW_NS: u64 = 10_000_000_000;
 const NS_PER_S: u64 = 1_000_000_000;
 
 fn instant(ns: u64) -> Instant {
@@ -379,6 +389,11 @@ pub struct Stack {
     down: bool,
     seed: u64,
     log: Vec<String>,
+    /// The driver's trouble logged in this window: when it started, the lines logged, and
+    /// those left out ([`TROUBLE_LOG_MAX`]).
+    trouble: (u64, u32, u32),
+    /// Refusals in a row since a driver last brought `net0` up ([`Stack::take_refused`]).
+    refusals: u32,
 }
 
 impl Stack {
@@ -407,6 +422,8 @@ impl Stack {
             down: conf.is_down(NET0),
             seed,
             log: Vec::new(),
+            trouble: (now, 0, 0),
+            refusals: 0,
         }
     }
 
@@ -499,13 +516,51 @@ impl Stack {
                     "netd: net0 link {}",
                     if up { "up" } else { "down" }
                 )),
-                Note::Trouble(why) => self.log.push(format!("netd: net0: {why}")),
+                Note::Trouble(why) => self.trouble(why, now),
             }
         }
     }
 
+    /// Logs the driver's trouble `why`, at most [`TROUBLE_LOG_MAX`] lines per
+    /// [`TROUBLE_WINDOW_NS`].
+    fn trouble(&mut self, why: String, now: u64) {
+        let (since, logged, left_out) = &mut self.trouble;
+        if now.saturating_sub(*since) >= TROUBLE_WINDOW_NS {
+            if *left_out > 0 {
+                self.log.push(format!(
+                    "netd: net0: {left_out} more driver troubles not logged"
+                ));
+            }
+            (*since, *logged, *left_out) = (now, 0, 0);
+        }
+        if *logged < TROUBLE_LOG_MAX {
+            *logged += 1;
+            self.log.push(format!("netd: net0: {why}"));
+        } else {
+            *left_out += 1;
+        }
+    }
+
+    /// Whether the device is stuck on a refusal ([`crate::device::Phase::Refused`]): if so its
+    /// connection and pool are let go at once, as when the driver is gone, and the pause
+    /// before the caller opens `/dev/net0` again is returned: [`REFUSED_REOPEN_NS`], doubled
+    /// for each refusal in a row, at most [`REFUSED_REOPEN_MAX_NS`]; a driver that brings
+    /// `net0` up starts the count again. The line it logs counts as the driver's trouble
+    /// (at most [`TROUBLE_LOG_MAX`] lines per window). `net0` and its sockets stay (NET7).
+    pub fn take_refused(&mut self, sys: &mut impl Sys, now: u64) -> Option<u64> {
+        if self.dev.phase() != crate::device::Phase::Refused {
+            return None;
+        }
+        self.dev.gone(sys);
+        self.trouble("the driver refused; reopening /dev/net0".to_string(), now);
+        let wait = REFUSED_REOPEN_NS << self.refusals.min(5);
+        self.refusals = self.refusals.saturating_add(1);
+        Some(wait.min(REFUSED_REOPEN_MAX_NS))
+    }
+
     /// The device moves frames: `net0` is made the first time, and keeps everything after.
     fn net0_ready(&mut self, sys: &mut impl Sys, mac: [u8; 6], now: u64) {
+        self.refusals = 0;
         self.log
             .push(format!("netd: {NET0} up, mac {}", mac_text(mac)));
         if let Some(n) = &mut self.net0 {
@@ -983,6 +1038,164 @@ mod tests {
         let (stack, _fake) = up("net0 = down static 10.0.2.15/24\n", 0);
         assert!(stack.frame_addrs().is_empty());
         assert!(!net0(&stack, 0).up);
+    }
+
+    /// The `TRANSMIT`s sent on `conn` so far.
+    fn transmits(fake: &Fake, conn: u64) -> usize {
+        fake.sent
+            .iter()
+            .filter(|(c, b, _)| {
+                *c == conn
+                    && sumi_proto::header::Header::decode(b).unwrap().ordinal == netdev::TRANSMIT
+            })
+            .count()
+    }
+
+    /// A driver stuck on a refusal (here a refused `PostRx`) is let go once, as when it is
+    /// gone: its connection and pool closed, `net0` and its address kept; the next connection
+    /// brings `net0` up again. The pause before the next open doubles with each refusal in a
+    /// row (1 s, 2 s, ... at most [`REFUSED_REOPEN_MAX_NS`]) and starts again at 1 s once a
+    /// driver brought `net0` up; the line goes through the trouble limit.
+    #[test]
+    fn refused_driver_is_let_go_and_reopened() {
+        let (mut stack, mut fake) = up("net0 = static 10.0.2.15/24\n", 0);
+        stack.poll(&mut fake, 0);
+        let (post, _, _) = last(&fake, CONN, netdev::POST_RX);
+        assert_eq!(stack.take_refused(&mut fake, 0), None);
+        stack.driver_message(
+            &mut fake,
+            &status_reply(&post, sumi_proto::from_error(sumi_abi::Error::Invalid)),
+            0,
+        );
+        stack.take_log();
+        assert_eq!(stack.take_refused(&mut fake, 0), Some(REFUSED_REOPEN_NS));
+        assert_eq!(
+            stack.take_log(),
+            ["netd: net0: the driver refused; reopening /dev/net0"]
+        );
+        assert_eq!(stack.driver(), None);
+        let pool = fake.pools_made[0].0;
+        assert!(fake.closed.contains(&CONN) && fake.closed.contains(&pool));
+        assert_eq!(stack.take_refused(&mut fake, 0), None);
+        assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
+        stack.attach(&mut fake, Handle(CONN + 1)).unwrap();
+        let (info, _, _) = last(&fake, CONN + 1, netdev::GET_INFO);
+        let (attach, _, _) = last(&fake, CONN + 1, netdev::ATTACH_POOL);
+        stack.driver_message(&mut fake, &info_reply(&info, true), S);
+        stack.driver_message(&mut fake, &status_reply(&attach, OK), S);
+        assert!(net0(&stack, S).up);
+    }
+
+    /// Refusals in a row back off: 1 s, 2 s, 4 s, ... up to [`REFUSED_REOPEN_MAX_NS`], and a
+    /// driver that brings `net0` up starts the count again.
+    #[test]
+    fn refusals_in_a_row_back_off() {
+        let (mut stack, mut fake) = up("net0 = static 10.0.2.15/24\n", 0);
+        stack.poll(&mut fake, 0);
+        let (post, _, _) = last(&fake, CONN, netdev::POST_RX);
+        let refused = status_reply(&post, sumi_proto::from_error(sumi_abi::Error::Invalid));
+        stack.driver_message(&mut fake, &refused, 0);
+        let mut waits = vec![stack.take_refused(&mut fake, 0).expect("refused")];
+        let mut conn = CONN;
+        for _ in 1..8 {
+            conn += 1;
+            stack.attach(&mut fake, Handle(conn)).unwrap();
+            let (info, _, _) = last(&fake, conn, netdev::GET_INFO);
+            let refused = status_reply(&info, sumi_proto::from_error(sumi_abi::Error::Invalid));
+            stack.driver_message(&mut fake, &refused, 0);
+            waits.push(stack.take_refused(&mut fake, 0).expect("refused"));
+        }
+        let s = REFUSED_REOPEN_NS;
+        assert_eq!(
+            waits,
+            [s, 2 * s, 4 * s, 8 * s, 16 * s, 32 * s, 32 * s, 32 * s]
+        );
+        assert_eq!(*waits.iter().max().unwrap(), REFUSED_REOPEN_MAX_NS);
+        conn += 1;
+        stack.attach(&mut fake, Handle(conn)).unwrap();
+        let (info, _, _) = last(&fake, conn, netdev::GET_INFO);
+        let (attach, _, _) = last(&fake, conn, netdev::ATTACH_POOL);
+        stack.driver_message(&mut fake, &info_reply(&info, true), S);
+        stack.driver_message(&mut fake, &status_reply(&attach, OK), S);
+        assert!(net0(&stack, S).up);
+        stack.poll(&mut fake, S);
+        let (post, _, _) = last(&fake, conn, netdev::POST_RX);
+        let refused = status_reply(&post, sumi_proto::from_error(sumi_abi::Error::Invalid));
+        stack.driver_message(&mut fake, &refused, S);
+        assert_eq!(stack.take_refused(&mut fake, S), Some(s));
+    }
+
+    /// A driver that sends garbage in a loop gets [`TROUBLE_LOG_MAX`] lines per window, then
+    /// one line counting the rest when the next window starts.
+    #[test]
+    fn driver_trouble_is_rate_limited() {
+        let (mut stack, mut fake) = up("net0 = static 10.0.2.15/24\n", 0);
+        stack.take_log();
+        for _ in 0..100 {
+            stack.driver_message(&mut fake, &[1, 2, 3], S);
+        }
+        let log = stack.take_log();
+        assert_eq!(log.len(), TROUBLE_LOG_MAX as usize);
+        assert!(
+            log.iter()
+                .all(|l| l == "netd: net0: a garbled message from the driver")
+        );
+        stack.driver_message(&mut fake, &[1, 2, 3], S + TROUBLE_WINDOW_NS);
+        assert_eq!(
+            stack.take_log(),
+            [
+                format!(
+                    "netd: net0: {} more driver troubles not logged",
+                    100 - TROUBLE_LOG_MAX
+                ),
+                "netd: net0: a garbled message from the driver".to_string(),
+            ]
+        );
+    }
+
+    /// smoltcp asks for a poll at once while it has a frame to send (here DHCP's discover);
+    /// with no transmit slot free that would spin, so `poll_at` leaves it to the driver's
+    /// `Sent`.
+    #[test]
+    fn poll_at_does_not_spin_without_a_transmit_slot() {
+        let (mut stack, mut fake) = up("", 0);
+        while let Some(tx) = phy::Device::transmit(&mut stack.dev.phy(&mut fake), Instant::ZERO) {
+            phy::TxToken::consume(tx, 60, |_| ());
+        }
+        stack.poll(&mut fake, S);
+        let at = stack.poll_at(S);
+        assert!(at.is_none_or(|a| a > S), "{at:?}");
+    }
+
+    /// The DHCP client is parked while `net0` is static or down, so it sends nothing then, and
+    /// is put back (asking again) when DHCP is chosen again or `net0` comes back up.
+    #[test]
+    fn dhcp_client_is_parked_and_unparked() {
+        let (mut stack, mut fake) = up("", 0);
+        stack.poll(&mut fake, 0);
+        assert!(transmits(&fake, CONN) > 0, "DHCP asked");
+        let static_ = parse("net0 = static 10.0.2.15/24\n").unwrap();
+        stack.reconfigure(static_.get(NET0).unwrap().clone(), S);
+        assert!(stack.net0.as_ref().unwrap().dhcp.is_none());
+        let before = transmits(&fake, CONN);
+        for t in 1..60 {
+            stack.poll(&mut fake, t * S);
+        }
+        assert_eq!(transmits(&fake, CONN), before, "nothing sent while static");
+        stack.reconfigure(IfaceConf::Dhcp { fallback: None }, 60 * S);
+        assert!(stack.frame_addrs().is_empty());
+        stack.poll(&mut fake, 60 * S);
+        assert!(transmits(&fake, CONN) > before, "DHCP asks again");
+        stack.set_down(true, 61 * S);
+        assert!(stack.net0.as_ref().unwrap().dhcp.is_none());
+        let before = transmits(&fake, CONN);
+        for t in 62..120 {
+            stack.poll(&mut fake, t * S);
+        }
+        assert_eq!(transmits(&fake, CONN), before, "nothing sent while down");
+        stack.set_down(false, 120 * S);
+        stack.poll(&mut fake, 120 * S);
+        assert!(transmits(&fake, CONN) > before, "DHCP asks again once up");
     }
 
     /// A driver restart keeps `net0`, its addresses and its socket set (NET7); the device

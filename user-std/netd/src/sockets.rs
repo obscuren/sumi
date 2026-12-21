@@ -215,9 +215,6 @@ pub struct Socket {
     id: SocketId,
     app: u64,
     kind: Kind,
-    /// The listen grant it was bound with, if any: what it allowed is kept for the socket's
-    /// life (NET4), whatever becomes of the grant.
-    grant: Option<ListenGrant>,
     /// `None` once the client closed it (a TCP connection lingering).
     control: Option<Handle>,
     state: State,
@@ -367,7 +364,6 @@ impl Table {
                 id,
                 app,
                 kind,
-                grant: None,
                 control: Some(control),
                 state,
                 outbox: VecDeque::new(),
@@ -653,7 +649,14 @@ impl Table {
         let bytes = match reply {
             Ok(Reply::Ok) => status_reply(&h, sumi_proto::OK),
             Ok(Reply::Body(b)) => b,
-            Ok(Reply::Later) => return,
+            // Only an `Accept` answers later, and it hands nothing back; a handle `back` would
+            // hold is closed rather than lost.
+            Ok(Reply::Later) => {
+                if let Some(b) = back {
+                    sys.close(b);
+                }
+                return;
+            }
             Err(status) => status_reply(&h, status),
         };
         s.outbox.push_back(Out { bytes, back });
@@ -804,7 +807,8 @@ impl Table {
             Kind::Udp => self.udp_bind(s, b.addr, b.port, grant.as_ref(), stack)?,
             _ => return Err(UNSUPPORTED),
         }
-        s.grant = grant;
+        // What the grant allowed is kept in the bound state for the socket's life (NET4: the
+        // port it holds, and for UDP whom it takes), whatever becomes of the grant.
         Ok(Reply::Ok)
     }
 
@@ -1432,7 +1436,6 @@ impl Table {
                 id: a.id,
                 app: s.app,
                 kind: Kind::TcpStream,
-                grant: None,
                 control: Some(a.control),
                 state: State::Conn(conn),
                 outbox: VecDeque::new(),
@@ -1834,6 +1837,20 @@ mod tests {
         wire: Option<Wire>,
         /// Whether `run` may move the clock.
         clock: bool,
+    }
+
+    /// Every test over the harness checks at its end that no handle was closed twice or
+    /// closed after it was sent (`Fake::double_closed`).
+    impl Drop for H {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                assert!(
+                    self.fake.double_closed.is_empty(),
+                    "closed twice or after being sent: {:?}",
+                    self.fake.double_closed
+                );
+            }
+        }
     }
 
     fn inst(ns: u64) -> Instant {
@@ -3429,6 +3446,42 @@ mod tests {
         );
     }
 
+    /// `Shutdown(Read)` on a connection already in its tail (TIME-WAIT, its smoltcp socket
+    /// gone) closes the read end; the next pump finds no read end, finishes the connection and
+    /// gives its charge back, with no `Error`.
+    #[test]
+    fn shutdown_read_after_time_wait_finishes() {
+        let mut h = H::new();
+        let (bc, brx, _which, _smol, _data) = time_wait_with_full_buffer(&mut h);
+        for _ in 0..15 {
+            h.advance(1_000 * MS);
+        }
+        assert!(h.conn(bc).detached);
+        let charged = h.table.ledger().buffers(APP);
+        let t = h.send(
+            bc,
+            enc(|b| {
+                net::Shutdown {
+                    how: net::SHUT_READ,
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        assert_eq!(h.status(bc, t), OK);
+        h.advance(10 * MS);
+        let events: Vec<u32> = h.events(bc).iter().map(|e| e.0).collect();
+        assert!(!events.contains(&net::ERROR), "{events:x?}");
+        assert!(h.closed(brx));
+        assert!(!h.conn(bc).detached);
+        assert!(h.conn(bc).tail.capacity() == 0);
+        assert_eq!(
+            charged - h.table.ledger().buffers(APP),
+            Opts::default().buffers(),
+            "the connection finished and gave its charge back"
+        );
+    }
+
     /// A connect with no route keeps its stream ends (and holds their streams) until its
     /// `Error` is out: while it waits, a second `Connect` or an `Accept` naming the same
     /// streams is refused `INVALID`, and the first socket's `Error` is still delivered.
@@ -4109,6 +4162,7 @@ mod tests {
         use crate::configure::apply;
         let mut h = H::with_net0();
         let mut conf = parse("net0 = static 10.0.2.15/24 gateway 10.0.2.2\n").unwrap();
+        let saved = |_: &str| Ok(());
         let set = |setting| net::Configure {
             iface: "net0".into(),
             setting,
@@ -4119,34 +4173,58 @@ mod tests {
             gateway: Some([10, 0, 2, 2]),
             dns: vec![[10, 0, 2, 3]],
         };
-        let text = apply(&mut h.stack, &mut conf, &set(fixed), h.now)
+        let text = apply(&mut h.stack, &mut conf, &set(fixed), h.now, saved)
             .unwrap()
             .unwrap();
         assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
         assert_eq!(parse(&text).unwrap(), conf);
         assert!(text.contains("net0 = static 10.0.2.20/24 gateway 10.0.2.2 dns 10.0.2.3\n"));
-        let text = apply(&mut h.stack, &mut conf, &set(net::Setting::Down), h.now)
-            .unwrap()
-            .expect("down is written");
+        let text = apply(
+            &mut h.stack,
+            &mut conf,
+            &set(net::Setting::Down),
+            h.now,
+            saved,
+        )
+        .unwrap()
+        .expect("down is written");
         assert!(text.contains("net0 = down static 10.0.2.20/24 gateway 10.0.2.2 dns 10.0.2.3\n"));
         assert_eq!(parse(&text).unwrap(), conf);
         assert!(conf.is_down("net0"));
         assert!(h.stack.frame_addrs().is_empty());
         assert!(!h.stack.status(h.now).interfaces[1].up);
         assert_eq!(
-            apply(&mut h.stack, &mut conf, &set(net::Setting::Down), h.now),
+            apply(
+                &mut h.stack,
+                &mut conf,
+                &set(net::Setting::Down),
+                h.now,
+                saved
+            ),
             Ok(None)
         );
-        let text = apply(&mut h.stack, &mut conf, &set(net::Setting::Up), h.now)
-            .unwrap()
-            .expect("up is written");
+        let text = apply(
+            &mut h.stack,
+            &mut conf,
+            &set(net::Setting::Up),
+            h.now,
+            saved,
+        )
+        .unwrap()
+        .expect("up is written");
         assert!(text.contains("net0 = static 10.0.2.20/24 gateway 10.0.2.2 dns 10.0.2.3\n"));
         assert!(!text.contains("down"));
         assert_eq!(parse(&text).unwrap(), conf);
         assert!(!conf.is_down("net0"));
         assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
         assert_eq!(
-            apply(&mut h.stack, &mut conf, &set(net::Setting::Up), h.now),
+            apply(
+                &mut h.stack,
+                &mut conf,
+                &set(net::Setting::Up),
+                h.now,
+                saved
+            ),
             Ok(None)
         );
         for bad in [[127, 0, 0, 1], [0, 0, 0, 0], [224, 0, 0, 1]] {
@@ -4157,7 +4235,7 @@ mod tests {
                 dns: vec![],
             };
             assert_eq!(
-                apply(&mut h.stack, &mut conf, &set(s), h.now),
+                apply(&mut h.stack, &mut conf, &set(s), h.now, saved),
                 Err(from_error(Error::Invalid))
             );
         }
@@ -4167,7 +4245,7 @@ mod tests {
             setting: net::Setting::Dhcp,
         };
         assert_eq!(
-            apply(&mut h.stack, &mut conf, &lo, h.now),
+            apply(&mut h.stack, &mut conf, &lo, h.now, saved),
             Err(from_error(Error::Invalid))
         );
         let net1 = net::Configure {
@@ -4175,13 +4253,19 @@ mod tests {
             setting: net::Setting::Dhcp,
         };
         assert_eq!(
-            apply(&mut h.stack, &mut conf, &net1, h.now),
+            apply(&mut h.stack, &mut conf, &net1, h.now, saved),
             Err(sumi_proto::NOT_FOUND)
         );
         // DHCP: the address goes until a lease comes; the file says so.
-        let text = apply(&mut h.stack, &mut conf, &set(net::Setting::Dhcp), h.now)
-            .unwrap()
-            .unwrap();
+        let text = apply(
+            &mut h.stack,
+            &mut conf,
+            &set(net::Setting::Dhcp),
+            h.now,
+            saved,
+        )
+        .unwrap()
+        .unwrap();
         assert!(h.stack.frame_addrs().is_empty());
         assert!(text.contains("net0 = dhcp\n"));
         assert_eq!(parse(&text).unwrap(), conf);
@@ -4199,10 +4283,112 @@ mod tests {
         assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 15]]);
         let before = conf.clone();
         assert_eq!(
-            apply(&mut h.stack, &mut conf, &set(net::Setting::Dhcp), h.now),
+            apply(
+                &mut h.stack,
+                &mut conf,
+                &set(net::Setting::Dhcp),
+                h.now,
+                saved
+            ),
             Ok(None)
         );
         assert_eq!(conf, before);
         assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 15]]);
+    }
+
+    /// A change whose file cannot be saved is not made (`crate::configure`): the save's status
+    /// is the answer, and the address, the `down` mark and the settings stay as they were. A
+    /// `netd` without a device takes `net0`'s `down` mark off before it starts again, and
+    /// stays (the mark kept) if that cannot be saved; with no mark nothing is written.
+    #[test]
+    fn failed_save_changes_nothing() {
+        use crate::configure::{apply, up_without_device};
+        let mut h = H::with_net0();
+        let mut conf = parse("net0 = static 10.0.2.15/24 gateway 10.0.2.2\n").unwrap();
+        let failed = |_: &str| Err(UNAVAILABLE);
+        let before = conf.clone();
+        let addrs = h.stack.frame_addrs();
+        let set = |setting| net::Configure {
+            iface: "net0".into(),
+            setting,
+        };
+        let other = net::Setting::Static {
+            addr: [10, 0, 2, 20],
+            prefix: 24,
+            gateway: None,
+            dns: vec![],
+        };
+        for setting in [other, net::Setting::Dhcp, net::Setting::Down] {
+            assert_eq!(
+                apply(&mut h.stack, &mut conf, &set(setting), h.now, failed),
+                Err(UNAVAILABLE)
+            );
+            assert_eq!(conf, before);
+            assert_eq!(h.stack.frame_addrs(), addrs);
+            assert!(!h.stack.is_down());
+            assert_eq!(h.stack.net0_conf(), before.get("net0").unwrap());
+        }
+        // Without a device: the mark comes off only once saved.
+        let mut down = parse("net0 = down dhcp\n").unwrap();
+        assert_eq!(up_without_device(&mut down, failed), Err(UNAVAILABLE));
+        assert!(down.is_down("net0"));
+        let text = up_without_device(&mut down, |_| Ok(())).unwrap().unwrap();
+        assert!(!down.is_down("net0"));
+        assert!(text.contains("net0 = dhcp\n"), "{text}");
+        assert_eq!(parse(&text).unwrap(), down);
+        assert_eq!(
+            up_without_device(&mut down, |_| panic!("nothing to write")),
+            Ok(None)
+        );
+    }
+
+    /// `SetOption`: each option's range is enforced (`INVALID` outside it), an option of
+    /// another kind of socket is `UNSUPPORTED`, and buffer sizes only before the connection.
+    #[test]
+    fn set_option_ranges_are_enforced() {
+        let mut h = H::new();
+        let ask = |h: &mut H, s: Handle, option: Opt, value: u32| {
+            let t = h.send(s, enc(|b| SetOption { option, value }.encode(b)), &[]);
+            h.status(s, t)
+        };
+        let tcp = h.socket(Kind::TcpStream);
+        let min = TCP_BUFFER_MIN as u32;
+        let max = TCP_BUFFER_MAX as u32;
+        for (option, bad, good) in [
+            (Opt::NoDelay, 2, 1),
+            (Opt::KeepAliveS, 7201, 7200),
+            (Opt::Ttl, 0, 1),
+            (Opt::Ttl, 256, 255),
+            (Opt::RecvBuffer, min - 1, min),
+            (Opt::RecvBuffer, max + 1, max),
+            (Opt::SendBuffer, min - 1, min),
+            (Opt::SendBuffer, max + 1, max),
+        ] {
+            assert_eq!(ask(&mut h, tcp, option, bad), invalid(), "{option:?} {bad}");
+            assert_eq!(ask(&mut h, tcp, option, good), OK, "{option:?} {good}");
+        }
+        let udp = h.socket(Kind::Udp);
+        let echo = h.socket(Kind::Echo);
+        for option in [
+            Opt::NoDelay,
+            Opt::KeepAliveS,
+            Opt::RecvBuffer,
+            Opt::SendBuffer,
+        ] {
+            assert_eq!(ask(&mut h, udp, option, 1 << 12), UNSUPPORTED, "{option:?}");
+            assert_eq!(
+                ask(&mut h, echo, option, 1 << 12),
+                UNSUPPORTED,
+                "{option:?}"
+            );
+        }
+        assert_eq!(ask(&mut h, udp, Opt::Ttl, 64), OK);
+        assert_eq!(ask(&mut h, echo, Opt::Ttl, 0), invalid());
+        // Once connected, a buffer size is refused (smoltcp's buffers are made).
+        let _l = h.listener(LO, 8080, 4, false);
+        let (c, _rx, _tx, st) = h.connect(LO, 8080, 4096);
+        assert_eq!(st, OK);
+        assert_eq!(ask(&mut h, c, Opt::RecvBuffer, min), invalid());
+        assert_eq!(ask(&mut h, c, Opt::NoDelay, 1), OK);
     }
 }

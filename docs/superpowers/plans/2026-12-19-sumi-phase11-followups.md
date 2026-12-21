@@ -1,7 +1,8 @@
 # Phase 11 networking: follow-ups
 
-Open items from milestone 1 (the `virtio-net` driver) and its reviews. Each names where it
-belongs. Spec: `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design.md`; plan:
+Open items from milestones 1 (the `virtio-net` driver) and 2 (`netd`) and their reviews. Each
+names where it belongs. Spec:
+`docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design.md`; plan:
 `docs/superpowers/plans/2026-12-19-sumi-phase11-networking.md`.
 
 ## Planned work, outside milestone 1
@@ -23,22 +24,25 @@ belongs. Spec: `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design
   2 Task 8: first as "the socket is made by `Socket` on the grant's connection; `Bind` carries
   no handle"; after the owner's 2026-12-20 ruling (`handle_info`, H9) the grant's end travels
   in `Bind`, `netd` recognises it by its peer id and hands it back in the reply (NET4).
-- **`privd`'s wording** still calls a net grant "a connection `netd` serves" (its `main.rs`
-  docs and `grant_net`): true of the channel, but a listen grant is now shown in `Bind`, not
-  spoken on. A doc touch-up for the next `privd` change.
+- **`privd`'s wording** (closed in milestone 2 Task 11): its `main.rs` docs and `grant_net`
+  now say a net grant is the client end of a grant channel whose other end `netd` keeps, a
+  listen grant shown in `Bind` and handed back, a configure grant taking `Configure`.
 - **A handed-back grant whose reply waits.** While a socket's outbox is full the shown grant
   waits with its reply, so the holder is without it until it drains its control channel; a
   socket that closes first has it closed. Acceptable (only the holder's own socket holds it
   back); noted for the guest check.
-- **`devd`'s `stop_wait` on ARM** stays 7 (`arm-boot-services.conf`) until ARM has the card.
+- **`devd`'s `stop_wait` on ARM** is 13 (`arm-boot-services.conf`, since KuraFS 6K-1), as on
+  x86. When ARM gets the card, check that its drivers' 2 s each and 1 more still fit (six
+  drivers today, seven with the network driver: 15 s).
 - **How a person lists every app's sockets** (`net sockets -a`): only `/admin/net` may list
   them, and no grant does. Whether `privd` mediates it (an action like `processes.list` for
   `ps -a`) or something else is open for milestone 3, or an owner ruling (spec §5.4, NET5).
 
 ## Milestone 2 Task 8: noted, not changed
 
-- A failed `/etc/net.conf` save still replies `OK` to the `Configure` and is only logged (the
-  change holds until `netd` restarts), and it can leave `net.conf.new` behind.
+- (Closed in Task 11.) A failed `/etc/net.conf` save used to reply `OK` and leave
+  `net.conf.new` behind; now it changes nothing, is answered `UNAVAILABLE` and leaves no
+  `net.conf.new` (NET5).
 - The save runs synchronously in `netd`'s loop (write, sync, rename); acceptable because only
   an administrator configures, rarely.
 - A malformed or commented `/etc/net.conf` is overwritten on the first `Configure` (`netd`
@@ -70,8 +74,90 @@ belongs. Spec: `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design
   to 106 400, still unmeasured (the owner's `cargo xtask doom-boot` would measure it).
   After the rebase onto main (phase 9.11 K1) the login boot read 107 830 on x86 and 108 146 on
   aarch64, main's own additions to the image: both went to 107 000, the Doom estimate to 106 000.
-- `netcheck` runs in every boot of the login image; only the login boot has the forwards,
-  so the others log `netcheck: FAIL … ` and `netcheck crashed (exited with 1)` by design.
+- `netcheck` runs in every boot of the login image (the Doom boot included); only the login
+  boot has the forwards, so the others log `netcheck: FAIL … ` and `netcheck crashed (exited
+  with 1)` by design. Still so after Task 11 (see below).
+
+## Left by the milestone 2 fix wave (Task 11)
+
+- `/etc/net.conf` on Kura is written only by reading so far: with the fix wave's rule (a
+  `Configure` whose file cannot be saved changes nothing and is answered `UNAVAILABLE`), an
+  unwritable `/etc` or a read-only Kura pool (which boots normally, owner's ruling) refuses
+  every `Configure`, `net up` included. Check it in a guest run with milestone 4's `net`
+  tool, and decide (owner) whether a read-only system should still allow a change that does
+  not last.
+- Milestone 5 (std::net) notes: `Net::open` and `Net::status` take a deadline; a UDP
+  socket's first stored error is sticky (`recv_from` reports it once the inbox is empty).
+- sumi-proto test helpers: the ordinal-uniqueness scan misses decimal and computed
+  ordinals, and `check()` is O(n²) on 65 KB messages (slow in debug); shared by every
+  protocol's tests, left.
+- sumi-net `end_verdict` reads any failed control-channel read as a reset; only
+  `PeerClosed` marks `netd` gone, so a passing error (say `NoMemory`) on a stream's end is
+  reported as `Reset` for that one socket. Documented on the function; revisit with std::net.
+
+Task 11 settled the review minors it could settle in code and docs (NET3 to NET7, C6, C7, H9,
+T10 and V5 say what changed). Left, each with its reason:
+
+**Owner calls:**
+- **Answering pings.** smoltcp is built without `auto-icmp-echo-reply`, so `netd` answers no
+  echo request, not even on 127.0.0.1 (NET8). Turning it on is a feature change; ask before
+  milestone 4's `ping`.
+- **Remembered approvals name no target.** `remember=5m` on `net.listen tcp:8080` grants any
+  protocol and port without a box for 5 minutes, as `devices.restart` does for any driver.
+- **A DHCP renew.** `net dhcp net0` while `net0` is on DHCP changes nothing (no file, no new
+  lease); milestone 4's tools may want it to renew.
+- **Services stranded by a `netd` restart.** A running service's grants die with `netd`, and
+  nothing grants them again until the service restarts (NET4): `init` could re-grant, or the
+  service exits when its grant's peer closes.
+- **Connecting to `net0`'s own address** goes out on the wire instead of being delivered
+  locally; whether `netd` should turn it to `lo` is open.
+- **The desktop terminal's view lacks `/svc/net`.** `appd`'s desktop terminal view
+  (`user-std/appd/src/driver/desktop.rs`) does not keep it, so programs run there have no
+  network.
+- **`handle_info` leaks two small things** (H9's reasoning, Zircon-like): the kernel-wide end
+  id counter shows the system's rate of channel and stream creation, and a `TRANSFER`-only
+  job handle tells the job or app id that `job_info` gates behind `READ`.
+
+**Left for later, with the reason:**
+- Ephemeral ports run in order from one random start; RFC 6056 prefers per-connection
+  randomness. Hardening for later; nothing depends on it.
+- `sweep_accepts` makes three system calls per pending accept per round; bounded by the
+  backlog (at most 32), so only a cost.
+- The `/etc/net.conf` save runs synchronously in `netd`'s loop; only an administrator
+  configures, rarely.
+- A commented or malformed `/etc/net.conf` loses its comments on the first `Configure`:
+  `netd` writes the settings it runs with.
+- A connect to a 127/8 address other than 127.0.0.1 fails only after the 75 s connect
+  timeout instead of at once; only a slow failure, nothing is reached.
+- UDP over `lo` carries at most 16 KiB per datagram (the socket buffer), not the protocol's
+  65 507 bytes; a limit on loopback datagrams' size only.
+- A UDP socket's peer set (at most 64 entries) is not charged to its app's heap share
+  (spec §5.3); bounded per socket, so small.
+- `/etc/net.conf` checks: `net01` and `net00` are accepted as keys but match no interface; a
+  gateway outside the subnet, the subnet's own network or broadcast address, and a /0 prefix
+  are accepted. None opens a way in (NET4 still asks a grant); they only make a setting that
+  does not work.
+- `netd` does not check what kind of object a client hands it as a control channel; it only
+  writes its own replies there and answers only requests, so nothing loops (stated in NET5, a
+  trust assumption rather than a check).
+- `net::MAX_IFACES` is 4 in the status reply; 16 would cost nothing. Raise it, a wire change,
+  before a second card.
+- `privd`'s `net.listen` parser reads `tcp:022` as port 22, where `sumi-config` now refuses
+  a leading zero. Harmless (the same port); align it at the next `privd` change.
+- `netcheck` still runs in every boot of the login image (see above). Cleaner would be a
+  login-boot-only image variant or a boot switch with exit 0 for "not asked"; it needs an
+  image or configuration change.
+- No `doctor` check for device ROMs: another PCI device with a default ROM (another NIC,
+  `virtio-vga`) on the shared QEMU build needs `romfile=` or `rombar=0` too. Only a rule in
+  `xtask/src/net.rs`'s docs today.
+- The x86 login boot is tried again (three tries in all) only when QEMU exited before the
+  guest printed a line (`qemu_never_started`: most likely the `hostfwd` port was taken), and
+  each such try is printed. A failure the guest took part in is reported at once. The check
+  does not read QEMU's own error (its stderr goes straight to the terminal), so a QEMU that
+  fails to start for another reason also costs two more tries before it is reported.
+- `consoles_fit_the_memory` checks `services.conf` against `ROOT_FRAMES` (107 000), while the
+  x86 normal boot has 106 671 frames (V5). Check the normal boot against its own measured
+  number.
 
 ## Minor review findings
 

@@ -4,7 +4,7 @@ See [ARM platform invariants](arm64.md#platform-invariants) for the correspondin
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 20 December 2026** · Phase 11 networking, milestone 1 (the `virtio-net` driver, §18), on its own branch rebased onto main. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 21 December 2026** · Phase 11 networking, milestones 1 and 2 (the `virtio-net` driver and `netd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9), and milestone 2's fix wave (Task 11). Milestone 2's guest check, `netcheck` in the login boot, passed in its guest run (Task 10). Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -104,11 +104,11 @@ A value holds 16 bits of slot and 47 of generation (16 + 47 = 63, asserted at co
 *Checked by:* `largest_handle_value_is_non_negative` (host), `high_generation_values_survive_the_result_path`. **tested**
 
 **H9. `handle_info` needs no right and reveals only what the handle itself is; its ids are never reused, and a channel or stream end's peer id is fixed at creation.**
-`handle_info(h, out)` (phase 11 M2, syscall 82, approved by the owner on 2026-12-20) works on a handle of any kind and writes a `HandleInfo`: the object's kind (a `HANDLE_KIND_*` code, 1 to 22, one per kind of kernel object a table holds), this handle's own rights, the object's id and a peer id. A channel end and a stream end each get an id of their own when the pair is created, two fresh values of one kernel-wide counter that only grows (`new_end_ids`), so no end's id is ever another's, of a channel or of a stream, for the kernel's life; `peer` is the other end's id, recorded in both ends at creation, so it stays the same once the other end has closed, and an end keeps its id when it moves through a message or (a stream end) is duplicated. A stream end's id is its own, not `stream_info`'s stream id, which both ends share. A job's id is its job id (never reused in a boot; for a job made with `JOB_NEW_APP`, or the root, the app id the kernel stamps on its processes' messages); a process's is its pid. Every other kind has id 0 ("no id"), and only channel and stream ends have a peer (else 0). Ids are unique within a kind, not across kinds, so a caller compares the kind too. It asks no right of `h`, not even `WAIT`, so an end narrowed to nothing can still be asked: what it tells is the holder's own rights and which object the handle names, and ids are no secret (the kernel stamps app ids on every message, and a pid is in every stamp). Errors in order: `BadHandle`, `Fault` (the copy to `out`, made with no lock held); never `WrongType`.
+`handle_info(h, out)` (phase 11 M2, syscall 82, approved by the owner on 2026-12-20) works on a handle of any kind and writes a `HandleInfo`: the object's kind (a `HANDLE_KIND_*` code, 1 to 22, one per kind of kernel object a table holds), this handle's own rights, the object's id and a peer id. A channel end and a stream end each get an id of their own when the pair is created, two fresh values of one kernel-wide counter that only grows (`new_end_ids`), so no end's id is ever another's, of a channel or of a stream, for the kernel's life; `peer` is the other end's id, recorded in both ends at creation, so it stays the same once the other end has closed, and an end keeps its id when it moves through a message or (a stream end) is duplicated. A stream end's id is its own, not `stream_info`'s stream id, which both ends share. A job's id is its job id (never reused in a boot; for a job made with `JOB_NEW_APP`, or the root, the app id the kernel stamps on its processes' messages); a process's is its pid. Every other kind has id 0 ("no id"), and only channel and stream ends have a peer (else 0). Ids are unique within a kind, not across kinds, so a caller compares the kind too. It asks no right of `h`, not even `WAIT`, so an end narrowed to nothing can still be asked: what it tells is the holder's own rights and which object the handle names, and ids are no secret (the kernel stamps app ids on every message, and a pid is in every stamp); the id of a job made without `JOB_NEW_APP`, which no stamp carries, becomes readable too, which is harmless: a counter that tells at most how many jobs the system made before it. Errors in order: `BadHandle`, then from the copy to `out` (made with no lock held) `Fault`, or `NoMemory` if `out` lies in a fill-on-touch page that is not there yet and the job has no room for it; never `WrongType`.
 It is for two things: a server can tell that a handle it was handed is the other end of a channel it serves (that handle's `id` equals its own end's `peer`: `netd`'s listen grants carried in a `Bind`), and a supervisor can learn a job's id, and so an app's id, from the job handle before anything runs in it (`init` learns a child's app id before it spawns).
 *Why:* without a kernel answer a server would have to trust a client's word about which channel a handle belongs to, and a supervisor could learn an app's id only from the first message its process sent; asking a right for it would gain nothing, since the answer is the handle's own description; an id that could be reused, or a peer that changed when its end closed, would let a new object pass for an old one.
 *Where:* `handle_info` kernel/src/user/syscalls/handle.rs; `Object::describe` and `new_end_ids` kernel/src/object/mod.rs; `End::id`, `End::peer_id` kernel/src/object/channel.rs; `End::end_id`, `End::peer_id` kernel/src/object/stream.rs; `SYS_HANDLE_INFO`, `HandleInfo` and the `HANDLE_KIND_*` codes crates/sumi-abi/src/lib.rs; `handle_info` user/sumi-sys/src/lib.rs.
-*Checked by:* `channel_end_ids_pair_up`, `stream_end_ids_pair_up`, `handle_info_tells_job_and_app_ids` (a `JOB_NEW_APP` job's id is its app id and its process's stamp app; a job inside it has its own id; a process's id is its pid), `syscall_errors` (`BadHandle` through `dispatch`) (ktests); `stream_rules_hold` (ring 3 `stream_rules` checks 82 to 98: two channels' four ends have distinct non-zero ids, each peer the other's id; an end moved through a message keeps its id; the peer stays once the other end closed; a stream end's id differs from its peer's and from every channel end's, and a duplicate with no rights reports the same id and peer with rights 0; a port and the debug log have no id; `Fault` for a bad pointer; `BadHandle` once closed); `process_info_fields` (ring 3 `procinfo_rules` checks 224 to 227: a process handle's id is the pid, two job handles have distinct ids and `JOB_RIGHTS`, and a job that started no app is not its processes' app); host `handle_info_numbers_are_stable`, `syscall_numbers_are_distinct`. **tested** (in the first guest run, milestone 2 Task 10)
+*Checked by:* `channel_end_ids_pair_up`, `stream_end_ids_pair_up`, `handle_info_tells_job_and_app_ids` (a `JOB_NEW_APP` job's id is its app id and its process's stamp app; a job inside it has its own id; a process's id is its pid), `syscall_errors` (`BadHandle` through `dispatch`) (ktests); `stream_rules_hold` (ring 3 `stream_rules` checks 100 to 119: two channels' four ends have distinct non-zero ids, each peer the other's id in both pairs; an end moved through a message keeps its id; the peer stays once the other end closed; a stream end's id differs from its peer's and from every channel end's, and a duplicate with no rights reports the same id and peer with rights 0; a port and the debug log have no id; `Fault` for a bad pointer; `BadHandle` once closed); `process_info_fields` (ring 3 `procinfo_rules` checks 224 to 232: a process handle's id is the pid, two job handles have distinct ids and `APP_JOB_RIGHTS`, a job made through them with `JOB_NEW_APP` has as id, read before anything ran in it, the app its process is given, and jobs that started no app are not their processes' app); host `handle_info_numbers_are_stable`, `syscall_numbers_are_distinct`. **tested** (in the first guest run, milestone 2 Task 10)
 
 ## 2. Identity
 
@@ -171,16 +171,16 @@ Whichever end wrote it, a queued message is charged to the creator's job until r
 **C6. A stream moves bytes in order, never more than its ring holds, and its reader sees end of input only when every write handle is gone.**
 A stream (the kernel object pipes are built on) has two ends; each direction is a ring of exactly 65 536 bytes (`STREAM_CAPACITY`), each ring a 64 KiB heap block of its own, charged with the rest of the stream to the job that created it until both ends are gone (`NoMemory` at creation if the job has no room; nothing stays charged then). A write puts in as much as fits and returns the count (`ShouldWait` when the ring is full, `PeerClosed` once the reader is gone); a read takes what is there, in the order it was written (`ShouldWait` when empty and the writer lives). Ends carry DUPLICATE: an end dies only when its last handle closes, wherever its duplicates went (another process, a message), and only then does its peer assert `SIG_PEER_CLOSED`; a reader reads everything written before it gets `PeerClosed`. The readers of one ring take turns (a sleeping Mutex), and a round's bytes leave the ring only once their copy to the caller succeeded, so a read that faults loses nothing (the count already delivered, or `Fault`); the writers of one ring take turns the same way, so a write that faults publishes nothing of that round, and one call's bytes are never interleaved with another writer's. Bytes move in rounds of at most 4 KiB through a kernel buffer, the user copy outside the ring's spinning lock (L7), and one call moves at most one ring's worth: what the ring held or had room for when it began (at most 16 rounds, so a turn is always given back soon).
 A pipe narrows its ends at once (spec §11.3): `std`'s `pipe()` (and so `Stdio::piped()`) keeps a duplicate of the read end with `READ | WAIT | DUPLICATE | TRANSFER` and of the write end with `WRITE | WAIT | DUPLICATE | TRANSFER`, and closes the originals, so no end, nor any duplicate a child gets, carries the other direction.
-**One-way streams** (phase 11 M2, a socket's two streams): `stream_create` with `STREAM_ONE_WAY` makes a stream with one direction and one ring, so it charges its creator one 64 KiB ring and not two (`ONE_WAY_HEADROOM`). Its ends' rights are fixed at creation: end 0, the write end, gets `STREAM_WRITE_END_RIGHTS` (`WRITE | WAIT | DUPLICATE | TRANSFER`), end 1, the read end, `STREAM_READ_END_RIGHTS` (`READ | WAIT | DUPLICATE | TRANSFER`), and the direction without a ring refuses even inside the kernel (`AccessDenied` for a read on end 0 or a write on end 1). End 0 asserts `SIG_WRITABLE` while the ring has room and its reader lives, end 1 `SIG_READABLE` while bytes wait; each asserts `SIG_PEER_CLOSED` once the other is gone, and the reader reads everything written before end of input as above. Any other flag bit is `Invalid`.
+**One-way streams** (phase 11 M2, a socket's two streams): `stream_create` with `STREAM_ONE_WAY` makes a stream with one direction and one ring, so it charges its creator one 64 KiB ring and not two (`ONE_WAY_HEADROOM`). Its ends' rights are fixed at creation: end 0, the write end, gets `STREAM_WRITE_END_RIGHTS` (`WRITE | WAIT | DUPLICATE | TRANSFER`), end 1, the read end, `STREAM_READ_END_RIGHTS` (`READ | WAIT | DUPLICATE | TRANSFER`), and the direction without a ring refuses even inside the kernel, whatever the length, before anything else (`AccessDenied` for a read on end 0 or a write on end 1, even of zero bytes; zero bytes in an end's own direction is `Ok(0)`). End 0 asserts `SIG_WRITABLE` while the ring has room and its reader lives, end 1 `SIG_READABLE` while bytes wait; each asserts `SIG_PEER_CLOSED` once the other is gone, and the reader reads everything written before end of input as above. Any other flag bit is `Invalid`.
 *Why:* a pipe whose reader saw end of input while another duplicate of the write end still ran would drop that writer's output; a pipe end that could also go the other way would be a back channel between the programs of a pipeline; an unbounded ring would let a writer exhaust the kernel heap; a read that consumed before its copy faulted would lose bytes (W3's rule for ports, applied to streams).
 *Where:* `create`, `create_one_way`, `End::write_with`, `End::read_with`, `signals`, `Drop for End` kernel/src/object/stream.rs; `stream_create`, `stream_write`, `stream_read` kernel/src/user/syscalls/stream.rs; `pipe` in `third_party/rust-std-sumi/files/std/src/sys/pal/sumi/pipe.rs`.
-*Checked by:* `stream_rules_hold` (ring 3 `stream_rules`: 100 000 bytes in order with the writer waiting for `SIG_WRITABLE`; 70 000 bytes into an empty ring write 65 536, then `ShouldWait`; reading 10 lets exactly 10 in; end of input after the last bytes; `PeerClosed` to a closed reader; an end narrowed to one direction gets `AccessDenied` for the other; `flags` 2 is `Invalid`; a faulting read keeps the bytes; `wait_async` posts after a write; a one-way pair's rights, and each end refusing the other direction), `stream_eof_after_every_writer` (Review Focus 3: the write end duplicated into two `streamwriter` processes; no end of input after the first exits, all 2000 bytes, then end of input; and both writing at once), `stream_charged_to_creator` (kernel bytes rise by at least 2 × 65 536, exactly the pages held, and return to the start), `stream_refused_without_room`, `stream_moves_bytes_in_order` (partial writes and wrap-around), `stream_fault_loses_nothing`, `stream_call_bounded_by_one_ring`, `one_way_stream_charges_one_ring` (at least one ring's bytes, less than two), `one_way_stream_moves_bytes_one_way`, `one_way_eof_when_writer_gone`; `std-rules` `pipe_directions` (a `std::io::pipe()` read end, its clone and a child's piped stdout refuse `stream_write`, the write end, its clone and a child's piped stdin refuse `stream_read`, all with `AccessDenied`; on 1cc8592's `pipe()` the read end wrote 1 byte). **tested**
+*Checked by:* `stream_rules_hold` (ring 3 `stream_rules`: 100 000 bytes in order with the writer waiting for `SIG_WRITABLE`; 70 000 bytes into an empty ring write 65 536, then `ShouldWait`; reading 10 lets exactly 10 in; end of input after the last bytes; `PeerClosed` to a closed reader; an end narrowed to one direction gets `AccessDenied` for the other; `flags` 2 is `Invalid`; a faulting read keeps the bytes; `wait_async` posts after a write; a one-way pair's rights, and each end refusing the other direction), `stream_eof_after_every_writer` (Review Focus 3: the write end duplicated into two `streamwriter` processes; no end of input after the first exits, all 2000 bytes, then end of input; and both writing at once), `stream_charged_to_creator` (kernel bytes rise by at least 2 × 65 536, exactly the pages held, and return to the start), `stream_refused_without_room`, `stream_moves_bytes_in_order` (partial writes and wrap-around), `stream_fault_loses_nothing`, `stream_call_bounded_by_one_ring`, `one_way_stream_charges_one_ring` (at least one ring's bytes, less than two), `one_way_stream_moves_bytes_one_way` (each end refuses the other direction, also for zero bytes), `one_way_eof_when_writer_gone`; `std-rules` `pipe_directions` (a `std::io::pipe()` read end, its clone and a child's piped stdout refuse `stream_write`, the write end, its clone and a child's piped stdin refuse `stream_read`, all with `AccessDenied`; on 1cc8592's `pipe()` the read end wrote 1 byte). **tested**
 
 **C7. `stream_info` reveals only what the handle itself is, and needs no right.**
-`stream_info(h, out)` (phase 11 M2, syscall 81; 80 is main's `process_image`, phase 9.11 K1) writes a `StreamInfo` for the stream end `h`: the stream's id, which end it is (0 or 1), the stream's creation flags (0 or `STREAM_ONE_WAY`) and this handle's own rights, with a reserved field of zero. The id comes from a kernel-wide counter that only grows, so it is never reused for the kernel's life, and both ends of one stream carry the same id. It asks no right of `h`: what it tells is what the holder already has (its own rights) and which stream the end belongs to, which says nothing about the bytes, their writer or their reader; `job_info` asks `READ` because it reveals a job's figures, and `WAIT` is not asked so that an end narrowed to nothing can still be checked. Errors in order: `BadHandle`, `WrongType` (not a stream end), `Fault` (the copy to `out`, made with no lock held). `netd` uses it to check the ends a socket's client hands it: that each is a one-way end of the right kind, and that the two are not of one stream nor already held (milestone 2's `ends::Held`).
-*Why:* a server that is handed stream ends must know what they are before it relays bytes through them; without it a client could hand `netd` both ends of one stream, or an end it already holds, and make it relay bytes in a loop at its own expense. Asking a right for it would gain nothing, since the answer is the handle's own description.
+`stream_info(h, out)` (phase 11 M2, syscall 81; 80 is main's `process_image`, phase 9.11 K1) writes a `StreamInfo` for the stream end `h`: the stream's id, which end it is (0 or 1), the stream's creation flags (0 or `STREAM_ONE_WAY`) and this handle's own rights, with a reserved field of zero. The id comes from a kernel-wide counter that only grows, so it is never reused for the kernel's life, and both ends of one stream carry the same id. It asks no right of `h`: what it tells is what the holder already has (its own rights) and which stream the end belongs to, which says nothing about the bytes, their writer or their reader; `job_info` asks `READ` because it reveals a job's figures, and `WAIT` is not asked so that an end narrowed to nothing can still be checked. Errors in order: `BadHandle`, `WrongType` (not a stream end), then from the copy to `out` (made with no lock held) `Fault`, or `NoMemory` if `out` lies in a fill-on-touch page that is not there yet and the job has no room for it. `netd` uses it to check the ends a socket's client hands it: that each is a one-way end of the right kind, and that the two are not of one stream nor already held (milestone 2's `ends::Held`).
+*Why:* a server that is handed stream ends must know what they are before it relays bytes through them; without it a client could hand `netd` both ends of one stream, or an end it already holds, and make it relay bytes in a loop at its own expense. Asking a right for it would gain nothing, since the answer is the handle's own description. One cost is accepted: the ids come from one kernel-wide counter, so two ids a job sees tell roughly how many streams the whole system made between them, a small signal across jobs and nothing about any stream's bytes or holders.
 *Where:* `stream_info` kernel/src/user/syscalls/stream.rs; `End::id`, `End::side`, `End::flags` and `NEXT_ID` kernel/src/object/stream.rs; `StreamInfo` and `SYS_STREAM_INFO` crates/sumi-abi/src/lib.rs; `stream_info` user/sumi-sys/src/lib.rs.
-*Checked by:* `stream_ids_differ_and_match` (ktest); `stream_rules_hold` (ring 3 `stream_rules` checks 67 to 81: a one-way pair's rights and ids, a two-way stream's other id, a handle duplicated with no rights still answered with rights 0, `WrongType` for a channel, `Fault` for a bad pointer, `BadHandle` once closed); `stream_numbers_are_stable` (the number, the flag and the layout). **tested** (in the first guest run, milestone 2 Task 10)
+*Checked by:* `stream_ids_differ_and_match` (ktest); `stream_rules_hold` (ring 3 `stream_rules` checks 67 to 84: a one-way pair's rights and ids, a two-way stream's other id, a handle duplicated with no rights still answered with rights 0, `WrongType` for a channel, `Fault` for a bad pointer, `BadHandle` once closed); `stream_numbers_are_stable` (the number, the flag and the layout). **tested** (in the first guest run, milestone 2 Task 10)
 
 ## 4. Memory
 
@@ -1463,7 +1463,7 @@ kibi, Sumi's default text editor (phase 7.6), lives in `third_party/kibi/`, upst
 *Checked by:* the `git diff` above, by hand, against `SUMI.md`'s list; xtask host tests `kibi_is_built_like_fude`, `kibi_in_every_image`, `kibi_syntax_files_in_the_image`, `fude_kibi_is_a_fude_boot`, `pause_holds_back_the_next_command`; logind `session_environment_names_the_editor`; the fude-kibi boot (edit and save, a lone Esc, Ctrl+E, a refused save in `/sys`, a standard input that is not the terminal); `every_sys_bin_file_is_pie` covers `/sys/bin/kibi`. kibi's own tests cannot be built offline. **convention** (the pin and the list), **tested** (the reader and the image)
 
 **T10. smoltcp is pinned to one release, vendored byte for byte, and every change to it is written down.**
-`netd`'s TCP/IP stack (phase 11, milestone 2) is smoltcp 0.14.0 (upstream `cbfe05f`), in `third_party/smoltcp/`, copied from the crate as published on crates.io (its sha256 matched against the index) in a commit of its own that holds the release **byte for byte**, every file, its `Cargo.lock` included although the crate's own `.gitignore` hides it: `b1a5c0d`. `.gitattributes` marks the tree `-text`, so git keeps every byte whatever `core.autocrlf` says. Sumi's changes come after, in later commits, each listed with its reason in `third_party/smoltcp/SUMI.md`; there are none today. `netd` takes it as a path dependency with only the features `SUMI.md` names (IPv4, Ethernet, DHCPv4, TCP, UDP, ICMP; `no_std` with `alloc`), so no build can pick the registry's copy; its own registry dependencies (`managed`, `heapless` and through it `hash32`, `bitflags`, `byteorder`, `cfg-if`) come through Cargo and are pinned by `user-std/Cargo.lock` once `netd` depends on it (milestone 2 Task 6). `git diff b1a5c0d -- third_party/smoltcp` shows every change made to it (today only `SUMI.md`), and nothing else. Updating it is a deliberate pair of commits: the new release byte for byte, then the changes again, with the new vendor commit's hash here and in `SUMI.md`.
+`netd`'s TCP/IP stack (phase 11, milestone 2) is smoltcp 0.14.0 (upstream `cbfe05f`), in `third_party/smoltcp/`, copied from the crate as published on crates.io (its sha256 matched against the index) in a commit of its own that holds the release **byte for byte**, every file, its `Cargo.lock` included although the crate's own `.gitignore` hides it: `b1a5c0d`. `.gitattributes` marks the tree `-text`, so git keeps every byte whatever `core.autocrlf` says. Sumi's changes come after, in later commits, each listed with its reason in `third_party/smoltcp/SUMI.md`; there are none today. `netd` takes it as a path dependency with only the features `SUMI.md` names (IPv4, Ethernet, DHCPv4, TCP, UDP, ICMP; `no_std` with `alloc`), so no build can pick the registry's copy; its own registry dependencies (`managed` 0.8.0, `heapless` 0.9.4 and through it `hash32` 0.3.1 and `stable_deref_trait` 1.2.1, `bitflags` 1, `byteorder` 1, `cfg-if` 1) come through Cargo and are pinned by `user-std/Cargo.lock` since `netd` depends on it (milestone 2 Task 6). Cargo locks optional dependencies too, so the lockfile also pins smoltcp's optional `defmt` 1.2.0 and what it would pull in (`defmt-macros`, `defmt-parser`, `thiserror` and `thiserror-impl` 2.0.21; `syn`, `quote` and `proc-macro2` were pinned already for `serde_derive`); no build compiles them, since `netd` enables no feature that needs `defmt`. `git diff b1a5c0d -- third_party/smoltcp` shows every change made to it (today only `SUMI.md`), and nothing else. Updating it is a deliberate pair of commits: the new release byte for byte, then the changes again, with the new vendor commit's hash here and in `SUMI.md`.
 *Why:* the stack parses every frame the network sends, from anyone; a copy whose changes are not listed, or that drifted from its release, cannot be reviewed, updated against upstream's security fixes, or trusted.
 *Where:* `third_party/smoltcp/` and `third_party/smoltcp/SUMI.md`; `.gitattributes`; `user-std/netd/Cargo.toml` (the path dependency and its features, from milestone 2 Task 6) and `user-std/Cargo.lock`.
 *Checked by:* the `git diff` command above, by hand, against `SUMI.md`'s list. **convention**
@@ -2208,18 +2208,25 @@ finish, the pool stays pinned and the driver exits, so `devd`'s DMA
 quarantine turns bus mastering off before the frames go (X9, D2). A pool
 whose pin succeeded but whose pages are too few is unpinned before it is
 closed. The queues are laid out afresh for the next client, so no old
-index or descriptor survives. Without this, the device could write into
-memory `netd` has reused, or the driver could hand one slot to both sides.
+index or descriptor survives. `netd` remembers, for every slot it hands
+over, the txid of the request that handed it; a refused `PostRx` or
+`Transmit` gives back only the slots that request still holds, so a driver
+answering late or out of order never makes `netd` write a slot the driver
+holds. At most 128 unanswered requests are remembered (the oldest is
+forgotten). Without this, the device could write into memory `netd` has
+reused, or the driver could hand one slot to both sides.
 
 *Where* — `Nic` (`Slot`, `post_rx`, `transmit`, `closed`, `attach_pool`)
 in `crates/sumi-netdev/src/lib.rs`, `SplitQueue::reset` in
 `crates/sumi-virtio/src/queue.rs`, `Driver::closed` in
-`user/virtio-net/src/main.rs`.
+`user/virtio-net/src/main.rs`; `NetDevice` (`hand_over`, `still_held`,
+`remember`, `PENDING_MAX`) in `user-std/netd/src/device.rs`.
 *Checked by* — `slot_ownership_is_enforced`,
 `a_slot_is_the_clients_only_once_its_event_is_sent`,
 `client_close_resets_before_unpin`, `failed_reset_keeps_the_pool`,
 `refused_pools_are_released`, `rx_beyond_queue_waits_in_order`,
-`reset_starts_over_as_new`.
+`reset_starts_over_as_new`; `late_refusal_gives_back_only_slots_it_still_holds`,
+`unanswered_requests_are_capped` (netd).
 *Status* — **tested** on the host; the guest check (`netraw`'s reopen and
 restart steps) runs once the owner clears it.
 
@@ -2264,9 +2271,11 @@ address (127/8) is a forged loopback peer and is dropped before smoltcp
 sees it, whatever its protocol, so a peer on the wire never passes as a
 loopback peer a socket has sent to. Services get listen grants only from
 their configuration, through `init`: a `[service]` with `net_listen =
-tcp:N udp:M …` (in one key, at most 8 items, ports 1 to 65535, none
-twice) must be a direct child of `init` (a service below a supervisor is
-refused at that line) with an earlier node publishing `/admin/net`, and
+tcp:N udp:M …` (in one key, at most 8 items, decimal ports 1 to 65535
+with no leading zero, none twice) must be a direct child of `init` (a
+service below a supervisor is refused at that line), with `netd`, an
+earlier direct child of `init`, publishing `/admin/net` (any other
+publisher would be the one `init` asked), and
 `init` alone asks `netd` for those grants, one per item for the child's
 app. The rescue stage takes no `net_listen`. A grant names the child's
 app, its new job's id (its held job's for a `keep_reserve` node), which
@@ -2279,8 +2288,13 @@ waits at most 10 s (`GRANT_WAIT_NS`). A refused grant, a malformed reply,
 a `netd` gone after one reopen of the kept connection, or the bound
 running out closes what was received and fails the start before anything
 runs (logged, then the restart policy), so a listening service never runs
-without its ports. A restart is a new job and app with fresh grants; the
-old grant channels die with the old job's handles. (Until that ruling a
+without its ports. Every start asks again, so a restart gets fresh
+grants: a new job and app, or for a `keep_reserve` node the same app in a
+new instance job; the old grant channels close with the old instance's
+handles. After a send or wait that failed, `init` closes its kept
+`/admin/net` connection, so a late reply never waits on it. If `netd`
+restarts, a running service's grants die with it and nothing grants them
+again until the service restarts (owner's call). (Until that ruling a
 listen grant was a connection that took `Socket`, and `init` read the
 app with `process_info` after the spawn and wrote every grant as one
 message on one start channel, killing the child on failure.) `/admin/net` mints any grant for any app, so it is
@@ -2300,7 +2314,7 @@ and `net_grant` in `user-std/privd/src/lib.rs`, `grant_net` in
 `user-std/privd/src/program.rs`; `TcpListener::bind` and
 `UdpSocket::bind` in `crates/sumi-net/src/socket.rs`; the `net_listen` key,
 `check_net_listen` and `check_keeps` in `crates/sumi-config/src/lib.rs`;
-`grant_requests`, `after_grant` and `net_listen_name` in
+`grant_requests`, `after_grant`, `keep_connection` and `net_listen_name` in
 `crates/sumi-supervise/src/net_listen.rs`; `start_steps` (step 6b) and
 `ask_grants` in `user/sumi-rt/src/supervise.rs`.
 *Checked by* — `bind_needs_a_grant_outside_loopback`,
@@ -2320,11 +2334,14 @@ and `net_grant` in `user-std/privd/src/lib.rs`, `grant_net` in
 (sumi-config); `one_grant_request_per_port_in_order`,
 `a_grant_reply_is_ok_with_one_handle_only`,
 `a_refused_or_absent_grant_fails_the_start`,
-`grant_handles_are_named_in_order` (sumi-supervise). `init`'s calls and
-`netd`'s reading of its server end's id (`serve_grants`) are not
-host-tested.
-*Status* — **tested** on the host; the guest check (milestone 2 Task 10)
-exercises a listen grant.
+`grant_handles_are_named_in_order`, `only_a_reply_keeps_the_connection`
+(sumi-supervise). `init`'s calls and `netd`'s reading of its server end's
+id (`serve_grants`) are not host-tested; the guest check covers them.
+*Status* — **tested** on the host and in the guest, by the login boot's
+`netcheck` (milestone 2 Task 10): a bind on 0.0.0.0 without a grant is
+refused, and a service started with `net_listen = tcp:7070` listens on
+0.0.0.0:7070 with the grant `init` asked for and echoes a host connection
+through `hostfwd`.
 
 **NET5. `netd` decides by the connection a request arrives on, never by uid.**
 `netd` tells apart, by the connection a message comes on: a plain
@@ -2336,8 +2353,10 @@ sockets (`Socket`, charged to the stamp's app; the only place sockets are
 made), asks the status, and lists its own app's sockets (`Sockets`). `/admin/net` mints grants
 (`Grant { action, app }`, counted for the app named, at most 16 per app,
 `BUSY` past that, one freed when its connection closes; a listen grant
-for port 0 or a configure grant for a name that is no frame device's
-interface is `INVALID`), takes `Configure` for any interface, lists every
+for port 0 is `INVALID`, and so is a configure grant for a name that is
+not `net` followed by decimal digits, at most 15 bytes, `lo` included;
+the name is not checked against the interfaces `netd` has, so a grant for
+`net1` is made and its `Configure` is `NOT_FOUND`), takes `Configure` for any interface, lists every
 app's sockets and asks the status. A listen grant is not spoken on but
 shown in a socket's `Bind` (NET4: recognised by `handle_info`, for the
 grant's app only, and handed back in the reply); on the grant channel
@@ -2348,10 +2367,13 @@ configure grant takes `Configure` for its own interface
 send it is `ACCESS_DENIED`. A `Configure` that changes how an interface
 gets its address, or takes it down or brings it up, is written to
 `/etc/net.conf` (a new file renamed over it; the word `down` before the
-setting marks an interface down), so it lasts across restarts: `netd`
-starts an interface marked down with no address, no route and no DHCP. A
-`Configure` that changes nothing (`Dhcp` on DHCP, `Down` when down, `Up`
-when up) writes nothing. A socket's requests are served on its
+setting marks an interface down; a new setting keeps the mark), so it
+lasts across restarts: `netd` starts an interface marked down with no
+address, no route and no DHCP. A `Configure` that changes nothing (`Dhcp`
+on DHCP, `Down` when down, `Up` when up) writes nothing. A `Configure`
+whose `/etc/net.conf` cannot be saved changes nothing and is answered
+`UNAVAILABLE`: an `OK` means the change is in the file (and so lasts
+across restarts). A failed save leaves no `net.conf.new`. A socket's requests are served on its
 control channel alone. Socket limits count by app, as every other service
 counts; no uid is consulted anywhere. `netd` does not check what kind of
 object a client hands it as a socket's control channel (or an open's
@@ -2363,7 +2385,8 @@ replies gets no endless exchange.
 
 *Where* — `Access`, `Conns::open_access`, `Conns::request`,
 `Conns::grant_served` and `Conns::closed` in `user-std/netd/src/conns.rs`;
-`ListenGrants` in `user-std/netd/src/access.rs`; `apply` in `user-std/netd/src/configure.rs`;
+`ListenGrants` in `user-std/netd/src/access.rs`; `apply` and
+`up_without_device` in `user-std/netd/src/configure.rs`;
 `NetConf::text` and `save` in `user-std/netd/src/conf.rs`; `is_request`
 in `user-std/netd/src/serve.rs`; `Table::open`, `Table::rows`,
 `Table::packet` and `Table::request` in `user-std/netd/src/sockets.rs`;
@@ -2375,12 +2398,18 @@ the wiring (`Conn`, `serve_grants`, `Netd::configure`) in
 `grants_are_capped_per_app`, `grant_is_refused_on_plain_connections_and_grants`,
 `configure_applies_and_writes_the_file`, `conf_text_round_trips_and_saves`,
 `net0_marked_down_starts_down`,
+`failed_save_changes_nothing`,
 `plain_connection_as_control_channel_never_loops` (plain and grant
 connections), `connections_joined_never_loop` and
-`replies_read_back_never_loop`; the program's wiring (serving a grant's
-channel, saving the file) by reading.
-*Status* — **tested** on the host for the decisions; the wiring by
-reading until the guest check (milestone 2 Task 10).
+`replies_read_back_never_loop`; in the guest, the login boot's
+`netcheck` (milestone 2 Task 10).
+*Status* — **tested** on the host for the decisions. In the guest,
+`netcheck` covers the program's wiring for a plain connection (sockets
+and the status) and for a listen grant (`serve_grants` reading its
+server end's id, and the grant shown in `Bind`). The rest of the wiring
+is checked only by reading: `Configure` through `/admin/net` or a
+configure grant (`Netd::configure`), saving `/etc/net.conf` on Kura,
+`Sockets`, and `privd`'s two actions.
 
 **NET6. No client can stall `netd` or take more than its app's share.**
 Every per-socket kernel object (the control channel and the two one-way
@@ -2408,25 +2437,30 @@ replaces smoltcp's buffers instead of adding to them: the tail is sized
 to exactly the bytes moved (at most the receive buffer), the smoltcp
 socket is removed at once, freeing its buffers, and the socket's charge
 stays unchanged until the client has read the tail and end of input, or
-closes its read end, so the tail never takes memory beyond the app's
-share. Removing the socket gives up TIME-WAIT: a FIN the peer sends
+closes its read end, so the tail is never held beyond the app's share
+(only during the copy itself are one connection's bytes in both places). Removing the socket gives up TIME-WAIT: a FIN the peer sends
 again then gets an RST. An `Error` event is
 queued before the socket's streams close, so the client always finds it;
 a socket held open because its client does not drain its control channel
 still counts toward its app's share until it closes. Datagrams and echo
 replies the client cannot take now are dropped and counted, never
-queued. A stream already held by a socket is refused (`INVALID`), so one
+queued. A socket's inbox in the client keeps at most 256 datagrams or
+echo replies and 256 KiB of payload (`INBOX_MAX`, `INBOX_BYTES`); later
+ones are dropped. A stream already held by a socket is refused (`INVALID`), so one
 stream cannot be shared by two sockets. `lo`'s frames are run through in
 the same turn they are made, so loopback never waits for an unrelated
 wake. Reopening `/dev/net0` after a driver restart sends the open and
-takes its answer on the port, so it never blocks the loop.
+takes its answer on the port, so it never blocks the loop, and the
+driver's trouble is logged at most 8 lines per 10 s.
 
 *Where* — `Ledger`, `SOCKETS_PER_APP`, `SOCKETS_TOTAL`,
 `BUFFERS_PER_APP` and `BUFFERS_TOTAL` in `user-std/netd/src/limits.rs`,
 `Held` and `check_tcp_ends` in `user-std/netd/src/ends.rs`, `Table` (its
 outbox, `OUTBOX_MAX`, `BACKOFF_NS`) in `user-std/netd/src/sockets.rs`,
 `Conn::pump` and the buffer sizes in `user-std/netd/src/tcp.rs`,
-`LoopDev` and `Stack::poll` in `user-std/netd/src/iface.rs`,
+`LoopDev`, `Stack::poll` and `TROUBLE_LOG_MAX` in
+`user-std/netd/src/iface.rs`, `INBOX_MAX` and `INBOX_BYTES` in
+`crates/sumi-net/src/socket.rs`,
 `Loop::reopen` and `Loop::opened` in `user-std/netd/src/program.rs`.
 *Checked by* — `per_app_limits_hold`, `buffers_have_a_total_cap`,
 `full_rx_stream_closes_the_window`, `error_event_waits_for_room`,
@@ -2435,7 +2469,9 @@ decision's and the table's), `connect_refuses_bad_stream_ends`,
 `closed_pending_accept_is_dropped`, `loopback_does_not_stall`,
 `replies_read_back_never_loop`, `no_route_connect_holds_its_streams`,
 `listen_backlog_zero_is_refused`, `accepted_replies_respect_the_outbox`,
-`peer_fin_then_local_close_keeps_data`, `unread_bytes_outlive_time_wait`.
+`peer_fin_then_local_close_keeps_data`, `unread_bytes_outlive_time_wait`,
+`driver_trouble_is_rate_limited` (netd); `inbox_overflow_drops_by_count`,
+`inbox_keeps_a_byte_budget` (sumi-net).
 *Status* — **tested** on the host; the non-blocking reopen is by reading
 only: milestone 2 Task 10's guest restart step was left out (NET7).
 
@@ -2448,7 +2484,12 @@ until its DMA object's quarantine ends (X9, D2), and the pool is never
 mapped, so closing the handle leaves `netd` nothing of it. It opens the
 node again every 200 ms and lends the next driver a fresh pool (a pool
 answered `BUSY`, the old DMA object not gone yet, is given up for
-another fresh one after 100 ms). The interfaces, their addresses and
+another fresh one after 100 ms). A driver that refuses the handshake or a
+`PostRx` (its slots counted, `rx_refused`) is let go the same way and the
+node opened again after 1 s, the pause doubling with each refusal in a row
+up to 32 s and starting again at 1 s once a driver brought `net0` up; the
+line it logs counts against the driver's trouble limit (8 lines per 10 s).
+The interfaces, their addresses and
 every smoltcp socket stay, so TCP retransmits what was lost in between
 and connections go on. If `netd` itself ends, every socket's control
 channel and streams are peer-closed, which a client reads as a reset
@@ -2460,11 +2501,12 @@ on a machine without a card it starts after the keep wait without the
 device and serves `lo` alone.
 
 *Where* — `NetDevice::gone` and `NetDevice::open` in
-`user-std/netd/src/device.rs`, `Stack::driver_gone` in
-`user-std/netd/src/iface.rs`, the reopen in `user-std/netd/src/program.rs`;
+`user-std/netd/src/device.rs`, `Stack::driver_gone` and
+`Stack::take_refused` in `user-std/netd/src/iface.rs`, the reopen in
+`user-std/netd/src/program.rs`;
 `net_device_optional` in `crates/sumi-config/src/lib.rs`.
 *Checked by* — `driver_restart_takes_a_fresh_pool`,
-`driver_restart_keeps_net0`, `netd_may_keep_net0_optionally`,
+`driver_restart_keeps_net0`, `refused_driver_is_let_go_and_reopened`, `refusals_in_a_row_back_off`, `netd_may_keep_net0_optionally`,
 `ns_optional_elsewhere_is_still_refused`.
 *Status* — **tested** on the host (the device and the interfaces). In
 the guest, milestone 1's `netraw` (services boot) shows the driver coming
@@ -2540,7 +2582,7 @@ Rules that hold today only by convention, or that no test checks, and known ways
 - N9: `serve::Server`'s stall-and-retry loop: no boot reaches it (follow-ups, "User runtime and protocols").
 - N10: services decide by capability, never by uid or groups. **Convention**, review only.
 - D6: `devd`'s decision of what each kind of connection may do is checked only at ring 3, by `selftest`'s `devices_split` and `grant_once`; no host test goes through every request on every kind.
-- V5: `reserves_fit` sums the shipped reserves against hand copies of the root's pools under QEMU's 512 MiB (107 000 frames since phase 11 was rebased onto main after phase 9.11 K1, the login boot at 107 830 on x86; 108 000 since phase 11's network stack, at 108 174; 109 000 since the boot memory goes back, M16; 92 000 before; 56 MiB; at most half and 3/4 of them, final review I1; the number was 93 000 until phase 7.8 Task 11, whose static set took the login boot under it). The frame number is checked from below in the login boot only (`ROOT_FRAMES_FLOOR`; the shipped configuration's own boot has more frames than the login boot, 93 565 against 92 820 at phase 7.8's close and 93 215 against 92 453 at phase 7.6 Task 5a, and is not checked itself). The consoles' kernel-bytes caps (D13: 9M each and 46M for their supervisor since phase 7.6 Task 5a, 7M and 35M before) are caps, not reserves: they take nothing from the root's pools until the consoles' jobs use it, and `reserves_fit` does not count them. The console Doom check enforces `DOOM_ROOT_FRAMES_FLOOR`, 106 000 frames since phase 11 was rebased onto main after phase 9.11 K1 (106 400 from phase 11's network stack, 107 400 from M16, 90 600 before), an unmeasured estimate: the login boot's 107 830 less the Doom files' 1 152 less a 600 margin, rounded down. With Stage 4 and the configured game on the 512 MiB machine, the console Doom test reported 96 792 frames and the graphical Doom test 95 521. An isolated persistent disk booted with 95 521 frames in graphical mode and 96 874 with `--console`. These measurements describe the root job at boot, before session load. `INIT_RESERVE_*` is a margin over a measurement, with no check of `init`'s use at run time. It counts exact reserves and exact caps only: a share (`%`) reserve, a share cap and the default 50% cap are not checked against the pools or against each other (the config check refuses only a reserve above a cap of the same form).
+- V5: `reserves_fit` sums the shipped reserves against hand copies of the root's pools under QEMU's 512 MiB (107 000 frames since phase 11 was rebased onto main after phase 9.11 K1, the login boot at 107 830 on x86; 108 000 since phase 11's network stack, at 108 174; 109 000 since the boot memory goes back, M16; 92 000 before; 56 MiB; at most half and 3/4 of them, final review I1; the number was 93 000 until phase 7.8 Task 11, whose static set took the login boot under it). The frame number is checked from below in the login boot only (`ROOT_FRAMES_FLOOR`); the shipped configuration's own boot is not checked itself. It used to have more frames than the login boot (93 565 against 92 820 at phase 7.8's close, 93 215 against 92 453 at phase 7.6 Task 5a), but no longer: after phase 11 was rebased onto main the x86 normal-configuration boot read 106 671 frames (106 991 before the rebase) against the login boot's 107 830, below `ROOT_FRAMES`' 107 000, so `consoles_fit_the_memory` checks `services.conf` against more frames than its boot has. The consoles' kernel-bytes caps (D13: 9M each and 46M for their supervisor since phase 7.6 Task 5a, 7M and 35M before) are caps, not reserves: they take nothing from the root's pools until the consoles' jobs use it, and `reserves_fit` does not count them. The console Doom check enforces `DOOM_ROOT_FRAMES_FLOOR`, 106 000 frames since phase 11 was rebased onto main after phase 9.11 K1 (106 400 from phase 11's network stack, 107 400 from M16, 90 600 before), an unmeasured estimate: the login boot's 107 830 less the Doom files' 1 152 less a 600 margin, rounded down. With Stage 4 and the configured game on the 512 MiB machine, the console Doom test reported 96 792 frames and the graphical Doom test 95 521. An isolated persistent disk booted with 95 521 frames in graphical mode and 96 874 with `--console`. These measurements describe the root job at boot, before session load. `INIT_RESERVE_*` is a margin over a measurement, with no check of `init`'s use at run time. It counts exact reserves and exact caps only: a share (`%`) reserve, a share cap and the default 50% cap are not checked against the pools or against each other (the config check refuses only a reserve above a cap of the same form).
 - D1: "exactly its device": nothing checks it.
 - D4, D5: the odd-notify refusal and the bring-up order are not tested.
 - M8, P3: pages go back only when a program hands them back, and so far only Fude's two long-lived threads do, for their stacks (phase 7.5b Task 9). A heap never shrinks (`sumi-rt`'s and `std`'s alike): what a deep run took of the shell's heap (about 3 MiB at the depth cap, and 10 to 12 MiB after six runaway chains at once, measured in the fude-start boot) stays charged to the session, though later runs use it again. A shell that never comes back to a prompt (`fude -c`) hands its interpreter's stack back only by ending. A background task that lives long (since phase 7.6 Task 5d only an `&` list Fude cannot carry to a Fude of its own, while a coprocess is open or for text brush cannot write back, P3, and an `&` inside an `&` list's Fude; a plain `prog &` is no task, brush patch 10, and any other `&` list a process) keeps what any task touched of the background thread's stack charged until no task is live on that thread (P3: handing it back under a task that waits deep would let that task's next turn charge its depth again unchecked); a mark for each task, handing back below the deepest live one, would give more back and is not built. The case that the rule closes (a deep background task run again after a hand-back, into a session runaway stages filled meanwhile) is covered in the boot by its cause, the hand-back under a live task, not by the kill itself, which needs two timings to meet. A give-back keeps the address-space lock for its whole range (up to 272 MiB, a kill check every 512 pages, like `map_object`), so the process's other threads that need the lock wait that long. Heaps are left out of 7.5b by the spec (§3 item 8): **design decisions**, not tested.

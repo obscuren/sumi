@@ -4655,8 +4655,8 @@ fn net_round_trips() {
             net::SHUTDOWN,
         ],
         [
-            0x1700, 0x1701, 0x1710, 0x1711, 0x1712, 0x1713, 0x1714, 0x1715, 0x1716, 0x1717,
-            0x1718, 0x1719
+            0x1700, 0x1701, 0x1710, 0x1711, 0x1712, 0x1713, 0x1714, 0x1715, 0x1716, 0x1717, 0x1718,
+            0x1719
         ]
     );
     assert_eq!(
@@ -4684,10 +4684,7 @@ fn net_round_trips() {
         ),
         (4, 15, 3, 32, 32, 65507, 1472, 512)
     );
-    assert_eq!(
-        (net::SHUT_READ, net::SHUT_WRITE, net::SHUT_BOTH),
-        (1, 2, 3)
-    );
+    assert_eq!((net::SHUT_READ, net::SHUT_WRITE, net::SHUT_BOTH), (1, 2, 3));
     assert_eq!(
         (
             Socket::HANDLES,
@@ -4763,9 +4760,22 @@ fn net_round_trips() {
         }
     );
     check_message!(1710, Connect, Connect { addr, port: 80 });
-    check_message!(1711, Bind, Bind { addr: [0; 4], port: u16::MAX });
+    check_message!(
+        1711,
+        Bind,
+        Bind {
+            addr: [0; 4],
+            port: u16::MAX
+        }
+    );
     check_message!(1712, Listen, Listen { backlog: 1 });
-    check_message!(1713, Listen, Listen { backlog: net::MAX_BACKLOG });
+    check_message!(
+        1713,
+        Listen,
+        Listen {
+            backlog: net::MAX_BACKLOG
+        }
+    );
     check_message!(1714, Accept, Accept);
     check_message!(1715, Accepted, Accepted { addr, port: 49152 });
     check_message!(
@@ -4906,7 +4916,14 @@ fn net_round_trips() {
             },
         ),
     ] {
-        check_message!(seed, Grant, Grant { action, app: u64::MAX });
+        check_message!(
+            seed,
+            Grant,
+            Grant {
+                action,
+                app: u64::MAX
+            }
+        );
     }
     for (seed, setting) in [
         (1784, Setting::Dhcp),
@@ -4947,11 +4964,7 @@ fn net_round_trips() {
             app: i as u64,
             kind: [Kind::TcpStream, Kind::TcpListener, Kind::Udp, Kind::Echo][i % 4],
             local: ([127, 0, 0, 1], i as u16),
-            peer: if i % 2 == 0 {
-                None
-            } else {
-                Some((addr, 80))
-            },
+            peer: if i % 2 == 0 { None } else { Some((addr, 80)) },
             state: i as u8,
         })
         .collect();
@@ -5009,8 +5022,8 @@ fn net_grow_blob(enc: &[u8], at: usize, expect: usize) -> Vec<u8> {
 #[test]
 fn net_bounds_are_enforced() {
     use crate::net::{
-        self, Action, Configure, Echo, EchoReply, Error, Grant, Iface, Kind, Listen, Received, SendTo, SetOption, Setting, Shutdown, Socket, SocketList, SocketRow,
-        StatusReply,
+        self, Action, Configure, Echo, EchoReply, Error, Grant, Iface, Kind, Listen, Received,
+        SendTo, SetOption, Setting, Shutdown, Socket, SocketList, SocketRow, StatusReply,
     };
     let mut buf = vec![0u8; MSG_MAX_BYTES];
     let h = HEADER_LEN;
@@ -5307,7 +5320,13 @@ fn net_bounds_are_enforced() {
     );
 
     // A backlog of 1 to 32.
-    for (backlog, ok) in [(0u16, false), (1, true), (32, true), (33, false), (u16::MAX, false)] {
+    for (backlog, ok) in [
+        (0u16, false),
+        (1, true),
+        (32, true),
+        (33, false),
+        (u16::MAX, false),
+    ] {
         assert_eq!(Listen { backlog }.encode(&mut buf).is_ok(), ok, "{backlog}");
         assert_eq!(
             Listen::decode(&net_raw(net::LISTEN, &backlog.to_le_bytes())).is_ok(),
@@ -5317,7 +5336,14 @@ fn net_bounds_are_enforced() {
     }
 
     // Shutdown's `how`: 1, 2 or 3.
-    for (how, ok) in [(0u8, false), (1, true), (2, true), (3, true), (4, false), (255, false)] {
+    for (how, ok) in [
+        (0u8, false),
+        (1, true),
+        (2, true),
+        (3, true),
+        (4, false),
+        (255, false),
+    ] {
         assert_eq!(Shutdown { how }.encode(&mut buf).is_ok(), ok, "{how}");
         assert_eq!(
             Shutdown::decode(&net_raw(net::SHUTDOWN, &[how])).is_ok(),
@@ -5518,8 +5544,7 @@ fn net_ordinals_are_unique() {
                         .take_while(|c| c.is_ascii_hexdigit() || *c == '_')
                         .filter(|c| *c != '_')
                         .collect();
-                    if u64::from_str_radix(&hex, 16).is_ok_and(|v| (0x1700..0x1800).contains(&v))
-                    {
+                    if u64::from_str_radix(&hex, 16).is_ok_and(|v| (0x1700..0x1800).contains(&v)) {
                         found.push(format!("{}: {line}", path.display()));
                     }
                     rest = &rest[i + 2..];
@@ -5533,4 +5558,50 @@ fn net_ordinals_are_unique() {
         &mut found,
     );
     assert!(found.is_empty(), "{found:?}");
+}
+
+/// Fixed bytes, so that a reordering both sides would agree on is still caught: an
+/// interface's counters follow `lease_s` as `rx_frames`, `tx_frames`, `rx_dropped`, and an
+/// echo reply ends with `rtt_us`; every number little-endian.
+#[test]
+fn net_fixed_bytes() {
+    use crate::net::{EchoReply, Iface, StatusReply};
+    let reply = StatusReply {
+        interfaces: vec![Iface {
+            name: "lo".into(),
+            mac: [2, 0, 0, 0, 0, 1],
+            up: true,
+            addr: None,
+            gateway: None,
+            dns: vec![],
+            dhcp: false,
+            lease_s: 0x0a0b_0c0d,
+            rx_frames: 0x11,
+            tx_frames: 0x22,
+            rx_dropped: 0x33,
+        }],
+    };
+    let mut buf = vec![0u8; 512];
+    let n = reply.encode(&mut buf).unwrap();
+    // One interface; "lo"; its MAC; up; no address, gateway or DNS; not DHCP.
+    let mut want = vec![1u8, 2, b'l', b'o', 2, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0];
+    want.extend(0x0a0b_0c0d_u32.to_le_bytes());
+    want.extend(0x11_u64.to_le_bytes());
+    want.extend(0x22_u64.to_le_bytes());
+    want.extend(0x33_u64.to_le_bytes());
+    assert_eq!(&buf[HEADER_LEN..n], &want[..]);
+
+    let echo = EchoReply {
+        addr: [10, 0, 2, 2],
+        id: 0x0102,
+        seq: 0x0304,
+        payload: vec![0xee],
+        rtt_us: 0x0506_0708,
+    };
+    let n = echo.encode(&mut buf).unwrap();
+    let mut want = vec![10u8, 0, 2, 2, 0x02, 0x01, 0x04, 0x03];
+    want.extend(1u32.to_le_bytes());
+    want.push(0xee);
+    want.extend(0x0506_0708_u32.to_le_bytes());
+    assert_eq!(&buf[HEADER_LEN..n], &want[..]);
 }

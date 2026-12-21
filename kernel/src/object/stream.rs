@@ -15,7 +15,8 @@
 //!   much as fits and returns the count (`ShouldWait` when none fits, `PeerClosed` once the
 //!   reader is gone); a read takes what is there, up to the buffer (`ShouldWait` when empty
 //!   and the writer lives, `PeerClosed` when empty and it is gone: end of input, after
-//!   everything it wrote has been read). Zero bytes is `Ok(0)`.
+//!   everything it wrote has been read). Zero bytes is `Ok(0)`, in a direction the end has:
+//!   the missing one is `AccessDenied` whatever the length, checked first.
 //! - **Rounds.** A read or write moves at most [`BOUNCE_BYTES`] (4 KiB) per round through a
 //!   kernel buffer on the caller's stack, so the copy from or to user memory happens with no
 //!   spinning lock held and interrupts on, and the ring's lock is held only to copy one
@@ -36,11 +37,12 @@
 //!   go in together, never interleaved with another writer's.
 //! - **Accounting.** A stream (its shared state, both rings and both ends; a one-way stream's
 //!   one ring, [`ONE_WAY_HEADROOM`]) is charged to the job that created it, whoever writes,
-//!   until both ends are gone and nothing watches it ([`create`], [`STREAM_HEADROOM`]). Nothing is charged after creation (bytes in flight
-//!   live in the rings, already paid for), so the stream keeps no reference to the job: its
-//!   heap pages do (see `heap`'s "Jobs"). Each ring is an allocation of its own of exactly
-//!   [`STREAM_CAPACITY`] bytes, a 64 KiB buddy block (pre-flight ruling F21: inside a larger
-//!   struct it would round up to 128 KiB).
+//!   until both ends are gone and nothing watches it ([`create`], [`STREAM_HEADROOM`]).
+//!   Nothing is charged after creation (bytes in flight live in the rings, already paid
+//!   for), so the stream keeps no reference to the job: its heap pages do (see `heap`'s
+//!   "Jobs"). Each ring is an allocation of its own of exactly [`STREAM_CAPACITY`] bytes, a
+//!   64 KiB buddy block (pre-flight ruling F21: inside a larger struct it would round up to
+//!   128 KiB).
 //! - **Signals.** An end asserts `SIG_READABLE` while its inbound ring holds a byte,
 //!   `SIG_WRITABLE` while its peer is open and the peer's ring has room, and
 //!   `SIG_PEER_CLOSED` once its peer is gone. Every change that can raise a signal wakes the
@@ -236,26 +238,24 @@ pub fn create_one_way(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
 
 /// The two ends of a new stream with these rings and flags, in the caller's charging scope.
 fn make(rings: [Option<Ring>; 2], flags: u32) -> (Arc<End>, Arc<End>) {
-    {
-        let core = Arc::new(Core {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            end_ids: super::new_end_ids(),
-            flags,
-            state: IrqSpinLock::new(State {
-                rings,
-                open: [true, true],
-            }),
-            readers: [Mutex::new(()), Mutex::new(())],
-            writers: [Mutex::new(()), Mutex::new(())],
-            waiters: [WaiterList::new(), WaiterList::new()],
-            observers: [ObserverList::new(), ObserverList::new()],
-        });
-        let a = Arc::new(End {
-            core: core.clone(),
-            side: 0,
-        });
-        (a, Arc::new(End { core, side: 1 }))
-    }
+    let core = Arc::new(Core {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        end_ids: super::new_end_ids(),
+        flags,
+        state: IrqSpinLock::new(State {
+            rings,
+            open: [true, true],
+        }),
+        readers: [Mutex::new(()), Mutex::new(())],
+        writers: [Mutex::new(()), Mutex::new(())],
+        waiters: [WaiterList::new(), WaiterList::new()],
+        observers: [ObserverList::new(), ObserverList::new()],
+    });
+    let a = Arc::new(End {
+        core: core.clone(),
+        side: 0,
+    });
+    (a, Arc::new(End { core, side: 1 }))
 }
 
 /// The signals end `side` asserts, from its stream's state.
@@ -325,14 +325,15 @@ impl End {
         self.core.flags
     }
 
-    /// Whether this end's peer has an inbound ring (this end may write) and this end has one
-    /// (it may read). Fixed at creation.
+    /// Whether this end may write (its peer has an inbound ring) and may read (it has one
+    /// itself), from the creation flags and the side, with no lock: [`create_one_way`] gives
+    /// end 0 no ring, so end 0 only writes and end 1 only reads; [`create`] gives both one.
     fn directions(&self) -> (bool, bool) {
-        let state = self.core.state.lock();
-        (
-            state.rings[self.peer()].is_some(),
-            state.rings[self.side].is_some(),
-        )
+        if self.core.flags & STREAM_ONE_WAY as u32 == 0 {
+            (true, true)
+        } else {
+            (self.side == 0, self.side == 1)
+        }
     }
 
     /// The signals this end asserts now (see the module docs).
@@ -385,20 +386,21 @@ impl End {
     /// (a system call copies from user memory there). Takes this ring's writer turn for the
     /// whole call, so its bytes go in together.
     ///
-    /// `Ok(0)` for `len` 0. Otherwise errors, only when nothing was written: `PeerClosed` if
-    /// the peer is gone; `ShouldWait` if the ring is full; an error from `source` (a fault),
-    /// which publishes nothing of its round. Once some bytes are in, any of these ends the
-    /// call with their count instead.
+    /// `AccessDenied` first, whatever `len`, if this end has no direction to write in (the
+    /// read end of a one-way stream). Then `Ok(0)` for `len` 0. Otherwise errors, only when
+    /// nothing was written: `PeerClosed` if the peer is gone; `ShouldWait` if the ring is
+    /// full; an error from `source` (a fault), which publishes nothing of its round. Once some
+    /// bytes are in, any of these ends the call with their count instead.
     pub fn write_with(
         &self,
         len: usize,
         mut source: impl FnMut(usize, &mut [u8]) -> Result<(), Error>,
     ) -> Result<usize, Error> {
-        if len == 0 {
-            return Ok(0);
-        }
         if !self.directions().0 {
             return Err(Error::AccessDenied);
+        }
+        if len == 0 {
+            return Ok(0);
         }
         let to = self.peer();
         let _turn = self.core.writers[to].lock();
@@ -451,25 +453,28 @@ impl End {
 
     /// Reads up to `len` bytes from this end's ring and returns how many it read: what was
     /// there when the call began, up to `len`, so at most [`ROUNDS_MAX`] rounds, however fast
-    /// a writer adds bytes meanwhile (the next call takes them). `sink(at, bytes)` takes the bytes for offset `at` of what is read,
-    /// one round of at most [`BOUNCE_BYTES`] at a time, with no spinning lock held (a system
-    /// call copies to user memory there); the round leaves the ring only once `sink` took it.
-    /// Takes this ring's reader turn for the whole call.
+    /// a writer adds bytes meanwhile (the next call takes them). `sink(at, bytes)` takes the
+    /// bytes for offset `at` of what is read, one round of at most [`BOUNCE_BYTES`] at a time,
+    /// with no spinning lock held (a system call copies to user memory there); the round
+    /// leaves the ring only once `sink` took it. Takes this ring's reader turn for the whole
+    /// call.
     ///
-    /// `Ok(0)` for `len` 0. Otherwise errors, only when nothing was read: `ShouldWait` if the
-    /// ring is empty and the peer lives; `PeerClosed` if it is empty and the peer is gone (end
-    /// of input); an error from `sink` (a fault), which takes nothing off the ring. Once some
-    /// bytes are read, any of these ends the call with their count instead.
+    /// `AccessDenied` first, whatever `len`, if this end has no direction to read from (the
+    /// write end of a one-way stream). Then `Ok(0)` for `len` 0. Otherwise errors, only when
+    /// nothing was read: `ShouldWait` if the ring is empty and the peer lives; `PeerClosed` if
+    /// it is empty and the peer is gone (end of input); an error from `sink` (a fault), which
+    /// takes nothing off the ring. Once some bytes are read, any of these ends the call with
+    /// their count instead.
     pub fn read_with(
         &self,
         len: usize,
         mut sink: impl FnMut(usize, &[u8]) -> Result<(), Error>,
     ) -> Result<usize, Error> {
-        if len == 0 {
-            return Ok(0);
-        }
         if !self.directions().1 {
             return Err(Error::AccessDenied);
+        }
+        if len == 0 {
+            return Ok(0);
         }
         let from = self.side;
         let _turn = self.core.readers[from].lock();
@@ -924,7 +929,7 @@ mod tests {
 
     ktest!(one_way_stream_moves_bytes_one_way, {
         // End 0 writes, end 1 reads, in order; end 1 is never writable, end 0 never readable,
-        // and each refuses the other direction.
+        // and each refuses the other direction, even for zero bytes.
         let job = job();
         let (w, r) = create_one_way(&job).expect("room for a stream");
         assert_eq!(w.signals(), SIG_WRITABLE);
@@ -936,6 +941,12 @@ mod tests {
         assert_eq!(r.write(&[1]), Err(Error::AccessDenied));
         let mut buf = vec![0u8; STREAM_CAPACITY];
         assert_eq!(w.read(&mut buf), Err(Error::AccessDenied));
+        // Invariant C6: the missing direction is refused even for zero bytes, while the
+        // direction an end has takes zero bytes as `Ok(0)`.
+        assert_eq!(r.write(&[]), Err(Error::AccessDenied));
+        assert_eq!(w.read(&mut []), Err(Error::AccessDenied));
+        assert_eq!(w.write(&[]), Ok(0));
+        assert_eq!(r.read(&mut []), Ok(0));
         assert_eq!(r.read(&mut buf[..10]), Ok(10));
         assert_eq!(buf[..10], bytes[..10]);
         assert_eq!(w.signals(), SIG_WRITABLE);

@@ -555,6 +555,12 @@ impl Privilege {
 
     /// `wanted` was granted to `who` under `rule` at `now_ns`: remembered for that user in
     /// that session (its app), if it is in one.
+    ///
+    /// What is remembered is the action alone, not its target: while a `net.listen tcp:8080`
+    /// is remembered, `net.listen` for any other protocol and port (and `net.configure` for
+    /// any interface once that is remembered) is granted to the session without a box, as
+    /// `devices.restart` is for any driver. Whether a remembered grant should name its target
+    /// is the owner's call.
     pub fn granted(
         &mut self,
         who: &Who,

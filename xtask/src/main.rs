@@ -1119,8 +1119,12 @@ const NETCHECK_HOST_PAYLOAD: &[u8] = b"netcheck: hello from the host\n";
 const NETCHECK_FAIL_ON: &[(&str, &str)] = &[
     ("netcheck", "netcheck: FAIL "),
     ("init", "netcheck crashed"),
-    ("init", "cannot start netcheck"),
+    // "cannot start netcheck" is covered by LOGIN_BOOT_FAIL_ON's ("", "cannot start ").
 ];
+
+/// Also failing the x86 login boot, which has a card: `netcheck` saying there is none (a card
+/// that went undetected), instead of waiting out the timeout. Not on ARM, where it is expected.
+const NETCHECK_X86_FAIL_ON: &[(&str, &str)] = &[("netcheck", "netcheck: no network card")];
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
 /// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost and consoles boots ask for another),
@@ -4162,34 +4166,69 @@ fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
     if image.guest != guest::Guest::X86 {
         return monitored_login_boot(place, image, LOGIN_BOOT, &fail, LOGIN_BOOT_TIMEOUT);
     }
+    let fail = fail_on(&[LOGIN_BOOT_FAIL_ON, NETCHECK_FAIL_ON, NETCHECK_X86_FAIL_ON].concat());
     let echo = net::EchoServer::start()?;
-    let forwards = net::Forwards {
-        host_port: net::free_port()?,
-        echo_port: echo.port(),
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    let host = {
-        let stop = stop.clone();
-        let end = Instant::now() + Duration::from_secs(LOGIN_BOOT_TIMEOUT);
-        std::thread::spawn(move || {
-            net::host_echo(forwards.host_port, NETCHECK_HOST_PAYLOAD, end, &stop)
-        })
-    };
-    let booted = monitored_login_boot_with(
-        place,
-        image,
-        LOGIN_BOOT,
-        &fail,
-        LOGIN_BOOT_TIMEOUT,
-        net::NetProfile::Forwarded(forwards),
-    );
-    stop.store(true, Ordering::Relaxed);
-    let echoed = host
-        .join()
-        .unwrap_or_else(|_| Err("the host's thread panicked".into()));
-    drop(echo);
-    booted?;
-    echoed.map_err(|e| format!("netcheck: no echo through hostfwd: {e}"))
+    // QEMU binds the `hostfwd` port when it starts; another program may take the port in
+    // between ([`net::free_port`]). Only a QEMU that exited before the guest said anything
+    // ([`qemu_never_started`]) is tried again, with another port (three tries in all), and
+    // each such failure is printed; any failure the guest took part in is reported at once.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let forwards = net::Forwards {
+            host_port: net::free_port()?,
+            echo_port: echo.port(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let host = {
+            let stop = stop.clone();
+            let end = Instant::now() + Duration::from_secs(LOGIN_BOOT_TIMEOUT);
+            std::thread::spawn(move || {
+                net::host_echo(forwards.host_port, NETCHECK_HOST_PAYLOAD, end, &stop)
+            })
+        };
+        let booted = monitored_login_boot_with(
+            place,
+            image,
+            LOGIN_BOOT,
+            &fail,
+            LOGIN_BOOT_TIMEOUT,
+            net::NetProfile::Forwarded(forwards),
+        );
+        if booted.is_ok() {
+            // `netcheck` logs its echo line only after the host got the bytes back, but the
+            // boot may end before the host thread has read them: a bounded grace.
+            let grace = Instant::now() + Duration::from_secs(15);
+            while !host.is_finished() && Instant::now() < grace {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        stop.store(true, Ordering::Release);
+        let echoed = host
+            .join()
+            .unwrap_or_else(|_| Err("the host's thread panicked".into()));
+        if let Err(why) = &booted
+            && tries < 3
+            && qemu_never_started(why)
+        {
+            eprintln!(
+                "xtask: login boot: QEMU did not start (try {tries} of 3; the forwarded port \
+                 may have been taken), trying another port: {}",
+                why.lines().next().unwrap_or("")
+            );
+            continue;
+        }
+        booted?;
+        return echoed.map_err(|e| format!("netcheck: no echo through hostfwd: {e}"));
+    }
+}
+
+/// Whether a boot's failure `why` ([`qemu::run_until`]'s text) is QEMU exiting before the
+/// guest printed a line: QEMU could not start (for [`login_boot_check`], most likely its
+/// `hostfwd` port was taken). A failure with any guest line, a matched fail line or a
+/// timeout is the guest's, and is never retried.
+fn qemu_never_started(why: &str) -> bool {
+    why.starts_with("QEMU exited") && why.contains("; the last 0 lines:")
 }
 
 /// Boots the login image (`image`) in `place` as [`login_boot_check`] does, and checks
@@ -11531,7 +11570,7 @@ mod tests {
             log
         };
         let both = [
-            "  2.500  init     second stage: 5 services from /sys/etc/services.conf",
+            "  2.500  init     second stage: 6 services from /sys/etc/services.conf",
             "  2.500  init     boot: restart holding Shift reaches the recovery console",
             "  2.500  init     boot: Shift held",
             "  2.500  init     desktop start requested",
@@ -13801,6 +13840,24 @@ mod tests {
         assert!(addresses_differ(&[("login", "loaded at 0x1000 stack 0x2000")]).is_err());
         assert!(addresses_differ(&[("login", "loaded at 0x1000 stack zz heap 0x3")]).is_err());
         assert!(addresses_differ(&[("login", "nothing")]).is_err());
+    }
+
+    /// The x86 login boot is tried again only when QEMU exited before the guest printed a
+    /// line; a failure the guest took part in, a matched fail line or a timeout never is.
+    #[test]
+    fn only_a_qemu_that_never_started_is_retried() {
+        let never = "QEMU exited with exit status: 1, waiting for step 1 Expect { tag: \"nsd\", \
+                     text: \"namespace up\" }; the last 0 lines:\n";
+        assert!(qemu_never_started(never));
+        assert!(qemu_never_started("QEMU exited, waiting for step 1; the last 0 lines:\n"));
+        // The guest said something: a real early failure, reported at once.
+        let panicked = "QEMU exited with exit status: 3, waiting for step 2; the last 1 lines:\n\
+                        kernel panic";
+        assert!(!qemu_never_started(panicked));
+        assert!(!qemu_never_started(
+            "line matched (\"\", \"cannot start \"): x, waiting for step 3; the last 0 lines:\n"
+        ));
+        assert!(!qemu_never_started("timed out, waiting for step 2; the last 0 lines:\n"));
     }
 
     /// `netcheck`'s steps (phase 11 milestone 2, Task 10) are lines the program logs, in the

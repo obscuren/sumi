@@ -14,6 +14,18 @@
 //! - **Transmitting.** smoltcp gets a transmit token only while a transmit slot is free; the
 //!   frame is written after 12 zero header bytes and sent in a `Transmit` at the next flush.
 //!   The slot is free again when the driver's `Sent` names it, or its `Transmit` is refused.
+//! - **Requests the driver has not answered** are remembered by `txid`, and every slot handed
+//!   over records the `txid` of the request that handed it: a refusal gives back only the slots
+//!   that request still holds, never a slot the driver gave back and was handed again under a
+//!   newer request (NET3, even with a driver that answers late or out of order). At most
+//!   [`PENDING_MAX`] are remembered; past that the oldest is forgotten, so a driver that never
+//!   answers cannot grow `netd`'s heap. A send the connection cannot take now (`ShouldWait`,
+//!   `NoMemory`) is tried again after [`FLUSH_RETRY_NS`] if nothing comes sooner.
+//! - **A refusal that leaves the device stuck** (`GetInfo` or `AttachPool` refused, a `PostRx`
+//!   refused, which a working driver never does: its slots would be lost) puts the device in
+//!   [`Phase::Refused`]; the stack then lets the connection go and `/dev/net0` is opened again
+//!   (`crate::iface::Stack::take_refused`), with a fresh pool. Slots a refused `PostRx` held
+//!   are counted ([`Counters::rx_refused`]).
 //! - **The handshake.** [`NetDevice::open`] sends `GetInfo` and `AttachPool` at once; the
 //!   receive slots are posted once the pool is accepted. A pool answered `BUSY` (the dead
 //!   driver's DMA object is not gone yet, D2) is given up and a fresh one lent after
@@ -54,6 +66,11 @@ pub const MIN_FRAME: usize = 14;
 pub const MAX_FRAME: usize = 1514;
 /// How long after a pool answered `BUSY` a fresh one is lent.
 pub const ATTACH_RETRY_NS: u64 = 100_000_000;
+/// The most requests remembered while the driver has not answered them (module docs): every
+/// slot could be handed over in a request of its own, twice over.
+pub const PENDING_MAX: usize = 2 * SLOTS as usize;
+/// How long a send the driver's connection could not take waits to be tried again.
+pub const FLUSH_RETRY_NS: u64 = 10_000_000;
 
 /// What `netd` does when its first open of `/dev/net0` fails with `status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +122,8 @@ pub enum Phase {
     Attaching,
     /// The pool is attached: frames move.
     Ready,
-    /// The driver refused the handshake; nothing moves until the next [`NetDevice::open`].
+    /// The driver refused the handshake, or a `PostRx`; nothing moves until the next
+    /// [`NetDevice::open`] (module docs).
     Refused,
 }
 
@@ -133,6 +151,8 @@ pub struct Counters {
     /// Frames smoltcp made that were not sent: no free slot, a pool write that failed, or a
     /// refused `Transmit`.
     pub tx_dropped: u64,
+    /// Receive slots a refused `PostRx` held (each ends the connection: module docs).
+    pub rx_refused: u64,
 }
 
 /// `netd`'s side of one frame device (see the module docs).
@@ -151,9 +171,15 @@ pub struct NetDevice {
     /// Filled transmit slots not yet sent in a `Transmit`.
     tx_queued: Vec<Frame>,
     pending: BTreeMap<u32, Pending>,
+    /// The order `pending`'s requests were sent in, oldest first (to forget the oldest).
+    pending_order: VecDeque<u32>,
+    /// The `txid` of the request that last handed each slot to the driver.
+    slot_txid: Vec<u32>,
     next_txid: u32,
     /// When a pool answered `BUSY` is replaced by a fresh one.
     retry_at: Option<u64>,
+    /// When a send the connection could not take is tried again.
+    flush_at: Option<u64>,
     mac: Option<[u8; 6]>,
     link_up: bool,
     counters: Counters,
@@ -178,8 +204,11 @@ impl NetDevice {
             tx_free: Vec::new(),
             tx_queued: Vec::new(),
             pending: BTreeMap::new(),
+            pending_order: VecDeque::new(),
+            slot_txid: vec![0; SLOTS as usize],
             next_txid: 1,
             retry_at: None,
+            flush_at: None,
             mac: None,
             link_up: false,
             counters: Counters::default(),
@@ -209,9 +238,17 @@ impl NetDevice {
         self.conn
     }
 
-    /// When [`NetDevice::tick`] has something to do.
+    /// When [`NetDevice::tick`] (or the next flush) has something to do.
     pub fn poll_at(&self) -> Option<u64> {
-        self.retry_at
+        match (self.retry_at, self.flush_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// How many requests wait for the driver's answer.
+    pub fn pending(&self) -> usize {
+        self.pending.len()
     }
 
     /// Starts on the new connection `conn` to `/dev/net0` (the first, or after a driver
@@ -224,7 +261,7 @@ impl NetDevice {
         self.phase = Phase::Attaching;
         let sent = self
             .send(sys, &GetInfo, Pending::Info, |m, b| m.encode(b))
-            .and_then(|()| self.attach(sys));
+            .and_then(|_| self.attach(sys));
         if let Err(e) = sent {
             self.gone(sys);
             return Err(e);
@@ -249,7 +286,10 @@ impl NetDevice {
         self.tx_free.clear();
         self.tx_queued.clear();
         self.pending.clear();
+        self.pending_order.clear();
+        self.slot_txid.fill(0);
         self.retry_at = None;
+        self.flush_at = None;
     }
 
     /// Lends a fresh pool (closing the one before, which was never attached).
@@ -275,7 +315,7 @@ impl NetDevice {
             });
         match sent {
             Ok(()) => {
-                self.pending.insert(txid, Pending::Attach);
+                self.remember(txid, Pending::Attach);
                 Ok(())
             }
             Err(e) => {
@@ -301,22 +341,44 @@ impl NetDevice {
         t
     }
 
-    /// Sends the request `msg` (no handles) and remembers what it was.
+    /// Remembers the request `txid` until it is answered; past [`PENDING_MAX`] the oldest is
+    /// forgotten (module docs), and its answer, if it ever comes, is a reply to no request.
+    fn remember(&mut self, txid: u32, what: Pending) {
+        while self.pending.len() >= PENDING_MAX {
+            let Some(old) = self.pending_order.pop_front() else {
+                break;
+            };
+            self.pending.remove(&old);
+        }
+        self.pending.insert(txid, what);
+        self.pending_order.push_back(txid);
+    }
+
+    /// The answer to `txid` came: what it asked, if it is still remembered.
+    fn answered(&mut self, txid: u32) -> Option<Pending> {
+        let what = self.pending.remove(&txid)?;
+        if let Some(at) = self.pending_order.iter().position(|&t| t == txid) {
+            self.pending_order.remove(at);
+        }
+        Some(what)
+    }
+
+    /// Sends the request `msg` (no handles) and remembers what it was: its `txid`.
     fn send<M>(
         &mut self,
         sys: &mut impl Sys,
         msg: &M,
         what: Pending,
         encode: impl FnOnce(&M, &mut [u8]) -> Result<usize, Status>,
-    ) -> Result<(), Error> {
+    ) -> Result<u32, Error> {
         let conn = self.conn.ok_or(Error::PeerClosed)?;
         let mut buf = [0u8; MESSAGE_MAX];
         let n = encode(msg, &mut buf).map_err(|_| Error::Invalid)?;
         let txid = self.txid();
         set_txid(&mut buf, txid).map_err(|_| Error::Invalid)?;
         sys.channel_write(conn, &buf[..n], &[])?;
-        self.pending.insert(txid, what);
-        Ok(())
+        self.remember(txid, what);
+        Ok(txid)
     }
 
     /// One message from the driver (its handles are the caller's to close): what changed.
@@ -327,7 +389,7 @@ impl NetDevice {
             return notes;
         };
         if header.txid != 0 {
-            match self.pending.remove(&header.txid) {
+            match self.answered(header.txid) {
                 Some(what) => self.reply(&header, msg, what, now, &mut notes),
                 None => notes.push(Note::Trouble("a reply to no request".into())),
             }
@@ -401,27 +463,37 @@ impl NetDevice {
                 }
             },
             Pending::Rx(slots) if header.status != OK => {
-                // A refusal changed nothing, so the slots are `netd`'s again. They are not
-                // posted again: the driver would refuse them the same way.
-                for s in slots {
-                    if self.owner[s as usize] == Owner::Driver {
-                        self.owner[s as usize] = Owner::Netd;
-                    }
+                // A refusal changed nothing, so the slots this request still holds are
+                // `netd`'s again. They are not posted again (the driver would refuse them the
+                // same way): the device is stuck, and the connection starts over (module docs).
+                for s in self.still_held(&slots, header.txid) {
+                    self.owner[s as usize] = Owner::Netd;
+                    self.counters.rx_refused += 1;
                 }
                 notes.push(refused("PostRx"));
+                self.phase = Phase::Refused;
             }
             Pending::Tx(slots) if header.status != OK => {
-                for s in slots {
-                    if self.owner[s as usize] == Owner::Driver {
-                        self.owner[s as usize] = Owner::Netd;
-                        self.tx_free.push(s);
-                        self.counters.tx_dropped += 1;
-                    }
+                for s in self.still_held(&slots, header.txid) {
+                    self.owner[s as usize] = Owner::Netd;
+                    self.tx_free.push(s);
+                    self.counters.tx_dropped += 1;
                 }
                 notes.push(refused("Transmit"));
             }
             Pending::Rx(_) | Pending::Tx(_) => {}
         }
+    }
+
+    /// The slots of `slots` the driver still holds by the request `txid` (module docs).
+    fn still_held(&self, slots: &[u32], txid: u32) -> Vec<u32> {
+        slots
+            .iter()
+            .copied()
+            .filter(|&s| {
+                self.owner[s as usize] == Owner::Driver && self.slot_txid[s as usize] == txid
+            })
+            .collect()
     }
 
     /// The driver gave back receive slots with frames.
@@ -455,43 +527,51 @@ impl NetDevice {
     }
 
     /// Sends what waits: receive slots to post again, and frames to transmit. What the
-    /// connection cannot take now (`ShouldWait`, `NoMemory`) waits for the next flush.
+    /// connection cannot take now (`ShouldWait`, `NoMemory`) is tried again at the next flush,
+    /// at the latest after [`FLUSH_RETRY_NS`] ([`NetDevice::poll_at`]).
     pub fn flush(&mut self, sys: &mut impl Sys) {
+        self.flush_at = None;
         if self.phase != Phase::Ready {
             return;
         }
+        let mut stalled = false;
         while !self.rx_repost.is_empty() {
             let n = self.rx_repost.len().min(MAX_BATCH);
             let slots: Vec<u32> = self.rx_repost[..n].to_vec();
             let msg = PostRx {
                 slots: slots.clone(),
             };
-            if self
-                .send(sys, &msg, Pending::Rx(slots.clone()), |m, b| m.encode(b))
-                .is_err()
-            {
+            let Ok(txid) = self.send(sys, &msg, Pending::Rx(slots.clone()), |m, b| m.encode(b))
+            else {
+                stalled = true;
                 break;
-            }
-            for &s in &slots {
-                self.owner[s as usize] = Owner::Driver;
-            }
+            };
+            self.hand_over(&slots, txid);
             self.rx_repost.drain(..n);
         }
-        while !self.tx_queued.is_empty() {
+        while !stalled && !self.tx_queued.is_empty() {
             let n = self.tx_queued.len().min(MAX_BATCH);
             let frames: Vec<Frame> = self.tx_queued[..n].to_vec();
             let slots: Vec<u32> = frames.iter().map(|f| f.slot).collect();
             let msg = Transmit { frames };
-            if self
-                .send(sys, &msg, Pending::Tx(slots.clone()), |m, b| m.encode(b))
-                .is_err()
-            {
+            let Ok(txid) = self.send(sys, &msg, Pending::Tx(slots.clone()), |m, b| m.encode(b))
+            else {
+                stalled = true;
                 break;
-            }
-            for &s in &slots {
-                self.owner[s as usize] = Owner::Driver;
-            }
+            };
+            self.hand_over(&slots, txid);
             self.tx_queued.drain(..n);
+        }
+        if stalled {
+            self.flush_at = Some(sys.now().saturating_add(FLUSH_RETRY_NS));
+        }
+    }
+
+    /// `slots` went to the driver in the request `txid`.
+    fn hand_over(&mut self, slots: &[u32], txid: u32) {
+        for &s in slots {
+            self.owner[s as usize] = Owner::Driver;
+            self.slot_txid[s as usize] = txid;
         }
     }
 
@@ -944,7 +1024,7 @@ mod tests {
         assert_eq!(free, (SLOTS - RX_SLOTS) as usize - 1);
     }
 
-    /// A link change is reported once the device is ready, and a refused pool stops it.
+    /// Only `NOT_FOUND` means no card; any other failed first open is tried again.
     #[test]
     fn only_a_missing_node_means_no_device() {
         use super::{FirstOpen, first_open};
@@ -960,6 +1040,103 @@ mod tests {
         }
     }
 
+    /// NET3 with a driver that answers late: a `Transmit` refused after its slot came back
+    /// (`Sent`) and went out again under a newer request gives nothing back, so `netd` never
+    /// writes a slot the driver holds.
+    #[test]
+    fn late_refusal_gives_back_only_slots_it_still_holds() {
+        let mut fake = Fake::default();
+        let mut dev = NetDevice::new();
+        bring_up(&mut dev, &mut fake, CONN, 0);
+        dev.phy(&mut fake).transmit(T0).unwrap().consume(60, |_| ());
+        dev.flush(&mut fake);
+        let (first, _, _) = last(&fake, CONN, netdev::TRANSMIT);
+        let slot = transmitted(&fake, CONN, 0)[0].slot;
+        dev.message(&sent(&[slot]), 0);
+        // The same slot goes out again, under a newer `Transmit`.
+        let mark = fake.sent.len();
+        dev.phy(&mut fake).transmit(T0).unwrap().consume(60, |_| ());
+        dev.flush(&mut fake);
+        assert_eq!(transmitted(&fake, CONN, mark)[0].slot, slot);
+        let before = dev.counters().tx_dropped;
+        dev.message(
+            &status_reply(&first, sumi_proto::from_error(sumi_abi::Error::Invalid)),
+            0,
+        );
+        assert_eq!(dev.counters().tx_dropped, before);
+        let mut free = Vec::new();
+        while let Some(tx) = dev.phy(&mut fake).transmit(T0) {
+            tx.consume(60, |_| ());
+            free.push(dev.tx_queued.last().unwrap().slot);
+        }
+        assert_eq!(free.len(), (SLOTS - RX_SLOTS) as usize - 1);
+        assert!(!free.contains(&slot), "{free:?}");
+    }
+
+    /// A refused `PostRx` (a working driver never refuses one) leaves its slots counted and
+    /// the device `Refused`, for the stack to open the node again; nothing is posted after.
+    #[test]
+    fn refused_post_rx_is_counted_and_refuses_the_device() {
+        let mut fake = Fake::default();
+        let mut dev = NetDevice::new();
+        bring_up(&mut dev, &mut fake, CONN, 0);
+        dev.flush(&mut fake);
+        let (post, _, _) = last(&fake, CONN, netdev::POST_RX);
+        let notes = dev.message(
+            &status_reply(&post, sumi_proto::from_error(sumi_abi::Error::Invalid)),
+            0,
+        );
+        assert!(matches!(notes[..], [Note::Trouble(_)]), "{notes:?}");
+        assert_eq!(dev.phase(), Phase::Refused);
+        assert_eq!(dev.counters().rx_refused, u64::from(RX_SLOTS));
+        let mark = fake.sent.len();
+        dev.flush(&mut fake);
+        assert!(posted(&fake, CONN, mark).is_empty());
+        assert!(dev.phy(&mut fake).transmit(T0).is_none());
+    }
+
+    /// A driver that hands slots back but never answers a request cannot grow what `netd`
+    /// remembers past [`PENDING_MAX`]; the answer to a forgotten request is a reply to none.
+    #[test]
+    fn unanswered_requests_are_capped() {
+        let mut fake = Fake::default();
+        let mut dev = NetDevice::new();
+        bring_up(&mut dev, &mut fake, CONN, 0);
+        dev.flush(&mut fake);
+        let (oldest, _, _) = last(&fake, CONN, netdev::POST_RX);
+        for _ in 0..PENDING_MAX + 8 {
+            // Frames too short: every slot comes back and is posted again at once.
+            let frames: Vec<(u32, u16)> = (0..RX_SLOTS).map(|s| (s, 1)).collect();
+            dev.message(&received(&frames), 0);
+            dev.flush(&mut fake);
+        }
+        assert!(dev.pending() <= PENDING_MAX, "{}", dev.pending());
+        let notes = dev.message(&status_reply(&oldest, OK), 0);
+        assert_eq!(notes, [Note::Trouble("a reply to no request".into())]);
+        assert_eq!(dev.phase(), Phase::Ready);
+    }
+
+    /// A flush the connection cannot take now (`ShouldWait`) is tried again after
+    /// [`FLUSH_RETRY_NS`] at the latest, without waiting for another event.
+    #[test]
+    fn stalled_flush_is_retried() {
+        let mut fake = Fake::default();
+        let mut dev = NetDevice::new();
+        bring_up(&mut dev, &mut fake, CONN, 0);
+        assert_eq!(dev.poll_at(), None);
+        fake.now = 5;
+        fake.channel_refusal
+            .insert(CONN, sumi_abi::Error::ShouldWait);
+        dev.flush(&mut fake);
+        assert!(posted(&fake, CONN, 0).is_empty());
+        assert_eq!(dev.poll_at(), Some(5 + FLUSH_RETRY_NS));
+        fake.channel_refusal.remove(&CONN);
+        dev.flush(&mut fake);
+        assert_eq!(posted(&fake, CONN, 0), (0..RX_SLOTS).collect::<Vec<_>>());
+        assert_eq!(dev.poll_at(), None);
+    }
+
+    /// A link change is reported once the device is ready, and a refused pool stops it.
     #[test]
     fn link_and_refusal() {
         let mut fake = Fake::default();

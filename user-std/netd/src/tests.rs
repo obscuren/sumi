@@ -170,6 +170,12 @@ fn conf_text_round_trips_and_saves() {
     crate::conf::save(&path, &written).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
     assert!(!dir.join("net.conf.new").exists());
+    // A save that fails (here the rename: a directory is in the way) leaves no `.new` file.
+    let blocked = dir.join("blocked.conf");
+    std::fs::create_dir_all(blocked.join("inside")).unwrap();
+    assert!(crate::conf::save(&blocked, &written).is_err());
+    assert!(!dir.join("blocked.conf.new").exists());
+    assert!(blocked.join("inside").is_dir());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -266,6 +272,32 @@ fn udp_peer_set_evicts_the_oldest() {
     assert_eq!(set.len(), 1);
 
     let peer = |i: usize| ([10, 0, (i / 256) as u8, (i % 256) as u8], 1000);
+    // A partly filled set sent to again keeps one entry per peer, and the peers sent to again
+    // become the most recent: filling it then evicts the others first.
+    let mut set = PeerSet::new();
+    for i in 0..10 {
+        let (a, p) = peer(i);
+        set.sent_to(a, p);
+    }
+    for i in 0..5 {
+        let (a, p) = peer(i);
+        set.sent_to(a, p);
+    }
+    assert_eq!(set.len(), 10);
+    for i in 10..PEERS_MAX + 5 {
+        let (a, p) = peer(i);
+        set.sent_to(a, p);
+    }
+    assert_eq!(set.len(), PEERS_MAX);
+    for i in 0..5 {
+        let (a, p) = peer(i);
+        assert!(set.admits(a, p), "peer {i} was sent to again");
+    }
+    for i in 5..10 {
+        let (a, p) = peer(i);
+        assert!(!set.admits(a, p), "peer {i} is the oldest");
+    }
+
     let mut set = PeerSet::new();
     for i in 0..PEERS_MAX {
         let (a, p) = peer(i);

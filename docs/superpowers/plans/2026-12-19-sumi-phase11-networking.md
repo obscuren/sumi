@@ -221,7 +221,7 @@
 ### Task 5: QEMU networking, the `netraw` check, and the services boot
 
 **Files:**
-- Create: `xtask/src/net.rs`, with `pub enum NetProfile { Check, Run }` and `pub fn args(profile: NetProfile) -> [String; 4]`, which returns `["-netdev", "user,id=net0[,restrict=on]", "-device", "virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7"]`.
+- Create: `xtask/src/net.rs`, with `pub enum NetProfile { Check, Run }` and `pub fn args(profile: NetProfile) -> [String; 4]`, which returns `["-netdev", "user,id=net0[,restrict=on]", "-device", "virtio-net-pci,netdev=net0,disable-legacy=on,addr=0x7,romfile="]` (`romfile=` added later, see Global Constraints: no network-boot ROM).
 - Modify: `xtask/src/qemu.rs`. On the x86 branch of `machine_command`, add `net::args(profile)`. `profile` is `Run` for the commands `cargo xtask run` uses, and `Check` for every boot check and for the SDK launch (`xtask/src/sdk/launch.rs:37` through `base_command`: an automated session, so it gets no outgoing access). Thread it as a new parameter beside `allow_reset`. The ARM branch is unchanged (`-nic none` stays).
 - Create: `user/testprogs/src/bin/netraw.rs`
 - Modify:

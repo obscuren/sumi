@@ -32,7 +32,9 @@
 //!    - `net.listen tcp:<port>` / `udp:<port>` ("allow listening on tcp port 8080") and
 //!      `net.configure <iface>` ("change the network settings of net0"), phase 11 spec §5.4:
 //!      `netd`'s `GRANT { action, app }` on `/admin/net`, counted for the requester's app,
-//!      handed over (a connection `netd` serves until it is closed);
+//!      handed over: the client end of a grant channel whose other end `netd` keeps (a listen
+//!      grant is shown in `Bind` on the requester's sockets and handed back; a configure grant
+//!      takes `Configure` for its interface), good until it is closed;
 //!    - `accounts.change <user>` ("set the password of <user>", ruling T5-I2), and since
 //!      phase 7.6 `accounts.add <user>`, `accounts.remove <user>` (or `<user> -r`) and
 //!      `accounts.groups <user> <list>` (spec §5.2): a connection `privd` serves itself

@@ -16,12 +16,14 @@ use sumi_abi::{
 use sumi_proto::dir::{OnOpen, Open};
 use sumi_proto::header::Header;
 use sumi_proto::net::{
-    self, Accepted, Bind, Connect, Connected, ErrKind, Kind, Listen, LocalAddrReply, Received,
-    SendTo, Socket,
+    self, Accepted, Bind, Connect, Connected, ErrKind, Iface, Kind, Listen, LocalAddrReply,
+    Received, SendTo, Socket, StatusReply,
 };
 use sumi_proto::{BUSY, NOT_FOUND, OK, Status, from_error, kind};
 
-use crate::{Kernel, Message, Net, NetError, TcpListener, TcpStream, UdpSocket};
+use crate::{
+    INBOX_BYTES, INBOX_MAX, Kernel, Message, Net, NetError, TcpListener, TcpStream, UdpSocket,
+};
 
 const FOREVER: u64 = u64::MAX;
 const PEER: net::Ipv4 = [10, 0, 2, 2];
@@ -52,12 +54,14 @@ struct Stream {
     open: [bool; 2],
 }
 
-/// What the client wrote: the channel end it wrote on, the bytes and the handles.
+/// What the client wrote: the channel end it wrote on, the bytes, and the handles (moved to
+/// `netd`: their new numbers) with the object end each is.
 #[derive(Clone, Debug)]
 struct Written {
     on: Handle,
     bytes: Vec<u8>,
     handles: Vec<Handle>,
+    objs: Vec<(Obj, usize)>,
 }
 
 impl Written {
@@ -79,6 +83,8 @@ struct World {
     controls: Vec<Handle>,
     /// Kept by the script: the stream ends `netd` got (rx write end, tx read end), per socket.
     ends: Vec<(Handle, Handle)>,
+    /// A channel end whose reads fail with this error (a failure other than `netd` gone).
+    read_error: BTreeMap<u64, Error>,
 }
 
 impl World {
@@ -105,13 +111,24 @@ impl World {
         )
     }
 
-    /// Queues `bytes` and `handles` for the reader of the channel end `h` itself (a reply on
-    /// the end the client wrote on).
+    /// Moves `h` to a new handle number, as a channel message moves a handle between
+    /// processes: the old number is no longer valid (sending or closing it again is caught).
+    fn move_handle(&mut self, h: Handle) -> Result<Handle, Error> {
+        let e = self.handles.remove(&h.0).ok_or(Error::BadHandle)?;
+        Ok(self.handle(e.obj, e.side, e.rights))
+    }
+
+    /// Queues `bytes` and `handles` (moved) for the reader of the channel end `h` itself (a
+    /// reply on the end the client wrote on).
     fn deliver_to(&mut self, h: Handle, bytes: Vec<u8>, handles: Vec<Handle>) {
         let End { obj, side, .. } = self.end(h).unwrap();
         let Obj::Chan(i) = obj else {
             panic!("not a channel")
         };
+        let handles = handles
+            .into_iter()
+            .map(|x| self.move_handle(x).expect("netd holds what it hands back"))
+            .collect();
         self.chans[i].queue[side].push_back(Message { bytes, handles });
     }
 
@@ -223,10 +240,18 @@ impl Kernel for Fake {
             if !w.peer_open(e) {
                 return Err(Error::PeerClosed);
             }
+            // The handles move to `netd`: `written` names them by their new numbers, and the
+            // client's are no longer valid.
+            let moved = handles
+                .iter()
+                .map(|&x| w.move_handle(x))
+                .collect::<Result<Vec<_>, _>>()?;
+            let objs = moved.iter().map(|&x| ident(w, x)).collect();
             let written = Written {
                 on: h,
                 bytes: bytes.to_vec(),
-                handles: handles.to_vec(),
+                handles: moved,
+                objs,
             };
             w.written.push(written.clone());
             Ok(written)
@@ -241,6 +266,9 @@ impl Kernel for Fake {
     fn channel_read(&self, h: Handle) -> Result<Message, Error> {
         self.with(|w| {
             let e = w.end(h)?;
+            if let Some(&err) = w.read_error.get(&h.0) {
+                return Err(err);
+            }
             let Obj::Chan(i) = e.obj else {
                 return Err(Error::WrongType);
             };
@@ -311,9 +339,22 @@ impl Kernel for Fake {
         })
     }
 
+    /// The client closes `h`: a handle it does not hold (closed already, or sent) is a bug.
     fn close(&self, h: Handle) {
-        self.with(|w| w.close(h));
+        self.with(|w| {
+            assert!(
+                w.handles.contains_key(&h.0),
+                "the client closed {h:?}, which it does not hold"
+            );
+            w.close(h);
+        });
     }
+}
+
+/// The object end `h` is (a handle keeps it when it moves).
+fn ident(w: &World, h: Handle) -> (Obj, usize) {
+    let e = w.end(h).expect("a handle held");
+    (e.obj, e.side)
 }
 
 fn ok_reply(w: &mut World, req: &Written) {
@@ -725,6 +766,8 @@ fn bind_hands_over_the_grant() {
     let fake = Fake::new(netd(None));
     let net = fake.net();
     let (g, _keep) = fake.with(|w| w.new_channel());
+    let gid = fake.with(|w| ident(w, g));
+    let held = |grant: Option<Handle>| grant.map(|g| fake.with(|w| ident(w, g)));
     let mut grant = Some(g);
     let _l = TcpListener::bind(&net, [0; 4], 8080, &mut grant, FOREVER).unwrap();
     fake.with(|w| {
@@ -736,9 +779,10 @@ fn bind_hands_over_the_grant() {
                 port: 8080
             }
         );
-        assert_eq!(b.handles, vec![g], "the Bind carries the grant");
+        assert_eq!(b.objs, vec![gid], "the Bind carries the grant");
         assert_ne!(
-            w.written[0].on, g,
+            ident(w, w.written[0].on),
+            gid,
             "the Socket goes on the plain connection"
         );
         assert_eq!(
@@ -746,22 +790,22 @@ fn bind_hands_over_the_grant() {
             Kind::TcpListener
         );
     });
-    assert_eq!(grant, Some(g), "handed back: the caller holds it again");
-    fake.with(|w| assert!(w.end(g).is_ok(), "the grant stays open"));
+    // Handed back: the caller holds it again (under a new number, as a moved handle), open.
+    assert_eq!(held(grant), Some(gid));
     let _u = UdpSocket::bind(&net, [0; 4], 53, &mut grant, FOREVER).unwrap();
     fake.with(|w| {
         let b = binds(w);
         assert_eq!(b.len(), 2);
-        assert_eq!(b[1].handles, vec![g]);
+        assert_eq!(b[1].objs, vec![gid]);
         let sockets: Vec<&Written> = w
             .written
             .iter()
             .filter(|m| m.header().ordinal == net::SOCKET)
             .collect();
         assert_eq!(Socket::decode(&sockets[1].bytes).unwrap().kind, Kind::Udp);
-        assert!(sockets.iter().all(|m| m.on != g));
+        assert!(sockets.iter().all(|m| ident(w, m.on) != gid));
     });
-    assert_eq!(grant, Some(g));
+    assert_eq!(held(grant), Some(gid));
     // Without a grant the `Bind` carries nothing.
     let _p = TcpListener::bind(&net, [127, 0, 0, 1], 8081, &mut None, FOREVER).unwrap();
     fake.with(|w| assert!(binds(w)[2].handles.is_empty()));
@@ -777,18 +821,19 @@ fn refused_bind_hands_the_grant_back() {
     });
     let net = fake.net();
     let (g, _keep) = fake.with(|w| w.new_channel());
+    let gid = fake.with(|w| ident(w, g));
+    let held = |grant: Option<Handle>| grant.map(|g| fake.with(|w| ident(w, g)));
     let mut grant = Some(g);
     assert_eq!(
         TcpListener::bind(&net, [0; 4], 8080, &mut grant, FOREVER).err(),
         Some(NetError::AccessDenied)
     );
-    assert_eq!(grant, Some(g));
-    fake.with(|w| assert!(w.end(g).is_ok()));
+    assert_eq!(held(grant), Some(gid));
     assert_eq!(
         UdpSocket::bind(&net, [0; 4], 53, &mut grant, FOREVER).err(),
         Some(NetError::AccessDenied)
     );
-    assert_eq!(grant, Some(g));
+    assert_eq!(held(grant), Some(gid));
 }
 
 #[test]
@@ -971,4 +1016,197 @@ fn echo_replies_come_back_as_events() {
         (PEER, 7, 1, &b"abc"[..], 250)
     );
     assert_eq!(echo.recv(0).err(), Some(NetError::Deadline));
+}
+
+/// A UDP socket whose `send_to` is answered by `n` datagrams of `size` bytes each, all queued
+/// before the reply.
+fn flooded(n: usize, size: usize) -> (Fake, UdpSocket<Fake>) {
+    let fake = Fake::new(
+        move |w: &mut World, req: &Written| match req.header().ordinal {
+            net::SEND_TO => {
+                let ctl = *w.controls.last().unwrap();
+                for i in 0..n {
+                    let bytes = vec![i as u8; size];
+                    w.send_from(
+                        ctl,
+                        event(|b| {
+                            Received {
+                                addr: PEER,
+                                port: 53,
+                                bytes: bytes.clone(),
+                            }
+                            .encode(b)
+                        }),
+                    );
+                }
+                ok_reply(w, req);
+            }
+            _ => netd(None)(w, req),
+        },
+    );
+    let net = fake.net();
+    let udp = UdpSocket::bind(&net, [0; 4], 0, &mut None, FOREVER).unwrap();
+    (fake, udp)
+}
+
+/// Everything waiting in `udp`'s inbox, without waiting.
+fn drain_inbox(udp: &mut UdpSocket<Fake>) -> Vec<Vec<u8>> {
+    let mut got = Vec::new();
+    while let Ok(d) = udp.recv_from(0) {
+        got.push(d.bytes);
+    }
+    got
+}
+
+/// The inbox keeps at most [`INBOX_MAX`] datagrams: later ones are dropped, the first kept.
+#[test]
+fn inbox_overflow_drops_by_count() {
+    let (_fake, mut udp) = flooded(INBOX_MAX + 20, 1);
+    udp.send_to(PEER, 53, b"q", FOREVER).unwrap();
+    let got = drain_inbox(&mut udp);
+    assert_eq!(got.len(), INBOX_MAX);
+    assert_eq!(got[0], [0u8]);
+    assert_eq!(got[INBOX_MAX - 1], [(INBOX_MAX - 1) as u8]);
+}
+
+/// The inbox also keeps at most [`INBOX_BYTES`] of payload, so a peer sending the largest
+/// datagrams cannot grow the client's heap to `INBOX_MAX` of them; once read, room comes back.
+#[test]
+fn inbox_keeps_a_byte_budget() {
+    let size = 60_000;
+    let (_fake, mut udp) = flooded(10, size);
+    udp.send_to(PEER, 53, b"q", FOREVER).unwrap();
+    let got = drain_inbox(&mut udp);
+    assert_eq!(got.len(), INBOX_BYTES / size);
+    assert!(got.iter().map(Vec::len).sum::<usize>() <= INBOX_BYTES);
+    udp.send_to(PEER, 53, b"q", FOREVER).unwrap();
+    assert_eq!(drain_inbox(&mut udp).len(), INBOX_BYTES / size);
+}
+
+/// A stale reply (another `txid`) that carries a handle has it closed, and the right reply
+/// is still found.
+#[test]
+fn stale_reply_with_handles_closes_them() {
+    let kept = Arc::new(Mutex::new(None));
+    let k2 = kept.clone();
+    let fake = Fake::new(
+        move |w: &mut World, req: &Written| match req.header().ordinal {
+            net::LOCAL_ADDR => {
+                let (give, keep) = w.new_channel();
+                *k2.lock().unwrap() = Some(keep);
+                let mut stale = event(|b| {
+                    LocalAddrReply {
+                        addr: [9, 9, 9, 9],
+                        port: 9,
+                    }
+                    .encode(b)
+                });
+                sumi_proto::header::set_txid(&mut stale, req.header().txid.wrapping_add(7))
+                    .unwrap();
+                w.deliver_to(req.on, stale, vec![give]);
+                let right = event(|b| {
+                    LocalAddrReply {
+                        addr: [127, 0, 0, 1],
+                        port: 7,
+                    }
+                    .encode(b)
+                });
+                body_reply(w, req, right);
+            }
+            _ => netd(None)(w, req),
+        },
+    );
+    let net = fake.net();
+    let mut udp = UdpSocket::bind(&net, [127, 0, 0, 1], 7, &mut None, FOREVER).unwrap();
+    assert_eq!(udp.local_addr(FOREVER), Ok(([127, 0, 0, 1], 7)));
+    let keep = kept.lock().unwrap().unwrap();
+    fake.with(|w| {
+        assert!(
+            !w.peer_open(w.end(keep).unwrap()),
+            "the stale handle is closed"
+        )
+    });
+}
+
+/// An `Accept` whose wait runs out leaves the client nothing: its own three ends are closed,
+/// so `netd`, which still holds the far three, finds them gone and drops the request.
+#[test]
+fn accept_timeout_leaves_no_client_handles() {
+    let fake = Fake::new(|w: &mut World, req: &Written| match req.header().ordinal {
+        net::ACCEPT => w.ends.push((req.handles[0], req.handles[1])),
+        _ => netd(None)(w, req),
+    });
+    let net = fake.net();
+    let mut l = TcpListener::bind(&net, [127, 0, 0, 1], 8080, &mut None, FOREVER).unwrap();
+    l.listen(4, FOREVER).unwrap();
+    let before = fake.with(|w| w.handles.len());
+    assert_eq!(l.accept(0).err(), Some(NetError::Deadline));
+    fake.with(|w| {
+        // `netd` holds the three ends it was handed; the client's three are gone.
+        assert_eq!(w.handles.len(), before + 3);
+        let (control, rx_far) = w.ends[0];
+        assert!(!w.peer_open(w.end(control).unwrap()));
+        assert!(!w.peer_open(w.end(rx_far).unwrap()));
+    });
+}
+
+/// `Net::status` sends `GetStatus` on the plain connection and decodes the reply.
+#[test]
+fn status_is_asked_and_decoded() {
+    let lo = Iface {
+        name: "lo".into(),
+        mac: [2, 0, 0, 0, 0, 1],
+        up: true,
+        addr: Some(([127, 0, 0, 1], 8)),
+        gateway: None,
+        dns: vec![],
+        dhcp: false,
+        lease_s: 0,
+        rx_frames: 1,
+        tx_frames: 2,
+        rx_dropped: 3,
+    };
+    let reply = StatusReply {
+        interfaces: vec![lo],
+    };
+    let r2 = reply.clone();
+    let fake = Fake::new(
+        move |w: &mut World, req: &Written| match req.header().ordinal {
+            net::STATUS => body_reply(w, req, event(|b| r2.encode(b))),
+            _ => ok_reply(w, req),
+        },
+    );
+    let net = fake.net();
+    assert_eq!(net.status(FOREVER), Ok(reply));
+    fake.with(|w| assert_eq!(w.written[0].header().ordinal, net::STATUS));
+}
+
+/// A control channel read that fails for another reason than `netd` gone (`PeerClosed`) is
+/// that error, and does not mark `netd` gone.
+#[test]
+fn only_peer_closed_means_netd_gone() {
+    let fake = Fake::new(netd(None));
+    let net = fake.net();
+    let mut udp = UdpSocket::bind(&net, [0; 4], 0, &mut None, FOREVER).unwrap();
+    let client = fake.with(|w| {
+        let ctl = *w.controls.last().unwrap();
+        let (obj, side) = ident(w, ctl);
+        let client = w
+            .handles
+            .iter()
+            .find(|(_, e)| e.obj == obj && e.side == side ^ 1)
+            .map(|(&n, _)| n)
+            .unwrap();
+        w.read_error.insert(client, Error::NoMemory);
+        client
+    });
+    assert_eq!(udp.recv_from(FOREVER), Err(NetError::NoMemory));
+    assert!(!udp.state().netd_gone());
+    fake.with(|w| {
+        w.read_error.remove(&client);
+        let ctl = *w.controls.last().unwrap();
+        w.close(ctl);
+    });
+    assert_eq!(udp.recv_from(FOREVER), Err(NetError::Reset));
+    assert!(udp.state().netd_gone());
 }

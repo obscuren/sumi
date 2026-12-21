@@ -38,9 +38,14 @@ Its build script (`build.rs`) reads `SMOLTCP_*` environment variables to size a 
 tables (`gen_config.py` made the list); `netd` sets none, so upstream's defaults apply.
 
 Its registry dependencies come through Cargo, as `user-std`'s other crates.io dependencies
-do: `managed 0.8.0`, `heapless 0.9.4` (and through it `hash32 0.3.1`), `bitflags 1`,
-`byteorder 1`, `cfg-if 1`. `user-std/Cargo.lock` pins them once `netd` depends on smoltcp
-(milestone 2 Task 6); until then nothing builds it but a scratch check.
+do: `managed 0.8.0`, `heapless 0.9.4` (and through it `hash32 0.3.1` and
+`stable_deref_trait 1.2.1`), `bitflags 1`, `byteorder 1`, `cfg-if 1`. `user-std/Cargo.lock`
+pins them since `netd` depends on smoltcp (milestone 2 Task 6).
+
+Cargo locks optional dependencies too, so the lockfile also pins smoltcp's optional `defmt
+1.2.0` and what it would pull in: `defmt-macros 1.2.0`, `defmt-parser 1.1.0`, `thiserror` and
+`thiserror-impl 2.0.21` (`syn`, `quote` and `proc-macro2` were pinned already for
+`serde_derive`). No build compiles them: `netd` enables no feature that needs `defmt`.
 
 ## Sumi's changes
 

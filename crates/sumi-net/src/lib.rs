@@ -63,7 +63,9 @@ pub use sumi_proto::net::{EchoReply, ErrKind, Iface, Ipv4, Opt, StatusReply};
 use sumi_proto::net::{GetStatus, Kind, Socket};
 use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, from_error};
 
-pub use socket::{Datagram, Echo, INBOX_MAX, TcpListener, TcpStream, UdpSocket, backlog};
+pub use socket::{
+    Datagram, Echo, INBOX_BYTES, INBOX_MAX, TcpListener, TcpStream, UdpSocket, backlog,
+};
 
 /// The path [`Net::open`] opens through the caller's view.
 pub const PATH: &str = "/svc/net";

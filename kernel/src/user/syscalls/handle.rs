@@ -60,8 +60,10 @@ pub(super) fn wait_one(h: u64, signals: u64, deadline_ns: u64) -> Result<u64, Er
 /// `out`. Returns 0. Any kind of handle, and needs no right: it reveals only what the handle
 /// itself is (invariant H9).
 ///
-/// Order of checks: `h` (`BadHandle`); `out` (`Fault`). The table's lock is held only for the
-/// look-up; the copy runs with no lock held.
+/// Order of checks: `h` (`BadHandle`); `out` (`Fault` if it is not writable user memory;
+/// `NoMemory` if it lies in a page that is filled when touched and the job has no room for
+/// it: `copy_to_user` fills it, having changed nothing else). The table's lock is held only
+/// for the look-up; the copy runs with no lock held.
 pub(super) fn handle_info(h: u64, out: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;

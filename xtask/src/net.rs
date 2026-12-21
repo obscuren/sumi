@@ -62,6 +62,9 @@ fn backend(profile: NetProfile) -> String {
 /// ROM (`romfile=`: Sumi boots from disk, and QEMU refuses to start if the ROM file is missing,
 /// as it is in the shared QEMU build under `third_party-fetched/qemu`). QEMU gives the one card
 /// its default address, 52:54:00:12:34:56.
+///
+/// Any other PCI device added to QEMU's device lists (x86 or ARM) that carries a default ROM
+/// (another NIC, virtio-vga) needs `romfile=` (or `rombar=0`) too, for the same reason.
 pub fn args(profile: NetProfile) -> [String; 4] {
     [
         "-netdev".into(),
@@ -71,13 +74,22 @@ pub fn args(profile: NetProfile) -> [String; 4] {
     ]
 }
 
-/// A port on 127.0.0.1 free now (the system's choice), for `hostfwd`. Another program could
-/// take it before QEMU binds it; QEMU then fails to start and the boot fails, naming it.
+/// A port on 127.0.0.1 free now, for `hostfwd`, from 20000-29999: below the ephemeral ranges
+/// (Linux 32768+, macOS 49152+), so the system's own outgoing connections do not take it
+/// between this check and QEMU's bind. The start is spread by process id and clock; another
+/// program could still take the port, and [`crate::login_boot_check`] then tries again.
 pub fn free_port() -> Result<u16, String> {
-    let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("no free port: {e}"))?;
-    l.local_addr()
-        .map(|a| a.port())
-        .map_err(|e| format!("no free port: {e}"))
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let start = (nanos ^ std::process::id().wrapping_mul(2_654_435_761)) % 10_000;
+    for i in 0..10_000 {
+        let port = 20_000 + ((start + i) % 10_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err("no free port in 20000-29999".into())
 }
 
 /// An echo server on 127.0.0.1 (a port the system chooses): every connection gets back what
@@ -102,7 +114,7 @@ impl EchoServer {
         let stopping = stop.clone();
         let accepting = thread::spawn(move || {
             for conn in listener.incoming() {
-                if stopping.load(Ordering::Relaxed) {
+                if stopping.load(Ordering::Acquire) {
                     return;
                 }
                 if let Ok(c) = conn {
@@ -124,8 +136,8 @@ impl EchoServer {
 
 impl Drop for EchoServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // Wakes the accepting thread, which then sees `stop`.
+        self.stop.store(true, Ordering::Release);
+        // Wakes the blocked `accept`; the thread then sees `stop` and returns.
         let _ = TcpStream::connect(("127.0.0.1", self.port));
         if let Some(t) = self.accepting.take() {
             let _ = t.join();
@@ -170,7 +182,7 @@ const TRY_GAP: Duration = Duration::from_secs(1);
 pub fn host_echo(port: u16, payload: &[u8], end: Instant, stop: &AtomicBool) -> Result<(), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut last = String::from("not tried");
-    while Instant::now() < end && !stop.load(Ordering::Relaxed) {
+    while Instant::now() < end && !stop.load(Ordering::Acquire) {
         match try_echo(addr, payload) {
             Ok(()) => return Ok(()),
             Err(e) => last = e,
@@ -255,9 +267,10 @@ mod tests {
 
     #[test]
     fn free_port_is_bindable() {
+        // The port was free a moment ago; what the test can rely on is its range, not that
+        // nothing takes it before the next bind.
         let port = free_port().unwrap();
-        assert_ne!(port, 0);
-        TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert!((20_000..30_000).contains(&port), "{port}");
     }
 
     /// Two connections at once, each echoed whole until it ends; the server stops on drop.
@@ -321,7 +334,7 @@ mod tests {
             c.read_exact(&mut got).unwrap();
             c.write_all(b"nope").unwrap();
             drop(c);
-            stopper.store(true, Ordering::Relaxed);
+            stopper.store(true, Ordering::Release);
         });
         let end = Instant::now() + Duration::from_secs(30);
         let e = host_echo(port, b"ping", end, &stop).unwrap_err();

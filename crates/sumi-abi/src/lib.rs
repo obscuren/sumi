@@ -1076,7 +1076,8 @@ pub fn system_image(tag: u64) -> Option<&'static str> {
 /// is handed ends can check what they are, and that two ends are not of one stream).
 ///
 /// Errors, in order: `BadHandle`; `WrongType` if `h` is not a stream end; `Fault` if `out` is
-/// not writable user memory.
+/// not writable user memory; `NoMemory` if `out` lies in a page of a fill-on-touch object
+/// ([`SYS_VMO_CREATE_ON_TOUCH`]) that is not there yet and the job has no room for it.
 pub const SYS_STREAM_INFO: u64 = 81;
 /// `handle_info(h, out: *mut HandleInfo)`: writes what the handle `h` is to `out` (phase 11
 /// M2, like Zircon's `ZX_INFO_HANDLE_BASIC`): the kind of object it names (a `HANDLE_KIND_*`
@@ -1084,7 +1085,8 @@ pub const SYS_STREAM_INFO: u64 = 81;
 /// id ([`HandleInfo`]). Returns 0. Works for a handle of any kind, and needs no right: it
 /// reveals nothing but what the handle itself is (an id is no secret: the kernel stamps a
 /// sender's app id, a job id, on every message), so an end narrowed to no rights can still be
-/// asked.
+/// asked. The id of a job made without [`JOB_NEW_APP`], which no message carries, becomes
+/// readable too: harmless, a counter that tells at most how many jobs the system made first.
 ///
 /// The ids are never reused for the kernel's life. A channel end and a stream end each have
 /// an id of their own, from one counter, given when the pair is created; an end's `peer` is the
@@ -1099,7 +1101,9 @@ pub const SYS_STREAM_INFO: u64 = 81;
 /// can learn a job's id, and so the app id the kernel will stamp on its processes' messages,
 /// from the job handle before anything runs in it.
 ///
-/// Errors, in order: `BadHandle`; `Fault` if `out` is not writable user memory.
+/// Errors, in order: `BadHandle`; `Fault` if `out` is not writable user memory; `NoMemory` if
+/// `out` lies in a page of a fill-on-touch object ([`SYS_VMO_CREATE_ON_TOUCH`]) that is not
+/// there yet and the job has no room for it.
 pub const SYS_HANDLE_INFO: u64 = 82;
 /// [`SYS_SYSTEM_POWER`]'s `op`: turn the machine off (ACPI S5).
 pub const POWER_OFF: u64 = 1;

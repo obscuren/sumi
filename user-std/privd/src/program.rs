@@ -592,7 +592,8 @@ impl Shared {
     }
 
     /// `netd`'s grant for `wanted` (`net.listen`, `net.configure`), counted for `who`'s app:
-    /// a connection `netd` serves, handed to the requester as `devd`'s restart grant is.
+    /// the client end of a grant channel whose other end `netd` keeps, handed to the requester
+    /// as `devd`'s restart grant is.
     fn grant_net(&self, who: &Who, wanted: &Wanted) -> Result<Handle, (Status, String)> {
         let grant = net_grant(who, wanted).ok_or((BAD_MESSAGE, "not a net action".into()))?;
         let mut req = encode(|b| grant.encode(b)).map_err(|w| (UNAVAILABLE, w))?;

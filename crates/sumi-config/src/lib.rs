@@ -145,7 +145,8 @@ pub const NET_ADMIN_NODE: &str = "/admin/net";
 /// grants (`net.listen`, `net.configure`).
 pub const NET_ADMIN_HOLDER: &str = "privd";
 /// The most ports one service's `net_listen` lists: each is a grant `netd` counts for the
-/// service's app (at most 16 per app) and a start handle of its own.
+/// service's app (at most 16 per app), passed as a start handle of its own (`net_listen`,
+/// `net_listen:1`, ... `net_listen:7`).
 pub const NET_LISTEN_MAX: usize = 8;
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
 pub const KEEP_MAX: usize = 64;
@@ -544,11 +545,11 @@ pub struct Node {
     pub raw_net: bool,
     /// A service's `net_listen = tcp:N udp:M …` (phase 11 networking spec §5.4, NET4): the
     /// protocols and ports it may listen on outside loopback, in the order written, at most
-    /// [`NET_LISTEN_MAX`], none twice. `init`'s direct children only, with an earlier node
-    /// publishing [`NET_ADMIN_NODE`], never in the rescue stage (see [`Config::check`]): `init`
-    /// asks `netd` for one listen grant per item for the child's app before it spawns it, and
-    /// passes them as the start handles `net_listen`, `net_listen:1`, ... in that order
-    /// (`sumi_supervise::net_listen`).
+    /// [`NET_LISTEN_MAX`], none twice. `init`'s direct children only, with [`NET_HOLDER`], an
+    /// earlier direct child of `init`, publishing [`NET_ADMIN_NODE`], never in the rescue
+    /// stage (see [`Config::check`]): `init` asks `netd` for one listen grant per item for the
+    /// child's app before it spawns it, and passes them as the start handles `net_listen`,
+    /// `net_listen:1`, ... in that order (`sumi_supervise::net_listen`).
     pub net_listen: Vec<(Proto, u16)>,
     /// How long its supervisor waits for it to stop when asked, in seconds (`stop_wait`,
     /// 1..=[`STOP_WAIT_MAX_S`]): [`DEFAULT_STOP_WAIT_S`] for a service or a driver; for a
@@ -956,8 +957,9 @@ fn publish(kind: Kind, value: &str) -> Result<Vec<(String, String)>, String> {
     Ok(pairs)
 }
 
-/// A `net_listen` value: `tcp:N` and `udp:N` items, N a decimal port from 1 to 65535, in
-/// order; at most [`NET_LISTEN_MAX`], and no item twice.
+/// A `net_listen` value: `tcp:N` and `udp:N` items, N a decimal port from 1 to 65535 with no
+/// leading zero (`tcp:022` is refused, not read as 22), in order; at most [`NET_LISTEN_MAX`],
+/// and no item twice. An empty value never comes here (`missing value`).
 fn net_listen(value: &str) -> Result<Vec<(Proto, u16)>, String> {
     let mut items: Vec<(Proto, u16)> = Vec::new();
     for item in value.split_whitespace() {
@@ -968,7 +970,7 @@ fn net_listen(value: &str) -> Result<Vec<(Proto, u16)>, String> {
             "udp" => Proto::Udp,
             _ => return Err(bad()),
         };
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
             return Err(bad());
         }
         let port = port
@@ -1736,8 +1738,9 @@ impl Config {
     ///   (KuraFS 6K-1).
     /// - the same for [`RAW_NET`], [`NET_HOLDER`] and `raw_net` (NET1), checked after the disk;
     /// - no view keeps [`NET_ADMIN_NODE`] or a path inside it but [`NET_ADMIN_HOLDER`]'s, which
-    ///   keeps it exactly (NET4); `net_listen` only for `init`'s direct children, with an
-    ///   earlier node publishing [`NET_ADMIN_NODE`], and never in the rescue stage;
+    ///   keeps it exactly (NET4); `net_listen` only for `init`'s direct children, with
+    ///   [`NET_HOLDER`], an earlier direct child of `init`, publishing [`NET_ADMIN_NODE`], and
+    ///   never in the rescue stage;
     /// - no node publishes at, inside or above [`POWER_NODE`] (`init` binds it), and no view
     ///   keeps it, a path inside it or one above it (`/admin`, `/`) but [`POWER_NODE_HOLDER`]'s,
     ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or
@@ -2265,8 +2268,9 @@ fn check_storage(node: &Node, parent: &Parent<'_>, earlier: &[Node]) -> Result<(
 
 /// A node's `net_listen` (phase 11 milestone 2, decision 5): never in the rescue stage
 /// (`rescue`), which starts no listening service as it opens no service's own storage; only
-/// below `init`, which alone reaches [`NET_ADMIN_NODE`] to ask for the grants; and with an
-/// earlier node that publishes that node.
+/// below `init`, which alone reaches [`NET_ADMIN_NODE`] to ask for the grants; and with
+/// [`NET_HOLDER`], an earlier direct child of `init`, publishing that node (any other
+/// publisher would be the one `init` asked for the grants).
 fn check_net_listen(
     node: &Node,
     parent: &Parent<'_>,
@@ -2289,13 +2293,17 @@ fn check_net_listen(
             format!("net_listen is only for {ROOT}'s direct children"),
         );
     }
-    if !earlier
-        .iter()
-        .any(|n| n.publish.iter().any(|(_, path)| path == NET_ADMIN_NODE))
-    {
+    if !earlier.iter().any(|n| {
+        n.name == NET_HOLDER
+            && n.parent.as_deref() == Some(ROOT)
+            && n.publish.iter().any(|(_, path)| path == NET_ADMIN_NODE)
+    }) {
         return error(
             line,
-            format!("net_listen needs an earlier node that publishes {NET_ADMIN_NODE}"),
+            format!(
+                "net_listen needs {NET_HOLDER}, an earlier child of {ROOT}, publishing \
+                 {NET_ADMIN_NODE}"
+            ),
         );
     }
     Ok(())

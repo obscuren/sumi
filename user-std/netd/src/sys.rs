@@ -2,7 +2,7 @@
 //! module that touches a handle calls [`Sys`], never the kernel. The program implements it over
 //! `sumi_rt`; the host tests use [`Fake`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use sumi_abi::{Error, Handle, HandleInfo, StreamInfo};
 
@@ -86,6 +86,12 @@ pub struct Fake {
     pub watches: Vec<(u64, u32, u64)>,
     /// What each handle is, for [`Sys::handle_info`] (`BadHandle` for one not here, or closed).
     pub handle_infos: HashMap<u64, HandleInfo>,
+    /// Handles `netd` no longer holds: closed, or moved away in a [`Sys::channel_write`]. A
+    /// handle that comes back in a [`Sys::channel_read`] is held again.
+    pub gone: HashSet<u64>,
+    /// Every close of a handle `netd` no longer held (closed twice, or closed after it was
+    /// sent): a bug the tests look for.
+    pub double_closed: Vec<u64>,
 }
 
 impl Sys for Fake {
@@ -127,12 +133,20 @@ impl Sys for Fake {
         if let Some(&e) = self.channel_refusal.get(&h.0) {
             return Err(e);
         }
+        // As the kernel: a handle not held cannot be sent, and one sent is gone.
+        if handles.iter().any(|x| self.gone.contains(&x.0)) {
+            return Err(Error::BadHandle);
+        }
+        self.gone.extend(handles.iter().map(|x| x.0));
         self.sent
             .push((h.0, bytes.to_vec(), handles.iter().map(|h| h.0).collect()));
         Ok(())
     }
 
     fn close(&mut self, h: Handle) {
+        if !self.gone.insert(h.0) {
+            self.double_closed.push(h.0);
+        }
         self.closed.push(h.0);
         self.pools.remove(&h.0);
     }
@@ -177,7 +191,12 @@ impl Sys for Fake {
             return Err(Error::BadHandle);
         }
         match self.inbox.get_mut(&h.0).and_then(|q| q.pop_front()) {
-            Some(m) => Ok(m),
+            Some(m) => {
+                for x in &m.1 {
+                    self.gone.remove(&x.0);
+                }
+                Ok(m)
+            }
             None if self.peer_closed.contains(&h.0) => Err(Error::PeerClosed),
             None => Err(Error::ShouldWait),
         }
@@ -204,5 +223,34 @@ impl Sys for Fake {
 
     fn peer_closed(&mut self, h: Handle) -> bool {
         self.peer_closed.contains(&h.0) || self.closed.contains(&h.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fake catches what the kernel would refuse or what would be a bug: a handle sent is
+    /// no longer the sender's (sending or closing it again is caught), a handle closed twice
+    /// is caught, and one that comes back in a read is held again.
+    #[test]
+    fn fake_moves_sent_handles_and_catches_double_closes() {
+        let mut fake = Fake::default();
+        let (ch, x, y) = (Handle(1), Handle(2), Handle(3));
+        fake.channel_write(ch, b"m", &[x]).unwrap();
+        assert_eq!(fake.channel_write(ch, b"m", &[x]), Err(Error::BadHandle));
+        fake.close(x);
+        assert_eq!(fake.double_closed, [2]);
+        fake.close(y);
+        fake.close(y);
+        assert_eq!(fake.double_closed, [2, 3]);
+        // `x` comes back (handed back in a reply): `netd` holds it again.
+        fake.inbox
+            .entry(ch.0)
+            .or_default()
+            .push_back((b"r".to_vec(), vec![x]));
+        assert_eq!(fake.channel_read(ch).unwrap().1, [x]);
+        fake.channel_write(ch, b"m", &[x]).unwrap();
+        assert_eq!(fake.double_closed, [2, 3]);
     }
 }

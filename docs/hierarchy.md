@@ -28,7 +28,7 @@ The development runner keeps the persistent disk in this checkout's
 | `/boot/applications/Suzuri.app` | immutable system terminal in the graphical broker's private view, reserved for bootstrap alongside installed applications | read-only | boot module | phase 9.9 |
 | `/sys` | the system: sealed, versioned | only the update service | `kurafsd` (Kura volume `sys`, sealed) | 7.7 (image), phase 10 §9 [decided]; served from Kura since stage 4, Task 7 |
 | `/sys/bin`, `/sys/lib`, `/sys/include` | the system's programs, libraries, C headers | (as `/sys`) | (as `/sys`) | 7.7 [decided] |
-| `/sys/services` | the service programs of the second stage (`accountd`, `ramfsd`, `logind`, `privd`), `0755`; not on `PATH` (a service is not a command) | (as `/sys`) | (as `/sys`) | phase 10 stage 4, Task 9 (R94) |
+| `/sys/services` | the service programs of the second stage (`accountd`, `netd`, `ramfsd`, `logind`, `privd`; `netd` since phase 11), `0755`; not on `PATH` (a service is not a command) | (as `/sys`) | (as `/sys`) | phase 10 stage 4, Task 9 (R94) |
 | `/sys/etc/services.conf` | the second stage of the service configuration: the services `init` starts once `kurafsd` serves `/sys` (programs below `/boot` or `/sys`), checked with the first stage, `/boot/etc/services.conf`, as one | (as `/sys`; xtask today) | (as `/sys`) | phase 10 §8.3; stage 4, Task 8 (R93) |
 | `/sys/share/doom` | locally configured game data for `/bin/doom` | (as `/sys`) | (as `/sys`) | T6 |
 | `/sys/fonts`, `/sys/themes`, `/sys/files/actions` | fonts, themes, Files' system-wide actions | (as `/sys`) | (as `/sys`) | desktop design §5, §8.13, §9.9 |
