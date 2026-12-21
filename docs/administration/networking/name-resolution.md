@@ -4,7 +4,8 @@ description: Where dnsd finds an address, how to change its sources and read fai
 audience: administration
 subsystem: networking
 topic: name-resolution
-status: draft
+status: current
+verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
 order: 20
 sources:
   - user-std/dnsd/src/main.rs
@@ -21,8 +22,6 @@ sources:
   - user-std/netd/src/tests.rs
   - crates/sumi-proto/src/dns.rs
   - user/conf/services-system.conf
-  - docs/invariants.md
-  - docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design.md
 ---
 
 # How names are resolved
@@ -138,7 +137,9 @@ and replace any servers a lease offers.
 
 `netd` reads `/etc/net.conf` only when it starts. After saving the file,
 restart the machine with `sudo reboot`. There is no way to restart `netd` alone
-yet.
+yet. A program holding a configure grant can also set the servers with a
+fixed address, but no shipped tool does so yet; see
+[How the network gets its settings](network-settings.md).
 
 `dnsd` notices new servers by itself, because `netd` sends no change notice.
 `dnsd` asks `netd` for the list when it starts and whenever it reconnects. It
@@ -158,6 +159,7 @@ bootlog | grep dnsd
 | Line | Meaning |
 | --- | --- |
 | `netd: net0 lease 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (86400 s)` | DHCP answered. The `dns` part shows the servers `dnsd` will use, the line's servers when it says `dhcp dns`. |
+| `netd: net0 static 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3` | A fixed address applies. The `dns` part shows the servers `dnsd` will use. |
 | `netd: /etc/net.conf line 2: …; net0 uses DHCP` | The file was refused. Fix the named line. |
 | `dnsd: serving /svc/dns` | `dnsd` is up and answering. |
 | `dnsd: netd gone; opening /svc/net again` | `netd` stopped. Lookups that need a server fail until `dnsd: /svc/net open again`. |
@@ -218,5 +220,6 @@ are always a safe state: names come from the DHCP lease's servers only.
 ## Related
 
 - [Resolving names from a program](../../developers/networking/resolving-names.md)
+- [How the network gets its settings](network-settings.md)
 - [How `dnsd` checks replies](../../internals/networking/dnsd.md)
 - [Networking overview](../../subsystems/networking/README.md)

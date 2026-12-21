@@ -26,13 +26,26 @@ and the invariants below, then the milestone plan for the part you touch.
 
 ## Reading paths
 
-These pages exist today. Each is a draft and says what it was checked against.
+Start with the page for your role. Each says which revision it was checked against.
 
-| Reader | Page |
-| --- | --- |
-| Administrator | [How names are resolved](../../administration/networking/name-resolution.md) |
-| Application developer | [Resolving names](../../developers/networking/resolving-names.md) |
-| Systems programmer | [`dnsd`: trusting no reply](../../internals/networking/dnsd.md) |
+<!-- sumi:topics:start -->
+
+- developers · [Using sockets from a program](../../developers/networking/sockets.md) (current)
+- developers · [Resolving names](../../developers/networking/resolving-names.md) (current)
+- administration · [How the network gets its settings](../../administration/networking/network-settings.md) (current)
+- administration · [How names are resolved](../../administration/networking/name-resolution.md) (current)
+- administration · [Decide who may listen on the network](../../administration/networking/listen-grants.md) (current)
+- internals · [virtio-net: frames across a trust boundary](../../internals/networking/virtio-net.md) (current)
+- internals · [netd: a TCP/IP stack as a service](../../internals/networking/netd.md) (current)
+- internals · [dnsd: trusting no reply](../../internals/networking/dnsd.md) (current)
+- contributing · [Change Sumi networking without widening who can reach what](../../contributing/networking/networking-changes.md) (current)
+- engineering · [Run the guest network checks and read their verdict](../../engineering/networking/guest-network-checks.md) (current)
+- reference · [/etc/net.conf](../../reference/networking/net-conf.md) (current)
+- reference · [/etc/hosts](../../reference/networking/hosts-file.md) (current)
+- reference · [The /svc/net protocol](../../reference/networking/net-service-protocol.md) (current)
+- reference · [The /svc/dns protocol](../../reference/networking/dns-service-protocol.md) (current)
+
+<!-- sumi:topics:end -->
 
 ## Contracts and evidence
 

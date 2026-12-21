@@ -1,0 +1,270 @@
+---
+title: Change Sumi networking without widening who can reach what
+description: Trace a networking change to its owner, keep NET1 to NET9 and prove it.
+audience: contributing
+subsystem: networking
+topic: networking-changes
+status: current
+verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+order: 10
+sources:
+  - user/virtio-net/src/main.rs
+  - crates/sumi-netdev/src/
+  - user-std/netd/src/
+  - user-std/dnsd/src/
+  - crates/sumi-net/src/
+  - crates/sumi-proto/src/net.rs
+  - crates/sumi-proto/src/netdev.rs
+  - crates/sumi-proto/src/dns.rs
+  - crates/sumi-proto/src/tests.rs
+  - user-std/privd/src/lib.rs
+  - user-std/privd/src/program.rs
+  - user-std/privd/src/tests.rs
+  - crates/sumi-policy/src/
+  - crates/sumi-config/src/lib.rs
+  - crates/sumi-config/src/tests.rs
+  - crates/sumi-supervise/src/net_listen.rs
+  - user/sumi-rt/src/supervise.rs
+  - user/conf/policy.conf
+  - user/conf/services-system.conf
+  - user/testconf/login-system.conf
+  - user/testconf/policy.conf
+  - user/testprogs/src/bin/netcheck.rs
+  - user/testprogs/src/bin/dnscheck.rs
+  - user/testprogs/src/bin/dnsfake.rs
+  - xtask/src/net.rs
+  - xtask/src/main.rs
+---
+
+# Change Sumi networking without widening who can reach what
+
+Suppose you change how `netd` decides whether a `Bind` outside loopback
+may go ahead. A mistake here does not crash anything. It quietly lets a
+program that holds no listen grant, or holds another app's grant, accept
+connections from the wire. Start from the host test that pins today's
+decision, then follow the decision through every component that carries
+it.
+
+A *listen grant* is a channel that `netd` serves. A `Bind` that shows its
+client end may listen on one protocol and port outside 127/8. A *configure
+grant* lets its holder change one interface's settings. `/admin/net` is the
+node that mints both.
+
+## Reproduce the current decision
+
+From the repository root, with the pinned toolchain and cached
+dependencies, run the test that checks how `netd` recognises a grant.
+
+```sh
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p netd --lib \
+    tests::listen_grant_is_recognised_by_its_peer_and_app -- --exact
+```
+
+Look for exactly one passing test. In the
+[test](../../../user-std/netd/src/tests.rs), `ListenGrants` records a
+served grant whose server end has id 40, for app 7. The client end, with
+peer 40, counts as that grant only on a socket of app 7. The test also
+checks that each of the following counts as no grant:
+
+- the same end on another app's socket;
+- `netd`'s own end;
+- another channel;
+- a stream end with the same peer;
+- an end with no peer;
+- a handle the kernel refused;
+- any end once the grant is gone.
+
+The neighbouring test `bind_needs_a_grant_outside_loopback` checks the
+other half of the rule. Loopback binds are free. A UDP bind on port 0 is a
+client's bind and needs no grant. Every other bind on 0.0.0.0 or on
+`net0`'s address needs a matching grant, so a TCP bind there on port 0 is
+always refused: no grant names port 0.
+
+## Find the owning component
+
+Each part below owns one boundary. Change the part that owns the behavior,
+then check the parts that call it.
+
+- **`virtio-net`** moves frames between the card and `/dev/net0`. Start in
+  the [driver](../../../user/virtio-net/src/main.rs) and
+  [`sumi-netdev`](../../../crates/sumi-netdev/src/lib.rs).
+- **`netd`** owns the stack, sockets, grants and `/etc/net.conf`. Start in
+  [`user-std/netd/src/`](../../../user-std/netd/src/).
+- **`dnsd`** turns names into IPv4 addresses on `/svc/dns`. Start in
+  [`user-std/dnsd/src/`](../../../user-std/dnsd/src/).
+- **`sumi-net`** is the client side of both services. Start in
+  [`crates/sumi-net/src/`](../../../crates/sumi-net/src/).
+- **Wire formats** define messages, bounds and ordinals:
+  [`net.rs`](../../../crates/sumi-proto/src/net.rs),
+  [`netdev.rs`](../../../crates/sumi-proto/src/netdev.rs) and
+  [`dns.rs`](../../../crates/sumi-proto/src/dns.rs).
+- **`privd`** decides `net.listen` and `net.configure`: `net_grant` in
+  [`lib.rs`](../../../user-std/privd/src/lib.rs) and `grant_net` in
+  [`program.rs`](../../../user-std/privd/src/program.rs).
+- **`sumi-policy`** parses policy lines and keeps remembered approvals.
+  Start in [`crates/sumi-policy/src/`](../../../crates/sumi-policy/src/).
+- **`sumi-config`** decides who keeps `/dev/net0` and `/admin/net`, and
+  checks the `net_listen` key, in
+  [`lib.rs`](../../../crates/sumi-config/src/lib.rs).
+- **`init`** asks `netd` for the grants of services with `net_listen`:
+  [`net_listen.rs`](../../../crates/sumi-supervise/src/net_listen.rs) holds
+  the steps and `ask_grants` in
+  [`supervise.rs`](../../../user/sumi-rt/src/supervise.rs) makes the calls.
+- **Shipped configuration** starts the services and sets the policy:
+  [`services-system.conf`](../../../user/conf/services-system.conf) and
+  [`policy.conf`](../../../user/conf/policy.conf). The login test
+  configuration has its own
+  [`login-system.conf`](../../../user/testconf/login-system.conf) and
+  [`policy.conf`](../../../user/testconf/policy.conf).
+
+For the `Bind` example the decision is `may_bind` and `ListenGrants` in
+[`access.rs`](../../../user-std/netd/src/access.rs). `Table::bind` in
+[`sockets.rs`](../../../user-std/netd/src/sockets.rs) applies it.
+`serve_grants` in [`program.rs`](../../../user-std/netd/src/program.rs)
+reads each grant's server-end id with `handle_info` as the grant is served.
+On the client side, `TcpListener::bind` and `UdpSocket::bind` in
+[`socket.rs`](../../../crates/sumi-net/src/socket.rs) hand the grant over
+and take it back from the reply. A grant can reach a program in two ways.
+`privd` asks `netd` for one after the policy and the admin box approve
+`net.listen`. `init` asks for one per `net_listen` item before a service
+starts. Check both paths.
+
+## Keep the contracts
+
+The network invariants are
+[NET1 to NET9](../../invariants.md#18-network-phase-11). Each entry names
+its implementation symbols and the tests that check it. Read the entries
+for the parts you touch before you change them.
+
+- **NET1.** Only `netd`'s view keeps `/dev/net0`.
+- **NET2 and NET3.** The card is untrusted input to its driver, and a
+  frame slot has one owner at a time.
+- **NET4.** Nothing outside the machine reaches a listener without a grant.
+- **NET5.** `netd` decides by the connection a request arrives on, never
+  by uid.
+- **NET6.** No client can stall `netd` or take more than its app's share.
+- **NET7.** A driver restart keeps TCP connections. A `netd` restart
+  resets every socket.
+- **NET8.** No socket carries a raw frame or a raw IP packet.
+- **NET9.** `dnsd` accepts only replies that match its query, and a
+  malformed reply never panics it.
+
+Two invariants outside the network section carry part of the design.
+[H9](../../invariants.md#1-handles-and-rights) makes `handle_info` the
+kernel's answer to which channel a handle belongs to. NET4's grant
+recognition depends on it. [D6](../../invariants.md#11-services-phase-6)
+keeps driver restarts behind `/admin/devices` or a grant from it. That is
+why the guest check restarts `virtio-net` through `privd`'s admin box and
+not from a test program.
+
+Approved decisions, including the owner's rulings R1 to R9, are in the
+[networking design](../../superpowers/specs/2026-12-19-sumi-phase11-networking-design.md).
+Check it before you change an authority rule or a wire format. If your
+change would alter an invariant, raise it for architectural review first,
+as the [documentation rules](../../AGENTS.md) require.
+
+## Add the regression test
+
+Write the failing case first, beside the test that already covers the
+rule. For the `Bind` example, add a row to
+`listen_grant_is_recognised_by_its_peer_and_app` or
+`bind_needs_a_grant_outside_loopback`. Run it red against the old decision
+before you change `access.rs`. Most `netd` and `dnsd` decisions are
+library code that takes a fake device and an explicit time, so a host test can
+reach them without a guest.
+
+Run the host tests of every part you touched. Each of these commands
+exists and passes at this page's revision.
+
+```sh
+# netd, dnsd and privd (separate workspace under user-std/)
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p netd --lib
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p dnsd --lib
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p privd --lib
+
+# client crate, wire formats, driver core, policy, init's grant steps
+cargo test --locked --offline -p sumi-net --lib
+cargo test --locked --offline -p sumi-proto --lib
+cargo test --locked --offline -p sumi-netdev --lib
+cargo test --locked --offline -p sumi-virtio --lib
+cargo test --locked --offline -p sumi-policy --lib
+cargo test --locked --offline -p sumi-supervise --lib
+
+# configuration rules (NET1, NET4's net_listen and /admin/net)
+cargo test --locked --offline -p sumi-config --lib net
+
+# the guest checks' expected lines, pinned against the programs
+cargo test --locked --offline -p xtask --lib -- \
+    netcheck dnscheck net_args_by_profile only_the_login_images_seed
+```
+
+The `sumi-config` filter `net` selects that crate's networking tests,
+nine at this revision. If tests unrelated to networking fail in a crate
+you run whole, run them on the base revision before you blame your change.
+
+A wire format change in `sumi-proto` also needs encode, decode and bounds
+cases. Use `net_round_trips`, `net_bounds_are_enforced`,
+`net_ordinals_are_unique` and the `netdev_*` tests in
+[`tests.rs`](../../../crates/sumi-proto/src/tests.rs). A `dns.rs` change
+also needs that module's own tests.
+
+Do not run `cargo test --workspace`. If another session is using
+`cargo xtask`, run only host tests until it finishes.
+
+## Run the guest checks
+
+Host tests cannot reach `init`'s grant calls, or `netd` reading a real
+grant's server-end id with `handle_info`. They also cannot run a whole
+driver restart under a live TCP connection. NET4, NET5 and NET7 each say
+which parts only the guest covers. Before you run anything, follow the
+[guest network checks](../../engineering/networking/guest-network-checks.md):
+they need the owner's go and the shared QEMU lock.
+
+- **`netraw`** runs in the services boot. It covers NET1's test exception,
+  NET3's reopen and a driver restart under a raw client.
+- **`netcheck`** runs in the login boot. It covers the lease, ping,
+  loopback TCP, the host echo, NET4's refusal and grant, and on x86 NET7's
+  driver restart under a transfer.
+- **`dnsfake` and `dnscheck`** run in the login boot. They cover
+  `localhost`, `/etc/hosts`, an answer, a name error and a dropped
+  wrong-id reply (NET9).
+
+A regression shows up in one of the following ways:
+
+- a line `netcheck: FAIL <step>: <reason>` or `dnscheck: FAIL <step>: <reason>`;
+- `init` logging that `netcheck`, `dnscheck`, `dnsfake` or `dnsd` crashed;
+- an expected line that never arrives before the boot's timeout.
+
+xtask then reports `xtask: login boot failed:` with the matched line or
+the step that timed out. For example, a change that let a grantless bind
+through would end `netcheck` with
+`netcheck: FAIL bind 0.0.0.0:7071: bound without a grant`. A change that
+broke the grant path would end it with a line starting
+`netcheck: FAIL listen 0.0.0.0:7070:`. A `dnsd` that took the forged reply
+would end `dnscheck` with a line starting `dnscheck: FAIL spoofed.test:`,
+because the forged address is 10.0.2.66 and the check expects 10.0.2.78.
+
+If you change a line a guest program prints, update the expected steps in
+[`xtask/src/main.rs`](../../../xtask/src/main.rs) in the same change. The
+xtask tests above compare the two.
+
+## Choose the review tier
+
+Pick the tier from the actual diff, as the
+[repository workflow](../../../AGENTS.md) says.
+
+- **Full.** Anything in `sumi-proto`, `privd`, `sumi-policy`, listen or
+  configure grants, `/admin/net` or who keeps `/dev/net0`. Also `init`'s
+  grant plumbing and service start order. Any merge commit or commit to
+  `main` is Full as well. Most networking changes land here, because the
+  subsystem is a permission boundary.
+- **Standard.** Changes that touch none of those areas, for example a
+  `netd` log line, a refactor inside `dnsd`'s cache that changes no
+  behavior, or a test-only change.
+- **When in doubt, choose Full.** A reviewer who finds the diff belongs in
+  a higher tier blocks it.
+
+Record the commands, the target, the results and anything you skipped. Then
+assess which networking pages your change affects. The
+[subsystem page](../../subsystems/networking/README.md) lists the existing
+pages for each audience.

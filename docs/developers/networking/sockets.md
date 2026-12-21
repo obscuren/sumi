@@ -1,0 +1,344 @@
+---
+title: Using sockets from a program
+description: Open TCP and UDP sockets with the internal sumi-net crate and handle each error.
+audience: developers
+subsystem: networking
+topic: sockets
+status: current
+verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+order: 10
+sources:
+  - crates/sumi-net/src/lib.rs
+  - crates/sumi-net/src/socket.rs
+  - crates/sumi-net/src/tests.rs
+  - crates/sumi-net/Cargo.toml
+  - crates/sumi-proto/src/net.rs
+  - user-std/netd/src/access.rs
+  - user-std/netd/src/limits.rs
+  - user-std/netd/src/tcp.rs
+  - user-std/netd/src/sockets.rs
+  - user/testprogs/src/bin/netcheck.rs
+  - user/testprogs/src/bin/dnsfake.rs
+  - user/testprogs/Cargo.toml
+  - user-std/dnsd/src/program.rs
+  - user/sumi-rt/src/privilege.rs
+  - crates/sumi-config/src/session_view.rs
+  - user/testconf/login-system.conf
+  - xtask/src/user.rs
+---
+
+# Using sockets from a program
+
+Your program needs to talk to another program over TCP or UDP, on this
+machine or on another one. On Sumi every socket is served by the network
+service, `netd`, at `/svc/net`. Programs reach it through the `sumi-net`
+client crate. This page shows how to open, connect and listen, how to
+listen where other machines can reach you, and what each error means.
+
+> **Note.** `sumi-net` is an **internal client crate**, not a supported
+> SDK. Programs in this repository use it: the system's own services, test
+> programs and, from milestone 4, the network tools. Its interface may
+> change without notice. The supported interface will be `std::net`
+> (`TcpStream`, `TcpListener`, `UdpSocket`) in phase 11 milestone 5, built
+> on this crate. Application projects created with `cargo sumi new` do not
+> depend on `sumi-net`.
+
+## Requirements
+
+- A program built in this repository for the Sumi target, with `sumi-net`
+  and `sumi-rt` as path dependencies, and `sumi-proto` for the shutdown
+  constants. `user/testprogs` has all three. A `std` program such as `dnsd`
+  in `user-std` can use the crate the same way.
+- A view that keeps `/svc/net`. Console sessions keep it, and so does the
+  graphical session's application view. The desktop terminal does not yet;
+  it gets the network in milestone 4 (ruling R8). A service lists it in its
+  `ns` line, for example `ns = /boot /svc/net`.
+- Nothing more to connect out, send UDP or listen on loopback. Listening
+  where other machines can reach you needs a listen grant, described below.
+
+## The model
+
+- **`Net`** is one connection to `/svc/net`. `Net::open(Sys, view,
+  deadline)` opens it through your view, the `ns` handle your program was
+  started with. Every socket is opened through a `Net`.
+- **`TcpStream`**, **`TcpListener`**, **`UdpSocket`** and **`Echo`** (ping)
+  are the sockets. Each has its own channel to `netd`, so closing the `Net`
+  does not end them.
+- **Deadlines are absolute** times on the system clock, as returned by
+  `sumi_rt::deadline_after(ns)`. Every call that can wait takes one. A
+  deadline of 0 polls once, and `WAIT_FOREVER` never runs out. A wait that
+  runs out is `NetError::Deadline`.
+- **Addresses** are IPv4 only, as `[u8; 4]`, with the port as a separate
+  `u16`. To turn a name into an address, see
+  [Resolving names](resolving-names.md).
+- **One thread at a time.** Each socket call takes `&mut self`, and `Net`
+  can move between threads but cannot be shared. A program with several
+  threads opens one `Net` per thread.
+
+Your program pays for each socket's kernel objects, its channel and, for
+TCP, two one-way streams. A program that never reads its data fills only
+its own memory, never `netd`'s.
+
+## Example: a TCP exchange over loopback
+
+This program listens on loopback, connects to itself, sends five bytes and
+reads them on the other side. It needs no grant. It follows the loopback
+step of `user/testprogs/src/bin/netcheck.rs`, which runs in the login test
+boot.
+
+```rust
+#![no_std]
+#![no_main]
+
+use sumi_net::{Handle, Net, NetError, Sys, TcpListener, TcpStream};
+use sumi_proto::net::SHUT_WRITE;
+use sumi_rt::{bootstrap, deadline_after, debug_format};
+
+const SECOND: u64 = 1_000_000_000;
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+
+fn exchange(view: Handle) -> Result<usize, NetError> {
+    let net = Net::open(Sys, view, deadline_after(10 * SECOND))
+        .map_err(NetError::from_status)?;
+    // Loopback needs no grant, so the grant slot stays empty.
+    let mut no_grant = None;
+    let mut listener =
+        TcpListener::bind(&net, LOOPBACK, 0, &mut no_grant, deadline_after(SECOND))?;
+    listener.listen(1, deadline_after(SECOND))?;
+    let (_, port) = listener.local_addr(deadline_after(SECOND))?;
+
+    let mut client = TcpStream::connect(&net, LOOPBACK, port, deadline_after(5 * SECOND))?;
+    let (mut server, _peer) = listener.accept(deadline_after(5 * SECOND))?;
+
+    let end = deadline_after(5 * SECOND);
+    let msg = b"hello";
+    let mut sent = 0;
+    while sent < msg.len() {
+        sent += client.write(&msg[sent..], end)?;
+    }
+    client.shutdown(SHUT_WRITE, end)?;
+
+    let mut buf = [0u8; 64];
+    let mut got = 0;
+    loop {
+        match server.read(&mut buf[got..], end)? {
+            0 => return Ok(got),
+            n => got += n,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+fn main() -> i64 {
+    let mut boot = bootstrap();
+    let Some(log) = boot.take("debug_log") else {
+        return 2;
+    };
+    let Some(view) = boot.take("ns") else {
+        return 2;
+    };
+    match exchange(view) {
+        Ok(n) => {
+            let _ = debug_format(log, format_args!("sockdemo: {n} bytes over loopback"));
+            0
+        }
+        Err(e) => {
+            let _ = debug_format(log, format_args!("sockdemo: failed: {e:?}"));
+            1
+        }
+    }
+}
+```
+
+The expected line in the boot log is `sockdemo: 5 bytes over loopback`.
+
+Some details:
+
+- Port 0 asks for a random free port. `local_addr` tells you which.
+- `write` may write fewer bytes than given and returns how many, so loop.
+- `read` returns `Ok(0)` at a clean end: the peer shut down its sending
+  side, as `shutdown(SHUT_WRITE, …)` does here.
+- Dropping a socket closes it.
+
+To run it, add it as a `[[bin]]` in `user/testprogs/Cargo.toml` and give it
+a `Program` entry in `xtask/src/user.rs` that places it in `/boot/bin`, as
+`netcheck`'s does. Then give it a `[service]` section with
+`ns = /boot /svc/net`, for example in `user/testconf/login-system.conf` for
+the login boot.
+
+## Connect to another machine
+
+`TcpStream::connect(&net, addr, port, deadline)` connects to any address
+`net0` can reach and returns once the handshake has finished. `netd` gives
+up on a handshake after 75 seconds with `NetError::TimedOut`. A shorter
+deadline of your own ends the wait sooner with `NetError::Deadline`. Once
+connected, `netd` never times the connection out. Keep-alives are your
+choice, through `KeepAliveS`.
+
+A stream has `local_addr`, `peer_addr` and `set_option`. The options are in
+`sumi_proto::net::Opt`: `NoDelay`, `KeepAliveS`, `Ttl`, `RecvBuffer` and
+`SendBuffer`. A TCP socket's buffers are 32 KiB each way by default, and
+can be set from 4 KiB to 256 KiB before the socket connects or listens.
+
+## Send and receive UDP
+
+```rust
+let mut sock = UdpSocket::bind(&net, [0, 0, 0, 0], 0, &mut None, deadline_after(SECOND))?;
+sock.connect(server, 53, deadline_after(SECOND))?;
+sock.send_to(server, 53, &query, deadline_after(SECOND))?;
+let reply = sock.recv_from(deadline_after(2 * SECOND))?;
+```
+
+This is how `dnsd` sends each DNS query. A UDP socket on 0.0.0.0 with port
+0 needs no grant, but it takes datagrams only from peers it has sent to.
+`connect` narrows it further, to one peer. `recv_from` returns a
+`Datagram` with `addr`, `port` and `bytes`.
+
+A UDP socket on loopback with a fixed port takes datagrams from any local
+sender. The test program `user/testprogs/src/bin/dnsfake.rs` serves on
+127.0.0.1:53 this way.
+
+- A datagram carries at most 65,507 bytes.
+- A socket keeps at most 256 unread datagrams and 256 KiB of payload.
+  Later ones are dropped, as UDP allows.
+- In a port loop, wait on `UdpSocket::handle()` for readability. Call
+  `recv_from` with a past deadline after every request you make on the
+  socket too, because a request can take a datagram into the inbox while
+  it waits for its reply.
+
+## Listen where other machines can reach you
+
+A bind on 0.0.0.0 or on `net0`'s address needs a listen grant for exactly
+that protocol and port. Without it the bind fails with
+`NetError::AccessDenied`. A TCP bind there on port 0 is always refused, because no
+grant can name port 0: bind a fixed port and get a grant for it. A refused bind is
+never quietly narrowed to loopback.
+Who may hold grants is decided by the administrator, as described in
+[Decide who may listen on the network](../../administration/networking/listen-grants.md).
+
+**A service** gets its grants from its configuration. With
+`net_listen = tcp:8080` in its `[service]` section, `init` passes the grant
+as the start handle `net_listen`. A second item arrives as `net_listen:1`,
+and so on, in the order the key lists them.
+
+**A program run by a person** asks `privd` for one, which shows the admin
+box:
+
+```rust
+let asked: Result<Handle, Status> =
+    sumi_rt::privilege::request(view, "net.listen", "tcp:8080", deadline_after(120 * SECOND));
+```
+
+The call waits while the person answers the box. It returns the grant
+handle, or the refusal's status: `ACCESS_DENIED` when the policy refuses
+or the password is wrong, `CANCELLED` when the person dismisses the box,
+and `BAD_MESSAGE` for a malformed target such as `tcp:080`.
+
+Pass the grant to `bind` in an `Option`:
+
+```rust
+let mut grant = boot.take("net_listen");
+let mut listener =
+    TcpListener::bind(&net, [0, 0, 0, 0], 8080, &mut grant, deadline_after(SECOND))?;
+listener.listen(16, deadline_after(SECOND))?;
+```
+
+`netd` hands the grant back with its answer, whether the bind succeeded or
+not, so `grant` holds it again afterwards and can be used for another bind.
+Only a bind that `netd` never answered, because the deadline passed or
+`netd` went away, leaves `grant` empty. A grant works only for sockets of
+the app it was made for. A listener keeps what its grant allowed for as
+long as the listener lives.
+
+`UdpSocket::bind` takes a grant the same way. A UDP socket bound with a
+grant takes datagrams from any sender.
+
+## When `netd` restarts
+
+If `netd` ends, every socket is reset and every grant dies with it. The new
+`netd` knows neither your listener nor your grant, and nothing gives a
+running program new grants. Ruling R6 therefore requires a listening
+service to **exit with a nonzero code** when its grant dies. `init`'s
+restart policy, `on-crash` or `always`, then starts it again with fresh
+grants.
+
+Two signs tell you:
+
+- `accept` returns `NetError::Reset` once `netd` is gone, and keeps doing
+  so.
+- `sumi_net::grant_gone(&Sys, grant)` returns `true` once the grant's other
+  end has closed. It never waits. A service with a port loop also adds each
+  grant handle to the port with `SIG_PEER_CLOSED`.
+
+```rust
+loop {
+    if grant.is_some_and(|g| grant_gone(&Sys, g)) {
+        return 1; // nonzero: init starts the service again
+    }
+    match listener.accept(deadline_after(SECOND)) {
+        Ok((stream, peer)) => serve(stream, peer),
+        Err(NetError::Deadline) => {}
+        Err(_) => return 1, // Reset once netd is gone
+    }
+}
+```
+
+A client sees a restart as `NetError::Reset` on its next call. Open a new
+`Net` and new sockets to carry on.
+
+## Handle each error
+
+`Net::open` returns a status rather than a `NetError`. `NOT_FOUND` means
+your view does not keep `/svc/net`. `NetError::from_status` converts it.
+
+- **`AccessDenied`**: a bind outside loopback without a grant for that
+  protocol and port, or with another app's grant. Bind to 127.0.0.1, or
+  get a grant.
+- **`Invalid`**: a bind to an address that is not one of this machine's,
+  or a malformed request. Fix the address. Retrying cannot help.
+- **`Busy`**: the port is already bound, or `netd` is at its limit for all
+  apps, 512 sockets or 24 MiB of buffers. A full UDP send buffer is `Busy`
+  too. Choose another port, or retry later.
+- **`NoMemory`**: your app already holds 64 sockets or 4 MiB of buffers.
+  Close sockets you no longer need.
+- **`Refused`**: the peer refused the connection, because nothing listens
+  on that port.
+- **`TimedOut`**: `netd` gave up on the handshake after 75 seconds. It never
+  times out an established connection.
+- **`Unreachable`**: no route to the address. Check the address and the
+  network settings.
+- **`Reset`**: the peer reset the connection, or `netd` went away. Open new
+  sockets. A listening service exits.
+- **`Closed`**: you wrote after the far end, or your own side, shut down
+  writing. Stop writing.
+- **`Deadline`**: your own deadline passed first. Use a longer deadline,
+  or retry.
+- **`NotFound`**: `Net::open`'s `NOT_FOUND` after conversion, meaning your
+  view does not keep `/svc/net`. Name lookups use it too, as described in
+  [Resolving names](resolving-names.md).
+- **`Other(status)`**: any other status. Log it.
+
+`TimedOut` is `netd`'s verdict and `Deadline` is your own wait. They differ
+so that you can tell a slow peer from a deadline you set too short.
+
+## Evidence and limits of this page
+
+The client's behavior is checked on the host in
+`crates/sumi-net/src/tests.rs`, among others by
+`connect_sends_two_one_way_ends`, `bytes_flow_both_ways`,
+`refused_connect_is_refused_and_leaves_nothing_open`,
+`statuses_map_to_errors`, `bind_hands_over_the_grant`,
+`refused_bind_hands_the_grant_back`, `unanswered_bind_loses_the_grant`,
+`netd_gone_is_reset`, `grant_gone_after_peer_closed` and
+`accept_after_netd_gone_is_reset`. The binding rules are checked by
+`bind_needs_a_grant_outside_loopback` in `user-std/netd/src/tests.rs`.
+
+In the x86 login boot of 21 December 2026, `netcheck` exchanged bytes over
+loopback, was refused a bind on 0.0.0.0 without a grant, and listened on
+0.0.0.0:7070 with its `net_listen` grant. See NET4 and NET6 in the
+[invariants](../../invariants.md#18-network-phase-11). The examples on this
+page were not themselves built or run, and no guest check has restarted
+`netd` under a listening service.
+
+**Further reading:** [Resolving names](resolving-names.md) and
+[Decide who may listen on the network](../../administration/networking/listen-grants.md).

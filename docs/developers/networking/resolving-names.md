@@ -4,7 +4,8 @@ description: Look up IPv4 addresses with sumi_net::resolve and handle each failu
 audience: developers
 subsystem: networking
 topic: resolving-names
-status: draft
+status: current
+verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
 order: 20
 sources:
   - crates/sumi-net/src/lib.rs
@@ -18,7 +19,9 @@ sources:
   - user-std/dnsd/src/resolver.rs
   - crates/sumi-config/src/session_view.rs
   - user/init/src/graphical.rs
-  - docs/invariants.md
+  - user-std/appd/src/driver/desktop.rs
+  - user/testconf/login-system.conf
+  - xtask/src/user.rs
 ---
 
 # Resolving names
@@ -26,8 +29,7 @@ sources:
 Your program has a name such as `build.lan` and needs an address to connect
 to. On Sumi you ask the name service, `dnsd`, through one call in the
 `sumi-net` client crate. This page shows that call, what each error means and
-the limits that apply. It ends with a related rule for services that listen
-with a grant.
+the limits that apply.
 
 > **Note.** `sumi-net` is an **internal client crate**, not a supported SDK.
 > Programs inside this repository use it, as do the system tools and `dnsd`.
@@ -50,7 +52,7 @@ with a grant.
 
 ## The call
 
-```rust
+```text
 pub fn resolve<K: Kernel>(
     k: K,
     view: Handle,
@@ -121,8 +123,11 @@ fn main() -> i64 {
 }
 ```
 
-Add it as a `[[bin]]` in `user/testprogs/Cargo.toml`, give it a service
-section whose `ns` keeps `/svc/dns`, and look for its line in the boot log.
+To run it, add it as a `[[bin]]` in `user/testprogs/Cargo.toml` and give
+it a `Program` entry in `xtask/src/user.rs` that places it in `/boot/bin`,
+as `dnscheck`'s does. Then give it a `[service]` section whose `ns` keeps
+`/svc/dns`, for example in `user/testconf/login-system.conf` for the login
+boot, and look for its line in the boot log.
 If `/etc/hosts` contains `192.168.1.20 build.lan`, the expected line is
 `lookup: build.lan is 192.168.1.20 for 5 s`. Answers from `/etc/hosts` always
 carry a TTL of 5 seconds.
@@ -154,35 +159,17 @@ that you can tell a slow network from a deadline you set too short.
   request to `dnsd`. Keep an answer no longer than its `ttl_s`.
 - **Threads.** A call blocks the calling thread until it returns.
 
-## A listening service must exit when its grant dies
+## Listening services
 
-This rule concerns sockets rather than names. It is here until the sockets
-page exists, because `grant_gone` arrived in the same milestone.
-
-A service that listens outside loopback holds a listen grant, a channel that
-`netd` serves. When `netd` restarts, the grant and every listener it allowed
-die with it, and the new `netd` knows neither. After that, accepting on the
-old listener fails with `NetError::Reset`. Ruling R6 requires such a service
-to exit with a nonzero code, so that `init`'s restart policy (`on-crash` or
-`always`) starts it again with fresh grants.
-
-```rust
-pub fn grant_gone<K: Kernel>(k: &K, grant: Handle) -> bool
-```
-
-`grant_gone` returns `true` once the grant's other end is closed. It never
-waits. A service adds each grant handle to its port with `SIG_PEER_CLOSED`
-and, when the signal fires or `grant_gone(&Sys, grant)` says so, exits
-nonzero. Any other answer, including a handle that cannot be waited on, is
-`false`. The `netcheck` test program checks `!grant_gone` after it listens
-with its `net_listen` start handle. No shipped service listens yet.
+A service that listens with a grant must exit when `netd` restarts (ruling
+R6). That rule and `sumi_net::grant_gone` are explained in
+[Using sockets from a program](sockets.md#when-netd-restarts).
 
 ## Evidence and limits of this page
 
 The behavior above is checked on the host by `resolve_maps_statuses`,
-`resolve_when_dnsd_closes_mid_call_is_unreachable`,
-`resolve_leaks_nothing_when_the_open_or_call_fails`,
-`grant_gone_after_peer_closed` and `accept_after_netd_gone_is_reset` in
+`resolve_when_dnsd_closes_mid_call_is_unreachable`
+and `resolve_leaks_nothing_when_the_open_or_call_fails` in
 `crates/sumi-net/src/tests.rs`. In the guest, `dnscheck` resolved through
 `resolve` in the login boot of 21 December 2026, as recorded under NET9 in
 the [invariants](../../invariants.md#18-network-phase-11). The example on

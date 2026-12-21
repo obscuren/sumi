@@ -4,7 +4,8 @@ description: How dnsd decides which DNS replies to believe and keeps its work bo
 audience: internals
 subsystem: networking
 topic: dnsd
-status: draft
+status: current
+verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
 order: 30
 sources:
   - user-std/dnsd/src/
@@ -14,9 +15,6 @@ sources:
   - user/testprogs/src/bin/dnsfake.rs
   - user/testprogs/src/bin/dnscheck.rs
   - user/conf/services-system.conf
-  - docs/invariants.md
-  - docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design.md
-  - docs/superpowers/plans/2026-12-21-sumi-phase11-m3-dnsd.md
 ---
 
 # `dnsd`: trusting no reply
@@ -31,8 +29,10 @@ This chapter explains how `dnsd`, Sumi's name service, decides which replies
 to believe and how it keeps its own work bounded.
 
 **Prerequisites.** You should know UDP, the shape of a DNS message (RFC 1035
-§4) and Sumi's handles and channels. The [networking overview](../../subsystems/networking/README.md)
-introduces `netd` and the `sumi-net` client crate.
+§4) and Sumi's handles and channels. The
+[networking overview](../../subsystems/networking/README.md) introduces
+`netd` and the `sumi-net` client crate, and the [`netd` chapter](netd.md)
+explains the sockets and ephemeral ports `dnsd` uses.
 
 **After reading this chapter you should be able to:**
 
@@ -93,7 +93,7 @@ The actions are few.
 
 | Action | What the program does |
 | --- | --- |
-| `Open { try_id, server, bytes }` | Bind a new UDP socket on port 0, connect it to `server:53`, send `bytes`. |
+| `Open { try_id, server, bytes }` | Bind on port 0, connect to `server:53`, send `bytes`. |
 | `Close { try_id }` | Drop that socket, which closes it in `netd`. |
 | `Answer { client, result }` | Reply to the request: `Resolved` on success, else the bare status. |
 | `AskServers` | Ask `netd` for its status and pass the DNS servers to `Resolver::servers`. |
@@ -130,8 +130,9 @@ three fresh values.
 A query uses the first three servers `netd` reports (`SERVERS_MAX`), in order,
 twice (`ROUNDS`), each try waiting 2 seconds (`TRY_NS`). A query therefore
 ends within 12 seconds, or at the client's `timeout_ms` if that is sooner.
-A timeout of 0 means 12 seconds and the protocol caps it at 30 seconds
-(`sumi_proto::dns::TIMEOUT_MAX_MS`).
+A timeout of 0 means 12 seconds. The protocol refuses more than 30 seconds
+(`sumi_proto::dns::TIMEOUT_MAX_MS`, `BAD_MESSAGE`), and `sumi_net::resolve`
+never asks for more.
 
 **Derived cost.** An off-path attacker must guess both the DNS ID (65 536
 values) and the source port (16 384 values) within one 2-second window, about
@@ -163,9 +164,10 @@ reply or its next try.
 
 ### Parsing without trusting
 
-`wire::answer` walks every record of all three sections, even the ones it
-ignores, so that a bad count anywhere rejects the whole message. `read_name`
-reads names under fixed bounds.
+Once the header and the question match, `wire::answer` walks every record of
+all three sections, even the ones it ignores, so that a bad count anywhere
+rejects the whole message. A truncated reply (`TC` set) is a failed try
+before the walk. `read_name` reads names under fixed bounds.
 
 - A compression pointer must point to an earlier offset than itself. This
   rules out loops without a visited set.
@@ -213,14 +215,14 @@ expires first is evicted. A `Failed` try caches nothing.
 
 | Outcome | Result | Cached |
 | --- | --- | --- |
-| A try returns `Found` | `OK` with `Resolved { ttl_s, addrs }`, the TTL clamped | Yes, for the TTL |
+| A try returns `Found` | `OK`, `Resolved { ttl_s, addrs }`, TTL clamped | Yes, for the TTL |
 | A try returns `NoSuchName` | `NOT_FOUND` | Yes, 30 s |
 | A try returns `Failed` | The next try starts at once | No |
 | A try's 2 s run out (`Resolver::tick`) | The next try starts | No |
 | No tries left, or the deadline passes | `TIMED_OUT` | No |
 | No server known | `UNAVAILABLE`, at once | No |
 | `netd` goes (`Resolver::netd_gone`) | `UNAVAILABLE` for every pending query | No |
-| The client's connection closes (`Resolver::client_gone`) | Nobody is answered; sockets and slots are freed | No |
+| The client goes (`Resolver::client_gone`) | Nobody is answered; sockets and slots freed | No |
 
 A server that fails and one that stays silent both end as `TIMED_OUT`, never
 `UNAVAILABLE`. `UNAVAILABLE` means `dnsd` had nobody to ask.
@@ -371,20 +373,29 @@ properties support NET9's matching.
 The host tests in `user-std/dnsd/src/tests.rs` check the library. Run them
 with `cargo test --manifest-path user-std/Cargo.toml -p dnsd --lib`.
 
-| Claim | Tests |
-| --- | --- |
-| A reply must match id, flags, question and sender | `reply_must_match_query` |
-| No input panics the parser | `random_replies_never_panic` (10 000 seeded inputs of three kinds) |
-| Pointer loops and forward pointers are rejected | `pointer_loops_and_forward_pointers_drop` |
-| CNAME chains are followed and bounded; one that ends with no address is `NOT_FOUND`, kept 30 s | `cname_chain_is_followed_and_bounded`, `cname_to_a_name_without_an_address_is_not_found` |
-| Extra records never reach the cache | `unrelated_records_never_cached` |
-| Each try has a fresh ID; late replies are dropped | `each_try_has_a_fresh_id`, `late_reply_is_dropped` |
-| Timing and server use are bounded | `silent_server_times_out_in_bounds`, `servers_capped_at_three`, `no_server_is_unavailable` |
-| Per-app and total limits hold, and a gone client frees its slots | `query_limits_hold`, `client_gone_frees_its_queries` |
-| `netd` gone fails pending queries; reopens back off | `netd_gone_fails_pending_queries`, `reopen_waits_start_at_one_second_and_double` |
-| Server list refresh | `servers_are_asked_again_when_stale`, `empty_servers_are_asked_before_the_answer` |
-| Local answers need no server | `local_answers_need_no_server`, `localhost_and_dotted_quads_answer_at_once` |
-| Names, hosts file and cache | `names_are_normalized_or_refused`, `hosts_reread_and_bad_lines_skipped`, `hosts_bytes_are_cut_and_read_lossily`, `cache_respects_ttl_and_negative_answers` |
+Each claim, then the tests that check it:
+
+- A reply must match id, flags, question and sender: `reply_must_match_query`.
+- No input panics the parser: `random_replies_never_panic` (10 000 seeded inputs of three kinds).
+- Pointer loops and forward pointers are rejected: `pointer_loops_and_forward_pointers_drop`.
+- CNAME chains are followed and bounded; one that ends with no address is `NOT_FOUND`, kept 30 s:
+  `cname_chain_is_followed_and_bounded`, `cname_to_a_name_without_an_address_is_not_found`.
+- Extra records never reach the cache: `unrelated_records_never_cached`.
+- Each try has a fresh ID; late replies are dropped: `each_try_has_a_fresh_id`,
+  `late_reply_is_dropped`.
+- Timing and server use are bounded: `silent_server_times_out_in_bounds`, `servers_capped_at_three`,
+  `no_server_is_unavailable`.
+- Per-app and total limits hold, and a gone client frees its slots: `query_limits_hold`,
+  `client_gone_frees_its_queries`.
+- `netd` gone fails pending queries; reopens back off: `netd_gone_fails_pending_queries`,
+  `reopen_waits_start_at_one_second_and_double`.
+- Server list refresh: `servers_are_asked_again_when_stale`,
+  `empty_servers_are_asked_before_the_answer`.
+- Local answers need no server: `local_answers_need_no_server`,
+  `localhost_and_dotted_quads_answer_at_once`.
+- Names, hosts file and cache: `names_are_normalized_or_refused`,
+  `hosts_reread_and_bad_lines_skipped`, `hosts_bytes_are_cut_and_read_lossily`,
+  `cache_respects_ttl_and_negative_answers`.
 
 In the guest, the x86 login boot of 21 December 2026 logged the worked
 example's lines, `dnsd: dropped a reply with another id` and then
@@ -395,11 +406,9 @@ aarch64 login boot, which has no network card and so no server, logged
 **Limits of this evidence.** Those guest runs came before the milestone 3 fix
 wave. The fix wave's changes to the program ran in no guest boot. The boot's
 automated steps do not require the drop line, as the worked example
-explains. No guest
-check sends a query on the wire through `net0`: the fake server is on
-loopback (milestone 3 plan, decision 1). The 2^30 figure is derived, not
-measured, and no test attacks the port and ID together. The code described
-here is on the milestone 3 branch and not yet merged.
+explains. No guest check sends a query on the wire through `net0`: the fake
+server is on loopback (milestone 3 plan, decision 1). The 2^30 figure is
+derived, not measured, and no test attacks the port and ID together.
 
 ## Alternatives considered
 
@@ -443,3 +452,5 @@ take more than its share.
   the administrator's view of the same sources.
 - [Resolving names](../../developers/networking/resolving-names.md), the
   client call.
+- [`netd`: a TCP/IP stack as a service](netd.md), the service whose sockets
+  `dnsd` queries through.

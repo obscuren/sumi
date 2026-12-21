@@ -17,9 +17,8 @@ usage figures your account can see.
 
 ## Networking
 
-Before changing how names resolve, save copies of the files you will edit.
-
-1. Read [how names are resolved](networking/name-resolution.md) and where
-   `dnsd` finds each answer, then change `/etc/hosts` or the DNS servers.
+1. [Set the network's address and DNS servers](networking/network-settings.md).
+2. [Check how names are resolved](networking/name-resolution.md).
+3. [Decide who may listen for outside connections](networking/listen-grants.md).
 
 [All Sumi documentation](../README.md)

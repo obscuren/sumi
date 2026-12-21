@@ -13,4 +13,11 @@ check its scope and status before relying on it.
 
 [Look up kura restore options, records and exit codes](kurafs/file-recovery.md).
 
+## Networking
+
+- [`/etc/net.conf`](networking/net-conf.md)
+- [`/etc/hosts`](networking/hosts-file.md)
+- [The `/svc/net` protocol](networking/net-service-protocol.md)
+- [The `/svc/dns` protocol](networking/dns-service-protocol.md)
+
 [All Sumi documentation](../README.md)

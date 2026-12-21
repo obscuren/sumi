@@ -70,6 +70,11 @@ parent. The generator creates a new directory and leaves existing projects alone
 
 [Recover a saved file from a script](kurafs/file-recovery.md).
 
+## Networking
+
+1. [Open a socket from a program in this repository](networking/sockets.md).
+2. [Look up a host name](networking/resolving-names.md).
+
 ## Design a framework
 
 Use the proposed Asobi pilot to work through these decisions. Its crate

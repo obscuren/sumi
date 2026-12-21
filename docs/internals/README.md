@@ -16,9 +16,8 @@ the existing VirtIO GPU design and its integration evidence.
 
 ## Networking
 
-How can a name service tell a real DNS reply from a forged one?
-
-1. Follow a forged reply through [`dnsd`](networking/dnsd.md) and check
-   which parts invariant NET9 guarantees.
+1. [Follow a frame through the `virtio-net` driver](networking/virtio-net.md).
+2. [Follow a connection through `netd`](networking/netd.md).
+3. [See how `dnsd` tells a real DNS reply from a forged one](networking/dnsd.md).
 
 [All Sumi documentation](../README.md)

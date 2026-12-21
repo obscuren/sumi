@@ -17,4 +17,8 @@ evidence that would demonstrate it.
 
 [Change file recovery without losing a concurrent edit](kurafs/file-recovery.md).
 
+## Networking
+
+[Change networking without widening who can reach what](networking/networking-changes.md).
+
 [All Sumi documentation](../README.md)

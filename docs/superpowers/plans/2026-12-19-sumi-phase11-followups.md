@@ -250,6 +250,23 @@ named; R1 and R2 are recorded in the sections above):
   leading zeros and skips the line; worth one rule for both (owner's call, milestone 4).
   (4) `Resolve`'s `timeout_ms` above 12 s changes nothing: a query makes at most three
   servers × two rounds × 2 s of tries, below `TIMEOUT_MAX_MS` (30 s).
+- **Found while writing the other networking pages (milestone 3 close).** Documented as the
+  code behaves; none changes a contract. The doc comment on `NET_LISTEN` in
+  `crates/sumi-proto/src/privilege.rs` still says a socket made on the grant may bind; since
+  the 20 December ruling the grant is shown in `Bind`. `privd` remembers an approval only in
+  text console sessions (a graphical session always asks), and every grant restarts the
+  5-minute window; the spec does not say either. No shipped program asks for `net.configure`
+  or `net.listen`, and `sudo` views lack `/admin/net`, so editing `/etc/net.conf` and
+  rebooting is the only administrator route until milestone 4's `net`. Spec §5.1 says `netd`
+  unmaps the old pool on a driver restart; it never maps it (`vmo_read`/`vmo_write` through
+  `Sys::pool_*`). NET2's "Where" names `Pool::new`; the driver goes through `Nic::attach_pool`,
+  which runs the same checks. `netraw`'s module doc says a pool is answered only `OK` or
+  `INVALID`; `attach_pool` passes other statuses on. The QEMU lock (`mkdir
+  .superpowers/qemu.lock` in the primary checkout, with an owner file) is a working
+  convention recorded only in the guest-checks page. NET4 says a TCP bind on port 0 outside
+  loopback "still needs a grant"; since no grant can name port 0 (`may_bind`, `Grant`,
+  `privd` and `net_listen` all refuse it), it is always refused, and NET4 should say so the
+  next time the invariants change.
 
 ## Minor review findings
 

@@ -16,4 +16,8 @@ held constant.
 
 [Interrupt a file replacement and check every reopened image](kurafs/file-recovery.md).
 
+## Networking
+
+[Run the guest network checks and read their verdict](networking/guest-network-checks.md).
+
 [All Sumi documentation](../README.md)
