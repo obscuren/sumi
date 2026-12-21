@@ -1747,6 +1747,7 @@ mod tests {
 
     use super::*;
     use crate::conf::parse;
+    use crate::configure::{FileRead, Outcome, Settings};
     use crate::conns::{Access, Answer, Conns, GRANTS_PER_APP};
     use crate::device::testing::{info_reply, last, received, sent, sent_on, status_reply};
     use crate::device::{HDR_LEN, SLOT_SIZE};
@@ -1763,6 +1764,8 @@ mod tests {
     const ADMIN: u64 = PLAIN + 1;
     const GRANT_L: u64 = PLAIN + 2;
     const GRANT_C: u64 = PLAIN + 3;
+    /// `with_net0`'s `/etc/net.conf`.
+    const NET0_STATIC: &str = "net0 = static 10.0.2.15/24 gateway 10.0.2.2\n";
     const TCP_8080: ListenGrant = ListenGrant {
         proto: Proto::Tcp,
         port: 8080,
@@ -1827,6 +1830,9 @@ mod tests {
     /// The harness: the stack, the table and the fake kernel, with a clock.
     struct H {
         stack: Stack,
+        /// The running settings and what `/etc/net.conf` held at the start, as the program
+        /// keeps them beside the stack (milestone 4 Task 2).
+        settings: Settings,
         table: Table,
         fake: Fake,
         now: u64,
@@ -1863,6 +1869,7 @@ mod tests {
             let now = 1_000 * MS;
             H {
                 stack: Stack::new(&parse("").unwrap(), 1, now),
+                settings: Settings::new(FileRead::Missing),
                 table: Table::new(0x5eed_0000_0000),
                 fake: Fake {
                     now,
@@ -1883,11 +1890,9 @@ mod tests {
         /// With `net0` up at 10.0.2.15/24 and a peer at 10.0.2.2 on its wire.
         fn with_net0() -> H {
             let mut h = H::new();
-            h.stack = Stack::new(
-                &parse("net0 = static 10.0.2.15/24 gateway 10.0.2.2\n").unwrap(),
-                1,
-                h.now,
-            );
+            let file = parse(NET0_STATIC).unwrap();
+            h.stack = Stack::new(&file, 1, h.now);
+            h.settings = Settings::new(FileRead::Read(file));
             h.stack.attach(&mut h.fake, Handle(CONN)).unwrap();
             let (info, _, _) = last(&h.fake, CONN, netdev::GET_INFO);
             let (attach, _, _) = last(&h.fake, CONN, netdev::ATTACH_POOL);
@@ -3154,6 +3159,7 @@ mod tests {
                     APP,
                     &[],
                     &h.stack,
+                    &h.settings,
                     &mut h.table,
                     &mut h.fake,
                     h.now,
@@ -3251,6 +3257,7 @@ mod tests {
                     APP,
                     &[],
                     &h.stack,
+                    &h.settings,
                     &mut h.table,
                     &mut h.fake,
                     h.now,
@@ -3689,8 +3696,7 @@ mod tests {
         let (_, port) = h.local(client);
         let dropped = |h: &H| {
             h.stack
-                .status(h.now)
-                .interfaces
+                .interfaces(h.now)
                 .iter()
                 .find(|i| i.name == "net0")
                 .map(|i| i.rx_dropped)
@@ -3732,6 +3738,7 @@ mod tests {
             app,
             handles,
             &h.stack,
+            &h.settings,
             &mut h.table,
             &mut h.fake,
             h.now,
@@ -4153,80 +4160,105 @@ mod tests {
         assert_eq!(replied(&a), from_error(Error::AccessDenied));
     }
 
-    /// `Configure` carried out (`crate::configure`): a static address is applied at once and
-    /// the file's new text reads back as it; `Down` takes the address away and `Up` brings it
-    /// back, each written (`down` marks the line, spec §5.6) and a repeat writing nothing;
-    /// `lo` is fixed and `net1` is no interface; a bad address changes nothing; `Dhcp` while
-    /// already on DHCP is nothing (no file, the lease kept).
-    #[test]
-    fn configure_applies_and_writes_the_file() {
-        use crate::configure::apply;
-        let mut h = H::with_net0();
-        let mut conf = parse("net0 = static 10.0.2.15/24 gateway 10.0.2.2\n").unwrap();
-        let saved = |_: &str| Ok(());
-        let set = |setting| net::Configure {
+    // Milestone 4 Task 2 (R2, R5): changes last until reboot; `Save` writes them, `Renew`
+    // asks DHCP again.
+
+    fn set(setting: net::Setting) -> net::Configure {
+        net::Configure {
             iface: "net0".into(),
             setting,
-        };
-        let fixed = net::Setting::Static {
-            addr: [10, 0, 2, 20],
+        }
+    }
+
+    fn fixed(last: u8) -> net::Setting {
+        net::Setting::Static {
+            addr: [10, 0, 2, last],
             prefix: 24,
             gateway: Some([10, 0, 2, 2]),
-            dns: vec![[10, 0, 2, 3]],
-        };
-        let text = apply(&mut h.stack, &mut conf, &set(fixed), h.now, saved)
-            .unwrap()
-            .unwrap();
-        assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
-        assert_eq!(parse(&text).unwrap(), conf);
-        assert!(text.contains("net0 = static 10.0.2.20/24 gateway 10.0.2.2 dns 10.0.2.3\n"));
-        let text = apply(
-            &mut h.stack,
-            &mut conf,
-            &set(net::Setting::Down),
-            h.now,
-            saved,
-        )
-        .unwrap()
-        .expect("down is written");
-        assert!(text.contains("net0 = down static 10.0.2.20/24 gateway 10.0.2.2 dns 10.0.2.3\n"));
-        assert_eq!(parse(&text).unwrap(), conf);
-        assert!(conf.is_down("net0"));
-        assert!(h.stack.frame_addrs().is_empty());
-        assert!(!h.stack.status(h.now).interfaces[1].up);
-        assert_eq!(
-            apply(
-                &mut h.stack,
-                &mut conf,
-                &set(net::Setting::Down),
-                h.now,
-                saved
-            ),
-            Ok(None)
+            dns: vec![],
+        }
+    }
+
+    /// `Status`'s `file`, asked on a plain connection as `net` asks it.
+    fn file_state(h: &mut H, c: &mut Conns) -> net::FileState {
+        let a = ask(h, c, PLAIN, enc(|b| net::GetStatus.encode(b)), APP, &[]);
+        let Answer::Reply(b) = a else { panic!("{a:?}") };
+        net::StatusReply::decode(&b).unwrap().file
+    }
+
+    /// A stand-in for `/etc/net.conf` that `Save` writes through (`conf::save` in the
+    /// program): its text, whether it refuses writes, and how many were tried.
+    #[derive(Default)]
+    struct File {
+        text: Option<String>,
+        read_only: bool,
+        writes: usize,
+    }
+
+    impl File {
+        fn write(&mut self) -> impl FnOnce(&str) -> std::io::Result<()> + '_ {
+            move |text| {
+                self.writes += 1;
+                if self.read_only {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                self.text = Some(text.to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    /// `Configure` carried out (`crate::configure`): a static address is applied at once and
+    /// recorded in the running settings, whose text reads back as them; `Down` takes the
+    /// address away and `Up` brings it back (`down` marks the line, spec §5.6), a repeat
+    /// changing nothing; `lo` is fixed and `net1` is no interface; a bad address changes
+    /// nothing; `Dhcp` while already on DHCP is nothing (the lease kept). None of it writes
+    /// `/etc/net.conf` (R2): what `netd` read stays the file.
+    #[test]
+    fn configure_applies_to_the_running_settings() {
+        use crate::configure::apply;
+        let mut h = H::with_net0();
+        let file = h.settings.file().clone();
+        assert!(
+            apply(&mut h.stack, &mut h.settings, &set(fixed(20)), h.now).unwrap(),
+            "changed"
         );
-        let text = apply(
-            &mut h.stack,
-            &mut conf,
-            &set(net::Setting::Up),
-            h.now,
-            saved,
-        )
-        .unwrap()
-        .expect("up is written");
-        assert!(text.contains("net0 = static 10.0.2.20/24 gateway 10.0.2.2 dns 10.0.2.3\n"));
-        assert!(!text.contains("down"));
-        assert_eq!(parse(&text).unwrap(), conf);
-        assert!(!conf.is_down("net0"));
         assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
+        let text = h.settings.running().text();
+        assert_eq!(&parse(&text).unwrap(), h.settings.running());
+        assert!(text.contains("net0 = static 10.0.2.20/24 gateway 10.0.2.2\n"));
+        assert!(
+            apply(
+                &mut h.stack,
+                &mut h.settings,
+                &set(net::Setting::Down),
+                h.now
+            )
+            .unwrap()
+        );
+        let text = h.settings.running().text();
+        assert!(text.contains("net0 = down static 10.0.2.20/24 gateway 10.0.2.2\n"));
+        assert!(h.settings.running().is_down("net0"));
+        assert!(h.stack.frame_addrs().is_empty());
+        assert!(!h.stack.interfaces(h.now)[1].up);
         assert_eq!(
             apply(
                 &mut h.stack,
-                &mut conf,
-                &set(net::Setting::Up),
-                h.now,
-                saved
+                &mut h.settings,
+                &set(net::Setting::Down),
+                h.now
             ),
-            Ok(None)
+            Ok(false)
+        );
+        assert!(apply(&mut h.stack, &mut h.settings, &set(net::Setting::Up), h.now).unwrap());
+        let text = h.settings.running().text();
+        assert!(text.contains("net0 = static 10.0.2.20/24 gateway 10.0.2.2\n"));
+        assert!(!text.contains("down"));
+        assert!(!h.settings.running().is_down("net0"));
+        assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
+        assert_eq!(
+            apply(&mut h.stack, &mut h.settings, &set(net::Setting::Up), h.now),
+            Ok(false)
         );
         for bad in [[127, 0, 0, 1], [0, 0, 0, 0], [224, 0, 0, 1]] {
             let s = net::Setting::Static {
@@ -4236,7 +4268,7 @@ mod tests {
                 dns: vec![],
             };
             assert_eq!(
-                apply(&mut h.stack, &mut conf, &set(s), h.now, saved),
+                apply(&mut h.stack, &mut h.settings, &set(s), h.now),
                 Err(from_error(Error::Invalid))
             );
         }
@@ -4246,7 +4278,7 @@ mod tests {
             setting: net::Setting::Dhcp,
         };
         assert_eq!(
-            apply(&mut h.stack, &mut conf, &lo, h.now, saved),
+            apply(&mut h.stack, &mut h.settings, &lo, h.now),
             Err(from_error(Error::Invalid))
         );
         let net1 = net::Configure {
@@ -4254,23 +4286,22 @@ mod tests {
             setting: net::Setting::Dhcp,
         };
         assert_eq!(
-            apply(&mut h.stack, &mut conf, &net1, h.now, saved),
+            apply(&mut h.stack, &mut h.settings, &net1, h.now),
             Err(sumi_proto::NOT_FOUND)
         );
-        // DHCP: the address goes until a lease comes; the file says so.
-        let text = apply(
-            &mut h.stack,
-            &mut conf,
-            &set(net::Setting::Dhcp),
-            h.now,
-            saved,
-        )
-        .unwrap()
-        .unwrap();
+        // DHCP: the address goes until a lease comes; the running settings say so.
+        assert!(
+            apply(
+                &mut h.stack,
+                &mut h.settings,
+                &set(net::Setting::Dhcp),
+                h.now
+            )
+            .unwrap()
+        );
         assert!(h.stack.frame_addrs().is_empty());
-        assert!(text.contains("net0 = dhcp\n"));
-        assert_eq!(parse(&text).unwrap(), conf);
-        // DHCP again while on DHCP: nothing written, the lease kept.
+        assert!(h.settings.running().text().contains("net0 = dhcp\n"));
+        // DHCP again while on DHCP: nothing, the lease kept.
         h.stack.take_lease(
             crate::iface::Lease {
                 addr: [10, 0, 2, 15],
@@ -4282,45 +4313,40 @@ mod tests {
             h.now,
         );
         assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 15]]);
-        let before = conf.clone();
+        let before = h.settings.running().clone();
         assert_eq!(
             apply(
                 &mut h.stack,
-                &mut conf,
+                &mut h.settings,
                 &set(net::Setting::Dhcp),
-                h.now,
-                saved
+                h.now
             ),
-            Ok(None)
+            Ok(false)
         );
-        assert_eq!(conf, before);
+        assert_eq!(h.settings.running(), &before);
         assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 15]]);
+        assert_eq!(h.settings.file(), &file, "nothing was written");
     }
 
     /// `Configure { Dhcp }` on `net0 = dhcp dns D …` (milestone 3 Task 5) sets plain `dhcp`:
-    /// the line's DNS servers are dropped and written so, the fallback kept, DHCP asked again;
-    /// a second `Dhcp` is then nothing.
+    /// the line's DNS servers are dropped from the running settings, the fallback kept, DHCP
+    /// asked again; a second `Dhcp` is then nothing.
     #[test]
     fn configure_dhcp_drops_the_lines_servers() {
         use crate::configure::apply;
         let mut h = H::with_net0();
-        let mut conf = parse("net0 = dhcp dns 127.0.0.1 fallback static 192.168.1.9/16\n").unwrap();
+        let file = parse("net0 = dhcp dns 127.0.0.1 fallback static 192.168.1.9/16\n").unwrap();
         h.stack
-            .reconfigure(conf.get("net0").unwrap().clone(), h.now);
-        assert_eq!(h.stack.status(h.now).interfaces[1].dns, [[127, 0, 0, 1]]);
-        let saved = |_: &str| Ok(());
-        let dhcp = net::Configure {
-            iface: "net0".into(),
-            setting: net::Setting::Dhcp,
-        };
-        let text = apply(&mut h.stack, &mut conf, &dhcp, h.now, saved)
-            .unwrap()
-            .expect("the dropped servers are written");
+            .reconfigure(file.get("net0").unwrap().clone(), h.now);
+        h.settings = Settings::new(FileRead::Read(file));
+        assert_eq!(h.stack.interfaces(h.now)[1].dns, [[127, 0, 0, 1]]);
+        let dhcp = set(net::Setting::Dhcp);
+        assert!(apply(&mut h.stack, &mut h.settings, &dhcp, h.now).unwrap());
+        let text = h.settings.running().text();
         assert!(
             text.contains("net0 = dhcp fallback static 192.168.1.9/16\n"),
             "{text}"
         );
-        assert_eq!(parse(&text).unwrap(), conf);
         assert_eq!(
             h.stack.net0_conf(),
             &crate::conf::IfaceConf::Dhcp {
@@ -4333,57 +4359,515 @@ mod tests {
                 }),
             }
         );
-        assert!(h.stack.status(h.now).interfaces[1].dns.is_empty());
+        assert!(h.stack.interfaces(h.now)[1].dns.is_empty());
         assert_eq!(
-            apply(&mut h.stack, &mut conf, &dhcp, h.now, saved),
-            Ok(None)
+            apply(&mut h.stack, &mut h.settings, &dhcp, h.now),
+            Ok(false)
         );
     }
 
-    /// A change whose file cannot be saved is not made (`crate::configure`): the save's status
-    /// is the answer, and the address, the `down` mark and the settings stay as they were. A
-    /// `netd` without a device takes `net0`'s `down` mark off before it starts again, and
-    /// stays (the mark kept) if that cannot be saved; with no mark nothing is written.
+    /// R2: a `Configure` never writes `/etc/net.conf`. After a change `Status` says the
+    /// running settings differ from the file; the same setting back says they are the same
+    /// again; `Down` differs and `Up` is the same again. The comparison is of the settings,
+    /// not the text: a file of comments alone against a running `net0 = dhcp` line is the
+    /// same.
+    #[test]
+    fn configure_does_not_write_the_file() {
+        use crate::configure::configure;
+        let mut h = H::with_net0();
+        let mut c = conns();
+        let read = h.settings.file().clone();
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Same);
+        assert_eq!(
+            configure(&mut h.stack, &mut h.settings, &set(fixed(20)), false, h.now),
+            Outcome::Status(OK)
+        );
+        assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
+        assert_eq!(h.settings.file(), &read, "the file is unchanged");
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+        assert_eq!(
+            configure(&mut h.stack, &mut h.settings, &set(fixed(15)), false, h.now),
+            Outcome::Status(OK)
+        );
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Same);
+        assert_eq!(
+            configure(
+                &mut h.stack,
+                &mut h.settings,
+                &set(net::Setting::Down),
+                false,
+                h.now
+            ),
+            Outcome::Status(OK)
+        );
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+        assert_eq!(
+            configure(
+                &mut h.stack,
+                &mut h.settings,
+                &set(net::Setting::Up),
+                false,
+                h.now
+            ),
+            Outcome::Status(OK)
+        );
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Same);
+        assert_eq!(h.settings.file(), &read);
+        // Comments only, against an explicit `net0 = dhcp` line (`Down` then `Up` writes one
+        // into the running settings): the same settings.
+        let mut h = H::new();
+        h.settings = Settings::new(FileRead::Read(parse("# by hand\n\n# no lines\n").unwrap()));
+        assert_eq!(
+            configure(
+                &mut h.stack,
+                &mut h.settings,
+                &set(net::Setting::Down),
+                false,
+                h.now
+            ),
+            Outcome::Status(OK)
+        );
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+        configure(
+            &mut h.stack,
+            &mut h.settings,
+            &set(net::Setting::Up),
+            false,
+            h.now,
+        );
+        assert!(h.settings.running().text().contains("net0 = dhcp\n"));
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Same);
+    }
+
+    /// `Save` writes the running settings (`NetConf::text`, under a heading naming `net
+    /// save`); `Status` then says the same. With no file at the start, `Status` says
+    /// `Missing` until a `Save` writes one.
+    #[test]
+    fn save_writes_the_running_settings() {
+        use crate::configure::{configure, save};
+        let mut h = H::with_net0();
+        let mut c = conns();
+        configure(&mut h.stack, &mut h.settings, &set(fixed(20)), false, h.now);
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+        let mut file = File::default();
+        assert_eq!(save(&mut h.settings, file.write()), Outcome::Status(OK));
+        let text = file.text.clone().unwrap();
+        assert_eq!(&parse(&text).unwrap(), h.settings.running());
+        assert!(text.contains("net0 = static 10.0.2.20/24 gateway 10.0.2.2\n"));
+        assert!(text.starts_with("# Written by netd on net save"), "{text}");
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Same);
+        // No file at the start.
+        let mut h = H::new();
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Missing);
+        configure(&mut h.stack, &mut h.settings, &set(fixed(30)), false, h.now);
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+        let mut file = File::default();
+        assert_eq!(save(&mut h.settings, file.write()), Outcome::Status(OK));
+        assert!(file.text.unwrap().contains("net0 = static 10.0.2.30/24"));
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Same);
+    }
+
+    /// Coordinator ruling: with no file, `Status` does not hide unsaved changes. `Missing`
+    /// while the running settings are the defaults `netd` started with, `Differs` once they
+    /// differ (a static address, or `net0` down), `Missing` again back on the defaults. After
+    /// a refused file it stays `Refused` whatever runs.
+    #[test]
+    fn missing_file_then_change_is_differs() {
+        use crate::configure::configure;
+        let mut h = H::new();
+        let mut c = conns();
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Missing);
+        configure(&mut h.stack, &mut h.settings, &set(fixed(30)), false, h.now);
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+        configure(
+            &mut h.stack,
+            &mut h.settings,
+            &set(net::Setting::Dhcp),
+            false,
+            h.now,
+        );
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Missing);
+        configure(
+            &mut h.stack,
+            &mut h.settings,
+            &set(net::Setting::Down),
+            false,
+            h.now,
+        );
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+        // Back up: an explicit `net0 = dhcp` line is still the defaults.
+        configure(
+            &mut h.stack,
+            &mut h.settings,
+            &set(net::Setting::Up),
+            false,
+            h.now,
+        );
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Missing);
+        h.settings = Settings::new(FileRead::Refused { line: 2 });
+        configure(&mut h.stack, &mut h.settings, &set(fixed(30)), false, h.now);
+        assert_eq!(
+            file_state(&mut h, &mut c),
+            net::FileState::Refused { line: 2 }
+        );
+    }
+
+    /// Owner's answer: while the file read at the start was refused, `Save` is refused with
+    /// the line (`UNAVAILABLE`, `Failed { reason }`), so a hand-written file is never
+    /// overwritten by the defaults; the file is not touched. Changes still work.
+    #[test]
+    fn save_refused_after_a_refused_file() {
+        use crate::configure::{configure, save};
+        let mut h = H::with_net0();
+        let mut c = conns();
+        h.settings = Settings::new(FileRead::Refused { line: 3 });
+        assert_eq!(
+            file_state(&mut h, &mut c),
+            net::FileState::Refused { line: 3 }
+        );
+        assert_eq!(
+            configure(&mut h.stack, &mut h.settings, &set(fixed(20)), false, h.now),
+            Outcome::Status(OK)
+        );
+        assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
+        let mut file = File {
+            text: Some("net0 = static 10.0.2.15/24 # mine\nbad line\n".into()),
+            ..File::default()
+        };
+        assert_eq!(
+            save(&mut h.settings, file.write()),
+            Outcome::Failed("refused at boot (line 3)".into())
+        );
+        assert_eq!(file.writes, 0);
+        assert_eq!(
+            file.text.as_deref(),
+            Some("net0 = static 10.0.2.15/24 # mine\nbad line\n")
+        );
+        assert_eq!(
+            file_state(&mut h, &mut c),
+            net::FileState::Refused { line: 3 }
+        );
+        // The refusal's reply: `UNAVAILABLE` and the reason, on `Save`'s ordinal.
+        let header = Header {
+            txid: 77,
+            ..Header::new(net::SAVE)
+        };
+        let reply = crate::serve::outcome_reply(
+            &header,
+            &Outcome::Failed("refused at boot (line 3)".into()),
+        );
+        let got = Header::decode(&reply).unwrap();
+        assert_eq!(
+            (got.ordinal, got.status, got.txid),
+            (net::SAVE, sumi_proto::UNAVAILABLE, 77)
+        );
+        assert_eq!(
+            net::Failed::decode(&reply).unwrap().reason,
+            "refused at boot (line 3)"
+        );
+    }
+
+    /// Decision 12 under R2: `net up` on a `netd` that started without a device never writes
+    /// the file. With the file not marking `net0` down it answers `OK` and `netd` starts again
+    /// (exit 7). With the file marking it down a restart would start it down again, so it
+    /// answers `UNAVAILABLE` with the reason and stays, the running mark cleared: the next
+    /// `Save` writes `net0` up, and the next `net up` restarts.
+    #[test]
+    fn up_without_device_under_r2() {
+        use crate::configure::{configure, save};
+        let up = set(net::Setting::Up);
+        for read in [
+            FileRead::Read(parse("net0 = dhcp\n").unwrap()),
+            FileRead::Missing,
+            FileRead::Refused { line: 1 },
+        ] {
+            let mut h = H::new();
+            h.settings = Settings::new(read.clone());
+            assert_eq!(
+                configure(&mut h.stack, &mut h.settings, &up, true, h.now),
+                Outcome::Restart,
+                "{read:?}"
+            );
+            assert_eq!(h.settings.file(), &read, "nothing written");
+        }
+        let mut h = H::new();
+        let file = parse("net0 = down dhcp\n").unwrap();
+        h.stack = Stack::new(&file, 1, h.now);
+        h.settings = Settings::new(FileRead::Read(file.clone()));
+        let mut c = conns();
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Same);
+        let reason = "net0 is down in /etc/net.conf; net save, then net up again";
+        assert_eq!(
+            configure(&mut h.stack, &mut h.settings, &up, true, h.now),
+            Outcome::Failed(reason.into())
+        );
+        assert_eq!(h.settings.file(), &FileRead::Read(file));
+        assert!(!h.settings.running().is_down("net0"));
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+        // The reply is `Configure`'s refusal with the reason.
+        let header = Header {
+            txid: 5,
+            ..Header::new(net::CONFIGURE)
+        };
+        let reply = crate::serve::outcome_reply(&header, &Outcome::Failed(reason.into()));
+        let got = Header::decode(&reply).unwrap();
+        assert_eq!(
+            (got.ordinal, got.status, got.txid),
+            (net::CONFIGURE, sumi_proto::UNAVAILABLE, 5)
+        );
+        assert_eq!(net::Failed::decode(&reply).unwrap().reason, reason);
+        let mut f = File::default();
+        assert_eq!(save(&mut h.settings, f.write()), Outcome::Status(OK));
+        let text = f.text.unwrap();
+        assert!(
+            text.contains("net0 = dhcp\n") && !text.contains("down"),
+            "{text}"
+        );
+        assert_eq!(
+            configure(&mut h.stack, &mut h.settings, &up, true, h.now),
+            Outcome::Restart
+        );
+    }
+
+    /// Decision 13: `Grants` on a plain connection lists the asking app's own live listen
+    /// grants (each protocol and port once), never another app's; a closed grant goes. Any
+    /// other connection is `ACCESS_DENIED`. At most `MAX_GRANTS` rows.
+    #[test]
+    fn grants_lists_own_app_only() {
+        let mut h = H::new();
+        let mut c = conns();
+        grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L).unwrap();
+        grant(&mut h, &mut c, listen(Proto::Udp, 53), APP, GRANT_L + 10).unwrap();
+        grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L + 11).unwrap();
+        grant(&mut h, &mut c, listen(Proto::Tcp, 22), 8, GRANT_L + 12).unwrap();
+        let grants = enc(|b| net::Grants.encode(b));
+        let list = |h: &mut H, c: &mut Conns, app: u64| {
+            let a = ask(h, c, PLAIN, grants.clone(), app, &[]);
+            let Answer::Reply(b) = a else { panic!("{a:?}") };
+            net::GrantList::decode(&b).unwrap().grants
+        };
+        assert_eq!(
+            list(&mut h, &mut c, APP),
+            [(Proto::Tcp, 8080), (Proto::Udp, 53)]
+        );
+        assert_eq!(list(&mut h, &mut c, 8), [(Proto::Tcp, 22)]);
+        assert!(list(&mut h, &mut c, 9).is_empty());
+        c.closed(GRANT_L + 10, &mut h.table);
+        assert_eq!(list(&mut h, &mut c, APP), [(Proto::Tcp, 8080)]);
+        let action = net::Action::Configure {
+            iface: "net0".into(),
+        };
+        grant(&mut h, &mut c, action, APP, GRANT_C).unwrap();
+        for conn in [ADMIN, GRANT_L, GRANT_C] {
+            let a = ask(&mut h, &mut c, conn, grants.clone(), APP, &[]);
+            assert_eq!(replied(&a), from_error(Error::AccessDenied), "{conn}");
+        }
+        // More than `MAX_GRANTS` distinct ones (the table, not the per-app count): capped.
+        for port in 1..=600 {
+            h.table
+                .listen_grants_mut()
+                .served(5_000_000 + u64::from(port), 9, tcp(port));
+        }
+        assert_eq!(list(&mut h, &mut c, 9).len(), net::MAX_GRANTS);
+    }
+
+    fn tcp(port: u16) -> ListenGrant {
+        ListenGrant {
+            proto: Proto::Tcp,
+            port,
+        }
+    }
+
+    /// Decision 1 and the owner's answer: `Save` and `Renew` need a configure grant or
+    /// `/admin/net`; on a plain connection or a listen grant they are `ACCESS_DENIED`.
+    #[test]
+    fn save_and_renew_need_a_grant() {
+        let mut h = H::new();
+        let mut c = conns();
+        let action = net::Action::Configure {
+            iface: "net0".into(),
+        };
+        grant(&mut h, &mut c, action, APP, GRANT_C).unwrap();
+        grant(&mut h, &mut c, listen(Proto::Tcp, 8080), APP, GRANT_L).unwrap();
+        let save = enc(|b| net::Save.encode(b));
+        let renew = enc(|b| {
+            net::Renew {
+                iface: "net0".into(),
+            }
+            .encode(b)
+        });
+        for conn in [PLAIN, GRANT_L] {
+            for msg in [&save, &renew] {
+                let a = ask(&mut h, &mut c, conn, msg.clone(), APP, &[]);
+                assert_eq!(replied(&a), from_error(Error::AccessDenied), "{conn}");
+            }
+        }
+        for conn in [GRANT_C, ADMIN] {
+            let a = ask(&mut h, &mut c, conn, save.clone(), APP, &[]);
+            assert!(matches!(a, Answer::Save { .. }), "{a:?}");
+            let a = ask(&mut h, &mut c, conn, renew.clone(), APP, &[]);
+            assert!(
+                matches!(&a, Answer::Renew { iface, .. } if iface == "net0"),
+                "{a:?}"
+            );
+        }
+    }
+
+    /// Decision 14: a configure grant for `net1` cannot renew `net0` (`ACCESS_DENIED`); it
+    /// renews `net1` (which is then no interface, `NOT_FOUND`, `crate::configure::renew`), and
+    /// it may `Save`, which writes every interface. `/admin/net` renews any.
+    #[test]
+    fn renew_on_another_interfaces_grant_is_denied() {
+        let mut h = H::new();
+        let mut c = conns();
+        let action = net::Action::Configure {
+            iface: "net1".into(),
+        };
+        grant(&mut h, &mut c, action, APP, GRANT_C).unwrap();
+        let renew = |iface: &str| {
+            enc(|b| {
+                net::Renew {
+                    iface: iface.into(),
+                }
+                .encode(b)
+            })
+        };
+        let a = ask(&mut h, &mut c, GRANT_C, renew("net0"), APP, &[]);
+        assert_eq!(replied(&a), from_error(Error::AccessDenied));
+        let a = ask(&mut h, &mut c, GRANT_C, renew("net1"), APP, &[]);
+        assert!(
+            matches!(&a, Answer::Renew { iface, .. } if iface == "net1"),
+            "{a:?}"
+        );
+        assert_eq!(
+            crate::configure::renew(&mut h.stack, "net1", h.now),
+            Err(sumi_proto::NOT_FOUND)
+        );
+        let a = ask(
+            &mut h,
+            &mut c,
+            GRANT_C,
+            enc(|b| net::Save.encode(b)),
+            APP,
+            &[],
+        );
+        assert!(matches!(a, Answer::Save { .. }), "{a:?}");
+        let a = ask(&mut h, &mut c, ADMIN, renew("net0"), APP, &[]);
+        assert!(matches!(a, Answer::Renew { .. }), "{a:?}");
+    }
+
+    /// A `Save` that fails changes nothing running (R2): the changes made stay, with their
+    /// addresses and the `down` mark, and `Status` still says they differ from the file.
     #[test]
     fn failed_save_changes_nothing() {
-        use crate::configure::{apply, up_without_device};
+        use crate::configure::{configure, save};
         let mut h = H::with_net0();
-        let mut conf = parse("net0 = static 10.0.2.15/24 gateway 10.0.2.2\n").unwrap();
-        let failed = |_: &str| Err(UNAVAILABLE);
-        let before = conf.clone();
-        let addrs = h.stack.frame_addrs();
-        let set = |setting| net::Configure {
-            iface: "net0".into(),
-            setting,
+        let mut c = conns();
+        let mut file = File {
+            read_only: true,
+            ..File::default()
         };
-        let other = net::Setting::Static {
-            addr: [10, 0, 2, 20],
-            prefix: 24,
-            gateway: None,
-            dns: vec![],
-        };
-        for setting in [other, net::Setting::Dhcp, net::Setting::Down] {
-            assert_eq!(
-                apply(&mut h.stack, &mut conf, &set(setting), h.now, failed),
-                Err(UNAVAILABLE)
-            );
-            assert_eq!(conf, before);
+        for setting in [fixed(20), net::Setting::Dhcp, net::Setting::Down] {
+            configure(&mut h.stack, &mut h.settings, &set(setting), false, h.now);
+            let running = h.settings.running().clone();
+            let addrs = h.stack.frame_addrs();
+            let down = h.stack.is_down();
+            assert!(matches!(
+                save(&mut h.settings, file.write()),
+                Outcome::Failed(_)
+            ));
+            assert_eq!(h.settings.running(), &running);
             assert_eq!(h.stack.frame_addrs(), addrs);
-            assert!(!h.stack.is_down());
-            assert_eq!(h.stack.net0_conf(), before.get("net0").unwrap());
+            assert_eq!(h.stack.is_down(), down);
+            assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
         }
-        // Without a device: the mark comes off only once saved.
-        let mut down = parse("net0 = down dhcp\n").unwrap();
-        assert_eq!(up_without_device(&mut down, failed), Err(UNAVAILABLE));
-        assert!(down.is_down("net0"));
-        let text = up_without_device(&mut down, |_| Ok(())).unwrap().unwrap();
-        assert!(!down.is_down("net0"));
-        assert!(text.contains("net0 = dhcp\n"), "{text}");
-        assert_eq!(parse(&text).unwrap(), down);
+        assert_eq!(file.writes, 3);
+        assert!(file.text.is_none());
+    }
+
+    /// The read-only system (owner's answer: a host test, no guest boot): `Save` answers
+    /// `UNAVAILABLE` with `Failed { reason: "read-only" }`, leaves no `net.conf.new`, and the
+    /// running setting and `Differs` stay. Checked against the fake and, where the host lets
+    /// a directory refuse writes, against `conf::save` in a read-only directory; a write that
+    /// fails otherwise (a directory in the way of the rename) is answered with its error.
+    #[test]
+    fn save_failure_leaves_running_settings() {
+        use crate::configure::{configure, save};
+        let mut h = H::with_net0();
+        let mut c = conns();
+        configure(&mut h.stack, &mut h.settings, &set(fixed(20)), false, h.now);
+        let mut file = File {
+            read_only: true,
+            ..File::default()
+        };
         assert_eq!(
-            up_without_device(&mut down, |_| panic!("nothing to write")),
-            Ok(None)
+            save(&mut h.settings, file.write()),
+            Outcome::Failed("read-only".into())
         );
+        assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+
+        let dir = std::env::temp_dir().join(format!("netd-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("net.conf");
+        std::fs::write(&path, NET0_STATIC).unwrap();
+        // A directory in the way of the rename: the error's text is the reason.
+        let blocked = dir.join("blocked.conf");
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        let failed = save(&mut h.settings, |t| crate::conf::save(&blocked, t));
+        assert!(
+            matches!(&failed, Outcome::Failed(r) if !r.is_empty() && r != "read-only"),
+            "{failed:?}"
+        );
+        assert!(!dir.join("blocked.conf.new").exists());
+        assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+        // The directory made read-only.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let refuses = std::fs::write(dir.join("probe"), "").is_err();
+        if refuses {
+            assert_eq!(
+                save(&mut h.settings, |t| crate::conf::save(&path, t)),
+                Outcome::Failed("read-only".into())
+            );
+            assert!(!dir.join("net.conf.new").exists());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), NET0_STATIC);
+            assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
+            assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        if !refuses {
+            eprintln!("the host let a read-only directory be written (root?): part skipped");
+        }
+    }
+
+    /// R5: `Renew` on a static interface is `INVALID` (no DHCP client runs), as on a `net0`
+    /// taken down; `lo` is `INVALID` and a name that is no interface `NOT_FOUND`. Nothing
+    /// changes.
+    #[test]
+    fn renew_on_static_is_invalid() {
+        use crate::configure::renew;
+        let mut h = H::with_net0();
+        let invalid = from_error(Error::Invalid);
+        assert_eq!(renew(&mut h.stack, "net0", h.now), Err(invalid));
+        assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 15]]);
+        assert_eq!(renew(&mut h.stack, "lo", h.now), Err(invalid));
+        assert_eq!(
+            renew(&mut h.stack, "net7", h.now),
+            Err(sumi_proto::NOT_FOUND)
+        );
+        h.stack.reconfigure(
+            crate::conf::IfaceConf::Dhcp {
+                dns: vec![],
+                fallback: None,
+            },
+            h.now,
+        );
+        h.stack.set_down(true, h.now);
+        assert_eq!(renew(&mut h.stack, "net0", h.now), Err(invalid));
+        assert!(h.stack.is_down());
     }
 
     /// `SetOption`: each option's range is enforced (`INVALID` outside it), an option of

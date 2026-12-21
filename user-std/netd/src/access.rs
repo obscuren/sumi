@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use sumi_abi::{Error, HANDLE_KIND_CHANNEL, HandleInfo};
-use sumi_proto::net::Proto;
+use sumi_proto::net::{MAX_GRANTS, Proto};
 use sumi_proto::{Status, from_error};
 
 use crate::Ipv4;
@@ -68,6 +68,19 @@ impl ListenGrants {
     /// Whether none is.
     pub fn is_empty(&self) -> bool {
         self.by_end.is_empty()
+    }
+
+    /// What `app`'s live listen grants allow (`Grants`, plan decision 13): each protocol and
+    /// port once, in order, at most [`MAX_GRANTS`] (past that the rest are left out). Another
+    /// app's are never listed.
+    pub fn of_app(&self, app: u64) -> Vec<(Proto, u16)> {
+        let distinct: BTreeMap<(u8, u16), (Proto, u16)> = self
+            .by_end
+            .values()
+            .filter(|(owner, _)| *owner == app)
+            .map(|(_, g)| ((g.proto as u8, g.port), (g.proto, g.port)))
+            .collect();
+        distinct.into_values().take(MAX_GRANTS).collect()
     }
 
     /// The listen grant a handle shown in a `Bind` on a socket of `app` is, from what

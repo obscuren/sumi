@@ -9,7 +9,8 @@
 //! - [`conns`]: who may do what by the connection a request arrives on (NET5): a plain
 //!   `/svc/net` connection, `/admin/net`, a listen grant or a configure grant; the grants
 //!   counted per app.
-//! - [`configure`]: what a `Configure` changes, and the `/etc/net.conf` it leaves.
+//! - [`configure`]: what `Configure`, `Save` and `Renew` change: the running settings, kept
+//!   beside what `/etc/net.conf` held at the start; only `Save` writes the file (R2).
 //! - [`ends`]: the stream ends a client hands over for a TCP socket, checked before they are
 //!   kept (NET6).
 //! - [`device`]: the frame protocol to `/dev/net0` and smoltcp's device over it (NET3,

@@ -414,9 +414,10 @@ fn read_iface(r: &mut Reader<'_>) -> Result<Iface, Status> {
 pub enum FileState {
     /// The running settings are what the file holds.
     Same,
-    /// The file is there and the running settings differ from it.
+    /// The running settings differ from the file, or, with no file, from the defaults.
     Differs,
-    /// There is no file: the defaults run.
+    /// There is no file, and the running settings are the defaults. (With no file and
+    /// changed settings, [`FileState::Differs`].)
     Missing,
     /// `netd` refused the file at start and runs the defaults; `line` is the line it refused
     /// (0 when the file was unreadable).

@@ -3,11 +3,12 @@
 use sumi_abi::{
     Error, HANDLE_KIND_CHANNEL, HANDLE_KIND_STREAM, HandleInfo, STREAM_ONE_WAY, StreamInfo, rights,
 };
-use sumi_proto::net::Proto;
+use sumi_proto::net::{FileState, Proto};
 use sumi_proto::{BUSY, Status, from_error};
 
 use crate::access::{ListenGrant, ListenGrants, Senders, may_bind};
 use crate::conf::{IfaceConf, Static, parse};
+use crate::configure::{FileRead, Settings};
 use crate::ends::{Held, check_tcp_ends};
 use crate::limits::{BUFFERS_PER_APP, Ledger, SOCKETS_PER_APP, SOCKETS_TOTAL};
 use crate::peers::{PEERS_MAX, PeerSet};
@@ -708,4 +709,115 @@ fn stream_ends_held_twice_are_refused() {
     held.release(2);
     held.admit(&b).expect("released id admitted again");
     assert!(held.holds(1) && held.holds(2) && held.holds(3));
+}
+
+/// Owner's answer (21 December 2026): a leading zero is refused everywhere, since some C
+/// libraries read `010` as octal. `010.0.2.15` on line 2 refuses the whole file with line 2,
+/// in an address, a gateway or a DNS server alike; a lone `0` is no leading zero.
+#[test]
+fn leading_zero_refuses_the_file() {
+    let e = parse("net0 = dhcp\nnet1 = static 010.0.2.15/24\n").unwrap_err();
+    assert_eq!(e.line, 2);
+    assert_eq!(e.why, "bad address");
+    for line in [
+        "net0 = static 10.0.2.015/24",
+        "net0 = static 10.00.2.15/24",
+        "net0 = static 10.0.2.15/24 gateway 10.0.2.02",
+        "net0 = dhcp dns 01.1.1.1",
+        "net0 = dhcp fallback static 192.168.001.9/16",
+    ] {
+        assert_eq!(parse(line).map_err(|e| e.line), Err(1), "{line}");
+    }
+    assert!(parse("net0 = static 10.0.2.0/24 gateway 10.0.0.1 dns 10.0.0.3\n").is_ok());
+    let (file, why) = FileRead::of(
+        "/etc/net.conf",
+        Ok("net0 = dhcp\nnet1 = static 010.0.2.15/24\n".into()),
+    );
+    assert_eq!(file, FileRead::Refused { line: 2 });
+    assert_eq!(
+        why.as_deref(),
+        Some("netd: /etc/net.conf line 2: bad address; net0 uses DHCP")
+    );
+    assert_eq!(
+        Settings::new(file).file_state(),
+        FileState::Refused { line: 2 }
+    );
+}
+
+/// A file refused at the start (decision 2): `Status` says `Refused` with its line, and the
+/// defaults run (`net0` on DHCP, up). A file that cannot be read is `Refused` with line 0.
+#[test]
+fn refused_file_is_reported() {
+    let (file, why) = FileRead::of(
+        "/etc/net.conf",
+        Ok("# mine\nnet0 = static 10.0.2.15/24\nnet0 = dhcp\n".into()),
+    );
+    assert_eq!(file, FileRead::Refused { line: 3 });
+    assert_eq!(
+        why.as_deref(),
+        Some("netd: /etc/net.conf line 3: interface named twice; net0 uses DHCP")
+    );
+    let settings = Settings::new(file);
+    assert_eq!(settings.file_state(), FileState::Refused { line: 3 });
+    assert_eq!(settings.running(), &parse("").unwrap());
+    assert!(!settings.running().is_down("net0"));
+    let (file, why) = FileRead::of(
+        "/etc/net.conf",
+        Err(std::io::ErrorKind::PermissionDenied.into()),
+    );
+    assert_eq!(file, FileRead::Refused { line: 0 });
+    let why = why.unwrap();
+    assert!(
+        why.starts_with("netd: cannot read /etc/net.conf: ") && why.ends_with("; net0 uses DHCP"),
+        "{why}"
+    );
+    assert_eq!(
+        Settings::new(file).file_state(),
+        FileState::Refused { line: 0 }
+    );
+    // Read: the same as itself.
+    let (file, why) = FileRead::of("/etc/net.conf", Ok("net0 = down dhcp # by hand\n".into()));
+    assert_eq!(why, None);
+    let settings = Settings::new(file);
+    assert_eq!(settings.file_state(), FileState::Same);
+    assert!(settings.running().is_down("net0"));
+}
+
+/// No `/etc/net.conf`: `Status` says `Missing` and the defaults run.
+#[test]
+fn missing_file_is_missing() {
+    let (file, why) = FileRead::of("/etc/net.conf", Err(std::io::ErrorKind::NotFound.into()));
+    assert_eq!((&file, why), (&FileRead::Missing, None));
+    let settings = Settings::new(file);
+    assert_eq!(settings.file_state(), FileState::Missing);
+    assert_eq!(settings.running(), &parse("").unwrap());
+}
+
+/// Owner's answer, as the coordinator ruled it: the prefix length is no exception. `/024`
+/// on line 2 refuses the whole file with line 2, as `010.0.2.15` does, in a static line and in
+/// a fallback alike; `/0` itself (and any one-digit prefix) stays valid.
+#[test]
+fn leading_zero_prefix_refuses_the_file() {
+    let e = parse("net0 = dhcp\nnet1 = static 10.0.2.15/024\n").unwrap_err();
+    assert_eq!((e.line, e.why), (2, "bad prefix length"));
+    for line in [
+        "net0 = static 10.0.2.15/08",
+        "net0 = static 10.0.2.15/00",
+        "net0 = dhcp fallback static 192.168.1.9/016",
+    ] {
+        assert_eq!(parse(line).map_err(|e| e.line), Err(1), "{line}");
+    }
+    for line in [
+        "net0 = static 10.0.2.15/0",
+        "net0 = static 10.0.2.15/8",
+        "net0 = static 10.0.2.15/24",
+        "net0 = static 10.0.2.15/30",
+    ] {
+        assert!(parse(line).is_ok(), "{line}");
+    }
+    let (file, _) = FileRead::of(
+        "/etc/net.conf",
+        Ok("net0 = dhcp\nnet1 = static 10.0.2.15/024\n".into()),
+    );
+    assert_eq!(file, FileRead::Refused { line: 2 });
 }

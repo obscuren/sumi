@@ -21,15 +21,17 @@
 //! before it; after `dhcp` it ends at `fallback` or the line's end. An
 //! interface's address and gateway must be a host's (not in 0/8, 127/8, multicast, reserved
 //! or broadcast); a DNS server may also be on loopback. Each part of an address is decimal,
-//! leading zeros included. A key is an interface named
+//! with no leading zero (`010.0.2.15` is refused, since some C libraries read `010` as octal;
+//! a lone `0` is fine), and so is a prefix length (`/024` is refused, `/0` fine). A key is an
+//! interface named
 //! after its frame device (`net` and a number); `lo` is fixed and is no key. An unknown key, a
 //! second line for one interface or anything else malformed is an error naming its line, and
 //! the whole file is refused. With no file, or no line for `net0`, `net0` uses DHCP.
 //!
-//! `netd` writes the file back when a `Configure` changes a setting or takes an interface down
-//! or up ([`NetConf::text`]: one line per interface named, in this format, under a heading
-//! comment; comments of the file it read are not kept), so that the change lasts across
-//! restarts (spec §5.6).
+//! `netd` reads the file only at its start and writes it only on `Save` (`net save`, ruling
+//! R2; [`crate::configure`]): [`NetConf::text`] of the running settings, one line per
+//! interface named, in this format, under a heading comment. Comments of the file it read
+//! are not kept, so a hand-edited file keeps its comments until the next `net save`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -123,9 +125,20 @@ impl NetConf {
         }
     }
 
+    /// Whether `self` and `other` set every interface alike, its setting and its `down`
+    /// mark, whatever lines each holds: `net0` with no line is on DHCP, as with `net0 = dhcp`.
+    /// Comments are never part of the settings, so a comment-only difference is none.
+    pub fn same_settings(&self, other: &NetConf) -> bool {
+        self.ifaces
+            .keys()
+            .chain(other.ifaces.keys())
+            .all(|i| self.get(i) == other.get(i) && self.is_down(i) == other.is_down(i))
+    }
+
     /// The file's text for these settings (module docs): [`parse`] reads it back as they are.
+    /// The heading comment names `net save`, the only way `netd` writes the file (R2).
     pub fn text(&self) -> String {
-        let mut t = String::from("# Written by netd when a setting changes (net, ifconfig).\n");
+        let mut t = String::from("# Written by netd on net save: the settings running then.\n");
         for (iface, Line { conf, down }) in &self.ifaces {
             let setting = match conf {
                 IfaceConf::Dhcp { dns, fallback } => {
@@ -292,6 +305,7 @@ fn parse_static(words: &[&str]) -> Result<Static, &'static str> {
         .parse::<u8>()
         .ok()
         .filter(|&p| p <= 32 && !prefix.starts_with('+'))
+        .filter(|_| prefix.len() == 1 || !prefix.starts_with('0'))
         .ok_or("bad prefix length")?;
     let mut gateway = None;
     let mut dns = Vec::new();
@@ -335,13 +349,18 @@ pub(crate) fn dns_address(a: Ipv4) -> bool {
     host_address(a) || a[0] == 127
 }
 
-/// A dotted quad of decimal numbers 0 to 255, each of one to three digits.
+/// A dotted quad of decimal numbers 0 to 255, each of one to three digits with no leading
+/// zero (module docs).
 fn parse_ipv4(text: &str) -> Option<Ipv4> {
     let mut out = [0u8; 4];
     let mut parts = text.split('.');
     for byte in &mut out {
         let part = parts.next()?;
-        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        if part.is_empty()
+            || part.len() > 3
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         *byte = part.parse().ok()?;

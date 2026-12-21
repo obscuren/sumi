@@ -2,12 +2,14 @@
 //! NET4 and NET5): never by the stamp's uid. The program keeps one [`Access`] per connection
 //! ([`Conns`]) and hands every request to [`Conns::request`]; only what needs the server
 //! (serving a new grant's channel, and asking `handle_info` its server end's id) or the files
-//! (saving `/etc/net.conf`) is left to it.
+//! (writing `/etc/net.conf` on `Save`) is left to it.
 //!
-//! - **A plain connection** (`/svc/net`): `Socket` (for the sender's app), `GetStatus`, and
-//!   `Sockets` listing that app's own sockets.
+//! - **A plain connection** (`/svc/net`): `Socket` (for the sender's app), `GetStatus`,
+//!   `Sockets` listing that app's own sockets, and `Grants` listing that app's own live listen
+//!   grants (each protocol and port once, at most `MAX_GRANTS`; plan decision 13).
 //! - **The admin connection** (`/admin/net`, an open of `""` on the node): `Grant`,
-//!   `Configure` for any interface, `Sockets` listing every app's, `GetStatus`.
+//!   `Configure` and `Renew` for any interface, `Save`, `Sockets` listing every app's,
+//!   `GetStatus`.
 //! - **A listen grant** (made by `Grant { Listen { proto, port }, app }`): a channel `netd`
 //!   serves and counts, but that is shown, not spoken on. Its holder passes the client end in
 //!   a `Bind` on a socket of the grant's app (made on a plain connection); the table recognises
@@ -19,15 +21,17 @@
 //!   server restarting its listener) until it closes it, and a socket bound with it lives as
 //!   long as itself, the grant closed or not. On the grant channel itself only `GetStatus` is
 //!   taken: `Socket` is `ACCESS_DENIED`.
-//! - **A configure grant** (`Grant { Configure { iface }, app }`): `Configure` for that
-//!   interface (another is `ACCESS_DENIED`), and `GetStatus`.
+//! - **A configure grant** (`Grant { Configure { iface }, app }`): `Configure` and `Renew`
+//!   for that interface (another is `ACCESS_DENIED`, plan decision 14), `Save` (which writes
+//!   every interface: one approval covers a change and its save, owner's answer), and
+//!   `GetStatus`.
 //!
-//! A `Configure` this allows is carried out by [`crate::configure::apply`]: on `lo` it is
-//! `INVALID`, and on a name that is no interface `netd` has (`net1` today, even through a
-//! grant made for it) it is `NOT_FOUND`.
+//! A `Configure`, `Save` or `Renew` this allows is carried out by [`crate::configure`] (the
+//! program writes the file for `Save`): on `lo` a change is `INVALID`, and on a name that is
+//! no interface `netd` has (`net1` today, even through a grant made for it) `NOT_FOUND`.
 //!
-//! Anything an access does not allow among `Socket`, `Grant`, `Configure` and `Sockets` is
-//! `ACCESS_DENIED`; any other request `UNSUPPORTED`. Only a request is answered
+//! Anything an access does not allow among `Socket`, `Grant`, `Configure`, `Save`, `Renew`,
+//! `Sockets` and `Grants` is `ACCESS_DENIED`; any other request `UNSUPPORTED`. Only a request is answered
 //! ([`crate::serve::is_request`]), on every connection, grants included, and every handle a
 //! request carries is closed unless a socket keeps it.
 //!
@@ -47,13 +51,14 @@ use std::collections::BTreeMap;
 use sumi_abi::{Error, Handle};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::net::{
-    self, Action, CONFIGURE, Configure, GRANT, Grant, MAX_SOCKETS, SOCKET, SOCKETS, STATUS, Socket,
-    SocketList,
+    self, Action, CONFIGURE, Configure, GRANT, GRANTS, Grant, GrantList, MAX_GRANTS, MAX_SOCKETS,
+    RENEW, Renew, SAVE, SOCKET, SOCKETS, STATUS, Save, Socket, SocketList,
 };
 use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, Status, UNSUPPORTED, from_error};
 
 use crate::access::ListenGrant;
 use crate::conf::iface_name;
+use crate::configure::Settings;
 use crate::iface::Stack;
 use crate::serve::{get_status, is_request, status_reply};
 use crate::sockets::Table;
@@ -111,11 +116,17 @@ pub enum Answer {
         access: Access,
     },
     /// A `Configure` the connection may send: the program carries it out
-    /// ([`crate::configure::apply`]), saves the file if it changed, and answers `header`.
+    /// ([`crate::configure::configure`]) and answers `header`.
     Configure {
         header: Header,
         configure: Configure,
     },
+    /// A `Save` the connection may send: the program writes the file
+    /// ([`crate::configure::save`]) and answers `header`.
+    Save { header: Header },
+    /// A `Renew` of `iface` the connection may send: the program carries it out
+    /// ([`crate::configure::renew`]) and answers `header`.
+    Renew { header: Header, iface: String },
 }
 
 /// Every connection's [`Access`], and the grants counted per app.
@@ -224,7 +235,7 @@ impl Conns {
     }
 
     /// The request `msg` on the connection `conn`, sent by `stamp_app` (the kernel's stamp)
-    /// with `handles` (module docs).
+    /// with `handles` (module docs). `settings` is what `Status` compares with the file.
     #[allow(clippy::too_many_arguments)]
     pub fn request(
         &mut self,
@@ -233,6 +244,7 @@ impl Conns {
         stamp_app: u64,
         handles: &[Handle],
         stack: &Stack,
+        settings: &Settings,
         table: &mut Table,
         sys: &mut impl Sys,
         now: u64,
@@ -262,9 +274,12 @@ impl Conns {
         close_all(sys, handles);
         let status = match (header.ordinal, &access) {
             (_, Access::AdminNode) => UNSUPPORTED,
-            (STATUS, _) => return Answer::Reply(get_status(stack, &header, msg, now)),
+            (STATUS, _) => return Answer::Reply(get_status(stack, settings, &header, msg, now)),
             (SOCKETS, Access::Plain) => {
                 return Answer::Reply(rows(&header, msg, table, Some(stamp_app)));
+            }
+            (GRANTS, Access::Plain) => {
+                return Answer::Reply(grant_rows(&header, msg, table, stamp_app));
             }
             (SOCKETS, Access::Admin) => return Answer::Reply(rows(&header, msg, table, None)),
             (GRANT, Access::Admin) => match self.grant(&header, msg) {
@@ -283,7 +298,23 @@ impl Conns {
                 },
                 Err(status) => status,
             },
-            (SOCKETS | GRANT | CONFIGURE, _) => denied(),
+            (SAVE, Access::Admin | Access::Configure { .. }) => match Save::decode(msg) {
+                Ok(_) => return Answer::Save { header },
+                Err(status) => status,
+            },
+            (RENEW, Access::Admin | Access::Configure { .. }) => match Renew::decode(msg) {
+                Ok(r) => match &access {
+                    Access::Configure { iface, .. } if *iface != r.iface => denied(),
+                    _ => {
+                        return Answer::Renew {
+                            header,
+                            iface: r.iface,
+                        };
+                    }
+                },
+                Err(status) => status,
+            },
+            (SOCKETS | GRANT | CONFIGURE | SAVE | RENEW | GRANTS, _) => denied(),
             _ => UNSUPPORTED,
         };
         Answer::Reply(status_reply(&header, status))
@@ -348,6 +379,26 @@ fn rows(header: &Header, msg: &[u8], table: &Table, app: Option<u64>) -> Vec<u8>
     };
     // A row is at most 26 bytes.
     let mut bytes = vec![0u8; HEADER_LEN + 2 + MAX_SOCKETS * 26];
+    match list.encode(&mut bytes) {
+        Ok(n) => {
+            bytes.truncate(n);
+            let _ = set_txid(&mut bytes, header.txid);
+            bytes
+        }
+        Err(s) => status_reply(header, s),
+    }
+}
+
+/// The `GrantList` reply to the `Grants` request `msg`: `app`'s own live listen grants.
+fn grant_rows(header: &Header, msg: &[u8], table: &Table, app: u64) -> Vec<u8> {
+    if net::Grants::decode(msg).is_err() {
+        return status_reply(header, BAD_MESSAGE);
+    }
+    let list = GrantList {
+        grants: table.listen_grants().of_app(app),
+    };
+    // A row is 3 bytes.
+    let mut bytes = vec![0u8; HEADER_LEN + 2 + MAX_GRANTS * 3];
     match list.encode(&mut bytes) {
         Ok(n) => {
             bytes.truncate(n);

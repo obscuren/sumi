@@ -23,7 +23,8 @@
 //! - **Changes** (`Configure`, [`crate::configure`]): [`Stack::reconfigure`] replaces `net0`'s
 //!   setting and starts its addressing over; [`Stack::set_down`] takes `net0` down (no
 //!   address, no route, no DHCP; its sockets stay) or up again; a `net0` marked `down` in
-//!   `/etc/net.conf` starts so ([`Stack::new`]). One DHCP client is made with
+//!   `/etc/net.conf` starts so ([`Stack::new`]); [`Stack::renew_lease`] (`Renew`) starts the
+//!   DHCP client over. One DHCP client is made with
 //!   `net0` and kept for its life, parked outside the socket set while it is not used.
 //!
 //! - **Loopback** ([`LoopDev`]): `lo`'s frames go round a queue `netd` can see, so a turn
@@ -43,7 +44,7 @@ use smoltcp::socket::dhcpv4;
 use smoltcp::time::Instant;
 use smoltcp::wire::{DhcpRepr, EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 use sumi_abi::{Error, Handle};
-use sumi_proto::net::{FileState, Iface, StatusReply};
+use sumi_proto::net::Iface;
 
 use crate::Ipv4;
 use crate::conf::{IfaceConf, NetConf, Static, dns_address, host_address};
@@ -487,6 +488,16 @@ impl Stack {
         self.log.push(format!("netd: {NET0} taken {word}"));
     }
 
+    /// `Renew` (ruling R5, [`crate::configure::renew`], which checks that `net0` is up and on
+    /// DHCP): the DHCP client starts over at `now`, the lease held going, and asks for a
+    /// lease at once. The setting is unchanged. Kept for `net0` if its device has not
+    /// answered yet (it asks anyway once it does).
+    pub fn renew_lease(&mut self, now: u64) {
+        self.renew(now);
+        self.log
+            .push(format!("netd: {NET0} renewing its DHCP lease"));
+    }
+
     /// Starts `net0`'s addressing over from its setting and whether it is down.
     fn renew(&mut self, now: u64) {
         let down = self.down;
@@ -809,8 +820,9 @@ impl Stack {
         }
     }
 
-    /// Every interface, for a `Status` request.
-    pub fn status(&self, now: u64) -> StatusReply {
+    /// Every interface, for a `Status` request (`crate::serve::get_status` adds how the
+    /// running settings stand against `/etc/net.conf`).
+    pub fn interfaces(&self, now: u64) -> Vec<Iface> {
         let mut interfaces = vec![Iface {
             name: LO.to_string(),
             mac: LO_MAC,
@@ -861,12 +873,7 @@ impl Stack {
                 driver_restarts: self.driver_restarts,
             });
         }
-        // Task 2 (R2) and Task 3 (R3) of phase 11 milestone 4 set these from net.conf.
-        StatusReply {
-            interfaces,
-            file: FileState::Same,
-            answer_ping: true,
-        }
+        interfaces
     }
 }
 
@@ -897,7 +904,7 @@ mod tests {
     }
 
     fn net0(stack: &Stack, now: u64) -> Iface {
-        stack.status(now).interfaces[1].clone()
+        stack.interfaces(now)[1].clone()
     }
 
     /// With `dhcp fallback static`, nothing answering DHCP for 10 s applies the fallback (and
@@ -1116,10 +1123,10 @@ mod tests {
     fn frame_addrs_leave_out_lo() {
         let stack = Stack::new(&parse("").unwrap(), 1, 0);
         assert!(stack.frame_addrs().is_empty());
-        let s = stack.status(0);
-        assert_eq!(s.interfaces.len(), 1);
-        assert_eq!(s.interfaces[0].name, "lo");
-        assert_eq!(s.interfaces[0].addr, Some(([127, 0, 0, 1], 8)));
+        let s = stack.interfaces(0);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].name, "lo");
+        assert_eq!(s[0].addr, Some(([127, 0, 0, 1], 8)));
         let (stack, _fake) = up("net0 = static 10.0.2.15/24 gateway 10.0.2.2\n", 0);
         assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
         let s = net0(&stack, 0);
@@ -1312,6 +1319,44 @@ mod tests {
         assert!(transmits(&fake, CONN) > before, "DHCP asks again once up");
     }
 
+    /// R5: `Renew` on DHCP resets the DHCP client: the lease held goes (as smoltcp's reset
+    /// deconfigures it) and a lease is asked for again at once; the setting is unchanged.
+    #[test]
+    fn renew_restarts_dhcp() {
+        let (mut stack, mut fake) = up("net0 = dhcp\n", 0);
+        stack.poll(&mut fake, 0);
+        stack.take_lease(
+            Lease {
+                addr: [10, 0, 2, 15],
+                prefix: 24,
+                gateway: Some([10, 0, 2, 2]),
+                dns: vec![[10, 0, 2, 3]],
+                lease_s: 86_400,
+            },
+            S,
+        );
+        assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
+        // Whatever the client had due by 30 s is sent first, so what follows at the same
+        // instant is the renewal's.
+        for t in 2..=30 {
+            stack.poll(&mut fake, t * S);
+        }
+        stack.poll(&mut fake, 30 * S);
+        let before = transmits(&fake, CONN);
+        stack.take_log();
+        assert_eq!(crate::configure::renew(&mut stack, NET0, 30 * S), Ok(()));
+        assert!(stack.frame_addrs().is_empty(), "the lease goes");
+        assert!(!net0(&stack, 30 * S).dhcp);
+        assert!(stack.net0.as_ref().unwrap().dhcp.is_some());
+        assert_eq!(stack.net0_conf(), parse("").unwrap().get(NET0).unwrap());
+        assert_eq!(stack.take_log(), ["netd: net0 renewing its DHCP lease"]);
+        stack.poll(&mut fake, 30 * S);
+        assert!(
+            transmits(&fake, CONN) > before,
+            "a lease is asked for again"
+        );
+    }
+
     /// A driver restart keeps `net0`, its addresses and its socket set (NET7); the device
     /// alone starts over on the new connection.
     #[test]
@@ -1359,6 +1404,6 @@ mod tests {
             stack.driver_message(&mut fake, &status_reply(&attach, OK), now);
             assert_eq!(net0(&stack, now).driver_restarts, round as u32);
         }
-        assert_eq!(stack.status(3 * S).interfaces[0].driver_restarts, 0);
+        assert_eq!(stack.interfaces(3 * S)[0].driver_restarts, 0);
     }
 }

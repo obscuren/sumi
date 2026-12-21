@@ -2372,35 +2372,69 @@ node and `/admin/net` (an open of `""` without `NODE` on that node: a
 `NODE` open of it is refused, as `devd` refuses one); a listen grant; and
 a configure grant. Nothing opens on a grant. A plain connection opens
 sockets (`Socket`, charged to the stamp's app; the only place sockets are
-made), asks the status, and lists its own app's sockets (`Sockets`). `/admin/net` mints grants
+made), asks the status, lists its own app's sockets (`Sockets`) and its
+own app's live listen grants (`Grants`: each protocol and port once, at
+most 512, never another app's). `/admin/net` mints grants
 (`Grant { action, app }`, counted for the app named, at most 16 per app,
 `BUSY` past that, one freed when its connection closes; a listen grant
 for port 0 is `INVALID`, and so is a configure grant for a name that is
 not `net` followed by decimal digits, at most 15 bytes, `lo` included;
 the name is not checked against the interfaces `netd` has, so a grant for
-`net1` is made and its `Configure` is `NOT_FOUND`), takes `Configure` for any interface, lists every
-app's sockets and asks the status. A listen grant is not spoken on but
+`net1` is made and its `Configure` is `NOT_FOUND`), takes `Configure`
+and `Renew` for any interface and `Save`, lists every app's sockets and
+asks the status. A listen grant is not spoken on but
 shown in a socket's `Bind` (NET4: recognised by `handle_info`, for the
 grant's app only, and handed back in the reply); on the grant channel
 itself only the status is asked (`Socket` is `ACCESS_DENIED`). A
-configure grant takes `Configure` for its own interface
-(another is `ACCESS_DENIED`) and asks the status. Anything else among
-`Socket`, `Grant`, `Configure` and `Sockets` on a connection that may not
-send it is `ACCESS_DENIED`. A `Configure` that changes how an interface
-gets its address, or takes it down or brings it up, is written to
-`/etc/net.conf` (a new file renamed over it; the word `down` before the
-setting marks an interface down; a new setting keeps the mark), so it
-lasts across restarts: `netd` starts an interface marked down with no
-address, no route and no DHCP. A `Configure` that changes nothing (`Dhcp`
-on DHCP with no DNS servers set by hand, `Down` when down, `Up` when up)
-writes nothing; `Dhcp` on `dhcp dns D …` (milestone 3 Task 5) drops the
-line's servers, since `Dhcp` carries none, and writes plain `dhcp` (a
-written fallback kept). While `dhcp dns D …` is the setting, the line's
-DNS servers are the interface's, before any lease and after one is lost;
-a lease gives the address and gateway, never the servers. A `Configure`
-whose `/etc/net.conf` cannot be saved changes nothing and is answered
-`UNAVAILABLE`: an `OK` means the change is in the file (and so lasts
-across restarts). A failed save leaves no `net.conf.new`. A socket's requests are served on its
+configure grant takes `Configure` and `Renew` for its own interface
+(another is `ACCESS_DENIED`: a grant for `net1` cannot renew `net0`),
+`Save` (which writes every interface, so one approval covers a change and
+its save) and asks the status. Anything else among `Socket`, `Grant`,
+`Configure`, `Save`, `Renew`, `Sockets` and `Grants` on a connection that
+may not send it is `ACCESS_DENIED`. **Changes last until reboot; only
+`Save` writes `/etc/net.conf`** (ruling R2 of 21 December 2026). `netd`
+reads the file once, at its start, and never writes it then; it keeps
+what it read (the settings, or that there was no file, or that the file
+was refused and on which line, 0 when unreadable) beside the running
+settings. A `Configure` that changes how an interface gets its address,
+or takes it down or brings it up, changes the running settings and the
+interface only. `Save` writes the running settings of every interface
+(a new file, synced, renamed over the old; the word `down` before the
+setting marks an interface down; a new setting keeps the mark; comments
+of the file are not kept), so they last across restarts: `netd` starts
+an interface marked down with no address, no route and no DHCP. Unsaved
+changes are lost when `netd` starts again (the owner's answer: it starts
+from the file, as BSD rereads `rc.conf`). `Status` says how the running
+settings stand against the file: `Same`, `Differs`, `Missing` (no file,
+and the defaults still run; with no file and changed settings `Differs`,
+and `Missing` again on a return to the defaults), or `Refused` with the
+line whatever runs; the settings are compared, never the text, so
+comments alone are no difference. Every refused `Save` is
+`UNAVAILABLE` with a reason (`Failed`): while the file read at the start
+was refused, `Save` is refused (`refused at boot (line N)`) and the file
+is not touched, so a hand-written file is never overwritten by the
+defaults; a file system that refuses the write gives `read-only` (on
+Sumi a read-only pool or view answers `ACCESS_DENIED`, read as
+`PermissionDenied`, which is reported `read-only`); any other
+failure its error. A failed `Save` leaves no `net.conf.new` and changes
+nothing running. `/etc/net.conf` refuses an address part or a prefix
+length with a leading zero (`010.0.2.15`, `/024`; a lone `0` and `/0` are
+fine) with its line. `Renew` starts `net0`'s DHCP client over (the lease
+held goes, its address dropped until a new lease comes; a lease is asked
+for at once); on a static interface or one taken down it is `INVALID`, on `lo`
+`INVALID`, on a name that is no interface `NOT_FOUND`. A `Configure` that
+changes nothing (`Dhcp` on DHCP with no DNS servers set by hand, `Down`
+when down, `Up` when up) changes nothing; `Dhcp` on `dhcp dns D …`
+(milestone 3 Task 5) drops the line's servers, since `Dhcp` carries none,
+and sets plain `dhcp` (a written fallback kept). While `dhcp dns D …` is
+the setting, the line's DNS servers are the interface's, before any lease
+and after one is lost; a lease gives the address and gateway, never the
+servers. On a `netd` that started without a device, `Configure { net0,
+Up }` clears the running `down` mark and, unless the file marks `net0`
+down, answers `OK` and exits 7 to be started again with the device,
+writing nothing; if the file marks it down it answers `UNAVAILABLE`
+(`net0 is down in /etc/net.conf; net save, then net up again`) and goes
+on. A socket's requests are served on its
 control channel alone. Socket limits count by app, as every other service
 counts; no uid is consulted anywhere. `netd` does not check what kind of
 object a client hands it as a socket's control channel (or an open's
@@ -2412,23 +2446,34 @@ replies gets no endless exchange.
 
 *Where* — `Access`, `Conns::open_access`, `Conns::request`,
 `Conns::grant_served` and `Conns::closed` in `user-std/netd/src/conns.rs`;
-`ListenGrants` in `user-std/netd/src/access.rs`; `apply` and
-`up_without_device` in `user-std/netd/src/configure.rs`;
-`NetConf::text` and `save` in `user-std/netd/src/conf.rs`; `is_request`
-in `user-std/netd/src/serve.rs`; `Table::open`, `Table::rows`,
+`ListenGrants` (and `ListenGrants::of_app`) in
+`user-std/netd/src/access.rs`; `FileRead::of`, `Settings`,
+`Settings::file_state`, `apply`, `configure`, `up_without_device`,
+`save` and `renew` in `user-std/netd/src/configure.rs`;
+`NetConf::same_settings`, `NetConf::text`, `save` and `parse_ipv4` in
+`user-std/netd/src/conf.rs`; `Stack::renew_lease` in
+`user-std/netd/src/iface.rs`; `is_request`, `get_status` and
+`outcome_reply` in `user-std/netd/src/serve.rs`; `Table::open`, `Table::rows`,
 `Table::packet` and `Table::request` in `user-std/netd/src/sockets.rs`;
-the wiring (`Conn`, `serve_grants`, `Netd::configure`) in
-`user-std/netd/src/program.rs`.
+the wiring (`Conn`, `serve_grants`, `Netd::configure`, `Netd::save`,
+`read_settings`) in `user-std/netd/src/program.rs`.
 *Checked by* — `grant_is_for_one_action_and_app`,
 `listen_grant_takes_only_get_status`,
 `configure_grant_is_for_its_interface`, `plain_connection_lists_only_its_app`,
 `grants_are_capped_per_app`, `grant_is_refused_on_plain_connections_and_grants`,
-`configure_applies_and_writes_the_file`, `conf_text_round_trips_and_saves`,
+`configure_applies_to_the_running_settings`, `conf_text_round_trips_and_saves`,
 `configure_dhcp_drops_the_lines_servers`,
 `dhcp_with_dns_servers_parses_and_round_trips`,
 `lease_dns_is_replaced_by_the_lines`,
 `net0_marked_down_starts_down`,
-`failed_save_changes_nothing`,
+`failed_save_changes_nothing`, `configure_does_not_write_the_file`,
+`save_writes_the_running_settings`, `save_refused_after_a_refused_file`,
+`save_failure_leaves_running_settings`, `up_without_device_under_r2`,
+`grants_lists_own_app_only`, `save_and_renew_need_a_grant`,
+`renew_on_another_interfaces_grant_is_denied`, `renew_restarts_dhcp`,
+`renew_on_static_is_invalid`, `leading_zero_refuses_the_file`,
+`refused_file_is_reported`, `missing_file_is_missing`,
+`missing_file_then_change_is_differs`, `leading_zero_prefix_refuses_the_file`,
 `plain_connection_as_control_channel_never_loops` (plain and grant
 connections), `connections_joined_never_loop` and
 `replies_read_back_never_loop`; in the guest, the login boot's
@@ -2438,8 +2483,10 @@ connections), `connections_joined_never_loop` and
 and the status) and for a listen grant (`serve_grants` reading its
 server end's id, and the grant shown in `Bind`). The rest of the wiring
 is checked only by reading: `Configure` through `/admin/net` or a
-configure grant (`Netd::configure`), saving `/etc/net.conf` on Kura,
-`Sockets`, and `privd`'s two actions.
+configure grant (`Netd::configure`), `Save` writing `/etc/net.conf` on
+Kura (`Netd::save`; the read-only case is a host test by the owner's
+answer), `Renew`, `Grants`, `Sockets`, and `privd`'s two actions
+(milestone 4's guest checks, Task 12, add the tools).
 
 **NET6. No client can stall `netd` or take more than its app's share.**
 Every per-socket kernel object (the control channel and the two one-way

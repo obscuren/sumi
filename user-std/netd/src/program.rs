@@ -1,22 +1,24 @@
 //! The program (see the crate docs of `main.rs`): the kernel behind `netd::sys::Sys`, the
 //! server's handler, and the port loop. Every decision is the library's: who may do what on
 //! each connection is `netd::conns`'s; the program serves a new grant's channel
-//! (`Server::adopt`, as `devd`'s `serve_grants`) and saves `/etc/net.conf`.
+//! (`Server::adopt`, as `devd`'s `serve_grants`), reads `/etc/net.conf` at the start and
+//! writes it on `Save` (`netd::configure`).
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use netd::conf::{self, NetConf};
-use netd::configure;
+use netd::conf;
+use netd::configure::{self, FileRead, Outcome, Settings};
 use netd::conns::{Access, Answer, Conns};
 use netd::device::{FirstOpen, first_open};
-use netd::iface::{NET0, Stack};
+use netd::iface::Stack;
+use netd::serve::outcome_reply;
 use netd::sockets::{self, Table};
 use netd::sys::Sys;
 use sumi_proto::dir::{OnOpen, Open};
 use sumi_proto::header::Header;
-use sumi_proto::net::{Configure, Setting};
-use sumi_proto::{OK, Status, UNAVAILABLE, dir, from_error, kind};
+use sumi_proto::net::Configure;
+use sumi_proto::{OK, Status, dir, from_error, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, HandleInfo, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
@@ -143,8 +145,9 @@ struct Netd {
     table: Table,
     kernel: Kernel,
     conns: Conns,
-    /// The settings of `/etc/net.conf`, as read and as changed since.
-    conf: NetConf,
+    /// The running settings, and what `/etc/net.conf` held at the start or since the last
+    /// `Save` (`netd::configure`).
+    settings: Settings,
     pending: Vec<PendingGrant>,
     /// Started without `/dev/net0` (none was bound in its view).
     no_device: bool,
@@ -158,26 +161,51 @@ fn close(handles: &[Handle]) {
 }
 
 impl Netd {
-    /// A `Configure` the connection may send (`netd::conns`): carried out once the file is
-    /// saved, if what it writes changed (a setting, or `net0` marked down or up). A change
-    /// that cannot be saved is not made, and the answer is `UNAVAILABLE` (`netd::configure`).
-    fn configure(&mut self, header: &Header, c: &Configure, log: Handle) -> Reply {
-        let save = |text: &str| save_conf(text, log);
-        // The recovery of a start without a device: exit to be started again, with a `down`
-        // mark taken off first so that the next start brings `net0` up as asked.
-        if c.iface == NET0 && c.setting == Setting::Up && self.no_device {
-            return match configure::up_without_device(&mut self.conf, save) {
-                Ok(_) => {
-                    self.exit = Some(EXIT_RESTART);
-                    Reply::status(header, OK)
-                }
-                Err(status) => Reply::status(header, status),
-            };
+    /// A `Configure` the connection may send (`netd::conns`): the running settings change,
+    /// never the file (R2); without a device, `net0` asked up starts `netd` again (exit 7)
+    /// unless the file marks it down (`netd::configure`).
+    fn configure(&mut self, header: &Header, c: &Configure) -> Reply {
+        let outcome = configure::configure(
+            &mut self.stack,
+            &mut self.settings,
+            c,
+            self.no_device,
+            clock_get(),
+        );
+        if outcome == Outcome::Restart {
+            self.exit = Some(EXIT_RESTART);
         }
-        match configure::apply(&mut self.stack, &mut self.conf, c, clock_get(), save) {
-            Ok(_) => Reply::status(header, OK),
-            Err(status) => Reply::status(header, status),
+        answer(header, &outcome)
+    }
+
+    /// A `Save` the connection may send: the running settings are written to `/etc/net.conf`
+    /// (`conf::save`: a `.new` file, synced, renamed), unless the file was refused at the
+    /// start. A refusal is logged and answered `UNAVAILABLE` with its reason.
+    fn save(&mut self, header: &Header, log: Handle) -> Reply {
+        let outcome = configure::save(&mut self.settings, |text| {
+            conf::save(Path::new(CONF_PATH), text)
+        });
+        match &outcome {
+            Outcome::Failed(reason) => {
+                let _ = debug_format(
+                    log,
+                    format_args!("netd: cannot write {CONF_PATH}: {reason}"),
+                );
+            }
+            _ => {
+                let _ = debug_format(log, format_args!("netd: settings saved to {CONF_PATH}"));
+            }
         }
+        answer(header, &outcome)
+    }
+}
+
+/// The reply to a change request with `header`: a bare status, or `UNAVAILABLE` and the
+/// reason.
+fn answer(header: &Header, outcome: &Outcome) -> Reply {
+    Reply {
+        bytes: outcome_reply(header, outcome),
+        handles: Vec::new(),
     }
 }
 
@@ -212,6 +240,7 @@ impl Handler for Conn<'_> {
             info.stamp.app,
             handles,
             &n.stack,
+            &n.settings,
             &mut n.table,
             &mut n.kernel,
             clock_get(),
@@ -244,8 +273,12 @@ impl Handler for Conn<'_> {
                     Some(Reply::status(&header, from_error(e)))
                 }
             },
-            Answer::Configure { header, configure } => {
-                Some(n.configure(&header, &configure, self.log))
+            Answer::Configure { header, configure } => Some(n.configure(&header, &configure)),
+            Answer::Save { header } => Some(n.save(&header, self.log)),
+            Answer::Renew { header, iface } => {
+                let renewed = configure::renew(&mut n.stack, &iface, clock_get());
+                let status = renewed.err().unwrap_or(OK);
+                Some(Reply::status(&header, status))
             }
         }
     }
@@ -287,41 +320,14 @@ fn serve_grants(server: &mut Server, handler: &mut Conn<'_>) {
     }
 }
 
-/// Saves `text` as `/etc/net.conf`; a failure is logged and answered `UNAVAILABLE`, and the
-/// change is then not made (`netd::configure`).
-fn save_conf(text: &str, log: Handle) -> Result<(), Status> {
-    conf::save(Path::new(CONF_PATH), text).map_err(|e| {
-        let _ = debug_format(
-            log,
-            format_args!("netd: cannot write {CONF_PATH}: {e}; nothing changed"),
-        );
-        UNAVAILABLE
-    })
-}
-
-/// `/etc/net.conf`, or DHCP on `net0` without one or with one that is refused.
-fn read_conf(log: Handle) -> NetConf {
-    let default = || conf::parse("").expect("an empty file parses");
-    match std::fs::read_to_string(CONF_PATH) {
-        Ok(text) => conf::parse(&text).unwrap_or_else(|e| {
-            let _ = debug_format(
-                log,
-                format_args!(
-                    "netd: {CONF_PATH} line {}: {}; net0 uses DHCP",
-                    e.line, e.why
-                ),
-            );
-            default()
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => default(),
-        Err(e) => {
-            let _ = debug_format(
-                log,
-                format_args!("netd: cannot read {CONF_PATH}: {e}; net0 uses DHCP"),
-            );
-            default()
-        }
+/// What `/etc/net.conf` holds, read once at the start (it is never written then): its
+/// settings run, or DHCP on `net0` without one or with one that is refused (logged).
+fn read_settings(log: Handle) -> Settings {
+    let (file, line) = FileRead::of(CONF_PATH, std::fs::read_to_string(CONF_PATH));
+    if let Some(line) = line {
+        let _ = debug_write(log, &line);
     }
+    Settings::new(file)
 }
 
 /// The port loop's state beside the handler.
@@ -553,7 +559,7 @@ pub fn main() -> ExitCode {
         let _ = debug_write(log, "netd: a bootstrap handle is missing");
         return ExitCode::from(1);
     };
-    let conf = read_conf(log);
+    let settings = read_settings(log);
     let mut seed = [0u8; 8];
     // Without the kernel's randomness smoltcp's seed is the clock: its ports and sequence
     // numbers are still its own, only easier to guess.
@@ -577,14 +583,14 @@ pub fn main() -> ExitCode {
     server.set_log(log);
     let seed = u64::from_le_bytes(seed);
     let mut n = Netd {
-        stack: Stack::new(&conf, seed, clock_get()),
+        stack: Stack::new(settings.running(), seed, clock_get()),
         table: Table::new(seed.rotate_left(32)),
         kernel: Kernel {
             buf: vec![0u8; sumi_abi::MSG_MAX_BYTES],
             port,
         },
         conns: Conns::new(),
-        conf,
+        settings,
         pending: Vec::new(),
         no_device: false,
         exit: None,
