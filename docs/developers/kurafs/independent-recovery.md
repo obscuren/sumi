@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "a654380031f653580d98020665b056c9693c3044"
+verified_at: "9bcb2866f94b4731a3f0972d62fbd8a8b2500608"
 sources:
   - crates/sumi-proto/src/kura/rescue/blank.rs
   - user-std/rescue/src/blank.rs
