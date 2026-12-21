@@ -2595,7 +2595,9 @@ holds 512 names, a TTL clamped to 5 s – 86 400 s.
 `Resolver::start_try` and `Resolver::tick` in
 `user-std/dnsd/src/resolver.rs`, `Queries` in
 `user-std/dnsd/src/limits.rs`, `Cache` in `user-std/dnsd/src/cache.rs`,
-`Hosts` in `user-std/dnsd/src/hosts.rs`.
+`Hosts` in `user-std/dnsd/src/hosts.rs`, `Dnsd::open_socket` and
+`Dnsd::drain_socket` in `user-std/dnsd/src/program.rs` (a socket per try,
+bound on port 0 and connected to its server).
 *Checked by* — `reply_must_match_query`, `random_replies_never_panic`
 (10 000 seeded inputs of three kinds), `pointer_loops_and_forward_pointers_drop`,
 `cname_chain_is_followed_and_bounded`, `unrelated_records_never_cached`,
@@ -2605,11 +2607,10 @@ holds 512 names, a TTL clamped to 5 s – 86 400 s.
 `client_gone_frees_its_queries`, `netd_gone_fails_pending_queries`,
 `names_are_normalized_or_refused`, `cache_respects_ttl_and_negative_answers`,
 `hosts_reread_and_bad_lines_skipped` (dnsd).
-*Status* — **tested** on the host (host-tested: the library, milestone 3
-Task 3); the program
-that carries its actions out over `sumi-net` (Task 4) and the guest checks
-(Task 9) are not yet built, so nothing yet shows a real socket's random
-port or a reply on the wire.
+*Status* — **tested** on the host (the library, milestone 3 Task 3). The
+program that carries its actions out over `sumi-net` is built (Task 4) and
+compile-checked for the target; the guest checks (Task 9) have not run,
+so nothing yet shows a real socket's random port or a reply on the wire.
 
 ## Trust assumptions
 

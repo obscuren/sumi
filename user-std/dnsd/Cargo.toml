@@ -10,14 +10,24 @@ publish = false
 # accepts only replies that match its query (invariant NET9). Its decisions (the DNS wire
 # format, the name rules, `/etc/hosts`, the cache, the per-app limits and the resolver, a state
 # machine that returns actions) are a library with no system calls, host-tested; the program
-# (milestone 3 Task 4) carries the actions out on Sumi.
+# (`src/main.rs`, `src/program.rs`; milestone 3 Task 4) carries the actions out on Sumi.
 
 [lib]
 path = "src/lib.rs"
 
+[[bin]]
+name = "dnsd"
+path = "src/main.rs"
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-proto = { path = "../../crates/sumi-proto" }
+
+# The system calls, the server and the socket client: only on Sumi (the library is host-tested).
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+sumi-net = { path = "../../crates/sumi-net" }
 
 # `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
 # does not know the value.

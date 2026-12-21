@@ -305,7 +305,9 @@ name = "dnsd"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-net",
  "sumi-proto",
+ "sumi-rt",
 ]
 
 [[package]]
@@ -985,6 +987,15 @@ dependencies = [
  "sumi-proto",
  "sumi-ramfs",
  "sumi-tz",
+]
+
+[[package]]
+name = "sumi-net"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-sys",
 ]
 
 [[package]]

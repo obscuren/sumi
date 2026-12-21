@@ -37,6 +37,9 @@ pub const SERVERS_MAX: usize = 3;
 pub const ROUNDS: usize = 2;
 /// How old the server list may be at a miss before `netd` is asked again (decision 8).
 pub const SERVERS_STALE_NS: u64 = 5_000_000_000;
+/// How often an empty server list is asked again: a list asked as `netd` starts is often empty
+/// until its DHCP lease comes, moments later, so it is not kept for [`SERVERS_STALE_NS`].
+pub const SERVERS_EMPTY_NS: u64 = 1_000_000_000;
 /// The TTL given with `localhost` and dotted-quad answers, which never change.
 pub const BUILTIN_TTL_S: u32 = TTL_MAX_S;
 /// The TTL given with `/etc/hosts` answers: the shortest, as the file may change.
@@ -327,6 +330,20 @@ impl Resolver {
         acts
     }
 
+    /// Whether the program should ask `netd` for its servers now, before it hands the
+    /// resolver a request, so that the request is answered from a fresh list: the list is
+    /// unknown, empty and not asked or reported within [`SERVERS_EMPTY_NS`], or older than
+    /// [`SERVERS_STALE_NS`]. When it says yes it counts as asked at `now`, so neither a second
+    /// call nor the request's own [`Action::AskServers`] asks again; the program asks at once
+    /// and hands the answer to [`Resolver::servers`].
+    pub fn take_servers_needed(&mut self, now: u64) -> bool {
+        if !self.servers_stale(now) {
+            return false;
+        }
+        self.asked_at = Some(now);
+        true
+    }
+
     /// How many queries are outstanding.
     pub fn outstanding(&self) -> usize {
         self.queries.len()
@@ -337,11 +354,21 @@ impl Resolver {
         self.dropped
     }
 
-    /// Asks `netd` for its servers if the list is older than [`SERVERS_STALE_NS`] (or not
-    /// known) and it was not asked for within that time.
-    fn ask_if_stale(&mut self, now: u64, acts: &mut Vec<Action>) {
+    /// Whether the list should be asked again: not known; empty and neither reported nor
+    /// asked within [`SERVERS_EMPTY_NS`]; or neither within [`SERVERS_STALE_NS`].
+    fn servers_stale(&self, now: u64) -> bool {
+        let wait = if self.servers.is_empty() {
+            SERVERS_EMPTY_NS
+        } else {
+            SERVERS_STALE_NS
+        };
         let last = self.servers_at.max(self.asked_at);
-        if last.is_none_or(|t| now.saturating_sub(t) >= SERVERS_STALE_NS) {
+        last.is_none_or(|t| now.saturating_sub(t) >= wait)
+    }
+
+    /// Asks `netd` for its servers if the list is stale ([`Resolver::servers_stale`]).
+    fn ask_if_stale(&mut self, now: u64, acts: &mut Vec<Action>) {
+        if self.servers_stale(now) {
             self.asked_at = Some(now);
             acts.push(Action::AskServers);
         }

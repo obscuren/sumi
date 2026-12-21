@@ -28,7 +28,7 @@ The development runner keeps the persistent disk in this checkout's
 | `/boot/applications/Suzuri.app` | immutable system terminal in the graphical broker's private view, reserved for bootstrap alongside installed applications | read-only | boot module | phase 9.9 |
 | `/sys` | the system: sealed, versioned | only the update service | `kurafsd` (Kura volume `sys`, sealed) | 7.7 (image), phase 10 §9 [decided]; served from Kura since stage 4, Task 7 |
 | `/sys/bin`, `/sys/lib`, `/sys/include` | the system's programs, libraries, C headers | (as `/sys`) | (as `/sys`) | 7.7 [decided] |
-| `/sys/services` | the service programs of the second stage (`accountd`, `netd`, `ramfsd`, `logind`, `privd`; `netd` since phase 11), `0755`; not on `PATH` (a service is not a command) | (as `/sys`) | (as `/sys`) | phase 10 stage 4, Task 9 (R94) |
+| `/sys/services` | the service programs of the second stage (`accountd`, `netd`, `dnsd`, `ramfsd`, `logind`, `privd`; `netd` and `dnsd` since phase 11), `0755`; not on `PATH` (a service is not a command) | (as `/sys`) | (as `/sys`) | phase 10 stage 4, Task 9 (R94) |
 | `/sys/etc/services.conf` | the second stage of the service configuration: the services `init` starts once `kurafsd` serves `/sys` (programs below `/boot` or `/sys`), checked with the first stage, `/boot/etc/services.conf`, as one | (as `/sys`; xtask today) | (as `/sys`) | phase 10 §8.3; stage 4, Task 8 (R93) |
 | `/sys/share/doom` | locally configured game data for `/bin/doom` | (as `/sys`) | (as `/sys`) | T6 |
 | `/sys/fonts`, `/sys/themes`, `/sys/files/actions` | fonts, themes, Files' system-wide actions | (as `/sys`) | (as `/sys`) | desktop design §5, §8.13, §9.9 |
@@ -79,6 +79,7 @@ load library code through the trusted system connection (A8).
 | `/dev/net0` | the network device (`virtio-net`'s frames) | held by `netd`'s view alone (`sumi-config` refuses any other keep of it, below it, of `/dev` or `/`); `raw_net = yes` in test configurations without `netd` | phase 11 milestone 1 (NET1) [decided] |
 | `/svc` | services anyone may reach (`/svc/accounts`, `/svc/privilege`, …) | sessions | phase 6 |
 | `/svc/net` | the network service (`netd`): interfaces and status; sockets from milestone 2 Task 7 | anyone whose view keeps it (sessions from Task 7) | phase 11 milestone 2, Task 6 |
+| `/svc/dns` | the name service (`dnsd`): `Resolve` a name to IPv4 addresses | anyone whose view keeps it (sessions) | phase 11 milestone 3, Task 4 |
 | `/admin` | administration nodes (`/admin/homes`, served by `kurafsd` since stage 3; `/admin/kurafs`, …) | only the views configured for each | 7d, phase 10 |
 | `/admin/power` | Schedule or cancel a power-off or restart with `init` | `privd` and programs it starts as root | [Shutdown §5](superpowers/specs/2026-12-14-sumi-shutdown-design.md) |
 | `/admin/display/notice` | Deliver shutdown notices to `dispd` | Only `init` retains the mount | Shutdown §6.3 |

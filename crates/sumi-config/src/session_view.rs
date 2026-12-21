@@ -22,7 +22,8 @@ pub const COMMAND_PATH: &str = "/bin:/usr/local/bin:/usr/bin";
 /// copies, and the logs and state (`/var/private` shows empty: each service's storage is a
 /// volume of its own, added only to that service's view).
 /// `/svc/net` is `netd`'s (phase 11): every session may open sockets (spec §5.4); kept when
-/// bound, as `/svc/privilege` is.
+/// bound, as `/svc/privilege` is. `/svc/dns` is `dnsd`'s (phase 11 milestone 3): every session
+/// may resolve names (spec §5.5); kept when bound, as `/svc/net` is.
 pub const KEEP: &[&str] = &[
     "/boot",
     "/sys",
@@ -34,6 +35,7 @@ pub const KEEP: &[&str] = &[
     "/svc/devices",
     "/svc/log",
     "/svc/net",
+    "/svc/dns",
     "/tmp",
     "/home",
     "/etc",
@@ -52,6 +54,7 @@ pub const OPTIONAL: &[(&str, &str, &str)] = &[
     ("/svc", "devices", "/svc/devices"),
     ("/svc", "log", "/svc/log"),
     ("/svc", "net", "/svc/net"),
+    ("/svc", "dns", "/svc/dns"),
     ("/dev", "rtc0", "/dev/rtc0"),
 ];
 

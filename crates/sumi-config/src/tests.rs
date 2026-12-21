@@ -1234,6 +1234,7 @@ fn shipped_configs_load() {
             "kurafsd",
             "accountd",
             "netd",
+            "dnsd",
             "ramfsd",
             "logind",
             "privd",
@@ -1609,6 +1610,7 @@ fn accountd_is_configured() {
             "kurafsd",
             "accountd",
             "netd",
+            "dnsd",
             "ramfsd",
             "logind",
             "privd",
@@ -1798,6 +1800,8 @@ fn kurafsd_is_configured() {
         // `netd` keeps Kura's /etc, and `privd`'s view must find /admin/net bound.
         assert!(at("kurafsd") < at("netd") && at("accountd") < at("netd"));
         assert!(at("netd") < at("privd"));
+        // `dnsd` keeps `/svc/net`, so it starts once `netd` has published it.
+        assert!(at("netd") < at("dnsd") && at("dnsd") < at("privd"));
         let r = config.nodes.iter().find(|n| n.name == "ramfsd").unwrap();
         assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
         for path in [
@@ -3343,12 +3347,13 @@ fn session_keeps_sys_and_bin() {
             "/svc/devices",
             "/svc/log",
             "/svc/net",
+            "/svc/dns",
             "/dev/rtc0"
         ]
     );
     let (all, missing) = keeps(|dir| {
         let names: &[&str] = if dir == "/svc" {
-            &["accounts", "privilege", "devices", "log", "net"]
+            &["accounts", "privilege", "devices", "log", "net", "dns"]
         } else {
             &["rtc0", "fb0"]
         };
@@ -3940,6 +3945,30 @@ fn netd_is_configured() {
     }
 }
 
+/// Phase 11 milestone 3 (Task 4): `dnsd` in the shipped and test second stages, as the plan
+/// gives it: from `/sys/services`, restarted always, an ordinary `netd` client with no grant
+/// (its view `/boot`, `/etc` for `/etc/hosts`, and `/svc/net`), publishing `/svc/dns`, after
+/// `netd`.
+#[test]
+fn dnsd_is_configured() {
+    for config in [shipped_normal(), shipped_login(), whole(DESKTOP_CONFIG)] {
+        let n = config.nodes.iter().find(|n| n.name == "dnsd").unwrap();
+        assert_eq!(n.parent.as_deref(), Some(ROOT));
+        assert_eq!(n.program.as_deref(), Some("/sys/services/dnsd"));
+        assert_eq!(n.restart, Restart::Always);
+        assert!(n.grants.is_empty());
+        assert!(n.net_listen.is_empty());
+        assert_eq!(n.ns, ["/boot", "/etc", "/svc/net"]);
+        assert!(n.ns_optional.is_empty());
+        assert_eq!(n.publish, [(String::new(), "/svc/dns".to_string())]);
+        assert_eq!(n.limits.frames, Some(Amount::Exact(2048)));
+        assert_eq!(n.limits.max_priority, Some(16));
+        assert_eq!(n.limits.reserve_frames, None);
+        let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
+        assert!(at(NET_HOLDER) < at("dnsd"));
+    }
+}
+
 /// R81 (R85), P11: every shipped and test configuration checks, and the `/dev` keeps are the
 /// stage 4 table: `dispd` the keyboard, the mouse and the clock, `kurafsd` the disk and the
 /// clock, `netd` the network device (phase 11, NET1), `ramfsd`, `logind` and `privd` the clock; only the services boot's `tests`,
@@ -4270,7 +4299,9 @@ fn shipped_two_stages_check() {
         let (first, second) = two_stage(first, second).unwrap();
         assert!(first.publishes(SYS));
         assert_eq!(names(&first), ["devd", "dispd", "logscreen", "kurafsd"]);
-        let mut want_roots = vec!["accountd", "netd", "ramfsd", "logind", "privd", "consoles"];
+        let mut want_roots = vec![
+            "accountd", "netd", "dnsd", "ramfsd", "logind", "privd", "consoles",
+        ];
         want_roots.extend(extra);
         assert_eq!(roots(&second), want_roots);
         assert_eq!(
@@ -4283,7 +4314,7 @@ fn shipped_two_stages_check() {
         for node in &second.nodes {
             let program = node.program.as_deref();
             match node.name.as_str() {
-                "accountd" | "netd" | "ramfsd" | "logind" | "privd" => assert_eq!(
+                "accountd" | "netd" | "dnsd" | "ramfsd" | "logind" | "privd" => assert_eq!(
                     program,
                     Some(format!("/sys/services/{}", node.name).as_str())
                 ),

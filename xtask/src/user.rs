@@ -338,6 +338,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "services/netd", In::Sessions)),
     },
+    // The name service (phase 11 milestone 3, Task 4): /svc/dns, an ordinary `netd` client;
+    // second stage, after `netd`.
+    Program {
+        package: "dnsd",
+        bin: "dnsd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "services/dnsd", In::Sessions)),
+    },
     // Files in RAM: /tmp and /home (plan 7d Task 3).
     Program {
         package: "ramfsd",
@@ -2295,7 +2304,7 @@ mod tests {
         }
         // The second stage's services are in neither `bin/` (phase 10 stage 4, Task 9): in
         // the image's `services/`.
-        for name in ["accountd", "netd", "ramfsd", "logind", "privd"] {
+        for name in ["accountd", "netd", "dnsd", "ramfsd", "logind", "privd"] {
             assert!(!boot.contains(&name) && !login.contains(&name), "{name}");
         }
         for name in ["fude", "ls", "sessiontest", "chello"] {
@@ -2422,7 +2431,10 @@ mod tests {
         // And every program a `.conf` names in `/sys/services` (the second stages, phase 10
         // stage 4, Task 9) is a program of the system image there.
         let services = conf_programs("/sys/services/");
-        assert_eq!(services, ["accountd", "logind", "netd", "privd", "ramfsd"]);
+        assert_eq!(
+            services,
+            ["accountd", "dnsd", "logind", "netd", "privd", "ramfsd"]
+        );
         for name in &services {
             let path = format!("services/{name}");
             assert!(
@@ -2600,7 +2612,7 @@ mod tests {
     /// images hold them there too.
     #[test]
     fn services_live_in_sys() {
-        for name in ["accountd", "netd", "ramfsd", "logind", "privd"] {
+        for name in ["accountd", "netd", "dnsd", "ramfsd", "logind", "privd"] {
             let path = format!("services/{name}");
             let p = PROGRAMS.iter().find(|p| p.bin == name).unwrap();
             for ramdisk in [Ramdisk::Normal, Ramdisk::Login, Ramdisk::Doom] {

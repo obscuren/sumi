@@ -5,8 +5,9 @@
 //! has no name, or that has a name breaking the name rules is skipped whole; the rest are
 //! kept. Only the first [`HOSTS_MAX_BYTES`] are read (a line cut there is dropped) and at most
 //! [`HOSTS_ENTRIES_MAX`] names kept; a name keeps at most [`ADDRS_MAX`] addresses, in file
-//! order. The program (milestone 3 Task 4) reads the file again when it changes and hands the
-//! resolver the result; a missing file is an empty [`Hosts`].
+//! order. The program (milestone 3 Task 4) reads the file again when its size or modification
+//! time changes and hands the resolver the result ([`Hosts::parse_bytes`]); a missing file is
+//! an empty [`Hosts`].
 
 use std::collections::HashMap;
 
@@ -28,7 +29,14 @@ pub struct Hosts {
 impl Hosts {
     /// The names in `text`, bad lines skipped.
     pub fn parse(text: &str) -> Hosts {
-        let mut text = text.as_bytes();
+        Hosts::parse_bytes(text.as_bytes())
+    }
+
+    /// The names in the file's `bytes` as read (the program reads at most
+    /// [`HOSTS_MAX_BYTES`] and one more, so that a cut line shows), bad lines skipped. Bytes
+    /// that are not UTF-8 are read lossily: only the line they are on is spoiled (its name
+    /// breaks the name rules, or its comment holds them).
+    pub fn parse_bytes(mut text: &[u8]) -> Hosts {
         if text.len() > HOSTS_MAX_BYTES {
             // Keep whole lines only.
             let cut = &text[..HOSTS_MAX_BYTES];
@@ -37,7 +45,7 @@ impl Hosts {
                 None => &[],
             };
         }
-        // The cut is at a newline, so the text is still UTF-8; a lossy read cannot fail.
+        // Cut before the lossy read, so a replacement character cannot push a line past it.
         let text = String::from_utf8_lossy(text);
         let mut names: HashMap<String, Vec<Ipv4>> = HashMap::new();
         for line in text.lines() {

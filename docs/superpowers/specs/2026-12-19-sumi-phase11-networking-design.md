@@ -375,12 +375,28 @@ milestone named:
 
 ### 5.5 DNS: `dnsd`
 
-- A `std` service (`user-std/dnsd`), an ordinary `netd` client opening a UDP socket per query
-  (so each query has a random source port, NET9), publishing `/svc/dns`. Request `Resolve { name }` → up to 16 IPv4 addresses and a TTL, or `NOT_FOUND`,
-  `TIMED_OUT`. Reverse lookup is left out [ruling].
-- **Sources, in order:** `/etc/hosts` (re-read when it changes [builder: on each miss after a
-  stat]), the cache (bounded, TTL-respecting, negative answers for 30 s), then the servers
-  `netd` reports (it asks `/svc/net` for the current configuration and watches for changes).
+- A `std` service (`user-std/dnsd`), an ordinary `netd` client with no grant, in the second
+  stage after `netd`, publishing `/svc/dns` (a session's view keeps it when bound, as
+  `/svc/net`). Each try of a query is its own UDP socket, bound to port 0 (a random ephemeral
+  port) and connected to its server (so each try has a random source port, NET9). Request
+  `Resolve { name, timeout_ms }` (`timeout_ms` at most 30 000; 0 means 12 s) →
+  `Resolved { ttl_s, addrs }` (1 to 16 IPv4 addresses), or a bare status: `NOT_FOUND` (a name
+  error, or no A record for the name), `TIMED_OUT` (no server answered in time: every server
+  failing or silent ends here, never `UNAVAILABLE`), `UNAVAILABLE` (no server known, at once,
+  or `netd` gone), `BUSY` (the app's 8 or all apps' 32 outstanding queries) or `INVALID` (the
+  name breaks the name rules) [plan: milestone 3 decisions 5, 7]. Reverse lookup is left out
+  [ruling].
+- **Sources, in order:** `localhost` (and `*.localhost`) and dotted-quad names, answered at
+  once; `/etc/hosts` (its first 64 KiB, re-read at a lookup when its size or modification
+  time changed); the cache (bounded, TTL-respecting, negative answers for 30 s); then the
+  servers `netd` reports, the first three, each tried 2 s, in order, twice. `netd` sends no
+  change notice, so `dnsd` asks `/svc/net`'s status before it serves, on every reconnect,
+  before a request when the list is unknown, empty for 1 s (a list asked as `netd` starts is
+  empty until its DHCP lease) or older than 5 s, and after a round of tries with no answer
+  [plan: decision 8]. If `netd` cannot be reached at start, `dnsd` serves anyway, refusing
+  queries that need a server `UNAVAILABLE` until its retry 1 s later finds `netd`. When
+  `netd` goes, every pending query is answered `UNAVAILABLE` and `/svc/net` is opened again
+  after 1 s, doubling up to 32 s; `dnsd` does not exit [plan: decision 9].
 - **Untrusted replies.** A reply must match the query's id, name and server; ids and source
   ports are random; names and compression pointers are bounded and loop-checked; a malformed
   reply is dropped. The parser is host-tested with random input [builder: own parser or a

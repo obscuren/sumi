@@ -10,6 +10,7 @@ use crate::hosts::{HOSTS_ENTRIES_MAX, HOSTS_MAX_BYTES, Hosts};
 use crate::limits::{QUERIES_PER_APP, QUERIES_TOTAL, Queries};
 use crate::name::{dotted_quad, normalize};
 use crate::resolver::{Action, ClientRef, Dropped, Resolver, TryId};
+use crate::trouble::{TROUBLE_LOG_MAX, TROUBLE_WINDOW_NS, Trouble};
 use crate::wire::{self, Answer, Drop};
 
 /// One second, in the nanoseconds every `now` is counted in.
@@ -1364,4 +1365,135 @@ fn servers_are_asked_again_when_stale() {
     // A hit asks nothing.
     let acts = r.resolve(1, client(4), "localhost", 0, &no_hosts(), 20 * S);
     assert!(!asks(&acts));
+}
+
+/// Task 4: the program reads at most [`HOSTS_MAX_BYTES`] and one byte more of `/etc/hosts` and
+/// hands the bytes over as they are: a line cut at the limit is dropped, bytes that are not
+/// UTF-8 spoil only their own line, and an empty or missing file names nothing.
+#[test]
+fn hosts_bytes_are_cut_and_read_lossily() {
+    let bytes = b"10.0.2.100 echo.test\n10.0.2.101 caf\xff.test\n10.0.2.102 good.test\n";
+    let hosts = Hosts::parse_bytes(bytes);
+    assert_eq!(hosts.lookup("echo.test"), Some(vec![[10, 0, 2, 100]]));
+    assert_eq!(hosts.lookup("good.test"), Some(vec![[10, 0, 2, 102]]));
+    assert_eq!(Hosts::parse_bytes(b""), Hosts::default());
+
+    // A file past the limit: the line the limit cuts is dropped, the ones before it kept, and
+    // nothing after it is read, even when a lossy read of the bytes before it grows them.
+    let mut big = Vec::new();
+    big.extend_from_slice(b"10.0.2.103 first.test # \xff\xff\xff\xff\n");
+    let filler = b"# ........................................................\n";
+    while big.len() + filler.len() < HOSTS_MAX_BYTES - 10 {
+        big.extend_from_slice(filler);
+    }
+    big.extend_from_slice(b"10.0.2.104 cut.test\n10.0.2.105 after.test\n");
+    assert!(big.len() > HOSTS_MAX_BYTES);
+    let hosts = Hosts::parse_bytes(&big[..HOSTS_MAX_BYTES + 1]);
+    assert_eq!(hosts.lookup("first.test"), Some(vec![[10, 0, 2, 103]]));
+    assert_eq!(hosts.lookup("cut.test"), None);
+    assert_eq!(hosts.lookup("after.test"), None);
+    // Exactly at the limit, ending in a newline: the last line is whole, so kept.
+    let mut exact = big[..HOSTS_MAX_BYTES - 200].to_vec();
+    exact.truncate(exact.iter().rposition(|&b| b == b'\n').unwrap() + 1);
+    exact.extend_from_slice(b"10.0.2.106 last.test\n");
+    exact.resize(HOSTS_MAX_BYTES, b'\n');
+    assert_eq!(
+        Hosts::parse_bytes(&exact).lookup("last.test"),
+        Some(vec![[10, 0, 2, 106]])
+    );
+}
+
+/// Task 4: the program's log lines about dropped replies (and its other trouble) are limited
+/// as `netd`'s are: at most [`TROUBLE_LOG_MAX`] per [`TROUBLE_WINDOW_NS`], and the first line
+/// of the next window counts the ones left out.
+#[test]
+fn trouble_lines_are_rate_limited() {
+    let mut t = Trouble::new(0);
+    let mut logged = 0;
+    for i in 0..20 {
+        let lines = t.line(format!("line {i}"), i * S / 10);
+        logged += lines.len();
+    }
+    assert_eq!(logged, TROUBLE_LOG_MAX as usize);
+    let lines = t.line("next".to_string(), TROUBLE_WINDOW_NS);
+    assert_eq!(
+        lines,
+        [
+            format!("dnsd: {} more lines not logged", 20 - TROUBLE_LOG_MAX),
+            "next".to_string()
+        ]
+    );
+    // A quiet window says nothing of the one before.
+    let lines = t.line("again".to_string(), 3 * TROUBLE_WINDOW_NS);
+    assert_eq!(lines, ["again".to_string()]);
+}
+
+/// Task 4 review: the list asked as `netd` starts is often empty until its DHCP lease comes.
+/// The program asks again before a request when the list is unknown, empty for 1 s or older
+/// than 5 s ([`Resolver::take_servers_needed`]), at most once per that time, and the request's
+/// own `AskServers` never asks a second time.
+#[test]
+fn empty_servers_are_asked_before_the_answer() {
+    let mut r = Resolver::new(7);
+    // Never reported: asked, once.
+    assert!(r.take_servers_needed(0));
+    assert!(!r.take_servers_needed(0));
+    // The answer is empty (no lease yet): not asked again within 1 s.
+    r.servers(vec![], S / 10);
+    assert!(!r.take_servers_needed(S / 2));
+    let acts = r.resolve(1, client(1), "a.example", 0, &no_hosts(), S / 2);
+    assert_eq!(one_answer(&acts), Err(UNAVAILABLE));
+    assert!(!asks(&acts));
+    // 1 s on: asked before the request, and the request asks nothing more.
+    let at = S / 10 + S;
+    assert!(r.take_servers_needed(at));
+    assert!(!r.take_servers_needed(at + S / 2));
+    // The lease came: the request goes out at once.
+    r.servers(vec![S1], at);
+    let acts = r.resolve(1, client(2), "b.example", 0, &no_hosts(), at);
+    assert_eq!(one_open(&acts).1, S1);
+    assert!(!asks(&acts));
+    // A list with servers is kept 5 s, then asked again before the next request.
+    assert!(!r.take_servers_needed(at + 4 * S));
+    assert!(r.take_servers_needed(at + 5 * S));
+    let acts = r.resolve(1, client(3), "c.example", 0, &no_hosts(), at + 5 * S);
+    assert!(!asks(&acts), "asked once, by the program");
+    // An ask the program could not complete is throttled too: empty, asked, no answer.
+    let mut r = Resolver::new(8);
+    r.servers(vec![], 0);
+    assert!(r.take_servers_needed(S));
+    let acts = r.resolve(1, client(4), "d.example", 0, &no_hosts(), S + S / 2);
+    assert!(!asks(&acts));
+    assert!(r.take_servers_needed(2 * S));
+}
+
+/// Task 4 review: the count of the lines a window left out is logged when the window ends
+/// even if no trouble line comes after it (the program's timer reaches [`Trouble::due`]),
+/// once.
+#[test]
+fn left_out_trouble_is_counted_when_the_window_ends() {
+    let mut t = Trouble::new(0);
+    assert_eq!(t.due(), None);
+    for i in 0..TROUBLE_LOG_MAX as u64 {
+        assert_eq!(t.line(format!("line {i}"), i).len(), 1);
+    }
+    assert_eq!(t.due(), None, "nothing left out yet");
+    assert!(t.line("over".to_string(), S).is_empty());
+    assert!(t.line("over".to_string(), 2 * S).is_empty());
+    assert_eq!(t.due(), Some(TROUBLE_WINDOW_NS));
+    assert!(
+        t.flush(TROUBLE_WINDOW_NS - 1).is_empty(),
+        "the window has not ended"
+    );
+    assert_eq!(
+        t.flush(TROUBLE_WINDOW_NS),
+        ["dnsd: 2 more lines not logged".to_string()]
+    );
+    assert!(t.flush(TROUBLE_WINDOW_NS + S).is_empty(), "counted once");
+    assert_eq!(t.due(), None);
+    // The next line is logged in the new window, with no count before it.
+    assert_eq!(
+        t.line("next".to_string(), TROUBLE_WINDOW_NS + S),
+        ["next".to_string()]
+    );
 }
