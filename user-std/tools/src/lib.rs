@@ -54,6 +54,17 @@ pub mod host;
 /// over any `Read` and `Write`; the sockets are the binary's.
 pub mod nc;
 
+/// What `nc` and `fetch` share: the words for network errors, and their sockets on Sumi.
+pub mod sockets;
+
+/// HTTP/1.1, the client's side (phase 11 milestone 4): URLs, one request and its answer, and
+/// redirects, host-tested over any `Read` and `Write`.
+pub mod http;
+
+/// `fetch`: its command line, its output and its run over [`http`]; the sockets are the
+/// binary's.
+pub mod fetch;
+
 /// `passwd`'s passwords read past `std`'s stdin buffer into one zeroed when dropped (final
 /// review M2); host-tested.
 pub mod secret;

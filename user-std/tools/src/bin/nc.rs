@@ -43,61 +43,33 @@ mod sumi {
 
     use sumi_abi::WAIT_FOREVER;
     use sumi_net::{
-        Kernel, Net, NetError, Sys, TcpListener, TcpReceiver, TcpSender, TcpStream, UdpSocket,
+        Kernel, NetError, Sys, TcpListener, TcpReceiver, TcpSender, TcpStream, UdpSocket,
     };
-    use sumi_proto::dns::TIMEOUT_DEFAULT_MS;
     use sumi_proto::privilege::NET_LISTEN;
-    use sumi_proto::{NOT_FOUND, UNAVAILABLE};
-    use sumi_rt::supervise::StatusName;
-    use sumi_rt::{Handle, deadline_after, ns, privilege};
+    use sumi_rt::{Handle, deadline_after, privilege};
     use tools::nc::{
         Connection, DatagramReader, DatagramWriter, Network, Options, Outgoing, Proto,
         not_permitted,
     };
+    use tools::sockets::{CALL_NS, Sockets, error};
 
-    /// How long `netd` may take to answer.
-    const CALL_NS: u64 = 5_000_000_000;
     /// How long a grant may take: the person answers the admin box meanwhile.
     const GRANT_NS: u64 = 300_000_000_000;
 
     /// Does what `options` says.
     pub fn run(options: &Options) -> ExitCode {
-        let Some(view) = ns::root() else {
+        let Some(sockets) = Sockets::open() else {
             eprintln!("nc: no namespace");
             return ExitCode::from(1);
         };
-        let mut sockets = Sockets { view };
         // The process ends here, and with it a thread that may still wait for input.
         ExitCode::from(tools::nc::run(
             options,
-            &mut sockets,
+            &mut Nc(sockets),
             stdin(),
             stdout(),
             &mut stderr(),
         ))
-    }
-
-    /// `limit` from now, or never.
-    fn until(limit: Option<Duration>) -> u64 {
-        limit.map_or(WAIT_FOREVER, |limit| {
-            deadline_after(u64::try_from(limit.as_nanos()).unwrap_or(WAIT_FOREVER))
-        })
-    }
-
-    fn error(e: NetError) -> io::Error {
-        match e {
-            NetError::Reset => ErrorKind::ConnectionReset.into(),
-            NetError::Refused => ErrorKind::ConnectionRefused.into(),
-            NetError::TimedOut | NetError::Deadline => ErrorKind::TimedOut.into(),
-            NetError::Unreachable => ErrorKind::HostUnreachable.into(),
-            NetError::AccessDenied => ErrorKind::PermissionDenied.into(),
-            NetError::NoMemory => ErrorKind::OutOfMemory.into(),
-            NetError::NotFound => ErrorKind::NotFound.into(),
-            NetError::Invalid => ErrorKind::InvalidInput.into(),
-            NetError::Closed => ErrorKind::BrokenPipe.into(),
-            NetError::Busy => ErrorKind::ResourceBusy.into(),
-            other => io::Error::other(format!("{other:?}")),
-        }
     }
 
     /// The error of a `Bind`.
@@ -109,29 +81,15 @@ mod sumi {
         }
     }
 
-    /// What makes `nc`'s connections, through the program's view.
-    struct Sockets {
-        view: Handle,
-    }
+    /// What makes `nc`'s connections.
+    struct Nc(Sockets);
 
     enum Listener {
         Tcp(TcpListener<Sys>),
         Udp(UdpSocket<Sys>),
     }
 
-    impl Sockets {
-        /// A connection to `/svc/net`. A socket stands on its own channel: this is needed only
-        /// to open it.
-        fn net(&self) -> io::Result<Net<Sys>> {
-            Net::open(Sys, self.view, deadline_after(CALL_NS)).map_err(|status| {
-                io::Error::other(match status {
-                    NOT_FOUND => "no /svc/net here".into(),
-                    UNAVAILABLE => "the network service is not running, or still starting".into(),
-                    other => format!("/svc/net: {}", StatusName(other)),
-                })
-            })
-        }
-
+    impl Nc {
         /// Binds `at` and listens there, showing `grant`.
         fn bind(
             &self,
@@ -139,7 +97,7 @@ mod sumi {
             at: SocketAddrV4,
             grant: &mut Option<Handle>,
         ) -> io::Result<Listener> {
-            let (net, addr, port) = (self.net()?, at.ip().octets(), at.port());
+            let (net, addr, port) = (self.0.net()?, at.ip().octets(), at.port());
             let deadline = deadline_after(CALL_NS);
             Ok(match proto {
                 Proto::Tcp => {
@@ -155,13 +113,11 @@ mod sumi {
         }
     }
 
-    impl Network for Sockets {
+    impl Network for Nc {
         type Listener = Listener;
 
         fn resolve(&mut self, name: &str) -> io::Result<Vec<Ipv4Addr>> {
-            let deadline = deadline_after(u64::from(TIMEOUT_DEFAULT_MS) * 1_000_000);
-            let found = sumi_net::resolve(Sys, self.view, name, deadline).map_err(error)?;
-            Ok(found.addrs.into_iter().map(Ipv4Addr::from).collect())
+            self.0.resolve(name)
         }
 
         fn connect(
@@ -170,12 +126,10 @@ mod sumi {
             to: SocketAddrV4,
             limit: Option<Duration>,
         ) -> io::Result<Connection> {
-            let net = self.net()?;
             match proto {
-                Proto::Tcp => TcpStream::connect(&net, to.ip().octets(), to.port(), until(limit))
-                    .map(tcp)
-                    .map_err(error),
+                Proto::Tcp => self.0.connect(to, limit).map(tcp),
                 Proto::Udp => {
+                    let net = self.0.net()?;
                     let any = Ipv4Addr::UNSPECIFIED.octets();
                     let deadline = deadline_after(CALL_NS);
                     let socket =
@@ -192,7 +146,7 @@ mod sumi {
             target: Option<&str>,
         ) -> io::Result<Listener> {
             let ask = |target| {
-                privilege::request(self.view, NET_LISTEN, target, deadline_after(GRANT_NS))
+                privilege::request(self.0.view(), NET_LISTEN, target, deadline_after(GRANT_NS))
                     .map_err(|status| io::Error::other(not_permitted(status)))
             };
             let mut grant = target.map(ask).transpose()?;
@@ -217,12 +171,6 @@ mod sumi {
                     Ok((from, udp(socket, from, first.bytes)?))
                 }
             }
-        }
-    }
-
-    impl Drop for Sockets {
-        fn drop(&mut self) {
-            Sys.close(self.view);
         }
     }
 

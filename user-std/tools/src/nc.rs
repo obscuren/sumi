@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::net::parse_addr;
 use crate::ping::{Target, parse_target, whole};
+use crate::sockets::{addresses, why};
 
 // Reading.
 
@@ -130,7 +131,7 @@ fn parse_own_addr(text: &str) -> Result<Ipv4Addr, String> {
     }
 }
 
-fn parse_port(text: &str) -> Result<u16, String> {
+pub(crate) fn parse_port(text: &str) -> Result<u16, String> {
     if let Some((from, to)) = text.split_once('-')
         && whole::<u16>(from).is_some()
         && whole::<u16>(to).is_some()
@@ -142,8 +143,8 @@ fn parse_port(text: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("{text}: not a port (1 to 65535)"))
 }
 
-/// Whole seconds.
-fn parse_timeout(text: &str) -> Result<Duration, String> {
+/// Whole seconds, at least 1.
+pub(crate) fn parse_timeout(text: &str) -> Result<Duration, String> {
     whole::<u32>(text)
         .filter(|&s| s > 0)
         .map(|s| Duration::from_secs(s.into()))
@@ -163,22 +164,6 @@ pub fn listen_target(options: &Options) -> Option<String> {
 }
 
 // Texts.
-
-/// Why a network call failed, in BSD's words.
-fn why(e: &io::Error) -> String {
-    match e.kind() {
-        ErrorKind::ConnectionRefused => "Connection refused".into(),
-        ErrorKind::ConnectionReset => "Connection reset by peer".into(),
-        ErrorKind::TimedOut => "Operation timed out".into(),
-        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => "No route to host".into(),
-        ErrorKind::PermissionDenied => "Permission denied".into(),
-        ErrorKind::AddrInUse => "Address already in use".into(),
-        ErrorKind::AddrNotAvailable => "Can't assign requested address".into(),
-        ErrorKind::OutOfMemory => "Cannot allocate memory".into(),
-        ErrorKind::ResourceBusy => "No buffer space available".into(),
-        _ => crate::reason(e),
-    }
-}
 
 /// `HOST`, or `HOST (ADDR)` for a name.
 fn shown_host(host: &Target, addr: Ipv4Addr) -> String {
@@ -314,19 +299,12 @@ fn connect(
     network: &mut impl Network,
     say: &mut impl FnMut(String),
 ) -> Option<Connection> {
-    let addrs = match host {
-        Target::Addr(addr) => vec![Ipv4Addr::from(*addr)],
-        Target::Name(name) => match network.resolve(name) {
-            Ok(addrs) => addrs,
-            Err(e) => {
-                let why = match e.kind() {
-                    ErrorKind::NotFound | ErrorKind::InvalidInput => "Unknown host",
-                    _ => "Host name lookup failure",
-                };
-                say(format!("nc: cannot resolve {name}: {why}"));
-                return None;
-            }
-        },
+    let addrs = match addresses(host, |name| network.resolve(name)) {
+        Ok(addrs) => addrs,
+        Err(why) => {
+            say(format!("nc: {why}"));
+            return None;
+        }
     };
     let proto = options.proto;
     for addr in addrs {

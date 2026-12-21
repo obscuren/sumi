@@ -1,0 +1,1401 @@
+//! HTTP/1.1, the client's side (phase 11 spec §5.6), as much of it as `fetch` needs: a [`Url`],
+//! one request on one connection ([`get`]), and redirects ([`fetch`]). It works over any
+//! [`Read`] and [`Write`], so it stays as it is when the sockets become `std::net`'s.
+//!
+//! **The server is not trusted.** What it sends is read a line or a buffer at a time, and a
+//! line has a limit, so nothing it claims reserves memory or makes a read longer. Only the body
+//! has no limit: it goes to the output as it comes. Text of the server's that is meant for the
+//! person passes through [`plain`], and a [`Url`], also one from a `Location`, holds only
+//! visible ASCII, so it can neither add lines to a request nor drive a terminal.
+//!
+//! How an answer is read where the standard (RFC 9112) leaves a choice:
+//! - Contradictions are refused, not resolved: a `Transfer-Encoding` beside a
+//!   `Content-Length`, or two different `Content-Length`s or `Location`s. The same one twice is
+//!   taken.
+//! - `chunked` is the only `Transfer-Encoding`. Chunk extensions and trailers are ignored.
+//! - 1xx answers are passed over, together within the limit for headers; but 101, which was
+//!   not asked for, is final.
+//! - A 204 has no body, whatever its headers say. The body of an answer that is not 2xx is not
+//!   read. 206, a part that was not asked for, is refused.
+//! - Without a length or chunks, the end of the connection is the end of the body, and an early
+//!   one cannot be told from it.
+
+use std::fmt;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+
+use crate::nc::parse_port;
+use crate::ping::{Target, parse_target, whole};
+use crate::sockets::why;
+
+/// The most bytes of the status line and headers, those of 1xx answers included.
+const HEAD_MAX: usize = 8 * 1024;
+/// The most bytes of a chunk's size line, with its extensions.
+const CHUNK_LINE_MAX: usize = 1024;
+/// The most digits of a chunk's size: what 64 bits hold.
+const CHUNK_DIGITS_MAX: usize = 16;
+/// The bytes read from the connection at once.
+const BUFFER: usize = 16 * 1024;
+/// How many redirects are followed.
+const REDIRECTS_MAX: usize = 5;
+/// The most characters shown of a URL or of the server's text.
+const SHOWN_MAX: usize = 200;
+/// The most bytes of a host's name (RFC 1035 §2.3.4).
+const HOST_MAX: usize = 253;
+/// Why an `https://` URL is refused.
+const NO_TLS: &str = "https is not supported until phase 12 (TLS)";
+
+// URLs.
+
+/// An `http://` URL, all of it visible ASCII.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Url {
+    host: Target,
+    port: u16,
+    /// The path, which starts with `/`, and the query: what the request asks for.
+    path: String,
+}
+
+impl Url {
+    /// Reads `text`. What follows a `#` is dropped, as it is not for the server.
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot be fetched, for the person.
+    pub fn parse(text: &str) -> Result<Url, String> {
+        let shown = plain(text);
+        if !text.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(format!(
+                "{shown}: a URL cannot hold spaces, control characters or letters outside ASCII \
+                 (a space is written %20)"
+            ));
+        }
+        let rest = match text.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => {
+                return Err(NO_TLS.into());
+            }
+            _ => return Err(format!("{shown}: not an http:// URL")),
+        };
+        let rest = without_fragment(rest);
+        let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        if authority.contains('@') {
+            return Err("a user name or password in a URL is not supported".into());
+        }
+        if authority.starts_with('[') {
+            return Err("IPv6 addresses are not supported".into());
+        }
+        let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+        if host.is_empty() {
+            return Err(format!("{shown}: no host in the URL"));
+        }
+        let good = |b: u8| b.is_ascii_alphanumeric() || b"-._".contains(&b);
+        if host.len() > HOST_MAX || !host.bytes().all(good) {
+            return Err(format!("{}: not a host name", plain(host)));
+        }
+        Ok(Url {
+            host: parse_target(host)?,
+            port: if port.is_empty() {
+                80
+            } else {
+                parse_port(&plain(port))?
+            },
+            path: if path.starts_with('/') {
+                path.into()
+            } else {
+                format!("/{path}")
+            },
+        })
+    }
+
+    #[must_use]
+    pub fn host(&self) -> &Target {
+        &self.host
+    }
+
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The path and the query.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The host, and the port unless it is `http`'s own.
+    fn authority(&self) -> String {
+        match self.port {
+            80 => self.host.label(),
+            port => format!("{}:{port}", self.host.label()),
+        }
+    }
+
+    /// The URL that `reference`, a `Location`, means on a page of this one (RFC 3986 §5.2).
+    fn join(&self, reference: &str) -> Result<Url, String> {
+        let first = reference.split(['/', '?', '#']).next().unwrap_or_default();
+        if first.contains(':') {
+            return Url::parse(reference);
+        }
+        if reference.starts_with("//") {
+            return Url::parse(&format!("http:{reference}"));
+        }
+        let (own_path, own_query) = split_query(&self.path);
+        let (path, query) = split_query(without_fragment(reference));
+        let (path, query) = if path.is_empty() {
+            let query = if query.is_empty() { own_query } else { query };
+            (own_path.into(), query)
+        } else if path.starts_with('/') {
+            (without_dots(path), query)
+        } else {
+            let folder = own_path.rfind('/').map_or("/", |end| &own_path[..=end]);
+            (without_dots(&format!("{folder}{path}")), query)
+        };
+        Url::parse(&format!("http://{}{path}{query}", self.authority()))
+    }
+}
+
+/// For the person: a long one is cut ([`plain`]).
+impl fmt::Display for Url {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&plain(&format!("http://{}{}", self.authority(), self.path)))
+    }
+}
+
+fn without_fragment(text: &str) -> &str {
+    text.split('#').next().unwrap_or(text)
+}
+
+/// The path of `text`, and its query with the `?`.
+fn split_query(text: &str) -> (&str, &str) {
+    text.split_at(text.find('?').unwrap_or(text.len()))
+}
+
+/// `path`, which starts with `/`, without its `.` and `..` segments.
+fn without_dots(path: &str) -> String {
+    let mut kept = Vec::new();
+    let mut segments = path.split('/').skip(1).peekable();
+    while let Some(segment) = segments.next() {
+        match segment {
+            "." => {}
+            ".." => drop(kept.pop()),
+            _ => kept.push(segment),
+        }
+        // A folder's name ends with its `/`.
+        if segments.peek().is_none() && matches!(segment, "." | "..") {
+            kept.push("");
+        }
+    }
+    format!("/{}", kept.join("/"))
+}
+
+/// The name a page is saved under: the path's last part as it is written, or `fetch.out` where
+/// that is no name of a file. It never leads out of the folder it is used in.
+#[must_use]
+pub fn file_name(url: &Url) -> String {
+    let (path, _) = split_query(&url.path);
+    match path.rsplit('/').next() {
+        None | Some("" | "." | "..") => "fetch.out".into(),
+        Some(name) => name.into(),
+    }
+}
+
+/// Text of the server's, or a URL, for a terminal: on one line, at most [`SHOWN_MAX`] long, and
+/// only visible ASCII and spaces, with `?` for anything else.
+fn plain(text: &str) -> String {
+    let show = |c| if (' '..='~').contains(&c) { c } else { '?' };
+    if text.chars().nth(SHOWN_MAX).is_none() {
+        return text.chars().map(show).collect();
+    }
+    let start = text.chars().take(SHOWN_MAX - 3).map(show);
+    start.chain("...".chars()).collect()
+}
+
+// Answers.
+
+/// An answer, its body read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Response {
+    /// Where it came from.
+    pub url: Url,
+    pub status: u16,
+    /// The server's words for the status, for a terminal; may be empty.
+    pub reason: String,
+    /// The `Location` header as it came.
+    pub location: Option<String>,
+    /// The bytes of the body, all of them written; 0 unless the status is 2xx.
+    pub bytes: u64,
+}
+
+/// Why nothing, or not all, was fetched, for the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// No connection, no answer that can be used, or a broken one.
+    Failed(String),
+    /// The connection ended before all of the body had come, whose length was known. What was
+    /// written is its start.
+    CutShort(String),
+    /// The output took no more. Which output that is, the caller knows.
+    Output(String),
+}
+
+/// What ends the reading of an answer early.
+enum Stop {
+    /// The end of the connection.
+    Ended,
+    /// Nothing came for as long as the connection waits.
+    TimedOut,
+    /// Anything else, for the person.
+    Broken(String),
+    /// The output's failure.
+    Output(String),
+}
+
+impl From<io::Error> for Stop {
+    /// An error of the connection.
+    fn from(e: io::Error) -> Stop {
+        match e.kind() {
+            // Which of the two a read limit gives depends on the system.
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => Stop::TimedOut,
+            _ => Stop::Broken(why(&e)),
+        }
+    }
+}
+
+/// `why` as a [`Stop`].
+fn broken<T>(why: impl Into<String>) -> Result<T, Stop> {
+    Err(Stop::Broken(why.into()))
+}
+
+/// Asks for `url` on the new connection `s`, and writes the body of a 2xx answer to `out`.
+/// Nothing is written before the headers were read and found good. How long the server may be
+/// silent is the connection's to limit.
+///
+/// # Errors
+///
+/// [`Failure`]. An answer with another status is none.
+pub fn get<S: Read + Write>(
+    s: &mut S,
+    url: &Url,
+    out: &mut impl Write,
+) -> Result<Response, Failure> {
+    let failed = |stop| {
+        Failure::Failed(match stop {
+            Stop::Ended => format!("{url}: the server closed the connection within the headers"),
+            Stop::TimedOut => format!("{url}: Operation timed out"),
+            Stop::Broken(why) | Stop::Output(why) => format!("{url}: {why}"),
+        })
+    };
+    let request = format!(
+        "GET {} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         User-Agent: sumi-fetch/0.1\r\n\
+         Connection: close\r\n\r\n",
+        url.path,
+        url.authority()
+    );
+    s.write_all(request.as_bytes())
+        .and_then(|()| s.flush())
+        .map_err(|e| failed(e.into()))?;
+
+    let mut from = BufReader::with_capacity(BUFFER, s);
+    let head = read_head(&mut from).map_err(failed)?;
+    if head.status == 206 {
+        let why = "the server sent only a part of it (206)";
+        return Err(failed(Stop::Broken(why.into())));
+    }
+    let mut bytes = 0;
+    if (200..300).contains(&head.status) && head.status != 204 {
+        read_body(&mut from, head.framing, out, &mut bytes).map_err(|stop| {
+            let came = match head.framing {
+                Framing::Length(all) => format!("{bytes} of {all} bytes"),
+                _ => format!("{bytes} bytes"),
+            };
+            match (stop, head.framing) {
+                (Stop::Ended, Framing::Length(_)) => {
+                    Failure::CutShort(format!("{url}: ended early, after {came}"))
+                }
+                (Stop::Ended, _) => Failure::Failed(format!("{url}: ended early, after {came}")),
+                (Stop::TimedOut, _) => Failure::Failed(format!("{url}: timed out, after {came}")),
+                (Stop::Output(why), _) => Failure::Output(why),
+                (broken, _) => failed(broken),
+            }
+        })?;
+    }
+    Ok(Response {
+        url: url.clone(),
+        status: head.status,
+        reason: head.reason,
+        location: head.location,
+        bytes,
+    })
+}
+
+/// How the end of a body is known.
+#[derive(Clone, Copy)]
+enum Framing {
+    Length(u64),
+    Chunked,
+    /// By the end of the connection.
+    Close,
+}
+
+/// The status line and the headers that matter.
+struct Head {
+    status: u16,
+    reason: String,
+    framing: Framing,
+    location: Option<String>,
+}
+
+/// Reads the status line and headers of the final answer.
+fn read_head(from: &mut impl BufRead) -> Result<Head, Stop> {
+    let mut left = HEAD_MAX;
+    loop {
+        let head = read_one_head(from, &mut left)?;
+        if head.status == 101 || head.status >= 200 {
+            return Ok(head);
+        }
+    }
+}
+
+/// Reads the status line and headers of one answer, which may take `left` bytes.
+fn read_one_head(from: &mut impl BufRead, left: &mut usize) -> Result<Head, Stop> {
+    let mut line = || {
+        let nothing_yet = *left == HEAD_MAX;
+        match read_line(from, left) {
+            Ok(Some(line)) => Ok(line),
+            Ok(None) => broken(format!("the headers are longer than {HEAD_MAX} bytes")),
+            Err(Stop::Ended) if nothing_yet && *left == HEAD_MAX => {
+                broken("the server closed the connection without an answer")
+            }
+            Err(stop) => Err(stop),
+        }
+    };
+    let Some((status, reason)) = parse_status(&line()?) else {
+        return broken("not an HTTP/1 answer");
+    };
+    let (mut length, mut location, mut chunked) = (None, None, false);
+    loop {
+        let line = line()?;
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = parse_header(&line) else {
+            return broken("a bad header line");
+        };
+        if name.eq_ignore_ascii_case("Content-Length") {
+            let Some(bytes) = whole::<u64>(&value) else {
+                return broken(format!("a bad Content-Length: {}", plain(&value)));
+            };
+            once(&mut length, bytes, "Content-Length")?;
+        } else if name.eq_ignore_ascii_case("Location") {
+            once(&mut location, value, "Location")?;
+        } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
+            if chunked {
+                return broken("more than one Transfer-Encoding header");
+            }
+            if !value.eq_ignore_ascii_case("chunked") {
+                let coding = plain(&value);
+                return broken(format!("Transfer-Encoding {coding} is not supported"));
+            }
+            chunked = true;
+        }
+    }
+    let framing = match (length, chunked) {
+        (Some(_), true) => {
+            return broken("both a Content-Length and a Transfer-Encoding header");
+        }
+        (Some(length), false) => Framing::Length(length),
+        (None, true) => Framing::Chunked,
+        (None, false) => Framing::Close,
+    };
+    Ok(Head {
+        status,
+        reason,
+        framing,
+        location,
+    })
+}
+
+/// Keeps the `value` of the header `name`, which may come again only with the same one.
+fn once<T: PartialEq>(kept: &mut Option<T>, value: T, name: &str) -> Result<(), Stop> {
+    if kept.as_ref().is_some_and(|kept| *kept != value) {
+        return broken(format!("two different {name} headers"));
+    }
+    *kept = Some(value);
+    Ok(())
+}
+
+/// `HTTP/1.1 200 OK`: the status, and the reason made [`plain`].
+fn parse_status(line: &[u8]) -> Option<(u16, String)> {
+    let line = String::from_utf8_lossy(line);
+    let (minor, rest) = line.strip_prefix("HTTP/1.")?.split_once(' ')?;
+    whole::<u8>(minor)?;
+    let (status, reason) = rest.split_once(' ').unwrap_or((rest, ""));
+    let status = whole(status).filter(|s| status.len() == 3 && *s >= 100)?;
+    Some((status, plain(reason.trim_end())))
+}
+
+/// `Name: value`, without the space around the value. One that goes on on a second line, as
+/// headers once could, is none.
+fn parse_header(line: &[u8]) -> Option<(String, String)> {
+    let line = String::from_utf8_lossy(line);
+    let (name, value) = line.split_once(':')?;
+    let good = !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic());
+    good.then(|| (name.into(), value.trim_matches([' ', '\t']).into()))
+}
+
+/// Reads a line without its end, CR LF or LF, and takes its bytes from `left`; `None` if it is
+/// longer than that.
+fn read_line(from: &mut impl BufRead, left: &mut usize) -> Result<Option<Vec<u8>>, Stop> {
+    let mut line = Vec::new();
+    *left -= from.take(*left as u64).read_until(b'\n', &mut line)?;
+    if line.pop() != Some(b'\n') {
+        return if *left == 0 {
+            Ok(None)
+        } else {
+            Err(Stop::Ended)
+        };
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(line))
+}
+
+/// Copies the body to `out`, and counts its `bytes`, also when it does not come whole.
+fn read_body(
+    from: &mut impl BufRead,
+    framing: Framing,
+    out: &mut impl Write,
+    bytes: &mut u64,
+) -> Result<(), Stop> {
+    match framing {
+        Framing::Close => copy(from, u64::MAX, out, bytes).map(drop),
+        Framing::Length(all) => match copy(from, all, out, bytes)? {
+            0 => Ok(()),
+            _ => Err(Stop::Ended),
+        },
+        Framing::Chunked => loop {
+            let line = read_line(from, &mut { CHUNK_LINE_MAX })?;
+            match line.as_deref().and_then(parse_chunk_size) {
+                None => return broken("a bad chunk size"),
+                // The rest is trailers, and the connection's end.
+                Some(0) => return Ok(()),
+                Some(size) if copy(from, size, out, bytes)? > 0 => return Err(Stop::Ended),
+                Some(_) => {}
+            }
+            // The line end after the chunk.
+            if read_line(from, &mut 2)?.is_none_or(|rest| !rest.is_empty()) {
+                return broken("a chunk longer than its size");
+            }
+        },
+    }
+}
+
+/// The size in a chunk's first line, in hexadecimal and before any extension.
+fn parse_chunk_size(line: &[u8]) -> Option<u64> {
+    let digits = line.split(|&b| b == b';').next()?.trim_ascii_end();
+    if digits.len() > CHUNK_DIGITS_MAX || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u64::from_str_radix(str::from_utf8(digits).ok()?, 16).ok()
+}
+
+/// Copies up to `most` bytes to `out`, adding them to `bytes`: how many did not come before the
+/// connection's end.
+fn copy(
+    from: &mut impl BufRead,
+    most: u64,
+    out: &mut impl Write,
+    bytes: &mut u64,
+) -> Result<u64, Stop> {
+    let mut left = most;
+    while left > 0 {
+        let piece = match from.fill_buf() {
+            Ok([]) => break,
+            Ok(piece) => piece,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let n = piece.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        out.write_all(&piece[..n])
+            .map_err(|e| Stop::Output(crate::reason(&e)))?;
+        from.consume(n);
+        left -= n as u64;
+        *bytes += n as u64;
+    }
+    Ok(left)
+}
+
+/// [`get`]s `url`, and where a redirect leads, up to five times, each on a connection of its own
+/// from `connect`, whose error is told as it is. Only the last answer's body reaches `out`.
+///
+/// # Errors
+///
+/// As [`get`]'s, and for a redirect that is one too many or leads where `http` does not.
+pub fn fetch<S: Read + Write>(
+    url: &Url,
+    mut connect: impl FnMut(&Url) -> Result<S, String>,
+    out: &mut impl Write,
+) -> Result<Response, Failure> {
+    let mut url = url.clone();
+    for _ in 0..=REDIRECTS_MAX {
+        let mut connection = connect(&url).map_err(Failure::Failed)?;
+        let response = get(&mut connection, &url, out)?;
+        match &response.location {
+            Some(to) if matches!(response.status, 301 | 302 | 303 | 307 | 308) => {
+                url = url.join(to).map_err(|why| {
+                    Failure::Failed(if why == NO_TLS {
+                        why
+                    } else {
+                        format!("{url}: a bad redirect: {why}")
+                    })
+                })?;
+            }
+            _ => return Ok(response),
+        }
+    }
+    Err(Failure::Failed("too many redirects".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    // Fakes.
+
+    /// A connection whose server has `answer` to give, `piece` bytes a read, and then ends it,
+    /// or fails it with `fails`.
+    struct Server<'a> {
+        answer: &'a [u8],
+        piece: usize,
+        fails: Option<ErrorKind>,
+        got: Vec<u8>,
+    }
+
+    fn server(answer: &[u8]) -> Server<'_> {
+        Server {
+            answer,
+            piece: usize::MAX,
+            fails: None,
+            got: Vec::new(),
+        }
+    }
+
+    impl Read for Server<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.answer.len().min(self.piece).min(buf.len());
+            if n == 0
+                && let Some(kind) = self.fails
+            {
+                return Err(kind.into());
+            }
+            buf[..n].copy_from_slice(&self.answer[..n]);
+            self.answer = &self.answer[n..];
+            Ok(n)
+        }
+    }
+
+    impl Write for Server<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.got.extend(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    fn web() -> Url {
+        url("http://web.test/")
+    }
+
+    /// What a [`get`] of the answer gives, with the body.
+    fn got(answer: &[u8]) -> (Result<Response, Failure>, Vec<u8>) {
+        let mut out = Vec::new();
+        let result = get(&mut server(answer), &web(), &mut out);
+        (result, out)
+    }
+
+    /// Why a [`get`] of the answer failed, without the URL; it wrote nothing.
+    fn refused(answer: &[u8]) -> String {
+        match got(answer) {
+            (Err(Failure::Failed(why)), out) if out.is_empty() => why
+                .strip_prefix("http://web.test/: ")
+                .unwrap_or_else(|| panic!("no URL: {why}"))
+                .into(),
+            other => panic!("{:?}: {other:?}", String::from_utf8_lossy(answer)),
+        }
+    }
+
+    fn failed(why: &str) -> Result<Response, Failure> {
+        Err(Failure::Failed(format!("http://web.test/: {why}")))
+    }
+
+    // URLs.
+
+    #[test]
+    fn url_parses() {
+        for (text, host, port, path) in [
+            ("http://example.com/", "example.com", 80, "/"),
+            ("http://example.com", "example.com", 80, "/"),
+            ("http://example.com:8080/a?b", "example.com", 8080, "/a?b"),
+            ("http://10.0.2.2/x", "10.0.2.2", 80, "/x"),
+            ("http://127.0.0.1:7000/x", "127.0.0.1", 7000, "/x"),
+            ("HTTP://example.com:/a//b/", "example.com", 80, "/a//b/"),
+            ("http://example.com?q=1/2", "example.com", 80, "/?q=1/2"),
+            // What follows a # is the reader's, never the server's.
+            ("http://example.com/a?b#c?d", "example.com", 80, "/a?b"),
+            ("http://example.com#c", "example.com", 80, "/"),
+        ] {
+            let url = Url::parse(text).unwrap_or_else(|why| panic!("{text}: {why}"));
+            assert_eq!(url.host().label(), host, "{text}");
+            assert_eq!((url.port(), url.path()), (port, path), "{text}");
+        }
+        assert_eq!(url("http://10.0.2.2/").host(), &Target::Addr([10, 0, 2, 2]));
+        assert_eq!(url("http://a:8080").to_string(), "http://a:8080/");
+        assert_eq!(url("http://a:80/x?y").to_string(), "http://a/x?y");
+    }
+
+    #[test]
+    fn url_refuses_the_rest() {
+        for (text, why) in [
+            (
+                "https://example.com/",
+                "https is not supported until phase 12 (TLS)",
+            ),
+            ("HTTPS://e", "https is not supported until phase 12 (TLS)"),
+            (
+                "ftp://example.com/",
+                "ftp://example.com/: not an http:// URL",
+            ),
+            ("example.com/x", "example.com/x: not an http:// URL"),
+            ("", ": not an http:// URL"),
+            ("http://", "http://: no host in the URL"),
+            ("http:///x", "http:///x: no host in the URL"),
+            ("http://:80/", "http://:80/: no host in the URL"),
+            ("http://a:65536/", "65536: not a port (1 to 65535)"),
+            ("http://a:0/", "0: not a port (1 to 65535)"),
+            ("http://a:b/", "b: not a port (1 to 65535)"),
+            ("http://a:-1/", "-1: not a port (1 to 65535)"),
+            ("http://10.0.2.300/", "10.0.2.300: 300 is more than 255"),
+            ("http://a_b!/", "a_b!: not a host name"),
+            ("http://[::1]/", "IPv6 addresses are not supported"),
+            // The password is not repeated.
+            (
+                "http://me:secret@a/",
+                "a user name or password in a URL is not supported",
+            ),
+        ] {
+            assert_eq!(Url::parse(text), Err(why.into()), "{text}");
+        }
+    }
+
+    /// A name too long to exist is not asked for, nor said in full.
+    #[test]
+    fn a_host_name_has_a_limit() {
+        let longest = "x".repeat(253);
+        assert_eq!(
+            url(&format!("http://{longest}/")).host(),
+            &Target::Name(longest.clone())
+        );
+        assert_eq!(
+            Url::parse(&format!("http://{longest}x/")),
+            Err(format!("{}...: not a host name", "x".repeat(197)))
+        );
+    }
+
+    /// Nothing in a URL can end the request line, or reach the terminal.
+    #[test]
+    fn url_refuses_what_would_add_request_lines() {
+        for (bad, shown) in [
+            (" ", " "),
+            ("\r\nX: y", "??X: y"),
+            ("\n", "?"),
+            ("\t", "?"),
+            ("\0", "?"),
+            ("\x1b[2J", "?[2J"),
+            ("\x7f", "?"),
+            ("\u{9b}2J", "?2J"),
+            ("é", "?"),
+        ] {
+            for (start, end) in [("http://a/x", "z"), ("http://a", "/"), ("http", "://a/")] {
+                assert_eq!(
+                    Url::parse(&format!("{start}{bad}{end}")),
+                    Err(format!(
+                        "{start}{shown}{end}: a URL cannot hold spaces, control characters or \
+                         letters outside ASCII (a space is written %20)"
+                    )),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_file_name_saves_fetch_out() {
+        for (text, name) in [
+            ("http://example.com/", "fetch.out"),
+            ("http://example.com", "fetch.out"),
+            ("http://example.com/a/b.tar?v=1", "b.tar"),
+            ("http://example.com/a/", "fetch.out"),
+            ("http://example.com/?a/b", "fetch.out"),
+            // Never the current folder or the one above, nor a path.
+            ("http://example.com/.", "fetch.out"),
+            ("http://example.com/a/..", "fetch.out"),
+            ("http://example.com/a/..?x", "fetch.out"),
+            ("http://example.com/..%2Fx", "..%2Fx"),
+            ("http://example.com/.profile", ".profile"),
+            ("http://example.com/-", "-"),
+        ] {
+            assert_eq!(file_name(&url(text)), name, "{text}");
+        }
+    }
+
+    // The request.
+
+    #[test]
+    fn request_is_http11() {
+        let sent = |text| {
+            let mut server = server(b"HTTP/1.1 200 OK\r\n\r\n");
+            get(&mut server, &url(text), &mut Vec::new()).unwrap();
+            String::from_utf8(server.got).unwrap()
+        };
+        assert_eq!(
+            sent("http://example.com/a?b"),
+            "GET /a?b HTTP/1.1\r\n\
+             Host: example.com\r\n\
+             User-Agent: sumi-fetch/0.1\r\n\
+             Connection: close\r\n\r\n"
+        );
+        assert!(sent("http://10.0.2.2:8080").contains("\r\nHost: 10.0.2.2:8080\r\n"));
+    }
+
+    // Answers.
+
+    /// The same body in each of the ways it can come, in pieces of any size.
+    #[test]
+    fn bodies_by_length_chunked_and_close() {
+        for answer in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world",
+            // What follows is not the body's.
+            "HTTP/1.1 200 OK\r\ncontent-length:11 \r\n\r\nhello worldHTTP/1.1",
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Length: 11\r\n\r\nhello world",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n\
+             6\r\nhello \r\n005;a=\"b\"\r\nworld\r\n0\r\nTrailer: x\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nB \r\nhello world\r\n0\r\n",
+            "HTTP/1.0 200 OK\r\nServer: x\r\n\r\nhello world",
+            // Bare line ends, and no reason.
+            "HTTP/1.1 200\nContent-Length: 11\n\nhello world",
+            // Answers before the final one.
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n\
+             HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world",
+        ] {
+            for piece in [1, 2, 3, 7, usize::MAX] {
+                let mut server = Server {
+                    piece,
+                    ..server(answer.as_bytes())
+                };
+                let mut out = Vec::new();
+                let response = get(&mut server, &web(), &mut out)
+                    .unwrap_or_else(|why| panic!("{answer:?} by {piece}: {why:?}"));
+                assert_eq!((response.status, response.bytes), (200, 11), "{answer:?}");
+                assert_eq!(out, b"hello world", "{answer:?} by {piece}");
+            }
+        }
+    }
+
+    /// A body longer than any buffer comes whole, and its bytes are counted.
+    #[test]
+    fn a_long_body_comes_whole() {
+        let body: Vec<u8> = (0..200_000u32).flat_map(u32::to_le_bytes).collect();
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for chunk in body.chunks(70_001) {
+            chunked.extend(format!("{:x}\r\n", chunk.len()).bytes());
+            chunked.extend(chunk);
+            chunked.extend(b"\r\n");
+        }
+        chunked.extend(b"0\r\n\r\n");
+        let mut plain =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        plain.extend(&body);
+        for answer in [chunked, plain] {
+            let (response, out) = got(&answer);
+            assert_eq!(response.unwrap().bytes, body.len() as u64);
+            assert!(out == body);
+        }
+    }
+
+    #[test]
+    fn answers_without_a_body() {
+        // 204 has none, whatever its headers say; what follows is not taken for one.
+        let (response, out) = got(b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello");
+        let response = response.unwrap();
+        assert_eq!((response.status, response.bytes), (204, 0));
+        assert!(out.is_empty());
+        // One that is not 2xx is not saved, nor waited for: it is not all here.
+        for answer in [
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 50\r\n\r\nno such",
+            "HTTP/1.1 500 Oh\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe",
+            // Never asked for, and what follows would not be HTTP.
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\nxxxx",
+        ] {
+            let (response, out) = got(answer.as_bytes());
+            let response = response.unwrap();
+            assert_eq!(response.status.to_string(), answer[9..12]);
+            assert_eq!((response.bytes, out.len()), (0, 0), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn fetch_refuses_bad_responses() {
+        let with = |headers: &str| refused(format!("HTTP/1.1 200 OK\r\n{headers}\r\n").as_bytes());
+        let no_status = "not an HTTP/1 answer";
+        for answer in [
+            "hello\r\n\r\n",
+            "\r\n\r\n",
+            "SSH-2.0-OpenSSH_9.9\r\n",
+            "HTTP/2 200\r\n\r\n",
+            "HTTP/1.1 20\r\n\r\n",
+            "HTTP/1.1 2000 OK\r\n\r\n",
+            "HTTP/1.1 +20 OK\r\n\r\n",
+            "HTTP/1.1 099 OK\r\n\r\n",
+            "HTTP/1.1  200 OK\r\n\r\n",
+            "HTTP/1.x 200 OK\r\n\r\n",
+        ] {
+            assert_eq!(refused(answer.as_bytes()), no_status, "{answer:?}");
+        }
+        for length in [
+            "-1",
+            "+5",
+            "",
+            "five",
+            "5, 5",
+            "0x5",
+            "5 5",
+            "18446744073709551616",
+            "99999999999999999999999999",
+        ] {
+            assert_eq!(
+                with(&format!("Content-Length: {length}\r\n")),
+                format!("a bad Content-Length: {length}")
+            );
+        }
+        assert_eq!(
+            with("Content-Length: 5\r\nContent-Length: 6\r\n"),
+            "two different Content-Length headers"
+        );
+        assert_eq!(
+            with("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n"),
+            "both a Content-Length and a Transfer-Encoding header"
+        );
+        for coding in ["gzip, chunked", "identity", "", "chunked, chunked"] {
+            assert_eq!(
+                with(&format!("Transfer-Encoding: {coding}\r\n")),
+                format!("Transfer-Encoding {coding} is not supported")
+            );
+        }
+        assert_eq!(
+            with("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n"),
+            "more than one Transfer-Encoding header"
+        );
+        for header in [
+            "no colon",
+            ": x",
+            " folded: x",
+            "Content-Length : 5",
+            "a b: x",
+        ] {
+            assert_eq!(
+                with(&format!("{header}\r\n")),
+                "a bad header line",
+                "{header}"
+            );
+        }
+        // Only a part, which was not asked for.
+        assert_eq!(
+            refused(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n\r\nx"),
+            "the server sent only a part of it (206)"
+        );
+        // The end inside the headers.
+        assert_eq!(
+            refused(b""),
+            "the server closed the connection without an answer"
+        );
+        assert_eq!(
+            refused(b"HTTP/1.1 200 OK\r\nContent-Le"),
+            "the server closed the connection within the headers"
+        );
+    }
+
+    #[test]
+    fn bad_chunks_are_refused() {
+        for (chunks, why) in [
+            ("x\r\n", "a bad chunk size"),
+            ("\r\n", "a bad chunk size"),
+            ("-5\r\n", "a bad chunk size"),
+            ("+5\r\n", "a bad chunk size"),
+            ("0x5\r\n", "a bad chunk size"),
+            ("5 5\r\n", "a bad chunk size"),
+            (";a=b\r\n", "a bad chunk size"),
+            // 17 digits, also when the number would fit.
+            ("10000000000000000\r\n", "a bad chunk size"),
+            ("00000000000000005\r\nhello\r\n", "a bad chunk size"),
+        ] {
+            let answer = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}");
+            assert_eq!(refused(answer.as_bytes()), why, "{chunks:?}");
+        }
+        // More in a chunk than it said.
+        let (result, out) =
+            got(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello!\r\n0\r\n");
+        assert_eq!(
+            result,
+            Err(Failure::Failed(
+                "http://web.test/: a chunk longer than its size".into()
+            ))
+        );
+        assert_eq!(out, b"hello");
+    }
+
+    /// Gives `start` and then `again` without end, and counts what is read.
+    struct Endless<'a> {
+        start: &'a [u8],
+        again: &'a [u8],
+        given: usize,
+    }
+
+    impl Read for Endless<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(self.given < 1 << 20, "it reads on and on");
+            for b in buf.iter_mut() {
+                *b = match self.start.get(self.given) {
+                    Some(b) => *b,
+                    None => self.again[(self.given - self.start.len()) % self.again.len()],
+                };
+                self.given += 1;
+            }
+            Ok(buf.len())
+        }
+    }
+
+    impl Write for Endless<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn endless_answers_are_given_up() {
+        let over = "the headers are longer than 8192 bytes";
+        for (start, again, why) in [
+            ("", "x", over),
+            ("HTTP/1.1 200 ", "x", over),
+            ("HTTP/1.1 200 OK\r\n", "a: b\r\n", over),
+            ("HTTP/1.1 200 OK\r\na: ", "x", over),
+            // Together, not each.
+            ("", "HTTP/1.1 100 Continue\r\n\r\n", over),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                "1",
+                "a bad chunk size",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;",
+                "x",
+                "a bad chunk size",
+            ),
+        ] {
+            let mut server = Endless {
+                start: start.as_bytes(),
+                again: again.as_bytes(),
+                given: 0,
+            };
+            let result = get(&mut server, &web(), &mut Vec::new());
+            let why = format!("http://web.test/: {why}");
+            assert_eq!(result, Err(Failure::Failed(why)), "{start:?}");
+            assert!(server.given <= 64 * 1024, "{start:?}: {}", server.given);
+        }
+    }
+
+    /// The limit is what it says: 8 KiB of headers are taken, a byte more is not.
+    #[test]
+    fn headers_of_8_kib_are_taken() {
+        let answer = |bytes: usize| {
+            let (start, end) = ("HTTP/1.1 204 No\r\nPad: ", "\r\n\r\n");
+            let pad = "x".repeat(bytes - start.len() - end.len());
+            format!("{start}{pad}{end}")
+        };
+        assert_eq!(got(answer(8192).as_bytes()).0.unwrap().status, 204);
+        assert_eq!(
+            refused(answer(8193).as_bytes()),
+            "the headers are longer than 8192 bytes"
+        );
+    }
+
+    /// Whatever byte an answer stops at, it is never taken for a whole one; and only of a body
+    /// whose length is known is the start good for anything.
+    #[test]
+    fn an_early_end_is_never_success() {
+        for (answer, length) in [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world",
+                true,
+            ),
+            // The last chunk is known once its line has ended.
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 6\r\nhello \r\n5\r\nworld\r\n0\r\n",
+                false,
+            ),
+        ] {
+            let headers = answer.find("\r\n\r\n").unwrap() + 4;
+            for end in 0..answer.len() {
+                let (result, out) = got(&answer.as_bytes()[..end]);
+                match result {
+                    Err(Failure::Failed(_)) if end < headers => assert!(out.is_empty()),
+                    Err(Failure::CutShort(_)) if end >= headers && length => {}
+                    Err(Failure::Failed(_)) if end >= headers && !length => {}
+                    other => panic!("{:?}: {other:?}", &answer[..end]),
+                }
+                assert!(b"hello world".starts_with(&out));
+            }
+            assert_eq!(got(answer.as_bytes()).0.unwrap().bytes, 11);
+        }
+    }
+
+    #[test]
+    fn an_early_end_says_how_much_came() {
+        let ended = |answer: &str| got(answer.as_bytes());
+        let cut_short = |why: &str| Err(Failure::CutShort(format!("http://web.test/: {why}")));
+        assert_eq!(
+            ended("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"),
+            (
+                cut_short("ended early, after 5 of 10 bytes"),
+                b"hello".to_vec()
+            )
+        );
+        // A length nobody could store is only a promise.
+        assert_eq!(
+            ended("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\nhello").0,
+            cut_short("ended early, after 5 of 18446744073709551615 bytes")
+        );
+        for chunks in [
+            "5\r\nhello",
+            "5\r\nhello\r\n",
+            "f\r\nhello",
+            "5\r\nhello\r\n5",
+        ] {
+            assert_eq!(
+                ended(&format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}"
+                )),
+                (failed("ended early, after 5 bytes"), b"hello".to_vec()),
+                "{chunks:?}"
+            );
+        }
+    }
+
+    /// `std`'s sockets say either of the two when a wait is over.
+    #[test]
+    fn a_silent_server_times_out() {
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            // Also where the end of the body was to be the connection's.
+            for (answer, why) in [
+                ("", "Operation timed out"),
+                ("HTTP/1.1 200 OK\r\n", "Operation timed out"),
+                ("HTTP/1.1 200 OK\r\n\r\nhello", "timed out, after 5 bytes"),
+                (
+                    "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello",
+                    "timed out, after 5 of 9 bytes",
+                ),
+            ] {
+                let mut server = Server {
+                    fails: Some(kind),
+                    ..server(answer.as_bytes())
+                };
+                assert_eq!(get(&mut server, &web(), &mut Vec::new()), failed(why));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_is_a_failure() {
+        for answer in ["", "HTTP/1.1 200 OK\r\n\r\nhello"] {
+            let mut server = Server {
+                fails: Some(ErrorKind::ConnectionReset),
+                ..server(answer.as_bytes())
+            };
+            assert_eq!(
+                get(&mut server, &web(), &mut Vec::new()),
+                Err(Failure::Failed(
+                    "http://web.test/: Connection reset by peer".into()
+                ))
+            );
+        }
+    }
+
+    /// Takes a few bytes, and then has no room.
+    struct Full(usize);
+
+    impl Write for Full {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let n = bytes.len().min(self.0);
+            self.0 -= n;
+            match n {
+                0 => Err(ErrorKind::StorageFull.into()),
+                n => Ok(n),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn output_that_fails_is_told_apart() {
+        for answer in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+        ] {
+            assert_eq!(
+                get(&mut server(answer.as_bytes()), &web(), &mut Full(3)),
+                Err(Failure::Output("no space".into())),
+                "{answer:?}"
+            );
+        }
+    }
+
+    /// What the server wrote cannot drive the terminal, nor fill it.
+    #[test]
+    fn server_text_is_made_plain() {
+        let (response, _) = got(b"HTTP/1.1 404 No\x1b[2J\x07t\x9b h\xc3\xa9re\t\rx \r\n\r\n");
+        assert_eq!(response.unwrap().reason, "No?[2J?t? h?re??x");
+        let long = format!("HTTP/1.1 404 {}\r\n\r\n", "x".repeat(5000));
+        let (response, _) = got(long.as_bytes());
+        assert_eq!(response.unwrap().reason, format!("{}...", "x".repeat(197)));
+        assert_eq!(
+            refused(b"HTTP/1.1 200 OK\r\nContent-Length: \x1b[2J\r\n\r\n"),
+            "a bad Content-Length: ?[2J"
+        );
+    }
+
+    // Redirects.
+
+    fn redirect(to: &str) -> Vec<u8> {
+        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 4\r\n\r\nmove").into()
+    }
+
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+
+    /// What a [`fetch`] of `first` gives when each connection gets the next of `answers`, what
+    /// it wrote, and where it connected to.
+    fn fetched(
+        first: &str,
+        answers: &[Vec<u8>],
+    ) -> (Result<Response, Failure>, Vec<u8>, Vec<String>) {
+        let mut answers: VecDeque<Server<'_>> = answers.iter().map(|a| server(a)).collect();
+        let (mut out, mut asked) = (Vec::new(), Vec::new());
+        let connect = |url: &Url| {
+            asked.push(url.to_string());
+            answers.pop_front().ok_or_else(|| "one too many".into())
+        };
+        let result = fetch(&url(first), connect, &mut out);
+        (result, out, asked)
+    }
+
+    #[test]
+    fn redirects_stop_at_five() {
+        let to = |n: usize| -> Vec<Vec<u8>> {
+            (1..=n)
+                .map(|n| redirect(&format!("http://{n}.test/")))
+                .collect()
+        };
+        let mut five = to(5);
+        five.push(OK.to_vec());
+        let (response, out, asked) = fetched("http://0.test/", &five);
+        let response = response.unwrap();
+        assert_eq!((response.status, response.bytes), (200, 5));
+        // Only the last answer's body.
+        assert_eq!(out, b"hello");
+        assert_eq!(response.url.to_string(), "http://5.test/");
+        let all: Vec<String> = (0..=5).map(|n| format!("http://{n}.test/")).collect();
+        assert_eq!(asked, all);
+
+        let mut six = to(6);
+        six.push(OK.to_vec());
+        let (result, out, asked) = fetched("http://0.test/", &six);
+        assert_eq!(result, Err(Failure::Failed("too many redirects".into())));
+        assert_eq!((out.len(), asked), (0, all));
+    }
+
+    #[test]
+    fn https_redirect_is_refused() {
+        let (result, out, asked) = fetched("http://a/", &[redirect("https://a/"), OK.to_vec()]);
+        assert_eq!(
+            result,
+            Err(Failure::Failed(
+                "https is not supported until phase 12 (TLS)".into()
+            ))
+        );
+        assert_eq!((out.len(), asked.len()), (0, 1));
+    }
+
+    /// A Location is a URL like any other: it adds nothing to the next request.
+    #[test]
+    fn a_bad_location_is_refused() {
+        for location in [
+            "/a b",
+            "http://b/\x1b[2J",
+            "http://b/a\rX: y",
+            "/\u{e9}",
+            "ftp://b/",
+        ] {
+            let (result, _, asked) = fetched("http://a/", &[redirect(location), OK.to_vec()]);
+            let Err(Failure::Failed(why)) = result else {
+                panic!("{location:?}: {result:?}");
+            };
+            assert!(why.bytes().all(|b| (b' '..=b'~').contains(&b)), "{why:?}");
+            assert_eq!(asked.len(), 1, "{location:?}");
+        }
+        let two = b"HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n";
+        assert_eq!(
+            fetched("http://a/", &[two.to_vec()]).0,
+            Err(Failure::Failed(
+                "http://a/: two different Location headers".into()
+            ))
+        );
+    }
+
+    /// However long a Location is, what is said of it fits a few lines.
+    #[test]
+    fn long_locations_are_shown_short() {
+        let long = "x".repeat(7000);
+        let digits = "9".repeat(7000);
+        for location in [
+            format!("http://{long}/"),
+            format!("http://{long}!/"),
+            format!("http://{digits}/"),
+            format!("http://{}/", "9".repeat(250)),
+            format!("http://b:{digits}/"),
+            format!("http://b:{long}/"),
+            format!("http://b/{long} "),
+            format!("http:///{long}"),
+            format!("{long}://b/"),
+            // Refused only when it is asked for.
+            format!("http://b/{long}"),
+            format!("/{long}"),
+        ] {
+            let answers = [
+                redirect(&location),
+                b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n".to_vec(),
+            ];
+            let Err(Failure::Failed(why)) = fetched("http://a/", &answers).0 else {
+                panic!("{location}");
+            };
+            assert!(why.len() <= 500, "{}: {why}", why.len());
+        }
+        // The request has all of it.
+        let mut server = server(OK);
+        let asked = url(&format!("http://b/{long}"));
+        get(&mut server, &asked, &mut Vec::new()).unwrap();
+        let start = format!("GET /{long} HTTP/1.1\r\n");
+        assert!(server.got.starts_with(start.as_bytes()));
+    }
+
+    /// The person typed another URL than the one that is wrong.
+    #[test]
+    fn a_refused_redirect_names_its_page() {
+        let answers = [redirect("http://b/c"), redirect("ftp://d/")];
+        assert_eq!(
+            fetched("http://a/", &answers).0,
+            Err(Failure::Failed(
+                "http://b/c: a bad redirect: ftp://d/: not an http:// URL".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn only_a_redirect_with_a_location_is_followed() {
+        for status in [301, 302, 303, 307, 308] {
+            let answer = format!("HTTP/1.1 {status} X\r\nLocation: /b\r\n\r\n").into_bytes();
+            let (response, _, asked) = fetched("http://a/", &[answer, OK.to_vec()]);
+            assert_eq!(response.unwrap().status, 200);
+            assert_eq!(asked, ["http://a/", "http://a/b"]);
+        }
+        for answer in [
+            "HTTP/1.1 302 Found\r\n\r\n",
+            "HTTP/1.1 300 Multiple Choices\r\nLocation: /b\r\n\r\n",
+            "HTTP/1.1 304 Not Modified\r\nLocation: /b\r\n\r\n",
+            "HTTP/1.1 201 Created\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nLocation: /b\r\n\r\n",
+        ] {
+            let (response, _, asked) = fetched("http://a/", &[answer.into(), OK.to_vec()]);
+            assert_eq!(response.unwrap().status.to_string(), answer[9..12]);
+            assert_eq!(asked.len(), 1, "{answer:?}");
+        }
+    }
+
+    /// RFC 3986 §5.4's examples, those `http` can have.
+    #[test]
+    fn locations_are_relative_to_the_url() {
+        let from = url("http://a:81/b/c/d?q/r");
+        for (reference, to) in [
+            ("http://g/h", "http://g/h"),
+            ("//g", "http://g/"),
+            ("/g", "http://a:81/g"),
+            ("g", "http://a:81/b/c/g"),
+            ("./g", "http://a:81/b/c/g"),
+            ("g/", "http://a:81/b/c/g/"),
+            ("g?y", "http://a:81/b/c/g?y"),
+            ("g?y/./x", "http://a:81/b/c/g?y/./x"),
+            ("g#s/../x", "http://a:81/b/c/g"),
+            ("?y", "http://a:81/b/c/d?y"),
+            ("#s", "http://a:81/b/c/d?q/r"),
+            ("", "http://a:81/b/c/d?q/r"),
+            (".", "http://a:81/b/c/"),
+            ("./", "http://a:81/b/c/"),
+            ("..", "http://a:81/b/"),
+            ("../g", "http://a:81/b/g"),
+            ("../..", "http://a:81/"),
+            ("../../../g", "http://a:81/g"),
+            ("/./g", "http://a:81/g"),
+            ("/../g", "http://a:81/g"),
+            ("..g", "http://a:81/b/c/..g"),
+            ("g/./h", "http://a:81/b/c/g/h"),
+            ("g/../h", "http://a:81/b/c/h"),
+            // A colon after the first / starts no scheme.
+            ("./g:h", "http://a:81/b/c/g:h"),
+            ("/g:h", "http://a:81/g:h"),
+            ("?u=http://x/", "http://a:81/b/c/d?u=http://x/"),
+        ] {
+            let joined = from.join(reference).map(|url| url.to_string());
+            assert_eq!(joined, Ok(to.into()), "{reference}");
+        }
+        assert!(from.join("mailto:g").is_err());
+        assert!(from.join("http:g").is_err());
+    }
+
+    #[test]
+    fn a_failed_connection_is_told_as_it_is() {
+        let connect = |_: &Url| Err::<Server<'_>, _>("no way".into());
+        assert_eq!(
+            fetch(&web(), connect, &mut Vec::new()),
+            Err(Failure::Failed("no way".into()))
+        );
+    }
+}

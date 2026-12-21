@@ -12,14 +12,14 @@
 //! service, system log, boot time or job connection to ask.
 
 use std::collections::HashMap;
-use std::fs::{DirBuilder, Metadata};
+use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
 
 #[cfg(target_os = "sumi")]
-use std::os::sumi::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::sumi::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(not(target_os = "sumi"))]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 /// The mode bits of `m` (`0o7777`: the `rwx` bits and the sticky bit).
 #[must_use]
@@ -62,6 +62,19 @@ pub fn mtime_ns(m: &Metadata) -> u64 {
 /// What the node's server answers: `PermissionDenied` for a node of someone else's.
 pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))
+}
+
+/// Makes the file `path`, which only its owner can read, and opens it for writing.
+///
+/// # Errors
+///
+/// `AlreadyExists` if something is there, or why it cannot be made.
+pub fn create_private(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }
 
 /// Makes `builder` make folders of `mode`.

@@ -861,10 +861,39 @@ pub const NC: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+/// `fetch` (phase 11 spec §5.6): FreeBSD's subset.
+pub const FETCH: sumi_args::Spec = sumi_args::Spec {
+    name: "fetch",
+    about: "Save the page or file at URL (http:// only) in the current folder, under the last name in the URL, or as fetch.out if it has none. Up to 5 redirects are followed. An existing file is replaced only once all of the new one has come; until then that is in .fetch.XXXXXX.NAME beside it. On a failure fetch exits 1, leaves an existing file as it was and removes the unfinished one, unless the connection ended early and the length was known: then it says which file holds what came.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('o'),
+            long: "",
+            value: Some("FILE"),
+            about: "save to FILE instead, or into it if it is a folder; - is standard output",
+        },
+        sumi_args::Flag {
+            short: Some('q'),
+            long: "",
+            value: None,
+            about: "say nothing but errors",
+        },
+        sumi_args::Flag {
+            short: Some('T'),
+            long: "",
+            value: Some("SECONDS"),
+            about: "give up on connecting, or on a server that sends nothing, after SECONDS (default 60)",
+        },
+    ],
+    operands: "URL",
+    commands: &[],
+    number_flag: None,
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
     &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
-    &NET, &IFCONFIG, &PING, &HOST, &NC,
+    &NET, &IFCONFIG, &PING, &HOST, &NC, &FETCH,
 ];
