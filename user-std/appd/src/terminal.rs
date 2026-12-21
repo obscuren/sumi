@@ -7,6 +7,25 @@ use sumi_bundle::{
 };
 use sumi_exchange::{Error, Result, program::Message};
 
+/// What the view of a terminal started on the desktop keeps of `appd`'s own, for its shell and
+/// everything the shell starts. `/svc/net` and `/svc/dns` are there as in a console session's
+/// view (ruling R8). `init` gives `appd` a view that holds every path here (`DESKTOP_VIEW`,
+/// user/init/src/graphical.rs), without which the derive would fail. The shell components and
+/// the other applications `appd` launches start from an empty view instead.
+pub const VIEW: &[&str] = &[
+    "/bin",
+    "/usr",
+    "/applications",
+    "/sys",
+    "/etc",
+    "/home",
+    "/tmp",
+    "/svc/accounts",
+    "/svc/privilege",
+    "/svc/net",
+    "/svc/dns",
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
     Panel,
@@ -185,6 +204,27 @@ impl<T> crate::Session<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Ruling R8: the network services, and nothing else beside the files and the two services
+    /// the terminal always had.
+    #[test]
+    fn desktop_terminal_view_keeps_the_network() {
+        assert_eq!(
+            VIEW,
+            [
+                "/bin",
+                "/usr",
+                "/applications",
+                "/sys",
+                "/etc",
+                "/home",
+                "/tmp",
+                "/svc/accounts",
+                "/svc/privilege",
+                "/svc/net",
+                "/svc/dns",
+            ]
+        );
+    }
     #[test]
     fn label_aliases_stale_keys_and_lock_cannot_open_a_system_shell() {
         use crate::programs::Book;

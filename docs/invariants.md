@@ -1101,9 +1101,21 @@ so no F6 login starts until `Ready` follows.
 Only appd gets the private admission and review view. The broker binds
 the panel, switcher, tray host and launcher to separate jobs with empty
 filesystem views. Each Suzuri.app instance uses verified static boot
-code and an ordinary user shell view. Its immediate Fude process
-receives the launch channels. A direct child gets a distinct one-use
-request endpoint checked against its kernel stamp. Console Fude gets
+code and the terminal's view, `appd::terminal::VIEW`: `/bin`, `/usr`,
+`/applications`, `/sys`, `/etc`, `/home`, `/tmp`, `/svc/accounts` and
+`/svc/privilege`, and the two network services, `/svc/net` and
+`/svc/dns`, which a console session's view keeps too. What runs in the
+terminal inherits that view unless `only` narrows it, so it does reach
+the network services: the programs its shell starts, windowed ones
+included, and Doom, which the panel's shortcut starts in the shell's
+place. Every other application `appd` launches starts from an empty view
+with only its own folders, so it does not reach the network services by
+path. `appd`'s own view, which `init` makes (`DESKTOP_VIEW`,
+user/init/src/graphical.rs), holds every path the terminal's keeps; a
+build-time check in that file keeps both network services in it. The
+terminal's immediate Fude process receives the launch channels. A direct
+child gets a distinct one-use request endpoint checked against its
+kernel stamp. Console Fude gets
 no such authority until the same user links it through dispd and logind.
 Revocation and lock detach the console, including its window leases.
 
@@ -1115,8 +1127,10 @@ never checkpoint data. Loss of private policy storage prevents restore.
 
 *Checked by* the two graphical and two terminal boots, the console
 control, fault cases and the appd, logind, dispd, privd and Kura
-service tests. The dialogs' backdrop and rim are checked by the dispd
-tests `f6_box_over_the_last_frame_takes_keys_only` (the dialog stays up
+service tests. The terminal's view is pinned path by path by the appd
+test `desktop_terminal_view_keeps_the_network`; no guest boot uses the
+network from a desktop terminal yet. The dialogs' backdrop and rim are
+checked by the dispd tests `f6_box_over_the_last_frame_takes_keys_only` (the dialog stays up
 on F6, and its copy kept, from the first box to the last one's close,
 also with a console in front),
 `the_backdrop_is_frozen_when_the_dialog_goes_up` (taken once; later

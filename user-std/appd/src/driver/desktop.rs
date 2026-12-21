@@ -130,17 +130,7 @@ impl Driver {
         let launch = || -> Result<(), Error> {
             let ns = own(ns::derive(
                 self.view,
-                &[
-                    "/bin",
-                    "/usr",
-                    "/applications",
-                    "/sys",
-                    "/etc",
-                    "/home",
-                    "/tmp",
-                    "/svc/accounts",
-                    "/svc/privilege",
-                ],
+                appd::terminal::VIEW,
                 &[],
                 quota_create(64)?,
                 until,
