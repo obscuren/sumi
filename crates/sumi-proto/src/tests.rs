@@ -4072,6 +4072,23 @@ fn privilege_messages() {
     assert_eq!(n, HEADER_LEN + 8);
 }
 
+/// `net.sockets` (phase 11 milestone 4, plan decision 5): a valid action name, asked with an
+/// empty target like `processes.list`; its `REQUEST` round-trips.
+#[test]
+fn net_sockets_is_an_action() {
+    use crate::privilege::{NET_SOCKETS, REQUEST, Request, valid_action};
+    assert_eq!(NET_SOCKETS, "net.sockets");
+    assert!(valid_action(NET_SOCKETS));
+    let mut buf = [0u8; 128];
+    let req = Request {
+        action: NET_SOCKETS,
+        target: "",
+    };
+    let n = req.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(REQUEST)));
+    assert_eq!(Request::decode(&buf[..n]), Ok(req));
+}
+
 /// `processes.list`'s answer (phase 7.6 Task 4c, spec §5.4): `ProcessesPart` round-trips with
 /// no entries and with two (`ProcessInfo` images back to back, ordinal `PROCESSES`, 0xC02);
 /// a part whose bytes are not a whole number of entries, or more than one message holds, is

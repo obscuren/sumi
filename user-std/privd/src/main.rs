@@ -75,8 +75,18 @@
 //!      snapshot of every process through the process list (`init`'s grant `process_list`, a
 //!      `READ`-only handle on the root job that only `privd` holds): `job_list`, then
 //!      `process_info` of each pid (one that ended meanwhile is left out), written as
-//!      `ProcessesPart`s on a fresh channel whose other end is the grant, `privd`'s end
-//!      closed after the last. Never the handle: one look, which is what the box asked about.
+//!      `ProcessesPart`s on a fresh channel whose other end is the grant, nothing after the
+//!      part marked last; `privd` holds its own end, watched for `PEER_CLOSED`, until the
+//!      reader closes the grant (at most [`privd::SNAPSHOTS_PER_APP`] unread per requesting
+//!      app). Never the handle: one look, which is what the box asked about.
+//!    - `net.sockets` (phase 11 milestone 4, plan decision 5, `net sockets -a`; no target, "list every
+//!      program's network connections"): `privd` asks `netd` for `Sockets` on `/admin/net`
+//!      (its own connection, opened for the one call and closed; it holds no grant) and
+//!      writes the answer as one `SocketList` message, nothing after it, on a fresh channel
+//!      whose other end is the grant; `privd` holds its own end, watched for `PEER_CLOSED`,
+//!      until the reader closes the grant. Never a connection to `/admin/net`. It counts with
+//!      the process lists: at most [`privd::SNAPSHOTS_PER_APP`] unread of both per requesting
+//!      app (`BUSY` past that, before any box).
 //! 3. Every decision is logged at `LOG_INFO` (`devices.restart i8042 for test: granted
 //!    (password)`, `… refused (policy)`, `… cancelled`), each password set through a grant
 //!    (`the password of guest: OK`) and each account change (`add user bob: OK`, `remove user

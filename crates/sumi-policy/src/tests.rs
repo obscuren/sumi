@@ -81,6 +81,9 @@ fn parse_shipped_policy() {
             // Phase 11 (spec §5.4): listen and configure grants from `netd`.
             ("net.listen", None, Some("admin"), true, 5 * MINUTE),
             ("net.configure", None, Some("admin"), true, 5 * MINUTE),
+            // Phase 11 milestone 4 (plan decision 5): `net`'s every-app socket list,
+            // remembered as `processes.list`.
+            ("net.sockets", None, Some("admin"), true, 5 * MINUTE),
         ]
     );
     // The test policy: the same lines, remembering nothing (ruling K24).

@@ -6694,7 +6694,8 @@ const LOGIN_ACCOUNTS: &[qemu::Step] = &[
 ///   are all granted: the eight a requester may have at a time are released as each ends.
 /// - **`l3`** (Task 8, ruling 76-T4c-snap): `sessiontest lists 3` asks for three process lists
 ///   and reads none: two boxes, two grants, and the third is refused `BUSY` before any box
-///   (`privd`: `2 unread process lists of this session`; `prompt on 2` forbidden meanwhile).
+///   (`privd`: `2 unread process or socket lists of this session`; `prompt on 2` forbidden
+///   meanwhile).
 ///   The program then ends, and its lists with it.
 /// - **`p5`** (Task 4c, spec §5.4): `ps -a`, after the box, lists `[init]`, `[dispd]` and
 ///   `shelltest`'s `/bin/fude` (one `grep -c` of the three rows). Its grant also shows that
@@ -6835,7 +6836,7 @@ const LOGIN_SUDO: &[qemu::Step] = &[
     },
     qemu::Step::Expect {
         tag: "privd",
-        text: "processes.list  for shelltest: refused (2 unread process lists of this session)",
+        text: "processes.list  for shelltest: refused (2 unread process or socket lists of this session)",
     },
     qemu::Step::Expect {
         tag: "checker",
@@ -12240,9 +12241,13 @@ mod tests {
         assert_eq!(walk_in(LOGIN_SUDO, &eight), Ok(false));
         // Phase 7.6 Task 8 (l3, ruling 76-T4c-snap): a box for the third unread list fails the
         // script there; without `privd`'s refusal, or with the third granted, it waits.
-        let busy =
-            "processes.list  for shelltest: refused (2 unread process lists of this session)";
-        let at_busy = sudo.iter().position(|l| l.ends_with(busy)).unwrap();
+        // The words are `privd`'s own (`snapshots_busy`), so the step follows its line.
+        let privd = include_str!("../../user-std/privd/src/lib.rs");
+        let words = "unread process or socket lists of this session";
+        assert!(privd.contains("pub const SNAPSHOTS_PER_APP: usize = 2;"));
+        assert!(privd.contains(&format!("\"{{SNAPSHOTS_PER_APP}} {words}\"")));
+        let busy = format!("processes.list  for shelltest: refused (2 {words})");
+        let at_busy = sudo.iter().position(|l| l.ends_with(&busy)).unwrap();
         let mut boxed = lines(&sudo);
         boxed.insert(at_busy, " 10.000  dispd    prompt on 2".into());
         assert!(

@@ -1060,7 +1060,7 @@ pub const SYS_PROCESS_IMAGE: u64 = 80;
 /// supply one when freezing the executable. Never inferred from argv.
 pub const SYSTEM_IMAGES: &[&str] = &[
     "appd", "sudo", "passwd", "devctl", "kura", "useradd", "userdel", "usermod", "shutdown",
-    "poweroff", "reboot", "ps",
+    "poweroff", "reboot", "ps", "net", "ifconfig", "nc",
 ];
 
 pub fn system_image(tag: u64) -> Option<&'static str> {
@@ -2532,6 +2532,29 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Image tags are one-based indexes into [`SYSTEM_IMAGES`], append only (phase 11
+    /// milestone 4, plan decision 6): the network tools come after `ps`, and every earlier
+    /// name keeps its tag.
+    #[test]
+    fn system_images_append_the_network_tools() {
+        let earlier = [
+            "appd", "sudo", "passwd", "devctl", "kura", "useradd", "userdel", "usermod",
+            "shutdown", "poweroff", "reboot", "ps",
+        ];
+        assert_eq!(SYSTEM_IMAGES[..earlier.len()], earlier);
+        assert!(SYSTEM_IMAGES.ends_with(&["ps", "net", "ifconfig", "nc"]));
+        assert_eq!(SYSTEM_IMAGES.len(), earlier.len() + 3);
+        for (i, name) in SYSTEM_IMAGES.iter().enumerate() {
+            assert_eq!(system_image(i as u64 + 1), Some(*name));
+        }
+        assert_eq!(system_image(12), Some("ps"));
+        assert_eq!(system_image(13), Some("net"));
+        assert_eq!(system_image(14), Some("ifconfig"));
+        assert_eq!(system_image(15), Some("nc"));
+        assert_eq!(system_image(0), None);
+        assert_eq!(system_image(16), None);
+    }
 
     #[test]
     fn error_codes_are_stable() {

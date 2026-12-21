@@ -1865,7 +1865,8 @@ fn process_list_parts_fit() {
 /// a channel charged to `privd`, so one requesting app may hold at most
 /// [`SNAPSHOTS_PER_APP`] (2) at once: a third is `BUSY` (refused before any box, logged), any
 /// other app is not held up by it, and a list whose reader closed it frees a place; an end
-/// for an app with none changes nothing. The refusal's line names the action.
+/// for an app with none changes nothing. The refusal's line names the action (and, since
+/// phase 11 milestone 4, says socket lists count too: `net_sockets_counts_against_the_snapshot_limit`).
 #[test]
 fn third_unread_process_list_is_busy() {
     assert_eq!(SNAPSHOTS_PER_APP, 2);
@@ -1896,7 +1897,7 @@ fn third_unread_process_list_is_busy() {
             "shelltest",
             &Outcome::Busy(snapshots_busy()),
         ),
-        "processes.list  for shelltest: refused (2 unread process lists of this session)"
+        "processes.list  for shelltest: refused (2 unread process or socket lists of this session)"
     );
 }
 
@@ -2211,4 +2212,166 @@ fn remembered_approvals_name_their_target() {
         p.decide(&user, NOW, Some(&s), &list, 2 * SECOND),
         Decision::Remembered(_)
     ));
+}
+
+/// Phase 11 milestone 4 Task 5 (plan decision 5): `net.sockets` has an empty target (any other
+/// is `BAD_MESSAGE`), is no account change, and its box reads `list every program's network
+/// connections`, a line the box shows whole with the longest program it can name.
+#[test]
+fn net_sockets_box_line() {
+    let w = Wanted::from_request("net.sockets", "").unwrap();
+    assert_eq!(w, Wanted::ListSockets);
+    assert_eq!((w.action(), &*w.target()), ("net.sockets", ""));
+    assert_eq!(w.words(), "list every program's network connections");
+    assert!(!w.is_account_change());
+    for target in ["x", " ", "all", "-a", "net0"] {
+        assert_eq!(
+            Wanted::from_request("net.sockets", target),
+            Err(BAD_MESSAGE),
+            "{target:?}"
+        );
+    }
+    assert!(box_shows(LONGEST_PROGRAM, &w.words()));
+    for name in sumi_abi::SYSTEM_IMAGES {
+        assert!(box_shows(name, &w.words()), "{name}");
+    }
+    let admin = who(1000, &[ADMIN], 7);
+    for text in [SHIPPED, TESTCONF] {
+        match privilege(text).decide(&admin, NOW, Some(&session(2, 4)), &w, 0) {
+            Decision::Ask(ask) => {
+                assert!(ask.rule.password);
+                assert_eq!(ask.action, "list every program's network connections");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// What `privd` writes on a `net.sockets` grant's channel: one `SocketList` message, built
+/// from `netd`'s answer to `Sockets`, the same rows, which fits one channel message at
+/// `MAX_SOCKETS` rows of the longest shape and the channel's queue; nothing else follows it
+/// (the reader reads one message). An answer that is not an `OK` `SocketList` gives nothing.
+#[test]
+fn net_sockets_writes_one_snapshot_and_nothing_after() {
+    use sumi_abi::{CHANNEL_QUEUE_MAX, MSG_MAX_BYTES};
+    use sumi_proto::net::{Kind, MAX_SOCKETS, SocketList, SocketRow, Sockets};
+    let row = |i: usize| SocketRow {
+        app: u64::MAX - i as u64,
+        kind: [Kind::TcpStream, Kind::TcpListener, Kind::Udp, Kind::Echo][i % 4],
+        local: ([10, 0, 2, 15], 1 + i as u16),
+        peer: Some(([192, 168, 1, (i % 256) as u8], 65535)),
+        state: (i % 256) as u8,
+    };
+    let full = SocketList {
+        sockets: (0..MAX_SOCKETS).map(row).collect(),
+    };
+    for list in [full, SocketList { sockets: vec![] }] {
+        let mut reply = vec![0u8; MSG_MAX_BYTES];
+        let n = list.encode(&mut reply).unwrap();
+        // `netd`'s reply carries the txid of `privd`'s call; the snapshot is a message of its
+        // own.
+        sumi_proto::header::set_txid(&mut reply[..n], 41).unwrap();
+        let messages = socket_list_snapshot(&reply[..n]).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages.len() <= CHANNEL_QUEUE_MAX);
+        let message = &messages[0];
+        assert!(message.len() <= MSG_MAX_BYTES, "{}", message.len());
+        assert_eq!(SocketList::decode(message), Ok(list));
+    }
+    // A refusal, a request, a truncated body: nothing is written.
+    let mut buf = vec![0u8; 64];
+    let n = Sockets.encode(&mut buf).unwrap();
+    assert!(socket_list_snapshot(&buf[..n]).is_err());
+    let mut reply = vec![0u8; MSG_MAX_BYTES];
+    let n = SocketList {
+        sockets: vec![row(0)],
+    }
+    .encode(&mut reply)
+    .unwrap();
+    assert!(socket_list_snapshot(&reply[..n - 1]).is_err());
+    let denied = Header::new(sumi_proto::net::SOCKETS).reply(UNAVAILABLE);
+    let mut buf = vec![0u8; 64];
+    let n = denied.encode(&mut buf).unwrap();
+    assert_eq!(socket_list_snapshot(&buf[..n]), Err(UNAVAILABLE));
+}
+
+/// `net.sockets` makes a snapshot as `processes.list` does: both count against the same
+/// [`SNAPSHOTS_PER_APP`] unread per requesting app ([`Wanted::is_snapshot`]), so two unread
+/// process lists keep a socket list back and the other way round; the refusal names the
+/// action.
+#[test]
+fn net_sockets_counts_against_the_snapshot_limit() {
+    assert!(Wanted::ListSockets.is_snapshot());
+    assert!(Wanted::ListProcesses.is_snapshot());
+    for other in [
+        devctl(),
+        Wanted::Restart("i8042".into()),
+        Wanted::from_request("net.listen", "tcp:8080").unwrap(),
+        Wanted::from_request("net.configure", "net0").unwrap(),
+    ] {
+        assert!(!other.is_snapshot(), "{other:?}");
+    }
+    let mut lists = Snapshots::default();
+    assert_eq!(lists.admit(7), Ok(()));
+    assert_eq!(lists.admit(7), Ok(()));
+    assert!(lists.full(7));
+    lists.ended(7);
+    assert!(!lists.full(7));
+    assert_eq!(
+        outcome_line(
+            &Wanted::ListSockets,
+            "shelltest",
+            &Outcome::Busy(snapshots_busy()),
+        ),
+        "net.sockets  for shelltest: refused (2 unread process or socket lists of this session)"
+    );
+}
+
+/// Only the policy's `net.sockets` line lets anyone ask: a guest is refused before any box by
+/// both files, and a policy without the line refuses an admin too.
+#[test]
+fn net_sockets_refused_without_policy() {
+    let w = Wanted::ListSockets;
+    let guest = who(1001, &[], 8);
+    for text in [SHIPPED, TESTCONF] {
+        assert_eq!(
+            privilege(text).decide(&guest, Some(&[1001]), Some(&session(3, 5)), &w, 0),
+            Decision::Refused
+        );
+    }
+    let without = "processes.list group=admin password=yes remember=5m\n";
+    let admin = who(1000, &[ADMIN], 7);
+    assert_eq!(
+        privilege(without).decide(&admin, NOW, Some(&session(2, 4)), &w, 0),
+        Decision::Refused
+    );
+    assert_eq!(
+        outcome_line(&w, "guest", &Outcome::RefusedPolicy),
+        "net.sockets  for guest: refused (policy)"
+    );
+}
+
+/// `net.sockets` has no target, so an approval is remembered by the action alone: 5 minutes in
+/// the shipped file (as `processes.list`), never in the login boot's.
+#[test]
+fn net_sockets_remembered_by_action() {
+    let w = Wanted::ListSockets;
+    let admin = who(1000, &[ADMIN], 7);
+    let s = session(2, 4);
+    for (text, remember) in [(SHIPPED, 5 * 60 * SECOND), (TESTCONF, 0)] {
+        let mut p = privilege(text);
+        let Decision::Ask(ask) = p.decide(&admin, NOW, Some(&s), &w, 0) else {
+            panic!("asks first")
+        };
+        assert_eq!(ask.rule.remember_ns, remember);
+        p.granted(&admin, Some(&s), &w, &ask.rule, SECOND);
+        let again = p.decide(&admin, NOW, Some(&s), &w, 2 * SECOND);
+        assert_eq!(
+            matches!(again, Decision::Remembered(_)),
+            remember > 0,
+            "{again:?}"
+        );
+    }
+    // Remembered under the action alone: no target is named.
+    assert_eq!(remember_target(&w), None);
 }

@@ -25,6 +25,7 @@ use sumi_proto::accounts::{Verify, VerifyReply};
 use sumi_proto::dir::DIRECTORY;
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::homes::{MakeHome, RemoveHome};
+use sumi_proto::net::Sockets;
 use sumi_proto::privilege::{REQUEST, RUN_AS_ROOT, Request, RunAsRoot, RunAsRootReply};
 use sumi_proto::screen::{ANSWER_PASSWORD, Prompt, PromptReply};
 use sumi_proto::sessions::{
@@ -83,7 +84,8 @@ const ACCOUNTS_PATH: &str = "/svc/accounts";
 const VERIFY_PATH: &str = "/admin/accounts/verify";
 const ADMIN_ACCOUNTS_PATH: &str = "/admin/accounts/admin";
 const DEVICES_PATH: &str = "/admin/devices";
-/// `netd`'s admin node (phase 11 spec §5.4): listen and configure grants.
+/// `netd`'s admin node (phase 11 spec §5.4): listen and configure grants, and every app's
+/// sockets for `net.sockets` (phase 11 milestone 4).
 const NETD_PATH: &str = "/admin/net";
 const SESSIONS_PATH: &str = "/admin/sessions";
 /// `kurafsd`'s homes node (phase 7.6 spec §5.2), in `privd`'s view alone (F1).
@@ -177,8 +179,8 @@ struct Shared {
     /// I9; final fix wave, ruling 76-final-A): each held as a `READ` duplicate of the quota its
     /// deposit is paid from ([`Shared::root_view`]), closed once the view has ended.
     root_views: Mutex<RootViews<Handle>>,
-    /// The unread process lists per requesting app (phase 7.6 Task 4c fix round 1, ruling
-    /// 76-T4c-snap).
+    /// The unread process and socket lists per requesting app (phase 7.6 Task 4c fix round
+    /// 1, ruling 76-T4c-snap; `net.sockets` since phase 11 milestone 4).
     snapshots: Mutex<Snapshots>,
     /// The lists watched, by port key: the requesting app, and `privd`'s end of the list's
     /// channel (closed when the requester's end closes, `PEER_CLOSED`).
@@ -1077,12 +1079,34 @@ impl Shared {
     /// reader closed it, or every process that held it ended). Admitted before anything is
     /// made (`BUSY` past that; `decide` refuses before the box when the app is full).
     fn list_processes(&self, app: u64) -> Result<Handle, (Status, String)> {
+        self.hand_snapshot(app, Self::snapshot)
+    }
+
+    /// `net.sockets`' grant (phase 11 milestone 4, plan decision 5): every app's sockets, as
+    /// `netd` answers `Sockets` on `/admin/net` now, written as one `SocketList`
+    /// ([`privd::socket_list_snapshot`]) on a fresh channel whose other end is returned.
+    /// `privd` holds no grant of `netd`'s for it: its own connection to the node asks once
+    /// and is closed. Counted with the process lists, the same way ([`Shared::hand_snapshot`]:
+    /// at most [`privd::SNAPSHOTS_PER_APP`] unread of both per requesting app).
+    fn list_sockets(&self, app: u64) -> Result<Handle, (Status, String)> {
+        self.hand_snapshot(app, Self::socket_snapshot)
+    }
+
+    /// A snapshot `take` makes for `app`, admitted first among `app`'s unread ones (`BUSY`
+    /// past [`privd::SNAPSHOTS_PER_APP`]): `privd` keeps its own end of the channel and
+    /// watches it ([`Shared::watch_list`]) until the requester's end closes; the place is
+    /// freed at once if nothing was made.
+    fn hand_snapshot(
+        &self,
+        app: u64,
+        take: impl FnOnce(&Self) -> Result<(Handle, Handle), String>,
+    ) -> Result<Handle, (Status, String)> {
         let admitted = match self.snapshots.lock() {
             Ok(mut s) => s.admit(app),
             Err(_) => Err(UNAVAILABLE),
         };
         admitted.map_err(|status| (status, privd::snapshots_busy()))?;
-        let made = self.snapshot().and_then(|(ours, theirs)| {
+        let made = take(self).and_then(|(ours, theirs)| {
             self.watch_list(app, ours)
                 .map(|()| theirs)
                 .inspect_err(|_| close(&[theirs]))
@@ -1110,14 +1134,26 @@ impl Shared {
         }
         let parts = privd::process_list_parts(&infos)
             .map_err(|s| format!("its parts: {}", StatusName(s)))?;
-        let (ours, theirs) = channel_create().map_err(|e| format!("channel: {e:?}"))?;
-        for part in &parts {
-            if let Err(e) = channel_write(ours, part, &[]) {
-                close(&[ours, theirs]);
-                return Err(format!("its parts: {e:?}"));
-            }
-        }
-        Ok((ours, theirs))
+        written(&parts)
+    }
+
+    /// `net.sockets`' snapshot, on a fresh channel: both its ends, `privd`'s first. `netd`'s
+    /// answer is one message of at most `MSG_MAX_BYTES`; a refusal or anything but a
+    /// `SocketList` makes nothing.
+    fn socket_snapshot(&self) -> Result<(Handle, Handle), String> {
+        let mut req = encode(|b| Sockets.encode(b))?;
+        let mut reply = vec![0u8; sumi_abi::MSG_MAX_BYTES];
+        let (_, len, handles) = self.call(
+            NETD_PATH,
+            &mut req,
+            &[],
+            &mut reply,
+            deadline_after(CALL_NS),
+        )?;
+        close(&handles);
+        let messages = privd::socket_list_snapshot(&reply[..len])
+            .map_err(|s| format!("netd: {}", StatusName(s)))?;
+        written(&messages)
     }
 
     /// Watches `privd`'s end `ours` of a list made for `app` for `PEER_CLOSED` on the serving
@@ -1143,6 +1179,19 @@ impl Shared {
             s.ended(app);
         }
     }
+}
+
+/// A fresh channel holding `messages`, in order: both its ends, `privd`'s first. They fit the
+/// channel's queue (a snapshot's tests say so), so nothing waits for the reader.
+fn written(messages: &[Vec<u8>]) -> Result<(Handle, Handle), String> {
+    let (ours, theirs) = channel_create().map_err(|e| format!("channel: {e:?}"))?;
+    for message in messages {
+        if let Err(e) = channel_write(ours, message, &[]) {
+            close(&[ours, theirs]);
+            return Err(format!("its parts: {e:?}"));
+        }
+    }
+    Ok((ours, theirs))
 }
 
 /// The serving loop's part of a list's reader closing it (`key`, from [`Shared::watch_list`]):
@@ -1590,9 +1639,10 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     if let Err(status) = lock {
         return (Reply::status(&header, status), None);
     }
-    // An app holding as many unread process lists as it may is refused before any box
-    // (phase 7.6 Task 4c fix round 1, ruling 76-T4c-snap); the grant admits it for good.
-    if wanted == Wanted::ListProcesses
+    // An app holding as many unread process or socket lists as it may is refused before any
+    // box (phase 7.6 Task 4c fix round 1, ruling 76-T4c-snap; `net.sockets` counted with
+    // them since phase 11 milestone 4); the grant admits it for good.
+    if wanted.is_snapshot()
         && decision != Decision::Refused
         && shared.snapshots.lock().map_or(true, |s| s.full(who.app))
     {
@@ -1738,6 +1788,10 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
         },
         Wanted::ListProcesses => shared
             .list_processes(who.app)
+            .map(|h| (0, vec![h]))
+            .map_err(|(status, why)| (status, why, None)),
+        Wanted::ListSockets => shared
+            .list_sockets(who.app)
             .map(|h| (0, vec![h]))
             .map_err(|(status, why)| (status, why, None)),
         Wanted::RunAsRoot { .. } => match run.take() {

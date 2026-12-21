@@ -27,7 +27,9 @@
 //! - [`outcome_line`]: the line logged for each decision (`LOG_INFO`).
 //! - `processes.list` (phase 7.6 spec §5.4, `ps -a`): at most [`PROCESS_LIST_MAX`] processes,
 //!   in [`process_list_parts`], written on a fresh channel whose other end is the grant;
-//!   [`Snapshots`]: at most [`SNAPSHOTS_PER_APP`] unread per requesting app.
+//!   `net.sockets` (phase 11 milestone 4, plan decision 5, `net sockets -a`): `netd`'s answer to
+//!   `Sockets` on `/admin/net` as one message ([`socket_list_snapshot`]), the same way;
+//!   [`Snapshots`]: at most [`SNAPSHOTS_PER_APP`] unread of either per requesting app.
 //! - A root program (phase 7.6 Task 1; invariant A8): [`root_environment`] (a fresh
 //!   environment, as Linux's `sudo` makes with `env_reset`), [`box_command`] (the command line
 //!   the box shows), [`RootViews`] (at most [`ROOT_PROGRAMS_PER_APP`] live views per
@@ -47,7 +49,7 @@ use sumi_proto::header::Header;
 use sumi_proto::net::{self, Action, IFACE_NAME_MAX, Proto};
 use sumi_proto::privilege::{
     ACCOUNTS_ADD, ACCOUNTS_CHANGE, ACCOUNTS_GROUPS, ACCOUNTS_REMOVE, DEVICES_RESTART,
-    NET_CONFIGURE, NET_LISTEN, PROCESSES_LIST, PROCESSES_PER_PART, ProcessesPart,
+    NET_CONFIGURE, NET_LISTEN, NET_SOCKETS, PROCESSES_LIST, PROCESSES_PER_PART, ProcessesPart,
     RUN_AS_ROOT_ACTION,
 };
 use sumi_proto::screen::Ticket;
@@ -131,6 +133,10 @@ pub enum Wanted {
     NetConfigure {
         iface: String,
     },
+    /// `net.sockets` (phase 11 milestone 4, plan decision 5, `net sockets -a`; no target): one snapshot
+    /// of every app's network sockets, as `netd` answers `Sockets` on `/admin/net`, which only
+    /// `privd`'s view keeps; never a connection to that node.
+    ListSockets,
 }
 
 impl Wanted {
@@ -232,6 +238,8 @@ impl Wanted {
                     iface: target.to_string(),
                 })
                 .ok_or(BAD_MESSAGE),
+            NET_SOCKETS if target.is_empty() => Ok(Wanted::ListSockets),
+            NET_SOCKETS => Err(BAD_MESSAGE),
             _ => Err(UNSUPPORTED),
         }
     }
@@ -243,6 +251,13 @@ impl Wanted {
             self,
             Wanted::AddUser(_) | Wanted::RemoveUser { .. } | Wanted::SetGroups { .. }
         )
+    }
+
+    /// Whether its grant is a snapshot on a fresh channel `privd` made (`processes.list`,
+    /// `net.sockets`): those count against [`SNAPSHOTS_PER_APP`] unread per requesting app
+    /// together ([`Snapshots`]).
+    pub fn is_snapshot(&self) -> bool {
+        matches!(self, Wanted::ListProcesses | Wanted::ListSockets)
     }
 
     /// `run-as-root <path>` with `args` (a `RUN_AS_ROOT`'s program and its arguments after
@@ -274,6 +289,7 @@ impl Wanted {
             Wanted::ListProcesses => PROCESSES_LIST,
             Wanted::NetListen { .. } => NET_LISTEN,
             Wanted::NetConfigure { .. } => NET_CONFIGURE,
+            Wanted::ListSockets => NET_SOCKETS,
         }
     }
 
@@ -296,7 +312,7 @@ impl Wanted {
                 Cow::Borrowed(if *restart { "reboot" } else { "shutdown" })
             }
             Wanted::Kura { request, .. } => Cow::Owned(request.description()),
-            Wanted::ListProcesses => Cow::Borrowed(""),
+            Wanted::ListProcesses | Wanted::ListSockets => Cow::Borrowed(""),
             Wanted::NetListen { proto, port } => {
                 Cow::Owned(format!("{}:{port}", proto_word(*proto)))
             }
@@ -333,6 +349,7 @@ impl Wanted {
                 format!("allow listening on {} port {port}", proto_word(*proto))
             }
             Wanted::NetConfigure { iface } => format!("change the network settings of {iface}"),
+            Wanted::ListSockets => "list every program's network connections".to_string(),
         }
     }
 }
@@ -590,7 +607,7 @@ impl Privilege {
 
 /// The target a remembered approval of `wanted` names (ruling R4): the driver, the protocol
 /// and port, the interface; `None` for every other action, which is remembered by the action
-/// alone (`run-as-root`, `processes.list`).
+/// alone (`run-as-root`, `processes.list`, `net.sockets`).
 fn remember_target(wanted: &Wanted) -> Option<String> {
     matches!(
         wanted,
@@ -755,7 +772,8 @@ pub enum Outcome {
     /// An account change the box could not show whole ([`Decision::TooLong`]).
     TooLong,
     /// The requesting app holds as many as it may of what this would make (phase 7.6 Task 4c
-    /// fix round 1: [`SNAPSHOTS_PER_APP`] unread process lists); refused before any box.
+    /// fix round 1: [`SNAPSHOTS_PER_APP`] unread process or socket lists); refused before any
+    /// box.
     Busy(String),
     /// Something it needed failed (never a password or what the box was told).
     Failed(String),
@@ -828,16 +846,18 @@ pub fn gives_job(path: &str) -> bool {
 /// them all: the cap counts the views ([`RootViews`]), not the processes.
 pub const ROOT_PROGRAMS_PER_APP: usize = 8;
 
-/// The most unread process lists (`processes.list`'s snapshots) one requesting app may hold
-/// at once (phase 7.6 Task 4c fix round 1, ruling 76-T4c-snap): each is a channel `privd`
-/// made, charged to `privd`'s job with its parts (up to about 1.4 MiB) until the requester
-/// closes its end, so without a bound one session could use up `privd`'s kernel bytes and
-/// every user's `sudo` and admin actions with them.
+/// The most unread snapshots (`processes.list`'s process lists and, since phase 11 milestone
+/// 4, `net.sockets`' socket lists, counted together) one requesting app may hold at once
+/// (phase 7.6 Task 4c fix round 1, ruling 76-T4c-snap): each is a channel `privd` made,
+/// charged to `privd`'s job with what it holds (a process list up to about 1.4 MiB, a socket
+/// list one message) until the requester closes its end, so without a bound one session could
+/// use up `privd`'s kernel bytes and every user's `sudo` and admin actions with them.
 pub const SNAPSHOTS_PER_APP: usize = 2;
 
-/// Why a `processes.list` past [`SNAPSHOTS_PER_APP`] is refused (its outcome line's words).
+/// Why a `processes.list` or `net.sockets` past [`SNAPSHOTS_PER_APP`] is refused (its outcome
+/// line's words).
 pub fn snapshots_busy() -> String {
-    format!("{SNAPSHOTS_PER_APP} unread process lists of this session")
+    format!("{SNAPSHOTS_PER_APP} unread process or socket lists of this session")
 }
 
 /// What `privd` holds for each requesting app, at most `MAX` at once: admitted before it is
@@ -848,7 +868,8 @@ pub struct PerApp<const MAX: usize> {
     live: BTreeMap<u64, usize>,
 }
 
-/// The unread process lists per requesting app ([`SNAPSHOTS_PER_APP`] at most each).
+/// The unread process and socket lists per requesting app ([`SNAPSHOTS_PER_APP`] at most
+/// each, of both together).
 /// `privd` admits one before it takes the snapshot, keeps its own end of the list's channel
 /// and calls [`PerApp::ended`] when the requester's end closes (`PEER_CLOSED` on `privd`'s,
 /// watched on its port: the reader closed it, or every process holding it ended) or when the
@@ -1584,6 +1605,30 @@ pub fn process_list_parts(infos: &[ProcessInfo]) -> Result<Vec<Vec<u8>>, Status>
             Ok(bytes)
         })
         .collect()
+}
+
+/// The messages of a `net.sockets` snapshot (phase 11 milestone 4, plan decision 5), from
+/// `reply`, `netd`'s whole answer to `Sockets` on `/admin/net`: exactly one, the
+/// [`net::SocketList`] it carries written anew (`txid` 0: a message of its own, not the reply
+/// to `privd`'s call), so only a well-formed list of at most [`net::MAX_SOCKETS`] rows reaches
+/// the requester. One message always fits (at most 512 rows of 23 bytes after the header,
+/// well under `MSG_MAX_BYTES`) and the channel's queue, so `privd` writes it before the
+/// requester reads, and nothing follows it.
+///
+/// # Errors
+///
+/// The reply's status if it is not `OK` (a refusal carries no list); `BAD_MESSAGE` if it is
+/// not a `SocketList`.
+pub fn socket_list_snapshot(reply: &[u8]) -> Result<Vec<Vec<u8>>, Status> {
+    let status = Header::decode(reply)?.status;
+    if status != OK {
+        return Err(status);
+    }
+    let list = net::SocketList::decode(reply)?;
+    let mut bytes = vec![0u8; sumi_abi::MSG_MAX_BYTES];
+    let n = list.encode(&mut bytes)?;
+    bytes.truncate(n);
+    Ok(vec![bytes])
 }
 
 #[test]

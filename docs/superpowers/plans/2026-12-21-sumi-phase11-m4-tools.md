@@ -80,7 +80,9 @@ the spec's wording needs; each is marked *[plan]* where used):
    each set, as a 0.0.0.0 socket already is (NET6, `UDP_CHARGE * serves().len()`). smoltcp's default of two addresses per interface fits 127/8 plus one `net0` address.
 5. **`privd`'s `net.sockets`** works like `processes.list`: after policy and the box, `privd`
    asks `/admin/net` for `Sockets` and answers the request with a fresh channel on which it has
-   written one `SocketList` message and closed its own end; the tool reads that message. The
+   written one `SocketList` message, with nothing after it. `privd` keeps its own end until
+   the reader closes its end, which frees the app's place; the tool reads the one message and
+   must not wait for a close. The
    same per-app snapshot limit (`snapshots.full(app)`) applies. It has no target, so it is
    remembered by action alone.
 6. **System images.** `net`, `ifconfig` and `nc` ask `privd`, so the box should name them.
@@ -328,8 +330,8 @@ the spec's wording needs; each is marked *[plan]* where used):
 
 - [ ] **Step 1: Write the failing tests:** `net_sockets_box_line` (the line reads "list every
   program's network connections" and fits the box with the longest program name),
-  `net_sockets_writes_one_snapshot_and_closes` (the channel holds one `SocketList`, privd's end
-  closed), `net_sockets_counts_against_the_snapshot_limit`, `net_sockets_refused_without_policy`,
+  `net_sockets_writes_one_snapshot_and_nothing_after` (the channel holds one `SocketList`),
+  `net_sockets_counts_against_the_snapshot_limit`, `net_sockets_refused_without_policy`,
   `net_sockets_remembered_by_action`, and in `sumi-abi` a test that `SYSTEM_IMAGES` ends
   `["ps", "net", "ifconfig", "nc"]` (append only: the earlier tags keep their numbers).
 - [ ] **Step 2:** they fail.

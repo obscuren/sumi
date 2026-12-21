@@ -26,11 +26,19 @@
 //!   duplicated, and the job would end with it).
 //! - [`PROCESSES_LIST`] (phase 7.6 spec §5.4, `ps -a`; no target): the grant is the reading
 //!   end of a fresh channel on which `privd` has written a snapshot of every process, as
-//!   [`ProcessesPart`]s (the last one says so), and closed its end. Never the root job's
-//!   handle: one look, which is what the box asked about.
+//!   [`ProcessesPart`]s (the last one says so), and nothing after them. `privd` holds its own
+//!   end until the reader closes the grant (it counts each app's unread snapshots), so the
+//!   reader stops at the last part and never waits for the channel to close. Never the root
+//!   job's handle: one look, which is what the box asked about.
 //! - [`NET_LISTEN`] and [`NET_CONFIGURE`] (phase 11 spec §5.4): the grant is `netd`'s, a
 //!   connection it serves for the requester's app, good for that port or interface until
 //!   closed.
+//! - [`NET_SOCKETS`] (phase 11 milestone 4, `net sockets -a`; no target): the grant is
+//!   the reading end of a fresh channel on which `privd` has written one
+//!   [`SocketList`](crate::net::SocketList) message, every app's sockets as `netd` answered
+//!   `Sockets` on `/admin/net`, and nothing after it; `privd` holds its own end until the
+//!   reader closes the grant, as for [`PROCESSES_LIST`], so the reader reads the one message
+//!   and does not wait for the channel to close. Never a connection to `netd`: one look.
 
 use sumi_abi::ProcessInfo;
 
@@ -71,12 +79,18 @@ pub const SYSTEM_POWER:&str="system.power";
 /// empty). The grant carries the list ([`ProcessesPart`]).
 pub const PROCESSES_LIST: &str = "processes.list";
 /// The action listening on a port (phase 11 spec §5.4; target: `tcp:PORT` or `udp:PORT`,
-/// PORT 1 to 65535). The grant is `netd`'s listen grant: a connection on which a socket made
-/// may bind that protocol and port on any address of the machine.
+/// PORT 1 to 65535). The grant is `netd`'s listen grant: the client end of a grant channel
+/// whose other end `netd` keeps. It is not spoken on: the holder shows it in a socket's
+/// `Bind` (the owner's ruling of 20 December 2026, NET4), and `netd`, recognising it, lets
+/// that socket bind that protocol and port on any address of the machine and hands the grant
+/// back in the reply.
 pub const NET_LISTEN: &str = "net.listen";
 /// The action changing an interface's settings (phase 11 spec §5.4; target: the interface's
 /// name, such as `net0`). The grant is `netd`'s configure grant for that interface.
 pub const NET_CONFIGURE: &str = "net.configure";
+/// The action listing every app's network sockets (phase 11 milestone 4, plan decision 5;
+/// target: empty). The grant carries the list: one [`SocketList`](crate::net::SocketList).
+pub const NET_SOCKETS: &str = "net.sockets";
 
 /// Whether `a` is an action's name: 1 to [`ACTION_MAX`] bytes of `a-z`, `0-9`, `.` and `-`.
 pub fn valid_action(a: &str) -> bool {
