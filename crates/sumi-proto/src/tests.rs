@@ -4637,6 +4637,7 @@ fn net_round_trips() {
         PeerAddr, PeerAddrReply, Proto, Received, SendTo, SetOption, Setting, Shutdown, Socket,
         SocketList, SocketRow, Sockets, StatusReply,
     };
+    use crate::net::FileState;
     assert_eq!(net::NODE, "net");
     assert_eq!(net::ADMIN_NODE, "admin");
     assert_eq!(
@@ -4734,19 +4735,31 @@ fn net_round_trips() {
         rx_dropped: 0,
         driver_restarts: 0,
     };
-    check_message!(1705, StatusReply, StatusReply { interfaces: vec![] });
+    check_message!(
+        1705,
+        StatusReply,
+        StatusReply {
+            interfaces: vec![],
+            file: FileState::Same,
+            answer_ping: true
+        }
+    );
     check_message!(
         1706,
         StatusReply,
         StatusReply {
-            interfaces: vec![bare.clone()]
+            interfaces: vec![bare.clone()],
+            file: FileState::Differs,
+            answer_ping: false
         }
     );
     check_message!(
         1707,
         StatusReply,
         StatusReply {
-            interfaces: vec![bare.clone(), full.clone(), full.clone(), full.clone()]
+            interfaces: vec![bare.clone(), full.clone(), full.clone(), full.clone()],
+            file: FileState::Missing,
+            answer_ping: true
         }
     );
     check_message!(
@@ -4758,7 +4771,9 @@ fn net_round_trips() {
                 gateway: None,
                 dns: vec![[9, 9, 9, 9]],
                 ..bare.clone()
-            }]
+            }],
+            file: FileState::Refused { line: 7 },
+            answer_ping: true
         }
     );
     check_message!(1710, Connect, Connect { addr, port: 80 });
@@ -5047,6 +5062,8 @@ fn net_bounds_are_enforced() {
     };
     let reply = |i: Iface| StatusReply {
         interfaces: vec![i],
+        file: crate::net::FileState::Same,
+        answer_ping: true,
     };
 
     // Interface names: 1 to 15 bytes.
@@ -5179,7 +5196,9 @@ fn net_bounds_are_enforced() {
     // At most 4 interfaces and 512 socket rows.
     assert_eq!(
         StatusReply {
-            interfaces: vec![iface.clone(); net::MAX_IFACES + 1]
+            interfaces: vec![iface.clone(); net::MAX_IFACES + 1],
+            file: crate::net::FileState::Same,
+            answer_ping: true,
         }
         .encode(&mut buf),
         Err(BAD_MESSAGE)
@@ -5187,6 +5206,8 @@ fn net_bounds_are_enforced() {
     let four_ifaces = enc(
         StatusReply {
             interfaces: vec![iface.clone(); net::MAX_IFACES],
+            file: crate::net::FileState::Same,
+            answer_ping: true,
         }
         .encode(&mut buf),
         &buf,
@@ -5475,6 +5496,9 @@ fn net_ordinals_are_unique() {
         net::GRANT,
         net::CONFIGURE,
         net::SOCKETS,
+        net::SAVE,
+        net::RENEW,
+        net::GRANTS,
     ];
     let block = 0x1700..0x1800;
     for (i, a) in ours.iter().enumerate() {
@@ -5630,6 +5654,8 @@ fn net_fixed_bytes() {
             rx_dropped: 0x33,
             driver_restarts: 0x0102_0304,
         }],
+        file: crate::net::FileState::Refused { line: 0x0506 },
+        answer_ping: true,
     };
     let mut buf = vec![0u8; 512];
     let n = reply.encode(&mut buf).unwrap();
@@ -5640,6 +5666,8 @@ fn net_fixed_bytes() {
     want.extend(0x22_u64.to_le_bytes());
     want.extend(0x33_u64.to_le_bytes());
     want.extend(0x0102_0304_u32.to_le_bytes());
+    // Then the file state (3, `Refused`, and its line, little-endian) and `answer_ping`.
+    want.extend([3, 0x06, 0x05, 1]);
     assert_eq!(&buf[HEADER_LEN..n], &want[..]);
 
     let echo = EchoReply {
@@ -5655,4 +5683,156 @@ fn net_fixed_bytes() {
     want.push(0xee);
     want.extend(0x0506_0708_u32.to_le_bytes());
     assert_eq!(&buf[HEADER_LEN..n], &want[..]);
+}
+
+/// Phase 11 milestone 4: `Save`, `Renew`, `Grants` and the settings file state.
+#[test]
+fn save_and_renew_round_trip() {
+    use crate::net::{self, Renew, Save};
+    assert_eq!((net::SAVE, net::RENEW, net::GRANTS), (0x1783, 0x1784, 0x1702));
+    check_message!(1790, Save, Save);
+    check_message!(
+        1791,
+        Renew,
+        Renew {
+            iface: "net0".into()
+        }
+    );
+    check_message!(
+        1792,
+        Renew,
+        Renew {
+            iface: "n".repeat(net::IFACE_NAME_MAX)
+        }
+    );
+    let mut buf = vec![0u8; 256];
+    for iface in [String::new(), "n".repeat(net::IFACE_NAME_MAX + 1)] {
+        assert_eq!(Renew { iface }.encode(&mut buf), Err(BAD_MESSAGE));
+    }
+    // A decoder refuses the same two names.
+    let good = Renew {
+        iface: "net0".into(),
+    };
+    let n = good.encode(&mut buf).unwrap();
+    let mut empty = buf[..n].to_vec();
+    empty.truncate(HEADER_LEN + 1);
+    empty[HEADER_LEN] = 0;
+    assert_eq!(Renew::decode(&empty), Err(BAD_MESSAGE));
+    let mut long = buf[..HEADER_LEN].to_vec();
+    long.push(16);
+    long.extend([b'n'; 16]);
+    assert_eq!(Renew::decode(&long), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn status_carries_file_state() {
+    use crate::net::{FileState, StatusReply};
+    let mut buf = vec![0u8; 256];
+    for (seed, file) in [
+        (1793, FileState::Same),
+        (1794, FileState::Differs),
+        (1795, FileState::Missing),
+        (1796, FileState::Refused { line: 0 }),
+        (1797, FileState::Refused { line: 65535 }),
+    ] {
+        for answer_ping in [true, false] {
+            let reply = StatusReply {
+                interfaces: vec![],
+                file,
+                answer_ping,
+            };
+            let n = reply.encode(&mut buf).unwrap();
+            assert_eq!(StatusReply::decode(&buf[..n]), Ok(reply), "{seed}");
+        }
+    }
+    // Only `Refused` carries a line; an unknown state or ping byte is refused.
+    let n = StatusReply {
+        interfaces: vec![],
+        file: FileState::Same,
+        answer_ping: false,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(n, HEADER_LEN + 3);
+    let mut bad = buf[..n].to_vec();
+    bad[HEADER_LEN + 1] = 4;
+    assert_eq!(StatusReply::decode(&bad), Err(BAD_MESSAGE));
+    let mut bad = buf[..n].to_vec();
+    bad[HEADER_LEN + 2] = 2;
+    assert_eq!(StatusReply::decode(&bad), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn grants_round_trip() {
+    use crate::net::{self, GrantList, Grants, Proto};
+    check_message!(1798, Grants, Grants);
+    check_message!(1799, GrantList, GrantList { grants: vec![] });
+    check_message!(
+        1800,
+        GrantList,
+        GrantList {
+            grants: vec![(Proto::Tcp, 22), (Proto::Udp, 53), (Proto::Tcp, u16::MAX)]
+        }
+    );
+    let mut buf = vec![0u8; 4096];
+    let full = GrantList {
+        grants: vec![(Proto::Tcp, 1); net::MAX_GRANTS],
+    };
+    let n = full.encode(&mut buf).unwrap();
+    assert_eq!(GrantList::decode(&buf[..n]), Ok(full));
+    let over = GrantList {
+        grants: vec![(Proto::Tcp, 1); net::MAX_GRANTS + 1],
+    };
+    assert_eq!(over.encode(&mut buf), Err(BAD_MESSAGE));
+    // A count past the limit is refused, and so is an unknown protocol.
+    let mut m = buf[..HEADER_LEN].to_vec();
+    m.extend((net::MAX_GRANTS as u16 + 1).to_le_bytes());
+    assert_eq!(GrantList::decode(&m), Err(BAD_MESSAGE));
+    let mut m = buf[..HEADER_LEN].to_vec();
+    m.extend(1u16.to_le_bytes());
+    m.extend([9, 1, 0]);
+    assert_eq!(GrantList::decode(&m), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn failed_reason_bounded() {
+    use crate::net::{self, Failed};
+    use crate::{OK, UNAVAILABLE};
+    assert_eq!(net::FAILED_REASON_MAX, 96);
+    let mut buf = vec![0u8; 256];
+    for (ordinal, reason) in [
+        (net::SAVE, String::from("read-only")),
+        (net::CONFIGURE, String::new()),
+        (net::SAVE, "r".repeat(net::FAILED_REASON_MAX)),
+    ] {
+        let failed = Failed { reason };
+        let n = failed.encode(ordinal, UNAVAILABLE, &mut buf).unwrap();
+        assert_eq!(Failed::decode(&buf[..n]), Ok(failed));
+        // The refusal's header: the request's ordinal and the status.
+        let h = Header::decode(&buf[..n]).unwrap();
+        assert_eq!((h.ordinal, h.status), (ordinal, UNAVAILABLE));
+    }
+    // 97 bytes is refused to write and to read.
+    let long = Failed {
+        reason: "r".repeat(97),
+    };
+    assert_eq!(
+        long.encode(net::SAVE, UNAVAILABLE, &mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let ok = Failed { reason: "x".into() };
+    let n = ok.encode(net::SAVE, UNAVAILABLE, &mut buf).unwrap();
+    let mut m = buf[..HEADER_LEN].to_vec();
+    m.push(97);
+    m.extend([b'r'; 97]);
+    assert_eq!(Failed::decode(&m), Err(BAD_MESSAGE));
+    // It needs a refusal status and one of the two requests' ordinals.
+    assert_eq!(ok.encode(net::SAVE, OK, &mut buf), Err(BAD_MESSAGE));
+    assert_eq!(
+        ok.encode(net::RENEW, UNAVAILABLE, &mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let mut with_ok = buf[..n].to_vec();
+    with_ok[8..12].copy_from_slice(&OK.to_le_bytes());
+    assert_eq!(Failed::decode(&with_ok), Err(BAD_MESSAGE));
 }

@@ -43,7 +43,7 @@ use smoltcp::socket::dhcpv4;
 use smoltcp::time::Instant;
 use smoltcp::wire::{DhcpRepr, EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 use sumi_abi::{Error, Handle};
-use sumi_proto::net::{Iface, StatusReply};
+use sumi_proto::net::{FileState, Iface, StatusReply};
 
 use crate::Ipv4;
 use crate::conf::{IfaceConf, NetConf, Static, dns_address, host_address};
@@ -861,7 +861,12 @@ impl Stack {
                 driver_restarts: self.driver_restarts,
             });
         }
-        StatusReply { interfaces }
+        // Task 2 (R2) and Task 3 (R3) of phase 11 milestone 4 set these from net.conf.
+        StatusReply {
+            interfaces,
+            file: FileState::Same,
+            answer_ping: true,
+        }
     }
 }
 

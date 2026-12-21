@@ -19,10 +19,13 @@ use sumi_proto::net::{
     self, Accepted, Bind, Connect, Connected, ErrKind, Iface, Kind, Listen, LocalAddrReply,
     Received, SendTo, Socket, StatusReply,
 };
+use sumi_proto::net::{
+    Configure, Failed, FileState, GrantList, Proto, Renew, Save, Setting, SocketList, SocketRow,
+};
 use sumi_proto::{BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, dns, from_error, kind};
 
 use crate::{
-    INBOX_BYTES, INBOX_MAX, Kernel, Message, Net, NetError, TcpListener, TcpStream, UdpSocket,
+    ConfigureGrant, INBOX_BYTES, INBOX_MAX, Kernel, Message, Net, NetError, TcpListener, TcpStream, UdpSocket,
 };
 
 const FOREVER: u64 = u64::MAX;
@@ -1180,6 +1183,8 @@ fn status_is_asked_and_decoded() {
     };
     let reply = StatusReply {
         interfaces: vec![lo],
+        file: FileState::Refused { line: 3 },
+        answer_ping: false,
     };
     let r2 = reply.clone();
     let fake = Fake::new(
@@ -1600,4 +1605,144 @@ fn accept_after_netd_gone_is_reset() {
     assert_eq!(l.accept(FOREVER).err(), Some(NetError::Reset));
     assert!(l.state().netd_gone());
     fake.with(|w| assert_eq!(w.handles.len(), before - 1, "netd's control end is gone"));
+}
+
+/// A configure grant: a channel `netd` serves, apart from the `/svc/net` connection.
+fn grant_of(fake: &Fake) -> ConfigureGrant<Fake> {
+    let (client, _server) = fake.with(|w| w.new_channel());
+    ConfigureGrant::from_handle(fake.clone(), client)
+}
+
+#[test]
+fn configure_grant_sends_on_its_handle() {
+    let fake = Fake::new(netd(None));
+    let net = fake.net();
+    let grant = grant_of(&fake);
+    let grant_handle = grant.grant;
+    assert_ne!(grant_handle, net.conn);
+    let setting = Setting::Static {
+        addr: [10, 0, 2, 20],
+        prefix: 24,
+        gateway: Some([10, 0, 2, 2]),
+        dns: vec![[10, 0, 2, 3]],
+    };
+    assert_eq!(grant.configure("net0", setting.clone(), FOREVER), Ok(()));
+    assert_eq!(grant.save(FOREVER), Ok(()));
+    assert_eq!(grant.renew("net0", FOREVER), Ok(()));
+    fake.with(|w| {
+        let ords: Vec<u32> = w.written.iter().map(|m| m.header().ordinal).collect();
+        assert_eq!(ords, [net::CONFIGURE, net::SAVE, net::RENEW]);
+        // Every one on the grant's handle, none on the /svc/net connection.
+        assert!(w.written.iter().all(|m| m.on == grant_handle));
+        assert_eq!(
+            Configure::decode(&w.written[0].bytes).unwrap(),
+            Configure {
+                iface: "net0".into(),
+                setting
+            }
+        );
+        assert_eq!(Save::decode(&w.written[1].bytes), Ok(Save));
+        assert_eq!(
+            Renew::decode(&w.written[2].bytes).unwrap().iface,
+            "net0"
+        );
+    });
+}
+
+#[test]
+fn configure_grant_status_and_access_denied() {
+    let denied = from_error(Error::AccessDenied);
+    let reply = StatusReply {
+        interfaces: vec![],
+        file: FileState::Missing,
+        answer_ping: true,
+    };
+    let r2 = reply.clone();
+    let fake = Fake::new(
+        move |w: &mut World, req: &Written| match req.header().ordinal {
+            net::STATUS => body_reply(w, req, event(|b| r2.encode(b))),
+            _ => status_reply(w, req, denied),
+        },
+    );
+    let grant = grant_of(&fake);
+    assert_eq!(grant.status(FOREVER), Ok(reply));
+    let setting = Setting::Up;
+    assert_eq!(
+        grant.configure("net0", setting, FOREVER),
+        Err(NetError::AccessDenied)
+    );
+    assert_eq!(grant.save(FOREVER), Err(NetError::AccessDenied));
+    assert_eq!(grant.renew("net0", FOREVER), Err(NetError::AccessDenied));
+}
+
+#[test]
+fn refused_carries_the_reason() {
+    let fake = Fake::new(
+        move |w: &mut World, req: &Written| match req.header().ordinal {
+            net::SAVE => {
+                // A non-OK header, then the reason, as one message.
+                let failed = Failed {
+                    reason: "read-only".into(),
+                };
+                let m = event(|b| failed.encode(net::SAVE, UNAVAILABLE, b));
+                body_reply(w, req, m);
+            }
+            // Configure: a non-OK status with no body stays the ordinary error.
+            net::CONFIGURE => status_reply(w, req, UNAVAILABLE),
+            _ => ok_reply(w, req),
+        },
+    );
+    let grant = grant_of(&fake);
+    assert_eq!(
+        grant.save(FOREVER),
+        Err(NetError::Declined("read-only".into()))
+    );
+    assert_eq!(
+        grant.configure("net0", Setting::Down, FOREVER),
+        Err(NetError::Unreachable)
+    );
+}
+
+#[test]
+fn sockets_lists_own_app() {
+    let rows = SocketList {
+        sockets: vec![SocketRow {
+            app: 7,
+            kind: Kind::Udp,
+            local: ([10, 0, 2, 15], 53),
+            peer: None,
+            state: 0,
+        }],
+    };
+    let r2 = rows.clone();
+    let fake = Fake::new(
+        move |w: &mut World, req: &Written| match req.header().ordinal {
+            net::SOCKETS => body_reply(w, req, event(|b| r2.encode(b))),
+            _ => ok_reply(w, req),
+        },
+    );
+    let net = fake.net();
+    assert_eq!(net.sockets(FOREVER), Ok(rows));
+    // Sent on the plain connection.
+    fake.with(|w| {
+        assert_eq!(w.written[0].header().ordinal, net::SOCKETS);
+        assert_eq!(w.written[0].on, net.conn);
+    });
+}
+
+#[test]
+fn grants_lists_own_app() {
+    let list = GrantList {
+        grants: vec![(Proto::Tcp, 22), (Proto::Udp, 53)],
+    };
+    let l2 = list.clone();
+    let fake = Fake::new(
+        move |w: &mut World, req: &Written| match req.header().ordinal {
+            net::GRANTS => body_reply(w, req, event(|b| l2.encode(b))),
+            _ => ok_reply(w, req),
+        },
+    );
+    let net = fake.net();
+    assert_eq!(net.grants(FOREVER), Ok(list));
+    fake.with(|w| assert_eq!(w.written[0].header().ordinal, net::GRANTS));
 }

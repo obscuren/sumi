@@ -42,6 +42,13 @@
 //!   a clean end (`Ok(0)` for a reader, [`NetError::Closed`] for a writer). `netd` queues the
 //!   event before it closes the stream ends, so it is always there by then.
 //!
+//! - **Changing the settings** goes through a [`ConfigureGrant`], a channel `netd` serves for
+//!   one interface (`Configure`, `Save`, `Renew`, `GetStatus`), never over the `/svc/net`
+//!   connection. A refusal of `Configure` or `Save` may come with a reason (`Failed`), which
+//!   [`NetError::Declined`] carries; `call` drops a non-`OK` reply's body, so these calls read
+//!   the reply themselves. [`Net::sockets`] and [`Net::grants`] list the asking app's own
+//!   sockets and listen grants.
+//!
 //! **One thread at a time** may use a socket (each call takes `&mut self`) or a [`Net`] (not
 //! `Sync`), as for `sumi-rt`'s `call`: a second reader of a channel would take the first's
 //! reply.
@@ -58,6 +65,7 @@ mod socket;
 #[cfg(test)]
 mod tests;
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -69,8 +77,11 @@ use sumi_abi::{SIG_PEER_CLOSED, SIG_READABLE};
 use sumi_proto::dir::{OnOpen, Open};
 use sumi_proto::dns::{self, Resolve, Resolved};
 use sumi_proto::header::{Header, set_txid};
-pub use sumi_proto::net::{EchoReply, ErrKind, Iface, Ipv4, Opt, StatusReply};
-use sumi_proto::net::{GetStatus, Kind, Socket};
+pub use sumi_proto::net::{
+    EchoReply, ErrKind, FileState, GrantList, Iface, Ipv4, Opt, Proto, Setting, SocketList,
+    SocketRow, StatusReply,
+};
+use sumi_proto::net::{Configure, Failed, GetStatus, Grants, Kind, Renew, Save, Socket, Sockets};
 use sumi_proto::{BAD_MESSAGE, BUSY, HEADER_LEN, NOT_FOUND, OK, Status, UNAVAILABLE, from_error};
 
 pub use socket::{
@@ -116,7 +127,7 @@ pub trait Kernel: Clone {
 }
 
 /// Why a network call failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetError {
     /// The connection was reset, or `netd` went away (its control channel closed with no
     /// event).
@@ -143,6 +154,10 @@ pub enum NetError {
     Closed,
     /// The caller's deadline passed before the answer came.
     Deadline,
+    /// `netd` refused a `Configure`, `Save` or `Renew` and said why (a `Failed` followed the
+    /// refusing status). (Not [`Refused`](NetError::Refused), which is a peer refusing a
+    /// connection.) A refusal with no reason is the ordinary status error.
+    Declined(String),
     /// Any other status.
     Other(Status),
 }
@@ -416,6 +431,28 @@ impl<K: Kernel> Net<K> {
         StatusReply::decode(&reply.bytes).map_err(NetError::from_status)
     }
 
+    /// The open sockets of the asking app (`netd` lists only its own on a plain connection),
+    /// waiting until `deadline_ns`.
+    pub fn sockets(&self, deadline_ns: u64) -> Result<SocketList, NetError> {
+        let mut msg = encode(SMALL, |buf| Sockets.encode(buf)).map_err(NetError::from_status)?;
+        let reply = call(&self.k, self.conn, &mut msg, &[], deadline_ns, |_, m| {
+            close_all(&self.k, &m.handles)
+        })?;
+        close_all(&self.k, &reply.handles);
+        SocketList::decode(&reply.bytes).map_err(NetError::from_status)
+    }
+
+    /// The live listen grants of the asking app (protocol and port), waiting until
+    /// `deadline_ns`.
+    pub fn grants(&self, deadline_ns: u64) -> Result<GrantList, NetError> {
+        let mut msg = encode(SMALL, |buf| Grants.encode(buf)).map_err(NetError::from_status)?;
+        let reply = call(&self.k, self.conn, &mut msg, &[], deadline_ns, |_, m| {
+            close_all(&self.k, &m.handles)
+        })?;
+        close_all(&self.k, &reply.handles);
+        GrantList::decode(&reply.bytes).map_err(NetError::from_status)
+    }
+
     /// Opens a socket of `kind`: creates its control channel and hands `netd` the server end
     /// on the plain connection. Returns the client end.
     pub(crate) fn socket(&self, kind: Kind, deadline_ns: u64) -> Result<Handle, NetError> {
@@ -446,6 +483,96 @@ impl<K: Kernel> Net<K> {
 impl<K: Kernel> Drop for Net<K> {
     fn drop(&mut self) {
         self.k.close(self.conn);
+    }
+}
+
+/// A configure grant (spec §5.4): a channel `netd` serves, which allows changing one
+/// interface's settings. Requests go on the grant's own handle, never on the `/svc/net`
+/// connection (there they are `ACCESS_DENIED`). `GetStatus` is taken on it too.
+///
+/// Like [`Net`], **one thread at a time** (not `Sync`): each request reads its reply from the
+/// one channel.
+pub struct ConfigureGrant<K: Kernel> {
+    k: K,
+    grant: Handle,
+    one_thread: PhantomData<Cell<()>>,
+}
+
+impl<K: Kernel> ConfigureGrant<K> {
+    /// A client over `grant`, a configure grant's client end the caller holds (taken over:
+    /// closed when this drops).
+    pub fn from_handle(k: K, grant: Handle) -> ConfigureGrant<K> {
+        ConfigureGrant {
+            k,
+            grant,
+            one_thread: PhantomData,
+        }
+    }
+
+    /// Changes the settings of `iface` to `setting`, waiting until `deadline_ns`. A refusal
+    /// with a reason is [`NetError::Declined`].
+    pub fn configure(
+        &self,
+        iface: &str,
+        setting: Setting,
+        deadline_ns: u64,
+    ) -> Result<(), NetError> {
+        let req = Configure {
+            iface: iface.into(),
+            setting,
+        };
+        let mut msg =
+            encode(SMALL, |b| req.encode(b)).map_err(NetError::from_status)?;
+        self.ask(&mut msg, deadline_ns)
+    }
+
+    /// Writes the running settings to `/etc/net.conf`, waiting until `deadline_ns`. A refusal
+    /// carries its reason as [`NetError::Declined`].
+    pub fn save(&self, deadline_ns: u64) -> Result<(), NetError> {
+        let mut msg = encode(SMALL, |b| Save.encode(b)).map_err(NetError::from_status)?;
+        self.ask(&mut msg, deadline_ns)
+    }
+
+    /// Asks `iface` to renew its DHCP lease, waiting until `deadline_ns`.
+    pub fn renew(&self, iface: &str, deadline_ns: u64) -> Result<(), NetError> {
+        let req = Renew {
+            iface: iface.into(),
+        };
+        let mut msg = encode(SMALL, |b| req.encode(b)).map_err(NetError::from_status)?;
+        self.ask(&mut msg, deadline_ns)
+    }
+
+    /// Every interface's settings and counters, waiting until `deadline_ns`.
+    pub fn status(&self, deadline_ns: u64) -> Result<StatusReply, NetError> {
+        let mut msg = encode(SMALL, |b| GetStatus.encode(b)).map_err(NetError::from_status)?;
+        let reply = call(&self.k, self.grant, &mut msg, &[], deadline_ns, |_, m| {
+            close_all(&self.k, &m.handles)
+        })?;
+        close_all(&self.k, &reply.handles);
+        StatusReply::decode(&reply.bytes).map_err(NetError::from_status)
+    }
+
+    /// Sends `msg` on the grant and reads the whole reply: `OK`, or the refusal's status,
+    /// with the reason if a `Failed` came with it (which `call` would drop).
+    fn ask(&self, msg: &mut [u8], deadline_ns: u64) -> Result<(), NetError> {
+        let txid = send(&self.k, self.grant, msg, &[])?;
+        let (status, m) = await_reply(&self.k, self.grant, txid, deadline_ns, |_, m| {
+            close_all(&self.k, &m.handles)
+        })?;
+        close_all(&self.k, &m.handles);
+        if status == OK {
+            return Ok(());
+        }
+        Err(match Failed::decode(&m.bytes) {
+            Ok(Failed { reason }) => NetError::Declined(reason),
+            Err(_) => NetError::from_status(status),
+        })
+    }
+}
+
+impl<K: Kernel> Drop for ConfigureGrant<K> {
+    fn drop(&mut self) {
+        self.k.close(self.grant);
     }
 }
 

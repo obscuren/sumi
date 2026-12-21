@@ -83,6 +83,12 @@ pub const GRANT: u32 = 0x1780;
 pub const CONFIGURE: u32 = 0x1781;
 /// [`Sockets`] and its reply [`SocketList`].
 pub const SOCKETS: u32 = 0x1782;
+/// [`Save`] (answered by a bare status header; a refusal may carry [`Failed`]).
+pub const SAVE: u32 = 0x1783;
+/// [`Renew`] (answered by a bare status header).
+pub const RENEW: u32 = 0x1784;
+/// [`Grants`] and its reply [`GrantList`]: asked on a plain connection, like [`STATUS`].
+pub const GRANTS: u32 = 0x1702;
 
 /// The most interfaces in a [`StatusReply`]: `lo` and one per frame device.
 pub const MAX_IFACES: usize = 4;
@@ -102,6 +108,10 @@ pub const MAX_DATAGRAM: usize = 65_507;
 pub const MAX_ECHO_PAYLOAD: usize = 1472;
 /// The most rows in a [`SocketList`]: `netd`'s limit on open sockets in all.
 pub const MAX_SOCKETS: usize = 512;
+/// The most rows in a [`GrantList`].
+pub const MAX_GRANTS: usize = 512;
+/// The longest [`Failed`] reason, in bytes.
+pub const FAILED_REASON_MAX: usize = 96;
 
 /// [`Shutdown`]: stop reading.
 pub const SHUT_READ: u8 = 1;
@@ -397,10 +407,51 @@ fn read_iface(r: &mut Reader<'_>) -> Result<Iface, Status> {
     })
 }
 
-/// The reply to [`GetStatus`]: at most [`MAX_IFACES`] interfaces.
+/// How the running settings stand against `/etc/net.conf`, as [`StatusReply`] shows it. On
+/// the wire: one byte (0 `Same`, 1 `Differs`, 2 `Missing`, 3 `Refused`), and for `Refused` the
+/// line as a little-endian `u16`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileState {
+    /// The running settings are what the file holds.
+    Same,
+    /// The file is there and the running settings differ from it.
+    Differs,
+    /// There is no file: the defaults run.
+    Missing,
+    /// `netd` refused the file at start and runs the defaults; `line` is the line it refused
+    /// (0 when the file was unreadable).
+    Refused { line: u16 },
+}
+
+fn write_file_state(w: &mut Writer<'_>, f: &FileState) -> Result<(), Status> {
+    match f {
+        FileState::Same => w.u8(0),
+        FileState::Differs => w.u8(1),
+        FileState::Missing => w.u8(2),
+        FileState::Refused { line } => {
+            w.u8(3)?;
+            w.u16(*line)
+        }
+    }
+}
+
+fn read_file_state(r: &mut Reader<'_>) -> Result<FileState, Status> {
+    Ok(match r.u8()? {
+        0 => FileState::Same,
+        1 => FileState::Differs,
+        2 => FileState::Missing,
+        3 => FileState::Refused { line: r.u16()? },
+        _ => return Err(BAD_MESSAGE),
+    })
+}
+
+/// The reply to [`GetStatus`]: at most [`MAX_IFACES`] interfaces, then the settings file's
+/// state and whether `netd` answers pings (`answer_ping`, one byte, 0 or 1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusReply {
     pub interfaces: Vec<Iface>,
+    pub file: FileState,
+    pub answer_ping: bool,
 }
 
 impl<'a> Body<'a> for StatusReply {
@@ -412,7 +463,9 @@ impl<'a> Body<'a> for StatusReply {
         }
         // At most 4: fits.
         w.u8(self.interfaces.len() as u8)?;
-        self.interfaces.iter().try_for_each(|i| write_iface(w, i))
+        self.interfaces.iter().try_for_each(|i| write_iface(w, i))?;
+        write_file_state(w, &self.file)?;
+        w.bool(self.answer_ping)
     }
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
@@ -422,6 +475,8 @@ impl<'a> Body<'a> for StatusReply {
         }
         Ok(StatusReply {
             interfaces: (0..n).map(|_| read_iface(r)).collect::<Result<_, _>>()?,
+            file: read_file_state(r)?,
+            answer_ping: r.bool()?,
         })
     }
 }
@@ -1017,3 +1072,121 @@ impl<'a> Body<'a> for SocketList {
 }
 
 codec!(SocketList);
+
+empty_message!(
+    /// Writes the running settings to `/etc/net.conf`. Accepted on a configure grant and on
+    /// `/admin/net`; a plain connection is `ACCESS_DENIED`. Answered by a bare status header;
+    /// a refusal (always `UNAVAILABLE`) may carry the reason as [`Failed`].
+    Save = SAVE
+);
+
+/// Asks the interface `iface` (1 to [`IFACE_NAME_MAX`] bytes) to renew its DHCP lease.
+/// Accepted on a configure grant for that interface and on `/admin/net`; a plain connection is
+/// `ACCESS_DENIED`. Answered by a bare status header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Renew {
+    pub iface: String,
+}
+
+impl<'a> Body<'a> for Renew {
+    const ORDINAL: u32 = RENEW;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        write_iface_name(w, &self.iface)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(Renew {
+            iface: read_iface_name(r)?,
+        })
+    }
+}
+
+codec!(Renew);
+
+empty_message!(
+    /// Asks for the asking app's own live listen grants. Answered by [`GrantList`]. Needs no
+    /// authority beyond the plain connection: an app sees only its own.
+    Grants = GRANTS
+);
+
+/// The reply to [`Grants`]: at most [`MAX_GRANTS`] listen grants, each a protocol and a port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantList {
+    pub grants: Vec<(Proto, u16)>,
+}
+
+impl<'a> Body<'a> for GrantList {
+    const ORDINAL: u32 = GRANTS;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if self.grants.len() > MAX_GRANTS {
+            return Err(BAD_MESSAGE);
+        }
+        // At most 512: fits.
+        w.u16(self.grants.len() as u16)?;
+        for (proto, port) in &self.grants {
+            w.u8(*proto as u8)?;
+            w.u16(*port)?;
+        }
+        Ok(())
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let n = usize::from(r.u16()?);
+        if n > MAX_GRANTS {
+            return Err(BAD_MESSAGE);
+        }
+        let mut grants = Vec::new();
+        // At most 512 steps, each consuming 3 bytes or failing.
+        for _ in 0..n {
+            grants.push((Proto::from_u8(r.u8()?)?, r.u16()?));
+        }
+        Ok(GrantList { grants })
+    }
+}
+
+codec!(GrantList);
+
+/// Why a [`Save`] or a [`Configure`] was refused: at most [`FAILED_REASON_MAX`] bytes of text.
+/// It is the body of the refusal's reply: one message, a reply header of the request's
+/// ordinal ([`SAVE`] or [`CONFIGURE`]) with a status that is not `OK`, then a one-byte length
+/// and the reason. A refusal that is the bare header stays the ordinary status error. (Not a
+/// `Body`: its header carries the request's ordinal, so it has its own `encode` and `decode`.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed {
+    pub reason: String,
+}
+
+impl Failed {
+    /// Writes the refusal of the request `ordinal` ([`SAVE`] or [`CONFIGURE`]) with `status`
+    /// (not `OK`), header `txid` 0, to the start of `buf`; returns its length.
+    pub fn encode(&self, ordinal: u32, status: Status, buf: &mut [u8]) -> Result<usize, Status> {
+        if status == crate::OK || !matches!(ordinal, SAVE | CONFIGURE) {
+            return Err(BAD_MESSAGE);
+        }
+        let mut w = Writer::new(buf);
+        w.header(&Header {
+            status,
+            ..Header::new(ordinal)
+        })?;
+        w.str8(&self.reason, FAILED_REASON_MAX)?;
+        Ok(w.len())
+    }
+
+    /// The reason in a refusal message: its header must be of [`SAVE`] or [`CONFIGURE`], with
+    /// a status that is not `OK` and no flags, and the reason must fill the rest of `buf`.
+    pub fn decode(buf: &[u8]) -> Result<Failed, Status> {
+        let mut r = Reader::new(buf);
+        let header = r.header()?;
+        if header.status == crate::OK
+            || !matches!(header.ordinal, SAVE | CONFIGURE)
+            || header.flags != 0
+        {
+            return Err(BAD_MESSAGE);
+        }
+        let reason = String::from(r.str8(FAILED_REASON_MAX)?);
+        r.end()?;
+        Ok(Failed { reason })
+    }
+}
