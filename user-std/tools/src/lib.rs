@@ -43,6 +43,13 @@ pub mod ps;
 /// showing `netd`'s answers, and making a change.
 pub mod net;
 
+/// `ping` (phase 11 milestone 4): its command line, its texts and its run, host-tested over a
+/// seam; the echo socket on Sumi.
+pub mod ping;
+
+/// `host`'s command line and texts.
+pub mod host;
+
 /// `passwd`'s passwords read past `std`'s stdin buffer into one zeroed when dropped (final
 /// review M2); host-tested.
 pub mod secret;

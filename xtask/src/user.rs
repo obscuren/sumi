@@ -693,6 +693,20 @@ const PROGRAMS: &[Program] = &[
         place: Some((Where::Sys, "bin/ifconfig", In::All)),
     },
     Program {
+        package: "tools",
+        bin: "ping",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/ping", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "host",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/host", In::All)),
+    },
+    Program {
         package: "testprogs",
         bin: "fault_null",
         toolchain: Toolchain::Stable,

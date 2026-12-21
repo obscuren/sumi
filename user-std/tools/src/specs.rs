@@ -769,10 +769,55 @@ pub const IFCONFIG: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+/// `ping` (phase 11 spec §5.6): FreeBSD's subset.
+pub const PING: sumi_args::Spec = sumi_args::Spec {
+    name: "ping",
+    about: "Send echo requests to HOST (a name or an IPv4 address), show each reply and its time, then the statistics. Without -c it runs until Ctrl+C, which shows the statistics too.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('c'),
+            long: "",
+            value: Some("COUNT"),
+            about: "stop after COUNT requests",
+        },
+        sumi_args::Flag {
+            short: Some('i'),
+            long: "",
+            value: Some("SECONDS"),
+            about: "the time between requests, at least 1 (default 1)",
+        },
+        sumi_args::Flag {
+            short: Some('W'),
+            long: "",
+            value: Some("MS"),
+            about: "wait MS milliseconds for each reply (default 10000); a later one is counted, not shown",
+        },
+        sumi_args::Flag {
+            short: Some('s'),
+            long: "",
+            value: Some("SIZE"),
+            about: "send SIZE bytes of data, 0 to 1472 (default 56)",
+        },
+    ],
+    operands: "HOST",
+    commands: &[],
+    number_flag: None,
+};
+
+/// `host` (phase 11 spec §5.6): BIND's, for a name's IPv4 addresses.
+pub const HOST: sumi_args::Spec = sumi_args::Spec {
+    name: "host",
+    about: "Look up the IPv4 addresses of NAME.",
+    flags: &[],
+    operands: "NAME",
+    commands: &[],
+    number_flag: None,
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
     &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
-    &NET, &IFCONFIG,
+    &NET, &IFCONFIG, &PING, &HOST,
 ];
