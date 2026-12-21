@@ -21,4 +21,8 @@ check its scope and status before relying on it.
 
 [Space diagnostics and alert timing](kurafs/space-and-alerts.md).
 
+## KuraFS qualification
+
+[kura-qualify](kurafs/qualification.md).
+
 [All Sumi documentation](../README.md)

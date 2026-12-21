@@ -25,4 +25,8 @@ evidence that would demonstrate it.
 
 [Test space attribution and alert delivery](kurafs/space-and-alerts.md).
 
+## KuraFS qualification
+
+[Add a KuraFS qualification case](kurafs/qualification.md).
+
 [All Sumi documentation](../README.md)

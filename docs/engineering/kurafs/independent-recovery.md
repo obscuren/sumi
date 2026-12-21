@@ -517,3 +517,5 @@ Start the next case in a new directory and verify its original disk
 digest against its own fixture.
 
 [All KuraFS topics](../../subsystems/kurafs/README.md)
+
+See [Rehearse KuraFS qualification](qualification.md) for the manual case runner.

@@ -832,3 +832,44 @@ D23 authorizes tooling. Never schedule an automatic campaign.
    captures. Verify fixtures are detached before cleaning disposable outputs.
    Missing required evidence or unresolved blockers keep qualification open.
    QEMU results make no physical hardware or secure erasure claim.
+
+### Stage 7H runner rehearsals
+
+The [runner procedure](../../engineering/kurafs/qualification.md) describes
+the short checks. The [evidence map](2026-12-21-sumi-kura-stage7-evidence.md)
+accounts for all 34 original rows. Qualification is pending. No campaign,
+full suite or physical hardware exercise ran as part of this rehearsal.
+
+On the development Mac with Rust 1.98.1 and QEMU 11.1.4, the initial
+staged development tree `ac014b94c4bb1abbde2f1dc5a809708b3757675d`
+used parent `57a5b6b4580718252a5049e8af182d18173f6f33`.
+The focused runner, launcher and emulator checks passed after allowing
+the local monitor socket. The sandbox had refused that socket.
+The `lab7h` selection passed `host/repair` and `host/smoke`. Resume kept
+the two original attempts. Seed 7007 produced four damaged images, four
+crash sequences and two activity cycles. The comparison rejected a
+deliberately lost acknowledged change. Synthetic paired input produced
+the expected 50% read loss and a profile mismatch was refused.
+
+Control-C during the first `cut7h` build left no result receipt.
+The report retained that interruption and resume ran
+`x86_64/normal-nopool` in a fresh directory. It passed, as did
+`aarch64/normal-nopool` in `arm7h`. The independent before and stopped
+digests matched on both guests. These are development observations.
+Repeat them on the qualification candidate. Do not combine their
+receipts with later builds.
+
+A later staging tree, `e0a03305ba28025a084489227c32cb6fdc8ec11b`
+on the same parent, added independent trace counts and a bootloader
+fingerprint. The two host cases passed again under `cand7h`.
+The individual `console-recovery` runs on x86_64 (`pc7h`) and AArch64
+(`virt7h`) passed with unchanged source, kernel and module hashes and
+clean stopped pools. Keep these records separate from the earlier
+no-pool checks.
+
+The [command reference](../../reference/kurafs/qualification.md) records
+the scope and evidence format. The independent SHA-256 checks establish
+byte equality only. External semantic inspection, FAT validation,
+architecture exchange, guest mutations, exhaustive boundaries, scale,
+sustained fairness, performance comparisons and continuous endurance
+remain open under D22 and D23.

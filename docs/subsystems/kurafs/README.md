@@ -40,12 +40,15 @@ or [diagnose a space refusal](../../administration/kurafs/space-and-alerts.md).
 - contributing · [Change file recovery without losing a concurrent edit](../../contributing/kurafs/file-recovery.md) (current)
 - contributing · [Test the recovery permission boundary](../../contributing/kurafs/independent-recovery.md) (current)
 - contributing · [Test space attribution and alert delivery](../../contributing/kurafs/space-and-alerts.md) (current)
+- contributing · [Add a KuraFS qualification case](../../contributing/kurafs/qualification.md) (current)
 - engineering · [Interrupt a file replacement at every recorded disk step](../../engineering/kurafs/file-recovery.md) (current)
 - engineering · [Verify the independent recovery console](../../engineering/kurafs/independent-recovery.md) (current)
 - engineering · [Measure retention and approval holds](../../engineering/kurafs/space-and-alerts.md) (current)
+- engineering · [Rehearse KuraFS qualification](../../engineering/kurafs/qualification.md) (current)
 - reference · [kura restore](../../reference/kurafs/file-recovery.md) (current)
 - reference · [Recovery commands and permissions](../../reference/kurafs/independent-recovery.md) (current)
 - reference · [Space diagnostics and alert timing](../../reference/kurafs/space-and-alerts.md) (current)
+- reference · [kura-qualify](../../reference/kurafs/qualification.md) (current)
 
 <!-- sumi:topics:end -->
 

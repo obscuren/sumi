@@ -115,6 +115,25 @@ pub fn find_nightly(root: &Path) -> Result<(String, PathBuf), String> {
 
 /// Makes (or finds) the copy of the pinned nightly with Sumi's overlay.
 pub fn ensure_for(root: &Path, guest: crate::guest::Guest) -> Result<Toolchain, String> {
+    prepare(root, guest, None)
+}
+
+/// Resolve the same overlay for an offline build-plan probe. A cold probe
+/// must neither evict a cached toolchain nor publish a new one. The caller
+/// keeps the private scratch directory alive through Cargo resolution.
+pub(crate) fn for_preflight(
+    root: &Path,
+    guest: crate::guest::Guest,
+    scratch: &tempfile::TempDir,
+) -> Result<Toolchain, String> {
+    prepare(root, guest, Some(scratch.path()))
+}
+
+fn prepare(
+    root: &Path,
+    guest: crate::guest::Guest,
+    scratch: Option<&Path>,
+) -> Result<Toolchain, String> {
     let overlay = root.join(OVERLAY);
     let (nightly, sysroot) = find_nightly(root)?;
 
@@ -133,26 +152,33 @@ pub fn ensure_for(root: &Path, guest: crate::guest::Guest) -> Result<Toolchain, 
     });
     // GPU checks and desktop boots have separate image locks but share
     // this sysroot. Serialize construction before checking the stamp.
-    let _build = crate::lock_dir(parent.with_file_name("toolchain-lock"))?;
-    let name = format!("{nightly}-{hash:016x}");
-    let copy = parent.join(&name);
-    let toolchain = Toolchain {
-        guest,
-        nightly,
-        sysroot: copy.clone(),
+    let _build = if scratch.is_none() {
+        Some(crate::lock_dir(parent.with_file_name("toolchain-lock"))?)
+    } else {
+        None
     };
-    if copy.join(DONE).is_file() {
-        return Ok(toolchain);
+    let cached = parent.join(format!("{nightly}-{hash:016x}"));
+    if cached.join(DONE).is_file() {
+        return Ok(Toolchain {
+            guest,
+            nightly,
+            sysroot: cached,
+        });
     }
-
-    // Stale copies (an older overlay, or this one half made) go first.
-    fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    for entry in fs::read_dir(&parent).map_err(|e| format!("{}: {e}", parent.display()))? {
-        let path = entry
-            .map_err(|e| format!("{}: {e}", parent.display()))?
-            .path();
-        fs::remove_dir_all(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
-    }
+    let copy = if let Some(dir) = scratch {
+        dir.join("sysroot")
+    } else {
+        // Only a real build can retire stale or incomplete copies.
+        fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        for entry in fs::read_dir(&parent).map_err(|e| format!("{}: {e}", parent.display()))? {
+            let path = entry
+                .map_err(|e| format!("{}: {e}", parent.display()))?
+                .path();
+            fs::remove_dir_all(&path)
+                .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+        }
+        cached
+    };
     println!("xtask: making the std toolchain {}", copy.display());
     copy_tree(&sysroot, &copy)?;
 
@@ -172,7 +198,11 @@ pub fn ensure_for(root: &Path, guest: crate::guest::Guest) -> Result<Toolchain, 
     lay_files(&overlay.join("files"), &library)?;
     apply_patches(&overlay.join("patches"), &library)?;
     fs::write(copy.join(DONE), "").map_err(|e| format!("{}: {e}", copy.display()))?;
-    Ok(toolchain)
+    Ok(Toolchain {
+        guest,
+        nightly,
+        sysroot: copy,
+    })
 }
 
 /// Copies the directory `from` to `to` (which must not exist): cloned with `cp -c` where the

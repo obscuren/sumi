@@ -405,3 +405,19 @@ and maintenance loop charge the same budget even during a batch of
 requests. A held notice acknowledgement no longer forces an unrelated
 commit. See the [worked example](../../internals/kurafs/space-and-alerts.md)
 and [development checks](../plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7g-pressure-alerts-and-cleanup).
+
+### Qualification evidence
+
+**7H implementation.** D35 extends the existing host runner and disposable
+boot scripts. An explicit selection creates a private batch. A receipt
+belongs to that batch, its command, target and log. Resume validates the
+selection and recorded inputs before skipping completed cases. An
+interrupted case starts again in a new directory. A failed retry leaves
+all previous attempts visible. Guest launch observations record step
+kinds and independent before and stopped digests. The same-engine check
+on a valid pool supplements those digests.
+
+The [evidence map](../plans/2026-12-21-sumi-kura-stage7-evidence.md)
+keeps the original acceptance criteria, missing checks and holds.
+The simulator, paired analysis and short rehearsals do not authorize
+a campaign or supply final qualification results.

@@ -73,19 +73,7 @@ pub fn doctor(guest: Guest) -> Result<String, String> {
     if !version.status.success() {
         return Err(format!("{} --version failed", program.display()));
     }
-    let files = match guest {
-        Guest::Arm => [
-            "edk2-aarch64-code.fd",
-            "edk2-arm-vars.fd",
-            "vgabios-bochs-display.bin",
-        ],
-        Guest::X86 => [
-            "edk2-x86_64-code.fd",
-            "edk2-i386-vars.fd",
-            "vgabios-stdvga.bin",
-        ],
-    };
-    for file in files {
+    for file in firmware_files(guest) {
         let path = firmware(guest).join(file);
         if !path.is_file() {
             return Err(format!("{} missing, set SUMI_QEMU_SHARE", path.display()));
@@ -99,6 +87,22 @@ pub fn doctor(guest: Guest) -> Result<String, String> {
             .unwrap_or_default(),
         program.display()
     ))
+}
+
+/// Qualification fingerprints exactly the files the guest doctor requires.
+pub(crate) fn firmware_files(guest: Guest) -> [&'static str; 3] {
+    match guest {
+        Guest::Arm => [
+            "edk2-aarch64-code.fd",
+            "edk2-arm-vars.fd",
+            "vgabios-bochs-display.bin",
+        ],
+        Guest::X86 => [
+            "edk2-x86_64-code.fd",
+            "edk2-i386-vars.fd",
+            "vgabios-stdvga.bin",
+        ],
+    }
 }
 
 /// Exit code QEMU reports when the kernel wrote `QemuExit::Success` to the debug-exit port.
@@ -175,6 +179,7 @@ impl Files {
 #[derive(Clone)]
 pub struct Console {
     live: bool,
+    trace: Option<Arc<crate::runner::qualification::BootTrace>>,
     text: Arc<Mutex<String>>,
 }
 
@@ -184,6 +189,7 @@ impl Console {
         Console {
             live: true,
             text: Arc::default(),
+            trace: None,
         }
     }
 
@@ -192,6 +198,16 @@ impl Console {
         Console {
             live: false,
             text: Arc::default(),
+            trace: None,
+        }
+    }
+
+    /// The script observer sees only step kinds and detached files. Raw
+    /// console text remains in memory for the existing matchers.
+    pub(crate) fn recording(trace: Arc<crate::runner::qualification::BootTrace>) -> Self {
+        Self {
+            trace: Some(trace),
+            ..Self::kept()
         }
     }
 
@@ -1658,6 +1674,13 @@ fn run_script(
             Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
         }
     }
+    // The script may just have replaced the initial pool with zeros. Take
+    // the baseline at the actual launch boundary, once per machine start.
+    let before = console
+        .trace
+        .as_ref()
+        .map(|trace| trace.before(script, &cmd))
+        .transpose()?;
     cmd.stdin(Stdio::null()).stdout(Stdio::piped());
     let mut child = KillOnDrop::spawn(&mut cmd)?;
     let out = child.stdout.take().ok_or("qemu has no stdout")?;
@@ -1898,6 +1921,9 @@ fn run_script(
     let _ = reader.join();
     if let Some(path) = monitor {
         let _ = std::fs::remove_file(path);
+    }
+    if let (Some(trace), Some(before)) = (&console.trace, before) {
+        trace.stopped(before, result.is_ok())?;
     }
     result.map_err(|why| {
         let quoted: Vec<&str> = last.iter().map(String::as_str).collect();

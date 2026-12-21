@@ -176,7 +176,7 @@ pub fn select(requested: Gpu, selected: Option<Guest>, args: &[String]) -> Resul
         .map_err(|_| "GPU already selected".to_string())
 }
 
-fn preflight(guest: Guest, gpu: Gpu) -> Result<(), String> {
+pub(crate) fn preflight(guest: Guest, gpu: Gpu) -> Result<(), String> {
     let program = crate::qemu::emulator(guest);
     let list = Command::new(&program)
         .args(["-device", "help"])

@@ -400,3 +400,5 @@ storage recovery, authority, boot or shared protocol. Obtain independent
 verification and separate specification and quality passes on the
 exact candidate. Full suites, long runs and execution on the separate
 test machine remain outside the focused development checks.
+
+See [Add a KuraFS qualification case](qualification.md) for the manual case runner.

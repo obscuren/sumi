@@ -102,6 +102,11 @@ approval and a separate foreground save that invalidated an approved
 read. Desktop panel presentation and cross-account isolation need
 separate evidence. Repeat both console cases on the release revision.
 
+For the [7H rehearsal](engineering/kurafs/qualification.md) use the
+[open evidence map](superpowers/plans/2026-12-21-sumi-kura-stage7-evidence.md).
+Keep full suites and long runs held. A short script result cannot close
+a release gate.
+
 ## Shutdown integration on the Kura branch
 
 The [shutdown phase](superpowers/specs/2026-12-14-sumi-shutdown-design.md#14-changes-during-integration)

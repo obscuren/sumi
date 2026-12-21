@@ -438,11 +438,11 @@ suites held.
 
 ## 7H · Qualification and closeout
 
-- [ ] Extend `xtask/src/{runner,kura_boot}.rs` for D35. Add a case list,
+- [x] Extend `xtask/src/{runner,kura_boot}.rs` for D35. Add a case list,
   manual batch entry, preflight, per-case results and logs, matching-input
   restart of incomplete cases and a summary. Keep S10's thresholds. A failed or interrupted batch preserves prior attempts.
   Never merge evidence across candidates or silently shorten endurance.
-- [ ] Rehearse individual short cases under D22. Keep full suites, long
+- [x] Rehearse individual short cases under D22. Keep full suites, long
   benchmarks, extended faults and endurance held. D23 permits preparing
   the tooling only. Run 6N solely on the separate test machine after
   explicit authorization for each requested scope.
@@ -498,3 +498,9 @@ on the working changes and run the applicable documentation tests.
 [Close each milestone](../../AGENTS.md#close-each-milestone) only after
 both `cargo xtask docs check` and `cargo xtask docs build` pass on its
 final revision. Track unrelated legacy gaps separately.
+
+**Development handoff.** The [runner procedure](../../engineering/kurafs/qualification.md)
+and [7H rehearsals](2026-12-21-sumi-kura-stage7-qualification.md#stage-7h-runner-rehearsals)
+cover the first two tasks. The [34-row map](2026-12-21-sumi-kura-stage7-evidence.md)
+identifies the missing evidence for the third. Keep all six campaigns
+held and the final closeout open.

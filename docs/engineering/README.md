@@ -24,4 +24,8 @@ held constant.
 
 [Measure retention and approval holds](kurafs/space-and-alerts.md).
 
+## KuraFS qualification
+
+[Rehearse KuraFS qualification](kurafs/qualification.md).
+
 [All Sumi documentation](../README.md)

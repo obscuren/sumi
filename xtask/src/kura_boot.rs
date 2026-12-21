@@ -55,6 +55,21 @@ const CASES: &[(&str, Case)] = &[
     ("graphical-shift", Case::Shift(Ramdisk::Graphical)),
 ];
 
+/// Share the selector with the manual qualification inventory.
+pub(crate) fn names() -> impl Iterator<Item = &'static str> {
+    CASES.iter().map(|(name, _)| *name)
+}
+
+/// Only profiles using the shipped console configuration resolve the
+/// host time zone. Fixed test profiles must leave local settings alone.
+pub(crate) fn uses_host_zone(name: &str) -> bool {
+    CASES.iter().any(|&(id, case)| {
+        id == name
+            && image::config_files(case.ramdisk(), case == Case::GraphicalInstall)
+                .contains(&("etc/console.conf", "user/conf/console.conf"))
+    })
+}
+
 /// Only an exact script name is valid. In particular there is no disk path,
 /// automatic batch, prefix selection or fallback to an interactive launch.
 fn select(args: &[String]) -> Result<(&'static str, Case), String> {
@@ -422,8 +437,42 @@ pub(super) fn media_dir(root: &Path, guest: Guest) -> Result<std::path::PathBuf,
 /// arguments before creating any files. Hold the suite's guest lock across
 /// build and execution because the compiled kernel path is shared.
 pub(super) fn run(root: &Path, guest: Guest, args: &[String]) -> Result<(), String> {
+    let dir = prepare(root, guest, args)?;
+    run_in(root, guest, args, &dir, Console::live())
+}
+
+/// Reserve a fresh directory even when resuming an interrupted check.
+/// The observer never supplies a disk, directory or alternate script.
+fn prepare(root: &Path, guest: Guest, args: &[String]) -> Result<String, String> {
+    select(args)?;
+    fresh_name(root, guest)
+}
+
+pub(crate) fn record(
+    root: &Path,
+    guest: Guest,
+    name: &'static str,
+    log: &fs::File,
+    cpu: &str,
+) -> Result<(), String> {
+    let args = [name.to_owned()];
+    let dir = prepare(root, guest, &args)?;
+    let path = root.join(boot_parent(guest)).join(&dir);
+    let trace = std::sync::Arc::new(crate::runner::qualification::BootTrace::new(
+        path, name, log, cpu,
+    )?);
+    run_in(root, guest, &args, &dir, Console::recording(trace.clone()))?;
+    trace.finish()
+}
+
+fn run_in(
+    root: &Path,
+    guest: Guest,
+    args: &[String],
+    dir: &str,
+    console: Console,
+) -> Result<(), String> {
     let (name, case) = select(args)?;
-    let dir = fresh_name(root, guest)?;
     println!(
         "xtask: {name} for {} in {}/{dir}",
         guest.name(),
@@ -434,7 +483,7 @@ pub(super) fn run(root: &Path, guest: Guest, args: &[String]) -> Result<(), Stri
     // disk and no host credentials. Keep all other test builds minimal.
     let install = case == Case::GraphicalInstall;
     let mut image = if install {
-        image::installation_fixture(root, guest, &root.join(boot_parent(guest)).join(&dir))?
+        image::installation_fixture(root, guest, &root.join(boot_parent(guest)).join(dir))?
     } else {
         image::test_image(root, guest, case.ramdisk())?
     };
@@ -444,16 +493,16 @@ pub(super) fn run(root: &Path, guest: Guest, args: &[String]) -> Result<(), Stri
     let place = Place {
         root,
         files: if install {
-            crate::boot_paths(root, &dir, guest)?
+            crate::boot_paths(root, dir, guest)?
         } else {
-            boot_files(root, &dir, &image)?
+            boot_files(root, dir, &image)?
         },
-        console: Console::live(),
+        console,
     };
     // Keep an exact second-disk fixture alongside this build for S08.
     // The entry check itself must still exercise the missing blk1 path.
     if case == Case::Recovery(Ramdisk::Graphical) {
-        image.install_media(&root.join(boot_parent(guest)).join(&dir), case.ramdisk())?;
+        image.install_media(&root.join(boot_parent(guest)).join(dir), case.ramdisk())?;
     }
     case.check(&place, &image)
         .map_err(|e| format!("{name} failed for {}: {e}", guest.name()))?;
