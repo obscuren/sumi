@@ -75,8 +75,7 @@ pub fn get_status(
     let reply = StatusReply {
         interfaces: stack.interfaces(now),
         file: settings.file_state(),
-        // Task 3 (R3) sets this from `answer_ping` in `/etc/net.conf`.
-        answer_ping: true,
+        answer_ping: settings.running().answer_ping(),
     };
     let mut bytes = vec![0u8; 2048];
     match reply.encode(&mut bytes) {

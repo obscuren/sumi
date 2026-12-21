@@ -29,7 +29,12 @@ Each change is listed below; a change that is not listed here is a mistake.
     smoltcp = { path = "../../third_party/smoltcp", default-features = false, features = [
         "alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4",
         "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4",
+        "auto-icmp-echo-reply",
     ] }
+
+`auto-icmp-echo-reply` (milestone 4, ruling R3) makes smoltcp answer echo requests. It is a
+compile-time feature with no runtime switch, so `netd` drops the requests it must not answer
+before smoltcp sees them; nothing in this directory changes.
 
 IPv4 only (spec §5.1): no `proto-ipv6`, no `medium-ip`, no `socket-raw`, no `socket-dns`
 (names are `dnsd`'s, milestone 3), no logging features.

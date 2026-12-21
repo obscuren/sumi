@@ -821,3 +821,140 @@ fn leading_zero_prefix_refuses_the_file() {
     );
     assert_eq!(file, FileRead::Refused { line: 2 });
 }
+
+/// R3: `answer_ping = yes|no` is one key of the file, lowercase exactly, at most once; any
+/// other value refuses the file, naming the line.
+#[test]
+fn answer_ping_parses() {
+    assert!(
+        parse("").unwrap().answer_ping(),
+        "pings are answered by default"
+    );
+    assert!(parse("answer_ping = yes\n").unwrap().answer_ping());
+    assert!(!parse("answer_ping = no\n").unwrap().answer_ping());
+    assert!(
+        !parse("net0 = dhcp\nanswer_ping=no # quiet\n")
+            .unwrap()
+            .answer_ping()
+    );
+    for bad in ["maybe", "", "No", "YES", "true", "no yes"] {
+        let e = parse(&format!("net0 = dhcp\nanswer_ping = {bad}\n")).unwrap_err();
+        assert_eq!(
+            (e.line, e.why),
+            (2, "answer_ping: expected yes or no"),
+            "{bad:?}"
+        );
+    }
+    let e = parse("answer_ping = no\nanswer_ping = no\n").unwrap_err();
+    assert_eq!((e.line, e.why), (2, "answer_ping named twice"));
+}
+
+/// R3: the text of the running settings keeps `answer_ping = no` (so `net save` keeps it)
+/// and says nothing for the default; the setting is part of `same_settings`, so `Status`
+/// shows a file that differs in it.
+#[test]
+fn text_keeps_answer_ping() {
+    let quiet = parse("net0 = dhcp\nanswer_ping = no\n").unwrap();
+    let text = quiet.text();
+    assert!(text.lines().any(|l| l == "answer_ping = no"), "{text}");
+    assert_eq!(parse(&text).unwrap(), quiet);
+    assert!(
+        !parse("answer_ping = yes\n")
+            .unwrap()
+            .text()
+            .contains("answer_ping")
+    );
+    let loud = parse("net0 = dhcp\n").unwrap();
+    assert!(!loud.text().contains("answer_ping"));
+    assert!(!quiet.same_settings(&loud));
+    assert!(quiet.same_settings(&parse("answer_ping = no\n").unwrap()));
+    assert!(loud.same_settings(&parse("answer_ping = yes\n").unwrap()));
+    assert_eq!(
+        Settings::new(FileRead::Read(quiet.clone())).file_state(),
+        FileState::Same
+    );
+    assert_eq!(
+        Settings::new(FileRead::Missing).file_state(),
+        FileState::Missing
+    );
+}
+
+/// An Ethernet frame carrying an IPv4 packet of protocol `proto` to `dst`, whose payload
+/// starts with `icmp_type` (the header's length field says `ihl` words).
+fn ipv4_frame(proto: u8, icmp_type: u8, dst: [u8; 4], ihl: usize) -> Vec<u8> {
+    let mut f = vec![0u8; 14 + ihl * 4 + 8];
+    f[12..14].copy_from_slice(&[0x08, 0x00]);
+    f[14] = 0x40 | ihl as u8;
+    f[14 + 9] = proto;
+    f[14 + 12..14 + 16].copy_from_slice(&[10, 0, 2, 2]);
+    f[14 + 16..14 + 20].copy_from_slice(&dst);
+    f[14 + ihl * 4] = icmp_type;
+    f
+}
+
+/// R3: only an IPv4 echo request is dropped, when answers are off or it was sent to a
+/// broadcast address.
+#[test]
+fn drops_echo_request_matches_only_requests_to_us() {
+    use crate::iface::drops_echo_request;
+    let bc: &[[u8; 4]] = &[[255, 255, 255, 255], [10, 0, 2, 255]];
+    let us = [10, 0, 2, 15];
+    let request = ipv4_frame(1, 8, us, 5);
+    assert!(drops_echo_request(&request, false, bc));
+    assert!(!drops_echo_request(&request, true, bc));
+    // Options before the ICMP header.
+    assert!(drops_echo_request(&ipv4_frame(1, 8, us, 6), false, bc));
+    // A reply, another type, another protocol: never.
+    for f in [
+        ipv4_frame(1, 0, us, 5),
+        ipv4_frame(1, 3, us, 5),
+        ipv4_frame(17, 8, us, 5),
+        ipv4_frame(6, 8, us, 5),
+    ] {
+        assert!(!drops_echo_request(&f, false, bc));
+        assert!(!drops_echo_request(&f, true, bc));
+    }
+    // Another address with answers on: not ours to drop.
+    assert!(!drops_echo_request(
+        &ipv4_frame(1, 8, [10, 0, 3, 9], 5),
+        true,
+        bc
+    ));
+    // Not IPv4 (ARP, IPv6), short frames, a header length that points past the frame.
+    let mut arp = request.clone();
+    arp[12..14].copy_from_slice(&[0x08, 0x06]);
+    assert!(!drops_echo_request(&arp, false, bc));
+    let mut v6 = request.clone();
+    v6[12..14].copy_from_slice(&[0x86, 0xdd]);
+    assert!(!drops_echo_request(&v6, false, bc));
+    for n in [0, 13, 14, 33, 34] {
+        assert!(!drops_echo_request(&request[..n], false, bc), "{n}");
+    }
+    let mut long = request.clone();
+    long[14] = 0x4f;
+    assert!(!drops_echo_request(&long, false, bc));
+}
+
+/// R3: a request to a broadcast address is dropped whatever `answer_ping` says.
+#[test]
+fn broadcast_echo_always_dropped() {
+    use crate::iface::drops_echo_request;
+    let bc: &[[u8; 4]] = &[[255, 255, 255, 255], [10, 0, 2, 255]];
+    for dst in [[255, 255, 255, 255], [10, 0, 2, 255]] {
+        for answer in [true, false] {
+            assert!(drops_echo_request(&ipv4_frame(1, 8, dst, 5), answer, bc));
+        }
+    }
+    // Only the interface's own broadcast addresses are listed.
+    assert!(!drops_echo_request(
+        &ipv4_frame(1, 8, [10, 0, 3, 255], 5),
+        true,
+        bc
+    ));
+    // Replies to a broadcast are not requests.
+    assert!(!drops_echo_request(
+        &ipv4_frame(1, 0, [255, 255, 255, 255], 5),
+        true,
+        bc
+    ));
+}

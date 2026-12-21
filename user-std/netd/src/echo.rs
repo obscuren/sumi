@@ -16,8 +16,11 @@
 //!   One the control channel cannot take now is dropped and counted, as a lost ping is.
 //!   Nothing about echo is ever an `Error` event: no echo condition ends the socket.
 //!
-//! smoltcp is built without `auto-icmp-echo-reply`, so `netd` itself answers no echo
-//! request, on `net0` or on `lo`.
+//! smoltcp is built with `auto-icmp-echo-reply` (R3): `netd` answers an echo request addressed
+//! to the machine, on `net0` and on `lo`, unless `answer_ping = no` in `/etc/net.conf`, and
+//! never one sent to a broadcast address. A request that must go unanswered is dropped before
+//! smoltcp sees it ([`crate::iface::drops_echo_request`]); an echo *reply* is never dropped,
+//! so the replies to a client's own requests still reach its sockets.
 
 use std::collections::VecDeque;
 

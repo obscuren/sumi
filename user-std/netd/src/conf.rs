@@ -7,7 +7,12 @@
 //! net0 = dhcp fallback static A.B.C.D/N [gateway G] [dns D …]
 //! net0 = dhcp dns D … [fallback static A.B.C.D/N [gateway G] [dns D …]]
 //! net0 = down static A.B.C.D/N …
+//! answer_ping = no
 //! ```
+//!
+//! `answer_ping = yes|no` (ruling R3, lowercase exactly, once, default `yes`) is the one key
+//! that is no interface: whether `netd` answers an ICMP echo request (a ping) addressed to
+//! the machine ([`NetConf::answer_ping`]). Any other value refuses the file.
 //!
 //! `dhcp dns D …` (milestone 3) takes the address, gateway and lease from DHCP and the DNS
 //! servers from the line: while on DHCP the line's servers are used (from the moment the
@@ -86,6 +91,8 @@ struct Line {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetConf {
     ifaces: BTreeMap<String, Line>,
+    /// `answer_ping`: whether pings are answered (default yes).
+    answer_ping: bool,
 }
 
 impl NetConf {
@@ -110,6 +117,11 @@ impl NetConf {
             .or_insert(Line { conf, down: false });
     }
 
+    /// Whether `netd` answers an echo request addressed to the machine (`answer_ping`).
+    pub fn answer_ping(&self) -> bool {
+        self.answer_ping
+    }
+
     /// Whether `iface`'s line marks it down.
     pub fn is_down(&self, iface: &str) -> bool {
         self.ifaces.get(iface).is_some_and(|line| line.down)
@@ -126,13 +138,15 @@ impl NetConf {
     }
 
     /// Whether `self` and `other` set every interface alike, its setting and its `down`
-    /// mark, whatever lines each holds: `net0` with no line is on DHCP, as with `net0 = dhcp`.
+    /// mark, and `answer_ping` alike, whatever lines each holds: `net0` with no line is on DHCP, as with `net0 = dhcp`.
     /// Comments are never part of the settings, so a comment-only difference is none.
     pub fn same_settings(&self, other: &NetConf) -> bool {
-        self.ifaces
-            .keys()
-            .chain(other.ifaces.keys())
-            .all(|i| self.get(i) == other.get(i) && self.is_down(i) == other.is_down(i))
+        self.answer_ping == other.answer_ping
+            && self
+                .ifaces
+                .keys()
+                .chain(other.ifaces.keys())
+                .all(|i| self.get(i) == other.get(i) && self.is_down(i) == other.is_down(i))
     }
 
     /// The file's text for these settings (module docs): [`parse`] reads it back as they are.
@@ -153,6 +167,10 @@ impl NetConf {
             };
             let mark = if *down { "down " } else { "" };
             t += &format!("{iface} = {mark}{setting}\n");
+        }
+        // Only the setting that is not the default: `net save` keeps `answer_ping = no`.
+        if !self.answer_ping {
+            t += "answer_ping = no\n";
         }
         t
     }
@@ -214,6 +232,7 @@ pub struct ConfError {
 /// Reads the file's text. See the module docs.
 pub fn parse(text: &str) -> Result<NetConf, ConfError> {
     let mut ifaces = BTreeMap::new();
+    let mut answer_ping = None;
     for (i, raw) in text.lines().enumerate() {
         let line = i + 1;
         let err = |why| ConfError { line, why };
@@ -225,6 +244,17 @@ pub fn parse(text: &str) -> Result<NetConf, ConfError> {
             .split_once('=')
             .ok_or(err("expected `name = setting`"))?;
         let key = key.trim();
+        if key == "answer_ping" {
+            let value = match value.trim() {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(err("answer_ping: expected yes or no")),
+            };
+            if answer_ping.replace(value).is_some() {
+                return Err(err("answer_ping named twice"));
+            }
+            continue;
+        }
         if !iface_name(key) {
             return Err(err("unknown interface"));
         }
@@ -243,7 +273,10 @@ pub fn parse(text: &str) -> Result<NetConf, ConfError> {
             return Err(err("interface named twice"));
         }
     }
-    Ok(NetConf { ifaces })
+    Ok(NetConf {
+        ifaces,
+        answer_ping: answer_ping.unwrap_or(true),
+    })
 }
 
 /// Whether `name` is a frame device's interface: `net` and a decimal number, at most

@@ -26,6 +26,9 @@ sumi-proto = { path = "../../crates/sumi-proto" }
 smoltcp = { path = "../../third_party/smoltcp", default-features = false, features = [
     "alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4",
     "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4",
+    # Answers echo requests (R3): a compile-time switch, so `netd` drops the requests it must
+    # not answer before smoltcp sees them (`iface::drops_echo_request`).
+    "auto-icmp-echo-reply",
 ] }
 
 # The system calls and the server: only on Sumi (the library is host-tested).

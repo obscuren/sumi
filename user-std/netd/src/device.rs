@@ -51,6 +51,8 @@ use sumi_proto::netdev::{
 };
 use sumi_proto::{BUSY, NOT_FOUND, OK, Status};
 
+use crate::Ipv4;
+use crate::iface::{Applied, drops_echo_request};
 use crate::sys::Sys;
 
 /// The bytes of one slot.
@@ -155,6 +157,9 @@ pub struct Counters {
     pub rx_refused: u64,
 }
 
+/// The limited broadcast address.
+const LIMITED_BROADCAST: Ipv4 = [255, 255, 255, 255];
+
 /// `netd`'s side of one frame device (see the module docs).
 #[derive(Debug)]
 pub struct NetDevice {
@@ -183,6 +188,10 @@ pub struct NetDevice {
     mac: Option<[u8; 6]>,
     link_up: bool,
     counters: Counters,
+    /// Whether a ping is answered, and the broadcast addresses of the interface now: what
+    /// [`drops_echo_request`] drops on the receive path (R3).
+    answer_ping: bool,
+    broadcasts: Vec<Ipv4>,
 }
 
 impl Default for NetDevice {
@@ -212,6 +221,26 @@ impl NetDevice {
             mac: None,
             link_up: false,
             counters: Counters::default(),
+            answer_ping: true,
+            broadcasts: vec![LIMITED_BROADCAST],
+        }
+    }
+
+    /// Answers pings or not (`answer_ping`, R3): see [`drops_echo_request`].
+    pub fn with_answer_ping(mut self, answer: bool) -> NetDevice {
+        self.answer_ping = answer;
+        self
+    }
+
+    /// The broadcast addresses a ping to which is dropped: 255.255.255.255 and the subnet
+    /// broadcast of `applied` (a /31 or /32 has none).
+    pub fn set_broadcasts(&mut self, applied: Option<&Applied>) {
+        self.broadcasts.clear();
+        self.broadcasts.push(LIMITED_BROADCAST);
+        if let Some(a) = applied.filter(|a| a.prefix <= 30) {
+            let host = u32::MAX >> a.prefix;
+            self.broadcasts
+                .push((u32::from_be_bytes(a.addr) | host).to_be_bytes());
         }
     }
 
@@ -575,15 +604,18 @@ impl NetDevice {
         }
     }
 
-    /// The next received frame's bytes (dropping frames that cannot be read, and forged
-    /// loopback sources: [`forged_loopback`]); its slot is posted again at the next flush.
+    /// The next received frame's bytes (dropping frames that cannot be read, forged
+    /// loopback sources: [`forged_loopback`], and echo requests: [`drops_echo_request`]); its slot is posted again at the next flush.
     fn next_frame(&mut self, sys: &mut impl Sys) -> Option<Vec<u8>> {
         let pool = self.pool?;
         while let Some(f) = self.rx_ready.pop_front() {
             self.rx_repost.push(f.slot);
             let mut bytes = vec![0u8; usize::from(f.len)];
             let at = u64::from(f.slot * SLOT_SIZE) + HDR_LEN as u64;
-            if sys.pool_read(pool, at, &mut bytes).is_ok() && !forged_loopback(&bytes) {
+            if sys.pool_read(pool, at, &mut bytes).is_ok()
+                && !forged_loopback(&bytes)
+                && !drops_echo_request(&bytes, self.answer_ping, &self.broadcasts)
+            {
                 self.counters.rx_frames += 1;
                 return Some(bytes);
             }

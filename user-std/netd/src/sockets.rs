@@ -1889,8 +1889,13 @@ mod tests {
 
         /// With `net0` up at 10.0.2.15/24 and a peer at 10.0.2.2 on its wire.
         fn with_net0() -> H {
+            H::with_net0_file(NET0_STATIC)
+        }
+
+        /// As [`H::with_net0`], with `text` for `/etc/net.conf`.
+        fn with_net0_file(text: &str) -> H {
             let mut h = H::new();
-            let file = parse(NET0_STATIC).unwrap();
+            let file = parse(text).unwrap();
             h.stack = Stack::new(&file, 1, h.now);
             h.settings = Settings::new(FileRead::Read(file));
             h.stack.attach(&mut h.fake, Handle(CONN)).unwrap();
@@ -2551,7 +2556,7 @@ mod tests {
         };
         let (i1, i2) = (ident(&h, e1), ident(&h, e2));
         assert_ne!(i1, i2);
-        // A responder on `lo` (netd answers no echo request itself).
+        // A responder on `lo` (its replies come beside netd's own automatic ones).
         let mut responder = echo::socket(i1);
         responder.set_hop_limit(None);
         let r = h.stack.sockets(Which::Lo).unwrap().add(responder);
@@ -2634,6 +2639,106 @@ mod tests {
             (7, 1, &b"two"[..])
         );
         assert!(h.events(e1).iter().all(|(o, _)| *o == net::ECHO_REPLY));
+    }
+
+    /// An echo request from `from` to `dst` on `lo`'s wire: a request socket of a fake
+    /// client's own, which sees its reply (if any).
+    fn lo_ping(h: &mut H, dst: Ipv4) -> Vec<u8> {
+        let ident = 0x4242;
+        let sock = h.stack.sockets(Which::Lo).unwrap().add(echo::socket(ident));
+        let packet = EchoSock::new(ident).request(1, b"ping");
+        h.stack
+            .sockets(Which::Lo)
+            .unwrap()
+            .get_mut::<icmp::Socket>(sock)
+            .send_slice(&packet, ip(dst))
+            .unwrap();
+        h.run();
+        let s = h
+            .stack
+            .sockets(Which::Lo)
+            .unwrap()
+            .get_mut::<icmp::Socket>(sock);
+        let mut out = Vec::new();
+        while let Ok((b, _)) = s.recv() {
+            out.push(b.to_vec());
+        }
+        // The socket also holds its own request, which came round `lo`: the reply is the
+        // packet that is no request.
+        out.into_iter()
+            .find(|b| b.first() != Some(&8))
+            .unwrap_or_default()
+    }
+
+    /// R3: by default a request to `lo`'s 127.0.0.1 is answered, and the reply reaches the
+    /// socket that asked.
+    #[test]
+    fn echo_request_answered_by_default() {
+        use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr};
+        let mut h = H::new();
+        let reply = lo_ping(&mut h, LO);
+        let p = Icmpv4Packet::new_checked(&reply[..]).expect("a reply came back");
+        let repr = Icmpv4Repr::parse(&p, &Default::default()).unwrap();
+        assert!(
+            matches!(repr, Icmpv4Repr::EchoReply { ident: 0x4242, seq_no: 1, data } if data == b"ping"),
+            "{repr:?}"
+        );
+    }
+
+    /// R3: with `answer_ping = no` the request is dropped before smoltcp: no reply, on `lo`.
+    #[test]
+    fn echo_request_dropped_when_off() {
+        let mut h = H::new();
+        h.stack = Stack::new(&parse("answer_ping = no\n").unwrap(), 1, h.now);
+        assert!(lo_ping(&mut h, LO).is_empty());
+        // Pings sent by a client reach their peer on `lo` still (a reply from a responder).
+        let mut h = H::new();
+        assert!(!lo_ping(&mut h, LO).is_empty());
+    }
+
+    /// A ping from the wire (10.0.2.2) to `dst`, run, and its reply if any.
+    fn wire_ping(h: &mut H, dst: Ipv4) -> Option<Vec<u8>> {
+        let ident = 0x5151;
+        let w = h.wire.as_mut().unwrap();
+        let sock = w.sockets.add(echo::socket(ident));
+        let packet = EchoSock::new(ident).request(1, b"wire");
+        w.sockets
+            .get_mut::<icmp::Socket>(sock)
+            .send_slice(&packet, ip(dst))
+            .unwrap();
+        h.run();
+        let w = h.wire.as_mut().unwrap();
+        let s = w.sockets.get_mut::<icmp::Socket>(sock);
+        let mut got = None;
+        while let Ok((b, _)) = s.recv() {
+            got = Some(b.to_vec());
+        }
+        got
+    }
+
+    /// R3 on `net0`: answered by default, dropped (and counted) with `answer_ping = no`, and
+    /// a request to the subnet broadcast is dropped either way.
+    #[test]
+    fn net0_answers_pings_unless_off() {
+        let dropped = |h: &H| {
+            h.stack
+                .interfaces(h.now)
+                .iter()
+                .find(|i| i.name == "net0")
+                .map(|i| i.rx_dropped)
+                .unwrap()
+        };
+        let mut h = H::with_net0();
+        let before = dropped(&h);
+        assert!(wire_ping(&mut h, [10, 0, 2, 15]).is_some());
+        assert_eq!(dropped(&h), before);
+        assert!(wire_ping(&mut h, [10, 0, 2, 255]).is_none());
+        assert!(dropped(&h) > before, "the broadcast request is dropped");
+
+        let mut h = H::with_net0_file(&format!("{NET0_STATIC}answer_ping = no\n"));
+        let before = dropped(&h);
+        assert!(wire_ping(&mut h, [10, 0, 2, 15]).is_none());
+        assert!(dropped(&h) > before);
     }
 
     /// A 0.0.0.0 listener is a listening socket in `lo`'s set and in `net0`'s; a connection on

@@ -203,7 +203,8 @@ milestone named:
 - **A `std` service** (`user-std/netd`) under its own supervisor node, with smoltcp vendored
   under `third_party/smoltcp/` at one release, byte for byte, with a `SUMI.md` (0BSD licence;
   same rules as T7) [ruling]. `default-features = false` with `proto-ipv4`, `proto-dhcpv4`,
-  `socket-tcp`, `socket-udp`, `socket-icmp`, `socket-dhcpv4`, `medium-ethernet`, `alloc`.
+  `socket-tcp`, `socket-udp`, `socket-icmp`, `socket-dhcpv4`, `auto-icmp-echo-reply` (milestone 4,
+  R3), `medium-ethernet`, `alloc`.
 - **Its view** keeps `/dev/net0` and nothing else of `/dev`; `sumi-config` refuses any other
   view that keeps `/dev/net0`, as it does for `/dev/blk0` (R81). It publishes `/svc/net` (open
   to sessions) and `admin:/admin/net` (only `privd`'s view keeps it, as `/admin/devices`).
@@ -228,8 +229,9 @@ milestone named:
   applies. A `Configure` to DHCP (which carries no servers) drops the line's. `/etc` is
   Kura's, so `netd` starts after `kurafsd`, in the second stage of `services.conf`.
 - **Echo requests** (ruling R3, milestone 4): `netd` answers pings on every interface unless
-  `/etc/net.conf` says `answer_ping = no`; the default is yes. (Milestone 2 builds smoltcp
-  without `auto-icmp-echo-reply`, so nothing answers yet, NET8.)
+  `/etc/net.conf` says `answer_ping = no`; the default is yes. The compile-time feature
+  `auto-icmp-echo-reply` answers; with `no`, `netd` drops an echo request before smoltcp sees
+  it. A request to a broadcast address is always dropped (NET8).
 - **The machine's own addresses** (ruling R7, milestone 4): a connection or datagram to one of
   the machine's addresses (`net0`'s included, not only 127/8) is delivered locally through
   `lo`, never sent on the wire, as on every other system. (Milestone 2 sends it out through

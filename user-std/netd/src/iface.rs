@@ -330,6 +330,46 @@ impl Which {
 #[derive(Debug, Default)]
 pub struct LoopDev {
     queue: VecDeque<Vec<u8>>,
+    /// Whether a ping is answered ([`drops_echo_request`]); set by [`Stack`] from the
+    /// settings. `Default` is `false` here, `Stack::new` sets it from the file.
+    answer_ping: bool,
+}
+
+/// `lo`'s broadcast addresses: the limited broadcast and 127/8's.
+const LO_BROADCASTS: [Ipv4; 2] = [[255, 255, 255, 255], [127, 255, 255, 255]];
+
+/// Whether `frame` is an IPv4 ICMP echo request ([`drops_echo_request`] drops it): `netd`
+/// answers pings only through smoltcp's `auto-icmp-echo-reply`, a compile-time feature with
+/// no runtime switch (R3, invariant NET8), so the frames it must not answer are dropped
+/// before smoltcp sees them, on `net0`'s receive path and on `lo`'s queue.
+///
+/// True for an echo request (IPv4, ICMP type 8) when `answer` is false, and, whatever
+/// `answer` says, when its destination is one of `broadcasts` (255.255.255.255 and the
+/// interface's subnet broadcast): as Linux does by default (`icmp_echo_ignore_broadcasts`),
+/// since smoltcp would otherwise answer a broadcast request. Anything else, a reply, another
+/// ICMP type or protocol, another EtherType, or a frame too short to tell, is not dropped.
+pub fn drops_echo_request(frame: &[u8], answer: bool, broadcasts: &[Ipv4]) -> bool {
+    const ETHERTYPE_IPV4: [u8; 2] = [0x08, 0x00];
+    const ICMP: u8 = 1;
+    const ECHO_REQUEST: u8 = 8;
+    const IP: usize = 14;
+    if frame.len() < IP + 20 || frame[12..14] != ETHERTYPE_IPV4 || frame[IP] >> 4 != 4 {
+        return false;
+    }
+    let header = usize::from(frame[IP] & 0x0f) * 4;
+    if header < 20 || frame.len() <= IP + header || frame[IP + 9] != ICMP {
+        return false;
+    }
+    if frame[IP + header] != ECHO_REQUEST {
+        return false;
+    }
+    let dst: Ipv4 = [
+        frame[IP + 16],
+        frame[IP + 17],
+        frame[IP + 18],
+        frame[IP + 19],
+    ];
+    !answer || broadcasts.contains(&dst)
 }
 
 impl LoopDev {
@@ -371,8 +411,13 @@ impl phy::Device for LoopDev {
     type TxToken<'a> = LoTx<'a>;
 
     fn receive(&mut self, _: Instant) -> Option<(LoRx, LoTx<'_>)> {
-        let frame = self.queue.pop_front()?;
-        Some((LoRx(frame), LoTx(&mut self.queue)))
+        while let Some(frame) = self.queue.pop_front() {
+            if drops_echo_request(&frame, self.answer_ping, &LO_BROADCASTS) {
+                continue;
+            }
+            return Some((LoRx(frame), LoTx(&mut self.queue)));
+        }
+        None
     }
 
     fn transmit(&mut self, _: Instant) -> Option<LoTx<'_>> {
@@ -429,7 +474,10 @@ impl Stack {
     /// `lo` alone (`net0` comes with its device), with `conf`'s settings for `net0` (down if
     /// its line is marked so) and smoltcp's random seed.
     pub fn new(conf: &NetConf, seed: u64, now: u64) -> Stack {
-        let mut dev = LoopDev::default();
+        let mut dev = LoopDev {
+            answer_ping: conf.answer_ping(),
+            ..LoopDev::default()
+        };
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(LO_MAC)));
         config.random_seed = seed;
         let mut iface = Interface::new(config, &mut dev, instant(now));
@@ -443,7 +491,7 @@ impl Stack {
                 sockets: SocketSet::new(Vec::new()),
             },
             net0: None,
-            dev: NetDevice::new(),
+            dev: NetDevice::new().with_answer_ping(conf.answer_ping()),
             conf: conf.get(NET0).cloned().unwrap_or(IfaceConf::Dhcp {
                 dns: Vec::new(),
                 fallback: None,
@@ -700,6 +748,7 @@ impl Stack {
         self.dev.tick(sys, now);
         let mut event = None;
         if let Some(n) = &mut self.net0 {
+            self.dev.set_broadcasts(n.addressing.applied());
             n.iface.poll(t, &mut self.dev.phy(sys), &mut n.sockets);
             if let Some(h) = n.dhcp {
                 event = match n.sockets.get_mut::<dhcpv4::Socket>(h).poll() {
@@ -741,6 +790,7 @@ impl Stack {
         }
         // What this turn queued on `net0` goes out now.
         if let Some(n) = &mut self.net0 {
+            self.dev.set_broadcasts(n.addressing.applied());
             n.iface.poll(t, &mut self.dev.phy(sys), &mut n.sockets);
         }
         self.dev.flush(sys);

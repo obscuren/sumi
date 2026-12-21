@@ -2620,13 +2620,27 @@ chooses per socket (unique among its echo sockets) and the client's id
 kept aside, and only an echo reply with that socket's identifier and a
 sequence number still waiting reaches it, with the client's id put back;
 any other ICMP, a reply to another socket, a repeat or a stray is
-dropped. An ICMP error never ends a UDP or echo socket. (`netd` answers
-no echo request itself: smoltcp's automatic echo reply is not enabled.)
+dropped. An ICMP error never ends a UDP or echo socket. `netd` answers
+an echo request addressed to the machine (ruling R3), on `net0` and on
+`lo`, unless `/etc/net.conf` says `answer_ping = no`: smoltcp's
+`auto-icmp-echo-reply` is built in (a compile-time switch), and
+`drops_echo_request` drops a request before smoltcp sees it when the
+setting is `no`, on `net0`'s receive path and on `lo`'s queue. A request
+to a broadcast address (255.255.255.255, `net0`'s subnet broadcast,
+127.255.255.255 on `lo`) is dropped whatever the setting, so `netd` never
+answers a broadcast ping. `net save` keeps `answer_ping = no`, and
+`Status` shows the running setting.
 
 *Where* — `Kind` in `crates/sumi-proto/src/net.rs`, `EchoSock` in
 `user-std/netd/src/echo.rs`, `Table::echo` in
-`user-std/netd/src/sockets.rs`.
-*Checked by* — `echo_reply_only_to_its_id`.
+`user-std/netd/src/sockets.rs`; `NetConf::answer_ping` in
+`user-std/netd/src/conf.rs`; `drops_echo_request` and `LoopDev` in
+`user-std/netd/src/iface.rs`; `NetDevice::next_frame` in
+`user-std/netd/src/device.rs`.
+*Checked by* — `echo_reply_only_to_its_id`, `answer_ping_parses`,
+`text_keeps_answer_ping`, `drops_echo_request_matches_only_requests_to_us`,
+`broadcast_echo_always_dropped`, `echo_request_answered_by_default`,
+`echo_request_dropped_when_off`, `net0_answers_pings_unless_off`.
 *Status* — **tested** on the host.
 
 **NET9. `dnsd` accepts only replies that match its query, and a malformed
