@@ -329,9 +329,9 @@ pub fn handle_duplicate(h: Handle, rights: u32) -> Result<Handle, Error> {
 }
 
 /// What the handle `h` is: the kind of object it names (a `HANDLE_KIND_*` code), this
-/// handle's rights, the object's id (a channel or stream end's own, a job's, a process's pid;
-/// 0 for other kinds) and, for one end of a pair, the other end's id. Any kind of handle;
-/// needs no right. `BadHandle` if `h` names nothing; `NoMemory` as for [`stream_info`].
+/// handle's rights, the object's id (a channel or stream end's own, a job's only if `h` holds
+/// `rights::READ`, a process's pid; 0 otherwise) and, for one end of a pair, the other end's
+/// id. Any kind of handle; needs no right. `BadHandle` if `h` names nothing; `NoMemory` as for [`stream_info`].
 pub fn handle_info(h: Handle) -> Result<HandleInfo, Error> {
     let mut out = [0u8; size_of::<HandleInfo>()];
     check(handle_info_raw(h, out.as_mut_ptr() as u64))?;

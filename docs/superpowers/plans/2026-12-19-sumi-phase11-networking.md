@@ -311,7 +311,7 @@
   - restart behaviour (driver restart keeps sockets, a fresh pool per driver instance).
 - Guest checks: lease, ping 10.0.2.2, loopback TCP, TCP through a `hostfwd` echo server, a refused 0.0.0.0 bind without a grant, a driver restart mid-transfer (left out of milestone 2 Task 10, because D6 keeps `/admin/devices` from test programs in the login configuration; ruling R1 of 21 December 2026 adds it in milestone 3 through a one-time `privd` grant).
 
-**Milestone 3: `dnsd`** (spec §5.5, NET9): `/svc/dns`, `/etc/hosts`, the cache, the resolver against `netd`'s DNS servers, a host-fuzzed parser. (Milestone 2's host tests name the UDP peer set's eviction: the oldest of 64 peers dropped, and a late reply from it refused.) Guest check: a name resolved through a `guestfwd` fake DNS server.
+**Milestone 3: `dnsd`** (spec §5.5, NET9): `/svc/dns`, `/etc/hosts`, the cache, the resolver against `netd`'s DNS servers, a host-fuzzed parser. (Milestone 2's host tests name the UDP peer set's eviction: the oldest of 64 peers dropped, and a late reply from it refused.) Guest check: a name resolved through a fake DNS server, `dnsfake`, running in the guest on 127.0.0.1:53, with the login test disk's `/etc/net.conf` saying `net0 = dhcp dns 127.0.0.1` (QEMU's `guestfwd` forwards TCP only, so a fake server behind it cannot answer a UDP query; milestone 3 plan, decision 1; spec §6).
   The owner's rulings of 21 December 2026 (spec §3, R1 to R9) put four more items here:
   - R1: `netcheck`'s driver restart mid-transfer, through a one-time `privd` grant for `virtio-net` (a policy line in the login test configuration, no box); D6 stays.
   - R4: a remembered `privd` approval covers only its exact target (protocol and port for `net.listen`, the driver for `devices.restart`).

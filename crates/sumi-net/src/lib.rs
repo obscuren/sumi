@@ -25,6 +25,15 @@
 //!   `net_listen`, `net_listen:1`, `net_listen:2`, ... in the order the configuration lists
 //!   them (`sumi_supervise::net_listen::net_listen_name`); the service takes them by name like
 //!   any other start handle.
+//! - **A service ends when its grants die** (ruling R6). A listen grant is a channel `netd`
+//!   serves, so it dies with `netd`. A listener keeps what its grant allowed only as long as
+//!   `netd` lives: once `netd` is gone [`TcpListener::accept`] is [`NetError::Reset`], and a
+//!   restarted `netd` knows neither the listener nor the grant. A service therefore adds each
+//!   grant to its port with `SIG_PEER_CLOSED` and, when it fires ([`grant_gone`] tells it
+//!   without waiting), exits with a nonzero code, so `init`'s restart policy (`on-crash` or
+//!   `always`) starts it again with fresh grants.
+//! - **Names**: [`resolve`] asks `dnsd` on `/svc/dns` (`sumi_proto::dns`) once per call; the
+//!   lookup, the cache and the servers are `dnsd`'s.
 //! - **End of input.** A reader that meets end of input (or a writer `PeerClosed`) drains the
 //!   control channel without waiting and looks at the state: an `Error` is
 //!   [`NetError::Reset`], [`Refused`](NetError::Refused), [`TimedOut`](NetError::TimedOut) or
@@ -58,10 +67,11 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 pub use sumi_abi::{Error, Handle};
 use sumi_abi::{SIG_PEER_CLOSED, SIG_READABLE};
 use sumi_proto::dir::{OnOpen, Open};
+use sumi_proto::dns::{self, Resolve, Resolved};
 use sumi_proto::header::{Header, set_txid};
 pub use sumi_proto::net::{EchoReply, ErrKind, Iface, Ipv4, Opt, StatusReply};
 use sumi_proto::net::{GetStatus, Kind, Socket};
-use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, from_error};
+use sumi_proto::{BAD_MESSAGE, BUSY, HEADER_LEN, NOT_FOUND, OK, Status, UNAVAILABLE, from_error};
 
 pub use socket::{
     Datagram, Echo, INBOX_BYTES, INBOX_MAX, TcpListener, TcpStream, UdpSocket, backlog,
@@ -101,6 +111,8 @@ pub trait Kernel: Clone {
     fn wait_one(&self, h: Handle, signals: u32, deadline_ns: u64) -> Result<u32, Error>;
     /// Closes `h` (an error is ignored: the handle is gone either way).
     fn close(&self, h: Handle);
+    /// The clock deadlines are given on (`clock_get`: nanoseconds since boot).
+    fn clock_ns(&self) -> u64;
 }
 
 /// Why a network call failed.
@@ -113,7 +125,8 @@ pub enum NetError {
     Refused,
     /// The connection timed out (`netd`'s verdict, an `Error` event).
     TimedOut,
-    /// No route to the address.
+    /// No route to the address (`UNAVAILABLE`), or for [`resolve`] no name service or no
+    /// server to ask.
     Unreachable,
     /// `ACCESS_DENIED`: e.g. a bind outside loopback without a grant.
     AccessDenied,
@@ -123,6 +136,8 @@ pub enum NetError {
     Busy,
     /// `INVALID` (or `BAD_MESSAGE`): the request was refused as malformed.
     Invalid,
+    /// `NOT_FOUND`: e.g. a name with no address ([`resolve`]).
+    NotFound,
     /// A writer met the far end gone with no `Error` (the stream was shut down), or the
     /// socket's write side was shut down here.
     Closed,
@@ -157,6 +172,8 @@ impl NetError {
             NO_MEMORY => NetError::NoMemory,
             BUSY | KERNEL_BUSY => NetError::Busy,
             INVALID | BAD_MESSAGE => NetError::Invalid,
+            NOT_FOUND => NetError::NotFound,
+            UNAVAILABLE => NetError::Unreachable,
             // The far end of the connection (`netd`) is gone.
             PEER_CLOSED => NetError::Reset,
             // A wait of the caller's ran out.
@@ -371,29 +388,12 @@ impl<K: Kernel> Net<K> {
     /// the open's status on failure: `NOT_FOUND` when the view does not hold `/svc/net`, a
     /// kernel error's (`TimedOut`, `PeerClosed`) otherwise.
     pub fn open(k: K, view: Handle, deadline_ns: u64) -> Result<Net<K>, Status> {
-        let open = Open {
-            flags: 0,
-            mode: 0,
-            path: PATH,
-            on_behalf_of: None,
-        };
-        let msg = encode(open.encoded_len(), |buf| open.encode(buf))?;
-        let (client, server) = k.channel_create().map_err(from_error)?;
-        if let Err(e) = k.channel_write(view, &msg, &[server]) {
-            close_all(&k, &[client, server]);
-            return Err(from_error(e));
-        }
-        match await_on_open(&k, client, deadline_ns) {
-            Ok(()) => Ok(Net {
-                k,
-                conn: client,
-                one_thread: PhantomData,
-            }),
-            Err(status) => {
-                k.close(client);
-                Err(status)
-            }
-        }
+        let conn = open_service(&k, view, PATH, deadline_ns)?;
+        Ok(Net {
+            k,
+            conn,
+            one_thread: PhantomData,
+        })
     }
 
     /// A `Net` over `conn`, a connection to `/svc/net` the caller opened itself (taken over:
@@ -447,6 +447,103 @@ impl<K: Kernel> Drop for Net<K> {
     fn drop(&mut self) {
         self.k.close(self.conn);
     }
+}
+
+/// Opens the service at `path` through the view `view`, waiting until `deadline_ns` for the
+/// open's answer: the connection, or the open's status (nothing is left open on failure).
+fn open_service<K: Kernel>(
+    k: &K,
+    view: Handle,
+    path: &str,
+    deadline_ns: u64,
+) -> Result<Handle, Status> {
+    let open = Open {
+        flags: 0,
+        mode: 0,
+        path,
+        on_behalf_of: None,
+    };
+    let msg = encode(open.encoded_len(), |buf| open.encode(buf))?;
+    let (client, server) = k.channel_create().map_err(from_error)?;
+    if let Err(e) = k.channel_write(view, &msg, &[server]) {
+        close_all(k, &[client, server]);
+        return Err(from_error(e));
+    }
+    match await_on_open(k, client, deadline_ns) {
+        Ok(()) => Ok(client),
+        Err(status) => {
+            k.close(client);
+            Err(status)
+        }
+    }
+}
+
+/// The IPv4 addresses of `name`, asked of `dnsd` (`/svc/dns`, opened through the caller's view
+/// `view`, which it keeps), waiting until `deadline_ns`. It opens the service, asks once with
+/// the time left as the request's `timeout_ms` (at least 1 ms, at most
+/// [`dns::TIMEOUT_MAX_MS`]), and closes the connection.
+///
+/// Errors: [`NetError::NotFound`] (the name has no address), [`NetError::TimedOut`] (`dnsd`'s
+/// verdict: no server answered in time), [`NetError::Unreachable`] (no server to ask, no
+/// `/svc/dns` in the view, or `dnsd` gone), [`NetError::Busy`] (too many queries outstanding),
+/// [`NetError::Invalid`] (the name breaks the name rules, or is over [`dns::NAME_MAX`] bytes),
+/// [`NetError::Deadline`] (the caller's deadline passed first, or had already passed: then
+/// nothing is asked).
+pub fn resolve<K: Kernel>(
+    k: K,
+    view: Handle,
+    name: &str,
+    deadline_ns: u64,
+) -> Result<Resolved, NetError> {
+    let left_ns = deadline_ns.saturating_sub(k.clock_ns());
+    if left_ns == 0 {
+        return Err(NetError::Deadline);
+    }
+    // Rounded up, so time left is never asked as 0 (which means the default, 12 s).
+    let timeout_ms = left_ns
+        .div_ceil(1_000_000)
+        .min(u64::from(dns::TIMEOUT_MAX_MS)) as u32;
+    let ask = Resolve {
+        name: name.into(),
+        timeout_ms,
+    };
+    let mut msg = encode(HEADER_LEN + 1 + dns::NAME_MAX + 4, |buf| ask.encode(buf))
+        .map_err(NetError::from_status)?;
+    const PEER_CLOSED: Status = from_error(Error::PeerClosed);
+    const TIMED_OUT: Status = from_error(Error::TimedOut);
+    let conn = open_service(&k, view, dns::PATH, deadline_ns).map_err(|status| match status {
+        // No name service in the view, or it is gone.
+        NOT_FOUND | UNAVAILABLE | PEER_CLOSED => NetError::Unreachable,
+        other => NetError::from_status(other),
+    })?;
+    let reply = call(&k, conn, &mut msg, &[], deadline_ns, |_, m| {
+        close_all(&k, &m.handles)
+    });
+    k.close(conn);
+    match reply {
+        Ok(m) => {
+            close_all(&k, &m.handles);
+            Resolved::decode(&m.bytes).map_err(NetError::from_status)
+        }
+        // `dnsd`'s verdict, not the caller's wait.
+        Err(Failure::Status(TIMED_OUT)) => Err(NetError::TimedOut),
+        // `dnsd` went away.
+        Err(Failure::Kernel(Error::PeerClosed)) => Err(NetError::Unreachable),
+        Err(f) => Err(f.into()),
+    }
+}
+
+/// Whether the listen grant `grant`'s other end is closed: `netd`, which serves it, has gone,
+/// and with it every listener the grant allowed (ruling R6). It never waits. A service that
+/// holds grants also adds each to its port with `SIG_PEER_CLOSED`, and when one fires (or this
+/// says so after it listens) exits with a nonzero code, so `init`'s restart policy starts it
+/// again with fresh grants. Any other answer (the grant standing, or a handle that cannot be
+/// waited on) is `false`.
+pub fn grant_gone<K: Kernel>(k: &K, grant: Handle) -> bool {
+    matches!(
+        k.wait_one(grant, SIG_PEER_CLOSED, 0),
+        Ok(signals) if signals & SIG_PEER_CLOSED != 0
+    )
 }
 
 /// Waits for the `OnOpen` on `client`: `Ok` for `OK`, else the open's status.
@@ -535,5 +632,9 @@ impl Kernel for Sys {
 
     fn close(&self, h: Handle) {
         let _ = sumi_sys::handle_close(h);
+    }
+
+    fn clock_ns(&self) -> u64 {
+        sumi_sys::clock_get()
     }
 }

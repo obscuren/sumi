@@ -4718,6 +4718,7 @@ fn net_round_trips() {
         rx_frames: u64::MAX,
         tx_frames: 7,
         rx_dropped: 1,
+        driver_restarts: u32::MAX,
     };
     let bare = Iface {
         name: "lo".into(),
@@ -4731,6 +4732,7 @@ fn net_round_trips() {
         rx_frames: 0,
         tx_frames: 0,
         rx_dropped: 0,
+        driver_restarts: 0,
     };
     check_message!(1705, StatusReply, StatusReply { interfaces: vec![] });
     check_message!(
@@ -5041,6 +5043,7 @@ fn net_bounds_are_enforced() {
         rx_frames: 2,
         tx_frames: 3,
         rx_dropped: 4,
+        driver_restarts: 5,
     };
     let reply = |i: Iface| StatusReply {
         interfaces: vec![i],
@@ -5518,6 +5521,7 @@ fn net_ordinals_are_unique() {
         crate::storage::OPEN_LIMITED,
         crate::term::OPEN_JOB,
         crate::term::RETICKET,
+        crate::dns::RESOLVE,
     ];
     for o in others {
         assert!(!block.contains(&o), "{o:#x}");
@@ -5560,9 +5564,54 @@ fn net_ordinals_are_unique() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// The name service's ordinals live in 0x1800..0x1810, and no other file of the crate
+/// names a number in that block.
+#[test]
+fn dns_ordinals_are_unique() {
+    let block = 0x1800..0x1810;
+    assert!(block.contains(&crate::dns::RESOLVE));
+    fn walk(dir: &std::path::Path, block: &core::ops::Range<u64>, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, block, found);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs")
+                || path.ends_with("src/dns.rs")
+                || path.ends_with("src/tests.rs")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                let mut rest = line;
+                while let Some(i) = rest.find("0x") {
+                    let hex: String = rest[i + 2..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_hexdigit() || *c == '_')
+                        .filter(|c| *c != '_')
+                        .collect();
+                    if u64::from_str_radix(&hex, 16).is_ok_and(|v| block.contains(&v)) {
+                        found.push(format!("{}: {line}", path.display()));
+                    }
+                    rest = &rest[i + 2..];
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &(u64::from(block.start)..u64::from(block.end)),
+        &mut found,
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
 /// Fixed bytes, so that a reordering both sides would agree on is still caught: an
-/// interface's counters follow `lease_s` as `rx_frames`, `tx_frames`, `rx_dropped`, and an
-/// echo reply ends with `rtt_us`; every number little-endian.
+/// interface's counters follow `lease_s` as `rx_frames`, `tx_frames`, `rx_dropped`,
+/// `driver_restarts`, and an echo reply ends with `rtt_us`; every number little-endian.
 #[test]
 fn net_fixed_bytes() {
     use crate::net::{EchoReply, Iface, StatusReply};
@@ -5579,6 +5628,7 @@ fn net_fixed_bytes() {
             rx_frames: 0x11,
             tx_frames: 0x22,
             rx_dropped: 0x33,
+            driver_restarts: 0x0102_0304,
         }],
     };
     let mut buf = vec![0u8; 512];
@@ -5589,6 +5639,7 @@ fn net_fixed_bytes() {
     want.extend(0x11_u64.to_le_bytes());
     want.extend(0x22_u64.to_le_bytes());
     want.extend(0x33_u64.to_le_bytes());
+    want.extend(0x0102_0304_u32.to_le_bytes());
     assert_eq!(&buf[HEADER_LEN..n], &want[..]);
 
     let echo = EchoReply {

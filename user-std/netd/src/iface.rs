@@ -8,7 +8,11 @@
 //! - **Addresses** ([`Addressing`]): `static` from `/etc/net.conf` at once; `dhcp` from
 //!   smoltcp's DHCPv4 client, with a written fallback applied after [`FALLBACK_AFTER_NS`]
 //!   without a lease and kept until a lease comes. A lease that is lost removes its address,
-//!   gateway and DNS servers (and starts the fallback's wait again).
+//!   gateway and DNS servers (and starts the fallback's wait again). With `dhcp dns D …` the
+//!   line's DNS servers stand in for a lease's, and are shown from the moment the setting
+//!   applies, before any lease ([`Addressing::dns`]); once the fallback applies, its own.
+//! - **Driver restarts** are counted ([`Iface::driver_restarts`]): each time a driver brings
+//!   `net0` up again after the first.
 //! - **Leases are untrusted.** A lease is applied only if its address, and its gateway if it
 //!   names one, are a host's (`conf`'s rule: not 0/8, 127/8 or 224/3); otherwise it is logged
 //!   and ignored. A DNS server outside `conf`'s DNS rule (0/8, 224/3) is logged and left out.
@@ -201,7 +205,10 @@ impl Addressing {
     }
 
     fn wait_for_fallback(&mut self, now: u64) {
-        if let IfaceConf::Dhcp { fallback: Some(_) } = self.conf {
+        if let IfaceConf::Dhcp {
+            fallback: Some(_), ..
+        } = self.conf
+        {
             self.fallback_at = Some(now.saturating_add(FALLBACK_AFTER_NS));
         }
     }
@@ -227,7 +234,9 @@ impl Addressing {
         }
         self.fallback_at = None;
         match &self.conf {
-            IfaceConf::Dhcp { fallback: Some(s) } if self.applied.is_none() => {
+            IfaceConf::Dhcp {
+                fallback: Some(s), ..
+            } if self.applied.is_none() => {
                 self.applied = Some(Applied::of(s, Source::Fallback));
                 true
             }
@@ -235,14 +244,30 @@ impl Addressing {
         }
     }
 
-    /// A lease, already checked ([`check_lease`]), replaces whatever is applied.
+    /// The DNS servers in use: what is applied (a static address's, the fallback's, or a
+    /// lease's, the line's standing in for the lease's), else, on DHCP before a lease, the
+    /// line's (`dhcp dns D …`; none for plain `dhcp`).
+    pub fn dns(&self) -> &[Ipv4] {
+        match (&self.applied, &self.conf) {
+            (Some(a), _) => &a.dns,
+            (None, IfaceConf::Dhcp { dns, .. }) => dns,
+            (None, IfaceConf::Static(_)) => &[],
+        }
+    }
+
+    /// A lease, already checked ([`check_lease`]), replaces whatever is applied; the line's
+    /// DNS servers, if it names any, replace the lease's.
     pub fn lease(&mut self, lease: Lease, now: u64) {
         self.fallback_at = None;
+        let dns = match &self.conf {
+            IfaceConf::Dhcp { dns, .. } if !dns.is_empty() => dns.clone(),
+            _ => lease.dns,
+        };
         self.applied = Some(Applied {
             addr: lease.addr,
             prefix: lease.prefix,
             gateway: lease.gateway,
-            dns: lease.dns,
+            dns,
             source: Source::Dhcp {
                 since: now,
                 lease_s: lease.lease_s,
@@ -394,6 +419,9 @@ pub struct Stack {
     trouble: (u64, u32, u32),
     /// Refusals in a row since a driver last brought `net0` up ([`Stack::take_refused`]).
     refusals: u32,
+    /// How many times a driver brought `net0` up again after the first
+    /// ([`Iface::driver_restarts`]).
+    driver_restarts: u32,
 }
 
 impl Stack {
@@ -415,15 +443,16 @@ impl Stack {
             },
             net0: None,
             dev: NetDevice::new(),
-            conf: conf
-                .get(NET0)
-                .cloned()
-                .unwrap_or(IfaceConf::Dhcp { fallback: None }),
+            conf: conf.get(NET0).cloned().unwrap_or(IfaceConf::Dhcp {
+                dns: Vec::new(),
+                fallback: None,
+            }),
             down: conf.is_down(NET0),
             seed,
             log: Vec::new(),
             trouble: (now, 0, 0),
             refusals: 0,
+            driver_restarts: 0,
         }
     }
 
@@ -564,6 +593,8 @@ impl Stack {
         self.log
             .push(format!("netd: {NET0} up, mac {}", mac_text(mac)));
         if let Some(n) = &mut self.net0 {
+            // A driver came back (NET7): `net0` was made by an earlier one.
+            self.driver_restarts = self.driver_restarts.saturating_add(1);
             if n.mac != mac {
                 n.mac = mac;
                 n.iface
@@ -792,6 +823,7 @@ impl Stack {
             rx_frames: 0,
             tx_frames: 0,
             rx_dropped: 0,
+            driver_restarts: 0,
         }];
         if let Some(n) = &self.net0 {
             let applied = if self.down {
@@ -816,12 +848,17 @@ impl Stack {
                 up: self.dev.up() && !self.down,
                 addr: applied.map(|a| (a.addr, a.prefix)),
                 gateway: applied.and_then(|a| a.gateway),
-                dns: applied.map(|a| a.dns.clone()).unwrap_or_default(),
+                dns: if self.down {
+                    Vec::new()
+                } else {
+                    n.addressing.dns().to_vec()
+                },
                 dhcp,
                 lease_s,
                 rx_frames: c.rx_frames,
                 tx_frames: c.tx_frames,
                 rx_dropped: c.rx_dropped,
+                driver_restarts: self.driver_restarts,
             });
         }
         StatusReply { interfaces }
@@ -923,6 +960,72 @@ mod tests {
         assert!(stack.frame_addrs().is_empty());
         stack.poll(&mut fake, t1 + S + FALLBACK_AFTER_NS);
         assert_eq!(stack.frame_addrs(), [[192, 168, 1, 9]]);
+    }
+
+    /// `dhcp dns D …` (milestone 3 Task 5): the line's DNS servers are shown from the moment
+    /// the setting applies, before any lease; a lease's address and gateway are taken but its
+    /// servers are replaced by the line's; losing the lease keeps the line's; and once the
+    /// fallback applies, the fallback's servers are used.
+    #[test]
+    fn lease_dns_is_replaced_by_the_lines() {
+        let t0 = 5 * S;
+        let (mut stack, mut fake) = up(
+            "net0 = dhcp dns 127.0.0.1 fallback static 192.168.1.9/16 dns 192.168.1.1\n",
+            t0,
+        );
+        stack.take_log();
+        stack.poll(&mut fake, t0);
+        let s = net0(&stack, t0);
+        assert_eq!(s.addr, None);
+        assert_eq!(s.dns, [[127, 0, 0, 1]]);
+        stack.take_lease(
+            Lease {
+                addr: [10, 0, 2, 15],
+                prefix: 24,
+                gateway: Some([10, 0, 2, 2]),
+                dns: vec![[10, 0, 2, 3]],
+                lease_s: 86400,
+            },
+            t0 + S,
+        );
+        let s = net0(&stack, t0 + S);
+        assert_eq!(s.addr, Some(([10, 0, 2, 15], 24)));
+        assert_eq!(s.gateway, Some([10, 0, 2, 2]));
+        assert!(s.dhcp);
+        assert_eq!(s.dns, [[127, 0, 0, 1]]);
+        assert_eq!(
+            stack.take_log(),
+            ["netd: net0 lease 10.0.2.15/24 gateway 10.0.2.2 dns 127.0.0.1 (86400 s)"]
+        );
+        // Lost: no address, the line's servers still.
+        let t1 = t0 + 2 * S;
+        stack.lease_lost(t1);
+        let s = net0(&stack, t1);
+        assert_eq!(s.addr, None);
+        assert_eq!(s.dns, [[127, 0, 0, 1]]);
+        // The fallback applies: its servers.
+        stack.poll(&mut fake, t1 + FALLBACK_AFTER_NS);
+        let s = net0(&stack, t1 + FALLBACK_AFTER_NS);
+        assert_eq!(s.addr, Some(([192, 168, 1, 9], 16)));
+        assert_eq!(s.dns, [[192, 168, 1, 1]]);
+        // Taken down: nothing applies, so no servers either.
+        stack.set_down(true, t1 + FALLBACK_AFTER_NS);
+        assert!(net0(&stack, t1 + FALLBACK_AFTER_NS).dns.is_empty());
+
+        // Without a line's servers a lease's own are used, as before.
+        let (mut plain, _fake) = up("net0 = dhcp\n", t0);
+        assert!(net0(&plain, t0).dns.is_empty());
+        plain.take_lease(
+            Lease {
+                addr: [10, 0, 2, 15],
+                prefix: 24,
+                gateway: None,
+                dns: vec![[10, 0, 2, 3]],
+                lease_s: 60,
+            },
+            t0,
+        );
+        assert_eq!(net0(&plain, t0).dns, [[10, 0, 2, 3]]);
     }
 
     /// Plain `dhcp` has no fallback: no address however long DHCP is silent.
@@ -1182,7 +1285,13 @@ mod tests {
             stack.poll(&mut fake, t * S);
         }
         assert_eq!(transmits(&fake, CONN), before, "nothing sent while static");
-        stack.reconfigure(IfaceConf::Dhcp { fallback: None }, 60 * S);
+        stack.reconfigure(
+            IfaceConf::Dhcp {
+                dns: Vec::new(),
+                fallback: None,
+            },
+            60 * S,
+        );
         assert!(stack.frame_addrs().is_empty());
         stack.poll(&mut fake, 60 * S);
         assert!(transmits(&fake, CONN) > before, "DHCP asks again");
@@ -1223,5 +1332,28 @@ mod tests {
         assert!(net0(&stack, S).up);
         assert_eq!(stack.frame_addrs(), [[10, 0, 2, 15]]);
         assert_eq!(stack.driver(), Some(Handle(CONN + 1)));
+    }
+
+    /// `Iface.driver_restarts` (milestone 3 Task 5) counts the times a driver brought `net0`
+    /// up again after the first: 0 at the first, one more for each driver that comes back,
+    /// none for a driver that went and has not come back yet; `lo` always shows 0.
+    #[test]
+    fn driver_restarts_counts_reattach() {
+        let (mut stack, mut fake) = up("net0 = static 10.0.2.15/24\n", 0);
+        assert_eq!(net0(&stack, 0).driver_restarts, 0);
+        for (round, conn) in [(1, CONN + 1), (2, CONN + 2)] {
+            let now = round * S;
+            stack.driver_gone(&mut fake);
+            assert_eq!(net0(&stack, now).driver_restarts, round as u32 - 1);
+            stack.poll(&mut fake, now);
+            stack.attach(&mut fake, Handle(conn)).unwrap();
+            let (info, _, _) = last(&fake, conn, netdev::GET_INFO);
+            let (attach, _, _) = last(&fake, conn, netdev::ATTACH_POOL);
+            stack.driver_message(&mut fake, &info_reply(&info, true), now);
+            assert_eq!(net0(&stack, now).driver_restarts, round as u32 - 1);
+            stack.driver_message(&mut fake, &status_reply(&attach, OK), now);
+            assert_eq!(net0(&stack, now).driver_restarts, round as u32);
+        }
+        assert_eq!(stack.status(3 * S).interfaces[0].driver_restarts, 0);
     }
 }

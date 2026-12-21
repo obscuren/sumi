@@ -1,8 +1,10 @@
 //! What a `Configure` does (phase 11 spec §5.4, §5.6), once the connection it came on may send
 //! it for that interface ([`crate::conns`]: `/admin/net`, or a configure grant for it).
 //!
-//! - `Dhcp`: `net0` moves to DHCP and asks again. If it already uses DHCP this is nothing:
-//!   no file is written and the lease (or a written fallback) is kept.
+//! - `Dhcp`: `net0` moves to plain DHCP and asks again. If it already uses DHCP with no DNS
+//!   servers set by hand this is nothing: no file is written and the lease (or a written
+//!   fallback) is kept. On `dhcp dns D …` the line's servers are dropped (`Dhcp` carries
+//!   none; milestone 3 Task 5) and DHCP asked again, a written fallback kept.
 //! - `Static`: the address and gateway must be a host's and each DNS server a host's or on
 //!   loopback (`conf`'s rules); anything else is `INVALID` and changes nothing.
 //! - `Up` and `Down`: [`Stack::set_down`], and `net0`'s line is marked `down` or not
@@ -58,8 +60,15 @@ pub fn apply(
             return Ok(Some(text));
         }
         Setting::Dhcp => match stack.net0_conf() {
-            IfaceConf::Dhcp { .. } => return Ok(None),
-            IfaceConf::Static(_) => IfaceConf::Dhcp { fallback: None },
+            IfaceConf::Dhcp { dns, .. } if dns.is_empty() => return Ok(None),
+            IfaceConf::Dhcp { fallback, .. } => IfaceConf::Dhcp {
+                dns: Vec::new(),
+                fallback: fallback.clone(),
+            },
+            IfaceConf::Static(_) => IfaceConf::Dhcp {
+                dns: Vec::new(),
+                fallback: None,
+            },
         },
         Setting::Static {
             addr,

@@ -1,6 +1,6 @@
 //! System calls on handles of any kind, and waits on the objects they name.
 
-use sumi_abi::{Error, Handle, HandleInfo, rights};
+use sumi_abi::{Error, HANDLE_KIND_JOB, Handle, HandleInfo, rights};
 
 use super::{handle_arg, lookup};
 use crate::object::handle::HandleTable;
@@ -58,7 +58,9 @@ pub(super) fn wait_one(h: u64, signals: u64, deadline_ns: u64) -> Result<u64, Er
 /// `handle_info(h, out)`: writes what the handle `h` is ([`HandleInfo`]: the kind of object,
 /// this handle's rights, the object's id and, for one end of a pair, the other end's id) to
 /// `out`. Returns 0. Any kind of handle, and needs no right: it reveals only what the handle
-/// itself is (invariant H9).
+/// itself is (invariant H9). A job's id is told only when `h` holds `READ`, as `job_info`
+/// asks (ruling R9, phase 11 M3); without it the id reads 0, and kind, rights and peer are as
+/// for any handle.
 ///
 /// Order of checks: `h` (`BadHandle`); `out` (`Fault` if it is not writable user memory;
 /// `NoMemory` if it lies in a page that is filled when touched and the job has no room for
@@ -69,6 +71,11 @@ pub(super) fn handle_info(h: u64, out: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let (object, have) = process.handles.lock().get(h, 0)?;
     let (kind, id, peer) = object.describe();
+    let id = if kind == HANDLE_KIND_JOB && have & rights::READ == 0 {
+        0
+    } else {
+        id
+    };
     // With no lock held: another thread may have closed `h` meanwhile, making this the last
     // reference.
     drop(object);

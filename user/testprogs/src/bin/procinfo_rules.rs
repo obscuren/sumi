@@ -18,6 +18,9 @@
 //!   least 100 ms, and the time stays once the thread has ended ([`cpu`], from 300).
 //! - `cmdline`, with `job` and `elf`: what `spawn` refuses of a command line, and that one is
 //!   charged to the child's job ([`cmdline`], from 400).
+//! - `jobid`, with `job` (with `JOB_RIGHTS`) and `elf`: `handle_info` tells a job's id only
+//!   through a handle with `READ` (ruling R9, invariant H9); it logs
+//!   `procinfo_rules: job id N` for the test to check ([`jobid`], from 500).
 //!
 //! Every part kills and waits for the children it started, and closes the jobs it made, before
 //! it says `procinfo_rules: <part> held` and exits.
@@ -71,6 +74,8 @@ fn main() -> i64 {
         ("cpu", job.map_or(Err(998), cpu))
     } else if boot.take("cmdline").is_some() {
         ("cmdline", with(job, elf, cmdline))
+    } else if boot.take("jobid").is_some() {
+        ("jobid", with(job, elf, |job, _| jobid(log, job)))
     } else {
         return 999;
     };
@@ -439,5 +444,52 @@ fn cmdline(job: Handle, elf: Handle) -> Result<(), i64> {
         check!(415, end(h));
     }
     close(&[with, without]);
+    Ok(())
+}
+
+/// `handle_info` tells a job's id only through a handle with `READ` (ruling R9, invariant
+/// H9): a duplicate narrowed to `TRANSFER`, to no rights, or to every right of `JOB_RIGHTS`
+/// but `READ` reads id 0, with kind job, its own rights and no peer; a duplicate with `READ`
+/// alone reads the job's id, as the full handle does. A job made through the handle is
+/// told the same way (from 500).
+fn jobid(log: Handle, job: Handle) -> Result<(), i64> {
+    let full = handle_info(job).map_err(|_| 500)?;
+    check!(
+        501,
+        (full.kind, full.rights, full.peer) == (HANDLE_KIND_JOB, JOB_RIGHTS, 0) && full.id != 0
+    );
+    let _ = debug_format(log, format_args!("procinfo_rules: job id {}", full.id));
+    let not_read = JOB_RIGHTS & !rights::READ;
+    let transfer = handle_duplicate(job, rights::TRANSFER).map_err(|_| 502)?;
+    let nothing = handle_duplicate(job, 0).map_err(|_| 503)?;
+    let all_but_read = handle_duplicate(job, not_read).map_err(|_| 504)?;
+    let read = handle_duplicate(job, rights::READ).map_err(|_| 505)?;
+    let hidden = |h: Handle, have: u32| {
+        handle_info(h)
+            .is_ok_and(|i| (i.kind, i.rights, i.id, i.peer) == (HANDLE_KIND_JOB, have, 0, 0))
+    };
+    check!(506, hidden(transfer, rights::TRANSFER));
+    check!(507, hidden(nothing, 0));
+    check!(508, hidden(all_but_read, not_read));
+    check!(
+        509,
+        handle_info(read).is_ok_and(
+            |i| (i.kind, i.rights, i.id, i.peer) == (HANDLE_KIND_JOB, rights::READ, full.id, 0)
+        )
+    );
+    close(&[transfer, nothing, all_but_read, read]);
+    // A child job: its own id with `READ`, 0 through a duplicate without it.
+    let child = sub_job(job, 510)?;
+    let shown = handle_info(child).map_err(|_| 511)?;
+    check!(
+        512,
+        shown.kind == HANDLE_KIND_JOB
+            && shown.rights & rights::READ != 0
+            && shown.id != 0
+            && shown.id != full.id
+    );
+    let narrowed = handle_duplicate(child, rights::TRANSFER).map_err(|_| 513)?;
+    check!(514, hidden(narrowed, rights::TRANSFER));
+    close(&[narrowed, child]);
     Ok(())
 }

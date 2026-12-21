@@ -50,7 +50,8 @@ names where it belongs. Spec:
   With ruling R2 (milestone 4) only `net save` writes the file.
 - Remembered `privd` approvals are keyed by action, so `remember=5m` on `net.listen` covers
   any port for those 5 minutes, not just the one approved. Ruled 21 December 2026 (R4): per
-  target, milestone 3.
+  target, milestone 3. Settled (milestone 3 Task 6): `devices.restart`, `net.listen` and
+  `net.configure` are remembered per target.
 
 ## For the first guest run (after the rebase onto main, 20 December 2026)
 
@@ -104,7 +105,7 @@ named; R1 and R2 are recorded in the sections above):
 - **Answering pings (R3, milestone 4).** smoltcp is built without `auto-icmp-echo-reply`, so
   `netd` answers no echo request, not even on 127.0.0.1 (NET8). Ruled: answer unless
   `answer_ping = no` in `/etc/net.conf`, default yes.
-- **Remembered approvals name no target (R4, milestone 3).** `remember=5m` on
+- **Settled (milestone 3 Task 6): remembered approvals name their target (R4).** `remember=5m` on
   `net.listen tcp:8080` grants any protocol and port without a box for 5 minutes, as
   `devices.restart` does for any driver. Ruled: a remembered approval covers only its exact
   target, for both actions.
@@ -129,8 +130,6 @@ named; R1 and R2 are recorded in the sections above):
   Ruled: the counter stays as documented; a job's id is told only with `READ`.
 
 **Left for later, with the reason:**
-- Ephemeral ports run in order from one random start; RFC 6056 prefers per-connection
-  randomness. Hardening for later; nothing depends on it.
 - `sweep_accepts` makes three system calls per pending accept per round; bounded by the
   backlog (at most 32), so only a cost.
 - The `/etc/net.conf` save runs synchronously in `netd`'s loop; only an administrator
@@ -153,7 +152,8 @@ named; R1 and R2 are recorded in the sections above):
 - `net::MAX_IFACES` is 4 in the status reply; 16 would cost nothing. Raise it, a wire change,
   before a second card.
 - `privd`'s `net.listen` parser reads `tcp:022` as port 22, where `sumi-config` now refuses
-  a leading zero. Harmless (the same port); align it at the next `privd` change.
+  a leading zero. Harmless (the same port); align it at the next `privd` change. Settled (milestone 3 Task 6): `privd` refuses a leading zero too
+  (`net_listen_refuses_leading_zeros`).
 - `netcheck` still runs in every boot of the login image (see above). Cleaner would be a
   login-boot-only image variant or a boot switch with exit 0 for "not asked"; it needs an
   image or configuration change.
@@ -168,6 +168,15 @@ named; R1 and R2 are recorded in the sections above):
 - `consoles_fit_the_memory` checks `services.conf` against `ROOT_FRAMES` (107 000), while the
   x86 normal boot has 106 671 frames (V5). Check the normal boot against its own measured
   number.
+
+## Settled in milestone 3
+
+- **Random ephemeral ports** (Task 1; milestone 3 plan, decision 3). Ephemeral ports ran in
+  order from one random start, where RFC 6056 prefers per-connection randomness, and NET9
+  asks for a random source port per DNS query. `ports::Ephemeral::next` now draws each port
+  at random in 49152–65535 (RFC 6056's simple random selection, a xorshift64* seeded once
+  from `random_get`), probing upward past ports in use; `ephemeral_ports_are_not_sequential`
+  pins it.
 
 ## Minor review findings
 

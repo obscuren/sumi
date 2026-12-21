@@ -1085,21 +1085,23 @@ pub const SYS_STREAM_INFO: u64 = 81;
 /// id ([`HandleInfo`]). Returns 0. Works for a handle of any kind, and needs no right: it
 /// reveals nothing but what the handle itself is (an id is no secret: the kernel stamps a
 /// sender's app id, a job id, on every message), so an end narrowed to no rights can still be
-/// asked. The id of a job made without [`JOB_NEW_APP`], which no message carries, becomes
-/// readable too: harmless, a counter that tells at most how many jobs the system made first.
+/// asked. A job's id is told only when the handle holds [`rights::READ`], as [`SYS_JOB_INFO`]
+/// asks (phase 11 M3, ruling R9): through a job handle without it the id reads 0, and kind,
+/// rights and peer are as for any handle, so a job handle narrowed for handing on does not
+/// tell even the id of a job made without [`JOB_NEW_APP`], which no message carries.
 ///
 /// The ids are never reused for the kernel's life. A channel end and a stream end each have
 /// an id of their own, from one counter, given when the pair is created; an end's `peer` is the
 /// other end's id, recorded then, so it stays the same once the other end has closed. A job's
-/// id is its job id (the app id of the app it started, if it was made with [`JOB_NEW_APP`]);
-/// a process's is its pid. Every other kind has no id (0), and only the ends of a pair have a
+/// id is its job id (the app id of the app it started, if it was made with [`JOB_NEW_APP`]),
+/// with `READ` only; a process's is its pid. Every other kind has no id (0), and only the ends of a pair have a
 /// `peer` (else 0). Ids are unique within a kind (and channel and stream ends share theirs),
 /// not across kinds: compare the kind too.
 ///
 /// What it is for: a server can tell that a handle it was handed is the other end of a
 /// channel it serves (that handle's `id` equals the `peer` of its own end), and a supervisor
 /// can learn a job's id, and so the app id the kernel will stamp on its processes' messages,
-/// from the job handle before anything runs in it.
+/// from the job handle (with `READ`) before anything runs in it.
 ///
 /// Errors, in order: `BadHandle`; `Fault` if `out` is not writable user memory; `NoMemory` if
 /// `out` lies in a page of a fill-on-touch object ([`SYS_VMO_CREATE_ON_TOUCH`]) that is not
@@ -1384,7 +1386,8 @@ pub const HANDLE_KIND_DMA: u32 = 7;
 pub const HANDLE_KIND_MEMORY: u32 = 8;
 /// [`HandleInfo::kind`] of a quota (no id).
 pub const HANDLE_KIND_QUOTA: u32 = 9;
-/// [`HandleInfo::kind`] of a job: its id is the job's id (the root's is 1).
+/// [`HandleInfo::kind`] of a job: its id is the job's id (the root's is 1), told only through
+/// a handle with [`rights::READ`] (else 0).
 pub const HANDLE_KIND_JOB: u32 = 10;
 /// [`HandleInfo::kind`] of a process: its id is the pid.
 pub const HANDLE_KIND_PROCESS: u32 = 11;
@@ -1421,7 +1424,8 @@ pub struct HandleInfo {
     /// This handle's rights.
     pub rights: u32,
     /// The object's id, never reused for the kernel's life: a channel or stream end's own id,
-    /// a job's id, a process's pid; 0 for a kind with no id.
+    /// a job's id (0 through a job handle without [`rights::READ`]), a process's pid; 0 for a
+    /// kind with no id.
     pub id: u64,
     /// For a channel or stream end, the other end's id (fixed when the pair was created,
     /// whether or not that end is still open); else 0.

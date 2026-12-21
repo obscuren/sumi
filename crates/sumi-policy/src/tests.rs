@@ -256,18 +256,18 @@ fn remember_per_session() {
     let p = resolved(SHIPPED);
     let rule = p.decide("devices.restart", 1000, &[10]).unwrap();
     let mut r = Remember::default();
-    assert!(!r.covers(1, "devices.restart", 0));
-    r.grant(1, "devices.restart", 10 * SECOND, &rule);
-    assert!(r.covers(1, "devices.restart", 11 * SECOND));
-    assert!(!r.covers(2, "devices.restart", 11 * SECOND));
-    assert!(!r.covers(1, "run-as-root", 11 * SECOND));
+    assert!(!r.covers(1, "devices.restart", None, 0));
+    r.grant(1, "devices.restart", None, 10 * SECOND, &rule);
+    assert!(r.covers(1, "devices.restart", None, 11 * SECOND));
+    assert!(!r.covers(2, "devices.restart", None, 11 * SECOND));
+    assert!(!r.covers(1, "run-as-root", None, 11 * SECOND));
     // `remember=0` remembers nothing.
     let never = p.decide("accounts.change", 1000, &[10]).unwrap();
-    r.grant(3, "accounts.change", 0, &never);
-    assert!(!r.covers(3, "accounts.change", 0));
+    r.grant(3, "accounts.change", None, 0, &never);
+    assert!(!r.covers(3, "accounts.change", None, 0));
     // A session that ends forgets.
     r.forget(1);
-    assert!(!r.covers(1, "devices.restart", 11 * SECOND));
+    assert!(!r.covers(1, "devices.restart", None, 11 * SECOND));
 }
 
 /// `remember=5m` runs out 5 minutes after the grant, and a grant again renews it.
@@ -279,14 +279,14 @@ fn remember_expires() {
         line: 1,
     };
     let mut r = Remember::default();
-    r.grant(1, "run-as-root", MINUTE, &rule);
-    assert!(r.covers(1, "run-as-root", 6 * MINUTE - 1));
-    assert!(!r.covers(1, "run-as-root", 6 * MINUTE));
-    r.grant(1, "run-as-root", 7 * MINUTE, &rule);
-    assert!(r.covers(1, "run-as-root", 11 * MINUTE));
+    r.grant(1, "run-as-root", None, MINUTE, &rule);
+    assert!(r.covers(1, "run-as-root", None, 6 * MINUTE - 1));
+    assert!(!r.covers(1, "run-as-root", None, 6 * MINUTE));
+    r.grant(1, "run-as-root", None, 7 * MINUTE, &rule);
+    assert!(r.covers(1, "run-as-root", None, 11 * MINUTE));
     // A clock near its end: no overflow.
-    r.grant(1, "run-as-root", u64::MAX - 1, &rule);
-    assert!(r.covers(1, "run-as-root", u64::MAX - 1));
+    r.grant(1, "run-as-root", None, u64::MAX - 1, &rule);
+    assert!(r.covers(1, "run-as-root", None, u64::MAX - 1));
 }
 
 /// It holds at most `Remember::<u32>::MAX` grants: the oldest give way (and expired ones go first).
@@ -299,11 +299,11 @@ fn remember_is_bounded() {
     };
     let mut r = Remember::default();
     for s in 0..(Remember::<u32>::MAX as u32 + 10) {
-        r.grant(s + 1, "x", u64::from(s), &rule);
+        r.grant(s + 1, "x", None, u64::from(s), &rule);
     }
     assert_eq!(r.len(), Remember::<u32>::MAX);
-    assert!(!r.covers(1, "x", 100), "the oldest gave way");
-    assert!(r.covers(Remember::<u32>::MAX as u32 + 10, "x", 100));
+    assert!(!r.covers(1, "x", None, 100), "the oldest gave way");
+    assert!(r.covers(Remember::<u32>::MAX as u32 + 10, "x", None, 100));
 }
 
 /// Final review I2: a name not found at start is looked up again later: `resolve` asks only
@@ -347,8 +347,40 @@ fn remember_by_app_and_user() {
     let p = resolved(SHIPPED);
     let rule = p.decide("run-as-root", 1000, &[10]).unwrap();
     let mut r = Remember::default();
-    r.grant((24_u64, 1000_u32), "run-as-root", 0, &rule);
-    assert!(r.covers((24, 1000), "run-as-root", SECOND));
-    assert!(!r.covers((24, 1001), "run-as-root", SECOND));
-    assert!(!r.covers((31, 1000), "run-as-root", SECOND));
+    r.grant((24_u64, 1000_u32), "run-as-root", None, 0, &rule);
+    assert!(r.covers((24, 1000), "run-as-root", None, SECOND));
+    assert!(!r.covers((24, 1001), "run-as-root", None, SECOND));
+    assert!(!r.covers((31, 1000), "run-as-root", None, SECOND));
+}
+
+/// Phase 11 R4: with a target, a remembered grant covers only that action and target; with
+/// none, the action alone (`run-as-root`, `processes.list`).
+#[test]
+fn remembered_approval_covers_only_its_target() {
+    let p = resolved(SHIPPED);
+    let rule = p.decide("devices.restart", 1000, &[10]).unwrap();
+    let mut r = Remember::default();
+    for (action, granted, other) in [
+        ("devices.restart", "i8042", "rtc"),
+        ("net.listen", "tcp:8080", "tcp:8081"),
+        ("net.configure", "net0", "net1"),
+    ] {
+        r.grant(1, action, Some(granted), SECOND, &rule);
+        assert!(r.covers(1, action, Some(granted), 2 * SECOND), "{action}");
+        assert!(!r.covers(1, action, Some(other), 2 * SECOND), "{action}");
+        assert!(!r.covers(1, action, None, 2 * SECOND), "{action}");
+        assert!(!r.covers(2, action, Some(granted), 2 * SECOND), "{action}");
+    }
+    // The same port on another protocol is another target; another action is another grant.
+    assert!(!r.covers(1, "net.listen", Some("udp:8080"), 2 * SECOND));
+    assert!(!r.covers(1, "net.configure", Some("tcp:8080"), 2 * SECOND));
+    // A grant of one target does not replace another's: both stay covered.
+    r.grant(1, "net.listen", Some("tcp:8081"), SECOND, &rule);
+    assert!(r.covers(1, "net.listen", Some("tcp:8080"), 2 * SECOND));
+    assert!(r.covers(1, "net.listen", Some("tcp:8081"), 2 * SECOND));
+    // No target: by action alone, as before.
+    r.grant(1, "run-as-root", None, SECOND, &rule);
+    assert!(r.covers(1, "run-as-root", None, 2 * SECOND));
+    r.grant(1, "processes.list", None, SECOND, &rule);
+    assert!(r.covers(1, "processes.list", None, 2 * SECOND));
 }

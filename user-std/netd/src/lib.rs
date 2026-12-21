@@ -3,7 +3,7 @@
 //!
 //! - [`conf`]: `/etc/net.conf`, how each interface gets its address.
 //! - [`limits`]: the per-app share of sockets and buffer memory (NET6).
-//! - [`ports`]: ephemeral ports, 49152–65535 from a random start.
+//! - [`ports`]: ephemeral ports, 49152–65535, each drawn at random.
 //! - [`peers`]: the addresses a UDP socket without a listen grant takes datagrams from (NET4).
 //! - [`access`]: who may bind where (NET4, NET5): loopback is free, the outside needs a grant.
 //! - [`conns`]: who may do what by the connection a request arrives on (NET5): a plain

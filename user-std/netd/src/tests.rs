@@ -29,7 +29,13 @@ fn no_memory() -> Status {
 fn conf_parses_the_three_forms_and_refuses_the_rest() {
     // No file: `net0 = dhcp`.
     let none = parse("").expect("empty parses");
-    assert_eq!(none.get("net0"), Some(&IfaceConf::Dhcp { fallback: None }));
+    assert_eq!(
+        none.get("net0"),
+        Some(&IfaceConf::Dhcp {
+            dns: vec![],
+            fallback: None,
+        })
+    );
 
     let conf = parse(
         "# comment line\n\
@@ -48,10 +54,17 @@ fn conf_parses_the_three_forms_and_refuses_the_rest() {
             dns: vec![[10, 0, 2, 3], [1, 1, 1, 1]],
         }))
     );
-    assert_eq!(conf.get("net1"), Some(&IfaceConf::Dhcp { fallback: None }));
+    assert_eq!(
+        conf.get("net1"),
+        Some(&IfaceConf::Dhcp {
+            dns: vec![],
+            fallback: None,
+        })
+    );
     assert_eq!(
         conf.get("net2"),
         Some(&IfaceConf::Dhcp {
+            dns: vec![],
             fallback: Some(Static {
                 addr: [192, 168, 1, 9],
                 prefix: 16,
@@ -62,7 +75,13 @@ fn conf_parses_the_three_forms_and_refuses_the_rest() {
     );
     // A file that names only net1 leaves net0 on DHCP.
     let only1 = parse("net1 = static 10.1.1.1/8\n").expect("parses");
-    assert_eq!(only1.get("net0"), Some(&IfaceConf::Dhcp { fallback: None }));
+    assert_eq!(
+        only1.get("net0"),
+        Some(&IfaceConf::Dhcp {
+            dns: vec![],
+            fallback: None,
+        })
+    );
 
     // Each bad line is refused with its line number.
     for (text, line) in [
@@ -124,7 +143,13 @@ fn conf_text_round_trips_and_saves() {
     assert_eq!(parse(&written).expect("its own text parses"), conf);
     assert!(written.starts_with('#'));
     let mut changed = conf.clone();
-    changed.set("net0", IfaceConf::Dhcp { fallback: None });
+    changed.set(
+        "net0",
+        IfaceConf::Dhcp {
+            dns: vec![],
+            fallback: None,
+        },
+    );
     assert_eq!(parse(&changed.text()).unwrap(), changed);
     assert_ne!(changed, conf);
     // An interface marked down reads back down, its setting kept; one not marked is up.
@@ -152,7 +177,13 @@ fn conf_text_round_trips_and_saves() {
     marked.set_down("net0", true);
     assert!(marked.is_down("net0"));
     assert_eq!(marked.text().lines().nth(1), Some("net0 = down dhcp"));
-    marked.set("net0", IfaceConf::Dhcp { fallback: None });
+    marked.set(
+        "net0",
+        IfaceConf::Dhcp {
+            dns: vec![],
+            fallback: None,
+        },
+    );
     assert!(marked.is_down("net0"));
     marked.set_down("net0", false);
     assert!(!marked.is_down("net0"));
@@ -177,6 +208,72 @@ fn conf_text_round_trips_and_saves() {
     assert!(!dir.join("blocked.conf.new").exists());
     assert!(blocked.join("inside").is_dir());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Milestone 3 Task 5: `dhcp dns D …` takes the address from DHCP and the DNS servers from
+/// the line (one to three, the DNS rule); it may follow `down` and come before
+/// `fallback static …`, and reads back as written.
+#[test]
+fn dhcp_with_dns_servers_parses_and_round_trips() {
+    let conf = parse(
+        "net0 = dhcp dns 127.0.0.1
+         net1 = down dhcp dns 10.0.2.3 1.1.1.1 8.8.8.8
+         net2 = dhcp dns 9.9.9.9 fallback static 192.168.1.9/16 gateway 192.168.1.1 dns 192.168.1.1
+",
+    )
+    .expect("parses");
+    assert_eq!(
+        conf.get("net0"),
+        Some(&IfaceConf::Dhcp {
+            dns: vec![[127, 0, 0, 1]],
+            fallback: None,
+        })
+    );
+    assert!(!conf.is_down("net0"));
+    assert_eq!(
+        conf.get("net1"),
+        Some(&IfaceConf::Dhcp {
+            dns: vec![[10, 0, 2, 3], [1, 1, 1, 1], [8, 8, 8, 8]],
+            fallback: None,
+        })
+    );
+    assert!(conf.is_down("net1"));
+    assert_eq!(
+        conf.get("net2"),
+        Some(&IfaceConf::Dhcp {
+            dns: vec![[9, 9, 9, 9]],
+            fallback: Some(Static {
+                addr: [192, 168, 1, 9],
+                prefix: 16,
+                gateway: Some([192, 168, 1, 1]),
+                dns: vec![[192, 168, 1, 1]],
+            }),
+        })
+    );
+    let written = conf.text();
+    assert!(written.contains("net0 = dhcp dns 127.0.0.1\n"), "{written}");
+    assert!(written.contains("net1 = down dhcp dns 10.0.2.3 1.1.1.1 8.8.8.8\n"));
+    assert!(written.contains(
+        "net2 = dhcp dns 9.9.9.9 fallback static 192.168.1.9/16 gateway 192.168.1.1 dns \
+         192.168.1.1\n"
+    ));
+    assert_eq!(parse(&written).expect("its own text parses"), conf);
+
+    for text in [
+        "net0 = dhcp dns\n",
+        "net0 = dhcp dns fallback static 10.0.0.2/8\n",
+        "net0 = dhcp dns 1.1.1.1 2.2.2.2 3.3.3.3 4.4.4.4\n",
+        "net0 = dhcp dns 0.0.0.0\n",
+        "net0 = dhcp dns 224.0.0.251\n",
+        "net0 = dhcp dns 1.1.1.1 dns 2.2.2.2\n",
+        "net0 = dhcp dns 1.1.1.1 fallback\n",
+        "net0 = dhcp dns 1.1.1.1 extra\n",
+        "net0 = dhcp fallback static 10.0.0.2/8 dns 1.1.1.1 dhcp dns 2.2.2.2\n",
+        "net0 = dhcp dns 1.1.1.1 down\n",
+    ] {
+        let e = parse(text).expect_err(text);
+        assert_eq!(e.line, 1, "{text:?}: {e:?}");
+    }
 }
 
 #[test]
@@ -235,25 +332,56 @@ fn per_app_limits_hold() {
 fn ephemeral_ports_skip_used_and_wrap() {
     assert_eq!((EPHEMERAL_FIRST, EPHEMERAL_LAST), (49152, 65535));
     let range = usize::from(EPHEMERAL_LAST - EPHEMERAL_FIRST) + 1;
-    // The seed picks the start.
-    let mut e = Ephemeral::new(u64::from(EPHEMERAL_LAST - EPHEMERAL_FIRST - 1));
-    assert_eq!(e.next(|_| false), Some(65534));
-    assert_eq!(e.next(|_| false), Some(65535));
-    // It wraps to the first port.
-    assert_eq!(e.next(|_| false), Some(49152));
-    // Ports in use are skipped.
-    assert_eq!(e.next(|p| p == 49153 || p == 49154), Some(49155));
-    // Every port in range, never one outside it.
+    // A draw probes upward past ports in use and wraps after the last: with one port free,
+    // every draw finds it, wherever it lands.
     let mut e = Ephemeral::new(12345);
+    for free in [EPHEMERAL_FIRST, EPHEMERAL_FIRST + 1, 60000, EPHEMERAL_LAST] {
+        for _ in 0..20 {
+            assert_eq!(e.next(|p| p != free), Some(free));
+        }
+    }
+    // Ports in use are never handed out.
+    for _ in 0..1000 {
+        let p = e.next(|p| p % 2 == 0).unwrap();
+        assert_eq!(p % 2, 1);
+    }
+    // Every port in range, never one outside it.
     for _ in 0..range * 2 {
         let p = e.next(|_| false).unwrap();
         assert!((EPHEMERAL_FIRST..=EPHEMERAL_LAST).contains(&p));
     }
     // All in use: none.
     assert_eq!(e.next(|_| true), None);
-    // A huge seed still lands in range.
-    let mut e = Ephemeral::new(u64::MAX);
-    assert!((EPHEMERAL_FIRST..=EPHEMERAL_LAST).contains(&e.next(|_| false).unwrap()));
+    // A huge seed, or a zero one, still lands in range and still draws.
+    for seed in [u64::MAX, 0] {
+        let mut e = Ephemeral::new(seed);
+        let a = e.next(|_| false).unwrap();
+        let b = e.next(|_| false).unwrap();
+        assert!((EPHEMERAL_FIRST..=EPHEMERAL_LAST).contains(&a));
+        assert!((EPHEMERAL_FIRST..=EPHEMERAL_LAST).contains(&b));
+    }
+}
+
+#[test]
+fn ephemeral_ports_are_not_sequential() {
+    // NET9 (milestone 3 plan, decision 3): each port is drawn at random (RFC 6056's simple
+    // random selection), so the next port cannot be guessed from the last.
+    for seed in [1, 12345, u64::MAX] {
+        let mut e = Ephemeral::new(seed);
+        let mut last = e.next(|_| false).unwrap();
+        let mut sequential = 0;
+        for _ in 0..100 {
+            let p = e.next(|_| false).unwrap();
+            if p == last.wrapping_add(1) || (last == EPHEMERAL_LAST && p == EPHEMERAL_FIRST) {
+                sequential += 1;
+            }
+            last = p;
+        }
+        assert!(
+            sequential < 5,
+            "seed {seed}: {sequential} of 100 draws were sequential"
+        );
+    }
 }
 
 #[test]

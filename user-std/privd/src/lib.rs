@@ -215,9 +215,11 @@ impl Wanted {
                     "udp" => Proto::Udp,
                     _ => return Err(BAD_MESSAGE),
                 };
-                // Decimal digits only (no sign, no space), 1 to 65535.
+                // Decimal digits only (no sign, no space, no leading zero, as `sumi-config`),
+                // 1 to 65535.
                 let port = (!port.is_empty()
                     && port.len() <= 5
+                    && !port.starts_with('0')
                     && port.bytes().all(|b| b.is_ascii_digit()))
                 .then(|| port.parse::<u16>().ok())
                 .flatten()
@@ -523,7 +525,12 @@ impl Privilege {
         }
         if !kura
             && session.is_some_and(|s| s.console != sumi_proto::sessions::GRAPHICAL)
-            && self.remember.covers((who.app, who.uid), action, now_ns)
+            && self.remember.covers(
+                (who.app, who.uid),
+                action,
+                remember_target(wanted).as_deref(),
+                now_ns,
+            )
         {
             return Decision::Remembered(rule);
         }
@@ -556,11 +563,10 @@ impl Privilege {
     /// `wanted` was granted to `who` under `rule` at `now_ns`: remembered for that user in
     /// that session (its app), if it is in one.
     ///
-    /// What is remembered is the action alone, not its target: while a `net.listen tcp:8080`
-    /// is remembered, `net.listen` for any other protocol and port (and `net.configure` for
-    /// any interface once that is remembered) is granted to the session without a box, as
-    /// `devices.restart` is for any driver. Whether a remembered grant should name its target
-    /// is the owner's call.
+    /// What is remembered is the action and, for `devices.restart`, `net.listen` and
+    /// `net.configure`, its target ([`remember_target`], ruling R4): `net.listen tcp:8080`
+    /// does not cover `tcp:8081` or `udp:8080`, nor `devices.restart i8042` cover `rtc`. Every
+    /// other action is remembered by the action alone.
     pub fn granted(
         &mut self,
         who: &Who,
@@ -571,10 +577,26 @@ impl Privilege {
     ) {
         // Desktop administrative requests always require one trusted action.
         if session.is_some_and(|s| s.console != sumi_proto::sessions::GRAPHICAL) {
-            self.remember
-                .grant((who.app, who.uid), wanted.action(), now_ns, rule);
+            self.remember.grant(
+                (who.app, who.uid),
+                wanted.action(),
+                remember_target(wanted).as_deref(),
+                now_ns,
+                rule,
+            );
         }
     }
+}
+
+/// The target a remembered approval of `wanted` names (ruling R4): the driver, the protocol
+/// and port, the interface; `None` for every other action, which is remembered by the action
+/// alone (`run-as-root`, `processes.list`).
+fn remember_target(wanted: &Wanted) -> Option<String> {
+    matches!(
+        wanted,
+        Wanted::Restart(_) | Wanted::NetListen { .. } | Wanted::NetConfigure { .. }
+    )
+    .then(|| wanted.target().into_owned())
 }
 
 /// How long a refused Shut down… before login waits before it is answered (phase 9.11 K1c,

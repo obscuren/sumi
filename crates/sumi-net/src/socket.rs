@@ -538,7 +538,10 @@ impl<K: Kernel> TcpListener<K> {
 
     /// Accepts the next connection, waiting until `deadline_ns`: the new socket's objects are
     /// created here and handed to `netd`. If the wait runs out, `netd` still holds the request;
-    /// the client's ends are closed, so `netd` finds them gone and drops it.
+    /// the client's ends are closed, so `netd` finds them gone and drops it. Once `netd` is
+    /// gone (before the request or while it waits) it is [`NetError::Reset`], and stays so: a
+    /// restarted `netd` knows neither this listener nor the grant that allowed it, so a
+    /// service exits and is started again with fresh grants (ruling R6, [`crate::grant_gone`]).
     pub fn accept(&mut self, deadline_ns: u64) -> Result<(TcpStream<K>, (Ipv4, u16)), NetError> {
         let k = self.control.k.clone();
         let (client, server) = k.channel_create().map_err(NetError::from_error)?;
@@ -627,7 +630,8 @@ impl<K: Kernel> UdpSocket<K> {
     }
 
     /// The next datagram, waiting until `deadline_ns`. An `Error` event (e.g. `Unreachable`)
-    /// is returned once no datagram is waiting.
+    /// is returned once no datagram is waiting. With a deadline already past (0 included) it
+    /// never blocks: a datagram or event already queued, else [`NetError::Deadline`].
     pub fn recv_from(&mut self, deadline_ns: u64) -> Result<Datagram, NetError> {
         loop {
             while let Some(inbound) = self.control.inbox.pop() {
@@ -640,6 +644,17 @@ impl<K: Kernel> UdpSocket<K> {
             }
             self.control.pump(deadline_ns)?;
         }
+    }
+
+    /// The socket's control channel, for a caller's port loop to wait on (`SIG_READABLE`,
+    /// `SIG_PEER_CLOSED`); never to read, close or send on: only the socket's own calls read
+    /// it, so a message is never taken from under them. A request made on the socket
+    /// (`send_to`, `connect`, ...) may read a datagram into the socket's inbox while it waits
+    /// for its reply, leaving no new signal behind, so a port loop calls
+    /// [`recv_from`](Self::recv_from) with a past deadline after every request it makes on the
+    /// socket, as well as when the channel is readable.
+    pub fn handle(&self) -> Handle {
+        self.control.ch
     }
 
     /// Narrows the socket to the one peer `addr:port`.

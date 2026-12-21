@@ -19,7 +19,7 @@ use sumi_proto::net::{
     self, Accepted, Bind, Connect, Connected, ErrKind, Iface, Kind, Listen, LocalAddrReply,
     Received, SendTo, Socket, StatusReply,
 };
-use sumi_proto::{BUSY, NOT_FOUND, OK, Status, from_error, kind};
+use sumi_proto::{BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, dns, from_error, kind};
 
 use crate::{
     INBOX_BYTES, INBOX_MAX, Kernel, Message, Net, NetError, TcpListener, TcpStream, UdpSocket,
@@ -85,6 +85,10 @@ struct World {
     ends: Vec<(Handle, Handle)>,
     /// A channel end whose reads fail with this error (a failure other than `netd` gone).
     read_error: BTreeMap<u64, Error>,
+    /// The clock (`clock_ns`): stands still unless a test moves it.
+    now: u64,
+    /// Every wait the client made: the handle and the deadline it gave.
+    waits: Vec<(Handle, u64)>,
 }
 
 impl World {
@@ -313,8 +317,9 @@ impl Kernel for Fake {
         self.with(|w| w.stream_write(h, bytes))
     }
 
-    fn wait_one(&self, h: Handle, signals: u32, _deadline_ns: u64) -> Result<u32, Error> {
+    fn wait_one(&self, h: Handle, signals: u32, deadline_ns: u64) -> Result<u32, Error> {
         self.with(|w| {
+            w.waits.push((h, deadline_ns));
             let e = w.end(h)?;
             let peer = w.peer_open(e);
             let mut asserted = if peer { 0 } else { SIG_PEER_CLOSED };
@@ -337,6 +342,10 @@ impl Kernel for Fake {
                 Err(Error::TimedOut)
             }
         })
+    }
+
+    fn clock_ns(&self) -> u64 {
+        self.with(|w| w.now)
     }
 
     /// The client closes `h`: a handle it does not hold (closed already, or sent) is a bug.
@@ -710,7 +719,9 @@ fn statuses_map_to_errors() {
         (from_error(Error::Invalid), NetError::Invalid),
         (sumi_proto::BAD_MESSAGE, NetError::Invalid),
         (from_error(Error::PeerClosed), NetError::Reset),
-        (NOT_FOUND, NetError::Other(NOT_FOUND)),
+        (NOT_FOUND, NetError::NotFound),
+        (UNAVAILABLE, NetError::Unreachable),
+        (sumi_proto::IO, NetError::Other(sumi_proto::IO)),
     ] {
         assert_eq!(NetError::from_status(status), err);
         let fake = Fake::new(
@@ -1165,6 +1176,7 @@ fn status_is_asked_and_decoded() {
         rx_frames: 1,
         tx_frames: 2,
         rx_dropped: 3,
+        driver_restarts: 0,
     };
     let reply = StatusReply {
         interfaces: vec![lo],
@@ -1209,4 +1221,238 @@ fn only_peer_closed_means_netd_gone() {
     });
     assert_eq!(udp.recv_from(FOREVER), Err(NetError::Reset));
     assert!(udp.state().netd_gone());
+}
+
+/// The client end of the control channel whose server end `netd` holds as `ctl`.
+fn client_of(w: &World, ctl: Handle) -> Handle {
+    let (obj, side) = ident(w, ctl);
+    w.handles
+        .iter()
+        .find(|(_, e)| e.obj == obj && e.side == side ^ 1)
+        .map(|(&n, _)| Handle(n))
+        .unwrap()
+}
+
+/// `recv_from` with a deadline already past takes a datagram or event already queued, else
+/// is `Deadline`, and never waits past the deadline it was given; `handle` is the control
+/// channel's client end.
+#[test]
+fn recv_from_past_deadline_polls() {
+    let fake = Fake::new(netd(None));
+    let net = fake.net();
+    let mut udp = UdpSocket::bind(&net, [0; 4], 0, &mut None, FOREVER).unwrap();
+    let ctl = fake.with(|w| {
+        let ctl = *w.controls.last().unwrap();
+        assert_eq!(udp.handle(), client_of(w, ctl));
+        w.waits.clear();
+        // A datagram arrives with no request made: it waits on the channel, not the inbox.
+        w.send_from(
+            ctl,
+            event(|b| {
+                Received {
+                    addr: PEER,
+                    port: 53,
+                    bytes: b"answer".to_vec(),
+                }
+                .encode(b)
+            }),
+        );
+        ctl
+    });
+    let got = udp.recv_from(0).unwrap();
+    assert_eq!(
+        (got.addr, got.port, &got.bytes[..]),
+        (PEER, 53, &b"answer"[..])
+    );
+    assert_eq!(udp.recv_from(0), Err(NetError::Deadline));
+    fake.with(|w| w.send_from(ctl, error_event(ErrKind::Unreachable)));
+    assert_eq!(udp.recv_from(0), Err(NetError::Unreachable));
+    fake.with(|w| {
+        assert!(!w.waits.is_empty());
+        assert!(
+            w.waits.iter().all(|&(_, d)| d == 0),
+            "every wait was given the past deadline: {:?}",
+            w.waits
+        );
+    });
+}
+
+/// A fake that serves the view: an `Open` of `/svc/dns` is answered `open_status`, and a
+/// `Resolve` on the new connection by `answer` (a status, with `Resolved` on `OK`).
+fn dns_fake(open_status: Status, answer: Status, resolved: Option<dns::Resolved>) -> Fake {
+    Fake::new(
+        move |w: &mut World, req: &Written| match req.header().ordinal {
+            sumi_proto::dir::OPEN => {
+                let open = Open::decode(&req.bytes).unwrap();
+                assert_eq!((open.path, open.flags), (dns::PATH, 0));
+                let server = req.handles[0];
+                w.controls.push(server);
+                w.send_from(
+                    server,
+                    event(|b| {
+                        OnOpen {
+                            status: open_status,
+                            kind: kind::SERVICE,
+                        }
+                        .encode(b)
+                    }),
+                );
+            }
+            dns::RESOLVE => match (&resolved, answer) {
+                (Some(r), OK) => body_reply(w, req, event(|b| r.encode(b))),
+                _ => status_reply(w, req, answer),
+            },
+            other => panic!("unexpected ordinal {other:#x}"),
+        },
+    )
+}
+
+/// `resolve` opens `/svc/dns`, asks once with the time left as `timeout_ms`, maps each status
+/// to its error (`TIMED_OUT`, `dnsd`'s verdict, is `TimedOut`, not `Deadline`), and closes the
+/// connection.
+#[test]
+fn resolve_maps_statuses() {
+    const TIMED_OUT: Status = from_error(Error::TimedOut);
+    const INVALID: Status = from_error(Error::Invalid);
+    let answer = dns::Resolved {
+        ttl_s: 60,
+        addrs: vec![[93, 184, 216, 34]],
+    };
+    let now = 7_000_000_000;
+    for (status, want) in [
+        (OK, Ok(answer.clone())),
+        (NOT_FOUND, Err(NetError::NotFound)),
+        (TIMED_OUT, Err(NetError::TimedOut)),
+        (UNAVAILABLE, Err(NetError::Unreachable)),
+        (BUSY, Err(NetError::Busy)),
+        (INVALID, Err(NetError::Invalid)),
+    ] {
+        let fake = dns_fake(OK, status, Some(answer.clone()));
+        fake.with(|w| w.now = now);
+        let (view, _ns) = fake.with(|w| w.new_channel());
+        let before = fake.with(|w| w.handles.len());
+        let got = crate::resolve(fake.clone(), view, "example.org", now + 5_000_000_000);
+        assert_eq!(got, want, "{status}");
+        fake.with(|w| {
+            let ask = w
+                .written
+                .iter()
+                .find(|m| m.header().ordinal == dns::RESOLVE)
+                .unwrap();
+            assert_eq!(
+                dns::Resolve::decode(&ask.bytes).unwrap(),
+                dns::Resolve {
+                    name: "example.org".into(),
+                    timeout_ms: 5_000
+                }
+            );
+            // The connection is closed: only the server's end of it is left.
+            let server = w.controls[0];
+            assert!(!w.peer_open(w.end(server).unwrap()));
+            assert_eq!(w.handles.len(), before + 1);
+        });
+    }
+
+    // The time left is capped at 30 s; with none left nothing is asked.
+    let fake = dns_fake(OK, NOT_FOUND, None);
+    fake.with(|w| w.now = now);
+    let (view, _ns) = fake.with(|w| w.new_channel());
+    assert_eq!(
+        crate::resolve(fake.clone(), view, "a", FOREVER),
+        Err(NetError::NotFound)
+    );
+    assert_eq!(
+        crate::resolve(fake.clone(), view, "a", now),
+        Err(NetError::Deadline)
+    );
+    fake.with(|w| {
+        let asks: Vec<_> = w
+            .written
+            .iter()
+            .filter(|m| m.header().ordinal == dns::RESOLVE)
+            .map(|m| dns::Resolve::decode(&m.bytes).unwrap().timeout_ms)
+            .collect();
+        assert_eq!(asks, vec![dns::TIMEOUT_MAX_MS]);
+    });
+    // Less than a millisecond left still asks for one, never 0 (which means 12 s).
+    let fake = dns_fake(OK, NOT_FOUND, None);
+    fake.with(|w| w.now = now);
+    let (view, _ns) = fake.with(|w| w.new_channel());
+    let _ = crate::resolve(fake.clone(), view, "a", now + 10);
+    fake.with(|w| {
+        let ask = w
+            .written
+            .iter()
+            .find(|m| m.header().ordinal == dns::RESOLVE)
+            .unwrap();
+        assert_eq!(dns::Resolve::decode(&ask.bytes).unwrap().timeout_ms, 1);
+    });
+
+    // No `/svc/dns` in the view, or a name too long to send, is refused without a request.
+    let fake = dns_fake(NOT_FOUND, OK, None);
+    let (view, _ns) = fake.with(|w| w.new_channel());
+    assert_eq!(
+        crate::resolve(fake.clone(), view, "a", FOREVER),
+        Err(NetError::Unreachable)
+    );
+    let long = "a".repeat(dns::NAME_MAX + 1);
+    assert_eq!(
+        crate::resolve(fake.clone(), view, &long, FOREVER),
+        Err(NetError::Invalid)
+    );
+    fake.with(|w| {
+        assert!(w.written.iter().all(|m| m.header().ordinal != dns::RESOLVE));
+    });
+}
+
+/// `grant_gone` is true once the grant's other end (`netd`'s) is closed, and polls: it never
+/// waits.
+#[test]
+fn grant_gone_after_peer_closed() {
+    let fake = Fake::new(netd(None));
+    let (grant, netd_end) = fake.with(|w| w.new_channel());
+    assert!(!crate::grant_gone(&fake, grant));
+    fake.with(|w| w.close(netd_end));
+    assert!(crate::grant_gone(&fake, grant));
+    fake.with(|w| {
+        assert!(w.waits.iter().all(|&(h, d)| h == grant && d == 0));
+        // The grant is still the caller's.
+        assert!(w.end(grant).is_ok());
+    });
+}
+
+/// Once `netd` is gone, `accept` is `Reset`, whether `netd` went before the request or while
+/// it waited, and leaves the client no handles.
+#[test]
+fn accept_after_netd_gone_is_reset() {
+    // Gone before: the request cannot be sent.
+    let fake = Fake::new(netd(None));
+    let net = fake.net();
+    let mut l = TcpListener::bind(&net, [127, 0, 0, 1], 8080, &mut None, FOREVER).unwrap();
+    l.listen(4, FOREVER).unwrap();
+    let ctl = fake.with(|w| *w.controls.last().unwrap());
+    fake.with(|w| w.close(ctl));
+    let before = fake.with(|w| w.handles.len());
+    assert_eq!(l.accept(FOREVER).err(), Some(NetError::Reset));
+    assert!(l.state().netd_gone());
+    fake.with(|w| assert_eq!(w.handles.len(), before));
+
+    // Gone while waiting: `netd` takes the request, then dies with everything it holds.
+    let fake = Fake::new(|w: &mut World, req: &Written| match req.header().ordinal {
+        net::ACCEPT => {
+            let ctl = *w.controls.last().unwrap();
+            for &h in &req.handles {
+                w.close(h);
+            }
+            w.close(ctl);
+        }
+        _ => netd(None)(w, req),
+    });
+    let net = fake.net();
+    let mut l = TcpListener::bind(&net, [127, 0, 0, 1], 8080, &mut None, FOREVER).unwrap();
+    l.listen(4, FOREVER).unwrap();
+    let before = fake.with(|w| w.handles.len());
+    assert_eq!(l.accept(FOREVER).err(), Some(NetError::Reset));
+    assert!(l.state().netd_gone());
+    fake.with(|w| assert_eq!(w.handles.len(), before - 1, "netd's control end is gone"));
 }

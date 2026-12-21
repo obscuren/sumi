@@ -255,7 +255,8 @@ pub struct Table {
 }
 
 impl Table {
-    /// An empty table; `seed` picks where ephemeral ports and echo identifiers start.
+    /// An empty table; `seed` seeds the ephemeral port draws and picks where echo identifiers
+    /// start.
     pub fn new(seed: u64) -> Table {
         Table {
             ledger: Ledger::new(),
@@ -4294,6 +4295,49 @@ mod tests {
         );
         assert_eq!(conf, before);
         assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 15]]);
+    }
+
+    /// `Configure { Dhcp }` on `net0 = dhcp dns D …` (milestone 3 Task 5) sets plain `dhcp`:
+    /// the line's DNS servers are dropped and written so, the fallback kept, DHCP asked again;
+    /// a second `Dhcp` is then nothing.
+    #[test]
+    fn configure_dhcp_drops_the_lines_servers() {
+        use crate::configure::apply;
+        let mut h = H::with_net0();
+        let mut conf = parse("net0 = dhcp dns 127.0.0.1 fallback static 192.168.1.9/16\n").unwrap();
+        h.stack
+            .reconfigure(conf.get("net0").unwrap().clone(), h.now);
+        assert_eq!(h.stack.status(h.now).interfaces[1].dns, [[127, 0, 0, 1]]);
+        let saved = |_: &str| Ok(());
+        let dhcp = net::Configure {
+            iface: "net0".into(),
+            setting: net::Setting::Dhcp,
+        };
+        let text = apply(&mut h.stack, &mut conf, &dhcp, h.now, saved)
+            .unwrap()
+            .expect("the dropped servers are written");
+        assert!(
+            text.contains("net0 = dhcp fallback static 192.168.1.9/16\n"),
+            "{text}"
+        );
+        assert_eq!(parse(&text).unwrap(), conf);
+        assert_eq!(
+            h.stack.net0_conf(),
+            &crate::conf::IfaceConf::Dhcp {
+                dns: vec![],
+                fallback: Some(crate::conf::Static {
+                    addr: [192, 168, 1, 9],
+                    prefix: 16,
+                    gateway: None,
+                    dns: vec![],
+                }),
+            }
+        );
+        assert!(h.stack.status(h.now).interfaces[1].dns.is_empty());
+        assert_eq!(
+            apply(&mut h.stack, &mut conf, &dhcp, h.now, saved),
+            Ok(None)
+        );
     }
 
     /// A change whose file cannot be saved is not made (`crate::configure`): the save's status

@@ -340,6 +340,10 @@ pub struct Iface {
     pub rx_frames: u64,
     pub tx_frames: u64,
     pub rx_dropped: u64,
+    /// How many times the interface's driver came back since `netd` started (`net0`'s
+    /// connection to `/dev/net0` closed and a new driver brought it up again; NET7). Always 0
+    /// for `lo`.
+    pub driver_restarts: u32,
 }
 
 fn write_iface(w: &mut Writer<'_>, i: &Iface) -> Result<(), Status> {
@@ -358,7 +362,8 @@ fn write_iface(w: &mut Writer<'_>, i: &Iface) -> Result<(), Status> {
     w.u32(i.lease_s)?;
     w.u64(i.rx_frames)?;
     w.u64(i.tx_frames)?;
-    w.u64(i.rx_dropped)
+    w.u64(i.rx_dropped)?;
+    w.u32(i.driver_restarts)
 }
 
 fn read_iface(r: &mut Reader<'_>) -> Result<Iface, Status> {
@@ -386,6 +391,7 @@ fn read_iface(r: &mut Reader<'_>) -> Result<Iface, Status> {
         rx_frames: r.u64()?,
         tx_frames: r.u64()?,
         rx_dropped: r.u64()?,
+        driver_restarts: r.u32()?,
     })
 }
 

@@ -5,13 +5,20 @@
 //! net0 = dhcp
 //! net0 = static A.B.C.D/N [gateway G] [dns D …]
 //! net0 = dhcp fallback static A.B.C.D/N [gateway G] [dns D …]
+//! net0 = dhcp dns D … [fallback static A.B.C.D/N [gateway G] [dns D …]]
 //! net0 = down static A.B.C.D/N …
 //! ```
+//!
+//! `dhcp dns D …` (milestone 3) takes the address, gateway and lease from DHCP and the DNS
+//! servers from the line: while on DHCP the line's servers are used (from the moment the
+//! setting applies, before a lease, and in place of any a lease offers); when the fallback
+//! applies, the fallback's.
 //!
 //! The word `down` before the setting marks the interface down (`net down net0`, spec §5.6):
 //! `netd` starts it with no address, no route and no DHCP. An interface is up unless marked.
 //!
-//! `dns` takes one to [`DNS_MAX`] addresses and ends the line, so `gateway` comes before it. An
+//! `dns` takes one to [`DNS_MAX`] addresses and ends the static part, so `gateway` comes
+//! before it; after `dhcp` it ends at `fallback` or the line's end. An
 //! interface's address and gateway must be a host's (not in 0/8, 127/8, multicast, reserved
 //! or broadcast); a DNS server may also be on loopback. Each part of an address is decimal,
 //! leading zeros included. A key is an interface named
@@ -56,6 +63,9 @@ pub struct Static {
 pub enum IfaceConf {
     /// DHCP, falling back to a fixed address when no server answers.
     Dhcp {
+        /// The DNS servers set by hand (`dhcp dns D …`), used in place of a lease's; empty
+        /// for the lease's own. At most [`DNS_MAX`].
+        dns: Vec<Ipv4>,
         fallback: Option<Static>,
     },
     Static(Static),
@@ -78,7 +88,10 @@ pub struct NetConf {
 impl NetConf {
     /// How `iface` gets its address: its line, or DHCP for `net0` without one.
     pub fn get(&self, iface: &str) -> Option<&IfaceConf> {
-        const DEFAULT: IfaceConf = IfaceConf::Dhcp { fallback: None };
+        static DEFAULT: IfaceConf = IfaceConf::Dhcp {
+            dns: Vec::new(),
+            fallback: None,
+        };
         match self.ifaces.get(iface) {
             Some(line) => Some(&line.conf),
             None if iface == "net0" => Some(&DEFAULT),
@@ -114,9 +127,13 @@ impl NetConf {
         let mut t = String::from("# Written by netd when a setting changes (net, ifconfig).\n");
         for (iface, Line { conf, down }) in &self.ifaces {
             let setting = match conf {
-                IfaceConf::Dhcp { fallback: None } => "dhcp".to_string(),
-                IfaceConf::Dhcp { fallback: Some(s) } => {
-                    format!("dhcp fallback static {}", static_text(s))
+                IfaceConf::Dhcp { dns, fallback } => {
+                    let mut t = "dhcp".to_string();
+                    t += &dns_text(dns);
+                    if let Some(s) = fallback {
+                        t += &format!(" fallback static {}", static_text(s));
+                    }
+                    t
                 }
                 IfaceConf::Static(s) => format!("static {}", static_text(s)),
             };
@@ -158,10 +175,16 @@ fn static_text(s: &Static) -> String {
     if let Some(g) = s.gateway {
         t += &format!(" gateway {}", dotted(g));
     }
-    if !s.dns.is_empty() {
+    t + &dns_text(&s.dns)
+}
+
+/// ` dns D …`, or nothing for no servers.
+fn dns_text(dns: &[Ipv4]) -> String {
+    let mut t = String::new();
+    if !dns.is_empty() {
         t += " dns";
-        for d in &s.dns {
-            t += &format!(" {}", dotted(*d));
+        for d in dns {
+            t += &format!(" {}.{}.{}.{}", d[0], d[1], d[2], d[3]);
         }
     }
     t
@@ -198,10 +221,7 @@ pub fn parse(text: &str) -> Result<NetConf, ConfError> {
             words = &words[1..];
         }
         let conf = match words {
-            ["dhcp"] => IfaceConf::Dhcp { fallback: None },
-            ["dhcp", "fallback", "static", rest @ ..] => IfaceConf::Dhcp {
-                fallback: Some(parse_static(rest).map_err(err)?),
-            },
+            ["dhcp", rest @ ..] => parse_dhcp(rest).map_err(err)?,
             ["static", rest @ ..] => IfaceConf::Static(parse_static(rest).map_err(err)?),
             [] => return Err(err("missing setting")),
             _ => return Err(err("expected dhcp, static or dhcp fallback static")),
@@ -220,6 +240,45 @@ pub fn iface_name(name: &str) -> bool {
         && name
             .strip_prefix("net")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// What follows `dhcp`: `[dns D …] [fallback static A.B.C.D/N …]`.
+fn parse_dhcp(words: &[&str]) -> Result<IfaceConf, &'static str> {
+    let mut rest = words;
+    let mut dns = Vec::new();
+    if let Some((&"dns", after)) = rest.split_first() {
+        let end = after
+            .iter()
+            .position(|&w| w == "fallback")
+            .unwrap_or(after.len());
+        dns = parse_dns(&after[..end])?;
+        rest = &after[end..];
+    }
+    let fallback = match rest {
+        [] => None,
+        ["fallback", "static", rest @ ..] => Some(parse_static(rest)?),
+        _ => return Err("expected dhcp, static or dhcp fallback static"),
+    };
+    Ok(IfaceConf::Dhcp { dns, fallback })
+}
+
+/// One to [`DNS_MAX`] DNS servers, each a host's address or on loopback ([`dns_address`]).
+fn parse_dns(words: &[&str]) -> Result<Vec<Ipv4>, &'static str> {
+    if words.is_empty() {
+        return Err("missing DNS server");
+    }
+    if words.len() > DNS_MAX {
+        return Err("more than three DNS servers");
+    }
+    words
+        .iter()
+        .map(|d| {
+            // A local resolver on loopback is fine; nothing that names no one host.
+            parse_ipv4(d)
+                .filter(|&a| dns_address(a))
+                .ok_or("bad DNS server address")
+        })
+        .collect()
 }
 
 /// `A.B.C.D/N [gateway G] [dns D …]`.
@@ -249,20 +308,7 @@ fn parse_static(words: &[&str]) -> Result<Static, &'static str> {
             }
             "gateway" => return Err("gateway named twice"),
             "dns" => {
-                if after.is_empty() {
-                    return Err("missing DNS server");
-                }
-                if after.len() > DNS_MAX {
-                    return Err("more than three DNS servers");
-                }
-                for d in after {
-                    // A local resolver on loopback is fine; nothing that names no one host.
-                    dns.push(
-                        parse_ipv4(d)
-                            .filter(|&a| dns_address(a))
-                            .ok_or("bad DNS server address")?,
-                    );
-                }
+                dns = parse_dns(after)?;
                 rest = &[];
             }
             _ => return Err("unknown word after the address"),

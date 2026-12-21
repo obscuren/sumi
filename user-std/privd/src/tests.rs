@@ -446,6 +446,8 @@ fn bad_net_targets_are_refused() {
         "tcp:80 ",
         "tcp:8o",
         "tcp:000080",
+        "tcp:022",
+        "udp:053",
         "udp:1:2",
         "",
         "tcp:99999999999",
@@ -2139,4 +2141,64 @@ fn only_dispds_stamp_is_heard_on_the_power_route() {
         route_ask(&dispd, &dispd, 0, &req[..m]).err(),
         Some(BAD_MESSAGE)
     );
+}
+
+/// A port with a leading zero is refused, as `sumi-config` does: `tcp:022` is not `tcp:22`.
+#[test]
+fn net_listen_refuses_leading_zeros() {
+    for target in ["tcp:022", "udp:08", "tcp:00", "tcp:0080", "tcp:01"] {
+        assert_eq!(
+            Wanted::from_request("net.listen", target),
+            Err(BAD_MESSAGE),
+            "{target:?}"
+        );
+    }
+    assert!(Wanted::from_request("net.listen", "tcp:22").is_ok());
+    assert!(Wanted::from_request("net.listen", "udp:65535").is_ok());
+}
+
+/// Phase 11 R4 through `privd`: a remembered `devices.restart`, `net.listen` and
+/// `net.configure` covers only its target; `run-as-root` and `processes.list` stay by action.
+#[test]
+fn remembered_approvals_name_their_target() {
+    let mut p = privilege(SHIPPED);
+    let user = who(1000, &[ADMIN], 77);
+    let s = session(2, 4);
+    let listen = |t: &str| Wanted::from_request("net.listen", t).unwrap();
+    let pairs = [
+        (
+            Wanted::Restart("i8042".into()),
+            Wanted::Restart("rtc".into()),
+        ),
+        (listen("tcp:8080"), listen("tcp:8081")),
+        (listen("tcp:9090"), listen("udp:9090")),
+        (
+            Wanted::from_request("net.configure", "net0").unwrap(),
+            Wanted::from_request("net.configure", "net1").unwrap(),
+        ),
+    ];
+    for (granted, other) in &pairs {
+        let Decision::Ask(ask) = p.decide(&user, NOW, Some(&s), granted, 0) else {
+            panic!("asks first: {granted:?}");
+        };
+        p.granted(&user, Some(&s), granted, &ask.rule, SECOND);
+        assert!(matches!(
+            p.decide(&user, NOW, Some(&s), granted, 2 * SECOND),
+            Decision::Remembered(_)
+        ));
+        assert!(matches!(
+            p.decide(&user, NOW, Some(&s), other, 2 * SECOND),
+            Decision::Ask(_)
+        ));
+    }
+    // By action alone: a second program under `run-as-root` is covered.
+    let list = Wanted::ListProcesses;
+    let Decision::Ask(ask) = p.decide(&user, NOW, Some(&s), &list, 0) else {
+        panic!()
+    };
+    p.granted(&user, Some(&s), &list, &ask.rule, SECOND);
+    assert!(matches!(
+        p.decide(&user, NOW, Some(&s), &list, 2 * SECOND),
+        Decision::Remembered(_)
+    ));
 }

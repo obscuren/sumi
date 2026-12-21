@@ -283,15 +283,16 @@ impl Policy {
     }
 }
 
-/// The grants remembered (`remember=`): per holder and action, until a time on the monotonic
+/// The grants remembered (`remember=`): per holder, action and (for the actions that name one)
+/// target, until a time on the monotonic
 /// clock. The holder `K` is the caller's: `privd` names the requester's app (its session's,
 /// which no later session shares: app ids are never reused) and uid, the spec's "that user in
 /// that session" (task 5 review M2). At most [`Remember::MAX`]: past that the one remembered
 /// longest ago gives way.
 #[derive(Debug)]
 pub struct Remember<K> {
-    /// `(holder, action, until_ns)`, oldest first.
-    grants: VecDeque<(K, String, u64)>,
+    /// `(holder, action, target, until_ns)`, oldest first.
+    grants: VecDeque<(K, String, Option<String>, u64)>,
 }
 
 impl<K> Default for Remember<K> {
@@ -316,11 +317,20 @@ impl<K: PartialEq> Remember<K> {
         self.grants.is_empty()
     }
 
-    /// `action` was granted to `holder` at `now_ns` under `rule`: remembered for its
-    /// `remember` (nothing for 0).
-    pub fn grant(&mut self, holder: K, action: &str, now_ns: u64, rule: &Rule) {
-        self.grants
-            .retain(|(s, a, until)| !(*s == holder && a == action) && *until > now_ns);
+    /// `action` (on `target`, for an action that names one) was granted to `holder` at
+    /// `now_ns` under `rule`: remembered for its `remember` (nothing for 0). A grant with a
+    /// target replaces only the same target's earlier grant.
+    pub fn grant(
+        &mut self,
+        holder: K,
+        action: &str,
+        target: Option<&str>,
+        now_ns: u64,
+        rule: &Rule,
+    ) {
+        self.grants.retain(|(s, a, t, until)| {
+            !(*s == holder && a == action && t.as_deref() == target) && *until > now_ns
+        });
         if rule.remember_ns == 0 {
             return;
         }
@@ -328,18 +338,24 @@ impl<K: PartialEq> Remember<K> {
             self.grants.pop_front();
         }
         let until = now_ns.saturating_add(rule.remember_ns);
-        self.grants.push_back((holder, action.to_string(), until));
+        self.grants.push_back((
+            holder,
+            action.to_string(),
+            target.map(str::to_string),
+            until,
+        ));
     }
 
-    /// Whether a grant of `action` to `holder` covers `now_ns`.
-    pub fn covers(&self, holder: K, action: &str, now_ns: u64) -> bool {
-        self.grants
-            .iter()
-            .any(|(s, a, until)| *s == holder && a == action && now_ns < *until)
+    /// Whether a grant of `action` on `target` to `holder` covers `now_ns`: the same action
+    /// and the same target (`None` only covers `None`).
+    pub fn covers(&self, holder: K, action: &str, target: Option<&str>, now_ns: u64) -> bool {
+        self.grants.iter().any(|(s, a, t, until)| {
+            *s == holder && a == action && t.as_deref() == target && now_ns < *until
+        })
     }
 
     /// `holder` is gone: its grants go.
     pub fn forget(&mut self, holder: K) {
-        self.grants.retain(|(s, _, _)| *s != holder);
+        self.grants.retain(|(s, _, _, _)| *s != holder);
     }
 }

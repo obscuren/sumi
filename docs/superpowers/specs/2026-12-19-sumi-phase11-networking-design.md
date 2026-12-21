@@ -220,7 +220,12 @@ milestone named:
   `net0 = dhcp` or `net0 = static 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3`; `down` before
   the setting (`net0 = down dhcp`) keeps the interface down (§5.6); `answer_ping = no` stops
   answering pings (R3, below). If DHCP gets no
-  answer for 10 s and a static fallback is written, it is used until DHCP answers. `/etc` is
+  answer for 10 s and a static fallback is written, it is used until DHCP answers
+  (`net0 = dhcp fallback static …`). `net0 = dhcp dns 127.0.0.1` (milestone 3; one to three
+  servers) takes the address, gateway and lease from DHCP and the DNS servers from the line:
+  they are shown from the moment the setting applies, before a lease, and stand in for any a
+  lease offers; with `fallback static …` after them, the fallback's servers are used once it
+  applies. A `Configure` to DHCP (which carries no servers) drops the line's. `/etc` is
   Kura's, so `netd` starts after `kurafsd`, in the second stage of `services.conf`.
 - **Echo requests** (ruling R3, milestone 4): `netd` answers pings on every interface unless
   `/etc/net.conf` says `answer_ping = no`; the default is yes. (Milestone 2 builds smoltcp
@@ -285,7 +290,9 @@ milestone named:
     `init` can learn a child job's app id before it spawns anything there. Ruling R9
     (milestone 3): a job's id is told only when the handle has `READ`, as `job_info` asks; the
     kernel-wide end id counter, which shows the rate of channel and stream creation, stays
-    (H9).
+    (H9). Built in milestone 3: through a job handle without `READ`, `handle_info` writes id
+    0, with kind, rights and peer unchanged; `init`'s job handles carry `READ`, so its use is
+    unaffected.
 - **Accept** works the same way: the client sends `Accept { control_end, rx_end, tx_end }` with
   the objects of the new socket, and `netd` answers with the peer's address once a connection
   is there.
@@ -305,7 +312,7 @@ milestone named:
 - **Limits per app** [ruling; numbers builder]: open sockets (e.g. 256 per app, a total cap), and
   buffer memory charged to the app's allowance; over the limit is `NO_MEMORY`/`BUSY`, never a
   stall of `netd`. Counted by the stamp's app, as every other service counts.
-- **Ephemeral ports** 49152–65535, random start (`random_get`).
+- **Ephemeral ports** 49152–65535, each drawn at random (RFC 6056 simple random selection), probing upward past ports in use; the generator is seeded once from `random_get`.
 
 ### 5.4 Who may do what (D3) [decided; mechanics ruling]
 
@@ -339,8 +346,9 @@ milestone named:
   The tools ask `privd` themselves, as `devctl restart` does; no `sudo` is needed [ruling].
   A remembered approval covers only the target the box named, the exact protocol and port
   (ruling R4, milestone 3; `devices.restart` likewise covers only the driver named).
-  Milestone 2's `privd` remembers by action alone, so one approval covers any port for its
-  time.
+  Built in milestone 3: `privd` remembers `devices.restart`, `net.listen` and `net.configure`
+  per action and target (`Wanted::target()`); every other action is still remembered by the
+  action alone, and the `net.listen` parser refuses a port with a leading zero.
 - **The desktop terminal** (ruling R8, milestone 4): `appd`'s desktop terminal view keeps
   `/svc/net`, as every console session's does; milestone 2's leaves it out. Which other
   graphical apps get the network (a per-app permission) is a later desktop question.
@@ -449,9 +457,16 @@ where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it s
   host echo server reached as 10.0.2.100:7). No check depends on the internet.
 - **Run profile:** `cargo xtask run` gets outgoing access (no `restrict`).
 - **Boot checks** (each milestone adds its own; the plan names them): the raw-frame check of
-  milestone 1 (§8), DHCP and ping to 10.0.2.2, a loopback `nc` pair, DNS through slirp's
-  forwarder answered from a `guestfwd` fake server, a `fetch` from a host HTTP server behind a
-  forward, `std::net` round trips, a driver restart in mid-transfer.
+  milestone 1 (§8), DHCP and ping to 10.0.2.2, a loopback `nc` pair, DNS answered from a fake
+  server, a `fetch` from a host HTTP server behind a forward, `std::net` round trips, a driver
+  restart in mid-transfer.
+- **The fake DNS server runs in the guest** (milestone 3 plan, decision 1). QEMU's `guestfwd`
+  forwards TCP only and a DNS query is UDP, so a fake server behind `guestfwd` cannot answer.
+  A test service, `dnsfake`, answers on 127.0.0.1:53 (loopback needs no grant, NET4), and the
+  login test disk's `/etc/net.conf` says `net0 = dhcp dns 127.0.0.1` (§5.2): DHCP as before,
+  the DNS server set by hand. The owner's run disk has no `net.conf`, so `cargo xtask run`
+  keeps slirp's forwarder, 10.0.2.3. Cost: no guest check sends a DNS query on the wire
+  through `net0`; the owner's `cargo xtask run` is where that is seen.
 
 ## 7. Invariants this phase adds (status **design** until built)
 

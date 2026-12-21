@@ -129,6 +129,28 @@ ktest!(cmdline_checked_and_charged, {
     assert_part_holds("cmdline");
 });
 
+ktest!(handle_info_hides_a_job_id_without_read, {
+    // `handle_info` tells a job's id only through a handle with `READ` (ruling R9, invariant
+    // H9): duplicates of the part's job narrowed to `TRANSFER`, to no rights, or to every
+    // right of `JOB_RIGHTS` but `READ` read id 0 with kind job, their own rights and no peer;
+    // one with `READ` alone reads the job's id; a child job made through it likewise (checks
+    // from 500). The id read through the full handle is the kernel's id of the part's job.
+    let (status, log, process, job) = run_part("jobid");
+    assert_eq!(
+        status,
+        Some(Exited(0)),
+        "the number of the first check of `jobid` that failed (or it did not end); log:\n{log}"
+    );
+    assert!(
+        log.contains("procinfo_rules: jobid held"),
+        "no `procinfo_rules: jobid held` in:\n{log}"
+    );
+    let said = alloc::format!("procinfo_rules: job id {}", job.id());
+    assert!(log.contains(&said), "no `{said}` in:\n{log}");
+    drop(process);
+    assert_eq!(job.usage(), JobLimits::default(), "what `jobid` left");
+});
+
 /// A memory object of `pages` pages charged to `job`, each page written (so present).
 fn pages_object(job: &Arc<Job>, pages: u64) -> Arc<MemoryObject> {
     let vmo = MemoryObject::create(job, pages * PAGE).expect("room for a memory object");

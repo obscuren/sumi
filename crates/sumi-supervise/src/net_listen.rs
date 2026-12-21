@@ -28,9 +28,12 @@
 //!
 //! The grants live only as long as `netd`'s ends of them: if `netd` restarts, a running
 //! service's grants die with it (its listening sockets with them) and nothing grants them
-//! again until the service itself restarts. A service that must keep listening should exit
-//! when its grant's peer closes, so its restart policy asks again (owner's call whether
-//! `init` should re-grant instead).
+//! again until the service itself restarts. So a listening service exits with a nonzero code
+//! when its grant's other end closes (ruling R6 of 21 December 2026): it adds each grant to
+//! its port with `SIG_PEER_CLOSED` (`sumi_net::grant_gone` tells it without waiting), and its
+//! restart policy (`on-crash` or `always`) starts it again, so this module's flow asks for
+//! fresh grants. `init` never re-grants a running service; `init` restarting the services that
+//! depend on a restarted one is a later design talk.
 //!
 //! (Replaced on 2026-12-20, by the owner's ruling that added `handle_info`: the first build
 //! read the app with `process_info` after the spawn and wrote every grant on one start

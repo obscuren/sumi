@@ -32,6 +32,7 @@ pub mod ctl;
 pub mod device;
 pub mod devices;
 pub mod dir;
+pub mod dns;
 pub mod echo;
 pub mod file;
 pub mod header;
