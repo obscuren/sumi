@@ -1405,6 +1405,151 @@ fn resolve_maps_statuses() {
     });
 }
 
+/// An `Open` script for `/svc/dns` that answers `OnOpen` `OK`, keeps the server end in
+/// `controls`, and then runs `after` on it (for example to close it).
+fn dns_open_then(w: &mut World, req: &Written, after: impl FnOnce(&mut World, Handle)) {
+    let server = req.handles[0];
+    w.controls.push(server);
+    w.send_from(
+        server,
+        event(|b| {
+            OnOpen {
+                status: OK,
+                kind: kind::SERVICE,
+            }
+            .encode(b)
+        }),
+    );
+    after(w, server);
+}
+
+/// `dnsd` closing its end part-way through the call (after the `Open`, before the request is
+/// written; or after the request, with no reply) is `Unreachable` at once: no wait for the
+/// deadline, and nothing left open.
+#[test]
+fn resolve_when_dnsd_closes_mid_call_is_unreachable() {
+    // Gone after the request: the reply never comes.
+    let fake = Fake::new(|w: &mut World, req: &Written| match req.header().ordinal {
+        sumi_proto::dir::OPEN => dns_open_then(w, req, |_, _| {}),
+        dns::RESOLVE => {
+            let server = w.controls[0];
+            w.close(server);
+        }
+        other => panic!("unexpected ordinal {other:#x}"),
+    });
+    let (view, _ns) = fake.with(|w| w.new_channel());
+    let before = fake.with(|w| w.handles.len());
+    assert_eq!(
+        crate::resolve(fake.clone(), view, "example.org", FOREVER),
+        Err(NetError::Unreachable)
+    );
+    fake.with(|w| {
+        assert!(w.written.iter().any(|m| m.header().ordinal == dns::RESOLVE));
+        // Both ends of the connection are gone; the view is still the caller's.
+        assert_eq!(w.handles.len(), before);
+        assert!(w.end(view).is_ok());
+        // It never waited past seeing the peer closed: at most one wait, which returned.
+        assert!(w.waits.len() <= 1, "waits: {:?}", w.waits);
+    });
+
+    // Gone between the `OnOpen` and the request: the write fails.
+    let fake = Fake::new(|w: &mut World, req: &Written| {
+        assert_eq!(req.header().ordinal, sumi_proto::dir::OPEN);
+        dns_open_then(w, req, |w, server| w.close(server));
+    });
+    let (view, _ns) = fake.with(|w| w.new_channel());
+    let before = fake.with(|w| w.handles.len());
+    assert_eq!(
+        crate::resolve(fake.clone(), view, "example.org", FOREVER),
+        Err(NetError::Unreachable)
+    );
+    fake.with(|w| {
+        assert!(w.written.iter().all(|m| m.header().ordinal != dns::RESOLVE));
+        assert_eq!(w.handles.len(), before);
+    });
+}
+
+/// When the open of `/svc/dns` fails part-way, every handle `resolve` made for it is closed:
+/// the view's server is gone (the `Open` cannot be written: both new ends closed), the open is
+/// refused, or no `OnOpen` comes before the deadline (the client end closed; the server keeps
+/// only its own). A refusal that carries handles has them closed too.
+#[test]
+fn resolve_leaks_nothing_when_the_open_or_call_fails() {
+    // The view's server is gone: the write of `Open` fails.
+    let fake = Fake::new(|_: &mut World, _: &Written| panic!("nothing reaches a closed view"));
+    let (view, ns) = fake.with(|w| w.new_channel());
+    fake.with(|w| w.close(ns));
+    let before = fake.with(|w| w.handles.len());
+    assert_eq!(
+        crate::resolve(fake.clone(), view, "a", FOREVER),
+        Err(NetError::Unreachable)
+    );
+    fake.with(|w| assert_eq!(w.handles.len(), before));
+
+    // The open is refused and the server end closed with it.
+    let fake = Fake::new(|w: &mut World, req: &Written| {
+        let server = req.handles[0];
+        w.send_from(
+            server,
+            event(|b| {
+                OnOpen {
+                    status: from_error(Error::AccessDenied),
+                    kind: 0,
+                }
+                .encode(b)
+            }),
+        );
+        w.close(server);
+    });
+    let (view, _ns) = fake.with(|w| w.new_channel());
+    let before = fake.with(|w| w.handles.len());
+    assert_eq!(
+        crate::resolve(fake.clone(), view, "a", FOREVER),
+        Err(NetError::AccessDenied)
+    );
+    fake.with(|w| assert_eq!(w.handles.len(), before));
+
+    // No `OnOpen` before the deadline: the caller's wait ran out.
+    let fake = Fake::new(|w: &mut World, req: &Written| w.controls.push(req.handles[0]));
+    let (view, _ns) = fake.with(|w| w.new_channel());
+    let before = fake.with(|w| w.handles.len());
+    assert_eq!(
+        crate::resolve(fake.clone(), view, "a", 5_000_000_000),
+        Err(NetError::Deadline)
+    );
+    fake.with(|w| {
+        let server = w.controls[0];
+        assert!(!w.peer_open(w.end(server).unwrap()));
+        assert_eq!(w.handles.len(), before + 1);
+    });
+
+    // A refusal of the request that carries a handle: the handle is closed.
+    let fake = Fake::new(|w: &mut World, req: &Written| match req.header().ordinal {
+        sumi_proto::dir::OPEN => dns_open_then(w, req, |_, _| {}),
+        dns::RESOLVE => {
+            let (extra, peer) = w.new_channel();
+            let mut buf = [0u8; 16];
+            req.header().reply(NOT_FOUND).encode(&mut buf).unwrap();
+            w.deliver_to(req.on, buf.to_vec(), vec![extra]);
+            w.controls.push(peer);
+        }
+        other => panic!("unexpected ordinal {other:#x}"),
+    });
+    let (view, _ns) = fake.with(|w| w.new_channel());
+    let before = fake.with(|w| w.handles.len());
+    assert_eq!(
+        crate::resolve(fake.clone(), view, "a", FOREVER),
+        Err(NetError::NotFound)
+    );
+    fake.with(|w| {
+        // Left: dnsd's server end of the connection and its end of the extra channel, whose
+        // other end (the one handed over) the client closed.
+        assert_eq!(w.handles.len(), before + 2);
+        let peer = w.controls[1];
+        assert!(!w.peer_open(w.end(peer).unwrap()));
+    });
+}
+
 /// `grant_gone` is true once the grant's other end (`netd`'s) is closed, and polls: it never
 /// waits.
 #[test]

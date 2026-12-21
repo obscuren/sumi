@@ -96,7 +96,7 @@ milestone named:
 | R5 | A DHCP renew | `net renew net0`, a request of its own (`Renew`, a `sumi-proto` change); `net dhcp` on an interface already on DHCP still changes nothing | §5.6 | 4 |
 | R6 | Services stranded by a `netd` restart | a listening service exits when its grant's other end closes, and `init`'s restart policy starts it again with fresh grants; `init` restarting a service's dependents is a later design talk | §5.4 | 3 |
 | R7 | Connecting to the machine's own address | delivered locally through `lo`, as every other system does | §5.2 | 4 |
-| R8 | The desktop terminal's network | `appd`'s desktop terminal view keeps `/svc/net`, as console sessions do; a per-app network permission is a later desktop question | §5.4 | 4 |
+| R8 | The desktop terminal's network | `appd`'s desktop terminal view keeps `/svc/net` and `/svc/dns`, as console sessions do; a per-app network permission is a later desktop question | §5.4 | 4 |
 | R9 | `handle_info`'s two leaks | the end id counter stays (H9, as Zircon); a job's id is told only when the handle has `READ`, as `job_info` | §5.3 | 3 |
 
 ## 4. Approaches considered
@@ -350,7 +350,7 @@ milestone named:
   per action and target (`Wanted::target()`); every other action is still remembered by the
   action alone, and the `net.listen` parser refuses a port with a leading zero.
 - **The desktop terminal** (ruling R8, milestone 4): `appd`'s desktop terminal view keeps
-  `/svc/net`, as every console session's does; milestone 2's leaves it out. Which other
+  `/svc/net` and `/svc/dns`, as every console session's does; today's leaves both out. Which other
   graphical apps get the network (a per-app permission) is a later desktop question.
 - **Services** get listen grants from config: a `net_listen = tcp:22` key in a `[service]`
   section; the supervisor asks for the grant through a scope-holder connection to `/admin/net`
@@ -545,11 +545,16 @@ The plan names the task that builds each; `docs/invariants.md` gets the entries 
    Also carries rulings R1 (the restart step, through the admin box), R4 (remembered
    approvals per target), R6 (a listening service exits when its grant dies) and R9
    (`handle_info` tells a job's id only with `READ`).
+   *Status (21 December 2026): built on `claude/phase11-m3` with its host tests and reviews,
+   Task 10's fix wave included. The guest checks passed on x86 and aarch64 before the fix wave:
+   `dnscheck` resolved through `dnsd` and the in-guest fake server (`dnsfake`), the wrong-id
+   reply dropped (NET9); R1's restart under `netcheck`'s transfer (x86); R9's ktest on both.
+   Not merged into main.*
 4. **Tools**: `net`, `ifconfig`, `ping`, `nc`, `host`, `fetch`. Done with the success list of §1
    (in the check profile against forwards; the owner tries `run` against the internet).
    Also carries rulings R2 (changes until reboot, `net save`), R3 (answering pings), R5
    (`net renew`), R7 (own addresses through `lo`) and R8 (the desktop terminal's
-   `/svc/net`).
+   `/svc/net` and `/svc/dns`).
 5. **`std::net`**. Done when `std-rules`-style guest tests pass for TCP, UDP and lookup.
 
 ## 9. Left to the builder

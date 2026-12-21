@@ -677,6 +677,15 @@ impl Outcome {
         self.ok = false;
     }
 
+    /// Records the result of the boot's check ([`boot`]): an error (the files, QEMU not
+    /// starting, a step timed out) fails the boot as `xtask: <name> boot failed: <error>`, the
+    /// words every other failed boot reports.
+    fn record(&mut self, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.fail(format!("xtask: {} boot failed: {e}", self.name));
+        }
+    }
+
     /// Prints the transcript, the messages and the time the boot took.
     fn print(&self) {
         print!("{}", self.transcript);
@@ -748,9 +757,7 @@ fn boot<'a>(
             };
             check(spawner, &place, &mut outcome)
         });
-        if let Err(e) = result {
-            outcome.fail(format!("xtask: {e}"));
-        }
+        outcome.record(result);
         outcome.placed = console.find(PLACED_TAG, PLACED);
         outcome.transcript = console.take();
         outcome.took = started.elapsed();
@@ -13882,6 +13889,46 @@ mod tests {
         }
     }
 
+    /// A check's error (here a screen-pixel timeout, as `graphical-hd`, `terminal` and
+    /// `terminal-hd` hit) is reported as `xtask: <name> boot failed: <error>` like any other
+    /// failed boot, and fails the run.
+    #[test]
+    fn a_check_error_is_a_failed_boot() {
+        let error = "timed out waiting for screen pixels, waiting for step 49 Screendump";
+        let mut outcome = Outcome {
+            name: "terminal".into(),
+            took: Duration::ZERO,
+            transcript: String::new(),
+            messages: Vec::new(),
+            ok: true,
+            placed: None,
+        };
+        outcome.record(Err(error.into()));
+        assert!(!outcome.ok);
+        let lines: Vec<&str> = outcome
+            .messages
+            .iter()
+            .map(|m| match m {
+                Message::Err(line) => line.as_str(),
+                Message::Out(line) => panic!("a failure on stdout: {line}"),
+            })
+            .collect();
+        assert_eq!(lines, [format!("xtask: terminal boot failed: {error}")]);
+        assert!(!run_boots(1, vec![Box::new(move |_| outcome)]));
+
+        let mut passed = Outcome {
+            name: "terminal".into(),
+            took: Duration::ZERO,
+            transcript: String::new(),
+            messages: Vec::new(),
+            ok: true,
+            placed: None,
+        };
+        passed.record(Ok(()));
+        assert!(passed.ok && passed.messages.is_empty());
+        assert!(run_boots(1, vec![Box::new(move |_| passed)]));
+    }
+
     /// Review I-2: the cross-boot check runs once every placed boot ran and passed, and then a
     /// boot that logged no place fails it; a run of some boots, or with a failed one, is not
     /// checked.
@@ -14226,6 +14273,9 @@ mod tests {
         assert!(check.contains("const FAKE: [u8; 4] = [10, 0, 2, 77];"));
         assert!(fake.contains("const SPOOFED: [u8; 4] = [10, 0, 2, 78];"));
         assert!(check.contains("const SPOOFED: [u8; 4] = [10, 0, 2, 78];"));
+        // The forged (wrong-id) reply carries another address, so taking it fails `dnscheck`.
+        assert!(fake.contains("const FORGED: [u8; 4] = [10, 0, 2, 66];"));
+        assert!(fake.contains("reply(q, q.id ^ 1, Some(FORGED))"));
         assert_eq!(image::LOGIN_NET_CONF, "net0 = dhcp dns 127.0.0.1\n");
         assert_eq!(
             image::LOGIN_HOSTS,

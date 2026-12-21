@@ -1,0 +1,16 @@
+[subsystem]
+id = "networking"
+name = "Networking"
+description = "The virtio-net driver, netd, dnsd and the sumi-net client crate"
+
+[documentation]
+users = []
+developers = ["sockets", "resolving-names"]
+administration = ["network-settings", "name-resolution", "listen-grants"]
+internals = ["virtio-net", "netd", "dnsd"]
+reference = ["net-conf", "hosts-file", "net-service-protocol", "dns-service-protocol"]
+contributing = ["networking-changes"]
+engineering = ["guest-network-checks"]
+
+[exclusions]
+users = "Phase 11 gives people no network tool or setting of their own yet: net, ifconfig, ping, nc, host and fetch arrive in milestone 4, with the desktop terminal's network (ruling R8). Until then networking is reached only through programs and configuration that administrators and developers own. Revisit this exclusion in milestone 4."

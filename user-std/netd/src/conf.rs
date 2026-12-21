@@ -41,6 +41,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::Ipv4;
+use crate::iface::dotted;
 
 /// The most DNS servers one interface names.
 pub const DNS_MAX: usize = 3;
@@ -170,7 +171,6 @@ pub fn save(path: &Path, text: &str) -> io::Result<()> {
 
 /// `A.B.C.D/N [gateway G] [dns D …]`, as [`parse_static`] reads it.
 fn static_text(s: &Static) -> String {
-    let dotted = |a: Ipv4| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
     let mut t = format!("{}/{}", dotted(s.addr), s.prefix);
     if let Some(g) = s.gateway {
         t += &format!(" gateway {}", dotted(g));
@@ -184,7 +184,7 @@ fn dns_text(dns: &[Ipv4]) -> String {
     if !dns.is_empty() {
         t += " dns";
         for d in dns {
-            t += &format!(" {}.{}.{}.{}", d[0], d[1], d[2], d[3]);
+            t += &format!(" {}", dotted(*d));
         }
     }
     t

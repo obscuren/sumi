@@ -10,13 +10,15 @@
 //! 2. Answers `Resolve { name, timeout_ms }` with `Resolved { ttl_s, addrs }`, or a bare status:
 //!    `NOT_FOUND`, `TIMED_OUT`, `UNAVAILABLE`, `BUSY` or `INVALID` (`sumi_proto::dns`). The
 //!    decisions are the library's resolver (`dnsd::resolver`); the program carries out its
-//!    actions. Before a request, a server list that is unknown, empty for 1 s (asked as
-//!    `netd` starts, before its DHCP lease) or older than 5 s is asked again at once (at most
-//!    once per that time), so the request is answered from a fresh list. Each query try is its own UDP socket in `netd`, bound to port 0 (a random
-//!    ephemeral port) and connected to its server's port 53, so `netd` admits only that peer;
-//!    after each request on a socket the loop polls it, as `sumi-net` asks. `/etc/hosts` is read
-//!    again (its first 64 KiB) when its size or modification time changed since the last
-//!    lookup; a missing file names nothing.
+//!    actions. A request answered without a server (the name rules, `localhost`, a dotted
+//!    quad, `/etc/hosts`, the cache) never waits on `netd`. Before any other request, a server
+//!    list that is unknown, empty for 1 s (asked as `netd` starts, before its DHCP lease) or
+//!    older than 5 s is asked again at once (at most once per that time), so the request is
+//!    answered from a fresh list. Each query try is its own UDP socket in `netd`, bound to
+//!    port 0 (a random ephemeral port) and connected to its server's port 53, so `netd` admits
+//!    only that peer; after each request on a socket the loop polls it, as `sumi-net` asks.
+//!    `/etc/hosts` is read again (its first 64 KiB) when its size or modification time changed
+//!    since the last lookup; a missing file names nothing.
 //! 3. When `netd` goes (its connection closes, or a status call finds it gone), every pending
 //!    query is answered `UNAVAILABLE`, the server list is forgotten, and `/svc/net` is opened
 //!    again after 1 s, doubling after each failure up to 32 s (plan decision 9); `dnsd` does not

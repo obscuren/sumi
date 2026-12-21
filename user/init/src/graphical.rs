@@ -11,6 +11,74 @@ const VIEW: u64 = 6;
 // Children::owns covers its timer and one key per configured service.
 const GROUP: u64 = 1 << 32;
 
+/// The paths of the fixed application service view `logind` asks for a new graphical
+/// session. Like a console session's view ([`sumi_config::session_view::KEEP`]) it keeps
+/// `/svc/net` (`netd`, phase 11: every session may open sockets) and `/svc/dns` (`dnsd`,
+/// phase 11 milestone 3: every session may resolve names); [`NETWORK`] pins both lists.
+const DESKTOP_VIEW: &[&str] = &[
+    "/boot",
+    "/bin",
+    "/usr",
+    "/applications",
+    "/sys",
+    "/tmp",
+    "/etc",
+    "/home",
+    sumi_config::ACCOUNTS_NODE,
+    "/svc/privilege",
+    "/svc/net",
+    "/svc/dns",
+    "/admin/window/admission",
+    "/admin/display/consent",
+];
+
+/// The network services every session's view keeps, graphical or console.
+const NETWORK: &[&str] = &["/svc/net", "/svc/dns"];
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn holds(list: &[&str], path: &str) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        if same(list[i], path) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `init` has no host tests (a `no_std` binary, `test = false`), so this is checked when it
+/// is built: the graphical session's view and the console session's keep the same network
+/// services.
+const _: () = {
+    let mut i = 0;
+    while i < NETWORK.len() {
+        assert!(
+            holds(DESKTOP_VIEW, NETWORK[i]),
+            "the graphical session's view must keep every network service"
+        );
+        assert!(
+            holds(sumi_config::session_view::KEEP, NETWORK[i]),
+            "the console session's view must keep every network service"
+        );
+        i += 1;
+    }
+};
+
 pub(super) struct Startup<H> {
     pub inner: H,
     mode: Option<Desktop>,
@@ -147,22 +215,6 @@ impl<H: Hooks> Startup<H> {
                 return true;
             }
             if info.handles == 1 && info.bytes == 8 && number != [0; 4] && self.started {
-                let paths = [
-                    "/boot",
-                    "/bin",
-                    "/usr",
-                    "/applications",
-                    "/sys",
-                    "/tmp",
-                    "/etc",
-                    "/home",
-                    sumi_config::ACCOUNTS_NODE,
-                    "/svc/privilege",
-                    "/svc/net",
-                    "/svc/dns",
-                    "/admin/window/admission",
-                    "/admin/display/consent",
-                ];
                 // Only logind can send this request. The storage node
                 // passes directly to nsd. Losing storage must not
                 // prevent recovery through a fresh, stateless session.
@@ -175,7 +227,7 @@ impl<H: Hooks> Startup<H> {
                 }
                 match sumi_rt::ns::derive(
                     ctx.view,
-                    &paths,
+                    DESKTOP_VIEW,
                     store.as_slice(),
                     quota[0],
                     sumi_rt::deadline_after(2_000_000_000),

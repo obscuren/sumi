@@ -69,8 +69,25 @@ pub enum Dropped {
     Late,
     /// From an address or port other than the try's server and 53.
     WrongPeer,
-    /// Not this query's reply ([`wire::Drop`]).
-    Reply(wire::Drop),
+    /// Not this query's reply ([`wire::Rejected`]).
+    Reply(wire::Rejected),
+}
+
+/// What [`Resolver::local`] made of a request.
+#[derive(Debug)]
+pub enum Local {
+    /// Answered without a server: the one [`Action::Answer`].
+    Answered(Vec<Action>),
+    /// It needs a server: hand it to [`Resolver::query`].
+    Miss(Miss),
+}
+
+/// A request that needs a server: its client and its name, normalized. Made only by
+/// [`Resolver::local`].
+#[derive(Debug)]
+pub struct Miss {
+    client: ClientRef,
+    name: String,
 }
 
 /// What the program does for the resolver.
@@ -154,7 +171,8 @@ impl Resolver {
     }
 
     /// A request from `app` (the stamp's) on `client` for `name`, waiting at most
-    /// `timeout_ms` (0: 12 s), with `/etc/hosts` as it is now.
+    /// `timeout_ms` (0: 12 s), with `/etc/hosts` as it is now: [`Resolver::local`], then on a
+    /// miss [`Resolver::query`].
     pub fn resolve(
         &mut self,
         app: u64,
@@ -164,7 +182,19 @@ impl Resolver {
         hosts: &Hosts,
         now: u64,
     ) -> Vec<Action> {
-        let answer = |result| vec![Action::Answer { client, result }];
+        match self.local(client, name, hosts, now) {
+            Local::Answered(acts) => acts,
+            Local::Miss(miss) => self.query(app, miss, timeout_ms, now),
+        }
+    }
+
+    /// The answer to a request on `client` for `name` that needs no server: from the name
+    /// rules (`INVALID`), `localhost` and dotted-quad names, `/etc/hosts` as it is now, or the
+    /// cache. Nothing here touches the server list, so the program asks `netd` for a fresh one
+    /// ([`Resolver::take_servers_needed`]) only on a [`Local::Miss`], and a local answer never
+    /// waits on `netd`.
+    pub fn local(&mut self, client: ClientRef, name: &str, hosts: &Hosts, now: u64) -> Local {
+        let answer = |result| Local::Answered(vec![Action::Answer { client, result }]);
         let found = |addrs: Vec<Ipv4>, ttl_s| answer(Ok(Resolved { ttl_s, addrs }));
         let name = match normalize(name) {
             Ok(name) => name,
@@ -180,11 +210,17 @@ impl Resolver {
             return found(addrs, HOSTS_TTL_S);
         }
         match self.cache.get(&name, now) {
-            Some(Cached::Found { addrs, ttl_s }) => return found(addrs, ttl_s),
-            Some(Cached::Missing) => return answer(Err(NOT_FOUND)),
-            None => {}
+            Some(Cached::Found { addrs, ttl_s }) => found(addrs, ttl_s),
+            Some(Cached::Missing) => answer(Err(NOT_FOUND)),
+            None => Local::Miss(Miss { client, name }),
         }
+    }
 
+    /// A request [`Resolver::local`] could not answer, from `app` (the stamp's), waiting at
+    /// most `timeout_ms` (0: 12 s): with no server known, `UNAVAILABLE` at once; past the
+    /// app's or the total share of outstanding queries, `BUSY`; otherwise a query goes out.
+    pub fn query(&mut self, app: u64, miss: Miss, timeout_ms: u32, now: u64) -> Vec<Action> {
+        let Miss { client, name } = miss;
         let mut acts = Vec::new();
         self.ask_if_stale(now, &mut acts);
         if self.servers.is_empty() {
@@ -262,7 +298,7 @@ impl Resolver {
                 self.cache.put_found(&name, addrs.clone(), ttl_s, now);
                 self.finish(qid, Ok(Resolved { ttl_s, addrs }), &mut acts);
             }
-            Ok(Answer::NoSuchName { .. }) => {
+            Ok(Answer::NoSuchName) => {
                 let name = q.name.clone();
                 self.cache.put_missing(&name, now);
                 self.finish(qid, Err(NOT_FOUND), &mut acts);
@@ -331,11 +367,11 @@ impl Resolver {
     }
 
     /// Whether the program should ask `netd` for its servers now, before it hands the
-    /// resolver a request, so that the request is answered from a fresh list: the list is
-    /// unknown, empty and not asked or reported within [`SERVERS_EMPTY_NS`], or older than
-    /// [`SERVERS_STALE_NS`]. When it says yes it counts as asked at `now`, so neither a second
-    /// call nor the request's own [`Action::AskServers`] asks again; the program asks at once
-    /// and hands the answer to [`Resolver::servers`].
+    /// resolver a [`Local::Miss`] ([`Resolver::query`]), so that the request is answered from
+    /// a fresh list: the list is unknown, empty and not asked or reported within
+    /// [`SERVERS_EMPTY_NS`], or older than [`SERVERS_STALE_NS`]. When it says yes it counts as
+    /// asked at `now`, so neither a second call nor the request's own [`Action::AskServers`]
+    /// asks again; the program asks at once and hands the answer to [`Resolver::servers`].
     pub fn take_servers_needed(&mut self, now: u64) -> bool {
         if !self.servers_stale(now) {
             return false;

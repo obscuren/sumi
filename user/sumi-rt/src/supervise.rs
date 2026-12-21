@@ -812,6 +812,11 @@ fn start_steps(
         if info.kind != HANDLE_KIND_JOB {
             return Err(kernel("net_listen")(Error::WrongType));
         }
+        // A job handle without `READ` reads id 0 (ruling R9, invariant H9): the app is not
+        // known, and grants for app 0 must never be asked. Refused as the kernel withheld it.
+        if info.id == 0 {
+            return Err(kernel("net_listen")(Error::AccessDenied));
+        }
         let mut grants = Vec::new();
         if let Err(e) = ask_grants(ctx, node, info.id, &mut grants) {
             close(&grants);

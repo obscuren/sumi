@@ -26,7 +26,8 @@ outline: `2026-12-19-sumi-phase11-networking.md`. Milestone 2's plan:
 **Decisions this plan makes** (the spec leaves these to the builder, or the code showed the
 spec's wording cannot work as written; each is marked *[plan]* where used; items 1 and 2 go to
 the owner with the plan):
-1. **The guest check's fake DNS server runs in the guest, not behind `guestfwd`.** QEMU's
+1. **The guest check's fake DNS server runs in the guest, not behind `guestfwd`** (approved by
+   the owner, 21 December 2026). QEMU's
    `guestfwd` forwards TCP only, and a DNS query is UDP, so spec §6's "answered from a
    `guestfwd` fake server" cannot work. A test service, `dnsfake`, answers on 127.0.0.1:53
    (loopback needs no grant, NET4). The login test disk's `/etc/net.conf` says
@@ -34,7 +35,8 @@ the owner with the plan):
    adds that form). The owner's run disk gets no `net.conf`, so `cargo xtask run` keeps
    slirp's forwarder, 10.0.2.3. Spec §6 is updated in Task 5. Cost: no guest check sends a
   DNS query on the wire through `net0`; the owner's `cargo xtask run` is where that is seen.
-2. **R1's restart goes through the admin box, typed by the test.** `privd` has no box-less
+2. **R1's restart goes through the admin box, typed by the test** (approved by the owner,
+   21 December 2026). `privd` has no box-less
    policy (`password=no` still shows a confirm box), and `netcheck`, a service, has no
    session to ask from. So the login boot does what `LOGIN_ADMIN_BOOT` already does for
    `i8042`: `test`'s shell runs `devctl restart virtio-net` and the steps type the password
@@ -70,8 +72,11 @@ the owner with the plan):
    (`RCODE` 3), or `NOERROR` with no A record for the name, is `NOT_FOUND` and cached as a
    negative answer. A truncated reply (`TC`) or a server failure (any other `RCODE`) moves on
    to the next server; no TCP fallback.
-8. **`netd` sends no change notice**, so `dnsd` asks for its status again when the list is
-   older than 5 s at a cache miss, and after a round of tries with no answer.
+8. **`netd` sends no change notice**, so `dnsd` asks for its status before it serves, on
+   every reconnect, before a request that needs a server when the list is unknown, empty for
+   1 s (a list asked as `netd` starts is empty until its DHCP lease) or older than 5 s, and
+   after a round of tries with no answer. (Amended in Task 4's review: as first written, only
+   at a cache miss with a list older than 5 s, which refused the first lookup after boot.)
 9. **When `netd` is gone**, `dnsd` answers every pending query `UNAVAILABLE` and opens
    `/svc/net` again after 1 s (doubling up to 32 s); it does not exit. (`init` restarting the
    services that depend on a restarted one is the later design talk the owner asked for;
@@ -147,9 +152,9 @@ spec stays as is. Update the follow-ups (the RFC 6056 item is settled).
   port in 49152–65535 from an internal xorshift64* and probes upward, wrapping, past ports in
   use; `None` only when all 16 384 are in use.
 
-- [ ] **Step 1:** Failing tests: `ephemeral_ports_are_not_sequential` (100 draws with nothing
+- [x] **Step 1:** Failing tests: `ephemeral_ports_are_not_sequential` (100 draws with nothing
   in use: fewer than 5 are the previous port plus one); keep `ephemeral_ports_skip_used_and_wrap`.
-- [ ] **Step 2:** Implement; `cargo test --manifest-path user-std/Cargo.toml -p netd --lib`.
+- [x] **Step 2:** Implement; `cargo test --manifest-path user-std/Cargo.toml -p netd --lib`.
   **Full** tier.
 
 ### Task 2: The resolve protocol and the client
@@ -174,13 +179,13 @@ spec stays as is. Update the follow-ups (the RFC 6056 item is settled).
   it). A request on the socket can pull a datagram into the client's inbox without a new
   signal, so a port loop polls with `recv_from` after every request it makes on the socket.
 
-- [ ] **Step 1:** Failing tests:
+- [x] **Step 1:** Failing tests:
   - `sumi-proto`: `dns_round_trips`, `dns_refuses_oversize` (a 254-byte name, 17
     addresses), the fixed-bytes test for `Resolved`, and the fuzz loop over the new decoders;
     the ordinal scan covers `0x1800`.
   - `sumi-net`: `resolve_maps_statuses` (each status to its `NetError`),
     `recv_from_past_deadline_polls`.
-- [ ] **Step 2:** Implement; `cargo test -p sumi-proto -p sumi-net`; target compile check.
+- [x] **Step 2:** Implement; `cargo test -p sumi-proto -p sumi-net`; target compile check.
   **Full** tier.
 
 ### Task 3: `dnsd`'s decisions (host-tested library)
@@ -196,10 +201,12 @@ returns `Action`s; `program.rs` (Task 4) carries them out.
 - `name::normalize(&str) -> Result<String, Status>`: the name rules of decision 5; `INVALID`
   otherwise.
 - `wire::query(id: u16, name: &str) -> Vec<u8>` (one question, type A, class IN, `RD` set).
-- `wire::answer(reply: &[u8], id: u16, name: &str) -> Result<Answer, Drop>`, where
-  `Answer = Found { addrs: Vec<Ipv4>, ttl_s: u32 } | NoSuchName { ttl_s: u32 } | Failed`
-  (`Failed` = truncated or a server error: try the next server) and `Drop` names why a reply
-  is not this query's (wrong id, question, `QR`, malformed). TTL is the least of the records
+- `wire::answer(reply: &[u8], id: u16, name: &str) -> Result<Answer, Rejected>`, where
+  `Answer = Found { addrs: Vec<Ipv4>, ttl_s: u32 } | NoSuchName | Failed`
+  (`Failed` = truncated, a server error, or a CNAME chain too long: try the next server;
+  `NoSuchName` is kept 30 s) and `Rejected` names why a reply is not this
+  query's (wrong id, question, `QR`, malformed). (As built, after the fix wave: the plan
+  first named it `Drop` and gave `NoSuchName` a TTL.) TTL is the least of the records
   used; addresses come only from answer-section A records owned by the asked name or a name
   its CNAME chain reaches.
 - `hosts::Hosts::parse(text: &str) -> Hosts`; `lookup(&self, name) -> Option<Vec<Ipv4>>`.
@@ -215,14 +222,19 @@ returns `Action`s; `program.rs` (Task 4) carries them out.
   - `resolve(app, client: ClientRef, name, timeout_ms, hosts: &Hosts, now) -> Vec<Action>`;
   - `servers(&mut self, list: Vec<Ipv4>, now)` (from `netd`'s status; the first three kept);
   - `reply(try_id: TryId, from: (Ipv4, u16), bytes: &[u8], now) -> Vec<Action>`;
-  - `client_gone(client: ClientRef, now) -> Vec<Action>` (its queries end and free their slots);
+  - `client_gone(conn: u64, now) -> Vec<Action>` (the connection's queries end and free their
+    slots);
+  - as built, `resolve` is `local(client, name, hosts, now) -> Local` (the name rules,
+    `localhost`, dotted quads, `/etc/hosts`, the cache; never the server list) and then
+    `query(app, Miss, timeout_ms, now)`, so a local answer never waits on `netd` (fix wave);
   - `tick(now) -> Vec<Action>`; `next_wake(&self) -> Option<u64>`; `netd_gone(now) -> Vec<Action>`.
-  - `Action = Open { try_id, server: Ipv4, bytes } | Close { try_id } | Answer { client, result: Result<Resolved, Status> } | AskServers`:
+  - `Action = Open { try_id, server: Ipv4, bytes } | Close { try_id } | Answer { client, result: Result<Resolved, Status> } | AskServers | Dropped { why }`
+    (`Dropped`: a reply dropped, for the program's count and log line):
     `Open` binds a new socket on port 0, connects it to `server:53` and sends `bytes` (a query
     with this try's id); `Close` ends that socket. `AskServers` comes when the list is older
     than 5 s at a miss, or after a round with no answer.
 
-- [ ] **Step 1:** Failing tests, including Review Focus 1–5:
+- [x] **Step 1:** Failing tests, including Review Focus 1–5:
   - `names_are_normalized_or_refused`;
   - `localhost_and_dotted_quads_answer_at_once`;
   - `reply_must_match_query`; `random_replies_never_panic` (10 000 seeded inputs, three
@@ -236,9 +248,9 @@ returns `Action`s; `program.rs` (Task 4) carries them out.
     rereads the file);
   - `cache_respects_ttl_and_negative_answers`; `unrelated_records_never_cached`;
   - `netd_gone_fails_pending_queries`.
-- [ ] **Step 2:** Implement and pass
+- [x] **Step 2:** Implement and pass
   (`cargo test --manifest-path user-std/Cargo.toml -p dnsd --lib`). Add **NET9** to
-  `docs/invariants.md` (status: host-tested). **Full** tier.
+  `docs/invariants.md` (status: host-tested; tested in the guest since Task 9). **Full** tier.
 
 ### Task 4: `dnsd` comes up
 
@@ -271,9 +283,9 @@ only that peer; after each request on a socket the loop polls it with `recv_from
 modification time changed since the last lookup. Logs: `dnsd: serving /svc/dns`, and a line
 per dropped reply limited as `netd`'s trouble lines are (8 per 10 s).
 
-- [ ] **Step 1:** Failing host tests in `sumi-config` and `xtask` for the new service, the
+- [x] **Step 1:** Failing host tests in `sumi-config` and `xtask` for the new service, the
   session views and `PROGRAMS`.
-- [ ] **Step 2:** Implement; host tests; target compile check of `dnsd`. `dnsd`'s
+- [x] **Step 2:** Implement; host tests; target compile check of `dnsd`. `dnsd`'s
   `frames:2048` enters the normal, desktop and login boots: `consoles_fit_the_memory` and the
   `ROOT_FRAMES` floors are checked here on the host and measured in Task 9 (V5). `appd`'s
   desktop terminal view gets neither `/svc/net` nor `/svc/dns` until R8 (milestone 4), which
@@ -296,10 +308,10 @@ the forms.
 - `Iface` gains `driver_restarts: u32`: how many times `net0`'s driver came back since `netd`
   started (a `sumi-proto` change: the fixed-bytes test grows). Task 9's `netcheck` waits on it.
 
-- [ ] **Step 1:** Failing tests: `dhcp_with_dns_servers_parses_and_round_trips`,
+- [x] **Step 1:** Failing tests: `dhcp_with_dns_servers_parses_and_round_trips`,
   `lease_dns_is_replaced_by_the_lines`, `configure_dhcp_drops_the_lines_servers`,
   `driver_restarts_counts_reattach`.
-- [ ] **Step 2:** Implement; `netd` host tests. **Full** tier.
+- [x] **Step 2:** Implement; `netd` host tests. **Full** tier.
 
 ### Task 6: Remembered approvals name their target (R4)
 
@@ -316,9 +328,9 @@ milestone-2 sentence.
 `tcp:8081` or `udp:8080`); with `None`, as today. The `net.listen` parser refuses a port with
 a leading zero, as `sumi-config` does.
 
-- [ ] **Step 1:** Failing tests: `remembered_approval_covers_only_its_target` (the three
+- [x] **Step 1:** Failing tests: `remembered_approval_covers_only_its_target` (the three
   actions, and `run-as-root` still covered by action), `net_listen_refuses_leading_zeros`.
-- [ ] **Step 2:** Implement; `cargo test -p sumi-policy` and `privd`'s library tests.
+- [x] **Step 2:** Implement; `cargo test -p sumi-policy` and `privd`'s library tests.
   **Full** tier.
 
 ### Task 7: `handle_info` tells a job's id only with `READ` (R9)
@@ -331,10 +343,10 @@ H9 in `docs/invariants.md`, spec §5.3.
 rights and peer are unchanged. Every other kind is unchanged. `init`'s use is unaffected (its
 job handles carry `READ`).
 
-- [ ] **Step 1:** Failing tests: a ktest `handle_info_hides_a_job_id_without_read`, and new
+- [x] **Step 1:** Failing tests: a ktest `handle_info_hides_a_job_id_without_read`, and new
   ring-3 checks numbered after the last `procinfo_rules` check (a job handle narrowed to
   `TRANSFER` reads `id == 0`, kind job; with `READ`, the job's id).
-- [ ] **Step 2:** Implement; kernel compile check for both architectures. The ktest runs in
+- [x] **Step 2:** Implement; kernel compile check for both architectures. The ktest runs in
   Task 9. **Full** tier.
 
 ### Task 8: A listening service ends when its grant dies (R6)
@@ -348,8 +360,8 @@ other end closed; `netd` has gone); a service adds the grant to its port with
 `always` starts it again with fresh grants. `TcpListener::accept` already reads `Reset` once
 `netd` is gone; the doc says so.
 
-- [ ] **Step 1:** Failing tests: `grant_gone_after_peer_closed`, `accept_after_netd_gone_is_reset`.
-- [ ] **Step 2:** Implement; `cargo test -p sumi-net`. NET4's sentence on stranded services
+- [x] **Step 1:** Failing tests: `grant_gone_after_peer_closed`, `accept_after_netd_gone_is_reset`.
+- [x] **Step 2:** Implement; `cargo test -p sumi-net`. NET4's sentence on stranded services
   says what is built: the helper and its host tests; no shipped service listens yet, and
   `netcheck` (Task 9) checks `!grant_gone` after it listens. **Full** tier.
 
@@ -406,7 +418,7 @@ count only in the x86 login boot, recorded as by design.
 
 Also run here: Task 7's ktest and ring-3 checks, and both architectures' boots.
 
-- [ ] Ask the owner for a guest run first. **Full** tier (one commit with the config and
+- [x] Ask the owner for a guest run first. **Full** tier (one commit with the config and
   image).
 
 ### Task 10: Milestone 3 close

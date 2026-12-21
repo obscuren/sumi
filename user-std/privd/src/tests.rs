@@ -2192,6 +2192,16 @@ fn remembered_approvals_name_their_target() {
         ));
     }
     // By action alone: a second program under `run-as-root` is covered.
+    let root = |prog: &str| Wanted::run_as_root(prog, &[]).unwrap();
+    let Decision::Ask(ask) = p.decide(&user, NOW, Some(&s), &root("devctl"), 0) else {
+        panic!("asks first: run-as-root")
+    };
+    p.granted(&user, Some(&s), &root("devctl"), &ask.rule, SECOND);
+    assert!(matches!(
+        p.decide(&user, NOW, Some(&s), &root("env"), 2 * SECOND),
+        Decision::Remembered(_)
+    ));
+    // `processes.list` has no target: remembered by action as well.
     let list = Wanted::ListProcesses;
     let Decision::Ask(ask) = p.decide(&user, NOW, Some(&s), &list, 0) else {
         panic!()

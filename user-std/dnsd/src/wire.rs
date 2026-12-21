@@ -3,18 +3,21 @@
 //! decisions 5 and 7).
 //!
 //! A reply is this query's only if its id, `QR` bit, opcode and its one question (the asked
-//! name in any case, type A, class IN) match; otherwise it is a [`Drop`]. Every record of every
-//! section is walked and must fit the message: a count that overruns it, a label kind other
-//! than a length or a pointer, a compression pointer that does not point to an earlier offset,
-//! more than [`JUMPS_MAX`] jumps in a name, or a name over [`WIRE_NAME_MAX`] bytes is
-//! [`Drop::Malformed`]. Nothing is indexed without a bounds check, so no input panics.
+//! name in any case, type A, class IN) match; otherwise it is [`Rejected`]. Every record of
+//! every section is walked and must fit the message: a count that overruns it, a label kind
+//! other than a length or a pointer, a compression pointer that does not point to an earlier
+//! offset, more than [`JUMPS_MAX`] jumps in a name, or a name over [`WIRE_NAME_MAX`] bytes is
+//! [`Rejected::Malformed`]. Nothing is indexed without a bounds check, so no input panics.
 //!
 //! Addresses come only from the answer section's A records (class IN) owned by the asked name
 //! or a name its CNAME chain reaches within [`CNAME_STEPS_MAX`] steps; the authority and
-//! additional sections, and answer records for any other name, are never used.
+//! additional sections, and answer records for any other name, are never used. `dnsd` asks
+//! for recursion, so a server chases CNAMEs itself: a `NOERROR` reply with no A record for the
+//! name or its chain (a CNAME to a name with no IPv4 address, say) is a real no-data answer
+//! (RFC 2308 §2.2), [`Answer::NoSuchName`], as is a name error. A chain longer than
+//! [`CNAME_STEPS_MAX`], or a loop, is [`Answer::Failed`].
 
 use crate::Ipv4;
-use crate::cache::NEGATIVE_TTL_S;
 
 /// The DNS server port.
 pub const PORT: u16 = 53;
@@ -44,17 +47,18 @@ pub enum Answer {
     /// 1 to [`ADDRS_MAX`] addresses; `ttl_s` the least TTL of the records used (not yet
     /// clamped: the resolver and the cache clamp it).
     Found { addrs: Vec<Ipv4>, ttl_s: u32 },
-    /// A name error (`RCODE` 3), or `NOERROR` with no A record for the name or its chain:
-    /// kept as a negative answer for `ttl_s` ([`NEGATIVE_TTL_S`]).
-    NoSuchName { ttl_s: u32 },
+    /// A name error (`RCODE` 3), or `NOERROR` with no A record for the name or its chain
+    /// (no data, RFC 2308 §2.2): kept as a negative answer for
+    /// [`NEGATIVE_TTL_S`](crate::cache::NEGATIVE_TTL_S).
+    NoSuchName,
     /// Truncated (`TC`), any other server error, or a CNAME chain longer than
-    /// [`CNAME_STEPS_MAX`]: try the next server.
+    /// [`CNAME_STEPS_MAX`] (a loop is one): try the next server; nothing is cached.
     Failed,
 }
 
 /// Why a reply is not this query's: dropped, counted, never used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Drop {
+pub enum Rejected {
     /// Another id.
     WrongId,
     /// `QR` unset, or an opcode other than a standard query.
@@ -80,21 +84,21 @@ pub fn query(id: u16, name: &str) -> Vec<u8> {
 }
 
 /// What `reply` says to the query for `name` with `id`, or why it is not that query's reply.
-pub fn answer(reply: &[u8], id: u16, name: &str) -> Result<Answer, Drop> {
+pub fn answer(reply: &[u8], id: u16, name: &str) -> Result<Answer, Rejected> {
     if reply.len() < HEADER_LEN {
-        return Err(Drop::Malformed);
+        return Err(Rejected::Malformed);
     }
     if be16(reply, 0)? != id {
-        return Err(Drop::WrongId);
+        return Err(Rejected::WrongId);
     }
     let flags = be16(reply, 2)?;
     if flags & FLAG_QR == 0 || (flags >> 11) & 0xF != 0 {
-        return Err(Drop::NotReply);
+        return Err(Rejected::NotReply);
     }
     let qdcount = be16(reply, 4)?;
     let counts = [be16(reply, 6)?, be16(reply, 8)?, be16(reply, 10)?];
     if qdcount != 1 {
-        return Err(Drop::WrongQuestion);
+        return Err(Rejected::WrongQuestion);
     }
     let (qname, mut pos) = read_name(reply, HEADER_LEN)?;
     let qtype = be16(reply, pos)?;
@@ -102,7 +106,7 @@ pub fn answer(reply: &[u8], id: u16, name: &str) -> Result<Answer, Drop> {
     pos += 4;
     let asked = wire_name(name);
     if qname != asked || qtype != TYPE_A || qclass != CLASS_IN {
-        return Err(Drop::WrongQuestion);
+        return Err(Rejected::WrongQuestion);
     }
     if flags & FLAG_TC != 0 {
         return Ok(Answer::Failed);
@@ -121,20 +125,20 @@ pub fn answer(reply: &[u8], id: u16, name: &str) -> Result<Answer, Drop> {
         let ttl = be32(reply, at + 4)?;
         let rdlen = usize::from(be16(reply, at + 8)?);
         let rdata_at = at + 10;
-        let end = rdata_at.checked_add(rdlen).ok_or(Drop::Malformed)?;
-        let rdata = reply.get(rdata_at..end).ok_or(Drop::Malformed)?;
+        let end = rdata_at.checked_add(rdlen).ok_or(Rejected::Malformed)?;
+        let rdata = reply.get(rdata_at..end).ok_or(Rejected::Malformed)?;
         // RFC 2181 §8: a TTL with the top bit set is read as 0.
         let ttl = if ttl & 0x8000_0000 != 0 { 0 } else { ttl };
         if i < answers && class == CLASS_IN {
             match rtype {
                 TYPE_A => {
-                    let addr: Ipv4 = rdata.try_into().map_err(|_| Drop::Malformed)?;
+                    let addr: Ipv4 = rdata.try_into().map_err(|_| Rejected::Malformed)?;
                     addrs_of.push((owner, ttl, addr));
                 }
                 TYPE_CNAME => {
                     let (target, after) = read_name(reply, rdata_at)?;
                     if after != end {
-                        return Err(Drop::Malformed);
+                        return Err(Rejected::Malformed);
                     }
                     cnames.push((owner, ttl, target));
                 }
@@ -146,11 +150,7 @@ pub fn answer(reply: &[u8], id: u16, name: &str) -> Result<Answer, Drop> {
 
     match flags & 0xF {
         0 => {}
-        RCODE_NAME_ERROR => {
-            return Ok(Answer::NoSuchName {
-                ttl_s: NEGATIVE_TTL_S,
-            });
-        }
+        RCODE_NAME_ERROR => return Ok(Answer::NoSuchName),
         _ => return Ok(Answer::Failed),
     }
 
@@ -179,9 +179,9 @@ pub fn answer(reply: &[u8], id: u16, name: &str) -> Result<Answer, Drop> {
         }
     }
     if addrs.is_empty() {
-        return Ok(Answer::NoSuchName {
-            ttl_s: NEGATIVE_TTL_S,
-        });
+        // The server was asked to recurse, so it chased the chain itself: no address for the
+        // name or the end of its chain is no data (RFC 2308 §2.2).
+        return Ok(Answer::NoSuchName);
     }
     Ok(Answer::Found { addrs, ttl_s })
 }
@@ -200,13 +200,13 @@ fn wire_name(name: &str) -> Vec<u8> {
 
 /// The name at `at`, lowercased in the wire's form (pointers followed), and the offset just
 /// after it where it is written (after its first pointer, if it has one).
-fn read_name(msg: &[u8], at: usize) -> Result<(Vec<u8>, usize), Drop> {
+fn read_name(msg: &[u8], at: usize) -> Result<(Vec<u8>, usize), Rejected> {
     let mut out = Vec::new();
     let mut pos = at;
     let mut after = None;
     let mut jumps = 0;
     loop {
-        let len = *msg.get(pos).ok_or(Drop::Malformed)?;
+        let len = *msg.get(pos).ok_or(Rejected::Malformed)?;
         match len & 0xC0 {
             0x00 if len == 0 => {
                 out.push(0);
@@ -214,37 +214,37 @@ fn read_name(msg: &[u8], at: usize) -> Result<(Vec<u8>, usize), Drop> {
             }
             0x00 => {
                 let l = usize::from(len);
-                let label = msg.get(pos + 1..pos + 1 + l).ok_or(Drop::Malformed)?;
+                let label = msg.get(pos + 1..pos + 1 + l).ok_or(Rejected::Malformed)?;
                 out.push(len);
                 out.extend(label.iter().map(u8::to_ascii_lowercase));
                 // Room is left for the final zero.
                 if out.len() >= WIRE_NAME_MAX {
-                    return Err(Drop::Malformed);
+                    return Err(Rejected::Malformed);
                 }
                 pos += 1 + l;
             }
             0xC0 => {
-                let low = *msg.get(pos + 1).ok_or(Drop::Malformed)?;
+                let low = *msg.get(pos + 1).ok_or(Rejected::Malformed)?;
                 let target = (usize::from(len & 0x3F) << 8) | usize::from(low);
                 jumps += 1;
                 if target >= pos || jumps > JUMPS_MAX {
-                    return Err(Drop::Malformed);
+                    return Err(Rejected::Malformed);
                 }
                 after.get_or_insert(pos + 2);
                 pos = target;
             }
             // 0x40 and 0x80: reserved (RFC 6891 retired the extended label kinds).
-            _ => return Err(Drop::Malformed),
+            _ => return Err(Rejected::Malformed),
         }
     }
 }
 
-fn be16(msg: &[u8], at: usize) -> Result<u16, Drop> {
-    let b = msg.get(at..at + 2).ok_or(Drop::Malformed)?;
+fn be16(msg: &[u8], at: usize) -> Result<u16, Rejected> {
+    let b = msg.get(at..at + 2).ok_or(Rejected::Malformed)?;
     Ok(u16::from_be_bytes([b[0], b[1]]))
 }
 
-fn be32(msg: &[u8], at: usize) -> Result<u32, Drop> {
-    let b = msg.get(at..at + 4).ok_or(Drop::Malformed)?;
+fn be32(msg: &[u8], at: usize) -> Result<u32, Rejected> {
+    let b = msg.get(at..at + 4).ok_or(Rejected::Malformed)?;
     Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }

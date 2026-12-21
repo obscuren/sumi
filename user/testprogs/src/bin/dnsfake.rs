@@ -10,8 +10,9 @@
 //! question's, TTL [`TTL_S`]):
 //! - `fake.test`: 10.0.2.77;
 //! - `nx.test`: a name error (`RCODE` 3), no answer;
-//! - `spoofed.test`: first a reply with the wrong id (the query's id with its low bit flipped),
-//!   which `dnsd` must drop (invariant NET9), then the right one with 10.0.2.78;
+//! - `spoofed.test`: first a reply with the wrong id (the query's id with its low bit flipped)
+//!   and another address, 10.0.2.66, which `dnsd` must drop (invariant NET9), then the right
+//!   one with 10.0.2.78; were the forged reply taken, `dnscheck` would see 10.0.2.66 and fail;
 //! - any other name, or a query it cannot read: a name error (or nothing, for a query too
 //!   short to hold an id).
 //!
@@ -49,6 +50,8 @@ const TTL_S: u32 = 60;
 const FAKE: [u8; 4] = [10, 0, 2, 77];
 /// `spoofed.test`'s address, in the reply with the right id.
 const SPOOFED: [u8; 4] = [10, 0, 2, 78];
+/// The address in `spoofed.test`'s forged reply (wrong id): never to be answered.
+const FORGED: [u8; 4] = [10, 0, 2, 66];
 
 const HEADER_LEN: usize = 12;
 const FLAG_QR: u16 = 0x8000;
@@ -144,7 +147,7 @@ fn replies(q: &Query) -> Vec<Vec<u8>> {
     match (q.is_a, q.name.as_str()) {
         (true, "fake.test") => alloc::vec![reply(q, q.id, Some(FAKE))],
         (true, "spoofed.test") => alloc::vec![
-            reply(q, q.id ^ 1, Some(SPOOFED)),
+            reply(q, q.id ^ 1, Some(FORGED)),
             reply(q, q.id, Some(SPOOFED)),
         ],
         _ => alloc::vec![reply(q, q.id, None)],

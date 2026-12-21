@@ -11,4 +11,11 @@ usage figures your account can see.
 4. Consult [pool health and maintenance](../kura.md#pool-health-and-maintenance)
    before scheduling maintenance.
 
+## Networking
+
+Before changing how names resolve, save copies of the files you will edit.
+
+1. Read [how names are resolved](networking/name-resolution.md) and where
+   `dnsd` finds each answer, then change `/etc/hosts` or the DNS servers.
+
 [All Sumi documentation](../README.md)

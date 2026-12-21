@@ -14,7 +14,9 @@
 //!   server list, a client or `netd` gone) and returns actions (open a query socket, close
 //!   it, answer a client, ask `netd` for its status).
 //! - [`trouble`]: the limit on the program's trouble lines, 8 per 10 s as `netd`'s.
+//! - [`backoff`]: the waits before each reopen of `/svc/net`, 1 s doubling up to 32 s.
 
+pub mod backoff;
 pub mod cache;
 pub mod hosts;
 pub mod limits;

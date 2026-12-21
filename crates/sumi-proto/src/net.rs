@@ -340,9 +340,11 @@ pub struct Iface {
     pub rx_frames: u64,
     pub tx_frames: u64,
     pub rx_dropped: u64,
-    /// How many times the interface's driver came back since `netd` started (`net0`'s
-    /// connection to `/dev/net0` closed and a new driver brought it up again; NET7). Always 0
-    /// for `lo`.
+    /// How many times a connection to the interface's driver brought it up again since `netd`
+    /// started, after the first: each time `netd`'s connection to `/dev/net0` reached the
+    /// point of moving frames while the interface already existed (NET7). That is a new
+    /// driver after the old one's connection closed, and also `netd` opening `/dev/net0`
+    /// again after the driver refused it, which may be the same driver. Always 0 for `lo`.
     pub driver_restarts: u32,
 }
 

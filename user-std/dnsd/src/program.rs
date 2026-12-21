@@ -9,10 +9,11 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use dnsd::Ipv4;
+use dnsd::backoff::Backoff;
 use dnsd::hosts::{HOSTS_MAX_BYTES, Hosts};
-use dnsd::resolver::{Action, ClientRef, Dropped, Resolver, TryId};
+use dnsd::resolver::{Action, ClientRef, Dropped, Local, Resolver, TryId};
 use dnsd::trouble::Trouble;
-use dnsd::wire::{self, Drop};
+use dnsd::wire::{self, Rejected};
 use sumi_net::{Net, NetError, StatusReply, UdpSocket};
 use sumi_proto::dir::{self, OnOpen, Open};
 use sumi_proto::dns::{self, ADDRS_MAX, Resolve, Resolved};
@@ -51,14 +52,13 @@ const OPEN_NS: u64 = 1_000 * MS;
 const STATUS_NS: u64 = 500 * MS;
 /// How long each request on a query socket (open, bind, connect, send) may take.
 const SOCKET_NS: u64 = 500 * MS;
-/// The wait before the first reopen of `/svc/net` after `netd` went, doubled after each
-/// failure up to [`REOPEN_MAX_NS`] (plan decision 9).
-const REOPEN_FIRST_NS: u64 = 1_000 * MS;
-const REOPEN_MAX_NS: u64 = 32_000 * MS;
 /// The most packets handled in one turn beyond the first.
 const DRAIN: usize = 64;
-/// The most datagrams taken from one query socket per wake; past it the socket is watched
-/// again (still readable, it wakes the loop at once), so one socket cannot hold the loop.
+/// The most datagrams taken from one query socket per wake while its control channel still
+/// has a message waiting: past it the socket is watched again (still readable, it wakes the
+/// loop at once), so one socket cannot hold the loop. It caps only what the channel brings:
+/// datagrams already in the socket's inbox (read off the channel while a request on it
+/// waited, which leaves no signal behind) are all taken while the channel has nothing more.
 const SOCKET_BATCH: usize = 32;
 
 fn close(handles: &[Handle]) {
@@ -108,10 +108,10 @@ fn dropped(why: Dropped) -> &'static str {
     match why {
         Dropped::Late => "a reply for a query that has ended",
         Dropped::WrongPeer => "a reply from another address or port",
-        Dropped::Reply(Drop::WrongId) => "a reply with another id",
-        Dropped::Reply(Drop::NotReply) => "a message that is no reply",
-        Dropped::Reply(Drop::WrongQuestion) => "a reply to another question",
-        Dropped::Reply(Drop::Malformed) => "a malformed reply",
+        Dropped::Reply(Rejected::WrongId) => "a reply with another id",
+        Dropped::Reply(Rejected::NotReply) => "a message that is no reply",
+        Dropped::Reply(Rejected::WrongQuestion) => "a reply to another question",
+        Dropped::Reply(Rejected::Malformed) => "a malformed reply",
     }
 }
 
@@ -178,9 +178,9 @@ struct Link {
     conn: Handle,
     /// When `/svc/net` is opened again.
     reopen_at: Option<u64>,
-    /// The wait before the next reopen ([`Dnsd::schedule_reopen`]): 1 s after `netd` went or
-    /// a reopen succeeded, doubled after each reopen that fails, up to [`REOPEN_MAX_NS`].
-    backoff: u64,
+    /// The wait before the next reopen ([`Dnsd::schedule_reopen`]): 1 s first, after `netd`
+    /// went or a reopen succeeded, doubled after each reopen that fails, up to 32 s.
+    backoff: Backoff,
     /// A reopen sent and waiting for its answer on the port: the client end and when it is
     /// given up.
     opening: Option<(Handle, u64)>,
@@ -238,25 +238,29 @@ impl Handler for Dnsd {
         if let Some(line) = self.hosts.refresh() {
             self.say_trouble(line);
         }
-        // A list unknown, empty for 1 s (as `netd` starts, before its lease) or older than 5 s
-        // is asked again first, so this request is answered from a fresh one (at most once per
-        // that time; the request then asks nothing more).
-        if self.resolver.take_servers_needed(clock_get()) {
-            self.ask_servers();
-        }
         let client = ClientRef {
             conn,
             txid: header.txid,
         };
-        // Counted by the stamp's app (never by uid).
-        let acts = self.resolver.resolve(
-            info.stamp.app,
-            client,
-            &ask.name,
-            ask.timeout_ms,
-            &self.hosts.hosts,
-            clock_get(),
-        );
+        let acts = match self
+            .resolver
+            .local(client, &ask.name, &self.hosts.hosts, clock_get())
+        {
+            // The name rules, `localhost`, a dotted quad, `/etc/hosts` or the cache: answered
+            // without waiting on `netd`.
+            Local::Answered(acts) => acts,
+            Local::Miss(miss) => {
+                // A list unknown, empty for 1 s (as `netd` starts, before its lease) or older
+                // than 5 s is asked again first, so this request is answered from a fresh one
+                // (at most once per that time; the request then asks nothing more).
+                if self.resolver.take_servers_needed(clock_get()) {
+                    self.ask_servers();
+                }
+                // Counted by the stamp's app (never by uid).
+                self.resolver
+                    .query(info.stamp.app, miss, ask.timeout_ms, clock_get())
+            }
+        };
         self.queue.extend(acts);
         None
     }
@@ -308,16 +312,26 @@ impl Dnsd {
         }
     }
 
-    /// Hands the resolver the datagrams waiting on a try's socket, at most [`SOCKET_BATCH`],
-    /// then watches it again. A socket in error (an `Error` event, or `netd` gone) is not
-    /// watched again: its try runs out, or `netd`'s connection tells that it is gone.
+    /// Hands the resolver the datagrams waiting on a try's socket, then watches it again:
+    /// every datagram already in its inbox, and up to [`SOCKET_BATCH`] in all while its
+    /// control channel still has a message waiting (that message wakes the loop again). A
+    /// socket in error (an `Error` event, or `netd` gone) is not watched again: its try runs
+    /// out, or `netd`'s connection tells that it is gone.
     fn drain_socket(&mut self, try_id: TryId) {
-        for _ in 0..SOCKET_BATCH {
+        let mut taken = 0;
+        loop {
             let Some(s) = self.sockets.get_mut(&try_id) else {
                 return;
             };
+            // `recv_from` takes the inbox first and reads the channel only once it is empty,
+            // so past the batch, while the channel has nothing waiting, what it gives is the
+            // inbox's, which no signal would bring back.
+            if taken >= SOCKET_BATCH && channel_waiting(s.handle()) {
+                break;
+            }
             match s.recv_from(0) {
                 Ok(d) => {
+                    taken += 1;
                     let acts = self
                         .resolver
                         .reply(try_id, (d.addr, d.port), &d.bytes, clock_get());
@@ -352,13 +366,13 @@ impl Dnsd {
     }
 
     /// `netd` is gone: its sockets go with it, every pending query is answered
-    /// `UNAVAILABLE`, and `/svc/net` is opened again after [`REOPEN_FIRST_NS`].
+    /// `UNAVAILABLE`, and `/svc/net` is opened again after 1 s (the waits start again).
     fn netd_gone(&mut self) {
         if !self.drop_netd() {
             return;
         }
         self.say("dnsd: netd gone; opening /svc/net again");
-        self.link.backoff = REOPEN_FIRST_NS;
+        self.link.backoff.reset();
         self.schedule_reopen();
     }
 
@@ -376,8 +390,11 @@ impl Dnsd {
     }
 
     /// The connection to `netd` came: asks its status first, then watches it. A `netd` gone
-    /// again at once, or a connection that cannot be watched (its loss would go unseen), is
-    /// let go and opened again later ([`Dnsd::schedule_reopen`]).
+    /// again at once is a reopen that failed, opened again after the next wait
+    /// ([`Dnsd::schedule_reopen`]). A connection that cannot be watched (its loss would go
+    /// unseen) is let go as `netd` gone lets it go (pending queries answered `UNAVAILABLE`),
+    /// with a trouble line naming the error, and is a reopen that failed too: the wait is not
+    /// started again, so a watch that keeps failing backs off to 32 s.
     fn connected(&mut self, conn: Handle) {
         let net = Net::from_connection(Kernel::default(), conn);
         match net.status(deadline_after(STATUS_NS)) {
@@ -398,7 +415,7 @@ impl Dnsd {
             self.schedule_reopen();
             return;
         }
-        self.link.backoff = REOPEN_FIRST_NS;
+        self.link.backoff.reset();
         self.link.reopen_at = None;
     }
 
@@ -418,11 +435,11 @@ impl Dnsd {
         }
     }
 
-    /// Opens `/svc/net` again after the current wait, and doubles the wait (up to
-    /// [`REOPEN_MAX_NS`]) for the one after: 1 s, 2 s, 4 s, ... while reopens fail.
+    /// Opens `/svc/net` again after the next wait: 1 s, 2 s, 4 s, ... up to 32 s while
+    /// reopens fail (`dnsd::backoff`).
     fn schedule_reopen(&mut self) {
-        self.link.reopen_at = Some(clock_get().saturating_add(self.link.backoff));
-        self.link.backoff = self.link.backoff.saturating_mul(2).min(REOPEN_MAX_NS);
+        let wait = self.link.backoff.next_wait();
+        self.link.reopen_at = Some(clock_get().saturating_add(wait));
     }
 
     /// Opens `/svc/net` again if its time has come, without waiting: the `Open` is sent and its
@@ -588,6 +605,11 @@ impl Dnsd {
     }
 }
 
+/// Whether a message waits on the channel `h`, without waiting.
+fn channel_waiting(h: Handle) -> bool {
+    matches!(wait_one(h, SIG_READABLE, 0), Ok(observed) if observed & SIG_READABLE != 0)
+}
+
 /// Whether `packet` is the lifecycle channel's and carries a `STOP` (else it is watched again).
 fn stop_asked(own: Option<Handle>, port: Handle, packet: &Packet) -> bool {
     match own {
@@ -632,7 +654,7 @@ pub fn main() -> ExitCode {
             net: None,
             conn: Handle(0),
             reopen_at: None,
-            backoff: REOPEN_FIRST_NS,
+            backoff: Backoff::new(),
             opening: None,
         },
         trouble: Trouble::new(clock_get()),

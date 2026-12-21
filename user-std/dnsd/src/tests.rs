@@ -5,13 +5,14 @@ use sumi_proto::dns::Resolved;
 use sumi_proto::{BUSY, NOT_FOUND, Status, UNAVAILABLE, from_error};
 
 use crate::Ipv4;
+use crate::backoff::{Backoff, REOPEN_FIRST_NS, REOPEN_MAX_NS};
 use crate::cache::{Cache, Cached, NEGATIVE_TTL_S, TTL_MAX_S, TTL_MIN_S};
 use crate::hosts::{HOSTS_ENTRIES_MAX, HOSTS_MAX_BYTES, Hosts};
 use crate::limits::{QUERIES_PER_APP, QUERIES_TOTAL, Queries};
 use crate::name::{dotted_quad, normalize};
-use crate::resolver::{Action, ClientRef, Dropped, Resolver, TryId};
+use crate::resolver::{Action, ClientRef, Dropped, Local, Resolver, TryId};
 use crate::trouble::{TROUBLE_LOG_MAX, TROUBLE_WINDOW_NS, Trouble};
-use crate::wire::{self, Answer, Drop};
+use crate::wire::{self, Answer, Rejected};
 
 /// One second, in the nanoseconds every `now` is counted in.
 const S: u64 = 1_000_000_000;
@@ -348,11 +349,11 @@ fn reply_must_match_query() {
     label64.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
     let mut two_questions = good.clone();
     two_questions[5] = 2;
-    let wire_cases: Vec<(&str, Vec<u8>, Drop)> = vec![
+    let wire_cases: Vec<(&str, Vec<u8>, Rejected)> = vec![
         (
             "wrong id",
             reply(id.wrapping_add(1), name, &[a(name, 300, [6, 6, 6, 6])]),
-            Drop::WrongId,
+            Rejected::WrongId,
         ),
         (
             "QR unset",
@@ -366,7 +367,7 @@ fn reply_must_match_query() {
                 &[],
                 &[],
             ),
-            Drop::NotReply,
+            Rejected::NotReply,
         ),
         (
             "another opcode",
@@ -380,12 +381,12 @@ fn reply_must_match_query() {
                 &[],
                 &[],
             ),
-            Drop::NotReply,
+            Rejected::NotReply,
         ),
         (
             "another name",
             reply(id, "example.com", &[a("example.com", 300, [6, 6, 6, 6])]),
-            Drop::WrongQuestion,
+            Rejected::WrongQuestion,
         ),
         (
             "AAAA question",
@@ -399,7 +400,7 @@ fn reply_must_match_query() {
                 &[],
                 &[],
             ),
-            Drop::WrongQuestion,
+            Rejected::WrongQuestion,
         ),
         (
             "class CH",
@@ -413,11 +414,11 @@ fn reply_must_match_query() {
                 &[],
                 &[],
             ),
-            Drop::WrongQuestion,
+            Rejected::WrongQuestion,
         ),
-        ("two questions", two_questions, Drop::WrongQuestion),
-        ("counts overrun", overrun, Drop::Malformed),
-        ("label of 64", label64, Drop::Malformed),
+        ("two questions", two_questions, Rejected::WrongQuestion),
+        ("counts overrun", overrun, Rejected::Malformed),
+        ("label of 64", label64, Rejected::Malformed),
         (
             "owner over 255",
             reply(
@@ -428,15 +429,15 @@ fn reply_must_match_query() {
                     ..a(name, 1, [6, 6, 6, 6])
                 }],
             ),
-            Drop::Malformed,
+            Rejected::Malformed,
         ),
         (
             "cut short",
             good[..good.len() - 2].to_vec(),
-            Drop::Malformed,
+            Rejected::Malformed,
         ),
-        ("header only", good[..12].to_vec(), Drop::Malformed),
-        ("too short", good[..5].to_vec(), Drop::Malformed),
+        ("header only", good[..12].to_vec(), Rejected::Malformed),
+        ("too short", good[..5].to_vec(), Rejected::Malformed),
         (
             "A record of 5 bytes",
             reply(
@@ -447,7 +448,7 @@ fn reply_must_match_query() {
                     ..a(name, 1, [0; 4])
                 }],
             ),
-            Drop::Malformed,
+            Rejected::Malformed,
         ),
     ];
     let mut dropped = 0;
@@ -637,25 +638,25 @@ fn pointer_loops_and_forward_pointers_drop() {
     // A pointer to itself.
     let own = base.len() as u8;
     let m = with_answers(&[(vec![0xC0, own], 1, vec![1, 2, 3, 4])]);
-    assert_eq!(wire::answer(&m, id, name), Err(Drop::Malformed));
+    assert_eq!(wire::answer(&m, id, name), Err(Rejected::Malformed));
     // A pointer forward (to the record's own rdata, which spells the name).
     let fwd = (base.len() + 2 + 10) as u8;
     let m = with_answers(&[(vec![0xC0, fwd], 16, wname(name))]);
-    assert_eq!(wire::answer(&m, id, name), Err(Drop::Malformed));
+    assert_eq!(wire::answer(&m, id, name), Err(Rejected::Malformed));
     // A pointer past the end.
     let m = with_answers(&[(vec![0xC0, 0xFF], 1, vec![1, 2, 3, 4])]);
-    assert_eq!(wire::answer(&m, id, name), Err(Drop::Malformed));
+    assert_eq!(wire::answer(&m, id, name), Err(Rejected::Malformed));
     // A pointer cut short.
     let mut m = base.clone();
     m[7] = 1;
     m.push(0xC0);
-    assert_eq!(wire::answer(&m, id, name), Err(Drop::Malformed));
+    assert_eq!(wire::answer(&m, id, name), Err(Rejected::Malformed));
     // The reserved label kinds 0x40 and 0x80.
     for kind in [0x40u8, 0x80] {
         let m = with_answers(&[(vec![kind, 12], 1, vec![1, 2, 3, 4])]);
         assert_eq!(
             wire::answer(&m, id, name),
-            Err(Drop::Malformed),
+            Err(Rejected::Malformed),
             "{kind:#x}"
         );
     }
@@ -685,7 +686,7 @@ fn pointer_loops_and_forward_pointers_drop() {
             ttl_s: 60
         })
     );
-    assert_eq!(wire::answer(&chain(33), id, name), Err(Drop::Malformed));
+    assert_eq!(wire::answer(&chain(33), id, name), Err(Rejected::Malformed));
 
     // A name that pointers build past 255 bytes: four 63-byte labels, each followed by a
     // pointer to the one before, the first to the question.
@@ -703,7 +704,7 @@ fn pointer_loops_and_forward_pointers_drop() {
         (vec![0xC0, 12], 16, rdata),
         ((0xC000 | prev).to_be_bytes().to_vec(), 1, vec![5, 6, 7, 8]),
     ]);
-    assert_eq!(wire::answer(&m, id, name), Err(Drop::Malformed));
+    assert_eq!(wire::answer(&m, id, name), Err(Rejected::Malformed));
 }
 
 #[test]
@@ -758,14 +759,13 @@ fn cname_chain_is_followed_and_bounded() {
         ],
     );
     assert_eq!(wire::answer(&m, id, name), Ok(Answer::Failed));
-    // A chain that ends with no address: no such name, kept the negative time.
+    // A chain that ends with no address: the server recursed, so this is no data (RFC 2308
+    // §2.2), a negative answer.
     let m = reply(id, name, &[cname(name, 60, "nowhere.example")]);
-    assert_eq!(
-        wire::answer(&m, id, name),
-        Ok(Answer::NoSuchName {
-            ttl_s: NEGATIVE_TTL_S
-        })
-    );
+    assert_eq!(wire::answer(&m, id, name), Ok(Answer::NoSuchName));
+    // `NOERROR` with no record for the name at all: no such name.
+    let m = reply(id, name, &[]);
+    assert_eq!(wire::answer(&m, id, name), Ok(Answer::NoSuchName));
     // Through the resolver, the answer's TTL is the chain's least.
     let mut r = resolver(&[S1]);
     let (t, _, qid) = one_open(&r.resolve(1, client(1), name, 0, &no_hosts(), 0));
@@ -1060,7 +1060,7 @@ fn each_try_has_a_fresh_id() {
         &reply(id1, name, &[a(name, 60, [1; 4])]),
         2 * S,
     );
-    assert_eq!(drops(&acts), vec![Dropped::Reply(Drop::WrongId)]);
+    assert_eq!(drops(&acts), vec![Dropped::Reply(Rejected::WrongId)]);
 
     // The query's layout: the id, RD set, one question, type A, class IN.
     let q = wire::query(0xABCD, "a.bc");
@@ -1496,4 +1496,85 @@ fn left_out_trouble_is_counted_when_the_window_ends() {
         t.line("next".to_string(), TROUBLE_WINDOW_NS + S),
         ["next".to_string()]
     );
+}
+
+/// Task 10 review: `dnsd` asks for recursion, so a CNAME to a name with no A record (an
+/// IPv6-only host, say) in a `NOERROR` reply is a real no-data answer (RFC 2308 §2.2; spec
+/// §5.5; plan decision 7): `NOT_FOUND`, kept 30 s, and no other server is asked.
+#[test]
+fn cname_to_a_name_without_an_address_is_not_found() {
+    let name = "chain.example";
+    let mut r = resolver(&[S1, S2]);
+    let (t, s, id) = one_open(&r.resolve(1, client(1), name, 0, &no_hosts(), 0));
+    assert_eq!(s, S1);
+    let m = reply(id, name, &[cname(name, 60, "v6only.example")]);
+    let acts = r.reply(t, (S1, 53), &m, 0);
+    assert_eq!(one_answer(&acts), Err(NOT_FOUND));
+    assert!(opens(&acts).is_empty(), "no second server: {acts:?}");
+    assert_eq!(closes(&acts), vec![t]);
+    // Kept 30 s: nothing goes out for the name before then; at 30 s it is asked again.
+    let later = u64::from(NEGATIVE_TTL_S) * S;
+    let acts = r.resolve(1, client(2), name, 0, &no_hosts(), later - 1);
+    assert_eq!(one_answer(&acts), Err(NOT_FOUND));
+    assert!(opens(&acts).is_empty());
+    let (_, s, _) = one_open(&r.resolve(1, client(3), name, 0, &no_hosts(), later));
+    assert_eq!(s, S1);
+}
+
+/// Task 10 fix wave: what is answered without a server (the name rules, `localhost`, dotted
+/// quads, `/etc/hosts`, the cache) is told apart before anything asks `netd`
+/// ([`Resolver::local`]), so a local answer never waits on `netd`; only a miss goes on to
+/// [`Resolver::query`], after the program has asked for a fresh server list.
+#[test]
+fn local_answers_need_no_server() {
+    // No servers, never asked.
+    let mut r = Resolver::new(7);
+    let hosts = Hosts::parse("10.1.2.3 printer\n");
+    let cases = [
+        ("localhost", ok(&[[127, 0, 0, 1]], TTL_MAX_S)),
+        ("10.0.0.1", ok(&[[10, 0, 0, 1]], TTL_MAX_S)),
+        ("Printer.", ok(&[[10, 1, 2, 3]], TTL_MIN_S)),
+        ("bad..name", Err(invalid())),
+    ];
+    for (name, want) in cases {
+        let Local::Answered(acts) = r.local(client(1), name, &hosts, 0) else {
+            panic!("{name} needs no server");
+        };
+        assert_eq!(one_answer(&acts), want, "{name}");
+        assert!(!asks(&acts), "{name}");
+    }
+    // The list was not touched: still unknown, so still needed.
+    assert!(r.take_servers_needed(0));
+    // A miss: the program asks `netd`, then hands the miss on.
+    let Local::Miss(miss) = r.local(client(2), "Example.ORG.", &no_hosts(), 0) else {
+        panic!("example.org needs a server");
+    };
+    r.servers(vec![S1], 0);
+    let acts = r.query(1, miss, 0, 0);
+    assert!(!asks(&acts), "asked once, by the program");
+    let (t, _, id) = one_open(&acts);
+    let m = reply(id, "example.org", &[a("example.org", 60, [5, 6, 7, 8])]);
+    assert_eq!(
+        one_answer(&r.reply(t, (S1, 53), &m, 0)),
+        ok(&[[5, 6, 7, 8]], 60)
+    );
+    // Now cached: answered locally.
+    let Local::Answered(acts) = r.local(client(3), "example.org", &no_hosts(), S) else {
+        panic!("cached");
+    };
+    assert_eq!(one_answer(&acts), ok(&[[5, 6, 7, 8]], 59));
+}
+
+/// Task 10 fix wave: the reopen of `/svc/net` waits 1 s first, then 2, 4, ... up to 32 s
+/// while reopens fail; `netd` gone (or a reopen that succeeds) starts again at 1 s.
+#[test]
+fn reopen_waits_start_at_one_second_and_double() {
+    assert_eq!(REOPEN_FIRST_NS, S);
+    assert_eq!(REOPEN_MAX_NS, 32 * S);
+    let mut b = Backoff::new();
+    let waits: Vec<u64> = (0..8).map(|_| b.next_wait()).collect();
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 32, 32].map(|s| s * S));
+    b.reset();
+    assert_eq!(b.next_wait(), S);
+    assert_eq!(b.next_wait(), 2 * S);
 }

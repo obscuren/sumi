@@ -79,7 +79,7 @@ load library code through the trusted system connection (A8).
 | `/dev/net0` | the network device (`virtio-net`'s frames) | held by `netd`'s view alone (`sumi-config` refuses any other keep of it, below it, of `/dev` or `/`); `raw_net = yes` in test configurations without `netd` | phase 11 milestone 1 (NET1) [decided] |
 | `/svc` | services anyone may reach (`/svc/accounts`, `/svc/privilege`, …) | sessions | phase 6 |
 | `/svc/net` | the network service (`netd`): interfaces and status; sockets from milestone 2 Task 7 | anyone whose view keeps it (sessions from Task 7) | phase 11 milestone 2, Task 6 |
-| `/svc/dns` | the name service (`dnsd`): `Resolve` a name to IPv4 addresses | anyone whose view keeps it (sessions) | phase 11 milestone 3, Task 4 |
+| `/svc/dns` | the name service (`dnsd`): `Resolve` a name to IPv4 addresses | anyone whose view keeps it (console and graphical sessions; the desktop terminal from ruling R8, milestone 4) | phase 11 milestone 3, Task 4 |
 | `/admin` | administration nodes (`/admin/homes`, served by `kurafsd` since stage 3; `/admin/kurafs`, …) | only the views configured for each | 7d, phase 10 |
 | `/admin/power` | Schedule or cancel a power-off or restart with `init` | `privd` and programs it starts as root | [Shutdown §5](superpowers/specs/2026-12-14-sumi-shutdown-design.md) |
 | `/admin/display/notice` | Deliver shutdown notices to `dispd` | Only `init` retains the mount | Shutdown §6.3 |

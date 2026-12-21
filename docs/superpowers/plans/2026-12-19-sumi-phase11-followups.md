@@ -97,7 +97,8 @@ names where it belongs. Spec:
   that failed in that run, and what is known of each:
   - graphical-hd (x86), terminal and terminal-hd (both): screen-pixel timeouts (graphical-hd
     at step 150, the terminal boots at step 49), logged as `timed out waiting for screen
-    pixels` rather than as `boot failed`. The x86 re-run after review (the restart's `Await`,
+    pixels` rather than as `boot failed` (they did count as failures; since the fix wave,
+    Task 10, xtask prints `<name> boot failed: …` for them too). The x86 re-run after review (the restart's `Await`,
     21 December 2026) showed the same three, unchanged; aarch64 was not re-run. Task 9
     touches no graphical or terminal path; the cause is not established.
   - login-persist (both) and rescue-export, rescue-export-pool (aarch64): the same failures as
@@ -139,10 +140,12 @@ named; R1 and R2 are recorded in the sections above):
 - **A DHCP renew (R5, milestone 4).** `net dhcp net0` while `net0` is on DHCP changes nothing
   (no file, no new lease). Ruled: `net renew net0`, a request of its own; `net dhcp` stays a
   no-op there.
-- **Services stranded by a `netd` restart (R6, milestone 3).** A running service's grants die
+- **Settled (milestone 3 Task 8): services stranded by a `netd` restart (R6).** A running service's grants die
   with `netd`, and nothing grants them again until the service restarts (NET4). Ruled: the
   service exits when its grant's other end closes, and `init`'s restart policy brings it back
-  with fresh grants. Later design talk (owner's request): `init` restarting the services
+  with fresh grants. Built: `sumi_net::grant_gone` tells a listening service its grant's
+  other end has closed (host-tested; the login boot's `netcheck` checks it stays false while
+  `netd` runs). Later design talk (owner's request): `init` restarting the services
   that depend on a restarted one (Erlang's `rest_for_one`, systemd's `PartOf=`, QNX's HAM),
   to raise when `dnsd` or `sshd` work starts.
 - **Connecting to `net0`'s own address (R7, milestone 4)** goes out on the wire instead of
@@ -151,10 +154,12 @@ named; R1 and R2 are recorded in the sections above):
   terminal view (`user-std/appd/src/driver/desktop.rs`) does not keep it, so programs run
   there have no network. Ruled: keep it, as console sessions do. Later desktop question: a
   per-app network permission for other graphical apps.
-- **`handle_info` leaks two small things (R9, milestone 3)** (H9's reasoning, Zircon-like):
+- **Settled (milestone 3 Task 7): `handle_info` leaks two small things (R9)** (H9's reasoning, Zircon-like):
   the kernel-wide end id counter shows the system's rate of channel and stream creation, and
   a `TRANSFER`-only job handle tells the job or app id that `job_info` gates behind `READ`.
-  Ruled: the counter stays as documented; a job's id is told only with `READ`.
+  Ruled: the counter stays as documented; a job's id is told only with `READ`. Built: without
+  `READ` a job handle's id reads 0 (H9; the ktest `handle_info_hides_a_job_id_without_read`
+  passed on x86 and aarch64).
 
 **Left for later, with the reason:**
 - `sweep_accepts` makes three system calls per pending accept per round; bounded by the
@@ -204,6 +209,36 @@ named; R1 and R2 are recorded in the sections above):
   at random in 49152–65535 (RFC 6056's simple random selection, a xorshift64* seeded once
   from `random_get`), probing upward past ports in use; `ephemeral_ports_are_not_sequential`
   pins it.
+- **The fix wave (Task 10).** `dnsd`: `wire::Drop` is `Rejected`;
+  `NoSuchName` carries no TTL (always 30 s); local answers (`localhost`, `/etc/hosts`, the
+  cache) never wait on asking `netd` for servers (`Resolver::local` then `query`); the
+  reopen wait is `Backoff` (1, 2, 4 … 32 s); a failed watch on `netd`'s connection lets
+  `netd` go (pending queries answered `UNAVAILABLE`) with a trouble line naming the error,
+  and the reopen wait is not started again, so a watch that keeps failing backs off to 32 s; a socket's inbox is drained fully, `SOCKET_BATCH` capping only
+  what the channel brings. `sumi_net::resolve`: tests for `dnsd` closing mid-call and for
+  nothing leaked when the open or call fails. `netd`'s config text uses `dotted()`. The
+  supervisor refuses a `net_listen` grant for job id 0 (a handle without `READ`, H9).
+  `privd`'s R4 test also checks `run-as-root` stays remembered by action. `init` checks at
+  build time that the graphical session's view keeps `/svc/net` and `/svc/dns`. xtask
+  reports a check's error as `<name> boot failed: …`. Docs: NET4, NET5, NET9 and `privd`'s
+  entry name their tests and rules; ruling R8 now covers `/svc/dns` too.
+- **Left from milestone 3, with the reason.** `dnsd` reads `/etc/hosts`'s size and
+  modification time on each request, with no deadline (a hung `/etc` server would stall
+  it; the system has larger trouble then), and on a server that reports no modification
+  time a same-size edit is missed (`stdfs` and `kurafsd` both report one). `open_socket`'s
+  bind, connect and send wait up to 500 ms per socket in turn, so a slow `netd` can delay
+  the loop by that much per query in one pass. The query ids and ports come from
+  xorshift64*, not a cryptographic generator (decision 3). The fix wave's program changes
+  to `dnsd`, the supervisor's id 0 refusal and `init`'s view check ran in no guest boot.
+  `sumi-args`' `command_help_has_sections_and_fits_the_console` fails in a default-members
+  run; phase 11 does not change the crate (`git diff main...claude/phase11-m3 --
+  crates/sumi-args` is empty), so the failure comes with main. `consoles_fit_the_memory`
+  counts the first stage's services against the memory but not the second stage's (`netd`,
+  `dnsd` and the rest), so it does not see what the network services add; it fails on the
+  base too (on `desktop.conf`, 74 826 frames of 91 008). Counting the second stage belongs
+  with the frame check of the normal boot (the item above, V5). A CNAME chain that ends with no address is `NOT_FOUND`
+  (NODATA, RFC 2308), as spec §5.5 says: the fix wave tried failing the try instead, and
+  review kept the spec.
 
 ## Minor review findings
 

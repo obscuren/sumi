@@ -10,4 +10,11 @@ the existing VirtIO GPU design and its integration evidence.
 3. Compare the model with the [observations from desktop integration](../graphics-validation.md#ownership-and-measurement).
    Which parts did the checks exercise, and on which build?
 
+## Networking
+
+How can a name service tell a real DNS reply from a forged one?
+
+1. Follow a forged reply through [`dnsd`](networking/dnsd.md) and check
+   which parts invariant NET9 guarantees.
+
 [All Sumi documentation](../README.md)
