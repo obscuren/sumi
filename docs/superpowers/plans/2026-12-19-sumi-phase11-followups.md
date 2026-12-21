@@ -239,6 +239,17 @@ named; R1 and R2 are recorded in the sections above):
   with the frame check of the normal boot (the item above, V5). A CNAME chain that ends with no address is `NOT_FOUND`
   (NODATA, RFC 2308), as spec §5.5 says: the fix wave tried failing the try instead, and
   review kept the spec.
+- **Found while writing the networking reference (milestone 3 close).** Each is documented
+  on its page as the code behaves today. (1) `answer_ping = …` (ruling R3) is not parsed
+  yet: `netd` reads it as an unknown interface and refuses the whole `/etc/net.conf`, so
+  `net0` falls back to DHCP; R3 in milestone 4 adds it. (2) Once `netd` has refused a
+  hand-written `net.conf`, it holds the defaults, and the next changing `Configure` writes
+  the defaults plus that change over the file; R2 in milestone 4 (written only on
+  `net save`) removes the overwrite, and `net save` should refuse while the file it read was
+  refused. (3) `net.conf` reads `010.0.2.15` as 10.0.2.15, while `/etc/hosts` refuses
+  leading zeros and skips the line; worth one rule for both (owner's call, milestone 4).
+  (4) `Resolve`'s `timeout_ms` above 12 s changes nothing: a query makes at most three
+  servers × two rounds × 2 s of tries, below `TIMEOUT_MAX_MS` (30 s).
 
 ## Minor review findings
 

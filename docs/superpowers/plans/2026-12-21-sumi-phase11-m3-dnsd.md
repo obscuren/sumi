@@ -423,7 +423,7 @@ Also run here: Task 7's ktest and ring-3 checks, and both architectures' boots.
 
 ### Task 10: Milestone 3 close
 
-- [ ] The fix wave for every deferred minor; the follow-ups updated (settled and left, with
+- [x] The fix wave for every deferred minor; the follow-ups updated (settled and left, with
   reasons); NET9's status; the invariants' As-of line; spec §8's status for milestone 3; the
   documentation impact assessed as AGENTS.md asks (`docs/README.md`'s audiences); then
   milestone 4's plan.

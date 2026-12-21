@@ -549,7 +549,8 @@ The plan names the task that builds each; `docs/invariants.md` gets the entries 
    Task 10's fix wave included. The guest checks passed on x86 and aarch64 before the fix wave:
    `dnscheck` resolved through `dnsd` and the in-guest fake server (`dnsfake`), the wrong-id
    reply dropped (NET9); R1's restart under `netcheck`'s transfer (x86); R9's ktest on both.
-   Not merged into main.*
+   Closed with all fifteen networking documentation topics; the owner chose to merge it into
+   main without a guest run of the fix wave.*
 4. **Tools**: `net`, `ifconfig`, `ping`, `nc`, `host`, `fetch`. Done with the success list of §1
    (in the check profile against forwards; the owner tries `run` against the internet).
    Also carries rulings R2 (changes until reboot, `net save`), R3 (answering pings), R5
