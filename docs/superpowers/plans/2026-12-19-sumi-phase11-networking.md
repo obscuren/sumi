@@ -309,10 +309,21 @@
   - the `net_listen` config key;
   - `privd`'s `net.listen` and `net.configure` actions;
   - restart behaviour (driver restart keeps sockets, a fresh pool per driver instance).
-- Guest checks: lease, ping 10.0.2.2, loopback TCP, TCP through a `hostfwd` echo server, a refused 0.0.0.0 bind without a grant, a driver restart mid-transfer (left out of milestone 2 Task 10 pending the owner's ruling: D6 keeps `/admin/devices` from test programs in the login configuration).
+- Guest checks: lease, ping 10.0.2.2, loopback TCP, TCP through a `hostfwd` echo server, a refused 0.0.0.0 bind without a grant, a driver restart mid-transfer (left out of milestone 2 Task 10, because D6 keeps `/admin/devices` from test programs in the login configuration; ruling R1 of 21 December 2026 adds it in milestone 3 through a one-time `privd` grant).
 
 **Milestone 3: `dnsd`** (spec §5.5, NET9): `/svc/dns`, `/etc/hosts`, the cache, the resolver against `netd`'s DNS servers, a host-fuzzed parser. (Milestone 2's host tests name the UDP peer set's eviction: the oldest of 64 peers dropped, and a late reply from it refused.) Guest check: a name resolved through a `guestfwd` fake DNS server.
+  The owner's rulings of 21 December 2026 (spec §3, R1 to R9) put four more items here:
+  - R1: `netcheck`'s driver restart mid-transfer, through a one-time `privd` grant for `virtio-net` (a policy line in the login test configuration, no box); D6 stays.
+  - R4: a remembered `privd` approval covers only its exact target (protocol and port for `net.listen`, the driver for `devices.restart`).
+  - R6: a listening service exits when its grant's other end closes (`netd` restarted), so `init` restarts it with fresh grants; the client crate reports the close.
+  - R9: `handle_info` tells a job's id only when the handle has `READ` (kernel, H9 updated, a ktest).
 
 **Milestone 4: tools** (spec §5.6): `net`, `ifconfig`, `ping`, `nc`, `host`, `fetch` in `user-std/tools`. Each Unix-named one implements a documented subset of the real tool's flags with the same meaning and refuses unknown flags (D7). Guest checks: the spec's §1 success list against forwards.
+  The owner's rulings of 21 December 2026 put five more items here:
+  - R2: `net` changes the running system only; `net save` (a `Save` request in `sumi-proto`) writes `/etc/net.conf` and fails clearly on a read-only `/etc`; `net` shows when running and saved differ; `Configure` stops saving.
+  - R3: answer pings unless `answer_ping = no` in `/etc/net.conf` (smoltcp's `auto-icmp-echo-reply`; NET8 updated).
+  - R5: `net renew net0`, a request of its own (`Renew` in `sumi-proto`).
+  - R7: traffic to the machine's own addresses is delivered through `lo`.
+  - R8: `appd`'s desktop terminal view keeps `/svc/net` (a one-line change in desktop code; coordinate with the desktop sessions).
 
 **Milestone 5: `std::net`** (spec §5.7): `crates/sumi-net` as `std`'s fifth crate (xtask `CRATES`, T2, `SUMI.md`), the overlay files plus a recorded patch selecting the backend, `TcpStream`/`TcpListener`/`UdpSocket`/`lookup_host`. Guest checks: `std-rules`-style tests for TCP, UDP and lookup. The tools move to `std::net` where it fits.

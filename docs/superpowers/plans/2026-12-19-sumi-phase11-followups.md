@@ -47,8 +47,10 @@ names where it belongs. Spec:
   an administrator configures, rarely.
 - A malformed or commented `/etc/net.conf` is overwritten on the first `Configure` (`netd`
   writes the settings it runs with, which for a refused file are the defaults; comments go).
+  With ruling R2 (milestone 4) only `net save` writes the file.
 - Remembered `privd` approvals are keyed by action, so `remember=5m` on `net.listen` covers
-  any port for those 5 minutes, not just the one approved. Owner call.
+  any port for those 5 minutes, not just the one approved. Ruled 21 December 2026 (R4): per
+  target, milestone 3.
 
 ## For the first guest run (after the rebase onto main, 20 December 2026)
 
@@ -63,12 +65,11 @@ names where it belongs. Spec:
 
 ## From the first guest run (milestone 2 Task 10)
 
-- **For the owner:** the guest step "driver restart mid-transfer" is left out of `netcheck`.
-  A restart needs `/admin/devices`, which D6 keeps from every test program in the login
-  configuration. Options: a one-time restart grant from `privd` for `virtio-net` (D6 allows
-  a restart through one, A6; needs a policy line or the admin box in the login test
-  config), or the step in a configuration without that rule. Until then `netd` keeping TCP
-  across a driver restart is host-tested only (NET7).
+- The guest step "driver restart mid-transfer" is left out of `netcheck`: a restart needs
+  `/admin/devices`, which D6 keeps from every test program in the login configuration.
+  Ruled 21 December 2026 (R1): a one-time `privd` restart grant for `virtio-net`, through a
+  policy line in the login test configuration, built in milestone 3; D6 stays. Until then
+  `netd` keeping TCP across a driver restart is host-tested only (NET7).
 - The network stack took the login boot to 108 174 frames on x86 and 108 485 on aarch64:
   `ROOT_FRAMES` and `ROOT_FRAMES_FLOOR` went to 108 000, and the Doom boot's floor estimate
   to 106 400, still unmeasured (the owner's `cargo xtask doom-boot` would measure it).
@@ -83,9 +84,9 @@ names where it belongs. Spec:
 - `/etc/net.conf` on Kura is written only by reading so far: with the fix wave's rule (a
   `Configure` whose file cannot be saved changes nothing and is answered `UNAVAILABLE`), an
   unwritable `/etc` or a read-only Kura pool (which boots normally, owner's ruling) refuses
-  every `Configure`, `net up` included. Check it in a guest run with milestone 4's `net`
-  tool, and decide (owner) whether a read-only system should still allow a change that does
-  not last.
+  every `Configure`, `net up` included. Ruled 21 December 2026 (R2): changes last until
+  reboot and only `net save` writes the file, so a read-only system still changes its
+  network and only the save fails (milestone 4, checked in its guest run).
 - Milestone 5 (std::net) notes: `Net::open` and `Net::status` take a deadline; a UDP
   socket's first stored error is sticky (`recv_from` reports it once the inbox is empty).
 - sumi-proto test helpers: the ordinal-uniqueness scan misses decimal and computed
@@ -98,25 +99,34 @@ names where it belongs. Spec:
 Task 11 settled the review minors it could settle in code and docs (NET3 to NET7, C6, C7, H9,
 T10 and V5 say what changed). Left, each with its reason:
 
-**Owner calls:**
-- **Answering pings.** smoltcp is built without `auto-icmp-echo-reply`, so `netd` answers no
-  echo request, not even on 127.0.0.1 (NET8). Turning it on is a feature change; ask before
-  milestone 4's `ping`.
-- **Remembered approvals name no target.** `remember=5m` on `net.listen tcp:8080` grants any
-  protocol and port without a box for 5 minutes, as `devices.restart` does for any driver.
-- **A DHCP renew.** `net dhcp net0` while `net0` is on DHCP changes nothing (no file, no new
-  lease); milestone 4's tools may want it to renew.
-- **Services stranded by a `netd` restart.** A running service's grants die with `netd`, and
-  nothing grants them again until the service restarts (NET4): `init` could re-grant, or the
-  service exits when its grant's peer closes.
-- **Connecting to `net0`'s own address** goes out on the wire instead of being delivered
-  locally; whether `netd` should turn it to `lo` is open.
-- **The desktop terminal's view lacks `/svc/net`.** `appd`'s desktop terminal view
-  (`user-std/appd/src/driver/desktop.rs`) does not keep it, so programs run there have no
-  network.
-- **`handle_info` leaks two small things** (H9's reasoning, Zircon-like): the kernel-wide end
-  id counter shows the system's rate of channel and stream creation, and a `TRANSFER`-only
-  job handle tells the job or app id that `job_info` gates behind `READ`.
+**Owner calls, ruled 21 December 2026** (spec §3, R1 to R9; each built in the milestone
+named; R1 and R2 are recorded in the sections above):
+- **Answering pings (R3, milestone 4).** smoltcp is built without `auto-icmp-echo-reply`, so
+  `netd` answers no echo request, not even on 127.0.0.1 (NET8). Ruled: answer unless
+  `answer_ping = no` in `/etc/net.conf`, default yes.
+- **Remembered approvals name no target (R4, milestone 3).** `remember=5m` on
+  `net.listen tcp:8080` grants any protocol and port without a box for 5 minutes, as
+  `devices.restart` does for any driver. Ruled: a remembered approval covers only its exact
+  target, for both actions.
+- **A DHCP renew (R5, milestone 4).** `net dhcp net0` while `net0` is on DHCP changes nothing
+  (no file, no new lease). Ruled: `net renew net0`, a request of its own; `net dhcp` stays a
+  no-op there.
+- **Services stranded by a `netd` restart (R6, milestone 3).** A running service's grants die
+  with `netd`, and nothing grants them again until the service restarts (NET4). Ruled: the
+  service exits when its grant's other end closes, and `init`'s restart policy brings it back
+  with fresh grants. Later design talk (owner's request): `init` restarting the services
+  that depend on a restarted one (Erlang's `rest_for_one`, systemd's `PartOf=`, QNX's HAM),
+  to raise when `dnsd` or `sshd` work starts.
+- **Connecting to `net0`'s own address (R7, milestone 4)** goes out on the wire instead of
+  being delivered locally. Ruled: deliver it through `lo`, as every other system does.
+- **The desktop terminal's view lacks `/svc/net` (R8, milestone 4).** `appd`'s desktop
+  terminal view (`user-std/appd/src/driver/desktop.rs`) does not keep it, so programs run
+  there have no network. Ruled: keep it, as console sessions do. Later desktop question: a
+  per-app network permission for other graphical apps.
+- **`handle_info` leaks two small things (R9, milestone 3)** (H9's reasoning, Zircon-like):
+  the kernel-wide end id counter shows the system's rate of channel and stream creation, and
+  a `TRANSFER`-only job handle tells the job or app id that `job_info` gates behind `READ`.
+  Ruled: the counter stays as documented; a job's id is told only with `READ`.
 
 **Left for later, with the reason:**
 - Ephemeral ports run in order from one random start; RFC 6056 prefers per-connection

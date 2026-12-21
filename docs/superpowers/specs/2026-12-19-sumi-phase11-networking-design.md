@@ -82,6 +82,23 @@ says anything that reaches in over the network must land in a small isolated par
 | D7 | Tools | **`net`** (Sumi's own, Fuchsia-style) **and** the Unix names `ifconfig`, `ping`, `nc`, `host`, `fetch` (FreeBSD's name; HTTP only until rustls). A tool with a Unix name implements a documented subset of that tool's real flags with the same meaning and refuses unknown flags. The name `curl` is kept for the real curl. |
 | D8 | `std::net` | **Phase 11's last milestone** (moved forward from phase 12). C sockets stay in phase 13. |
 
+### Owner rulings of 21 December 2026 (after milestone 2)
+
+Nine calls milestone 2 left open, each written into the section it changes and built in the
+milestone named:
+
+| # | Call | Ruling | Where | Built in |
+|---|---|---|---|---|
+| R1 | The guest step "driver restart mid-transfer" | `netcheck` gets a one-time `privd` restart grant for `virtio-net` (A6) through a policy line in the login test configuration; D6 stays | §8 | 3 |
+| R2 | Settings on a read-only system | `net` changes the running system only; `/etc/net.conf` is read at boot; `net save` writes the running settings (a request of its own); the status shows when they differ | §5.6 | 4 |
+| R3 | Answering pings | answered, unless `answer_ping = no` in `/etc/net.conf` (default yes) | §5.2 | 4 |
+| R4 | Remembered approvals | a remembered `privd` approval covers only its exact target (protocol and port; for `devices.restart`, the driver) | §5.4 | 3 |
+| R5 | A DHCP renew | `net renew net0`, a request of its own (`Renew`, a `sumi-proto` change); `net dhcp` on an interface already on DHCP still changes nothing | §5.6 | 4 |
+| R6 | Services stranded by a `netd` restart | a listening service exits when its grant's other end closes, and `init`'s restart policy starts it again with fresh grants; `init` restarting a service's dependents is a later design talk | §5.4 | 3 |
+| R7 | Connecting to the machine's own address | delivered locally through `lo`, as every other system does | §5.2 | 4 |
+| R8 | The desktop terminal's network | `appd`'s desktop terminal view keeps `/svc/net`, as console sessions do; a per-app network permission is a later desktop question | §5.4 | 4 |
+| R9 | `handle_info`'s two leaks | the end id counter stays (H9, as Zircon); a job's id is told only when the handle has `READ`, as `job_info` | §5.3 | 3 |
+
 ## 4. Approaches considered
 
 - **Driver/stack split.** One process (devd starts `netd` as the driver) is simpler and saves a
@@ -201,12 +218,21 @@ says anything that reaches in over the network must land in a small isolated par
   default). It installs the address, gateway and DNS servers, renews, and on loss removes them.
   `/etc/net.conf` [ruling on format: `key = value` lines like `console.conf`]:
   `net0 = dhcp` or `net0 = static 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3`; `down` before
-  the setting (`net0 = down dhcp`) keeps the interface down (§5.6). If DHCP gets no
+  the setting (`net0 = down dhcp`) keeps the interface down (§5.6); `answer_ping = no` stops
+  answering pings (R3, below). If DHCP gets no
   answer for 10 s and a static fallback is written, it is used until DHCP answers. `/etc` is
   Kura's, so `netd` starts after `kurafsd`, in the second stage of `services.conf`.
+- **Echo requests** (ruling R3, milestone 4): `netd` answers pings on every interface unless
+  `/etc/net.conf` says `answer_ping = no`; the default is yes. (Milestone 2 builds smoltcp
+  without `auto-icmp-echo-reply`, so nothing answers yet, NET8.)
+- **The machine's own addresses** (ruling R7, milestone 4): a connection or datagram to one of
+  the machine's addresses (`net0`'s included, not only 127/8) is delivered locally through
+  `lo`, never sent on the wire, as on every other system. (Milestone 2 sends it out through
+  `net0`.)
 - **Restart.** If `netd` ends, every socket's channel and stream get peer-closed: clients see a
   reset connection. Its supervisor restarts it; it reopens `/dev/net0` (the driver's single-client
-  rule lets the new instance in once the old channel is gone).
+  rule lets the new instance in once the old channel is gone). A listening service's grants
+  die with it; the service then exits and is restarted with fresh grants (§5.4, ruling R6).
 
 ### 5.3 Sockets as handles [decided shape; builder wire format]
 
@@ -256,7 +282,10 @@ says anything that reaches in over the network must land in a small isolated par
     approved by the owner on 2026-12-20, invariant H9), which tells any handle's kind, rights,
     never-reused id and, for a channel or stream end, its peer's id, so that `netd` can check
     that a listen grant carried in a `Bind` is the other end of a grant channel it holds, and
-    `init` can learn a child job's app id before it spawns anything there.
+    `init` can learn a child job's app id before it spawns anything there. Ruling R9
+    (milestone 3): a job's id is told only when the handle has `READ`, as `job_info` asks; the
+    kernel-wide end id counter, which shows the rate of channel and stream creation, stays
+    (H9).
 - **Accept** works the same way: the client sends `Accept { control_end, rx_end, tx_end }` with
   the objects of the new socket, and `netd` answers with the peer's address once a connection
   is there.
@@ -308,6 +337,13 @@ says anything that reaches in over the network must land in a small isolated par
   `net.configure <iface>` (box lines "allow listening on tcp port 8080", "change the network
   settings of net0"), decided by policy and the admin box like every other `privd` action (A6).
   The tools ask `privd` themselves, as `devctl restart` does; no `sudo` is needed [ruling].
+  A remembered approval covers only the target the box named, the exact protocol and port
+  (ruling R4, milestone 3; `devices.restart` likewise covers only the driver named).
+  Milestone 2's `privd` remembers by action alone, so one approval covers any port for its
+  time.
+- **The desktop terminal** (ruling R8, milestone 4): `appd`'s desktop terminal view keeps
+  `/svc/net`, as every console session's does; milestone 2's leaves it out. Which other
+  graphical apps get the network (a per-app permission) is a later desktop question.
 - **Services** get listen grants from config: a `net_listen = tcp:22` key in a `[service]`
   section; the supervisor asks for the grant through a scope-holder connection to `/admin/net`
   and hands it to the service at start as a startup handle [builder: who holds the connection;
@@ -317,10 +353,12 @@ says anything that reaches in over the network must land in a small isolated par
   asked). It reads the child's app from its new job with `handle_info` before the spawn, and
   passes one grant per item as startup handles `net_listen`, `net_listen:1`, ... in config
   order; a grant it cannot get fails the start before anything runs. Every start asks again,
-  so a restart gets fresh grants. If `netd` restarts, a running service's grants die with it
-  and nothing grants them again until the service restarts (owner's call). Phase 11 ships
-  no listening service; a test service exercises the
-  key.
+  so a restart gets fresh grants. If `netd` restarts, a running service's grants die with it.
+  Ruling R6 (milestone 3): the service then exits (the client crate tells it the grant's
+  other end closed) and `init`'s restart policy starts it again, so it gets fresh grants;
+  `init` re-granting to a running service was not taken. `init` restarting the services that
+  depend on a restarted one (Erlang's `rest_for_one`, systemd's `PartOf=`) is a later design
+  talk. Phase 11 ships no listening service; a test service exercises the key.
 - **No uid-0 check** anywhere: `netd` decides by the handle a request arrives on (a plain
   `/svc/net` connection, a grant, or the admin node) and the grant a `Bind` shows, never by
   the stamp's uid (N10).
@@ -350,12 +388,23 @@ where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it s
 
 - **`net`**: `net` (summary), `net if`, `net route`, `net dns`, `net sockets` (own app's;
   `-a` every app's, which needs `/admin/net`; how a person gets it is open for milestone 3), `net grants`. Changes: `net dhcp net0`, `net static net0
-  10.0.2.15/24 gateway 10.0.2.2 [dns …]`, `net up|down net0`, written to `/etc/net.conf` by
-  `netd` so they last [ruling] (`down` before an interface's setting marks it down:
-  `net0 = down dhcp`; an interface is up unless marked, and a new setting keeps the mark).
-  A `Configure` whose `/etc/net.conf` cannot be saved changes nothing and is answered
-  `UNAVAILABLE`: an `OK` means the change is in the file (and so lasts across restarts). A
-  failed save leaves no `net.conf.new`.
+  10.0.2.15/24 gateway 10.0.2.2 [dns …]`, `net up|down net0`, `net renew net0`, `net save`.
+  (`down` before an interface's setting marks it down: `net0 = down dhcp`; an interface is up
+  unless marked, and a new setting keeps the mark.)
+  - **Changes last until reboot; `net save` keeps them** (ruling R2 of 21 December 2026, which
+    replaces the first ruling that every change is written so it lasts). `netd` reads
+    `/etc/net.conf` at start; `net dhcp`, `net static` and `net up|down` change the running
+    system only and never write the file, as BSD's `ifconfig` beside `rc.conf`. `net save`, a
+    request of its own (`Save`, a `sumi-proto` change), writes the running settings to the
+    file; on an unwritable `/etc` or a read-only pool it fails with that reason while every
+    other change still works. `net` shows when the running settings differ from the file.
+    A hand-edited file keeps its comments until the next `net save`.
+  - **`net renew net0`** (ruling R5) asks DHCP for a fresh lease now, a request of its own
+    (`Renew`, a `sumi-proto` change);
+    `net dhcp net0` on an interface already on DHCP still changes nothing.
+  - *As built in milestone 2* (until milestone 4): every `Configure` saves first; one whose
+    `/etc/net.conf` cannot be saved changes nothing and is answered `UNAVAILABLE`, leaving no
+    `net.conf.new`.
 - **`ifconfig`**: the BSD/macOS subset: `ifconfig`, `ifconfig -a`, `ifconfig net0`,
   `ifconfig net0 inet 10.0.0.5/24`, `ifconfig net0 inet 10.0.0.5 netmask 255.255.255.0`,
   `ifconfig net0 up|down`, `ifconfig net0 dhcp`.
@@ -456,11 +505,18 @@ The plan names the task that builds each; `docs/invariants.md` gets the entries 
    through a `guestfwd` echo, a bind on 0.0.0.0 refused without a grant, and a listener on
    0.0.0.0:7070 with a `net_listen` grant reached through `hostfwd`. Its step "driver restart
    mid-transfer" is left out: a test program cannot restart a driver in the login
-   configuration (D6 keeps `/admin/devices` from it), so it waits for the owner's ruling, and
-   `netd` keeping TCP across a driver restart is host-tested only (NET7).*
+   configuration (D6 keeps `/admin/devices` from it); ruling R1 (21 December 2026) adds it
+   in milestone 3 through a one-time `privd` grant, and until then `netd` keeping TCP across
+   a driver restart is host-tested only (NET7).*
 3. **`dnsd`**: hosts, cache, resolver. Done when a name resolves through a fake server.
+   Also carries rulings R1 (the restart step, through a `privd` grant), R4 (remembered
+   approvals per target), R6 (a listening service exits when its grant dies) and R9
+   (`handle_info` tells a job's id only with `READ`).
 4. **Tools**: `net`, `ifconfig`, `ping`, `nc`, `host`, `fetch`. Done with the success list of §1
    (in the check profile against forwards; the owner tries `run` against the internet).
+   Also carries rulings R2 (changes until reboot, `net save`), R3 (answering pings), R5
+   (`net renew`), R7 (own addresses through `lo`) and R8 (the desktop terminal's
+   `/svc/net`).
 5. **`std::net`**. Done when `std-rules`-style guest tests pass for TCP, UDP and lookup.
 
 ## 9. Left to the builder
@@ -481,3 +537,7 @@ inside a milestone.
 - Listen grants kept until closed (§5.4): cost is a server holding a grant longer than one
   listener.
 - smoltcp vendored byte for byte (§5.2): cost is a larger tree; it matches T7 and T9.
+- Changes last until reboot and `net save` keeps them (§5.6, R2): cost is a setting lost at
+  reboot when nobody saved it; `net` shows the difference.
+- A listening service exits when `netd` restarts (§5.4, R6): cost is the service's own state;
+  its sockets were gone anyway.

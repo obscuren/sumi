@@ -2294,8 +2294,11 @@ new instance job; the old grant channels close with the old instance's
 handles. After a send or wait that failed, `init` closes its kept
 `/admin/net` connection, so a late reply never waits on it. If `netd`
 restarts, a running service's grants die with it and nothing grants them
-again until the service restarts (owner's call). (Until that ruling a
-listen grant was a connection that took `Socket`, and `init` read the
+again until the service restarts. (Ruled 21 December 2026, R6, to be
+built in milestone 3: the service will exit when its grant's other end
+closes, so `init` restarts it with fresh grants.) (Until the owner's
+ruling of 2026-12-20 a listen grant was a connection that took `Socket`,
+and `init` read the
 app with `process_info` after the spawn and wrote every grant as one
 message on one start channel, killing the child on failure.) `/admin/net` mints any grant for any app, so it is
 standing authority: no view keeps it, or a path inside it, but `privd`'s, which keeps it exactly, and `/admin` and `/` are kept by
@@ -2513,9 +2516,9 @@ the guest, milestone 1's `netraw` (services boot) shows the driver coming
 back after a restart under a raw client, but no guest step shows `netd`
 keeping a TCP connection across one: milestone 2 Task 10 left its
 restart step out, because a restart needs `/admin/devices`, which D6
-keeps from every test program in the login configuration; it waits for
-the owner's ruling (a `privd` grant, A6, or another configuration). The
-`netd` restart half has no guest step yet.
+keeps from every test program in the login configuration (ruled 21
+December 2026, R1: a one-time `privd` grant, A6, adds the step in
+milestone 3). The `netd` restart half has no guest step yet.
 
 **NET8. No socket sends or receives a raw frame or raw IP packet.** A
 client has TCP streams, UDP datagrams and echo, nothing else: no socket
