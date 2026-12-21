@@ -6,7 +6,7 @@ subsystem: frameworks
 topic: asobi
 status: current
 order: 5
-verified_at: "4dc2f228e6865e6f14c53aef49da37a5dfb647e3"
+verified_at: "327e27e426b16df1eff61e5fe04498760c29497b"
 sources:
   - docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md
   - docs/invariants.md
