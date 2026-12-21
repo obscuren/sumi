@@ -88,6 +88,8 @@ struct World {
     ends: Vec<(Handle, Handle)>,
     /// A channel end whose reads fail with this error (a failure other than `netd` gone).
     read_error: BTreeMap<u64, Error>,
+    /// How many more channel writes find the queue full (`ShouldWait`).
+    full_writes: usize,
     /// The clock (`clock_ns`): stands still unless a test moves it.
     now: u64,
     /// Every wait the client made: the handle and the deadline it gave.
@@ -247,6 +249,10 @@ impl Kernel for Fake {
             if !w.peer_open(e) {
                 return Err(Error::PeerClosed);
             }
+            if w.full_writes > 0 {
+                w.full_writes -= 1;
+                return Err(Error::ShouldWait);
+            }
             // The handles move to `netd`: `written` names them by their new numbers, and the
             // client's are no longer valid.
             let moved = handles
@@ -326,6 +332,10 @@ impl Kernel for Fake {
             let e = w.end(h)?;
             let peer = w.peer_open(e);
             let mut asserted = if peer { 0 } else { SIG_PEER_CLOSED };
+            if matches!(e.obj, Obj::Chan(_)) && peer {
+                // `full_writes` ends by the next write.
+                asserted |= SIG_WRITABLE;
+            }
             match e.obj {
                 Obj::Chan(i) if !w.chans[i].queue[e.side].is_empty() => asserted |= SIG_READABLE,
                 Obj::Stream(i) if e.side == 1 && !w.streams[i].buf.is_empty() => {
@@ -471,12 +481,12 @@ fn connect_sends_two_one_way_ends() {
         assert_ne!(rx_far.obj, tx_far.obj);
 
         // The client keeps the receive stream's read end and the send stream's write end.
-        let rx = w.end(stream.rx).unwrap();
-        let tx = w.end(stream.tx.unwrap()).unwrap();
+        let rx = w.end(stream.rx.h).unwrap();
+        let tx = w.end(stream.tx.as_ref().unwrap().h).unwrap();
         assert_eq!((rx.obj, rx.side), (rx_far.obj, 1));
         assert_eq!((tx.obj, tx.side), (tx_far.obj, 0));
         // The control channel's client end is the peer of what netd got.
-        let c = w.end(stream.control.ch).unwrap();
+        let c = w.end(stream.control.socket.h).unwrap();
         let s = w.end(ctl).unwrap();
         assert_eq!((c.obj, c.side ^ 1), (s.obj, s.side));
     });
@@ -1745,4 +1755,155 @@ fn grants_lists_own_app() {
     let net = fake.net();
     assert_eq!(net.grants(FOREVER), Ok(list));
     fake.with(|w| assert_eq!(w.written[0].header().ordinal, net::GRANTS));
+}
+
+/// Whether `T` may move to another thread.
+fn sendable<T: Send>(_: &T) {}
+
+#[test]
+fn split_stream_carries_both_ways() {
+    let (fake, stream, _, (rx_w, tx_r)) = connected();
+    let (mut receiver, mut sender) = stream.split();
+    sendable(&receiver);
+    sendable(&sender);
+    assert_eq!(sender.write(b"GET /", FOREVER), Ok(5));
+    fake.with(|w| w.stream_write(rx_w, b"200").unwrap());
+    let mut buf = [0u8; 8];
+    assert_eq!(receiver.read(&mut buf, FOREVER), Ok(3));
+    assert_eq!(&buf[..3], b"200");
+    assert_eq!(fake.stream_read(tx_r, &mut buf), Ok(5));
+    assert_eq!(receiver.read(&mut buf, 0), Err(NetError::Deadline));
+}
+
+/// The sender never reads the control channel (a second reader would take what the first
+/// needs): the event that ended the connection is still there for the receiver, and once the
+/// receiver has read it the sender knows it too.
+#[test]
+fn split_receiver_tells_why_it_ended() {
+    let (fake, stream, ctl, (rx_w, tx_r)) = connected();
+    let (mut receiver, mut sender) = stream.split();
+    fake.with(|w| {
+        w.send_from(ctl, error_event(ErrKind::Reset));
+        w.close(rx_w);
+        w.close(tx_r);
+    });
+    assert_eq!(sender.write(b"x", FOREVER), Err(NetError::Closed));
+    assert_eq!(receiver.read(&mut [0u8; 4], FOREVER), Err(NetError::Reset));
+    assert_eq!(sender.write(b"x", FOREVER), Err(NetError::Reset));
+
+    // `netd` gone, with no event.
+    let (fake, stream, ctl, (rx_w, tx_r)) = connected();
+    let (mut receiver, mut sender) = stream.split();
+    fake.with(|w| [ctl, rx_w, tx_r].into_iter().for_each(|h| w.close(h)));
+    assert_eq!(receiver.read(&mut [0u8; 4], FOREVER), Err(NetError::Reset));
+    assert_eq!(sender.write(b"x", FOREVER), Err(NetError::Reset));
+}
+
+#[test]
+fn split_sender_ends_its_direction_only() {
+    let (fake, stream, ctl, (rx_w, tx_r)) = connected();
+    let (mut receiver, mut sender) = stream.split();
+    let asked = fake.with(|w| w.written.len());
+    sender.shutdown();
+    // `netd`'s read end sees end of input, without a request.
+    fake.with(|w| {
+        assert!(!w.peer_open(w.end(tx_r).unwrap()));
+        assert_eq!(w.written.len(), asked);
+        w.stream_write(rx_w, b"late").unwrap();
+    });
+    assert_eq!(sender.write(b"x", FOREVER), Err(NetError::Closed));
+    let mut buf = [0u8; 8];
+    assert_eq!(receiver.read(&mut buf, FOREVER), Ok(4));
+    drop(sender);
+    fake.with(|w| assert!(w.peer_open(w.end(ctl).unwrap())));
+}
+
+/// The socket (its control channel) closes with the last half, whichever that is.
+#[test]
+fn split_socket_closes_with_its_last_half() {
+    let (fake, stream, ctl, (rx_w, tx_r)) = connected();
+    let (receiver, mut sender) = stream.split();
+    drop(receiver);
+    fake.with(|w| {
+        assert!(!w.peer_open(w.end(rx_w).unwrap()));
+        assert!(w.peer_open(w.end(ctl).unwrap()));
+    });
+    assert_eq!(sender.write(b"x", FOREVER), Ok(1));
+    drop(sender);
+    fake.with(|w| {
+        assert!(!w.peer_open(w.end(tx_r).unwrap()));
+        assert!(!w.peer_open(w.end(ctl).unwrap()));
+    });
+}
+
+/// The sender asks and does not wait: the reply is the receiver's to read, beside the
+/// datagrams.
+#[test]
+fn split_udp_sends_without_reading() {
+    let (fake, udp) = flooded(2, 3);
+    let (mut receiver, mut sender) = udp.split();
+    sendable(&receiver);
+    sendable(&sender);
+    fake.with(|w| w.waits.clear());
+    sender.send_to(PEER, 53, b"q", FOREVER).unwrap();
+    fake.with(|w| {
+        assert!(w.waits.is_empty(), "{:?}", w.waits);
+        let sent = SendTo::decode(&w.written.last().unwrap().bytes).unwrap();
+        assert_eq!(
+            (sent.addr, sent.port, &sent.bytes[..]),
+            (PEER, 53, &b"q"[..])
+        );
+    });
+    for i in 0..2u8 {
+        let got = receiver.recv_from(FOREVER).unwrap();
+        assert_eq!((got.addr, got.port, got.bytes), (PEER, 53, vec![i; 3]));
+    }
+    // The accepted send's reply is passed over.
+    assert_eq!(receiver.recv_from(0), Err(NetError::Deadline));
+}
+
+#[test]
+fn split_udp_receiver_reports_a_refused_send() {
+    let fake = Fake::new(|w: &mut World, req: &Written| match req.header().ordinal {
+        net::SEND_TO => status_reply(w, req, UNAVAILABLE),
+        _ => netd(None)(w, req),
+    });
+    let udp = UdpSocket::bind(&fake.net(), [0; 4], 0, &mut None, FOREVER).unwrap();
+    let (mut receiver, mut sender) = udp.split();
+    assert_eq!(sender.send_to(PEER, 53, b"q", FOREVER), Ok(()));
+    assert_eq!(receiver.recv_from(0), Err(NetError::Unreachable));
+    // Once for each: the socket goes on.
+    assert_eq!(receiver.recv_from(0), Err(NetError::Deadline));
+}
+
+#[test]
+fn split_udp_sender_waits_for_room() {
+    let (fake, udp) = flooded(0, 0);
+    let (receiver, mut sender) = udp.split();
+    fake.with(|w| {
+        w.waits.clear();
+        w.full_writes = 1;
+    });
+    assert_eq!(sender.send_to(PEER, 53, b"q", 7), Ok(()));
+    fake.with(|w| {
+        let ctl = *w.controls.last().unwrap();
+        assert_eq!(w.waits, [(client_of(w, ctl), 7)]);
+        w.close(ctl);
+    });
+    assert_eq!(
+        sender.send_to(PEER, 53, b"q", FOREVER),
+        Err(NetError::Reset)
+    );
+    drop(receiver);
+}
+
+#[test]
+fn split_udp_socket_closes_with_its_last_half() {
+    let (fake, udp) = flooded(0, 0);
+    let ctl = fake.with(|w| *w.controls.last().unwrap());
+    let (receiver, mut sender) = udp.split();
+    drop(receiver);
+    assert_eq!(sender.send_to(PEER, 53, b"q", FOREVER), Ok(()));
+    drop(sender);
+    fake.with(|w| assert!(!w.peer_open(w.end(ctl).unwrap())));
 }

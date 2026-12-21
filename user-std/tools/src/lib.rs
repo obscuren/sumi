@@ -50,6 +50,10 @@ pub mod ping;
 /// `host`'s command line and texts.
 pub mod host;
 
+/// `nc` (phase 11 milestone 4): its command line, its texts, its run and the relay, host-tested
+/// over any `Read` and `Write`; the sockets are the binary's.
+pub mod nc;
+
 /// `passwd`'s passwords read past `std`'s stdin buffer into one zeroed when dropped (final
 /// review M2); host-tested.
 pub mod secret;

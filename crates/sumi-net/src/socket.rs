@@ -4,6 +4,12 @@
 //! `WAIT_FOREVER` never runs out); a wait that runs out is [`NetError::Deadline`]. Handles a
 //! call hands `netd` are consumed: sent, or closed if they could not be. The one exception is
 //! a listen grant shown in `Bind`, which `netd` hands back ([`TcpListener::bind`]).
+//!
+//! **Two threads** use a socket by splitting it: [`TcpStream::split`] and [`UdpSocket::split`]
+//! give a receiver and a sender, one for each. Only the receiver reads the control channel, so
+//! neither can take a message the other waits for, and no lock is needed: the sender's calls
+//! ask nothing that needs an answer. What `netd` says of a send, or of why the connection
+//! ended, reaches the receiver. The socket closes when both are gone.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -15,7 +21,7 @@ use sumi_proto::net::{
     self, Accept, Accepted, Bind, Connect, EchoReply, Ipv4, Kind, Listen, LocalAddr,
     LocalAddrReply, MAX_BACKLOG, Opt, PeerAddr, PeerAddrReply, Received, SendTo, SetOption,
 };
-use sumi_proto::{HEADER_LEN, OK};
+use sumi_proto::{HEADER_LEN, OK, Status};
 
 use crate::{
     ErrorState, Failure, Handle, Kernel, Message, Net, NetError, SMALL, await_reply, call, encode,
@@ -83,10 +89,24 @@ impl Inbox {
     }
 }
 
+/// A handle the client owns: closed when this drops.
+pub(crate) struct Owned<K: Kernel> {
+    k: K,
+    pub(crate) h: Handle,
+}
+
+impl<K: Kernel> Drop for Owned<K> {
+    fn drop(&mut self) {
+        self.k.close(self.h);
+    }
+}
+
 /// A socket's control channel (the client end), its error state and its inbox.
 pub(crate) struct Control<K: Kernel> {
     pub(crate) k: K,
-    pub(crate) ch: Handle,
+    /// The channel's client end. The socket stands until the last holder (the sender of a split
+    /// socket is another) is gone.
+    pub(crate) socket: Arc<Owned<K>>,
     state: Arc<ErrorState>,
     inbox: Inbox,
 }
@@ -94,8 +114,11 @@ pub(crate) struct Control<K: Kernel> {
 impl<K: Kernel> Control<K> {
     fn new(k: K, ch: Handle) -> Control<K> {
         Control {
+            socket: Arc::new(Owned {
+                k: k.clone(),
+                h: ch,
+            }),
             k,
-            ch,
             state: Arc::new(ErrorState::default()),
             inbox: Inbox::default(),
         }
@@ -137,19 +160,16 @@ impl<K: Kernel> Control<K> {
         inbox.push(inbound);
     }
 
-    /// Takes one message, a stale reply or an event, waiting until `deadline_ns` for one.
-    /// `Reset` once `netd` has closed the control channel (`PeerClosed`, which alone marks
-    /// `netd` gone); any other failure is its own error.
-    fn pump(&mut self, deadline_ns: u64) -> Result<(), NetError> {
-        match self.k.channel_read(self.ch) {
-            Ok(m) => {
-                self.take(m);
-                Ok(())
-            }
+    /// Takes one message, a stale reply or an event, waiting until `deadline_ns` for one: the
+    /// status of a reply, if it was one. `Reset` once `netd` has closed the control channel
+    /// (`PeerClosed`, which alone marks `netd` gone); any other failure is its own error.
+    fn pump(&mut self, deadline_ns: u64) -> Result<Option<Status>, NetError> {
+        match self.k.channel_read(self.socket.h) {
+            Ok(m) => Ok(self.take(m)),
             Err(Error::ShouldWait) => self
                 .k
-                .wait_one(self.ch, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)
-                .map(drop)
+                .wait_one(self.socket.h, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)
+                .map(|_| None)
                 .map_err(NetError::from_error),
             Err(e) => {
                 if e == Error::PeerClosed {
@@ -160,11 +180,18 @@ impl<K: Kernel> Control<K> {
         }
     }
 
-    /// Sorts a message read outside a request: an event, or a stale reply (discarded).
-    fn take(&mut self, m: Message) {
+    /// Sorts a message read outside a request: an event, or a reply nobody waits for, which is
+    /// discarded and its status returned.
+    fn take(&mut self, m: Message) -> Option<Status> {
         match Header::decode(&m.bytes) {
-            Ok(h) if h.txid == 0 => Self::event(&self.k, &self.state, &mut self.inbox, h, m),
-            _ => m.handles.iter().for_each(|&x| self.k.close(x)),
+            Ok(h) if h.txid == 0 => {
+                Self::event(&self.k, &self.state, &mut self.inbox, h, m);
+                None
+            }
+            other => {
+                m.handles.iter().for_each(|&x| self.k.close(x));
+                other.ok().map(|h| h.status)
+            }
         }
     }
 
@@ -172,8 +199,10 @@ impl<K: Kernel> Control<K> {
     /// stands (`false` once `netd` closed it, which marks it gone, or it cannot be read).
     fn drain(&mut self) -> bool {
         loop {
-            match self.k.channel_read(self.ch) {
-                Ok(m) => self.take(m),
+            match self.k.channel_read(self.socket.h) {
+                Ok(m) => {
+                    self.take(m);
+                }
                 Err(Error::ShouldWait) => return true,
                 Err(e) => {
                     if e == Error::PeerClosed {
@@ -210,11 +239,12 @@ impl<K: Kernel> Control<K> {
     ) -> Result<Message, NetError> {
         let Control {
             k,
-            ch,
+            socket,
             state,
             inbox,
+            ..
         } = self;
-        let result = call(k, *ch, &mut msg, handles, deadline_ns, |h, m| {
+        let result = call(k, socket.h, &mut msg, handles, deadline_ns, |h, m| {
             Self::event(k, state, inbox, h, m)
         });
         result.map_err(|f| {
@@ -228,7 +258,7 @@ impl<K: Kernel> Control<K> {
     /// A request answered by a bare status header.
     fn request_ok(
         &mut self,
-        msg: Result<Vec<u8>, sumi_proto::Status>,
+        msg: Result<Vec<u8>, Status>,
         handles: &[Handle],
         deadline_ns: u64,
     ) -> Result<(), NetError> {
@@ -280,9 +310,10 @@ impl<K: Kernel> Control<K> {
             encode(SMALL, |b| Bind { addr, port }.encode(b)).map_err(NetError::from_status)?;
         let Control {
             k,
-            ch,
+            socket,
             state,
             inbox,
+            ..
         } = self;
         let gone = |f: Failure| {
             if f == Failure::Kernel(Error::PeerClosed) {
@@ -291,9 +322,9 @@ impl<K: Kernel> Control<K> {
             NetError::from(f)
         };
         let shown: Vec<Handle> = grant.iter().copied().collect();
-        let txid = send(k, *ch, &mut msg, &shown).map_err(gone)?;
+        let txid = send(k, socket.h, &mut msg, &shown).map_err(gone)?;
         let sent = grant.take().is_some();
-        let (status, reply) = await_reply(k, *ch, txid, deadline_ns, |h, m| {
+        let (status, reply) = await_reply(k, socket.h, txid, deadline_ns, |h, m| {
             Self::event(k, state, inbox, h, m)
         })
         .map_err(gone)?;
@@ -307,12 +338,6 @@ impl<K: Kernel> Control<K> {
         } else {
             Err(NetError::from_status(status))
         }
-    }
-}
-
-impl<K: Kernel> Drop for Control<K> {
-    fn drop(&mut self) {
-        self.k.close(self.ch);
     }
 }
 
@@ -357,16 +382,89 @@ impl Streams {
     }
 }
 
+/// Reads what arrived on the receive stream `rx` ([`TcpStream::read`]).
+fn read_stream<K: Kernel>(
+    control: &mut Control<K>,
+    rx: Handle,
+    buf: &mut [u8],
+    deadline_ns: u64,
+) -> Result<usize, NetError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        match control.k.stream_read(rx, buf) {
+            Ok(n) => return Ok(n),
+            Err(Error::ShouldWait) => {
+                control
+                    .k
+                    .wait_one(rx, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)
+                    .map_err(NetError::from_error)?;
+            }
+            Err(Error::PeerClosed) => {
+                return match control.end_verdict() {
+                    Some(e) => Err(e),
+                    None => Ok(0),
+                };
+            }
+            Err(e) => return Err(NetError::from_error(e)),
+        }
+    }
+}
+
+/// Writes some of `bytes` to the send stream `tx` ([`TcpStream::write`]); `verdict` is why
+/// `netd` no longer reads it.
+fn write_stream<K: Kernel>(
+    tx: Option<&Owned<K>>,
+    bytes: &[u8],
+    deadline_ns: u64,
+    verdict: impl FnOnce() -> NetError,
+) -> Result<usize, NetError> {
+    let Some(tx) = tx else {
+        return Err(NetError::Closed);
+    };
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        match tx.k.stream_write(tx.h, bytes) {
+            Ok(n) => return Ok(n),
+            Err(Error::ShouldWait) => {
+                tx.k.wait_one(tx.h, SIG_WRITABLE | SIG_PEER_CLOSED, deadline_ns)
+                    .map_err(NetError::from_error)?;
+            }
+            Err(Error::PeerClosed) => return Err(verdict()),
+            Err(e) => return Err(NetError::from_error(e)),
+        }
+    }
+}
+
 /// A TCP connection: its control channel and the client's ends of its two one-way streams.
+///
+/// Dropped in this order: the ends, then the control channel, so that `netd` sends what was
+/// written, then FIN.
 pub struct TcpStream<K: Kernel> {
-    pub(crate) control: Control<K>,
     /// The receive stream's read end.
-    pub(crate) rx: Handle,
+    pub(crate) rx: Owned<K>,
     /// The send stream's write end; `None` once the write side is shut down.
-    pub(crate) tx: Option<Handle>,
+    pub(crate) tx: Option<Owned<K>>,
+    pub(crate) control: Control<K>,
 }
 
 impl<K: Kernel> TcpStream<K> {
+    /// The connection of `control`, over the client's ends `rx` and `tx` (taken over).
+    fn new(control: Control<K>, rx: Handle, tx: Handle) -> TcpStream<K> {
+        let own = |h| Owned {
+            k: control.k.clone(),
+            h,
+        };
+        TcpStream {
+            rx: own(rx),
+            tx: Some(own(tx)),
+            control,
+        }
+    }
+
     /// Connects to `addr:port`, waiting until `deadline_ns` for the handshake to end
     /// (`Connected`, or an `Error` event's error).
     pub fn connect(
@@ -377,11 +475,7 @@ impl<K: Kernel> TcpStream<K> {
     ) -> Result<TcpStream<K>, NetError> {
         let control = open(net, Kind::TcpStream, deadline_ns)?;
         let streams = Streams::create(&control.k)?;
-        let mut stream = TcpStream {
-            control,
-            rx: streams.rx,
-            tx: Some(streams.tx),
-        };
+        let mut stream = TcpStream::new(control, streams.rx, streams.tx);
         // From here on dropping `stream` closes the client's ends.
         let msg = encode(SMALL, |b| Connect { addr, port }.encode(b));
         stream
@@ -407,54 +501,17 @@ impl<K: Kernel> TcpStream<K> {
     /// `deadline_ns`. `Ok(0)` is a clean end (the peer's FIN); an `Error` event or `netd`
     /// gone is its error (spec §5.3).
     pub fn read(&mut self, buf: &mut [u8], deadline_ns: u64) -> Result<usize, NetError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            match self.control.k.stream_read(self.rx, buf) {
-                Ok(n) => return Ok(n),
-                Err(Error::ShouldWait) => {
-                    self.control
-                        .k
-                        .wait_one(self.rx, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)
-                        .map_err(NetError::from_error)?;
-                }
-                Err(Error::PeerClosed) => {
-                    return match self.control.end_verdict() {
-                        Some(e) => Err(e),
-                        None => Ok(0),
-                    };
-                }
-                Err(e) => return Err(NetError::from_error(e)),
-            }
-        }
+        read_stream(&mut self.control, self.rx.h, buf, deadline_ns)
     }
 
     /// Writes some of `bytes` (how many is returned), waiting on the send stream alone until
     /// `deadline_ns` for room. A send stream `netd` no longer reads is the `Error` event's
     /// error, `Reset` if `netd` is gone, else [`NetError::Closed`].
     pub fn write(&mut self, bytes: &[u8], deadline_ns: u64) -> Result<usize, NetError> {
-        let Some(tx) = self.tx else {
-            return Err(NetError::Closed);
-        };
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            match self.control.k.stream_write(tx, bytes) {
-                Ok(n) => return Ok(n),
-                Err(Error::ShouldWait) => {
-                    self.control
-                        .k
-                        .wait_one(tx, SIG_WRITABLE | SIG_PEER_CLOSED, deadline_ns)
-                        .map_err(NetError::from_error)?;
-                }
-                Err(Error::PeerClosed) => {
-                    return Err(self.control.end_verdict().unwrap_or(NetError::Closed));
-                }
-                Err(e) => return Err(NetError::from_error(e)),
-            }
-        }
+        let TcpStream { control, tx, .. } = self;
+        write_stream(tx.as_ref(), bytes, deadline_ns, || {
+            control.end_verdict().unwrap_or(NetError::Closed)
+        })
     }
 
     /// Shuts down reading, writing or both (`net::SHUT_*`). Shutting down writing also closes
@@ -462,12 +519,22 @@ impl<K: Kernel> TcpStream<K> {
     pub fn shutdown(&mut self, how: u8, deadline_ns: u64) -> Result<(), NetError> {
         let msg = encode(SMALL, |b| net::Shutdown { how }.encode(b));
         self.control.request_ok(msg, &[], deadline_ns)?;
-        if how & net::SHUT_WRITE != 0
-            && let Some(tx) = self.tx.take()
-        {
-            self.control.k.close(tx);
+        if how & net::SHUT_WRITE != 0 {
+            self.tx = None;
         }
         Ok(())
+    }
+
+    /// The connection's two directions, for a thread each (module docs). An option is set and
+    /// an address asked for before the split.
+    pub fn split(self) -> (TcpReceiver<K>, TcpSender<K>) {
+        let TcpStream { rx, tx, control } = self;
+        let sender = TcpSender {
+            tx,
+            state: control.state.clone(),
+            _socket: control.socket.clone(),
+        };
+        (TcpReceiver { rx, control }, sender)
     }
 
     /// The connection's own address and port.
@@ -491,12 +558,45 @@ impl<K: Kernel> TcpStream<K> {
     }
 }
 
-impl<K: Kernel> Drop for TcpStream<K> {
-    fn drop(&mut self) {
-        self.control.k.close(self.rx);
-        if let Some(tx) = self.tx.take() {
-            self.control.k.close(tx);
-        }
+/// The receiving direction of a split connection ([`TcpStream::split`]).
+pub struct TcpReceiver<K: Kernel> {
+    rx: Owned<K>,
+    control: Control<K>,
+}
+
+impl<K: Kernel> TcpReceiver<K> {
+    /// As [`TcpStream::read`].
+    pub fn read(&mut self, buf: &mut [u8], deadline_ns: u64) -> Result<usize, NetError> {
+        read_stream(&mut self.control, self.rx.h, buf, deadline_ns)
+    }
+}
+
+/// The sending direction of a split connection ([`TcpStream::split`]). Dropped, it ends its
+/// direction as [`shutdown`](Self::shutdown) does.
+pub struct TcpSender<K: Kernel> {
+    tx: Option<Owned<K>>,
+    state: Arc<ErrorState>,
+    /// Keeps the socket open while only the sender is left; dropped after `tx`.
+    _socket: Arc<Owned<K>>,
+}
+
+impl<K: Kernel> TcpSender<K> {
+    /// As [`TcpStream::write`], but why `netd` no longer reads is known here only once the
+    /// receiver has met the end; until then it is [`NetError::Closed`].
+    pub fn write(&mut self, bytes: &[u8], deadline_ns: u64) -> Result<usize, NetError> {
+        let state = &self.state;
+        write_stream(self.tx.as_ref(), bytes, deadline_ns, || {
+            match state.error() {
+                Some(kind) => NetError::from_kind(kind),
+                None if state.netd_gone() => NetError::Reset,
+                None => NetError::Closed,
+            }
+        })
+    }
+
+    /// Ends this direction: `netd` sends what was written, then FIN. The other goes on.
+    pub fn shutdown(&mut self) {
+        self.tx = None;
     }
 }
 
@@ -553,11 +653,7 @@ impl<K: Kernel> TcpListener<K> {
                 return Err(e);
             }
         };
-        let stream = TcpStream {
-            control: Control::new(k.clone(), client),
-            rx: streams.rx,
-            tx: Some(streams.tx),
-        };
+        let stream = TcpStream::new(Control::new(k.clone(), client), streams.rx, streams.tx);
         let msg = encode(SMALL, |b| Accept.encode(b)).map_err(NetError::from_status);
         let msg = match msg {
             Ok(m) => m,
@@ -586,6 +682,16 @@ impl<K: Kernel> TcpListener<K> {
     pub fn state(&self) -> &Arc<ErrorState> {
         &self.control.state
     }
+}
+
+/// The request that sends one datagram.
+fn encode_send_to(addr: Ipv4, port: u16, bytes: &[u8]) -> Result<Vec<u8>, Status> {
+    let req = SendTo {
+        addr,
+        port,
+        bytes: bytes.to_vec(),
+    };
+    encode(HEADER_LEN + 10 + bytes.len(), |b| req.encode(b))
 }
 
 /// A UDP socket: datagrams travel as messages on its control channel.
@@ -618,14 +724,7 @@ impl<K: Kernel> UdpSocket<K> {
         bytes: &[u8],
         deadline_ns: u64,
     ) -> Result<(), NetError> {
-        let msg = encode(HEADER_LEN + 10 + bytes.len(), |b| {
-            SendTo {
-                addr,
-                port,
-                bytes: bytes.to_vec(),
-            }
-            .encode(b)
-        });
+        let msg = encode_send_to(addr, port, bytes);
         self.control.request_ok(msg, &[], deadline_ns)
     }
 
@@ -654,13 +753,27 @@ impl<K: Kernel> UdpSocket<K> {
     /// [`recv_from`](Self::recv_from) with a past deadline after every request it makes on the
     /// socket, as well as when the channel is readable.
     pub fn handle(&self) -> Handle {
-        self.control.ch
+        self.control.socket.h
     }
 
     /// Narrows the socket to the one peer `addr:port`.
     pub fn connect(&mut self, addr: Ipv4, port: u16, deadline_ns: u64) -> Result<(), NetError> {
         let msg = encode(SMALL, |b| Connect { addr, port }.encode(b));
         self.control.request_ok(msg, &[], deadline_ns)
+    }
+
+    /// The socket's two directions, for a thread each (module docs). An option is set, an
+    /// address asked for and a peer connected to before the split.
+    pub fn split(self) -> (UdpReceiver<K>, UdpSender<K>) {
+        let sender = UdpSender {
+            socket: self.control.socket.clone(),
+        };
+        (
+            UdpReceiver {
+                control: self.control,
+            },
+            sender,
+        )
     }
 
     /// The socket's own address and port.
@@ -686,6 +799,70 @@ impl<K: Kernel> UdpSocket<K> {
     /// The socket's error state.
     pub fn state(&self) -> &Arc<ErrorState> {
         &self.control.state
+    }
+}
+
+/// The receiving direction of a split UDP socket ([`UdpSocket::split`]).
+pub struct UdpReceiver<K: Kernel> {
+    control: Control<K>,
+}
+
+impl<K: Kernel> UdpReceiver<K> {
+    /// As [`UdpSocket::recv_from`]. A datagram of the sender's that `netd` refused is an error
+    /// here too, once, after which the socket goes on: e.g. [`NetError::Unreachable`] (no
+    /// route) or [`NetError::Busy`] (its buffer was full, and the datagram is lost).
+    pub fn recv_from(&mut self, deadline_ns: u64) -> Result<Datagram, NetError> {
+        loop {
+            while let Some(inbound) = self.control.inbox.pop() {
+                if let Inbound::Datagram(d) = inbound {
+                    return Ok(d);
+                }
+            }
+            if let Some(kind) = self.control.state.error() {
+                return Err(NetError::from_kind(kind));
+            }
+            if let Some(status) = self.control.pump(deadline_ns)?
+                && status != OK
+            {
+                return Err(NetError::from_status(status));
+            }
+        }
+    }
+}
+
+/// The sending direction of a split UDP socket ([`UdpSocket::split`]).
+pub struct UdpSender<K: Kernel> {
+    socket: Arc<Owned<K>>,
+}
+
+impl<K: Kernel> UdpSender<K> {
+    /// Hands `netd` one datagram (at most `net::MAX_DATAGRAM` bytes) for `addr:port`, waiting
+    /// until `deadline_ns` for room in the control channel. If `netd` refuses it, the receiver
+    /// is told ([`UdpReceiver::recv_from`]).
+    ///
+    /// The receiver must go on reading. Every send leaves a reply for it; once those fill the
+    /// channel `netd` stops taking requests, and when the channel is full that way too this
+    /// waits until `deadline_ns`: for good with `WAIT_FOREVER`, and also after the receiver was
+    /// dropped, since nobody reads then.
+    pub fn send_to(
+        &mut self,
+        addr: Ipv4,
+        port: u16,
+        bytes: &[u8],
+        deadline_ns: u64,
+    ) -> Result<(), NetError> {
+        let mut msg = encode_send_to(addr, port, bytes).map_err(NetError::from_status)?;
+        let Owned { k, h } = &*self.socket;
+        loop {
+            match send(k, *h, &mut msg, &[]) {
+                Ok(_) => return Ok(()),
+                Err(Failure::Kernel(Error::ShouldWait)) => {
+                    k.wait_one(*h, SIG_WRITABLE | SIG_PEER_CLOSED, deadline_ns)
+                        .map_err(NetError::from_error)?;
+                }
+                Err(f) => return Err(f.into()),
+            }
+        }
     }
 }
 

@@ -51,7 +51,8 @@
 //!
 //! **One thread at a time** may use a socket (each call takes `&mut self`) or a [`Net`] (not
 //! `Sync`), as for `sumi-rt`'s `call`: a second reader of a channel would take the first's
-//! reply.
+//! reply. To receive and send at once, [`TcpStream::split`] and [`UdpSocket::split`] give each
+//! direction to a thread; only the receiver reads the socket's channel.
 //!
 //! `no_std` + `alloc` and free of `sumi-rt`: tools, `dnsd` and later `std::net` share it. The
 //! kernel calls go through [`Kernel`], implemented for the target by `Sys` (over `sumi-sys`).
@@ -85,7 +86,8 @@ use sumi_proto::net::{Configure, Failed, GetStatus, Grants, Kind, Renew, Save, S
 use sumi_proto::{BAD_MESSAGE, BUSY, HEADER_LEN, NOT_FOUND, OK, Status, UNAVAILABLE, from_error};
 
 pub use socket::{
-    Datagram, Echo, INBOX_BYTES, INBOX_MAX, TcpListener, TcpStream, UdpSocket, backlog,
+    Datagram, Echo, INBOX_BYTES, INBOX_MAX, TcpListener, TcpReceiver, TcpSender, TcpStream,
+    UdpReceiver, UdpSender, UdpSocket, backlog,
 };
 
 /// The path [`Net::open`] opens through the caller's view.

@@ -99,7 +99,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Asked, Usage> {
 
 /// An address (a machine's, or loopback's), or a name. Digits and dots are always meant as an
 /// address.
-fn parse_target(text: &str) -> Result<Target, String> {
+pub(crate) fn parse_target(text: &str) -> Result<Target, String> {
     if !text.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return Ok(Target::Name(text.into()));
     }
@@ -110,7 +110,7 @@ fn parse_target(text: &str) -> Result<Target, String> {
 }
 
 /// `text` as a whole number with no sign.
-fn whole<T: std::str::FromStr>(text: &str) -> Option<T> {
+pub(crate) fn whole<T: std::str::FromStr>(text: &str) -> Option<T> {
     text.bytes()
         .all(|b| b.is_ascii_digit())
         .then(|| text.parse().ok())?
@@ -158,7 +158,7 @@ fn parse_size(text: &str) -> Result<usize, String> {
 
 impl Target {
     /// The host as the person wrote it.
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         match self {
             Target::Addr(addr) => Ipv4Addr::from(*addr).to_string(),
             Target::Name(name) => name.clone(),

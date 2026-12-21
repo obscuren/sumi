@@ -814,10 +814,57 @@ pub const HOST: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+/// `nc` (phase 11 spec §5.6): OpenBSD's subset.
+pub const NC: sumi_args::Spec = sumi_args::Spec {
+    name: "nc",
+    about: "Connect to PORT of HOST (a name or an IPv4 address), or with -l wait for one connection to PORT, and copy standard input to it and what it sends to standard output. With -l it ends when the other side does; without, when standard input has ended too. Listening on an address other than 127.0.0.1 asks for your password (privd's admin box); without ADDR it is every address.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('l'),
+            long: "",
+            value: None,
+            about: "listen for one connection instead of making one",
+        },
+        sumi_args::Flag {
+            short: Some('u'),
+            long: "",
+            value: None,
+            about: "UDP: each read of standard input is a datagram (or more, if it is long); with -l, talk to whoever sends first; the other side has no end, so only -w or Ctrl+C ends it",
+        },
+        sumi_args::Flag {
+            short: Some('w'),
+            long: "",
+            value: Some("SECONDS"),
+            about: "give up on connecting, or end a connection where nothing moved either way, after SECONDS; -l still waits for a connection without end",
+        },
+        sumi_args::Flag {
+            short: Some('z'),
+            long: "",
+            value: None,
+            about: "only see whether the port takes connections: exit 0 or 1 (TCP only)",
+        },
+        sumi_args::Flag {
+            short: Some('v'),
+            long: "",
+            value: None,
+            about: "say when it listens and when a connection is made, and with -z why one was not",
+        },
+        sumi_args::Flag {
+            short: Some('N'),
+            long: "",
+            value: None,
+            about: "at the end of standard input, tell the other side that no more comes",
+        },
+    ],
+    operands: "[HOST | -l [ADDR]] PORT",
+    commands: &[],
+    number_flag: None,
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
     &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
-    &NET, &IFCONFIG, &PING, &HOST,
+    &NET, &IFCONFIG, &PING, &HOST, &NC,
 ];

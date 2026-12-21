@@ -707,6 +707,13 @@ const PROGRAMS: &[Program] = &[
         place: Some((Where::Sys, "bin/host", In::All)),
     },
     Program {
+        package: "tools",
+        bin: "nc",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/nc", In::All)),
+    },
+    Program {
         package: "testprogs",
         bin: "fault_null",
         toolchain: Toolchain::Stable,
