@@ -178,8 +178,16 @@ fn service_wipes_do_not_cross_the_saved_volume_boundary() {
     let secret_root = p.vol(service).unwrap().disk_root.unwrap();
     let protected = p.file_extents(v, f).unwrap()[0].1;
     let mut targets = copies(&p, &secret_data);
+    let data_copies = if crate::format::STAGE6 { 2 } else { 1 };
+    assert_eq!(targets.len(), data_copies);
     targets.extend(copies(&p, &secret_root));
-    assert_eq!(targets.len(), 3);
+    targets.sort_unstable();
+    targets.dedup();
+    assert_eq!(
+        targets.len(),
+        data_copies + 2,
+        "distinct data and root blocks"
+    );
     for vol in [v, service] {
         p.unlink(vol, ROOT_OBJ, b"a", 2 * S).unwrap();
     }
@@ -654,7 +662,8 @@ fn unchanged_cuts_take_no_volume_reads_or_per_extent_writes() {
 
 #[test]
 fn list_splits_shared_subtrees_and_sparse_rewrites() {
-    let mut p = fresh();
+    // Leave room for both versions and the reservations for each sparse batch.
+    let mut p = Pool::format(SimDisk::new(64 << 20), &opts(0)).unwrap();
     let (v, f) = add(&mut p, 1, VolumeKind::File);
     let mut original = vec![0; 2 * PAGE as usize * 120];
     for i in 0..120 {

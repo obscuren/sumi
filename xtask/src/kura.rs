@@ -2823,15 +2823,26 @@ mod tests {
     /// within [`SYNC_RETRIES`].
     #[test]
     fn sync_retries_when_full() {
-        let p = temp("sync-full");
+        sync_full("sync-full", false);
+    }
+
+    #[test]
+    fn sync_retries_when_full_preserves_history_under_cross_kind_pressure() {
+        sync_full("sync-full-history", true);
+    }
+
+    fn sync_full(name: &str, cross_kind: bool) {
+        let p = temp(name);
         make_image(&p, 40 << 20, true, 1_000_000_000, &seed()).unwrap();
         let usable = {
             let pool = open_pool(&p, Mode::ReadOnly).unwrap();
             let u = pool.usage();
             (u.free_blocks - u.margin_blocks) * 4096
         };
-        // Six files of a tenth of the free space each: one sync fits, two do not.
-        let each = (usable / 10) as usize;
+        // One generation fits, two do not. At 1/11 per file the short
+        // kind has pending blocks (R18). At 1/10 the rewrite also needs
+        // places held by another kind. Ordinary pools keep history (A10).
+        let each = (usable / if cross_kind { 10 } else { 11 }) as usize;
         let list = |seed: u8| -> Vec<SysFile> {
             (0..6u8)
                 .map(|i| sys_file(&format!("share/big{i}"), 0o644, &bytes(each, seed ^ i)))
@@ -2842,8 +2853,32 @@ mod tests {
         assert_sys_is(&p, &first);
         let before = open_pool(&p, Mode::ReadOnly).unwrap().last_commit();
         let second = list(0x80);
-        let report = sync_sys(&p, &second, 3_000_000_000).unwrap();
-        assert_eq!((report.written, report.kept), (6, 0));
+        let mut now = 3_000_000_000;
+        if cross_kind {
+            // Build sync can publish partial progress. Each of the first five
+            // passes replaces one file before meeting the next pressure point.
+            let mut expected = list(0x10);
+            for i in 1..6 {
+                let start = open_pool(&p, Mode::ReadOnly).unwrap().last_commit();
+                let error = sync_sys(&p, &second, now).unwrap_err();
+                assert!(
+                    error.ends_with(&format!("share/big{i}: NoSpace")),
+                    "{error}"
+                );
+                expected[i - 1].data.clone_from(&second[i - 1].data);
+                assert_sys_is(&p, &expected);
+                let mut pool = open_pool(&p, Mode::ReadWrite).unwrap();
+                assert!(pool.kept_roots().iter().any(|h| h.commit == start));
+                for _ in 0..64 {
+                    now += 30_000_000_000;
+                    pool.commit(now).unwrap();
+                }
+                assert!(pool.kept_roots().iter().all(|h| h.commit > start));
+            }
+        }
+        let report = sync_sys(&p, &second, now).unwrap();
+        let expected = if cross_kind { (1, 5) } else { (6, 0) };
+        assert_eq!((report.written, report.kept), expected);
         assert_sys_is(&p, &second);
         let after = open_pool(&p, Mode::ReadOnly).unwrap().last_commit();
         assert!(

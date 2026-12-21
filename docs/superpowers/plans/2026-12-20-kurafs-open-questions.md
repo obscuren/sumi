@@ -150,8 +150,10 @@ agree? (6K-4 ruling 7)**
 **A10. Should ordinary pools get the cross-kind space fix? (6K-4b)**
 - **Background:** under pressure, only a Kura export destination may give
   up saved history for room (`Pool::give_history_for_room`, opt-in).
-  Every other pool behaves as at the base. So the known host failure
-  `a_full_pool_answers_no_space_and_recovers` is still there.
+  On an ordinary pool, removing files can leave a write blocked until
+  retained roots expire. The S3 test
+  `a_full_pool_answers_no_space_and_recovers_after_normal_retention`
+  exercises this case without changing the policy.
 - **Default:** export destinations only.
 - **Source:** plan line 2835.
 
