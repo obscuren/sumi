@@ -748,10 +748,31 @@ pub const NET: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+/// `ifconfig` (phase 11 spec §5.6): BSD's subset.
+pub const IFCONFIG: sumi_args::Spec = sumi_args::Spec {
+    name: "ifconfig",
+    about: "Show the network interfaces, or change one. With no IFACE, every interface. A change asks for your password (privd's admin box) and lasts until reboot unless saved with net save.",
+    flags: &[sumi_args::Flag {
+        short: Some('a'),
+        long: "",
+        value: None,
+        about: "every interface, as with no IFACE",
+    }],
+    operands: "[-a | IFACE [COMMAND]]",
+    commands: &[
+        ("inet ADDR/N", "Set a fixed address. Keeps the gateway and DNS servers."),
+        ("inet ADDR netmask MASK", "The same, with the prefix as a mask."),
+        ("up", "Bring the interface up."),
+        ("down", "Take the interface down."),
+        ("dhcp", "Take the settings from DHCP."),
+    ],
+    number_flag: None,
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
     &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
-    &NET,
+    &NET, &IFCONFIG,
 ];

@@ -2,14 +2,15 @@
 //! other but their types:
 //!
 //! - **Reading** what the person typed: addresses ([`parse_addr`], [`parse_cidr`],
-//!   [`parse_netmask`]) and `net`'s changes ([`parse_change`]). Everything wrong with an address
-//!   is found here, with the reason, before `privd` or `netd` is asked anything. The rules are
-//!   `netd`'s own (its `conf` module, for `/etc/net.conf`): four decimal numbers with no leading
-//!   zero (some C libraries read `010` as octal), a prefix of 0 to 32, a machine's address
-//!   outside 0/8, 127/8 and 224/3, a DNS server's also on loopback.
+//!   [`parse_netmask`]), `net`'s changes ([`parse_change`]) and `ifconfig`'s command line
+//!   ([`parse_ifconfig`]). Everything wrong with an address is found here, with the reason,
+//!   before `privd` or `netd` is asked anything. The rules are `netd`'s own (its `conf` module,
+//!   for `/etc/net.conf`): four decimal numbers with no leading zero (some C libraries read
+//!   `010` as octal), a prefix of 0 to 32, a machine's address outside 0/8, 127/8 and 224/3, a
+//!   DNS server's also on loopback.
 //! - **Showing** what `netd` answered (`show_…`): text, each line ended.
-//! - **Making a change** ([`make_change`], [`run_change`]) over [`NetOps`]: the grant, the one
-//!   request on it, then a look at the settings.
+//! - **Making a change** ([`make_change`]; [`run_change`] for `net`, [`run_ifconfig`] for
+//!   `ifconfig`) over [`NetOps`]: the grant, the one request on it, then a look at the settings.
 //! - **Talking** to `privd` and `netd`: [`Client`], on Sumi only.
 //!
 //! A change lasts until reboot; `net save` keeps it (ruling R2). `privd` gives the grant
@@ -212,10 +213,79 @@ fn parse_static(cidr: &str, more: &[&str]) -> Result<Setting, String> {
     })
 }
 
+/// What an `ifconfig` command line asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ifconfig {
+    /// Every interface (`ifconfig`, `ifconfig -a`).
+    ShowAll,
+    /// One interface.
+    Show(String),
+    /// `up`, `down` or `dhcp`.
+    Change(Change),
+    /// A fixed address, the gateway and the DNS servers kept.
+    Inet {
+        iface: String,
+        addr: Ipv4,
+        prefix: u8,
+    },
+}
+
+/// Reads `ifconfig`'s command line: nothing or `-a`, `IFACE`, or `IFACE` and one of
+/// `inet ADDR/N`, `inet ADDR netmask MASK`, `up`, `down`, `dhcp`.
+///
+/// # Errors
+///
+/// A usage error: what is wrong with it, for the person.
+pub fn parse_ifconfig(args: &sumi_args::Parsed) -> Result<Ifconfig, String> {
+    let words: Vec<&str> = args.operands.iter().map(String::as_str).collect();
+    let (name, command, rest) = match words.as_slice() {
+        [] => return Ok(Ifconfig::ShowAll),
+        _ if args.has("a") => return Err("-a goes alone".into()),
+        [LO] => return Ok(Ifconfig::Show(LO.into())),
+        [name] => return parse_iface(name).map(Ifconfig::Show),
+        [name, command, rest @ ..] => (name, *command, rest),
+    };
+    let iface = parse_iface(name)?;
+    let setting = match command {
+        "inet" => {
+            let (addr, prefix) = parse_inet(rest)?;
+            return Ok(Ifconfig::Inet {
+                iface,
+                addr,
+                prefix,
+            });
+        }
+        "up" => Setting::Up,
+        "down" => Setting::Down,
+        "dhcp" => Setting::Dhcp,
+        _ => return Err(format!("{command}: not something ifconfig can do here")),
+    };
+    if !rest.is_empty() {
+        return Err(format!("{command}: nothing goes after it"));
+    }
+    Ok(Ifconfig::Change(Change::Configure { iface, setting }))
+}
+
+/// What goes after `inet`: `ADDR/N` or `ADDR netmask MASK`. An address alone is refused: old
+/// systems guessed its network's size from its class.
+fn parse_inet(words: &[&str]) -> Result<(Ipv4, u8), String> {
+    match words {
+        [cidr] if cidr.contains('/') => parse_cidr(cidr),
+        [addr, "netmask", mask] if !addr.contains('/') => {
+            Ok((parse_addr(addr)?, parse_netmask(mask)?))
+        }
+        _ => Err("inet: expected ADDR/N or ADDR netmask MASK".into()),
+    }
+}
+
 // Showing.
 
 fn addr_text(addr: Ipv4) -> String {
     Ipv4Addr::from(addr).to_string()
+}
+
+fn mac_text(mac: [u8; 6]) -> String {
+    mac.map(|b| format!("{b:02x}")).join(":")
 }
 
 fn endpoint_text((addr, port): (Ipv4, u16)) -> String {
@@ -223,15 +293,15 @@ fn endpoint_text((addr, port): (Ipv4, u16)) -> String {
 }
 
 /// One interface in a line, its name padded to `width`: its state, its Ethernet address, and
-/// while it is up its address and where that came from. `lo` has only an address: the Ethernet
-/// address `netd` gives it is made up.
+/// while it is up its address and where that came from. An interface that is up with no address
+/// can only be waiting for DHCP: a fixed one applies at once. `lo` has only an address: the
+/// Ethernet address `netd` gives it is made up.
 fn iface_line(iface: &Iface, width: usize) -> String {
     let real = iface.name != LO;
     let mut line = format!("{:<width$}  ", iface.name);
     line += if iface.up { "up" } else { "down" };
     if real {
-        let mac = iface.mac.map(|b| format!("{b:02x}")).join(":");
-        line += &format!("  {mac}");
+        line += &format!("  {}", mac_text(iface.mac));
     }
     match iface.addr {
         Some((addr, prefix)) if iface.up => {
@@ -242,7 +312,7 @@ fn iface_line(iface: &Iface, width: usize) -> String {
                 line += "  static";
             }
         }
-        None if iface.up => line += "  no address",
+        None if iface.up => line += "  no address yet, waiting for DHCP",
         _ => {}
     }
     line + "\n"
@@ -312,6 +382,40 @@ fn settings_line(file: &FileState) -> String {
 pub fn show_interfaces(status: &StatusReply) -> String {
     let (ifaces, width) = in_order(status);
     ifaces.iter().map(|i| iface_line(i, width)).collect()
+}
+
+/// The bits of an address that name its network, for a prefix of `prefix`.
+fn netmask(prefix: u8) -> u32 {
+    u32::MAX
+        .checked_shl(32 - u32::from(prefix.min(MAX_PREFIX)))
+        .unwrap_or(0)
+}
+
+/// `ifconfig`'s lines for one interface, in BSD's shape: only what `netd` has (`UP` is the one
+/// flag), and as in [`iface_line`] no Ethernet address for `lo`. A network of one or two
+/// addresses has no broadcast address, and `lo` broadcasts nothing.
+#[must_use]
+pub fn show_ifconfig(iface: &Iface) -> String {
+    /// `netd` does not report these: an Ethernet frame's, and its loopback device's.
+    const ETHERNET_MTU: u32 = 1500;
+    const LO_MTU: u32 = 65535;
+    let real = iface.name != LO;
+    let flags = if iface.up { "UP" } else { "" };
+    let mtu = if real { ETHERNET_MTU } else { LO_MTU };
+    let mut text = format!("{}: flags=<{flags}> mtu {mtu}\n", iface.name);
+    if real {
+        text += &format!("\tether {}\n", mac_text(iface.mac));
+    }
+    if let Some((addr, prefix)) = iface.addr {
+        let mask = netmask(prefix);
+        text += &format!("\tinet {} netmask {mask:#010x}", addr_text(addr));
+        if real && prefix < 31 {
+            let broadcast = Ipv4Addr::from(u32::from_be_bytes(addr) | !mask);
+            text += &format!(" broadcast {broadcast}");
+        }
+        text += "\n";
+    }
+    text
 }
 
 /// `lines`, or `none` in their place.
@@ -404,6 +508,18 @@ pub fn show_grants(list: &GrantList) -> String {
 
 // Making a change.
 
+/// Why an interface that could be there is not.
+const NO_DEVICE: &str = "no network device, or it is still starting";
+
+/// What [`NetOps::look_again`] waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Awaited {
+    /// A `netd` that starts again.
+    Restart,
+    /// An address from DHCP.
+    Lease,
+}
+
 /// What making a change asks of `privd` and `netd`: [`Client`] on Sumi, a fake in the tests.
 /// Every error is the line for the person, without the tool's name.
 pub trait NetOps {
@@ -428,8 +544,8 @@ pub trait NetOps {
     /// Why it was refused, or that no answer came.
     fn send(&mut self, change: &Change) -> Result<(), String>;
 
-    /// Waits a moment for a `netd` that is starting again; false once that has taken too long.
-    fn look_again(&mut self) -> bool {
+    /// Waits a moment for `awaited`; false once that has taken too long.
+    fn look_again(&mut self, _awaited: Awaited) -> bool {
         false
     }
 }
@@ -466,22 +582,41 @@ pub fn make_change(change: &Change, ops: &mut impl NetOps) -> Result<String, Str
     })
 }
 
-/// The status after `change` was accepted. A `netd` that has no device answers `up` and then
-/// starts again to get it, so for a while the status cannot be read or does not show the
-/// interface up: this looks again until it does or [`NetOps::look_again`] gives up.
+/// The status after `change` was accepted, once it shows what the change did or
+/// [`NetOps::look_again`] gives up. The change was made either way.
 fn settled_status(change: &Change, ops: &mut impl NetOps) -> Result<StatusReply, String> {
-    let settled = |status: &StatusReply| match change {
+    loop {
+        let status = ops.status();
+        match still_awaited(change, &status) {
+            Some(awaited) if ops.look_again(awaited) => {}
+            _ => return status,
+        }
+    }
+}
+
+/// What has to happen before `status` shows what `change` did; `None` if it does. `netd` answers
+/// before two things are done: one that has no device answers `up` and then starts again to get
+/// it, so for a while there is no status or no interface that is up; and `dhcp`, `renew` and
+/// `up` are answered before a lease comes (a renew drops the old one first).
+fn still_awaited(change: &Change, status: &Result<StatusReply, String>) -> Option<Awaited> {
+    let Ok(status) = status else {
+        return Some(Awaited::Restart);
+    };
+    let (iface, brings_up) = match change {
         Change::Configure {
             iface,
             setting: Setting::Up,
-        } => status.interfaces.iter().any(|i| i.name == *iface && i.up),
-        _ => true,
-    };
-    loop {
-        let status = ops.status();
-        if status.as_ref().is_ok_and(settled) || !ops.look_again() {
-            return status;
+        } => (iface, true),
+        Change::Configure {
+            iface,
+            setting: Setting::Dhcp,
         }
+        | Change::Renew { iface } => (iface, false),
+        _ => return None,
+    };
+    match status.interfaces.iter().find(|i| i.name == *iface && i.up) {
+        Some(i) => i.addr.is_none().then_some(Awaited::Lease),
+        None => brings_up.then_some(Awaited::Restart),
     }
 }
 
@@ -491,25 +626,112 @@ fn show_changed(change: &Change, iface: &str, status: &StatusReply) -> String {
         Some(i) => iface_line(i, iface.len()),
         // A save names no interface, so none is missed.
         None if *change == Change::Save => String::new(),
-        None => format!("{iface}  not there: no network device, or it is still starting\n"),
+        None => format!("{iface}  not there: {NO_DEVICE}\n"),
     };
     line + &settings_line(&status.file)
 }
 
-/// `net`'s change: [`make_change`], its text on `out` or `net: <why>` on standard error. The
-/// exit status: 0 made, 1 not.
-pub fn run_change(change: &Change, ops: &mut impl NetOps, out: &mut impl Write) -> i32 {
-    let shown = make_change(change, ops).and_then(|text| {
+/// Ends `tool`: `shown` goes on `out`, or `tool: <why>` on standard error. The exit status: 0
+/// done, 1 not.
+pub fn finish(tool: &str, shown: Result<String, String>, out: &mut impl Write) -> i32 {
+    let written = shown.and_then(|text| {
         out.write_all(text.as_bytes())
             .map_err(|e| format!("standard output: {}", crate::reason(&e)))
     });
-    match shown {
+    match written {
         Ok(()) => 0,
         Err(why) => {
-            eprintln!("net: {why}");
+            eprintln!("{tool}: {why}");
             1
         }
     }
+}
+
+/// `net`'s change: [`make_change`] and [`finish`].
+pub fn run_change(change: &Change, ops: &mut impl NetOps, out: &mut impl Write) -> i32 {
+    finish("net", make_change(change, ops), out)
+}
+
+/// What `ifconfig` shows for `asked`: the interfaces, or a change made as `net` makes it.
+///
+/// # Errors
+///
+/// Why it could not be shown or was not made, for the person.
+pub fn run_ifconfig(asked: &Ifconfig, ops: &mut impl NetOps) -> Result<String, String> {
+    match asked {
+        Ifconfig::ShowAll => {
+            let status = ops.status()?;
+            Ok(in_order(&status).0.into_iter().map(show_ifconfig).collect())
+        }
+        Ifconfig::Show(name) => find_iface(&ops.status()?, name).map(show_ifconfig),
+        Ifconfig::Change(change) => make_change(change, ops),
+        Ifconfig::Inet {
+            iface,
+            addr,
+            prefix,
+        } => {
+            let change = readdress(find_iface(&ops.status()?, iface)?, *addr, *prefix)?;
+            make_change(&change, ops)
+        }
+    }
+}
+
+fn find_iface<'a>(status: &'a StatusReply, name: &str) -> Result<&'a Iface, String> {
+    let found = status.interfaces.iter().find(|i| i.name == name);
+    found.ok_or_else(|| format!("no interface {name}: {NO_DEVICE}"))
+}
+
+/// The change that gives `iface` the fixed address `addr`/`prefix` and keeps the gateway and the
+/// DNS servers it has now (plan decision 7).
+///
+/// # Errors
+///
+/// Why they cannot be kept, for the person: `netd` shows none of an interface that is down, and
+/// it would take a gateway outside the new network but never hear it answer (its ARP drops a
+/// sender that is not on the interface's own network).
+fn readdress(iface: &Iface, addr: Ipv4, prefix: u8) -> Result<Change, String> {
+    let name = &iface.name;
+    if !iface.up {
+        return Err(format!(
+            "{name} is down; bring it up first or use net static"
+        ));
+    }
+    if let Some(gateway) = iface.gateway {
+        let network = |a: Ipv4| u32::from_be_bytes(a) & netmask(prefix);
+        if gateway == addr || network(gateway) != network(addr) {
+            let cidr = format!("{}/{prefix}", addr_text(addr));
+            return Err(format!(
+                "{name}'s gateway {} cannot be reached from {cidr}; use net static {name} \
+                 {cidr} [gateway G] [dns D...]",
+                addr_text(gateway)
+            ));
+        }
+    }
+    Ok(Change::Configure {
+        iface: name.clone(),
+        setting: Setting::Static {
+            addr,
+            prefix,
+            gateway: iface.gateway,
+            dns: iface.dns.clone(),
+        },
+    })
+}
+
+/// Why `privd` gave no grant for `what` (the action as the admin box words it), for the person;
+/// `None` for a status there are no words for. `UNAVAILABLE` is what `privd` answers when it
+/// cannot reach `netd`, for a change's grant and for the list of sockets.
+#[cfg(any(test, target_os = "sumi"))]
+fn grant_refusal(status: sumi_proto::Status, what: &str) -> Option<String> {
+    use sumi_proto::{BUSY, CANCELLED, Status, UNAVAILABLE, from_error};
+    const ACCESS_DENIED: Status = from_error(sumi_abi::Error::AccessDenied);
+    Some(match status {
+        ACCESS_DENIED => format!("not allowed: {what}"),
+        CANCELLED => "cancelled".into(),
+        BUSY => "privd is busy; try again".into(),
+        UNAVAILABLE => "privd is not available, or it cannot reach the network service".into(),
+        _ => return None,
+    })
 }
 
 /// Why `netd` did not make `change`, for the person: its own reason when it gave one.
@@ -561,20 +783,25 @@ mod client {
     use sumi_abi::{SIG_PEER_CLOSED, SIG_READABLE};
     use sumi_net::{ConfigureGrant, GrantList, Kernel, Net, SocketList, StatusReply, Sys};
     use sumi_proto::privilege::{NET_CONFIGURE, NET_SOCKETS};
-    use sumi_proto::{BUSY, CANCELLED, NOT_FOUND, Status, UNAVAILABLE, from_error};
-    use sumi_rt::supervise::StatusName;
+    use sumi_proto::{NOT_FOUND, UNAVAILABLE};
+    use sumi_rt::supervise::{KEEP_WAIT_NS, StatusName};
     use sumi_rt::{Error, Handle, deadline_after, handle_close, ns, privilege};
 
-    use super::{Change, NetOps, no_answer, refusal};
+    use super::{Awaited, Change, NetOps, grant_refusal, no_answer, refusal};
 
     const SECOND: u64 = 1_000_000_000;
     /// How long `netd` may take to answer.
     const CALL_NS: u64 = 5 * SECOND;
     /// How long a grant may take: the person answers the admin box meanwhile.
     const GRANT_NS: u64 = 300 * SECOND;
-    /// How long a `netd` that starts again may take until its status shows the change, and how
-    /// long to wait between two looks.
-    const RESTART: Duration = Duration::from_secs(5);
+    /// How long a `netd` that starts again may take until its status shows the change: with no
+    /// network card `init` waits `KEEP_WAIT_NS` (5 s) for `/dev/net0` before it starts `netd`
+    /// without it, after a backoff.
+    const RESTART: Duration = Duration::from_nanos(KEEP_WAIT_NS + 3 * SECOND);
+    /// How long an address from DHCP may take. Short: a network without a DHCP server never
+    /// gives one, and the change is made either way.
+    const LEASE: Duration = Duration::from_secs(3);
+    /// How long to wait between two looks.
     const PAUSE: Duration = Duration::from_millis(200);
 
     /// `privd` and `netd`, through the program's view.
@@ -582,8 +809,9 @@ mod client {
         view: Handle,
         /// The grant [`NetOps::grant`] got.
         grant: Option<ConfigureGrant<Sys>>,
-        /// When [`NetOps::look_again`] gives up, from its first call on.
-        until: Option<Instant>,
+        /// When [`NetOps::look_again`] gives up on each [`Awaited`], from its first call for it.
+        restart_until: Option<Instant>,
+        lease_until: Option<Instant>,
     }
 
     impl Client {
@@ -594,7 +822,8 @@ mod client {
             Ok(Client {
                 view: ns::root().ok_or("no namespace")?,
                 grant: None,
-                until: None,
+                restart_until: None,
+                lease_until: None,
             })
         }
 
@@ -644,13 +873,10 @@ mod client {
 
         /// The grant of `action` on `target`; `what` is the action as the admin box words it.
         fn ask_privd(&self, action: &str, target: &str, what: &str) -> Result<Handle, String> {
-            const ACCESS_DENIED: Status = from_error(Error::AccessDenied);
             privilege::request(self.view, action, target, deadline_after(GRANT_NS)).map_err(
-                |status| match status {
-                    ACCESS_DENIED => format!("not allowed: {what}"),
-                    CANCELLED => "cancelled".into(),
-                    BUSY => "privd is busy; try again".into(),
-                    other => format!("privd: {}", StatusName(other)),
+                |status| {
+                    grant_refusal(status, what)
+                        .unwrap_or_else(|| format!("privd: {}", StatusName(status)))
                 },
             )
         }
@@ -706,8 +932,12 @@ mod client {
             .map_err(|e| refusal(change, &e))
         }
 
-        fn look_again(&mut self) -> bool {
-            let until = *self.until.get_or_insert_with(|| Instant::now() + RESTART);
+        fn look_again(&mut self, awaited: Awaited) -> bool {
+            let (until, wait) = match awaited {
+                Awaited::Restart => (&mut self.restart_until, RESTART),
+                Awaited::Lease => (&mut self.lease_until, LEASE),
+            };
+            let until = *until.get_or_insert_with(|| Instant::now() + wait);
             if Instant::now() >= until {
                 return false;
             }
@@ -915,7 +1145,7 @@ settings: same as /etc/net.conf
         };
         assert_eq!(
             show_interfaces(&status(vec![waiting], FileState::Same)),
-            "net0  up  52:54:00:12:34:56  no address\n"
+            "net0  up  52:54:00:12:34:56  no address yet, waiting for DHCP\n"
         );
         // No network device.
         assert_eq!(
@@ -1086,16 +1316,19 @@ icmp  echo
         assert!(parse_change(&[]).is_err());
     }
 
-    /// The help lists the commands the tool takes, and no others.
+    /// Each tool's help lists the commands it takes, and no others.
     #[test]
     fn help_lists_exactly_the_commands() {
-        let first: Vec<&str> = crate::specs::NET
-            .commands
-            .iter()
-            .map(|(usage, _)| usage.split(' ').next().unwrap())
-            .collect();
+        let first = |spec: &sumi_args::Spec| -> Vec<&str> {
+            let usages = spec.commands.iter().map(|(usage, _)| usage);
+            usages.map(|u| u.split(' ').next().unwrap()).collect()
+        };
         assert_eq!(
-            first,
+            first(&crate::specs::IFCONFIG),
+            ["inet", "inet", "up", "down", "dhcp"]
+        );
+        assert_eq!(
+            first(&crate::specs::NET),
             [
                 "if", "route", "dns", "sockets", "grants", "dhcp", "static", "up", "down", "renew",
                 "save"
@@ -1110,8 +1343,11 @@ icmp  echo
         refuse_change: Option<&'static str>,
         /// What each look at the status answers, in turn; the last again and again.
         looks: Vec<Result<StatusReply, String>>,
-        /// How many times it can be waited for.
+        /// How many times it can be waited for, for `netd` and for a lease.
         patience: u32,
+        lease_patience: u32,
+        /// What was waited for, each time it could be.
+        waits: Vec<Awaited>,
         calls: Vec<String>,
     }
 
@@ -1135,10 +1371,17 @@ icmp  echo
             self.refuse_change.map_or(Ok(()), |why| Err(why.into()))
         }
 
-        fn look_again(&mut self) -> bool {
-            let more = self.patience > 0;
-            self.patience = self.patience.saturating_sub(1);
-            more
+        fn look_again(&mut self, awaited: Awaited) -> bool {
+            let left = match awaited {
+                Awaited::Restart => &mut self.patience,
+                Awaited::Lease => &mut self.lease_patience,
+            };
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            self.waits.push(awaited);
+            true
         }
     }
 
@@ -1286,6 +1529,340 @@ icmp  echo
                     .into()
             )
         );
+    }
+
+    /// `netd` takes `dhcp`, `renew` and `up` before a lease comes (a renew drops the old one
+    /// first): the tool waits a moment for the address, and says so if none came.
+    #[test]
+    fn dhcp_renew_and_up_wait_for_an_address() {
+        let on_net0 = |setting| Change::Configure {
+            iface: "net0".into(),
+            setting,
+        };
+        let renew = Change::Renew {
+            iface: "net0".into(),
+        };
+        let waiting = || {
+            let net0 = Iface {
+                up: true,
+                ..net0_down()
+            };
+            Ok(status(vec![lo(), net0], FileState::Same))
+        };
+        let leased = || Ok(status(vec![lo(), net0()], FileState::Same));
+        for change in [&on_net0(Setting::Dhcp), &renew, &up("net0")] {
+            let mut fake = Fake {
+                looks: vec![waiting(), waiting(), leased()],
+                lease_patience: 5,
+                ..Fake::default()
+            };
+            let (code, text) = run(change, &mut fake);
+            assert_eq!(code, 0);
+            assert!(text.contains("  10.0.2.15/24  dhcp, lease"), "{text}");
+            assert_eq!(fake.waits, [Awaited::Lease; 2], "{change:?}");
+
+            // No DHCP server: the change was made all the same.
+            let mut fake = Fake {
+                looks: vec![waiting()],
+                lease_patience: 2,
+                ..Fake::default()
+            };
+            assert_eq!(
+                run(change, &mut fake),
+                (
+                    0,
+                    "net0  up  52:54:00:12:34:56  no address yet, waiting for DHCP\n\
+                     settings: same as /etc/net.conf\n"
+                        .into()
+                )
+            );
+        }
+
+        // `netd` first starts again for its device, then asks for a lease: each has its wait.
+        let mut fake = Fake {
+            looks: vec![
+                Ok(status(vec![lo()], FileState::Same)),
+                Err("the network service is starting".into()),
+                waiting(),
+                leased(),
+            ],
+            patience: 2,
+            lease_patience: 1,
+            ..Fake::default()
+        };
+        assert!(run(&up("net0"), &mut fake).1.contains("  10.0.2.15/24  "));
+        assert_eq!(
+            fake.waits,
+            [Awaited::Restart, Awaited::Restart, Awaited::Lease]
+        );
+
+        // Nothing is on its way: a down interface keeps its mark, a missing one stays missing.
+        for interfaces in [vec![lo(), net0_down()], vec![lo()]] {
+            let mut fake = Fake {
+                looks: vec![Ok(status(interfaces, FileState::Differs))],
+                patience: 5,
+                lease_patience: 5,
+                ..Fake::default()
+            };
+            assert_eq!(run(&on_net0(Setting::Dhcp), &mut fake).0, 0);
+            assert_eq!(fake.waits, []);
+        }
+    }
+
+    /// Why `privd` gave no grant. Its `UNAVAILABLE` most often means that it did not reach
+    /// `netd`, so the words name the network service.
+    #[test]
+    fn grant_refusals_say_why() {
+        use sumi_abi::Error;
+        use sumi_proto::{BUSY, CANCELLED, IO, UNAVAILABLE, from_error};
+        for what in [
+            "change the network settings of net0",
+            "list every program's network connections",
+        ] {
+            assert_eq!(
+                grant_refusal(UNAVAILABLE, what),
+                Some("privd is not available, or it cannot reach the network service".into())
+            );
+            assert_eq!(
+                grant_refusal(from_error(Error::AccessDenied), what),
+                Some(format!("not allowed: {what}"))
+            );
+            assert_eq!(grant_refusal(CANCELLED, what), Some("cancelled".into()));
+            assert_eq!(
+                grant_refusal(BUSY, what),
+                Some("privd is busy; try again".into())
+            );
+            assert_eq!(grant_refusal(IO, what), None);
+        }
+    }
+
+    /// `ifconfig` with this command line, as the tool reads it.
+    fn ifconfig(line: &str) -> Result<Ifconfig, String> {
+        let words = line.split_whitespace().map(str::to_owned);
+        match crate::specs::IFCONFIG.parse(words) {
+            Ok(args) => parse_ifconfig(&args),
+            Err(sumi_args::Usage::Error(why)) => Err(why),
+            Err(sumi_args::Usage::Help) => Err("help".into()),
+        }
+    }
+
+    #[test]
+    fn ifconfig_output_is_bsd_shaped() {
+        assert_eq!(
+            show_ifconfig(&net0()),
+            "net0: flags=<UP> mtu 1500\n\
+             \tether 52:54:00:12:34:56\n\
+             \tinet 10.0.2.15 netmask 0xffffff00 broadcast 10.0.2.255\n"
+        );
+        assert_eq!(
+            show_ifconfig(&lo()),
+            "lo: flags=<UP> mtu 65535\n\tinet 127.0.0.1 netmask 0xff000000\n"
+        );
+        assert_eq!(
+            show_ifconfig(&net0_down()),
+            "net0: flags=<> mtu 1500\n\tether 52:54:00:12:34:56\n"
+        );
+        // A network of one or two addresses has no broadcast address.
+        for (prefix, inet) in [
+            (
+                0,
+                "inet 10.0.2.15 netmask 0x00000000 broadcast 255.255.255.255",
+            ),
+            (30, "inet 10.0.2.15 netmask 0xfffffffc broadcast 10.0.2.15"),
+            (31, "inet 10.0.2.15 netmask 0xfffffffe"),
+            (32, "inet 10.0.2.15 netmask 0xffffffff"),
+        ] {
+            let net0 = Iface {
+                addr: Some(([10, 0, 2, 15], prefix)),
+                ..net0()
+            };
+            let text = show_ifconfig(&net0);
+            assert_eq!(text.lines().last(), Some(format!("\t{inet}").as_str()));
+        }
+    }
+
+    #[test]
+    fn ifconfig_parses_its_subset() {
+        let on_net0 = |setting| {
+            Ok(Ifconfig::Change(Change::Configure {
+                iface: "net0".into(),
+                setting,
+            }))
+        };
+        let inet = |addr, prefix| {
+            Ok(Ifconfig::Inet {
+                iface: "net0".into(),
+                addr,
+                prefix,
+            })
+        };
+        assert_eq!(ifconfig(""), Ok(Ifconfig::ShowAll));
+        assert_eq!(ifconfig("-a"), Ok(Ifconfig::ShowAll));
+        assert_eq!(ifconfig("net0"), Ok(Ifconfig::Show("net0".into())));
+        assert_eq!(ifconfig("lo"), Ok(Ifconfig::Show("lo".into())));
+        assert_eq!(ifconfig("net0 inet 10.0.0.5/24"), inet([10, 0, 0, 5], 24));
+        assert_eq!(
+            ifconfig("net0 inet 10.0.0.5 netmask 255.255.255.0"),
+            inet([10, 0, 0, 5], 24)
+        );
+        assert_eq!(ifconfig("net0 up"), on_net0(Setting::Up));
+        assert_eq!(ifconfig("net0 down"), on_net0(Setting::Down));
+        assert_eq!(ifconfig("net0 dhcp"), on_net0(Setting::Dhcp));
+
+        for (line, why) in [
+            ("-l", "unknown option -l"),
+            ("--all", "unknown option --all"),
+            ("-a net0", "-a goes alone"),
+            (
+                "net0 alias 10.0.0.6/24",
+                "alias: not something ifconfig can do here",
+            ),
+            ("net0 mtu 9000", "mtu: not something ifconfig can do here"),
+            ("alias", "alias: not an interface name, as net0 is"),
+            ("lo down", "lo: its settings are fixed"),
+            ("net0 up now", "up: nothing goes after it"),
+            // No prefix is guessed from the address, as old systems did.
+            (
+                "net0 inet 10.0.0.5",
+                "inet: expected ADDR/N or ADDR netmask MASK",
+            ),
+            ("net0 inet", "inet: expected ADDR/N or ADDR netmask MASK"),
+            (
+                "net0 inet 10.0.0.5/24 netmask 255.255.255.0",
+                "inet: expected ADDR/N or ADDR netmask MASK",
+            ),
+            (
+                "net0 inet 10.0.0.5/24 broadcast 10.0.0.255",
+                "inet: expected ADDR/N or ADDR netmask MASK",
+            ),
+            (
+                "net0 inet 10.0.0.300/24",
+                "10.0.0.300: 300 is more than 255",
+            ),
+            (
+                "net0 inet 10.0.0.5 netmask 255.0.255.0",
+                "255.0.255.0: not a netmask: its one bits must come first",
+            ),
+        ] {
+            assert_eq!(ifconfig(line), Err(why.into()), "{line}");
+        }
+    }
+
+    /// Plan decision 7: a new address alone does not drop the route and the DNS servers.
+    #[test]
+    fn inet_keeps_gateway_and_dns() {
+        let mut fake = Fake {
+            looks: vec![Ok(status(vec![lo(), net0()], FileState::Differs))],
+            ..Fake::default()
+        };
+        let asked = ifconfig("net0 inet 10.0.2.20/24").unwrap();
+        let text = run_ifconfig(&asked, &mut fake).unwrap();
+        // What a change shows is `net`'s.
+        assert!(text.starts_with("net0  up  "), "{text}");
+        assert!(text.contains("\nsettings: changed since boot"), "{text}");
+        let sent = Change::Configure {
+            iface: "net0".into(),
+            setting: Setting::Static {
+                addr: [10, 0, 2, 20],
+                prefix: 24,
+                gateway: Some(GATEWAY),
+                dns: vec![DNS],
+            },
+        };
+        assert_eq!(
+            fake.calls,
+            [
+                "status",
+                "grant net0",
+                format!("send {sent:?}").as_str(),
+                "status"
+            ]
+        );
+    }
+
+    /// `netd` would take a gateway the new address cannot reach, and nothing outside the
+    /// interface's own network would answer again: no password is asked for that.
+    #[test]
+    fn inet_away_from_the_gateway_is_refused() {
+        for (line, cidr) in [
+            ("net0 inet 192.168.1.5/24", "192.168.1.5/24"),
+            (
+                "net0 inet 10.0.2.20 netmask 255.255.255.255",
+                "10.0.2.20/32",
+            ),
+            // The gateway's own address.
+            ("net0 inet 10.0.2.2/24", "10.0.2.2/24"),
+        ] {
+            let mut fake = Fake {
+                looks: vec![Ok(status(vec![lo(), net0()], FileState::Same))],
+                ..Fake::default()
+            };
+            assert_eq!(
+                run_ifconfig(&ifconfig(line).unwrap(), &mut fake),
+                Err(format!(
+                    "net0's gateway 10.0.2.2 cannot be reached from {cidr}; use net static \
+                     net0 {cidr} [gateway G] [dns D...]"
+                ))
+            );
+            assert_eq!(fake.calls, ["status"]);
+        }
+
+        // With no gateway to keep there is nothing to reach.
+        let alone = Iface {
+            gateway: None,
+            ..net0()
+        };
+        let mut fake = Fake {
+            looks: vec![Ok(status(vec![lo(), alone], FileState::Same))],
+            ..Fake::default()
+        };
+        let asked = ifconfig("net0 inet 192.168.1.5/24").unwrap();
+        assert!(run_ifconfig(&asked, &mut fake).is_ok());
+        assert_eq!(fake.calls.len(), 4, "{:?}", fake.calls);
+    }
+
+    /// Plan decision 7: `Status` shows no gateway of a down interface, so none could be kept.
+    #[test]
+    fn inet_on_a_down_interface_is_refused() {
+        let asked = ifconfig("net0 inet 10.0.2.20/24").unwrap();
+        for (interfaces, why) in [
+            (
+                vec![lo(), net0_down()],
+                "net0 is down; bring it up first or use net static",
+            ),
+            (
+                vec![lo()],
+                "no interface net0: no network device, or it is still starting",
+            ),
+        ] {
+            let mut fake = Fake {
+                looks: vec![Ok(status(interfaces, FileState::Same))],
+                ..Fake::default()
+            };
+            assert_eq!(run_ifconfig(&asked, &mut fake), Err(why.into()));
+            assert_eq!(fake.calls, ["status"]);
+        }
+    }
+
+    #[test]
+    fn ifconfig_shows_what_is_asked() {
+        let mut fake = Fake {
+            looks: vec![Ok(status(vec![lo(), net0()], FileState::Same))],
+            ..Fake::default()
+        };
+        let every = show_ifconfig(&net0()) + &show_ifconfig(&lo());
+        assert_eq!(run_ifconfig(&Ifconfig::ShowAll, &mut fake), Ok(every));
+        for (name, shown) in [
+            ("lo", Ok(show_ifconfig(&lo()))),
+            (
+                "net7",
+                Err("no interface net7: no network device, or it is still starting".into()),
+            ),
+        ] {
+            assert_eq!(run_ifconfig(&Ifconfig::Show(name.into()), &mut fake), shown);
+        }
+        // Looking asks for no grant.
+        assert_eq!(fake.calls, ["status"; 3]);
     }
 
     /// `netd`'s own reason is kept; a bare status is said in words that fit the request.
