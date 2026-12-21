@@ -68,3 +68,15 @@ parent. The generator creates a new directory and leaves existing projects alone
 ## File recovery
 
 [Recover a saved file from a script](kurafs/file-recovery.md).
+
+## Design a framework
+
+Use the proposed Asobi pilot to work through these decisions. Its crate
+and examples are still pending.
+
+1. [Walk through Asobi](frameworks/asobi.md) from a game author's perspective.
+2. [Choose a framework boundary](frameworks/architecture.md) and trace its dependencies.
+3. [Plan the package](frameworks/creating-frameworks.md) (draft).
+4. [Apply the API conventions](frameworks/conventions.md) (draft).
+5. [Assess compatibility](frameworks/compatibility.md) before changing an interface.
+6. [Plan tests](frameworks/testing.md) for standalone and embedded scenes.
